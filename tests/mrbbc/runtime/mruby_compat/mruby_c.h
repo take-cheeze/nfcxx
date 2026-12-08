@@ -9,6 +9,7 @@
 #ifndef __cplusplus
 #define MRUBY_RELEASE_NO 40000
 #define MRB_INT_MAX INT64_MAX
+#define MRB_INT_MIN INT64_MIN
 #define MRB_SET_INSTANCE_TT(c, tt) ((void)0)
 #define MRB_MT_PRIVATE (1u << 25)
 #define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },

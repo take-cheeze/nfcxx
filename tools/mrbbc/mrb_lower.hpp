@@ -30,6 +30,8 @@ struct LowerOptions {
   // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
   // "initialize" is one too: a `new` of a class calls its native initialize only when it is listed here.
   std::vector<std::string> native_methods;
+  // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) to save static SRAM on MCUs.
+  bool no_ic = false;
 };
 
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.

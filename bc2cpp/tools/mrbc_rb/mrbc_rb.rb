@@ -169,9 +169,57 @@ module MrbcRb
     if result.value.statements.body.empty?
       compiler.compile_empty(empty_program_line(source, result))
     else
-      compiler.compile(it_param(result.value, source))
+      compiler.compile(language_additions(result.value, source))
     end
     compiler.result
+  end
+
+  # The opt-in language additions the fork's parser lacks, applied to the Prism tree before it is compiled: it_param and
+  # embedded_vars below. With neither option the tree is the one the byte-for-byte checks against the fork's mrbc compile.
+  # mruby 4.1 (Prism as its parser) has both, and so does CRuby: `mrbc_rb --mruby41` turns both on.
+  def self.language_additions(node, source) = embedded_vars(it_param(node, source), source)
+
+  # The rewrite of +node+'s tree by +fn+: +fn+ returns a replacement for a node, or nil to keep walking into its children.
+  # Unchanged subtrees are the same objects.
+  def self.rewrite_tree(node, &fn)
+    return node unless node.is_a?(Prism::Node)
+
+    replaced = fn.call(node)
+    return replaced if replaced
+
+    changes = {}
+    node.deconstruct_keys(nil).each do |key, v|
+      case v
+      when Prism::Node
+        nv = rewrite_tree(v, &fn)
+        changes[key] = nv unless nv.equal?(v)
+      when Array
+        nv = v.map { |e| rewrite_tree(e, &fn) }
+        changes[key] = nv unless nv.zip(v).all? { |a, b| a.equal?(b) }
+      end
+    end
+    changes.empty? ? node : node.copy(**changes)
+  end
+
+  # mruby 4.1's (and CRuby's) brace-less interpolation, opt in: with_options(embedded_vars: true) (`mrbc_rb --mruby41`).
+  # `#@ivar`, `#@@cvar` and `#$gvar` (and `#$1`, `#$~`, ...) in a string, symbol, backtick, regexp, %W/%I word or heredoc
+  # interpolate the variable. The fork's lexer has no such form: there `#@a` is the three characters (the default here,
+  # which the byte checks verify). mruby 4.1.0's mrbc compiles each of them exactly as the `#{...}` form of the same
+  # variable (checked in every one of those literals), so with the option an EmbeddedVariableNode becomes the
+  # EmbeddedStatementsNode of `#{var}`: the `#` as its opening and an empty closing at the variable's end.
+  def self.embedded_vars(node, source)
+    return node unless options[:embedded_vars] && source.b.match?(/#[@$]/n)
+
+    rewrite_tree(node) do |n|
+      next unless n.is_a?(Prism::EmbeddedVariableNode)
+
+      loc = n.location
+      src = loc.send(:source)
+      var = n.variable
+      stmts = Prism::StatementsNode.new(src, -1, var.location, 0, [var])
+      Prism::EmbeddedStatementsNode.new(src, -1, loc, 0, Prism::Location.new(src, loc.start_offset, 1), stmts,
+                                        Prism::Location.new(src, loc.end_offset, 0))
+    end
   end
 
   # CRuby 3.4's implicit block parameter, opt in: with_options(it_param: true) (`mrbc_rb --it-param`). The fork's parser
@@ -192,29 +240,17 @@ module MrbcRb
   end
 
   def self.it_param_rewrite(node)
-    case node
-    when Prism::ItLocalVariableReadNode
-      return Prism::LocalVariableReadNode.new(node.send(:source), -1, node.location, 0, :_1, 0)
-    when Prism::BlockNode, Prism::LambdaNode
-      if (params = node.parameters).is_a?(Prism::ItParametersNode)
-        numbered = Prism::NumberedParametersNode.new(params.send(:source), -1, params.location, 0, 1)
-        return node.copy(parameters: numbered, locals: [*node.locals, :_1], body: it_param_rewrite(node.body)) # Prism lists _1 last
+    rewrite_tree(node) do |n|
+      case n
+      when Prism::ItLocalVariableReadNode
+        Prism::LocalVariableReadNode.new(n.send(:source), -1, n.location, 0, :_1, 0)
+      when Prism::BlockNode, Prism::LambdaNode
+        if (params = n.parameters).is_a?(Prism::ItParametersNode)
+          numbered = Prism::NumberedParametersNode.new(params.send(:source), -1, params.location, 0, 1)
+          n.copy(parameters: numbered, locals: [*n.locals, :_1], body: it_param_rewrite(n.body)) # Prism lists _1 last
+        end
       end
     end
-    return node unless node.is_a?(Prism::Node)
-
-    changes = {}
-    node.deconstruct_keys(nil).each do |key, v|
-      case v
-      when Prism::Node
-        nv = it_param_rewrite(v)
-        changes[key] = nv unless nv.equal?(v)
-      when Array
-        nv = v.map { |e| it_param_rewrite(e) }
-        changes[key] = nv unless nv.zip(v).all? { |a, b| a.equal?(b) }
-      end
-    end
-    changes.empty? ? node : node.copy(**changes)
   end
 
   # Source forms the fork reads differently from Prism, rewritten (without moving a line) to the form Prism reads as the fork
@@ -365,7 +401,7 @@ module MrbcRb
         raise Error, "parse error: #{result.errors.map(&:message).join('; ')}"
       end
 
-      stmts = it_param(result.value, source).statements.body
+      stmts = language_additions(result.value, source).statements.body
       locals |= result.value.locals
       unless token_seen
         frozen = frozen_magic_comment?(source, frozen)
@@ -1538,7 +1574,8 @@ module MrbcRb
       t = temp
       nil_p = !parenthesized && nil_check?(pred)
       if nil_p
-        pred.receiver ? operand_into(unparen(pred.receiver), t) : emit(:LOADNIL, t)
+        # A bare `nil?` is self.nil?; the fork's codegen tests nil instead (always true), mruby 4.1 tests self (#6874).
+        pred.receiver ? operand_into(unparen(pred.receiver), t) : emit(MrbcRb.options[:mruby41] ? :LOADSELF : :LOADNIL, t)
       else
         value_into(pred, t)
       end
@@ -5961,9 +5998,18 @@ module MrbcRb
       when Prism::StringNode
         # The fork's lexer returns tSTRING_BEG for a double-quoted string, never the tSTRING the grammar wants (a syntax error);
         # a single-quoted one (and %q) is a tSTRING: a plain value.
-        raise Unsupported, 'pattern string' unless node.opening_loc && (node.opening_loc.slice == "'" || node.opening_loc.slice.start_with?('%q'))
+        # mruby 4.1 reads any string literal there (#6830).
+        unless MrbcRb.options[:mruby41] || (node.opening_loc && (node.opening_loc.slice == "'" || node.opening_loc.slice.start_with?('%q')))
+          raise Unsupported, 'pattern string'
+        end
 
-        [:value, node]      when Prism::ConstantPathNode
+        [:value, node]
+      when Prism::InterpolatedStringNode
+        # mruby 4.1: an interpolated string is a value pattern too (the fork's grammar has none).
+        raise Unsupported, 'pattern string' unless MrbcRb.options[:mruby41] && node.opening_loc
+
+        [:value, node]
+      when Prism::ConstantPathNode
         raise Unsupported, 'pattern constant path' unless pat_const_path?(node)
 
         [:value, node]
@@ -6350,7 +6396,7 @@ module MrbcRb
         return pat_result(head, raise_on_fail, last)
       end
       value_into(value, head)
-      known = node.value.is_a?(Prism::ArrayNode) ? value.elements.size : nil # parentheses make a statement list: not known
+      known = known_length(node.value) # parentheses make a statement list: not known
       if pat[0] == :var
         pgm(local_register(pat[1]), head, false)
         return pat_result(head, raise_on_fail, last)
@@ -6435,7 +6481,7 @@ module MrbcRb
       subject = unparen(node.predicate)
       raise Unsupported, 'case/in subject' unless subject && operand?(subject)
 
-      known = node.predicate.is_a?(Prism::ArrayNode) ? subject.elements.size : nil # parentheses make a statement list: not known
+      known = known_length(node.predicate) # parentheses make a statement list: not known
 
       check_multiline(subject)
       clauses = node.conditions.map do |c|
@@ -6508,6 +6554,16 @@ module MrbcRb
     end
 
     # A match or a case/in as a value: built at the destination when it is a temporary, else at the first temporary and moved.
+    # The length the fork's codegen takes for an array literal matched by a pattern: its element count, a splat counted as
+    # one element, which decides a pattern of another length statically (the fork's #6854: `[*a] in [1, 2]` is false).
+    # mruby 4.1 counts no length for a literal with a splat: it is matched at run time.
+    def known_length(node)
+      return nil unless node.is_a?(Prism::ArrayNode)
+      return nil if MrbcRb.options[:mruby41] && node.elements.any?(Prism::SplatNode)
+
+      node.elements.size
+    end
+
     def pattern_value_into(node, dst)
       saved = @sp
       base = dst >= @nlocals ? dst : temp

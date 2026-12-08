@@ -85,12 +85,24 @@ inline double max(double a, double b) { return a > b ? a : b; }
 
 // Device intrinsics, for the host copy of a kernel body (never run; the device code has the real instruction).
 // Signatures follow CUDA's; the values are placeholders.
-inline float __fdividef(float a, float b) { return a / b; }
-inline float __saturatef(float a) { return a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a); }
+// As CUDA's: __fdividef gives 0 for a divisor in (2^126, 2^128) in magnitude, x / y otherwise; __saturatef clamps to
+// [0, 1] (NaN to 0); __dp4a is the signed dot product of the four int8 lanes of a and b, plus c.
+inline float __fdividef(float a, float b) {
+  float ab = b < 0.0f ? -b : b;
+  if (ab > 0x1p126f && ab <= 0x1.fffffep127f) return 0.0f;  // (2^126, 2^128) in float: up to FLT_MAX
+  return a / b;
+}
+inline float __saturatef(float a) { return a != a ? 0.0f : (a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a)); }
 inline float __ldg(const float *p) { return *p; }
 inline int __ldg(const int *p) { return *p; }
 inline unsigned int __ldg(const unsigned int *p) { return *p; }
-inline int __dp4a(int a, int b, int c) { (void)a; (void)b; return c; }
+inline int __dp4a(int a, int b, int c) {
+  for (int k = 0; k < 4; k++) {
+    int x = (signed char)((unsigned int)a >> (8 * k)), y = (signed char)((unsigned int)b >> (8 * k));
+    c += x * y;
+  }
+  return c;
+}
 inline float __shfl_up_sync(unsigned int mask, float v, unsigned int delta, int width = 32) { (void)mask; (void)delta; (void)width; return v; }
 inline int __shfl_up_sync(unsigned int mask, int v, unsigned int delta, int width = 32) { (void)mask; (void)delta; (void)width; return v; }
 inline int __syncthreads_or(int predicate) { return predicate != 0; }

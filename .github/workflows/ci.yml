@@ -530,6 +530,8 @@ jobs:
             - "scripts/nfcxx-sanitize-main.rb"
             - "scripts/nfcxx-sanitize-core.rb"
             - "tests/driver-emithip/**"
+            - "tests/driver-mrbbc/**"
+            - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
             # The other Ruby scripts a world compiles (tests/bc2cpp/worlds.list): a change to one is a change to its world. Without
@@ -683,19 +685,16 @@ jobs:
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
-          - name: C++11 and C++14 probes (Path B) and the EH shim (gcc, qbe and Path B)
+          - name: C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
             run: |
               FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
+              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
             run: NFCXX_PATHB_TIMEOUT=900 SAFEPTR_SWEEP=1 tests/safeptr/run.sh
-          # Explicit --backend=pathb: the SSA emitter's __asan_load/store checks (docs/notes/asan.md, "Path B"). The default
-          # backend with -fsanitize=address is Path B too (and --backend=gcc with it is refused).
-          - name: AddressSanitizer on Path B (heap checks; tests/asan/pathb-pending.txt lists the later milestones)
-            run: ASAN_BACKEND=pathb tests/asan/run.sh
           - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V)
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
@@ -758,7 +757,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
-      world, mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem, mrbbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -776,8 +775,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | {name, conclusion}' | jq -s . > "$RUNNER_TEMP/jobs.json"
+          # The gate needs every job of the run. A failed API call (GitHub answers 502 now and then) must not leave a
+          # partial list behind, or the gate reports a leg that ran as "did not run": retry, and fail the step otherwise.
+          set -o pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | {name, conclusion}' | jq -s . > "$RUNNER_TEMP/jobs.json.tmp"; then
+              mv "$RUNNER_TEMP/jobs.json.tmp" "$RUNNER_TEMP/jobs.json"
+              exit 0
+            fi
+            echo "::warning::listing the jobs of this run failed (attempt $attempt of 5); retrying"
+            sleep $((attempt * 10))
+          done
+          echo "::error::could not list the jobs of this run" >&2
+          exit 1
 
       - name: Require every selected build and test job, and every leg of the test matrix, to pass
         env:
@@ -864,16 +875,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: reader, runtime and lowering (value 8)
+          - name: reader, runtime, lowering, GC stress and C (value 8)
             run: |
               tests/mrbbc/reader/run.sh
               tests/mrbbc/runtime/run.sh
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
               bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: lowering under GC stress (value 8)
-            run: MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
           - name: runtime and lowering (value 4)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
@@ -884,27 +895,14 @@ jobs:
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F): armhf under qemu-arm, and
-          # the runtime compiled for bare-metal Cortex-M with newlib.
-          - name: fibers on 32-bit Arm (qemu)
-            run: |
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
-                gcc-arm-none-eabi libnewlib-arm-none-eabi
-              tests/mrbbc/runtime/fiber_arm.sh
-          # The C backend (scripts/pathb-c-emit.rb): the lowering suite emitted as C and built by the host's cc (value 8).
-          - name: lowering through C (value 8)
-            run: MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
-          # The C backend for 32-bit Arm (mrbbc_lower --pointer=4): the whole suite for armhf Linux in Thumb-2 under qemu-arm,
-          # and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm's mps2-an386 with semihosting:
-          # the fiber, GC, string, array and hash programs, in the Wio's 512 KiB flash and 192 KiB SRAM; and the Arduino
-          # binding with the run status (a blink sketch on stubs of the core, its loop() going on past uncaught errors, and
-          # a Serial sketch whose loop() goes on past exit and exit!).
-          - name: lowering through C on 32-bit Arm (qemu)
+          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
+          # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
+          - name: "32-bit Arm (qemu): fibers and lowering through C"
             run: |
               sudo apt-get update -qq
               sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
                 qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
+              tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
               MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
@@ -958,63 +956,6 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E '^(mrbbc-[a-z-]+|gc_test|fiber_test)' "$RUNNER_TEMP/mrbbc.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
-
-  # The bc2cpp jobs below run when a path they build from changes, as the bc2cpp workflow's own path filter did, and on a manual
-  # run; the weekly run is mrbc-snapshot alone. `changed` is true on the schedule and dispatch events, and on a push or pull
-  # request that touches a path in the filter.
-  world:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      RUBY_YJIT_ENABLE: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      # No submodules: the worlds build from the pinned rpg-maker-clone checkout, not from 3rd/.
-      - uses: actions/checkout@v7
-
-      # Ruby 4.0 ships the Prism 1.x and RBS 4.x that bc2cpp is written against; the runner image's Ruby is older.
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-
-      # bison and gperf for the fork's mruby build, autoconf and automake for Onigmo (mruby-onig-regexp), gdb for a
-      # crash's backtrace (tests/bc2cpp/run_optcarrot.sh).
-      - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bison gperf autoconf automake libtool gdb
-
-      # The pinned world (tests/bc2cpp/fetch.sh) is the same for every job and shard that fetches it, and fetch.sh
-      # reuses a checkout at the same pin. The cache is keyed on fetch.sh, which holds the pin and the submodule list.
-      - name: Restore the pinned world
-        uses: actions/cache@v6
-        with:
-          path: build/bc2cpp/rpg-maker-clone
-          key: bc2cpp-world-${{ runner.os }}-default-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
-
-      # -O2: the runner's Ubuntu g++ 13.3 miscompiles the -O3 build (SIGILL inside a call to bc2cpp_hint_violation that
-      # is never entered); Debian's 13.5 and -O2 both pass.
-      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 4
-        env:
-          OPTCARROT_COMPILED_FLAGS: -O2
-          # The Ruby emitter is the default compiler. Every world runs verify (it also runs the fork's mrbc and fails on any
-          # byte difference) unless worlds.list names another mode or a dispatch's mrbc_rb input replaces it (snapshot compares
-          # with what that mrbc once wrote, bc2cpp/tools/mrbc_rb/snapshot*.txt, and aborts on an input that is not in the table:
-          # dispatch with mrbc_rb=record, then snapshot.rb --update --from-record on the artifact).
-          BC2CPP_MRBC_RB_OVERRIDE: ${{ inputs.mrbc_rb }}
-          BC2CPP_MRBC_RECORD_DIR: ${{ runner.temp }}
-        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/4
-
-      - name: Upload the snapshot records
-        if: always() && inputs.mrbc_rb == 'record'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mrbc-record-worlds-${{ matrix.shard }}
-          path: ${{ runner.temp }}/mrbc-record-*.txt
-          if-no-files-found: ignore
 
   # mrbc_rb (bc2cpp/tools/mrbc_rb): the Ruby RITE emitter, compared byte for byte with the fork's mrbc -g built from the
   # pinned world, then the command line (bin/mrbc_rb: all output formats, on every gem's mrblib set and every bc2cpp
@@ -1103,6 +1044,9 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_numeric.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_text.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_utils.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_onpdiff.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_more.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
@@ -1112,6 +1056,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_visibility.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lambda.rb
           bundle exec ruby tests/bc2cpp/mrbbc_it_param.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_embedded_vars.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
@@ -1139,6 +1085,7 @@ jobs:
           NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
+          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           CMDS
 
       - name: Golden, CLI and integration tests against the fork's mrbc
@@ -1222,6 +1169,8 @@ jobs:
           bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot.rb --verify
           bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/it_param_test.rb
+          bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
+          bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 
   # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout

@@ -315,8 +315,8 @@ class CodeGen
     when :ADDI
       d = insn.reg
       lit = BytecodeIR::OperandModel.imm_operand(insn)
-      # FIXNUM_GUARD_BOUNDS (codegen_fixnum_guard_bounds.rb): a guarded result cannot overflow.
-      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), lit, owner_def)
+      # FIXNUM_GUARD_BOUNDS, FIXNUM_INTERVAL_FITS (fixnum_step_fits?): a guarded or bounded result cannot overflow.
+      fits = lit.is_a?(Integer) && fixnum_step_fits?(irep, idx, :ADD, unshift_proof_reg(d, reg_offset), lit, owner_def)
       # FIXNUM_OPERAND_PROOF: the immediate is a Fixnum, so only the destination
       # needs proving.
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
@@ -353,10 +353,13 @@ class CodeGen
     when :ADD
       d = insn.reg
       s = insn.paren_reg
+      # FIXNUM_INTERVAL_FITS (codegen_fixnum_interval_fits.rb): operands with known intervals cannot overflow.
+      fits = fixnum_interval_fits?(irep, idx, :ADD, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset),
+                                   owner_def)
       if proven_fixnum_pair?(irep, idx, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, "#{RegName[s]}")}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, "#{RegName[s]}", fits: fits)}\n"
       elsif integer_operand_pair?('+', d, s, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('+', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]))
+        integer_arith_tier('+', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]), fits: fits)
       else
         guarded = guarded_game_integer_pair(:ADD, irep, idx, unshift_proof_reg(d, reg_offset),
                                             unshift_proof_reg(s, reg_offset), owner_def)
@@ -379,7 +382,7 @@ class CodeGen
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
-            #{fixnum_exact_tier('+', d, "r#{s}")}
+            #{fixnum_exact_tier('+', d, "r#{s}", fits: fits)}
           #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_add_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
@@ -392,7 +395,7 @@ class CodeGen
     when :SUBI
       d = insn.reg
       lit = BytecodeIR::OperandModel.imm_operand(insn)
-      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), -lit, owner_def)
+      fits = lit.is_a?(Integer) && fixnum_step_fits?(irep, idx, :SUB, unshift_proof_reg(d, reg_offset), lit, owner_def)
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
         "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('-', d, nil, irep, idx, owner_def, reg_offset)
@@ -426,10 +429,13 @@ class CodeGen
     when :SUB
       d = insn.reg
       s = insn.paren_reg
+      # FIXNUM_INTERVAL_FITS (codegen_fixnum_interval_fits.rb): operands with known intervals cannot overflow.
+      fits = fixnum_interval_fits?(irep, idx, :SUB, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset),
+                                   owner_def)
       if proven_fixnum_pair?(irep, idx, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, "#{RegName[s]}")}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, "#{RegName[s]}", fits: fits)}\n"
       elsif integer_operand_pair?('-', d, s, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('-', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]))
+        integer_arith_tier('-', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]), fits: fits)
       else
         guarded = guarded_game_integer_pair(:SUB, irep, idx, unshift_proof_reg(d, reg_offset),
                                             unshift_proof_reg(s, reg_offset), owner_def)
@@ -450,7 +456,7 @@ class CodeGen
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
-            #{fixnum_exact_tier('-', d, "r#{s}")}
+            #{fixnum_exact_tier('-', d, "r#{s}", fits: fits)}
           #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_sub_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
@@ -465,10 +471,13 @@ class CodeGen
       # differs only in operator and fallback name.
       d = insn.reg
       s = insn.paren_reg
+      # FIXNUM_INTERVAL_FITS (codegen_fixnum_interval_fits.rb): operands with known intervals cannot overflow.
+      fits = fixnum_interval_fits?(irep, idx, :MUL, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset),
+                                   owner_def)
       if proven_fixnum_pair?(irep, idx, unshift_proof_reg(d, reg_offset), unshift_proof_reg(s, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('*', d, "#{RegName[s]}")}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('*', d, "#{RegName[s]}", fits: fits)}\n"
       elsif integer_operand_pair?('*', d, s, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('*', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]))
+        integer_arith_tier('*', d, RegName[s], TaggedFixnum.pair(RegName[d], RegName[s]), fits: fits)
       else
         guarded = guarded_game_integer_pair(:MUL, irep, idx, unshift_proof_reg(d, reg_offset),
                                             unshift_proof_reg(s, reg_offset), owner_def)
@@ -489,7 +498,7 @@ class CodeGen
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
-            #{fixnum_exact_tier('*', d, "r#{s}")}
+            #{fixnum_exact_tier('*', d, "r#{s}", fits: fits)}
           #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_mul_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
@@ -1023,7 +1032,7 @@ class CodeGen
       # `.split.last` would pick it up.
       d = insn.reg
       lit = insn.src_and_literal&.last
-      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), lit, owner_def)
+      fits = lit.is_a?(Integer) && fixnum_step_fits?(irep, idx, :ADD, unshift_proof_reg(d, reg_offset), lit, owner_def)
       # FIXNUM_OPERAND_PROOF: as ADDI; rarely provable (a loop back-edge sits
       # between the write and this use).
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
@@ -1046,7 +1055,7 @@ class CodeGen
       # 1 while ...`.
       d = insn.reg
       lit = insn.src_and_literal&.last
-      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), -lit, owner_def)
+      fits = lit.is_a?(Integer) && fixnum_step_fits?(irep, idx, :SUB, unshift_proof_reg(d, reg_offset), lit, owner_def)
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
         "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('-', d, nil, irep, idx, owner_def, reg_offset)

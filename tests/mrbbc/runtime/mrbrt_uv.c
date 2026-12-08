@@ -133,7 +133,7 @@ int mrbbc_uv_stat(const char *path, int follow, long long *size, int *kind) {
 /* stat (follow 1) or lstat of a path for File.stat and File::Stat: 0 with the size, the kind (as mrbbc_uv_stat's) and the
  * access, modification and status change times (times: seconds and nanoseconds of each, in that order), or a negative error
  * code. */
-int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind, long long times[6]) {
+int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind, long long times[6], long long meta[6]) {
   uv_fs_t req;
   int result = follow ? uv_fs_stat(NULL, &req, path, NULL) : uv_fs_lstat(NULL, &req, path, NULL);
   if (result == 0) {
@@ -150,6 +150,14 @@ int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind
     times[3] = (long long)req.statbuf.st_mtim.tv_nsec;
     times[4] = (long long)req.statbuf.st_ctim.tv_sec;
     times[5] = (long long)req.statbuf.st_ctim.tv_nsec;
+    if (meta != NULL) {
+      meta[0] = (long long)req.statbuf.st_dev;
+      meta[1] = (long long)req.statbuf.st_ino;
+      meta[2] = (long long)req.statbuf.st_nlink;
+      meta[3] = (long long)req.statbuf.st_uid;
+      meta[4] = (long long)req.statbuf.st_gid;
+      meta[5] = (long long)req.statbuf.st_mode;
+    }
   }
   uv_fs_req_cleanup(&req);
   return result;

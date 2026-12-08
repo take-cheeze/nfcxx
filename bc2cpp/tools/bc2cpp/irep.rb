@@ -294,7 +294,11 @@ end
 # +it_param+: the emitter compiles CRuby 3.4's implicit block parameter `it` (MrbcRb.it_param) instead of the fork's method
 # call; the mrbbc backend (backend.rb), which compiles CRuby programs, asks for it. Only in the default mode: verify and
 # snapshot compare with what the fork's mrbc writes, and the mrbc fallback compiles the call.
-def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true, it_param: false)
+# +embedded_vars+: likewise for brace-less interpolation, `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` (MrbcRb.embedded_vars; mruby 4.1
+# and CRuby interpolate the variable, the fork's parser reads the characters).
+# +mruby41+: all of mruby 4.1's language the emitter covers (`mrbc_rb --mruby41`): it_param, embedded_vars and 4.1's codegen
+# fixes (MrbcRb.options[:mruby41]).
+def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true, it_param: false, embedded_vars: false, mruby41: false)
   mrb_path = File.join(out_dir, "#{symbol}.mrb")
   paths = Array(src_paths)
   mrbc = mrbc_command(mrbc)
@@ -311,7 +315,9 @@ def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true, it_param: fa
   analysis_only = !emitter && mrbc && mode != 'verify'
   reason = 'analysis-only input' if analysis_only
   unless mode == '0' || analysis_only
-    result, reason = mrbc_rb_image(paths, it_param: it_param && !%w[verify snapshot].include?(mode))
+    additions = !%w[verify snapshot].include?(mode)
+    result, reason = mrbc_rb_image(paths, it_param: (it_param || mruby41) && additions,
+                                          embedded_vars: (embedded_vars || mruby41) && additions, mruby41: mruby41 && additions)
     if result
       image = result.image
       if mode == 'verify'
@@ -360,10 +366,10 @@ end
 
 # [the RITE binary of the source files +paths+ from the Ruby emitter (a MrbcRb::Result: binary plus irep tree), nil]
 # or [nil, "Unsupported(message)"] when it does not cover them.
-# +it_param+: see run_mrbc.
-def mrbc_rb_image(paths, it_param: false)
+# +it_param+, +embedded_vars+, +mruby41+: see run_mrbc.
+def mrbc_rb_image(paths, it_param: false, embedded_vars: false, mruby41: false)
   require_relative '../mrbc_rb/mrbc_rb'
-  image = MrbcRb.with_options(**MrbcRb.options, it_param: it_param) do
+  image = MrbcRb.with_options(**MrbcRb.options, it_param: it_param, embedded_vars: embedded_vars, mruby41: mruby41) do
     if paths.size == 1
       MrbcRb.compile_result(File.binread(paths.first), paths.first)
     else

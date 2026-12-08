@@ -67,4 +67,21 @@ p_part = M.partition(g_part)
 check(p_part[:coverage] == :partial && p_part[:cpu_fallback_op_types] == ["NEG"], "partial + CPU fallback NEG")
 check(p_part[:constrained_nodes] == [{ op: "MatMul", verdict: :unknown }], "MatMul prose-only unknown")
 
+# 5. Legalization helpers (same_pads, legalize_op_attrs)
+check(M.same_pads("VALID", [5, 5], [3, 3]) == [[0, 0], [0, 0]], "same_pads VALID")
+check(M.same_pads("SAME_UPPER", [5, 4], [3, 3], [2, 2]) == [[1, 0], [1, 1]], "same_pads SAME_UPPER")
+check(M.same_pads("SAME_LOWER", [5, 4], [3, 3], [2, 2]) == [[1, 1], [1, 0]], "same_pads SAME_LOWER")
+
+leg_conv = M.legalize_op_attrs("Conv", { "auto_pad" => "SAME_UPPER", "strides" => [2, 2] }, input_shape: [1, 3, 5, 4], kernel_shape: [3, 3])
+check(leg_conv[:changed] && leg_conv[:attrs]["auto_pad"] == "NOTSET" && leg_conv[:attrs]["pads"] == [1, 0, 1, 1], "legalize Conv auto_pad")
+
+leg_gemm = M.legalize_op_attrs("Gemm", { "transA" => 1, "transB" => 0 })
+check(leg_gemm[:changed] && leg_gemm[:attrs]["transA"].zero? && leg_gemm[:insert_transpose_a] == [1, 0], "legalize Gemm transA")
+
+leg_mp_unused = M.legalize_op_attrs("MaxPool", { "storage_order" => 1 }, outputs: ["Y"])
+check(leg_mp_unused[:changed] && leg_mp_unused[:attrs]["storage_order"].zero?, "legalize MaxPool unused Indices")
+
+leg_mp_used = M.legalize_op_attrs("MaxPool", { "storage_order" => 1 }, outputs: %w[Y Indices])
+check(!leg_mp_used[:changed] && leg_mp_used[:attrs]["storage_order"] == 1, "keep MaxPool used Indices")
+
 puts "#{$checks} checks passed"

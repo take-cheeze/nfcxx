@@ -37,6 +37,7 @@
 #                  checks; a failing check prints "file:line: runtime error: ..." and aborts. -fno-sanitize=all turns it off.
 #   file.php:      PHP 8.3 source (a subset): the PHP front end (tools/phpfe) and Path B build it; [-o out] [--emit-ir]
 #                  [--keep-intermediates]. Built alone, with no other input. scripts/nfcxx-php.rb, docs/notes/php-pathb.md.
+#   composer.json: a Composer project (installed), by the PHP route: [entry.php] [-o out]; the entry defaults to its "bin".
 #   file.cpp2:     Cpp2 source, experimental: cppfront (build/cppfront, scripts/setup-cppfront.sh) translates it to C++ first.
 #                  docs/notes/cpp2.md.
 #   --trace=FILE: write a Chrome trace-event JSON file (open in ui.perfetto.dev); NFCXX_TRACE=FILE too.

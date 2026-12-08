@@ -952,6 +952,22 @@ if MrbcRbDefault.from_env
   end
 end
 
+puts '-- FIXNUM_RETURN_PROOF: a native result is a Fixnum only on a :fixnum fact'
+require_relative '../../tools/bc2cpp/codegen'
+require_relative '../../tools/bc2cpp/codegen_native_results'
+fixnum_result = lambda do |kind|
+  gen = CodeGen.allocate
+  gen.instance_variable_set(:@native_results_ready, true)
+  gen.define_singleton_method(:native_result_class_bits) { [['Foo', 1 << 5, 5]] }
+  gen.define_singleton_method(:exact_flow_mask) { |*| 1 << 5 }
+  gen.define_singleton_method(:native_result_kind) { |*| kind }
+  gen.define_singleton_method(:nil_unanswerable?) { |*| false }
+  gen.native_fixnum_result?(nil, 0, Struct.new(:op, :sym, :reg).new(:SEND0, 'n', 1))
+end
+check.call('a :fixnum fact proves a Fixnum result', fixnum_result.call(:fixnum))
+check.call('an :integer fact (maybe a heap Integer) proves no Fixnum result', !fixnum_result.call(:integer))
+check.call('no fact proves nothing', !fixnum_result.call(nil))
+
 if failures.empty?
   puts 'bc2cpp numeric operand check: PASS'
 else

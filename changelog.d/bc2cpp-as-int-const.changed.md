@@ -1,0 +1,1 @@
+- bc2cpp: `mrb_as_int` of a Fixnum the C++ compiler can see (a literal argument to an unboxed native parameter, mostly) reads the value inline instead of calling the shared `bc2cpp_as_int` helper (AS_INT_CONST; `BC2CPP_AS_INT_CONST=0` keeps the call).

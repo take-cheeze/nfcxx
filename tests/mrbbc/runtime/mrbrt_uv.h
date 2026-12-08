@@ -14,7 +14,7 @@ int mrbbc_uv_mode_flags(char kind, int plus);
 int mrbbc_uv_flags_access(int flags);
 int mrbbc_uv_file_const(const char *name, long *value);
 int mrbbc_uv_stat(const char *path, int follow, long long *size, int *kind);
-int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind, long long times[6]);
+int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind, long long times[6], long long meta[6]);
 int mrbbc_uv_utime(const char *path, double atime, double mtime);
 int mrbbc_uv_unlink(const char *path);
 int mrbbc_uv_rmdir(const char *path);

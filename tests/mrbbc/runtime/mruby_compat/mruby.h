@@ -226,6 +226,10 @@ static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_valu
 static inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
   mrb_value cls = mrb_obj_value(c);
+  if (mrbbc_tag(&cls) == MRBBC_NIL && c && c->builtin) {
+    if (strcmp(c->name, "Object") == 0) mrbbc_object_class(&cls);
+    else if (mrbbc_const_defined(c->name)) mrbbc_getconst(&cls, c->name);
+  }
   (void)M; (void)type;
   mrbbc_alloc(&o->v, &cls);
   return o;
@@ -350,6 +354,7 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
 #define MRB_INT_MAX INT64_MAX
+#define MRB_INT_MIN INT64_MIN
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {
@@ -605,7 +610,10 @@ static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func
   if (!mrb_nil_p(err.exception)) return err.exception;
   mrb_value msg = mrb_str_new_cstr(mrb, err.message);
   const char *kname = err.kind[0] ? err.kind : "RuntimeError";
-  RClass *k = mrb_class_defined(mrb, kname) ? mrb_class_get(mrb, kname) : mrb->object_class;
+  RClass *k = mrb_class_defined(mrb, kname) ? mrb_class_get(mrb, kname) : mrb->eStandardError_class;
+  if (mrb_nil_p(mrb_obj_value(k)) && !(k->builtin && (strcmp(k->name, "Object") == 0 || mrbbc_const_defined(k->name)))) {
+    k = mrb->eStandardError_class;
+  }
   mrb_value obj = mrb_obj_value(mrb_data_object_alloc(mrb, k, NULL, NULL));
   mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@mesg"), msg);
   return obj;
@@ -639,6 +647,20 @@ static inline mrb_state *mrb_open_core(void) {
   if (M) nfcx_state_init(M);
   return M;
 }
+static inline void mrb_class_shrink(mrb_state *M) { (void)M; }
+
+#ifndef E_STANDARD_ERROR
+#define E_STANDARD_ERROR nfcx_class_named("StandardError", 1)
+#endif
+#ifndef E_RUNTIME_ERROR
+#define E_RUNTIME_ERROR nfcx_class_named("RuntimeError", 1)
+#endif
+#ifndef E_ARGUMENT_ERROR
+#define E_ARGUMENT_ERROR nfcx_class_named("ArgumentError", 1)
+#endif
+#ifndef E_TYPE_ERROR
+#define E_TYPE_ERROR nfcx_class_named("TypeError", 1)
+#endif
 
 #endif /* C++ declarations */
 

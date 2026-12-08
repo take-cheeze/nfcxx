@@ -160,4 +160,50 @@ check(coeffs == [Rational(7), Rational(5), Rational(3)], "fit_poly_rational exac
 check(A.eval_poly_rational(coeffs, 48) == 3 * 48 * 48 + 5 * 48 + 7, "eval_poly_rational")
 check_raises("degree > 2") { A.fit_poly_rational([1, 2, 3, 4], [1, 8, 27, 64]) }
 
+# 10. Misc ops (ReduceSum/ReduceMean/Softmax/Log/Neg) and Memory ops (Slice/Gather)
+rm_roles = A.misc_op_scale_roles("ReduceMean", 0.2, 0.5, 49)
+check(rm_roles["s_x/(s_y*N)"] == A.f32_bits(A.f32_round(0.2) / (A.f32_round(0.5) * 49.0)), "ReduceMean role")
+check(A.neg_zp_y(128) == 127, "neg_zp_y")
+lut = A.log_lut_entries(0.1, 128, 0.05, 128)
+check(lut.size == 258 && lut[0].zero? && lut[256] == lut[255] && lut[257].zero?, "log_lut_entries")
+
+# ReduceSum zp=128/128 elides requant 0x1b10; zp=64/0 elides output 0x1b10
+w_sym = A.reducesum_zp_stage_writes(128, 128, 4)
+check(w_sym == [[0x1A90, 0], [0x1B10, 128], [0x1A90, 512], [0x1A90, 128], [0x1B10, 0]], "reducesum sym elision")
+w_asym = A.reducesum_zp_stage_writes(64, 0, 4)
+check(w_asym == [[0x1A90, 0], [0x1B10, 64], [0x1A90, 256], [0x1B10, 0], [0x1A90, 0]], "reducesum asym elision")
+check_raises("zp_x == 0") { A.reducesum_zp_stage_writes(0, 128, 4) }
+
+sl = A.slice_npu_params(2, 4)
+check(sl.bytesize == 40 && sl.unpack("Q<5") == [8, 8, 8, 8, 8], "slice_npu_params")
+gt = A.gather_npu_params([0, 2, 4, 6])
+check(gt.bytesize == 16 && gt.unpack("V4") == [0, 2, 4, 6], "gather_npu_params")
+
+# 11. mcode_relayout_segment: grow compressed segment 1 from 32 to 64 bytes
+big_comp_64 = ("\x27\xA7" + "\x00" * 39).b  # 41 bytes (decodes to 40 = 5*8 bytes) -> pads to 64 bytes
+relaid = A.mcode_relayout_segment(blob, 1, big_comp_64)
+man2 = A.mcode_parse_manifest(relaid)
+check(man2[:segments][1][:length] == 64 && man2[:segments][1][:compressed_len] == big_comp_64.bytesize, "relayout seg1 grew")
+check(A.mcode_check_manifest(relaid).empty?, "relayout passes check_manifest")
+
+# 12. build_npu_graph_info from ScheduleIR
+ginfo = A.build_npu_graph_info(sched, mcode_bytes: relaid.bytesize, npu_params_bytes: 244)
+check(ginfo[:segments].size == 4 && ginfo[:inputs].size == 2 && ginfo[:outputs].size == 1, "npu_graph_info counts")
+check(ginfo[:mcode_size] == relaid.bytesize && ginfo[:npu_params_size] == 244, "npu_graph_info sizes")
+
+# 13. compose_emit / template_model_generator / graph_generator helpers
+tpl_w = [0, 1, 2, 3, 4, 5, 6, 7, 0x3f800000, 0, 0x40000000]
+ref_w = [7, 6, 5, 4, 3, 2, 1, 0, 0x3f800000, 0, 0x40000000]
+retargeted = A.retarget_compose_gather_params("gather_reshape", tpl_w, ref_w, [15, 14, 13, 12, 11, 10, 9, 8],
+                                            mcode_len: 128, template_mcode_len: 128, seg_layout: [[0, 64]], template_seg_layout: [[0, 64]])
+check(retargeted.unpack("V*") == [15, 14, 13, 12, 11, 10, 9, 8, 0x3f800000, 0, 0x40000000], "retarget_compose_gather_params")
+check_raises("nonzero compose padding") { A.retarget_compose_gather_params("gather_reshape", tpl_w, [0]*8 + [1, 1, 1], [0]*8) }
+
+sig = { inputs: [["x", 1, [1, 1, 4, 16]]], outputs: [["y", 1, [1, 1, 8, 4]]] }
+check(A.validate_template_topology(sig, sig, [sig[:inputs], sig[:outputs]], ["neu mode"]), "validate_template_topology")
+check_raises("non-neu-mode") { A.validate_template_topology(sig, sig, [sig[:inputs], sig[:outputs]], ["Relu"]) }
+
+sched_re = A.retarget_schedule_names(sched, %w[in0 in1], %w[x y], %w[out0], %w[z])
+check(sched_re[:inputs].map { |e| e[:name] } == %w[in0 in1], "retarget_schedule_names inputs")
+
 puts "#{$checks} checks passed"

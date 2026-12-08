@@ -833,5 +833,223 @@ module UopGen
       rx = Rational(x)
       coeffs[0] + coeffs[1] * rx + coeffs[2] * rx * rx
     end
+
+    # Misc op scale formulas, Log 258-entry LUT, and ReduceSum zp elision (misc_op_record_emit.py).
+    def self.misc_op_scale_roles(op, sx, sy, reduce_n = 1)
+      fsx = f32_round(sx)
+      fsy = f32_round(sy)
+      raise Error, "misc_op_scale_roles: scales must be positive finite" unless fsx > 0 && fsx.finite? && fsy > 0 && fsy.finite?
+      case op
+      when "ReduceSum"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x/s_y" => f32_bits(fsx / fsy), "s_y" => f32_bits(fsy) }
+      when "ReduceMean"
+        raise Error, "misc_op_scale_roles: reduce_n must be positive" unless reduce_n > 0
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x/(s_y*N)" => f32_bits(fsx / (fsy * reduce_n.to_f)), "s_y" => f32_bits(fsy) }
+      when "Softmax"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x" => f32_bits(fsx), "1/s_y" => f32_bits(1.0 / fsy), "s_y" => f32_bits(fsy) }
+      when "MaxPool", "Neg"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x" => f32_bits(fsx) }
+      when "Log"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_y" => f32_bits(fsy) }
+      else
+        raise Error, "misc_op_scale_roles: unsupported op #{op}"
+      end
+    end
+
+    def self.neg_zp_y(zpx) = 255 - zpx
+
+    def self.log_lut_entries(sx, zpx, sy, zpy)
+      fsx = f32_round(sx)
+      fsy = f32_round(sy)
+      entries = (0..255).map do |q|
+        x = (q - zpx) * fsx
+        if x <= 0.0
+          0
+        else
+          v = (Math.log(x) / fsy).round(half: :even) + zpy
+          v < 0 ? 0 : (v > 255 ? 255 : v)
+        end
+      end
+      entries << entries[255] << 0
+      entries
+    end
+
+    # Emits ReduceSum's 3-stage (0x1a90, 0x1b10) register writes with Pulsar2's 0x1b10 elision rule.
+    def self.reducesum_zp_stage_writes(zpx, zpy, shift_pow2)
+      raise Error, "reducesum_zp_stage_writes: zp_x == 0 not supported" if zpx.zero?
+      stages = [
+        [0, zpx],
+        [zpx * shift_pow2, zpy],
+        [zpy, 0]
+      ]
+      cur_1b10 = nil
+      writes = []
+      stages.each do |a90, b10|
+        writes << [0x1A90, a90]
+        if cur_1b10 != b10
+          writes << [0x1B10, b10]
+          cur_1b10 = b10
+        end
+      end
+      writes
+    end
+
+    # Memory-only op npu_params packers (memory_emit.py: Slice, Gather).
+    def self.slice_npu_params(start, elem_bytes = 4)
+      raise Error, "slice_npu_params: negative start" if start < 0 || elem_bytes <= 0
+      Array.new(5, start * elem_bytes).pack("Q<5").b
+    end
+
+    def self.gather_npu_params(indices)
+      indices.pack("V*").b
+    end
+
+    # Relays out one compressed segment in an MCode blob (step_recalibrate.py: relayout).
+    def self.mcode_relayout_segment(blob, index, stream)
+      mc = blob.b
+      st = stream.b
+      man = mcode_parse_manifest(mc)
+      segs = man[:segments]
+      raise Error, "mcode_relayout_segment: index #{index} out of range" if index < 0 || index >= segs.size
+      seg = segs[index]
+      raise Error, "mcode_relayout_segment: segment #{index} is not compressed" unless seg[:compressed]
+
+      old_room = seg[:length]
+      new_room = ((st.bytesize + 31) / 32) * 32
+      delta = new_room - old_room
+      boundary = seg[:offset] + old_room
+      s0 = segs[0][:offset]
+
+      out = (mc.byteslice(0, seg[:offset]) + st + ("\x00".b * (new_room - st.bytesize)) +
+             mc.byteslice(boundary, mc.bytesize - boundary)).b
+
+      vec = man[:tail_vector]
+      n = segs.size
+      put_field = lambda do |table_idx, field, val|
+        p = vec + 4 + 4 * table_idx
+        tpos = p + mc.byteslice(p, 4).unpack1("V")
+        voff = mc.byteslice(tpos, 4).unpack1("l<")
+        vt = tpos - voff
+        _vsz, tsz = mc.byteslice(vt, 4).unpack("v2")
+        foff = mc.byteslice(vt + 4 + 2 * field, 2).unpack1("v")
+        raise Error, "mcode_relayout_segment: field #{field} missing in tail table" if foff.zero?
+        width = (foff + 4 <= tsz) ? 4 : 2
+        at = tpos + foff + delta
+        out[at, width] = [val].pack(width == 4 ? "V" : "v")
+      end
+
+      if delta.zero?
+        put_field.call(n - 1 - index, 5, st.bytesize)
+        return out
+      end
+
+      (0...(s0 - 3)).step(4) do |o|
+        u = mc.byteslice(o, 4).unpack1("V")
+        out[o, 4] = [u + delta].pack("V") if o + u >= boundary && o + u <= mc.bytesize
+      end
+
+      if s0 >= 4 && mc.byteslice(s0 - 4, 4).unpack1("V") * 8 == segs.sum { |s| s[:length] }
+        words = mc.byteslice(s0 - 4, 4).unpack1("V")
+        out[s0 - 4, 4] = [words + delta / 8].pack("V")
+      end
+
+      put_field.call(n - 1 - index, 2, new_room / 8)
+      put_field.call(n - 1 - index, 5, st.bytesize)
+      out
+    end
+
+    # Builds AX650 `neu mode` `npu_graph_info` JSON & compose segment manifest from ScheduleIR
+    # (compose_emit.py / template_model_generator.py).
+    def self.build_npu_graph_info(sched, mcode_bytes:, npu_params_bytes:)
+      tensor_entry = lambda do |buf, offset|
+        {
+          name: buf[:name],
+          shape: buf[:shape],
+          elem_type: buf[:elem_type],
+          nbytes: buf[:nbytes],
+          offset: offset
+        }
+      end
+      alloc_map = {}
+      sched[:allocations].each { |a| alloc_map[a[:name]] = a[:offset] }
+      {
+        schema_version: 1,
+        inputs: sched[:inputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        outputs: sched[:outputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        memory_size: sched[:memory_size],
+        mcode_size: mcode_bytes,
+        npu_params_size: npu_params_bytes,
+        segments: sched[:kernels].each_with_index.map do |k, idx|
+          { segment: idx, kernel: k[:name], chain: k[:chain], inputs: k[:inputs], output: k[:output] }
+        end
+      }
+    end
+
+    # Measured composed Gather chains from compose_emit.py.
+    COMPOSE_CHAINS = {
+      "gather_reshape" => { inputs: %w[x], output_shape: [1, 1, 8, 4] },
+      "gather_reshape_matmul" => { inputs: %w[x w], output_shape: [1, 1, 8, 6] },
+      "gather_reshape_matmul_transpose" => { inputs: %w[x w], output_shape: [1, 1, 6, 8] },
+      "gather_reshape_matmul_transpose_add" => { inputs: %w[x w b], output_shape: [1, 1, 6, 8] }
+    }.freeze
+
+    # Retargets the 8 Gather index words in a composed chain's npu_params table
+    # (compose_emit.py), validating table size, zero-padding positions, and MCode layout.
+    def self.retarget_compose_gather_params(chain, template_words, reference_words, indices,
+                                            mcode_len: nil, template_mcode_len: nil,
+                                            seg_layout: nil, template_seg_layout: nil)
+      raise Error, "unmeasured chain #{chain.inspect}" unless COMPOSE_CHAINS.key?(chain)
+      unless indices.is_a?(Array) && indices.size == 8 && indices.all? { |v| v.is_a?(Integer) && v >= 0 && v < 16 }
+        raise Error, "indices must be 8 integers in [0, 15]"
+      end
+      raise Error, "reference npu_params size does not match template" unless reference_words.size == template_words.size
+      raise Error, "reference Gather index out of bounds" if reference_words[0, 8].any? { |v| v >= 16 }
+
+      (8...template_words.size).each do |i|
+        raise Error, "reference npu_params padding must be zero at word #{i}" if template_words[i].zero? && !reference_words[i].zero?
+      end
+      if mcode_len && template_mcode_len && mcode_len != template_mcode_len
+        raise Error, "reference MCode size does not match template"
+      end
+      if seg_layout && template_seg_layout && seg_layout != template_seg_layout
+        raise Error, "reference MCode segment layout does not match template"
+      end
+
+      (indices + reference_words[8..]).pack("V*")
+    end
+
+    # Value-independent structural signature and template-reuse check (template_model_generator.py).
+    def self.validate_template_topology(source_sig, template_source_sig, template_io, template_nodes)
+      raise Error, "source graph does not match validated AX template topology" unless source_sig == template_source_sig
+      template_src_io = [template_source_sig[:inputs].sort, template_source_sig[:outputs].sort]
+      raise Error, "compiled AX template IO does not match source graph" unless template_io == template_src_io
+      unless template_nodes.size == 1 && template_nodes[0] == "neu mode"
+        raise Error, "template must contain exactly one fused neu mode node"
+      end
+      true
+    end
+
+    # Retargets ScheduleIR buffer names by positional IO mapping (graph_generator.py).
+    def self.retarget_schedule_names(schedule, model_inputs, source_inputs, model_outputs, source_outputs)
+      return schedule if model_inputs.size != source_inputs.size || model_outputs.size != source_outputs.size
+
+      rename = {}
+      source_inputs.zip(model_inputs).each { |old_n, new_n| rename[new_n] = old_n if old_n != new_n }
+      source_outputs.zip(model_outputs).each { |old_n, new_n| rename[new_n] = old_n if old_n != new_n }
+
+      replace = lambda do |val|
+        case val
+        when String then rename.fetch(val, val)
+        when Array then val.map { |v| replace.call(v) }
+        when Hash then val.transform_values { |v| replace.call(v) }
+        else val
+        end
+      end
+
+      out = replace.call(schedule)
+      out[:inputs].zip(model_inputs).each { |entry, name| entry[:name] = name } if out[:inputs]
+      out[:outputs].zip(model_outputs).each { |entry, name| entry[:name] = name } if out[:outputs]
+      out
+    end
   end
 end

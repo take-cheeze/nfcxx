@@ -554,10 +554,18 @@ the lowered Object#hash is what a self call there means in it, as for any self c
 the rspec freedom patch's `respond_to?(:ruby2_keywords, true)`, false in the lowered program (the runtime has no
 ruby2_keywords; CRuby's Module answers true), whose `ruby2_keywords` call stays refused. The remaining `dirname`,
 `basename`, `expand_path` and `format` of the census are Pathname's and Rails's (`gemfile.dirname.basename`,
-`request.format`): `File.dirname(path[, level])` and the File class methods were lowered already. Left of the section's
-names that are core: `grapheme_clusters` (4, Unicode segmentation), `drop_while` and `each_cons` with a block,
-`slice_when` and `chunk`, Kernel `warn` (one site is Kernel's; two are a Faraday formatter's), `__dir__` and `sleep`
-without an argument.
+`request.format`): `File.dirname(path[, level])` and the File class methods were lowered already.
+Then `drop_while` (with a block, and as an `Enumerator::Lazy` stage), blockless `each_cons(n)`, `slice_when`, `chunk` and
+Kernel `warn` (`enum_discourse_more.rb`, `rterr/each_cons_zero.rb` and `rterr/each_cons_neg.rb`, matching CRuby 4.0):
+census refusals drop from 14024 in 4740 functions to 14017 in 4738 functions (mruby core 625 to 623, CRuby core 1974 to
+1969, mrbbc's own 625 to 623), clearing `lib/release_utils/version.rb`'s `drop_while`,
+`lib/upcoming_changes/status_report.rb`'s `each_cons(2)`, `lib/html_to_markdown.rb`'s `slice_when` and `chunk`,
+`lib/service/base/try_step.rb`'s `chunk` and `lib/stylesheet/watcher.rb`'s `warn`.
+Also lowered: `Base64` (`encode64`, `strict_encode64`, `urlsafe_encode64` with optional `padding:`, `decode64`,
+`strict_decode64`, `urlsafe_decode64`; 26 sites in Discourse `lib/`) and `SecureRandom` (`random_bytes`, `hex`, `base64`,
+`urlsafe_base64`, `alphanumeric` with optional `chars:`, `uuid`, `random_number`; 45 sites in Discourse `lib/`),
+verified by `base64.rb`, `securerandom.rb`, `rterr/base64_invalid.rb` and `rterr/securerandom_negative.rb`.
+Also lowered: `String#grapheme_clusters` (`grapheme_clusters.rb`, via Onigmo `\X` on UTF-8 and single bytes on BINARY/US-ASCII) and `Kernel#__dir__` (`kernel_dir.rb`, from the RITE `DBG` file table). Left of the section's names that are core: `sleep` without an argument.
 
 ### Discourse boot discovery
 
@@ -1018,6 +1026,31 @@ and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes 
 `tests/bc2cpp/mrbbc_sanitize_launcher.rb` checks installed status/diagnostic parity and isolated bootstrap,
 selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
 Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
+
+### The driver runs the compiled helpers
+
+`./nfcxx` uses the three executables above when they are built and fresh, through `scripts/nfcxx-mrbbc.rb`:
+
+- `-fsanitize=` validation (`NfcxxSetup.sanitize_message` in `scripts/nfcxx-setup.rb`) runs `nfcxx-sanitize check`;
+- the `--emit-hip` route's option filter (`NfcxxBody.hip_options`) runs `nfcxx-emit-hip plan`;
+- the state records the body hands to the modules planner and the eccp planner (`NfcxxBody.state_records`) come from
+  `nfcxx-state-records`.
+
+Otherwise the driver does the same work in-process, as before, so a checkout that never ran
+`scripts/setup-mrbbc-scripts.rb` is unchanged. It does not go through the bash launchers, whose fallback would start a
+second Ruby. Freshness is the launchers' check: the executable must be newer than every listed source. Each launcher has its
+own copy of the list, and `tests/driver-mrbbc/run.rb` checks that each copy matches the driver's. The lists now also name
+`scripts/pathb-qbe-emit.rb` and `mrbbc_builtin_names.inc` for all three helpers, because every build uses them. They do not
+name the bc2cpp compiler tree or the QBE binary. `NFCXX_SANITIZE_BACKEND`, `NFCXX_EMIT_HIP_BACKEND` and
+`NFCXX_STATE_RECORDS_BACKEND` apply to the driver as to the launchers: `ruby` keeps the in-process code, and `mrbbc` refuses
+(status 1) when the executable is missing or stale. If the state records cannot go through argv (a value is the separator
+byte 0x1e, or the list is too long to exec), the driver writes them itself, except in forced `mrbbc` mode, where it refuses.
+
+This moves the work into a separate process; it does not make the driver faster. Spawning a helper costs about 2 ms,
+where the in-process Ruby took microseconds. A compile writes the state records twice, so it costs about 5 ms more, and
+`-fsanitize=` or `--emit-hip` one call more each. Compared with the CRuby driver's own startup and the Ruby planners it
+spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
+in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
 
 ### Rescue, exception objects, Struct and File.open
 

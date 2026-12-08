@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compile a PHP program to a native executable through the PHP front end and Path B (docs/notes/php-pathb.md):
 #
-#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]
+#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--composer DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]
 #
 # The first file is the entry; the other files (and every *.php under each --root DIR) are compiled into the program too,
 # for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
@@ -12,6 +12,11 @@
 # types" in docs/notes/php-pathb.md): a value that can only be of a type PHP rejects where it goes fails the build with
 # status 4, the type errors on stderr. It also implies --unbox: the scalar local variables of functions (null, bool, int,
 # float, by the native types) are kept in registers ("Unboxed variables" in docs/notes/php-pathb.md).
+# --composer DIR: a Composer project ("Composer projects" in docs/notes/php-pathb.md), installed (DIR/vendor/autoload.php):
+# its own files, the autoloader Composer generated and its packages' autoloaded files are compiled in, by
+# tools/phpfe/composer_files.php; the packages' other files are compiled in when the front end takes them. The entry may
+# be left out: it is then the first "bin" of DIR/composer.json. It implies --defer-missing (packages call the functions
+# of extensions they test for with function_exists).
 #
 # prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
@@ -25,13 +30,14 @@ src=$root/tools/phpfe
 build=$root/build/phpfe
 
 in= out= emit_ir=0 keep= skip_refused=0 lower_flags= strict_types=0 jobs=$(nproc 2>/dev/null || echo 4)
-extra=() roots=()
+extra=() roots=() composer=
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out=$2; shift 2 ;;
     --emit-ir) emit_ir=1; shift ;;
     --keep) keep=$2; shift 2 ;;
     --root) roots+=("$2"); shift 2 ;;
+    --composer) composer=$2; shift 2 ;;
     --skip-refused) skip_refused=1; shift ;;
     --defer-missing) lower_flags="$lower_flags --defer-missing"; shift ;;
     --php-strict-types) strict_types=1; lower_flags="$lower_flags --unbox"; shift ;;
@@ -41,8 +47,21 @@ while [ $# -gt 0 ]; do
     *) if [ -z "$in" ]; then in=$1; else extra+=("$1"); fi; shift ;;
   esac
 done
+# The Composer project's files (KIND<TAB>PATH: E the entry by its composer.json, R required, O optional) and its entry.
+composer_list=
+if [ -n "$composer" ]; then
+  composer_list=$("${PHP:-php}" "$src/composer_files.php" "$composer") || exit 1
+  case " $lower_flags " in *" --defer-missing "*) ;; *) lower_flags="$lower_flags --defer-missing" ;; esac
+  if [ -z "$in" ]; then
+    in=$(printf '%s\n' "$composer_list" | sed -n 's/^E\t//p')
+    if [ -z "$in" ]; then
+      echo "php-build: $composer/composer.json has no \"bin\": name the entry file" >&2
+      exit 2
+    fi
+  fi
+fi
 if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
-  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
+  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--composer DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
   exit 2
 fi
 
@@ -117,7 +136,11 @@ list=$work/files.txt
   realpath "$in"
   for f in "${extra[@]+"${extra[@]}"}"; do realpath "$f"; done
   for d in "${roots[@]+"${roots[@]}"}"; do find "$(realpath "$d")" -name '*.php' -type f | sort; done
+  [ -z "$composer_list" ] || printf '%s\n' "$composer_list" | sed -n 's/^[RO]\t//p'
 } | awk '!seen[$0]++' > "$list"
+# the files that are left out when the front end refuses them: the Composer packages' files outside their autoload paths
+optional=$work/optional.txt
+if [ -n "$composer_list" ]; then printf '%s\n' "$composer_list" | sed -n 's/^O\t//p'; fi > "$optional"
 entry=$(head -n 1 "$list")
 if [ "$strict_types" -eq 1 ]; then
   "$build/php_check" --files "$list" || exit $?
@@ -153,8 +176,8 @@ n=0
 while IFS= read -r f; do
   st=$(cat "$work/$n.status")
   if [ "$st" -ne 0 ]; then
-    if [ "$skip_refused" -eq 1 ] && [ "$n" -ne 0 ]; then
-      sed 's/^/php-build: skipped: /' "$work/$n.err" >&2
+    if [ "$n" -ne 0 ] && { [ "$skip_refused" -eq 1 ] || grep -qxF -- "$f" "$optional"; }; then
+      awk -v f="$f" '{ print "php-build: skipped " f ": " $0 }' "$work/$n.err" >&2
     else
       cat "$work/$n.err" >&2
       [ "$status" -ne 0 ] || status=$st

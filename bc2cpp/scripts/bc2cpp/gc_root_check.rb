@@ -59,6 +59,43 @@ guarded = "static inline mrb_value X_impl_unguarded(mrb_value self) {\n  return 
 suite.check("a declared-return guard's X_impl gives its body's arena entries back (CALLEE_ARENA)",
             CalleeArena.wrap_code(guarded, 'X_impl').to_s.include?(CalleeArena::CLOSE))
 
+# BOUNDED_CALLEE: a body that only jumps forward and calls compiled bodies that give their entries back or are bounded
+# themselves keeps its arena; a backward jump, a by-name call, recursion, a cycle, a resumable or unknown callee, and
+# a run of bounded callees past BOUNDED_CALLEE_COST keep the exit.
+bounded_unit = lambda do
+  fn = ->(impl, body, pre = '') { { impl: impl, code: "#{pre}mrb_value #{impl}(mrb_value self) {\n#{body}}\n" } }
+  chain = (1..CalleeArena::BOUNDED_CALLEE_COST).map do |i|
+    fn.call("C#{i}_impl", i == 1 ? "  return mrb_ary_new(M);\n" : "  return C#{i - 1}_impl(M, self);\n")
+  end
+  units = [fn.call('Leaf_impl', "  return mrb_ary_new(M);\n"),
+           fn.call('Loop_impl', "  L0:;\n  r1 = mrb_ary_new(M);\n  if (x) goto L0;\n  return r1;\n"),
+           fn.call('Mid_impl', "  if (x) goto L1;\n  r1 = Leaf_impl(M, self);\n  L1:;\n  return Loop_impl(M, self);\n"),
+           fn.call('Back_impl', "  L0:;\n  r1 = Leaf_impl(M, self);\n  if (x) goto L0;\n  return r1;\n"),
+           fn.call('Named_impl', "  r1 = Leaf_impl(M, self);\n  return mrb_funcall(M, self, \"x\", 0);\n"),
+           fn.call('Ext_impl', "  return Other_impl(M, self);\n"),
+           fn.call('Rec_impl', "  if (x) goto L1;\n  return Rec_impl(M, self);\n  L1:;\n  return self;\n"),
+           fn.call('A_impl', "  return B_impl(M, self);\n"), fn.call('B_impl', "  return A_impl(M, self);\n"),
+           fn.call('Res_impl', "  bc2cpp_resumable_init(M);\n  L0:;\n  goto L0;\n"),
+           fn.call('UsesRes_impl', "  return Res_impl(M, self);\n"),
+           fn.call('G_impl', "  mrb_value bc2cpp_declared_ret = G_impl_unguarded(M, self);\n  return bc2cpp_declared_ret;\n",
+                   "static inline mrb_value G_impl_unguarded(mrb_value self) {\n  return Mid_impl(M, self);\n}\n"),
+           *chain, fn.call('Over_impl', "  return C#{chain.size}_impl(M, self);\n")]
+  CalleeArena.wrap!(units).to_h { |u| [u[:impl].delete_suffix('_impl'), u[:code].include?(CalleeArena::CLOSE)] }
+end
+wrapped = bounded_unit.call
+suite.check('a forward-only body over bounded or wrapped callees keeps its arena (BOUNDED_CALLEE)',
+            wrapped.values_at('Leaf', 'Mid', 'G', "C#{CalleeArena::BOUNDED_CALLEE_COST}").none? && wrapped['Loop'])
+suite.check('a backward jump, a by-name call, recursion, a cycle, an unknown or resumable callee and a long chain keep it',
+            wrapped.values_at('Back', 'Named', 'Ext', 'Rec', 'A', 'B', 'UsesRes', 'Over').all? && !wrapped['Res'])
+ENV['BC2CPP_CALLEE_ARENA_BOUNDED'] = '0'
+begin
+  unbounded = bounded_unit.call
+ensure
+  ENV.delete('BC2CPP_CALLEE_ARENA_BOUNDED')
+end
+suite.check('BC2CPP_CALLEE_ARENA_BOUNDED=0 wraps every body that calls or jumps again',
+            unbounded.values_at('Mid', 'G', 'C2').all? && !unbounded['Leaf'])
+
 # RegisterFlow: a send an inlined block skips is a normal edge (SEND_SKIP_LABEL names it the way both emitters spell
 # their end label), and a by-reference lambda is read in place only when it is called where it is written.
 require_relative '../../tools/bc2cpp/register_flow'
@@ -577,6 +614,30 @@ SOURCE = <<~RUBY
       $gcr_arena.call - before
     end
 
+    # BOUNDED_CALLEE (callee_arena.rb): bounded_mid only jumps forward and calls the bounded mark_all, so it keeps its
+    # arena; its fresh result is still rooted there. deep recurses, so each level keeps its exit.
+    def bounded_mid(n)
+      m = mark_all
+      n > 0 ? ["mid" + "x", m] : [m]
+    end
+
+    def bounded_caller
+      r = bounded_mid(1)
+      churn
+      r.inspect
+    end
+
+    def deep(n)
+      return "d" + "x" if n == 0
+      deep(n - 1)
+    end
+
+    def deep_flat
+      before = $gcr_arena.call
+      r = deep(300)
+      [$gcr_arena.call - before, r]
+    end
+
     # LOOP_ARENA (loop_arena.rb): the element read is rooted each iteration (the callee may unlink it), so the loop's
     # backward jump is what gives those entries back.
     def touch(e)
@@ -616,7 +677,7 @@ KEPT_CASES = %w[callee_store_kept].freeze
 # Cases that need no store root, so they match with the roots switched off too. callee_pop_kept's root is
 # GC_KEEP_REMOVED's, which stays on; callee_result's is its callee's arena exit (CALLEE_ARENA).
 UNROOTED_CASES = %w[pure_between literal_between imm_flag_overwrite clean_callee_between rescue_dead_read block_dead_read
-                    loop_dead_read callee_pop_kept callee_result].freeze
+                    loop_dead_read callee_pop_kept callee_result bounded_caller].freeze
 
 SCENARIO = <<~CPP
   static mrb_value gcr_arena_idx(mrb_state* M, mrb_value) { return mrb_fixnum_value(M->gc.arena_idx); }
@@ -839,7 +900,7 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
     CPP
     arena_ok, = Bc2cppFixtureRuntime.run(dir, err, OWNERS, arena_scenario, build: build, full: true, vms: [true])
     suite.check('duplicate arena roots are bounded and a restore requires a fresh root', arena_ok)
-    code, rooted, built = run_cases(dir, build, CASES + UNROOTED_CASES + %w[arena_flat loop_flat])
+    code, rooted, built = run_cases(dir, build, CASES + UNROOTED_CASES + %w[arena_flat loop_flat deep_flat])
     suite.check('fixture builds and runs', built)
     # The arena growth arena_flat reports, compiled: how many entries 300 direct calls left behind.
     flat_growth = ->(results, name = 'arena_flat') { results&.dig(name, :compiled)&.first.to_s[/=> (\d+)\z/, 1]&.to_i }
@@ -853,6 +914,15 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
       suite.check('a direct callee gives its arena back on return (CALLEE_ARENA)',
                   body_of.call(code, 'callee_store_kept').include?('GcRoot_reset_list_impl(') &&
                   body_of.call(code, 'reset_list').include?(exit_open))
+      n_body = ->(name) { code[/GcRoot_#{name}_impl\(mrb_state\* M, mrb_value self, mrb_value n\) \{.*?\n\}\n/m].to_s }
+      suite.check('a forward-only body over a bounded callee keeps its arena; a recursive one keeps its exit (BOUNDED_CALLEE)',
+                  body_of.call(code, 'bounded_caller').include?('GcRoot_bounded_mid_impl(') &&
+                  n_body.call('bounded_mid').include?('GcRoot_mark_all_impl(') &&
+                  !n_body.call('bounded_mid').include?(exit_open) && n_body.call('deep').include?(exit_open))
+      deep_growth = rooted['deep_flat'][:compiled].first.to_s[/=> \[(\d+), /, 1]&.to_i
+      suite.check("a 300-deep recursion leaves the arena flat (grew #{deep_growth.inspect})",
+                  rooted['deep_flat'][:ok] && rooted['deep_flat'][:compiled].first.to_s.end_with?(', "dx"]') &&
+                  deep_growth && deep_growth < 16)
       growth = flat_growth.call(rooted)
       suite.check("300 allocating direct calls leave the arena flat (grew #{growth.inspect})",
                   rooted['arena_flat'][:ok] && growth && growth < 16)

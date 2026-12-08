@@ -17,6 +17,7 @@ root = File.expand_path("..", __dir__)
    nfcxx-host-cflags nfcxx-gnu-opts nfcxx-k1om-env nfcxx-target nfcxx-backend-env nfcxx-sanitize trace ecp-arg].each do |f|
   require File.join(root, "scripts", f)
 end
+require File.join(root, "scripts", "nfcxx-mrbbc")
 
 module NfcxxSetup
   module_function
@@ -257,7 +258,7 @@ module NfcxxSetup
     sanitize = opts.fetch("sanitize", "")
     freestanding = opts.fetch("freestanding", "0")
     unless sanitize.empty?
-      msg = send(:check, sanitize, freestanding)
+      msg = sanitize_message(sanitize, freestanding)
       raise Refusal.new(msg, 2) if msg
       out << "pb_flags+=(#{Shellwords.escape("--sanitize=#{sanitize}")})\n"
       out << "backend=pathb\n"
@@ -270,6 +271,23 @@ module NfcxxSetup
     end
     out << "backend=pathb default_backend=0\n" if opts.fetch("path_b", "0") == "1"
     out
+  end
+
+  # the sanitizer's refusal (nil when accepted): the compiled nfcxx-sanitize when it is built and fresh (scripts/nfcxx-mrbbc.rb),
+  # else check, the same function in this process (also when the executable cannot be started, unless mrbbc is forced)
+  def sanitize_message(sanitize, freestanding)
+    exe = begin
+      NfcxxMrbbc.exe("nfcxx-sanitize")
+    rescue NfcxxMrbbc::Unavailable => e
+      raise Refusal.new(e.message, 1)
+    end
+    r = exe && NfcxxMrbbc.run(exe, ["check", sanitize, freestanding])
+    raise Refusal.new("nfcxx: #{exe} could not be started", 1) if exe && !r && ENV["NFCXX_SANITIZE_BACKEND"] == "mrbbc"
+    return send(:check, sanitize, freestanding) unless r
+    _out, err, st = r
+    return nil if st == 0
+    raise Refusal.new("nfcxx: #{exe} failed (status #{st}): #{err.chomp}", 1) unless st == 2
+    err.force_encoding(Encoding::UTF_8).chomp
   end
 end
 

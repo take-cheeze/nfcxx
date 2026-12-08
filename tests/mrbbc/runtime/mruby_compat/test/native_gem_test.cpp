@@ -199,6 +199,13 @@ static mrb_value protect_raise(mrb_state *mrb, void *ud) {
   return mrb_nil_value();
 }
 
+static mrb_value protect_raise_nested(mrb_state *mrb, void *ud) {
+  (void)mrb;
+  (void)ud;
+  mrbbc_raise("Errno::ENOENT", "missing file");
+  return mrb_nil_value();
+}
+
 static void entry(MV *ret) {
   mrb_value c, c2, out, u, s, sum, box, third;
   /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
@@ -373,6 +380,11 @@ static void entry(MV *ret) {
     check(mesg != NULL && mesg->tt == MRB_TT_STRING && strcmp(RSTRING_PTR(mrb_obj_value(mesg)), "protected failure") == 0,
           "mrb_exc_ptr->mesg exposes exception message");
     check(!MRB_EXC_EXIT_P(mrb_obj_ptr(errv)), "MRB_EXC_EXIT_P is false for RuntimeError");
+    mrb_value nested_err = mrb_protect_error(core, protect_raise_nested, NULL, &failed);
+    check(failed && !mrb_nil_p(nested_err), "mrb_protect_error catches nested Errno::ENOENT error");
+    RBasic *nested_mesg = mrb_exc_ptr(nested_err)->mesg;
+    check(nested_mesg != NULL && strcmp(RSTRING_PTR(mrb_obj_value(nested_mesg)), "missing file") == 0,
+          "mrb_protect_error preserves message when falling back to StandardError");
     mrb_value reg = mrb_str_new_cstr(core, "pinned-by-gc-register");
     mrb_gc_register(core, reg);
     reg = mrb_nil_value();
@@ -382,6 +394,27 @@ static void entry(MV *ret) {
     MV gv_out = mrb_nil_value();
     mrbbc_getglobal(&gv_out, "$compat_gv");
     check(mrb_fixnum(gv_out) == 77, "mrb_gv_set sets runtime global");
+    check(MRB_INT_MIN < 0 && MRB_INT_MIN < MRB_INT_MAX, "MRB_INT_MIN is defined and less than MRB_INT_MAX");
+
+    mrb_method_t sort_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "sort!"));
+    check(MRB_METHOD_FUNC_P(sort_m), "mrb_method_search finds Array#sort! as a C function");
+    mrb_define_method(core, core->array_class, "_compat_sort!", MRB_METHOD_FUNC(sort_m), MRB_ARGS_NONE());
+    mrb_method_t alias_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "_compat_sort!"));
+    check(MRB_METHOD_FUNC_P(alias_m) && MRB_METHOD_FUNC(alias_m) == MRB_METHOD_FUNC(sort_m),
+          "mrb_define_method on core Array registers method searchable by mrb_method_search");
+
+    MV pkg = mrb_nil_value(), pkg_tgt = mrb_nil_value(), nilv = mrb_nil_value(), nested_file = mrb_nil_value();
+    mrbbc_module(&pkg, &nilv, "CompatPkg", &pkg_tgt);
+    mrbbc_class(&nested_file, &pkg, &nilv, "File", &pkg);
+    check(mrbbc_tag(&nested_file) == MRBBC_CLS, "nested CompatPkg::File class is allowed");
+
+    MV obj_cls = mrb_nil_value(), err_cls = mrb_nil_value(), std_err = mrb_nil_value(), no_meth = mrb_nil_value();
+    mrbbc_class(&obj_cls, &nilv, &nilv, "Object", &nilv);
+    mrbbc_getconst(&std_err, "StandardError");
+    mrbbc_class(&err_cls, &nilv, &std_err, "NameError", &nilv);
+    mrbbc_class(&no_meth, &nilv, &err_cls, "NoMethodError", &nilv);
+    check(mrbbc_tag(&obj_cls) == MRBBC_CLS && mrbbc_tag(&no_meth) == MRBBC_CLS,
+          "reopening Object, NameError < StandardError, and NoMethodError < NameError succeed");
     free(core);
   }
   *ret = mrb_nil_value();

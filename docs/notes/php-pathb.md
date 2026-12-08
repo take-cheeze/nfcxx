@@ -10,6 +10,8 @@ that are refused by name.
 ./nfcxx --emit-ir prog.php                # print the IR
 scripts/php-build.sh prog.php -o prog     # the same build without the driver (front end and runtime built into build/phpfe)
 scripts/php-build.sh main.php --root DIR -o prog   # a program of many files: every *.php under DIR compiled in
+scripts/php-build.sh --composer DIR -o prog        # a Composer project (installed), from its composer.json "bin"
+./nfcxx DIR/composer.json [entry.php] -o prog      # the same by the driver
 tests/phpfe/run.sh                        # the suite against php (skips, exit 77, without php)
 ```
 
@@ -171,6 +173,33 @@ MIME detection have matching HTTP status codes and bodies. The `/up` HTML differ
 The build includes the Composer dependencies and precompiled Blade views. The only skipped source file in this
 fixture is Symfony's UUID polyfill bootstrap for PHP 8.5.
 
+## Composer projects
+
+`scripts/php-build.sh --composer DIR` (or `./nfcxx DIR/composer.json`) builds a Composer project that `composer install`
+has installed: the program runs `vendor/autoload.php` as php does, so Composer's generated autoloader (`ClassLoader`
+with its PSR-4, PSR-0 and classmap lookups, the authoritative classmap, `autoload_files`, `platform_check.php`
+and `InstalledVersions`) loads the compiled-in files by their paths. `tools/phpfe/composer_files.php` chooses the files
+from `composer.json` and `vendor/composer/installed.json`:
+
+- **Required** (a refusal fails the build): every `*.php` of the project outside its vendor directory (`config.vendor-dir`;
+  `.git` and `node_modules` are passed over), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
+  installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`.
+- **Optional** (left out, named on stderr, when the front end refuses them): the packages' other `*.php` files, which
+  their code includes by path (translation tables, Carbon's `lazy/`, resources), except those under a directory of
+  tests, fixtures, docs, examples or benchmarks, which are not compiled at all.
+
+The entry is the file named on the command line, else the first `bin` of `composer.json` (a script without the `.php`
+extension is fine). `--composer` implies `--defer-missing`, since packages call the functions of extensions they test
+for with `function_exists`; it combines with `--root`, `--skip-refused` and `--php-strict-types` (a package's files
+under `vendor/` give their declarations and are not checked). A project that is not installed (no
+`vendor/autoload.php`) is refused with status 1. `__DIR__` and `__FILE__` keep the build's paths, so the program runs
+against the project where it was built (data files, `installed.php`).
+
+`tests/phpfe/run.sh` installs `tests/phpfe/composer/app` with `composer` (its packages are path repositories, with
+Packagist off) and compares its bin with php's, built by `--composer` and, after `composer dump-autoload
+--classmap-authoritative`, by the driver. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
+(about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
+
 ## Runtime (tools/phpfe/runtime)
 
 `phprt.c` holds the values, operators, arrays and builtins; `phprt_obj.c` the references, classes, objects, closures
@@ -219,7 +248,8 @@ A dispatcher must not decline an id it has.
 - **mysqli** (`runtime/mysqli.php` and `phprt_builtins_mysqli.inc`): MariaDB Connector/C handles TCP and
   Unix socket connections to MySQL or MariaDB. The PHP objects expose the buffered query and result functions used
   by WordPress's `wpdb`, including charset selection, escaping, connection and query errors, insert IDs, affected
-  rows, bulk fetches, single-column reads, field metadata, row and field seeking, and byte lengths. Transaction controls
+  rows, bulk fetches, single-column reads, field metadata, row and field seeking, byte lengths, and buffered result
+  iteration with `foreach`. Transaction controls
   include autocommit, begin, commit, rollback, and named savepoints. Prepared statements,
   persistent connections, and unbuffered results are outside the subset. Builds require the Connector/C development
   package (`libmariadb-dev` on Ubuntu).
