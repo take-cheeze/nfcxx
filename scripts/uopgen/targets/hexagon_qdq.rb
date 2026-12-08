@@ -171,5 +171,46 @@ module UopGen
         }
       C
     end
+
+    # Hexagon v68+ qfloat (qf32) HVX intrinsics prelude and 2**x Horner polynomial (qf_ops.py / qfsim.py).
+    QFLOAT_EXP2_POLY = [0.0013333558, 0.0096181291, 0.0555041087, 0.2402265070, 0.6931471806, 1.0].freeze
+
+    QFLOAT_PRELUDE = <<~'C'
+      typedef int32_t nfc_vi32 __attribute__((vector_size(128)));
+      #if defined(__HVX__) && __HVX_ARCH__ >= 68
+      static inline nfc_vi32 nfc_qf32_add(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vadd_qf32_128B(a, b); }
+      static inline nfc_vi32 nfc_qf32_sub(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vsub_qf32_128B(a, b); }
+      static inline nfc_vi32 nfc_qf32_mul(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vmpy_qf32_sf_128B(a, b); }
+      static inline nfc_vi32 nfc_qf32_to_f32(nfc_vi32 a) { return __builtin_HEXAGON_V6_vconv_sf_qf32_128B(a); }
+      static inline nfc_vi32 nfc_f32_to_qf32(nfc_vi32 a) { return __builtin_HEXAGON_V6_vconv_qf32_sf_128B(a); }
+      #endif
+    C
+
+    # ORT-exact fp32 QLinearConv/QLinearMatMul requantization reference (hmxsim_rq.py: reference).
+    def self.qdq_requant_ref(acc, bias, m, zy, lo)
+      sum = acc + bias
+      v = f32(f32(sum) * f32(m))
+      lo_d = f32(lo - zy)
+      hi_d = f32(255 - zy)
+      clamped = v < lo_d ? lo_d : (v > hi_d ? hi_d : v)
+      r = clamped.round(half: :even) + zy
+      r < 0 ? 0 : (r > 255 ? 255 : r.to_i)
+    end
+
+    def self.emit_qdq_requant_c(zy:, lo:)
+      <<~C
+        static inline void nfc_qdq_requant(const int32_t* acc, const int32_t* bias, const float* m, uint8_t* y, int32_t n) {
+          for (int32_t i = 0; i < n; i++) {
+            float v = (float)(acc[i] + (bias ? bias[i] : 0)) * m[i];
+            float lo_d = (float)(#{lo - zy});
+            float hi_d = (float)(#{255 - zy});
+            if (v < lo_d) v = lo_d;
+            if (v > hi_d) v = hi_d;
+            int32_t r = (int32_t)__builtin_nearbyintf(v) + #{zy};
+            y[i] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+          }
+        }
+      C
+    end
   end
 end
