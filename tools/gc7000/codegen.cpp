@@ -1,5 +1,5 @@
-// SPIR-V to GC7000 (docs/notes/gc7000.md, "The code generator"). One straight-line block, as spirv-opt -O leaves a
-// shader without control flow. Each value is a list of scalar places (a lane of a temporary or of a constant-file
+// SPIR-V to GC7000 (docs/notes/gc7000.md, "The code generator"). The blocks spirv-opt -O leaves, laid out in their
+// structured order with branches between them. Each value is a list of scalar places (a lane of a temporary or of a constant-file
 // register, or a literal word), so extracts, shuffles, constructs, transposes and copies are renamings and emit
 // nothing; arithmetic gets a fresh temporary, and a temporary is reused once no live value names it. The program
 // is written in the text form and put through the assembler, so every word is one the assembler checks.
@@ -62,6 +62,7 @@ static uint32_t fbits(float f) {
 
 struct Ptr {
   uint32_t var = 0, off = 0, type = 0;
+  uint32_t dyn = 0, stride = 0, count = 0;  // an index that is not a constant: its value, the element size and count
 };
 
 struct Gen {
@@ -69,7 +70,12 @@ struct Gen {
   bool frag;
   Compiled &out;
   std::string why;
-  std::vector<std::string> prog;
+  // the program: each line's text, and for a branch the label it goes to (resolved once the layout is known)
+  std::vector<std::pair<std::string, std::string>> prog;
+  std::map<std::string, int> label_at;
+  bool cf = false;                           // more than one block: variables live in reserved registers
+  std::set<int> reserved;                    // registers of variables, outputs and phis for the whole program
+  std::set<uint32_t> storage;                // variables held in reserved registers
 
   std::map<uint32_t, Val> val;               // SSA values
   std::map<uint32_t, int> unit;              // sampler values: texture unit
@@ -92,6 +98,7 @@ struct Gen {
   // ---- registers
   std::set<int> live() {
     std::set<int> r(pinned);
+    r.insert(reserved.begin(), reserved.end());
     auto add = [&](const Val &v) {
       for (const C &c : v)
         if (c.g == 't') r.insert(c.reg);
@@ -120,6 +127,37 @@ struct Gen {
       }
     fail("more than 128 temporaries");
     return 0;
+  }
+  // n consecutive registers for the whole program
+  int reserve(int n) {
+    std::set<int> l = live();
+    for (int r = 0; r + n <= 128; r++) {
+      bool ok = true;
+      for (int k = 0; k < n; k++) ok &= !l.count(r + k);
+      if (!ok) continue;
+      for (int k = 0; k < n; k++) reserved.insert(r + k);
+      maxreg = std::max(maxreg, r + n - 1);
+      return r;
+    }
+    fail("more than 128 temporaries");
+    return 0;
+  }
+  // the places of a variable held in registers: scalar k in lane k % 4 of register base + k / 4
+  static Val storage_places(int base, uint32_t n) {
+    Val v;
+    for (uint32_t k = 0; k < n; k++) {
+      C c;
+      c.g = 't', c.reg = base + (int)k / 4, c.lane = (int)k % 4;
+      v.push_back(c);
+    }
+    return v;
+  }
+  void hold(uint32_t var, const Val &init) {
+    uint32_t n = (uint32_t)init.size();
+    int base = reserve((int)(n + 3) / 4);
+    varval[var] = storage_places(base, n);
+    storage.insert(var);
+    move_into(varval[var], init);
   }
   static Val regval(int reg, int n, char g = 't') {
     Val v;
@@ -212,37 +250,30 @@ struct Gen {
       if (c.g == '#' || c.g != v[0].g || c.reg != v[0].reg) return false;
     return true;
   }
+  // `src` moved into the temporary places `dst`: one mov per destination register and source register (or word)
+  void move_into(const Val &dst, const Val &src) {
+    std::vector<bool> done(dst.size());
+    for (size_t i = 0; i < dst.size() && i < src.size(); i++) {
+      if (done[i]) continue;
+      auto key = [&](size_t j) {
+        return dst[j].reg == dst[i].reg && src[j].g == src[i].g &&
+               (src[i].g == '#' ? src[j].w == src[i].w : src[j].reg == src[i].reg);
+      };
+      int lanes = 0;
+      Val laid(4, src[i]);
+      for (size_t j = i; j < dst.size() && j < src.size(); j++) {
+        if (done[j] || !key(j)) continue;
+        done[j] = true, lanes |= 1 << dst[j].lane, laid[dst[j].lane] = src[j];
+      }
+      std::vector<Src> ss{S(src[i].g == '#' ? Val{src[i]} : laid)};
+      std::vector<std::string> o = operands(ss, TF);
+      line("mov", "t" + std::to_string(dst[i].reg) + "." + mask(lanes), "void", "void", o[0]);
+    }
+  }
   // the value moved into lanes 0..n-1 of a fresh temporary
   Val gather(const Val &v) {
     int r = alloc();
-    std::vector<bool> done(v.size());
-    for (size_t i = 0; i < v.size(); i++) {
-      if (done[i]) continue;
-      Val src;
-      int lanes = 0;
-      for (size_t j = i; j < v.size(); j++) {
-        bool same = v[j].g == v[i].g && (v[i].g == '#' ? v[j].w == v[i].w : v[j].reg == v[i].reg);
-        if (!same || done[j]) continue;
-        done[j] = true;
-        lanes |= 1 << j;
-        src.push_back(v[j]);
-      }
-      // the source lanes laid out by destination lane
-      Val laid(4, src[0]);
-      for (size_t j = 0, k = 0; j < 4; j++)
-        if (lanes >> j & 1) laid[j] = src[k++];
-      std::string s;
-      if (laid[0].g == '#') {
-        if (!imm(laid[0].w, TF, s)) {
-          Val lv;
-          literal({laid[0].w}, lv);
-          s = "u" + std::to_string(lv[0].reg) + "." + swz(lv);
-        }
-      } else {
-        s = std::string(1, laid[0].g) + std::to_string(laid[0].reg) + "." + swz(laid);
-      }
-      line("mov", "t" + std::to_string(r) + "." + mask(lanes), "void", "void", s);
-    }
+    move_into(regval(r, (int)v.size()), v);
     return regval(r, (int)v.size());
   }
   // the text of each source, with at most one constant-file register among them (the hardware reads one)
@@ -293,8 +324,12 @@ struct Gen {
   void line(const std::string &op, const std::string &dst, const std::string &a, const std::string &b,
             const std::string &c, const std::string &tex = "") {
     std::string s = op + " " + dst + ", " + (tex.empty() ? "" : tex + ", ") + a + ", " + b + ", " + c;
-    prog.push_back(s);
+    prog.push_back({s, ""});
   }
+  void jump(const std::string &label, const std::string &how = "branch void, void, void, void") {
+    prog.push_back({how, label});
+  }
+  void label(const std::string &l) { label_at[l] = (int)prog.size(); }
   static const char *tyname(Ty t) { return t == TF ? "" : t == TS ? ".s32" : ".u32"; }
   // op[.cond][.type][.sat] dst.mask, s0, s1, s2
   void emit(const std::string &op, const std::string &cond, Ty ty, bool sat, int dreg, int lanes, Src s0, Src s1,
@@ -430,7 +465,7 @@ struct Gen {
   bool interface() {
     uint32_t block_off = 0;
     int next_unit = 0, next_in = frag ? 1 : 0, slot = 0;
-    std::vector<uint32_t> ids_in;
+    std::vector<uint32_t> ids_in, to_hold;
     for (uint32_t id : m.var_order) {
       const Var &v = m.vars.at(id);
       const Type &t = m.type(v.type);
@@ -466,14 +501,29 @@ struct Gen {
         } else {
           uint32_t cols = t.k == T_MAT ? t.count : 1, rows = t.k == T_MAT ? m.components(t.elem) : m.scalars(v.type);
           if (t.k == T_ARR || t.k == T_STRUCT || rows > 4) return fail("input " + v.name + " is an array or struct");
-          if (frag && cols > 1) return fail("varying " + v.name + " is a matrix");
-          Io io;
-          io.reg = next_in, io.comps = (int)rows, io.name = v.name;
-          io.slot = frag ? 32 + slot++ : 15 + slot++;
-          io.interp = frag && (v.flat || m.scalar_kind(v.type) != T_FLOAT) ? 2 : 0;
-          out.in.push_back(io);
+          // a matrix attribute is one row, column k in register reg + k (yakogl's vertex_inputs; Mesa's rows give
+          // it four components)
+          if (!frag && cols > 1) {
+            Io io;
+            io.reg = next_in, io.comps = 4, io.name = v.name, io.slot = 15 + slot;
+            slot += (int)cols;
+            out.in.push_back(io);
+            Val w;
+            for (uint32_t c = 0; c < cols; c++) {
+              Val col = regval(next_in++, (int)rows);
+              w.insert(w.end(), col.begin(), col.end());
+            }
+            varval[id] = w;
+            continue;
+          }
+          // a varying matrix takes a row per column, the first named (as Mesa's rows are)
           Val w;
           for (uint32_t c = 0; c < cols; c++) {
+            Io io;
+            io.reg = next_in, io.comps = (int)rows, io.name = c ? "" : v.name;
+            io.slot = frag ? 32 + slot++ : 15 + slot++;
+            io.interp = frag && (v.flat || m.scalar_kind(v.type) != T_FLOAT) ? 2 : 0;
+            out.in.push_back(io);
             Val col = regval(next_in++, (int)rows);
             w.insert(w.end(), col.begin(), col.end());
           }
@@ -483,12 +533,15 @@ struct Gen {
         if (frag && v.builtin == BFragDepth) return fail("gl_FragDepth is not lowered");
         if (frag && v.location > 0) return fail("an output at location " + std::to_string(v.location));
         if (!frag && v.builtin < 0 && t.k != T_STRUCT) {
-          if (t.k == T_ARR || t.k == T_MAT || m.scalars(v.type) > 4) return fail("varying " + v.name + " is not a vector");
+          bool mat = t.k == T_MAT && t.count <= 4 && m.components(t.elem) <= 4;
+          if (t.k == T_ARR || (!mat && m.scalars(v.type) > 4)) return fail("varying " + v.name + " is an array");
         }
         varval[id] = Val(m.scalars(v.type), lit(0));
         written[id] = std::vector<bool>(m.scalars(v.type));
+        if (cf) to_hold.push_back(id);
       } else if (v.storage == SPrivate) {
         varval[id] = Val(m.scalars(v.type), lit(0));
+        if (cf) to_hold.push_back(id);
       }
     }
     if (!ids_in.empty()) {
@@ -502,6 +555,8 @@ struct Gen {
     }
     maxreg = std::max(maxreg, next_in - 1);
     if (frag) maxreg = std::max(maxreg, 0);
+    // with control flow, outputs and private variables live in registers of their own, zero to start with
+    for (uint32_t id : to_hold) hold(id, varval[id]);
     // literal registers come after the uniforms
     next_u = std::max(next_u, u_reg_count());
     out.consts.resize(next_u * 4);
@@ -600,6 +655,100 @@ struct Gen {
     return regval(r, n);
   }
 
+  // a value of more than four scalars four at a time
+  Val chunked(size_t n, const std::function<Val(size_t, size_t)> &f) {
+    Val r;
+    for (size_t a = 0; a < n; a += 4) {
+      Val x = f(a, std::min<size_t>(4, n - a));
+      r.insert(r.end(), x.begin(), x.end());
+    }
+    return r;
+  }
+  // whether the (unsigned) index selects element k of n: an index past the end selects the last, as the
+  // reference's access chains do
+  Val is_index(const Val &idx, uint32_t k, uint32_t n) {
+    if (k + 1 == n) return bool_of("ge", TU, idx, Val{lit(k)});
+    return bool_of("eq", TU, idx, Val{lit(k)});
+  }
+  // element idx of the candidates, by a chain of compare and select
+  Val pick(const Val &idx, const std::vector<Val> &cands) {
+    Val r = cands[0];
+    for (uint32_t k = 1; k < cands.size(); k++) {
+      Val c = bool_of("ge", TU, idx, Val{lit(k)});
+      r = chunked(r.size(), [&](size_t a, size_t n) { return sel("nz", TU, c, slice(cands[k], a, n), slice(r, a, n)); });
+    }
+    return r;
+  }
+  Val imul(const Val &a, const Val &b) {
+    int r = alloc();
+    int n = (int)std::max(a.size(), b.size());
+    emit("imullo0", "", TS, false, r, (1 << n) - 1, S(a), S(b), none());
+    return regval(r, n);
+  }
+  Val ineg(const Val &a) { return imul(a, Val{lit(0xffffffff)}); }
+  Val iadd(const Val &a, const Val &b) { return add(S(a), S(b), TS); }
+  Val cvt(const std::string &op, Ty ty, const Val &a) {
+    int r = alloc();
+    emit(op, "", ty, false, r, (1 << a.size()) - 1, S(a), none(), none());
+    return regval(r, (int)a.size());
+  }
+  // integer division and remainder: through floats, then one correction each way (exact while the quotient's
+  // float estimate is within one, which holds far past the 2^20 of the tests' values)
+  Val idiv(const Val &a, const Val &b, bool sign, int mode) {  // mode 0 quotient, 1 SRem/UMod, 2 SMod
+    size_t n = std::max(a.size(), b.size());
+    Val aa = sign ? unary("iabs", S(a), (int)n, TS) : a, ab = sign ? unary("iabs", S(b), (int)n, TS) : b;
+    Val fa = cvt("i2f", TU, aa), fb = cvt("i2f", TU, ab);
+    Val q = cvt("f2i", TU, mul(fa, per_lane("rcp", fb, false)));
+    Val r = iadd(aa, ineg(imul(q, ab)));
+    Val c = bool_of("lt", TS, r, Val{lit(0)});  // q one too big
+    q = iadd(q, ineg(c)), r = iadd(r, imul(c, ab));
+    c = bool_of("ge", TU, r, ab);  // q one too small
+    q = iadd(q, c), r = iadd(r, ineg(imul(c, ab)));
+    if (mode == 0) {
+      if (!sign) return q;
+      Val neg = bool_of("lt", TS, xor_(a, b), Val{lit(0)});
+      return sel("nz", TU, neg, ineg(q), q);
+    }
+    if (!sign) return r;
+    r = sel("nz", TU, bool_of("lt", TS, a, Val{lit(0)}), ineg(r), r);
+    if (mode == 2) {  // the divisor's sign: add the divisor when the signs differ and r is not 0
+      Val d = and_(bool_of("ne", TS, r, Val{lit(0)}), bool_of("lt", TS, xor_(r, b), Val{lit(0)}));
+      r = iadd(r, imul(d, b));
+    }
+    return r;
+  }
+  Val xor_(const Val &a, const Val &b) {
+    int r = alloc();
+    int n = (int)std::max(a.size(), b.size());
+    emit("xor", "", TU, false, r, (1 << n) - 1, S(a), none(), S(b));
+    return regval(r, n);
+  }
+  Val and_(const Val &a, const Val &b) {
+    int r = alloc();
+    int n = (int)std::max(a.size(), b.size());
+    emit("and", "", TU, false, r, (1 << n) - 1, S(a), none(), S(b));
+    return regval(r, n);
+  }
+  // atan2: a polynomial on [0, 1] (Abramowitz and Stegun 4.4.49, error under 1e-7) of min/max of |y| and |x|,
+  // then folded into the right octant
+  Val atan2(const Val &y, const Val &x) {
+    size_t n = std::max(x.size(), y.size());
+    Val ax = unary("mov", Src{x, false, true, true}, (int)n), ay = unary("mov", Src{y, false, true, true}, (int)n);
+    Val mx = fmax(TF, ax, ay), mn = fmin(TF, ax, ay);
+    Val t = mul(mn, per_lane("rcp", mx, false));
+    t = sel("nz", TU, bool_of("eq", TF, mx, flit(0.0f)), Val(n, lit(0)), t);  // atan2(0, 0) = 0
+    Val t2 = mul(t, t);
+    static const float c[] = {0.0028662257f, -0.0161657367f, 0.0429096138f, -0.0752896400f,
+                              0.1065626393f, -0.1420889944f, 0.1999355085f, -0.3333314528f, 1.0f};
+    Val acc = flit(c[0]);
+    for (int i = 1; i < 9; i++) acc = mad(S(t2), S(acc), S(flit(c[i])));
+    Val p = mul(acc, t);
+    p = sel("nz", TU, bool_of("lt", TF, ax, ay), add(S(flit((float)M_PI_2)), N(p)), p);
+    p = sel("nz", TU, bool_of("lt", TF, x, flit(0.0f)), add(S(flit((float)M_PI)), N(p)), p);
+    p = sel("nz", TU, bool_of("lt", TF, y, flit(0.0f)), unary("mov", N(p), (int)n), p);
+    return p;
+  }
+
   bool ext(const spv::Inst &in) {
     uint32_t e = in.a[1];
     auto A = [&](int i) { return get(in.a[2 + i]); };
@@ -643,6 +792,14 @@ struct Gen {
       break;
     }
     case GFma: r = mad(S(A(0)), S(A(1)), S(A(2))); break;
+    case GAtan2: r = atan2(A(0), A(1)); break;
+    case GAtan: r = atan2(A(0), Val(A(0).size(), lit(fbits(1.0f)))); break;
+    case GAsin: case GAcos: {  // asin x = atan2(x, sqrt(1 - x^2)), acos x = atan2(sqrt(1 - x^2), x)
+      Val x = A(0);
+      Val c = per_lane("sqrt", mad(N(x), S(x), S(flit(1.0f))), false);
+      r = e == GAsin ? atan2(x, c) : atan2(c, x);
+      break;
+    }
     case GLength: r = A(0).size() == 1 ? unary("mov", Src{A(0), false, true, true}, 1)
                                        : per_lane("sqrt", dot(A(0), A(0)), false);
       break;
@@ -715,23 +872,31 @@ struct Gen {
     switch (in.op) {
     case OpVariable: {
       Val init = in.a.size() > 1 ? get(in.a[1]) : Val(m.scalars(m.vars.at(in.id).type), lit(0));
-      varval[in.id] = init;
+      if (cf) hold(in.id, init);
+      else varval[in.id] = init;
       return true;
     }
     case OpAccessChain: {
       Ptr p = pointer(in.a[0]);
       for (size_t i = 1; i < in.a.size(); i++) {
         auto c = m.consts.find(in.a[i]);
-        if (c == m.consts.end()) return fail("an index that is not a constant");
         uint32_t elem;
         const Type &t = m.type(p.type);
-        if ((t.k == T_ARR || t.k == T_VEC || t.k == T_MAT) && c->second[0] >= t.count)
-          return fail("an index past its array");
+        if (c == m.consts.end()) {
+          if (var_unit.count(p.var)) return fail("a sampler array with an index that is not a constant");
+          if (p.dyn) return fail("two indices that are not constants");
+          if (t.k == T_STRUCT || !t.count) return fail("an index that is not a constant into a struct");
+          if (t.count > 64) return fail("an index that is not a constant into more than 64 elements");
+          p.dyn = in.a[i], p.stride = m.scalars(t.elem), p.count = t.count, p.type = t.elem;
+          continue;
+        }
+        uint32_t idx = c->second[0];
+        if (t.k != T_STRUCT && t.count && idx >= t.count) idx = t.count - 1;  // clamped, as the reference does
         if (var_unit.count(p.var)) {
-          ptr[in.id] = Ptr{p.var, c->second[0], m.type(p.type).elem};
+          ptr[in.id] = Ptr{p.var, idx, m.type(p.type).elem};
           return true;
         }
-        p.off += offset_in(p.type, c->second[0], elem);
+        p.off += offset_in(p.type, idx, elem);
         p.type = elem;
       }
       ptr[in.id] = p;
@@ -747,7 +912,14 @@ struct Gen {
       }
       auto v = varval.find(p.var);
       if (v == varval.end()) return fail("a load of a variable this compiler does not hold");
+      if (p.dyn) {
+        std::vector<Val> cands;
+        for (uint32_t k = 0; k < p.count; k++) cands.push_back(slice(v->second, p.off + k * p.stride, m.scalars(in.type)));
+        val[in.id] = pick(get(p.dyn), cands);
+        return true;
+      }
       val[in.id] = slice(v->second, p.off, m.scalars(in.type));
+      if (storage.count(p.var)) val[in.id] = gather(val[in.id]);  // a later store must not change it
       return true;
     }
     case OpStore: {
@@ -756,7 +928,25 @@ struct Gen {
       auto v = varval.find(p.var);
       if (v == varval.end()) return fail("a store to a variable this compiler does not hold");
       Val x = get(in.a[1]);
-      for (size_t i = 0; i < x.size() && p.off + i < v->second.size(); i++) v->second[p.off + i] = x[i];
+      if (p.dyn) {
+        auto w = written.find(p.var);
+        for (uint32_t k = 0; k < p.count; k++) {
+          uint32_t off = p.off + k * p.stride;
+          Val old = slice(v->second, off, (uint32_t)x.size());
+          Val nv = chunked(old.size(), [&](size_t a, size_t n) {
+            return sel("nz", TU, is_index(get(p.dyn), k, p.count), slice(x, a, n), slice(old, a, n));
+          });
+          if (storage.count(p.var)) move_into(old, nv);
+          else
+            for (size_t i = 0; i < nv.size(); i++) v->second[off + i] = nv[i];
+          if (w != written.end())
+            for (size_t i = 0; i < x.size(); i++) w->second[off + i] = true;
+        }
+        return true;
+      }
+      if (storage.count(p.var)) move_into(slice(v->second, p.off, (uint32_t)x.size()), x);
+      else
+        for (size_t i = 0; i < x.size() && p.off + i < v->second.size(); i++) v->second[p.off + i] = x[i];
       auto w = written.find(p.var);
       if (w != written.end())
         for (size_t i = 0; i < x.size() && p.off + i < w->second.size(); i++) w->second[p.off + i] = true;
@@ -851,6 +1041,27 @@ struct Gen {
     case OpFDiv: {
       Val q = per_lane("rcp", A(1), false);
       val[in.id] = mul(A(0), q);
+      return true;
+    }
+    case OpSDiv: val[in.id] = idiv(A(0), A(1), true, 0); return true;
+    case OpUDiv: val[in.id] = idiv(A(0), A(1), false, 0); return true;
+    case OpSRem: val[in.id] = idiv(A(0), A(1), true, 1); return true;
+    case OpSMod: val[in.id] = idiv(A(0), A(1), true, 2); return true;
+    case OpUMod: val[in.id] = idiv(A(0), A(1), false, 1); return true;
+    case OpVectorExtractDynamic: {
+      Val v = A(0);
+      std::vector<Val> cands;
+      for (const C &c : v) cands.push_back(Val{c});
+      val[in.id] = pick(A(1), cands);
+      return true;
+    }
+    case OpVectorInsertDynamic: {
+      Val v = A(0), r;
+      for (uint32_t k = 0; k < v.size(); k++) {
+        Val e = sel("nz", TU, is_index(A(2), k, (uint32_t)v.size()), A(1), Val{v[k]});
+        r.push_back(e[0]);
+      }
+      val[in.id] = r;
       return true;
     }
     case OpFMod: {
@@ -986,45 +1197,173 @@ struct Gen {
   // the value of an output moved into a fresh register
   int place(const Val &v) {
     int r = alloc();
-    Val g = v;
-    // lanes 0..n-1 of r: moved group by group, as gather does
-    std::vector<bool> done(g.size());
-    for (size_t i = 0; i < g.size(); i++) {
-      if (done[i]) continue;
-      int lanes = 0;
-      Val laid(4, g[i]);
-      for (size_t j = i; j < g.size(); j++) {
-        bool same = g[j].g == g[i].g && (g[i].g == '#' ? g[j].w == g[i].w : g[j].reg == g[i].reg);
-        if (!same || done[j]) continue;
-        done[j] = true, lanes |= 1 << j, laid[j] = g[j];
-      }
-      std::vector<Src> ss{S(laid)};
-      if (g[i].g == '#') ss[0].v = {g[i]};
-      std::vector<std::string> o = operands(ss, TF);
-      line("mov", "t" + std::to_string(r) + "." + mask(lanes), "void", "void", o[0]);
-    }
+    move_into(regval(r, (int)v.size()), v);
     return r;
   }
 
-  bool run() {
-    if (m.blocks.size() != 1) return fail("control flow is not lowered");
-    const std::vector<spv::Inst> &body = m.blocks[0].body;
+  // the moves of the phis of `to` for the edge from `from`: through temporaries when a phi's value reads a phi
+  // register that the moves write (a loop's rotating values)
+  void edge(uint32_t from, uint32_t to) {
+    const Block &b = m.blocks[block_index.at(to)];
+    std::vector<std::pair<Val, Val>> mv;  // destination, value
+    std::set<int> dregs;
+    for (const spv::Inst &in : b.body) {
+      if (in.op != OpPhi) continue;
+      for (size_t k = 0; k + 1 < in.a.size(); k += 2)
+        if (in.a[k + 1] == from) mv.push_back({val.at(in.id), get(in.a[k])});
+    }
+    for (auto &d : mv)
+      for (const C &c : d.first) dregs.insert(c.reg);
+    bool clash = false;
+    for (auto &d : mv)
+      for (const C &c : d.second) clash |= c.g == 't' && dregs.count(c.reg);
+    if (clash)
+      for (auto &d : mv) d.second = gather(d.second);
+    for (auto &d : mv) move_into(d.first, d.second);
+  }
+  static std::string L(uint32_t id) { return "b" + std::to_string(id); }
+  int stubs = 0;
+  std::map<uint32_t, size_t> block_index;
+
+  bool terminator(const spv::Inst &in, uint32_t from) {
+    auto has_phi = [&](uint32_t to) {
+      for (const spv::Inst &x : m.blocks[block_index.at(to)].body)
+        if (x.op == OpPhi) return true;
+      return false;
+    };
+    switch (in.op) {
+    case OpBranch: edge(from, in.a[0]), jump(L(in.a[0])); return true;
+    case OpBranchConditional: {
+      uint32_t t = in.a[1], f = in.a[2];
+      std::vector<Src> ss{S(get(in.a[0]))};
+      std::vector<std::string> o = operands(ss, TU);
+      std::string to_f = has_phi(f) ? "s" + std::to_string(stubs++) : L(f);
+      jump(to_f, "branch_unary.not.u32 void, " + o[0] + ", void, void");
+      edge(from, t), jump(L(t));
+      if (to_f != L(f)) label(to_f), edge(from, f), jump(L(f));
+      return true;
+    }
+    case OpSwitch: {
+      std::vector<std::pair<std::string, uint32_t>> cases;
+      for (size_t k = 2; k + 1 < in.a.size(); k += 2) {
+        std::string st = "s" + std::to_string(stubs++);
+        std::vector<Src> ss{S(get(in.a[0])), S(Val{lit(in.a[k])})};
+        std::vector<std::string> o = operands(ss, TS);
+        jump(st, "branch_binary.eq.s32 void, " + o[0] + ", " + o[1] + ", void");
+        cases.push_back({st, in.a[k + 1]});
+      }
+      edge(from, in.a[1]), jump(L(in.a[1]));
+      for (auto &c : cases) label(c.first), edge(from, c.second), jump(L(c.second));
+      return true;
+    }
+    case OpReturn: jump("end"); return true;
+    case OpKill: line("texkill", "void", "void", "void", "void"); return true;
+    case OpUnreachable: return true;
+    default: return fail("the terminator " + std::to_string(in.op) + " is not lowered");
+    }
+  }
+
+  // positions over all blocks in order: a value's last use, a loaded variable's last load; a value live into a
+  // loop and used in it lives to the loop's last block, which branches back
+  bool liveness(std::map<uint32_t, int> &def) {
     std::map<uint32_t, uint32_t> root;
-    for (size_t i = 0; i < body.size(); i++) {
-      const spv::Inst &in = body[i];
-      if (in.id && in.type) types[in.id] = in.type;
-      for (uint32_t a : in.a) last_use[a] = (int)i;
-      if (in.op == OpAccessChain) root[in.id] = root.count(in.a[0]) ? root[in.a[0]] : in.a[0];
-      if (in.op == OpLoad) var_last[root.count(in.a[0]) ? root[in.a[0]] : in.a[0]] = (int)i;
+    std::map<uint32_t, std::vector<uint32_t>> chain_ops;
+    std::map<uint32_t, int> start, end;
+    int pos = 0;
+    for (const Block &b : m.blocks) {
+      start[b.label] = pos;
+      pos += (int)b.body.size();
+      end[b.label] = pos - 1;
     }
+    pos = 0;
+    auto use = [&](std::map<uint32_t, int> &mp, uint32_t id, int at) { mp[id] = std::max(mp.count(id) ? mp[id] : -1, at); };
+    for (const Block &b : m.blocks)
+      for (const spv::Inst &in : b.body) {
+        if (in.id && in.type) types[in.id] = in.type, def[in.id] = pos;
+        if (in.op == OpPhi) {
+          for (size_t k = 0; k + 1 < in.a.size(); k += 2) use(last_use, in.a[k], end.at(in.a[k + 1]));
+        } else {
+          for (uint32_t a : in.a) {
+            use(last_use, a, pos);
+            // an access chain's indices are read where the chain is loaded or stored
+            auto ci = chain_ops.find(a);
+            if (ci != chain_ops.end())
+              for (uint32_t x : ci->second) use(last_use, x, pos);
+          }
+        }
+        if (in.op == OpAccessChain) {
+          root[in.id] = root.count(in.a[0]) ? root[in.a[0]] : in.a[0];
+          std::vector<uint32_t> ops(in.a.begin() + 1, in.a.end());
+          auto base = chain_ops.find(in.a[0]);
+          if (base != chain_ops.end()) ops.insert(ops.end(), base->second.begin(), base->second.end());
+          chain_ops[in.id] = ops;
+        }
+        if (in.op == OpLoad) use(var_last, root.count(in.a[0]) ? root[in.a[0]] : in.a[0], pos);
+        pos++;
+      }
+    // loops: a header with OpLoopMerge, and the last block that branches back to it
+    std::vector<std::pair<int, int>> loops;
+    for (const Block &b : m.blocks) {
+      bool header = false;
+      for (const spv::Inst &in : b.body) header |= in.op == OpLoopMerge;
+      if (!header) continue;
+      int last = -1;
+      for (const Block &c : m.blocks) {
+        const spv::Inst &t = c.body.back();
+        bool back = false;
+        if (t.op == OpBranch) back = t.a[0] == b.label;
+        if (t.op == OpBranchConditional) back = t.a[1] == b.label || t.a[2] == b.label;
+        if (back && start[c.label] >= start[b.label]) last = std::max(last, end[c.label]);
+      }
+      if (last < 0) return fail("a loop with no branch back");
+      loops.push_back({start[b.label], last});
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto [hs, le] : loops) {
+        for (auto &[id, lu] : last_use) {
+          int d = def.count(id) ? def[id] : -1;
+          if (d < hs && lu >= hs && lu < le) lu = le, changed = true;
+        }
+        for (auto &[id, lu] : var_last)
+          if (lu >= hs && lu < le) lu = le, changed = true;
+      }
+    }
+    return true;
+  }
+
+  bool run() {
+    cf = m.blocks.size() > 1;
+    std::map<uint32_t, int> def;
+    for (size_t k = 0; k < m.blocks.size(); k++) block_index[m.blocks[k].label] = k;
+    if (!liveness(def)) return false;
     if (!interface()) return false;
-    for (size_t i = 0; i < body.size(); i++) {
-      now = (int)i;
-      pinned.clear();
-      if (!step(body[i]) || !why.empty()) return false;
-      if (body[i].op == OpKill) break;
+    // each phi a register of its own for the whole program
+    for (const Block &b : m.blocks)
+      for (const spv::Inst &in : b.body)
+        if (in.op == OpPhi) {
+          uint32_t n = m.scalars(in.type);
+          if (n > 4) return fail("a phi of more than four scalars");
+          val[in.id] = regval(reserve(1), (int)n);
+        }
+    int pos = 0;
+    for (const Block &b : m.blocks) {
+      label(L(b.label));
+      for (const spv::Inst &in : b.body) {
+        now = pos++;
+        pinned.clear();
+        bool last = &in == &b.body.back();
+        if (in.op == OpPhi || in.op == OpLoopMerge || in.op == OpSelectionMerge) continue;
+        if (cf && last) {
+          if (!terminator(in, b.label)) return false;
+          continue;
+        }
+        if (!step(in) || !why.empty()) return false;
+        if (!cf && in.op == OpKill) break;
+      }
     }
-    now = (int)body.size();
+    label("end");
+    now = pos;
     pinned.clear();
     // the outputs
     std::vector<std::pair<std::string, Val>> outs;
@@ -1058,15 +1397,34 @@ struct Gen {
           return x;
         }());
       } else {
-        Io io;
-        io.reg = place(w), io.slot = 32 + (int)out.out.size(), io.comps = (int)w.size(), io.name = v.name;
-        out.out.push_back(io);
+        std::vector<Val> cols = columns(w, v.type);
+        for (size_t c = 0; c < cols.size(); c++) {
+          Io io;
+          io.reg = place(cols[c]), io.slot = 32 + (int)out.out.size(), io.comps = (int)cols[c].size();
+          io.name = c ? "" : v.name;
+          out.out.push_back(io);
+        }
       }
     }
     if (!why.empty()) return false;
-    if (prog.empty()) prog.push_back("nop void, void, void, void");
+    // a branch to the next line goes; then labels become line numbers
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t k = 0; k < prog.size(); k++) {
+        if (prog[k].second.empty() || prog[k].first.compare(0, 11, "branch void") != 0) continue;
+        if (label_at.at(prog[k].second) != (int)k + 1) continue;
+        prog.erase(prog.begin() + k);
+        for (auto &[l, at] : label_at)
+          if (at > (int)k) at--;
+        again = true;
+        break;
+      }
+    }
+    std::vector<std::string> text;
+    for (auto &[t, l] : prog) text.push_back(l.empty() ? t : t + ", @" + std::to_string(label_at.at(l)));
+    if (text.empty()) text.push_back("nop void, void, void, void");
     out.temps = maxreg + 1;
-    for (const std::string &s : prog) {
+    for (const std::string &s : text) {
       gc7000::Inst i;
       std::string err;
       if (!assemble(s, i, err)) return fail("the assembler refused \"" + s + "\": " + err);

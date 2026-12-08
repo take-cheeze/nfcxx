@@ -68,6 +68,7 @@ void texel(const std::string &sampler, const float coord[4], int dims, float out
 struct Result {
   std::map<std::string, Value> out;
   bool killed = false;
+  bool undefined = false;  // the reference met undefined behaviour (an integer division by zero): any output goes
   std::string error;  // a run that could not be made: what stopped it
 };
 
