@@ -169,6 +169,25 @@ module BentoSpell
 end
 
 class BMod < Mod
+  # IR struct name => true for the empty ABI types (abi-type ... (empty)). A static object of one has no members, so its zero
+  # bytes are its whole value and no dynamic initializer can change them: a lambda closure with no captures, or a functor
+  # such as sycl::plus<T>. The WGSL emitter's static_image refuses every zero-initialized object; these are taken out of its
+  # walk (their bytes stay zero), as pathb-spirv-emit.rb lowers them.
+  def empty_types
+    @empty_types ||= {}
+  end
+
+  def static_image
+    order = @static_order
+    @static_order = order.reject do |name|
+      g = @globals[name]
+      g && head_of(g[2]) == "struct" && empty_types[g[2][1].to_s]
+    end
+    super
+  ensure
+    @static_order = order
+  end
+
   def static_addr(name)
     super
     "(STATIC_BASE + (#{@statics[name]} as u32))"
@@ -1062,6 +1081,72 @@ def b_atomic_helper(kind)
   out
 end
 
+# (Copied from scripts/pathb-spirv-emit.rb, which does the same for the SPIR-V path.)
+# The front end default-initialises an array of a class with a non-trivial constructor by one runtime helper call,
+# __cxa_vec_ctor(array, count, size, constructor address, null). The device pass has no runtime helper and no constructor
+# address, so the call is unrolled here into one direct call of the constructor per element (the element address is the
+# array plus i * size). The let that holds the constructor's address is dropped when that address was used only by these
+# calls. Any other use of the address stays and is refused as before.
+def cxa_count(x, name)
+  return (x == name ? 1 : 0) if x.is_a?(String)
+  return 0 unless x.is_a?(Array)
+  x.inject(0) { |a, y| a + cxa_count(y, name) }
+end
+
+def cxa_ctor_refs(x, name)
+  return 0 unless x.is_a?(Array)
+  n = 0
+  if head_of(x) == "call" && x[2].is_a?(IRSym) && x[2].name == "__cxa_vec_ctor" && x[6] == name
+    n += 1
+  end
+  x.each { |y| n += cxa_ctor_refs(y, name) }
+  n
+end
+
+def cxa_resolve(a, regs)
+  return a.name if a.is_a?(IRSym) && a.sig == "&"
+  return regs[a] if a.is_a?(String) && regs.key?(a)
+  nil
+end
+
+def expand_cxa_vec_ctor(body)
+  counter = [0]
+  expand = lambda do |x, regs|
+    out = []
+    x.each do |c|
+      if head_of(c) == "let" && c.length == 4 && c[3].is_a?(Array) && head_of(c[3]) == "bitcast" &&
+         c[3][2].is_a?(IRSym) && c[3][2].sig == "&"
+        regs[c[1]] = c[3][2].name
+        # dropped when its address is used only as a constructor argument
+        next if cxa_count(body, c[1]) == 1 + cxa_ctor_refs(body, c[1])
+        out << c
+        next
+      end
+      if head_of(c) == "eval" && c[1].is_a?(Array) && head_of(c[1]) == "call" && c[1][2].is_a?(IRSym) &&
+         c[1][2].sig == "&" && c[1][2].name == "__cxa_vec_ctor"
+        call = c[1]
+        ctor = cxa_resolve(call[6], regs)
+        raise Refused, "__cxa_vec_ctor with an unknown constructor" if ctor.nil?
+        raise Refused, "__cxa_vec_ctor with a destructor" unless head_of(call[7]) == "null"
+        raise Refused, "__cxa_vec_ctor with a non-constant count" unless head_of(call[4]) == "const" && call[3].is_a?(String)
+        n = as_int(call[4][2])
+        size = call[5][2]
+        n.times do |i|
+          counter[0] += 1
+          r = "%cxa#{counter[0]}"
+          out << ["let", r, ["ptr", "void"], ["index", call[3], ["const", "unsigned_long", i.to_s], size]]
+          out << ["eval", ["call", "void", IRSym.new("&", ctor), r]]
+        end
+        next
+      end
+      expand.call(c, regs) if c.is_a?(Array)
+      out << c
+    end
+    x.replace(out)
+  end
+  expand.call(body, {})
+end
+
 def emit_bento_module(src)
   forms = strip_eh_tables(parse_forms(tokenize(strip_comments(src))))
   mod = BMod.new
@@ -1070,7 +1155,9 @@ def emit_bento_module(src)
   forms.each do |f|
     h = head_of(f)
     if h == "function" then mod.defs[f[1].to_s] = f
-    elsif h == "abi-type" then sizes[f[1].to_s] = as_int(f[2])
+    elsif h == "abi-type"
+      sizes[f[1].to_s] = as_int(f[2])
+      mod.empty_types[f[1].to_s] = true if head_of(f[4]) == "empty"
     elsif h == "global" then mod.globals[f[1].to_s] = f
     elsif h == "data" then mod.datas[f[1].to_s] = f
     elsif h == "sycl-kernel-attr"
@@ -1085,6 +1172,7 @@ def emit_bento_module(src)
     next if state[name] == :done
     raise Refused, "recursive call of #{name}" if state[name] == :open
     state[name] = :open
+    expand_cxa_vec_ctor(mod.defs[name]) if mod.defs[name].is_a?(Array)   # before its callees are taken
     collect_calls(mod.defs[name], []).select { |c| mod.defs.key?(c) }.uniq.each { |c| visit.call(c) }
     state[name] = :done
     order << name
