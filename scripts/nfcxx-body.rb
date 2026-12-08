@@ -235,12 +235,12 @@ module NfcxxBody
   end
 
   def host_dialect
-    out, _, _ = capture(ruby_cmd, script("host-sys.rb"), "host_dialect")
+    out, _, _ = capture(*script_cmd("host-sys.rb"), "host_dialect")
     out.chomp
   end
 
   def abs_path(path)
-    out, _, _ = capture(ruby_cmd, script("host-sys.rb"), "abs_path", path)
+    out, _, _ = capture(*script_cmd("host-sys.rb"), "abs_path", path)
     out.chomp
   end
 
@@ -440,7 +440,7 @@ module NfcxxBody
     if v("cuda_target") == "amdgpu"
       @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/hip:#{@env["ROCM"] || "/opt/rocm"}/include"
     end
-    st = run_cmd(ruby_cmd, script("nfcxx-ensure-tool.rb"), File.join(ROOT, "tools", "cuda-rewrite"), File.join(ROOT, "build", "cuda-rewrite"))
+    st = run_cmd(*script_cmd("nfcxx-ensure-tool.rb"), File.join(ROOT, "tools", "cuda-rewrite"), File.join(ROOT, "build", "cuda-rewrite"))
     fail!("", st) unless st == 0
   end
 
@@ -496,7 +496,7 @@ module NfcxxBody
 
   # the -E route: the host C++ compiler preprocesses (scripts/nfcxx-preprocess.rb plans the command); the body execs it
   def preprocess_route
-    recs, err, st = capture(ruby_cmd, script("nfcxx-preprocess.rb"), stdin: preprocess_records, env: @env)
+    recs, err, st = capture(*script_cmd("nfcxx-preprocess.rb"), stdin: preprocess_records, env: @env)
     $stderr.write(err)
     raise Exit.new(st) unless st == 0
     argv = recs.split("\0", -1).reject(&:empty?)
@@ -592,7 +592,7 @@ module NfcxxBody
   def ecp_answers
     dirs = a("sysdirs")
     if dirs.any?
-      out, err, st = capture(ruby_cmd, script("ecp-arg.rb"), "--batch", v("moves"), *dirs, env: @env)
+      out, err, st = capture(*script_cmd("ecp-arg.rb"), "--batch", v("moves"), *dirs, env: @env)
       $stderr.write(err)
       group = nil
       done = false
@@ -1130,7 +1130,7 @@ module NfcxxBody
     return if v("depmode").empty?
 
     words = []
-    recs, _e, st = capture(ruby_cmd, script("nfcxx-depmode.rb"), "plan", "depmode=#{v("depmode")}", "out=#{out}",
+    recs, _e, st = capture(*script_cmd("nfcxx-depmode.rb"), "plan", "depmode=#{v("depmode")}", "out=#{out}",
                            "std=#{v("std")}", "cxx=#{@env["NFCXX_CXX"]}", "dfile=#{v("dfile")}", "dtarget=#{v("dtarget")}",
                            "depphony=#{v("depphony")}", *a("cflags").map { |x| "cflags=#{x}" },
                            *a("sysdirs").map { |x| "sysdirs=#{x}" }, *a("srcs").map { |x| "srcs=#{x}" }, env: @env)

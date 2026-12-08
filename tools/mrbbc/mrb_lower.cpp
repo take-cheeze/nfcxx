@@ -2693,7 +2693,7 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
            (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
            ((name == "absolute_path?" || name == "size" || name == "size?" || name == "zero?" || name == "empty?" ||
              name == "symlink?" || name == "readlines" || name == "stat" || name == "lstat" || name == "mtime" ||
-             name == "atime") && n == 1) ||
+             name == "atime" || name == "realpath") && n == 1) ||
            (name == "utime" && n >= 2) ||
            ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
   }

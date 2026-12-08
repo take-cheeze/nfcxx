@@ -30,3 +30,8 @@ pathb_egraph        2
 pathb_structure     2
 pathb_ssa_qbe       2
 pathb_qbe_emit      3
+nfcxx_host_sys      1
+nfcxx_depmode       1
+nfcxx_ensure_tool   1
+nfcxx_ecp_arg       1
+nfcxx_preprocess    1

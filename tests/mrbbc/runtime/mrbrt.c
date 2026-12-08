@@ -403,7 +403,10 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id);
 static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
+static MV host_env;       /* ENV (host_constant), once host_env_ready */
+static int host_env_ready;
 static int host_constant(MV *dst, const char *name);
+static MClass *host_class(const char *name);
 /* URI (the uri library; see "URI" at the end) */
 static MClass *uri_module_cls(void);
 static int is_uri_object(const MV *v);
@@ -2379,6 +2382,13 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   }
   if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   snprintf(full, sizeof full, "%s::%s", c->name, name);
+#if MRBBC_LIBUV
+  /* Errno::NAME of an error libuv knows: the class the host's errors are raised as (host_class, a SystemCallError) */
+  if (strcmp(c->name, "Errno") == 0 && c == find_class("Errno") && mrbbc_uv_error_known(name)) {
+    set_obj(dst, MRBBC_CLS, host_class(full));
+    return;
+  }
+#endif
   c = find_full(full);
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
   /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
@@ -14050,6 +14060,45 @@ static int host_constant(MV *dst, const char *name) {
     *dst = host_args;
     return 1;
   }
+#if MRBBC_LIBUV
+  /* Errno: the module of the host's error classes (Errno::EEXIST, ... are mrbbc_getmcnst's), so `rescue Errno::EEXIST` works */
+  if (strcmp(name, "Errno") == 0) {
+    set_obj(dst, MRBBC_CLS, host_class("Errno"));
+    cls_of(dst)->is_module = 1;
+    return 1;
+  }
+#endif
+  if (strcmp(name, "ENV") == 0) {
+#if MRBBC_LIBUV
+    /* ENV: a frozen Hash of the process's environment as it was at the first read (NAME => value, frozen Strings, in the
+     * environment's order), so ENV["NAME"], fetch, key? and to_h answer as CRuby's do. Writing to it is a FrozenError, not a
+     * change of the environment a child gets (pass a child's environment as spawn's first argument). */
+    if (!host_env_ready) {
+      MV key = nil_value(), val = nil_value();
+      int mark = gc_protect(&key), i;
+      char **items = mrbbc_uv_env_merge(NULL, NULL, 0, 0);
+      gc_protect(&val);
+      mrbbc_hash_new(&host_env, 0);
+      host_env_ready = 1;
+      for (i = 0; items != NULL && items[i] != NULL; i++) {
+        const char *eq = strchr(items[i], '=');
+        if (eq == NULL) continue;
+        key = new_str_value(items[i], (long)(eq - items[i]));
+        val = new_str_value(eq + 1, (long)strlen(eq + 1));
+        HDR(ptr_of(&key))->frozen = 1;
+        HDR(ptr_of(&val))->frozen = 1;
+        mrbbc_hash_set(&host_env, &key, &val);
+      }
+      mrbbc_uv_env_free(items);
+      HDR(ptr_of(&host_env))->frozen = 1;
+      gc_unprotect(mark);
+    }
+    *dst = host_env;
+    return 1;
+#else
+    mrbbc_raise("NotImplementedError", "ENV requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
+  }
   if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0) {
     name = strcmp(name, "Base64") == 0 ? "Base64" : "SecureRandom";
     set_obj(dst, MRBBC_CLS, host_class(name));
@@ -15654,6 +15703,17 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
           if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
         }
         *dst = int_value(argc - 1);
+      } else if (strcmp(name, "realpath") == 0) {
+        /* File.realpath(path): realpath(3)'s answer; an error is CRuby's Errno with rb_check_realpath_internal and the path
+         * as given (CRuby names realpath_rec instead for the errors its emulation finds, such as ENOTDIR) */
+        const char *path;
+        char *real = NULL;
+        host_path_arg(&args[0]);
+        path = host_string(&args[0], 1);
+        r = mrbbc_uv_realpath(path, &real);
+        if (r < 0) host_error_at(r, "rb_check_realpath_internal", path);
+        *dst = new_str_value(real, (long)strlen(real));
+        free(real);
       } else if (strcmp(name, "readlines") == 0) {
         const char *path = host_string(&args[0], 1);
         int fd = mrbbc_uv_open(path, 0);
@@ -16054,6 +16114,7 @@ static void status_new(MV *dst, int pid, int raw) {
 }
 
 static int child_truthy(const MV *v);
+static int child_redirect_fd(const MV *v);
 
 /* A command of system, spawn, backticks or Open3: the program, its argv and environment, and the options (keywords) */
 typedef struct {
@@ -16108,6 +16169,8 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   int unsetenv = 0;
   memset(cc, 0, sizeof *cc);
   cc->o.in_mode = cc->o.out_mode = cc->o.err_mode = MRBBC_UV_INHERIT;
+  cc->o.out_fd = 1;
+  cc->o.err_fd = 2;
   if (kwh != NULL && tag_of(kwh) == MRBBC_HASH) {
     const MHash *h = hash_of(kwh);
     for (i = 0; i < h->len; i++) {
@@ -16121,7 +16184,11 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
         cc->stdin_data = val;
         if (tag_of(val) != MRBBC_NIL) child_string(val);
       } else if (open3 && strcmp(kn, "binmode") == 0) cc->binmode = child_truthy(val);
-      else {
+      else if (!open3 && (strcmp(kn, "out") == 0 || strcmp(kn, "err") == 0) && child_redirect_fd(val) > 0) {
+        /* out: / err: to the host's stdout or stderr ($stdout, $stderr, STDOUT, STDERR, 1, 2, :out, :err) */
+        if (kn[0] == 'o') cc->o.out_fd = child_redirect_fd(val);
+        else cc->o.err_fd = child_redirect_fd(val);
+      } else {
         Buf b = BUF_INIT;
         inspect_value(&b, key);
         snprintf(msg, sizeof msg, "%s option %.*s is not lowered yet", who, (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
@@ -16245,6 +16312,15 @@ static void child_failed(const MV *status, ChildCmd *cc) {
 }
 
 static int child_truthy(const MV *v) { return tag_of(v) != MRBBC_NIL && tag_of(v) != MRBBC_FALSE; }
+
+/* The host descriptor a redirection's target names when it is the host's stdout or stderr (a standard stream object, the
+ * Integer 1 or 2, or :out / :err), else -1 (another target stays NotImplementedError). */
+static int child_redirect_fd(const MV *v) {
+  int fd = host_stream_fd(v);
+  if (tag_of(v) == MRBBC_INT) fd = int_of(v) == 1 || int_of(v) == 2 ? (int)int_of(v) : -1;
+  if (tag_of(v) == MRBBC_SYM) fd = strcmp(sym_of(v), "out") == 0 ? 1 : strcmp(sym_of(v), "err") == 0 ? 2 : -1;
+  return fd == 1 || fd == 2 ? fd : -1;
+}
 
 static int child_flush(void) {
   fflush(stdout);
@@ -17025,6 +17101,7 @@ static void mark_roots(void) {
   if (throw_ready) mark_value(&throw_value);
   if (explicit_cause_set) mark_value(&explicit_cause);
   mark_value(&host_args);
+  if (host_env_ready) mark_value(&host_env);
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   mark_value(&thread_current_v);
   mark_value(&thread_locals_v);

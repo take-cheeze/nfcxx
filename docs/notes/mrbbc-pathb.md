@@ -247,7 +247,8 @@ with CRuby 4.0's values and errors:
   tabs and exec'd, and so are several arguments (argv) and `[program, argv0]`. A leading Hash is the child's environment
   (String values set, nil removes), and the keywords `chdir:`, `unsetenv_others:` and system's `exception:` (a command
   that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). Other options
-  (redirections such as `out:`) raise NotImplementedError. A command that cannot be run (no such program) is Errno::ENOENT
+  (redirections such as `out: "file"`; `out:`/`err:` to the own stdout or stderr are taken) raise
+  NotImplementedError. A command that cannot be run (no such program) is Errno::ENOENT
   for backticks and spawn ("No such file or directory - nosuchcmd") and nil for system; `$?` is then an exit 127 as
   CRuby's, with pid 0 (libuv reaps the child of a failed exec itself and does not report its pid). stdout and stderr are
   flushed before a child starts.
@@ -1051,6 +1052,29 @@ where the in-process Ruby took microseconds. A compile writes the state records 
 `-fsanitize=` or `--emit-hip` one call more each. Compared with the CRuby driver's own startup and the Ruby planners it
 spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
 in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
+
+The planner scripts the body runs as `ruby scripts/NAME.rb` subprocesses go through `NfcxxBody#script_cmd`, which runs the
+helper registered for NAME (`HELPER_LIST`, `script:`) when it is fresh. Here a helper replaces a CRuby start (about 45 ms of
+CPU, 60 to 120 ms of wall time on a loaded machine) with a start of a few milliseconds. Each script keeps its command line in
+a `main` of its module; the `.rb` entry runs `exit Module.main(ARGV)` and the helper's entry (`NAME-main.rb`) is
+`Module.main(ARGV)`, with `status: true`. The worlds `tests/bc2cpp/run_nfcxx_<name>.sh` compare each helper with its Ruby script
+(stdout, stderr, status, and side effects) through `tests/bc2cpp/mrbbc_planner_world.rb`, which builds the helper from its
+registry entry and runs every case both ways with its own environment, stdin, working directory and setup:
+
+- `host-sys` (`scripts/host-sys.rb`): the body's `host_dialect` and `abs_path`, and also the host probes of the setup
+  (`nfcxx-setup-args.rb`, `nfcxx-freestanding-setup.rb`, `nfcxx-gnu-opts.rb`, through `NfcxxMrbbc.script_command`): seven
+  CRuby starts per compile. It needed `ENV`, `File.realpath`, and `Open3.capture2` instead of `IO.popen` for `uname`;
+- `nfcxx-depmode` (`-MD`/`-MMD`'s compiler command);
+- `nfcxx-ensure-tool` (the cuda-rewrite build check, once per compile): `ENV`, `rescue Errno::EEXIST`, and `spawn`'s
+  `err: $stderr, out: $stderr`. Its source filter matches names by extension instead of `File.fnmatch?` (the same names);
+- `ecp-arg` (`--batch`, the `-isystem` answers of the eccp call; built with `host-sys.rb` and `driver-state.rb`);
+- `nfcxx-preprocess` (the `-E` route's command).
+
+The runtime additions they use: `ENV` is a frozen Hash of the environment as it was at the first read (writing to it is a
+FrozenError; a child's environment is spawn's first argument); `File.realpath(path)` is realpath(3), its errors named
+`rb_check_realpath_internal` (CRuby names `realpath_rec` for some, such as ENOTDIR); `Errno` is a module whose constants are
+the host's error classes, for each name libuv knows; `spawn`/`system`'s `out:` and `err:` may name the process's own stdout
+or stderr (`$stdout`, `$stderr`, `STDOUT`, `STDERR`, 1, 2, `:out`, `:err`); any other redirection stays NotImplementedError.
 
 ### Rescue, exception objects, Struct and File.open
 

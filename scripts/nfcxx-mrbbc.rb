@@ -36,6 +36,20 @@ module NfcxxMrbbc
     Helper.new(name: "nfcxx-state-records", var: "NFCXX_STATE_RECORDS_BACKEND",
                build: %w[scripts/nfcxx-state.rb scripts/nfcxx-state-records-main.rb], stale: %w[scripts/nfcxx-state-records.rb],
                status: false),
+    Helper.new(name: "host-sys", var: "NFCXX_HOST_SYS_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/host-sys-main.rb], stale: [], status: true, script: "host-sys.rb"),
+    Helper.new(name: "nfcxx-depmode", var: "NFCXX_DEPMODE_BACKEND",
+               build: %w[scripts/nfcxx-depmode.rb scripts/nfcxx-depmode-main.rb], stale: [], status: true,
+               script: "nfcxx-depmode.rb"),
+    Helper.new(name: "nfcxx-ensure-tool", var: "NFCXX_ENSURE_TOOL_BACKEND",
+               build: %w[scripts/nfcxx-ensure-tool.rb scripts/nfcxx-ensure-tool-main.rb], stale: [], status: true,
+               script: "nfcxx-ensure-tool.rb"),
+    Helper.new(name: "ecp-arg", var: "NFCXX_ECP_ARG_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/driver-state.rb scripts/ecp-arg.rb scripts/ecp-arg-main.rb], stale: [],
+               status: true, script: "ecp-arg.rb"),
+    Helper.new(name: "nfcxx-preprocess", var: "NFCXX_PREPROCESS_BACKEND",
+               build: %w[scripts/nfcxx-preprocess.rb scripts/nfcxx-preprocess-main.rb], stale: [], status: true,
+               script: "nfcxx-preprocess.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
@@ -43,6 +57,22 @@ module NfcxxMrbbc
 
   # the helper that replaces the Ruby subprocess SCRIPT (a file name under scripts/), or nil
   def for_script(script) = HELPER_LIST.find { |h| h.script == script }
+
+  # the command that runs the planner script SCRIPT outside the body (NfcxxBody#script_cmd is the body's): its helper when one
+  # is registered and fresh for ENV, else RUBY and the script. A forced mrbbc mode that cannot be met keeps the Ruby here: the
+  # body's own calls are where the refusal is made. A ROOT other than this checkout (a test's stub tree) is always its Ruby.
+  def script_command(script, ruby, env = ENV, root: ROOT)
+    path = File.join(root, "scripts", script)
+    return [ruby, path] unless File.expand_path(root) == ROOT
+
+    helper = for_script(script)
+    exe = helper && begin
+      exe(helper.name, env)
+    rescue Unavailable
+      nil
+    end
+    exe ? [exe] : [ruby, path]
+  end
 
   class Unavailable < StandardError; end
 

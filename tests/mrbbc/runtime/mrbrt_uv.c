@@ -259,6 +259,21 @@ int mrbbc_uv_cwd(char *buf, size_t size) {
   return uv_cwd(buf, &n);
 }
 
+/* realpath(3) of path (File.realpath): 0 with *out (malloc'd), or a negative error code. */
+int mrbbc_uv_realpath(const char *path, char **out) {
+  uv_fs_t req;
+  int result = uv_fs_realpath(NULL, &req, path, NULL);
+  *out = NULL;
+  if (result == 0) {
+    size_t n = strlen((const char *)req.ptr);
+    *out = malloc(n + 1);
+    if (*out == NULL) result = UV_ENOMEM;
+    else memcpy(*out, req.ptr, n + 1);
+  }
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
 /* The names in a directory but . and .. (in the directory's order), each NUL-terminated one after another in a malloc'd
  * block (*names, which the caller frees), with their kinds (*kinds, malloc'd; MRBBC_UV_FILE, _DIR, _LINK, _OTHER or
  * MRBBC_UV_UNKNOWN): the count, or a negative error code. */
@@ -446,7 +461,7 @@ static UvChild *child_start(const MrbbcUvChildOpts *o, const int fds[3], int *er
 /* Kernel#spawn: the child's standard streams are the host's; its status waits in its record for mrbbc_uv_child_wait. 0 and
  * *pid, or a negative error code (the program not found, ...). */
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
-  static const int fds[3] = {0, 1, 2};
+  const int fds[3] = {0, opts->out_fd, opts->err_fd};
   int err;
   UvChild *c = child_start(opts, fds, &err);
   if (c == NULL) return err;
@@ -495,7 +510,7 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
  * opts->in_data: 0 with *pid and *status, or a negative error code when it could not be spawned (nothing to free then). */
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *o, MrbbcUvCapture *cap, int *pid, int *status) {
   uv_loop_t *loop = uv_default_loop();
-  int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {0, 1, 2}, err = 0, done;
+  int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {0, o->out_fd, o->err_fd}, err = 0, done;
   UvReader out, errr;
   UvWriter in;
   UvChild *c;
@@ -514,7 +529,7 @@ int mrbbc_uv_child_run(const MrbbcUvChildOpts *o, MrbbcUvCapture *cap, int *pid,
   if (err == 0) {
     if (in_fds[0] >= 0) fds[0] = in_fds[0];
     if (out_fds[1] >= 0) fds[1] = out_fds[1];
-    fds[2] = o->err_mode == MRBBC_UV_TO_OUT && out_fds[1] >= 0 ? out_fds[1] : err_fds[1] >= 0 ? err_fds[1] : 2;
+    fds[2] = o->err_mode == MRBBC_UV_TO_OUT && out_fds[1] >= 0 ? out_fds[1] : err_fds[1] >= 0 ? err_fds[1] : o->err_fd;
     c = child_start(o, fds, &err);
   } else c = NULL;
   /* the child's ends are the child's now */
@@ -673,3 +688,14 @@ const char *mrbbc_uv_signal_name(int sig) {
 
 const char *mrbbc_uv_error(int code) { return uv_strerror(code); }
 const char *mrbbc_uv_error_name(int code) { return uv_err_name(code); }
+
+/* Whether name is the name of an error libuv knows (so Errno::name is a class): the codes are tried until one has it. */
+int mrbbc_uv_error_known(const char *name) {
+  char buf[64];
+  int code;
+  for (code = -1; code > -4096; code--) {
+    uv_err_name_r(code, buf, sizeof buf);
+    if (strcmp(buf, name) == 0) return 1;
+  }
+  return 0;
+}

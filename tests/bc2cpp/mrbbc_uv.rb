@@ -201,6 +201,15 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     opts = {chdir: "/"}
     o, e, s = Open3.capture3({"A" => "z"}, *cmd, **opts)
     r << [o, e, s.exitstatus, Process.wait(Process.spawn(*["sh", "-c", "exit 7"])).is_a?(Integer), $?.exitstatus]
+    # out: / err: to the process's own stdout or stderr; ENV; the Errno module
+    r << [system("echo to-err", out: $stderr), system("sh -c 'echo e1 >&2'", err: :out), system("sh -c 'echo e2 >&2'", err: 1),
+          Process.wait2(spawn({"CXX" => "c"}, "sh", "-c", "echo $CXX", err: $stderr, out: STDERR)).last.exitstatus,
+          system("sh -c 'echo o; echo e >&2'", out: :err, err: :out)]
+    r << [ENV["HOME"].is_a?(String), ENV["MRBBC_NO_SUCH_VAR"], ENV.fetch("MRBBC_NO_SUCH_VAR", "d"), ENV.key?("PATH"),
+          ENV["PATH"].frozen?]
+    r << [(begin; Dir.mkdir("/"); rescue Errno::EEXIST => e; [e.class, e.is_a?(SystemCallError), e.class == Errno::EEXIST]; end),
+          (begin; Dir.rmdir("/mrbbc-no-such-dir"); rescue Errno::EEXIST; 1; rescue Errno::ENOENT; 2; end), Errno::EACCES.to_s,
+          (Errno::NOSUCHNAME rescue $!.class)]
     $stdout.write(r.inspect)
   RUBY
   lines_file = File.join(dir, 'lines.ini')
@@ -301,6 +310,11 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     File.write("s.txt", "123")
     r << [File.stat("s.txt").size, File.mtime("s.txt") == File.stat("s.txt").mtime]
     File.delete("s.txt")
+    # File.realpath: the resolved path, and CRuby's error for a missing one
+    Dir.mkdir("rp")
+    r << [File.realpath("rp/../rp") == File.join(cwd, "rp"), File.realpath(".") == cwd, File.realpath("/"),
+          (File.realpath("rp/nope") rescue [$!.class, $!.message])]
+    Dir.rmdir("rp")
     r << Dir.children(".")
     $stdout.write(r.inspect)
   RUBY
