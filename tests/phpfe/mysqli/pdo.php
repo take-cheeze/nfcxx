@@ -51,3 +51,37 @@ try {
 }
 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
 var_dump($pdo->query('SELECT missing_phpfe_pdo_column'), $pdo->errorCode(), $pdo->errorInfo()[1]);
+
+$pdo->exec('CREATE TEMPORARY TABLE phpfe_pdo_meta (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    code VARCHAR(12) NOT NULL UNIQUE,
+    category INTEGER,
+    score DECIMAL(9,3),
+    value_blob BLOB,
+    enabled BIT(3),
+    created DATE,
+    INDEX by_category (category)
+)');
+$pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_UPPER);
+$meta = $pdo->prepare('SELECT id, code AS token, category, score, value_blob, enabled, created, NULL AS absent
+    FROM phpfe_pdo_meta AS probe');
+var_dump($meta->columnCount(), $meta->getColumnMeta(0));
+$meta->execute();
+var_dump($meta->columnCount());
+for ($i = 0; $i < $meta->columnCount(); $i++) {
+    var_dump($meta->getColumnMeta($i));
+}
+var_dump($meta->getColumnMeta(99));
+try {
+    $meta->getColumnMeta(-1);
+} catch (ValueError $error) {
+    var_dump($error->getMessage());
+}
+var_dump($meta->closeCursor(), $meta->columnCount(), $meta->getColumnMeta(0));
+$meta->execute();
+var_dump($meta->getColumnMeta(0)['native_type']);
+$pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_LOWER);
+var_dump($meta->getColumnMeta(1)['name']);
+$meta->execute();
+var_dump($meta->getColumnMeta(1)['name']);
+var_dump($pdo->query('SELECT 1 AS OtherAlias')->fetch());
