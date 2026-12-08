@@ -134,11 +134,15 @@ static int gd_builtin(PV *r, PV *args, int nargs) {
     return 1;
   }
   if (!strcmp(op, "create")) {
-    REQUIRE_ARGS(3);
-    int width = gd_int(ARG(1)), height = gd_int(ARG(2));
-    if (width <= 0) fatalf("ValueError", "imagecreatetruecolor(): Argument #1 ($width) must be greater than 0");
-    if (height <= 0) fatalf("ValueError", "imagecreatetruecolor(): Argument #2 ($height) must be greater than 0");
-    gd_result(r, gdImageCreateTrueColor(width, height));
+    REQUIRE_ARGS(4);
+    int64_t width = get_long(ARG(1)), height = get_long(ARG(2));
+    int truecolor = phprt_truthy(ARG(3));
+    const char *name = truecolor ? "imagecreatetruecolor" : "imagecreate";
+    if (width <= 0 || width >= INT_MAX)
+      fatalf("ValueError", "%s(): Argument #1 ($width) must be greater than 0", name);
+    if (height <= 0 || height >= INT_MAX)
+      fatalf("ValueError", "%s(): Argument #2 ($height) must be greater than 0", name);
+    gd_result(r, truecolor ? gdImageCreateTrueColor(width, height) : gdImageCreate(width, height));
     return 1;
   }
   if (!strcmp(op, "decode")) {
@@ -160,6 +164,20 @@ static int gd_builtin(PV *r, PV *args, int nargs) {
     set_bool(r, gdImageTrueColor(image));
   } else if (!strcmp(op, "colors")) {
     set_long(r, gdImageColorsTotal(image));
+  } else if (!strcmp(op, "to_palette")) {
+    REQUIRE_ARGS(4);
+    int64_t colors = get_long(ARG(3));
+    if (colors <= 0 || colors > INT_MAX)
+      fatalf("ValueError", "imagetruecolortopalette(): Argument #3 ($num_colors) must be greater than 0 and less than %d", INT_MAX);
+    int converted = gdImageTrueColorToPalette(image, phprt_truthy(ARG(2)), (int)colors);
+    if (!converted) warnf("imagetruecolortopalette(): Couldn't convert to palette");
+    set_bool(r, converted);
+  } else if (!strcmp(op, "to_truecolor")) {
+    set_bool(r, gdImagePaletteToTrueColor(image));
+  } else if (!strcmp(op, "transparent")) {
+    REQUIRE_ARGS(3);
+    if (ARG(2)->tag != PHP_NULL) gdImageColorTransparent(image, (int)get_long(ARG(2)));
+    set_long(r, gdImageGetTransparent(image));
   } else if (!strcmp(op, "interlace")) {
     REQUIRE_ARGS(3);
     if (ARG(2)->tag != PHP_NULL) gdImageInterlace(image, phprt_truthy(ARG(2)));

@@ -54,3 +54,29 @@ try {
 } finally {
     unlink($file);
 }
+
+$palette = imagecreate(3, 2);
+$background = imagecolorallocate($palette, 18, 24, 36);
+$foreground = imagecolorallocate($palette, 200, 160, 40);
+imagefilledrectangle($palette, 1, 0, 1, 0, $foreground);
+var_dump(imageistruecolor($palette), imagecolorstotal($palette), imagecolorat($palette, 1, 0));
+var_dump(imagecolortransparent($palette), imagecolortransparent($palette, $background));
+var_dump(imagecolortransparent($palette, null));
+var_dump(imagetruecolortopalette($palette, false, imagecolorstotal($palette)));
+ob_start();
+imagepng($palette);
+$indexedPng = ob_get_clean();
+$decodedPalette = imagecreatefromstring($indexedPng);
+var_dump(imageistruecolor($decodedPalette), imagecolortransparent($decodedPalette) === imagecolorat($decodedPalette, 0, 0));
+var_dump(imagepalettetotruecolor($decodedPalette), imageistruecolor($decodedPalette));
+var_dump(imagecolorat($decodedPalette, 0, 0) >> 24, imagecolorat($decodedPalette, 1, 0));
+
+$quantized = imagecreatetruecolor(3, 2);
+imagefilledrectangle($quantized, 1, 0, 2, 1, 0xff0000);
+var_dump(imagetruecolortopalette($quantized, true, 2), imageistruecolor($quantized), imagecolorstotal($quantized) === 2);
+var_dump(imagecolorat($quantized, 0, 0) !== imagecolorat($quantized, 1, 0));
+try {
+    imagetruecolortopalette($quantized, false, 0);
+} catch (ValueError $error) {
+    echo $error->getMessage(), "\n";
+}
