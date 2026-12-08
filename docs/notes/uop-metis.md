@@ -11,9 +11,11 @@
 ## Running it
 
 ```bash
-tests/uop/metis/run.sh   # runs ruby tests/uop/metis/test_metis.rb (+ test_onnx_legalize.py if onnx+onnxsim installed)
+tests/uop/metis/run.sh   # runs ruby test_metis.rb and test_metis_gen.rb (+ test_onnx_legalize.py if onnx+onnxsim installed)
 ```
 
 ## Not covered
 
 - `axelera.compiler.quantize()` / `compile()` (`voyager_backend.py`) remain in `onnx-simplifier` (they require optional `axelera-devkit`).
+- Program generation (graph -> lowered IR -> AxScript program + constants) is in `scripts/uopgen/metis_gen.rb`: see
+  [uop-metis-gen.md](uop-metis-gen.md).
