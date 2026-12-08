@@ -1922,6 +1922,7 @@ static void inherit_members(MClass *c, const MClass *sup) {
 static const char *type_text(const MV *v);
 
 static int exception_class(MClass *c);
+static int exception_value(const MV *v);
 
 static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   MClass *c;
@@ -2032,6 +2033,23 @@ static MClass *find_class(const char *key) {
 /* a class or module by its full name (A::B for a nested one) */
 static MClass *find_full(const char *name) {
   MClass *c;
+  char joined[512];
+  /* a lexical scope writes the names of one cref (`class A::B` at the top level) joined by `|` (A|B): the class A::B */
+  if (strchr(name, '|') != NULL) {
+    size_t n = 0;
+    const char *p;
+    for (p = name; *p != '\0' && n + 2 < sizeof joined; ++p) {
+      if (*p == '|') {
+        joined[n++] = ':';
+        joined[n++] = ':';
+      } else {
+        joined[n++] = *p;
+      }
+    }
+    if (*p != '\0') return NULL;
+    joined[n] = '\0';
+    name = joined;
+  }
   for (c = class_registry; c != NULL; c = c->next) {
     if (!c->anon && strcmp(c->name, name) == 0) return c;
   }
@@ -3632,7 +3650,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
-    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : "");
+    /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
+    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : c->name);
   }
   MV tmp;
   mrbbc_alloc(&tmp, first);
@@ -7516,6 +7535,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             buf_release(&b);
             break;
           }
+          if (id < 0 && exception_value(recv)) {
+            /* Exception#to_s: the mesg, or the class's name without one */
+            mrbbc_getiv(&r, recv, "mesg");
+            if (tag_of(&r) == MRBBC_NIL) r = new_str_value(obj_of(recv)->cls->name, (long)strlen(obj_of(recv)->cls->name));
+            break;
+          }
           if (id < 0) {
             char msg[256];
             snprintf(msg, sizeof msg, "to_s of an instance of %.150s is not lowered yet", obj_of(recv)->cls->name);
@@ -7551,8 +7576,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else no_method("bytesize", recv);
       break;
     case MRBBC_M_MESSAGE:
+      /* the mesg, else the class's name (raise Klass, Klass.new). A program's to_s is not called: CRuby's message calls it,
+       * mruby's does not, and the lowering does not choose between them here */
       if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
       mrbbc_getiv(dst, recv, "mesg");
+      if (tag_of(dst) == MRBBC_NIL && exception_value(recv)) {
+        const char *cn = obj_of(recv)->cls->name;
+        *dst = new_str_value(cn, (long)strlen(cn));
+      }
       return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
@@ -18436,6 +18467,16 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       else if (tag_of(recv) == MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
       else no_method("count", recv);
       return;
+    case MRBBC_M_ASCII_ONLY_P: {
+      /* String#ascii_only?: every byte below 128, whatever the tag (an ASCII-8BIT string of such bytes is too) */
+      long i, n;
+      int ok = 1;
+      if (tag_of(recv) != MRBBC_STR) no_method("ascii_only?", recv);
+      n = str_of(recv)->len;
+      for (i = 0; i < n && ok; i++) ok = (unsigned char)str_of(recv)->p[i] < 0x80;
+      *dst = bool_value(ok);
+      return;
+    }
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }

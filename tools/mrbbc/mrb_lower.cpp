@@ -68,7 +68,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67,
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
-    kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88;
+    kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13;
@@ -977,6 +977,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "to_a") code = kMToA;
   else if (name == "valid_encoding?") code = kMValidEncoding;
+  else if (name == "ascii_only?") code = kMAsciiOnly;
   else if (name == "encoding") code = kMEncoding;
   else if (name == "~") code = kMInvert;
   else if (name == "zero?") code = kMZeroP;
@@ -2036,7 +2037,29 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.literal_block_of[&child_at(irep, insns[prev].args[1], insns[prev].pc)] = call;
       }
     }
-    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
+    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+      pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
+      // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
+      // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
+      // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
+      if (sh.lexical.count(&irep) == 0 || sh.lexical.at(&irep).empty()) {
+        std::string base;
+        std::size_t j = before(insns, i);
+        while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST ||
+                                     insns[j].op == mrb::OP_GETMCNST) && insns[j].args[0] == in.args[0] + 1 && in.op == mrb::OP_CLASS)
+          j = before(insns, j);
+        std::vector<std::string> chain;
+        while (j < insns.size() && insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) {
+          chain.push_back(sym_at(irep, insns[j].args[1], insns[j].pc));
+          j = before(insns, j);
+        }
+        if (j < insns.size() && insns[j].op == mrb::OP_GETCONST && insns[j].args[0] == in.args[0]) {
+          base = sym_at(irep, insns[j].args[1], insns[j].pc);
+          for (auto it = chain.rbegin(); it != chain.rend(); ++it) base += "|" + *it;
+          pending_cls[in.args[0]] = base + "|" + pending_cls[in.args[0]];
+        }
+      }
+    }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
