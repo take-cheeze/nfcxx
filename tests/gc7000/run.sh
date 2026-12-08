@@ -4,8 +4,11 @@
 #   tests/gc7000/run.sh                       cases.txt both ways, the refusals of refusals.txt
 #   YAKOGL_TREE=dir tests/gc7000/run.sh       also: every instruction of yakogl's Mesa reference tables round-trips
 #                                             (with each of its 128 bits flipped too), the opcode counts agree with
-#                                             yakogl's own decoder, and the committed table is what the JSON gives
-# Needs g++, ninja; ruby for the table check; python3 for yakogl's decoder (that part skips without it).
+#                                             yakogl's own decoder, and the committed table is what the JSON gives;
+#                                             and every shader of yakogl's table compiled from its GLSL by this
+#                                             compiler gives the SPIR-V reference's outputs on the simulator
+# Needs g++, ninja; ruby for the table checks; python3 for yakogl's decoder; glslang and spirv-opt for the
+# compiler check (each part skips without its tools).
 cd "$(dirname "$0")/../.." || exit 1
 ninja -C tools/gc7000 > /dev/null || { echo "gc7000: build failed"; exit 1; }
 gc=build/gc7000
@@ -61,5 +64,17 @@ else
 fi
 if command -v ruby > /dev/null; then
   if scripts/gen-gc7000-isa.rb --check; then echo "ok   tools/gc7000/isa_tables.inc is what the JSON gives"; else fail=1; fi
+fi
+# the compiler: Mesa's program and ours each run on the simulator against the SPIR-V interpreter. What counts is
+# that none of ours differs; how many compile, and how many of Mesa's the simulator models, are printed.
+if command -v ruby > /dev/null && command -v "${GLSLANG:-glslang}" > /dev/null && command -v "${SPIRV_OPT:-spirv-opt}" > /dev/null; then
+  scripts/gc7000-yakogl-table.rb "$ref/vivante_blobs.rs" "$out/table" > /dev/null || { echo "FAIL converting the table"; exit 1; }
+  if $gc check "$out/table" > "$out/check"; then
+    echo "ok   compiler: $(sed -n 's/^  ours agrees: *//p' "$out/check") of $(sed -n 's/^shaders \([0-9]*\).*/\1/p' "$out/check") shaders agree with the reference, $(sed -n 's/^  ours refused: *//p' "$out/check") refused by name (Mesa's agree: $(sed -n "s/^  Mesa's program on the simulator agrees: *//p" "$out/check"))"
+  else
+    cat "$out/check"; fail=1
+  fi
+else
+  echo "skip the compiler check (needs ruby, glslang and spirv-opt)"
 fi
 exit $fail

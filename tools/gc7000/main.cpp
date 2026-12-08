@@ -8,7 +8,17 @@
 //                                 text, and count what does not come back as the same word. Exit 1 if any.
 //                                 --flips also flips each of the 128 bits of every instruction in turn: a flipped
 //                                 word that decodes must print a different text, which must assemble back to it.
+//   gc7000 rewrite vert|frag FILE GLSL ES 1.00/3.00 rewritten as 3.10 for glslang's SPIR-V output (glsl.hpp)
+//   gc7000 compile vert|frag FILE compile GLSL (glslang and spirv-opt, then codegen.hpp) and print the stage's
+//                                 block as yakogl's table has it (shader.hpp) and the program's text form
+//   gc7000 check [-v] [--mesa-only] [--emit] TABLE_DIR [NAME...]
+//                                 run each shader of a converted yakogl table three ways (check.hpp)
+#include "check.hpp"
+#include "codegen.hpp"
+#include "glsl.hpp"
 #include "isa.hpp"
+#include "pipeline.hpp"
+#include "spirv.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -24,7 +34,9 @@
 using namespace gc7000;
 
 static int usage() {
-  fprintf(stderr, "usage: gc7000 dis DWORD... | gc7000 asm [FILE] | gc7000 corpus [-v] FILE...\n");
+  fprintf(stderr, "usage: gc7000 dis DWORD... | gc7000 asm [FILE] | gc7000 corpus [-v] FILE... |\n"
+                  "       gc7000 rewrite vert|frag FILE | gc7000 compile vert|frag FILE |\n"
+                  "       gc7000 check [-v] [--mesa-only] [--emit] TABLE_DIR [NAME...]\n");
   return 2;
 }
 
@@ -194,5 +206,37 @@ int main(int argc, char **argv) {
     return cmd_asm(f);
   }
   if (!strcmp(argv[1], "corpus")) return cmd_corpus(argc - 2, argv + 2);
+  if (!strcmp(argv[1], "check")) return cmd_check(argc - 2, argv + 2);
+  if (!strcmp(argv[1], "rewrite") && argc == 4) {
+    std::ifstream f(argv[3]);
+    if (!f) return fprintf(stderr, "gc7000: cannot read %s\n", argv[3]), 2;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string out, err;
+    if (!to_es310(ss.str(), !strcmp(argv[2], "frag"), out, err)) return fprintf(stderr, "gc7000: %s\n", err.c_str()), 1;
+    fputs(out.c_str(), stdout);
+    return 0;
+  }
+  if (!strcmp(argv[1], "compile") && argc == 4) {
+    std::ifstream f(argv[3]);
+    if (!f) return fprintf(stderr, "gc7000: cannot read %s\n", argv[3]), 2;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    bool frag = !strcmp(argv[2], "frag");
+    std::vector<uint32_t> words;
+    spv::Module m;
+    std::string err;
+    if (!glsl_to_spirv(ss.str(), frag, words, err) || !spv::read(words, m, err))
+      return fprintf(stderr, "gc7000: %s\n", err.c_str()), 1;
+    Compiled c;
+    if (!compile(m, frag, c, err)) return fprintf(stderr, "gc7000: not compiled: %s\n", err.c_str()), 1;
+    c.name = argv[3];
+    fputs(write(c).c_str(), stdout);
+    for (size_t i = 0; i + 3 < c.code.size(); i += 4) {
+      Inst in;
+      if (!decode(from_dwords(&c.code[i]), in)) printf("    %s\n", disasm(in).c_str());
+    }
+    return 0;
+  }
   return usage();
 }
