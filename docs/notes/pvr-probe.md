@@ -517,6 +517,11 @@ instructions/s, against 15.96 for `imadd32`: 16 a clock, like every integer op. 
 - Not measured: whether `int8_16` co-issues with a float op in the other main-ALU phase. The
   closed compiler co-issues `unpck` with `fmad` in one group.
 
+**yakogl.** Lowering the packed dot to `int8_16` would therefore gain nothing. The patch in
+[yakogl-upstream/](yakogl-upstream/README.md) makes its integer lowering cheaper instead: one dot adds 41
+operations instead of 48 (A2's table). It also lists `int8_16` with the semantics above, but nothing
+selects it. That patch hasn't run on a board.
+
 ## Caveats
 
 - **Version mismatch:** Mesa 25.2.8 is older than the 26.2.1 that yakogl ports. A3's "no `iadd`/`imul`"
