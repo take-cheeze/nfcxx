@@ -19,7 +19,8 @@ measures. It is the baseline that our own descriptor work (`tools/npu-isa/dpu`) 
 `--mode copy` returns each output to a host array and feeds host arrays to the next call. `--mode chain` binds a
 segment's output tensor directly as the next segment's input tensor. `--precision` sets the IO precision of every
 segment (the network input is converted once). `--streams N` also measures throughput with N images in flight,
-each on its own set of infer requests, and checks that every lane gives the single-run output.
+each on its own set of infer requests, and checks that every lane gives the single-run output. `--async` runs
+those lanes from completion callbacks instead of one thread each; see below.
 
 ## Usage
 
@@ -97,6 +98,65 @@ two streams. Each figure is from three alternating runs of 100 inferences per la
 One earlier QDQ copy run gave 574 images/s and did not repeat, so compare repeated runs on this shared device.
 `resnet50_qdq.onnx` gives the same times.
 
+## Event-driven lanes (`--async`)
+
+`--streams N --async` drives the same lanes without a host thread per lane. Each segment's completion callback binds
+its output tensor to the next segment's input and starts it. The last segment's callback starts the lane's next
+image. Segment k of one image then runs while segment k+1 of another runs, and no host thread blocks on a device
+call. It needs device-only segments (`--cut block` or `whole`).
+
+Same machine, FP16 IO, 100 images per lane. Every lane's output equals the single run. The first three rows were
+measured twice, alternating threaded and async, and the repeats agree within 2%.
+
+| model | cut | streams | threaded (images/s) | `--async` (images/s) | gain |
+| --- | --- | --- | --- | --- | --- |
+| FP16 | `block` N=1 (17 calls) | 4 | 199, 203 | 220, 221 | +9% |
+| FP16 | `block` N=4 (5 calls) | 2 | 317, 319 | 368, 368 | +16% |
+| FP16 | `whole` | 2 | 423, 421 | 426, 427 | +1% |
+| FP16 | `block` N=1 | 8 | 207 | 221 | +6% |
+| FP16 | `block` N=4 | 4 | 356 | 370 | +4% |
+| int8 (`qdq_inet`) | `block` N=4 | 2 | 453 | 578 | +28% |
+| int8 (`qdq_inet`) | `block` N=4 | 4 | 547 | 611 | +12% |
+| int8 (`qdq_inet`) | `whole` | 2 | 833 | 866 | +4% |
+
+The gain grows with the share of time spent between device calls: it is largest for short int8 segments and
+disappears for the whole graph. Async lanes reach their peak at fewer streams than threaded lanes, and more streams
+add little (FP16 `block` N=1: 220 at 4 streams, 221 at 8). Segmented int8 with async lanes (611 images/s) now
+gets within 30% of the whole int8 graph (866).
+
+## Accuracy on real images
+
+`eval_imagenette.py` runs each model on the NPU (one blob, FP16 IO) and on onnxruntime's CPU provider. It uses the
+Imagenette validation split, which holds 10 ImageNet classes, 3925 images. The label is the folder's ImageNet-1k
+index. Preprocessing: shorter side to 256, center crop 224, ImageNet mean and std.
+
+```sh
+~/venv-tinygrad/bin/python eval_imagenette.py --data ~/imagenette2-320/val --json full.json \
+    fp32=~/models/resnet50_opset17.onnx qdq_inet=~/models/resnet50_qdq_inet.onnx
+```
+
+takecheeze-h8, 2026-12-08, all 3925 images (21 minutes for four models, most of it onnxruntime):
+
+| model | calibration | NPU top-1 (1000-way) | top-1 among the 10 classes | onnxruntime top-1 | NPU = onnxruntime | max logit diff |
+| --- | --- | --- | --- | --- | --- | --- |
+| `resnet50_opset17` (float) | none | 84.71% | 99.69% | 84.71% | 99.90% (4 differ) | 0.056 |
+| `resnet50_qdq_inet` (int8) | 299 Imagenette *train* images | 84.54% | 99.69% | 84.64% | 98.24% (69 differ) | 1.30 |
+| `resnet50_qdq_real` (int8) | 8 photos, augmented views | 84.48% | 99.67% | 84.71% | 98.68% (52 differ) | 0.99 |
+| `resnet50_qdq` (int8) | not real images | 40.03% | 99.46% | 39.62% | 97.61% (94 differ) | 1.51 |
+
+- **int8 on the NPU costs 0.2 points of top-1** against the float model on the NPU (84.54% against 84.71%). It
+  doubles throughput (see above). The validation images are held out: `qdq_inet` was calibrated on the train split.
+- **The NPU follows each model.** Float on the NPU (FP16 compute) differs from onnxruntime on 4 of 3925 images.
+  The int8 models differ on 1.3% to 2.4% of the images, yet NPU and onnxruntime accuracy differ by at most
+  0.4 points. The flips go both ways, so they are not a systematic error.
+- **`resnet50_qdq.onnx` is not a usable int8 model**: 40% top-1 on onnxruntime as well, so the loss is in its
+  quantization parameters, not on the NPU. It still ranks the 10 Imagenette classes correctly (99.46%), so a
+  10-class check does not catch the problem; use the 1000-way top-1. The latency tables above hold for it, because
+  only the parameter values differ.
+- Weak classes are the same for all three good models: cassette player (482) about 50% and church (497) about 58%.
+  The 1000-way top-1 counts a prediction of any other ImageNet class as an error, so these losses are shared, not
+  int8 losses.
+
 ## Why the whole graph stays ahead
 
 Compiler statistics for the whole-graph blob (`NPU_COMPILATION_MODE_PARAMS dump-task-stats=true` in a compile_tool
@@ -115,9 +175,6 @@ of the compiler's single blob.
 
 ## Open items
 
-- Segment pipelining across streams (segment k of image i+1 while segment k+1 of image i runs). This needs
-  `AsyncInferQueue` per segment. Two plain streams already saturate the whole-graph case.
 - Batch above 1. The ONNX file has a fixed batch of 1.
-- Accuracy on real images (ImageNet labels) for FP16 against int8. This tool checks only against onnxruntime on one
-  random input.
+- Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.
