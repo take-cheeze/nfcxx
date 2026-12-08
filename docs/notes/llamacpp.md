@@ -197,3 +197,38 @@ French-speaking world"); later tokens differ in wording, as float contraction an
 Open: mul_mat_vec_q's inner loop still has more address arithmetic than nvcc's (signed overflow wraps in nfcxx, so `i + 1`
 does not fold into an offset), generic loads where nvcc has `ld.global.nc` and `ld.shared`, and flash_attn_ext_vec's
 half2 K reads are 2-byte loads (the IR's scalar replacement splits the 16-byte copy into half fields).
+
+### Remeasured (2026-12-08)
+
+Same model and `llama-simple -n 128 -ngl 99`, three runs each (steady to 1 tok/s); llama.cpp d59d455fd, nvcc 13.5 built in a
+fresh CMake tree (Release, arch 120); nfcxx from main at bc32525fb.
+
+| build | eval |
+| --- | --- |
+| nvcc | 500 tok/s (498 with PDL, 484 with `GGML_CUDA_PDL=0`) |
+| nfcxx main | 379 tok/s |
+| + loop unswitching (`pathb-ir-opt.rb --unswitch`) | 383 tok/s |
+| `NFCXX_CUDA_CHECKS=0` (mmvq.cu only) | 401 tok/s |
+| `NFCXX_CUDA_CHECKS=0` + unswitching (mmvq.cu only) | 419 tok/s |
+
+Reading nsys right: with PDL (on by default for sm_90 and up) nvcc's kernels start early and wait in `griddepcontrol.wait`, so
+their durations include the wait and sum to more than the GPU's busy span; compare kernel times with `GGML_CUDA_PDL=0` on the
+nvcc side. nfcxx's kernels do not overlap (PDL on or off gives the same speed). Per token, nvcc's kernels take 1736 us of GPU
+time and nfcxx's 2314 us; the gap is kernel time, not host time (both about 320 us between graph launches).
+
+Kernel time per call, nfcxx main / nvcc (PDL off): mul_mat_vec_q q4_0 with the fused gate 9.57 / 6.03 us (72% of the gap;
+by launch: the FFN gate and up, 1216 blocks, 31.5 / 21.1 us, streaming 4.9 MB at 155 against 233 GB/s), flash_attn_ext_vec
+6.26 / 2.53 us, q4_0 without the gate 10.46 / 9.47 us, the q8_0 output projection at parity; quantize_q8_1 and
+flash_attn_combine_results are faster than nvcc's.
+
+Why the fused mmvq is slower: with K = 896 (28 q4_0 blocks per row) each thread runs the dot-product loop about once, so the
+time is the loads' latency. nvcc unswitches the loop on `use_gate` and issues the gate loop's 25 loads before its 16 dp4a;
+nfcxx's loop had `if (use_gate)` between the rows' dot products and the device checks' branches before the loads, so ptxas
+issued the loads in batches. Unswitching removes the first split; the checks still split the loop (7.69 us with both off,
+8.52 with the checks alone off). Next: checks that do not split the block (one combined test per straight-line run of
+accesses, before them), and `__launch_bounds__`, which nfcxx drops (nvcc gives this kernel 96 registers, ptxas 48 without
+`.maxntid`). A pointer read from a kernel's byval struct (the fusion args' gate and biases) is now global in the emitter's
+address-space facts, so the gate loads are `LDG` as nvcc's; that alone did not change the time.
+
+Correctness with unswitching: `test-backend-ops test -b CUDA0 -o MUL_MAT` 1187/1187 and `-o MUL_MAT_ID` 869/869 (the nvfp4
+failures above no longer occur at this llama.cpp and main), `tests/cuda/run.sh` passes, the generated text is unchanged.

@@ -651,6 +651,29 @@ void Fn::addr_facts() {
     return head_of(e) == "call" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '&' &&
            e.items[2].text == "__nfcxx_dynshared_addr";
   };
+  // A pointer field of a kernel's byval aggregate parameter (llama.cpp's ggml_cuda_mm_fusion_args_device: the gate weights
+  // and the biases) points to global memory, as a pointer parameter does: the host passed it. Only a parameter read in place
+  // (byval_param_in_place: nothing in the body stores to it), so the field is the value the host passed.
+  std::unordered_map<std::string, const Node *> let_of;  // pointer register => its let's value (offsets and bitcasts)
+  for (const auto &[k, e] : defs)
+    if (!k.empty() && k[0] == '%' && tracked.count(k)) let_of.emplace(k, e);
+  std::unordered_map<std::string, bool> byval_in_place;  // "%k" => a kernel byval parameter read in place
+  if (inline_depth_ == 0 && kernel && !sret)   // as the prologue's read in place (Fn::compile)
+    for (size_t k = 0; k < params.size(); k++)
+      if (k < agg_params.size() && agg_params[k] && is_ptx_param(k))
+        byval_in_place["%" + std::to_string(k)] = byval_param_in_place(body_, "%" + std::to_string(k));
+  std::function<bool(const Node &, int)> in_kernel_byval = [&](const Node &a, int depth) -> bool {
+    if (depth > 64) return false;
+    if (a.kind == Node::Atom) {
+      if (auto b = byval_in_place.find(a.text); b != byval_in_place.end()) return b->second;
+      auto d = let_of.find(a.text);
+      return d != let_of.end() && in_kernel_byval(*d->second, depth + 1);
+    }
+    const std::string h = head_of(a);
+    if (h == "offset" && a.items.size() >= 2) return in_kernel_byval(a.items[1], depth + 1);
+    if (h == "bitcast" && a.items.size() == 3) return in_kernel_byval(a.items[2], depth + 1);
+    return false;
+  };
   solve(space_val, [&](const Node &e) -> char {
     if (e.kind == Node::Sym && e.sig == '@') {
       if (mod && mod->shared.count(e.text)) return 'S';
@@ -658,6 +681,8 @@ void Fn::addr_facts() {
       return 'X';
     }
     if (head_of(e) == "null") return 0;
+    if (head_of(e) == "load" && e.items.size() == 3 && parse_type(&e.items[1]).kind == "ptr" && in_kernel_byval(e.items[2], 0))
+      return 'G';
     return dynshared(e) ? 'S' : 'X';
   });
   solve(nonnull_val, [&](const Node &e) -> char {

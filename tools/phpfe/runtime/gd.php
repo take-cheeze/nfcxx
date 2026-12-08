@@ -36,8 +36,11 @@ function gd_info(): array {
 
 function imagetypes(): int { return IMG_GIF | IMG_JPG | IMG_PNG | IMG_WEBP; }
 
+function imagecreate(int $width, int $height): GdImage|false {
+    return GdImage::fromHandle(__phprt_gd('create', $width, $height, false));
+}
 function imagecreatetruecolor(int $width, int $height): GdImage|false {
-    return GdImage::fromHandle(__phprt_gd('create', $width, $height));
+    return GdImage::fromHandle(__phprt_gd('create', $width, $height, true));
 }
 
 function imagecreatefromstring(string $data): GdImage|false {
@@ -61,6 +64,15 @@ function imagesy(GdImage $image): int { return __phprt_gd('height', $image->hand
 function imageistruecolor(GdImage $image): bool { return __phprt_gd('truecolor', $image->handle()); }
 function imagecolorstotal(GdImage $image): int { return __phprt_gd('colors', $image->handle()); }
 function imagedestroy(GdImage $image): bool { return true; }
+function imagetruecolortopalette(GdImage $image, bool $dither, int $num_colors): bool {
+    return __phprt_gd('to_palette', $image->handle(), $dither, $num_colors);
+}
+function imagepalettetotruecolor(GdImage $image): bool {
+    return __phprt_gd('to_truecolor', $image->handle());
+}
+function imagecolortransparent(GdImage $image, ?int $color = null): int {
+    return __phprt_gd('transparent', $image->handle(), $color);
+}
 
 function imagealphablending(GdImage $image, bool $enable): bool {
     return __phprt_gd('blending', $image->handle(), $enable);

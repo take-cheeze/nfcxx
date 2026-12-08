@@ -1337,8 +1337,10 @@ default, and singleton definitions remain public (the defs of a `class << obj` b
 by a named declaration. Program-defined overrides of the declaration methods still dispatch normally.
 
 The lookup paths enforce stored visibility: implicit calls and `send`/`__send__` can reach private/protected methods,
-while explicit receiver calls and `public_send` reject them. As in the pinned mruby 4.0, protected methods reject explicit
-receiver calls even inside the class. `respond_to?` follows CRuby (`mrbbc_respond_to`): a private or protected program
+while explicit receiver calls and `public_send` reject them, except that a protected method takes an explicit receiver
+call made from inside its owner (a method or block of that class or a subclass, or of a class including that module),
+as mruby 4.1 and CRuby do (the pinned mruby 4.0 rejects it): the lowered call passes self (`mrbbc_find_ic_self`), and
+`protected_ok` checks self's class against the method's owner. `respond_to?` follows CRuby (`mrbbc_respond_to`): a private or protected program
 method answers true only with a truthy include_all (the pinned mruby reports it either way). Its generated accessors are
 public regardless of the default visibility; named declarations can change them. Named visibility changes on a frozen
 class are also permitted by the reference.
@@ -1885,6 +1887,12 @@ nil does not get a user method), so `1 == obj` is false, as mruby's Integer#== i
   method, as a self call has): `call_user(ret, id, recv, arg)`. An argument count that is wrong is an ArgumentError.
 - `value_eq` (the `==` of arrays and of the operators) is identity first, then the instance's `==` (a truthy result is
   equal), as `rb_equal` does: `[P.new(1)] == [P.new(1)]` calls `P#==` on the elements.
+- `==` and `eql?` of a recursive Array, Hash, Struct or Data terminate, as mruby 4.1's and CRuby's do: the pairs being
+  compared further out are kept (`eq_pairs`, up to 256 deep, restored by a rescue), and a pair met again counts as equal,
+  so `a = [1]; a << a; b = [1]; b << b; a == b` is true (the pinned mruby 4.0 answers false; mrbbc overflowed its stack).
+- `Kernel.puts`, `Kernel.format` and Kernel's other module functions called on the constant `Kernel` are self calls:
+  `mrbbc_lower` rewrites the `GETCONST :Kernel` receiver's `SEND` to `SSEND` (`kernel_calls_as_self_calls`, mruby 4.1's
+  Kernel module functions), unless the program defines or aliases a method of that name or reopens or reassigns Kernel.
 - `STRCAT` (`"#{x}"`) and `to_s` (`SEND0`) of an instance call its `to_s`. A `to_s` that gives no string is mruby's
   default to_s (an address), which is not lowered (NotImplementedError).
 - `p` of an instance (the driver's print, and an instance inside an array) calls its `inspect` and writes the string

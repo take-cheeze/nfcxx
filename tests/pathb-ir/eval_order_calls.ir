@@ -20193,7 +20193,6 @@
   (store (ptr (struct "_ZSt9basic_iosIcSt11char_traitsIcEE")) $"tmp.4" %41)
   (let %42 (ptr (struct "_ZSt9basic_iosIcSt11char_traitsIcEE")) (load (ptr (struct "_ZSt9basic_iosIcSt11char_traitsIcEE")) $"tmp.4"))
   (let %43 (ptr (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE")) (load (ptr (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE")) $"tmp"))
-  (nonnull %43)
   (let %44 (ptr (struct "_ZNSt7__cxx1115basic_stringbufIcSt11char_traitsIcESaIcEEE")) (offset %43 8))
   (eval (call void &"_ZNSt9basic_iosIcSt11char_traitsIcEE4initEPSt15basic_streambufIcS1_E" %42 %44))
   (block
