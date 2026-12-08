@@ -30,3 +30,46 @@ $untrusted = curl_init($base);
 curl_setopt_array($untrusted, [CURLOPT_RETURNTRANSFER => true, CURLOPT_PROXY => '', CURLOPT_TIMEOUT => 5]);
 var_dump(curl_exec($untrusted), curl_errno($untrusted) === CURLE_SSL_CACERT);
 curl_close($handle);
+
+$callbacks = curl_init($base . '/redirect');
+$statuses = [];
+$body = '';
+curl_setopt_array($callbacks, [
+    CURLOPT_CAINFO => $ca,
+    CURLOPT_PROXY => '',
+    CURLOPT_TIMEOUT => 5,
+    CURLOPT_FOLLOWLOCATION => true,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_HEADERFUNCTION => function (CurlHandle $current, string $line) use (&$statuses, $callbacks): int {
+        if ($current !== $callbacks) throw new RuntimeException('Unexpected cURL handle');
+        if (str_starts_with($line, 'HTTP/')) $statuses[] = explode(' ', $line)[1];
+        return strlen($line);
+    },
+    CURLOPT_WRITEFUNCTION => function (CurlHandle $current, string $chunk) use (&$body): int {
+        $body .= $chunk;
+        return strlen($chunk);
+    },
+]);
+var_dump(curl_exec($callbacks), $statuses, $body);
+curl_setopt($callbacks, CURLOPT_RETURNTRANSFER, true);
+var_dump(curl_exec($callbacks));
+curl_setopt($callbacks, CURLOPT_WRITEFUNCTION, fn ($current, $chunk) => 0);
+var_dump(curl_exec($callbacks), curl_errno($callbacks) === CURLE_WRITE_ERROR);
+curl_setopt($callbacks, CURLOPT_WRITEFUNCTION, function ($current, $chunk) {
+    throw new RuntimeException('response sink failed');
+});
+try {
+    curl_exec($callbacks);
+} catch (RuntimeException $error) {
+    echo $error->getMessage(), "\n";
+}
+curl_reset($callbacks);
+curl_setopt_array($callbacks, [
+    CURLOPT_URL => $base . '/data',
+    CURLOPT_CAINFO => $ca,
+    CURLOPT_PROXY => '',
+    CURLOPT_TIMEOUT => 5,
+    CURLOPT_RETURNTRANSFER => true,
+]);
+$statuses = [];
+var_dump(curl_exec($callbacks), $statuses, curl_errno($callbacks));

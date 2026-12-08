@@ -530,7 +530,7 @@ bool is_php_internal(const std::string &lname) {
       "getimagesize",
       "finfo_open", "finfo_close", "finfo_file", "finfo_buffer", "finfo_set_flags", "mime_content_type",
       "curl_init", "curl_setopt", "curl_setopt_array", "curl_exec", "curl_getinfo",
-      "curl_errno", "curl_error", "curl_close",
+      "curl_errno", "curl_error", "curl_close", "curl_reset",
       "mysqli_init", "mysqli_report", "mysqli_connect",
       "mysqli_real_connect", "mysqli_connect_errno", "mysqli_connect_error",
       "mysqli_close", "mysqli_query", "mysqli_set_charset",

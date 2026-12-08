@@ -18,8 +18,12 @@ done
 read -r port < "$work/port"
 args=("https://localhost:$port" "$work/cert.pem")
 fixture=$root/tests/phpfe/curl/query.php
-"$root/scripts/php-build.sh" "$fixture" -o "$work/compiled"
-"$work/compiled" "${args[@]}" > "$work/got"
 XDEBUG_MODE=off "$php" "$fixture" "${args[@]}" > "$work/want"
-diff -u "$work/want" "$work/got"
-echo "phpfe: cURL matches PHP over certificate-verified HTTPS"
+for mode in plain --unbox; do
+  flags=()
+  if [[ $mode != plain ]]; then flags+=("$mode"); fi
+  "$root/scripts/php-build.sh" "$fixture" "${flags[@]}" -o "$work/compiled"
+  "$work/compiled" "${args[@]}" > "$work/got"
+  diff -u "$work/want" "$work/got"
+done
+echo "phpfe: cURL matches PHP over certificate-verified HTTPS in normal and unboxed builds"
