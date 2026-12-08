@@ -82,7 +82,7 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
-              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40;
+              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
@@ -91,7 +91,8 @@ constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp =
 constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxFullMessage = 3, kCxLineno = 4, kCxLabel = 5,
               kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
               kCxCvarSet = 11, kCxCvarDefined = 12, kCxCvars = 13, kCxConstSet = 14, kCxRemoveIvar = 15,
-              kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19;
+              kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
+              kCxPrivateInstanceMethods = 20;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -113,6 +114,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
   if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
   if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
+  if (n <= 1 && name == "private_instance_methods") return kCxPrivateInstanceMethods;
   if (n == 0 && name == "lazy") return kCxLazy;
   if (n == 0 && name == "force") return kCxForce;
   return -1;
@@ -1190,7 +1192,7 @@ bool time_method(const std::string &name, unsigned n, unsigned k) {
         "year", "month", "mon", "day", "mday", "hour", "sec", "usec", "tv_usec", "nsec", "tv_nsec", "tv_sec", "subsec", "wday",
         "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "gmtime", "getutc", "getgm", "localtime",
         "getlocal", "iso8601", "xmlschema", "to_r", "sunday?", "monday?", "tuesday?", "wednesday?", "thursday?", "friday?",
-        "saturday?", "dst?", "isdst", "ctime", "asctime"};
+        "saturday?", "dst?", "isdst", "ctime", "asctime", "to_time"};
     for (const char *t : names) {
       if (name == t) return true;
     }
@@ -3149,8 +3151,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code) && (!blk_matters || !has_blk);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
-  // push of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
-  const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
+  // push / append of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
+  const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && (name == "push" || name == "append");
   // include and extend of modules on the receiver (mrbbc_include; a splat too): the value is the receiver
   const bool include_call = !has_blk && k == 0 && n >= 1 && (name == "include" || name == "extend");
   int which = 0;
@@ -3339,7 +3341,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 0 && name == "flatten!" ? kXFlattenBang : n == 0 && name == "compact!" ? kXCompactBang :
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
          n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil :
-         n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert : -1)
+         n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert :
+         name == "product" ? kXProduct : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
@@ -3411,7 +3414,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // File::Stat's mtime, atime, file?, directory? and symlink? (mrbbc_stat_send), of a name the program does not define; a
   // File::Stat's size and ctime are String#size's and Time#ctime's calls, which answer it too
   const bool stat_send = !has_blk && n == 0 && k == 0 && !dispatch && !time_send &&
-      (name == "mtime" || name == "atime" || name == "file?" || name == "directory?" || name == "symlink?");
+      (name == "mtime" || name == "atime" || name == "file?" || name == "directory?" || name == "symlink?" ||
+       name == "dev" || name == "ino" || name == "nlink" || name == "uid" || name == "gid" || name == "mode");
   // eql? of one argument (mrbbc_eql: a Hash key's equality, which a Data's or Struct's members take eql? too); also the
   // fallback of a program's eql? for a receiver of no program eql?
   const bool eql_one = !has_blk && n == 1 && k == 0 && name == "eql?";
@@ -3474,9 +3478,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
-  // dig, except, slice, values_at, concat and insert take a splat's elements as their arguments (mrbbc_send_more's negative count)
+  // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
-                          send_more == kXConcat || send_more == kXInsert;
+                          send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any)
     refuse("with a splat of arguments is not lowered yet");
