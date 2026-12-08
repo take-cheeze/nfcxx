@@ -1289,9 +1289,11 @@ register is a load and a store of its word (two for the 16-byte layout), not the
 `memmove` call.
 
 Integer operators have an inline fast path when every operand is a small integer. In a word layout, `<`, `<=`, `>`, `>=`
-compare the words (the tagging keeps the order); `+`, `-` and `*` shift the integers out, compute with wrapping
-operations (`*` only for factors of at most half the word, so the product cannot wrap) and store the result when it is in
-the small range. Otherwise `mrbbc_binop` runs, which boxes a larger result. In the 16-byte layout `+`, `-` and `*` are the
+compare the words (the tagging keeps the order); `+` and `-` compute on the tagged words (`x + (y - 1)`, `x - (y - 1)`)
+with a wrapping operation and store the result unless it overflowed the word, which is exactly when it leaves the small
+range; `*` shifts the integers out (only for factors of at most half the word, so the product cannot wrap) and stores the
+result when it is in the small range. Otherwise `mrbbc_binop` runs, which boxes a larger result. See "Register facts"
+for the constants and fused branches. In the 16-byte layout `+`, `-` and `*` are the
 IR's checked `cadd`, `csub` and `cmul` (they trap on overflow). Everything else calls `mrbbc_binop`, which does the rest of
 mruby's rules for integers, strings, arrays and symbols (`==` compares contents: strings by bytes, arrays element by
 element).
@@ -1306,6 +1308,31 @@ stack instead (and keeps a set of object addresses to check its words against).
 String literals and symbol names are data items of the IR module: `(data "mrbbc_strPC" (const (array N (const char)))
 (string "..."))` for a `STRING` at pc PC, and one `mrbbc_symK` per distinct symbol name. Temporaries that the array
 literals are built in are extra `MV` slots of the function.
+
+### Register facts
+
+Three ideas of [miura1729/mruby](https://github.com/miura1729/mruby)'s JIT (`include/mruby/jitcode.h`), made static. That
+JIT compiles a trace from the values it sees, keeps for each VM register its type and, for a `LOADI`, its constant
+(`mrbjit_reginfo`: `type`, `constp`, `MRBJIT_REG_IMMIDATE`), and exits to the interpreter when a guard fails. Ahead of time
+there is no interpreter to exit to, so the lowering uses only what holds on every path:
+
+| JIT (`jitcode.h`) | mrbbc (`mrb_lower.cpp`) |
+| --- | --- |
+| `gen_type_guard` returns early for a register whose type `reginfo` already records, and an operand in `MRBJIT_REG_IMMIDATE` is an immediate | KnownInts: before each instruction, the registers that hold a small integer constant (a `LOADI*`, copied by `MOVE`). `ADD`, `SUB`, `MUL`, `EQ`, `LT`, `LE`, `GT`, `GE` with such a right operand test only the left one and use the constant; the slow path reads the register, so no slot is made for it |
+| `ent_jmpif_inline` / `ent_jmpnot_inline`: a comparison followed by `JMPIF` or `JMPNOT` branches on the flags (`ignor_inst_cnt = 2`) | Fused: a comparison whose result register the next instruction (`JMPIF` or `JMPNOT`) tests sets a bool on both of its paths (the integer comparison, or the truth of the value `mrbbc_binop` stored); the jump tests that bool instead of loading the value back. The value is still stored |
+| `OVERFLOW_CHECK_GEN`: add the payloads, then `jno` | `+` and `-` on the tagged words of the word layouts, with the overflow told by the signs (`emit_word_op`), and one tag test for both operands (`x & y`); the fast path jumps past the slow path (no flag to test after it) |
+
+The facts flow only along straight-line code. A pc something can reach other than from the instruction before (a jump
+target, a catch handler or its range's ends, an entry `ENTER` picks for the optional parameters) starts with none, and
+every instruction that may run program code (a send, an operator on an object, a yield) forgets all of them: a block can
+set a local of the frame (`SETUPVAR`). A fused pair must be in the same function or protected region, and its jump must
+not start a region or be the ensure clause's exit.
+
+The inner loop of `while j < 1000; c += 1 if j == 500; c = c + 3; j += 1; end` runs in 39% fewer instructions (valgrind,
+layout 8), and a mix of `fib(30)` and two integer loops about 20% faster. `tests/mrbbc/lower/reginfo_*.rb` check the
+paths against the pinned mruby: the small range's edges of layouts 4 and 8 and past 64 bits, constants across a
+conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
+give `nil`, a Symbol or `0`.
 
 ### Opcodes
 
