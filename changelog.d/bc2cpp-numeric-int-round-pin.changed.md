@@ -1,0 +1,1 @@
+- bc2cpp: the native class-result audit accepts the mruby fork's `numeric.c` whose `Integer#round(-n)` compares in integers without bigint.
