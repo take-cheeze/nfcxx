@@ -8286,8 +8286,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %5 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %1))\n"
        << "  (let %6 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_home\" %1))\n"
        << "  (let %7 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_disp\" %1))\n";
-    // the branches split the block numbers in halves, as mrbbc_user_call's do: every yield of a runtime iterator (each, map,
-    // ...) comes here, and a test per block made each one cost the program's count of blocks
+    // the branches split the block numbers in halves, as mrbbc_user_call's: a yield costs log2 of the blocks' count of tests
+    // (each iteration of a runtime iterator comes here), and the call returns
     int temp = 8;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
       if (hi - lo <= 4) {
@@ -8309,7 +8309,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       split(mid, hi);
       bc << "  ))\n";
     };
-    split(0, sh.blocks.size());
+    if (!sh.blocks.empty()) split(0, sh.blocks.size());
     bc << "  (return))\n";
     sh.functions += bc.str();
   }

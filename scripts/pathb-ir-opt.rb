@@ -59,16 +59,18 @@ end
 HEADER_HEADS = ["ret", "params", "slot", "static", "weak", "constructor", "destructor", "noinline", "used", "section", "always-inline"]
 
 # Tokens: "(", ")", and atoms as their raw text. A string keeps its quotes; $"x" and &"x" keep their prefix.
+# The tokens of the IR text. The offsets are bytes (getbyte), so the tokens are byte slices: String#[] counts characters,
+# which mrbbc's runtime does by scanning the whole text on each call.
 def tokenize(text)
   toks = []
   i = 0
-  n = text.length
+  n = text.bytesize
   while i < n
     c = text.getbyte(i)
     if c == 32 || c == 10 || c == 9 || c == 13
       i += 1
     elsif c == 40 || c == 41                      # ( )
-      toks << text[i, 1]
+      toks << text.byteslice(i, 1)
       i += 1
     elsif c == 34 || ((c == 36 || c == 38) && text.getbyte(i + 1) == 34)   # " or $" or &"
       j = c == 34 ? i + 1 : i + 2
@@ -77,7 +79,7 @@ def tokenize(text)
         break if text.getbyte(j) == 34
         j += text.getbyte(j) == 92 ? 2 : 1
       end
-      toks << text[i..j]
+      toks << text.byteslice(i, j + 1 - i)
       i = j + 1
     else
       j = i
@@ -86,7 +88,7 @@ def tokenize(text)
         break if d == 32 || d == 10 || d == 9 || d == 13 || d == 40 || d == 41
         j += 1
       end
-      toks << text[i...j]
+      toks << text.byteslice(i, j - i)
       i = j
     end
   end
@@ -1683,17 +1685,27 @@ def sroa_function(children, counter)
       if $device_module && align >= 4
         fs = fs_of.call(db[0])
         w = [align, 8].min
-        (0...bytes.to_i).step(w) do |base|
-          inside = fs.select { |k, _| k >= db[1] + base && k < db[1] + base + w }
+        0.step(bytes.to_i - 1, w) do |base|   # Integer#step: mrbbc has no Range#step
+          # the fields in the word, by offset (plain loops: mrbbc has no Hash#sum)
+          lo = db[1] + base
+          hi = lo + w
+          inside = []
+          fs.each { |k, t| inside << [k, t] if k >= lo && k < hi }
           next if inside.size < 2
-          covered = inside.sum { |_, t| scalar_size_of(t).to_i }
-          next unless covered == w && inside.all? { |k, t| SROA_WORD_INTS.include?(t) && k + scalar_size_of(t).to_i <= db[1] + base + w }
+          covered = 0
+          ints = true
+          inside.each do |kt|
+            n = scalar_size_of(kt[1]).to_i
+            covered += n
+            ints = false unless SROA_WORD_INTS.include?(kt[1]) && kt[0] + n <= hi
+          end
+          next unless covered == w && ints
           wt = w == 8 ? "unsigned_long" : "unsigned_int"
           q = fresh.call
           word = fresh.call
           out << ["let", q, ["ptr", wt], ["offset", s[3], base.to_s]]
           out << ["let", word, wt, ["load", wt, q]]
-          inside.sort.each do |k, t|
+          inside.sort_by { |kt| kt[0] }.each do |k, t|
             sh = (k - db[1] - base) * 8
             bits = word
             if sh > 0
