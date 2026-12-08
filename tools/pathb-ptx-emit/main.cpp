@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
   bool emit = false;
   std::string sm = "sm_75";
   std::string groups_dir;  // --groups-dir=DIR: the grouped emit (g0000.ptx, ... and groups.txt in DIR)
-  size_t max_const_bytes = 65536, max_ptx_lines = 60000;
+  size_t max_const_bytes = 65536, max_ptx_lines = 60000, group_lines = 250000;
   std::vector<std::string> kernels;
   std::string file = "-";
   bool have_file = false;
@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
       g_emit_jobs = static_cast<unsigned>(std::max(1, std::atoi(a.c_str() + 7)));
     } else if (a.rfind("--max-ptx-lines=", 0) == 0) {
       max_ptx_lines = std::stoull(a.substr(16));
+    } else if (a.rfind("--group-lines=", 0) == 0) {
+      group_lines = std::stoull(a.substr(14));
     } else if (a == "--eval-cases" && i + 1 < argc) {
       eval = true;
       file = argv[++i];
@@ -145,13 +147,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }
@@ -181,7 +183,7 @@ int main(int argc, char **argv) {
           std::fprintf(stderr, "error: cannot create %s\n", groups_dir.c_str());
           return 1;
         }
-        emit_module_groups(text, sm, kernels, GroupBudget{max_const_bytes, max_ptx_lines},
+        emit_module_groups(text, sm, kernels, GroupBudget{max_const_bytes, max_ptx_lines, group_lines},
                            [&](size_t i, const std::vector<std::string> &names, const std::string &ptx) {
                              char base[32];
                              std::snprintf(base, sizeof base, "g%04zu.ptx", i);

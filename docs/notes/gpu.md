@@ -270,13 +270,14 @@ placeholders, and each device module is registered with the runtime.
   object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch
   table named, which the inliner folds away: the IR pass of `mmq-instance-q4_0.cu` went from 985 s (5 GB, 334 MB of IR
   out) to 104 s (768 MB, 24 MB), with the same SASS. The groups' ptxas runs are parallel again (`NFCXX_PTXAS_JOBS`,
-  default 4): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
+  default the processors up to 16): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
   whole compile of `mmq-instance-q4_0.cu` is 4m54s, from 35 minutes; ptxas is most of what is left. The driver
   runs `scripts/pathb-ir-opt-par.rb`, which loads `pathb-ir-opt.rb` and shares its scalar replacement out among forked
-  workers (`NFCXX_IR_OPT_JOBS`, default 4), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
+  workers (`NFCXX_IR_OPT_JOBS`, default the processors up to 16), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
   serial, since the script-world builds (bc2cpp, mrbbc) compile it and have no fork: the IR pass of
   `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s. The PTX emitter compiles the
-  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default 4), the same text for any count: each
+  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default the processors up to 16; `NFCXX_NPROC` sets the count
+  these defaults follow), the same text for any count: each
   function is set up first and a copy of it is compiled, so what a caller inlines from a callee (its parameters, slots
   and frame as setup left them) does not depend on which compiled first. The forms stay parsed until the last compile
   (a caller inlined from a fresh parse of a callee that had been compiled and released). Its emit of that file is 105 s
@@ -337,7 +338,11 @@ placeholders, and each device module is registered with the runtime.
   emitted when a function uses them), and the helper functions are `.func`s, not `.visible`, so a helper in two
   modules is allowed. A kernel over the budget on its own is refused (exit 3). A `.global` that two modules would both
   need cannot be split, and is refused. The driver budgets are `NFCXX_CUDA_MAX_CONST_BYTES` (default 65536) and
-  `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
+  `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Under that cap a module takes no more kernels once it has 250000 lines
+  (`pathb-ptx-emit --group-lines=N`), so a large file is several ptxas runs in parallel; a kernel over 250000 lines on
+  its own is a module of its own. llama.cpp's mmvq.cu (104 kernels, about 8M PTX lines) went from 5 groups of 2M lines
+  (ptxas 62 s, the largest group's) to 36 (19 s), and with 16 jobs instead of 4 its cold compile from 392 to 228 s on 32
+  processors. Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
   them with a kernel table per module; the runtime registry maps each host address to its kernel in whichever module
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
   A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not
