@@ -201,6 +201,21 @@ int mrbbc_uv_rename(const char *from, const char *to) {
   return result;
 }
 
+/* realpath(3) of path through libuv: a malloc'd String in *out (the caller frees it), or a negative error code. */
+int mrbbc_uv_realpath(const char *path, char **out) {
+  uv_fs_t req;
+  int result = uv_fs_realpath(NULL, &req, path, NULL);
+  *out = NULL;
+  if (result >= 0) {
+    const char *p = req.ptr;
+    *out = malloc(strlen(p) + 1);
+    if (*out == NULL) result = UV_ENOMEM;
+    else strcpy(*out, p);
+  }
+  uv_fs_req_cleanup(&req);
+  return result < 0 ? result : 0;
+}
+
 int mrbbc_uv_chmod(const char *path, int mode) {
   uv_fs_t req;
   int result = uv_fs_chmod(NULL, &req, path, mode, NULL);
@@ -257,21 +272,6 @@ int mrbbc_uv_flock(int fd, int op) {
 int mrbbc_uv_cwd(char *buf, size_t size) {
   size_t n = size;
   return uv_cwd(buf, &n);
-}
-
-/* realpath(3) of path (File.realpath): 0 with *out (malloc'd), or a negative error code. */
-int mrbbc_uv_realpath(const char *path, char **out) {
-  uv_fs_t req;
-  int result = uv_fs_realpath(NULL, &req, path, NULL);
-  *out = NULL;
-  if (result == 0) {
-    size_t n = strlen((const char *)req.ptr);
-    *out = malloc(n + 1);
-    if (*out == NULL) result = UV_ENOMEM;
-    else memcpy(*out, req.ptr, n + 1);
-  }
-  uv_fs_req_cleanup(&req);
-  return result;
 }
 
 /* The names in a directory but . and .. (in the directory's order), each NUL-terminated one after another in a malloc'd
@@ -689,13 +689,11 @@ const char *mrbbc_uv_signal_name(int sig) {
 const char *mrbbc_uv_error(int code) { return uv_strerror(code); }
 const char *mrbbc_uv_error_name(int code) { return uv_err_name(code); }
 
-/* Whether name is the name of an error libuv knows (so Errno::name is a class): the codes are tried until one has it. */
-int mrbbc_uv_error_known(const char *name) {
-  char buf[64];
-  int code;
-  for (code = -1; code > -4096; code--) {
-    uv_err_name_r(code, buf, sizeof buf);
-    if (strcmp(buf, name) == 0) return 1;
-  }
-  return 0;
+/* 1 when NAME is an Errno class the runtime knows: an error name of libuv's (UV_ERRNO_MAP, but its EAI_ names and the ones
+ * without an E) or ECHILD (the runtime's own, Process.wait's), else 0 (Errno::NAME is then a NameError, as CRuby's). */
+int mrbbc_uv_errno_known(const char *name) {
+#define MRBBC_ERRNO_KNOWN(code, _) if (strcmp(name, #code) == 0) return #code[0] == 'E' && strncmp(#code, "EAI_", 4) != 0;
+  UV_ERRNO_MAP(MRBBC_ERRNO_KNOWN)
+#undef MRBBC_ERRNO_KNOWN
+  return strcmp(name, "ECHILD") == 0;
 }

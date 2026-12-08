@@ -1,8 +1,18 @@
-# The driver's compiled helpers: three of its Ruby pieces also build as native executables through mrbbc -> Path B -> QBE
-# (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts). The driver runs such an executable in place of its in-process
-# Ruby when it is built and newer than every source it was built from; otherwise it keeps the Ruby, so a checkout that never
-# built them behaves as before. The launchers scripts/nfcxx-sanitize, scripts/nfcxx-emit-hip and scripts/nfcxx-state-records
-# make the same choice for a command-line caller, from the same source lists (tests/driver-mrbbc/run.sh checks they agree).
+# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> QBE
+# (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts; scripts/setup-mrbbc-scripts.sh, which setup-qbe.sh runs, builds
+# them when the prerequisites are there). The driver runs such an executable in place of its in-process Ruby when it is built
+# and fresh; otherwise it keeps the Ruby, so a checkout that never built them behaves as before. The launchers
+# scripts/nfcxx-sanitize, scripts/nfcxx-emit-hip and scripts/nfcxx-state-records make the same choice for a command-line
+# caller through scripts/nfcxx-mrbbc-fresh.sh, the same rule in bash (tests/driver-mrbbc/run.sh checks they agree).
+#
+# Fresh means: the executable has a stamp, NAME.stamp next to it, that the build wrote, and no file the stamp lists is newer
+# than the executable or gone. The stamp lists every input of the build: the helper's sources, the compiler's Ruby files that
+# the build actually loaded (bc2cpp, mrbc_rb, script_world, pathb-qbe-emit.rb, this file and the setup script), the runtime's
+# C files, the QBE and mrbbc_lower executables it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
+# to the compiler, a rebuilt QBE or a new registry entry makes the helpers stale, and the check stats only the 50-odd files a
+# build reads (not the whole bc2cpp tree), which keeps it cheap on the driver's hot path. The stamp also carries a digest of
+# those files' contents and of the build's settings: the setup script compares it to skip a rebuild whose inputs are the same
+# bytes (a fresh checkout, a restored cache, a rebuilt but identical QBE) and only refreshes the executable's time.
 #
 # Each helper's NFCXX_<NAME>_BACKEND picks: auto (the default; the executable when fresh, else Ruby), ruby (always Ruby) or
 # mrbbc (the executable, and a refusal when it is missing or stale).
@@ -14,10 +24,12 @@ module NfcxxMrbbc
 
   ROOT = File.expand_path("..", __dir__)
 
-  RUNTIME = %w[scripts/setup-mrbbc-scripts.rb bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb
-               tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h tests/mrbbc/runtime/mrbbc_builtin_names.inc
-               tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c
-               build/mrbbc/mrbbc_lower].freeze
+  # the first line of a stamp; the second is "digest HEX", every further line one input (repository-relative, or absolute)
+  STAMP_HEADER = "nfcxx-mrbbc-stamp 1"
+
+  # inputs of every build that the build does not report itself (setup-mrbbc-scripts.rb adds them to the stamp): the gem
+  # versions bc2cpp runs with
+  TOOLCHAIN_EXTRA = %w[Gemfile.lock].freeze
 
   # One entry per compiled helper. name: the executable in build/mrbbc-scripts. var: NFCXX_<NAME>_BACKEND. build: the sources
   # mrbbc compiles, in load order (scripts/setup-mrbbc-scripts.rb). stale: the further sources the executable goes stale against
@@ -50,6 +62,24 @@ module NfcxxMrbbc
     Helper.new(name: "nfcxx-preprocess", var: "NFCXX_PREPROCESS_BACKEND",
                build: %w[scripts/nfcxx-preprocess.rb scripts/nfcxx-preprocess-main.rb], stale: [], status: true,
                script: "nfcxx-preprocess.rb"),
+    Helper.new(name: "nfcxx-early-exit", var: "NFCXX_EARLY_EXIT_BACKEND",
+               build: %w[scripts/nfcxx-early-exit.rb], stale: [], status: true, script: "nfcxx-early-exit.rb"),
+    Helper.new(name: "nfcxx-link", var: "NFCXX_LINK_BACKEND",
+               build: %w[scripts/nfcxx-link-core.rb scripts/nfcxx-link-main.rb], stale: %w[scripts/nfcxx-link.rb],
+               status: true, script: "nfcxx-link.rb"),
+    Helper.new(name: "nfcxx-eccp-plan", var: "NFCXX_ECCP_PLAN_BACKEND",
+               build: %w[scripts/driver-state.rb scripts/host-sys.rb scripts/ecp-arg.rb scripts/nfcxx-linkargs.rb
+                         scripts/nfcxx-eccp-plan.rb scripts/nfcxx-eccp-plan-main.rb], stale: [],
+               status: true, script: "nfcxx-eccp-plan.rb"),
+    Helper.new(name: "nfcxx-eccp-run", var: "NFCXX_ECCP_RUN_BACKEND",
+               build: %w[scripts/nfcxx-eccp-run.rb scripts/nfcxx-eccp-run-main.rb], stale: [],
+               status: true, script: "nfcxx-eccp-run.rb"),
+    Helper.new(name: "nfcxx-modules-plan", var: "NFCXX_MODULES_PLAN_BACKEND",
+               build: %w[scripts/driver-state.rb scripts/nfcxx-modules-plan.rb scripts/nfcxx-modules-plan-main.rb], stale: [],
+               status: true, script: "nfcxx-modules-plan.rb"),
+    Helper.new(name: "nfcxx-second-pass", var: "NFCXX_SECOND_PASS_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-second-pass.rb scripts/nfcxx-second-pass-main.rb],
+               stale: [], status: true, script: "nfcxx-second-pass.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
@@ -78,20 +108,76 @@ module NfcxxMrbbc
 
   def exe_path(name) = File.join(ROOT, "build", "mrbbc-scripts", name)
 
-  # the sources of NAME (repository-relative), as its launcher lists them
+  # the sources of NAME (repository-relative): what it is compiled from and its Ruby loader
   def sources(name)
     h = HELPERS.fetch(name)
-    h.stale + h.build + RUNTIME
+    h.stale + h.build
   end
 
-  def fresh?(name)
-    exe = exe_path(name)
-    return false unless File.file?(exe) && File.executable?(exe)
+  def stamp_path(exe) = "#{exe}.stamp"
+
+  def fresh?(name) = stamp_fresh?(exe_path(name))
+
+  # EXE is built, has a stamp, and no input the stamp lists is gone or newer than EXE (the rule of nfcxx-mrbbc-fresh.sh)
+  def stamp_fresh?(exe, root = ROOT)
+    return false unless File.executable?(exe)
     built = File.mtime(exe)
-    sources(name).all? do |src|
-      path = File.join(ROOT, src)
-      !File.exist?(path) || File.mtime(path) <= built
+    lines = File.read(stamp_path(exe)).split("\n")
+    return false unless lines[0] == STAMP_HEADER && lines[1].to_s.start_with?("digest ")
+    lines.drop(2).all? { |path| File.mtime(path.start_with?("/") ? path : File.join(root, path)) <= built }
+  rescue SystemCallError
+    false
+  end
+
+  # the inputs a stamp lists, or nil when there is no valid stamp
+  def stamp_inputs(exe)
+    lines = File.read(stamp_path(exe)).split("\n")
+    lines[0] == STAMP_HEADER && lines[1].to_s.start_with?("digest ") ? lines.drop(2) : nil
+  rescue SystemCallError
+    nil
+  end
+
+  # PATH as a stamp lists it: repository-relative when it is in the repository, else absolute
+  def stamp_name(path, root = ROOT)
+    path = File.expand_path(path, root)
+    [root, (File.realpath(root) rescue root)].uniq.each do |r|
+      return path.delete_prefix("#{r}/") if path.start_with?("#{r}/")
     end
+    path
+  end
+
+  # the digest of a build: its SETTINGS (strings) and the contents of INPUTS (stamp names)
+  def inputs_digest(settings, inputs, root = ROOT)
+    require "digest"
+    d = Digest::SHA256.new
+    settings.each { |s| d << "s #{s}\n" }
+    inputs.each do |path|
+      full = path.start_with?("/") ? path : File.join(root, path)
+      d << "f #{path}\n" << (File.file?(full) ? Digest::SHA256.file(full).hexdigest : "missing") << "\n"
+    end
+    d.hexdigest
+  end
+
+  # write EXE's stamp (atomically): the digest of SETTINGS and INPUTS, then INPUTS
+  def write_stamp(exe, settings, inputs, root = ROOT)
+    stamp = stamp_path(exe)
+    File.write("#{stamp}.tmp", [STAMP_HEADER, "digest #{inputs_digest(settings, inputs, root)}", *inputs].join("\n") + "\n")
+    File.rename("#{stamp}.tmp", stamp)
+  end
+
+  # EXE has a stamp whose digest is that of SETTINGS and of the current contents of the inputs it lists: the build would give
+  # the same executable. Its time is then made current, so it is fresh again (a checkout or a cache restore leaves the
+  # inputs newer than the executable without changing them).
+  def up_to_date!(exe, settings, root = ROOT)
+    inputs = stamp_inputs(exe)
+    return false unless inputs && File.executable?(exe)
+    recorded = File.foreach(stamp_path(exe)).first(2)[1].to_s.chomp.delete_prefix("digest ")
+    return false unless recorded == inputs_digest(settings, inputs, root)
+    now = Time.now
+    File.utime(now, now, exe) unless stamp_fresh?(exe, root)
+    true
+  rescue SystemCallError
+    false
   end
 
   # the executable to run for NAME, or nil for the in-process Ruby; Unavailable when NFCXX_<NAME>_BACKEND=mrbbc and it is not fresh
@@ -104,7 +190,7 @@ module NfcxxMrbbc
     when "auto" then fresh?(name) ? exe_path(name) : nil
     when "mrbbc"
       return exe_path(name) if fresh?(name)
-      raise Unavailable, "nfcxx: #{name}: compiled executable missing or stale; run ruby scripts/setup-mrbbc-scripts.rb --script=#{name}"
+      raise Unavailable, "nfcxx: #{name}: compiled executable missing or stale; run scripts/setup-mrbbc-scripts.sh"
     else
       raise Unavailable, "#{var} must be auto, ruby or mrbbc"
     end

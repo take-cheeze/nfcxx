@@ -58,6 +58,38 @@ jobs:
         with:
           packages: python3 ruby
 
+      # The driver's compiled helpers (scripts/nfcxx-mrbbc.rb, docs/notes/mrbbc-pathb.md), built here once for the test entries
+      # that run the driver with them (matrix.mrbbc), with the mrbbc lowerer and Onigmo their stamps name. The key is a digest
+      # of every file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the QBE revision; the stamps are
+      # checked again where the helpers are restored, so a key that missed an input fails there instead of testing a stale
+      # helper. A hit needs no gems: the --check of setup-mrbbc-scripts.sh only refreshes the helpers' times.
+      - name: Cache key of the driver's compiled helpers
+        id: mrbbc-key
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the driver's compiled helpers
+        id: mrbbc-scripts
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
+            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
+
+      - uses: ruby/setup-ruby@v1
+        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Build the driver's compiled helpers
+        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y -qq libuv1-dev pkg-config
+          scripts/setup-mrbbc-scripts.sh --require
+
       # The upstream harness scripts and their offline self-test (tests/upstream): under a minute.
       - name: Syntax of the upstream scripts and Python
         run: |
@@ -223,6 +255,32 @@ jobs:
       - name: Build the Path B harness
         if: matrix.pathb && steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
+
+      # The driver's compiled helpers, built by the build job (same key): the entry's tests then run the driver with them, not
+      # with its Ruby fallback. The --check verifies each stamp against this checkout and refreshes the restored times.
+      - name: Cache key of the driver's compiled helpers
+        if: matrix.mrbbc
+        id: mrbbc-key
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the driver's compiled helpers
+        if: matrix.mrbbc
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
+            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Check the driver's compiled helpers
+        if: matrix.mrbbc
+        run: |
+          ldconfig -p | grep -q 'libuv\.so\.1 ' || sudo apt-get install -y -qq libuv1-dev   # the helpers link libuv
+          ruby scripts/setup-mrbbc-scripts.rb --all --check
+          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
 
       - name: .NET 8 SDK (the CIL backend's test programs run with dotnet)
         if: matrix.dotnet
@@ -531,16 +589,26 @@ jobs:
             - "scripts/nfcxx-sanitize.rb"
             - "scripts/nfcxx-sanitize-main.rb"
             - "scripts/nfcxx-sanitize-core.rb"
-            # the compiled planner helpers' worlds (tests/bc2cpp/run_nfcxx_{host_sys,depmode,ensure_tool,ecp_arg,preprocess}.sh)
-            - "scripts/nfcxx-mrbbc.rb"
+            # the planner helpers the driver runs compiled (scripts/nfcxx-mrbbc.rb) and the sources their worlds compile
+            - "scripts/nfcxx-eccp-plan.rb"
+            - "scripts/nfcxx-eccp-plan-main.rb"
+            - "scripts/nfcxx-eccp-run.rb"
+            - "scripts/nfcxx-eccp-run-main.rb"
+            - "scripts/nfcxx-modules-plan.rb"
+            - "scripts/nfcxx-modules-plan-main.rb"
+            - "scripts/nfcxx-second-pass.rb"
+            - "scripts/nfcxx-second-pass-main.rb"
+            - "scripts/nfcxx-linkargs.rb"
+            - "scripts/driver-state.rb"
+            - "scripts/ecp-arg.rb"
             - "scripts/host-sys.rb"
+            - "scripts/trace.rb"
+            - "scripts/nfcxx-mrbbc.rb"
             - "scripts/host-sys-main.rb"
             - "scripts/nfcxx-depmode.rb"
             - "scripts/nfcxx-depmode-main.rb"
             - "scripts/nfcxx-ensure-tool.rb"
             - "scripts/nfcxx-ensure-tool-main.rb"
-            - "scripts/driver-state.rb"
-            - "scripts/ecp-arg.rb"
             - "scripts/ecp-arg-main.rb"
             - "scripts/nfcxx-preprocess.rb"
             - "scripts/nfcxx-preprocess-main.rb"
@@ -585,6 +653,10 @@ jobs:
             # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
             - "scripts/nfcxx-cache-plan.rb"
             - "scripts/nfcxx-early-exit.rb"
+            # the driver's compiled link helper (tests/bc2cpp/run_nfcxx_link.sh)
+            - "scripts/nfcxx-link.rb"
+            - "scripts/nfcxx-link-core.rb"
+            - "scripts/nfcxx-link-main.rb"
             - "scripts/setup-libclang-edg.sh"
             # a glob, as the bash name was: this build step is not a bc2cpp world script
             - "scripts/build-libclang-edg.*"
