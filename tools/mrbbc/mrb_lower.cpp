@@ -3182,8 +3182,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_scrub = !has_blk && k == 0 && n <= 1 && name == "scrub";
   // scrub! is scrub in place (mrbbc_str_scrub_bang)
   const bool str_scrub_bang = !has_blk && k == 0 && n <= 1 && name == "scrub!";
-  // encode and encode! with keyword options (invalid:, undef:): one target, the keyword pairs at R[a+n+1] (mrbbc_str_encode_opts)
-  const bool encode_kw = !has_blk && n == 1 && k != 0 && k != 15 && (name == "encode" || name == "encode!");
+  // encode and encode! with 0 or 2 positional arguments, or with keyword options (invalid:, undef:) (mrbbc_str_encode2 / mrbbc_str_encode_opts)
+  const bool encode_kw = !has_blk && ((n == 1 && k != 0 && k != 15) || ((n == 0 || n == 2) && k != 15)) &&
+                         (name == "encode" || name == "encode!");
   // merge with keyword pairs and no positional argument (h.merge("k" => v)): the pairs form the other Hash (mrbbc_hash_merge)
   const bool merge_kw = !has_blk && n == 0 && k != 0 && name == "merge";
   // setbyte takes the index and the value (mrbbc_str_setbyte)
@@ -3446,8 +3447,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
-       // an open File's flock(op), fsync, fileno and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
-       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno")) || (name == "chmod" && n == 1) ||
+       // an open File's flock(op), fsync, fileno, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
+       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
        (name == "readline" && n == 0 && mode != SendMode::kSelf));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
@@ -3655,17 +3656,30 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " $\"" + h + "\"))");
   } else if (encode_kw) {
-    // encode(to, **opts) and encode!(to, **opts) of R[a] with R[a+1] and the k keyword pairs at R[a+2]: the options hash is
-    // built in a slot of its own, as emit_kwargs builds one (mrbbc_str_encode_opts)
-    const std::string h = "encopts" + std::to_string(c.pc);
-    c.add_slot(h, kV());
-    c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-    for (unsigned i = 0; i < k; ++i) {
-      c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
-             c.reg(a + n + 1 + 2 * i + 1) + "))");
+    // encode([to[, from]], **opts) and encode!([to[, from]], **opts)
+    std::string opts_arg;
+    if (k > 0) {
+      const std::string h = "encopts" + std::to_string(c.pc);
+      c.add_slot(h, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
+               c.reg(a + n + 1 + 2 * i + 1) + "))");
+      }
+      opts_arg = "$\"" + h + "\"";
+    } else {
+      opts_arg = nil_block(c, "encoptnil" + std::to_string(c.pc));
     }
-    c.line("(eval (call void &\"mrbbc_str_encode_opts\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " $\"" + h +
-           "\" (const int " + num(name == "encode!" ? 1 : 0) + ")))");
+    if (n == 1) {
+      c.line("(eval (call void &\"mrbbc_str_encode_opts\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+             opts_arg + " (const int " + num(name == "encode!" ? 1 : 0) + ")))");
+    } else {
+      const std::string nilv = nil_block(c, "encnil" + std::to_string(c.pc));
+      const std::string to_r = n >= 1 ? c.reg(a + 1) : nilv;
+      const std::string from_r = n >= 2 ? c.reg(a + 2) : nilv;
+      c.line("(eval (call void &\"mrbbc_str_encode2\" " + c.reg(a) + " " + c.reg(a) + " " + to_r + " " + from_r + " " +
+             opts_arg + " (const int " + num(name == "encode!" ? 1 : 0) + ")))");
+    }
     emit_unwind_check(c);
   } else if (str_setbyte) {
     // setbyte writes R[a+2] into R[a] at R[a+1] and gives the written byte
