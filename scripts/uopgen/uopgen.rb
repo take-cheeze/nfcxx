@@ -25,7 +25,10 @@
 #                           of it off Hexagon and with -DNFC_UDMA_MODEL (qemu-hexagon cannot run the instructions)
 #   --vtcm[=MIN_BYTES]      hexagon (implies --overlap=dma): copy each operand that every outer iteration reads whole by vector loads
 #                           (B of a matmul), if at least MIN_BYTES (default 262144), into VTCM once before the loops; the VTCM is
-#                           the caller's (nfcuop_set_vtcm), and -DNFC_VTCM_TEST binds a static array instead
+#                           the caller's (nfcuop_set_vtcm), and -DNFC_VTCM_TEST binds a static array instead. In a reduction whose
+#                           staged operand's rows move along a reduced axis (B along k), the rows are staged in chunks of about
+#                           --vtcm-chunk=BYTES (default 262144), two at a time: the next chunk is copied while the loops compute on
+#                           this one, and an operand larger than the VTCM is staged all the same
 #   --auto                  hexagon: choose per kernel: a reduction (a matmul) gets --overlap=dma, the rest --prefetch, and operands
 #                           are staged as with --vtcm (its MIN_BYTES if given); --dma picks the engine as before
 #   --describe-target=hexagon   instead of a graph: the vector forms of targets/hvx.rb with cases to check them by, and a C program that
@@ -70,10 +73,10 @@ def describe
   $stdout.write(head + "source\n" + src)
 end
 
-opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false, vtcm: nil, auto: false }
+opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false, vtcm: nil, auto: false, vtcm_chunk: UopGen::Renderer::STAGE_CHUNK }
 begin
   OptionParser.new do |o|
-    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--c] [--describe-target=hexagon] [graph.json]"
+    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--c] [--describe-target=hexagon] [graph.json]"
     o.on("--target=T", %w[host hexagon]) { |v| opts[:target] = v }
     o.on("--tile=N", Integer) { |v| opts[:tile] = v }
     o.on("--no-vector") { opts[:vector] = false }
@@ -82,6 +85,7 @@ begin
     o.on("--dma=ENGINE", %w[shim udma]) { |v| opts[:udma] = v == "udma" }
     o.on("--vtcm[=MIN_BYTES]", Integer) { |v| opts[:vtcm] = v || 262_144 }
     o.on("--auto") { opts[:auto] = true }
+    o.on("--vtcm-chunk=BYTES", Integer) { |v| opts[:vtcm_chunk] = v }
     o.on("--describe-target=T", %w[hexagon]) { opts[:describe] = true }
     o.on("--c") { opts[:c] = true }
   end.parse!(ARGV)
@@ -91,7 +95,7 @@ begin
   end
   graph = ARGV.empty? ? UopGen::Graph.load($stdin) : File.open(ARGV[0]) { |f| UopGen::Graph.load(f) }
   r = UopGen::Renderer.new(graph, target: opts[:target], tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma],
-                               udma: opts[:udma], vtcm: opts[:vtcm], auto: opts[:auto]).run
+                               udma: opts[:udma], vtcm: opts[:vtcm], auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk]).run
 rescue OptionParser::ParseError, UopGen::RenderError, ArgumentError, KeyError, JSON::ParserError => e
   warn "uopgen: #{e.message}"
   exit 1
