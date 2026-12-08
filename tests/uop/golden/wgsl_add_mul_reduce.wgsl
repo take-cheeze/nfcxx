@@ -22,9 +22,9 @@ fn k4(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn k5(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= 2u) { return; }
-  var acc: f32 = b4[(((i / 1u) % 2u) * 3u + 0u * 1u)];
+  var acc: f32 = b4[(i * 3u)];
   for (var r1: u32 = 0u; r1 < 3u; r1 = r1 + 1u) {
-    if (r1 != 0u) { acc = acc + b4[(((i / 1u) % 2u) * 3u + r1 * 1u)]; }
+    if (r1 != 0u) { acc = acc + b4[(i * 3u + r1)]; }
   }
   b5[i] = acc;
 }

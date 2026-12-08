@@ -473,6 +473,81 @@ class CEmit
         stmts << s
       end
     end
+    if name == "mrbbc_user_yield" && stmts.length >= 5 && (stmts.length - 5).even?
+      n_disp = (stmts.length - 5) / 2
+      fns = []
+      heap_ids = []
+      ok_tbl = n_disp.times.all? do |k|
+        l_s = stmts[4 + 2 * k]
+        i_s = stmts[4 + 2 * k + 1]
+        if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
+           i_s[2].is_a?(Array) && i_s[2][0] == "then"
+          then_b = i_s[2]
+          call_stmt = nil
+          if then_b.length == 2 && then_b[1].is_a?(Array) && then_b[1][0] == "eval"
+            call_stmt = then_b[1][1]
+          elsif then_b.length == 3 && then_b[1].is_a?(Array) && then_b[1][0] == "eval" &&
+                then_b[1][1].is_a?(Array) && then_b[1][1][0] == "call" &&
+                then_b[1][1][2].is_a?(IRSym) && then_b[1][1][2].name == "mrbbc_blk_enter" &&
+                then_b[2].is_a?(Array) && then_b[2][0] == "eval"
+            heap_ids << k
+            call_stmt = then_b[2][1]
+          end
+          if call_stmt.is_a?(Array) && call_stmt[0] == "call"
+            callee = call_stmt[2]
+            if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
+              fns << callee.name
+              true
+            end
+          end
+        end
+      end
+      if ok_tbl && !fns.empty?
+        out = [prototype(name) + " {"]
+        out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, long, MV *, MV *, MV *) = {"
+        fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
+        out << "  };"
+        unless heap_ids.empty?
+          bytes = Array.new((fns.length + 7) / 8, 0)
+          heap_ids.each { |idx| bytes[idx >> 3] |= (1 << (idx & 7)) }
+          out << "  static const unsigned char heap_bits[#{bytes.length}] = { #{bytes.join(", ")} };"
+        end
+        out << "  long id = mrbbc_blk_id(p1);"
+        out << "  if ((unsigned long)id < #{fns.length}uL) {"
+        out << "    if ((heap_bits[(unsigned long)id >> 3] >> (id & 7)) & 1) { mrbbc_blk_enter(p1); }" unless heap_ids.empty?
+        out << "    tbl[id](p0, p2, p3, (MV *)mrbbc_blk_frame(p1), (MV *)mrbbc_blk_home(p1), (MV *)mrbbc_blk_disp(p1));"
+        out << "  }"
+        out << "}"
+        return out.join("\n")
+      end
+    end
+    if name == "mrbbc_user_call_kw" && stmts.length >= 2 && (stmts.length - 2).even?
+      n_disp = (stmts.length - 2) / 2
+      fns = []
+      ok_tbl = n_disp.times.all? do |k|
+        l_s = stmts[2 * k]
+        i_s = stmts[2 * k + 1]
+        if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
+           i_s[2].is_a?(Array) && i_s[2][0] == "then" && i_s[2][1].is_a?(Array) &&
+           i_s[2][1][0] == "eval" && i_s[2][1][1].is_a?(Array) && i_s[2][1][1][0] == "call"
+          callee = i_s[2][1][1][2]
+          if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
+            fns << callee.name
+            true
+          end
+        end
+      end
+      if ok_tbl && !fns.empty?
+        out = [prototype(name) + " {"]
+        out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
+        fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
+        out << "  };"
+        out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"
+        out << "}"
+        return out.join("\n")
+      end
+    end
     scan(stmts)
     lines = []
     stmts.each { |s| stmt(s, lines, "  ") }

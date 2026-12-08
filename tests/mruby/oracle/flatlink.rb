@@ -171,6 +171,11 @@ def apply_abs(image, place, typ, v, where)
     # if ([!]Pv[.new]) memb|memh|memw(Rs+#u6) = ##u32 (predicated store of an extended immediate; clang-19 emits it for --vtcm's
     # NFC_VTCM_TEST binding): [4:0] = v[4:0], [13] = v[5] (checked against llvm-mc encodings of each low bit, all 12 forms).
     w = ins(ins(w, 0, 5, v & 0x1f), 13, 1, (v >> 5) & 1)
+  elsif typ == R_HEX_6_X && top == 0xaf
+    # if ([!]Pv[.new]) memb|memh|memw|memd(##u32) = Rt[.h|.new] (predicated store to an absolute address; clang-19 emits it for
+    # --vtcm-chunk's static VTCM stand-in): [6:3] = v[3:0], [17:16] = v[5:4] (checked against llvm-mc encodings of each low bit, all 20
+    # register forms and the new-value one).
+    w = ins(ins(w, 3, 4, v & 0xf), 16, 2, (v >> 4) & 3)
   elsif typ == R_HEX_12_X && top == 0x7e
     # if ([!]Pu[.new]) Rd = ##u32 (conditional transfer of an extended immediate; clang-19 emits it with --dma=udma): [10:5] = v[5:0]
     # (checked against llvm-mc encodings of each low bit).

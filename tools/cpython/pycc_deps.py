@@ -1,6 +1,6 @@
 """The Python modules a program imports, for pycc to compile (docs/notes/cpython-pathb.md).
 
-    python3 -I -S pycc_deps.py MAIN.py
+    python3 -I -S pycc_deps.py [--reach] MAIN.py
 
 Prints NAME=FILE for each Python source module that the program's imports load, in the order they were loaded. The
 program's own code is not run: its import statements (wherever they are) are executed, and so are the attribute
@@ -9,6 +9,10 @@ Every Python module this process has loaded is listed: the interpreter's start-u
 this script's own imports too. One that the compiled program's interpreter has loaded already when it starts is never
 imported again, so compiling it costs some build time and nothing else. The modules that print an uncaught exception
 (traceback) are always listed.
+
+With --reach, the standard-library modules that the listed modules can import as they run are listed too: each one that
+an import statement of a listed module names (in a function too), and so on, found from the source alone (they are not
+imported here). The ones for other systems come too (asyncio.windows_events), as the source does not say which runs.
 """
 
 import ast
@@ -22,6 +26,10 @@ import sysconfig
 ALWAYS = ["traceback"]
 # the subpackages of an installed package that are its tests or developer tools
 SKIP = {"tests", "test", "testing", "conftest", "__main__", "_pyinstaller", "f2py"}
+# the standard library that --reach leaves out: tests, GUIs, tools of the Python distribution, and the modules that act
+# when imported (this prints, antigravity opens a browser)
+REACH_SKIP = {"test", "idlelib", "tkinter", "turtle", "turtledemo", "lib2to3", "ensurepip", "venv", "pydoc_data", "this",
+              "antigravity", "__phello__", "__hello__", "_pyrepl"}
 
 
 def import_statements(tree):
@@ -44,8 +52,72 @@ def attribute_chains(tree):
                 yield cur.id, list(reversed(names))
 
 
+def named_modules(name, file):
+    """The modules the import statements of module NAME (source FILE) name: X of `import X`, and X and X.Y of
+    `from X import Y` (Y may be a submodule), relative ones made absolute."""
+    try:
+        with open(file, "rb") as f:
+            tree = ast.parse(f.read(), file)
+    except (OSError, SyntaxError, ValueError):
+        return
+    pkg = name if os.path.basename(file) == "__init__.py" else name.rpartition(".")[0]
+    for node in import_statements(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                yield a.name
+            continue
+        if node.level:
+            parts = pkg.split(".") if pkg else []
+            if node.level - 1 > len(parts):
+                continue
+            parts = parts[:len(parts) - (node.level - 1)]
+            mod = ".".join(parts + ([node.module] if node.module else []))
+        else:
+            mod = node.module
+        if not mod:
+            continue
+        yield mod
+        for a in node.names:
+            yield mod + "." + a.name
+
+
+def reach(listed, stdlib, installed):
+    """The standard-library modules that LISTED ((name, file) pairs) name, and so on, as (name, file) pairs."""
+
+    def source(name):
+        parts = name.split(".")
+        if parts[0] in REACH_SKIP or not all(p.isidentifier() for p in parts):
+            return None
+        base = os.path.join(stdlib, *parts)
+        for f in (base + ".py", os.path.join(base, "__init__.py")):
+            if os.path.isfile(f) and not os.path.realpath(f).startswith(installed):
+                return f
+        return None
+
+    have = {name for name, _ in listed}
+    todo = list(listed)
+    found = []
+    while todo:
+        name, file = todo.pop()
+        for mod in named_modules(name, file):
+            parts = mod.split(".")
+            for i in range(1, len(parts) + 1):
+                sub = ".".join(parts[:i])
+                if sub in have:
+                    continue
+                f = source(sub)
+                if f is None:
+                    break
+                have.add(sub)
+                found.append((sub, f))
+                todo.append((sub, f))
+    return found
+
+
 def main():
-    path = sys.argv[1]
+    args = sys.argv[1:]
+    want_reach = "--reach" in args
+    path = [a for a in args if a != "--reach"][0]
     with open(path, "rb") as f:
         tree = ast.parse(f.read(), path)
     # site's directories are where installed packages are (this process runs with -S, as the compiled program does not
@@ -125,6 +197,7 @@ def main():
         if not keep(name):
             seen.add(name)   # (not listed)
     note()
+    listed = []
     for name in order:
         if name == "__main__":   # this script (the program is the compiled program's __main__)
             continue
@@ -134,7 +207,12 @@ def main():
         if not (isinstance(origin, str) and origin.endswith(".py")):
             origin = getattr(mod, "__file__", None)   # a frozen module (os, stat, ...) has its source file here
         if isinstance(origin, str) and origin.endswith(".py"):
-            print(f"{name}={origin}")
+            listed.append((name, origin))
+    # (the program's own imports are among those its modules name)
+    if want_reach:
+        listed += reach(listed + [("__main__", path)], stdlib, installed)
+    for name, origin in listed:
+        print(f"{name}={origin}")
 
 
 if __name__ == "__main__":

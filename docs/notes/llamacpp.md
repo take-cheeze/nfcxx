@@ -210,6 +210,7 @@ fresh CMake tree (Release, arch 120); nfcxx from main at bc32525fb.
 | + loop unswitching (`pathb-ir-opt.rb --unswitch`) | 383 tok/s |
 | `NFCXX_CUDA_CHECKS=0` (mmvq.cu only) | 401 tok/s |
 | `NFCXX_CUDA_CHECKS=0` + unswitching (mmvq.cu only) | 419 tok/s |
+| + merged check traps (checks on; mmvq.cu and fattn-vec f16 rebuilt) | 424 tok/s |
 
 Reading nsys right: with PDL (on by default for sm_90 and up) nvcc's kernels start early and wait in `griddepcontrol.wait`, so
 their durations include the wait and sum to more than the GPU's busy span; compare kernel times with `GGML_CUDA_PDL=0` on the
@@ -229,6 +230,12 @@ issued the loads in batches. Unswitching removes the first split; the checks sti
 accesses, before them), and `__launch_bounds__`, which nfcxx drops (nvcc gives this kernel 96 registers, ptxas 48 without
 `.maxntid`). A pointer read from a kernel's byval struct (the fusion args' gate and biases) is now global in the emitter's
 address-space facts, so the gate loads are `LDG` as nvcc's; that alone did not change the time.
+
+Merged check traps (`pathb-ptx-emit --check-merge`, on by default): the checks of a run of loads share one trap before
+the run's next store or branch, so the loads are no longer split. With the checks on, decode is 382 -> 424 tok/s (faster
+than the checks-off build above), the fused mmvq 9.43 -> 7.59 us and flash_attn_ext_vec 6.26 -> 5.21 us. Shuffle lanes
+that are constants are now immediates as nvcc's, but flash_attn_ext_vec keeps its 45 `WARPSYNC` and 41 `ENDCOLLECTIVE`:
+they are in ptxas's divergent-warp copy behind `BRA.DIV`, not the converged path.
 
 Correctness with unswitching: `test-backend-ops test -b CUDA0 -o MUL_MAT` 1187/1187 and `-o MUL_MAT_ID` 869/869 (the nvfp4
 failures above no longer occur at this llama.cpp and main), `tests/cuda/run.sh` passes, the generated text is unchanged.

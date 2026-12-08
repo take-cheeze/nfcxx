@@ -119,6 +119,10 @@ class rt_pipe {
     free_[off] = n;
   }
   unsigned heap_bytes() { return (unsigned)heap_size_; }
+  std::string device_name() const { return device_name_; }
+  // max_compute_units: Vulkan has no core count of its own, so it comes from a vendor extension (NVIDIA's SM count, AMD's
+  // compute units); without one (lavapipe, Intel) it is 1, as on the WebGPU and Vulkan paths
+  unsigned compute_units() const { return compute_units_ ? compute_units_ : 1; }
   // the high word of the USM arena's host address (rt_pipe.hpp's usm_state): a kernel that stores a heap pointer writes it as
   // the pointer's high word, so the host can follow the pointer
   void set_arena_hi(unsigned hi) { arena_hi_ = hi; }
@@ -199,6 +203,27 @@ class rt_pipe {
 
   // ---- the device
 
+  void query_compute_units(uint32_t api) {
+    if (api < VK_API_VERSION_1_1) return;
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(pd_, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ext(n);
+    vkEnumerateDeviceExtensionProperties(pd_, nullptr, &n, ext.data());
+    auto has = [&](const char *name) {
+      for (auto &e : ext) if (std::strcmp(e.extensionName, name) == 0) return true;
+      return false;
+    };
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    VkPhysicalDeviceShaderSMBuiltinsPropertiesNV nv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+    VkPhysicalDeviceShaderCorePropertiesAMD amd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD};
+    if (has(VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) p2.pNext = &nv;
+    else if (has(VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME)) p2.pNext = &amd;
+    else return;
+    vkGetPhysicalDeviceProperties2(pd_, &p2);
+    if (p2.pNext == &nv) compute_units_ = nv.shaderSMCount;
+    else compute_units_ = amd.shaderEngineCount * amd.shaderArraysPerEngineCount * amd.computeUnitsPerShaderArray;
+  }
+
   VkBuffer make_buffer(VkDeviceSize size, VkDeviceMemory *mem, void **host) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
@@ -248,6 +273,8 @@ class rt_pipe {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(pd_, &props);
     limits_ = props.limits;
+    device_name_ = props.deviceName;
+    query_compute_units(props.apiVersion);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = qf_;
@@ -496,6 +523,8 @@ class rt_pipe {
   VkBuffer heap_buf_ = VK_NULL_HANDLE, clos_buf_ = VK_NULL_HANDLE;
   VkDeviceMemory heap_mem_ = VK_NULL_HANDLE, clos_mem_ = VK_NULL_HANDLE;
   uint64_t heap_size_ = 0;
+  std::string device_name_;
+  unsigned compute_units_ = 0;
   static constexpr unsigned clos_size_ = 4096;
   uint8_t *host_ = nullptr, *clos_host_ = nullptr;
   VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;

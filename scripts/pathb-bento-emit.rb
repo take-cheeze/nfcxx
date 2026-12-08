@@ -169,6 +169,25 @@ module BentoSpell
 end
 
 class BMod < Mod
+  # IR struct name => true for the empty ABI types (abi-type ... (empty)). A static object of one has no members, so its zero
+  # bytes are its whole value and no dynamic initializer can change them: a lambda closure with no captures, or a functor
+  # such as sycl::plus<T>. The WGSL emitter's static_image refuses every zero-initialized object; these are taken out of its
+  # walk (their bytes stay zero), as pathb-spirv-emit.rb lowers them.
+  def empty_types
+    @empty_types ||= {}
+  end
+
+  def static_image
+    order = @static_order
+    @static_order = order.reject do |name|
+      g = @globals[name]
+      g && head_of(g[2]) == "struct" && empty_types[g[2][1].to_s]
+    end
+    super
+  ensure
+    @static_order = order
+  end
+
   def static_addr(name)
     super
     "(STATIC_BASE + (#{@statics[name]} as u32))"
@@ -958,9 +977,9 @@ fn ld32(MEM, p: u32) -> u32 {
 fn st32(MEM, p: u32, v: u32) {
 	let sp = p >> 30;
 	thread if sp == 3 { trap(h, c, w, s, 7); return; }
-	thread if sp == 2 { s[lix(p)] = v; return; }
-	thread if sp == 1 { w[lix(p)] = v; return; }
-	h[hix(p)] = v;
+	thread if sp == 2 { s[std::min(lix(p), STK_WORDS - 1)] = v; return; }
+	thread if sp == 1 { w[std::min(lix(p), WG_ALL - 1)] = v; return; }
+	h[std::min(hix(p), s[15])] = v;
 }
 
 fn ptr_hi(MEM, p: u32) -> u32 {
@@ -996,12 +1015,12 @@ fn stsub(MEM, p: u32, v: u32, mask: u32, sh: u32) {
 	thread if sp == 3 { trap(h, c, w, s, 7); return; }
 	thread if sp == 2 { let i = std::min(lix(p), STK_WORDS - 1); s[i] = (s[i] & m) | x; return; }
 	thread if sp == 1 {
-		std::atomic_and(&w[lix(p)], m, .Workgroup, 0);
-		std::atomic_or(&w[lix(p)], x, .Workgroup, 0);
+		std::atomic_and(&w[std::min(lix(p), WG_ALL - 1)], m, .Workgroup, 0);
+		std::atomic_or(&w[std::min(lix(p), WG_ALL - 1)], x, .Workgroup, 0);
 		return;
 	}
-	std::atomic_and(&h[hix(p)], m, .Dispatch, 0);
-	std::atomic_or(&h[hix(p)], x, .Dispatch, 0);
+	std::atomic_and(&h[std::min(hix(p), s[15])], m, .Dispatch, 0);
+	std::atomic_or(&h[std::min(hix(p), s[15])], x, .Dispatch, 0);
 }
 fn st8(MEM, p: u32, v: u32) { stsub(h, c, w, s, p, v, 0xff, (p & 3) * 8); }
 fn st16(MEM, p: u32, v: u32) { stsub(h, c, w, s, p, v, 0xffff, (p & 2) * 8); }
@@ -1023,21 +1042,21 @@ B_ATOMIC_NATIVE = { "add" => "atomic_add", "and" => "atomic_and", "or" => "atomi
                     "xchg" => "atomic_exchange", "umax" => "atomic_max", "umin" => "atomic_min" }
 
 def b_atomic_helper(kind)
-  mems = [["w", "lix", ".Workgroup"], ["h", "hix", ".Dispatch"]]
+  mems = [["w", "WIX", ".Workgroup"], ["h", "HIX", ".Dispatch"]]
   out = +""
   if kind == "load"
     out << "fn at_load(MEM, p: u32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::atomic_load(&w[lix(p)], .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::atomic_load(&h[hix(p)], .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::atomic_load(&w[WIX], .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::atomic_load(&h[HIX], .Dispatch, 0) as i32;\n}\n"
   elsif B_ATOMIC_NATIVE.key?(kind)
     op = B_ATOMIC_NATIVE[kind]
     out << "fn at_#{kind}(MEM, p: u32, v: i32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::#{op}(&w[lix(p)], v as u32, .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::#{op}(&h[hix(p)], v as u32, .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::#{op}(&w[WIX], v as u32, .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::#{op}(&h[HIX], v as u32, .Dispatch, 0) as i32;\n}\n"
   elsif kind == "cas"
     out << "fn at_cas(MEM, p: u32, e: i32, d: i32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::atomic_compare_exchange(&w[lix(p)], e as u32, d as u32, .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::atomic_compare_exchange(&h[hix(p)], e as u32, d as u32, .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::atomic_compare_exchange(&w[WIX], e as u32, d as u32, .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::atomic_compare_exchange(&h[HIX], e as u32, d as u32, .Dispatch, 0) as i32;\n}\n"
   else
     float = kind.start_with?("f")
     vt = float ? "f32" : "i32"
@@ -1053,13 +1072,81 @@ def b_atomic_helper(kind)
     out << "fn at_#{kind}(MEM, p: u32, v: #{vt}) -> #{vt} {\n"
     mems.each_with_index do |(m, ix, scope), k|
       out << (k == 0 ? "\tthread if (p >> 30) == 1 {\n" : "\t{\n")
-      out << "\t\tlet i = #{ix}(p);\n\t\tlet old = std::atomic_load(&#{m}[i], #{scope}, 0);\n"
+      out << "\t\tlet i = #{ix};\n\t\tlet old = std::atomic_load(&#{m}[i], #{scope}, 0);\n"
       out << "\t\tthread for {\n\t\t\tlet r = std::atomic_compare_exchange(&#{m}[i], old, #{nv}, #{scope}, 0);\n"
       out << "\t\t\tthread if r == old { break; }\n\t\t\told = r;\n\t\t}\n\t\treturn #{back};\n\t}\n"
     end
     out << "}\n"
   end
-  out
+  # every index clamped to its array, as in ld32: the optimizer may evaluate both memories' accesses (lavapipe without SSE
+  # crashed reading work-group memory at a heap address's index, atomics.cpp and redcustom.cpp in CI)
+  out.gsub("WIX", "std::min(lix(p), WG_ALL - 1)").gsub("HIX", "std::min(hix(p), s[15])")
+end
+
+# (Copied from scripts/pathb-spirv-emit.rb, which does the same for the SPIR-V path.)
+# The front end default-initialises an array of a class with a non-trivial constructor by one runtime helper call,
+# __cxa_vec_ctor(array, count, size, constructor address, null). The device pass has no runtime helper and no constructor
+# address, so the call is unrolled here into one direct call of the constructor per element (the element address is the
+# array plus i * size). The let that holds the constructor's address is dropped when that address was used only by these
+# calls. Any other use of the address stays and is refused as before.
+def cxa_count(x, name)
+  return (x == name ? 1 : 0) if x.is_a?(String)
+  return 0 unless x.is_a?(Array)
+  x.inject(0) { |a, y| a + cxa_count(y, name) }
+end
+
+def cxa_ctor_refs(x, name)
+  return 0 unless x.is_a?(Array)
+  n = 0
+  if head_of(x) == "call" && x[2].is_a?(IRSym) && x[2].name == "__cxa_vec_ctor" && x[6] == name
+    n += 1
+  end
+  x.each { |y| n += cxa_ctor_refs(y, name) }
+  n
+end
+
+def cxa_resolve(a, regs)
+  return a.name if a.is_a?(IRSym) && a.sig == "&"
+  return regs[a] if a.is_a?(String) && regs.key?(a)
+  nil
+end
+
+def expand_cxa_vec_ctor(body)
+  counter = [0]
+  expand = lambda do |x, regs|
+    out = []
+    x.each do |c|
+      if head_of(c) == "let" && c.length == 4 && c[3].is_a?(Array) && head_of(c[3]) == "bitcast" &&
+         c[3][2].is_a?(IRSym) && c[3][2].sig == "&"
+        regs[c[1]] = c[3][2].name
+        # dropped when its address is used only as a constructor argument
+        next if cxa_count(body, c[1]) == 1 + cxa_ctor_refs(body, c[1])
+        out << c
+        next
+      end
+      if head_of(c) == "eval" && c[1].is_a?(Array) && head_of(c[1]) == "call" && c[1][2].is_a?(IRSym) &&
+         c[1][2].sig == "&" && c[1][2].name == "__cxa_vec_ctor"
+        call = c[1]
+        ctor = cxa_resolve(call[6], regs)
+        raise Refused, "__cxa_vec_ctor with an unknown constructor" if ctor.nil?
+        raise Refused, "__cxa_vec_ctor with a destructor" unless head_of(call[7]) == "null"
+        raise Refused, "__cxa_vec_ctor with a non-constant count" unless head_of(call[4]) == "const" && call[3].is_a?(String)
+        n = as_int(call[4][2])
+        size = call[5][2]
+        n.times do |i|
+          counter[0] += 1
+          r = "%cxa#{counter[0]}"
+          out << ["let", r, ["ptr", "void"], ["index", call[3], ["const", "unsigned_long", i.to_s], size]]
+          out << ["eval", ["call", "void", IRSym.new("&", ctor), r]]
+        end
+        next
+      end
+      expand.call(c, regs) if c.is_a?(Array)
+      out << c
+    end
+    x.replace(out)
+  end
+  expand.call(body, {})
 end
 
 def emit_bento_module(src)
@@ -1070,7 +1157,9 @@ def emit_bento_module(src)
   forms.each do |f|
     h = head_of(f)
     if h == "function" then mod.defs[f[1].to_s] = f
-    elsif h == "abi-type" then sizes[f[1].to_s] = as_int(f[2])
+    elsif h == "abi-type"
+      sizes[f[1].to_s] = as_int(f[2])
+      mod.empty_types[f[1].to_s] = true if head_of(f[4]) == "empty"
     elsif h == "global" then mod.globals[f[1].to_s] = f
     elsif h == "data" then mod.datas[f[1].to_s] = f
     elsif h == "sycl-kernel-attr"
@@ -1085,6 +1174,7 @@ def emit_bento_module(src)
     next if state[name] == :done
     raise Refused, "recursive call of #{name}" if state[name] == :open
     state[name] = :open
+    expand_cxa_vec_ctor(mod.defs[name]) if mod.defs[name].is_a?(Array)   # before its callees are taken
     collect_calls(mod.defs[name], []).select { |c| mod.defs.key?(c) }.uniq.each { |c| visit.call(c) }
     state[name] = :done
     order << name

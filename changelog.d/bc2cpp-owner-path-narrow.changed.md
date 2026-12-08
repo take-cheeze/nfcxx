@@ -1,0 +1,1 @@
+bc2cpp: an owner path (owner-call lists and direct rows) and a FRAME_FREE row hold their constant-path segments as 16-bit presym ids with the count and flags packed into one byte, halving those read-only tables when every presym id fits 16 bits (OWNER_PATH_NARROW; `BC2CPP_OWNER_PATH_NARROW=0` keeps `mrb_sym` segments).

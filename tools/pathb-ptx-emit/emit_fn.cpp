@@ -800,6 +800,65 @@ void Fn::compile() {
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
+  if (g_device_checks && g_check_merge) merge_check_traps();
+}
+
+void Fn::merge_check_traps() {
+  // the opcodes (the text before the first '.') of instructions that write no memory and do not change control flow
+  static const std::unordered_set<std::string> pure = {
+      "ld",    "ldu",   "mov",   "cvt",   "cvta",  "setp",  "set",   "selp",  "slct",  "add",  "sub",  "mul",
+      "mad",   "fma",   "div",   "rem",   "abs",   "neg",   "min",   "max",   "and",   "or",   "xor",  "not",
+      "cnot",  "shl",   "shr",   "bfe",   "bfi",   "prmt",  "popc",  "clz",   "brev",  "bfind", "lop3", "shf",
+      "sad",   "mul24", "mad24", "dp4a",  "dp2a",  "rcp",   "sqrt",  "rsqrt", "sin",   "cos",  "lg2",  "ex2",
+      "tanh",  "copysign", "testp", "fns", "mov", "isspacep"};
+  std::vector<std::string> out;
+  out.reserve(lines.size());
+  std::string cond;    // the run's condition: empty when no check is pending
+  std::string indent;  // the indentation of the run's first trap
+  auto flush = [&]() {
+    if (cond.empty()) return;
+    out.push_back(indent + "@" + cond + " trap;");
+    cond.clear();
+  };
+  for (const std::string &l : lines) {
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l.compare(i, 2, "//") == 0) {
+      out.push_back(l);
+      continue;
+    }
+    // a check's trap: @%pN trap;
+    if (l[i] == '@' && l.compare(i + 1, 2, "%p") == 0) {
+      const size_t sp_ = l.find(' ', i);
+      if (sp_ != std::string::npos && l.compare(sp_, std::string::npos, " trap;") == 0) {
+        const std::string p = l.substr(i + 1, sp_ - i - 1);
+        if (cond.empty()) {
+          cond = p;
+          indent = l.substr(0, i);
+        } else {
+          const std::string c = fresh("p");
+          out.push_back(indent + "or.pred " + c + ", " + cond + ", " + p + ";");
+          cond = c;
+        }
+        continue;
+      }
+    }
+    // the opcode, after a guard (@P or @!P)
+    size_t o = i;
+    if (l[o] == '@') {
+      o = l.find(' ', o);
+      o = o == std::string::npos ? o : l.find_first_not_of(" \t", o);
+    }
+    bool keeps = false;
+    if (o != std::string::npos) {
+      const size_t e = l.find_first_of(". \t;", o);
+      const std::string op = l.substr(o, e == std::string::npos ? std::string::npos : e - o);
+      keeps = pure.count(op) > 0 && l.find_first_of("{}", o) == std::string::npos && op.back() != ':';
+    }
+    if (!keeps) flush();
+    out.push_back(l);
+  }
+  flush();
+  lines = std::move(out);
 }
 
 void Fn::drop_frame_null_checks() {

@@ -4,9 +4,10 @@
 # compile takes longer than lowering, emitting and assembling a test program together, and the native tests link it
 # hundreds of times with a handful of flag sets.
 #
-# The key is a digest of the compiler (its path and `--version`), the flags, the source's path and the contents of every
-# .c, .h and .inc file of the runtime directory and every header of the flags' -I directories (Onigmo), so an edit to any of
-# them compiles afresh. Objects go to build/mrbbc/rt-cache (MRBBC_RT_CACHE overrides). Parallel builds of one key wait on a
+# The key is a digest of the compiler (its path and `--version`), the flags, the source's path and the contents of the source,
+# of the files it #includes with quotes (transitively) and of every header of the flags' -I directories (Onigmo), so an edit
+# to any of them compiles afresh. With -DMRBBC_SEPARATE_GEMS=1 (runtime_objects) mrbrt.c does not include its gem parts
+# (mrbrt_gem_*.c, each the builtins of one mrbgem): each is an object of its own, and an edit to one compiles only that one. Objects go to build/mrbbc/rt-cache (MRBBC_RT_CACHE overrides). Parallel builds of one key wait on a
 # lock file and compile it once; the object is written to a temporary name and renamed, so a reader never sees a partial one.
 require 'digest'
 require 'fileutils'
@@ -23,6 +24,43 @@ module MrbbcRuntimeCache
     ENV.fetch('MRBBC_RT_CACHE', File.join(ROOT, 'build/mrbbc/rt-cache'))
   end
 
+  # The gem parts of the runtime (mrbrt_gem_*.c), by the mrbgem whose builtins each has (docs/notes/mrbbc-pathb.md, "mrbgem
+  # layers"). The rest of the runtime has weak stand-ins for their functions, so a build may leave one out.
+  GEM_PARTS = {
+    'mruby-complex' => 'mrbrt_gem_complex.c', 'mruby-enum-lazy' => 'mrbrt_gem_enum_lazy.c',
+    'mruby-random' => 'mrbrt_gem_random.c', 'mruby-time' => 'mrbrt_gem_time.c'
+  }.freeze
+  SEPARATE = '-DMRBBC_SEPARATE_GEMS=1'
+
+  # The objects of mrbrt.c and its gem parts compiled apart (-DMRBBC_SEPARATE_GEMS=1 is added to flags), without the parts
+  # of the gems in removed (full names, as removed_gems gives them).
+  def self.runtime_objects(cc, flags, removed: [])
+    flags = [*flags, SEPARATE]
+    parts = GEM_PARTS.reject { |gem, _| removed.include?(gem) }.values
+    ['mrbrt.c', *parts].map { |source| object(cc, source, flags) }
+  end
+
+  # The gems a build of mrbbc_lower (lower) with args leaves out: the "-name" lines of its --list-gems.
+  def self.removed_gems(lower, args)
+    out, err, status = Open3.capture3(lower, *args, '--list-gems')
+    raise Error, "#{lower} --list-gems: #{err}" unless status.success?
+
+    out.lines.map(&:chomp).select { |line| line.start_with?('-') }.map { |line| line[1..] }
+  end
+
+  # The files source #includes with quotes, and theirs (the gem parts not when they are separate), with source.
+  def self.includes(source, separate, seen = [])
+    return seen if seen.include?(source) || !File.file?(source)
+
+    seen << source
+    File.read(source).scan(/^\s*#\s*include\s+"([^"]+)"/).flatten.each do |name|
+      next if separate && name.start_with?('mrbrt_gem_')
+
+      includes(File.expand_path(name, File.dirname(source)), separate, seen)
+    end
+    seen
+  end
+
   def self.compiler_id(cc)
     @compiler_ids ||= {}
     @compiler_ids[cc] ||= begin
@@ -37,7 +75,7 @@ module MrbbcRuntimeCache
   # Raises Error with the compiler's output when the compile fails.
   def self.object(cc, source, flags)
     source = File.expand_path(source, RUNTIME)
-    deps = Dir[File.join(RUNTIME, '*.{c,h,inc}')].sort
+    deps = includes(source, flags.include?(SEPARATE))
     deps += flags.grep(/\A-I./).flat_map { |flag| Dir[File.join(flag[2..], '*.h')].sort }
     digest = Digest::SHA256.new
     [cc, compiler_id(cc), source, *flags].each { |part| digest << part << "\0" }

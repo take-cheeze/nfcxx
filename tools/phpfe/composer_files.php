@@ -5,8 +5,10 @@
 //   E  the entry when the build names none: the first "bin" of DIR/composer.json (absent when it has none)
 //   R  compiled in, and a file the front end refuses fails the build: every *.php of the project outside its vendor
 //      directory, vendor/autoload.php and vendor/composer/*.php (the autoloader Composer generated, which the program
-//      runs as php runs it), and the files under the autoload paths (psr-4, psr-0, classmap, files) of every package
-//      vendor/composer/installed.json lists, less its exclude-from-classmap
+//      runs as php runs it), and the "files" of every package vendor/composer/installed.json lists
+//   P  the same, except that a file php cannot parse is skipped (a newer PHP's syntax, which a package includes only
+//      under a PHP_VERSION_ID test, as symfony/polyfill-uuid does bootstrap85.php): the files under the packages'
+//      autoload paths (psr-4, psr-0, classmap), less their exclude-from-classmap
 //   O  compiled in when the front end takes it, else skipped: the other *.php files of those packages (what their
 //      autoloaded code includes by path), except the ones under a directory of tests, fixtures, docs or examples
 // Status 1, with a message, when the project has no composer.json, or no vendor/autoload.php (composer install first).
@@ -31,11 +33,12 @@ if ($vendor === false || !is_file("$vendor/autoload.php")) {
     exit(1);
 }
 
-$out = [];   // real path => kind (R wins over O)
+$out = [];   // real path => kind (R wins over P, P over O)
 function add(array &$out, string $path, string $kind): void {
+    static $rank = ['O' => 0, 'P' => 1, 'R' => 2];
     $real = realpath($path);
     if ($real === false || !is_file($real)) return;
-    if (!isset($out[$real]) || $kind === 'R') $out[$real] = $kind;
+    if (!isset($out[$real]) || $rank[$kind] > $rank[$out[$real]]) $out[$real] = $kind;
 }
 // The *.php files under $dir (or $dir itself when it is a file), sorted; $skip_dir(real path of a directory) prunes.
 function php_files(string $dir, ?callable $skip_dir = null): array {
@@ -108,7 +111,7 @@ foreach ($installed as $pkg) {
         foreach (php_files(rtrim("$base/$d", '/')) as $f) {
             $real = realpath($f);
             if ($excl !== null && $real !== false && preg_match($excl, $real)) continue;
-            add($out, $f, 'R');
+            add($out, $f, 'P');
         }
     }
     foreach ($al['files'] ?? [] as $f) add($out, "$base/$f", 'R');

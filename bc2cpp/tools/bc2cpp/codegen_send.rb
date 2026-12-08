@@ -2226,7 +2226,7 @@ class CodeGen
     out << vm_cache_bind('bc2cpp_owner_class_bind', state, 'OWNER_CLASS_CACHE')
     unless entries.empty?
       out << <<~CPP
-        [[gnu::noinline]] static struct RClass* bc2cpp_owner_class_lookup(mrb_state* M, #{owner_path_elem}* path, int n) {
+        [[gnu::noinline]] static struct RClass* bc2cpp_owner_class_lookup(mrb_state* M, #{owner_path_elem}* path, int n) {#{path_sym16_bound}
           bc2cpp_owner_class_bind(M);
           mrb_value v = mrb_obj_value(M->object_class);
           for (int i = 0; i < n; ++i) {
@@ -2296,7 +2296,11 @@ class CodeGen
   # SYM_TABLES (SymbolCache.sym_tables?): an owner's path is symbols, spelled MRB_PRESYM_CE("Seg") so the names stay
   # in the text StaticDispatchRegistrations#guarded_owner_calls reads; otherwise strings, interned on lookup.
   def owner_path_elem
-    SymbolCache.sym_tables? ? 'const mrb_sym' : 'const char* const'
+    SymbolCache.sym_tables? ? "const #{SymbolCache.path_sym_type}" : 'const char* const'
+  end
+
+  def path_sym16_bound
+    SymbolCache.path_sym_type == 'uint16_t' ? "\n  #{SymbolCache::PATH_SYM16_BOUND}" : ''
   end
 
   def owner_path_decl(name, path)
