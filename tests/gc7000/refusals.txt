@@ -1,0 +1,20 @@
+# tests/gc7000/run.sh: text the assembler must refuse, then " ==> " and a part of the message it must give.
+frob t1.xyzw, void, void, t1.xxxx ==> unknown instruction 'frob'
+mov.gt t1.xyzw, void, void, t1.xxxx ==> mov has no condition
+mov.s32.ls2 t1.xyzw, void, void, t1.xxxx ==> mov has no left shift
+mov.bogus t1.xyzw, void, void, t1.xxxx ==> unknown modifier .bogus
+mov t1.xyzw, t2.xxxx, void, t1.xxxx ==> mov has no source 0
+mov t1.xyzw, void, void, t1.xyz ==> bad swizzle
+mov t1.xyzw, void, void, t1.xyzw extra ==> trailing text
+mov t1.xywz, void, void, t1.xxxx ==> bad write mask
+mov t128.xyzw, void, void, t1.xxxx ==> the destination register does not fit
+mov t1.xyzw, void, void, t512.xxxx ==> SRC2_REG does not fit
+mov t1.xyzw, void, void, #0x100000:f20 ==> bad immediate
+mov t1.xyzw, void, void, #0x1:f32 ==> bad immediate
+mov t1.xyzw, void, void, -|t1.xxxx ==> unclosed |
+texld t1.xyzw, tex32.xyzw, t1.xyzw, void, void ==> TEX_ID does not fit
+texld t1.xyzw, t1.xyzw, void, void ==> bad texture operand
+branch void, void, void, void ==> expected ','
+branch void, void, void, void, @32768 ==> TARGET does not fit
+store t1.xyzw, t1.xxxx, u0.yyyy, t2.xyzw ==> store has no destination
+add t1.xyzw, t1.xxxx, void, t2.xxxx {TEX_ID=1} ==> add has no field TEX_ID

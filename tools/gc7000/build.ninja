@@ -1,0 +1,29 @@
+# Builds build/gc7000, the GC7000 instruction set tool (docs/notes/gc7000.md). Run: ninja -C tools/gc7000.
+# CXX and CXXFLAGS come from the environment, as tools/pathb-spirv-emit/build.ninja has them.
+ninja_required_version = 1.7
+root = ../..
+
+rule cxx
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++17 -O2 -Wall -Wextra} -MMD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+  description = CXX $out
+
+rule link
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++17 -O2 -Wall -Wextra} -o $out.tmp $in && mv -f $out.tmp $out
+  description = LINK $out
+
+build $root/build/gc7000.o/isa.o: cxx isa.cpp
+build $root/build/gc7000.o/glsl.o: cxx glsl.cpp
+build $root/build/gc7000.o/spirv.o: cxx spirv.cpp
+build $root/build/gc7000.o/shader.o: cxx shader.cpp
+build $root/build/gc7000.o/interp.o: cxx interp.cpp
+build $root/build/gc7000.o/sim.o: cxx sim.cpp
+build $root/build/gc7000.o/pipeline.o: cxx pipeline.cpp
+build $root/build/gc7000.o/codegen.o: cxx codegen.cpp
+build $root/build/gc7000.o/check.o: cxx check.cpp
+build $root/build/gc7000.o/main.o: cxx main.cpp
+
+build $root/build/gc7000: link $root/build/gc7000.o/isa.o $root/build/gc7000.o/glsl.o $root/build/gc7000.o/spirv.o $root/build/gc7000.o/shader.o $root/build/gc7000.o/interp.o $root/build/gc7000.o/sim.o $root/build/gc7000.o/pipeline.o $root/build/gc7000.o/codegen.o $root/build/gc7000.o/check.o $root/build/gc7000.o/main.o
+
+default $root/build/gc7000

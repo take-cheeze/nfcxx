@@ -58,6 +58,8 @@ tests/angelscript/run.sh  # nfcasbind (lib/asbind): AngelScript registrations ge
 scripts/setup-libclang-edg.sh # libclang's C API on the EDG front end: cpfe that lists declarations (docs/notes/libclang-edg.md)
 scripts/build-libclang-edg.rb # build/libclang-edg/libclang-edg.so, a libclang-compatible shared library
 tests/libclang-edg/run.sh # the library against the system libclang, through the C API and clang.cindex
+ninja -C tools/gc7000         # build/gc7000: Vivante GC7000 shaders for yakogl: dis/asm, compile (GLSL via glslang), check (docs/notes/gc7000.md)
+tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_TREE=dir adds yakogl's tables and the compiler check
 ./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
 ```
