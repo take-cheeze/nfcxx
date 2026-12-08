@@ -8285,13 +8285,30 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %5 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %1))\n"
        << "  (let %6 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_home\" %1))\n"
        << "  (let %7 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_disp\" %1))\n";
-    for (std::size_t b = 0; b < sh.blocks.size(); ++b) {
-      const std::string hit = "%" + std::to_string(8 + b);
-      bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
-      bc << "  (if " << hit << " (then";
-      if (sh.heap_blocks.count(static_cast<int>(b)) != 0) bc << " (eval (call void &\"mrbbc_blk_enter\" %1))";
-      bc << " (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7))))\n";
-    }
+    // the branches split the block numbers in halves, as mrbbc_user_call's: a yield costs log2 of the blocks' count of tests
+    // (each iteration of a runtime iterator comes here), and the call returns
+    int temp = 8;
+    std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
+      if (hi - lo <= 4) {
+        for (std::size_t b = lo; b < hi; ++b) {
+          const std::string hit = "%" + std::to_string(temp++);
+          bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
+          bc << "  (if " << hit << " (then";
+          if (sh.heap_blocks.count(static_cast<int>(b)) != 0) bc << " (eval (call void &\"mrbbc_blk_enter\" %1))";
+          bc << " (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7)) (return)))\n";
+        }
+        return;
+      }
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const std::string below = "%" + std::to_string(temp++);
+      bc << "  (let " << below << " bool (lt.s long %4 (const long " << mid << ")))\n";
+      bc << "  (if " << below << " (then\n";
+      split(lo, mid);
+      bc << "  ) (else\n";
+      split(mid, hi);
+      bc << "  ))\n";
+    };
+    if (!sh.blocks.empty()) split(0, sh.blocks.size());
     bc << "  (return))\n";
     sh.functions += bc.str();
   }
