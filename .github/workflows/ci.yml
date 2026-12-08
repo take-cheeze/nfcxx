@@ -683,19 +683,16 @@ jobs:
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
-          - name: C++11 and C++14 probes (Path B) and the EH shim (gcc, qbe and Path B)
+          - name: C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
             run: |
               FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
+              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
             run: NFCXX_PATHB_TIMEOUT=900 SAFEPTR_SWEEP=1 tests/safeptr/run.sh
-          # Explicit --backend=pathb: the SSA emitter's __asan_load/store checks (docs/notes/asan.md, "Path B"). The default
-          # backend with -fsanitize=address is Path B too (and --backend=gcc with it is refused).
-          - name: AddressSanitizer on Path B (heap checks; tests/asan/pathb-pending.txt lists the later milestones)
-            run: ASAN_BACKEND=pathb tests/asan/run.sh
           - name: SYCL on WebGPU and Vulkan (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan)
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
@@ -875,16 +872,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: reader, runtime and lowering (value 8)
+          - name: reader, runtime, lowering, GC stress and C (value 8)
             run: |
               tests/mrbbc/reader/run.sh
               tests/mrbbc/runtime/run.sh
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
               bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: lowering under GC stress (value 8)
-            run: MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
           - name: runtime and lowering (value 4)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
@@ -895,27 +892,14 @@ jobs:
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F): armhf under qemu-arm, and
-          # the runtime compiled for bare-metal Cortex-M with newlib.
-          - name: fibers on 32-bit Arm (qemu)
-            run: |
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
-                gcc-arm-none-eabi libnewlib-arm-none-eabi
-              tests/mrbbc/runtime/fiber_arm.sh
-          # The C backend (scripts/pathb-c-emit.rb): the lowering suite emitted as C and built by the host's cc (value 8).
-          - name: lowering through C (value 8)
-            run: MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
-          # The C backend for 32-bit Arm (mrbbc_lower --pointer=4): the whole suite for armhf Linux in Thumb-2 under qemu-arm,
-          # and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm's mps2-an386 with semihosting:
-          # the fiber, GC, string, array and hash programs, in the Wio's 512 KiB flash and 192 KiB SRAM; and the Arduino
-          # binding with the run status (a blink sketch on stubs of the core, its loop() going on past uncaught errors, and
-          # a Serial sketch whose loop() goes on past exit and exit!).
-          - name: lowering through C on 32-bit Arm (qemu)
+          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
+          # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
+          - name: "32-bit Arm (qemu): fibers and lowering through C"
             run: |
               sudo apt-get update -qq
               sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
                 qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
+              tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
               MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
