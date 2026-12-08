@@ -1057,6 +1057,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_embedded_vars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_mruby41_runtime.rb
           bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_patterns_mm.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb

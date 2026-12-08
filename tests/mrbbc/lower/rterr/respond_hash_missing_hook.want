@@ -1,1 +1,0 @@
-respond_to? with respond_to_missing? is not lowered yet (NotImplementedError)

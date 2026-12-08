@@ -6505,6 +6505,10 @@ module MrbcRb
       clauses.each_with_index { |c, i| c << keywords[i + 1].start_line }
       head = temp
       value_into(subject, head)
+      # The fork's and mruby 4.1.0's peephole folds the first clause's `MOVE t head` into the subject's `MOVE head local`
+      # (`MOVE t local`), so head is never written and every later clause reads a stale register (a variable subject with
+      # two array, find or hash patterns). With mruby41 the subject's write stays: the next instruction starts no peephole.
+      @labels << @code.size if MrbcRb.options[:mruby41]
       @sp = head + 1
       @nregs = [@nregs, @sp].max
       end_jumps = []
