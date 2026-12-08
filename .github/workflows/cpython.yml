@@ -1,9 +1,9 @@
 name: cpython
 
-# The CPython front end (tools/cpython, docs/notes/cpython-pathb.md): CPython 3.13 .pyc files lowered to Path B IR,
-# emitted through scripts/pathb-qbe-emit.rb and QBE, linked with tests/cpython/runtime (with its numpy subset), and
-# compared with python3's output (tests/cpython/lower/run.sh). It needs QBE, the mruby tool that runs the emitter,
-# CPython 3.13 and numpy (the reference for the np_* programs), not EDG.
+# The CPython front end (tools/cpython, docs/notes/cpython-pathb.md): tools/cpython/pycc compiles each program and the
+# Python modules it imports (numpy's and the standard library's) through Path B IR, scripts/pathb-qbe-emit.rb and QBE,
+# links them with tests/cpython/runtime and libpython, and tests/cpython/lower/run.sh compares the output with python3's.
+# It needs QBE, the mruby tool that runs the emitter, CPython 3.13 (with libpython) and numpy, not EDG.
 on:
   pull_request:
     paths:
@@ -45,6 +45,13 @@ jobs:
         run: |
           scripts/setup-qbe.sh
           scripts/setup-mruby.sh
+
+      - name: Compiled modules from earlier runs
+        uses: actions/cache@v6
+        with:
+          path: build/pycc
+          key: pycc-${{ hashFiles('tools/cpython/**', 'tests/cpython/runtime/**', 'scripts/pathb-qbe-emit.rb') }}
+          restore-keys: pycc-
 
       - name: Python programs against python3 and numpy
         run: PYTHON=python3 tests/cpython/lower/run.sh

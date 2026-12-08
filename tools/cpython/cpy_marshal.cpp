@@ -70,8 +70,24 @@ class Reader {
         break;
       }
       case 'c': o->kind = Obj::Kind::Code; o->code = code_object(depth + 1); break;
-      case '[': case '{': case '<': case '>': case ':':
-        refuse(std::string("marshal ") + type + " object (list, dict, set or slice) in the pyc is not decoded");
+      case '[': case '<': case '>': {   // list, set, frozenset: their items are read and kept
+        std::int32_t n = long32();
+        for (std::int32_t k = 0; k < n; ++k) o->items.push_back(object(depth + 1));
+        o->other = type;
+        break;
+      }
+      case '{':   // dict: key, value pairs up to a NULL
+        while (b_.at(pos_) != '0') {
+          o->items.push_back(object(depth + 1));
+          o->items.push_back(object(depth + 1));
+        }
+        ++pos_;
+        o->other = type;
+        break;
+      case ':':   // slice (marshal version 5)
+        for (int k = 0; k < 3; ++k) o->items.push_back(object(depth + 1));
+        o->other = type;
+        break;
       default:
         throw std::runtime_error(std::string("pyc: unknown marshal type code '") + type + "'");
     }
