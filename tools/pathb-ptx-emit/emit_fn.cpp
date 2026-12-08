@@ -1012,6 +1012,10 @@ std::string Fn::text() const {
   for (size_t i = 0; i < decls.size(); i++)
     out.push_back("  " + decls[i] + (i + 1 < decls.size() ? "," : ""));
   out.push_back(")");
+  if (kernel && maxntid_ > 0) {
+    out.push_back(".maxntid " + std::to_string(maxntid_));  // one number, as nvcc writes it: the block's thread count
+    if (minctas_ > 0) out.push_back(".minnctapersm " + std::to_string(minctas_));
+  }
   out.push_back("{");
   auto count_of = [&](const char *c) { return count.at(c); };
   if (count_of("p") > 0) out.push_back("  .reg .pred %p<" + std::to_string(count_of("p")) + ">;");
@@ -1477,6 +1481,16 @@ void Fn::stmt(const Node &s) {
     if (callee.kind == Node::Sym && callee.text == "__nfcxx_unroll") {
       // the marker of a #pragma unroll (the rewrite): the statement after it is the loop it is for
       unroll_next_ = g_unroll_loops;
+    } else if (callee.kind == Node::Sym && callee.text == "__nfcxx_launch_bounds") {
+      // the kernel's __launch_bounds__ (strip_launch_bounds in tools/cuda-rewrite): two constants, for the entry's header
+      // (text()); nothing is emitted. In a .func (a kernel body called, not inlined) the hint is dropped, as it is when
+      // the arguments are not constants.
+      const Node &c = at(s, 1);
+      long long nt = 0, mb = 0;
+      if (kernel && c.items.size() == 5 && known_int(at(c, 3), nt) && known_int(at(c, 4), mb) && nt > 0 && mb >= 0) {
+        maxntid_ = nt;
+        minctas_ = mb;
+      }
     } else {
       call_site(at(s, 1), "", nullptr);
     }
