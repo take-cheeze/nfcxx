@@ -66,8 +66,8 @@ module UopGen
 
     module Lower
       DEFAULTS = { "stem" => true, "stem_bias" => true, "stem_c0" => 32, "fuse_res" => true, "fuse_min_hw" => 28 * 28,
-                   "res_kmax" => 127, "res_snap_tol" => 0.01, "offsets" => true, "mvm_bias" => true, "mvm_bias_err" => 1.0,
-                   "mvm_bias_real" => true, "f16_branch" => false }.freeze
+                   "res_kmax" => 127, "res_snap_tol" => 0.01, "offsets" => true, "fold_max" => 2048.0, "mvm_bias" => true,
+                   "mvm_bias_err" => 1.0, "mvm_bias_real" => true, "f16_branch" => false }.freeze
 
       module_function
 
@@ -86,7 +86,7 @@ module UopGen
         ir = build(g)
         stem(ir) if truthy(o["stem"])
         fuse_residual(ir, o["fuse_min_hw"], o["res_kmax"], o["res_snap_tol"]) if truthy(o["fuse_res"])
-        offsets(ir) if truthy(o["offsets"])
+        offsets(ir, o["fold_max"].to_f) if truthy(o["offsets"])
         stem_bias(ir, o["stem_c0"], o["mvm_bias_err"]) if truthy(o["stem"]) && truthy(o["stem_bias"])
         mvm_bias(ir, o["mvm_bias_err"], truthy(o["mvm_bias_real"])) if truthy(o["mvm_bias"])
         f16_branches(ir) if truthy(o["f16_branch"])
@@ -587,7 +587,10 @@ module UopGen
         end
         can_consume = lambda do |op, name, elig|
           case op.kind
-          when "conv" then !op.a["stem"] && (is_1x1(op) || fold(op) <= fold_max)
+          # a relu add has no other way to store its output: take the fold whatever its size
+          when "conv"
+            !op.a["stem"] && (is_1x1(op) || fold(op) <= fold_max ||
+                              (ir.producer(name).kind == "add" && truthy(ir.producer(name).a["relu"])))
           when "convres", "convT" then true
           when "add"
             bc = branch_conv(ir, op)

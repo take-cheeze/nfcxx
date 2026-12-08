@@ -86,6 +86,22 @@ g2 = M::Graph.new(nodes.map { |n| n.name == "c" ? conv.call("c", "b", 64, 64, 1,
 ir2 = M::Lower.lower(g2, { "fuse_min_hw" => 64 })
 check(ir2.ops.map(&:kind).include?("add") && ir2.notes.any? { |s| s.start_with?("o: not fused, m is not 1/K") }, "res_snap_tol")
 
+# basic block (3x3 branch conv, unfused relu add) read by a 3x3 conv whose offset fold is far above fold_max: a relu
+# add has to be offset-stored, so the reader takes the fold (real ResNet-18's l4_1a: 29973)
+g4 = M::Graph.new([
+                    M::GNode.new("input", "x", [], [64, 8, 8], "int8", {}),
+                    conv.call("a", "x", 64, 64, 3, 1, 1, [64, 8, 8], true, 0.003, 1.0, "uint8"),
+                    conv.call("b", "a", 64, 64, 3, 1, 1, [64, 8, 8], false, 0.002, 0.5, "int8"),
+                    conv.call("i", "x", 64, 64, 1, 1, 0, [64, 8, 8], true, 0.004, 0.0, "uint8"),
+                    M::GNode.new("add", "o", %w[b i], [64, 8, 8], "uint8", { "relu" => true }),
+                    conv.call("d", "o", 64, 64, 3, 1, 1, [64, 8, 8], false, 1.0, 0.0, "int8")
+                  ], ["d"])
+ir4 = M::Lower.lower(g4)
+check(ir4.t["o"].off && ir4.producer("d").a["pad_val"] == -128 &&
+      ir4.notes.any? { |s| s.start_with?("d: offset fold up to") }, "relu add offset-stored whatever its reader's fold")
+ir5 = M::Lower.lower(g4, { "fold_max" => 1.0 }) # b's fold (~100) over it: a (a conv output) is not offset-stored
+check(ir4.t["a"].off && !ir5.t["a"].off && ir5.t["o"].off, "fold_max option")
+
 # halve: a relu output read by a QMul cannot be offset-stored; it is stored at half scale, the reader rescaled
 # post: a per-channel multiplier after a LUT is the chain's last step
 lut = M::LUT.new(M::ND.new("float32", [64], (0...16).map { |i| i - 8.0 } + Array.new(16, 0.5) + Array.new(16, 1.0) + Array.new(16, 0.0)))

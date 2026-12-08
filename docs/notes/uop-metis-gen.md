@@ -50,7 +50,9 @@ offsets, `rint` half to even, float18 by the uint32 bit trick) and Python's `rep
 same guard; 4 of them re-checked with both defaults on). That covers
 ResNet-18/34/50, ResNeXt-50, MobileNetV2, MobileNetV3-S-like, YOLOv8-like, UNet, SegNet, TinyDet, TinyNet, AttnNet,
 RsNet and the three real-weight (torchvision, post-training quantized) models: ResNet-50, MobileNetV2 and
-MobileNetV3-Small. Generation takes 0.9 to 58 s (ResNeXt-50) on CRuby 3.3 without YJIT.
+MobileNetV3-Small. Generation takes 0.9 to 58 s (ResNeXt-50) on CRuby 3.3 without YJIT. Real ResNet-18 and
+ResNet-34 were added later the same day, both identical, with the relu-add fold rule below on both sides (18 models).
+Real ResNeXt-50 was generated without the Python oracle (skipped to save time; its card output is bit-exact).
 
 On the card, Ruby-generated programs are bit-exact with `exec_tg` run on the Ruby IR (`metis_rb.py`):
 
@@ -63,7 +65,7 @@ On the card, Ruby-generated programs are bit-exact with `exec_tg` run on the Rub
 | MobileNetV2 (torchvision) | Python | 2049 | 1711 | 77.2% (float 79.6%) |
 | MobileNetV2 (torchvision) | real channels | **1952** | **1836** | 77.4% |
 
-With every default on (real-channel guard, `post`, `halve`), the three torchvision models end to end through Ruby
+With every default on (real-channel guard, `post`, `halve`), the torchvision models end to end through Ruby
 (`metis_gen.rb --fallbacks`, then `metis_rb.py`), all bit-exact on 496 Imagenette images:
 
 | model | us/image (1 core) | images/s (4 cores) | card top-1 | float top-1 | Python-generated before |
@@ -71,7 +73,12 @@ With every default on (real-channel guard, `post`, `halve`), the three torchvisi
 | ResNet-50 (B28 = 2 fallback: B28 = 4 overflows L1) | 1901 | 1744 | 84.7% | 85.3% | 1986 us, 1616 images/s, 83.9% |
 | MobileNetV2 | 1952 | 1839 | 76.8% | 79.6% | 2049 us, 1711 images/s, 77.2% |
 | MobileNetV3-Small | 1347 | 2270 | 75.6% | 77.6% | 1346 us, 2269 images/s, 76.2% |
+| ResNet-18 | 872 | 3846 | 78.2% | 78.8% | (first real-weight run) |
+| ResNet-34 | 1324 | 2411 | 81.5% | 81.7% | (first real-weight run) |
+| ResNeXt-50 32x4d (B28 = 1, segments <= 4: the L1 fallbacks) | 2766 | 1151 | 87.3% | 88.1% | (first real-weight run) |
 
+ResNet-18/34 and ResNeXt-50 use `real_resnet50.py` with `ARCH=` (it now handles basic blocks: the m = 1/K weight scale
+only for a 1x1 branch conv, and the maxpool output on stage 1's shared scale when block l1_0 has no downsample).
 Top-1 differences of 0.6% are 3 images. MobileNetV3 is bound by IMC weight loads, so the extra MVM bias rows do not
 make it faster.
 
@@ -87,6 +94,12 @@ rewrite (stem border, offsets, fused residual with K = 4, the `res_snap_tol` ref
   `--lower=mvm_bias_real=0` gives the old behaviour (the table above compares the two).
 - A 1x1 conv reading the 64-channel graph input directly keeps its DPU bias add. The bias row needs a 2-block copy of
   its input, and the emitter never made one for the input. Found by `test_metis_gen.rb`; none of the models hit it.
+- A relu add is always offset-stored, whatever its readers' offset fold. A conv reading an offset tensor folds
+  `128 * m * sum(w)` into its float18 bias; a 3x3 conv whose fold is over `fold_max` (2048, now a `--lower` option)
+  used to refuse the offset input. A relu add has no other way to store its output (the emitter has no add with
+  relu), so basic-block ResNets failed with "an add with relu whose output cannot be offset-stored". Real ResNet-18's
+  l4_1a folds up to 29973; its lowered IR scores 78.4% top-1 against the graph's 79.2% (the fold is one of the
+  differences), and the card 78.2% (table above).
 
 Two rewrites came from mtg while the port was under way (ported 2026-12-08):
 - `post`: a per-channel multiplier after the activation, for per-channel output scales behind one shared LUT
