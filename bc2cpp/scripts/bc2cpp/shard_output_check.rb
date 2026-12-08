@@ -607,6 +607,32 @@ suite.check('IMPLICIT_STATE: one forwarder per converted function (helper, A_imp
             implicit.scan(/^#define (BC2CPP_IMPLICIT_FWD_\w+)/).uniq.size == 3 &&
               implicit.index('decltype(auto) helper(mrb_state* bc2cpp_m, mrb_value bc2cpp_a0, int bc2cpp_a1)') <
                 implicit.index('} // namespace chk'))
+# SHARED_ENTRY on a synthetic text: a block-taking wrapper of a converted body takes the state-free entry, and one of
+# a body kept with its state (address taken by a table) the entry that passes the state.
+SHARED_ENTRY_TEXT = <<~'CPP'
+  mrb_value SeA_impl(mrb_state* M, mrb_value self, mrb_value x, mrb_value bc2cpp_blk) { return x; }
+  mrb_value SeK_impl(mrb_state* M, mrb_value self) { return self; }
+  typedef mrb_value (*se_fn)(mrb_state*, mrb_value);
+  static se_fn se_table[] = { SeK_impl };
+  mrb_value SeB_impl(mrb_state* M, mrb_value self) { return SeA_impl(M, self, SeK_impl(M, self), self); }
+  static mrb_value SeA(mrb_state* M, mrb_value self) {
+    mrb_value x;
+    mrb_value bc2cpp_blk = mrb_nil_value();
+    mrb_get_args(M, "o&", &x, &bc2cpp_blk);
+    return bc2cpp_cfunc_result({M, M->gc.arena_idx, SeA_impl(M, self, x, bc2cpp_blk)});
+  }
+  static mrb_value SeK(mrb_state* M, mrb_value self) {
+    return bc2cpp_cfunc_result({M, M->gc.arena_idx, SeK_impl(M, self)});
+  }
+  static mrb_value SeB(mrb_state* M, mrb_value self) {
+    return bc2cpp_cfunc_result({M, M->gc.arena_idx, SeB_impl(M, self)});
+  }
+CPP
+shared = ImplicitState.rewrite([SHARED_ENTRY_TEXT]).first
+suite.check('SHARED_ENTRY: a block wrapper takes the state-free entry, a kept body the one passing the state, a sole caller none',
+            shared.include?('return bc2cpp_shared_entry_o1b(M, self, &SeA_impl);') &&
+              shared.include?('return bc2cpp_shared_entry_m0(M, self, &SeK_impl);') &&
+              shared.include?('SeB_impl(M, self)});'))
 if Bc2cppCxx.executable?(Bc2cppCxx.compiler.first)
   Dir.mktmpdir('bc2cpp-implicit-state') do |dir|
     File.write(File.join(dir, 'chk.cpp'), implicit + <<~'CPP')

@@ -19,16 +19,31 @@ module SharedEntry
     env[ENV_KEY] != '0'
   end
 
-  # The shared entries, printed with the runtime: for an IMPLICIT_STATE build only, whose `X_impl` takes no state.
+  # The shared entry for +n+ `o` arguments, a block when +blk+, and an `X_impl` that takes the state when +state+.
+  def entry_name(n, blk, state)
+    "bc2cpp_shared_entry_#{state ? 'm' : 'o'}#{n}#{blk ? 'b' : ''}"
+  end
+
+  # The shared entries, printed with the runtime: for an IMPLICIT_STATE build only. One the generated code never
+  # names is never emitted (inline).
   def runtime
-    defs = (0..MAX).map do |n|
-      args = (0...n).map { |i| "a#{i}" }
-      fn_type = "mrb_value (*fn)(#{(['mrb_value'] * (n + 1)).join(', ')})"
-      get = n.zero? ? '' : "  mrb_value #{args.join(', ')};\n  mrb_get_args(M, \"#{'o' * n}\", #{args.map { |a| "&#{a}" }.join(', ')});\n"
-      "[[gnu::noinline, maybe_unused]] inline mrb_value bc2cpp_shared_entry_o#{n}(mrb_state* M, mrb_value self, #{fn_type}) {\n" \
-        "#{get}  return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(#{(['self'] + args).join(', ')})});\n}\n"
+    defs = [false, true].flat_map do |state|
+      [false, true].flat_map do |blk|
+        (0..MAX).map do |n|
+          args = (0...n).map { |i| "a#{i}" }
+          args << 'b' if blk
+          params = [*(['mrb_state*'] if state), *(['mrb_value'] * (args.size + 1))]
+          fmt = "#{'o' * n}#{blk ? '&' : ''}"
+          init = blk ? ' = mrb_nil_value()' : ''
+          get = args.empty? ? '' : "  mrb_value #{args.map { |a| a == 'b' ? "b#{init}" : a }.join(', ')};\n" \
+                                   "  mrb_get_args(M, \"#{fmt}\", #{args.map { |a| "&#{a}" }.join(', ')});\n"
+          call = [*('M' if state), 'self', *args].join(', ')
+          "[[gnu::noinline, maybe_unused]] inline mrb_value #{entry_name(n, blk, state)}(mrb_state* M, mrb_value self, " \
+            "mrb_value (*fn)(#{params.join(', ')})) {\n#{get}  return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(#{call})});\n}\n"
+        end
+      end
     end
-    "// SHARED_ENTRY (shared_entry.rb): one registered wrapper body per argument count.\n" \
+    "// SHARED_ENTRY (shared_entry.rb): one registered wrapper body per shape.\n" \
       "#if defined(BC2CPP_IMPLICIT_STATE) && BC2CPP_IMPLICIT_STATE\n#{defs.join}#endif\n"
   end
 
@@ -37,7 +52,8 @@ module SharedEntry
   WRAPPER = /
     ^(?<head>(?:static[ ])?mrb_value[ ](?<entry>#{IDENT})\(mrb_state\*[ ]M,[ ]mrb_value[ ]self\)[ ]\{(?:[ ]BC2CPP_STATE_CHECK\(M\);)?\n)
     (?:
-      (?<decls>(?:[ ][ ]mrb_value[ ]#{IDENT};\n)+)[ ][ ]mrb_get_args\(M,[ ]"(?<fmt>o+)"(?<ptrs>(?:,[ ]&#{IDENT})+)\);\n
+      (?<decls>(?:[ ][ ]mrb_value[ ]#{IDENT};\n)*)(?<blk>[ ][ ]mrb_value[ ]bc2cpp_blk[ ]=[ ]mrb_nil_value\(\);\n)?
+      [ ][ ]mrb_get_args\(M,[ ]"(?<fmt>o*&?)"(?<ptrs>(?:,[ ]&#{IDENT})+)\);\n
     |
       [ ][ ]const[ ]mrb_value\*[ ]bc2cpp_argv[ ]=[ ]bc2cpp_args_o\(M,[ ](?<argc>\d+)\);\n
       (?<reads>(?:[ ][ ]mrb_value[ ]#{IDENT}[ ]=[ ]bc2cpp_argv\[\d+\];\n)+)
@@ -46,12 +62,16 @@ module SharedEntry
     \}\n
   /x
 
-  # The names the wrapper reads, in order, or nil when it does not read them exactly as `X_impl` is called.
+  # [the `o` names the wrapper reads in order, whether it reads the block], or nil when it does not hand them to
+  # `X_impl` exactly as read.
   def read_names(m)
+    blk = false
     names = if m[:fmt]
               decls = m[:decls].scan(/mrb_value (#{IDENT});/o).flatten
               ptrs = m[:ptrs].scan(/&(#{IDENT})/o).flatten
-              return nil unless decls == ptrs && ptrs.size == m[:fmt].size
+              blk = m[:fmt].end_with?('&')
+              return nil unless blk == !m[:blk].nil? && (!blk || ptrs.pop == 'bc2cpp_blk')
+              return nil unless decls == ptrs && ptrs.size == m[:fmt].count('o')
 
               ptrs
             elsif m[:argc]
@@ -62,7 +82,9 @@ module SharedEntry
             else
               []
             end
-    names == m[:args].scan(/(#{IDENT})/o).flatten && names.size <= MAX ? names : nil
+    return nil unless names.size <= MAX && names + (blk ? ['bc2cpp_blk'] : []) == m[:args].scan(/(#{IDENT})/o).flatten
+
+    [names, blk]
   end
 
   # +texts+ as ImplicitState.apply printed them; +before+ the same texts as it read them, +heads+ the converted
@@ -71,18 +93,20 @@ module SharedEntry
     return texts unless on?
 
     calls = Hash.new(0)
-    before.each { |t| t.scan(/(?<![\w$])(#{IDENT})\s*\(/o) { calls[Regexp.last_match(1)] += 1 if names.include?(Regexp.last_match(1)) } }
+    before.each { |t| t.scan(/(?<![\w$])(#{IDENT})\s*\(/o) { calls[Regexp.last_match(1)] += 1 if heads.key?(Regexp.last_match(1)) } }
     texts.map do |text|
       text.gsub(WRAPPER) do
         m = Regexp.last_match
-        args = read_names(m)
+        names_blk = read_names(m)
         impl = m[:impl]
         list = heads[impl]
+        state = !names.include?(impl)
         # Every head of `X_impl` is its own declaration or definition; any other occurrence is a call. Two calls at
-        # least: the wrapper's and another.
-        if args && names.include?(impl) && list && calls[impl] - list.size >= 2 &&
-           list.all? { |h| state_free_values?(h[:params], args.size + 1) }
-          "#{m[:head]}  return bc2cpp_shared_entry_o#{args.size}(M, self, &#{impl});\n}\n"
+        # least: the wrapper's and another. A converted `X_impl` is taken state-free; one kept (an address taken
+        # already, say) with its state, which costs its direct callers nothing more.
+        if names_blk && list && calls[impl] - list.size >= 2 &&
+           list.all? { |h| state_free_values?(h[:params], names_blk[0].size + 1 + (names_blk[1] ? 1 : 0)) }
+          "#{m[:head]}  return #{entry_name(names_blk[0].size, names_blk[1], state)}(M, self, &#{impl});\n}\n"
         else
           m[0]
         end
