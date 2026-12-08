@@ -977,9 +977,9 @@ fn ld32(MEM, p: u32) -> u32 {
 fn st32(MEM, p: u32, v: u32) {
 	let sp = p >> 30;
 	thread if sp == 3 { trap(h, c, w, s, 7); return; }
-	thread if sp == 2 { s[lix(p)] = v; return; }
-	thread if sp == 1 { w[lix(p)] = v; return; }
-	h[hix(p)] = v;
+	thread if sp == 2 { s[std::min(lix(p), STK_WORDS - 1)] = v; return; }
+	thread if sp == 1 { w[std::min(lix(p), WG_ALL - 1)] = v; return; }
+	h[std::min(hix(p), s[15])] = v;
 }
 
 fn ptr_hi(MEM, p: u32) -> u32 {
@@ -1015,12 +1015,12 @@ fn stsub(MEM, p: u32, v: u32, mask: u32, sh: u32) {
 	thread if sp == 3 { trap(h, c, w, s, 7); return; }
 	thread if sp == 2 { let i = std::min(lix(p), STK_WORDS - 1); s[i] = (s[i] & m) | x; return; }
 	thread if sp == 1 {
-		std::atomic_and(&w[lix(p)], m, .Workgroup, 0);
-		std::atomic_or(&w[lix(p)], x, .Workgroup, 0);
+		std::atomic_and(&w[std::min(lix(p), WG_ALL - 1)], m, .Workgroup, 0);
+		std::atomic_or(&w[std::min(lix(p), WG_ALL - 1)], x, .Workgroup, 0);
 		return;
 	}
-	std::atomic_and(&h[hix(p)], m, .Dispatch, 0);
-	std::atomic_or(&h[hix(p)], x, .Dispatch, 0);
+	std::atomic_and(&h[std::min(hix(p), s[15])], m, .Dispatch, 0);
+	std::atomic_or(&h[std::min(hix(p), s[15])], x, .Dispatch, 0);
 }
 fn st8(MEM, p: u32, v: u32) { stsub(h, c, w, s, p, v, 0xff, (p & 3) * 8); }
 fn st16(MEM, p: u32, v: u32) { stsub(h, c, w, s, p, v, 0xffff, (p & 2) * 8); }
@@ -1042,21 +1042,21 @@ B_ATOMIC_NATIVE = { "add" => "atomic_add", "and" => "atomic_and", "or" => "atomi
                     "xchg" => "atomic_exchange", "umax" => "atomic_max", "umin" => "atomic_min" }
 
 def b_atomic_helper(kind)
-  mems = [["w", "lix", ".Workgroup"], ["h", "hix", ".Dispatch"]]
+  mems = [["w", "WIX", ".Workgroup"], ["h", "HIX", ".Dispatch"]]
   out = +""
   if kind == "load"
     out << "fn at_load(MEM, p: u32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::atomic_load(&w[lix(p)], .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::atomic_load(&h[hix(p)], .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::atomic_load(&w[WIX], .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::atomic_load(&h[HIX], .Dispatch, 0) as i32;\n}\n"
   elsif B_ATOMIC_NATIVE.key?(kind)
     op = B_ATOMIC_NATIVE[kind]
     out << "fn at_#{kind}(MEM, p: u32, v: i32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::#{op}(&w[lix(p)], v as u32, .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::#{op}(&h[hix(p)], v as u32, .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::#{op}(&w[WIX], v as u32, .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::#{op}(&h[HIX], v as u32, .Dispatch, 0) as i32;\n}\n"
   elsif kind == "cas"
     out << "fn at_cas(MEM, p: u32, e: i32, d: i32) -> i32 {\n"
-    out << "\tthread if (p >> 30) == 1 { return std::atomic_compare_exchange(&w[lix(p)], e as u32, d as u32, .Workgroup, 0) as i32; }\n"
-    out << "\treturn std::atomic_compare_exchange(&h[hix(p)], e as u32, d as u32, .Dispatch, 0) as i32;\n}\n"
+    out << "\tthread if (p >> 30) == 1 { return std::atomic_compare_exchange(&w[WIX], e as u32, d as u32, .Workgroup, 0) as i32; }\n"
+    out << "\treturn std::atomic_compare_exchange(&h[HIX], e as u32, d as u32, .Dispatch, 0) as i32;\n}\n"
   else
     float = kind.start_with?("f")
     vt = float ? "f32" : "i32"
@@ -1072,13 +1072,15 @@ def b_atomic_helper(kind)
     out << "fn at_#{kind}(MEM, p: u32, v: #{vt}) -> #{vt} {\n"
     mems.each_with_index do |(m, ix, scope), k|
       out << (k == 0 ? "\tthread if (p >> 30) == 1 {\n" : "\t{\n")
-      out << "\t\tlet i = #{ix}(p);\n\t\tlet old = std::atomic_load(&#{m}[i], #{scope}, 0);\n"
+      out << "\t\tlet i = #{ix};\n\t\tlet old = std::atomic_load(&#{m}[i], #{scope}, 0);\n"
       out << "\t\tthread for {\n\t\t\tlet r = std::atomic_compare_exchange(&#{m}[i], old, #{nv}, #{scope}, 0);\n"
       out << "\t\t\tthread if r == old { break; }\n\t\t\told = r;\n\t\t}\n\t\treturn #{back};\n\t}\n"
     end
     out << "}\n"
   end
-  out
+  # every index clamped to its array, as in ld32: the optimizer may evaluate both memories' accesses (lavapipe without SSE
+  # crashed reading work-group memory at a heap address's index, atomics.cpp and redcustom.cpp in CI)
+  out.gsub("WIX", "std::min(lix(p), WG_ALL - 1)").gsub("HIX", "std::min(hix(p), s[15])")
 end
 
 # (Copied from scripts/pathb-spirv-emit.rb, which does the same for the SPIR-V path.)
