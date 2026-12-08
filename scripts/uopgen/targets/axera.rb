@@ -833,5 +833,75 @@ module UopGen
       rx = Rational(x)
       coeffs[0] + coeffs[1] * rx + coeffs[2] * rx * rx
     end
+
+    # Misc op scale formulas, Log 258-entry LUT, and ReduceSum zp elision (misc_op_record_emit.py).
+    def self.misc_op_scale_roles(op, sx, sy, reduce_n = 1)
+      fsx = f32_round(sx)
+      fsy = f32_round(sy)
+      raise Error, "misc_op_scale_roles: scales must be positive finite" unless fsx > 0 && fsx.finite? && fsy > 0 && fsy.finite?
+      case op
+      when "ReduceSum"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x/s_y" => f32_bits(fsx / fsy), "s_y" => f32_bits(fsy) }
+      when "ReduceMean"
+        raise Error, "misc_op_scale_roles: reduce_n must be positive" unless reduce_n > 0
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x/(s_y*N)" => f32_bits(fsx / (fsy * reduce_n.to_f)), "s_y" => f32_bits(fsy) }
+      when "Softmax"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x" => f32_bits(fsx), "1/s_y" => f32_bits(1.0 / fsy), "s_y" => f32_bits(fsy) }
+      when "MaxPool", "Neg"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_x" => f32_bits(fsx) }
+      when "Log"
+        { "1/s_x" => f32_bits(1.0 / fsx), "s_y" => f32_bits(fsy) }
+      else
+        raise Error, "misc_op_scale_roles: unsupported op #{op}"
+      end
+    end
+
+    def self.neg_zp_y(zpx) = 255 - zpx
+
+    def self.log_lut_entries(sx, zpx, sy, zpy)
+      fsx = f32_round(sx)
+      fsy = f32_round(sy)
+      entries = (0..255).map do |q|
+        x = (q - zpx) * fsx
+        if x <= 0.0
+          0
+        else
+          v = (Math.log(x) / fsy).round(half: :even) + zpy
+          v < 0 ? 0 : (v > 255 ? 255 : v)
+        end
+      end
+      entries << entries[255] << 0
+      entries
+    end
+
+    # Emits ReduceSum's 3-stage (0x1a90, 0x1b10) register writes with Pulsar2's 0x1b10 elision rule.
+    def self.reducesum_zp_stage_writes(zpx, zpy, shift_pow2)
+      raise Error, "reducesum_zp_stage_writes: zp_x == 0 not supported" if zpx.zero?
+      stages = [
+        [0, zpx],
+        [zpx * shift_pow2, zpy],
+        [zpy, 0]
+      ]
+      cur_1b10 = nil
+      writes = []
+      stages.each do |a90, b10|
+        writes << [0x1A90, a90]
+        if cur_1b10 != b10
+          writes << [0x1B10, b10]
+          cur_1b10 = b10
+        end
+      end
+      writes
+    end
+
+    # Memory-only op npu_params packers (memory_emit.py: Slice, Gather).
+    def self.slice_npu_params(start, elem_bytes = 4)
+      raise Error, "slice_npu_params: negative start" if start < 0 || elem_bytes <= 0
+      Array.new(5, start * elem_bytes).pack("Q<5").b
+    end
+
+    def self.gather_npu_params(indices)
+      indices.pack("V*").b
+    end
   end
 end
