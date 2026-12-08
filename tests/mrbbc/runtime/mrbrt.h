@@ -287,6 +287,13 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 #define MRBBC_SEND_IC_BYTES 48
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
 
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): a send site of a name a gem the build leaves out defines (NoMethodError for a
+ * receiver that finds it only there; tokens lists those receivers, " C D. "), the program's symbols such names for
+ * dynamic sends and respond_to?, and the classes of those gems (their constants NameError). */
+void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens);
+void mrbbc_gem_layer(const char *name, const char *tokens);
+void mrbbc_gem_hide_const(const char *name);
+
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
 /* raise and fail of a self call (0-2 positional arguments): an uncaught exception of RuntimeError for a String first
