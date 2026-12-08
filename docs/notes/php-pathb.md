@@ -204,7 +204,8 @@ and `InstalledVersions`) loads the compiled-in files by their paths. `tools/phpf
 from `composer.json` and `vendor/composer/installed.json`:
 
 - **Required** (a refusal fails the build): every `*.php` of the project outside its vendor directory (`config.vendor-dir`;
-  `.git` and `node_modules` are passed over), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
+  `.git` and `node_modules` are passed over, and so is a package's directory inside the project, such as a path
+  repository's), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
   installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`. A file
   of a package's `psr-4`, `psr-0` or `classmap` paths that php cannot parse is skipped instead: it is in a newer PHP's
   syntax, which the package includes only behind a `PHP_VERSION_ID` test (symfony/polyfill-uuid's `bootstrap85.php`).
@@ -217,11 +218,15 @@ extension is fine). `--composer` implies `--defer-missing`, since packages call 
 for with `function_exists`; it combines with `--root`, `--skip-refused` and `--php-strict-types` (a package's files
 under `vendor/` give their declarations and are not checked). A project that is not installed (no
 `vendor/autoload.php`) is refused with status 1. `__DIR__` and `__FILE__` keep the build's paths, so the program runs
-against the project where it was built (data files, `installed.php`).
+against the project where it was built (data files, `installed.php`). Files are compiled in by their real paths, and an
+`include` of a path through a symbolic link (a path repository with `symlink`, Composer's default, links the package
+into the vendor directory) finds the file by its real path, as php's `__FILE__` names it. Composer 1's
+`installed.json` (a list, without `install-path`) is read too, and `--apcu-autoloader` changes nothing without apcu.
 
 `tests/phpfe/run.sh` installs `tests/phpfe/composer/app` with `composer` (its packages are path repositories, with
 Packagist off) and compares its bin with php's, built by `--composer` and, after `composer dump-autoload
---classmap-authoritative`, by the driver. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
+--classmap-authoritative`, by the driver; then once more with the packages linked from inside the project, vendor-dir
+`lib/deps` and `--apcu-autoloader`. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
 
 A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of

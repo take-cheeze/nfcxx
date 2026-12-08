@@ -78,26 +78,36 @@ function exclude_regex(string $base, array $patterns): ?string {
 $is_doc_dir = fn(string $p, string $n): bool =>
     (bool)preg_match('/^(tests?|fixtures?|docs?|examples?|benchmarks?|stubs-dev)$/i', $n);
 
-// the project: every *.php outside the vendor directory (and outside the directories Git and npm keep)
-$skip_root = fn(string $p, string $n): bool =>
-    realpath($p) === $vendor || $n === '.git' || $n === 'node_modules';
+// the installed packages (installed.json: {"packages": [...]} since Composer 2, a list without install-path before),
+// by the real path of each one's directory (a path repository's package is a link to it, maybe inside the project)
+$installed = [];
+if (is_file("$vendor/composer/installed.json")) {
+    $j = json_decode(file_get_contents("$vendor/composer/installed.json"), true);
+    $installed = is_array($j) ? ($j['packages'] ?? $j) : [];
+}
+$packages = [];   // real path => package
+foreach ($installed as $pkg) {
+    if (!is_array($pkg)) continue;
+    $path = isset($pkg['install-path']) ? "$vendor/composer/{$pkg['install-path']}" : "$vendor/" . ($pkg['name'] ?? '');
+    $base = realpath($path);
+    if ($base === false || !is_dir($base) || $base === $root) continue;
+    $packages[$base] = $pkg;
+}
+
+// the project: every *.php outside the vendor directory and the packages' directories (a path repository inside the
+// project is a package: its tests are not the project's), and outside the directories Git and npm keep
+$skip_root = function (string $p, string $n) use ($vendor, $packages): bool {
+    if ($n === '.git' || $n === 'node_modules') return true;
+    $real = realpath($p);
+    return $real === $vendor || isset($packages[$real]);
+};
 foreach (php_files($root, $skip_root) as $f) add($out, $f, 'R');
 
 // the autoloader Composer generated
 add($out, "$vendor/autoload.php", 'R');
 foreach (php_files("$vendor/composer", fn($p, $n) => true) as $f) add($out, $f, 'R');
 
-// the installed packages (installed.json: {"packages": [...]} since Composer 2, a list before)
-$installed = [];
-if (is_file("$vendor/composer/installed.json")) {
-    $j = json_decode(file_get_contents("$vendor/composer/installed.json"), true);
-    $installed = is_array($j) ? ($j['packages'] ?? $j) : [];
-}
-foreach ($installed as $pkg) {
-    if (!is_array($pkg)) continue;
-    $path = isset($pkg['install-path']) ? "$vendor/composer/{$pkg['install-path']}" : "$vendor/" . ($pkg['name'] ?? '');
-    $base = realpath($path);
-    if ($base === false || !is_dir($base)) continue;
+foreach ($packages as $base => $pkg) {
     $al = $pkg['autoload'] ?? [];
     $excl = exclude_regex($base, $al['exclude-from-classmap'] ?? []);
     $dirs = [];
