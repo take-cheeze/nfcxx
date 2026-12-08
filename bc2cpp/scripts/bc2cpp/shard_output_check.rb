@@ -771,8 +771,10 @@ COLO_DRIVER = <<~'RUBY'
   puts 'end'
 RUBY
 Dir.mktmpdir('bc2cpp-shard-colocate-generated') do |dir|
-  saved = %w[BC2CPP_SHARDS BC2CPP_SHARD_MIN_BYTES BC2CPP_SHARD_COLOCATE].to_h { |k| [k, ENV.fetch(k, nil)] }
-  ENV.update('BC2CPP_SHARDS' => '3', 'BC2CPP_SHARD_MIN_BYTES' => '1', 'BC2CPP_SHARD_COLOCATE' => 'all')
+  saved = %w[BC2CPP_SHARDS BC2CPP_SHARD_MIN_BYTES BC2CPP_SHARD_COLOCATE BC2CPP_INLINE_CALLS].to_h { |k| [k, ENV.fetch(k, nil)] }
+  # Keep the calls so this fixture exercises moving their callees between shards.
+  ENV.update('BC2CPP_SHARDS' => '3', 'BC2CPP_SHARD_MIN_BYTES' => '1', 'BC2CPP_SHARD_COLOCATE' => 'all',
+             'BC2CPP_INLINE_CALLS' => '0')
   code, err = Bc2cppFixtureRuntime.generate(COLO_SOURCE, dir, core: true, only_owners: COLO_OWNERS)
   saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
   shards = [1, 2].map { |k| ShardOutput.shard_path(dir, 'fixture', k) }

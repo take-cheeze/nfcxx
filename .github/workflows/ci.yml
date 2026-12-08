@@ -969,7 +969,7 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.arm && 45 || 30 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -1001,10 +1001,8 @@ jobs:
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
           # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
           - name: "32-bit Arm (qemu): fibers and lowering through C"
+            arm: true
             run: |
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
-                qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
               MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
@@ -1048,6 +1046,16 @@ jobs:
       - name: Build QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
+
+      - name: Install Arm cross compilers and emulators
+        if: matrix.arm
+        timeout-minutes: 10
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
+            qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
 
       - name: mrbbc ${{ matrix.name }}
         run: |
