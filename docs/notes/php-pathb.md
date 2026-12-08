@@ -183,7 +183,9 @@ from `composer.json` and `vendor/composer/installed.json`:
 
 - **Required** (a refusal fails the build): every `*.php` of the project outside its vendor directory (`config.vendor-dir`;
   `.git` and `node_modules` are passed over), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
-  installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`.
+  installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`. A file
+  of a package's `psr-4`, `psr-0` or `classmap` paths that php cannot parse is skipped instead: it is in a newer PHP's
+  syntax, which the package includes only behind a `PHP_VERSION_ID` test (symfony/polyfill-uuid's `bootstrap85.php`).
 - **Optional** (left out, named on stderr, when the front end refuses them): the packages' other `*.php` files, which
   their code includes by path (translation tables, Carbon's `lazy/`, resources), except those under a directory of
   tests, fixtures, docs, examples or benchmarks, which are not compiled at all.
