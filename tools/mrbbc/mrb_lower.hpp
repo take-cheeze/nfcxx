@@ -32,6 +32,8 @@ struct LowerOptions {
   std::vector<std::string> native_methods;
   // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) to save static SRAM on MCUs.
   bool no_ic = false;
+  // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
+  bool shared_dispatch = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

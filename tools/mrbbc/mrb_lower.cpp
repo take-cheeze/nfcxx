@@ -282,7 +282,7 @@ struct Shared {
   // define looks it up at run time, as a name value (lower_send_family)
   bool dyn_names = false;
   // a send of the family with keyword arguments and a name known at run time calls the module's mrbbc_user_call_kw
-  bool user_call_kw = false;
+  mutable bool user_call_kw = false;
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -347,6 +347,7 @@ int g_value_bytes = 8;
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
+bool g_shared_dispatch = false;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
 // Records a refusal of fname (the method's name when it has one) in report mode, or throws it.
@@ -2355,6 +2356,15 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
   if (ids.empty()) return;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  if (g_shared_dispatch && ids.size() > 1) {
+    sh.user_call_kw = true;
+    const std::string ok = c.fresh(), cap = c.fresh();
+    c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
+    c.line("(let " + cap + " bool (lt.s int " + id + " (const int " + num(static_cast<long>(sh.methods.size())) + ")))");
+    c.line("(if " + ok + " (then (if " + cap + " (then (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + ret + " " + argv +
+           " " + blk + " " + argc + " " + kw + "))))))");
+    return;
+  }
   auto emit_range = [&](auto &self, std::size_t lo, std::size_t hi) -> void {
     if (hi - lo <= 3) {
       std::vector<int> closes;
@@ -8011,6 +8021,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_shared_dispatch = options.shared_dispatch;
   std::vector<std::string> out;
   struct Reset {
     ~Reset() { g_report = nullptr; }
@@ -8047,6 +8058,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_shared_dispatch = options.shared_dispatch;
   const mrb::Irep &root = module.root;
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
