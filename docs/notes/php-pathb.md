@@ -239,6 +239,9 @@ answers under `prog --serve` as `php -S` does (`APP_DEBUG=false`): the welcome p
 "rendered in" time, the 404 page, and 405 for a method a route does not take. The Blade views must be compiled before
 the build (see "Whole programs"): `php artisan view:cache` compiles the application's, but not the framework's own
 (`/up`'s `health-up.blade.php`), which php compiles into `storage/framework/views` the first time it serves the page.
+`tests/phpfe/laravel.sh DIR` runs `view:cache`, builds an installed application's `artisan` and compares those
+commands' stdout and status with php's; CI's `laravel` job (`.github/workflows/phpfe.yml`) runs it on a fresh
+application with the framework at 13.45, keeping `build/phpfe/cache` between runs.
 
 ## Runtime (tools/phpfe/runtime)
 

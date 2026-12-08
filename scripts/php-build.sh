@@ -159,7 +159,7 @@ cache=${PHPFE_CACHE-$build/cache}
 toolkey=
 if [ -n "$cache" ]; then
   mkdir -p "$cache"
-  toolkey=$({ sha1sum "$build/php_lower" "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
+  toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
     "$root/scripts/php-build.sh"; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
     sha1sum | cut -c1-40)
 fi
