@@ -1574,7 +1574,8 @@ module MrbcRb
       t = temp
       nil_p = !parenthesized && nil_check?(pred)
       if nil_p
-        pred.receiver ? operand_into(unparen(pred.receiver), t) : emit(:LOADNIL, t)
+        # A bare `nil?` is self.nil?; the fork's codegen tests nil instead (always true), mruby 4.1 tests self (#6874).
+        pred.receiver ? operand_into(unparen(pred.receiver), t) : emit(MrbcRb.options[:mruby41] ? :LOADSELF : :LOADNIL, t)
       else
         value_into(pred, t)
       end
@@ -5997,9 +5998,18 @@ module MrbcRb
       when Prism::StringNode
         # The fork's lexer returns tSTRING_BEG for a double-quoted string, never the tSTRING the grammar wants (a syntax error);
         # a single-quoted one (and %q) is a tSTRING: a plain value.
-        raise Unsupported, 'pattern string' unless node.opening_loc && (node.opening_loc.slice == "'" || node.opening_loc.slice.start_with?('%q'))
+        # mruby 4.1 reads any string literal there (#6830).
+        unless MrbcRb.options[:mruby41] || (node.opening_loc && (node.opening_loc.slice == "'" || node.opening_loc.slice.start_with?('%q')))
+          raise Unsupported, 'pattern string'
+        end
 
-        [:value, node]      when Prism::ConstantPathNode
+        [:value, node]
+      when Prism::InterpolatedStringNode
+        # mruby 4.1: an interpolated string is a value pattern too (the fork's grammar has none).
+        raise Unsupported, 'pattern string' unless MrbcRb.options[:mruby41] && node.opening_loc
+
+        [:value, node]
+      when Prism::ConstantPathNode
         raise Unsupported, 'pattern constant path' unless pat_const_path?(node)
 
         [:value, node]
@@ -6386,7 +6396,7 @@ module MrbcRb
         return pat_result(head, raise_on_fail, last)
       end
       value_into(value, head)
-      known = node.value.is_a?(Prism::ArrayNode) ? value.elements.size : nil # parentheses make a statement list: not known
+      known = known_length(node.value) # parentheses make a statement list: not known
       if pat[0] == :var
         pgm(local_register(pat[1]), head, false)
         return pat_result(head, raise_on_fail, last)
@@ -6471,7 +6481,7 @@ module MrbcRb
       subject = unparen(node.predicate)
       raise Unsupported, 'case/in subject' unless subject && operand?(subject)
 
-      known = node.predicate.is_a?(Prism::ArrayNode) ? subject.elements.size : nil # parentheses make a statement list: not known
+      known = known_length(node.predicate) # parentheses make a statement list: not known
 
       check_multiline(subject)
       clauses = node.conditions.map do |c|
@@ -6544,6 +6554,16 @@ module MrbcRb
     end
 
     # A match or a case/in as a value: built at the destination when it is a temporary, else at the first temporary and moved.
+    # The length the fork's codegen takes for an array literal matched by a pattern: its element count, a splat counted as
+    # one element, which decides a pattern of another length statically (the fork's #6854: `[*a] in [1, 2]` is false).
+    # mruby 4.1 counts no length for a literal with a splat: it is matched at run time.
+    def known_length(node)
+      return nil unless node.is_a?(Prism::ArrayNode)
+      return nil if MrbcRb.options[:mruby41] && node.elements.any?(Prism::SplatNode)
+
+      node.elements.size
+    end
+
     def pattern_value_into(node, dst)
       saved = @sp
       base = dst >= @nlocals ? dst : temp
