@@ -15089,12 +15089,13 @@ static MV time_from_ns(int64_t sec, int32_t nsec);
 /* stat (follow 1) or lstat of path: a File::Stat in *dst (which 0), or its atime (1) or mtime (2); an Errno error names fn */
 static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, int which) {
   static const char *const keys[3] = {"stat_atime", "stat_mtime", "stat_ctime"};
-  long long size = 0, t[6];
+  static const char *const mkeys[6] = {"stat_dev", "stat_ino", "stat_nlink", "stat_uid", "stat_gid", "stat_mode"};
+  long long size = 0, t[6], meta[6];
   int kind = 0, r, i;
   MV roots[2];
   MrbbcGCFrame frame;
   MObj *o;
-  r = mrbbc_uv_stat_times(path, follow, &size, &kind, t);
+  r = mrbbc_uv_stat_times(path, follow, &size, &kind, t, meta);
   if (r < 0) host_error_at(r, fn, path);
   if (which != 0) {
     *dst = time_from_ns((int64_t)t[which == 1 ? 0 : 2], (int32_t)t[which == 1 ? 1 : 3]);
@@ -15114,6 +15115,10 @@ static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, 
   for (i = 0; i < 3; i++) {
     roots[1] = time_from_ns((int64_t)t[2 * i], (int32_t)t[2 * i + 1]);
     mrbbc_setiv(&roots[0], keys[i], &roots[1]);
+  }
+  for (i = 0; i < 6; i++) {
+    roots[1] = int_value((int64_t)meta[i]);
+    mrbbc_setiv(&roots[0], mkeys[i], &roots[1]);
   }
   *dst = roots[0];
   mrbbc_gc_leave(&frame);
@@ -15137,6 +15142,12 @@ static int stat_read(MV *dst, const MV *recv, const char *name) {
     mrbbc_getiv(dst, recv, "stat_size");
     return 1;
   }
+  if (strcmp(name, "dev") == 0) { mrbbc_getiv(dst, recv, "stat_dev"); return 1; }
+  if (strcmp(name, "ino") == 0) { mrbbc_getiv(dst, recv, "stat_ino"); return 1; }
+  if (strcmp(name, "nlink") == 0) { mrbbc_getiv(dst, recv, "stat_nlink"); return 1; }
+  if (strcmp(name, "uid") == 0) { mrbbc_getiv(dst, recv, "stat_uid"); return 1; }
+  if (strcmp(name, "gid") == 0) { mrbbc_getiv(dst, recv, "stat_gid"); return 1; }
+  if (strcmp(name, "mode") == 0) { mrbbc_getiv(dst, recv, "stat_mode"); return 1; }
   mrbbc_getiv(&kind, recv, "stat_kind");
   if (strcmp(name, "file?") == 0) *dst = bool_value(int_of(&kind) == 1);           /* MRBBC_UV_FILE */
   else if (strcmp(name, "directory?") == 0) *dst = bool_value(int_of(&kind) == 2); /* MRBBC_UV_DIR */
@@ -19196,6 +19207,51 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       *dst = bool_value(tag_of(&hit) == MRBBC_NIL || tag_of(&hit) == MRBBC_FALSE);
       return;
     }
+    case MRBBC_X_PRODUCT: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      long total = 1, k, j;
+      if (tag_of(recv) != MRBBC_ARY) no_method("product", recv);
+      for (i = 0; i < nargs; i++) {
+        if (tag_of(&args[i]) != MRBBC_ARY) {
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into Array", type_text(&args[i]));
+          mrbbc_raise("TypeError", msg);
+        }
+      }
+      total = ary_of(recv)->len;
+      for (i = 0; i < nargs; i++) {
+        long alen = ary_of(&args[i])->len;
+        if (alen == 0) { total = 0; break; }
+        if (total > 0 && alen > LONG_MAX / total) mrbbc_raise("RangeError", "too big to product");
+        total *= alen;
+      }
+      mrbbc_gc_enter(&frame, roots, 2);
+      roots[0] = new_ary_value(total);
+      if (total > 0) {
+        long *idx = (long *)calloc((size_t)(nargs + 1), sizeof *idx);
+        if (idx == NULL) {
+          mrbbc_gc_leave(&frame);
+          mrbbc_raise("NoMemoryError", "out of memory");
+        }
+        for (k = 0; k < total; k++) {
+          roots[1] = new_ary_value(nargs + 1);
+          ary_of(&roots[1])->items[ary_of(&roots[1])->len++] = ary_of(recv)->items[idx[0]];
+          for (j = 0; j < nargs; j++) {
+            ary_of(&roots[1])->items[ary_of(&roots[1])->len++] = ary_of(&args[j])->items[idx[j + 1]];
+          }
+          mrbbc_ary_push(&roots[0], &roots[1]);
+          for (j = nargs; j >= 0; j--) {
+            long lim = j == 0 ? ary_of(recv)->len : ary_of(&args[j - 1])->len;
+            if (++idx[j] < lim) break;
+            idx[j] = 0;
+          }
+        }
+        free(idx);
+      }
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     case MRBBC_X_INSERT: {
       MV roots[2];
       MrbbcGCFrame frame;
@@ -20006,11 +20062,9 @@ static void cvar_names(MV *dst, MClass *c, int inherit) {
   mrbbc_gc_leave(&frame);
 }
 
-/* instance_methods and public_instance_methods (inherit true by default): the names of the program's methods an instance of
- * the class or module answers (public and protected ones; public only for public_instance_methods), the class's own first,
- * then those of its ancestors (included modules and superclasses) up to Object, each name once; a private one hides the
- * name. The builtin methods (Object's and Kernel's, a core class's) are not listed: the runtime has no list of them. */
-static void instance_method_names(MV *dst, MClass *c, int inherit, int public_only) {
+/* instance_methods (mode 0: public+protected), public_instance_methods (mode 1: public only), and
+ * private_instance_methods (mode 2: private only), inherit true by default. */
+static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
   MV roots[2];
   MrbbcGCFrame frame;
   MClass **mro;
@@ -20033,7 +20087,11 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int public_on
       for (k = 0; k < ary_of(&roots[1])->len && !seen; k++) seen = same_value(&ary_of(&roots[1])->items[k], &sym);
       if (seen) continue;
       mrbbc_ary_push(&roots[1], &sym);
-      if (d->visibility == 1 || (public_only && d->visibility == 2)) continue;
+      if (mode == 2) {
+        if (d->visibility != 1) continue;
+      } else {
+        if (d->visibility == 1 || (mode == 1 && d->visibility == 2)) continue;
+      }
       mrbbc_ary_push(&roots[0], &sym);
     }
     free(order);
@@ -20255,12 +20313,15 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
     }
     case MRBBC_CX_INSTANCE_METHODS:
     case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
+    case MRBBC_CX_PRIVATE_INSTANCE_METHODS:
       if (tag_of(recv) != MRBBC_CLS)
-        no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" : "public_instance_methods", recv);
+        no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
+                  which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
       arity_range(nargs, 0, 1);
       if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || core_class(cls_of(recv)->name) == cls_of(recv))
         mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
-      instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_PUBLIC_INSTANCE_METHODS);
+      instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
+                            which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
       return;
     case MRBBC_CX_LAZY:
       arity_range(nargs, 0, 0);
@@ -26141,6 +26202,7 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
       }
       if (strcmp(name, "to_r") == 0) mrbbc_raise("NotImplementedError", "Time#to_r is a Rational, which is not lowered yet");
       if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { *dst = bool_value(t->mode == TM_UTC); return; }
+      if (strcmp(name, "to_time") == 0) { *dst = *recv; return; }
       if (strcmp(name, "ctime") == 0 || strcmp(name, "asctime") == 0) {
         *dst = time_format(t, "%a %b %e %H:%M:%S %Y", MRBBC_ENC_USASCII);
         return;
@@ -26216,7 +26278,7 @@ static int time_responds(const char *name) {
       "wday", "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "utc", "gmtime", "getutc", "getgm",
       "localtime", "getlocal", "iso8601", "xmlschema", "strftime", "to_s", "inspect", "to_a", "to_i", "to_f", "to_r", "hash",
       "eql?", "==", "<=>", "<", "<=", ">", ">=", "+", "-", "round", "floor", "ceil", "between?", "sunday?", "monday?",
-      "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?", "dst?", "isdst", "ctime", "asctime"};
+      "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?", "dst?", "isdst", "ctime", "asctime", "to_time"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++)
     if (strcmp(names[i], name) == 0) return 1;
