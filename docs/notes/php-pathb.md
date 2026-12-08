@@ -159,7 +159,7 @@ general settings, and site health load on both databases. With the SQLite Databa
 `PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
 in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
 themes, plugins, users, profile, settings, tools, site health), wp-cron spawned over `fsockopen` and the site health
-loopback requests. Remaining differences include cURL callbacks, TLS stream wrappers, opcache and random values
+loopback requests. Remaining differences include TLS stream wrappers, opcache and random values
 (generated passwords and email obfuscation). Laravel's `public/index.php` under
 `prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
 (cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
@@ -423,7 +423,7 @@ too.
 
 ## Outbound HTTP
 
-The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, redirects, request headers, binary string POST bodies, TLS certificate verification, and selected transfer information. The build needs libcurl headers and libraries. The loopback differential test is `tests/phpfe/curl.sh`.
+The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, response header and body callbacks, transfer progress callbacks with cancellation, redirects, request headers, binary string POST bodies, TLS certificate verification, and transfer information including endpoint addresses, byte counts, and microsecond timings. Easy handles can be reset for reuse. `curl_version()` reports the linked libcurl version and the runtime's HTTP and HTTPS protocols. A handle can restrict initial requests and redirects to either protocol using the string or bitmask options. The loopback differential test is `tests/phpfe/curl.sh`.
 
 ## Known differences
 

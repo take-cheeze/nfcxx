@@ -24,6 +24,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         self.respond(200, self.headers["X-Curl-Test"].encode() + b":" + data)
 
+    do_PUT = do_POST
+
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
