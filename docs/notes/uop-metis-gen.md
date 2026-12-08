@@ -1,0 +1,96 @@
+# Metis program generator in Ruby (`scripts/uopgen/metis_gen.rb`)
+
+`scripts/uopgen/metis_gen.rb` turns a traced, calibrated int8 CNN graph into one AxScript program for the Axelera Metis
+AIPU (Voyager SDK 1.9, the alto compiler) plus its constant tensors. It is a port of the generator half of the `mtg`
+frontend (`~/layerprof/mtg` on the Metis host: `lower.py` and the `Emitter` of `metis.py`). Stdlib-only CRuby 3.3.
+
+| file | what |
+|---|---|
+| `targets/metis_nd.rb` | dense C-order arrays with numpy's dtypes, float32 / float18 rounding, Python float `repr`, the blob files |
+| `targets/metis_lower.rb` | graph -> Metis IR: channel layout (64-channel blocks), swICR stem with the maxpool border, fused residual, offset storage, stem bias, MVM bias row |
+| `targets/metis_emit.rb` | IR -> program: segments by spatial size (batch 1 / B28 / HALF / BB), buffer homes, weight packing (`pack_weight`, swICR stem, block-diagonal depthwise, bias rows, residual identity tiles) |
+| `metis_gen.rb` | the CLI (`--compare` checks against the Python generator) |
+
+## Pipeline
+
+```
+Metis host (Python, SDK venv)                      anywhere with Ruby
+model + calibrate / PTQ (tinygrad, torch)
+export_rb.py MODEL DIR  -> graph.json/.bin  --->  ruby scripts/uopgen/metis_gen.rb DIR OUT
+                                                    -> mir.json/.bin, net_src.py, consts.json/.bin
+metis_rb.py OUT [REF.pkl]  <-----------------------
+  compile net_src.py with consts (alto), run, check bit-exact vs exec_tg on mir.json, time
+```
+
+What stays in Python: model definition, calibration / quantization, tracing (tinygrad, torch), the device op wrappers
+(`fused_conv.py` subclasses SDK compiler classes), compiling (`axelera.compiler`), the runtime, and the bit-exact
+tinygrad executor of the IR (`exec_tg.py`).
+
+## Formats
+
+A blob is `NAME.json` + `NAME.bin`: the document, plus `"tensors": {key: {dtype, shape, offset}}` for the little-endian
+C-order bytes (8-byte aligned). In the document a tensor is `{"t": key}`, a DPU LUT `{"lut": key}` (its packed 64-float
+table) and a numpy float32 scalar `{"f32": value}`.
+
+- `graph.json`: `{version: 1, nodes: [{kind, name, srcs, shape: [C, H, W], dtype, layer: {...}}], outputs}`. `layer`
+  holds the mtg layer's attributes (`w m b stride padding groups relu clip_hi lut out` for convs; `k s p`, `scale`,
+  `out_hw align`, `heads scale out_scale exp_l inv_l`, ...). `inv_l` (attention) is the reciprocal LUTs for the padded
+  key count, precomputed on export (numpy `linspace` / `exp` are not re-derived in Ruby).
+- `mir.json`: `{ops: [{kind, name, srcs, a}], t: {name: {c, creal, h, w, dtype, off, u8, cmap}}, outputs, padneg, notes}`.
+- `consts.json`: `{consts: {name: tensor or null}, segments: [[first op, last op, batch]]}`.
+
+## Checking it
+
+`metis_gen.rb DIR OUT --compare` compares OUT with the Python generator's `py_mir`, `py_src.py` and `py_consts` that
+`export_rb.py` writes next to the graph: every IR attribute and tensor (dtype, shape, values), the program text line for
+line, and every constant. Floats are compared exactly; that needs numpy's rounding at each step (float32 sums of folded
+offsets, `rint` half to even, float18 by the uint32 bit trick) and Python's `repr` in the program text.
+
+2026-12-08: identical on all 16 models (with `--lower=mvm_bias_real=0` against the Python lowering before it got the
+same guard; 4 of them re-checked with both defaults on). That covers
+ResNet-18/34/50, ResNeXt-50, MobileNetV2, MobileNetV3-S-like, YOLOv8-like, UNet, SegNet, TinyDet, TinyNet, AttnNet,
+RsNet and the three real-weight (torchvision, post-training quantized) models: ResNet-50, MobileNetV2 and
+MobileNetV3-Small. Generation takes 0.9 to 58 s (ResNeXt-50) on CRuby 3.3 without YJIT.
+
+On the card, Ruby-generated programs are bit-exact with `exec_tg` run on the Ruby IR (`metis_rb.py`):
+
+| model | guard | us/image (1 core) | images/s (4 cores) | top-1 (496 images) |
+|---|---|---|---|---|
+| TinyNet | Python (`mvm_bias_real=0`) | 378 | 8393 | |
+| TinyNet | real channels | 385 | 6933 | |
+| MobileNetV2 (random) | Python | 2158 | 1711 | |
+| MobileNetV2 (random) | real channels | 2132 | 1717 | |
+| MobileNetV2 (torchvision) | Python | 2049 | 1711 | 77.2% (float 79.6%) |
+| MobileNetV2 (torchvision) | real channels | **1952** | **1836** | 77.4% |
+
+With every default on (real-channel guard, `post`, `halve`), the three torchvision models end to end through Ruby
+(`metis_gen.rb --fallbacks`, then `metis_rb.py`), all bit-exact on 496 Imagenette images:
+
+| model | us/image (1 core) | images/s (4 cores) | card top-1 | float top-1 | Python-generated before |
+|---|---|---|---|---|---|
+| ResNet-50 (B28 = 2 fallback: B28 = 4 overflows L1) | 1901 | 1744 | 84.7% | 85.3% | 1986 us, 1616 images/s, 83.9% |
+| MobileNetV2 | 1952 | 1839 | 76.8% | 79.6% | 2049 us, 1711 images/s, 77.2% |
+| MobileNetV3-Small | 1347 | 2270 | 75.6% | 77.6% | 1346 us, 2269 images/s, 76.2% |
+
+Top-1 differences of 0.6% are 3 images. MobileNetV3 is bound by IMC weight loads, so the extra MVM bias rows do not
+make it faster.
+
+`tests/uop/metis/test_metis_gen.rb` (run by `tests/uop/metis/run.sh`) checks the pieces without the SDK. It covers
+`repr`, float18, transposes, the packers and bias blocks. It also builds a small ResNet-like graph and checks each
+rewrite (stem border, offsets, fused residual with K = 4, the `res_snap_tol` refusal, MVM bias rows) and the program.
+
+## Changes made during the port (both generators have them)
+
+- `mvm_bias_real` (default on): the MVM-bias guard (`64 * max(m) <= mvm_bias_err`) looks only at the real output
+  channels. Padding channels have m = 1 and bias 0, so before this any 1x1 conv whose width is not a multiple of 64
+  never got the bias row (TinyNet: 3 convs, random MobileNetV2: 14 -> 1 kept DPU adds, real MobileNetV2: 19 -> 4).
+  `--lower=mvm_bias_real=0` gives the old behaviour (the table above compares the two).
+- A 1x1 conv reading the 64-channel graph input directly keeps its DPU bias add. The bias row needs a 2-block copy of
+  its input, and the emitter never made one for the input. Found by `test_metis_gen.rb`; none of the models hit it.
+
+Two rewrites came from mtg while the port was under way (ported 2026-12-08):
+- `post`: a per-channel multiplier after the activation, for per-channel output scales behind one shared LUT
+  (MobileNetV3's hardswish). It is the last DPU chain step, `cdc.mul(P_<tag>)`. A conv with `post` is neither fused
+  into a residual nor offset-stored.
+- `halve`: a uint8 tensor that cannot be offset-stored (a reader is a QMul, or a depthwise conv whose offset fold is too
+  large) is stored as v / 2 and its readers' m (or QMul scale) doubled. It used to be clipped at 127.
