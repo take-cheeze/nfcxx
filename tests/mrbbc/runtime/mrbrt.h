@@ -187,6 +187,7 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
 void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
+int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
@@ -286,6 +287,9 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
  * method table has changed). name is the site's own name string. */
 #define MRBBC_SEND_IC_BYTES 48
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
+/* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
+ * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
+int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
