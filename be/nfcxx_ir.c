@@ -3838,6 +3838,12 @@ static int ir_bit_name(const char *n, int *bits)
   if (strcmp(n, "bswap16") == 0) { *bits = 16; return 7; }
   if (strcmp(n, "bswap32") == 0) { *bits = 32; return 8; }
   if (strcmp(n, "bswap64") == 0) { *bits = 64; return 9; }
+  /* The x86 LZCNT and TZCNT instructions of <immintrin.h> (_lzcnt_u32, _tzcnt_u64, ...) and BMI's __tzcnt_u32: clz and ctz
+     with the operand's width as the result for 0, which is what ir_bi_clz and ir_bi_ctz give. */
+  if (strcmp(n, "ia32_lzcnt_u32") == 0) { *bits = 32; return 2; }
+  if (strcmp(n, "ia32_lzcnt_u64") == 0) { *bits = 64; return 2; }
+  if (strcmp(n, "ia32_tzcnt_u32") == 0) { *bits = 32; return 3; }
+  if (strcmp(n, "ia32_tzcnt_u64") == 0) { *bits = 64; return 3; }
   for (i = 0; i < sizeof tab / sizeof tab[0]; i++) {
     size_t l = strlen(tab[i].base);
     if (strncmp(n, tab[i].base, l) != 0) continue;
@@ -8729,8 +8735,13 @@ static void ir_function(a_routine_ptr rout)
      the C library has the real one) is skipped. suppress_inline_body without that flag is an inline member of an
      `extern template` class such as std::allocator<char>::allocate, whose copy gcc inlines in the C back end's
      output. Path B has no inliner, so that body is emitted (weak), and the emitter keeps it only when something
-     refers to it. */
-  if (rout->suppress_inline_body && rout->definition_for_inlining_only) return;
+     refers to it.
+     An always_inline gnu_inline function with a C++ name is not in any library: gcc's intrinsics (`_lzcnt_u32` of
+     <immintrin.h>, _Z10_lzcnt_u32j) only exist as these bodies, which gcc always inlines. One the unit refers to is emitted
+     (weak) like the extern-template case, so a call of it links (the others, most of <immintrin.h>, are not). (An extern "C" one, such as glibc's _FORTIFY_SOURCE wrapper of read, has
+     the library's definition behind it and its body calls that one by the same name: it stays skipped.) */
+  if (rout->suppress_inline_body && rout->definition_for_inlining_only &&
+      !(rout->always_inline && rout->source_corresp.referenced && strncmp(ir_rout_name(rout), "_Z", 2) == 0)) return;
   scope = scope_for_routine(rout);
   if (scope == NULL || scope->assoc_block == NULL) return;
 

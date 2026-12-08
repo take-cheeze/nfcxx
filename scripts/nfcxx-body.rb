@@ -16,6 +16,7 @@ require "shellwords"
 require "tmpdir"
 require "tempfile"
 require_relative "nfcxx-loop"
+require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-setup-args"
 require_relative "nfcxx-setup-state"
 require_relative "trace"
@@ -326,6 +327,14 @@ module NfcxxBody
     @a = {}
     SCALARS.each { |n| @v[n] = ls.public_send(n).to_s }
     ARRAYS.each { |n| @a[n] = ls.public_send(n).map(&:to_s) }
+    # the macros of the -m options (scripts/nfcxx-isa-macros.rb: those gcc predefines with them, __AVX2__, __LZCNT__, ...) are
+    # -D options of the front end, ahead of the user's own -D and -U, as gcc's predefined macros are
+    # (both of the loop's lists of a -D: files for the eccp route, cflags for Path B's)
+    unless a("isa").empty?
+      isa_defs = NfcxxIsaMacros.options(a("isa"))
+      @a["files"] = isa_defs + a("files")
+      @a["cflags"] = isa_defs + a("cflags")
+    end
     @v["vec_assoc"] = ls.vec_assoc.to_s
     @state_values = {}
     @v["dialect"] = flag?("dialect_asked") ? v("dialect") : host_dialect
@@ -708,6 +717,8 @@ module NfcxxBody
     @a["picopts"] += ["--c_to_obj_option", "-rdynamic"] if flag?("rdynamic")
     @a["picopts"] += ["--c_to_obj_option", "-pthread"] if flag?("pthread")
     @a["picopts"] += a("pie_opts")
+    # the -m options are the C compile's too: an intrinsic of an ISA they enable expands only where gcc has it enabled
+    a("isa").each { |o| @a["picopts"] += ["--c_to_obj_option", o] }
     a("asan_c").each { |o| @a["picopts"] += ["--c_to_obj_option", o] }
     if flag?("shared")
       @env["EDG_OBJ_TO_EXEC_DEFAULT_OPTIONS"] = "-shared"
