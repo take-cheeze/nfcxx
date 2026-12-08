@@ -2356,15 +2356,14 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
   if (ids.empty()) return;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-  if (g_shared_dispatch && ids.size() > 1) {
-    sh.user_call_kw = true;
-    const std::string ok = c.fresh(), cap = c.fresh();
-    c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
-    c.line("(let " + cap + " bool (lt.s int " + id + " (const int " + num(static_cast<long>(sh.methods.size())) + ")))");
-    c.line("(if " + ok + " (then (if " + cap + " (then (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + ret + " " + argv +
-           " " + blk + " " + argc + " " + kw + "))))))");
-    return;
-  }
+    if (g_shared_dispatch && ids.size() > 1) {
+      sh.user_call_kw = true;
+      const std::string ok = c.fresh();
+      c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
+      c.line("(if " + ok + " (then (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + ret + " " + argv +
+             " " + blk + " " + argc + " " + kw + "))))");
+      return;
+    }
   auto emit_range = [&](auto &self, std::size_t lo, std::size_t hi) -> void {
     if (hi - lo <= 3) {
       std::vector<int> closes;
@@ -3523,9 +3522,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       }
     }
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
+    const auto named = sh.methods_named.find(name);
+    const bool shared_handled = g_shared_dispatch && named != sh.methods_named.end() && named->second.size() > 1;
     emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
     // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-    if (native) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+    if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
     if (has_blk) {
       emit_block_site(c, c.reg(a), in.pc + in.len);
     } else {
@@ -8123,7 +8124,11 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
     // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
     // time and a Method's call take this path); a number outside them is a native method's
-    int temp = 5;
+    if (sh.user_call_kw) {
+      uc << "  (eval (call void &\"mrbbc_user_call_kw\" %0 %1 %2 %3 %4 (const long 0)))\n"
+         << "  (return))\n";
+    } else {
+      int temp = 5;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
       if (hi - lo <= 4) {
         for (std::size_t m = lo; m < hi; ++m) {
@@ -8150,6 +8155,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
     uc << "  (eval (call void &\"mrbbc_native_user_call\" %0 %1 %2 %3 %4))\n";
     uc << "  (return))\n";
+    }
     sh.functions += uc.str();
   }
 
