@@ -199,6 +199,13 @@ static mrb_value protect_raise(mrb_state *mrb, void *ud) {
   return mrb_nil_value();
 }
 
+static mrb_value protect_raise_nested(mrb_state *mrb, void *ud) {
+  (void)mrb;
+  (void)ud;
+  mrbbc_raise("Errno::ENOENT", "missing file");
+  return mrb_nil_value();
+}
+
 static void entry(MV *ret) {
   mrb_value c, c2, out, u, s, sum, box, third;
   /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
@@ -373,6 +380,11 @@ static void entry(MV *ret) {
     check(mesg != NULL && mesg->tt == MRB_TT_STRING && strcmp(RSTRING_PTR(mrb_obj_value(mesg)), "protected failure") == 0,
           "mrb_exc_ptr->mesg exposes exception message");
     check(!MRB_EXC_EXIT_P(mrb_obj_ptr(errv)), "MRB_EXC_EXIT_P is false for RuntimeError");
+    mrb_value nested_err = mrb_protect_error(core, protect_raise_nested, NULL, &failed);
+    check(failed && !mrb_nil_p(nested_err), "mrb_protect_error catches nested Errno::ENOENT error");
+    RBasic *nested_mesg = mrb_exc_ptr(nested_err)->mesg;
+    check(nested_mesg != NULL && strcmp(RSTRING_PTR(mrb_obj_value(nested_mesg)), "missing file") == 0,
+          "mrb_protect_error preserves message when falling back to StandardError");
     mrb_value reg = mrb_str_new_cstr(core, "pinned-by-gc-register");
     mrb_gc_register(core, reg);
     reg = mrb_nil_value();
