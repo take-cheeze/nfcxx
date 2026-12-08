@@ -3547,19 +3547,24 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
+  const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic;
+  std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
+  std::ostringstream saved_body;
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
     const auto named = sh.methods_named.find(name);
     const bool multi = named != sh.methods_named.end() && named->second.size() > 1;
-    if (g_shared_dispatch && g_no_ic && multi) {
+    if (shared_fc) {
       sh.user_call_kw = true;
       sh.find_and_call = true;
-      const int finder = (mode == SendMode::kSend || mode == SendMode::kSelf) ? 0 : 1;
-      c.line("(let " + id + " int (call int &\"mrbbc_find_and_call\" (const int " + std::to_string(finder) + ") " +
-             c.reg(0) + " " + c.reg(a) + " " + ca.argv + " " + blk + " @\"" + symbol_data(sh, name) + "\" " +
-             ca.argc + " " + ca.kw + "))");
+      sd_id = id;
+      sd_argv = ca.argv;
+      sd_blk = blk;
+      sd_argc = ca.argc;
+      sd_kw = ca.kw;
+      std::swap(c.body, saved_body);
     } else {
       if (g_no_ic) {
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
@@ -3584,15 +3589,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if (has_blk) {
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+      } else {
+        emit_unwind_check(c);
+      }
+      const std::string neg = c.fresh();
+      c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+      c.line("(if " + neg + " (then");
     }
-    if (has_blk) {
-      emit_block_site(c, c.reg(a), in.pc + in.len);
-    } else {
-      emit_unwind_check(c);
-    }
-    const std::string neg = c.fresh();
-    c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
-    c.line("(if " + neg + " (then");
   }
   if (is_new) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
@@ -4057,7 +4062,42 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_send_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const int " +
            num(mode == SendMode::kPublic ? 1 : 0) + ")))");
   }
-  if (dispatch) c.line("))");
+  if (shared_fc) {
+    const std::string fb = c.body.str();
+    std::swap(c.body, saved_body);
+    int finder = (mode == SendMode::kSend || mode == SendMode::kSelf) ? 0 : 1;
+    int fail_kind = 0;
+    if (fb.find("mrbbc_no_method") != std::string::npos && fb.find('\n') == fb.size() - 1) {
+      fail_kind = 2;
+    } else if (fb.find("mrbbc_send_fail") != std::string::npos && fb.find('\n') == fb.size() - 1) {
+      fail_kind = (mode == SendMode::kPublic) ? 6 : 4;
+    }
+    const std::string call = "(call int &\"mrbbc_find_and_call\" (const int " + std::to_string(finder | fail_kind) + ") " +
+                             c.reg(0) + " " + c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\" " +
+                             sd_argc + " " + sd_kw + ")";
+    if (fail_kind != 0) {
+      c.line("(eval " + call + ")");
+      if (has_blk) {
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+      } else {
+        emit_unwind_check(c);
+      }
+    } else {
+      c.line("(let " + sd_id + " int " + call + ")");
+      if (has_blk) {
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+      } else {
+        emit_unwind_check(c);
+      }
+      const std::string neg = c.fresh();
+      c.line("(let " + neg + " bool (lt.s int " + sd_id + " (const int 0)))");
+      c.line("(if " + neg + " (then");
+      c.body << fb;
+      c.line("))");
+    }
+  } else if (dispatch) {
+    c.line("))");
+  }
 }
 
 // R[a] = R[a].send(R[a+1], R[a+2] .. R[a+n]) (send, __send__ and public_send: mode), the name first. A literal name (a
@@ -6983,14 +7023,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
         // the runtime checks the count and gives the method's number; the call is one branch per method of the name
         const std::string id = c.fresh();
-        if (g_no_ic) {
-          c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
-                 "\" " + ca.argc + " " + ca.kw + "))");
+        if (g_shared_dispatch && g_no_ic) {
+          sh.user_call_kw = true;
+          sh.find_and_call = true;
+          c.line("(eval (call int &\"mrbbc_find_and_call\" (const int 8) " + c.reg(0) + " " + c.reg(x[0]) + " " +
+                 ca.argv + " " + blk + " @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
         } else {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 0) " + c.reg(0) + " @\"" + symbol_data(sh, name) +
-                 "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+          if (g_no_ic) {
+            c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
+                   "\" " + ca.argc + " " + ca.kw + "))");
+          } else {
+            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 0) " + c.reg(0) + " @\"" + symbol_data(sh, name) +
+                   "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+          }
+          emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
         }
-        emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
         if (in.op == mrb::OP_SSENDB) {
           emit_block_site(c, c.reg(x[0]), in.pc + in.len);
         } else {
@@ -8336,18 +8383,33 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
        << " (param %5 \"sym\" (ptr (const char))) (param %6 \"argc\" long) (param %7 \"kw\" long))\n"
-       << "  (let %8 bool (eq int %0 (const int 0)))\n"
-       << "  (if %8 (then\n"
-       << "    (let %9 int (call int &\"mrbbc_find_any\" %3 %5 %6 %7))\n"
-       << "    (let %10 bool (lt.s int (const int -1) %9))\n"
-       << "    (if %10 (then (eval (call void &\"mrbbc_user_call_kw\" %9 %2 %3 %4 %6 %7))))\n"
-       << "    (return %9)\n"
+       << "  (let %8 int (and int %0 (const int 9)))\n"
+       << "  (let %9 bool (eq int %8 (const int 0)))\n"
+       << "  (let %10 int (const int -1))\n"
+       << "  (if %9 (then\n"
+       << "    (let %11 int (call int &\"mrbbc_find_any\" %3 %5 %6 %7))\n"
+       << "    (set %10 %11)\n"
        << "  ) (else\n"
-       << "    (let %11 int (call int &\"mrbbc_find_send_self\" %1 %3 %5 %6 %7))\n"
-       << "    (let %12 bool (lt.s int (const int -1) %11))\n"
-       << "    (if %12 (then (eval (call void &\"mrbbc_user_call_kw\" %11 %2 %3 %4 %6 %7))))\n"
-       << "    (return %11)))\n"
-       << "  (return (const int -1)))\n";
+       << "    (let %18 bool (eq int %8 (const int 1)))\n"
+       << "    (if %18 (then\n"
+       << "      (let %12 int (call int &\"mrbbc_find_send_self\" %1 %3 %5 %6 %7))\n"
+       << "      (set %10 %12)\n"
+       << "    ) (else\n"
+       << "      (let %19 int (call int &\"mrbbc_find\" %1 %5 %6 %7))\n"
+       << "      (set %10 %19)))))\n"
+       << "  (let %13 bool (ne int %10 (const int -1)))\n"
+       << "  (if %13 (then\n"
+       << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 %4 %6 %7))\n"
+       << "  ) (else\n"
+       << "    (let %14 int (and int %0 (const int 6)))\n"
+       << "    (let %15 bool (eq int %14 (const int 2)))\n"
+       << "    (if %15 (then (eval (call void &\"mrbbc_no_method\" %2 %5))))\n"
+       << "    (let %16 bool (eq int %14 (const int 4)))\n"
+       << "    (if %16 (then (eval (call void &\"mrbbc_send_fail\" %2 %5 (const int 0)))))\n"
+       << "    (let %17 bool (eq int %14 (const int 6)))\n"
+       << "    (if %17 (then (eval (call void &\"mrbbc_send_fail\" %2 %5 (const int 1)))))\n"
+       << "  ))\n"
+       << "  (return %10))\n";
     sh.functions += fc.str();
   }
   // the names no run-time accessor (nor a define_method of a name the lowering does not see) may take (Shared::shadow), as
