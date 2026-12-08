@@ -145,3 +145,48 @@ curl_setopt_array($progress, [
     },
 ]);
 var_dump(bin2hex(curl_exec($progress)), $uploaded);
+
+$upload = curl_init($base . '/echo');
+$payload = "upload\0bytes";
+curl_setopt_array($upload, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_CAINFO => $ca,
+    CURLOPT_PROXY => '',
+    CURLOPT_TIMEOUT => 5,
+    CURLOPT_HTTPHEADER => ['X-Curl-Test: stream', 'Expect:'],
+    CURLOPT_UPLOAD => true,
+    CURLOPT_INFILESIZE => strlen($payload),
+]);
+$source = fopen('php://temp', 'w+');
+fwrite($source, $payload);
+rewind($source);
+curl_setopt($upload, CURLOPT_INFILE, $source);
+var_dump(bin2hex(curl_exec($upload)));
+rewind($source);
+$receivedStream = false;
+curl_setopt($upload, CURLOPT_READFUNCTION,
+    function (CurlHandle $current, $stream, int $length) use ($upload, $source, &$receivedStream): string {
+        $receivedStream = $current === $upload && $stream === $source;
+        return fread($stream, min(3, $length));
+    });
+var_dump(bin2hex(curl_exec($upload)), $receivedStream);
+curl_setopt($upload, CURLOPT_INFILE, null);
+curl_setopt($upload, CURLOPT_READFUNCTION, function (CurlHandle $current, $stream, int $length): string {
+    throw new RuntimeException('source read failed');
+});
+try {
+    curl_exec($upload);
+} catch (RuntimeException $e) {
+    echo $e->getMessage(), "\n";
+}
+// libcurl's abort sentinel is not exposed as a constant by PHP 8.3.
+curl_setopt($upload, CURLOPT_READFUNCTION, fn () => 0x10000000);
+var_dump(curl_exec($upload), curl_errno($upload) === CURLE_ABORTED_BY_CALLBACK);
+$receivedNull = false;
+curl_setopt($upload, CURLOPT_READFUNCTION,
+    function (CurlHandle $current, $stream, int $length) use (&$receivedNull, $payload): string {
+        $receivedNull = $stream === null;
+        return $payload;
+    });
+var_dump(bin2hex(curl_exec($upload)), $receivedNull);
+fclose($source);

@@ -6,7 +6,7 @@ typedef struct {
   struct curl_slist *headers;
   int return_transfer;
   int active;
-  PV header_callback, write_callback;
+  PV header_callback, write_callback, read_callback, input_stream;
   PV progress_callback, xferinfo_callback;
   CURLcode error;
   char error_text[CURL_ERROR_SIZE];
@@ -18,27 +18,27 @@ typedef struct {
   Buf body;
 } PHPCurlTransfer;
 
-static int64_t php_curl_invoke(PHPCurlTransfer *transfer, const PV *callback, PV *args, int nargs) {
-  if (transfer->exception.tag != PHP_UNDEF) return 0;
+static void php_curl_invoke(PHPCurlTransfer *transfer, const PV *callback, PV *args, int nargs, PV *result, int numeric) {
+  if (transfer->exception.tag != PHP_UNDEF) return;
   if (setjmp(*(jmp_buf *)phprt_try_push()) != 0) {
     phprt_exc_take(&transfer->exception);
-    return 0;
+    return;
   }
   if (callback->tag == PHP_NULL)
     fatalf("Error", "Invalid callback , no array or string given");
   PCall call;
   phprt_resolve_callable(&call, callback);
-  PV result = {0};
-  phprt_call(&call, &result, args, nargs);
-  int64_t value = get_long(&result);
+  phprt_call(&call, result, args, nargs);
+  if (numeric) set_long(result, get_long(result));
   phprt_try_pop();
-  return value;
 }
 
 static size_t php_curl_response(PHPCurlTransfer *transfer, const PV *callback, const char *data, size_t n) {
   PV args[2] = {transfer->handle, {0}};
   set_pstr(&args[1], new_str(data, n));
-  return (size_t)php_curl_invoke(transfer, callback, args, 2);
+  PV result = {0};
+  php_curl_invoke(transfer, callback, args, 2, &result, 1);
+  return transfer->exception.tag == PHP_UNDEF ? (size_t)result.v : 0;
 }
 
 static size_t php_curl_write(char *data, size_t size, size_t count, void *opaque) {
@@ -55,6 +55,44 @@ static size_t php_curl_header(char *data, size_t size, size_t count, void *opaqu
   return php_curl_response(transfer, &transfer->curl->header_callback, data, size * count);
 }
 
+static int php_curl_input_stream(const PV *value) {
+  if (value->tag != PHP_RESOURCE) return 0;
+  const PRes *stream = res_of(value);
+  return !stream->closed && stream->fp && !strcmp(stream->type, "stream");
+}
+
+static size_t php_curl_read(char *data, size_t size, size_t count, void *opaque) {
+  PHPCurlTransfer *transfer = opaque;
+  PHPCurl *c = transfer->curl;
+  size_t capacity = size * count;
+  int has_stream = php_curl_input_stream(&c->input_stream);
+  if (c->read_callback.tag == PHP_UNDEF) {
+    if (!has_stream) return 0;
+    FILE *fp = res_of(&c->input_stream)->fp;
+    size_t n = fread(data, 1, capacity, fp);
+    return ferror(fp) ? CURL_READFUNC_ABORT : n;
+  }
+
+  PV args[3] = {transfer->handle, {0}, {0}}, result = {0};
+  if (has_stream) args[1] = c->input_stream;
+  else set_null(&args[1]);
+  set_long(&args[2], capacity);
+  php_curl_invoke(transfer, &c->read_callback, args, 3, &result, 0);
+  if (transfer->exception.tag != PHP_UNDEF) return CURL_READFUNC_ABORT;
+  const PV *value = deref(&result);
+  if (value->tag == PHP_STRING) {
+    const PStr *bytes = str(value);
+    size_t n = (size_t)bytes->len;
+    if (n > capacity) n = capacity;
+    memcpy(data, bytes->s, n);
+    return n;
+  }
+  if (value->tag != PHP_LONG || value->v == 0) return 0;
+  if (value->v == CURL_READFUNC_PAUSE) return CURL_READFUNC_PAUSE;
+  /* An integer cannot supply bytes. Abort instead of sending unwritten buffer contents. */
+  return CURL_READFUNC_ABORT;
+}
+
 static int php_curl_progress(void *opaque, curl_off_t download_total, curl_off_t downloaded,
                              curl_off_t upload_total, curl_off_t uploaded) {
   PHPCurlTransfer *transfer = opaque;
@@ -65,8 +103,9 @@ static int php_curl_progress(void *opaque, curl_off_t download_total, curl_off_t
   set_long(&args[2], downloaded);
   set_long(&args[3], upload_total);
   set_long(&args[4], uploaded);
-  int64_t result = php_curl_invoke(transfer, callback, args, 5);
-  return result != 0 || transfer->exception.tag != PHP_UNDEF;
+  PV result = {0};
+  php_curl_invoke(transfer, callback, args, 5, &result, 1);
+  return result.v != 0 || transfer->exception.tag != PHP_UNDEF;
 }
 
 static void php_curl_defaults(PHPCurl *c) {
@@ -144,6 +183,16 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
       c->return_transfer = phprt_truthy(value);
       c->write_callback = (PV){0};
       return CURLE_OK;
+    case CURLOPT_READFUNCTION:
+      c->read_callback = pv_copy(value);
+      return CURLE_OK;
+    case CURLOPT_READDATA:
+      if (value->tag != PHP_NULL && !php_curl_input_stream(value))
+        fatalf("TypeError", "curl_setopt(): supplied resource is not a valid File-Handle resource");
+      c->input_stream = *value;
+      return CURLE_OK;
+    case CURLOPT_INFILESIZE:
+      return curl_easy_setopt(c->easy, CURLOPT_INFILESIZE_LARGE, (curl_off_t)get_long(value));
     case CURLOPT_HEADERFUNCTION:
       c->header_callback = pv_copy(value);
       return CURLE_OK;
@@ -185,6 +234,7 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
     case CURLOPT_HTTP_VERSION:
       return curl_easy_setopt(c->easy, (CURLoption)option, (long)get_long(value));
     case CURLOPT_POST:
+    case CURLOPT_UPLOAD:
     case CURLOPT_HTTPGET:
     case CURLOPT_HEADER:
     case CURLOPT_NOBODY:
@@ -341,6 +391,8 @@ static int curl_builtin(PV *r, PV *args, int nargs) {
     c->error_text[0] = 0;
     curl_easy_setopt(c->easy, CURLOPT_WRITEFUNCTION, php_curl_write);
     curl_easy_setopt(c->easy, CURLOPT_WRITEDATA, &transfer);
+    curl_easy_setopt(c->easy, CURLOPT_READFUNCTION, php_curl_read);
+    curl_easy_setopt(c->easy, CURLOPT_READDATA, &transfer);
     if (c->header_callback.tag != PHP_UNDEF) {
       curl_easy_setopt(c->easy, CURLOPT_HEADERFUNCTION, php_curl_header);
       curl_easy_setopt(c->easy, CURLOPT_HEADERDATA, &transfer);
@@ -356,6 +408,8 @@ static int curl_builtin(PV *r, PV *args, int nargs) {
     curl_easy_setopt(c->easy, CURLOPT_HEADERDATA, NULL);
     curl_easy_setopt(c->easy, CURLOPT_WRITEFUNCTION, NULL);
     curl_easy_setopt(c->easy, CURLOPT_WRITEDATA, NULL);
+    curl_easy_setopt(c->easy, CURLOPT_READFUNCTION, NULL);
+    curl_easy_setopt(c->easy, CURLOPT_READDATA, NULL);
     curl_easy_setopt(c->easy, CURLOPT_XFERINFOFUNCTION, NULL);
     curl_easy_setopt(c->easy, CURLOPT_XFERINFODATA, NULL);
     Buf body = transfer.body;
