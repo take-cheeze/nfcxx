@@ -29,9 +29,31 @@ front end's `refused:` line.
 ```
 prog.php  --php with php-ast, tools/phpfe/php_ast_dump.php-->  PHP's syntax tree, as text
           --tools/phpfe/php_tree.cpp, php_lower.cpp-->  Path B IR, (producer "php")
-          --scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb)-->  QBE IL  --build/qbe/qbe-->  assembly
-          --cc, with tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
+          --scripts/pathb-qbe-emit.rb --string-data (on build/mruby-tool/bin/mruby)-->  QBE IL  --build/qbe/qbe-->  assembly
+          --cc -c-->  an object a file (build/phpfe/cache)  --cc -no-pie (lld or gold when installed), with
+          tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
 ```
+
+### Build cost
+
+Each file is compiled on its own, `-j N` at a time (all cores by default), and its object is kept in a cache,
+`build/phpfe/cache` (`PHPFE_CACHE=DIR` moves it, `PHPFE_CACHE=` turns it off; `--keep` does not use it). The key is a
+hash of the file's path and contents and of the tools (php_lower, the emitter, mruby, QBE, php-build.sh, the lowering
+flags, and php's and php-ast's versions), so a build compiles only the files that changed, and a change to a tool
+compiles everything again. A module's symbols are prefixed by a hash of its path (`php_lower --id h...`), the same in
+every build, so a cached object links as it is. Nothing removes old objects: `rm -rf build/phpfe/cache` does.
+
+What a file costs (a sample of a Laravel application's): php_lower about 30 ms (most of it php starting and parsing),
+the emitter about 90 ms (about 1.2 microseconds a byte of code IR, a fifth of that for string data), QBE 20 ms, the
+assembler 8 ms. The emitter runs on mruby itself (through `scripts/mrb.rb` it started CRuby first, 65 ms a file), and
+string data goes through it as text: php_lower writes printable bytes as themselves, and `--string-data` makes them
+`b "..."` items, the assembler's `.ascii` (a `.byte` line a byte before: two thirds of the assembly). The program is
+linked as a position-dependent executable (QBE's code is not position-independent; GNU ld spent 20 seconds on the
+text relocations of a PIE over 10000 objects) and by lld (half a second) or gold when the system has one.
+
+For the Laravel application below, on 4 cores: 12.5 minutes before these changes, 6.6 minutes now from an empty cache,
+4.4 seconds when nothing changed and 4.7 seconds after an edit of one file. What remains of a cold build is the
+emitter's work, in proportion to the IR's size: a native emitter, or less IR per PHP construct, is what would cut it.
 
 The front end is a producer in the sense of docs/notes/pathb-stage2.md section 1: it emits only forms the IR already
 has, and PHP's value model lives in the runtime, reached through `(call ...)`. The emitter needs no change.
@@ -203,7 +225,7 @@ Packagist off) and compares its bin with php's, built by `--composer` and, after
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
 
 A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of
-which `--composer` compiles 10500, in about 12 minutes on 4 cores) builds with no option but the entry:
+which `--composer` compiles 10500, in about 6.6 minutes on 4 cores, then seconds from the cache; "Build cost") builds with no option but the entry:
 `scripts/php-build.sh artisan --composer DIR -o prog` skips only symfony/polyfill-uuid's `bootstrap85.php` (PHP 8.5
 syntax), and the program prints what `php artisan` prints for `--version`, `list`, `about`, `env`, `route:list`
 (`--json` too), `config:show app`, `migrate:status`, `event:list`, `schedule:list`, `help migrate`, `db:show`,
