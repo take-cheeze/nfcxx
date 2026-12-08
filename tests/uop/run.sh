@@ -62,7 +62,7 @@ cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled programs are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 lib=(lib/uop/nfcuop.cpp lib/uop/nfcuop_pattern.cpp lib/uop/nfcuop_symbolic.cpp lib/uop/nfcuop_ut.cpp lib/uop/nfcuop_sym_expr.cpp lib/uop/nfcuop_shaping.cpp lib/uop/nfcuop_hir.cpp lib/uop/nfcuop_lower.cpp lib/uop/nfcuop_np.cpp lib/uop/nfcuop_arena.cpp lib/uop/nfcuop_cgen.cpp lib/uop/nfcuop_onnx_import.cpp lib/uop/nfcuop_onnxgrad.cpp lib/uop/nfcuop_ort.cpp lib/uop/nfcuop_tinygrad.cpp lib/uop/nfcuop_layout.cpp lib/uop/nfcuop_layout_avx2.cpp lib/uop/nfcuop_layout_avx512.cpp)
-tests=(test test_ut test_np test_nn test_onnx test_sym test_ort test_tinygrad test_shaping test_grad test_cgen test_hexagon test_layout test_layout_avx2 test_layout_avx512 np_compat)
+tests=(test test_ut test_np test_nn test_quant test_onnx test_sym test_ort test_tinygrad test_shaping test_grad test_cgen test_hexagon test_layout test_layout_avx2 test_layout_avx512 np_compat)
 [ -n "${UOP_ONLY:-}" ] && read -ra tests <<<"$UOP_ONLY"
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # The library is compiled once per back end: each lib source becomes an object, and every test program of the back end links
@@ -120,7 +120,7 @@ run_all() {
       [ -z "$cached" ] || bin_cache_store "$tmp/$label/$t" "$cached"
     fi
     case $t in
-      test_np|test_grad|test_nn|test_sym) args=("$tmp/$label/onnx") ;;
+      test_np|test_grad|test_nn|test_quant|test_sym) args=("$tmp/$label/onnx") ;;
       test_onnx) args=("$tmp/$label/import") ;;
       np_compat) args=("$tmp/$label/compat.json") ;;
       *) args=() ;;
