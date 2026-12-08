@@ -187,6 +187,7 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
 void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
+int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
@@ -596,7 +597,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE, MRBBC_X_DIG, MRBBC_X_AT, MRBBC_X_EXCEPT, MRBBC_X_SLICE,
                        MRBBC_X_VALUES_AT, MRBBC_X_NOT_MATCH, MRBBC_X_HAS_KEY, MRBBC_X_MEMBER, MRBBC_X_FLATTEN_BANG,
                        MRBBC_X_COMPACT_BANG, MRBBC_X_INTERSECT_P, MRBBC_X_ONE_P, MRBBC_X_ALL_P, MRBBC_X_TO_HASH, MRBBC_X_LINES,
-                       MRBBC_X_CEIL };
+                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);

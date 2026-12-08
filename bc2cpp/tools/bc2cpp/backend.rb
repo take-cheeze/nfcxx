@@ -49,6 +49,7 @@ module Bc2cppBackend
     value = '8'
     pointer = nil
     emit = 'ir'
+    no_ic = false
     sources = []
     exports = []
     cli_natives = []
@@ -87,6 +88,8 @@ module Bc2cppBackend
         raise Error, '--mrbbc-native requires a method name' if name.nil? || name.empty?
 
         cli_natives << name
+      elsif arg == '--mrbbc-no-ic'
+        no_ic = true
       elsif arg.start_with?('-')
         raise Error, "the mrbbc backend does not accept #{arg}"
       else
@@ -123,6 +126,7 @@ module Bc2cppBackend
     natives = (ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?) | cli_natives)
     lower_args = ["--value=#{value}"]
     lower_args << "--pointer=#{pointer}" if pointer
+    lower_args << '--no-ic' if no_ic
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })
     output, errors, status = Open3.capture3(lower, *lower_args, File.join(out_dir, "#{symbol}.mrb"))

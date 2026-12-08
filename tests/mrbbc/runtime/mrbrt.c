@@ -1683,6 +1683,10 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   return find_send_from(NULL, recv, name, argc, kw);
 }
 
+int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  return find_send_from(self, recv, name, argc, kw);
+}
+
 static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw);
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
@@ -19269,6 +19273,100 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         mrbbc_regex_send(&hit, recv, &args[0], MRBBC_RX_MATCH_OP);
       *dst = bool_value(tag_of(&hit) == MRBBC_NIL || tag_of(&hit) == MRBBC_FALSE);
       return;
+    }
+    case MRBBC_X_INSERT: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      int64_t idx, len, add;
+      if (nargs == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+      if (tag_of(recv) != MRBBC_ARY) {
+        if (nargs == 2) {
+          mrbbc_ary_insert(dst, recv, &args[0], &args[1]);
+          return;
+        }
+        mrbbc_no_method(recv, "insert");
+      }
+      if (tag_of(&args[0]) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "Array#insert with an index of this kind is not lowered yet");
+      check_mutable(recv);
+      mrbbc_gc_enter(&frame, roots, 2);
+      roots[0] = *recv;
+      len = ary_of(&roots[0])->len;
+      idx = int_of(&args[0]);
+      if (idx < 0) {
+        idx = len + idx + 1;
+        if (idx < 0) {
+          mrbbc_gc_leave(&frame);
+          mrbbc_raise("IndexError", "index is out of array");
+        }
+      }
+      add = nargs - 1;
+      if (add > 0) {
+        long old_len;
+        while (ary_of(&roots[0])->len < idx) {
+          roots[1] = nil_value();
+          mrbbc_ary_push(&roots[0], &roots[1]);
+        }
+        old_len = ary_of(&roots[0])->len;
+        for (i = 0; i < add; i++) {
+          roots[1] = nil_value();
+          mrbbc_ary_push(&roots[0], &roots[1]);
+        }
+        {
+          MAry *a = ary_of(&roots[0]);
+          for (i = old_len - 1; i >= idx; i--) a->items[i + add] = a->items[i];
+          for (i = 0; i < add; i++) a->items[idx + i] = args[1 + i];
+        }
+      }
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    case MRBBC_X_CONCAT: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      if (tag_of(recv) == MRBBC_STR) {
+        Buf b = BUF_INIT;
+        MV tmp;
+        mrbbc_gc_enter(&frame, roots, 1);
+        roots[0] = *recv;
+        for (i = 0; i < nargs; i++) {
+          if (tag_of(&args[i]) != MRBBC_STR) {
+            buf_release(&b);
+            mrbbc_gc_leave(&frame);
+            mrbbc_raise("NotImplementedError", "concat of a non-String argument is not lowered yet");
+          }
+          buf_put(&b, str_of(&args[i])->p, (size_t)str_of(&args[i])->len);
+        }
+        tmp = new_str_enc(str_of(&roots[0])->enc, b.p ? b.p : "", (long)b.n);
+        buf_release(&b);
+        mrbbc_append(dst, &roots[0], &tmp);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (tag_of(recv) == MRBBC_ARY) {
+        long j, orig_len;
+        mrbbc_gc_enter(&frame, roots, 2);
+        roots[0] = *recv;
+        check_mutable(&roots[0]);
+        orig_len = ary_of(&roots[0])->len;
+        for (i = 0; i < nargs; i++) {
+          long alen;
+          if (tag_of(&args[i]) != MRBBC_ARY) {
+            mrbbc_gc_leave(&frame);
+            mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+          }
+          alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
+          for (j = 0; j < alen; j++) {
+            roots[1] = ary_of(&args[i])->items[j];
+            mrbbc_ary_push(&roots[0], &roots[1]);
+          }
+        }
+        *dst = roots[0];
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
     }
     case MRBBC_X_EXCEPT:
     case MRBBC_X_SLICE:
