@@ -10,7 +10,6 @@
 #define PY_SSIZE_T_CLEAN
 #include "pyc.h"
 
-#include <frameobject.h>
 #include <marshal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -83,15 +82,9 @@ static PyObject *pyc_id_metaclass;
 
 static PyThreadState *ts(void) { return PyThreadState_Get(); }
 
-/* The compiled frame that is running (its back links are the compiled callers). */
-static PycFrame *current;
-
-static void enter(PycFrame *f) {
-  f->back = current;
-  f->iframe = ts()->current_frame;
-  current = f;
-}
-static void leave(PycFrame *f) { current = f->back; }
+/* A frame runs linked into the thread's frames, as an interpreted one (pyc_frame.c). */
+static void enter(PycFrame *f) { pyc_frame_link(f); }
+static void leave(PycFrame *f) { pyc_frame_unlink(f); }
 
 /* ---- the frame ---- */
 
@@ -111,17 +104,18 @@ static PycFrame *frame_new(PyCodeObject *co, PyObject *func, PyObject *globals, 
   f->names = co->co_names;
   f->nlocalsplus = (int)co->co_nlocalsplus;
   f->sp = f->slots + co->co_nlocalsplus;
+  pyc_frame_init(f);
   return f;
 }
 
 static void frame_free(PycFrame *f) {
+  pyc_frame_finish(f);   /* (a frame object of it that is still held takes the locals) */
   for (PyObject **p = f->slots; p < f->sp; ++p) Py_XDECREF(*p);
   Py_DECREF(f->code);
   Py_XDECREF(f->func);
   Py_DECREF(f->globals);
   Py_DECREF(f->builtins);
   Py_XDECREF(f->locals);
-  Py_XDECREF(f->frameobj);
   PyMem_Free(f);
 }
 
@@ -160,21 +154,7 @@ int pyc_enter_handler(PycFrame *f, int depth, int lasti) {
 /* The traceback entry of the frame for the exception that an instruction (at byte offset OFF) raised, as CPython adds
  * one per frame the exception passes through: a frame object of the code, the offset, and its line. */
 int pyc_traceback(PycFrame *f, int off) {
-  PyObject *exc = PyErr_GetRaisedException();
-  if (!exc) return 0;
-  if (!f->frameobj) f->frameobj = (PyObject *)PyFrame_New(ts(), f->code, f->globals, f->locals);
-  if (f->frameobj) {
-    PyObject *tb = PyException_GetTraceback(exc);
-    PyObject *entry = PyObject_CallFunction((PyObject *)&PyTraceBack_Type, "OOii", tb ? tb : Py_None, f->frameobj, off,
-                                            PyCode_Addr2Line(f->code, off));
-    if (entry) {
-      PyException_SetTraceback(exc, entry);
-      Py_DECREF(entry);
-    }
-    Py_XDECREF(tb);
-  }
-  PyErr_Clear();   /* (a failure to make the entry leaves the traceback as it was) */
-  PyErr_SetRaisedException(exc);
+  if (PyErr_Occurred()) pyc_frame_traceback(f, off);
   return 0;
 }
 
@@ -423,6 +403,7 @@ PyObject *pyc_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyO
   }
   enter(f);
   PyObject *res = body(f);
+  pyc_frame_finish(f);
   leave(f);
   Py_LeaveRecursiveCall();
   frame_free(f);
@@ -469,11 +450,15 @@ int pyc_exec_module(PyObject *globals, const char *blob, long len, PycBody body)
     Py_DECREF(code);
     return -1;
   }
-  PycFrame *f = frame_new((PyCodeObject *)code, NULL, globals, builtins_of(globals), globals);
+  /* (the frame's function: CPython runs a module's code as a function of it too, which is its frame's f_funcobj) */
+  PyObject *func = PyFunction_New(code, globals);
+  PycFrame *f = func ? frame_new((PyCodeObject *)code, func, globals, builtins_of(globals), globals) : NULL;
   Py_DECREF(code);
+  Py_XDECREF(func);
   if (!f) return -1;
   enter(f);
   PyObject *res = body(f);
+  pyc_frame_finish(f);
   leave(f);
   frame_free(f);
   if (!res) return -1;
@@ -497,6 +482,9 @@ typedef struct PycGen {
   int state;                /* 0 created, 1 suspended, 2 running, 3 finished */
   int throwing;             /* the value passed in is an exception to raise at the yield */
   PyObject *transfer;       /* in: the sent value or exception; out: the yielded value, or the result (NULL: error) */
+  /* async generators (genobject.c's ag_*) */
+  PyObject *ag_finalizer;   /* sys.set_asyncgen_hooks' finalizer when it was first iterated */
+  int ag_hooks_inited, ag_running_async, ag_closed;
 } PycGen;
 
 static PyTypeObject PycGen_Type, PycCoro_Type, PycAsyncGen_Type;
@@ -504,6 +492,7 @@ static PyTypeObject PycGen_Type, PycCoro_Type, PycAsyncGen_Type;
 static void gen_entry(unsigned lo, unsigned hi) {
   PycGen *g = (PycGen *)(((uintptr_t)hi << 32) | (uintptr_t)lo);
   PyObject *res = g->body(g->frame);
+  pyc_frame_finish(g->frame);   /* (still linked: a frame object of it gets its f_back) */
   g->transfer = res;
   g->state = 3;
   setcontext(&g->caller);
@@ -530,6 +519,8 @@ static PyObject *gen_new(PycFrame *f, PycBody body, PyFunctionObject *func) {
   g->state = 0;
   g->throwing = 0;
   g->transfer = NULL;
+  g->ag_finalizer = NULL;
+  g->ag_hooks_inited = g->ag_running_async = g->ag_closed = 0;
   f->gen = g;
   PyObject_GC_Track(g);
   return (PyObject *)g;
@@ -569,6 +560,12 @@ static int gen_resume(PycGen *g, PyObject *value, int throwing, PyObject **out) 
     *out = Py_NewRef(Py_None);
     return 0;
   }
+  if (g->state == 0 && throwing) {   /* thrown into before it started: it ends with the exception, nothing runs */
+    g->state = 3;
+    gen_release(g);
+    PyErr_SetRaisedException(value);
+    return -1;
+  }
   if (g->state == 0) {
     if (!throwing && value != Py_None) {
       Py_DECREF(value);
@@ -601,7 +598,7 @@ static int gen_resume(PycGen *g, PyObject *value, int throwing, PyObject **out) 
   Py_INCREF(g);
   enter(g->frame);
   swapcontext(&g->caller, &g->ctx);
-  current = g->frame->back;
+  leave(g->frame);
   g->exc_state = PyErr_GetHandledException();
   PyErr_SetHandledException(caller_exc);
   Py_XDECREF(caller_exc);
@@ -677,8 +674,8 @@ static PyObject *gen_iternext(PyObject *self) {
 
 static PyObject *gen_send(PyObject *self, PyObject *arg) { return gen_send_ex((PycGen *)self, arg, 0); }
 
-/* throw(value) / throw(type[, value[, tb]]): the exception is raised at the yield. */
-static PyObject *gen_throw(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+/* The exception of throw(value) / throw(type[, value[, tb]]) (a new reference), or NULL. */
+static PyObject *throw_exception(PyObject *const *args, Py_ssize_t nargs) {
   if (nargs < 1 || nargs > 3) {
     PyErr_SetString(PyExc_TypeError, "throw expected at least 1 argument");
     return NULL;
@@ -704,7 +701,12 @@ static PyObject *gen_throw(PyObject *self, PyObject *const *args, Py_ssize_t nar
     return NULL;
   }
   if (tb && tb != Py_None) PyException_SetTraceback(exc, tb);
-  return gen_send_ex((PycGen *)self, exc, 1);
+  return exc;
+}
+/* throw(...): the exception is raised at the yield. */
+static PyObject *gen_throw(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  PyObject *exc = throw_exception(args, nargs);
+  return exc ? gen_send_ex((PycGen *)self, exc, 1) : NULL;
 }
 
 static PyObject *gen_close(PyObject *self, PyObject *unused) {
@@ -721,8 +723,9 @@ static PyObject *gen_close(PyObject *self, PyObject *unused) {
   int r = gen_resume(g, exc, 1, &out);
   if (r == 1) {
     Py_DECREF(out);
-    PyErr_SetString(PyExc_RuntimeError, Py_IS_TYPE(g, &PycGen_Type) ? "generator ignored GeneratorExit"
-                                                                     : "coroutine ignored GeneratorExit");
+    PyErr_SetString(PyExc_RuntimeError, Py_IS_TYPE(g, &PycGen_Type)       ? "generator ignored GeneratorExit"
+                                         : Py_IS_TYPE(g, &PycAsyncGen_Type) ? "async generator ignored GeneratorExit"
+                                                                            : "coroutine ignored GeneratorExit");
     return NULL;
   }
   if (r == 0) return out;
@@ -733,28 +736,35 @@ static PyObject *gen_close(PyObject *self, PyObject *unused) {
   return NULL;
 }
 
+/* A suspended generator that goes away is closed: its finally blocks run (PEP 442's tp_finalize, as genobject.c's
+ * _PyGen_Finalize). An async generator goes to the finalizer of sys.set_asyncgen_hooks when it has one (asyncio's
+ * schedules aclose()). */
+static void gen_finalize(PyObject *self) {
+  PycGen *g = (PycGen *)self;
+  if (g->state != 1) return;
+  PyObject *exc = PyErr_GetRaisedException();
+  PyObject *r;
+  if (Py_IS_TYPE(g, &PycAsyncGen_Type) && g->ag_finalizer && !g->ag_closed) {
+    r = PyObject_CallOneArg(g->ag_finalizer, self);
+  } else {
+    r = gen_close(self, NULL);
+  }
+  if (!r) PyErr_WriteUnraisable(self);
+  Py_XDECREF(r);
+  PyErr_SetRaisedException(exc);
+}
+
 static void gen_dealloc(PyObject *self) {
   PycGen *g = (PycGen *)self;
+  if (PyObject_CallFinalizerFromDealloc(self) < 0) return;   /* resurrected */
   PyObject_GC_UnTrack(g);
-  if (g->state == 1) {
-    /* A suspended generator is closed: its finally blocks run. */
-    Py_SET_REFCNT(self, 1);
-    PyObject *exc = PyErr_GetRaisedException();
-    PyObject *r = gen_close(self, NULL);
-    if (!r) PyErr_WriteUnraisable(self);
-    Py_XDECREF(r);
-    PyErr_SetRaisedException(exc);
-    if (Py_REFCNT(self) > 1) {   /* resurrected */
-      Py_SET_REFCNT(self, Py_REFCNT(self) - 1);
-      return;
-    }
-  }
   if (g->weakreflist) PyObject_ClearWeakRefs(self);
   gen_release(g);
   Py_XDECREF(g->name);
   Py_XDECREF(g->qualname);
   Py_XDECREF(g->code);
   Py_XDECREF(g->exc_state);
+  Py_XDECREF(g->ag_finalizer);
   PyObject_GC_Del(g);
 }
 
@@ -762,6 +772,7 @@ static int gen_traverse(PyObject *self, visitproc visit, void *arg) {
   PycGen *g = (PycGen *)self;
   Py_VISIT(g->code);
   Py_VISIT(g->exc_state);
+  Py_VISIT(g->ag_finalizer);
   if (g->frame && g->state != 2) {
     for (PyObject **p = g->frame->slots; p < g->frame->sp; ++p) Py_VISIT(*p);
     Py_VISIT(g->frame->func);
@@ -778,7 +789,8 @@ static PyObject *gen_repr(PyObject *self) {
 
 static PyObject *gen_get_running(PyObject *self, void *c) {
   (void)c;
-  return PyBool_FromLong(((PycGen *)self)->state == 2);
+  PycGen *g = (PycGen *)self;
+  return PyBool_FromLong(Py_IS_TYPE(g, &PycAsyncGen_Type) ? g->ag_running_async : g->state == 2);
 }
 static PyObject *gen_get_suspended(PyObject *self, void *c) {
   (void)c;
@@ -833,6 +845,8 @@ static PyGetSetDef gen_getset[] = {
     {"cr_await", gen_get_none, NULL, NULL, NULL},
     {"cr_code", gen_get_code, NULL, NULL, NULL},
     {"ag_running", gen_get_running, NULL, NULL, NULL},
+    {"ag_suspended", gen_get_suspended, NULL, NULL, NULL},
+    {"ag_await", gen_get_none, NULL, NULL, NULL},
     {"ag_frame", gen_get_none, NULL, NULL, NULL},
     {"ag_code", gen_get_code, NULL, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL},
@@ -845,6 +859,7 @@ static PyTypeObject PycGen_Type = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "generator",
     .tp_basicsize = sizeof(PycGen),
     .tp_dealloc = gen_dealloc,
+    .tp_finalize = gen_finalize,
     .tp_as_async = &gen_as_async,
     .tp_repr = gen_repr,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
@@ -855,28 +870,358 @@ static PyTypeObject PycGen_Type = {
     .tp_methods = gen_methods,
     .tp_getset = gen_getset,
 };
-/* An async generator can be made (types.py makes one for its type) and closed, but not iterated yet. */
-static PyObject *agen_unsupported(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-  (void)args;
-  (void)nargs;
-  PyErr_Format(PyExc_NotImplementedError, "%U: async generators are not supported by compiled code yet",
-               ((PycGen *)self)->qualname);
+/* ---- async generators (genobject.c's): the body yields two kinds of value. `yield v` yields v wrapped (the
+ * ASYNC_GEN_WRAP intrinsic): the value of the awaitable that asend()/anext() returned, which finishes it. Anything
+ * else is an await in the body passing a value up to the event loop: the awaitable yields it. ---- */
+
+typedef struct {
+  PyObject_HEAD
+  PyObject *value;
+} PycAGValue;
+
+static void agvalue_dealloc(PyObject *self) {
+  PyObject_GC_UnTrack(self);
+  Py_XDECREF(((PycAGValue *)self)->value);
+  PyObject_GC_Del(self);
+}
+static int agvalue_traverse(PyObject *self, visitproc visit, void *arg) {
+  Py_VISIT(((PycAGValue *)self)->value);
+  return 0;
+}
+static PyTypeObject PycAGValue_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "async_generator_wrapped_value",
+    .tp_basicsize = sizeof(PycAGValue),
+    .tp_dealloc = agvalue_dealloc,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = agvalue_traverse,
+};
+
+static PyObject *agen_wrap(PyObject *v) {
+  PycAGValue *w = PyObject_GC_New(PycAGValue, &PycAGValue_Type);
+  if (!w) return NULL;
+  w->value = Py_NewRef(v);
+  PyObject_GC_Track(w);
+  return (PyObject *)w;
+}
+
+/* The first iteration: sys.set_asyncgen_hooks' firstiter is called, and its finalizer kept (async_gen_init_hooks). */
+static int agen_init_hooks(PycGen *g) {
+  if (g->ag_hooks_inited) return 0;
+  g->ag_hooks_inited = 1;
+  PyThreadState *t = ts();
+  if (t->async_gen_finalizer) g->ag_finalizer = Py_NewRef(t->async_gen_finalizer);
+  if (t->async_gen_firstiter) {
+    PyObject *firstiter = Py_NewRef(t->async_gen_firstiter);
+    PyObject *r = PyObject_CallOneArg(firstiter, (PyObject *)g);
+    Py_DECREF(firstiter);
+    if (!r) return -1;
+    Py_DECREF(r);
+  }
+  return 0;
+}
+
+/* Runs the body to its next yield (VALUE: a new reference to the value sent in, or the exception when THROWING): the
+ * yielded value, or NULL with no exception set when the body finished, or NULL with the exception. */
+static PyObject *agen_step(PycGen *g, PyObject *value, int throwing) {
+  PyObject *out;
+  int r = gen_resume(g, value, throwing, &out);
+  if (r == 1) return out;
+  if (r == 0) Py_DECREF(out);   /* (an async generator returns None) */
   return NULL;
 }
-static PyObject *agen_anext(PyObject *self) { return agen_unsupported(self, NULL, 0); }
-static PyObject *agen_aclose(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-  PycGen *g = (PycGen *)self;
-  if (g->state == 0 || g->state == 3) {
-    g->state = 3;
-    gen_release(g);
-    Py_RETURN_NONE;   /* (an awaitable in CPython; nothing to await for a generator that never ran) */
+
+/* What the awaitable makes of a step (async_gen_unwrap_value): a yielded wrapped value finishes it (StopIteration with
+ * the value); the end of the body is StopAsyncIteration; an await's value passes through. */
+static PyObject *agen_unwrap(PycGen *g, PyObject *res) {
+  if (!res) {
+    if (!PyErr_Occurred()) PyErr_SetNone(PyExc_StopAsyncIteration);
+    if (PyErr_ExceptionMatches(PyExc_StopAsyncIteration) || PyErr_ExceptionMatches(PyExc_GeneratorExit)) g->ag_closed = 1;
+    g->ag_running_async = 0;
+    return NULL;
   }
-  return agen_unsupported(self, args, nargs);
+  if (Py_IS_TYPE(res, &PycAGValue_Type)) {
+    _PyGen_SetStopIterationValue(((PycAGValue *)res)->value);
+    Py_DECREF(res);
+    g->ag_running_async = 0;
+    return NULL;
+  }
+  return res;
+}
+
+enum { AW_INIT, AW_ITER, AW_CLOSED };
+
+/* The awaitable of asend(v) and __anext__(). */
+typedef struct {
+  PyObject_HEAD
+  PycGen *gen;
+  PyObject *sendval;
+  int state;
+} PycAGASend;
+
+static PyTypeObject PycAGASend_Type, PycAGAThrow_Type;
+
+static PyObject *asend_send(PyObject *self, PyObject *arg) {
+  PycAGASend *o = (PycAGASend *)self;
+  if (o->state == AW_CLOSED) {
+    PyErr_SetString(PyExc_RuntimeError, "cannot reuse already awaited __anext__()/asend()");
+    return NULL;
+  }
+  if (o->state == AW_INIT) {
+    if (o->gen->ag_running_async) {
+      o->state = AW_CLOSED;
+      PyErr_SetString(PyExc_RuntimeError, "anext(): asynchronous generator is already running");
+      return NULL;
+    }
+    if (!arg || arg == Py_None) arg = o->sendval;
+    o->state = AW_ITER;
+  }
+  o->gen->ag_running_async = 1;
+  PyObject *r = agen_unwrap(o->gen, agen_step(o->gen, Py_NewRef(arg ? arg : Py_None), 0));
+  if (!r) o->state = AW_CLOSED;
+  return r;
+}
+static PyObject *asend_iternext(PyObject *self) { return asend_send(self, NULL); }
+static PyObject *asend_throw(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  PycAGASend *o = (PycAGASend *)self;
+  if (o->state == AW_CLOSED) {
+    PyErr_SetString(PyExc_RuntimeError, "cannot reuse already awaited __anext__()/asend()");
+    return NULL;
+  }
+  if (o->state == AW_INIT) {
+    if (o->gen->ag_running_async) {
+      o->state = AW_CLOSED;
+      PyErr_SetString(PyExc_RuntimeError, "anext(): asynchronous generator is already running");
+      return NULL;
+    }
+    o->state = AW_ITER;
+    o->gen->ag_running_async = 1;
+  }
+  PyObject *exc = throw_exception(args, nargs);
+  if (!exc) return NULL;
+  PyObject *r = agen_unwrap(o->gen, agen_step(o->gen, exc, 1));
+  if (!r) o->state = AW_CLOSED;
+  return r;
+}
+static PyObject *aw_close(PyObject *self, PyObject *unused);
+
+static void asend_dealloc(PyObject *self) {
+  PycAGASend *o = (PycAGASend *)self;
+  PyObject_GC_UnTrack(o);
+  Py_XDECREF(o->gen);
+  Py_XDECREF(o->sendval);
+  PyObject_GC_Del(o);
+}
+static int asend_traverse(PyObject *self, visitproc visit, void *arg) {
+  PycAGASend *o = (PycAGASend *)self;
+  Py_VISIT(o->gen);
+  Py_VISIT(o->sendval);
+  return 0;
+}
+static PyMethodDef asend_methods[] = {
+    {"send", asend_send, METH_O, NULL},
+    {"throw", (PyCFunction)(void (*)(void))asend_throw, METH_FASTCALL, NULL},
+    {"close", aw_close, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+static PyAsyncMethods aw_as_async = {PyObject_SelfIter, 0, 0, 0};
+static PyTypeObject PycAGASend_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "async_generator_asend",
+    .tp_basicsize = sizeof(PycAGASend),
+    .tp_dealloc = asend_dealloc,
+    .tp_as_async = &aw_as_async,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = asend_traverse,
+    .tp_iter = PyObject_SelfIter,
+    .tp_iternext = asend_iternext,
+    .tp_methods = asend_methods,
+};
+
+/* The awaitable of athrow(...) and aclose() (args NULL). */
+typedef struct {
+  PyObject_HEAD
+  PycGen *gen;
+  PyObject *args;
+  int state;
+} PycAGAThrow;
+
+static PyObject *aw_close(PyObject *self, PyObject *unused) {
+  (void)unused;
+  /* (PycAGASend and PycAGAThrow share the layout of their head: gen, then a reference, then state) */
+  if (Py_IS_TYPE(self, &PycAGASend_Type)) {
+    ((PycAGASend *)self)->state = AW_CLOSED;
+  } else {
+    ((PycAGAThrow *)self)->state = AW_CLOSED;
+  }
+  Py_RETURN_NONE;
+}
+
+/* athrow/aclose's end with an exception (async_gen_athrow_send's check_error): aclose() is done when the body ends. */
+static PyObject *athrow_error(PycAGAThrow *o) {
+  o->gen->ag_running_async = 0;
+  o->state = AW_CLOSED;
+  if (!o->args && (PyErr_ExceptionMatches(PyExc_StopAsyncIteration) || PyErr_ExceptionMatches(PyExc_GeneratorExit))) {
+    PyErr_Clear();
+    PyErr_SetNone(PyExc_StopIteration);
+  }
+  return NULL;
+}
+/* aclose() whose body yielded a value instead of ending. */
+static PyObject *athrow_ignored(PycAGAThrow *o, PyObject *res) {
+  o->gen->ag_running_async = 0;
+  Py_DECREF(res);
+  o->state = AW_CLOSED;
+  PyErr_SetString(PyExc_RuntimeError, "async generator ignored GeneratorExit");
+  return NULL;
+}
+
+static PyObject *athrow_send(PyObject *self, PyObject *arg) {
+  PycAGAThrow *o = (PycAGAThrow *)self;
+  PycGen *g = o->gen;
+  if (!arg) arg = Py_None;
+  if (o->state == AW_CLOSED) {
+    PyErr_SetString(PyExc_RuntimeError, "cannot reuse already awaited aclose()/athrow()");
+    return NULL;
+  }
+  if (g->state == 3) {
+    o->state = AW_CLOSED;
+    PyErr_SetNone(PyExc_StopIteration);
+    return NULL;
+  }
+  PyObject *res;
+  if (o->state == AW_INIT) {
+    if (g->ag_running_async) {
+      o->state = AW_CLOSED;
+      PyErr_SetString(PyExc_RuntimeError, o->args ? "athrow(): asynchronous generator is already running"
+                                                  : "aclose(): asynchronous generator is already running");
+      return NULL;
+    }
+    if (g->ag_closed) {
+      o->state = AW_CLOSED;
+      PyErr_SetNone(PyExc_StopAsyncIteration);
+      return NULL;
+    }
+    if (arg != Py_None) {
+      PyErr_SetString(PyExc_RuntimeError, "can't send non-None value to a just-started coroutine");
+      return NULL;
+    }
+    o->state = AW_ITER;
+    g->ag_running_async = 1;
+    PyObject *exc;
+    if (!o->args) {
+      g->ag_closed = 1;
+      exc = PyObject_CallNoArgs(PyExc_GeneratorExit);
+    } else {
+      exc = throw_exception(&PyTuple_GET_ITEM(o->args, 0), PyTuple_GET_SIZE(o->args));
+    }
+    if (!exc) return athrow_error(o);
+    res = agen_step(g, exc, 1);
+    if (!o->args) {
+      if (res && Py_IS_TYPE(res, &PycAGValue_Type)) return athrow_ignored(o, res);
+    } else {
+      res = agen_unwrap(g, res);
+    }
+    return res ? res : athrow_error(o);
+  }
+  res = agen_step(g, Py_NewRef(arg), 0);
+  if (!o->args) {
+    if (!res) return athrow_error(o);
+    if (Py_IS_TYPE(res, &PycAGValue_Type)) return athrow_ignored(o, res);
+    return res;
+  }
+  res = agen_unwrap(g, res);
+  return res ? res : athrow_error(o);
+}
+static PyObject *athrow_iternext(PyObject *self) { return athrow_send(self, NULL); }
+static PyObject *athrow_throw(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  PycAGAThrow *o = (PycAGAThrow *)self;
+  if (o->state == AW_CLOSED) {
+    PyErr_SetString(PyExc_RuntimeError, "cannot reuse already awaited aclose()/athrow()");
+    return NULL;
+  }
+  PyObject *exc = throw_exception(args, nargs);
+  if (!exc) return NULL;
+  PyObject *res = agen_step(o->gen, exc, 1);
+  if (!o->args) {
+    if (res && Py_IS_TYPE(res, &PycAGValue_Type)) return athrow_ignored(o, res);
+    return res ? res : athrow_error(o);
+  }
+  res = agen_unwrap(o->gen, res);
+  return res ? res : athrow_error(o);
+}
+static void athrow_dealloc(PyObject *self) {
+  PycAGAThrow *o = (PycAGAThrow *)self;
+  PyObject_GC_UnTrack(o);
+  Py_XDECREF(o->gen);
+  Py_XDECREF(o->args);
+  PyObject_GC_Del(o);
+}
+static int athrow_traverse(PyObject *self, visitproc visit, void *arg) {
+  PycAGAThrow *o = (PycAGAThrow *)self;
+  Py_VISIT(o->gen);
+  Py_VISIT(o->args);
+  return 0;
+}
+static PyMethodDef athrow_methods[] = {
+    {"send", athrow_send, METH_O, NULL},
+    {"throw", (PyCFunction)(void (*)(void))athrow_throw, METH_FASTCALL, NULL},
+    {"close", aw_close, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+static PyTypeObject PycAGAThrow_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "async_generator_athrow",
+    .tp_basicsize = sizeof(PycAGAThrow),
+    .tp_dealloc = athrow_dealloc,
+    .tp_as_async = &aw_as_async,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = athrow_traverse,
+    .tp_iter = PyObject_SelfIter,
+    .tp_iternext = athrow_iternext,
+    .tp_methods = athrow_methods,
+};
+
+static PyObject *agen_asend_new(PycGen *g, PyObject *v) {
+  if (agen_init_hooks(g) < 0) return NULL;
+  PycAGASend *o = PyObject_GC_New(PycAGASend, &PycAGASend_Type);
+  if (!o) return NULL;
+  o->gen = (PycGen *)Py_NewRef(g);
+  o->sendval = Py_NewRef(v);
+  o->state = AW_INIT;
+  PyObject_GC_Track(o);
+  return (PyObject *)o;
+}
+static PyObject *agen_athrow_new(PycGen *g, PyObject *args) {
+  if (agen_init_hooks(g) < 0) return NULL;
+  PycAGAThrow *o = PyObject_GC_New(PycAGAThrow, &PycAGAThrow_Type);
+  if (!o) return NULL;
+  o->gen = (PycGen *)Py_NewRef(g);
+  o->args = Py_XNewRef(args);
+  o->state = AW_INIT;
+  PyObject_GC_Track(o);
+  return (PyObject *)o;
+}
+
+static PyObject *agen_anext(PyObject *self) { return agen_asend_new((PycGen *)self, Py_None); }
+static PyObject *agen_asend(PyObject *self, PyObject *v) { return agen_asend_new((PycGen *)self, v); }
+static PyObject *agen_athrow(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  if (nargs < 1 || nargs > 3) {
+    PyErr_Format(PyExc_TypeError, "athrow expected at least 1 argument, got %zd", nargs);
+    return NULL;
+  }
+  PyObject *t = PyTuple_New(nargs);
+  if (!t) return NULL;
+  for (Py_ssize_t i = 0; i < nargs; i++) PyTuple_SET_ITEM(t, i, Py_NewRef(args[i]));
+  PyObject *r = agen_athrow_new((PycGen *)self, t);
+  Py_DECREF(t);
+  return r;
+}
+static PyObject *agen_aclose(PyObject *self, PyObject *unused) {
+  (void)unused;
+  return agen_athrow_new((PycGen *)self, NULL);
 }
 static PyMethodDef agen_methods[] = {
-    {"asend", (PyCFunction)(void (*)(void))agen_unsupported, METH_FASTCALL, NULL},
-    {"athrow", (PyCFunction)(void (*)(void))agen_unsupported, METH_FASTCALL, NULL},
-    {"aclose", (PyCFunction)(void (*)(void))agen_aclose, METH_FASTCALL, NULL},
+    {"asend", agen_asend, METH_O, NULL},
+    {"athrow", (PyCFunction)(void (*)(void))agen_athrow, METH_FASTCALL, NULL},
+    {"aclose", agen_aclose, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 static PyAsyncMethods agen_as_async = {0, PyObject_SelfIter, agen_anext, 0};
@@ -884,6 +1229,7 @@ static PyTypeObject PycAsyncGen_Type = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "async_generator",
     .tp_basicsize = sizeof(PycGen),
     .tp_dealloc = gen_dealloc,
+    .tp_finalize = gen_finalize,
     .tp_as_async = &agen_as_async,
     .tp_repr = gen_repr,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
@@ -897,6 +1243,7 @@ static PyTypeObject PycCoro_Type = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "coroutine",
     .tp_basicsize = sizeof(PycGen),
     .tp_dealloc = gen_dealloc,
+    .tp_finalize = gen_finalize,
     .tp_as_async = &coro_as_async,
     .tp_repr = gen_repr,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
@@ -1658,9 +2005,16 @@ int pyc_op_cleanup_throw(PycFrame *f, int oparg) {   /* (sub_iter, last_sent_val
   PyErr_SetRaisedException(exc);
   return -1;
 }
+/* A compiled coroutine, or a generator of @types.coroutine (CO_ITERABLE_COROUTINE): awaited as itself, as CPython's
+ * _PyCoro_GetAwaitableIter takes its own. */
+static int pyc_coro_like(PyObject *v) {
+  return Py_IS_TYPE(v, &PycCoro_Type) ||
+         (Py_IS_TYPE(v, &PycGen_Type) && (((PyCodeObject *)((PycGen *)v)->code)->co_flags & CO_ITERABLE_COROUTINE));
+}
+static PyObject *awaitable_iter(PyObject *v) { return pyc_coro_like(v) ? Py_NewRef(v) : _PyCoro_GetAwaitableIter(v); }
 int pyc_op_get_awaitable(PycFrame *f, int oparg) {
   PyObject *v = POP();
-  PyObject *it = Py_IS_TYPE(v, &PycCoro_Type) ? Py_NewRef(v) : _PyCoro_GetAwaitableIter(v);
+  PyObject *it = awaitable_iter(v);
   if (!it) _PyEval_FormatAwaitableError(ts(), Py_TYPE(v), oparg);
   Py_DECREF(v);
   if (!it) return -1;
@@ -1699,7 +2053,7 @@ int pyc_op_get_anext(PycFrame *f, int oparg) {
   }
   PyObject *next = getter(aiter);
   if (!next) return -1;
-  PyObject *awaitable = Py_IS_TYPE(next, &PycCoro_Type) ? Py_NewRef(next) : _PyCoro_GetAwaitableIter(next);
+  PyObject *awaitable = awaitable_iter(next);
   Py_DECREF(next);
   if (!awaitable) return -1;
   PUSH(awaitable);
@@ -1785,6 +2139,9 @@ int pyc_op_call_intrinsic_1(PycFrame *f, int oparg) {
     Py_DECREF(v);
     if (r < 0) return -1;
     res = Py_NewRef(Py_None);
+  } else if (oparg == INTRINSIC_ASYNC_GEN_WRAP) {
+    res = agen_wrap(v);
+    Py_DECREF(v);
   } else if (oparg == INTRINSIC_STOPITERATION_ERROR) {
     res = stopiteration_error(f, v);
     Py_DECREF(v);
@@ -1926,11 +2283,53 @@ int pyc_op_check_exc_match(PycFrame *f, int oparg) {   /* (left, right -- left, 
   PUSH(PyBool_FromLong(r));
   return 0;
 }
+/* (exc_value, match_type -- rest, match): the part of the exception (group) that an except* clause takes, as
+ * ceval.c's _PyEval_ExceptionGroupMatch; a naked exception that matches is wrapped in a group of its own. */
 int pyc_op_check_eg_match(PycFrame *f, int oparg) {
   (void)oparg;
-  (void)f;
-  PyErr_SetString(PyExc_NotImplementedError, "except* is not supported by compiled code yet");
-  return -1;
+  PyObject *type = POP(), *exc = POP();
+  PyObject *match = NULL, *rest = NULL;
+  if (_PyEval_CheckExceptStarTypeValid(ts(), type) < 0) goto done;
+  if (exc == Py_None) {
+    match = Py_NewRef(Py_None);
+    rest = Py_NewRef(Py_None);
+  } else if (PyErr_GivenExceptionMatches(exc, type)) {
+    if (PyObject_TypeCheck(exc, (PyTypeObject *)PyExc_BaseExceptionGroup)) {
+      match = Py_NewRef(exc);
+    } else {
+      match = PyObject_CallFunction(PyExc_BaseExceptionGroup, "s(O)", "", exc);
+      if (!match) goto done;
+      PyObject *tb = PyException_GetTraceback(exc);
+      if (tb) {
+        PyException_SetTraceback(match, tb);
+        Py_DECREF(tb);
+      }
+    }
+    rest = Py_NewRef(Py_None);
+  } else if (PyObject_TypeCheck(exc, (PyTypeObject *)PyExc_BaseExceptionGroup)) {
+    PyObject *pair = PyObject_CallMethod(exc, "split", "(O)", type);
+    if (!pair) goto done;
+    if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2) {
+      PyErr_Format(PyExc_TypeError, "%.200s.split must return a 2-tuple, got %.200s in %R", Py_TYPE(exc)->tp_name,
+                   Py_TYPE(pair)->tp_name, pair);
+      Py_DECREF(pair);
+      goto done;
+    }
+    match = Py_NewRef(PyTuple_GET_ITEM(pair, 0));
+    rest = Py_NewRef(PyTuple_GET_ITEM(pair, 1));
+    Py_DECREF(pair);
+  } else {
+    match = Py_NewRef(Py_None);
+    rest = Py_NewRef(exc);
+  }
+done:
+  Py_DECREF(type);
+  Py_DECREF(exc);
+  if (!match) return -1;
+  if (match != Py_None) PyErr_SetHandledException(match);
+  PUSH(rest);
+  PUSH(match);
+  return 0;
 }
 int pyc_op_with_except_start(PycFrame *f, int oparg) {   /* (exit_func, lasti, unused, val -- ..., res) */
   (void)oparg;
@@ -1984,7 +2383,7 @@ int pyc_op_before_async_with(PycFrame *f, int oparg) {
     return -1;
   }
   PyObject *res = POP();
-  PyObject *it = Py_IS_TYPE(res, &PycCoro_Type) ? Py_NewRef(res) : _PyCoro_GetAwaitableIter(res);
+  PyObject *it = awaitable_iter(res);
   if (!it) _PyEval_FormatAwaitableError(ts(), Py_TYPE(res), 1);
   Py_DECREF(res);
   if (!it) return -1;
@@ -2363,128 +2762,12 @@ int pyc_op_load_build_class(PycFrame *f, int oparg) {
   return 0;
 }
 
-/* ---- the builtins that read their caller's frame: globals(), locals(), vars(), dir(), eval(), exec() ----
- * CPython's read the interpreter's frame, which compiled code does not have. Called from compiled code (the compiled
- * frame that runs is the caller when no interpreted frame has been pushed since it started), these read the compiled
- * frame; called from interpreted code (exec, eval, the import system), CPython's own run. */
-
-enum { B_GLOBALS, B_LOCALS, B_VARS, B_DIR, B_EVAL, B_EXEC, B_COUNT };
-static const char *const frame_builtin_names[B_COUNT] = {"globals", "locals", "vars", "dir", "eval", "exec"};
-static PyObject *orig_builtin[B_COUNT];
-
-static PycFrame *compiled_caller(void) {
-  return current && ts()->current_frame == current->iframe ? current : NULL;
-}
-
-/* locals() of a compiled frame: the namespace of a module or class body, or a snapshot of a function's fast locals,
- * cells and free variables (PEP 667). */
-static PyObject *frame_locals(PycFrame *f) {
-  if (f->locals) return Py_NewRef(f->locals);
-  PyObject *d = PyDict_New();
-  if (!d) return NULL;
-  PyCodeObject *co = f->code;
-  for (int i = 0; i < f->nlocalsplus; i++) {
-    PyObject *v = f->slots[i];
-    if (!v) continue;
-    unsigned char kind = (unsigned char)PyBytes_AS_STRING(co->co_localspluskinds)[i];
-    if (kind & 0x10) continue;   /* CO_FAST_HIDDEN: a comprehension's iteration variable */
-    if (kind & (0x40 | 0x80)) {  /* CO_FAST_CELL, CO_FAST_FREE */
-      if (!PyCell_Check(v)) continue;
-      v = PyCell_GET(v);
-      if (!v) continue;
-    }
-    if (PyDict_SetItem(d, PyTuple_GET_ITEM(co->co_localsplusnames, i), v) < 0) {
-      Py_DECREF(d);
-      return NULL;
-    }
-  }
-  return d;
-}
-
-static PyObject *frame_builtin(int which, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-  PycFrame *f = compiled_caller();
-  Py_ssize_t nkw = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
-  if (f && nkw == 0) {
-    switch (which) {
-      case B_GLOBALS:
-        if (nargs == 0) return Py_NewRef(f->globals);
-        break;
-      case B_LOCALS:
-        if (nargs == 0) return frame_locals(f);
-        break;
-      case B_VARS:
-        if (nargs == 0) return frame_locals(f);
-        break;
-      case B_DIR:
-        if (nargs == 0) {
-          PyObject *loc = frame_locals(f);
-          PyObject *keys = loc ? PyMapping_Keys(loc) : NULL;
-          Py_XDECREF(loc);
-          if (!keys || PyList_Sort(keys) < 0) {
-            Py_XDECREF(keys);
-            return NULL;
-          }
-          return keys;
-        }
-        break;
-      case B_EVAL:
-      case B_EXEC:
-        if (nargs == 1) {   /* the caller's globals and locals */
-          PyObject *loc = frame_locals(f);
-          if (!loc) return NULL;
-          PyObject *a[3] = {args[0], f->globals, loc};
-          PyObject *r = PyObject_Vectorcall(orig_builtin[which], a, 3, NULL);
-          Py_DECREF(loc);
-          return r;
-        }
-        if (nargs == 2) {   /* the given globals, which are the locals too */
-          PyObject *a[3] = {args[0], args[1], args[1]};
-          return PyObject_Vectorcall(orig_builtin[which], a, 3, NULL);
-        }
-        break;
-    }
-  }
-  return PyObject_Vectorcall(orig_builtin[which], args, (size_t)nargs, kwnames);
-}
-
-#define FRAME_BUILTIN(name, which)                                                                      \
-  static PyObject *fb_##name(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kw) { \
-    (void)self;                                                                                          \
-    return frame_builtin(which, args, nargs, kw);                                                        \
-  }
-FRAME_BUILTIN(globals, B_GLOBALS)
-FRAME_BUILTIN(locals, B_LOCALS)
-FRAME_BUILTIN(vars, B_VARS)
-FRAME_BUILTIN(dir, B_DIR)
-FRAME_BUILTIN(eval, B_EVAL)
-FRAME_BUILTIN(exec, B_EXEC)
-static PyMethodDef frame_builtin_defs[B_COUNT] = {
-    {"globals", (PyCFunction)(void (*)(void))fb_globals, METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"locals", (PyCFunction)(void (*)(void))fb_locals, METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"vars", (PyCFunction)(void (*)(void))fb_vars, METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"dir", (PyCFunction)(void (*)(void))fb_dir, METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"eval", (PyCFunction)(void (*)(void))fb_eval, METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"exec", (PyCFunction)(void (*)(void))fb_exec, METH_FASTCALL | METH_KEYWORDS, NULL},
-};
-
-static int install_frame_builtins(PyObject *builtins) {
-  for (int i = 0; i < B_COUNT; i++) {
-    orig_builtin[i] = PyDict_GetItemString(builtins, frame_builtin_names[i]);
-    if (!orig_builtin[i]) return -1;
-    Py_INCREF(orig_builtin[i]);
-    PyObject *fn = PyCFunction_New(&frame_builtin_defs[i], NULL);
-    if (!fn) return -1;
-    int r = PyDict_SetItemString(builtins, frame_builtin_names[i], fn);
-    Py_DECREF(fn);
-    if (r < 0) return -1;
-  }
-  return 0;
-}
-
 /* ---- start-up ---- */
 
 int pyc_runtime_init(void) {
-  if (PyType_Ready(&PycGen_Type) < 0 || PyType_Ready(&PycCoro_Type) < 0 || PyType_Ready(&PycAsyncGen_Type) < 0) return -1;
+  if (PyType_Ready(&PycGen_Type) < 0 || PyType_Ready(&PycCoro_Type) < 0 || PyType_Ready(&PycAsyncGen_Type) < 0 ||
+      PyType_Ready(&PycAGValue_Type) < 0 || PyType_Ready(&PycAGASend_Type) < 0 || PyType_Ready(&PycAGAThrow_Type) < 0)
+    return -1;
   /* the vectorcall a function object gets from CPython: interpreted code, which pyc_build_class leaves to CPython */
   PyObject *probe = PyRun_String("lambda: None", Py_eval_input, PyEval_GetBuiltins(), NULL);
   if (!probe) return -1;
@@ -2499,5 +2782,5 @@ int pyc_runtime_init(void) {
   int r = PyDict_SetItemString(builtins, "__build_class__", bc);
   Py_DECREF(bc);
   if (r < 0) return -1;
-  return install_frame_builtins(builtins);
+  return 0;
 }

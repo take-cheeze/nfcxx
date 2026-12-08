@@ -188,6 +188,9 @@ class FnLower {
     for (const Insn &in : insns) at_[in.start] = &in;
     std::ostringstream out;
     out << "(function \"pyb_" << m_.sym << "_" << k_ << "\" (ret (ptr char)) (params (param %0 \"f\" (ptr char)))\n";
+    // The code's bytecode (the frame's code_base): the frame header's instr_ptr is an address in it.
+    code_base_ = reg();
+    out << "  (let " << code_base_ << " (ptr char) (load (ptr char) (offset %0 " << kOffCodeBase << ")))\n";
     const Insn *prev = nullptr;
     for (const Insn &in : insns) {
       cur_.clear();
@@ -224,6 +227,12 @@ class FnLower {
   std::string cur_, err_;
   std::size_t off_ = 0;   // the offset of the instruction being lowered
   int next_reg_ = 1;
+  std::string code_base_;
+  bool resumed_ = false;   // past the code's first RESUME (the prologue's instructions do not set instr_ptr)
+  // PycFrame's offsets of code_base and of its frame header's instr_ptr (tests/cpython/runtime/pyc.h's
+  // PYC_OFF_CODE_BASE and PYC_OFF_INSTR_PTR, which pyc_frame.c checks against CPython's frame header).
+  static constexpr int kOffCodeBase = 8;
+  static constexpr int kOffInstrPtr = 144;
 
   std::string reg() { return "%" + std::to_string(next_reg_++); }
   void line(const std::string &s) { cur_ += "    " + s + "\n"; }
@@ -250,9 +259,30 @@ class FnLower {
     line("(if " + c + " (then (goto \"o" + std::to_string(off) + "\")))");
   }
 
+  // Instructions that only move references in the frame: they call nothing that could look at the frame.
+  static bool frame_local(const std::string &n) {
+    static const char *const names[] = {
+        "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_AND_CLEAR", "LOAD_FAST_LOAD_FAST", "STORE_FAST",
+        "STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST", "LOAD_CONST", "RETURN_CONST", "RETURN_VALUE", "COPY", "SWAP",
+        "PUSH_NULL", "END_FOR", "END_SEND", "LOAD_DEREF", "MAKE_CELL", "COPY_FREE_VARS", "BUILD_TUPLE", "BUILD_LIST",
+        "POP_JUMP_IF_NONE", "POP_JUMP_IF_NOT_NONE", "JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT",
+        "RAISE_VARARGS", "RERAISE", "PUSH_EXC_INFO", "POP_EXCEPT", "UNARY_NOT", "LOAD_GLOBAL", "RETURN_GENERATOR"};
+    for (const char *x : names) {
+      if (n == x) return true;
+    }
+    return false;
+  }
+
   void step(const Insn &in, const Insn *prev) {
     const std::string &n = in.name;
+    if (n == "RESUME") resumed_ = true;
     if (n == "RESUME" || n == "NOP" || n == "CACHE" || n == "RESERVED") return;
+    // The frame header's instr_ptr, for an instruction that can call out: what CPython reads of a running frame
+    // (f_lineno, f_lasti, warnings, tracebacks of its callees' frames).
+    if (resumed_ && !frame_local(n)) {
+      line("(store (ptr char) (offset %0 " + std::to_string(kOffInstrPtr) + ") (offset " + code_base_ + " " +
+           std::to_string(off_) + "))");
+    }
     if (n == "JUMP_FORWARD" || n == "JUMP_BACKWARD" || n == "JUMP_BACKWARD_NO_INTERRUPT") {
       go(jump_target(in));
       return;

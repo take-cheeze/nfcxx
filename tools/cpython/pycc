@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # pycc: compiles a Python program, and the Python modules it uses, to one executable (docs/notes/cpython-pathb.md).
 #
-#   tools/cpython/pycc [-n] [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]
+#   tools/cpython/pycc [-n] [-r] [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]
 #
 # MAIN.py is __main__; each NAME=FILE.py is the module NAME (a package when FILE is an __init__.py). The modules MAIN
-# imports are found by pycc_deps.py (python3 runs the program's imports, not its code) and compiled too, unless -n. The
-# standard library modules python3 starts with are the interpreter's own. At run time, a Python source module that is
-# not compiled in cannot be imported (ImportError): the program runs no interpreted module. Each module is
+# imports are found by pycc_deps.py (python3 runs the program's imports, not its code) and compiled too, unless -n.
+# With -r, so is every standard-library module that an import statement of those modules names (wherever it is: in a
+# function too), and so on: the modules a program can import as it runs, which is most of the standard library. The
+# standard library modules python3 starts with are the interpreter's own. At run time, a Python module that is not
+# compiled in runs on the interpreter (CPython loads it), or is not found (ModuleNotFoundError) when the environment
+# has PYC_STRICT=1. Each module is
 # compiled to a .pyc by python3 (3.13), lowered to Path B IR (cpy_lower), emitted to QBE IL (scripts/pathb-qbe-emit.rb),
 # assembled by QBE, and linked with the runtime (tests/cpython/runtime) and libpython. A module's assembly is kept in
 # WORKDIR/mod (an object file) under the hash of its source and the tools, so a rebuild only compiles what changed; the
@@ -39,16 +42,18 @@ PY=${PY:-python3}
 work=${PYCC_WORK:-}
 out=
 auto=1
-while getopts "nw:o:" opt; do
+reach=
+while getopts "nrw:o:" opt; do
   case $opt in
     n) auto=0 ;;
+    r) reach=--reach ;;
     w) work=$OPTARG ;;
     o) out=$OPTARG ;;
-    *) echo "usage: $0 [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2 ;;
+    *) echo "usage: $0 [-n] [-r] [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
-[ -n "$out" ] && [ $# -ge 1 ] || { echo "usage: $0 [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2; }
+[ -n "$out" ] && [ $# -ge 1 ] || { echo "usage: $0 [-n] [-r] [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2; }
 [ -n "$work" ] || work=$(mktemp -d)
 mkdir -p "$work/mod" "$work/tmp"
 src=$root/tools/cpython
@@ -65,14 +70,14 @@ tools=$work/tools-$toolhash
 if [ ! -x "$tools/lower" ]; then
   mkdir -p "$tools"
   c++ -std=c++17 -O1 -o "$tools/lower" "$src/cpy_marshal.cpp" "$src/cpy_lower.cpp" "$src/cpy_lower_main.cpp" || exit 1
-  for c in pyc pyc_import driver; do
-    cc -std=c11 -O1 -I"$pyinc" -DPYC_HOME="\"$pyhome\"" -c -o "$tools/$c.o" "$rt/$c.c" || exit 1
+  for c in pyc pyc_frame pyc_import driver; do
+    cc -std=c11 -O1 -Wall -Werror=implicit-function-declaration -I"$pyinc" -DPYC_HOME="\"$pyhome\"" -c -o "$tools/$c.o" "$rt/$c.c" || exit 1
   done
 fi
 
 mods=("$@")
 if [ $auto -eq 1 ]; then
-  deps=$("$PY" -I -S "$src/pycc_deps.py" "$1") || { echo "pycc: finding the imports of $1 failed" >&2; exit 1; }
+  deps=$("$PY" -I -S "$src/pycc_deps.py" $reach "$1") || { echo "pycc: finding the imports of $1 failed" >&2; exit 1; }
   while IFS= read -r line; do
     [ -n "$line" ] && mods+=("$line")
   done <<< "$deps"
@@ -117,6 +122,6 @@ fi
   echo "const Py_ssize_t pyc_nmodules = ${#entries[@]};"
 } >> "$table"
 cc -std=c11 -O1 -I"$pyinc" -I"$rt" -c -o "$table.o" "$table" || exit 1
-cc -o "$out" "${objs[@]}" "$table.o" "$tools/pyc.o" "$tools/pyc_import.o" "$tools/driver.o" \
+cc -o "$out" "${objs[@]}" "$table.o" "$tools/pyc.o" "$tools/pyc_frame.o" "$tools/pyc_import.o" "$tools/driver.o" \
   -L"$pylib" -Wl,-rpath,"$pylib" -lpython"$pyver" -lpthread -ldl -lutil -lm || exit 1
 rm -f "$table" "$table.o"

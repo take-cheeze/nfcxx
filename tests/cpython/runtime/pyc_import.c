@@ -1,10 +1,19 @@
 /* The importer of compiled modules: a finder and loader on sys.meta_path, ahead of CPython's own, that serves the modules
  * of the program's table (pyc_modules) by running their compiled code. Any other module goes to CPython's finders: the
  * built-in and extension modules (numpy's _multiarray_umath, for instance) are CPython's to load. A Python module that is
- * not compiled in is not found (ModuleNotFoundError), so that no module of the program runs on the interpreter. */
+ * not compiled in (one that the program imports only as it runs, which pycc's tracer did not see: a standard-library
+ * module that a function imports, say) is CPython's too, and runs on the interpreter; with PYC_STRICT=1 in the
+ * environment it is not found instead (ModuleNotFoundError), so that no module of the program runs on the interpreter
+ * (the tests run so: tests/cpython/lower/run.sh). */
 #include "pyc.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+static int strict(void) {
+  const char *e = getenv("PYC_STRICT");
+  return e && *e && strcmp(e, "0") != 0;
+}
 
 typedef struct {
   PyObject_HEAD
@@ -21,9 +30,10 @@ static const PycModule *lookup(PycFinder *self, PyObject *name) {
   return NULL;
 }
 
-/* A module that is not compiled in: None (CPython's finders go on) unless CPython would load it from Python source or
- * bytecode, which is refused. */
+/* A module that is not compiled in: None (CPython's finders go on), unless PYC_STRICT is set and CPython would load it
+ * from Python source or bytecode, which is refused then. */
 static PyObject *refuse_source(PyObject *name, PyObject *path) {
+  if (!strict()) Py_RETURN_NONE;
   PyObject *machinery = PyImport_ImportModule("_frozen_importlib_external");   /* loaded at start-up */
   if (!machinery) return NULL;
   PyObject *finder = PyObject_GetAttrString(machinery, "PathFinder");
