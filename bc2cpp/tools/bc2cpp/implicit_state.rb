@@ -3,6 +3,7 @@
 require 'digest'
 require 'stringio'
 require_relative 'shard_output'
+require_relative 'shared_entry'
 
 # IMPLICIT_STATE: for a build that has one mrb_state at a time (the Wio firmware), bc2cpp's own functions read it
 # from one global instead of taking it as their first parameter: no call between them moves M into r0.
@@ -83,7 +84,9 @@ module ImplicitState
   def rewrite(texts, keep: Set.new)
     infos = texts.map { |t| scan(t) }
     names = converted(texts, infos, keep)
-    texts.zip(infos).map { |text, info| apply(text, info, names) }
+    out = texts.zip(infos).map { |text, info| apply(text, info, names) }
+    heads = infos.flat_map { |info| info[:heads] }.group_by { |h| h[:name] }
+    SharedEntry.rewrite(out, texts.map { |t| ShardOutput.code_text(t.lines) }, names, heads)
   end
 
   # Namespace-level function heads whose first parameter is the state.
