@@ -590,12 +590,22 @@ device unit of the default path are not used, and the default driver and rewrite
 Checked on the Radeon 8060S (gfx1151, ROCm 7.14): `tests/cuda/mul2.cu` emits, builds with
 `hipcc --offload-arch=gfx1151 -O2 FILE.hip.cpp -o out`, and prints "mul2: 1000 elements, 0 mismatches". So do
 `launch/addr_taken.cu` (typed kernel pointers through `cudaLaunchKernel`, "addr taken: 0 mismatches"), `launch/dynshared.cu`
-and `intrinsics/atomics.cu`. Of the 212 `.cu` files under `tests/cuda`, 161 emit and build with hipcc (`-c`), 14 are
-refused (the NVIDIA-only headers and `__CUDA_ARCH__`), and 37 emit but do not build. Most of those 37 are rewriter fixtures
-that are not standalone programs or are meant to be refused by nfcxx (`refuse_*`); the real gaps are NVIDIA intrinsics HIP
-does not define (`__dp4a`, `__vsub4`, `__nanosleep`, `__double2half`, `__hmax2` forms, `__trap`, `__cvta_generic_to_*`),
-`__nv_bfloat16`/`__nv_bfloat162` types, `cudaFuncGetAttributes`-style runtime calls with other signatures, and
-`cudaGraph*` instantiation.
+and `intrinsics/atomics.cu`. The sweep: for each `.cu` under `tests/cuda`, `nfcxx --emit-hip`, then `hipcc --offload-arch=gfx1151 -O2 -c`.
+Of the 214 `.cu` files (the count of the tree at this commit), 163 emitted and built
+before the HIP shims, and 181 after; 15 are refused by the rewriter, and 18 emit but do not build. Nine of those 18 are
+`refuse_*` fixtures (meant to be refused), and the other nine are rewriter fixtures that are not standalone programs
+(`rewrite/cases.cu`, `constexpr_guard.cu`, `const_host_ref.cu`, `device_lambda.cu`, `extern_instances.cu`, `template.cu`),
+or need a header that is not in the tree (`devunit/src/macro.cu`), or are C++ that clang rejects and nvcc accepts
+(`devunit/keep.cu`: a forward `enum` reference; `launch/deduce_ambiguous.cu`).
+
+The shims are `lib/hip/nfcxx_hip_shims.h`. The rewriter copies this header into its `--hip` output after the HIP include,
+because the emitted file is standalone (`hip_shims_text` in `tools/cuda-rewrite/cuda_rewrite.cpp` finds it from the
+rewriter's location, `build/` under the repository root). They cover `__dp4a`, `__vsub4`, `__vcmpne4`, `__nanosleep`,
+`__trap`, `__double2half`, `__hmax2` on `__half2`, `__nv_bfloat16`/`__nv_bfloat162`/`nv_bfloat162` (typedefs of HIP's bfloat16
+types), the warp functions and `__reduce_*` for a 32-bit mask (HIP asserts a 64-bit mask), the `cudaFuncGetAttributes`/
+`cudaFuncSetAttribute` forms taking the typed kernel pointer, `cudaGraphInstantiate` with flags, and the
+`cudaDevAttr*` names. Not done: `__cvta_generic_to_*` (no failing file needs it, and the AMD address space has no LDS offset
+to return, so a shim would be wrong), and the runtime behaviour of these shims is not checked (the sweep compiles only).
 
 The emitted file is not the nfcxx build of the program: its device code is compiled by hipcc, not by the Path B pipeline,
 and no registration tail is needed. The device pass to `tools/pathb-amdgpu-emit` is still not wired into the `.cu` driver
