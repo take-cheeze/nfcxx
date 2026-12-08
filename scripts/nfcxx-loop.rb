@@ -336,6 +336,10 @@ def run_loop(args, state, ld_available)
       state.pie_opts << "--c_to_obj_option" << "-fPIE"
     elsif a == "-pie"
       state.pie_opts << "--c_to_obj_option" << "-pie"
+    elsif a == "-ffunction-sections" || a == "-fdata-sections"
+      # a section per function or object (CMake builds with --gc-sections): an option of the C compile of the gcc
+      # backend, which eccp does not know (as nfcxx-gcc-plan.rb)
+      state.pie_opts << "--c_to_obj_option" << a
     elsif starts_with?(a, "-Wl,") then state.files << a
     elsif starts_with?(a, "-l") && a.length > 2 then state.files << a
     elsif a == "-Wno-narrowing" then state.diag_opts << "--diag_warning=narrowing_conversion"
@@ -365,6 +369,21 @@ def run_loop(args, state, ld_available)
       state.sysdirs << value_at(args, i, a)
       i += 1
     elsif starts_with?(a, "-isystem") && a.length > 8 then state.sysdirs << a[8..]
+    # -iquote DIR: a directory for "..." includes, searched here as -I (also for <...>); -idirafter DIR: after the -I
+    # directories, as -isystem. Their argument is a directory, not an input file (as nfcxx-gcc-plan.rb).
+    elsif a == "-iquote" || a == "-idirafter"
+      dir = value_at(args, i, a)
+      if a == "-iquote"
+        state.cflags << "-I#{dir}"
+        state.files << "-I#{dir}"
+      else
+        state.sysdirs << dir
+      end
+      i += 1
+    elsif starts_with?(a, "-iquote") && a.length > 7
+      state.cflags << "-I#{a[7..]}"
+      state.files << "-I#{a[7..]}"
+    elsif starts_with?(a, "-idirafter") && a.length > 10 then state.sysdirs << a[10..]
     elsif a.end_with?(".c") then state.cfiles << a
     elsif (starts_with?(a, "-I") || starts_with?(a, "-D") || starts_with?(a, "-U")) && a.length > 2
       state.cflags << a

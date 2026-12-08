@@ -105,6 +105,22 @@ module UopGen
       #endif
     C
 
+    # The VTCM a program stages operands in (render.rb --vtcm, stage_plan): the caller's, given before nfcuop_run, 128-byte aligned (a
+    # device gets it from HAP_compute_res). Without it, or with less than a kernel needs, that kernel reads its operands where they
+    # are. NFC_VTCM_TEST (the tests, on the host and under qemu, where there is no VTCM) binds a static array of the size needed when
+    # nothing is bound.
+    def self.vtcm(need)
+      <<~C
+        static uint8_t* nfc_vtcm;
+        static uint32_t nfc_vtcm_bytes;
+        #define NFC_VTCM_NEED #{need}   /* the most VTCM bytes one kernel stages */
+        void nfcuop_set_vtcm(void* base, uint32_t bytes) { nfc_vtcm = (uint8_t*)base; nfc_vtcm_bytes = base ? bytes : 0; }
+        #if defined(NFC_VTCM_TEST)
+        static uint8_t nfc_vtcm_test[NFC_VTCM_NEED] __attribute__((aligned(128)));   /* bound at the top of nfcuop_run */
+        #endif
+      C
+    end
+
     # The same two calls on Hexagon's user DMA engine (render.rb --dma=udma, v68+): nfc_dma_start fills a type-0 (linear) descriptor
     # in a static ring and hands it to the engine (dmstart for the first, dmlink to the previous one after that); nfc_dma_wait is
     # dmwait, which returns when every descriptor handed over is done. The call sites, and so the schedule, are the shim's: the copy of

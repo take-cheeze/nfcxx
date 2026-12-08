@@ -187,6 +187,21 @@ printf 'k\nnosuch\n' > "$out/nosuch.kernels"
 if [ "$(grep -oE '^\((function|global) "[^"]+"' "$out/kernel_roots.ir" | tr '\n' ' ')" = '(global "g_table" (function "used_helper" (function "_Z1kPii" ' ] \
    && [ "$(grep -c '^(function' "$out/kernel_roots_all.ir")" = 5 ]; then
   echo "kernel roots: ok"; else echo "kernel roots: FAIL"; fail=1; fi
+# --unswitch (with --device-module): flag_loop tests the slot "use", which the loop never writes and whose address is not
+# taken, so the loop becomes two copies under one test before it; the then copy has the if's statements as a block, the
+# else copy an empty block and fresh registers. flag_written stores to "use" in the loop and flag_escapes passes its
+# address to a call: both keep their one loop. Without --device-module nothing changes.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --unswitch unswitch.ir > "$out/unswitch.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --unswitch unswitch.ir > "$out/unswitch_host.ir" || fail=1
+us_fn() { grep "^(function \"$1\"" "$2"; }
+if us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %24 bool (load bool $"use")) (if %24 (then (loop' \
+   && [ "$(us_fn flag_loop "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 2 ] \
+   && us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %10 int (load int $"s")) (let %11 int (wadd int %10 %6)) (store int $"s" %11))' \
+   && us_fn flag_loop "$out/unswitch.ir" | grep -q '(let %21 bool (load bool $"use")) (block))' \
+   && [ "$(us_fn flag_written "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
+   && [ "$(us_fn flag_escapes "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
+   && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 3 ]; then
+  echo "unswitch: ok"; else echo "unswitch: FAIL"; fail=1; fi
 # scripts/pathb-ir-opt-par.rb --jobs=N (default 4): the functions are shared out among forked workers, and the result is
 # pathb-ir-opt.rb's serial pass, byte for byte.
 for f in helper.ir unroll.ir kernel_roots.ir; do

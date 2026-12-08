@@ -37,6 +37,15 @@ struct Compiled {
   int pos = NO_REG, psize = NO_REG, id = NO_REG, color = NO_REG, depth = NO_REG;
   std::vector<ConstDword> consts;
   std::vector<Uniform> uniforms;
+  // what etna_shc's JSON says besides (etna.hpp): whether the shader can discard, each uniform leaf's vec4 slots
+  // in Mesa's numbering, and each block dword of a constant-file entry as Mesa's uniform index (slot * 4 + lane)
+  bool discard = false;
+  struct MesaLeaf {
+    std::string name;
+    int slot = 0, vec4s = 0;
+  };
+  std::vector<MesaLeaf> mesa_leaves;
+  std::map<uint32_t, uint32_t> mesa_index;
 };
 
 // The blocks of scripts/gc7000-yakogl-table.rb's index.txt; write() gives the same form.

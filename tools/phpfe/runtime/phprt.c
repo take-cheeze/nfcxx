@@ -734,7 +734,7 @@ static void dtoa_digits(double d, int prec, char *digits, int *decpt) {
 void fmt_double(double d, int ndigit, int mode0, char *out) {
   if (isnan(d)) { strcpy(out, "NAN"); return; }
   if (isinf(d)) { strcpy(out, d < 0 ? "-INF" : "INF"); return; }
-  char digits[40];
+  char digits[54];
   int decpt;
   dtoa_digits(d, mode0 ? 0 : ndigit, digits, &decpt);
   char *o = out;
@@ -1818,7 +1818,7 @@ static void print_r(Buf *b, const PV *v0, int indent) {
   buf_puts(b, ")\n");
 }
 
-/* php_formatted_print (ext/standard/formatted_print.c) for the conversions d u f F s x X o b c e E and %%. */
+/* php_formatted_print (ext/standard/formatted_print.c) for d u f F s x X o b c e E g G h H and %%. */
 static PStr *format(PV *args, int nargs, const char *fname) {
   const PStr *f = to_str(&args[0]);
   Buf b = {0};
@@ -1875,6 +1875,21 @@ static PStr *format(PV *args, int nargs, const char *fname) {
     const char *body = tmp;
     int64_t blen;
     int neg = 0;
+    int significant = conv == 'g' || conv == 'G' || conv == 'h' || conv == 'H';
+    double fp = 0.0;
+    if (conv && strchr("fFeEgGhH", conv)) {
+      fp = get_double(arg);
+      if (!isfinite(fp)) {
+        const char *word = isnan(fp) ? "NaN" : "INF";
+        /* PHP skips width for non-finite numbers and applies this sign rule with zero padding. */
+        if (!left && pad == '0' && (fp < 0 || plus)) {
+          char sign = fp < 0 ? '-' : '+';
+          buf_put(&b, &sign, 1);
+          buf_put(&b, word + 1, 2);
+        } else buf_put(&b, word, 3);
+        continue;
+      }
+    }
     switch (conv) {
       case 'd': {
         int64_t l = get_long(arg);
@@ -1885,21 +1900,35 @@ static PStr *format(PV *args, int nargs, const char *fname) {
       case 'u': snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)get_long(arg)); break;
       case 'f':
       case 'F': {
-        double d = get_double(arg);
-        if (d < 0) neg = 1;
-        snprintf(tmp, sizeof tmp, "%s%.*f", (!neg && plus) ? "+" : "", prec < 0 ? 6 : (prec > 53 ? 53 : prec), d);
+        if (fp < 0) neg = 1;
+        snprintf(tmp, sizeof tmp, "%s%.*f", (!neg && plus) ? "+" : "", prec < 0 ? 6 : (prec > 53 ? 53 : prec), fp);
         break;
       }
       case 'e':
       case 'E': {
-        double d = get_double(arg);
         char t[400];
-        if (d < 0) neg = 1;
-        snprintf(t, sizeof t, "%.*e", prec < 0 ? 6 : (prec > 53 ? 53 : prec), d);
+        if (fp < 0) neg = 1;
+        snprintf(t, sizeof t, "%.*e", prec < 0 ? 6 : (prec > 53 ? 53 : prec), fp);
         char *e = strchr(t, 'e');
         int ex = atoi(e + 1);
         *e = 0;
         snprintf(tmp, sizeof tmp, "%s%s%c%c%d", (!neg && plus) ? "+" : "", t, conv, ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+        break;
+      }
+      case 'g': case 'G': case 'h': case 'H': {
+        neg = signbit(fp);
+        int digits = prec < 0 ? 6 : prec == 0 ? 1 : prec;
+        if (digits > 53) {
+          noticef("%s(): Requested precision of %d digits was truncated to PHP maximum of 53 digits", fname, digits);
+          digits = 53;
+        }
+        char *number = tmp;
+        if (plus && !neg) *number++ = '+';
+        fmt_double(fp, digits, 0, number);
+        if (conv == 'g' || conv == 'h') {
+          char *exponent = strchr(number, 'E');
+          if (exponent) *exponent = 'e';
+        }
         break;
       }
       case 's': {
@@ -1930,7 +1959,7 @@ static PStr *format(PV *args, int nargs, const char *fname) {
       buf_put(&b, body, blen);
     } else if (left) {
       buf_put(&b, body, blen);
-      buf_pad(&b, (int)(width - blen), pad == '0' && conv == 's' ? '0' : (pad == '0' ? ' ' : pad));
+      buf_pad(&b, (int)(width - blen), pad == '0' && conv != 's' && !significant ? ' ' : pad);
     } else if (pad == '0' && (neg || (plus && conv != 's')) && conv != 's') {
       buf_put(&b, body, 1);
       buf_pad(&b, (int)(width - blen), '0');
@@ -1940,7 +1969,6 @@ static PStr *format(PV *args, int nargs, const char *fname) {
       buf_put(&b, body, blen);
     }
   }
-  (void)fname;
   return buf_str(&b);
 }
 

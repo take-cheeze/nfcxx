@@ -110,6 +110,23 @@ Nested guards (an inlined noexcept body inside another noexcept function) are no
 outer guard instead of the inner one, the runtime unwinds the entries between them first (pass 2 of `__throw`), and with a try
 block there it would be caught instead of terminating. Few functions have such a pair (about 10 of 1700 here), so it is left.
 
+## Loop unswitching (`--unswitch`, GPU device modules)
+
+A loop whose body tests a local scalar that the loop never writes becomes two copies of the loop under one test made before it:
+`(block (let %c T (load T $S)) (if %c (then LOOP') (else LOOP'')))`, where each `(if %r ...)` on a register that loads `S` is
+its `then` statements in `LOOP'` and its `else` statements in `LOOP''` (as a `block`, so `break` and `continue` keep their
+loop; the second copy's registers are renumbered). Conditions: `S` is only loaded and stored by name (its address is not taken,
+so no call or pointer writes it), nothing in the loop (nested loops included) stores to it, and the register is not changed by
+a `set`. A loop with a label, `goto` or asm block is left alone, and so is one over 40000 nodes or past the function's budget
+(it may at most double). Innermost loops first; the test made for an inner loop does not unswitch an enclosing one again. Only
+with `--device-module`; the CUDA driver passes it after `--sroa` (`NFCXX_CUDA_UNSWITCH=0` turns it off).
+
+Why: llama.cpp's `mul_mat_vec_q` with the fused gate tests `use_gate` between each row's two dot products. The ifs split the
+loop into blocks, and ptxas does not move the gate's loads above them, so the loop issues its loads in four batches and waits
+for memory four times; nvcc's loop is unswitched (two loops, the gate one a single block of 25 loads and then the 16 dp4a). See
+`docs/notes/llamacpp.md`, "Decode against nvcc", for the measurement: with the device checks on, their branches still split
+the loop and the gain is small.
+
 ## Use
 
 **Path B host builds** (`scripts/pathb-cc`, the nfcxx driver's Path B route) run the inliner by default. `--ir-opt=none` turns the
