@@ -78,6 +78,10 @@ SRC = <<~'RUBY'
       @n
     end
 
+    def pair(a, b)
+      [a, b]
+    end
+
     def label
       "n#{@n}"
     end
@@ -141,12 +145,28 @@ ENV['BC2CPP_ENTRY_POINTS'] = %w[EntryGame#tick/0 EntryGame#add/1 EntryGame#count
 
 Dir.mktmpdir('bc2cpp-entry-header') do |dir|
   puts '-- generated header'
-  _, err = Bc2cppFixtureRuntime.generate(SRC, dir, only_owners: OWNERS)
+  code, err = Bc2cppFixtureRuntime.generate(SRC, dir, only_owners: OWNERS)
+  code ||= ''
   path = File.join(dir, 'fixture_entry.h')
   header = File.exist?(path) ? File.read(path) : ''
   check.call('bc2cpp writes fixture_entry.h beside the generated code', !header.empty?)
   %w[tick add count label boom].each do |name|
     check.call("EntryGame##{name} is the direct form", header.include?("#define BC2CPP_ENTRY_EntryGame_#{name} 1\n"))
+  end
+  # ARGS_O (entry_glue.rb): an all-`o` registered wrapper reads its arguments through the shared helper.
+  check.call('an all-o wrapper reads its arguments with bc2cpp_args_o',
+             code.include?('bc2cpp_args_o(M, 1);') && code.include?('bc2cpp_args_o(M, 2);') &&
+               !code.match?(/mrb_get_args\(M, "oo?", &/))
+  check.call('the struct exit hands its fields to the scalar bc2cpp_cfunc_result',
+             code.include?('bc2cpp_cfunc_result(mrb_value v, mrb_state* M, int ai)'))
+  Dir.mktmpdir('bc2cpp-entry-glue-off') do |off_dir|
+    ENV['BC2CPP_ENTRY_GLUE'] = '0'
+    off, = Bc2cppFixtureRuntime.generate(SRC, off_dir, only_owners: OWNERS)
+    ENV.delete('BC2CPP_ENTRY_GLUE')
+    off ||= ''
+    check.call('BC2CPP_ENTRY_GLUE=0 keeps mrb_get_args and the by-value exit',
+               off.include?('mrb_get_args(M, "oo", &') && !off.include?('bc2cpp_args_o') &&
+                 off.include?('bc2cpp_cfunc_result(Bc2cppCfuncExit e)'))
   end
   check.call('EntryGame#gather (rest argument) stays by name', header.include?("#define BC2CPP_ENTRY_EntryGame_gather 0\n"))
   check.call('EntryGame#each_twice (yields its block) stays by name',
@@ -257,6 +277,22 @@ Dir.mktmpdir('bc2cpp-entry-header') do |dir|
       made = dispatches;
       std::printf("singleton tick=%ld dispatches=%d\\n", single_tick, made);
 
+      // ARGS_O: by name, an all-o wrapper binds and refuses arguments as mrb_get_args("oo") does.
+      mrb_value two[2] = {mrb_fixnum_value(3), mrb_fixnum_value(4)};
+      mrb_value got = mrb_funcall_argv(M, g, mrb_intern_lit(M, "pair"), 2, two);
+      std::printf("pair %ld,%ld\\n", fix(mrb_ary_entry(got, 0)), fix(mrb_ary_entry(got, 1)));
+      for (int n = 1; n <= 3; n += 2) {
+        mrb_bool pair_error = FALSE;
+        mrb_value three[3] = {mrb_fixnum_value(1), mrb_fixnum_value(2), mrb_fixnum_value(3)};
+        struct PairCall { mrb_value g; int n; mrb_value* argv; } pc = {g, n, three};
+        mrb_value perr = mrb_protect_error(M, [](mrb_state* M, void* ud) -> mrb_value {
+          PairCall* c = static_cast<PairCall*>(ud);
+          return mrb_funcall_argv(M, c->g, mrb_intern_lit(M, "pair"), c->n, c->argv);
+        }, &pc, &pair_error);
+        mrb_value pmsg = pair_error ? mrb_funcall(M, perr, "message", 0) : mrb_nil_value();
+        std::printf("pair argc=%d error=%d %s\\n", n, pair_error, mrb_string_p(pmsg) ? RSTRING_PTR(pmsg) : "-");
+      }
+
       dispatches = 0;
       long gathered = fix(bc2cpp_entry_EntryGame_gather(M, g));
       made = dispatches;
@@ -316,6 +352,10 @@ Dir.mktmpdir('bc2cpp-entry-header') do |dir|
              lines.include?('region error=1 class=ArgumentError exc_after=0'))
   check.call('a subclass receiver runs its own method, by name', lines.include?('sub tick=100 dispatches=1'))
   check.call('a receiver with a singleton method runs it, by name', lines.include?('singleton tick=1000 dispatches=1'))
+  check.call('an all-o wrapper binds its arguments and refuses a wrong count as mrb_get_args does',
+             lines.include?('pair 3,4') &&
+               lines.include?('pair argc=1 error=1 wrong number of arguments (given 1, expected 2)') &&
+               lines.include?('pair argc=3 error=1 wrong number of arguments (given 3, expected 2)'))
   check.call('a by-name entry dispatches', lines.include?('by-name gather=0 dispatches=1'))
   check.call('the direct new runs the compiled initialize with no dynamic dispatch',
              lines.include?('new class=EntryMade count=8 dispatches=0 exc=0') && lines.include?('new0 count=0'))
