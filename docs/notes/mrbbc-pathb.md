@@ -1334,6 +1334,36 @@ paths against the pinned mruby: the small range's edges of layouts 4 and 8 and p
 conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
 give `nil`, a Symbol or `0`.
 
+#### Accessors at their call sites
+
+miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,
+linked from the overview "mrubyのJITの概要", <https://qiita.com/miura1729/items/a1828849ec8fec596e74>) names accessor inlining
+the one that helps most where it applies: a method of three instructions whose second is `GETIV` or `SETIV`. In mrbbc the
+accessors `attr_reader`, `attr_writer` and `attr_accessor` define (`Shared::accessors`) were functions of their own that
+read through the shared, uncached `mrbbc_getiv`. Now the branch of a send site's dispatch that the lookup picks for an
+accessor (`emit_method_branches`, `emit_accessor_inline`) reads or writes the receiver's instance variable itself, through
+an inline-cache cell of that site (`emit_getiv`'s cell check in the lowered code, `mrbbc_setiv_ic`); a writer gives its
+argument. The lookup (`mrbbc_find_ic`) still chooses the method and checks the count and the visibility, so a
+redefinition, a subclass's override, an alias and a frozen receiver behave as before. The runtime's `check_arity`, on the
+hit path of every send, moves its error message out of line (`arity_error`), so the hit needs no stack frame of its own.
+A loop of reader and writer calls through a method (`x * x + y * y` with `attr_reader`s) runs in 30% fewer instructions.
+`accessor_inline.rb` and `rterr/accessor_inline_frozen.rb` check it.
+
+The catalog's other entries, as mrbbc stands:
+
+| JIT optimization | mrbbc |
+| --- | --- |
+| boolean unboxing: `LT` then `JMPNOT` test the flags | Fused (above) |
+| literal folding: `LOADI R2, 0; EQ R1` compares with the constant | KnownInts (above) |
+| guard removal from the types the trace knows | KnownInts for constants; a self's class is not tracked |
+| overflow: compile as if none, invalidate the code when one happens | tagged `+`/`-` with an overflow test; the runtime boxes the result |
+| `MOVE` removal: the destination is an alias of the source | QBE forwards the store of a `MOVE` to the next load already; the store stays (a later read may need it) |
+| `LOADI` writes no type tag when the register held an integer | not needed in the word layouts (the tag is in the word) |
+| `SEND :call` and `CALL` merged | `b.call` on a block parameter is a yield (see "Blocks") |
+| method redefinition: patched entry points and callers | method epochs invalidate the send and ivar caches (see "Lookup speed") |
+| `LAMBDA` Proc objects pooled; one-element `*args` kept unboxed (<https://qiita.com/miura1729/items/f6bab26eecfa1ebc78a8>) | not done: both need an escape proof of the Proc or the rest Array |
+| method inlining in general | not done (the JIT's own author calls it the source of most of its bugs) |
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):

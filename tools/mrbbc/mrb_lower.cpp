@@ -2442,7 +2442,26 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
-void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
+// The body of an accessor's branch (Shared::accessors), inlined at the call site, as miura1729/mruby's JIT inlines a method
+// of three instructions whose second is GETIV or SETIV ("アクセサのインライン化"): the instance variable of the receiver
+// (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
+// function, whose shared mrbbc_getiv has no cell. The lookup chose the accessor and checked the count, as before; the
+// accessor's mrbbc_method_frame (an alias's owner taken) still runs.
+void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv) {
+  const auto &acc = sh.accessors.at(m);
+  const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
+  c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+  if (acc.second) {
+    const std::string v = c.fresh();
+    c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+    c.line("(eval (call void &\"mrbbc_setiv_ic\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
+    c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+    return;
+  }
+  emit_getiv(c, ivar_ic(sh), ret, argv, sym);
+}
+
+void emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
@@ -2476,7 +2495,16 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + ret + " " + argv + " " + blk +
                            " " + argc + " " + kw + "))";
-        if (i + 1 == hi) {
+        if (sh.accessors.count(m) != 0) {
+          c.line("(if " + hit + " (then");
+          emit_accessor_inline(c, sh, m, ret, argv);
+          if (i + 1 == hi) {
+            c.line("))");
+          } else {
+            c.line(") (else");
+            closes.push_back(1);
+          }
+        } else if (i + 1 == hi) {
           c.line("(if " + hit + " (then " + call + "))");
         } else {
           c.line("(if " + hit + " (then " + call + ") (else");
@@ -2583,7 +2611,7 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
 // R[a] = R[a].new(R[a+1] .. R[a+n]) for a class: the instance is made (mrbbc_alloc, which raises for another receiver), its
 // initialize runs with the arguments (mrbbc_find_init: none when the class has no initialize, and then no argument is
 // allowed), and the instance is the value.
-void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
+void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
   if (n == 15) {
     // new with a splat (`Klass.new(x, *args)`: the arguments are the Array in R[a+1]): the instance is in a slot of its own,
     // and the argument vector is the instance then the elements (mrbbc_splat_argv), passed to initialize as a call's. The
