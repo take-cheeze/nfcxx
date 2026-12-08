@@ -286,7 +286,7 @@ static void pdo_my_prepare(PV *out, PdoMyDb *db, const PStr *sql) {
   *s = (PdoMyStmt){
     .stmt = stmt, .db = db, .names = names,
     .params = xalloc(n * sizeof *s->params), .integers = xalloc(n * sizeof *s->integers),
-    .bound = xalloc(n), .metadata = mysql_stmt_result_metadata(stmt)
+    .bound = xalloc(n)
   };
   memset(s->bound, 0, n);
   db->refs++;
@@ -392,6 +392,55 @@ static void pdo_my_quote(PV *out, PdoMyDb *db, const PStr *input) {
   free(bytes);
 }
 
+static void pdo_my_column_meta(PV *out, const PdoMyStmt *s, int64_t index) {
+  if (!s->metadata || index < 0 || (uint64_t)index >= s->ncolumns) {
+    set_bool(out, 0);
+    return;
+  }
+
+#define PDO_MYSQL_TYPE(name) [MYSQL_TYPE_##name] = #name
+  static const char *const types[] = {
+    PDO_MYSQL_TYPE(BIT), PDO_MYSQL_TYPE(BLOB), PDO_MYSQL_TYPE(DATE), PDO_MYSQL_TYPE(DATETIME),
+    PDO_MYSQL_TYPE(DECIMAL), PDO_MYSQL_TYPE(DOUBLE), PDO_MYSQL_TYPE(ENUM), PDO_MYSQL_TYPE(FLOAT),
+    PDO_MYSQL_TYPE(GEOMETRY), PDO_MYSQL_TYPE(INT24), PDO_MYSQL_TYPE(JSON), PDO_MYSQL_TYPE(LONG),
+    PDO_MYSQL_TYPE(LONGLONG), PDO_MYSQL_TYPE(LONG_BLOB), PDO_MYSQL_TYPE(MEDIUM_BLOB),
+    PDO_MYSQL_TYPE(NEWDATE), PDO_MYSQL_TYPE(NEWDECIMAL), PDO_MYSQL_TYPE(NULL), PDO_MYSQL_TYPE(SET),
+    PDO_MYSQL_TYPE(SHORT), PDO_MYSQL_TYPE(STRING), PDO_MYSQL_TYPE(TIME), PDO_MYSQL_TYPE(TIMESTAMP),
+    PDO_MYSQL_TYPE(TINY), PDO_MYSQL_TYPE(TINY_BLOB), PDO_MYSQL_TYPE(VAR_STRING), PDO_MYSQL_TYPE(YEAR),
+  };
+#undef PDO_MYSQL_TYPE
+  static const struct { unsigned int mask; const char *name; } field_flags[] = {
+    {NOT_NULL_FLAG, "not_null"}, {PRI_KEY_FLAG, "primary_key"}, {MULTIPLE_KEY_FLAG, "multiple_key"},
+    {UNIQUE_KEY_FLAG, "unique_key"}, {BLOB_FLAG, "blob"},
+  };
+
+  const MYSQL_FIELD *field = &mysql_fetch_fields(s->metadata)[index];
+  PArr *meta = new_arr(8);
+  if (field->def) set_pstr(arr_set_cstr(meta, "mysql:def"), new_str(field->def, field->def_length));
+  unsigned int type = field->type;
+  if (type < sizeof types / sizeof *types && types[type])
+    set_pstr(arr_set_cstr(meta, "native_type"), cstr(types[type]));
+
+  int pdo_type = 2; /* PDO::PARAM_STR */
+  switch (type) {
+    case MYSQL_TYPE_BIT: case MYSQL_TYPE_YEAR: case MYSQL_TYPE_TINY: case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24: case MYSQL_TYPE_LONG: case MYSQL_TYPE_LONGLONG:
+      pdo_type = 1; /* PDO::PARAM_INT */
+  }
+  set_long(arr_set_cstr(meta, "pdo_type"), pdo_type);
+
+  PArr *flags = new_arr(sizeof field_flags / sizeof *field_flags);
+  for (size_t i = 0; i < sizeof field_flags / sizeof *field_flags; i++) {
+    if (field->flags & field_flags[i].mask) set_pstr(arr_append(flags), cstr(field_flags[i].name));
+  }
+  set_parr(arr_set_cstr(meta, "flags"), flags);
+  set_pstr(arr_set_cstr(meta, "table"), cstr(field->table ? field->table : ""));
+  set_pstr(arr_set_cstr(meta, "name"), cstr(field->name));
+  set_long(arr_set_cstr(meta, "len"), field->length);
+  set_long(arr_set_cstr(meta, "precision"), field->decimals);
+  set_parr(out, meta);
+}
+
 static int pdo_builtin(PV *out, PV *args, int nargs) {
   const char *op = to_str(deref(&args[0]))->s;
 #define ARG(i) (nargs > (i) ? deref(&args[i]) : &phprt_null_value)
@@ -465,24 +514,10 @@ static int pdo_builtin(PV *out, PV *args, int nargs) {
     for (unsigned int i = 0; i < n; i++) set_pstr(arr_append(cols), cstr(fields[i].name));
     set_parr(out, cols);
   } else if (!strcmp(op, "column_meta")) {
-    int64_t index = get_long(ARG(2));
-    if (!s->metadata || index < 0 || (uint64_t)index >= mysql_num_fields(s->metadata)) set_bool(out, 0);
-    else {
-      const MYSQL_FIELD *field = &mysql_fetch_fields(s->metadata)[index];
-      PArr *meta = new_arr(6);
-      set_pstr(arr_set_cstr(meta, "table"), cstr(field->table));
-      set_pstr(arr_set_cstr(meta, "name"), cstr(field->name));
-      set_long(arr_set_cstr(meta, "len"), field->length);
-      set_long(arr_set_cstr(meta, "precision"), field->decimals);
-      PArr *flags = new_arr(6);
-      if (field->flags & NOT_NULL_FLAG) set_pstr(arr_append(flags), cstr("not_null"));
-      if (field->flags & PRI_KEY_FLAG) set_pstr(arr_append(flags), cstr("primary_key"));
-      if (field->flags & UNIQUE_KEY_FLAG) set_pstr(arr_append(flags), cstr("unique_key"));
-      if (field->flags & MULTIPLE_KEY_FLAG) set_pstr(arr_append(flags), cstr("multiple_key"));
-      if (field->flags & BLOB_FLAG) set_pstr(arr_append(flags), cstr("blob"));
-      set_parr(arr_set_cstr(meta, "flags"), flags);
-      set_parr(out, meta);
-    }
+    pdo_my_column_meta(out, s, get_long(ARG(2)));
+  } else if (!strcmp(op, "clear_metadata")) {
+    pdo_my_clear_columns(s);
+    set_null(out);
   } else if (!strcmp(op, "row_count")) {
     mysqli_count(out, s->ncolumns ? mysql_stmt_num_rows(s->stmt) : mysql_stmt_affected_rows(s->stmt));
   } else if (!strcmp(op, "finalize")) {

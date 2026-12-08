@@ -66,4 +66,32 @@ bool glsl_to_spirv(const std::string &src, bool frag, std::vector<uint32_t> &wor
   return ok;
 }
 
+bool optimize_spirv(const std::vector<uint32_t> &in, std::vector<uint32_t> &words, std::string &err) {
+  const char *tmp = getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/gc7000.XXXXXX";
+  std::vector<char> d(dir.begin(), dir.end());
+  d.push_back(0);
+  if (!mkdtemp(d.data())) return err = "cannot make a temporary directory", false;
+  dir = d.data();
+  std::string spv = dir + "/s.spv", opt = dir + "/s.o.spv", log = dir + "/log";
+  std::ofstream(spv, std::ios::binary).write((const char *)in.data(), (std::streamsize)in.size() * 4);
+  const char *spirv_opt = getenv("SPIRV_OPT");
+  std::string cmd = quote(spirv_opt ? spirv_opt : "spirv-opt") + " -O " + quote(spv) + " -o " + quote(opt) + " > " +
+                    quote(log) + " 2>&1";
+  bool ok = system(cmd.c_str()) == 0;
+  if (!ok) {
+    err = "spirv-opt: " + slurp(log);
+    while (!err.empty() && err.back() == '\n') err.pop_back();
+  } else {
+    std::string b = slurp(opt);
+    words.resize(b.size() / 4);
+    for (size_t i = 0; i < words.size(); i++)
+      words[i] = (uint8_t)b[4 * i] | (uint8_t)b[4 * i + 1] << 8 | (uint8_t)b[4 * i + 2] << 16 |
+                 (uint32_t)(uint8_t)b[4 * i + 3] << 24;
+  }
+  for (const std::string &f : {spv, opt, log}) std::remove(f.c_str());
+  rmdir(dir.c_str());
+  return ok;
+}
+
 }  // namespace gc7000

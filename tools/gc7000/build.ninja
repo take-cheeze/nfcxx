@@ -22,8 +22,9 @@ build $root/build/gc7000.o/sim.o: cxx sim.cpp
 build $root/build/gc7000.o/pipeline.o: cxx pipeline.cpp
 build $root/build/gc7000.o/codegen.o: cxx codegen.cpp
 build $root/build/gc7000.o/check.o: cxx check.cpp
+build $root/build/gc7000.o/etna.o: cxx etna.cpp
 build $root/build/gc7000.o/main.o: cxx main.cpp
 
-build $root/build/gc7000: link $root/build/gc7000.o/isa.o $root/build/gc7000.o/glsl.o $root/build/gc7000.o/spirv.o $root/build/gc7000.o/shader.o $root/build/gc7000.o/interp.o $root/build/gc7000.o/sim.o $root/build/gc7000.o/pipeline.o $root/build/gc7000.o/codegen.o $root/build/gc7000.o/check.o $root/build/gc7000.o/main.o
+build $root/build/gc7000: link $root/build/gc7000.o/isa.o $root/build/gc7000.o/glsl.o $root/build/gc7000.o/spirv.o $root/build/gc7000.o/shader.o $root/build/gc7000.o/interp.o $root/build/gc7000.o/sim.o $root/build/gc7000.o/pipeline.o $root/build/gc7000.o/codegen.o $root/build/gc7000.o/check.o $root/build/gc7000.o/etna.o $root/build/gc7000.o/main.o
 
 default $root/build/gc7000
