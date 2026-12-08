@@ -5,6 +5,8 @@
 #   #6874  a bare `nil?` as an if/unless condition tests self (LOADSELF; the fork loads nil, so it is always true)
 #   #6854  an array literal with a splat has no static length when a pattern matches it (the fork counts `*a` as one element)
 #   #6830  string literal patterns, double-quoted and interpolated (the fork's grammar reads only '...' and %q there)
+#   and a fix of the fork's and 4.1.0's own: a case/in whose subject is a variable keeps it in the subject register, which
+#   the clauses after the first read (the peephole folded that write into the first clause's copy)
 #   bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb      (no oracle needed)
 #   MRUBY41=<mruby 4.1 bin dir> ...   also runs each program's .mrb on that mruby and compares with it running the source
 
@@ -97,6 +99,28 @@ end
 src = "case 'a'\nin 'a' then 1\nend\n"
 check.call(on.call(src) == off.call(src), 'single-quoted string pattern changed')
 
+# The case/in subject register: written once (`MOVE Rh Rlocal`), read by each array or hash clause (`MOVE Rh+1 Rh`). Off,
+# the fork's peephole folds the write into the first clause's read, so the second clause reads a register nothing wrote.
+# The value each program prints with MRUBY41 (mruby 4.1 running the source has the fork's bug, so it is not the oracle).
+SUBJECT = {
+  'array' => ["def f(x)\n  case x\n  in [1, *r] then r\n  in [] then :empty\n  end\nend\n[f([1, 2]), f([])]\n", "[[2], :empty]\n"],
+  'hash' => ["def f(x)\n  case x\n  in {a: Integer => v} then v\n  in {b: v} then [:b, v]\n  end\nend\n[f({a: 1}), f({b: 2})]\n",
+             "[1, [:b, 2]]\n"],
+  'three' => ["def f(x)\n  case x\n  in [] then 0\n  in [_] then 1\n  in [_, _] then 2\n  end\nend\n[f([]), f([5]), f([5, 6])]\n",
+              "[0, 1, 2]\n"]
+}.freeze
+SUBJECT.each do |name, (src, _)|
+  a = listing.call(on.call(src))
+  b = listing.call(off.call(src))
+  head = a[/MOVE\s+R(\d+)\s+R1\b/, 1]
+  reads = head ? a.scan(/MOVE\s+R#{head.to_i + 1}\s+R#{head}\b/).size : 0
+  check.call(head && reads >= 2, "subject #{name}: on does not keep the subject register:\n#{a}")
+  check.call(!b.match?(/MOVE\s+R#{head}\s+R1\b/), "subject #{name}: off is not the fork's folded copy")
+end
+# A subject that is not a variable is unchanged (its value is computed into the register, no copy to fold).
+src = "def f = [1]\ncase f\nin [1] then 1\nin [] then 0\nend\n"
+check.call(on.call(src) == off.call(src), 'computed case/in subject changed')
+
 # The command line: --mruby41 includes the codegen fixes.
 Dir.mktmpdir('mrbc_rb_mruby41') do |dir|
   path = File.join(dir, 's.rb')
@@ -120,6 +144,13 @@ if (bin = ENV.fetch('MRUBY41', '')) != ''
       want = IO.popen([mruby, rb], err: %i[child out], &:read)
       got = IO.popen([mruby, '-b', mrb], err: %i[child out], &:read)
       check.call(want == got && !want.include?('Error'), "MRUBY41 #{name}: source #{want.inspect}, .mrb #{got.inspect}")
+    end
+    SUBJECT.each_with_index do |(name, (body, want)), i|
+      prog = "v = begin\n#{body}end\np v\n"
+      mrb = File.join(dir, "s#{i}.mrb")
+      File.binwrite(mrb, MrbcRb.with_options(mruby41: true) { MrbcRb.compile(prog, 's.rb') })
+      got = IO.popen([mruby, '-b', mrb], err: %i[child out], &:read)
+      check.call(got == want, "MRUBY41 subject #{name}: .mrb #{got.inspect} (want #{want.inspect})")
     end
   end
 end

@@ -11,9 +11,12 @@
 //   gc7000 rewrite vert|frag FILE GLSL ES 1.00/3.00 rewritten as 3.10 for glslang's SPIR-V output (glsl.hpp)
 //   gc7000 compile vert|frag FILE compile GLSL (glslang and spirv-opt, then codegen.hpp) and print the stage's
 //                                 block as yakogl's table has it (shader.hpp) and the program's text form
+//   gc7000 etna-shc vert|frag in.spv [ids]
+//                                 yakogl's etna_shc command line and JSON, for its gen_shader_table.py (etna.hpp)
 //   gc7000 check [-v] [--mesa-only] [--emit] TABLE_DIR [NAME...]
 //                                 run each shader of a converted yakogl table three ways (check.hpp)
 #include "check.hpp"
+#include "etna.hpp"
 #include "codegen.hpp"
 #include "glsl.hpp"
 #include "isa.hpp"
@@ -36,6 +39,7 @@ using namespace gc7000;
 static int usage() {
   fprintf(stderr, "usage: gc7000 dis DWORD... | gc7000 asm [FILE] | gc7000 corpus [-v] FILE... |\n"
                   "       gc7000 rewrite vert|frag FILE | gc7000 compile vert|frag FILE |\n"
+                  "       gc7000 etna-shc vert|frag in.spv [ids] |\n"
                   "       gc7000 check [-v] [--mesa-only] [--emit] TABLE_DIR [NAME...]\n");
   return 2;
 }
@@ -217,6 +221,7 @@ int main(int argc, char **argv) {
     fputs(out.c_str(), stdout);
     return 0;
   }
+  if (!strcmp(argv[1], "etna-shc")) return cmd_etna_shc(argc - 2, argv + 2);
   if (!strcmp(argv[1], "compile") && argc == 4) {
     std::ifstream f(argv[3]);
     if (!f) return fprintf(stderr, "gc7000: cannot read %s\n", argv[3]), 2;

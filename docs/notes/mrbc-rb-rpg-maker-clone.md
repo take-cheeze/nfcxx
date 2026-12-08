@@ -179,6 +179,11 @@ census; `tests/bc2cpp/mrbbc_embedded_vars.rb` compares programs with CRuby), and
 where the fork loads nil and so always takes the nil branch (#6874); an array literal with a splat has no static length when
 a pattern matches it, where the fork counts `*a` as one element and decides `[*a] in [1, 2]` false at compile time (#6854);
 and double-quoted and interpolated strings are value patterns (#6830; the fork's grammar reads only `'...'` and `%q` there).
+It also fixes a bug that the fork and mruby 4.1.0's own mrbc share: in a case/in whose subject is a variable, the peephole
+folds the subject's `MOVE head local` into the first clause's `MOVE t head`, so `head` is never written and every later
+array, find or hash clause reads a stale register (`case x in [1, *r] ... in [] ...` fails on `[]`). With `--mruby41` the
+subject's write stays (no peephole after it); mruby 4.1 running such a source has the bug, so `mruby41_test.rb` checks those
+programs against their expected values.
 The bytes stay the fork's codegen otherwise; mruby 4.1's own registers differ, so the check is by behaviour:
 `mruby41_test.rb` checks the option on and off, and with `MRUBY41=<bin dir>` runs each program's `.mrb` on mruby 4.1 against
 that mruby running the source. bc2cpp's `--backend=mrbbc` compiles with `mruby41: true`.

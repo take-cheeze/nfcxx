@@ -93,7 +93,8 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
               kCxCvarSet = 11, kCxCvarDefined = 12, kCxCvars = 13, kCxConstSet = 14, kCxRemoveIvar = 15,
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
-              kCxPrivateInstanceMethods = 20;
+              kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
+              kCxPatValues = 23, kCxExcept = 24;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -118,6 +119,14 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n <= 1 && name == "private_instance_methods") return kCxPrivateInstanceMethods;
   if (n == 0 && name == "lazy") return kCxLazy;
   if (n == 0 && name == "force") return kCxForce;
+  // the pattern-matching protocol (an array pattern's deconstruct, a hash pattern's deconstruct_keys) of Array, Hash and
+  // Struct/Data instances; a program class defining them is dispatched before
+  if (n == 0 && name == "deconstruct") return kCxDeconstruct;
+  if (n == 1 && name == "deconstruct_keys") return kCxDeconstructKeys;
+  // a hash pattern's internal calls (mruby 4.1's codegen): the values of the keys, false when one is missing, and the Hash
+  // without the keys (a **rest)
+  if (n == 1 && name == "__pat_values") return kCxPatValues;
+  if (n == 1 && name == "__except") return kCxExcept;
   return -1;
 }
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
@@ -892,6 +901,12 @@ bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsign
   return false;
 }
 
+// Whether a call no method of the name answers runs the receiver's method_missing (mrbbc_method_missing): the program
+// defines one, and the call has no keyword arguments or block (those stay refused or NoMethodError).
+bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
+  return k == 0 && !has_blk && sh.defined.count("method_missing") != 0;
+}
+
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
 bool plain_global(const std::string &s) {
@@ -1323,7 +1338,7 @@ BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
       switch (in.op) {
         case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT:
         case mrb::OP_JMPNIL: case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV:
-        case mrb::OP_SETCONST: case mrb::OP_SETMCNST: case mrb::OP_SETUPVAR: case mrb::OP_RAISEIF:
+        case mrb::OP_SETCONST: case mrb::OP_SETMCNST: case mrb::OP_SETUPVAR: case mrb::OP_RAISEIF: case mrb::OP_MATCHERR:
           break;
         default:
           if (!in.args.empty()) kill(in.args[0]);
@@ -3487,7 +3502,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time): the
     // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
-    if (!dyn_attr_call(sh, name, n, k, has_blk)) refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
+    if (!dyn_attr_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
+      refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
@@ -3989,6 +4005,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "timeargv" + pc, c.reg(a), a, n, k);
     c.line("(eval (call void &\"mrbbc_time_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
            symbol_data(sh, name) + "\"))");
+  } else if (dispatch && method_missing_call(sh, k, has_blk) && mode != SendMode::kPublic) {
+    // no method of the name: the receiver's method_missing(:name, *args) (mrbbc_method_missing), NoMethodError without one
+    const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, 0);
+    const std::string blk = nil_block(c, "mmnil" + pc);
+    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    emit_unwind_check(c);
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   } else {
@@ -5945,6 +5968,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"))");
         break;
       }
+      case mrb::OP_MATCHERR:
+        // a case/in with no else: NoMatchingPatternError unless R[a] (the match) is truthy (vm.c's MATCHERR)
+        c.line("(eval (call void &\"mrbbc_matcherr\" " + c.reg(in.args[0]) + "))");
+        break;
       case mrb::OP_KEYEND:
         // ArgumentError "unknown keyword" for a key the call gave and the body did not take (vm.c's KEYEND)
         if (c.kdict == 0) throw std::runtime_error("malformed: KEYEND in a body with no keyword parameters");
@@ -6883,6 +6910,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time):
         // self's lookup (mrbbc_find) finds the accessor, and with none the call is a NoMethodError
+        // a name the program defines nowhere, in a program with a method_missing: self's lookup (send's), and
+        // method_missing(:name, *args) when nothing answers (lower_send's self call)
+        if (sh.defined.count(name) == 0 && method_missing_call(sh, k, in.op == mrb::OP_SSENDB) &&
+            !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
         if (sh.defined.count(name) == 0) {
           if (!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) || object_method(name))
             refuse_method(name, "is not defined by the program (only the program's methods are lowered)");

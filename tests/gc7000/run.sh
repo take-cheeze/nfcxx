@@ -6,7 +6,9 @@
 #                                             (with each of its 128 bits flipped too), the opcode counts agree with
 #                                             yakogl's own decoder, and the committed table is what the JSON gives;
 #                                             and every shader of yakogl's table compiled from its GLSL by this
-#                                             compiler gives the SPIR-V reference's outputs on the simulator
+#                                             compiler gives the SPIR-V reference's outputs on the simulator; and
+#                                             yakogl's gen_shader_table.py builds its table with `gc7000 etna-shc`,
+#                                             every row of which gives the reference's outputs
 # Needs g++, ninja; ruby for the table checks; python3 for yakogl's decoder; glslang and spirv-opt for the
 # compiler check (each part skips without its tools).
 cd "$(dirname "$0")/../.." || exit 1
@@ -76,5 +78,23 @@ if command -v ruby > /dev/null && command -v "${GLSLANG:-glslang}" > /dev/null &
   fi
 else
   echo "skip the compiler check (needs ruby, glslang and spirv-opt)"
+fi
+# yakogl's own table generator with this compiler as its etna_shc (in a copy: it writes tests/reference), and its
+# rows run on the simulator against the reference: every row it makes must agree
+if command -v ruby > /dev/null && command -v python3 > /dev/null && command -v "${GLSLANG:-glslangValidator}" > /dev/null &&
+   command -v "${SPIRV_OPT:-spirv-opt}" > /dev/null; then
+  mkdir -p "$out/yk/tools" "$out/yk/tests/reference"
+  cp -r "$YAKOGL_TREE/tools/vivante" "$YAKOGL_TREE/tools/shaders" "$out/yk/tools/"
+  printf '#!/bin/sh\nexec %s etna-shc "$@"\n' "$PWD/$gc" > "$out/etna-shc" && chmod +x "$out/etna-shc"
+  (cd "$out/yk" && ETNA_SHC="$out/etna-shc" python3 -I tools/vivante/gen_shader_table.py --new-reference) > "$out/gen" 2>&1
+  made=$(sed -n 's/^\([0-9]*\/[0-9]*\) shaders in the table.*/\1/p' "$out/gen")
+  if [ -n "$made" ] && scripts/gc7000-yakogl-table.rb "$out/yk/tests/reference/vivante_blobs.rs" "$out/ourtab" > /dev/null &&
+     $gc check --mesa-only "$out/ourtab" > "$out/ourcheck" && grep -q "differs or stops: *0$" "$out/ourcheck"; then
+    echo "ok   yakogl's gen_shader_table.py with gc7000 etna-shc: $made shaders in the table, $(sed -n "s/^  Mesa's program on the simulator agrees: *//p" "$out/ourcheck") of its rows agree with the reference"
+  else
+    tail -5 "$out/gen"; cat "$out/ourcheck" 2>/dev/null; fail=1
+  fi
+else
+  echo "skip yakogl's table generator (needs ruby, python3, glslangValidator and spirv-opt)"
 fi
 exit $fail

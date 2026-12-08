@@ -2077,6 +2077,19 @@ nil does not get a user method), so `1 == obj` is false, as mruby's Integer#== i
 - `Kernel.puts`, `Kernel.format` and Kernel's other module functions called on the constant `Kernel` are self calls:
   `mrbbc_lower` rewrites the `GETCONST :Kernel` receiver's `SEND` to `SSEND` (`kernel_calls_as_self_calls`, mruby 4.1's
   Kernel module functions), unless the program defines or aliases a method of that name or reopens or reassigns Kernel.
+- Pattern matching (case/in, `in`, `=>`): `MATCHERR` raises NoMatchingPatternError "pattern not matched" (mruby's class,
+  under StandardError, and message) unless its register is truthy (`mrbbc_matcherr`). An array pattern's `deconstruct` is
+  an Array itself or a Struct's or Data's member values (CRuby's; mruby 4.1's Struct has none), a hash pattern's
+  `deconstruct_keys` a Hash itself or a Struct's or Data's `to_h`, and mruby 4.1's codegen's internal `__pat_values(keys)`
+  (the values, or false when a key is missing) and `__except(keys)` (the Hash without them, a `**rest`) are lowered
+  (`mrbbc_core_extra`). As in mruby, an array pattern sends `deconstruct` to any subject (CRuby tests `respond_to?`
+  first), so a subject without one raises NoMethodError rather than failing the clause.
+- `method_missing`: in a program that defines one, a call of a name the program defines nowhere is dispatched instead of
+  refused, and when no method answers (an explicit receiver, a self call, `send`; not `public_send`, a block or keyword
+  arguments) the receiver's `method_missing(:name, *args)` runs (`mrbbc_method_missing`; a private one too, as mruby 4.1
+  and CRuby use it and the pinned 4.0 does not), NoMethodError without one. Its `super` with no program method above is
+  BasicObject's: the NoMethodError of the name. `respond_to?` of a name no method answers asks the program's
+  `respond_to_missing?(:name, include_all)`, whose `super` is false.
 - `STRCAT` (`"#{x}"`) and `to_s` (`SEND0`) of an instance call its `to_s`. A `to_s` that gives no string is mruby's
   default to_s (an address), which is not lowered (NotImplementedError).
 - `p` of an instance (the driver's print, and an instance inside an array) calls its `inspect` and writes the string

@@ -7,6 +7,9 @@
 #   lower/rterr/*.py    a run-time error: the exit status (1) and the last line of the reference's stderr (the exception
 #                       line, e.g. "ZeroDivisionError: ...") must appear in the program's stderr.
 # The np_* programs import numpy: numpy's Python modules are compiled too, and its extension modules are CPython's.
+# The programs run with PYC_STRICT=1: a Python module that was not compiled in is not found, so every module they run is
+# compiled. lower/interp_*.py import a module that pycc cannot see they need (importlib.import_module of a name made at
+# run time): they run without it, and that module runs on the interpreter.
 #
 #   PYTHON=python3 MRB=/path/to/mruby tests/cpython/lower/run.sh [NAME...]
 # The emitter runs under mruby: MRB names the mruby interpreter (scripts/mrb.rb builds one when MRB is unset). Exit 77
@@ -55,7 +58,9 @@ for py in "$dir"/lower/*.py; do
   want_prog "$base" || continue
   case $base in np_*) [ "$have_np" -eq 1 ] || continue ;; esac
   if ! msg=$(build "$py" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
-  got=$("$work/$base.bin" 2>&1); gs=$?
+  strict=1
+  case $base in interp_*) strict=0 ;; esac
+  got=$(PYC_STRICT=$strict "$work/$base.bin" 2>&1); gs=$?
   want=$("$PY" -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["result"])' "$py" 2>&1); ws=$?
   if [ "$got" != "$want" ] || [ "$gs" -ne "$ws" ]; then
     echo "FAIL $base: got [$got] (status $gs), python3 says [$want] (status $ws)"
@@ -71,7 +76,7 @@ for py in "$dir"/lower/rterr/*.py; do
   want_prog "rterr/$base" || continue
   case $base in np_*) [ "$have_np" -eq 1 ] || continue ;; esac
   if ! msg=$(build "$py" "rterr_$base"); then echo "FAIL rterr/$base: $msg"; fail=1; continue; fi
-  got=$("$work/rterr_$base.bin" 2>&1); gs=$?
+  got=$(PYC_STRICT=1 "$work/rterr_$base.bin" 2>&1); gs=$?
   want=$("$PY" "$py" 2>&1 | tail -1)
   if [ "$gs" -ne 1 ] || [ -z "$want" ] || [ "${got#*"$want"}" = "$got" ]; then
     echo "FAIL rterr/$base: expected exit 1 with '$want', got exit $gs: '$got'"

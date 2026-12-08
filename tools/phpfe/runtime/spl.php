@@ -1660,7 +1660,13 @@ class PDOStatement implements IteratorAggregate {
             $pdo->__phprt_fail('PDOStatement::execute', $this);
             return false;
         }
-        self::$s[$id]['cols'] = __phprt_pdo('columns', $st);
+        $cols = __phprt_pdo('columns', $st);
+        if ($s['driver'] === 'mysql') {
+            // MySQL describes a statement's column names on the first successful execution.
+            $cols = $s['cols'] !== null && count($s['cols']) === count($cols)
+                ? $s['cols'] : $this->applyColumnCase($cols);
+        }
+        self::$s[$id]['cols'] = $cols;
         if ($row === null) {
             self::$s[$id]['done'] = true;
             self::$s[$id]['row'] = null;
@@ -1721,7 +1727,11 @@ class PDOStatement implements IteratorAggregate {
     private function names(): array {
         $s = self::$s[spl_object_id($this)];
         $cols = $s['cols'] ?? __phprt_pdo('columns', $s['st']);
-        $case = $s['pdo']->__phprt_state()['case'];
+        return $s['driver'] === 'mysql' ? $cols : $this->applyColumnCase($cols);
+    }
+
+    private function applyColumnCase(array $cols): array {
+        $case = self::$s[spl_object_id($this)]['pdo']->__phprt_state()['case'];
         if ($case === PDO::CASE_LOWER) $cols = array_map('strtolower', $cols);
         elseif ($case === PDO::CASE_UPPER) $cols = array_map('strtoupper', $cols);
         return $cols;
@@ -1854,9 +1864,17 @@ class PDOStatement implements IteratorAggregate {
 
     public function getColumnMeta(int $column): array|false {
         $s = self::$s[spl_object_id($this)];
-        if ($s['driver'] === 'mysql') return __phprt_pdo('column_meta', $s['st'], $column);
+        if ($column < 0) {
+            throw new ValueError('PDOStatement::getColumnMeta(): Argument #1 ($column) must be greater than or equal to 0');
+        }
+        if ($s['driver'] === 'mysql') {
+            self::$s[spl_object_id($this)]['err'] = ['00000', null, null];
+            $meta = __phprt_pdo('column_meta', $s['st'], $column);
+            if ($meta !== false) $meta['name'] = $this->names()[$column];
+            return $meta;
+        }
         $names = __phprt_pdo('columns', $s['st']);
-        if ($column < 0 || $column >= count($names)) return false;
+        if ($column >= count($names)) return false;
         $decl = __phprt_pdo('decltypes', $s['st'])[$column];
         $meta = ['native_type' => __phprt_pdo('types', $s['st'])[$column]];
         if ($decl !== null) $meta['sqlite:decl_type'] = $decl;
@@ -1866,6 +1884,9 @@ class PDOStatement implements IteratorAggregate {
     public function closeCursor(): bool {
         $id = spl_object_id($this);
         __phprt_pdo('reset', self::$s[$id]['st']);
+        if (self::$s[$id]['driver'] === 'mysql') {
+            __phprt_pdo('clear_metadata', self::$s[$id]['st']);
+        }
         self::$s[$id]['row'] = null;
         self::$s[$id]['done'] = true;
         self::$s[$id]['buf'] = [];

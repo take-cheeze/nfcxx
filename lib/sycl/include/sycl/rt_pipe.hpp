@@ -1,6 +1,8 @@
 // WebGPU runtime for lib/sycl: the backend functions of sycl.hpp over a pipe to tests/sycl/server.cjs, a Node process
 // that owns the WebGPU device (Chromium's, through Playwright). This is the only place that knows about the transport: a
 // native implementation over webgpu.h (Dawn, wgpu-native) would replace this file and keep the same six operations.
+// With -DNFCXX_SYCL_SHOKADO the transport is rt_shokado.hpp instead (a Vulkan device running Shokado-compiled kernels,
+// docs/notes/sycl-shokado.md); everything after the transport class is shared.
 //
 // Environment: NFCXX_SYCL_IMAGE  path prefix of the files scripts/sycl-build.rb wrote (PREFIX.wgsl, PREFIX.man)
 //              NFCXX_SYCL_SERVER path of server.cjs (default: the NFCXX_SYCL_SERVER_JS macro of the build)
@@ -36,6 +38,13 @@
 namespace sycl {
 namespace detail {
 
+#ifdef NFCXX_SYCL_SHOKADO
+}  // namespace detail
+}  // namespace sycl
+#include "rt_shokado.hpp"   // the same transport over a Vulkan device, for kernels compiled by Shokado
+namespace sycl {
+namespace detail {
+#else
 inline constexpr unsigned heap_base = 0x10000000u;   // the device address of heap byte 0 (HEAP_BASE in the WGSL)
 
 class rt_pipe {
@@ -158,6 +167,7 @@ class rt_pipe {
   int out_ = -1, in_ = -1;
   pid_t pid_ = -1;
 };
+#endif  // NFCXX_SYCL_SHOKADO
 
 // ---- Unified shared memory. A USM pointer is a host address whose low 32 bits are the device address: the runtime maps an
 // arena of the heap's size at a virtual address with low word heap_base (so device byte i is arena[i]) and hands out
@@ -231,7 +241,13 @@ class usm_state {
     for (unsigned long k = 0x2000; k < 0x2400; k++) {
       void *hint = (void *)((k << 32) | heap_base);
       void *p = mmap(hint, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-      if (p == hint) { arena_ = (char *)p; return; }
+      if (p == hint) {
+        arena_ = (char *)p;
+#ifdef NFCXX_SYCL_SHOKADO
+        rt_pipe::get().set_arena_hi((unsigned)(k));
+#endif
+        return;
+      }
       if (p != MAP_FAILED) munmap(p, size_);
     }
     std::fprintf(stderr, "sycl: cannot map the USM arena\n");

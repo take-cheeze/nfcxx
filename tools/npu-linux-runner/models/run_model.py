@@ -15,7 +15,7 @@ Transfer modes:
 
 Usage:
   python run_model.py MODEL.onnx --cut block --group 1 [--mode chain] [--precision FP16] [--repeat 20] [--profile]
-                      [--streams N]
+                      [--streams N [--async]]
 """
 import argparse
 import os
@@ -145,6 +145,68 @@ def throughput(segs, streams, n, feeds, outputs, mode, dtype):
     return streams * n / (time.perf_counter() - t), res
 
 
+def throughput_async(segs, streams, n, feeds, outputs, dtype):
+    """Like throughput(), but event-driven: no thread per lane. Each segment's completion callback binds its output
+    tensor to the next segment's input and starts it, and the last segment's callback starts the lane's next image.
+    So segment k of one image runs while segment k+1 of another runs, with no host thread waiting on a device call.
+    Segments must be device segments (no host views); --cut block and whole qualify. Returns (images/s, outputs)."""
+    import threading
+    import openvino as ov
+    if any(s.host_node is not None for s in segs):
+        raise SystemExit("--async needs device-only segments: use --cut block or whole")
+    lanes = [segs] + [clone(segs) for _ in range(streams - 1)]
+    x = {k: ov.Tensor(np.ascontiguousarray(v, dtype), shared_memory=True) for k, v in feeds.items()}
+    done = threading.Event()
+    lock = threading.Lock()
+    left = [streams]
+    res = [None] * streams
+    err = []
+
+    def start(lane, li, k, count):
+        s = lane[k]
+        for j, name in enumerate(s.inputs):
+            if k == 0:
+                t = x[name]
+            else:
+                p = lane[k - 1]
+                t = p.req.get_output_tensor(p.out_index[p.outputs.index(name)])
+            s.req.set_input_tensor(s.in_index[j], t)
+
+        def cb(_userdata, k=k, count=count):
+            try:
+                if k + 1 < len(lane):
+                    start(lane, li, k + 1, count)
+                elif count + 1 < n:
+                    start(lane, li, 0, count + 1)
+                else:
+                    last = lane[-1]
+                    res[li] = [np.array(last.req.get_output_tensor(last.out_index[last.outputs.index(o)]).data,
+                                        np.float32) for o in outputs]
+                    with lock:
+                        left[0] -= 1
+                        if left[0] == 0:
+                            done.set()
+            except Exception as e:  # surfaced after the wait
+                err.append(e)
+                done.set()
+        s.req.set_callback(cb, None)
+        s.req.start_async()
+
+    for lane in lanes:  # warm up synchronously
+        run(lane, feeds, outputs, "chain", dtype)
+    t = time.perf_counter()
+    for li, lane in enumerate(lanes):
+        start(lane, li, 0, 0)
+    done.wait()
+    dt = time.perf_counter() - t
+    for lane in lanes:
+        for s in lane:
+            s.req.wait()
+    if err:
+        raise err[0]
+    return streams * n / dt, [r[0] for r in res]
+
+
 def _host_view(node, x):
     if node.op_type == "Flatten":
         axis = next((a.i for a in node.attribute if a.name == "axis"), 1)
@@ -192,6 +254,8 @@ def main():
     ap.add_argument("--profile", action="store_true", help="print the slowest segments")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--streams", type=int, default=0, help="also measure throughput with N images in flight")
+    ap.add_argument("--async", dest="use_async", action="store_true",
+                    help="drive the --streams lanes with completion callbacks instead of one thread per lane")
     args = ap.parse_args()
 
     import onnxruntime as ort
@@ -220,11 +284,14 @@ def main():
               int(got.argmax()), int(ref.argmax()), "PASS" if got.argmax() == ref.argmax() else "FAIL"), flush=True)
     ok = got.argmax() == ref.argmax()
     if args.streams:
-        ips, outs = throughput(segs, args.streams, args.repeat, {inp.name: x}, [out_name], args.mode, dtype)
+        if args.use_async:
+            ips, outs = throughput_async(segs, args.streams, args.repeat, {inp.name: x}, [out_name], dtype)
+        else:
+            ips, outs = throughput(segs, args.streams, args.repeat, {inp.name: x}, [out_name], args.mode, dtype)
         lanes_ok = all(np.array_equal(o.reshape(got.shape), got) for o in outs)
         ok = ok and lanes_ok
-        print("streams=%d | %.1f images/s (%.2f ms per image) | lane outputs equal the single run: %s" % (
-            args.streams, ips, 1e3 / ips, lanes_ok), flush=True)
+        print("streams=%d%s | %.1f images/s (%.2f ms per image) | lane outputs equal the single run: %s" % (
+            args.streams, " async" if args.use_async else "", ips, 1e3 / ips, lanes_ok), flush=True)
     if args.profile:
         rows = sorted(((float(np.median(v)), k) for k, v in per.items()), reverse=True)
         total = sum(r[0] for r in rows)

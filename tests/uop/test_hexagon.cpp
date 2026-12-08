@@ -436,10 +436,15 @@ static void script_runs() {
   // qemu cannot run dmstart/dmwait, so these run the engine's model (NFC_UDMA_MODEL, targets/hvx.rb), which copies at the wait, and
   // hexagon_runs also builds them without the model (compile, assemble, link only). --vtcm=0: every operand that each outer iteration
   // reads whole by vector loads staged once (in a static array here, NFC_VTCM_TEST), at any size, so the small batches stage too.
-  int prefetched = 0, overlapped = 0, udma = 0, staged = 0;
+  // --vtcm-chunk=0 / 4096: a reduction's staged rows in chunks of as few rows as keep them aligned (or of 4 KB), two in VTCM at a
+  // time, the next copied while the loops compute on this one; the reduction resumes from the chunk before's sums.
+  // --auto: per kernel, the copies for a reduction and l2fetch for the rest; a batch with both kinds gets both.
+  int prefetched = 0, overlapped = 0, udma = 0, staged = 0, mixed = 0, chunked = 0;
   for (size_t k = 0; k < n; k++) {
     for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch", "--dma=udma",
-                            "--dma=udma --tile=2 --prefetch", "--overlap=dma --vtcm=0", "--dma=udma --vtcm=0 --tile=2"}) {
+                            "--dma=udma --tile=2 --prefetch", "--overlap=dma --vtcm=0", "--dma=udma --vtcm=0 --tile=2", "--auto",
+                            "--auto --vtcm=0 --dma=udma --tile=2", "--overlap=dma --vtcm=0 --vtcm-chunk=0",
+                            "--dma=udma --vtcm=0 --vtcm-chunk=4096 --tile=2", "--auto --vtcm=0 --vtcm-chunk=0 --tile=3"}) {
       Batch t = batches[k];
       t.label = batches[k].label + ", uopgen " + opt;
       std::vector<std::string> a;
@@ -448,9 +453,12 @@ static void script_runs() {
       t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
       const bool vtcm = t.prog.source.find("nfc_dma_start(nfc_vtcm") != std::string::npos;
       const bool dma = vtcm || t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
-      if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos && !dma) continue;
+      const bool l2fetch = t.prog.source.find("nfc_l2fetch(&") != std::string::npos;
+      if (!l2fetch && !dma) continue;
+      if (std::string(opt).find("auto") != std::string::npos) mixed += l2fetch && dma;
       if (std::string(opt).find("vtcm") != std::string::npos) {
         if (!vtcm) continue;
+        for (const std::string& kn : t.prog.kernel_names) chunked += kn.find("[vtcm chunks") != std::string::npos;
         t.prog.source.insert(t.prog.source.find('\n') + 1, kVtcmTest);
         staged++;
         // the staged copies are read: with the copies' destination never written, the results differ
@@ -485,10 +493,10 @@ static void script_runs() {
       batches.push_back(t);
     }
   }
-  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4 && staged >= 4);
+  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4 && staged >= 4 && mixed >= 2 && chunked >= 6);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA, %d staged in VTCM), %d int8 matmuls in vrmpy\n",
-              n, tiled, prefetched, overlapped, udma, staged, vrmpy);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA, %d staged in VTCM, %d mixed by --auto, %d kernels in VTCM chunks), %d int8 matmuls in vrmpy\n",
+              n, tiled, prefetched, overlapped, udma, staged, mixed, chunked, vrmpy);
 }
 
 static bool clang_has_hexagon(const std::string& clang);

@@ -109,6 +109,11 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
      not VTCM: the copy it makes today is read by scalar loads, which are slow from VTCM.
    - **`--vtcm`**: the operand every row reads whole (`B`) is copied into the caller's VTCM once per kernel; 3× on a matmul whose `B`
      misses in L2 (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM").
+   - **`--auto`**: copies for a reduction, `l2fetch` for the other kernels, chosen per kernel by its kind, not by a cost model; as
+     fast as the best single option in each measured case (`docs/notes/uop-kernel-script.md`, "Per kernel").
+   - **`B` in chunks**: two chunks of `B` in VTCM, the next copied while the loops compute on this one; only the first chunk's copy
+     is exposed, and a `B` larger than the VTCM is staged too. On the device the matmuls are then within 3% of their loops alone:
+     compute-bound (`docs/notes/uop-hexagon-measure.md`, "How much is left to hide").
 3. **Prefetch across kernels**, XLA-style, once a model has several kernels and device timings give a cost model.
 
 The measurements in `docs/notes/uop-hexagon-measure.md` show which of these is worth doing first. The int32 matmul is bound by the

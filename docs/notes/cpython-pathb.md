@@ -51,34 +51,47 @@ numpy's `array_function_dispatch`.
 ## The runtime (tests/cpython/runtime)
 
 - `pyc.c`: the frame (`PycFrame`: `co_localsplus`, then the operand stack), every opcode, the calls of compiled functions,
-  generators and coroutines, classes and the builtins that read their caller's frame. Where libpython exports CPython's
+  generators, coroutines and async generators, and classes. Where libpython exports CPython's
   own implementation of an opcode's work, it is called: `_PyEval_BinaryOps`, the intrinsics, `_PyEval_UnpackIterable`,
   `_PyEval_MatchClass`/`MatchKeys`, `_PyDict_MergeEx`, `_PyEval_FormatExcUnbound` and the other error formatters.
 - Generators and coroutines (CO_GENERATOR, CO_COROUTINE) are objects of the runtime's types (`generator`, `coroutine`):
   the body runs on a stack of its own (ucontext; 16 MiB reserved, committed as used), YIELD_VALUE switches back to the
   caller, and `send`, `throw`, `close`, `yield from` and `await` work as in CPython. The exception a generator handles
-  is its own while it runs. An async generator can be made, but not iterated yet (NotImplementedError).
+  is its own while it runs, and one that goes away suspended is closed (`tp_finalize`). Async generators
+  (CO_ASYNC_GENERATOR) are iterated as genobject.c iterates them: `yield v` yields v wrapped (the ASYNC_GEN_WRAP
+  intrinsic), which finishes the awaitable that `__anext__`/`asend` returned; anything else the body yields is an
+  `await` passing a value to the event loop. `athrow`, `aclose` and `sys.set_asyncgen_hooks` (asyncio's firstiter and
+  finalizer) work. A generator of `@types.coroutine` (CO_ITERABLE_COROUTINE: `asyncio.sleep(0)`) can be awaited.
+- `except*`: CHECK_EG_MATCH splits the exception group as ceval.c's `_PyEval_ExceptionGroupMatch` does.
 - Classes: `builtins.__build_class__` is replaced by one that runs a compiled class body with the namespace from
   `__prepare__` as its locals (metaclasses, `__mro_entries__`, `__classcell__` for `super()`); a class body of
   interpreted code goes to CPython's own. Zero-argument `super()` in a method is LOAD_SUPER_ATTR, which calls `super` with
   the `__class__` cell and the first argument.
-- `globals()`, `locals()`, `vars()`, `dir()`, `eval()` and `exec()` read their caller's frame, which compiled code does not
-  have in the interpreter. They are replaced by ones that, called from compiled code, read the compiled frame. A compiled
-  frame records the interpreter's top frame when it starts; when that is still the top frame, the caller is compiled.
-- Traceback entries: each compiled frame gets a frame object of its code (`PyFrame_New`) the first time an exception goes
-  through it, and the entry carries the instruction's offset and line, so an uncaught exception prints as CPython prints
-  it, and code that reads `tb_frame` works.
+- `pyc_frame.c`: a compiled frame is an interpreter frame too. CPython's frame header (`_PyInterpreterFrame`) sits just
+  before the frame's slots, which are its `localsplus`, and the frame is linked into the thread's `current_frame` while
+  it runs; before an instruction that can call out, compiled code stores the instruction's address in the header's
+  `instr_ptr`. So what CPython reads of the running frames works on compiled code: `sys._getframe` and frame objects
+  (`f_back`, `f_lineno`, `f_locals`), `globals()`, `locals()`, `vars()`, `dir()`, `eval()`/`exec()` of the caller,
+  `super()` with no arguments, `inspect.stack()`, logging's caller, `warnings` with `stacklevel` and the warnings that
+  extension modules raise from C (numpy's), the module of a `typing.TypeVar`, and tracebacks (`PyTraceBack_Here`: an
+  uncaught exception prints as CPython prints it). A frame object that outlives its frame takes the frame's state (frame.c's
+  `take_ownership`, done here: libpython does not export it). The header is CPython's internal layout
+  (`Include/internal/pycore_frame.h`, 3.13), which this file is built against (`Py_BUILD_CORE`); `pyc.h` gives its size
+  and the offsets compiled code stores to, and `pyc_frame.c` checks them at compile time.
 - `pyc_import.c`: the importer, first on `sys.meta_path`, serves the compiled modules from the program's table. Any other
   module goes to CPython's finders, which load built-in and extension modules (numpy's `.so` files are found through the
-  package's `__path__`, the directory of its source). A Python module that was not compiled in is not imported
-  (ModuleNotFoundError), so no module of the program runs on the interpreter.
+  package's `__path__`, the directory of its source). A Python module that was not compiled in (one the program imports
+  only as it runs, which the tracer below did not see) runs on the interpreter: CPython's finders load it. With
+  `PYC_STRICT=1` in the environment it is not found instead (ModuleNotFoundError), so that no module of the program runs
+  on the interpreter; the tests run so.
 - `driver.c`: starts libpython (the environment as python3 reads it, without `site`), installs the runtime, runs
   `__main__` and prints its `result` global with `print()`. Everything runs on a thread with a 512 MiB stack (reserved):
   compiled calls nest on the C stack; recursion is bounded by `Py_EnterRecursiveCall` (RecursionError).
 
 What runs on libpython's interpreter: its own start-up (the frozen import system, `codecs`, `io`, `abc` and the encodings
 it loads before the program), code made at run time from text (`exec`, `eval`; `collections.namedtuple` and `dataclasses`
-make methods this way), and the frozen import system's own frames while it imports.
+make methods this way), the frozen import system's own frames while it imports, and the Python modules that were not
+compiled in (without `PYC_STRICT`).
 
 ## Finding the modules (tools/cpython/pycc_deps.py)
 
@@ -88,8 +101,12 @@ loaded. Every submodule of an installed package that the program imports (one in
 library) is loaded too, because such packages import parts of themselves inside functions (numpy's `unique` imports
 `numpy.ma`); their test and tool subpackages (`tests`, `testing`, `f2py`, `_pyinstaller`) are left out unless the program
 names them, and so are other installed packages that only such a walk loads (pytest, mypy). A standard library module
-imported lazily by a function that the walk does not reach is not found; the program then stops with ModuleNotFoundError
-naming it, and `pycc MAIN.py NAME=FILE.py` adds it.
+imported lazily by a function (or by C: `datetime.strptime` imports `_strptime`) is not loaded by this, and runs on the
+interpreter when the program imports it; `pycc MAIN.py NAME=FILE.py` compiles it in. `pycc -r` compiles every
+standard-library module that an import statement of the listed modules names, wherever it is, and so on (found from the
+source, not imported): that is most of the standard library (about 220 modules more for a program that imports nothing;
+a minute and a half to build them on 8 CPUs, once, as they are kept in WORKDIR), and then nothing runs on the
+interpreter.
 
 ## Tests
 
@@ -97,14 +114,15 @@ naming it, and `pycc MAIN.py NAME=FILE.py` adds it.
 compiled modules are kept in `build/pycc`, or `PYCC_CACHE`):
 
 - `lower/*.py`: the printed `result` must equal python3's, and the exit status 0. `np_*.py` need numpy in python3 (they
-  are skipped without it); `np_random.py` checks numpy's random streams, which are numpy's own code now.
+  are skipped without it); `np_random.py` checks numpy's random streams, which are numpy's own code now. They run with
+  `PYC_STRICT=1`, but for `interp_*.py`, which import modules that pycc cannot see they need.
 - `lower/rterr/*.py`: exit 1, and the exception line that python3 prints last must appear on stderr.
 - The header: a .pyc with another magic number and an unchecked-hash .pyc are refused by `cpy_lower` (exit 3).
 
 ## Not yet
 
-- Async generators (iteration), `except*` (CHECK_EG_MATCH).
-- `sys._getframe()` and the frame-reading parts of `inspect` and `warnings` (`stacklevel`) see the interpreter's frames,
-  not the compiled ones; `types.GeneratorType` is the runtime's generator type.
+- A generator's frame is no frame object (`gi_frame`, `cr_frame` and `ag_frame` are None, and `gi_yieldfrom` too);
+  `types.GeneratorType` is the runtime's generator type.
+- `sys.settrace` and `sys.monitoring` see no events of compiled code.
 - The executable depends on the libpython and the installed packages it was built against (the extension modules are
   loaded from there); it does not bundle them.

@@ -185,6 +185,11 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // reached the check through a struct's field registers (a lambda's by-reference captures), where addr_nonnull cannot
   // follow it.
   void drop_frame_null_checks();
+  // Merges the traps of the checks (@P trap;) in each run of lines without side effects: the first P starts the run's
+  // condition, each later one is or-ed into it, and one @C trap; comes before the line that ends the run (a store, an
+  // atomic, a call, a branch, a label, a barrier, a scope brace, or any instruction not known to be free of effects).
+  // A failing check still traps before anything is written; only loads and arithmetic may run first.
+  void merge_check_traps();
   void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
   std::unordered_map<std::string, char> addr_nonnull_;
   std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
