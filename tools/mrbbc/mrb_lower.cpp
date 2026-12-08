@@ -82,7 +82,7 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
-              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38;
+              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
@@ -3218,7 +3218,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   // round(half: mode) and round(digits, half: mode): the keyword and its value are R[a+n+1] and R[a+n+2] (mrbbc_round_half)
   const bool round_half = !has_blk && k == 1 && (n == 0 || n == 1) && name == "round";
-  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
+  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "collect" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
                           name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" || name == "take_while" || name == "each_key" || name == "each_value" || name == "each_index" || name == "reject!" || name == "transform_values!" ||
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?" || name == "detect" || name == "find_all" || name == "transform_keys" ||
@@ -3337,7 +3337,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "!~" ? kXNotMatch : n == 1 && name == "has_key?" ? kXHasKey : n == 1 && name == "member?" ? kXMember :
          n == 0 && name == "flatten!" ? kXFlattenBang : n == 0 && name == "compact!" ? kXCompactBang :
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
-         n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil : -1)
+         n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil :
+         n != 1 && name == "concat" ? kXConcat : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
@@ -3472,8 +3473,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
-  // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
-  const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
+  // dig, except, slice, values_at and concat take a splat's elements as their arguments (mrbbc_send_more's negative count)
+  const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
+                          send_more == kXConcat;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any)
     refuse("with a splat of arguments is not lowered yet");
@@ -3713,7 +3715,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const int " + num(wi_kind) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (iterate) {
-    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
+    const int method = (name == "map" || name == "collect") ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
                        name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : name == "take_while" ? 17 : name == "each_key" ? 18 : name == "each_value" ? 19 : name == "each_index" ? 20 : name == "reject!" ? 21 : name == "transform_values!" ? 22 :
                        name == "detect" ? 23 : name == "find_all" ? 24 : name == "transform_keys" ? 25 : name == "drop_while" ? 26 :

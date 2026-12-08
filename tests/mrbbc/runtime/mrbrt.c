@@ -19168,6 +19168,52 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       *dst = bool_value(tag_of(&hit) == MRBBC_NIL || tag_of(&hit) == MRBBC_FALSE);
       return;
     }
+    case MRBBC_X_CONCAT: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      if (tag_of(recv) == MRBBC_STR) {
+        Buf b = BUF_INIT;
+        MV tmp;
+        mrbbc_gc_enter(&frame, roots, 1);
+        roots[0] = *recv;
+        for (i = 0; i < nargs; i++) {
+          if (tag_of(&args[i]) != MRBBC_STR) {
+            buf_release(&b);
+            mrbbc_gc_leave(&frame);
+            mrbbc_raise("NotImplementedError", "concat of a non-String argument is not lowered yet");
+          }
+          buf_put(&b, str_of(&args[i])->p, (size_t)str_of(&args[i])->len);
+        }
+        tmp = new_str_enc(str_of(&roots[0])->enc, b.p ? b.p : "", (long)b.n);
+        buf_release(&b);
+        mrbbc_append(dst, &roots[0], &tmp);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (tag_of(recv) == MRBBC_ARY) {
+        long j, orig_len;
+        mrbbc_gc_enter(&frame, roots, 2);
+        roots[0] = *recv;
+        check_mutable(&roots[0]);
+        orig_len = ary_of(&roots[0])->len;
+        for (i = 0; i < nargs; i++) {
+          long alen;
+          if (tag_of(&args[i]) != MRBBC_ARY) {
+            mrbbc_gc_leave(&frame);
+            mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+          }
+          alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
+          for (j = 0; j < alen; j++) {
+            roots[1] = ary_of(&args[i])->items[j];
+            mrbbc_ary_push(&roots[0], &roots[1]);
+          }
+        }
+        *dst = roots[0];
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
+    }
     case MRBBC_X_EXCEPT:
     case MRBBC_X_SLICE:
     case MRBBC_X_VALUES_AT: {
