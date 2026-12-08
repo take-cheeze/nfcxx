@@ -182,6 +182,20 @@ so compare minima, and compare columns of one run.
   copy may go to VTCM only when every read of it is a vector load, and the copy that pays in VTCM is the vector operand (`B`'s
   tile), which `--overlap=dma` does not copy today.
 
+**`--vtcm`: `B` staged in VTCM.** The copy of `B` that pays is the whole of it, once per kernel, since every row reads it. With
+`--vtcm` (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM") the generated programs, copy included, on the same day:
+
+| case | hvx | udma | prefetch | `--dma=udma --vtcm` | `--overlap=dma --vtcm` |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] (B 128 KB: not staged) | 116 | 107 | 116 | 107 | 104 |
+| matmul, K×8 (B 1 MB) | 1938 | 1440 | 2105 | **628** | 891 |
+| numpy layer, K×8 (w 1 MB) | 1883 | 1388 | 2046 | **628** | 882 |
+| relu(p*q+r), rows×8 (r 4 KB: not staged) | 2567 | 772 | **429** | 713 | 1441 |
+
+The K×8 matmul is 3.1× faster than plain HVX and 2.3× faster than `--dma=udma` alone. With the copy shim (a vector `memcpy` into
+VTCM) instead of the engine it is still 2.2× faster than plain. Staging a hand-edited program's 128 KB `B` cost 2 µs and gained
+nothing, which is where the default minimum of 256 KB comes from. Every output equals the interpreter's.
+
 **The engine's bandwidth**, 16 MB from cached DDR, 64 KB descriptors:
 
 | transfer | GB/s |
@@ -206,6 +220,7 @@ so compare minima, and compare columns of one run.
   (QuantizeLinear, DequantizeLinear, MatMulInteger, QLinearMatMul), so imported models produce int8 nodes. Next: materializing a
   QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
-  data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. Next: copy
-  the vector operand's tile (`B`) into VTCM, and choose between `--prefetch` and `--dma=udma` per kernel.
+  data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. `B` in
+  VTCM (`--vtcm`) is done: 3× on the K×8 matmul. Next: choose between `--prefetch`, `--dma=udma` and `--vtcm` per kernel, and tile a
+  `B` larger than the VTCM.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.

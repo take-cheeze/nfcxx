@@ -143,15 +143,19 @@ module UopGen
   class Renderer
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
-    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false)
+    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil)
       @g = graph
       @prefetch = prefetch && target == "hexagon"
-      @dma = (dma || udma) && target == "hexagon"
+      @vtcm_min = target == "hexagon" ? vtcm : nil   # --vtcm[=MIN]: stage invariant vector operands of at least MIN bytes in VTCM
+      @dma = (dma || udma || @vtcm_min) && target == "hexagon"
       @udma = udma   # --dma=udma: nfc_dma_start / nfc_dma_wait on the user DMA engine (HVX.udma), not the copy shim
       @remap = nil
       @aligned = nil
       @aligned_used = false
       @dma_bufs = []
+      @stage = nil
+      @vtcm_need = 0     # the most VTCM bytes one kernel stages
+      @stage_max = 0     # the most copies one kernel stages (user DMA ring slots)
       @loads = nil
       @hex = target == "hexagon"
       @ix = @hex ? "int32_t" : "int64_t"
@@ -336,6 +340,9 @@ module UopGen
       if (d = @remap && @remap[buf])   # --overlap=dma: this iteration's copy of the buffer
         at = "(#{at}) - (#{d[:lo0]} + #{d[:outer]} * #{d[:d]})"
         buf = d[:cur]
+      elsif step == 1 && (sg = @stage && @stage[buf])   # --vtcm: the kernel's copy in VTCM (vector loads only; a splat reads the buffer)
+        at = "(#{at}) - #{sg[:lo]}" if sg[:lo].positive?
+        buf = sg[:cur]
       end
       @aligned_used ||= ld == "nfc_vlda"
       step == 1 ? "#{ld}(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
@@ -692,6 +699,41 @@ module UopGen
       plans
     end
 
+    # ---- operands staged in VTCM (--vtcm) ----
+    #
+    # A buffer whose vector loads read the same range in every outer iteration (B in a matmul: every row of A reads all of it) is read
+    # again from DDR or L2 by each iteration. With --vtcm it is copied into VTCM once, before the loops, and its vector loads read
+    # the copy. On a V68 cDSP a [16,1024] @ [1024,256] int32 matmul ran 3x faster with its 1 MB B staged so, the copy included; with a
+    # 128 KB B, which stays in L2, staging gained nothing and cost 2 us (docs/notes/uop-hexagon-measure.md, "On a device"). Hence a
+    # minimum size, 256 KB by default. Only buffers that are never splatted (scalar loads from VTCM cost ~30 ns each), have affine
+    # indexes, are not this iteration's DMA copy already, and fit one descriptor (< 16 MB).
+    #
+    # The VTCM is the caller's: nfcuop_set_vtcm(base, bytes), 128-byte aligned; a kernel stages only when its copies fit, and otherwise
+    # reads the buffers where they are, so a program without VTCM computes the same. The copy goes through nfc_dma_start: the user
+    # DMA engine with --dma=udma, the copy shim otherwise. The copy starts at the range's first element rounded down to 32 elements,
+    # so a load aligned in the buffer is aligned in the copy.
+    STAGE_MAX = (1 << 24) - 1
+
+    def stage_plan(outer, last, ranges, dma)
+      return {} if @loads.empty? || last < 1
+      r = ranges.reject { |k, _| k == outer }
+      at0 = footprint(@loads, r, { outer => 0 })
+      atl = footprint(@loads, r, { outer => last })
+      plans = {}
+      off = 0
+      at0.each do |buf, (lo, hi, _numel, bytes)|
+        next if dma.key?(buf) || atl[buf][0] != lo || atl[buf][1] != hi
+        mine = @loads.select { |b, *| b == buf }
+        next if mine.any? { |_, at, g, lanes| lanes != K_LANES || (g.stmts + [at]).any? { |e| e.match?(%r{[/%?]}) } }
+        lo -= lo % K_LANES
+        n = (hi - lo + 1) * bytes
+        next if n < @vtcm_min || n > STAGE_MAX
+        plans[buf] = { lo: lo, bytes: n, off: off, cur: "nfc_stg#{plans.size}" }
+        off += (n + 127) / 128 * 128
+      end
+      plans
+    end
+
     # ---- int8 matmuls in vrmpy ----
     #
     # sum_k int32(A[.., k]) * int32(B[k, n]) over int8 A and B, with the lanes along n: HVX's vrmpy multiplies 4 byte pairs per 32-bit
@@ -847,6 +889,7 @@ module UopGen
       looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
       pre = inner = []
       dma = {}
+      stage = {}
       if (@prefetch || @dma) && vec
         @loads = []
         tiled ? tiled_body(n, out, vidx, m, 0) : vector_body(n, out, vidx, 0)
@@ -858,6 +901,7 @@ module UopGen
                             elsif tiled then [idx[m], @tile, (shape[m] - @tile) / @tile * @tile]
                             end
         dma = dma_plan(outer, last, ranges) if @dma && looped.any?
+        stage = @vtcm_min && outer ? stage_plan(outer, last, ranges, dma) : {}
         @aligned, @aligned_vars = aligned_loads(ranges.keys, dma), ranges.keys if @dma
         pre, inner = @prefetch ? prefetch_lines(n, outer, step, last, ranges, dma) : [[], []]
         @loads = nil
@@ -872,6 +916,19 @@ module UopGen
            "if (#{o} + 1 <= #{d[:last]}) nfc_dma_start(#{d[:buf]} + ((#{o} + 1) & 1) * #{d[:half]}, &#{b}[#{d[:lo0]} + (#{o} + 1) * #{d[:d]}], #{d[:bytes]});"]
         end + inner
         @remap = dma
+      end
+      unless stage.empty?
+        kname += " [vtcm]"
+        need = stage.values.sum { |sg| (sg[:bytes] + 127) / 128 * 128 }
+        @vtcm_need = [@vtcm_need, need].max
+        @stage_max = [@stage_max, stage.size].max
+        decls = stage.map { |b, sg| "const int32_t* #{sg[:cur]} = &#{b}[#{sg[:lo]}];" }
+        starts = stage.map do |b, sg|
+          "#{sg[:cur]} = (const int32_t*)(nfc_vtcm + #{sg[:off]}); nfc_dma_start(nfc_vtcm + #{sg[:off]}, &#{b}[#{sg[:lo]}], #{sg[:bytes]});"
+        end
+        wait = dma.empty? ? ["  nfc_dma_wait();"] : []   # else the loop's first wait, which waits for every copy started
+        pre = decls + ["if (nfc_vtcm_bytes >= #{need}) {", *starts.map { |x| "  #{x}" }, *wait, "}"] + pre
+        @stage = stage
       end
       @kernel_names << kname
       @body << "  { /* #{kname} */\n"
@@ -913,6 +970,7 @@ module UopGen
       @body << "  }\n"
       @kernels += 1
       @remap = nil
+      @stage = nil
       @aligned = nil
     end
 
@@ -980,6 +1038,7 @@ module UopGen
         decl << "  uint8_t* arena = (uint8_t*)malloc(#{arena});\n  if (!arena) rc = 1;\n"
         release << "  free(arena);\n"
       end
+      decl << "#if defined(NFC_VTCM_TEST)\n  if (!nfc_vtcm) nfcuop_set_vtcm(nfc_vtcm_test, NFC_VTCM_NEED);\n#endif\n" if @stage_max.positive?
       decl << "  if (rc) goto done;\n"
       temps.each_with_index do |u, t|
         ct = CTYPE[u.dtype]
@@ -992,7 +1051,8 @@ module UopGen
         src << HEX_PRELUDE << HVX::PRELUDE
         src << HVX::PREFETCH if @prefetch
         src << HVX::VRMPY << @packs.join if @vrmpy_used
-        src << (@udma ? HVX.udma(@dma_bufs.size + 2) : HVX::DMA) << @dma_bufs.join unless @dma_bufs.empty?
+        src << (@udma ? HVX.udma(@dma_bufs.size + @stage_max + 2) : HVX::DMA) << @dma_bufs.join if @dma_bufs.any? || @stage_max.positive?
+        src << HVX.vtcm(@vtcm_need) if @stage_max.positive?
         src << HVX::ALIGNED if @aligned_used
         src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
         src << "\n"
