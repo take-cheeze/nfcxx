@@ -163,6 +163,7 @@ void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
+void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -305,7 +306,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second);
  * block of two or more parameters takes one array argument splatted (not strict). Returns the number of optional
  * parameters the call gave, which the body's jumps choose the defaults by. Nothing is checked here: the count is checked by
  * mrbbc_find. */
-long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict, long fast);
+long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape);
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 
 /* Keyword parameters (vm.c's KEY_P, KARG and KEYEND) on the kdict of a method: whether it has the key, its value (the key is
@@ -365,6 +366,8 @@ void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
 void mrbbc_unwind_top(MV *ret, MV *frame);
+int mrbbc_unwind_check(MV *ret, MV *frame);
+int mrbbc_unwind_top_check(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
 /* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure

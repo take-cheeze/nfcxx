@@ -2262,17 +2262,11 @@ const mrb::Irep *upvar_body(const Shared &sh, const mrb::Irep &irep, unsigned le
 // Whether the value of a call's result must be checked for a `return` leaving a block: the calls of a method or a block
 // may run a block that returns out of the method, and the check (mrbbc_unwinding) passes the pending return on.
 void emit_unwind_check(Ctx &c) {
-  if (c.kind == Kind::Main) {
-    // a return out of a block of the main program leaves the program (mrbbc_unwind_top takes it into the ret of mrb_irep_0)
-    if (!c.sh.top_return) return;
-    std::string p = c.fresh();
-    c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
-    c.line("(if " + p + " (then (eval (call void &\"mrbbc_unwind_top\" %0 $\"frame\")) (return)))");
-    return;
-  }
+  if (c.kind == Kind::Main && !c.sh.top_return) return;
   std::string p = c.fresh();
-  c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
-  c.line("(if " + p + " (then (eval (call void &\"mrbbc_unwind_take\" %0 $\"frame\")) (return)))");
+  const char *fn = c.kind == Kind::Main ? "mrbbc_unwind_top_check" : "mrbbc_unwind_check";
+  c.line("(let " + p + " bool (call bool &\"" + fn + "\" %0 $\"frame\"))");
+  c.line("(if " + p + " (then (return)))");
 }
 
 // argv[i] = R[a+i] for i in 1..n (argv[0] is the caller's).
@@ -3529,7 +3523,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
           c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(a) + " @\"" + symbol_data(sh, name) +
                  "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         } else {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" (const int 1) " + c.reg(0) + " " + c.reg(a) + " @\"" +
+          c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
                  symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         }
       }
@@ -4330,14 +4324,22 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   const std::string base = c.heap ? c.fresh() : "$\"frame\"";
   if (c.heap) {
     out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"" << (c.kind == Kind::Block ? "mrbbc_gc_enter_block" : "mrbbc_gc_enter_heap") << "\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+    }
+    if (c.kind == Kind::Method && region_data.empty()) {
+      out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
+    }
+  } else if (c.kind == Kind::Method && region_data.empty()) {
+    out << "  (eval (call void &\"mrbbc_method_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ") %1))\n";
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+    }
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
-  }
-  if (errors) {
-    out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
-  }
-  if (c.kind == Kind::Method && region_data.empty()) {
-    out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+    }
   }
   std::istringstream in(body);
   std::string line;
@@ -4802,7 +4804,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // It returns the count of optional parameters given, which the ENTER jumps choose the defaults by. A method's arguments are
     // checked by the runtime (mrbbc_find); a block's are not (non-strict, and a splatted array argument is one of them).
     const bool method = kind == Kind::Method;
-    c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
+    if (!method || c.heap) c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
     // vm.c's ENTER for a `&nil` parameter: a block given to the method is an ArgumentError (before the parameters are bound)
     if (pr.noblock) c.line("(eval (call void &\"mrbbc_noblock\" %2))");
     c.given = c.fresh();
@@ -4814,13 +4816,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       kwop = c.fresh();
       c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
     }
+    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
+    const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
+    const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
+                                (static_cast<unsigned long>(opt & 0x3f) << 6) |
+                                (static_cast<unsigned long>(pr.post & 0x3f) << 12) |
+                                (static_cast<unsigned long>(pr.rest & 1) << 18) |
+                                (static_cast<unsigned long>(pr.kd & 1) << 19) |
+                                (strict_f << 20) |
+                                (fast_f << 21);
     c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
-           kwop + " (const long " + num(req) + ") (const long " + num(opt) + ") (const long " +
-           num(pr.rest) + ") (const long " + num(pr.post) + ") (const long " + num(pr.kd) + ") (const long " +
-           (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0 ? "1" : "0") + ") (const long " + (fast_params(pr) ? "1" : "0") + ")))");
-    for (long i = bslot; i < static_cast<long>(frame_regs); ++i) {
-      store_tag(c, c.reg(static_cast<unsigned>(i)), kTagNil);
-    }
+           kwop + " (const long " + std::to_string(shape) + ")))");
     if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
@@ -4828,9 +4834,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Class) {
     // R(0) is self; a class body takes no parameters
     c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
-    for (long i = 1; i < static_cast<long>(frame_regs); ++i) {
-      store_tag(c, c.reg(static_cast<unsigned>(i)), kTagNil);
-    }
   }
   if (kind == Kind::Main) {
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
