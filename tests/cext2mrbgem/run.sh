@@ -1273,6 +1273,12 @@ check test ! -e "$work/api_typed_table/NOT_BUILDABLE"
 check grep -qF 'return tt_codes[0].handler(mrb, v);' "$work/api_typed_table/src/api_typed_table.c"
 check grep -qF '{"first", tt_first},' "$work/api_typed_table/src/api_typed_table.c"
 
+# 2zi. StringValue (api_map.json batch N4): a plain identifier is assigned back the converted String
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_string_value tools/cext2mrbgem/fixtures/api_string_value/ext/api_string_value "$work/api_string_value" > "$work/api_string_value.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_string_value/NOT_BUILDABLE"
+check grep -qF '((s) = mrb_ensure_string_type(mrb, s));' "$work/api_string_value/src/api_string_value.c"
+
 # 2z. every fixture conversion records the scanner forced for its leg; the libclang leg reads every fixture with libclang
 for d in "$work"/*/; do
   check grep -q "\"scanner\": \"$scanner\"" "$d/conversion_log.json"
