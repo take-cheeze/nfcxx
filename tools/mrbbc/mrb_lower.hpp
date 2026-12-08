@@ -30,6 +30,12 @@ struct LowerOptions {
   // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
   // "initialize" is one too: a `new` of a class calls its native initialize only when it is listed here.
   std::vector<std::string> native_methods;
+  // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build. gems_set: only the gems in gems (and their
+  // dependencies); without_gems: gems taken out (and the gems that depend on them). The builtins and classes of a gem that
+  // is out are not there for the program: a call of one is NoMethodError, a constant of one NameError. Default: every gem.
+  std::vector<std::string> gems;
+  bool gems_set = false;
+  std::vector<std::string> without_gems;
   // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) to save static SRAM on MCUs.
   bool no_ic = false;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.

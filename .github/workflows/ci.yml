@@ -892,10 +892,12 @@ jobs:
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: runtime and lowering (value 4)
+          # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
+          # parts"); the other legs with the one object
+          - name: runtime and lowering (value 4, separate gem parts)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
-              MRBBC_VALUE=4 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |
@@ -1030,6 +1032,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_native_kwargs.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hip.rb

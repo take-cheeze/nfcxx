@@ -32,6 +32,7 @@
 // which does the rest of mruby's rules. Strings and symbols are data items of the IR module; arrays are built by the
 // runtime. The opcodes not handled here are refused by name, as the other producers refuse them.
 #include "mrb_lower.hpp"
+#include "mrb_gems.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -176,6 +177,8 @@ std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
   std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
+  std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
+  std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
@@ -2297,6 +2300,17 @@ const mrb::Irep *upvar_body(const Shared &sh, const mrb::Irep &irep, unsigned le
   return b;
 }
 
+// The guard of a send of name on the receiver register recv when the program's build leaves out a gem that defines it
+// (mrb_gems.hpp): NoMethodError for a receiver whose class finds the name only in removed gems and the program defines no
+// method of the name for it (mrbbc_gem_guard). Nothing for a name no removed gem defines.
+void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
+  if (!c.sh.gems) return;
+  const std::string &tokens = c.sh.gems->tokens(name);
+  if (tokens.empty()) return;
+  c.line("(eval (call void &\"mrbbc_gem_guard\" " + recv + " @\"" + symbol_data(c.sh, name) + "\" @\"" +
+         symbol_data(c.sh, " " + tokens + " ") + "\"))");
+}
+
 // Whether the value of a call's result must be checked for a `return` leaving a block: the calls of a method or a block
 // may run a block that returns out of the method, and the check (mrbbc_unwinding) passes the pending return on.
 void emit_unwind_check(Ctx &c) {
@@ -4189,6 +4203,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // (a literal name the program does not define, in a program with a define_method of a name known only at run time, is
   // looked up as a name value is: that define_method may make it)
   if (literal_name(irep, insns, idx, a + 1, literal) && (sh.defined.count(literal) != 0 || !sh.dyn_names || mruby_builtin_name(literal))) {
+    emit_gem_guard(c, c.reg(a), literal);
     drop_name(c, a, n, has_blk);
     lower_send(c, sh, in, literal, a, n - 1, 0, has_blk, mode);
     return;
@@ -4884,6 +4899,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Main) {
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
+    // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
+    // dynamic send or respond_to? of a program symbol may name (mrbbc_gem_layer)
+    if (sh.gems) {
+      for (const std::string &cls : sh.gems->hidden_classes())
+        c.line("(eval (call void &\"mrbbc_gem_hide_const\" @\"" + symbol_data(sh, cls) + "\"))");
+      for (const std::string &name : sh.program_syms) {
+        const std::string &tokens = sh.gems->tokens(name);
+        if (!tokens.empty())
+          c.line("(eval (call void &\"mrbbc_gem_layer\" @\"" + symbol_data(sh, name) + "\" @\"" +
+                 symbol_data(sh, " " + tokens + " ") + "\"))");
+      }
+    }
   }
   // a class block (Shared::class_blocks) has a class body's default visibility, public at its start
   if (kind == Kind::Block && sh.class_blocks.count(&irep) != 0) {
@@ -6252,6 +6279,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        emit_gem_guard(c, c.reg(0), name);
         // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
         // builtin), unless it takes the run-time accessors' dispatch below (which clears this): its name goes in sh.shadow
         struct ShadowName {
@@ -6979,6 +7007,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        emit_gem_guard(c, c.reg(x[0]), name);
         // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
         {
           auto ee = sh.enum_each.find({&irep, in.pc});
@@ -8084,6 +8113,19 @@ void collect_define_methods(Shared &sh) {
   }
 }
 
+// The mrbgem layers of the options (mrb_gems.hpp), when a gem is out, and the module's symbols they check.
+void setup_gems(Shared &sh, const mrb::Module &module, const LowerOptions &options) {
+  if (!options.gems_set && options.without_gems.empty()) return;
+  auto layers = std::make_unique<GemLayers>(options.gems, options.gems_set, options.without_gems);
+  if (!layers->any_removed()) return;
+  sh.gems = std::move(layers);
+  std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
+    sh.program_syms.insert(irep.syms.begin(), irep.syms.end());
+    for (const auto &child : irep.reps) walk(child);
+  };
+  walk(module.root);
+}
+
 }  // namespace
 
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions) {
@@ -8103,6 +8145,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
@@ -8136,6 +8179,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {

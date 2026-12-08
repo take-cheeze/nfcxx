@@ -133,6 +133,10 @@ module Bc2cppBackend
     lower_args << '--shared-dispatch' if shared_dispatch
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })
+    # mrbgem layers (docs/notes/mrbbc-pathb.md): BC2CPP_MRBBC_GEMS=gem,gem the build's gems (set, even empty: only those and
+    # their dependencies), BC2CPP_MRBBC_WITHOUT_GEMS=gem,gem the gems taken out (the lowerer's --gems and --without-gem)
+    lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
+    lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     output, errors, status = Open3.capture3(lower, *lower_args, File.join(out_dir, "#{symbol}.mrb"))
     $stderr.write(errors)
     return status.exitstatus || 128 + status.termsig unless status.success?

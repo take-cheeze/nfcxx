@@ -1,0 +1,12 @@
+String#each_char: "abc"
+Array#dig: 2
+Enumerable#each_slice: [[1, 2], [3, 4]]
+Comparable#clamp: 5
+Kernel#format: "7"
+Kernel#format in a method: "003"
+send(:swapcase): "ABC"
+Math: 4.0
+Time: Time
+Array#sort: [1, 3]
+String#upcase: "A"
+own String#swapcase: "own swapcase"

@@ -1,0 +1,1 @@
+- mrbbc_lower takes mrbgems out of the program's mruby build (`--without-gem=GEM`, `--gems=GEM,...`, `--list-gems`; bc2cpp's `BC2CPP_MRBBC_WITHOUT_GEMS` and `BC2CPP_MRBBC_GEMS`): a removed gem's builtin methods raise NoMethodError and its classes NameError, unless the program defines them. The gem table is generated from the pinned mruby by `tools/mrbbc/gen_gem_layers.rb`.
