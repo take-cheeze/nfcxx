@@ -456,8 +456,7 @@ The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffere
 - `var_dump` of a first-class callable of a builtin (`strlen(...)`) omits the parameter list php shows.
 - Writing through an element of an `ArrayAccess` object (`$o['a']['b'] = 1`, `$o['a'] .= 'x'`) changes a copy, as php
   does with its "Indirect modification" notice, but the notice is not printed.
-- `sprintf("%.2f")` and `round` follow php (round's pre-rounding is PHP 8.3's `_php_math_round`), but `%g` and `%G`
-  stop the program with a ValueError.
+- `round` follows PHP 8.3's `_php_math_round` pre-rounding.
 - Reading an undefined variable gives null without php's warning. The other warnings (undefined key, array to string
   conversion, non-numeric value) are printed with php's text but without the file and line; the suite does not compare
   stderr for programs that run to the end.
