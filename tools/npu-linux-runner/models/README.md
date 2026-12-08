@@ -198,6 +198,58 @@ Throughput, the whole graph, FP16 IO, two `--async` streams, 50 inferences per l
 - int8 batch 1 gave 755 to 781 images/s in this session against 866 (`--async`) earlier the same day: the device is
   shared, so compare runs from one session.
 
+## Compiler options, weight compression, and a space-to-depth stem
+
+All on the whole graph, FP16 IO, takecheeze-h8. Throughput is from `compile_knobs.py` (two async requests). Short
+runs on this shared device move by 3 to 5%, so the space-to-depth figures are 2000 inferences per run, four runs
+alternating with the baseline.
+
+**Compiler options give nothing.** The driver's compiler takes only its public options in
+`NPU_COMPILATION_MODE_PARAMS`: `optimization-level` (0 to 3), `performance-hint-override` (latency or efficiency),
+`enable-activation-sparsity`, `enable-weights-sparsity`, `output-pipelining` and a few profiling switches. Others,
+such as `compress-weights-btc` (BitCompactor weight compression, off by default on NPU 5020), are dropped with a
+warning in the compile log, and the blob comes out byte-identical. Every public option lands within 2% of the default
+on FP16 and on int8. One is wrong: **`enable-activation-sparsity=true` breaks FP16 ResNet50** (max output difference
+20.9, another top-1 class); `auto`, the default, is right.
+
+**Weight-only compression helps FP16, not int8** (`weight_compress.py`, symmetric per output channel; Imagenette
+val, 3925 images):
+
+| model | weights per inference | images/s | latency | top-1 |
+| --- | --- | --- | --- | --- |
+| FP16 | 51.4 MB | 392 | 2.48 ms | 84.71% |
+| FP16, int8 weights | 28.6 MB | 438 | 2.10 ms | 84.48% |
+| FP16, int4 weights | 15.9 MB | 463 | 1.98 ms | 70.19% |
+| int8 QDQ | 24.8 MB | 685 | 1.32 ms | 84.54% |
+| int8 QDQ, int4 weights | 18.3 MB | 426 | 2.17 ms | n/a |
+
+- int8 weights on the FP16 graph cost 0.2 points and gain 12%. int4 gains 18% and costs 14.5 points: plain
+  rounding is not enough for int4.
+- int4 weights do not combine with int8 activations: the compiler drops to FP16 convolutions. The same rewrite at 8
+  bits (`--form dq`) keeps the int8 path (657 images/s). A 16-level FakeQuantize on the weights falls back the same
+  way, and group-wise int4 scales are expanded to FP16 weights at compile time (42 MB).
+- Weight traffic does not bound int8. Magnitude-pruning the int8 weights to 50% zeros (the compiler then uses weight
+  sparsity on 56 ops) gives only +4%, and 75% gives +9% with the output broken.
+- Per-layer profiling (`PERF_COUNT`) of int8: the stem conv and layer1 (56x56, 64 to 256 channels) take about 36% of
+  the DPU time for about 17% of the MACs. The layer1 Adds alone take 4%.
+
+**A space-to-depth stem: +3%, exact.** `first_conv_s2d.py` rewrites the 7x7 stride-2 stem conv on 3 channels into a
+4x4 stride-1 conv on a 12-channel 112x112 input. The host makes that input from the image (`s2d_input`, a reshape
+and a transpose). The weights are only rearranged, so onnxruntime gives the original output (difference 0 for int8,
+1.4e-6 for float), and Imagenette top-1 is unchanged (84.54% int8, 84.71% float). Throughput (images/s):
+
+| model | original | space-to-depth stem | gain |
+| --- | --- | --- | --- |
+| int8 QDQ | 836, 830, 847, 832 | 851, 861, 859, 865 | +2.8% |
+| FP16 | 421, 424, 424, 422 | 438, 436, 439, 434 | +3.3% |
+
+`eval_imagenette.py` feeds a 12-channel model the space-to-depth image.
+
+```sh
+~/venv-tinygrad/bin/python first_conv_s2d.py ~/models/resnet50_qdq_inet.onnx ~/models/resnet50_qdq_inet_s2d.onnx --check
+~/venv-tinygrad/bin/python compile_knobs.py ~/models/resnet50_qdq_inet_s2d.onnx default -n 2000
+```
+
 ## Why the whole graph stays ahead
 
 Compiler statistics for the whole-graph blob (`NPU_COMPILATION_MODE_PARAMS dump-task-stats=true` in a compile_tool
@@ -215,6 +267,9 @@ per-call cost. Two streams remove most of it, so a segmented pipeline with our o
 of the compiler's single blob.
 
 ## Open items
+
+- The early layers: the stem and layer1 take about 36% of int8 DPU time for about 17% of the MACs (see "Compiler
+  options, weight compression, and a space-to-depth stem").
 
 - Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.
