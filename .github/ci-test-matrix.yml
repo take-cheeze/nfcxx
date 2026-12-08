@@ -28,11 +28,16 @@
   pathb: true
   run: |
     tests/lib/run.sh
-    tests/target/run.sh
-    tests/builtins/run.sh
-    tests/trace/run.sh
     tests/c/run.sh
-    tests/c/cc-mode.sh
+    pfail=0; plogs=$(mktemp -d)
+    tests/target/run.sh >"$plogs/target.log" 2>&1 & p1=$!
+    tests/builtins/run.sh >"$plogs/builtins.log" 2>&1 & p2=$!
+    tests/trace/run.sh >"$plogs/trace.log" 2>&1 & p3=$!
+    tests/c/cc-mode.sh >"$plogs/cc-mode.log" 2>&1 & p4=$!
+    for p in $p1 $p2 $p3 $p4; do wait "$p" || pfail=1; done
+    cat "$plogs/target.log" "$plogs/builtins.log" "$plogs/trace.log" "$plogs/cc-mode.log"
+    rm -rf "$plogs"
+    [ "$pfail" = 0 ]
 - name: driver options, nfcc, kernel, i386, determinism, float-to-integer
   pathb: true   # tests/nfcc/run.sh needs the Path B harness
   run: |
@@ -56,10 +61,15 @@
 - name: real-world tinyxml2, nlohmann/json, doctest (gcc and Path B), and {fmt}
   pathb: true   # run.sh, run_json.sh and run_doctest.sh build with Path B
   run: |
-    tests/realworld/run.sh
-    tests/realworld/run_json.sh
-    tests/realworld/run_doctest.sh
-    tests/realworld/run_fmt.sh
+    rfail=0; rlogs=$(mktemp -d)
+    tests/realworld/run.sh >"$rlogs/tinyxml2.log" 2>&1 & p1=$!
+    tests/realworld/run_json.sh >"$rlogs/json.log" 2>&1 & p2=$!
+    tests/realworld/run_doctest.sh >"$rlogs/doctest.log" 2>&1 & p3=$!
+    tests/realworld/run_fmt.sh >"$rlogs/fmt.log" 2>&1 & p4=$!
+    for p in $p1 $p2 $p3 $p4; do wait "$p" || rfail=1; done
+    cat "$rlogs/tinyxml2.log" "$rlogs/json.log" "$rlogs/doctest.log" "$rlogs/fmt.log"
+    rm -rf "$rlogs"
+    [ "$rfail" = 0 ]
 - name: C++ modules, bundled libraries, call ABI
   pathb: true   # tests/modules/run.sh runs the Path B backend, which is the default for modules (docs/notes/modules.md)
   run: |
@@ -83,8 +93,13 @@
   interp: true
   backend: pathb
   run: |
-    tests/eval/run.sh
-    tests/ffi/run.sh
+    efail=0; elogs=$(mktemp -d)
+    tests/eval/run.sh >"$elogs/eval.log" 2>&1 & p1=$!
+    tests/ffi/run.sh >"$elogs/ffi.log" 2>&1 & p2=$!
+    for p in $p1 $p2; do wait "$p" || efail=1; done
+    cat "$elogs/eval.log" "$elogs/ffi.log"
+    rm -rf "$elogs"
+    [ "$efail" = 0 ]
 # tests/angelscript/run.sh fetches AngelScript from the Ubuntu archive (scripts/setup-angelscript.sh) and builds it with g++.
 - name: static reflection, AngelScript bindings (Path B and gcc)
   pathb: true
