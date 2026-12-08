@@ -102,6 +102,7 @@ const char *pyrt_type_name(const PV *v) {
     case PV_ELLIPSIS: return "ellipsis";
     case PV_SEQITER: return "iterator";
     case PV_DICT: return "dict";
+    case PV_RNG: return "numpy.random._generator.Generator";
     case PV_DICTVIEW: {
       static const char *const n[] = {"dict_keys", "dict_values", "dict_items"};
       return n[v->b];
@@ -306,6 +307,10 @@ static void seq_repr(Sb *b, const PV *items, int64_t n, int tuple) {
   sb_putc(b, tuple ? ')' : ']');
 }
 
+static const char *module_name(int64_t m) {
+  return m == PYMOD_NUMPY ? "numpy" : m == PYMOD_LINALG ? "numpy.linalg" : "numpy.random";
+}
+
 void pyrt_repr_of(Sb *b, const PV *v) {
   switch (v->tag) {
     case PV_INT: sb_printf(b, "%lld", (long long)v->a); return;
@@ -345,7 +350,8 @@ void pyrt_repr_of(Sb *b, const PV *v) {
       return;
     case PV_DICT:
     case PV_DICTVIEW: obj_repr(b, v); return;
-    case PV_MODULE: sb_printf(b, "<module '%s'>", v->a == PYMOD_NUMPY ? "numpy" : "numpy.linalg"); return;
+    case PV_MODULE: sb_printf(b, "<module '%s'>", module_name(v->a)); return;
+    case PV_RNG: sb_puts(b, "Generator(PCG64)"); return;
     case PV_BOUND: sb_puts(b, "<bound method>"); return;
     case PV_SEQITER: sb_puts(b, "<iterator>"); return;
     case PV_NDARRAY:
@@ -1605,8 +1611,7 @@ static void call_method(PV *dst, const char *name, const PV *self, const Args *a
 
 static _Noreturn void no_attribute(const PV *obj, const char *name) {
   if (obj->tag == PV_MODULE) {
-    pyrt_raise("AttributeError", "module '%s' has no attribute '%s'", obj->a == PYMOD_NUMPY ? "numpy" : "numpy.linalg",
-               name);
+    pyrt_raise("AttributeError", "module '%s' has no attribute '%s'", module_name(obj->a), name);
   }
   pyrt_raise("AttributeError", "'%s' object has no attribute '%s'", pyrt_type_name(obj), name);
 }
@@ -1729,10 +1734,10 @@ void pyrt_import(PV *dst, const char *name, PV *fromlist) {
     dst->a = PYMOD_NUMPY;
     return;
   }
-  if (!strcmp(name, "numpy.linalg")) {
+  if (!strcmp(name, "numpy.linalg") || !strcmp(name, "numpy.random")) {
     /* `import numpy.linalg` binds numpy; with a from-list (or `as`, which reads the attribute), the submodule */
     dst->tag = PV_MODULE;
-    dst->a = fromlist->tag == PV_NONE ? PYMOD_NUMPY : PYMOD_LINALG;
+    dst->a = fromlist->tag == PV_NONE ? PYMOD_NUMPY : name[6] == 'l' ? PYMOD_LINALG : PYMOD_RANDOM;
     return;
   }
   pyrt_raise("ModuleNotFoundError", "No module named '%s'", name);

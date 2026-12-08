@@ -196,7 +196,9 @@ bool is_builtin(const std::string &name) {
 }
 
 // The modules an import may name: numpy's runtime (tests/cpython/runtime/pynp.c) is the only library.
-bool importable(const std::string &name) { return name == "numpy" || name == "numpy.linalg"; }
+bool importable(const std::string &name) {
+  return name == "numpy" || name == "numpy.linalg" || name == "numpy.random";
+}
 
 // A constant as the runtime's pyrt_const decodes it (pyrt.c decode_const): N None, T True, F False, E Ellipsis,
 // i<decimal>; an int, f<16 hex digits> a float's bits, s<length>:<bytes> a str, t<count>: and the items a tuple.
@@ -857,7 +859,7 @@ class FnLower {
     if (n == "IMPORT_NAME") {
       // [level, fromlist] -> the module; numpy is the only module the runtime has
       const std::string &name = code_.names.at(static_cast<std::size_t>(arg));
-      if (!importable(name)) fail("import of module '" + name + "' (only numpy is lowered)");
+      if (!importable(name)) fail("import of module '" + name + "' (only numpy, numpy.linalg and numpy.random are lowered)");
       if (d < 2) fail("IMPORT_NAME past the stack");
       need_val(st[d - 2], "as an import's level");
       need_val(st[d - 1], "as an import's from-list");

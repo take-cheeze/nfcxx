@@ -38,7 +38,7 @@ typedef struct PySeqIter {
   int64_t next;
 } PySeqIter;
 
-enum { PYMOD_NUMPY = 0, PYMOD_LINALG = 1 };
+enum { PYMOD_NUMPY = 0, PYMOD_LINALG = 1, PYMOD_RANDOM = 2 };
 
 /* The arguments of a call: the positional ones, then the keyword ones with their names (kwn, nkw items). */
 typedef struct Args {
@@ -118,6 +118,29 @@ double np_to_double(const PV *v, const char *what);   /* float() of an npscalar 
 int64_t np_to_int(const PV *v, const char *what);     /* int() */
 int np_abs(PV *dst, const PV *v);                     /* abs(); 0 when v is not numpy's */
 int np_round(PV *dst, const PV *v, const PV *ndigits); /* round(); 0 when v is not numpy's */
+
+/* pyrandom.c: numpy.random's bit generators (the state of a RandomState or of a Generator). */
+enum { RNG_MT19937 = 0, RNG_PCG64 = 1 };
+typedef struct NpRng {
+  int kind;
+  uint32_t mt[624];   /* MT19937 */
+  int pos;
+  uint64_t state_hi, state_lo, inc_hi, inc_lo;   /* PCG64 */
+  int has_uint32;
+  uint32_t uinteger;
+  int has_gauss;   /* RandomState's cached Gaussian */
+  double gauss;
+} NpRng;
+void rng_seed_legacy(NpRng *r, uint32_t seed);
+void rng_seed_pcg(NpRng *r, const uint32_t *entropy, int n);   /* SeedSequence(entropy) */
+void rng_seed_entropy(NpRng *r, int kind);
+uint32_t rng_next32(NpRng *r);
+uint64_t rng_next64(NpRng *r);
+double rng_double(NpRng *r);
+double rng_legacy_gauss(NpRng *r);
+double rng_standard_normal(NpRng *r);
+uint64_t rng_bounded(NpRng *r, uint64_t rng, int use_masked);   /* in [0, rng] */
+uint64_t rng_interval(NpRng *r, uint64_t max);
 
 /* pyobj.c */
 int64_t obj_len(const PV *v);                         /* a dict or a dict view */

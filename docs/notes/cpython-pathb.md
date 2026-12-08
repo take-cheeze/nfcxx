@@ -111,6 +111,14 @@ arrays' attributes and methods are the runtime's (`tests/cpython/runtime/pynp.c`
 - The printed text is numpy's: `array2string` with its defaults (precision 8, line width 75, summarizing past 1000
   items), the shortest-digit float formatting, and `repr`'s `shape=`/`dtype=` extras. Floating sums follow numpy's
   pairwise summation and its order over axes, so the last digits agree.
+- `numpy.random` (`import numpy.random`, `from numpy.random import default_rng` too), with NumPy's streams bit for bit
+  (`tests/cpython/runtime/pyrandom.c`, written from NumPy's algorithms): the legacy functions on the shared RandomState
+  (`seed`, `rand`, `randn`, `random`/`random_sample`, `randint`, `uniform`, `normal`, `standard_normal`, `choice`,
+  `shuffle`, `permutation`; MT19937, the polar Gaussian, masked bounded integers) and `default_rng(seed)`'s Generator
+  (`random`, `integers`, `uniform`, `normal`, `standard_normal`, `choice`, `shuffle`, `permutation`; PCG64 seeded by
+  SeedSequence, the ziggurat, Lemire's bounded integers). `tests/cpython/runtime/npzig.h` holds NumPy's ziggurat tables
+  (data from NumPy, with its BSD license notice). Array-valued distribution parameters and other dtypes are refused at
+  run time as not lowered.
 - numpy's errors with its messages: broadcasting, reshape, AxisError, IndexError, LinAlgError, matmul's core dimension,
   the ambiguous truth value, the casting error. RuntimeWarnings (a division by zero in an array) are not printed.
 
@@ -129,6 +137,6 @@ arrays' attributes and methods are the runtime's (`tests/cpython/runtime/pynp.c`
 Bignums, complex, sets, generators and generator expressions, classes, closures, exceptions, `*args`/`**kwargs`,
 keyword arguments to a def, default arguments, imports other than numpy, `sorted`/`sort` with `key=` (the runtime cannot
 call a def). A def used as a
-value (stored in a list, passed to a function) is refused. numpy's other dtypes, `random`, `fft`, string arrays and
-structured arrays are not there.
+value (stored in a list, passed to a function) is refused. numpy's other dtypes, `fft`, string arrays, structured arrays,
+and numpy.random's other distributions are not there.
 Recursion depth is limited by the C stack, not by Python's recursion limit. Unbounded recursion overflows the C stack.

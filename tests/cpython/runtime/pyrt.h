@@ -38,7 +38,8 @@ enum {
   PV_ELLIPSIS = 18,
   PV_SEQITER = 19,  /* a: PySeqIter* (an iterator over a list, tuple or array) */
   PV_DICT = 20,     /* a: PyDict* (pyobj.c) */
-  PV_DICTVIEW = 21  /* a: PyDict*, b: 0 keys(), 1 values(), 2 items() */
+  PV_DICTVIEW = 21, /* a: PyDict*, b: 0 keys(), 1 values(), 2 items() */
+  PV_RNG = 22       /* a: NpRng* (a numpy.random.Generator) */
 };
 
 /* The module's code, lowered: pyf_0 runs the module, and pyf_K is the function defined K-th at module level. */

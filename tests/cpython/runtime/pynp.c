@@ -2694,8 +2694,9 @@ static const NpFunc funcs[] = {
 };
 enum { NFUNCS = sizeof funcs / sizeof funcs[0] };
 
-static const char *func_name(int64_t id) { return funcs[id].name; }
-static int func_is_ufunc(int64_t id) { return funcs[id].kind != K_OTHER; }
+static const char *random_func_name(int64_t k);
+static const char *func_name(int64_t id) { return id >= NFUNCS ? random_func_name(id - NFUNCS) : funcs[id].name; }
+static int func_is_ufunc(int64_t id) { return id < NFUNCS && funcs[id].kind != K_OTHER; }
 
 static int opt_bool(const PV *v) { return v && v->tag != PV_NONE ? pyrt_truth((PV *)v) : 0; }
 
@@ -3404,7 +3405,16 @@ static void call_other(PV *dst, int code, const char *fname, const Args *args) {
   }
 }
 
+static void call_random_func(PV *dst, int64_t k, const Args *args);
+static int random_module_attr(PV *dst, const char *name);
+static int rng_has_method(const char *name);
+static void rng_call_method(PV *dst, const char *name, const PV *self, const Args *args);
+
 void np_call_func(PV *dst, int64_t id, const Args *args) {
+  if (id >= NFUNCS) {
+    call_random_func(dst, id - NFUNCS, args);
+    return;
+  }
   const NpFunc *f = &funcs[id];
   if (f->kind == K_OTHER) {
     call_other(dst, f->code, f->name, args);
@@ -3491,6 +3501,7 @@ static const char *const array_methods[] = {
 enum { NMETHODS = sizeof array_methods / sizeof array_methods[0] };
 
 int np_has_method(const PV *obj, const char *name) {
+  if (obj->tag == PV_RNG) return rng_has_method(name);
   if (!np_is_np(obj)) return 0;
   for (int k = 0; k < NMETHODS; ++k) {
     if (!strcmp(array_methods[k], name)) return 1;
@@ -3525,6 +3536,10 @@ static int vararg_shape(const Args *a, int64_t *shape) {
 }
 
 void np_call_method(PV *dst, const char *name, const PV *self, const Args *a) {
+  if (self->tag == PV_RNG) {
+    rng_call_method(dst, name, self, a);
+    return;
+  }
   NdArray *arr = as_array(self, NULL);
   if (!strcmp(name, "min") || !strcmp(name, "max") || !strcmp(name, "sum") || !strcmp(name, "prod") ||
       !strcmp(name, "mean") || !strcmp(name, "std") || !strcmp(name, "var") || !strcmp(name, "argmin") ||
@@ -3625,6 +3640,7 @@ void np_call_method(PV *dst, const char *name, const PV *self, const Args *a) {
 /* ---- the modules ---- */
 
 int np_module_attr(PV *dst, int64_t module, const char *name) {
+  if (module == PYMOD_RANDOM) return random_module_attr(dst, name);
   for (int k = 0; k < NFUNCS; ++k) {
     if (funcs[k].module == module && !strcmp(funcs[k].name, name)) {
       dst->tag = PV_NPFUNC;
@@ -3656,10 +3672,537 @@ int np_module_attr(PV *dst, int64_t module, const char *name) {
   else if (!strcmp(name, "inf")) set_float(dst, INFINITY);
   else if (!strcmp(name, "nan")) set_float(dst, NAN);
   else if (!strcmp(name, "newaxis")) set_none(dst);
-  else if (!strcmp(name, "linalg")) {
+  else if (!strcmp(name, "linalg") || !strcmp(name, "random")) {
     dst->tag = PV_MODULE;
-    dst->a = PYMOD_LINALG;
+    dst->a = name[0] == 'l' ? PYMOD_LINALG : PYMOD_RANDOM;
     dst->b = dst->c = 0;
   } else return 0;
   return 1;
 }
+
+/* ---- numpy.random ---- */
+
+/* The legacy functions (np.random.rand, ...) share one RandomState, seeded from fresh entropy until np.random.seed. */
+static NpRng legacy_rng;
+static int legacy_ready;
+
+static NpRng *legacy(void) {
+  if (!legacy_ready) {
+    rng_seed_entropy(&legacy_rng, RNG_MT19937);
+    legacy_ready = 1;
+  }
+  return &legacy_rng;
+}
+
+/* size=None gives -1 (a scalar), else the shape's dimension count. */
+static int size_shape(const PV *size, int64_t *shape) {
+  if (!size || size->tag == PV_NONE) return -1;
+  return parse_shape(size, shape);
+}
+
+static double scalar_param(const PV *v, const char *what) {
+  if (v->tag == PV_NDARRAY && ((NdArray *)ptr_of(v))->ndim > 0) not_lowered(what);
+  if (pyrt_is_seq(v)) not_lowered(what);
+  return np_to_double_any(v);
+}
+
+static int64_t int_param(const PV *v, const char *what) {
+  if (v->tag == PV_NDARRAY || pyrt_is_seq(v)) not_lowered(what);
+  if (v->tag == PV_FLOAT || (v->tag == PV_NPSCALAR && v->b == NPD_FLOAT)) {
+    pyrt_raise("TypeError", "'float' object cannot be interpreted as an integer");
+  }
+  return pyrt_index(v);
+}
+
+enum { D_UNIFORM01, D_GAUSS, D_NORMAL, D_UNIFORM };
+
+/* Draws doubles: a Python float for size=None, else a float64 array. */
+static void draw_doubles(PV *dst, NpRng *r, int gen, int dist, double p0, double p1, const PV *size) {
+  int64_t shape[NP_MAXDIM];
+  int nd = size_shape(size, shape);
+  int64_t n = 1;
+  NdArray *a = NULL;
+  if (nd >= 0) {
+    a = nd_new(NPD_FLOAT, nd, shape);
+    n = a->size;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    double x;
+    switch (dist) {
+      case D_UNIFORM01: x = rng_double(r); break;
+      case D_GAUSS: x = gen ? rng_standard_normal(r) : rng_legacy_gauss(r); break;
+      case D_NORMAL: x = p0 + p1 * (gen ? rng_standard_normal(r) : rng_legacy_gauss(r)); break;
+      default: x = p0 + p1 * rng_double(r); break;
+    }
+    if (a) a->data[i].f = x;
+    else set_float(dst, x);
+  }
+  if (a) set_nd(dst, a);
+}
+
+/* randint / integers: [low, high) or [low, high]; RandomState gives a Python int for size=None, Generator an int64 scalar. */
+static void draw_ints(PV *dst, NpRng *r, int gen, const PV *lowv, const PV *highv, const PV *size, int endpoint) {
+  int64_t low, high;
+  if (!highv || highv->tag == PV_NONE) {
+    low = 0;
+    high = int_param(lowv, "an array bound in randint");
+  } else {
+    low = int_param(lowv, "an array bound in randint");
+    high = int_param(highv, "an array bound in randint");
+  }
+  if (!endpoint) {
+    if (high <= low) pyrt_raise("ValueError", (!highv || highv->tag == PV_NONE) ? "high <= 0" : "low >= high");
+    high -= 1;
+  } else if (high < low) {
+    pyrt_raise("ValueError", "low > high");
+  }
+  uint64_t rng = (uint64_t)high - (uint64_t)low;
+  int64_t shape[NP_MAXDIM];
+  int nd = size_shape(size, shape);
+  if (nd < 0) {
+    int64_t v = (int64_t)((uint64_t)low + rng_bounded(r, rng, !gen));
+    if (gen) {
+      NpCell c;
+      c.i = v;
+      set_scalar(dst, NPD_INT, c);
+    } else {
+      set_int(dst, v);
+    }
+    return;
+  }
+  NdArray *a = nd_new(NPD_INT, nd, shape);
+  for (int64_t i = 0; i < a->size; ++i) a->data[i].i = (int64_t)((uint64_t)low + rng_bounded(r, rng, !gen));
+  set_nd(dst, a);
+}
+
+/* Swaps items i and j along axis 0 of an array (a whole row of an n-d array). */
+static void swap_rows(NdArray *a, int64_t i, int64_t j) {
+  if (a->ndim == 1) {
+    NpCell *x = &a->data[i * a->strides[0]], *y = &a->data[j * a->strides[0]], t = *x;
+    *x = *y;
+    *y = t;
+    return;
+  }
+  NdArray ri = *a, rj = *a;
+  ri.ndim = rj.ndim = a->ndim - 1;
+  for (int k = 0; k < a->ndim - 1; ++k) {
+    ri.shape[k] = rj.shape[k] = a->shape[k + 1];
+    ri.strides[k] = rj.strides[k] = a->strides[k + 1];
+  }
+  ri.data = a->data + i * a->strides[0];
+  rj.data = a->data + j * a->strides[0];
+  nd_fix_size(&ri);
+  nd_fix_size(&rj);
+  NdArray *tmp = nd_copy(&ri);
+  nd_assign(&ri, &rj);
+  nd_assign(&rj, tmp);
+}
+
+static void shuffle_value(NpRng *r, const PV *x) {
+  if (x->tag == PV_LIST) {
+    PyList *l = ptr_of(x);
+    for (int64_t i = l->len - 1; i >= 1; --i) {
+      int64_t j = (int64_t)rng_interval(r, (uint64_t)i);
+      PV t = l->items[i];
+      l->items[i] = l->items[j];
+      l->items[j] = t;
+    }
+    return;
+  }
+  if (x->tag != PV_NDARRAY) not_lowered("shuffle of this kind of value");
+  NdArray *a = ptr_of(x);
+  if (a->ndim == 0) pyrt_raise("ValueError", "x must be an integer or at least 1-dimensional");
+  if (a->size == 0) return;
+  for (int64_t i = a->shape[0] - 1; i >= 1; --i) {
+    int64_t j = (int64_t)rng_interval(r, (uint64_t)i);
+    if (i != j) swap_rows(a, i, j);
+  }
+}
+
+static void permutation(PV *dst, NpRng *r, const PV *x) {
+  if (x->tag == PV_INT || x->tag == PV_BOOL || (x->tag == PV_NPSCALAR && x->b == NPD_INT)) {
+    int64_t n = pyrt_index(x);
+    int64_t shape[1] = {n < 0 ? 0 : n};
+    NdArray *a = nd_new(NPD_INT, 1, shape);
+    for (int64_t i = 0; i < shape[0]; ++i) a->data[i].i = i;
+    PV v;
+    set_nd(&v, a);
+    shuffle_value(r, &v);
+    *dst = v;
+    return;
+  }
+  NdArray *a = nd_copy(as_array(x, NULL));
+  if (a->ndim < 1) pyrt_raise("IndexError", "x must be an integer or at least 1-dimensional");
+  PV v;
+  set_nd(&v, a);
+  if (a->ndim == 1) {
+    shuffle_value(r, &v);
+    *dst = v;
+    return;
+  }
+  int64_t shape[1] = {a->shape[0]};
+  NdArray *idx = nd_new(NPD_INT, 1, shape);
+  for (int64_t i = 0; i < shape[0]; ++i) idx->data[i].i = i;
+  PV iv;
+  set_nd(&iv, idx);
+  shuffle_value(r, &iv);
+  np_getitem(dst, &v, &iv);
+}
+
+/* The first index whose cdf value is above u (searchsorted side='right'). */
+static int64_t search_right(const double *cdf, int64_t n, double u) {
+  int64_t lo = 0, hi = n;
+  while (lo < hi) {
+    int64_t mid = (lo + hi) / 2;
+    if (cdf[mid] <= u) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static void choice(PV *dst, NpRng *r, int gen, const Args *args) {
+  static const char *const names[] = {"a", "size", "replace", "p", "axis", "shuffle"};
+  PV *p[6] = {0};
+  bind_args("choice", args, names, gen ? 6 : 4, 1, p);
+  if (gen && p[4] && pyrt_index(p[4]) != 0) not_lowered("choice with an axis other than 0");
+  int do_shuffle = gen ? (p[5] ? pyrt_truth(p[5]) : 1) : 1;
+  int replace = p[2] ? pyrt_truth(p[2]) : 1;
+  const PV *av = p[0];
+  int a_is_int = av->tag == PV_INT || av->tag == PV_BOOL || (av->tag == PV_NPSCALAR && av->b == NPD_INT);
+  NdArray *arr = NULL;
+  int64_t pop;
+  int64_t shape[NP_MAXDIM];
+  int nd = size_shape(p[1], shape);
+  int64_t size = 1;
+  for (int k = 0; k < nd; ++k) size *= shape[k];
+  if (a_is_int) {
+    pop = pyrt_index(av);
+    if (pop <= 0 && size != 0) pyrt_raise("ValueError", gen ? "a must be a positive integer unless no samples are taken" : "a must be greater than 0 unless no samples are taken");
+  } else {
+    if (av->tag == PV_FLOAT) pyrt_raise("ValueError", gen ? "a must be a sequence or an integer, not <class 'float'>" : "a must be 1-dimensional or an integer");
+    arr = as_array(av, NULL);
+    if (arr->ndim == 0) pyrt_raise("ValueError", gen ? "a must be a sequence or an integer, not <class 'numpy.ndarray'>" : "a must be 1-dimensional or an integer");
+    if (!gen && arr->ndim != 1) pyrt_raise("ValueError", "a must be 1-dimensional");
+    pop = arr->shape[0];
+    if (pop == 0 && size != 0) pyrt_raise("ValueError", gen ? "a cannot be empty unless no samples are taken" : "'a' cannot be empty unless no samples are taken");
+  }
+  double *pr = NULL;
+  if (p[3] && p[3]->tag != PV_NONE) {
+    NdArray *pa = nd_contig(nd_astype(as_array(p[3], NULL), NPD_FLOAT));
+    if (pa->ndim != 1) pyrt_raise("ValueError", gen ? "p must be 1-dimensional" : "'p' must be 1-dimensional");
+    if (pa->size != pop) pyrt_raise("ValueError", gen ? "a and p must have same size" : "'a' and 'p' must have same size");
+    pr = pyrt_alloc((size_t)(pop ? pop : 1) * sizeof(double));
+    double s = 0, c = 0;   /* kahan_sum, as numpy checks it */
+    for (int64_t i = 0; i < pop; ++i) {
+      pr[i] = pa->data[i].f;
+      double y = pr[i] - c, t = s + y;
+      c = (t - s) - y;
+      s = t;
+    }
+    if (isnan(s)) pyrt_raise("ValueError", gen ? "Probabilities contain NaN" : "probabilities contain NaN");
+    for (int64_t i = 0; i < pop; ++i) {
+      if (pr[i] < 0) pyrt_raise("ValueError", gen ? "Probabilities are not non-negative" : "probabilities are not non-negative");
+    }
+    if (fabs(s - 1.0) > 1.4901161193847656e-08) {
+      pyrt_raise("ValueError", gen ? "Probabilities do not sum to 1. See Notes section of docstring for more information." : "probabilities do not sum to 1");
+    }
+  }
+  int64_t n = nd < 0 ? 1 : size;
+  int64_t *idx = pyrt_alloc((size_t)(n ? n : 1) * sizeof(int64_t));
+  if (replace) {
+    if (pr) {
+      double *cdf = pyrt_alloc((size_t)(pop ? pop : 1) * sizeof(double));
+      double acc = 0;
+      for (int64_t i = 0; i < pop; ++i) cdf[i] = acc += pr[i];
+      for (int64_t i = 0; i < pop; ++i) cdf[i] /= acc;
+      for (int64_t i = 0; i < n; ++i) idx[i] = search_right(cdf, pop, rng_double(r));
+    } else {
+      for (int64_t i = 0; i < n; ++i) idx[i] = (int64_t)rng_bounded(r, (uint64_t)pop - 1, !gen);
+    }
+  } else {
+    if (n > pop) {
+      pyrt_raise("ValueError", gen ? "Cannot take a larger sample than population when replace is False" : "Cannot take a larger sample than population when 'replace=False'");
+    }
+    if (pr) {
+      int64_t nz = 0;
+      for (int64_t i = 0; i < pop; ++i) nz += pr[i] > 0;
+      if (nz < n) pyrt_raise("ValueError", "Fewer non-zero entries in p than size");
+      double *cdf = pyrt_alloc((size_t)(pop ? pop : 1) * sizeof(double));
+      int64_t found = 0;
+      while (found < n) {
+        int64_t want = n - found;
+        double *x = pyrt_alloc((size_t)want * sizeof(double));
+        for (int64_t i = 0; i < want; ++i) x[i] = rng_double(r);
+        for (int64_t i = 0; i < found; ++i) pr[idx[i]] = 0;
+        double acc = 0;
+        for (int64_t i = 0; i < pop; ++i) cdf[i] = acc += pr[i];
+        for (int64_t i = 0; i < pop; ++i) cdf[i] /= acc;
+        /* the distinct draws, in the order of their first appearance */
+        int64_t start = found;
+        for (int64_t i = 0; i < want; ++i) {
+          int64_t v = search_right(cdf, pop, x[i]), seen = 0;
+          for (int64_t q = start; q < found && !seen; ++q) seen = idx[q] == v;
+          if (!seen) idx[found++] = v;
+        }
+        free(x);
+      }
+    } else if (!gen) {
+      PV perm, pv;
+      set_int(&pv, pop);
+      permutation(&perm, r, &pv);
+      NdArray *pa = ptr_of(&perm);
+      for (int64_t i = 0; i < n; ++i) idx[i] = pa->data[i].i;
+    } else if (pop > 10000 && n > pop / (do_shuffle ? 50 : 20)) {
+      int64_t *all = pyrt_alloc((size_t)pop * sizeof(int64_t));
+      for (int64_t i = 0; i < pop; ++i) all[i] = i;
+      int64_t first = pop - n > 1 ? pop - n : 1;
+      for (int64_t i = pop - 1; i >= first; --i) {
+        int64_t j = (int64_t)rng_bounded(r, (uint64_t)i, 0), t = all[j];
+        all[j] = all[i];
+        all[i] = t;
+      }
+      for (int64_t i = 0; i < n; ++i) idx[i] = all[pop - n + i];
+    } else {
+      /* Floyd's algorithm with numpy's open-addressing set */
+      uint64_t set_size = (uint64_t)(1.2 * (double)n);
+      uint64_t mask = set_size;
+      mask |= mask >> 1, mask |= mask >> 2, mask |= mask >> 4, mask |= mask >> 8, mask |= mask >> 16, mask |= mask >> 32;
+      uint64_t *hs = pyrt_alloc((size_t)(mask + 1) * sizeof(uint64_t));
+      for (uint64_t i = 0; i <= mask; ++i) hs[i] = UINT64_MAX;
+      for (int64_t j = pop - n; j < pop; ++j) {
+        uint64_t val = rng_bounded(r, (uint64_t)j, 0), loc = val & mask;
+        while (hs[loc] != UINT64_MAX && hs[loc] != val) loc = (loc + 1) & mask;
+        if (hs[loc] == UINT64_MAX) {
+          hs[loc] = val;
+          idx[j - pop + n] = (int64_t)val;
+        } else {
+          loc = (uint64_t)j & mask;
+          while (hs[loc] != UINT64_MAX) loc = (loc + 1) & mask;
+          hs[loc] = (uint64_t)j;
+          idx[j - pop + n] = j;
+        }
+      }
+      if (do_shuffle) {
+        for (int64_t i = n - 1; i >= 1; --i) {
+          int64_t j = (int64_t)rng_bounded(r, (uint64_t)i, 0), t = idx[j];
+          idx[j] = idx[i];
+          idx[i] = t;
+        }
+      }
+    }
+  }
+  if (a_is_int) {
+    if (nd < 0) {
+      if (gen) {
+        NpCell c;
+        c.i = idx[0];
+        set_scalar(dst, NPD_INT, c);
+      } else {
+        set_int(dst, idx[0]);
+      }
+      return;
+    }
+    NdArray *o = nd_new(NPD_INT, nd, shape);
+    for (int64_t i = 0; i < n; ++i) o->data[i].i = idx[i];
+    set_nd(dst, o);
+    return;
+  }
+  PV av2, key;
+  set_nd(&av2, arr);
+  if (nd < 0) {
+    set_int(&key, idx[0]);
+  } else {
+    NdArray *k = nd_new(NPD_INT, nd, shape);
+    for (int64_t i = 0; i < n; ++i) k->data[i].i = idx[i];
+    set_nd(&key, k);
+  }
+  np_getitem(dst, &av2, &key);
+}
+
+static void seed_generator(NpRng *r, const PV *seed) {
+  if (!seed || seed->tag == PV_NONE) {
+    rng_seed_entropy(r, RNG_PCG64);
+    return;
+  }
+  if (seed->tag != PV_INT && seed->tag != PV_BOOL && !(seed->tag == PV_NPSCALAR && seed->b == NPD_INT)) {
+    not_lowered("a seed other than an int");
+  }
+  int64_t s = pyrt_index(seed);
+  if (s < 0) pyrt_raise("ValueError", "expected non-negative integer");
+  uint32_t words[2];
+  int n = 0;
+  uint64_t u = (uint64_t)s;
+  if (u == 0) words[n++] = 0;
+  while (u) {
+    words[n++] = (uint32_t)u;
+    u >>= 32;
+  }
+  rng_seed_pcg(r, words, n);
+}
+
+enum { RF_SEED, RF_RAND, RF_RANDN, RF_RANDOM, RF_RANDINT, RF_UNIFORM, RF_NORMAL, RF_STD_NORMAL, RF_CHOICE, RF_SHUFFLE,
+       RF_PERMUTATION, RF_DEFAULT_RNG, RF_INTEGERS };
+
+/* A function of np.random (gen 0, the shared RandomState) or a method of a Generator (gen 1). */
+static void random_call(PV *dst, int code, const char *fname, NpRng *r, int gen, const Args *args) {
+  PV *p[6] = {0};
+  switch (code) {
+    case RF_SEED: {
+      static const char *const names[] = {"seed"};
+      bind_args(fname, args, names, 1, 0, p);
+      if (!p[0] || p[0]->tag == PV_NONE) {
+        rng_seed_entropy(&legacy_rng, RNG_MT19937);
+      } else {
+        if (p[0]->tag == PV_FLOAT) pyrt_raise("TypeError", "Cannot cast scalar from dtype('float64') to dtype('int64') according to the rule 'safe'");
+        if (p[0]->tag != PV_INT && p[0]->tag != PV_BOOL && !(p[0]->tag == PV_NPSCALAR && p[0]->b == NPD_INT)) {
+          not_lowered("a seed other than an int");
+        }
+        int64_t s = pyrt_index(p[0]);
+        if (s < 0 || s > 0xffffffffLL) pyrt_raise("ValueError", "Seed must be between 0 and 2**32 - 1");
+        rng_seed_legacy(&legacy_rng, (uint32_t)s);
+      }
+      legacy_ready = 1;
+      set_none(dst);
+      return;
+    }
+    case RF_RAND:
+    case RF_RANDN: {   /* rand(d0, d1, ...), randn(d0, d1, ...) */
+      no_kwargs(fname, args);
+      PV size;
+      if (args->npos == 0) {
+        set_none(&size);
+      } else {
+        PyTuple *t = new_tuple(args->npos);
+        for (long i = 0; i < args->npos; ++i) t->items[i] = args->pos[i];
+        set_tuple(&size, t);
+      }
+      draw_doubles(dst, r, gen, code == RF_RAND ? D_UNIFORM01 : D_GAUSS, 0, 0, &size);
+      return;
+    }
+    case RF_RANDOM: {
+      static const char *const names[] = {"size", "dtype", "out"};
+      bind_args(fname, args, names, gen ? 3 : 1, 0, p);
+      if (gen && p[1] && parse_dtype(p[1]) != NPD_FLOAT) not_lowered("random() with a dtype other than float64");
+      draw_doubles(dst, r, gen, D_UNIFORM01, 0, 0, p[0]);
+      return;
+    }
+    case RF_STD_NORMAL: {
+      static const char *const names[] = {"size", "dtype", "out"};
+      bind_args(fname, args, names, gen ? 3 : 1, 0, p);
+      draw_doubles(dst, r, gen, D_GAUSS, 0, 0, p[0]);
+      return;
+    }
+    case RF_UNIFORM:
+    case RF_NORMAL: {
+      static const char *const un[] = {"low", "high", "size"};
+      static const char *const nn[] = {"loc", "scale", "size"};
+      bind_args(fname, args, code == RF_UNIFORM ? un : nn, 3, 0, p);
+      double a0 = p[0] ? scalar_param(p[0], "an array parameter of a distribution") : 0.0;
+      double a1 = p[1] ? scalar_param(p[1], "an array parameter of a distribution") : 1.0;
+      if (code == RF_NORMAL) {
+        if (a1 < 0) pyrt_raise("ValueError", "scale < 0");
+        draw_doubles(dst, r, gen, D_NORMAL, a0, a1, p[2]);
+      } else {
+        double range = a1 - a0;
+        if (!isfinite(range)) pyrt_raise("OverflowError", "Range exceeds valid bounds");
+        draw_doubles(dst, r, gen, D_UNIFORM, a0, range, p[2]);
+      }
+      return;
+    }
+    case RF_RANDINT:
+    case RF_INTEGERS: {
+      static const char *const names[] = {"low", "high", "size", "dtype", "endpoint"};
+      bind_args(fname, args, names, code == RF_INTEGERS ? 5 : 4, 1, p);
+      if (p[3] && p[3]->tag != PV_NONE && parse_dtype(p[3]) != NPD_INT) not_lowered("a dtype other than int64 for random integers");
+      draw_ints(dst, r, gen, p[0], p[1], p[2], code == RF_INTEGERS && p[4] && pyrt_truth(p[4]));
+      return;
+    }
+    case RF_CHOICE: choice(dst, r, gen, args); return;
+    case RF_SHUFFLE: {
+      static const char *const names[] = {"x", "axis"};
+      bind_args(fname, args, names, gen ? 2 : 1, 1, p);
+      if (p[1] && pyrt_index(p[1]) != 0) not_lowered("shuffle with an axis other than 0");
+      shuffle_value(r, p[0]);
+      set_none(dst);
+      return;
+    }
+    case RF_PERMUTATION: {
+      static const char *const names[] = {"x", "axis"};
+      bind_args(fname, args, names, gen ? 2 : 1, 1, p);
+      if (p[1] && pyrt_index(p[1]) != 0) not_lowered("permutation with an axis other than 0");
+      permutation(dst, r, p[0]);
+      return;
+    }
+    case RF_DEFAULT_RNG: {
+      static const char *const names[] = {"seed"};
+      bind_args(fname, args, names, 1, 0, p);
+      NpRng *g = pyrt_alloc(sizeof(NpRng));
+      seed_generator(g, p[0]);
+      dst->tag = PV_RNG;
+      dst->a = (int64_t)(intptr_t)g;
+      dst->b = dst->c = 0;
+      return;
+    }
+    default: pyrt_raise("SystemError", "unknown numpy.random function");
+  }
+}
+
+static const struct {
+  const char *name;
+  int code;
+} random_funcs[] = {{"seed", RF_SEED},
+                    {"rand", RF_RAND},
+                    {"randn", RF_RANDN},
+                    {"random", RF_RANDOM},
+                    {"random_sample", RF_RANDOM},
+                    {"sample", RF_RANDOM},
+                    {"ranf", RF_RANDOM},
+                    {"randint", RF_RANDINT},
+                    {"uniform", RF_UNIFORM},
+                    {"normal", RF_NORMAL},
+                    {"standard_normal", RF_STD_NORMAL},
+                    {"choice", RF_CHOICE},
+                    {"shuffle", RF_SHUFFLE},
+                    {"permutation", RF_PERMUTATION},
+                    {"default_rng", RF_DEFAULT_RNG}},
+  generator_methods[] = {{"random", RF_RANDOM},           {"integers", RF_INTEGERS}, {"uniform", RF_UNIFORM},
+                         {"normal", RF_NORMAL},           {"standard_normal", RF_STD_NORMAL},
+                         {"choice", RF_CHOICE},           {"shuffle", RF_SHUFFLE},   {"permutation", RF_PERMUTATION}};
+
+static int random_func_index(const char *name) {
+  for (size_t k = 0; k < sizeof random_funcs / sizeof random_funcs[0]; ++k) {
+    if (!strcmp(random_funcs[k].name, name)) return (int)k;
+  }
+  return -1;
+}
+
+static int generator_method_index(const char *name) {
+  for (size_t k = 0; k < sizeof generator_methods / sizeof generator_methods[0]; ++k) {
+    if (!strcmp(generator_methods[k].name, name)) return (int)k;
+  }
+  return -1;
+}
+
+/* np.random.NAME as a value: a PV_NPFUNC numbered after the numpy functions. */
+static int random_module_attr(PV *dst, const char *name) {
+  int k = random_func_index(name);
+  if (k < 0) return 0;
+  dst->tag = PV_NPFUNC;
+  dst->a = NFUNCS + k;
+  dst->b = dst->c = 0;
+  return 1;
+}
+
+static void call_random_func(PV *dst, int64_t k, const Args *args) {
+  random_call(dst, random_funcs[k].code, random_funcs[k].name, legacy(), 0, args);
+}
+
+static int rng_has_method(const char *name) { return generator_method_index(name) >= 0; }
+
+static void rng_call_method(PV *dst, const char *name, const PV *self, const Args *args) {
+  int k = generator_method_index(name);
+  if (k < 0) pyrt_raise("AttributeError", "'numpy.random._generator.Generator' object has no attribute '%s'", name);
+  random_call(dst, generator_methods[k].code, name, ptr_of(self), 1, args);
+}
+
+static const char *random_func_name(int64_t k) { return random_funcs[k].name; }
