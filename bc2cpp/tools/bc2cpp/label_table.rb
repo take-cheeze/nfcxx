@@ -120,22 +120,34 @@ module LabelTable
     "\"#{str.gsub(/[^ -~]|["\\]/) { |c| c.bytes.map { |b| format('\\%03o', b) }.join }}\""
   end
 
+  # LABEL_ROWS_NARROW: owner and tail index the texts, so a byte holds them while a gem has at most 256 texts: 4 bytes a
+  # row, not 6. A larger table keeps 16-bit fields; the static_assert and the braces' narrowing rule fail the compile
+  # rather than truncate an index. BC2CPP_LABEL_ROWS_NARROW=0 keeps the 16-bit fields.
+  NARROW_TEXTS = 256
+
+  def narrow_rows?(table, env = ENV)
+    env['BC2CPP_LABEL_ROWS_NARROW'] != '0' && table.texts.size <= NARROW_TEXTS
+  end
+
   # The table and the helpers; nothing when no site became a row.
   def emit(table)
     return '' if table.rows.empty?
 
-    rows = table.rows.map { |owner, name, tail| "{#{owner}, #{name}, #{tail}}" }.join(', ')
+    narrow = narrow_rows?(table)
+    rows = table.rows.map { |owner, name, tail| narrow ? "{#{name}, #{owner}, #{tail}}" : "{#{owner}, #{name}, #{tail}}" }.join(', ')
+    row_type = narrow ? 'struct Bc2cppLabelRow { uint16_t name; uint8_t owner, tail; };' : 'struct Bc2cppLabelRow { uint16_t owner, name, tail; };'
+    bound = narrow ? "\n  static_assert(sizeof bc2cpp_label_texts / sizeof *bc2cpp_label_texts <= #{NARROW_TEXTS}, \"LABEL_ROWS_NARROW: a text index fits a byte\");" : ''
     <<~CPP + (table.guard_used? ? GUARD_HELPER : '')
       // COMPACT_LABELS (label_table.rb): row -> "Owner#name" + tail, built only when a violation fires.
       static_assert(MRB_PRESYM_MAX < #{TEXT_NAME}, "COMPACT_LABELS: a presym id fits a label row's name field");
       struct Bc2cppLabel { uint16_t row; };
-      struct Bc2cppLabelRow { uint16_t owner, name, tail; };
+      #{row_type}
       static const char* const bc2cpp_label_texts[#{table.texts.size}] = {
       #{table.texts.map { |t| "  #{c_string(t)}," }.join("\n")}
       };
       static const Bc2cppLabelRow bc2cpp_label_rows[#{table.rows.size}] = { #{rows} };
       // The label's text as a new String's bytes: the String stays in the GC arena of the violation's frame.
-      [[maybe_unused, gnu::cold, gnu::noinline]] static const char* bc2cpp_label_cstr(mrb_state* M, uint16_t row) {
+      [[maybe_unused, gnu::cold, gnu::noinline]] static const char* bc2cpp_label_cstr(mrb_state* M, uint16_t row) {#{bound}
         const Bc2cppLabelRow& r = bc2cpp_label_rows[row];
         mrb_value s = mrb_str_new_cstr(M, bc2cpp_label_texts[r.owner]);
         mrb_str_cat_lit(M, s, "#");

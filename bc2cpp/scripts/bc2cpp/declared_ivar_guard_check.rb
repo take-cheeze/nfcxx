@@ -364,6 +364,29 @@ LABEL_DRIVER = <<~'RUBY'
   puts 'end'
 RUBY
 
+# LABEL_ROWS_NARROW (label_table.rb): byte owner and tail indexes while a gem has at most 256 texts, with a
+# static_assert on the texts array; one more text, or BC2CPP_LABEL_ROWS_NARROW=0, keeps the 16-bit fields.
+puts '-- LABEL_ROWS_NARROW: 4-byte label rows while the texts fit a byte'
+require_relative '../../tools/bc2cpp/label_table'
+narrow_table = lambda do |texts|
+  table = LabelTable::Table.new
+  (texts - 1).times { |i| table.text("T#{i}") }
+  table.rows << [texts - 1, 'MRB_SYM(fetch)', 0]
+  LabelTable.emit(table)
+end
+narrow_struct = 'struct Bc2cppLabelRow { uint16_t name; uint8_t owner, tail; };'
+wide_struct = 'struct Bc2cppLabelRow { uint16_t owner, name, tail; };'
+bound = 'static_assert(sizeof bc2cpp_label_texts / sizeof *bc2cpp_label_texts <= 256'
+at_limit = narrow_table.call(256)
+check.call('256 texts: name-first byte-index rows, bounded by a static_assert on the texts array',
+           at_limit.include?(narrow_struct) && at_limit.include?(bound) && at_limit.include?('{MRB_SYM(fetch), 255, 0}'))
+over = narrow_table.call(257)
+check.call('257 texts keep the 16-bit rows', over.include?(wide_struct) && !over.include?(bound) &&
+                                             over.include?('{256, MRB_SYM(fetch), 0}'))
+ENV['BC2CPP_LABEL_ROWS_NARROW'] = '0'
+check.call('BC2CPP_LABEL_ROWS_NARROW=0 keeps the 16-bit rows', narrow_table.call(2).include?(wide_struct))
+ENV.delete('BC2CPP_LABEL_ROWS_NARROW')
+
 puts '-- COMPACT_LABELS: a label row prints the same bytes as its string'
 if build
   header = File.join(build, 'include/mruby/presym/id.h')
@@ -398,7 +421,8 @@ if build
   sites = %w[return param keyword ivar]
   check.call('with the rows every declared site names its row, and no label string is left',
              sites.all? { |kind| on_code.match?(/bc2cpp_declared_#{kind}(?:_int|_int_nil)?_violation_at\(M, /) } &&
-               !on_code.match?(/"Box#(?:fetch|take|store|@level)"/) && on_code.match?(/\{\d+, MRB_SYM\(fetch\), 0\}/) &&
+               !on_code.match?(/"Box#(?:fetch|take|store|@level)"/) && on_code.match?(/\{MRB_SYM\(fetch\), \d+, 0\}/) &&
+               on_code.include?('struct Bc2cppLabelRow { uint16_t name; uint8_t owner, tail; };') &&
                on_code.include?('"@level",'))
   check.call('BC2CPP_COMPACT_LABELS=0 keeps the strings and no table',
              sites.all? { |kind| off_code.include?("bc2cpp_declared_#{kind}_violation(M, ") } &&
