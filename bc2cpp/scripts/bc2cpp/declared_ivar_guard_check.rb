@@ -624,12 +624,13 @@ TRUST_CHECKED = %w[set set_opt set_peer set_maybe take].freeze
 
 trust_objdump = %w[objdump llvm-objdump].find { |t| system(t, '--version', out: File::NULL, err: File::NULL) }
 
-# The calls each checked method's compiled body makes, by callee name.
+# The calls each checked method's compiled body makes, by callee name; nil when the binary has no such body. A body
+# may make no call at all (BOUNDED_CALLEE drops a bounded body's arena exit).
 calls_of = lambda do |binary|
   out, = Open3.capture2(trust_objdump, '-d', '-C', '--no-show-raw-insn', binary)
   TRUST_CHECKED.to_h do |m|
-    body = out[/^\h+ <Gauge_#{m}_impl\(mrb_state\*[^>]*>:\n(.*?)(?=\n\n|\z)/m, 1].to_s
-    [m, body.scan(/\b(?:call|bl)q?\s+\h+ <([^(>]+)/).flatten]
+    body = out[/^\h+ <Gauge_#{m}_impl\(mrb_state\*[^>]*>:\n(.*?)(?=\n\n|\z)/m, 1]
+    [m, body&.scan(/\b(?:call|bl)q?\s+\h+ <([^(>]+)/)&.flatten]
   end
 end
 
@@ -669,8 +670,8 @@ if build
       next puts('  SKIP the call listing: no objdump') unless trust_objdump && built
 
       calls = calls_of.call(File.join(dir, 'fixture'))
-      check.call('each checked method has a compiled body', calls.values.none?(&:empty?))
-      left = calls.transform_values { |c| c.grep(/is_owner|violation|owner_class_at/) }.reject { |_, c| c.empty? }
+      check.call('each checked method has a compiled body', calls.values.none?(&:nil?))
+      left = calls.transform_values { |c| Array(c).grep(/is_owner|violation|owner_class_at/) }.reject { |_, c| c.empty? }
       check.call('no checked store or parameter calls bc2cpp_is_owner or a violation helper', left.empty?)
       puts "    left: #{left}" unless left.empty?
     ensure

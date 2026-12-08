@@ -204,38 +204,128 @@ module CalleeArena
   RUNS_CODE = /\bgoto[ ]L\w+;|\bwhile\b|\bfor[ ]\(|_impl\(|_impl_unguarded\(|_direct\(|owner_call|funcall|bc2cpp_send|yield|
                _block|ccall|_proc|bc2cpp_call/x
 
+  # BOUNDED_CALLEE: a body whose only runs of code are direct calls to compiled methods that give their entries back
+  # or are bounded themselves, and whose gotos all jump forward, also makes a bounded few entries (its own, plus each
+  # bounded callee's, plus a wrapped callee's result and kept roots, which its exit keeps anyway), so it is left
+  # unwrapped as a straight-line body is. A callee in a cycle of such bodies, or one whose growth is unknown (not
+  # wrapped here, resumable, another gem's, a runtime `_impl`), keeps the caller wrapped. BOUNDED_CALLEE_COST caps how
+  # many unwrapped bodies' entries one call may leave. BC2CPP_CALLEE_ARENA_BOUNDED=0 wraps them all again.
+  BOUNDED_CALLEE_COST = 8
+
+  def bounded?
+    ENV['BC2CPP_CALLEE_ARENA_BOUNDED'] != '0'
+  end
+
   # Each `X_impl` definition of the compiled methods, as printed (a split `X_impl` builds the Array from
   # `X_mr`'s buffer; `X_mr` itself is not wrapped).
   def wrap!(compiled)
     return compiled unless on?
 
+    sites = {}
     compiled.each do |m|
       next unless m.is_a?(Hash) && m[:impl] && !m[:resumable] && !m[:unsupported]
 
       code = m[:code]
       next unless code.is_a?(String) && !code.include?('#error')
 
-      wrapped = wrap_code(code, m[:impl])
-      m[:code] = wrapped if wrapped
+      site = body_site(code, m[:impl]) and sites[m[:impl]] = [m, site]
+    end
+    plan = plan_wraps(sites.transform_values { |(m, (start, stop))| own_text(m[:code], m[:impl], start, stop) })
+    sites.each do |impl, (m, (start, stop))|
+      code = m[:code]
+      m[:code] = "#{code[0...start]}#{OPEN}#{code[start...stop]}#{CLOSE}#{code[stop..]}" if plan[impl]
     end
     compiled
   end
 
-  # The body runs as a lambda called in place, so each of its `return`s reaches the exit, and the definition keeps its
-  # name, head and closing line for the passes and checks that read it.
-  def wrap_code(code, impl)
+  # impl => whether it is wrapped, for the bodies `texts` gives (impl => its own text).
+  def plan_wraps(texts)
+    wrap = {}
+    cost = {}
+    pending = {}
+    texts.each do |impl, text|
+      if !text.match?(RUNS_CODE)
+        cost[impl] = 1
+      elsif bounded? && (callees = bounded_callees(text, impl, texts))
+        pending[impl] = callees
+      else
+        wrap[impl] = true
+      end
+    end
+    loop do
+      ready = pending.select { |_, callees| callees.all? { |c| wrap[c] || cost[c] } }
+      break if ready.empty?
+
+      ready.each do |impl, callees|
+        pending.delete(impl)
+        sum = 1 + callees.sum { |c| wrap[c] ? 0 : cost[c] }
+        sum <= BOUNDED_CALLEE_COST ? cost[impl] = sum : wrap[impl] = true
+      end
+    end
+    pending.each_key { |impl| wrap[impl] = true }
+    wrap
+  end
+
+  # The compiled callees of a body that runs no other code and does not jump back, one per call site; nil otherwise.
+  def bounded_callees(text, impl, texts)
+    return nil if text.match?(LOOP) || text.match?(/_mr\(/) || backward_goto?(text)
+
+    callees = []
+    rest = text.gsub(/\bgoto[ ]+[\w$]+;/, ' ').gsub(CALLEE) do
+      name = Regexp.last_match(1)
+      next ' ' if name == "#{impl}_unguarded"
+      next Regexp.last_match(0) unless texts.key?(name) && name != impl
+
+      callees << name
+      ' '
+    end
+    rest.match?(RUNS_CODE) ? nil : callees
+  end
+
+  LOOP = /\bwhile\b|\bfor[ ]\(|\bdo[ ]\{/
+  CALLEE = /(?<![\w$])([\w$]+_impl(?:_unguarded)?)\(/
+  # A goto whose label is not defined above it in the text (a label elsewhere is never forward, so it counts as back).
+  def backward_goto?(text)
+    text.to_enum(:scan, /\bgoto[ ]+([\w$]+);/).any? do
+      at = Regexp.last_match.begin(0)
+      label = text.index(/^[ \t]*#{Regexp.escape(Regexp.last_match(1))}:/)
+      label.nil? || label < at
+    end
+  end
+
+  # The text a body runs of its own: the `X_impl` body, and `X_impl_unguarded`'s under a declared-return guard.
+  def own_text(code, impl, start, stop)
+    body = code[start...stop]
+    return body unless body.include?("#{impl}_unguarded(")
+
+    head = /^(?:static inline )?mrb_value #{Regexp.escape(impl)}_unguarded\([^()]*\) \{[^\n]*\n/
+    from = code.index(head) or return "#{body}bc2cpp_call("
+    open = code.index('{', from)
+    close = matching_close(code, open) or return "#{body}bc2cpp_call("
+    body + code[open + 1...close]
+  end
+
+  # [start, stop] of the body to wrap, or nil when it is not wrapped at all (resumable, or not found once).
+  def body_site(code, impl)
     head = /^mrb_value #{Regexp.escape(impl)}\([^()]*\) \{\n/
     from = code.index(head) or return nil
     return nil if code.index(head, from + 1)
 
     start = code.index("\n", from) + 1
     stop = matching_close(code, start - 2) or return nil
-    body = code[start...stop]
     # A resumable entry keeps its frame across a park: not a plain body.
-    return nil if body.include?('bc2cpp_resumable_init(M)')
-    # A straight-line body that runs no compiled or by-name code makes a bounded few entries, which its caller's own
-    # exit drops; the exit would only cost code.
-    return nil unless body.match?(RUNS_CODE)
+    return nil if code[start...stop].include?('bc2cpp_resumable_init(M)')
+
+    [start, stop]
+  end
+
+  # The body runs as a lambda called in place, so each of its `return`s reaches the exit, and the definition keeps its
+  # name, head and closing line for the passes and checks that read it. A straight-line body that runs no compiled or
+  # by-name code makes a bounded few entries, which its caller's own exit drops; the exit would only cost code.
+  def wrap_code(code, impl)
+    start, stop = body_site(code, impl)
+    return nil unless start
+    return nil unless own_text(code, impl, start, stop).match?(RUNS_CODE)
 
     "#{code[0...start]}#{OPEN}#{code[start...stop]}#{CLOSE}#{code[stop..]}"
   end
