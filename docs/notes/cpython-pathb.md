@@ -57,8 +57,12 @@ numbers, inline cache sizes, relative jumps). Regenerate it with `python3 tools/
   `for` over `range()` and over any iterable value (GET_ITER: a list, tuple, str or array), `break`, `continue`, `return` from inside a loop.
 - Stack shuffles: COPY, SWAP, PUSH_NULL, POP_TOP, RESUME, NOP.
 - Calls of a value (a builtin, a numpy function, a method) go through `pyrt_call`, and with keyword arguments (CALL_KW)
-  through `pyrt_call_kw`. A call of a `def` at module level with the same number of positional arguments, including recursion and calls
-  to a function defined later in the module (NameError if the module has not run the def yet). `range(stop)`,
+  through `pyrt_call_kw`. A call of a `def` at module level, including recursion and calls to a function defined later in
+  the module (NameError if the module has not run the def yet). Keyword arguments (CALL_KW, matched to the parameters at
+  lowering time) and keyword-only and positional-only parameters are lowered. So are default values (SET_FUNCTION_ATTRIBUTE 1
+  and 2, kept in the globals `pyd_K` and `pykw_K`): `pyrt_fill_args` fills a parameter the call left out, or raises
+  CPython's `TypeError` ("f() missing 2 required positional arguments: 'a' and 'b'"). Annotations (SET_FUNCTION_ATTRIBUTE
+  4) are evaluated and dropped. `range(stop)`,
   `range(start, stop)` and `range(start, stop, step)` in a `for`.
 
 ## What is refused (exit 3, "refused: ...")
@@ -68,9 +72,9 @@ Each refusal names the construct; `lower/err/*.py` holds one program per categor
 - generators and coroutines (CO_GENERATOR and friends; YIELD_VALUE, RETURN_GENERATOR);
 - classes (LOAD_BUILD_CLASS), imports of anything but `numpy` and `numpy.linalg` (IMPORT_NAME), generator expressions,
   set comprehensions;
-- `*args`, `**kwargs`, and keyword arguments to a `def` (CO_VARARGS, CO_VARKEYWORDS, CALL_FUNCTION_EX, CALL_KW of a def);
-- closures and nested defs (cells, free variables, MAKE_CELL, a def inside a function), and default arguments or annotations
-  (SET_FUNCTION_ATTRIBUTE);
+- `*args` and `**kwargs` (CO_VARARGS, CO_VARKEYWORDS, CALL_FUNCTION_EX), and a call of a def that is a `TypeError`
+  whatever the values (too many positional arguments, an unknown or repeated keyword);
+- closures and nested defs (cells, free variables, MAKE_CELL, a def inside a function, SET_FUNCTION_ATTRIBUTE 8);
 - exceptions: a try, with or assert (an exception-table handler other than a comprehension's, RAISE_VARARGS,
   LOAD_ASSERTION_ERROR);
 - constants other than the ones above: bytes, complex, big ints (more than 62 bits);
@@ -135,7 +139,7 @@ arrays' attributes and methods are the runtime's (`tests/cpython/runtime/pynp.c`
 ## Not yet
 
 Bignums, complex, sets, generators and generator expressions, classes, closures, exceptions, `*args`/`**kwargs`,
-keyword arguments to a def, default arguments, imports other than numpy, `sorted`/`sort` with `key=` (the runtime cannot
+imports other than numpy, `sorted`/`sort` with `key=` (the runtime cannot
 call a def). A def used as a
 value (stored in a list, passed to a function) is refused. numpy's other dtypes, `fft`, string arrays, structured arrays,
 and numpy.random's other distributions are not there.

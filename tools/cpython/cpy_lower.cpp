@@ -166,6 +166,7 @@ struct Module {
   std::map<std::string, int> def_of;             // a def's name -> its index, when the name is bound once
   std::map<std::string, int> stores;             // name -> the number of STORE_NAME/STORE_GLOBAL to it
   std::set<std::string> globals;                 // the names that get a global object
+  int max_params = 1;                            // the most parameters of a def (the size of a call's argument block)
   std::map<std::string, std::string> str_sym;    // name text -> the data item holding it
   std::vector<std::string> data;                 // data items (strings)
   int nstr = 0;
@@ -183,6 +184,9 @@ struct Module {
 
 // The name of a global object's symbol: pyg_NAME (the driver reads pyg_result).
 std::string gsym(const std::string &name) { return "pyg_" + name; }
+// The globals holding def K's defaults (its __defaults__ tuple and __kwdefaults__ dict; UNBOUND when it has none).
+std::string defaults_sym(int k) { return "pyd_" + std::to_string(k); }
+std::string kwdefaults_sym(int k) { return "pykw_" + std::to_string(k); }
 
 // The builtins the runtime has (pyrt.c's builtin_names), besides range, which the lowering handles itself.
 const char *const kBuiltins[] = {"print", "len", "abs", "float", "int", "bool", "str", "min", "max", "sum", "round",
@@ -283,7 +287,6 @@ void check_code(const Code &c, int k) {
   if (c.flags & (kCoGenerator | kCoCoroutine | kCoIterableCoroutine | kCoAsyncGenerator)) {
     refuse_in("generator or coroutine not lowered yet");
   }
-  if (c.kwonlyargcount != 0) refuse_in("keyword-only parameters not lowered yet");
   for (std::size_t h : handler_offsets(c.exctable)) {
     if (!comprehension_cleanup(c, h)) refuse_in("exception table (a try or with region) not lowered yet");
   }
@@ -299,7 +302,15 @@ void check_code(const Code &c, int k) {
 // Lowers one code object to the text of its IR function.
 class FnLower {
  public:
-  FnLower(Module &m, int k) : m_(m), k_(k), code_(*m.fns[static_cast<std::size_t>(k)]) {}
+  FnLower(Module &m, int k) : m_(m), k_(k), code_(*m.fns[static_cast<std::size_t>(k)]) {
+    std::size_t last = 0;
+    bool first = true;
+    for (const Insn &in : linear(code_)) {
+      if (!first) prev_[in.start] = last;
+      last = in.start;
+      first = false;
+    }
+  }
 
   std::string lower() {
     // The walk is the shared one (tools/common): each instruction is lowered once, from the stack it is entered with.
@@ -315,11 +326,12 @@ class FnLower {
     out << "  (slot \"loc\" (struct \"PV\") " << std::max<std::size_t>(nloc, 1) * kPvBytes << " 8)\n";
     out << "  (slot \"stk\" (struct \"PV\") " << stkbytes << " 8)\n";
     out << "  (slot \"tmp\" (struct \"PV\") " << kPvBytes << " 8)\n";
+    out << "  (slot \"cargs\" (struct \"PV\") " << m_.max_params * kPvBytes << " 8)\n";
     out << "  (let %2 (ptr (struct \"PV\")) $\"stk\")\n";
     out << "  (let %3 (ptr (struct \"PV\")) $\"loc\")\n";
     out << "  (let %4 (ptr (struct \"PV\")) $\"tmp\")\n";
     out << "  (eval (call void &\"pyrt_init_frame\" %3 (const long " << nloc << ")))\n";
-    int argc = k_ == 0 ? 0 : code_.argcount;
+    int argc = k_ == 0 ? 0 : code_.argcount + code_.kwonlyargcount;
     for (int i = 0; i < argc; ++i) {
       std::string dst = reg(), src = reg();
       out << "  (let " << dst << " (ptr (struct \"PV\")) (offset %3 " << i * kPvBytes << "))\n";
@@ -336,6 +348,7 @@ class FnLower {
   int k_;
   const Code &code_;
   std::map<std::size_t, std::string> blocks_;   // offset -> label and body
+  std::map<std::size_t, std::size_t> prev_;     // offset -> the offset of the instruction before it
   std::string cur_;                             // the body of the instruction being lowered
   int next_reg_ = 5;
   std::size_t at_ = 0;                          // the offset being lowered, for messages
@@ -456,6 +469,71 @@ class FnLower {
   // A call's argument: a value, or a range() that the runtime reads as its range (list(range(3))).
   void need_arg(const Kind &k) {
     if (k.k != Kind::Val && k.k != Kind::Iter) fail(std::string(kind_name(k)) + " as a call argument not lowered yet");
+  }
+
+  // A call of def K: the arguments go to the parameters (by position, then by the keyword names that CALL_KW's LOAD_CONST
+  // pushed), and the runtime fills what is missing from the def's defaults, or raises TypeError as CPython does. A call
+  // that Python would reject whatever the values (too many positional arguments, an unknown or repeated keyword) is refused.
+  void call_def(const Insn &in, int k, std::size_t base, int arg, bool kw) {
+    const Code *c = m_.fns[static_cast<std::size_t>(k)];
+    int nparams = c->argcount + c->kwonlyargcount;
+    std::vector<std::string> kwn;
+    if (kw) {
+      auto pv = prev_.find(in.start);
+      if (pv == prev_.end()) fail("CALL_KW without its keyword names");
+      Insn ld = decode(code_, pv->second);
+      if (ld.name != "LOAD_CONST") fail("CALL_KW whose keyword names are not a constant");
+      const Obj &t = *code_.consts.at(static_cast<std::size_t>(ld.arg));
+      if (t.kind != Obj::Kind::Tuple) fail("CALL_KW whose keyword names are not a tuple");
+      for (const auto &it : t.items) kwn.push_back(it->s);
+    }
+    int npos = arg - static_cast<int>(kwn.size());
+    const std::string fname = m_.def_name[static_cast<std::size_t>(k)];
+    if (npos > c->argcount) {
+      fail("call with " + std::to_string(npos) + " positional arguments to '" + fname + "', which takes " +
+           std::to_string(c->argcount) + " (a TypeError) not lowered yet");
+    }
+    std::vector<int> slot(kwn.size());
+    std::vector<bool> given(static_cast<std::size_t>(nparams), false);
+    for (int i = 0; i < npos; ++i) given[static_cast<std::size_t>(i)] = true;
+    for (std::size_t q = 0; q < kwn.size(); ++q) {
+      int j = -1;
+      for (int i = c->posonlyargcount; i < nparams; ++i) {
+        if (c->localsplusnames[static_cast<std::size_t>(i)] == kwn[q]) j = i;
+      }
+      if (j < 0) fail("keyword argument '" + kwn[q] + "' that '" + fname + "' has no parameter for (a TypeError) not lowered yet");
+      if (given[static_cast<std::size_t>(j)]) fail("argument '" + kwn[q] + "' given twice to '" + fname + "' (a TypeError) not lowered yet");
+      given[static_cast<std::size_t>(j)] = true;
+      slot[q] = j;
+    }
+    std::string ret = stkp(base);
+    if (!kw && npos == nparams) {
+      line("(eval (call void &\"pyf_" + std::to_string(k) + "\" " + ret + " " + stkp(base + 2) + "))");
+      return;
+    }
+    std::string cargs = reg();
+    line("(let " + cargs + " (ptr (struct \"PV\")) $\"cargs\")");
+    auto cargp = [&](int i) {
+      std::string r = reg();
+      line("(let " + r + " (ptr (struct \"PV\")) (offset " + cargs + " " + std::to_string(i * kPvBytes) + "))");
+      return r;
+    };
+    for (int i = 0; i < npos; ++i) copy(cargp(i), stkp(base + 2 + static_cast<std::size_t>(i)));
+    for (std::size_t q = 0; q < kwn.size(); ++q) copy(cargp(slot[q]), stkp(base + 2 + static_cast<std::size_t>(npos) + q));
+    bool missing = false;
+    for (bool g : given) missing = missing || !g;
+    if (missing) {
+      // fname|argcount|kwonly|given flags|parameter names
+      std::string spec = fname + "|" + std::to_string(c->argcount) + "|" + std::to_string(c->kwonlyargcount) + "|";
+      for (bool g : given) spec += g ? '1' : '0';
+      spec += "|";
+      for (int i = 0; i < nparams; ++i) spec += (i ? "," : "") + c->localsplusnames[static_cast<std::size_t>(i)];
+      std::string dflt = reg(), kwd = reg();
+      line("(let " + dflt + " (ptr (struct \"PV\")) @\"" + defaults_sym(k) + "\")");
+      line("(let " + kwd + " (ptr (struct \"PV\")) @\"" + kwdefaults_sym(k) + "\")");
+      helper("pyrt_fill_args", {cargs, "@\"" + m_.str(spec) + "\"", dflt, kwd});
+    }
+    line("(eval (call void &\"pyf_" + std::to_string(k) + "\" " + ret + " " + cargs + "))");
   }
 
   // The name of a global load or store: a def bound once (a Func), or a value. Builtins other than range are refused.
@@ -611,7 +689,20 @@ class FnLower {
       st.push_back(Kind{Kind::Func, it->second});
       return;
     }
-    if (n == "SET_FUNCTION_ATTRIBUTE") fail("function attributes (defaults, annotations, closures) not lowered yet");
+    if (n == "SET_FUNCTION_ATTRIBUTE") {   // [value, function] -> function
+      if (d < 2 || st[d - 1].k != Kind::Func) fail("SET_FUNCTION_ATTRIBUTE without a def");
+      int fk = st[d - 1].idx;
+      if (arg == 1 || arg == 2) {
+        need_val(st[d - 2], "as a def's defaults");
+        std::string g = reg();
+        line("(let " + g + " (ptr (struct \"PV\")) @\"" + (arg == 1 ? defaults_sym(fk) : kwdefaults_sym(fk)) + "\")");
+        copy(g, stkp(d - 2));
+      } else if (arg != 4) {   // 4: annotations, which nothing reads here
+        fail("a closure (SET_FUNCTION_ATTRIBUTE " + std::to_string(arg) + ") not lowered yet");
+      }
+      st.erase(st.end() - 2);
+      return;
+    }
 
     if (n == "BINARY_OP") {
       // NB_* (0..12), and 13 and up for the in-place forms (+=, ...), which change a list or an array in place
@@ -714,17 +805,11 @@ class FnLower {
         st.push_back(Kind{Kind::Val, 0});
         return;
       }
-      if (kw) fail("keyword arguments in a call of " + std::string(kind_name(callee)) + " not lowered yet");
+      if (kw && callee.k != Kind::Func) fail("keyword arguments in a call of " + std::string(kind_name(callee)) + " not lowered yet");
       if (self.k != Kind::Null) fail("a method call (an object as self) not lowered yet");
-      for (std::size_t i = base + 2; i < d; ++i) need_val(st[i], "as a call argument");
+      for (std::size_t i = base + 2; i < top; ++i) need_val(st[i], "as a call argument");
       if (callee.k == Kind::Func) {
-        const Code *c = m_.fns[static_cast<std::size_t>(callee.idx)];
-        if (c->argcount != arg) {
-          fail("call with " + std::to_string(arg) + " arguments to a function of " + std::to_string(c->argcount) +
-               " parameter(s) not lowered yet");
-        }
-        std::string ret = stkp(base), argp = stkp(base + 2);
-        line("(eval (call void &\"pyf_" + std::to_string(callee.idx) + "\" " + ret + " " + argp + "))");
+        call_def(in, callee.idx, base, arg, kw);
       } else if (callee.k == Kind::Range) {
         if (arg < 1 || arg > 3) fail("range() with " + std::to_string(arg) + " arguments not lowered yet");
         std::string ret = stkp(base), argp = stkp(base + 2);
@@ -996,15 +1081,15 @@ std::string lower_module(const Pyc &pyc, const std::string &source_name) {
     if (in.name != "LOAD_CONST" || i + 1 >= top.size() || top[i + 1].name != "MAKE_FUNCTION") continue;
     const Obj &c = *pyc.main->consts.at(static_cast<std::size_t>(in.arg));
     if (c.kind != Obj::Kind::Code) continue;
-    if (i + 2 < top.size() && top[i + 2].name == "SET_FUNCTION_ATTRIBUTE") {
-      refuse("function attributes (defaults, annotations or closure) not lowered yet");
-    }
+    std::size_t after = i + 2;   // past the def's SET_FUNCTION_ATTRIBUTEs (defaults, annotations)
+    while (after < top.size() && top[after].name == "SET_FUNCTION_ATTRIBUTE") ++after;
     int k = static_cast<int>(m.fns.size());
     m.fns.push_back(c.code.get());
     m.fn_of[c.code.get()] = k;
+    m.max_params = std::max(m.max_params, c.code->argcount + c.code->kwonlyargcount);
     std::string bound;
-    if (i + 2 < top.size() && top[i + 2].name == "STORE_NAME") {
-      bound = pyc.main->names.at(static_cast<std::size_t>(top[i + 2].arg));
+    if (after < top.size() && top[after].name == "STORE_NAME") {
+      bound = pyc.main->names.at(static_cast<std::size_t>(top[after].arg));
       def_count[bound] += 1;
     }
     m.def_name.push_back(bound);
@@ -1044,6 +1129,11 @@ std::string lower_module(const Pyc &pyc, const std::string &source_name) {
   m.globals.insert("result");
   for (const std::string &g : m.globals) {
     out << "(global \"" << gsym(g) << "\" (struct \"PV\") " << kPvBytes << " 8 (init (zero 0 " << kPvBytes << ")))\n";
+  }
+  for (std::size_t k = 1; k < m.fns.size(); ++k) {
+    for (const std::string &g : {defaults_sym(static_cast<int>(k)), kwdefaults_sym(static_cast<int>(k))}) {
+      out << "(global \"" << g << "\" (struct \"PV\") " << kPvBytes << " 8 (init (zero 0 " << kPvBytes << ")))\n";
+    }
   }
   for (const std::string &d : m.data) out << d;
   for (const std::string &f : fn_text) out << "\n" << f;

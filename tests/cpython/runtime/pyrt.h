@@ -89,6 +89,7 @@ void pyrt_is(PV *dst, PV *a, PV *b, long invert);
 void pyrt_delitem(PV *obj, PV *key);
 void pyrt_convert(PV *dst, PV *v, long conv);               /* CONVERT_VALUE: 1 str(), 2 repr() */
 void pyrt_format(PV *dst, PV *v, PV *spec);                 /* format(v, spec); spec UNBOUND for FORMAT_SIMPLE */
+void pyrt_fill_args(PV *argv, const char *spec, PV *defaults, PV *kwdefaults);
 void pyrt_build_string(PV *dst, PV *items, long n);
 /* print(result) for the driver. */
 void pyrt_print_result(PV *v);

@@ -1421,3 +1421,50 @@ void obj_call_builtin(PV *dst, int k, const Args *a) {
     default: pyrt_raise("SystemError", "unknown builtin");
   }
 }
+
+/* ---- a call of a def: defaults ---- */
+
+/* Fills the parameters a call left out (spec: "fname|argcount|kwonly|given flags|names") from the def's defaults tuple
+ * (the last ones of its positional parameters) and kwdefaults dict, or raises CPython's TypeError for the missing ones. */
+void pyrt_fill_args(PV *argv, const char *spec, PV *defaults, PV *kwdefaults) {
+  char fname[256], names[4096], given[256];
+  int argc = 0, kwonly = 0;
+  if (sscanf(spec, "%255[^|]|%d|%d|%255[^|]|%4095s", fname, &argc, &kwonly, given, names) != 5) {
+    pyrt_raise("RuntimeError", "bad argument spec");
+  }
+  const char *name[256];
+  int nn = 0;
+  for (char *s = names, *t; nn < 256 && (t = strtok(s, ",")); s = NULL) name[nn++] = t;
+  int64_t nd = defaults->tag == PV_UNBOUND ? 0 : pyrt_seq_len(defaults);
+  const PyDict *kwd = kwdefaults->tag == PV_DICT ? ptr_of(kwdefaults) : NULL;
+  int miss[256], nmiss = 0, kwmiss = 0;
+  for (int i = 0; i < argc + kwonly; ++i) {
+    if (given[i] == '1') continue;
+    if (i < argc) {
+      int64_t j = i - (argc - nd);
+      if (j >= 0) {
+        pyrt_seq_item(defaults, j, &argv[i]);
+        continue;
+      }
+    } else if (kwd) {
+      PV key;
+      set_str(&key, name[i], strlen(name[i]));
+      const PV *v = dict_lookup(kwd, &key);
+      if (v) {
+        argv[i] = *v;
+        continue;
+      }
+    }
+    if (i >= argc && nmiss && !kwmiss) continue;   /* positional ones are reported first */
+    if (i >= argc && !kwmiss) kwmiss = 1;
+    miss[nmiss++] = i;
+  }
+  if (!nmiss) return;
+  Sb b = {0};
+  for (int q = 0; q < nmiss; ++q) {
+    if (q) sb_puts(&b, nmiss == 2 ? " and " : q == nmiss - 1 ? ", and " : ", ");
+    sb_printf(&b, "'%s'", name[miss[q]]);
+  }
+  pyrt_raise("TypeError", "%s() missing %d required %s argument%s: %s", fname, nmiss,
+             kwmiss ? "keyword-only" : "positional", nmiss == 1 ? "" : "s", b.p);
+}
