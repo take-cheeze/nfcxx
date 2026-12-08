@@ -31,6 +31,8 @@ int main(int argc, char **argv) {
       options.value_bytes = std::stoi(arg.substr(8));
     } else if (arg == "--pointer=8" || arg == "--pointer=4") {
       options.pointer_bytes = std::stoi(arg.substr(10));
+    } else if (arg == "--no-ic") {
+      options.no_ic = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -44,7 +46,7 @@ int main(int argc, char **argv) {
     }
   }
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...] [--native-method=NAME ...] [--report-all] program.rite\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--export-i64=NAME ...] [--native-method=NAME ...] [--report-all] program.rite\n", argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);
