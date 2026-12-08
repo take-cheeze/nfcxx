@@ -82,7 +82,7 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
-              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39;
+              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
@@ -3338,7 +3338,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 0 && name == "flatten!" ? kXFlattenBang : n == 0 && name == "compact!" ? kXCompactBang :
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
          n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil :
-         n != 1 && name == "concat" ? kXConcat : -1)
+         n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
@@ -3473,9 +3473,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
-  // dig, except, slice, values_at and concat take a splat's elements as their arguments (mrbbc_send_more's negative count)
+  // dig, except, slice, values_at, concat and insert take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
-                          send_more == kXConcat;
+                          send_more == kXConcat || send_more == kXInsert;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any)
     refuse("with a splat of arguments is not lowered yet");

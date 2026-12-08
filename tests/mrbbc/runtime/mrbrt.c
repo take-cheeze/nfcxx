@@ -19168,6 +19168,54 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       *dst = bool_value(tag_of(&hit) == MRBBC_NIL || tag_of(&hit) == MRBBC_FALSE);
       return;
     }
+    case MRBBC_X_INSERT: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      int64_t idx, len, add;
+      if (nargs == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+      if (tag_of(recv) != MRBBC_ARY) {
+        if (nargs == 2) {
+          mrbbc_ary_insert(dst, recv, &args[0], &args[1]);
+          return;
+        }
+        mrbbc_no_method(recv, "insert");
+      }
+      if (tag_of(&args[0]) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "Array#insert with an index of this kind is not lowered yet");
+      check_mutable(recv);
+      mrbbc_gc_enter(&frame, roots, 2);
+      roots[0] = *recv;
+      len = ary_of(&roots[0])->len;
+      idx = int_of(&args[0]);
+      if (idx < 0) {
+        idx = len + idx + 1;
+        if (idx < 0) {
+          mrbbc_gc_leave(&frame);
+          mrbbc_raise("IndexError", "index is out of array");
+        }
+      }
+      add = nargs - 1;
+      if (add > 0) {
+        long old_len;
+        while (ary_of(&roots[0])->len < idx) {
+          roots[1] = nil_value();
+          mrbbc_ary_push(&roots[0], &roots[1]);
+        }
+        old_len = ary_of(&roots[0])->len;
+        for (i = 0; i < add; i++) {
+          roots[1] = nil_value();
+          mrbbc_ary_push(&roots[0], &roots[1]);
+        }
+        {
+          MAry *a = ary_of(&roots[0]);
+          for (i = old_len - 1; i >= idx; i--) a->items[i + add] = a->items[i];
+          for (i = 0; i < add; i++) a->items[idx + i] = args[1 + i];
+        }
+      }
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     case MRBBC_X_CONCAT: {
       MV roots[2];
       MrbbcGCFrame frame;
