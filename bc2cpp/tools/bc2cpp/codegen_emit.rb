@@ -1413,7 +1413,7 @@ class CodeGen
     return '' unless compiled.any? { |m| m[:code].include?('bc2cpp_ary_entry(') } ||
                      emit_index_helpers(compiled).include?('bc2cpp_ary_entry(')
 
-    <<~CPP
+    text = <<~CPP
       BC2CPP_HOT_INLINE static inline mrb_value bc2cpp_ary_entry(mrb_state*, mrb_value ary, mrb_int n) {
         struct RArray* a = mrb_ary_ptr(ary);
         const mrb_value* p;
@@ -1431,7 +1431,7 @@ class CodeGen
       }
 
     CPP
-      .then { |text| text + KeepFuse.wrapper('bc2cpp_ary_entry', 'mrb_value ary, mrb_int n', 'ary, n') }
+    text + KeepFuse.wrapper('bc2cpp_ary_entry', 'mrb_value ary, mrb_int n', 'ary, n')
   end
 
   # ARY_WRITE_INLINE: same-TU fast paths in front of mrb_ary_push, mrb_ary_set and mrb_ary_splice (src/array.c), for

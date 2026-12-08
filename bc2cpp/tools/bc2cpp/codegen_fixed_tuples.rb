@@ -73,7 +73,7 @@ class CodeGen
   def emit_fixed_tuple_helper(compiled)
     return '' unless compiled.any? { |m| m[:code].include?("#{FIXED_TUPLE_HELPER}(") }
 
-    <<~CPP
+    text = <<~CPP
       BC2CPP_HOT_INLINE static inline mrb_value #{FIXED_TUPLE_HELPER}(mrb_state* M, mrb_value ary, mrb_int i, mrb_int n) {
       #ifdef BC2CPP_CLASS_REACH_VERIFY
         if (!mrb_array_p(ary) || RARRAY_LEN(ary) != n) {
@@ -91,6 +91,6 @@ class CodeGen
       }
 
     CPP
-      .then { |text| text + KeepFuse.wrapper(FIXED_TUPLE_HELPER, 'mrb_value ary, mrb_int i, mrb_int n', 'ary, i, n') }
+    text + KeepFuse.wrapper(FIXED_TUPLE_HELPER, 'mrb_value ary, mrb_int i, mrb_int n', 'ary, i, n')
   end
 end
