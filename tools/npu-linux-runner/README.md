@@ -12,6 +12,9 @@ through wine, patch it into an OpenVINO-exported NPU blob, and run the blob on t
 3. The carrier's `shave.text` section is replaced with the kernel's text.
 4. The patched blob is imported into OpenVINO on the NPU, run once, and checked.
 
+Whole models (ResNet50, FP16 and int8) run through OpenVINO-compiled segments in `models/`: see
+[models/README.md](models/README.md).
+
 ## Usage
 
 Requirements: OpenVINO with the NPU plugin, MoviTools (`moviCompile64.dll`, `moviAsm64.dll`,
