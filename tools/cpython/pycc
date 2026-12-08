@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# pycc: compiles a Python program, and the Python modules it uses, to one executable (docs/notes/cpython-pathb.md).
+#
+#   tools/cpython/pycc [-n] [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]
+#
+# MAIN.py is __main__; each NAME=FILE.py is the module NAME (a package when FILE is an __init__.py). The modules MAIN
+# imports are found by pycc_deps.py (python3 runs the program's imports, not its code) and compiled too, unless -n. The
+# standard library modules python3 starts with are the interpreter's own. At run time, a Python source module that is
+# not compiled in cannot be imported (ImportError): the program runs no interpreted module. Each module is
+# compiled to a .pyc by python3 (3.13), lowered to Path B IR (cpy_lower), emitted to QBE IL (scripts/pathb-qbe-emit.rb),
+# assembled by QBE, and linked with the runtime (tests/cpython/runtime) and libpython. A module's assembly is kept in
+# WORKDIR/mod (an object file) under the hash of its source and the tools, so a rebuild only compiles what changed; the
+# modules that are not there are compiled in parallel (PYCC_JOBS at a time, the number of CPUs by default).
+#
+# Exit status: 0, or 1 when a module cannot be compiled or the link fails (the reason is on stderr).
+set -u
+root=$(cd "$(dirname "$0")/../.." && pwd)
+
+# pycc --compile-one NAME FILE OBJ (with PYCC_TOOLS and PYCC_TMP set): one module to an object file (the parallel step).
+if [ "${1:-}" = "--compile-one" ]; then
+  name=$2 file=$3 obj=$4
+  PY=${PY:-python3}
+  t=$PYCC_TMP/$(basename "$obj" .o)
+  "$PY" -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$file" "$t.pyc" \
+    || { echo "pycc: python3 cannot compile $file" >&2; exit 1; }
+  "$PYCC_TOOLS/lower" "$t.pyc" "$name" > "$t.ir" 2> "$t.err"
+  st=$?
+  [ $st -eq 0 ] || { echo "pycc: $name ($file): $(cat "$t.err")" >&2; exit $st; }
+  "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$t.ir" > "$t.ssa" 2> "$t.err" \
+    || { echo "pycc: $name: emitter: $(cat "$t.err")" >&2; exit 1; }
+  "$root/build/qbe/qbe" "$t.ssa" > "$t.s" 2> "$t.err" || { echo "pycc: $name: qbe: $(cat "$t.err")" >&2; exit 1; }
+  cc -c -o "$t.o" "$t.s" 2> "$t.err" || { echo "pycc: $name: as: $(cat "$t.err")" >&2; exit 1; }
+  mv "$t.o" "$obj"
+  rm -f "$t.pyc" "$t.ir" "$t.ssa" "$t.s" "$t.err"
+  exit 0
+fi
+
+PY=${PY:-python3}
+work=${PYCC_WORK:-}
+out=
+auto=1
+while getopts "nw:o:" opt; do
+  case $opt in
+    n) auto=0 ;;
+    w) work=$OPTARG ;;
+    o) out=$OPTARG ;;
+    *) echo "usage: $0 [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ -n "$out" ] && [ $# -ge 1 ] || { echo "usage: $0 [-w WORKDIR] -o OUT MAIN.py [NAME=FILE.py ...]" >&2; exit 2; }
+[ -n "$work" ] || work=$(mktemp -d)
+mkdir -p "$work/mod" "$work/tmp"
+src=$root/tools/cpython
+rt=$root/tests/cpython/runtime
+pyinc=$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+pylib=$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+pyver=$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+pyhome=$("$PY" -c 'import sys; print(sys.base_prefix)')
+
+# The tools: cpy_lower and the runtime's objects, rebuilt when their sources change.
+toolhash=$( (echo "$pyhome"; cat "$src"/cpy_*.cpp "$src"/cpy_*.hpp "$src"/cpy_opcodes.inc "$rt"/*.c "$rt"/*.h "$root/scripts/pathb-qbe-emit.rb") \
+  | sha1sum | cut -c1-16)
+tools=$work/tools-$toolhash
+if [ ! -x "$tools/lower" ]; then
+  mkdir -p "$tools"
+  c++ -std=c++17 -O1 -o "$tools/lower" "$src/cpy_marshal.cpp" "$src/cpy_lower.cpp" "$src/cpy_lower_main.cpp" || exit 1
+  for c in pyc pyc_import driver; do
+    cc -std=c11 -O1 -I"$pyinc" -DPYC_HOME="\"$pyhome\"" -c -o "$tools/$c.o" "$rt/$c.c" || exit 1
+  done
+fi
+
+mods=("$@")
+if [ $auto -eq 1 ]; then
+  deps=$("$PY" -I -S "$src/pycc_deps.py" "$1") || { echo "pycc: finding the imports of $1 failed" >&2; exit 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] && mods+=("$line")
+  done <<< "$deps"
+fi
+
+table=$work/tmp/table.$$.c
+echo '#include "pyc.h"' > "$table"
+objs=()
+entries=()
+todo=()
+i=0
+for arg in "${mods[@]}"; do
+  if [ $i -eq 0 ]; then
+    name=__main__
+    file=$arg
+  else
+    name=${arg%%=*}
+    file=${arg#*=}
+  fi
+  i=$((i + 1))
+  [ -r "$file" ] || { echo "pycc: $name: cannot read $file" >&2; exit 1; }
+  h=$( (echo "$name"; echo "$toolhash"; cat "$file") | sha1sum | cut -c1-20)
+  obj=$work/mod/$h.o
+  objs+=("$obj")
+  [ -s "$obj" ] || todo+=("$name" "$file" "$obj")
+  sym=$("$tools/lower" --symbol "$name")
+  pkg=0
+  [ "$(basename "$file")" = "__init__.py" ] && pkg=1
+  abs=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
+  echo "int pymod_$sym(PyObject *);" >> "$table"
+  entries+=("  {\"$name\", pymod_$sym, $pkg, \"$abs\"},")
+done
+if [ ${#todo[@]} -gt 0 ]; then
+  jobs=${PYCC_JOBS:-$(nproc 2>/dev/null || echo 2)}
+  printf '%s\0' "${todo[@]}" | PYCC_TOOLS=$tools PYCC_TMP=$work/tmp PY=$PY \
+    xargs -0 -n 3 -P "$jobs" "$0" --compile-one || exit 1
+fi
+{
+  echo 'const PycModule pyc_modules[] = {'
+  printf '%s\n' "${entries[@]}"
+  echo '};'
+  echo "const Py_ssize_t pyc_nmodules = ${#entries[@]};"
+} >> "$table"
+cc -std=c11 -O1 -I"$pyinc" -I"$rt" -c -o "$table.o" "$table" || exit 1
+cc -o "$out" "${objs[@]}" "$table.o" "$tools/pyc.o" "$tools/pyc_import.o" "$tools/driver.o" \
+  -L"$pylib" -Wl,-rpath,"$pylib" -lpython"$pyver" -lpthread -ldl -lutil -lm || exit 1
+rm -f "$table" "$table.o"
