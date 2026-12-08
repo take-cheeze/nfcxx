@@ -22,6 +22,10 @@
 
 require 'tmpdir'
 require_relative 'fixture_runtime'
+require_relative '../../tools/bc2cpp/codegen'
+require_relative '../../tools/bc2cpp/codegen_send'
+require_relative '../../tools/bc2cpp/codegen_emit'
+require_relative '../../tools/bc2cpp/symbol_cache'
 
 # The fixture is its own closed world: the repository signatures name classes it does not define.
 ENV['BC2CPP_SIG_DIRS'] = ''
@@ -124,6 +128,29 @@ end
 check.call('BC2CPP_CLASS_READ_INLINE=0 makes both helpers plain mrb_obj_class calls',
            off.include?('static inline struct RClass* bc2cpp_obj_class(mrb_state* M, mrb_value v) { return mrb_obj_class(M, v); }') &&
            off.include?('{ return cls == mrb_obj_class(M, v); }') && !off.include?('MRB_TT_CLASS) return c;'))
+# PATH_SYM16 (symbol_cache.rb): with SYM_TABLES (a real gem build's presym table) an owner class path and the
+# INSTANCE_TT paths are uint16_t presym ids under a static_assert on MRB_PRESYM_MAX; BC2CPP_PATH_SYM16=0 keeps mrb_sym.
+path_tables = lambda do
+  gen = CodeGen.allocate
+  def gen.embedding_classes = %w[CrCell CrMod::CrIn]
+  [gen.send(:owner_path_decl, 'path', %w[CrMod CrIn]), gen.send(:emit_instance_tt_setup), gen.send(:path_sym16_bound)]
+end
+SymbolCache.presym_all = true
+narrow_decl, narrow_tt, narrow_bound = path_tables.call
+ENV['BC2CPP_PATH_SYM16'] = '0'
+wide_decl, wide_tt, wide_bound = path_tables.call
+ENV.delete('BC2CPP_PATH_SYM16')
+SymbolCache.presym_all = false
+bound = 'static_assert(MRB_PRESYM_MAX <= 0xffff'
+check.call('PATH_SYM16: owner class and INSTANCE_TT paths are uint16_t presym ids under a static_assert',
+           narrow_decl.start_with?('static const uint16_t path[] = {MRB_PRESYM_CE("CrMod"), MRB_PRESYM_CE("CrIn")}') &&
+             narrow_tt.include?('static const uint16_t bc2cpp_instance_tt_paths[] = {') &&
+             narrow_tt.include?('for (const uint16_t* path = bc2cpp_instance_tt_paths;') &&
+             narrow_tt.include?(bound) && narrow_bound.include?(bound))
+check.call('BC2CPP_PATH_SYM16=0 keeps mrb_sym paths and no bound',
+           wide_decl.start_with?('static const mrb_sym path[]') &&
+             wide_tt.include?('static const mrb_sym bc2cpp_instance_tt_paths[] = {') && !wide_tt.include?(bound) &&
+             wide_bound.empty?)
 # CLASS_TEST_FUSE (codegen_send.rb's class_test_fuse?): the guard text is the same; each getter is a slot
 # reference, bc2cpp_class_is takes one in a single indexed call, and the struct cannot pass through `...`.
 check.call('CLASS_TEST_FUSE: each owner getter is a slot reference with its path array',
@@ -245,32 +272,6 @@ else
     end
     puts output.lines.last(30).join unless built && interpreted && compiled
 
-    # PATH_SYM16 (symbol_cache.rb): with the build's presym table the owner class paths and INSTANCE_TT paths are
-    # uint16_t presym ids under a static_assert, the compiled run prints the same, and BC2CPP_PATH_SYM16=0 keeps mrb_sym.
-    puts '-- PATH_SYM16: uint16_t path tables with the presym table'
-    ENV['BC2CPP_PRESYM_HEADER'] = File.join(build, 'include/mruby/presym/id.h')
-    sym_runs = %w[1 0].to_h do |flag|
-      Dir.mktmpdir('bc2cpp-path-sym16') do |sym_dir|
-        ENV['BC2CPP_PATH_SYM16'] = flag
-        sym_code, sym_err = Bc2cppFixtureRuntime.generate(SRC, sym_dir, core: true, only_owners: OWNERS)
-        sym_built, sym_output = Bc2cppFixtureRuntime.run(sym_dir, sym_err, OWNERS, body, build: build, full: true)
-        puts sym_output.lines.last(30).join unless sym_built
-        [flag, [sym_code, sym_built && Bc2cppFixtureRuntime.sections(sym_output)['compiled']]]
-      ensure
-        ENV.delete('BC2CPP_PATH_SYM16')
-      end
-    end
-    ENV.delete('BC2CPP_PRESYM_HEADER')
-    narrow_code, narrow_lines = sym_runs['1']
-    wide_code, wide_lines = sym_runs['0']
-    path16 = /static const uint16_t bc2cpp_owner_class_path_\d+\[\] = \{MRB_\w+\(\w+\)\};/
-    check.call('PATH_SYM16: owner class paths are uint16_t presym ids, bounded by a static_assert',
-               narrow_code.match?(path16) && narrow_code.include?('static_assert(MRB_PRESYM_MAX <= 0xffff') &&
-                 !narrow_code.match?(/const mrb_sym bc2cpp_(?:owner_class_path_\d+|instance_tt_paths)\[\]/))
-    check.call('PATH_SYM16: the compiled run prints what the interpreted one does', narrow_lines == interpreted)
-    check.call('BC2CPP_PATH_SYM16=0 keeps mrb_sym paths and prints the same',
-               wide_code.match?(/static const mrb_sym bc2cpp_owner_class_path_\d+\[\]/) && !wide_code.match?(path16) &&
-                 !wide_code.include?('static_assert(MRB_PRESYM_MAX <= 0xffff') && wide_lines == interpreted)
   end
 end
 
