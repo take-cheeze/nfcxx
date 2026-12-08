@@ -186,4 +186,9 @@ man2 = A.mcode_parse_manifest(relaid)
 check(man2[:segments][1][:length] == 64 && man2[:segments][1][:compressed_len] == big_comp_64.bytesize, "relayout seg1 grew")
 check(A.mcode_check_manifest(relaid).empty?, "relayout passes check_manifest")
 
+# 12. build_npu_graph_info from ScheduleIR
+ginfo = A.build_npu_graph_info(sched, mcode_bytes: relaid.bytesize, npu_params_bytes: 244)
+check(ginfo[:segments].size == 4 && ginfo[:inputs].size == 2 && ginfo[:outputs].size == 1, "npu_graph_info counts")
+check(ginfo[:mcode_size] == relaid.bytesize && ginfo[:npu_params_size] == 244, "npu_graph_info sizes")
+
 puts "#{$checks} checks passed"
