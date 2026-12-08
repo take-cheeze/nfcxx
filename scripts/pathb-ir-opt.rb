@@ -17,6 +17,8 @@
 #   --report     the number of calls inlined and the refusal reasons, on stderr.
 #   --device-module   the IR is a GPU device image (the CUDA driver's device pass): no other unit calls its functions, so
 #                a function referred to once is inlined whatever its size or linkage (find_called_once).
+#   --unswitch   with --device-module: a loop that tests a local scalar it never writes is copied under one test made
+#                before it (unswitch_pass), after --sroa
 #   --sroa       scalar replacement with unrolling and constant propagation (below); --jobs=N shares its functions out among
 #                N forked workers under scripts/pathb-ir-opt-par.rb (this script alone is serial).
 #   --prune-unused   drop the functions and objects that no definition of external linkage reaches (prune_pass, below)
@@ -3065,6 +3067,147 @@ def default_jobs
   1
 end
 
+# ---- loop unswitching (--unswitch) --------------------------------------------------------------------------------------
+# A loop whose body tests a local scalar that the loop never writes, (if %r ...) with (let %r T (load T $S)) in the loop,
+# becomes two copies of the loop under one test made before it:
+#   (block (let %c T (load T $S)) (if %c (then LOOP') (else LOOP'')))
+# LOOP' is the loop with each such if replaced by its then statements, LOOP'' by its else statements (a block: break and
+# continue inside keep their loop). The ifs on S in a loop body split it into blocks the GPU back end schedules apart
+# (llama.cpp's mul_mat_vec_q with the fused gate: `if (use_gate)` between the row's dot products keeps ptxas from issuing
+# the gate's loads with the others, so the loop waits for memory four times instead of once, as nvcc's unswitched loop does).
+# Rule: S is a slot only ever loaded and stored by name (its address is not taken, so no call or pointer writes it), the
+# loop (nested loops included) has no store to S, and %r is not changed by a set. The test reads S before the loop, where
+# S has the value every read in the loop sees. A loop with a label, goto or asm block is left alone (its copies would share
+# names), and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
+# first; the test made for it does not unswitch an enclosing loop again. GPU device modules only (--device-module).
+UNSWITCH_MAX_NODES = 40_000
+$unswitch_max_growth = 2.0   # a function grows by unswitching to at most this times its size
+
+def unswitch_pass(forms, report)
+  done = 0
+  out = forms.map do |f|
+    f = parse(tokenize(f))[0] if f.is_a?(String)
+    next f unless head(f) == "function"
+    n, g = unswitch_function(f)
+    done += n
+    g
+  end
+  $stderr.write("pathb-ir-opt: unswitched #{done} loop(s)\n") if report
+  out
+end
+
+def us_slot?(a)
+  a.is_a?(String) && a.start_with?("$\"")
+end
+
+# The slots of fn that are only the operand of (load T $S) and the target of (store T $S V) (a Hash used as a set).
+def us_named_only_slots(fn)
+  all = Hash.new(0)
+  named = Hash.new(0)
+  walk = lambda do |x|
+    return unless x.is_a?(Array)
+    h = x[0]
+    named[x[2]] += 1 if (h == "load" || h == "store") && x.length >= 3 && us_slot?(x[2])
+    x.each { |y| y.is_a?(Array) ? walk.(y) : (all[y] += 1 if us_slot?(y)) }
+  end
+  fn.each { |x| walk.(x) if x.is_a?(Array) && x[0] != "slot" }
+  simple = {}
+  all.each { |s, n| simple[s] = true if n == named[s] }
+  simple
+end
+
+def us_new_acc
+  { stores: {}, sets: {}, lets: {}, opaque: false }
+end
+
+def us_scan(x, acc)
+  return unless x.is_a?(Array)
+  case x[0]
+  when "store" then acc[:stores][x[2]] = true if us_slot?(x[2])
+  when "set" then acc[:sets][x[1]] = true
+  when "let" then acc[:lets][x[1]] = x[3]
+  when "label", "goto", "asm-block" then acc[:opaque] = true
+  end
+  x.each { |y| us_scan(y, acc) }
+end
+
+# The (if %r ...) of loop on a slot it may unswitch: [slot, type, the condition registers on it (a Hash)], or nil.
+def us_candidate(loop, simple, made)
+  acc = us_new_acc
+  us_scan(loop, acc)
+  return nil if acc[:opaque]
+  first = nil
+  type = nil
+  find = lambda do |x, top|
+    return unless x.is_a?(Array) && first.nil?
+    if x[0] == "if" && top && x[1].is_a?(String) && !made.key?(x[1]) && !acc[:sets].key?(x[1])
+      v = acc[:lets][x[1]]
+      if v.is_a?(Array) && v[0] == "load" && v.length == 3 && us_slot?(v[2]) && simple.key?(v[2]) &&
+         !acc[:stores].key?(v[2])
+        first = v[2]
+        type = v[1]
+      end
+    end
+    # an if inside a nested loop is that loop's (unswitched first, innermost)
+    x.each { |y| find.(y, top && !(y.is_a?(Array) && y[0] == "loop")) }
+  end
+  loop[1..-1].each { |y| find.(y, true) }
+  return nil if first.nil?
+  # every if of the loop on a register that loads the slot is resolved in the copies, nested loops' too
+  regs = {}
+  acc[:lets].each do |r, v|
+    regs[r] = true if v.is_a?(Array) && v[0] == "load" && v.length == 3 && v[2] == first && !acc[:sets].key?(r)
+  end
+  [first, type, regs]
+end
+
+# x with each (if %r (then A...) (else B...)) on a register of regs replaced by (block A...) (side "then") or (block B...)
+def us_resolve(x, regs, side)
+  return x unless x.is_a?(Array)
+  if x[0] == "if" && regs.key?(x[1])
+    arm = x[2..-1].find { |y| y.is_a?(Array) && y[0] == side }
+    return ["block"] + (arm ? arm[1..-1].map { |y| us_resolve(y, regs, side) } : [])
+  end
+  x.map { |y| us_resolve(y, regs, side) }
+end
+
+def unswitch_function(fn)
+  return [0, fn] unless $device_module
+  simple = us_named_only_slots(fn)
+  return [0, fn] if simple.empty?
+  st = { next: max_id(fn) + 1 }
+  budget = (node_count(fn) * ($unswitch_max_growth - 1)).to_i
+  made = {}
+  count = 0
+  rewrite = lambda do |x|
+    return x unless x.is_a?(Array)
+    y = x.map { |c| rewrite.(c) }   # nested loops first
+    return y unless y[0] == "loop"
+    cand = us_candidate(y, simple, made)
+    return y unless cand
+    slot, type, regs = cand
+    n = node_count(y)
+    return y if n > UNSWITCH_MAX_NODES || n > budget
+    budget -= n
+    on = us_resolve(y, regs, "then")
+    off = us_resolve(copy_form(y), regs, "else")
+    # the registers the loop defines get fresh ids in the second copy; the others keep their names
+    acc = us_new_acc
+    us_scan(off, acc)
+    map = {}
+    atoms_flat(off).each { |a| map[a] = a if a.is_a?(String) && id_number(a) && !acc[:lets].key?(a) }
+    off = subst(off, map, st)
+    made.keys.each { |r| made[map[r]] = true if acc[:lets].key?(r) && map.key?(r) }
+    c = "%#{st[:next]}"
+    st[:next] += 1
+    made[c] = true
+    count += 1
+    ["block", ["let", c, type, ["load", type, slot]], ["if", c, ["then", on], ["else", off]]]
+  end
+  out = fn.map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }
+  [count, out]
+end
+
 def main(argv)
   $sroa_debug = false
   $pass_unroll = true
@@ -3079,6 +3222,7 @@ def main(argv)
   strip_leaf = false
   shrink_eh = false
   hoist = false
+  unswitch = false
   prune = nil
   jobs = default_jobs
   file = nil
@@ -3130,6 +3274,8 @@ def main(argv)
       shrink_eh = true
     elsif a == "--hoist-pure"
       hoist = true
+    elsif a == "--unswitch"
+      unswitch = true
     elsif a.start_with?("--nothrow-extern=")
       $nothrow_extra.concat(a[17..-1].split(","))
     elsif a.start_with?("--jobs=")
@@ -3152,7 +3298,7 @@ def main(argv)
     end
   end
   $sroa_debug = report
-  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist
+  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist || unswitch
     $stderr.write("pathb-ir-opt: no pass selected (--prune-unreachable=S, --strip-eh, --inline, --sroa, --forward)\n")
     return 1
   end
@@ -3176,6 +3322,8 @@ def main(argv)
     forms = prune_pass(forms, prune, report) if prune && inline
     forms = shrink_eh_frames_pass(forms, report) if shrink_eh
     forms = sroa_pass(forms, jobs) if sroa
+    # after the scalar replacement has unrolled the loops it unrolls (a worker's function comes back as its text)
+    forms = unswitch_pass(forms, report) if unswitch
     # a worker's function comes back as its text; a later pass reads forms
     forms = forms.map { |f| f.is_a?(String) ? parse(tokenize(f))[0] : f } if forward
     forms = forward_pass(forms, report) if forward
