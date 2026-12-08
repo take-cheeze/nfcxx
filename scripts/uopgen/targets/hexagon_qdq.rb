@@ -212,5 +212,48 @@ module UopGen
         }
       C
     end
+
+    # ORT's QLinearAdd (MLAS) scalar reference & C kernel (onnx_qdq.py: add_ref / ops_dsp.hmx_qlinear_add).
+    def self.qlinear_add_ref(a, b, ra, rb, fixed)
+      v = f32(f32(rb * f32(b)) + f32(f32(ra * f32(a)) + f32(fixed)))
+      r = v.round(half: :even).to_i
+      r < 0 ? 0 : (r > 255 ? 255 : r)
+    end
+
+    def self.emit_qlinear_add_c(ra:, rb:, fixed:)
+      ra_h = format("%a", f32(ra))
+      rb_h = format("%a", f32(rb))
+      fx_h = format("%a", f32(fixed))
+      <<~C
+        static inline void nfc_qlinear_add(const uint8_t* a, const uint8_t* b, uint8_t* y, int32_t n) {
+          const float ra = (float)#{ra_h};
+          const float rb = (float)#{rb_h};
+          const float fixed = (float)#{fx_h};
+          for (int32_t i = 0; i < n; i++) {
+            float v = (rb * (float)b[i]) + ((ra * (float)a[i]) + fixed);
+            int32_t r = (int32_t)__builtin_nearbyintf(v);
+            y[i] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+          }
+        }
+      C
+    end
+
+    # 32-channel-block ring-padding helper (onnx_qdq.py: canon / into_grid).
+    def self.emit_qdq_ring_pad_c
+      <<~C
+        static inline void nfc_qdq_ring_pad(const uint8_t* src, uint8_t* dst, int32_t cb, int32_t h, int32_t w, int32_t wp, int32_t l_rows, uint8_t zp) {
+          for (int32_t b = 0; b < cb; b++) {
+            uint8_t* out = dst + (size_t)b * (size_t)l_rows * 32u;
+            for (int32_t i = 0; i < l_rows * 32; i++) out[i] = zp;
+            const uint8_t* in = src + (size_t)b * (size_t)h * (size_t)w * 32u;
+            for (int32_t r = 0; r < h; r++) {
+              for (int32_t c = 0; c < w * 32; c++) {
+                out[((r + 1) * wp + 1) * 32 + c] = in[r * w * 32 + c];
+              }
+            }
+          }
+        }
+      C
+    end
   end
 end
