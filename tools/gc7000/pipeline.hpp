@@ -8,5 +8,7 @@
 namespace gc7000 {
 
 bool glsl_to_spirv(const std::string &src, bool frag, std::vector<uint32_t> &words, std::string &err);
+// spirv-opt -O over a module glslang made
+bool optimize_spirv(const std::vector<uint32_t> &in, std::vector<uint32_t> &words, std::string &err);
 
 }  // namespace gc7000

@@ -157,6 +157,12 @@ bool read(const std::vector<uint32_t> &w, Module &m, std::string &err) {
     case OpConstantTrue: case OpConstantFalse:
       m.consts[in.id] = {op == OpConstantTrue ? 1u : 0u}, m.const_type[in.id] = in.type;
       break;
+    case OpUndef:  // any value will do: zeros, as the interpreter gives one inside a function
+      if (in_fn) {
+        if (!m.blocks.empty()) m.blocks.back().body.push_back(in);
+        break;
+      }
+      [[fallthrough]];
     case OpConstantNull:
       m.consts[in.id] = std::vector<uint32_t>(m.scalars(in.type), 0), m.const_type[in.id] = in.type;
       break;
