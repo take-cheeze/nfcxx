@@ -1316,6 +1316,22 @@ static PStr *str_inc(const PStr *s) {
   return p;
 }
 
+static PStr *str_dec(const PStr *s) {
+  PStr *p = new_str(s->s, s->len);
+  int64_t i = p->len - 1;
+  for (; i >= 0; i--) {
+    switch (p->s[i]) {
+      case 'a': p->s[i] = 'z'; continue;
+      case 'A': p->s[i] = 'Z'; continue;
+      case '0': p->s[i] = '9'; continue;
+      default: p->s[i]--; break;
+    }
+    break;
+  }
+  if (i < 0 || (p->len > 1 && p->s[0] == '0')) return new_str(p->s + 1, p->len - 1);
+  return p;
+}
+
 void phprt_incdec(int op, PV *var, PV *dst) {
   var = W(var);
   PV old = *deref(var), nv;
@@ -2126,6 +2142,30 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         break;
       }
       set_long(&r, arr(a)->n);
+      break;
+    }
+    case B_STR_INCREMENT:
+    case B_STR_DECREMENT: {
+      int increment = id == B_STR_INCREMENT;
+      const char *fn = increment ? "str_increment" : "str_decrement";
+      PV arg = *deref(&args[0]);
+      if (!phprt_strict && arg.tag == PHP_NULL) {
+        deprecatedf("%s(): Passing null to parameter #1 ($string) of type string is deprecated", fn);
+        set_pstr(&arg, cstr(""));
+      } else if (arg.tag != PHP_STRING &&
+                 (phprt_strict || arg.tag == PHP_RESOURCE || !coerce_core(&arg, PHPTYPE_STRING, 0))) {
+        fatalf("TypeError", "%s(): Argument #1 ($string) must be of type string, %s given", fn, type_name(&arg));
+      }
+      const PStr *s = str(&arg);
+      if (!s->len) fatalf("ValueError", "%s(): Argument #1 ($string) cannot be empty", fn);
+      for (int64_t i = 0; i < s->len; i++) {
+        unsigned char c = s->s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+          fatalf("ValueError", "%s(): Argument #1 ($string) must be composed only of alphanumeric ASCII characters", fn);
+      }
+      if (!increment && (s->s[0] == '0' || (s->len == 1 && (s->s[0] == 'a' || s->s[0] == 'A'))))
+        fatalf("ValueError", "str_decrement(): Argument #1 ($string) \"%s\" is out of decrement range", s->s);
+      set_pstr(&r, increment ? str_inc(s) : str_dec(s));
       break;
     }
     case B_STR_REPEAT: {

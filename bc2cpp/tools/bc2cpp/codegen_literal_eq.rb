@@ -9,6 +9,10 @@ require_relative 'numeric_flow'
 # only other `==` that can answer true is Float#== (Integer#== of a heap Integer or a bigint never equals a Fixnum),
 # so a Fixnum x is the word test, a Float x the compare with N (bc2cpp_eq_lit_num), and anything else false; when the
 # flow proves x no Float, the word test alone. BC2CPP_LITERAL_EQ_IDENTITY=0 keeps the full compare.
+#
+# LITERAL_EQ_FOLDED_CONST: a right operand every reaching write fills from one constant name that
+# INTEGER_CONSTANT_VALUE_PROOF folds is that Fixnum literal, since GETCONST/GETMCNST then compile to
+# `mrb_fixnum_value(N)` (codegen_insn.rb). BC2CPP_LITERAL_EQ_FOLDED_CONST=0 asks for real literals only.
 class CodeGen
   # The native `==` bodies that answer false for an argument that is not identical and is a Symbol, nil, true, false
   # or a Fixnum the receiver does not equal (src/*.c of the pinned mruby): each tests the argument's type or class
@@ -31,12 +35,17 @@ class CodeGen
     ENV['BC2CPP_LITERAL_EQ_IDENTITY'] != '0'
   end
 
+  def literal_eq_folded_const_on?
+    ENV['BC2CPP_LITERAL_EQ_FOLDED_CONST'] != '0'
+  end
+
   # The C text of the compare at +idx+, or nil to keep compile_cmp's chain.
   def literal_eq_identity(irep, idx, d, s, owner_def, reg_offset)
     return nil unless literal_eq_identity_on? && irep && idx && literal_eq_identity_safe?
 
     left = exact_literal(irep, idx, unshift_proof_reg(d, reg_offset))
-    right = exact_literal(irep, idx, unshift_proof_reg(s, reg_offset))
+    right = exact_literal(irep, idx, unshift_proof_reg(s, reg_offset)) ||
+            literal_eq_folded_const(irep, idx, unshift_proof_reg(s, reg_offset))
     kind = if right && LITERAL_EQ_IMMEDIATE.include?(right.klass)
              right.klass
            elsif left && LITERAL_EQ_IMMEDIATE.include?(left.klass)
@@ -53,6 +62,18 @@ class CodeGen
   end
 
   LITERAL_EQ_IMMEDIATE = %i[Symbol NilClass TrueClass FalseClass].freeze
+
+  FoldedConst = Struct.new(:klass, :value)
+
+  # LITERAL_EQ_FOLDED_CONST: the Integer literal +reg+ holds at +idx+ through a folded constant read, or nil.
+  # The table is keyed by bare name, as GETCONST/GETMCNST look it up.
+  def literal_eq_folded_const(irep, idx, reg)
+    return nil unless literal_eq_folded_const_on? && reg
+
+    name = irep.agreed_constant_name(idx, reg)
+    value = name && self.class.integer_constant_values&.[](name.split('::').last)
+    FoldedConst.new(:Integer, value) if value.is_a?(Integer)
+  end
 
   # A Fixnum on every target: 31-bit word boxing.
   def literal_eq_fixnum?(value)

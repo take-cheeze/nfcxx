@@ -1,0 +1,1 @@
+- bc2cpp: `x == CONST` where `CONST` is an Integer constant bc2cpp folds (INTEGER_CONSTANT_VALUE_PROOF) takes the same one-word literal compare as `x == 3` (LITERAL_EQ_FOLDED_CONST; `BC2CPP_LITERAL_EQ_FOLDED_CONST=0` keeps the full compare).

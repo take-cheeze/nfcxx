@@ -169,9 +169,57 @@ module MrbcRb
     if result.value.statements.body.empty?
       compiler.compile_empty(empty_program_line(source, result))
     else
-      compiler.compile(it_param(result.value, source))
+      compiler.compile(language_additions(result.value, source))
     end
     compiler.result
+  end
+
+  # The opt-in language additions the fork's parser lacks, applied to the Prism tree before it is compiled: it_param and
+  # embedded_vars below. With neither option the tree is the one the byte-for-byte checks against the fork's mrbc compile.
+  # mruby 4.1 (Prism as its parser) has both, and so does CRuby: `mrbc_rb --mruby41` turns both on.
+  def self.language_additions(node, source) = embedded_vars(it_param(node, source), source)
+
+  # The rewrite of +node+'s tree by +fn+: +fn+ returns a replacement for a node, or nil to keep walking into its children.
+  # Unchanged subtrees are the same objects.
+  def self.rewrite_tree(node, &fn)
+    return node unless node.is_a?(Prism::Node)
+
+    replaced = fn.call(node)
+    return replaced if replaced
+
+    changes = {}
+    node.deconstruct_keys(nil).each do |key, v|
+      case v
+      when Prism::Node
+        nv = rewrite_tree(v, &fn)
+        changes[key] = nv unless nv.equal?(v)
+      when Array
+        nv = v.map { |e| rewrite_tree(e, &fn) }
+        changes[key] = nv unless nv.zip(v).all? { |a, b| a.equal?(b) }
+      end
+    end
+    changes.empty? ? node : node.copy(**changes)
+  end
+
+  # mruby 4.1's (and CRuby's) brace-less interpolation, opt in: with_options(embedded_vars: true) (`mrbc_rb --mruby41`).
+  # `#@ivar`, `#@@cvar` and `#$gvar` (and `#$1`, `#$~`, ...) in a string, symbol, backtick, regexp, %W/%I word or heredoc
+  # interpolate the variable. The fork's lexer has no such form: there `#@a` is the three characters (the default here,
+  # which the byte checks verify). mruby 4.1.0's mrbc compiles each of them exactly as the `#{...}` form of the same
+  # variable (checked in every one of those literals), so with the option an EmbeddedVariableNode becomes the
+  # EmbeddedStatementsNode of `#{var}`: the `#` as its opening and an empty closing at the variable's end.
+  def self.embedded_vars(node, source)
+    return node unless options[:embedded_vars] && source.b.match?(/#[@$]/n)
+
+    rewrite_tree(node) do |n|
+      next unless n.is_a?(Prism::EmbeddedVariableNode)
+
+      loc = n.location
+      src = loc.send(:source)
+      var = n.variable
+      stmts = Prism::StatementsNode.new(src, -1, var.location, 0, [var])
+      Prism::EmbeddedStatementsNode.new(src, -1, loc, 0, Prism::Location.new(src, loc.start_offset, 1), stmts,
+                                        Prism::Location.new(src, loc.end_offset, 0))
+    end
   end
 
   # CRuby 3.4's implicit block parameter, opt in: with_options(it_param: true) (`mrbc_rb --it-param`). The fork's parser
@@ -192,29 +240,17 @@ module MrbcRb
   end
 
   def self.it_param_rewrite(node)
-    case node
-    when Prism::ItLocalVariableReadNode
-      return Prism::LocalVariableReadNode.new(node.send(:source), -1, node.location, 0, :_1, 0)
-    when Prism::BlockNode, Prism::LambdaNode
-      if (params = node.parameters).is_a?(Prism::ItParametersNode)
-        numbered = Prism::NumberedParametersNode.new(params.send(:source), -1, params.location, 0, 1)
-        return node.copy(parameters: numbered, locals: [*node.locals, :_1], body: it_param_rewrite(node.body)) # Prism lists _1 last
+    rewrite_tree(node) do |n|
+      case n
+      when Prism::ItLocalVariableReadNode
+        Prism::LocalVariableReadNode.new(n.send(:source), -1, n.location, 0, :_1, 0)
+      when Prism::BlockNode, Prism::LambdaNode
+        if (params = n.parameters).is_a?(Prism::ItParametersNode)
+          numbered = Prism::NumberedParametersNode.new(params.send(:source), -1, params.location, 0, 1)
+          n.copy(parameters: numbered, locals: [*n.locals, :_1], body: it_param_rewrite(n.body)) # Prism lists _1 last
+        end
       end
     end
-    return node unless node.is_a?(Prism::Node)
-
-    changes = {}
-    node.deconstruct_keys(nil).each do |key, v|
-      case v
-      when Prism::Node
-        nv = it_param_rewrite(v)
-        changes[key] = nv unless nv.equal?(v)
-      when Array
-        nv = v.map { |e| it_param_rewrite(e) }
-        changes[key] = nv unless nv.zip(v).all? { |a, b| a.equal?(b) }
-      end
-    end
-    changes.empty? ? node : node.copy(**changes)
   end
 
   # Source forms the fork reads differently from Prism, rewritten (without moving a line) to the form Prism reads as the fork
@@ -365,7 +401,7 @@ module MrbcRb
         raise Error, "parse error: #{result.errors.map(&:message).join('; ')}"
       end
 
-      stmts = it_param(result.value, source).statements.body
+      stmts = language_additions(result.value, source).statements.body
       locals |= result.value.locals
       unless token_seen
         frozen = frozen_magic_comment?(source, frozen)

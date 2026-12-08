@@ -2030,7 +2030,7 @@ BC2CPP_MAIN = lambda do
   CPP
   print CmpNumOutline::RUNTIME if CmpNumOutline.on?
   print IntBoxOutline::RUNTIME if IntBoxOutline.upvar_on? || IntBoxOutline.size_on? || IntBoxOutline.pair_on?
-  print IntBoxOutline::AS_INT if IntBoxOutline.pair_on?
+  print IntBoxOutline.as_int_runtime if IntBoxOutline.pair_on?
   # GC_KEEP_OVERWRITTEN: the same hole from the other side. A compiled register that read a slot (an ivar, a global,
   # an element) still holds the value after the slot is overwritten or emptied, and by then that register is the only
   # thing referencing it: `r = @a; @a = []; r` (Interpreter#take_move_route_requests) returns an Array nothing else

@@ -66,4 +66,17 @@ check(gh.include?("static const unsigned G_BYTES[G_NBUF] = {1152, 640, 2176, 115
 check(gh.include?("static const int G_OFF[G_NBUF] = {-1, 0, -1, -1};"), "G_OFF")
 check(gh.include?("k0(B[0], B[1], B[2]); G_PROF(1);"), "g_run call 1")
 
+sim = Q.emit_sim_main(input_bytes: 150_528, output_bytes: 4000)
+check(sim.include?("#define INPUT_BYTES 150528") && sim.include?("#define OUTPUT_BYTES 4000"), "sim_main sizes")
+check(sim.include?("__hmx_vtcm") && sim.include?("1u << 26") && sim.include?("hexagon_sim_read_pcycles"), "sim_main VTCM/SSR/pcycles")
+
+# 5. qfloat prelude & HMX QDQ requantization (hmxsim_rq.py)
+check(Q::QFLOAT_EXP2_POLY.size == 6 && Q::QFLOAT_PRELUDE.include?("V6_vadd_qf32_128B"), "qfloat prelude")
+# Exact .5 tie: acc=128, bias=0, m=2^-8 => v=0.5 -> rne(0.5)=0 + 131 = 131; acc=384 => v=1.5 -> rne(1.5)=2 + 131 = 133
+check(Q.qdq_requant_ref(128, 0, 2.0**-8, 131, 0) == 131, "qdq_requant_ref tie to even 0.5 -> 0")
+check(Q.qdq_requant_ref(384, 0, 2.0**-8, 131, 0) == 133, "qdq_requant_ref tie to even 1.5 -> 2")
+check(Q.qdq_requant_ref(-100_000, 0, 0.01, 131, 131) == 131, "qdq_requant_ref relu clamp")
+rq_c = Q.emit_qdq_requant_c(zy: 131, lo: 131)
+check(rq_c.include?("nfc_qdq_requant") && rq_c.include?("__builtin_nearbyintf"), "emit_qdq_requant_c")
+
 puts "#{$checks} checks passed"
