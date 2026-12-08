@@ -4151,6 +4151,13 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
   *dst = out;
 }
 
+void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n) {
+  long i;
+  mrbbc_ary_new(tmp, n);
+  for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &src[i]);
+  *dst = *tmp;
+}
+
 void mrbbc_ary_push(MV *ary, const MV *v) {
   MAry *a;
   MV item = *v;
@@ -4612,6 +4619,13 @@ void mrbbc_hash_new(MV *dst, long cap) {
   gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
   set_obj(&v, MRBBC_HASH, h);
   *dst = v;
+}
+
+void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
+  long i;
+  mrbbc_hash_new(tmp, n);
+  for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &pairs[2 * i], &pairs[2 * i + 1]);
+  *dst = *tmp;
 }
 
 static void hash_grow(MHash *h) {
@@ -5865,6 +5879,8 @@ static int builtin_op(const MV *a, int op) {
   }
 }
 
+void mrbbc_binop_at(int op, MV *a) { mrbbc_binop(op, a, a, a + 1); }
+
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
     int_shift(dst, a, b, 0);
@@ -6734,6 +6750,8 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
+void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
+
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);

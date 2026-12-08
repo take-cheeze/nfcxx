@@ -352,6 +352,13 @@ struct Ctx {
     }
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
+  // i when name is reg(i), else -1
+  int reg_index(const std::string &name) const {
+    for (unsigned i = 0; i < nregs; ++i) {
+      if (name == reg(i)) return static_cast<int>(i);
+    }
+    return -1;
+  }
 };
 
 // The value layout (LowerOptions::value_bytes, the runtime's MRBBC_VALUE; see mrbrt.h). 16: the tag byte at offset 0 and
@@ -506,6 +513,12 @@ void store_int_const(Ctx &c, const std::string &dst, long long v) {
 
 // The slow path: the runtime does the whole operation.
 void call_binop(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
+  // R[a] = R[a] OP R[a+1], the form of the VM's operators: one register (mrbbc_binop_at)
+  const int ri = c.reg_index(lhs);
+  if (ri >= 0 && dst == lhs && c.reg_index(rhs) == ri + 1) {
+    c.line("(eval (call void &\"mrbbc_binop_at\" (const int " + num(op) + ") " + lhs + "))");
+    return;
+  }
   c.line("(eval (call void &\"mrbbc_binop\" (const int " + num(op) + ") " + dst + " " + lhs + " " + rhs + "))");
 }
 
@@ -1268,11 +1281,9 @@ bool object_method(const std::string &name) {
 void lower_array(Ctx &c, unsigned dst, unsigned src, unsigned n) {
   const std::string tmp = "tmp" + std::to_string(c.pc);
   c.add_slot(tmp, kV());
-  c.line("(eval (call void &\"mrbbc_ary_new\" $\"" + tmp + "\" (const long " + num(n) + ")))");
-  for (unsigned i = 0; i < n; ++i) {
-    c.line("(eval (call void &\"mrbbc_ary_push\" $\"" + tmp + "\" " + c.reg(src + i) + "))");
-  }
-  c.line("(copy " + vsize() + " " + c.reg(dst) + " $\"" + tmp + "\")");
+  if (n != 0) c.reg(src + n - 1);  // (checks the last register is in the frame)
+  c.line("(eval (call void &\"mrbbc_ary_lit\" " + c.reg(dst) + " $\"" + tmp + "\" " + c.reg(src) + " (const long " + num(n) +
+         ")))");
 }
 
 // The number of a method body or a block body (the TDEF or BLOCK that names it has been collected).
@@ -5863,7 +5874,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       case mrb::OP_GETIDX:
         // R[a] = R[a][R[a+1]]
-        c.line("(eval (call void &\"mrbbc_getidx\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+        c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
         break;
       case mrb::OP_GETIDX0:
         // R[a] = R[b][0]; the scratch register a+1 of the VM's fallback is not needed by the runtime
@@ -6023,12 +6034,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = a new hash of the b pairs R[a], R[a+1], ... (key, value); built in a slot first, as R[a] is the first key
         const std::string h = "hash" + std::to_string(in.pc);
         c.add_slot(h, kV());
-        c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(x[1]) + ")))");
-        for (unsigned i = 0; i < x[1]; ++i) {
-          c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(x[0] + 2 * i) + " " + c.reg(x[0] + 2 * i + 1) +
-                 "))");
-        }
-        c.line("(copy " + vsize() + " " + c.reg(x[0]) + " $\"" + h + "\")");
+        if (x[1] != 0) c.reg(x[0] + 2 * x[1] - 1);  // (checks the last register is in the frame)
+        c.line("(eval (call void &\"mrbbc_hash_lit\" " + c.reg(x[0]) + " $\"" + h + "\" " + c.reg(x[0]) + " (const long " +
+               num(x[1]) + ")))");
         break;
       }
       case mrb::OP_HASHADD:
