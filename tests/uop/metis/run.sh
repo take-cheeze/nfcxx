@@ -2,3 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 ruby tests/uop/metis/test_metis.rb
+if python3 -c "import onnx, onnxsim" >/dev/null 2>&1; then
+  python3 tests/uop/metis/test_onnx_legalize.py
+else
+  echo "SKIP: test_onnx_legalize.py (onnx/onnxsim not installed)"
+fi

@@ -154,5 +154,66 @@ module UopGen
         violations: violations
       }
     end
+
+    # Computes ONNX explicit [begin_pads, end_pads] from auto_pad ("VALID", "SAME_UPPER", "SAME_LOWER").
+    def self.same_pads(auto_pad, spatial_in, kernel, strides = nil, dilations = nil)
+      nd = kernel.size
+      strides ||= Array.new(nd, 1)
+      dilations ||= Array.new(nd, 1)
+      return [Array.new(nd, 0), Array.new(nd, 0)] if auto_pad == "VALID"
+      raise ArgumentError, "unsupported auto_pad #{auto_pad.inspect}" unless %w[SAME_UPPER SAME_LOWER].include?(auto_pad)
+
+      b_pads = Array.new(nd, 0)
+      e_pads = Array.new(nd, 0)
+      nd.times do |i|
+        out = (spatial_in[i] + strides[i] - 1) / strides[i]
+        needed = [0, (out - 1) * strides[i] + ((kernel[i] - 1) * dilations[i] + 1) - spatial_in[i]].max
+        if auto_pad == "SAME_UPPER"
+          b_pads[i] = needed / 2
+          e_pads[i] = needed - b_pads[i]
+        else
+          e_pads[i] = needed / 2
+          b_pads[i] = needed - e_pads[i]
+        end
+      end
+      [b_pads, e_pads]
+    end
+
+    # Legalizes ONNX op attributes for Metis/Voyager constraints:
+    # - Conv / AveragePool / MaxPool: auto_pad -> "NOTSET" + explicit pads
+    # - Gemm: transA=1 -> transA=0 + insert_transpose_a: [1, 0]
+    # - MaxPool: storage_order=1 -> 0 when Indices output is unused
+    # Returns { attrs: Hash, insert_transpose_a: Array<Integer> | nil, changed: Boolean }.
+    def self.legalize_op_attrs(op_type, attrs, input_shape: nil, kernel_shape: nil, outputs: ["Y"])
+      out_attrs = attrs.dup
+      insert_transpose_a = nil
+      changed = false
+
+      case op_type
+      when "Conv", "AveragePool", "MaxPool"
+        auto_pad = out_attrs["auto_pad"] || "NOTSET"
+        if auto_pad != "NOTSET"
+          k = out_attrs["kernel_shape"] || kernel_shape
+          if k && input_shape && input_shape.size == k.size + 2
+            b_pads, e_pads = same_pads(auto_pad, input_shape[2..], k, out_attrs["strides"], out_attrs["dilations"])
+            out_attrs["auto_pad"] = "NOTSET"
+            out_attrs["pads"] = b_pads + e_pads
+            changed = true
+          end
+        end
+        if op_type == "MaxPool" && (out_attrs["storage_order"] || 0) != 0 && !(outputs.size > 1 && outputs[1] && !outputs[1].empty?)
+          out_attrs["storage_order"] = 0
+          changed = true
+        end
+      when "Gemm"
+        if (out_attrs["transA"] || 0) != 0
+          out_attrs["transA"] = 0
+          insert_transpose_a = [1, 0]
+          changed = true
+        end
+      end
+
+      { attrs: out_attrs, insert_transpose_a: insert_transpose_a, changed: changed }
+    end
   end
 end
