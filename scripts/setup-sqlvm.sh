@@ -18,7 +18,7 @@ gen=$root/build/sqlvm/src/sqlite3_sqlvm.c
 
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 if [ ! -f "$src" ] || [ "$(sha256_of "$src")" != "$c_sha256" ]; then
-  NFCXX_BACKEND=$backend "$root/scripts/setup-sqlite.sh"   # downloads and checks the amalgamation (and builds the plain library)
+  "$root/scripts/setup-sqlite.sh" --src-only   # downloads and checks the amalgamation
 fi
 
 mkdir -p "$(dirname "$gen")"
