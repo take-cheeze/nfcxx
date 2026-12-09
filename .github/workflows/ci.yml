@@ -151,7 +151,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-tool/bin/mruby
-          key: mruby-tool-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}-${{ steps.key.outputs.host }}
+          key: mruby-tool-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}-${{ steps.key.outputs.host }}
 
       # The nfcpoly interpreters (scripts/setup-poly.sh, setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
       # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
@@ -164,7 +164,7 @@ jobs:
             build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -172,7 +172,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-go
-          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'scripts/setup-poly-go.rb', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
@@ -222,14 +222,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Restore AngelScript
         if: matrix.angelscript
@@ -560,7 +560,7 @@ jobs:
             - "tools/world/**"
             - "worlds/discourse/**"
             - "scripts/tool-ensure.rb"
-            - "scripts/setup-mruby.sh"
+            - "scripts/setup-mruby.*"
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
             - "3rd/mruby-onig-regexp"
@@ -658,7 +658,7 @@ jobs:
             - "scripts/nfcxx-link.rb"
             - "scripts/nfcxx-link-core.rb"
             - "scripts/nfcxx-link-main.rb"
-            - "scripts/setup-libclang-edg.sh"
+            - "scripts/setup-libclang-edg.*"
             # a glob, as the bash name was: this build step is not a bc2cpp world script
             - "scripts/build-libclang-edg.*"
             - "scripts/setup-edg.sh"
@@ -735,7 +735,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
 
       - name: Build the mruby interpreter (runs scripts/pathb-qbe-emit.rb)
         if: steps.mruby.outputs.cache-hit != 'true'
@@ -822,7 +822,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
           fail-on-cache-miss: true
 
       - name: Restore Playwright Chromium cache
@@ -1029,7 +1029,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
 
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'
@@ -1479,7 +1479,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Build the AST front end
         if: steps.libclang-edg.outputs.cache-hit != 'true'
