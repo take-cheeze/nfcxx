@@ -1,0 +1,1 @@
+bc2cpp: SHARED_ENTRY's all-`o` shared entries read their arguments through ENTRY_GLUE's `bc2cpp_args_o`, as the wrappers they replace do, instead of their own `mrb_get_args` (`entry_header_check` failed with both on).
