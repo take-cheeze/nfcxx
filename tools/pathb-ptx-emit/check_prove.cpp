@@ -448,7 +448,9 @@ class Prover {
       return top();
     }
     if (base == "div" && p.size() == 2 && known(2) && a[1].lo > 0) return fit(a[0].lo / a[1].hi, a[0].hi / a[1].lo, bits);
-    if ((base == "min" || base == "max") && p.size() == 2 && known(2))
+    // only over non-negative operands: an immediate such as -1 is 0xffffffff to min.u32/max.u32, so a signed hull of it
+    // would be wrong there (the registers' intervals are never negative; immediates can be)
+    if ((base == "min" || base == "max") && p.size() == 2 && known(2) && a[0].lo >= 0 && a[1].lo >= 0)
       return base == "min" ? fit(std::min(a[0].lo, a[1].lo), std::min(a[0].hi, a[1].hi), bits)
                            : fit(std::max(a[0].lo, a[1].lo), std::max(a[0].hi, a[1].hi), bits);
     if (base == "selp" && p.size() == 2 && a.size() == 3) {
