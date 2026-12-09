@@ -4712,6 +4712,13 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
  * needs one argument and two parameters), no keywords */
 long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   unsigned long us = (unsigned long)shape;
+  /* the common case first, before the shape's fields are decoded: only required parameters (no optional, post, rest or
+   * keyword field, bits 6..19), as many as the call gave (the block a loop of iter_inline calls, a method's plain call) */
+  if (((us >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(us & 0x3fUL)) {
+    long k;
+    for (k = 0; k < argc; k++) r1[k] = argv[1 + k];
+    return 0;
+  }
   long m1 = (long)(us & 0x3fUL);
   long o = (long)((us >> 6) & 0x3fUL);
   long m2 = (long)((us >> 12) & 0x3fUL);
@@ -13210,6 +13217,73 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   }
   *dst = roots[0];
   mrbbc_gc_leave(&frame);
+}
+
+/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
+ * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
+ * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an
+ * Integer), st[3] and st[4] the block's argv (self, then the item), st[5] the block's value, st[6] map's result.
+ * mrbbc_it_begin answers 0, and changes nothing, when the receiver is not the builtin's (another class, an Array of an
+ * Enumerator's several values, a limit that is not an Integer): the caller then makes the closure and calls the builtin, as
+ * before. The steps are those of mrbbc_iter, mrbbc_int_times and mrbbc_int_step: an Array's length is read at each step,
+ * times and upto read their bounds once. */
+int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind) {
+  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) {
+    if (tag_of(recv) != MRBBC_ARY || HDR(ptr_of(recv))->multi) return 0;
+  } else if (tag_of(recv) != MRBBC_INT) {
+    return 0;
+  } else if ((kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO) && tag_of(limit) != MRBBC_INT) {
+    return 0;
+  }
+  st[0] = *recv;
+  st[1] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *limit : nil_value();
+  st[2] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *recv : int_value(0);
+  st[3] = *self;
+  st[4] = st[5] = st[6] = nil_value();
+  if (kind == MRBBC_IT_MAP) st[6] = new_ary_value(ary_of(&st[0])->len);
+  return 1;
+}
+
+/* The next item into st[4]: 0 when the loop is done. mrbbc_it_ary steps each and map (the index is below the Array's length,
+ * a small Integer), mrbbc_it_next the Integer loops. */
+int mrbbc_it_ary(MV *st) {
+  const MAry *a = ary_of(&st[0]);
+  long i = (long)int_of(&st[2]);
+  if (i >= a->len) return 0;
+  st[4] = a->items[i];
+  st[2] = int_value(i + 1);
+  return 1;
+}
+
+int mrbbc_it_next(MV *st, int kind) {
+  int64_t i = int_of(&st[2]);
+  switch (kind) {
+    case MRBBC_IT_EACH:
+    case MRBBC_IT_MAP:
+      return mrbbc_it_ary(st);
+    case MRBBC_IT_TIMES:
+      if (i >= int_of(&st[0])) return 0;
+      break;
+    case MRBBC_IT_UPTO:
+      if (i > int_of(&st[1])) return 0;
+      break;
+    default:
+      if (i < int_of(&st[1])) return 0;
+      break;
+  }
+  st[4] = st[2];
+  st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
+  return 1;
+}
+
+/* map's step: the block's value joins the result. */
+void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[6], &st[5]); }
+
+/* The loop's value into dst (the receiver, map's result), and the slot let go. */
+void mrbbc_it_end(MV *dst, MV *st, int kind) {
+  long k;
+  *dst = kind == MRBBC_IT_MAP ? st[6] : st[0];
+  for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
 }
 
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */

@@ -203,8 +203,12 @@ In order of the expected gain on the programs above:
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
    use is a blockless builtin (`min`, `max`, `sum`, `first`, `last`, `size`, `length`, `empty?`) or an index; and a
    method that always returns a literal of n values hands them to a caller that destructures them without an array.
-   Not done: arrays passed to a method that only indexes them (`dist([i, 1], [2, i])`; designed there), objects and
-   blocks that do not escape, pooled lambdas, `*args`.
+   **Done** for blocks that only a builtin iterator yields (see "Blocks that do not escape" in `mrbbc-pathb.md`): a
+   literal block of `each`, `map`, `times`, `upto` or `downto` runs in a loop in its maker with a direct call of the
+   block's function, with no closure, and the maker's frame stays on the stack when every closure it makes is such a block
+   (the blocks benchmark: 466 M to 198 M instructions).
+   Not done: arrays passed to a method that only indexes them (`dist([i, 1], [2, i])`; designed there), objects that do
+   not escape, blocks given to a program method that only yields them, blocks made by blocks, pooled lambdas, `*args`.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
