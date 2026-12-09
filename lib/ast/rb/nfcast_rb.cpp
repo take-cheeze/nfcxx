@@ -653,6 +653,16 @@ struct If final : Stmt {
   Block then_b, else_b;
   int exec(Frame& f) override { return c->eval(f) ? then_b.exec(f) : else_b.exec(f); }
 };
+struct GotoIfNot final : Stmt {  // a flattened if's test: on to its then part, or to its else part's label
+  std::unique_ptr<Expr> c;
+  int label;
+  GotoIfNot(std::unique_ptr<Expr> e, int l) : c(std::move(e)), label(l) {}
+  int exec(Frame& f) override {
+    if (c->eval(f)) return ON;
+    f.target = label;
+    return GOTO;
+  }
+};
 struct Goto final : Stmt {
   int label;
   explicit Goto(int l) : label(l) {}
@@ -697,6 +707,7 @@ struct Builder {
   std::unordered_map<std::string, int> defs;
   std::unordered_map<std::string, std::size_t> slot_reg;
   std::vector<Rep> reg_rep;  // the type of each register (its let), for the operations on it
+  unsigned flat_ifs = 0;     // the ifs laid out flat (flat_if), for their labels' names
   explicit Builder(Module& mod) : m(mod) {}
 
   [[noreturn]] void fail(const std::string& what) { throw ParseError{fn ? fn->name + ": " + what : what}; }
@@ -975,8 +986,43 @@ struct Builder {
         fn->label_pos[static_cast<std::size_t>(label(x.kids[1].text))] = out.size();
         continue;
       }
+      if (top && h == "if" && has_label(x)) {
+        flat_if(x, out);
+        continue;
+      }
       if (auto st = stmt(x)) out.push_back(std::move(st));
     }
+  }
+
+  static bool has_label(const Sx& x) {
+    if (x.kind != Sx::List) return false;
+    if (x.head() == "label") return true;
+    for (const Sx& k : x.kids)
+      if (has_label(k)) return true;
+    return false;
+  }
+
+  // An if with a label inside (a goto from elsewhere may land there, as the done label of an operator lowered in a branch
+  // of a dispatch does) is laid out at the top level, where labels are: the test jumps to the else part when false, and
+  // the then part jumps past it. Its parts' own ifs with labels are laid out the same way.
+  void flat_if(const Sx& x, std::vector<std::unique_ptr<Stmt>>& out) {
+    if (x.kids.size() < 3) fail("malformed if");
+    const std::string n = std::to_string(flat_ifs++);
+    const int l_else = label("\x01else" + n), l_end = label("\x01end" + n);
+    const Sx* then_p = nullptr;
+    const Sx* else_p = nullptr;
+    for (std::size_t i = 2; i < x.kids.size(); ++i) {
+      const Sx& part = x.kids[i];
+      if (part.head() == "then") then_p = &part;
+      else if (part.head() == "else") else_p = &part;
+      else fail("unexpected part of an if: " + part.head());
+    }
+    out.push_back(std::make_unique<GotoIfNot>(expr(x.kids[1]), l_else));
+    if (then_p) stmts(then_p->kids, 1, out, true);
+    out.push_back(std::make_unique<Goto>(l_end));
+    fn->label_pos[static_cast<std::size_t>(l_else)] = out.size();
+    if (else_p) stmts(else_p->kids, 1, out, true);
+    fn->label_pos[static_cast<std::size_t>(l_end)] = out.size();
   }
 
   int label(const std::string& name) {

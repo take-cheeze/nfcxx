@@ -28,6 +28,8 @@ every item is placed. The interpreter (`nfcast_rb.cpp`):
   bits, normalized by its type (`bool` 0 or 1, `int` sign-extended, a `double` as its bits);
 - runs C's signed `cadd` `csub` `cmul` `cdiv` `crem` with a defined result where C's has none (the lowering never lets
   that happen): the wrapped one, and 0 for a division by zero;
+- lays out at the top level an `if` that has a label inside it (the lowering's done label of an operator lowered in a
+  branch of a dispatch): its test jumps to the else part, and the then part jumps past it. Other ifs stay nested;
 - passes a call's `double` arguments in the floating-point registers and the others in the integer ones
   (`call_native_mixed`), as the C ABI does when each fits in a register. A call that would need the stack for them, or
   that returns a `double`, is refused when the tree is built;
