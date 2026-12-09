@@ -567,6 +567,11 @@ jobs:
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-c-emit.rb"
             - "scripts/mrb.rb"
+            - "lib/ast/rb/**"
+            - "tests/nfcast-rb/**"
+            - "scripts/nfcast-rb-build.rb"
+            - "bc2cpp/tools/script_world/mrbbc_build.rb"
+            - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
             - "scripts/world-overlay.sh"
             - "scripts/world-discover.rb"
             - "scripts/discourse-discover.sh"
@@ -631,6 +636,9 @@ jobs:
             - "scripts/mrb.rb"
             - "tests/mrbbc-run/**"
             - "scripts/mrbbc-run*"
+            # mrbbc-run runs a script in nfcast-rb while its native build goes on (tests/mrbbc-run builds the host)
+            - "lib/ast/rb/**"
+            - "scripts/nfcast-rb-build*"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -995,13 +1003,19 @@ jobs:
               bundle exec tests/mrbbc/lower/run.sh
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
+              # the tier's host links the libuv runtime (the lowering suite's host does not)
+              sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+              bundle exec tests/nfcast-rb/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+              MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
           # parts"); the other legs with the one object
           - name: runtime and lowering (value 4, separate gem parts)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |
@@ -1162,6 +1176,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_lookup.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_segmenter.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_services.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb

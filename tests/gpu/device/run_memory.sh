@@ -49,6 +49,14 @@ if [ "$traps" = 1 ] && [ "$after_ld" = yes ] && [ "$(grep -c 'or.pred' "$out/mer
 else
   echo "merged checks: FAIL (traps $traps, after the loads $after_ld)"; fail=1
 fi
+# 1c. a run tests each value once: checks_dedupe.ir checks p before each of its three loads (three copies of one
+# register in the PTX), then out; the trap's condition ORs the two distinct tests.
+if "$root/build/pathb-ptx-emit" --emit checks_dedupe.ir > "$out/dedupe.ptx" \
+   && [ "$(grep -c 'trap;' "$out/dedupe.ptx")" = 1 ] && [ "$(grep -c 'or.pred' "$out/dedupe.ptx")" = 1 ]; then
+  echo "merged checks, repeated tests: ok"
+else
+  echo "merged checks, repeated tests: FAIL"; fail=1
+fi
 
 # 2. shared memory: the .shared declaration and the barrier are in the PTX; the reversal gives 0 mismatches.
 lower shared.cpp "$out/shared"

@@ -1,0 +1,74 @@
+# frozen_string_literal: true
+# Build nfcast-rb's host executable (lib/ast/rb; docs/notes/nfcast-rb.md): the IR interpreter linked with mrbbc's runtime,
+# the same runtime objects a compiled program links (MrbbcRuntimeCache), exported (-rdynamic) so the interpreter finds the
+# runtime's functions by name.
+#   ruby scripts/nfcast-rb-build.rb [OUTPUT]     default build/nfcast-rb/nfcast-rb
+# NFCAST_RB_UNHOSTED=1 builds it with the runtime without libuv (no host I/O, as tests/mrbbc/lower/run.sh builds programs).
+# The build writes OUTPUT.stamp beside it (scripts/nfcxx-mrbbc.rb's stamp: the files the build read and a digest of their
+# contents and of the build's settings); scripts/mrbbc-run.rb runs the default host only when NfcastRbBuild.up_to_date?.
+require 'fileutils'
+require 'shellwords'
+require_relative '../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'nfcxx-mrbbc'
+
+module NfcastRbBuild
+  module_function
+
+  ROOT = ScriptWorldMrbbcBuild::ROOT
+  DEFAULT = File.join(ROOT, 'build/nfcast-rb/nfcast-rb')
+
+  def hosted? = ENV['NFCAST_RB_UNHOSTED'] != '1'
+  def cc = ENV.fetch('CC', 'cc')
+  def cxx = ENV.fetch('CXX', 'c++')
+
+  def tool_version(tool)
+    IO.popen([tool, '--version'], err: File::NULL, &:gets).to_s.chomp
+  rescue SystemCallError
+    ''
+  end
+
+  # what the build depends on besides its input files
+  def settings
+    ["nfcast-rb host 1", "hosted #{hosted?}", "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}",
+     "cc-version #{tool_version(cc)}", "cxx #{cxx}", "cxx-version #{tool_version(cxx)}",
+     "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "cxxflags #{ENV.fetch('NFCAST_RB_CXXFLAGS', '')}",
+     "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}", "root #{ROOT}"]
+  end
+
+  # OUT is built, and its stamp's digest is that of the current settings and inputs (it refreshes OUT's time when only the
+  # inputs' times moved)
+  def up_to_date?(out = DEFAULT) = NfcxxMrbbc.up_to_date!(out, settings)
+
+  def build(out = DEFAULT)
+    out = File.expand_path(out)
+    cap = ScriptWorldMrbbcBuild.method(:capture)
+    uv = hosted? ? Shellwords.split(cap.call('pkg-config', '--cflags', '--libs', 'libuv')) : []
+    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
+    value = ENV.fetch('MRBBC_VALUE', '8')
+    abort 'nfcast-rb: MRBBC_VALUE must be 8' unless value == '8'
+    cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", *(hosted? ? ['-DMRBBC_LIBUV=1'] : []),
+              *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
+    objects = MrbbcRuntimeCache.runtime_objects(cc, cflags)
+    objects << MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags) if hosted?
+    src = File.join(ROOT, 'lib/ast/rb')
+    FileUtils.mkdir_p(File.dirname(out))
+    sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp')]
+    # the repository's tools (pathb-qbe-emit, QBE) are the compiled tier's defaults
+    cap.call(cxx, '-std=c++17', '-O2', *Shellwords.split(ENV.fetch('NFCAST_RB_CXXFLAGS', '')),
+             '-foptimize-sibling-calls', # the interpreter's statements tail-call each other (nfcast_rb.cpp, Stmt)
+             "-I#{src}",
+             %(-DNFCAST_RB_ROOT="#{ROOT}"), *sources, *objects, onig_lib, *uv, '-lm', '-ldl', '-rdynamic',
+             '-o', "#{out}.tmp")
+    File.rename("#{out}.tmp", out)
+    runtime = File.join(ROOT, 'tests/mrbbc/runtime')
+    c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, *(hosted? ? ['mrbrt_uv.c'] : [])]
+              .map { |c| File.join(runtime, c) }
+    inputs = [*sources, *Dir[File.join(src, '*.hpp')], *ScriptWorldMrbbcBuild.c_dependencies(cc, cflags, c_files), onig_lib,
+              __FILE__, File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_build.rb'),
+              File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb')]
+    NfcxxMrbbc.write_stamp(out, settings, inputs.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq)
+    out
+  end
+end
+
+puts NfcastRbBuild.build(ARGV[0] || NfcastRbBuild::DEFAULT) if $PROGRAM_NAME == __FILE__

@@ -41,6 +41,8 @@
 #   file.ml:       OCaml source: ocamlc 4.14 compiles it to bytecode, the OCaml front end (tools/ocamlbc) lowers all of it to
 #                  Path B; [-o out] [--emit-ir] [--keep-intermediates]. Several .ml are one program, in link order; no other
 #                  input. scripts/nfcxx-ocaml.rb, docs/notes/ocaml-pathb.md.
+#   file.hs, .lhs: Haskell Main module, experimental: MicroHs (scripts/setup-microhs.sh) translates the program to C first, and a
+#                  link gets MicroHs's runtime; --hs-runtime and -Xmhs OPT as with nfcc. docs/notes/haskell.md.
 #   file.cpp2:     Cpp2 source, experimental: cppfront (build/cppfront, scripts/setup-cppfront.sh) translates it to C++ first.
 #                  docs/notes/cpp2.md.
 #   --trace=FILE: write a Chrome trace-event JSON file (open in ui.perfetto.dev); NFCXX_TRACE=FILE too.
@@ -126,6 +128,20 @@ end
 if (ocaml_plan = NfcxxOcaml.plan(ARGV))
   $stderr.write("nfcxx: driver: ocaml\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
   exit NfcxxOcaml.run(ocaml_plan, ROOT)
+end
+
+# .hs and .lhs inputs (scripts/nfcc-hs.rb, docs/notes/haskell.md): MicroHs translates the Main module's program to C, which
+# takes the input's place, and a link gets MicroHs's runtime; every later step sees a .c input, as nfcc's do.
+require_relative "nfcc-hs"
+if NfccHs.wanted?(ARGV)
+  hs_tmp = Dir.mktmpdir("nfcxx-hs")
+  at_exit { FileUtils.rm_rf(hs_tmp) }
+  begin
+    ARGV.replace(NfccHs.rewrite(ARGV, hs_tmp))
+  rescue NfccHs::Failed => e
+    $stderr.puts e.message.sub(/\Anfcc:/, "nfcxx:") unless e.message.empty?
+    exit e.status
+  end
 end
 
 # The class layout dumps (-fdump-record-layouts, -fdump-vtable-layouts, -fdump-lang-class=, /d1reportAllClassLayout, ...; docs/notes/

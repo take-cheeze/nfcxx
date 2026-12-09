@@ -237,5 +237,16 @@ than the checks-off build above), the fused mmvq 9.43 -> 7.59 us and flash_attn_
 that are constants are now immediates as nvcc's, but flash_attn_ext_vec keeps its 45 `WARPSYNC` and 41 `ENDCOLLECTIVE`:
 they are in ptxas's divergent-warp copy behind `BRA.DIV`, not the converged path.
 
+`__launch_bounds__` (2026-12-09, every ggml-cuda unit rebuilt, main 4946537a1 against it): with `.maxntid 128
+.minnctapersm 1` on the entry ptxas gives the fused mmvq 96 registers instead of 43 (nvcc's PTX: 96 and 64), so five blocks
+an SM instead of ten; that alone made decode slower (412 against 424 tok/s), because the kernel's tail (one warp summing the
+four rows across the warp, after the others return) ran the rows one after the other, about 1850 cycles against nvcc's 540,
+with the block's registers held. Unswitching the rows' loop (its `switch (glu_op)` breaks are gotos, which `--unswitch`
+now renames in the copy) makes the tail as nvcc's. Decode 422.6 -> 442.6 tok/s (nvcc 502); per call, main / now / nvcc
+with PDL off: fused mmvq by launch 2.22 / 1.27 / 1.14 us (32 blocks), 4.55 / 3.55 / 3.28 (224), 23.99 / 23.07 / 21.13
+(1216); flash_attn_ext_vec 5.21 / 4.76 / 2.53. The q4_0 mmvq without the gate (K = 4864) goes 9.77 -> 10.38 us (40 -> 48
+registers, 12 -> 10 blocks; nvcc 9.47 with 47): its loop takes about 5100 cycles a block against nvcc's 4500, and the extra
+latency needs the occupancy.
+
 Correctness with unswitching: `test-backend-ops test -b CUDA0 -o MUL_MAT` 1187/1187 and `-o MUL_MAT_ID` 869/869 (the nvfp4
 failures above no longer occur at this llama.cpp and main), `tests/cuda/run.sh` passes, the generated text is unchanged.

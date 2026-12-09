@@ -40,7 +40,7 @@ else
 fi
 # 1c. The device units of a macro named only in a launch's template arguments, and of a launch whose template arguments
 # are block-local constants, keep the macro and name the values in the wrapper.
-for c in macro_wrapper local_targs launch_macro_body using_namespace define_header_skip static_kernel_enum host_member_drop bf16_class; do
+for c in macro_wrapper local_targs launch_macro_body using_namespace define_header_skip static_kernel_enum host_member_drop bf16_class launch_bounds; do
   if "$root/build/cuda-rewrite" --device "rewrite/$c.cu" > "$out/$c.device.cpp" \
      && diff -u "rewrite/$c.device.expected.cpp" "$out/$c.device.cpp"; then
     echo "device unit $c: ok"

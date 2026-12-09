@@ -95,7 +95,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
         src = to_str(deref(&args[0]));
       } else {
         PStr *p = arg_path(args, 0);
-        FILE *f = fopen(p->s, "rb");
+        FILE *f = fopen(phprt_fs(p->s), "rb");
         struct stat st;
         if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
           fclose(f);
@@ -159,18 +159,21 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_IS_DIR: {
       struct stat st;
       PStr *p = arg_path(args, 0);
-      int ok = p->len > 0 && stat(p->s, &st) == 0;
+      int ok = p->len > 0 && stat(phprt_fs(p->s), &st) == 0;
       if (ok && id == B_IS_FILE) ok = S_ISREG(st.st_mode);
       if (ok && id == B_IS_DIR) ok = S_ISDIR(st.st_mode);
       set_bool(r, ok);
       return 1;
     }
-    case B_IS_READABLE: set_bool(r, access(arg_path(args, 0)->s, R_OK) == 0); return 1;
-    case B_IS_WRITABLE: set_bool(r, access(arg_path(args, 0)->s, W_OK) == 0); return 1;
+    case B_IS_READABLE: set_bool(r, access(phprt_fs(arg_path(args, 0)->s), R_OK) == 0); return 1;
+    case B_IS_WRITABLE: set_bool(r, access(phprt_fs(arg_path(args, 0)->s), W_OK) == 0); return 1;
     case B_REALPATH: {
       char buf[PATH_MAX];
       PStr *p = arg_path(args, 0);
-      if (realpath(p->len ? p->s : ".", buf)) set_pstr(r, cstr(buf));
+      if (realpath(phprt_fs(p->len ? p->s : "."), buf)) {
+        phprt_fs_back(buf, sizeof buf);
+        set_pstr(r, cstr(buf));
+      }
       else set_bool(r, 0);
       return 1;
     }
@@ -178,7 +181,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FILE: {
       const char *fn = id == B_FILE ? "file" : "file_get_contents";
       PStr *p = arg_path(args, 0);
-      FILE *f = !strcasecmp(p->s, "php://input") ? php_input() : fopen(p->s, "rb");
+      FILE *f = !strcasecmp(p->s, "php://input") ? php_input() : fopen(phprt_fs(p->s), "rb");
       struct stat st;
       if (!f || (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode))) {
         if (f) {
@@ -246,7 +249,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       } else {
         data = to_str(d);
       }
-      FILE *f = fopen(p->s, (flags & 8) ? "ab" : "wb");
+      FILE *f = fopen(phprt_fs(p->s), (flags & 8) ? "ab" : "wb");
       if (!f) {
         stream_warn("file_put_contents", p->s);
         set_bool(r, 0);
@@ -260,7 +263,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_UNLINK:
     case B_RMDIR: {
       PStr *p = arg_path(args, 0);
-      int ok = (id == B_UNLINK ? unlink(p->s) : rmdir(p->s)) == 0;
+      int ok = (id == B_UNLINK ? unlink(phprt_fs(p->s)) : rmdir(phprt_fs(p->s))) == 0;
       if (!ok) warnf("%s(%s): %s", id == B_UNLINK ? "unlink" : "rmdir", p->s, strerror(errno));
       set_bool(r, ok);
       return 1;
@@ -277,12 +280,12 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
         for (char *s = t + 1; *s && ok; s++)
           if (*s == '/') {
             *s = 0;
-            if (mkdir(t, (mode_t)mode) != 0 && errno != EEXIST) ok = 0;
+            if (mkdir(phprt_fs(t), (mode_t)mode) != 0 && errno != EEXIST) ok = 0;
             *s = '/';
           }
-        if (ok) ok = mkdir(t, (mode_t)mode) == 0;
+        if (ok) ok = mkdir(phprt_fs(t), (mode_t)mode) == 0;
       } else {
-        ok = mkdir(p->s, (mode_t)mode) == 0;
+        ok = mkdir(phprt_fs(p->s), (mode_t)mode) == 0;
       }
       if (!ok) warnf("mkdir(): %s", strerror(errno));
       set_bool(r, ok);
@@ -290,7 +293,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_SCANDIR: {
       PStr *p = arg_path(args, 0);
-      DIR *d = opendir(p->s);
+      DIR *d = opendir(phprt_fs(p->s));
       if (!d) {
         warnf("scandir(%s): Failed to open directory: %s", p->s, strerror(errno));
         warnf("scandir(): (errno %d): %s", errno, strerror(errno));
@@ -315,7 +318,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_GETCWD: {
       char buf[PATH_MAX];
-      if (getcwd(buf, sizeof buf)) set_pstr(r, cstr(buf));
+      if (phprt_getcwd(buf, sizeof buf)) set_pstr(r, cstr(buf));
       else set_bool(r, 0);
       return 1;
     }
@@ -382,7 +385,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_DISK_TOTAL_SPACE: {
       struct statvfs sv;
       PStr *d = to_str(deref(&args[0]));
-      if (statvfs(d->s, &sv) != 0) {
+      if (statvfs(phprt_fs(d->s), &sv) != 0) {
         warnf("%s(): %s", id == B_DISK_TOTAL_SPACE ? "disk_total_space" : id == B_DISKFREESPACE ? "diskfreespace" : "disk_free_space", strerror(errno));
         set_bool(r, 0);
       } else {
