@@ -190,13 +190,43 @@ placeholders, and each device module is registered with the runtime.
   trap left, 3.17 to 2.89 us per call (nvcc 2.53; 2.78 with every check off).
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
-- **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
-  value plus a constant (`x16[2*i + 1]`, or `iqs + i` in an unrolled copy, also through an inlined callee's parameter
-  slot) is the value's element moved by the constant times the element size, so the load takes it as an immediate
-  offset as in nvcc's code. This assumes the `int` sum does not wrap: signed overflow is undefined behavior in CUDA C++,
-  and nvcc assumes the same. `--index-fold=off` keeps the wrapping sum. A fact a promoted slot carries is forgotten at
-  each label (a merge of paths). mul_mat_vec_q's q4_0 inner loop: 90 to 78 SASS instructions (nvcc: 62; 70 with
-  `--checks=off`).
+- **Element addresses as sums** (`pathb-ptx-emit --index-fold=on`, the default; `NFCXX_CUDA_NSW=0` takes away the
+  marks it needs): an element address whose index the emitter knows as an exact sum is computed in 64 bits from the
+  sum's parts, the constant last, where it is the load's immediate offset, as nvcc's code does. The emitter keeps, for a
+  register, its value as `W + M1*S1 + ... + K` (`Lin` in `tools/pathb-ptx-emit/lower_arith.hpp`, built by
+  `Fn::value_facts`): `x + c` (`x16[2*i + 1]`, `iqs + i` in an unrolled copy), `c * x`, the sum of two registers
+  (`kbx_offset + kbx`), and `(r + c) * n` as the 64-bit `r * n` (`mul.wide`) plus `c * n`. lower_mem's `index` adds the
+  parts as `mul.wide.s32` and `add.s64` (one `IMAD.WIDE` each: ptxas splits a `mad.wide.s32` by a power of two into
+  three instructions), shares the parts the unrolled copies have in common (`wide_memo`), and makes a part that
+  varies between the copies (`c * n`, the next row) the previous copy's address plus `n` sign-extended (`row_steps`).
+  flash_attn_ext_vec (head size 64, f16): its K rows `K + i_KQ*nb11` are one `IADD.64` each off a shared base, as
+  nvcc's, the mask and V rows load offsets; the main loop goes from 492 to 450 SASS instructions (nvcc 444), 110 to 92
+  registers.
+  - **Soundness.** A sum is exact only for arithmetic the IR marks as not overflowing (`nadd nsub nmul`,
+    `docs/notes/pathb-stage2.md` 4e): signed `int`-or-wider `+ - *` of the source, whose overflow C++ leaves undefined and
+    nvcc assumes away too; the front end marks them only for the CUDA device pass (`pathb-dump --nsw`, set by
+    `scripts/nfcxx-cuda-device.rb` unless `NFCXX_CUDA_NSW=0`, which is in the device cache key when set; nvcc has no
+    `-fwrapv` for device code, and host code always wraps). Not marked: unsigned arithmetic, `short` and `char`
+    arithmetic converted back, an operand converted from an unsigned type as wide (`(int)u + 1`), pointer arithmetic,
+    shifts (C++20 defines their overflow). The other sums the emitter takes are unsigned or wrapping ones that a range
+    shows cannot wrap: `threadIdx.y * 32 + (threadIdx.x & ~7) + c` is below 2^31 (a block has at most 1024 threads, a grid
+    2^31 - 1 blocks in x and 65535 in y and z; `ub_regs`), and so is its conversion to `int`. Every 64-bit part is
+    computed modulo 2^64; the exact value fits 32 bits, so the sum is that value sign-extended (the address the source
+    names).
+  - **Checks.** Only addresses change. The `int` register keeps its 32-bit value for every other use, so a bounds check
+    tests the index the source computes; an index that does overflow is the program's undefined behavior, and its check
+    sees the wrapped value (a trap, or a load of an address as wild as the wrapped one would be: no new failure mode).
+    `tests/cuda/nsw` runs an out-of-range `a[(t + 2) * n]` that still traps.
+  - **Unrolled copies.** The emitter's unrolled copies give an IR register's PTX register a new value in each copy, so a
+    fact and a shared part hold only while their registers keep the values they were made from: each PTX register has a
+    generation (`reg_gen`), the next one at a let whose value may differ (not the same pure operation on the same
+    operands again, `Fn::value_key`: a load of a promoted slot no store or label came between) and at a set. A fact a
+    promoted slot carries is forgotten at a label (a merge of paths), except at an if's else and join, which keep the
+    slots neither branch stored (and the parts computed before the if).
+  - **Not covered.** mul_mat_vec_q indexes with unsigned arithmetic (`kbx_offset + i*stride_row_x + kbx`, `stride_row_x`
+    a `uint32_t`), which wraps by definition and has no range: its loop is unchanged (nvcc's pointer induction
+    variables, `y += 0x1200`, are still open). `--runtime-unroll` counts a loop's trips from its bound only when the
+    signed counter's step is `nadd`.
 - **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
   of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
 - **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread
