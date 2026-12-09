@@ -6,6 +6,9 @@ import NfcxxIR
   nfcxx_ir check FILE...   parse each file, decode its top-level forms, and check that printing
                            and re-parsing gives the same forms; prints one line per file
   nfcxx_ir print FILE      print each top-level form on its own line, as canonical s-expressions
+  nfcxx_ir poly FILE...    check instance traces (scripts/uopgen/validate.rb --trace) with the
+                           verified validator of NfcxxIR/Poly.lean: the target reorders the source's
+                           instances and keeps every conflicting pair in order
 
 Exit status is 0 when every file passes, 1 otherwise, and 2 for a usage error.
 -/
@@ -158,6 +161,23 @@ def main (args : List String) : IO UInt32 := do
         IO.eprintln s!"{f}: {e}"
         failed := true
     return if failed then 1 else 0
+  | "poly" :: files =>
+    if files.isEmpty then
+      IO.eprintln "usage: nfcxx_ir poly FILE..."
+      return 2
+    let mut failed := false
+    for f in files do
+      match Nfcxx.Poly.parseTrace (← IO.FS.readFile f) with
+      | .error e =>
+        IO.eprintln s!"{f}: {e}"
+        failed := true
+      | .ok (src, tgt) =>
+        if Nfcxx.Poly.valid src tgt then
+          IO.println s!"{f}: valid: {tgt.length} instances reordered, every conflicting pair in order"
+        else
+          IO.eprintln s!"{f}: invalid: {Nfcxx.Poly.explain src tgt 0}"
+          failed := true
+    return if failed then 1 else 0
   | ["print", f] => do
     match ← printOne f with
     | .ok () => return 0
@@ -171,5 +191,5 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"{f}: {e}"
       return 1
   | _ =>
-    IO.eprintln "usage: nfcxx_ir check FILE... | nfcxx_ir print FILE | nfcxx_ir run FILE FUNCTION"
+    IO.eprintln "usage: nfcxx_ir check FILE... | nfcxx_ir print FILE | nfcxx_ir run FILE FUNCTION | nfcxx_ir poly FILE..."
     return 2

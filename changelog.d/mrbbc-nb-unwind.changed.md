@@ -1,0 +1,1 @@
+- Under `--shared-dispatch`, `mrbbc_find_and_call_nb` returns whether an exit is pending, so a packed send or self call needs no `mrbbc_unwinding` call after it, and it runs a send's one-builtin fallback itself. About 51 KB off the Wio world. CI also runs the lowering suite with the Wio firmware's flags.

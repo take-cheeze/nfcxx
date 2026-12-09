@@ -94,4 +94,12 @@ expect tests/sem/copy_overlap.ir "value 124"
 expect tests/sem/ptr_eq.ir "value 10"
 expect tests/sem/copy_null.ir "trap: null dereference"
 echo "ok: the semantics gives the expected outcome for the IR functions in tests/sem"
+# The verified reordering validator (NfcxxIR/Poly.lean, docs/notes/uop-validate.md) on instance traces of uopgen
+# (scripts/uopgen/uopgen.rb --validate --trace): a tiled program is valid; the same with its first instance moved last,
+# or with an instance left out, is not.
+if ! "$exe" poly tests/poly/tile2.txt > /dev/null; then echo "FAIL tests/lean: poly tests/poly/tile2.txt"; fail=1; fi
+for f in tests/poly/bad-*.txt; do
+  if "$exe" poly "$f" 2>/dev/null; then echo "FAIL tests/lean: poly accepted $f"; fail=1; fi
+done
+echo "ok: the reordering validator accepts a tiled program's trace and refuses $(ls tests/poly/bad-*.txt | wc -l) broken ones"
 exit $fail

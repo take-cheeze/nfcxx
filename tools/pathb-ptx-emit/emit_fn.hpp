@@ -195,6 +195,11 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void merge_check_traps();
   void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
   std::unordered_map<std::string, char> addr_nonnull_;
+  // pointer register or slot => the kernel pointer parameter ("%K"), or the let of a pointer field of a byval parameter,
+  // that every definition of it is an offset, element address or cast of ("" while unknown, "X" for none): its (nonnull)
+  // tests that root (Fn::null_root)
+  std::unordered_map<std::string, std::string> null_root_;
+  std::string null_root(const std::string &atom);
   std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
   std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
   // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),

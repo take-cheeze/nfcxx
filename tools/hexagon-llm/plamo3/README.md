@@ -58,6 +58,48 @@ back at 1000). Device time per pass varied 169-174 ms between sessions. Transfer
 runs: the LAN dropped 6-10% of pings to the board, and TCP recovers each loss slowly. GPTQ (`../common/plamo3_gptq.py`, `--qdir`) is
 supported but untried: on the CPU it took 8-14 minutes a layer.
 
+### Several sentences at once (`--batch`)
+
+A decode pass reads every weight once, whatever its row count, and one sequence fills one row of it. `run_q8b.py --batch N`
+decodes N sequences together:
+- **Cache slots.** Each sequence owns `cache-len / N` slots of the cache, and the mask keeps the sequences apart.
+- **Rows.** A pass gives every decoding sequence one row and fills the rest with prompt tokens of sequences still in their
+  prefill.
+- **Slot reuse.** A finished sequence's slots go to the next prompt.
+
+The programs must be exported with `export_q8b.py --batch`. Its only change is that the block's own keys take the host's mask
+columns, not a constant causal mask, so a row sees no other sequence's rows of the pass.
+
+```sh
+export_q8b.py CHECKPOINT blk --chunk 6 --rows 32 --cache-len 2048 --terms 1 --head 1 --batch   # 16 sequences x 128 slots
+run_q8b.py CHECKPOINT tghx --host BOARD --rows 32 --cache-len 2048 --batch 16 --batch-file sentences.txt --warm
+```
+
+Throughput on 32 short Japanese sentences translated into English (313 output tokens; prompts about 40-60 tokens), warm, gigabit:
+
+| build | sequences at a time | tokens/s | passes | per pass (device) |
+|---|---|---|---|---|
+| 8 rows, 256 slots (the 0.116 s/token build) | 1 | 7.0 | 379 | 0.117 s (0.101) |
+| 32 rows, 2048 slots, `--batch` | 16 | **27.2** | 38 | 0.303 s (0.287) |
+
+The outputs of the two runs are the same tokens for all 32 sentences. One layer's kernels on the board (ms; the rows and
+the cache slots both cost):
+
+| rows x slots | kernels | int4 GEMMs | the rest |
+|---|---|---|---|
+| 8 x 256 | 3.7 | 2.5 | 1.2 |
+| 32 x 256 | 7.8 | 3.6 | 4.2 |
+| 16 x 2048 | 8.1 | 3.1 | 5.0 |
+| 32 x 2048 | 11.3 | 3.5 | 7.8 |
+| 32 x 1024 | 20.1 | 3.6 | 16.5 |
+
+The 32 x 1024 build is slow because one of the fork's attention kernels (`r_6_32_4_32_32`) takes 12 ms there. 32 rows cost more
+than 16 per pass, but they leave rows for prefill: translation prompts are longer than their outputs.
+
+The first run after loading the programs was far slower: 72 s for the same 32 sentences, 1.9 s a pass, nearly all of it
+outside the DSP. Not investigated yet; runs after it in the same worker are as above. `test_batch.py` checks the scheduler
+and the mask on the host with a stand-in model; it needs no board.
+
 ## Xiaomi 12S (V69)
 
 `pfnet/plamo-3-translate-2b` decodes on a Xiaomi 12S (Snapdragon 8+ Gen 1, V69 cDSP). The decoder layers run on the DSP as

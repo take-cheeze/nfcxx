@@ -1,0 +1,1 @@
+- mrbbc_lower compiles under `-Wall -Wextra -Werror` again (an unused variable in `lower_send`).

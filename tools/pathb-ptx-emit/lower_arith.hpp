@@ -53,6 +53,13 @@ extern bool g_device_checks;
 // (loads, arithmetic), the checks' predicates are or-ed and one trap comes before the next store, call, branch, label or
 // barrier (Fn::merge_check_traps in emit_fn.cpp), so ptxas can schedule the run's loads together.
 extern bool g_check_merge;
+// --check-prove=off: every check stays. On by default: a check that a range analysis of the function's registers shows
+// can never fail is dropped (prove_checks in check_prove.cpp); the ranges use the thread index limits (.maxntid) and the
+// facts of the __builtin_assume checks that dominate the check.
+extern bool g_check_prove;
+// Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
+// kernel's .maxntid (0: none, or not a kernel).
+void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
