@@ -30,7 +30,7 @@ inline nfcx_frame *nfcx_frames = NULL;
 inline int nfcx_frame_n = 0, nfcx_frame_cap = 0;
 inline mrb_state *nfcx_M = NULL;
 
-static inline nfcx_frame *nfcx_top_frame(void) {
+inline nfcx_frame *nfcx_top_frame(void) {
   if (nfcx_frame_n == 0) mrbbc_raise("RuntimeError", "a native method's argument is read outside a native method");
   return &nfcx_frames[nfcx_frame_n - 1];
 }
@@ -114,7 +114,7 @@ static inline void nfcx_arity(mrb_aspec aspec, long *min, long *max) {
 /* a class or module as a runtime value (a superclass, an outer scope, a constant's owner). A core class is looked up by its
  * name when the runtime has it as a constant (StandardError, Object); String and Array are not subclassed here (the runtime
  * refuses that). */
-static inline mrb_value nfcx_class_value(RClass *c) {
+inline mrb_value nfcx_class_value(RClass *c) {
   mrb_value v = mrb_obj_value(c);
   if (mrbbc_tag(&v) == MRBBC_CLS) return v;
   if (c->builtin && strcmp(c->name, "Object") == 0) {
@@ -232,13 +232,13 @@ static inline char *nfcx_cstr_copy(mrb_value s) {
   return out;
 }
 
-static inline void nfcx_type_error(mrb_value v, const char *want) {
+inline void nfcx_type_error(mrb_value v, const char *want) {
   char msg[160];
   snprintf(msg, sizeof msg, "no implicit conversion of %s into %s", mrb_class(nfcx_M, v)->name, want);
   mrbbc_raise("TypeError", msg);
 }
 
-static inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
+__attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
   mrb_int req = 0, opt = 0, i = 0, argc = f->argc;
@@ -384,7 +384,7 @@ static inline int mrb_obj_is_instance_of(mrb_state *M, mrb_value v, RClass *c) {
  * pointer. DATA_PTR reads the pointer. The fork's data-type descriptors are kept: a type's ivars name instance variables that
  * are slots of its struct (read and written there, by kind), and its VALUE slots are marked by the collector while the object
  * lives, so a slot must hold nil or a live value at all times (the allocation sets none; the caller initializes its struct). */
-static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);  /* below, with the API batch */
+inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);  /* below, with the API batch */
 /* The box's pointer is the C data's: slot is where it lives. For an object of mrb_data_object_alloc that is the object's own
  * data field, so DATA_PTR and a direct write of the field (RData::data) are one storage. */
 typedef struct nfcx_data_box {
@@ -403,7 +403,7 @@ static inline void nfcx_data_release(void *box_v) {
 }
 
 /* the collector's mark of a data box: its VALUE slots */
-static inline void nfcx_data_mark(void *box_v) {
+inline void nfcx_data_mark(void *box_v) {
   const nfcx_data_box *b = (const nfcx_data_box *)box_v;
   size_t i;
   if (b->t == NULL || b->t->ivars == NULL || *b->slot == NULL) return;
@@ -598,7 +598,7 @@ static inline RClass *mrb_singleton_class_ptr(mrb_state *M, mrb_value v) {
   return s;
 }
 
-static inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) {
+__attribute__((noinline, noclone)) inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) {
   mrb_value t = nfcx_method_target(c);
   size_t i;
   (void)M;
@@ -622,7 +622,7 @@ static inline mrb_value mrb_obj_iv_get(mrb_state *M, mrb_value obj, const char *
 static inline void mrb_obj_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) { nfcx_iv_set(M, obj, name, v); }
 
 /* numbers and types */
-static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
+inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
   mrb_int i;
   (void)M;
   if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
@@ -671,7 +671,7 @@ static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sy
 }
 
 /* a call by symbol, with its arguments as an array */
-static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, ...) {
+inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, ...) {
   mrb_value args[16];
   va_list ap;
   mrb_int i;
@@ -702,7 +702,7 @@ static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char
   (void)M; (void)mod;
   return mrbbc_const_defined(name) != 0;
 }
-static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
+inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];
   va_list ap;
   mrb_int i;

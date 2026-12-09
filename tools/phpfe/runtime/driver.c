@@ -289,7 +289,7 @@ static const char *mime_type(const char *path) {
 }
 
 static void send_static(Str *out, Conn *c, const char *file) {
-  FILE *f = fopen(file, "rb");
+  FILE *f = fopen(phprt_fs(file), "rb");
   if (!f) {
     send_error(out, c, file, 403, "Forbidden", "");
     return;
@@ -319,11 +319,11 @@ static void send_static(Str *out, Conn *c, const char *file) {
 
 static int is_file(const char *p) {
   struct stat st;
-  return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+  return stat(phprt_fs(p), &st) == 0 && S_ISREG(st.st_mode);
 }
 static int is_dir(const char *p) {
   struct stat st;
-  return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+  return stat(phprt_fs(p), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static int hexv(int c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
@@ -569,7 +569,7 @@ static void worker_main(int ctl) {
   char *dir = strdup(file), *slash = strrchr(dir, '/');
   if (slash) {
     *(slash == dir ? slash + 1 : slash) = 0;
-    if (chdir(dir) != 0) log_line("chdir %s: %s", dir, strerror(errno));
+    if (chdir(phprt_fs(dir)) != 0) log_line("chdir %s: %s", dir, strerror(errno));
   }
   free(dir);
   char *av[] = {file, NULL};
@@ -929,10 +929,11 @@ static int serve(const char *where, const char *root) {
   }
   server_port = atoi(colon + 1);
   snprintf(server_name, sizeof server_name, "%s", host);
-  if (!realpath(root, docroot)) {
+  if (!realpath(phprt_fs(root), docroot)) {
     fprintf(stderr, "Directory %s does not exist.\n", root);
     return 1;
   }
+  phprt_fs_back(docroot, sizeof docroot);
   const char *nw = getenv("PHP_CLI_SERVER_WORKERS");
   if (nw && *nw) pool_size = atoi(nw) > 0 ? atoi(nw) : 1;
   signal(SIGCHLD, SIG_IGN); /* the workers are not waited for */
@@ -984,6 +985,7 @@ int main(int argc, char **argv) {
   phprt_run_prelude(php_file_gd);
   phprt_run_prelude(php_file_curl);
   phprt_files_init();
+  phprt_fs_check(phprt_entry);
   if (argc >= 3 && !strcmp(argv[1], "--serve")) {
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s", phprt_entry);

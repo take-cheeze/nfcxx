@@ -10,8 +10,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 SRC=${1:?usage: run_corpus.sh CORPUS_SRC OUT_DIR}
 OUT=${2:?usage: run_corpus.sh CORPUS_SRC OUT_DIR}
-# the mruby headers of the repo's own 3rd/mruby fork tree (the include dirs its source has; overridable by env)
-export NFCX_MRUBY_INCLUDE=${NFCX_MRUBY_INCLUDE:-$REPO/3rd/mruby/include:$REPO/3rd/mruby/mrbgems/mruby-encoding/include:$REPO/3rd/mruby/mrbgems/mruby-time/include:$REPO/3rd/mruby/mrbgems/mruby-marshal/include:$REPO/3rd/mruby/mrbgems/mruby-require/include:$REPO/3rd/mruby/mrbgems/mruby-io/include}
+# the mruby headers of the fork tree (the include dirs its source has; overridable by env): MRUBY, default the fork that
+# tests/bc2cpp/fetch.sh checks out with the pinned world (this repository has no mruby submodule)
+MR=${MRUBY:-$REPO/build/bc2cpp/rpg-maker-clone/3rd/mruby}
+export NFCX_MRUBY_INCLUDE=${NFCX_MRUBY_INCLUDE:-$MR/include:$MR/mrbgems/mruby-encoding/include:$MR/mrbgems/mruby-time/include:$MR/mrbgems/mruby-marshal/include:$MR/mrbgems/mruby-require/include:$MR/mrbgems/mruby-io/include}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 to=0; ts=0

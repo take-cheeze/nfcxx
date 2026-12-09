@@ -33,7 +33,7 @@ jobs:
           python-version: "3.13"
 
       - name: Submodules (QBE and the mruby tool)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install numpy, Ruby and Rake
         run: |

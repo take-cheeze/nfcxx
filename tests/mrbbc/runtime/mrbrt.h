@@ -166,6 +166,9 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
+/* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
+ * (from bit 22). Returns mrbbc_bind's count. */
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -184,6 +187,12 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old);
 void mrbbc_def(const char *name, int id, long min, long max, int flags);
 void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how);
+/* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
+enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
+       MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ };
+void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
@@ -331,6 +340,8 @@ void mrbbc_keyend(const MV *kdict);
  * value). Keys are compared by their value for symbols, integers and strings, and by identity otherwise. */
 void mrbbc_hash_new(MV *dst, long cap);
 void mrbbc_hash_set(MV *hash, const MV *key, const MV *value);
+/* HASH in one call: tmp (a root) = a new hash of the n pairs at pairs (key, value), then dst = tmp; dst may be pairs[0]. */
+void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
@@ -382,6 +393,9 @@ int mrbbc_unwind_check(MV *ret, MV *frame);
 int mrbbc_unwind_top_check(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
+/* After a call given a block: 0 when nothing is pending, 1 when it took a break whose home is frame (dst has its value),
+ * -2 when another exit is pending. */
+int mrbbc_block_site(MV *dst, MV *frame);
 /* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure
  * clause runs, then put back. */
 void mrbbc_unwind_hold(long *status, MV *value, MV **home);
@@ -532,6 +546,8 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
  * returns on an error. dst may alias a or b. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b);
+/* mrbbc_binop(op, a, a, a + 1): the VM's R[a] = R[a] OP R[a+1] */
+void mrbbc_binop_at(int op, MV *a);
 
 /* dst = an Integer/nil bounded Range; endpoints remain traced even when dst aliases first or last. */
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
@@ -548,11 +564,27 @@ void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
+/* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
+ * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
+ * name's address takes a literal-pool word. */
+void mrbbc_symtab_init(const char *const *names);
+void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_getiv_i(MV *dst, const MV *self, int name);
+void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+void mrbbc_getconst_i(MV *dst, int name);
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
+void mrbbc_setconst_i(const MV *target, int name, const MV *val);
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_getglobal_i(MV *dst, int name);
 /* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
 void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV *dst, long cap);
+/* ARRAY in one call: dst = a new array of the n values at src, in one allocation; dst may be in src. */
+void mrbbc_ary_lit(MV *dst, const MV *src, long n);
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
@@ -575,6 +607,8 @@ long mrbbc_ary_len(const MV *ary);
 
 /* dst = recv[idx] (GETIDX). dst may alias recv. */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx);
+/* mrbbc_getidx(a, a, a + 1): GETIDX's R[a] = R[a][R[a+1]] */
+void mrbbc_getidx_at(MV *a);
 
 /* dst = recv[0] (GETIDX0). dst may alias recv. */
 void mrbbc_getidx0(MV *dst, const MV *recv);
@@ -956,7 +990,7 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
-                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT };
+                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

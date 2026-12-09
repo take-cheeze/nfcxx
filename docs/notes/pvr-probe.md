@@ -197,6 +197,7 @@ The cost of each kick (0.25–0.9 ms of firmware start-up measured) is studied i
 | `vk_probe.c`, `shaders/*.comp`, `shaders/*.spv.h` | Vulkan 1.0 compute: device features, submit blocking, compute dot. The SPIR-V headers are generated and committed, so a board needs no shader compiler |
 | `vk_peak.c`, `shaders/peak.comp`, `gen_peak.sh` | Vulkan peak ALU (fp32, mediump, fp16, int32/16/8, packed 8-bit dot) and memory bandwidth (D). `gen_peak.sh` builds its SPIR-V at build time, so it needs `glslangValidator` on the build host |
 | `cl_peak.c` | OpenCL peak ALU with the 8-bit dot built-ins, loading the driver with `dlopen` (D7). `-dump` saves the program binaries, `-bin` runs one |
+| `cl_gemm.c`, `gemm_splice.py`, `gemm_fuse64.py` | OpenCL int8 GEMM with CPU checking (D10, D11); `gemm_splice.py` runs Mesa-compiled code inside its closed-driver kernel (D10); `gemm_fuse64.py` fuses its u64 loop's 64-bit multiply-adds (D11) |
 | `cl_sem.c`, `usc_patch.py` | Learn what a patched USC instruction computes: `cl_sem` runs `a*b + c` on fixed inputs, `usc_patch.py` writes `int8_16` into its binary and into `cl_peak`'s (D8) |
 | `gles_peak.c` | GLES 3.2 fragment-shader peak ALU, highp against mediump, with `-c` chains and `-u` unroll (D) |
 | `Makefile` | `make` builds `gles_probe` and `vk_probe` into `build/pvr-probe/`; `make peak` builds the two peak probes; `make spv` regenerates the committed SPIR-V |
@@ -528,7 +529,8 @@ yakogl's compiler has no compute stage. Mesa's has one since 26.2 (25.2's driver
 `unreachable("finishme: compute support")`), and Mesa 26.2 lists the A733's core: `bxm-4-64.h`, BVNC
 36.56.104.183. `pco_cs` runs pco on a SPIR-V compute shader, the way `pvr_compute_pipeline_compile()` in
 `pvr_arch_pipeline.c` does, and prints the USC code and where it expects its inputs. It was built against
-Mesa 26.2.4 (Ubuntu 26.04's source package) and run on the host. Nothing it made has run on a board.
+Mesa 26.2.4 (Ubuntu 26.04's source package) and run on the host. D10 runs its code on the A733, spliced
+into a closed-driver kernel.
 
 Where a compute program's inputs are (`pvr_alloc_cs_sysvals`, `pvr_alloc_cs_shmem`,
 `pvr_setup_descriptors`):
@@ -564,6 +566,167 @@ Results for the three examples in `tools/pvr-probe/pco-cs/examples`:
   registers, and only then shifts the size down to dwords. The program uses 71; the other 213 are
   reserved for nothing. That limits how many workgroups fit in the coefficient store at once. It is
   read from Mesa 26.2.4's source and this output, not measured.
+
+### D10. An int8 GEMM, and Mesa-compiled code run inside a closed-driver kernel
+
+`cl_gemm` (OpenCL) multiplies int8 matrices: C[M][N] (int32) = A[M][K] · B[K][N], with B stored
+transposed so both operands are read along K, 16 bytes at a time. Each work-item computes a TM × TN block
+of C. The variants differ only in how 4 bytes of A meet 4 bytes of B: `f32` converts both to float and
+takes `dot` (exact: |C| < 2^24), `dot` uses `dot_4x8packed_ss_int`, `i32` converts to int and multiplies,
+`h16` is `f32` in half precision (speed only; the products round), and `u64` multiplies host-packed pairs
+with 64-bit integer multiply-adds (D11). Every run checks 4096 sampled
+elements of C against the CPU. M = N = K = 1024, local size 16 × 4, closed driver 24.2@6643903:
+
+| Variant | TM × TN = 4 × 4 | 2 × 2 | 2 × 4 | 4 × 8 | 8 × 4 |
+| --- | --- | --- | --- | --- | --- |
+| `f32` | **10.4 G MAC/s** | 7.8 | 8.4 | 10.2 | 9.1 |
+| `dot` | 8.8 | 6.5 | 7.2 | 5.5 | 5.7 |
+| `i32` | 8.6 | | | | |
+| `h16` | 6.9 (inexact) | | | | |
+| `u64` (D11) | 7.2 | | | 6.3 | 6.2 |
+
+- **A real kernel gets 87% of the 8-bit ceiling.** `f32` at 10.4 G MAC/s is 87% of the unpack-to-float
+  peak of D2 (11.9) and 32% of the fp32 FMA peak (32.3). The packed dot stays below it, as D2 predicts,
+  and gets worse with larger tiles. Other shapes (512 × 512 × 2048, 2048 × 1024 × 512,
+  256 × 2048 × 4096) give 10.2 to 10.9.
+- **What the closed compiler makes of the 4 × 4 kernel** (its program, listed with `usc-splice scan` and
+  `list`): one loop iteration (16 bytes of K for the 16 outputs, 256 MACs) is 241 instruction groups.
+  Each byte is converted with one `unpck` (format `s8888`, one element), and most groups pair two
+  float operations or an `unpck` with one: 58 `unpck|fmad`, 46 `fmad|fmad`, 40 `unpck|fmul` or
+  `unpck|fadd`, 57 other pairs of float operations.
+
+**The closed kernel, as a container for other code.** The dumped binary holds LLVM bitcode, metadata
+and four USC programs: a one-group shared-register setup, the kernel's main program, an 11-group
+per-workgroup program that writes the workgroup ID into `cf8..10` and the local size into `cf3..5`, and
+a one-group program at the end. The main program is a preamble, the body and a closing `cndend`:
+
+- The preamble takes the local invocation index from `vi0`, checks it against the local size
+  (`cndst`, its counter in a temporary or in `intl0`; out-of-range instances branch to the closing
+  `cndend`), splits it into x and y with a float reciprocal, adds the workgroup offset and the global
+  offset (shared registers), and leaves `n0 = 4 · get_global_id(0)` and `m0 = 4 · get_global_id(1)` in
+  temporaries. Those last two groups are bitwise-ALU shifts with bit 7 of their phase-2 byte set, which
+  Mesa's `pco_isa.py` (and so yakogl's decoder) has no field for; with the bit cleared they decode as
+  `cbs|logical|shift` by `sp2`. yakogl's decoder can't read some of the integer groups of `-pad`
+  (below) either. So the splice walks groups by their header length and only decodes what it needs.
+- The kernel's arguments arrive in shared registers, in an order the compiler picks per kernel: in the
+  4 × 4 kernel `sh0:1` = C, `sh2` = K/16, `sh3` = N, `sh4:5` = A, `sh6:7` = B; in the `-pad 6` kernel
+  K/16 is `sh0`, C is `sh1:2`, N is `sh3`, and `n0`, `m0` are `r60`, `r67`.
+- The header holds the number of temporaries twice, as two u32s 2179 and 2175 bytes before the
+  coefficient-index table (`08 09 0a` as u32s) that precedes the code. Comparing six tile sizes found
+  them: both equal the highest temporary used + 1 (23, 30, 33, 57, 82, 140).
+- `clCreateProgramWithBinary` runs the patched code (D8): nothing checks it, and the bitcode isn't
+  recompiled.
+
+**Mesa's code for the same GEMM.** `pco-cs/examples/gemm_i8.comp` is the `f32` variant in GLSL, with
+`n0` and `m0` taken from push constants so that pco reads them from shared registers a splice can
+rename. Mesa 26.3.1's pco makes 1039 groups (12,936 bytes, 89 temporaries), 753 of them in the loop;
+the closed compiler's loop is 241 groups (its whole body 283, 3824 bytes):
+
+- No group pairs two `fmad`s: 256 single `fmad`s, 80 `fadd`s.
+- Each byte costs three groups, not one: `bitfieldExtract` becomes a mask (`msk_bbyp0s1|logical|shift`),
+  a select for a zero width (`mbyp|mbyp|tst|movc`) and an `unpck` from s32. Written as shifts
+  (`(w << 24) >> 24`) it compiles to the same code; `unpack8` on an int8 vector stops pco at an assertion
+  (`trans_alu`, `pco_trans_nir.c:4160`); `unpackSnorm4x8(w) * 127.0` uses `unpck` but reloads 127.0
+  before each use (943 groups) and isn't exact for -128.
+
+**The splice.** `cl_gemm -pad 6` adds six integer copies of the loop behind an `if (N == 0xffffffff)`
+that never runs, which makes the main program's body 15,052 bytes: enough room for Mesa's code. (The
+closed compiler re-rolls an unrolled K loop, so unrolling doesn't make room.) `gemm_splice.py` finds the
+body and the closing `cndend`, renames Mesa's inputs to the donor's (buffer addresses, push constants,
+`vi0` to the constant 0 so pco's own bounds check passes; the donor's preamble has done the real one),
+writes the code over the start of the body with a branch to the `cndend` after it, and raises the
+temporary count from 84 to 89:
+
+| Code in the closed driver's kernel | G MAC/s (1024³) | Other shapes | Check |
+| --- | --- | --- | --- |
+| Closed compiler (the donor as dumped) | 10.4 | 10.2–10.9 | ok |
+| Mesa 26.3.1 pco, spliced | **3.5** | 3.4 | ok |
+
+- **We can generate the GPU's code ourselves and run it on this tablet.** The spliced program is Mesa's
+  code, run through Imagination's closed driver; the results are exact on every shape.
+- **Mesa's code is 3 times slower**, its loop's size ratio (753 groups against 241). The gap is the
+  compiler's code quality: pairing operations in a group, and converting a byte in one group.
+- Not tried: code written by hand, or yakogl's compiler (it has no compute stage). A body that pairs
+  every `fmad` and hides every `unpck` would bound what this kernel can reach.
+
+To reproduce: build `pco_cs` (pco-cs/README.md; Mesa 26.3.1 with nixpkgs' prebuilt `mesa_clc`) and
+`usc-splice`, then
+
+```bash
+glslangValidator -V --target-env vulkan1.2 -o gemm_i8.spv tools/pvr-probe/pco-cs/examples/gemm_i8.comp
+pco_cs gemm_i8.spv -o gemm_i8.bin
+adb shell 'cd /data/local/tmp && mkdir -p gp6 && ./cl_gemm -t f32 -pad 6 -dump gp6'   # then adb pull gp6/f32.bin
+tools/pvr-probe/gemm_splice.py f32.bin gemm_i8.bin mesa.bin \
+  --map sh0:sh4,sh1:sh5,sh4:sh6,sh5:sh7,sh8:sh1,sh9:sh2,sh3:sp0,sh7:sp0,sh11:sp0,sh12:sh0,sh13:sh3,sh14:r60,sh15:r67,vi0:sp0
+adb shell 'cd /data/local/tmp && ./cl_gemm -t f32 -pad 6 -bin mesa.bin'
+```
+
+The map is the `-pad 6` kernel's: another donor (another tile size, `-pad` or driver) puts its inputs
+elsewhere, and its map has to be read from its listing as above.
+
+### D11. An int8 GEMM in integer arithmetic only: two multiply-adds per 64-bit instruction
+
+The question: can an int8 GEMM skip the conversion to float and use the integer units natively? The
+USC has no int8 dot instruction. `int8_16` (D8) is a scalar multiply-add with an 8- or 16-bit
+accumulator, so it can't accumulate an exact int32 sum. The closed compiler builds
+`dot_4x8packed_ss_int` from shifts and multiply-adds: its 4 × 4 GEMM loop has 128 bitwise groups among
+440. What it has is a full-rate 64-bit integer multiply-add.
+
+**SWAR on the 64-bit multiply.** `cl_gemm -t u64` puts two products in one 32 × 32 → 64-bit multiply:
+- The host offsets every value by 128 (to 0..255). It packs each pair of K values into one uint, A as
+  `a0 + a1·2^24` and B as `b1 + b0·2^24`. The product is `a0·b1 + (a0·b0 + a1·b1)·2^24 + a1·b0·2^48`,
+  so bits 24..47 hold a two-term dot product.
+- A 64-bit accumulator sums 128 pairs, at most 128 · 2 · 255² < 2^24, while the low lane stays below
+  2^24, so no lane spills into the next.
+- Then bits 24..47 go into a uint. At the end the offsets come back out with the row sums of A and B
+  (`- 128·(ΣA + ΣB) - 128²·K`).
+- Signed packing (`a0 + a1·2^23` with signed values, tried as `s64`) is exact too, but the compiler
+  builds each signed 64-bit product from three `imadd32` and sign corrections: 4.6 G MAC/s.
+
+**What it measures** (M = N = K = 1024, local 16 × 4 or 8 × 4, every result exact unless noted):
+
+| Kernel | G MAC/s | Loop groups per 128 MACs |
+| --- | --- | --- |
+| `f32` (D10, for comparison) | 10.5 | 121 |
+| `dot` | 9.1 | |
+| `i32` | 8.7–8.9 | |
+| `u64`, closed compiler | 6.9–7.4 | 147 |
+| `u64`, fused to `madd64` (`gemm_fuse64.py`) | 7.0–7.2 | 83 |
+| `u64`, multiply-adds removed (`--nomac`, wrong result) | 7.3–7.7 | 19 |
+
+- **The compiler doesn't fuse it.** For `s += (ulong)a * b` it emits an unsigned `imadd32` with two
+  destinations (the 64-bit product), then an `add64`: two groups for two MACs.
+- **The fused instruction works, and runs at full rate.** `madd64` (int32_64 op 3) computes
+  `s0 · s1 + {s2, s3}`, and `add64` (op 1) computes `{s0 hi, s1 lo} + {s2 hi, s3 lo}`. With every `imadd32` of `cl_peak`'s i32
+  loop changed to `madd64`, `add64` or `add6432`, the loop runs at 16.0 G instructions/s, the same as
+  `imadd32`. `gemm_fuse64.py` rewrites the u64 loop with one `madd64` per pair. All 64 pairs are
+  fused: 147 groups become 83, and the result is exact.
+- **The loop is bound by its loads, not by the ALU.** Fusing removes 44% of the groups and changes
+  nothing. With the multiply-adds removed altogether, the loop still takes 87–98% of the time (by size).
+  - The packed operands double the bytes per MAC: 1 byte, against `f32`'s 0.5. At 7 G MAC/s that is
+    7 GB/s, close to what this load pattern delivers.
+  - Larger tiles read fewer bytes per MAC but run slower (4 × 8: 6.3, 8 × 4: 6.2, 8 × 8: 2.4 G MAC/s),
+    because the 64-bit accumulators take twice the registers.
+  - Packing in the shader instead of on the host would save the bandwidth but needs about as many
+    bitwise groups as the `unpck` it replaces.
+- **So the conversion to float stays the fastest exact int8 GEMM on this GPU:** 10.5 G MAC/s,
+  issue-bound with a byte per `unpck`, against 9.1 for the emulated packed dot and 7.2 for integer SWAR.
+
+**USC encoding facts found on the way:**
+- `ld_immbl` writes its data to the register in source slot `s3` and the `burstlen − 1` after it.
+- A group that computes an address with `madd64` and loads from it in the same group reads the new address.
+- yakogl has no table entry for `add64`, so `usc-splice` reads those groups as `madd64`, which has the
+  same layout.
+- `usc-splice`'s `.hex … smap=` renames sources only. When a renamed register doesn't fit a group's
+  source form, both `map=` and `smap=` now move it to a wider one.
+
+To reproduce:
+
+```bash
+adb shell 'cd /data/local/tmp && mkdir -p gs && ./cl_gemm -t u64 -dump gs'   # then adb pull gs/u64.bin
+tools/pvr-probe/gemm_fuse64.py u64.bin u64_fused.bin            # and --nomac for the load-only loop
+adb shell 'cd /data/local/tmp && ./cl_gemm -t u64 -bin u64_fused.bin'
+```
 
 ## Caveats
 

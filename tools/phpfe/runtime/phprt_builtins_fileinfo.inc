@@ -54,7 +54,7 @@ static int fileinfo_builtin(PV *r, PV *args, int nargs) {
     set_bool(r, 0);
     return 1;
   }
-  const char *value = file ? magic_file(db, path) : magic_buffer(db, input->s, input->len);
+  const char *value = file ? magic_file(db, phprt_fs(path)) : magic_buffer(db, input->s, input->len);
   PStr *result = value ? cstr(value) : NULL;
   PStr *error = !value && magic_error(db) ? cstr(magic_error(db)) : NULL;
   if (flags) magic_setflags(db, previous);

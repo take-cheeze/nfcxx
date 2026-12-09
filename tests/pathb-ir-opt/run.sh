@@ -202,11 +202,36 @@ if us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %24 bool (load bool
    && [ "$(us_fn flag_escapes "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
    && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 3 ]; then
   echo "unswitch: ok"; else echo "unswitch: FAIL"; fail=1; fi
+# label_loop's goto and label stay in the loop: the else copy's are renamed (sw.end.ius0), and the #pragma unroll marker
+# before its for-block is in both arms, each before a for-block of its own. goto_out jumps out of its loop: one loop.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --unswitch unswitch_label.ir > "$out/unswitch_label.ir" || fail=1
+ul=$(us_fn label_loop "$out/unswitch_label.ir")
+if [ "$(echo "$ul" | grep -o '(loop' | wc -l)" = 2 ] && echo "$ul" | grep -q '(goto "sw.end.ius0")' \
+   && echo "$ul" | grep -q '(label "sw.end.ius0")' && [ "$(echo "$ul" | grep -o '(label "sw.end")' | wc -l)" = 1 ] \
+   && echo "$ul" | grep -q '(then (eval (call void &"__nfcxx_unroll")) (block (store int $"i" (const int 0)) (loop' \
+   && echo "$ul" | grep -q '(else (eval (call void &"__nfcxx_unroll")) (block (store int $"i" (const int 0)) (loop' \
+   && [ "$(us_fn goto_out "$out/unswitch_label.ir" | grep -o '(loop' | wc -l)" = 1 ]; then
+  echo "unswitch labels: ok"; else echo "unswitch labels: FAIL"; fail=1; fi
 # scripts/pathb-ir-opt-par.rb --jobs=N (default 4): the functions are shared out among forked workers, and the result is
 # pathb-ir-opt.rb's serial pass, byte for byte.
 for f in helper.ir unroll.ir kernel_roots.ir; do
   "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa "$f" > "$out/jobs1.ir" || fail=1
   "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt-par.rb" --inline --sroa --jobs=3 "$f" > "$out/jobs3.ir" || fail=1
   if cmp -s "$out/jobs1.ir" "$out/jobs3.ir"; then echo "forked sroa $f: ok"; else echo "forked sroa $f: FAIL"; fail=1; fi
+done
+# The CUDA driver's options (scripts/nfcxx-cuda-device.rb): the workers also unswitch after the scalar replacement, and with
+# PATHB_IR_OPT_FORK_MIN=0 the names of the pruning and the facts of the inliner's rounds come from workers too (forked
+# only for a large module otherwise). Each is the serial pass, byte for byte.
+for f in helper.ir unroll.ir kernel_roots.ir slot_arg.ir unswitch.ir tiers.ir; do
+  roots=()
+  [ "$f" = kernel_roots.ir ] && roots=(--kernel-roots=kernel_roots.kernels)
+  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa --device-module --unswitch "${roots[@]}" --report "$f" \
+    > "$out/dev1.ir" 2> "$out/dev1.err" || fail=1
+  PATHB_IR_OPT_FORK_MIN=0 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt-par.rb" --inline --sroa --device-module --unswitch \
+    "${roots[@]}" --report --jobs=3 "$f" > "$out/dev3.ir" 2> "$out/dev3.err" || fail=1
+  # the report lines of the passes (not the workers' scalar replacement notes, which come in their own order)
+  if cmp -s "$out/dev1.ir" "$out/dev3.ir" &&
+     diff <(grep -E 'inlined|refused|unswitched|kept' "$out/dev1.err") <(grep -E 'inlined|refused|unswitched|kept' "$out/dev3.err") >/dev/null; then
+    echo "forked device passes $f: ok"; else echo "forked device passes $f: FAIL"; fail=1; fi
 done
 exit $fail

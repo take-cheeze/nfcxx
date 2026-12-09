@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include "../mrbrt.h"
 
+/* The larger helpers are inline, not static inline: a program has one copy, not one in each unit that includes this. The
+ * largest are also noinline and noclone, as a unit's own clone of one would be a copy again. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,14 +33,14 @@ extern "C" {
 #include "nfcx_presym.h"
 inline char **nfcx_dyn_names = NULL;
 inline size_t nfcx_dyn_n = 0, nfcx_dyn_cap = 0;
-static inline const char *nfcx_sym_name(mrb_sym s) {
+inline const char *nfcx_sym_name(mrb_sym s) {
   if (s > 0 && s <= NFCX_PRESYM_COUNT) return nfcx_presym_names[s];
   if (s > NFCX_PRESYM_COUNT && (size_t)(s - NFCX_PRESYM_COUNT - 1) < nfcx_dyn_n)
     return nfcx_dyn_names[s - NFCX_PRESYM_COUNT - 1];
   mrbbc_raise("RuntimeError", "an unknown symbol id");
   return NULL;
 }
-static inline mrb_sym nfcx_intern(const char *name) {
+inline mrb_sym nfcx_intern(const char *name) {
   size_t i;
   for (i = 1; i <= NFCX_PRESYM_COUNT; i++)
     if (strcmp(nfcx_presym_names[i], name) == 0) return (mrb_sym)i;
@@ -77,7 +79,7 @@ static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRB
 static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return v; }
 static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
 static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
-static inline mrb_sym mrb_symbol(mrb_value v) { return nfcx_intern(mrbbc_sym_name(mrbbc_sym_index(&v))); }
+inline mrb_sym mrb_symbol(mrb_value v) { return nfcx_intern(mrbbc_sym_name(mrbbc_sym_index(&v))); }
 static inline int mrb_symbol_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_SYM; }
 static inline const char *mrb_sym2name_len(mrb_state *mrb, mrb_sym s, mrb_int *len) {
   const char *n = nfcx_sym_name(s);
@@ -136,7 +138,7 @@ static inline void mrb_hash_set(mrb_state *mrb, mrb_value h, mrb_value k, mrb_va
 /* the registry of RClass values, by name (one per name; a class's value is looked up when it is first needed) */
 inline RClass *nfcx_classes = NULL;
 
-static inline RClass *nfcx_class_named(const char *name, int builtin) {
+inline RClass *nfcx_class_named(const char *name, int builtin) {
   RClass *c;
   size_t n = strlen(name);
   for (c = nfcx_classes; c != NULL; c = c->next) if (strcmp(c->name, name) == 0) return c;
@@ -154,7 +156,7 @@ static inline RClass *nfcx_class_named(const char *name, int builtin) {
 }
 
 /* the RClass of a program class value (named by its own name, which mrbrt keeps) */
-static inline RClass *nfcx_class_of_value(MV v) {
+inline RClass *nfcx_class_of_value(MV v) {
   const char *name = mrbbc_class_name(&v);
   RClass *c = nfcx_class_named(name, 0);
   c->v = v;
@@ -193,7 +195,7 @@ static inline RClass *mrb_class_get(mrb_state *M, const char *name, int) { retur
 static inline RClass *mrb_module_get(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 
 /* the class of a value: a program object's class, or the builtin class of a core value */
-static inline RClass *mrb_class(mrb_state *M, mrb_value v) {
+inline RClass *mrb_class(mrb_state *M, mrb_value v) {
   mrb_value c;
   switch (mrb_type(v)) {
     case MRB_TT_STRING: return M->string_class;
@@ -223,7 +225,7 @@ static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_valu
 }
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
-static inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
+inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
   mrb_value cls = mrb_obj_value(c);
   if (mrbbc_tag(&cls) == MRBBC_NIL && c && c->builtin) {
@@ -426,11 +428,14 @@ static inline void mrb_define_const(mrb_state *M, RClass *c, const char *name, m
   nfcx_host_table[nfcx_host_count].v = v;
   nfcx_host_count++;
 }
-/* constants and class variables: program constants by name (a class variable of a module is a constant here) */
+/* constants and class variables: program constants by name (a class variable of a module is a constant here). mruby keeps
+ * both in the class's one table, so a gem may read with mrb_cv_get what it defined with mrb_define_const on the same module
+ * (mruby-marshal's Marshal::MAJOR_VERSION): a class or module receiver reads its own constants first. */
 static inline mrb_value mrb_cv_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
-  (void)M; (void)mod;
+  (void)M;
   if (nfcx_host_const_find(nfcx_sym_name(sym), &v)) return v;
+  if (mrbbc_tag(&mod) == MRBBC_CLS) { mrbbc_getmcnst(&v, &mod, nfcx_sym_name(sym)); return v; }
   mrbbc_getconst(&v, nfcx_sym_name(sym));
   return v;
 }
@@ -517,10 +522,10 @@ static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb
   free(vec);
   return ret;
 }
-static inline mrb_value mrb_funcall_argv(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv) {
+__attribute__((noinline, noclone)) inline mrb_value mrb_funcall_argv(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv) {
   return mrb_funcall_with_block(M, recv, sym, argc, argv, mrb_nil_value());
 }
-static inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
+inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];
   va_list ap;
   mrb_int i;
@@ -533,7 +538,7 @@ static inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *na
 
 /* errors: the class is named, so the runtime raises it by that name (mrbbc_raise) */
 [[noreturn]] static inline void mrb_raise(mrb_state *M, RClass *c, const char *msg) { (void)M; mrbbc_raise(c->name, msg); }
-[[noreturn]] static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va_list ap) {
+[[noreturn]] __attribute__((noinline, noclone)) inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va_list ap) {
   char buf[512];
   size_t k = 0;
   (void)M;

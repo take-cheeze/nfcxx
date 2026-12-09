@@ -109,6 +109,7 @@ make_tree() {
   cp "$oracle/tool-ensure.sh" "$d/scripts/tool-ensure.sh"
   for n in mrb weak-symbols spirv-emit pathb-cil; do cp "$repo/scripts/$n.rb" "$d/scripts/$n.rb"; done
   cp "$repo/scripts/tool-ensure.rb" "$d/scripts/tool-ensure.rb"
+  cp "$repo/scripts/nfcxx-mrbbc.rb" "$d/scripts/nfcxx-mrbbc.rb"   # mrb.rb's native builds (none in the scratch tree)
   cp "$fake/toolbin" "$d/scripts/pathb-dump.rb"
   cp "$fake/setup-mruby.sh" "$d/scripts/setup-mruby.sh"
   chmod +x "$d"/scripts/mrb "$d"/scripts/weak-symbols "$d"/scripts/spirv-emit "$d"/scripts/pathb-cil \

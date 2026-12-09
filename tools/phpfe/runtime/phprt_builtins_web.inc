@@ -1159,7 +1159,7 @@ static void hmac(const char *algo, PStr *key, PStr *data, unsigned char *out, in
 }
 
 static PStr *read_file_all(const char *path, int *ok) {
-  FILE *f = fopen(path, "rb");
+  FILE *f = fopen(phprt_fs(path), "rb");
   if (!f) {
     *ok = 0;
     return NULL;
@@ -1479,10 +1479,10 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         /* php's x/c modes; b and t are no-ops */
         char *x = strchr(m, 'c');
         if (x) {
-          *x = access(fn->s, F_OK) == 0 ? 'r' : 'w';
+          *x = access(phprt_fs(fn->s), F_OK) == 0 ? 'r' : 'w';
           if (*x == 'r' && !strchr(m, '+')) strcat(m, "+");
         }
-        f = fopen(fn->s, m);
+        f = fopen(phprt_fs(fn->s), m);
         if (!f) {
           warnf("fopen(%s): Failed to open stream: %s", fn->s, strerror(errno));
           set_bool(r, 0);
@@ -1628,7 +1628,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_OPENDIR: {
       PStr *p = to_str(deref(&args[0]));
-      DIR *d = opendir(p->s);
+      DIR *d = opendir(phprt_fs(p->s));
       if (!d) {
         warnf("opendir(%s): Failed to open directory: %s", p->s, strerror(errno));
         set_bool(r, 0);
@@ -2120,7 +2120,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       PStr *m = to_str(deref(&args[0]));
       int64_t type = nargs > 1 ? get_long(deref(&args[1])) : 0;
       if (type == 3 && nargs > 2) {
-        FILE *f = fopen(to_str(deref(&args[2]))->s, "ab");
+        FILE *f = fopen(phprt_fs(to_str(deref(&args[2]))->s), "ab");
         if (!f) {
           set_bool(r, 0);
           return 1;
@@ -2150,14 +2150,17 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       glob_t g;
       memset(&g, 0, sizeof g);
       PArr *a = new_arr(8);
-      int rc = glob(pat->s, flags & (GLOB_ERR | GLOB_MARK | GLOB_NOSORT | GLOB_NOCHECK | GLOB_NOESCAPE | GLOB_BRACE | GLOB_ONLYDIR), NULL, &g);
+      int rc = glob(phprt_fs(pat->s), flags & (GLOB_ERR | GLOB_MARK | GLOB_NOSORT | GLOB_NOCHECK | GLOB_NOESCAPE | GLOB_BRACE | GLOB_ONLYDIR), NULL, &g);
       if (rc == 0) {
         for (size_t i = 0; i < g.gl_pathc; i++) {
           if ((flags & GLOB_ONLYDIR)) {
             struct stat st;
             if (stat(g.gl_pathv[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
           }
-          set_pstr(arr_append(a), cstr(g.gl_pathv[i]));
+          char back[PATH_MAX * 2];
+          snprintf(back, sizeof back, "%s", g.gl_pathv[i]);
+          phprt_fs_back(back, sizeof back);
+          set_pstr(arr_append(a), cstr(back));
         }
       }
       globfree(&g);
@@ -2215,7 +2218,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FILEPERMS: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      if (stat(p->s, &st) != 0) {
+      if (stat(phprt_fs(p->s), &st) != 0) {
         warnf("%s(): stat failed for %s", id == B_FILEMTIME ? "filemtime" : id == B_FILESIZE ? "filesize" : "fileperms", p->s);
         set_bool(r, 0);
         return 1;
@@ -2225,7 +2228,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_TOUCH: {
       PStr *p = to_str(deref(&args[0]));
-      FILE *f = fopen(p->s, "ab");
+      FILE *f = fopen(phprt_fs(p->s), "ab");
       if (!f) {
         warnf("touch(): Unable to create file %s because %s", p->s, strerror(errno));
         set_bool(r, 0);
@@ -2236,9 +2239,9 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         struct utimbuf u;
         u.modtime = (time_t)get_long(deref(&args[1]));
         u.actime = nargs > 2 && deref(&args[2])->tag != PHP_NULL ? (time_t)get_long(deref(&args[2])) : u.modtime;
-        utime(p->s, &u);
+        utime(phprt_fs(p->s), &u);
       } else {
-        utime(p->s, NULL);
+        utime(phprt_fs(p->s), NULL);
       }
       set_bool(r, 1);
       return 1;
@@ -2246,7 +2249,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     case B_TEMPNAM: {
       PStr *dir = to_str(deref(&args[0])), *pre = to_str(deref(&args[1]));
       struct stat st;
-      const char *d = dir->len && stat(dir->s, &st) == 0 && S_ISDIR(st.st_mode) ? dir->s : "/tmp";
+      const char *d = dir->len && stat(phprt_fs(dir->s), &st) == 0 && S_ISDIR(st.st_mode) ? phprt_fs(dir->s) : "/tmp";
       char path[4096];
       snprintf(path, sizeof path, "%s/%.63sXXXXXX", d, pre->s);
       int fd = mkstemp(path);
@@ -2255,19 +2258,20 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         return 1;
       }
       close(fd);
+      phprt_fs_back(path, sizeof path);
       set_pstr(r, cstr(path));
       return 1;
     }
     case B_IS_EXECUTABLE: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      set_bool(r, stat(p->s, &st) == 0 && S_ISREG(st.st_mode) && access(p->s, X_OK) == 0);
+      set_bool(r, stat(phprt_fs(p->s), &st) == 0 && S_ISREG(st.st_mode) && access(phprt_fs(p->s), X_OK) == 0);
       return 1;
     }
     case B_IS_LINK: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      set_bool(r, lstat(p->s, &st) == 0 && S_ISLNK(st.st_mode));
+      set_bool(r, lstat(phprt_fs(p->s), &st) == 0 && S_ISLNK(st.st_mode));
       return 1;
     }
     case B_COPY: {
@@ -2278,7 +2282,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         set_bool(r, 0);
         return 1;
       }
-      FILE *f = fopen(to->s, "wb");
+      FILE *f = fopen(phprt_fs(to->s), "wb");
       if (!f) {
         warnf("copy(%s): Failed to open stream: %s", to->s, strerror(errno));
         set_bool(r, 0);
@@ -2291,7 +2295,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_RENAME: {
       PStr *from = to_str(deref(&args[0])), *to = to_str(deref(&args[1]));
-      if (rename(from->s, to->s) != 0) {
+      if (rename(phprt_fs(from->s), phprt_fs(to->s)) != 0) {
         warnf("rename(%s,%s): %s", from->s, to->s, strerror(errno));
         set_bool(r, 0);
       } else {
@@ -2301,7 +2305,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_CHMOD: {
       PStr *p = to_str(deref(&args[0]));
-      if (chmod(p->s, (mode_t)get_long(deref(&args[1]))) != 0) {
+      if (chmod(phprt_fs(p->s), (mode_t)get_long(deref(&args[1]))) != 0) {
         warnf("chmod(): %s", strerror(errno));
         set_bool(r, 0);
       } else {

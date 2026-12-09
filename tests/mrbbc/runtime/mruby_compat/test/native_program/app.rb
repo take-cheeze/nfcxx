@@ -16,6 +16,10 @@ class Counter
 end
 
 class RubyCounter
+  def initialize
+    @base = 99
+  end
+
   def value
     99
   end
@@ -28,3 +32,12 @@ end
 puts c.exercise
 puts c.forward { |n| n * 2 }
 puts RubyCounter.new.exercise
+# a second program initialize: under --mrbbc-shared-dispatch, new dispatches through the shared dispatcher, which runs the
+# native initialize itself
+class Pair
+  def initialize(a)
+    @a = a
+  end
+end
+puts Pair.new(1).nil?
+puts Counter.new(7).value
