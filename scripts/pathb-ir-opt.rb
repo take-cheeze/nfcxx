@@ -3454,6 +3454,192 @@ def unswitch_function(fn)
   [count, out]
 end
 
+# --runtime-unroll: an innermost loop whose trip count is not a constant runs two trips per round where two are left, so that
+# the loads of both trips issue together (nvcc unrolls llama.cpp's mul_mat_vec_q dot-product loop so; each thread runs it two
+# or three times, and the time is the loads' latency, paid once per round: 10.2 against 9.6 us for the q4_0 kernel of a
+# 4864-column matrix with nvcc's own code built either way). The loop is the form try_unroll reads, (loop (body PREFIX
+# (if %c (then) (else (break))) REST) (step V W STORE)), its counter a slot stepped by wadd or wsub of a constant and stored
+# nowhere else, PREFIX only lets of arithmetic and of slot loads (the counter, or a slot the loop does not store and whose
+# address is not taken). A signed counter counting up by a power of two runs its odd trip first and then two trips a round
+# (ru_peeled); any other loop tests the next trip before REST:
+#   (loop (body PREFIX (if %c (then) (else (break)))
+#     (let %n T (OP T %x (const T C))) PREFIX' with the counter's loads replaced by %n, its test %c'
+#     (if %c' (then REST STEP PREFIX'' REST'' STEP'') (else REST''' STEP''' (break)))) (step))
+# The test is the one the next round would make (the same values, wrapping as it does), so the loop runs the trips it ran.
+# A copy of REST is under a test: a barrier or warp operation in it would not be reached by the lanes on the other side, so a
+# loop with a call other than of a pure intrinsic, an asm block, a label, a goto or a return is left alone, and so is one over
+# RUNTIME_UNROLL_MAX_NODES nodes (the q4_0 kernel's loop with the fused gate, about 2700, stays rolled as nvcc's does). GPU
+# device modules only (--device-module).
+RUNTIME_UNROLL_MAX_NODES = 2000
+RU_IMPURE_CALL = /sync|shfl|bar|vote|ballot|match|atomic|fence|activemask|clock|pdl|grid|cluster|launch_bounds|trap|printf|nanosleep/
+
+def runtime_unroll_pass(forms, report)
+  done = 0
+  out = forms.map do |f|
+    f = parse(tokenize(f))[0] if f.is_a?(String)
+    next f unless head(f) == "function"
+    n, g = runtime_unroll_function(f)
+    done += n
+    g
+  end
+  $stderr.write("pathb-ir-opt: runtime-unrolled #{done} loop(s)\n") if report
+  out
+end
+
+def ru_no(k)
+  $stderr.write("runtime-unroll: refused at #{k}\n") if $sroa_debug
+  nil
+end
+
+# The counter's step: [slot register V, the stepped form (OP T V (const T C))] when step is (let V T (load T $S)) (let W T
+# (OP T V (const T C))) (store T $S W) or (let V T (load T $S)) (store T $S (OP T V (const T C))), OP wadd or wsub; else nil.
+def ru_step(step, slot_atom, ty)
+  return nil unless step.length >= 2 && head(step[0]) == "let" && step[0].length == 4 && step[0][2] == ty &&
+                    step[0][3] == ["load", ty, slot_atom]
+  v = step[0][1]
+  if step.length == 3 && head(step[1]) == "let" && step[1].length == 4 && step[2] == ["store", ty, slot_atom, step[1][1]]
+    op = step[1][3]
+  elsif step.length == 2 && head(step[1]) == "store" && step[1].length == 4 && step[1][1] == ty && step[1][2] == slot_atom
+    op = step[1][3]
+  else
+    return nil
+  end
+  return nil unless op.is_a?(Array) && %w[wadd wsub].include?(op[0]) && op.length == 4 && op[1] == ty && op[2] == v &&
+                    unroll_const(op[3], ty)
+  [v, op]
+end
+
+def ru_loop(loop_s, counter, escaped)
+  return ru_no(1) if node_count(loop_s) > RUNTIME_UNROLL_MAX_NODES
+  forms = all_forms(loop_s[1..-1])
+  return ru_no(2) if forms.any? { |y| %w[loop label goto return asm-block switch set].include?(head(y)) }
+  return ru_no(3) if forms.any? { |y| head(y) == "call" && !(y[2].is_a?(String) && y[2].start_with?("&\"__nfcxx_") && y[2] !~ RU_IMPURE_CALL) }
+  body = loop_s[1].drop(1)
+  step = loop_s[2].drop(1)
+  j = body.index { |x| head(x) == "if" && x.length == 4 && x[2] == ["then"] && x[3] == ["else", ["break"]] }
+  return ru_no(4) if j.nil?
+  prefix = body[0...j]
+  suffix = body[(j + 1)..-1]
+  return ru_no(5) if has_jump?(prefix) || has_jump?(suffix) || has_jump?(step) || suffix.empty?
+  cond = body[j][1]
+  cdef = prefix.find { |x| head(x) == "let" && x[1] == cond }
+  return ru_no(6) unless cdef && cdef.length == 4 && UNROLL_CMP.key?(head(cdef[3])) && cdef[3].length == 4 &&
+                         UNROLL_INT.key?(cdef[3][1])
+  ty = cdef[3][1]
+  # the counter: an operand of the test loaded from the slot the step stores
+  slot_atom = nil
+  sv = nil
+  [cdef[3][2], cdef[3][3]].each do |o|
+    next unless o.is_a?(String) && slot_atom.nil?
+    d = prefix.find { |x| head(x) == "let" && x[1] == o }
+    next unless d && d.length == 4 && d[2] == ty && head(d[3]) == "load" && d[3].length == 3 && d[3][1] == ty && us_slot?(d[3][2])
+    sv = ru_step(step, d[3][2], ty)
+    slot_atom = d[3][2] if sv
+  end
+  return ru_no(7) unless slot_atom
+  slot = unq(slot_atom)
+  return ru_no(8) if escaped[slot] || stores_slot?(prefix, slot) || stores_slot?(suffix, slot)
+  xreg = prefix.find { |x| head(x) == "let" && x.length == 4 && x[3] == ["load", ty, slot_atom] }[1]
+  # PREFIX: lets of arithmetic and of loads of slots that the loop does not store and whose address is not taken
+  loop_stores = {}
+  forms.each { |y| loop_stores[y[2]] = true if head(y) == "store" && y.length >= 3 && us_slot?(y[2]) }
+  ok = prefix.all? do |x|
+    head(x) == "let" && x.length == 4 && all_forms(x[3]).all? do |y|
+      next false if head(y) == "call"
+      next true unless head(y) == "load"
+      y.length == 3 && us_slot?(y[2]) && !escaped[unq(y[2])] && (y[2] == slot_atom || !loop_stores[y[2]])
+    end
+  end
+  return ru_no(9) unless ok
+  peeled = ru_peeled(prefix, body[j], suffix, step, cdef, xreg, sv, ty, counter)
+  return peeled if peeled
+  # the next trip's test, before REST: PREFIX with the counter's loads replaced by the stepped value
+  counter[:n] += 1
+  nreg = "%#{counter[:n]}"
+  stepped = [sv[1][0], ty, xreg, sv[1][3]]
+  guard = rename_copy(prefix.map { |x| x[3] == ["load", ty, slot_atom] ? ["let", x[1], ty, nreg] : x }, counter)
+  gcond = guard[prefix.index(cdef)][1]   # rename_copy keeps the statements in their order
+  pair = suffix + step + rename_copy(prefix + suffix + step, counter)
+  last = rename_copy(suffix + step, counter) + [["break"]]
+  new_body = ["body"] + prefix + [body[j], ["let", nreg, ty, stepped]] + guard +
+             [["if", gcond, ["then"] + pair, ["else"] + last]]
+  ["loop", new_body, ["step"]]
+end
+
+RU_UNSIGNED = { "int" => "unsigned_int", "long" => "unsigned_long", "long_long" => "unsigned_long_long" }.freeze
+
+# A signed counter that counts up to its bound by a power of two (x < N, x += C): the trips left are (N - 1 - x) / C + 1 when
+# the counter does not overflow, which signed arithmetic may not in C++ (the emitter's index fold assumes the same). The
+# first trip then runs alone when the count is odd, and the loop runs two trips a round with one test, as nvcc's code
+# does: (block (block PREFIX' (if %c' (then PARITY (if %odd (then REST' STEP') (else))) (else)))
+# (loop (body PREFIX (if %c (then) (else (break))) REST STEP PREFIX'' REST'' STEP'') (step))). With the odd trip first,
+# mul_mat_vec_q's q4_0 kernel of 4864 columns takes 9.64 us, as nvcc's, against 10.06 with the odd trip last (nvcc's own
+# code written either way: 9.65 and 9.81). Any other loop: nil (ru_loop tests the next trip before each body instead).
+def ru_peeled(prefix, test, suffix, step, cdef, xreg, sv, ty, counter)
+  ut = RU_UNSIGNED[ty]
+  c = unroll_const(sv[1][3], ty)
+  return nil unless ut && cdef[3][0] == "lt.s" && cdef[3][2] == xreg && cdef[3][3] != xreg && sv[1][0] == "wadd" &&
+                    c && c > 0 && (c & (c - 1)).zero?
+  i = prefix.index(cdef)
+  p0 = rename_copy(prefix, counter)
+  c0 = p0[i][1]
+  x0 = p0[i][3][2]
+  n0 = p0[i][3][3]
+  ids = []
+  7.times do
+    counter[:n] += 1
+    ids << "%#{counter[:n]}"
+  end
+  one = ["const", ut, "1"]
+  parity = [["let", ids[5], ut, ["iconv", ut, n0]],
+            ["let", ids[6], ut, ["iconv", ut, x0]],
+            ["let", ids[0], ut, ["wsub", ut, ids[5], ids[6]]],
+            ["let", ids[1], ut, ["wsub", ut, ids[0], one]],
+            ["let", ids[2], ut, ["cshr", ut, ids[1], ["const", "int", (c.bit_length - 1).to_s]]],
+            ["let", ids[3], ut, ["and", ut, ids[2], one]],
+            ["let", ids[4], "bool", ["eq", ut, ids[3], ["const", ut, "0"]]],
+            ["if", ids[4], ["then"] + rename_copy(suffix + step, counter), ["else"]]]
+  peel = ["block"] + p0 + [["if", c0, ["then"] + parity, ["else"]]]
+  pair = ["loop", ["body"] + prefix + [test] + suffix + step + rename_copy(prefix + suffix + step, counter), ["step"]]
+  ["block", peel, pair]
+end
+
+def runtime_unroll_function(fn)
+  return [0, fn] unless $device_module
+  escaped = unroll_escaped_slots(fn.drop(2))
+  counter = { n: max_id(fn) }
+  count = 0
+  # the loops a #pragma unroll asks to unroll whole (the for-block after the marker, us_fix_markers): the scalar
+  # replacement unrolls those of at most UNROLL_MAX trips, and the emitter the others (Fn::unroll_loop), whose copies make
+  # the indices of per-thread arrays constants: runtime-unrolled, mul_mat_vec_q's tmp[j][i] for 5 columns went to the
+  # frame (15.3 -> 25.1 us)
+  marked = {}
+  find = lambda do |x|
+    return unless x.is_a?(Array)
+    x.each_with_index do |a, i|
+      b = x[i + 1]
+      if us_unroll_marker?(a) && b.is_a?(Array) && b[0] == "block"
+        l = b.find { |c| c.is_a?(Array) && c[0] == "loop" }
+        marked[l.object_id] = true if l
+      end
+      find.(a)
+    end
+  end
+  find.(fn)
+  rewrite = lambda do |x|
+    return x unless x.is_a?(Array)
+    skip = marked[x.object_id]
+    y = x.map { |c| rewrite.(c) }   # nested loops first: only an innermost loop is unrolled
+    return y unless !skip && head(y) == "loop" && y.length == 3 && head(y[1]) == "body" && head(y[2]) == "step"
+    r = ru_loop(y, counter, escaped)
+    return y unless r
+    count += 1
+    r
+  end
+  out = fn.take(2) + fn.drop(2).map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }
+  [count, out]
+end
+
 def main(argv)
   $sroa_debug = false
   $pass_unroll = true
@@ -3469,6 +3655,7 @@ def main(argv)
   shrink_eh = false
   hoist = false
   unswitch = false
+  runtime_unroll = false
   prune = nil
   jobs = default_jobs
   file = nil
@@ -3522,6 +3709,8 @@ def main(argv)
       hoist = true
     elsif a == "--unswitch"
       unswitch = true
+    elsif a == "--runtime-unroll"
+      runtime_unroll = true
     elsif a.start_with?("--nothrow-extern=")
       $nothrow_extra.concat(a[17..-1].split(","))
     elsif a.start_with?("--jobs=")
@@ -3544,7 +3733,7 @@ def main(argv)
     end
   end
   $sroa_debug = report
-  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist || unswitch
+  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist || unswitch || runtime_unroll
     $stderr.write("pathb-ir-opt: no pass selected (--prune-unreachable=S, --strip-eh, --inline, --sroa, --forward)\n")
     return 1
   end
@@ -3577,6 +3766,8 @@ def main(argv)
     elsif unswitch
       forms = unswitch_pass(forms, report)
     end
+    # after unswitching, which leaves each copy of a loop smaller than the loop was
+    forms = runtime_unroll_pass(forms, report) if runtime_unroll
     # a worker's function comes back as its text; a later pass reads forms
     forms = forms.map { |f| f.is_a?(String) ? parse(tokenize(f))[0] : f } if forward
     forms = forward_pass(forms, report) if forward

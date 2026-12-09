@@ -55,11 +55,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: SDCC
-            packages: make ruby rake bison flex libboost-graph-dev
-            run: |
-              tests/realworld/run_sdcc.sh
-
           - name: doctest, mruby, optcarrot
             packages: make ruby rake
             pathb: true   # run_doctest.sh builds with Path B
@@ -68,8 +63,9 @@ jobs:
               tests/realworld/run_mruby.sh
               tests/realworld/run_optcarrot.sh
 
-          - name: Lua, TinyCC, CoreCLR GC, ASTro
-            packages: make ruby rake libgmp-dev
+          # SDCC (about 5 min) shares this shard, which stays under the doctest one (about 17 + 5 against 22 min)
+          - name: Lua, TinyCC, CoreCLR GC, ASTro, SDCC
+            packages: make ruby rake libgmp-dev bison flex libboost-graph-dev
             pathb: true   # run_coreclr_gc.sh builds with Path B
             run: |
               tests/realworld/run_lua.sh
@@ -77,6 +73,7 @@ jobs:
               tests/realworld/run_tinycc.sh
               tests/realworld/run_coreclr_gc.sh
               tests/realworld/run_astro.sh
+              tests/realworld/run_sdcc.sh
     env:
       SCCACHE_GHA_ENABLED: "true"
       CMAKE_C_COMPILER_LAUNCHER: sccache

@@ -10358,6 +10358,356 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
   return 0;
 }
 
+/* ---- the world dump (docs/notes/mrbbc-world-dump.md) ----
+ * A description of the program's world as its boot left it: the classes and modules (their superclass, includes, prepends
+ * and extends), the methods of each (name, method number, arity, visibility and what the body is), the constants (with a
+ * summary of the value) and the gem layers the build removed, as JSON. The interpreter's host (nfcast-rb) takes it when the
+ * entry method the dump was asked at starts (MRBBC_WORLD_DUMP_AT=Owner#name or Owner.name), or at exit; a compiler reads it
+ * as the world its program is compiled against (bc2cpp's BC2CPP_WORLD_DUMP, scripts/mrbbc-world-dump.rb). It is the app
+ * layer: the builtin classes appear only where the program added to them, and the layers below it (the core and each gem)
+ * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
+ * first, as its lists keep them. */
+static const char *world_path, *world_at;
+static int world_entry_id = -2;  /* the entry's method number once it is defined, -2 before (-1: no entry, dump at exit) */
+static int world_done;
+static unsigned char *world_entered;  /* by method number: entered before the entry (mrbbc_world_enter) */
+static long world_nentered;
+static long *world_order;  /* the method numbers in the order of their first entry */
+static long world_norder, world_caporder;
+
+static void world_str(FILE *f, const char *s) {
+  const unsigned char *p = (const unsigned char *)s;
+  if (s == NULL) {
+    fputs("null", f);
+    return;
+  }
+  fputc('"', f);
+  for (; *p; p++) {
+    if (*p == '"' || *p == '\\') fprintf(f, "\\%c", *p);
+    else if (*p < 0x20) fprintf(f, "\\u%04x", *p);
+    else fputc(*p, f);
+  }
+  fputc('"', f);
+}
+static void world_strn(FILE *f, const char *s, long n) {
+  char buf[80];
+  long k = n < (long)sizeof buf - 1 ? n : (long)sizeof buf - 1;
+  long i;
+  memcpy(buf, s, (size_t)k);
+  buf[k] = '\0';
+  for (i = 0; i < k; i++) if (buf[i] == '\0') buf[i] = ' ';
+  world_str(f, buf);
+}
+
+/* the classes the dump lists, in the order they were reached */
+typedef struct WorldSet { MClass **v; long n, cap; } WorldSet;
+static long world_index(WorldSet *s, MClass *c) {
+  long i;
+  for (i = 0; i < s->n; i++) if (s->v[i] == c) return i;
+  return -1;
+}
+static void world_add(WorldSet *s, MClass *c) {
+  if (c == NULL || world_index(s, c) >= 0) return;
+  cls_list_add(&s->v, &s->n, &s->cap, c);
+}
+/* a class the program made (the registry's, a Struct or Data class) or a builtin class it added to */
+static int world_touched(const MClass *c) {
+  return c->defs != NULL || c->sdefs != NULL || c->consts != NULL || c->sconsts != NULL || c->ninc > 0 || c->next_ > 0 ||
+         c->npre > 0;
+}
+static void world_ref(FILE *f, WorldSet *s, MClass *c) {
+  char buf[48];
+  if (c == NULL) {
+    fputs("null", f);
+    return;
+  }
+  world_add(s, c);
+  if (c->name != NULL && !c->anon) {
+    world_str(f, c->name);
+    return;
+  }
+  snprintf(buf, sizeof buf, "#<anonymous %ld>", world_index(s, c));
+  world_str(f, buf);
+}
+static void world_refs(FILE *f, WorldSet *s, MClass **v, long n) {
+  long i;
+  fputc('[', f);
+  for (i = 0; i < n; i++) {
+    if (i) fputc(',', f);
+    world_ref(f, s, v[i]);
+  }
+  fputc(']', f);
+}
+/* the name a method number is defined by in its owner (the entry that is not an alias first) */
+static const char *world_def_name(int id, MClass **owner, int *kind) {
+  MDef *d, *alias = NULL;
+  *owner = owner_of(id, kind);
+  if (*owner == NULL) return NULL;
+  for (d = *kind == OWNER_CLASS_SINGLETON ? (*owner)->sdefs : (*owner)->defs; d != NULL; d = d->next) {
+    if (d->id != id) continue;
+    if (d->alias_owner == NULL) return d->name;
+    if (alias == NULL) alias = d;
+  }
+  return alias != NULL ? alias->name : NULL;
+}
+static void world_defs(FILE *f, WorldSet *s, MDef *d) {
+  int first = 1;
+  fputc('[', f);
+  for (; d != NULL; d = d->next) {
+    static const char *const vis[] = {"public", "private", "protected"};
+    const char *body = d->id >= MRBBC_NATIVE_ID_BASE ? "native" : d->has_proc ? "define_method" : d->ivar != NULL ? "attr"
+                       : d->alias_owner != NULL ? "alias" : "method";
+    MClass *owner;
+    int kind;
+    const char *orig;
+    if (!first) fputc(',', f);
+    first = 0;
+    fputs("{\"name\":", f);
+    world_str(f, d->name);
+    fprintf(f, ",\"id\":%d,\"min\":%ld,\"max\":%ld,\"kw\":%s,\"visibility\":\"%s\",\"body\":\"%s\"", d->id, d->min, d->max,
+            d->kd ? "true" : "false", vis[d->visibility >= 0 && d->visibility <= 2 ? d->visibility : 0], body);
+    if (d->ivar != NULL) {
+      fputs(",\"ivar\":", f);
+      world_str(f, d->ivar);
+    }
+    if (d->has_proc && d->dm_sym >= 0) {
+      fputs(",\"defined_as\":", f);
+      world_str(f, sym_names[d->dm_sym]);
+      fputs(",\"defined_on\":", f);
+      world_ref(f, s, d->dm_owner);
+    }
+    /* the body's own name and owner, when this entry is another name of it (alias, alias_method) */
+    orig = d->id < MRBBC_NATIVE_ID_BASE ? world_def_name(d->id, &owner, &kind) : NULL;
+    if (orig != NULL && strcmp(orig, d->name) != 0) {
+      fputs(",\"body_name\":", f);
+      world_str(f, orig);
+      fputs(",\"body_owner\":", f);
+      world_ref(f, s, owner);
+      fprintf(f, ",\"body_singleton\":%s", kind == OWNER_CLASS_SINGLETON ? "true" : "false");
+    }
+    fputc('}', f);
+  }
+  fputc(']', f);
+}
+/* a constant's value: its class, and the value itself when it is a literal (an Integer, a Float, a Symbol, a short String,
+ * true, false or nil) or a class (its name) */
+static void world_value(FILE *f, WorldSet *s, const MV *v) {
+  fputs("{\"class\":", f);
+  world_str(f, tag_of(v) == MRBBC_CLS ? (cls_of(v)->is_module ? "Module" : "Class") : class_name(v));
+  switch (tag_of(v)) {
+    case MRBBC_CLS: fputs(",\"ref\":", f); world_ref(f, s, cls_of(v)); break;
+    case MRBBC_INT: fprintf(f, ",\"value\":%lld", (long long)int_of(v)); break;
+    case MRBBC_FLT: {
+      double x = flt_of(v);
+      if (x == x && x - x == 0) fprintf(f, ",\"value\":%.17g", x);
+      break;
+    }
+    case MRBBC_SYM: fputs(",\"value\":", f); world_str(f, sym_of(v)); break;
+    case MRBBC_STR: {
+      MStr *str = str_of(v);
+      fprintf(f, ",\"length\":%ld,\"value\":", str->len);
+      world_strn(f, str->p, str->len);
+      break;
+    }
+    case MRBBC_TRUE: fputs(",\"value\":true", f); break;
+    case MRBBC_FALSE: fputs(",\"value\":false", f); break;
+    case MRBBC_NIL: fputs(",\"value\":null", f); break;
+    case MRBBC_OBJ: fputs(",\"instance_of\":", f); world_ref(f, s, obj_of(v)->cls); break;
+    default: break;
+  }
+  fputc('}', f);
+}
+static void world_consts(FILE *f, WorldSet *s, MConst *k) {
+  int first = 1;
+  fputc('[', f);
+  for (; k != NULL; k = k->next) {
+    if (!first) fputc(',', f);
+    first = 0;
+    fputs("{\"name\":", f);
+    world_str(f, k->name);
+    fprintf(f, ",\"private\":%s,\"value\":", k->priv ? "true" : "false");
+    world_value(f, s, &k->val);
+    fputc('}', f);
+  }
+  fputc(']', f);
+}
+static void world_method(FILE *f, WorldSet *s, int id) {
+  MClass *owner;
+  int kind;
+  const char *name = world_def_name(id, &owner, &kind);
+  fprintf(f, "{\"id\":%d,\"owner\":", id);
+  world_ref(f, s, owner);
+  fputs(",\"name\":", f);
+  world_str(f, name);
+  fprintf(f, ",\"singleton\":%s}", kind == OWNER_INSTANCE ? "false" : "true");
+}
+
+/* Write the dump to path (stdout for "-"). 0 when it could not be written. */
+int mrbbc_world_dump(const char *path) {
+  FILE *f = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
+  WorldSet s = {NULL, 0, 0};
+  MClass *c;
+  long i;
+  int k;
+  if (f == NULL) return 0;
+  world_add(&s, object_cls());
+  for (c = class_registry; c != NULL; c = c->next) {
+    if (c == kernel_mod && !world_touched(c)) continue;
+    world_add(&s, c);
+  }
+  for (k = 0; k < BC_COUNT; k++) {
+    if (bcls[k] != NULL && world_touched(bcls[k])) world_add(&s, bcls[k]);
+  }
+  fprintf(f, "{\"format\":1,\"kind\":\"mrbbc-world\",\"layer\":\"app\",\"value\":%d,\"at\":", MRBBC_VALUE);
+  world_str(f, world_at != NULL ? world_at : "exit");
+  fputs(",\n\"entry\":", f);
+  if (world_entry_id >= 0) world_method(f, &s, world_entry_id);
+  else fputs("null", f);
+  fprintf(f, ",\n\"entry_reached\":%s", world_at == NULL || world_done ? "true" : "false");
+  fputs(",\n\"entered\":[", f);
+  for (i = 0; i < world_norder; i++) {
+    if (i) fputs(",\n  ", f);
+    world_method(f, &s, (int)world_order[i]);
+  }
+  fputs("],\n\"gems\":{\"hidden_constants\":[", f);
+  for (i = 0; i < gem_nhidden; i++) {
+    if (i) fputc(',', f);
+    world_str(f, gem_hidden_consts[i]);
+  }
+  fputs("],\"guarded_names\":[", f);
+  for (i = 0; i < gem_nlayers; i++) {
+    if (i) fputc(',', f);
+    fputs("{\"name\":", f);
+    world_str(f, gem_layers[i].name);
+    fputs(",\"tokens\":", f);
+    world_str(f, gem_layers[i].tokens);
+    fputc('}', f);
+  }
+  fputs("]},\n\"classes\":[", f);
+  /* each class may reach more (a superclass, a module, an anonymous class a constant holds): s grows as it is written */
+  for (i = 0; i < s.n; i++) {
+    MClass *m = s.v[i];
+    int builtin = 0;
+    for (k = 0; k < BC_COUNT; k++) builtin |= bcls[k] == m;
+    builtin |= m == object_cls() || m == kernel_mod || m == basic_cls;
+    if (i) fputc(',', f);
+    fputs("\n {\"name\":", f);
+    world_ref(f, &s, m);
+    fprintf(f, ",\"kind\":\"%s\",\"builtin\":%s", m->is_module ? "module" : "class", builtin ? "true" : "false");
+    if (!m->is_module) {
+      fputs(",\"super\":", f);
+      if (m == object_cls()) world_str(f, "BasicObject");
+      else world_ref(f, &s, m->super);
+    }
+    if (m->is_struct || m->is_data) {
+      long j;
+      fprintf(f, ",\"%s\":[", m->is_data ? "data_members" : "struct_members");
+      for (j = 0; j < m->nsmembers; j++) {
+        if (j) fputc(',', f);
+        world_str(f, m->smembers[j][0] == '@' ? m->smembers[j] + 1 : m->smembers[j]);
+      }
+      fputc(']', f);
+    }
+    fputs(",\n  \"includes\":", f);
+    world_refs(f, &s, m->incs, m->ninc);
+    fputs(",\"prepends\":", f);
+    world_refs(f, &s, m->pres, m->npre);
+    fputs(",\"extends\":", f);
+    world_refs(f, &s, m->exts, m->next_);
+    fputs(",\n  \"methods\":", f);
+    world_defs(f, &s, m->defs);
+    fputs(",\n  \"singleton_methods\":", f);
+    world_defs(f, &s, m->sdefs);
+    fputs(",\n  \"constants\":", f);
+    world_consts(f, &s, m->consts);
+    fputs(",\n  \"singleton_constants\":", f);
+    world_consts(f, &s, m->sconsts);
+    fputc('}', f);
+  }
+  fputs("]}\n", f);
+  free(s.v);
+  if (f == stdout) fflush(f);
+  else fclose(f);
+  return 1;
+}
+
+static void world_at_exit(void) {
+  if (world_done || world_path == NULL) return;
+  world_done = world_at == NULL;
+  if (!mrbbc_world_dump(world_path)) fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
+  if (world_at != NULL) fprintf(stderr, "mrbbc: the world dump's entry %s was never called (dumped at exit)\n", world_at);
+}
+
+/* Dump the world to path when the method at (Owner#name, Owner.name, or name: a method of Object) starts, or when the program
+ * exits (at NULL or "exit"). The host reports each method's start with mrbbc_world_enter. */
+void mrbbc_world_dump_setup(const char *path, const char *at) {
+  world_path = path;
+  world_at = at != NULL && *at != '\0' && strcmp(at, "exit") != 0 ? at : NULL;
+  world_entry_id = world_at != NULL ? -2 : -1;
+  atexit(world_at_exit);
+}
+
+/* the method number of world_at once it is defined, else -2 */
+static int world_resolve(void) {
+  char owner[256];
+  const char *sep = strpbrk(world_at, "#."), *name = sep != NULL ? sep + 1 : world_at;
+  MClass *c;
+  MDef *d;
+  long sym = -2;
+  if (sep == NULL) {
+    c = object_cls();
+  } else {
+    size_t n = (size_t)(sep - world_at);
+    if (n >= sizeof owner) return -2;
+    memcpy(owner, world_at, n);
+    owner[n] = '\0';
+    c = strcmp(owner, "Object") == 0 ? object_cls() : find_full(owner);
+    if (c == NULL) c = core_class(owner);
+    if (c == NULL) return -2;
+  }
+  d = find_def_sym(sep != NULL && *sep == '.' ? c->sdefs : c->defs, name, &sym);
+  return d != NULL && d->id < MRBBC_NATIVE_ID_BASE ? d->id : -2;
+}
+
+/* The host's report that the module function of method number id starts: recorded (the methods entered during the boot), and
+ * the dump is written, and the program ends, when it is the entry. */
+void mrbbc_world_enter(int id) {
+  if (world_done || world_path == NULL || id < 0 || id >= MRBBC_NATIVE_ID_BASE) return;
+  if (world_at != NULL && (id >= world_nentered || !world_entered[id])) {
+    /* a method not entered before: the entry is resolved again (it may have been defined since) */
+    int e = world_resolve();
+    if (e >= 0) world_entry_id = e;
+    if (e == id) {
+      world_done = 1;
+      if (!mrbbc_world_dump(world_path)) {
+        fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
+        exit(1);
+      }
+      exit(0);
+    }
+  }
+  if (id >= world_nentered) {
+    long n = world_nentered ? world_nentered : 64;
+    unsigned char *p;
+    while (n <= id) n *= 2;
+    p = realloc(world_entered, (size_t)n);
+    if (p == NULL) return;
+    memset(p + world_nentered, 0, (size_t)(n - world_nentered));
+    world_entered = p;
+    world_nentered = n;
+  }
+  if (world_entered[id]) return;
+  world_entered[id] = 1;
+  if (world_norder == world_caporder) {
+    long n = world_caporder ? 2 * world_caporder : 64;
+    long *p = realloc(world_order, (size_t)n * sizeof *p);
+    if (p == NULL) return;
+    world_order = p;
+    world_caporder = n;
+  }
+  world_order[world_norder++] = id;
+}
+
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
  * under public_send is private; a builtin name is refused; anything else is mruby's NoMethodError. */
 static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));

@@ -212,6 +212,31 @@ if [ "$(echo "$ul" | grep -o '(loop' | wc -l)" = 2 ] && echo "$ul" | grep -q '(g
    && echo "$ul" | grep -q '(else (eval (call void &"__nfcxx_unroll")) (block (store int $"i" (const int 0)) (loop' \
    && [ "$(us_fn goto_out "$out/unswitch_label.ir" | grep -o '(loop' | wc -l)" = 1 ]; then
   echo "unswitch labels: ok"; else echo "unswitch labels: FAIL"; fail=1; fi
+# --runtime-unroll (with --device-module): strided_sum's signed counter counts up by 64 to a bound in a slot the loop never
+# writes: the trips left are odd when ((n - i - 1) >> 6) & 1 is 0, and then one runs before the loop (%21), which runs two
+# trips a round under its one test, with no step. unsigned_sum's counter is unsigned (it may wrap): its loop tests the next
+# trip (%11, the counter plus 64, against the bound) before its body, two trips under the test, the last trip and a break
+# otherwise. bound_written stores its bound in the loop, warp_op's body has a warp shuffle (a test would split the warp),
+# nested's outer loop has a loop in it, and marked's loop is the one of a #pragma unroll (the emitter unrolls it
+# whole): they stay as they were (nested's inner loop is unrolled). Without --device-module nothing changes.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --runtime-unroll runtime_unroll.ir > "$out/ru.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --runtime-unroll runtime_unroll.ir > "$out/ru_host.ir" || fail=1
+ru=$(us_fn strided_sum "$out/ru.ir")
+uu=$(us_fn unsigned_sum "$out/ru.ir")
+if echo "$ru" | grep -qF '(let %19 unsigned_int (cshr unsigned_int %18 (const int 6))) (let %20 unsigned_int (and unsigned_int %19 (const unsigned_int 1))) (let %21 bool (eq unsigned_int %20 (const unsigned_int 0))) (if %21 (then (let %24 int (load int $"i"))' \
+   && echo "$ru" | grep -qF '(if %5 (then) (else (break))) (let %6 int (load int $"i"))' \
+   && echo "$ru" | grep -qF '(store int $"i" %40)) (step)))' \
+   && [ "$(echo "$ru" | grep -o '(index %0 ' | wc -l)" = 3 ] \
+   && echo "$uu" | grep -qF '(if %4 (then) (else (break))) (let %11 unsigned_int (wadd unsigned_int %3 (const unsigned_int 64))) (let %12 unsigned_int %11) (let %13 bool (lt.u unsigned_int %12 %1)) (if %13 (then' \
+   && echo "$uu" | grep -qF '(store unsigned_int $"i" %25) (break)))) (step))' \
+   && [ "$(echo "$uu" | grep -o '(index %0 ' | wc -l)" = 3 ] \
+   && [ "$(us_fn bound_written "$out/ru.ir" | grep -o '(index %0 ' | wc -l)" = 1 ] \
+   && [ "$(us_fn warp_op "$out/ru.ir" | grep -o '(index %0 ' | wc -l)" = 1 ] \
+   && [ "$(us_fn nested "$out/ru.ir" | grep -o '(index %0 ' | wc -l)" = 3 ] \
+   && [ "$(us_fn nested "$out/ru.ir" | grep -o '(loop' | wc -l)" = 2 ] \
+   && [ "$(us_fn marked "$out/ru.ir" | grep -o '(loop' | wc -l)" = 1 ] \
+   && [ "$(grep -o '(index %0 ' "$out/ru_host.ir" | wc -l)" = 6 ]; then
+  echo "runtime unroll: ok"; else echo "runtime unroll: FAIL"; fail=1; fi
 # scripts/pathb-ir-opt-par.rb --jobs=N (default 4): the functions are shared out among forked workers, and the result is
 # pathb-ir-opt.rb's serial pass, byte for byte.
 for f in helper.ir unroll.ir kernel_roots.ir; do
