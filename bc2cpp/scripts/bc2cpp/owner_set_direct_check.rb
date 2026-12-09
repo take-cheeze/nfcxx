@@ -179,9 +179,10 @@ Dir.mktmpdir('owner-set-direct') do |dir|
 
   # SELF_NOT_ARRAY: self in Stk#add is no Array, so `push x` is Stk's own push, not an ARRAY_PUSH arm with a dynamic else.
   stk = ->(text, name) { text[/^mrb_value Stk_#{name}_impl\(mrb_state\* M[^\n]*\{\n.*?(?=^(?:static )?mrb_value \w+\(mrb_state\* M|\z)/m].to_s }
-  check.call('push on a non-Array self: no ARRAY_PUSH arm, no owner call',
-             !stk.call(code, 'add').include?('ARRAY_PUSH') && stk.call(code, 'add').include?('Stk_push_impl(') &&
-               !stk.call(code, 'add').include?('bc2cpp_owner_call('))
+  add = stk.call(code, 'add')
+  check.call('push on a non-Array self dispatches directly to Stk#push',
+             add.match?(/Stk_push_impl\(|CALL_INLINE Stk#push \(/) && !add.include?('ARRAY_PUSH :push') &&
+               !add.include?('owner-call: push'))
   check.call('BC2CPP_SELF_NOT_ARRAY=0 keeps the ARRAY_PUSH arm', stk.call(not_array_off, 'add').include?('ARRAY_PUSH'))
 
   check.call('BC2CPP_OWNER_SET_DIRECT=0 keeps the owner calls',

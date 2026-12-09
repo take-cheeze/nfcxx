@@ -1,0 +1,2134 @@
+# Prerequisites of bc2cpp's checks, read by check_registry.rb; execution is checks.list (the checks job).
+version: 1
+runners:
+  checks:
+  - mrbc
+  - native_sources
+  - core_library
+  - full_library
+  - cxx
+deferred:
+  scripts/bc2cpp/class_pools_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - full_library
+    - cxx
+    reason: Requires generated-world variants and compiled-vs-interpreted fixture binaries.
+  scripts/bc2cpp/class_pools_mutation_check.rb:
+    tier: mutation
+    capabilities:
+    - mrbc
+    - full_library
+    - cxx
+    reason: Expensive mutation audit over compiler copies; not enabled in the PR gate.
+  scripts/bc2cpp/comment_only_check.rb:
+    tier: review
+    capabilities:
+    - git_base
+    reason: Argument-driven review utility; requires a comment-only diff, not a general unit test.
+  scripts/bc2cpp/const_bitor_io_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    reason: Standalone type-check fixtures for IO bitwise constants; not enabled in the PR gate.
+  scripts/bc2cpp/impossible_as_error_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - core_library
+    - cxx
+    reason: Generated-code and core-library runtime audit; separate from scripts/impossible_as_error_check.rb.
+  scripts/bc2cpp/optional_block_frame_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - full_library
+    - cxx
+    reason: Requires a full-core library and compiled-vs-interpreted fixture binaries.
+  scripts/bc2cpp/base_section_check.rb:
+    tier: runtime
+    capabilities:
+    - native_sources
+    - closed_build
+    - clang
+    reason: Needs a closed build; rpg-maker-clone's bc2cpp-build runs it on its own (and writes its base RBS).
+  scripts/bc2cpp/native_api_lists_parity_check.rb:
+    tier: fast
+    capabilities: []
+    reason: Compares bc2cpp's lists with the world's scripts/native/binding_facts.py; rpg-maker-clone's ruby-checks runs it at its own pin.
+  scripts/bc2cpp/tuple_return_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+    fixture_gate: false
+    reason: Its fixture half fails in a prepared world (MrbcRbDefault.from_env= is gone); rpg-maker-clone's coverage reporter runs the host half.
+checks:
+  scripts/bc2cpp/sort_array_cmp_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/method_lookup_report_check.rb:
+    tier: runtime
+    capabilities:
+    - cxx
+  scripts/bc2cpp/method_lookup_hook_check.rb:
+    tier: runtime
+    capabilities:
+    - native_sources
+    - cxx
+  scripts/bc2cpp/typed_immediates_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/fiber_free_plain_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/root_context_only_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/strict_arity_flag_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/typed_argc_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/name_strings_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/class_world_gate_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/sealed_host_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/core_ruby_query_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/ir_facts_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/ir_binary_operands_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/block_receiver_proof_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/immediate_ivars_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/placement_harness_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - cxx
+  scripts/bc2cpp/ir_context_results_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ir_argument_types_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ir_entry_seeds_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ir_ivar_types_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ivar_candidates_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/nonlocal_return_candidate_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ir_soundness_classes_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/numeric_roots_reaching_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/game_variables_receiver_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/ir_block_protocols_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/block_yielders_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/fold_statement_category_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/block_bsearch_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/native_owner_block_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/native_owner_map_rom_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/native_frame_use_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/keyword_splat_static_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/super_splat_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/optional_yield_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/fiber_body_step_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/call_step_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/fiber_transfer_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/fiber_api_step_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/call_from_c_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/step_exceptions_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/step_keywords_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/fiber_iterator_root_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/optcarrot_probe_scan_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities: []
+  scripts/bc2cpp/block_in_step_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_step_layout_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/step_closures_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/proc_spec_lazy_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/kwarg_no_hash_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/ssend_helper_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/enumerator_next_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_step_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/cxx_fiber_check.rb:
+    tier: runtime
+    capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/proc_call_helper_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_send_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/hash_build_ops_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_receiver_target_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_dynamic_send_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_rest_only_entry_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/installed_name_devirt_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/struct_class_decls_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/module_definer_includers_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/method_missing_arms_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_rest_mixed_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/ir_blocks_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/constant_proofs_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/enum_target_flow_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/name_argument_flow_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/def_value_flow_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/symbol_flow_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/struct_receiver_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/receiver_origin_join_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/upvar_walks_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/constant_typing_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/io_open_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/frozen_hash_lookup_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/record_hash_update_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/record_nilable_read_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/record_field_trace_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/constructor_optionals_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/class_object_new_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/ctor_rows_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/core_rows_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/engine_rows_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/core_rows_compiled_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/core_operator_rows_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/c_call_rows_check.rb:
+    tier: fast
+    capabilities:
+    - native_sources
+    fixture_capabilities: []
+  scripts/bc2cpp/class_reach_check.rb:
+    tier: fast
+    capabilities:
+    - native_sources
+    fixture_capabilities: []
+  scripts/bc2cpp/initializer_sites_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/super_direct_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/native_args_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/operator_sends_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/setter_receiver_filter_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/exact_arith_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/element_picks_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/sealed_hash_stores_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/nilable_class_tests_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/optional_arg_pools_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/audit_pins_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/touch_scan_native_helper_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/setter_name_closure_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/bytecode_ir_constants_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/decided_branch_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/range_compare_fold_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/decided_fold_count_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/freeze_fold_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/plain_yielder_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/arm_prune_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/setconst_emit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_body_emit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_body_method_register_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_body_unit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_body_fold_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_body_lambda_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/optional_rest_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/super_optional_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/owner_native_chain_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/exception_init_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/superclass_namespace_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/arm_prune_block_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/arm_prune_capture_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/param_fold_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/callee_return_fold_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/constant_argument_sites_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/dynamic_names_probe_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/class_bodies_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/const_site_cache_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/ir_join_soundness_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    host_phase: false
+  scripts/bc2cpp/promote_candidates_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/irep_tree_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+    fixture_gate: false
+    reason: Host-only hand-built irep fixtures; no mruby build is needed.
+  scripts/bc2cpp/trace_merge_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+    fixture_gate: false
+    reason: Host-only RBS comparison; the committed declarations are its only real input.
+  scripts/bc2cpp/ir_trace_evidence_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+    fixture_gate: false
+    reason: Host-only; the facts and candidates are written by hand, so no mrbc is needed.
+  scripts/bc2cpp/base_section_regen_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+    fixture_gate: false
+    reason: Fixture directories stand in for base_rbs_all.rb's output; the committed file's round trip needs no generator.
+  scripts/bc2cpp/base_rbs_determinism_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - clang
+    fixture_gate: false
+    reason: The Ruby half runs on the host; the native half needs clang (or the nfcxx front end) and is skipped without it.
+  scripts/bc2cpp/type_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/shared_generation_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/direct_new_args_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/loop_element_writes_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/core_facts_rbs_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - native_sources
+  scripts/bc2cpp/stack_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_abi_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/embed_init_guard_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    host_phase: false
+  scripts/bc2cpp/native_data_embed_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/embed_family_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/slot_assured_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/numeric_ivar_scope_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/collect_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/range_collect_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/transpose_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/array_times_result_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/core_definer_mono_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/integer_bit_aref_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/array_hash_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/integer_fast_arms_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/tagged_fixnum_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/unset_nil_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/inline_receiver_proven_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/shared_shapes_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/fixnum_guard_bounds_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/bigint_slow_arms_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/array_write_inline_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/rotate_small_shift_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/branch_hints_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/hot_inline_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/unsigned_index_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/fresh_freeze_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/splat_row_memo_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/resumable_locals_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/resumable_args_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/resumable_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/resumable_receiver_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/resumable_optional_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/resumable_rest_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/gc_stress_roots_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/resumable_variants_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/native_fiber_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/fiber_limits_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/numeric_jmpuw_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/nil_native_answers_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/ensure_nested_rescue_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/protect_cxx_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/array_new_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/attr_reader_inline_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/class_read_inline_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/range_map_inline_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/range_each_guard_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/inline_nil_receiver_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/anonymous_params_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/class_method_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/entry_header_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/unregistered_verify_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/shard_output_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/runtime_header_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - cxx
+    host_phase: false
+  scripts/bc2cpp/explicit_block_arg_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_iterator_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/kernel_loop_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/fixed_tuple_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/hash_inplace_iter_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/const_lexical_order_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/world_dump_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities: []
+  scripts/bc2cpp/zsuper_optional_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/super_lookup_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/owner_call_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/static_dispatch_lists_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+  scripts/bc2cpp/gc_root_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/zsuper_lookup_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/const_bindings_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/yield_c_boundary_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/left_out_accessors_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/core_native_candidates_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/core_private_ruby_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/core_enumerator_free_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/explicit_receiver_literals_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/module_function_scope_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/inline_visibility_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/compiled_owners_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    fixture_capabilities: []
+  scripts/bc2cpp/self_build_kind_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/escape_receiver_flow_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/array_literal_block_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/skipped_direct_call_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/send_arg_facts_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/define_method_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/enumerator_class_unit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/core_shadowed_unit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/core_own_unit_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/singleton_const_owner_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/alias_method_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/core_owner_arms_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/sym_call_chain_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/core_super_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/step_super_static_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/name_sinks_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/respond_to_names_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+  scripts/bc2cpp/rsm_owner_call_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/rsm_getidx_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/static_owner_dispatch_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/leaf_owner_else_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/arms_complete_else_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/native_leaf_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+  scripts/bc2cpp/respond_to_fold_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/undef_left_out_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/owner_call_icache_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/module_zsuper_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/prepended_override_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/singleton_taint_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/super_frame_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/lambda_cells_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/rescue_multi_class_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/rescue_try_lean_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/rescue_shared_handler_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/ensure_body_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/ensure_yield_raise_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/scoped_constant_writes_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_self_method_boundary_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/mixin_order_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/owner_set_share_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/declared_def_return_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/declared_optional_param_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/declared_keyword_param_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/integer_exact_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/kept_send_parity_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/exact_native_slot_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/helper_owner_call_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/owner_lookup_shapes_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/owner_set_direct_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/self_new_leaf_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/sealed_int16_local_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/frozen_literal_persist_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/stack_tuples_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/float_shadow_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/stack_rect_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/computed_send_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - core_library
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; the generated fixture needs the host mrbc and skips without it.
+  scripts/bc2cpp/typed_reflection_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - core_library
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/numeric_operand_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - core_library
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/join_dominance_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/core_mixins_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/bitop_results_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/enumerator_result_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities: []
+    fixture_gate: false
+    reason: Host only. Drives CodeGen on a stubbed closed world and registry, so it needs no mrbc or native sources.
+  scripts/bc2cpp/symbol_class_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/loadsym_class_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/class_object_args_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - cxx
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/frozen_slot_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+  scripts/bc2cpp/lexical_const_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    fixture_gate: false
+    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
+      ordinary CI.
+    host_phase: false
+  scripts/bc2cpp/base_rbs_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - clang
+    fixture_gate: false
+    reason: The host scanner cases run without clang; native AST equivalence is an optional local section.
+  scripts/bc2cpp/class_arg_types_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/class_hierarchy_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/conversion_returns_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/declared_return_guard_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/dispatch_ir_trace_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/fixpoint_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/foreign_definer_calls_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/foreign_definers_cache_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_arity_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_return_classes_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_rom_owners_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_ast_returns_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - clang
+    fixture_gate: false
+    reason: This host registration skips without clang; its AST fixtures require an explicitly provisioned parser.
+    host_phase: false
+  scripts/bc2cpp/native_member_tables_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_callbacks_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - native_sources
+  scripts/bc2cpp/native_registration_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_results_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/numeric_flow_speed_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/element_type_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/outside_ruby_ivar_scopes_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - native_sources
+    fixture_gate: false
+    reason: The host scanner cases use temporary sources; the real enumerator-source case is optional.
+  scripts/bc2cpp/param_trace_return_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/param_trace_elements_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - core_library
+    - cxx
+  scripts/bc2cpp/predicate_returns_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/recv_trace_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/scan_cache_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - native_sources
+    fixture_gate: false
+    reason: Synthetic disk-cache cases run on the host; real native-source checks require submodules.
+  scripts/bc2cpp/trace_types_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/rbs_suggestion_trace_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_core_candidates_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/native_core_direct_wired_check.rb:
+    tier: fast
+    capabilities:
+    - native_sources
+  scripts/bc2cpp/type_check_iterate_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/explicit_receiver_override_contracts_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/module_includer_bound_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/type_check_provenance_check.rb:
+    tier: fast
+    capabilities: []
+  scripts/bc2cpp/exact_declared_return_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/declared_callsite_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/element_guard_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+  scripts/bc2cpp/declared_ivar_guard_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+  scripts/bc2cpp/block_splat_send_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/block_zsuper_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/implicit_superclass_zsuper_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_splat_dynamic_send_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/keyword_yield_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/lambda_rest_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/nested_lambda_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/optional_param_block_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/optional_region_yield_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/strict_mixed_rest_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx
+  scripts/bc2cpp/sync_yield_names_check.rb:
+    tier: runtime
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities:
+    - full_library
+    - cxx

@@ -2,7 +2,7 @@ name: Hexagon
 
 # Hexagon checks (docs/notes/hexagon.md, docs/notes/uop-hexagon.md). Kept out of the main CI job, and run only when a change
 # can affect them: the EDG front end that generates the C, the Hexagon harness (tests/hexagon/flatlink.rb
-# runs on the mruby interpreter, scripts/mrb.rb), the test cases it runs, nfcuop's Hexagon rendering, or the workflow itself.
+# runs under scripts/mrb.rb), the test cases it runs, nfcuop's Hexagon rendering, or the workflow itself.
 # Runs nightly (schedule) and on demand too (workflow_dispatch).
 on:
   schedule:
@@ -18,8 +18,6 @@ on:
       - "scripts/gen-c-target.rb"
       - "scripts/hexagon-predef.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.sh"
-      - "scripts/mruby-tool-config.rb"
       - "scripts/pathb-dump.rb"
       - "scripts/pathb-hvx-emit.rb"
       - "tests/hexagon/**"
@@ -27,8 +25,10 @@ on:
       - "tests/pathb-hvx/**"
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
+      - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -42,8 +42,6 @@ on:
       - "scripts/gen-c-target.rb"
       - "scripts/hexagon-predef.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.sh"
-      - "scripts/mruby-tool-config.rb"
       - "scripts/pathb-dump.rb"
       - "scripts/pathb-hvx-emit.rb"
       - "tests/hexagon/**"
@@ -51,8 +49,10 @@ on:
       - "tests/pathb-hvx/**"
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
+      - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -75,14 +75,11 @@ jobs:
         with:
           submodules: true
 
-      # ruby and rake only bootstrap the mruby build (scripts/setup-mruby.sh); python3 is not needed here.
+      # ruby runs the scripts (scripts/mrb.rb) and hexagon-predef.rb; python3 is not needed here.
       - uses: ./.github/actions/toolchain
         with:
           packages: ruby rake
           qbe: "false"
-
-      - name: Build the mruby interpreter (runs tests/hexagon/flatlink.rb)
-        run: scripts/setup-mruby.sh
 
       - name: Install clang-19 and qemu-user (Hexagon)
         run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static
@@ -92,6 +89,59 @@ jobs:
 
       - name: Hexagon checks (open toolchain, clang-19 + qemu-hexagon)
         run: CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static tests/hexagon/run.sh
+
+      # The linux_hexagon target and the Path B HVX checks were jobs of their own: each spent ~1.5 min on the checkout,
+      # toolchain and clang-19 set-up above for 10-15 s of tests, so they share this job. !cancelled(): a failure in
+      # one group does not hide the next.
+      - name: Hexagon EDG cache key
+        if: ${{ !cancelled() }}
+        id: hexagon-key
+        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
+
+      # Restore both outputs and rerun setup so the Hexagon macro table is regenerated.
+      - name: Restore the Hexagon EDG (linux_hexagon target)
+        if: ${{ !cancelled() }}
+        id: hexagon-edg
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/edg-hex
+            build/edg-hex-base
+          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
+          restore-keys: |
+            hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-
+
+      - name: Build the Hexagon EDG (linux_hexagon target)
+        if: ${{ !cancelled() }}
+        run: scripts/setup-edg-hexagon.sh
+
+      - name: Hexagon struct layout (linux_hexagon target vs clang's Hexagon ABI)
+        if: ${{ !cancelled() }}
+        run: EDG_BUILD=$PWD/build/edg-hex EDG_BASE=$PWD/build/edg-hex-base CLANG=clang-19 EDG_TARGET=linux_hexagon tests/hexagon/layout.sh
+
+      - name: Hexagon checks on the linux_hexagon target (open toolchain, clang-19 + qemu-hexagon)
+        if: ${{ !cancelled() }}
+        run: EDG_BUILD=$PWD/build/edg-hex EDG_BASE=$PWD/build/edg-hex-base CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static EDG_TARGET=linux_hexagon tests/hexagon/run.sh
+
+      - name: Restore the Path B harness
+        if: ${{ !cancelled() }}
+        id: harness
+        uses: actions/cache@v6
+        with:
+          path: build/pathb
+          key: pathb-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+
+      - name: Build the Path B harness
+        if: ${{ !cancelled() && steps.harness.outputs.cache-hit != 'true' }}
+        run: scripts/setup-pathb.sh
+
+      - name: Path B IR to C+HVX checks (open toolchain, clang-19 + qemu-hexagon)
+        if: ${{ !cancelled() }}
+        run: CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static tests/pathb-hvx/run.sh
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats
 
   # nfcuop's Hexagon programs (render_hexagon): built with clang-19 and the compiler-rt helpers, run under qemu-hexagon and
   # compared with the interpreter bit for bit (tests/uop/test_hexagon.cpp). qemu runs HVX integer code; HVX floating point
@@ -107,6 +157,11 @@ jobs:
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
 
+      # The tinygrad fork's kernel helpers in Ruby (scripts/uopgen/targets/hvx_helpers.rb): the fork's output over a grid of
+      # inputs, preludes found verbatim in kernels it generated, and the helpers compiled for v68 (docs/notes/uop-hvx-helpers.md)
+      - name: HVX kernel helpers (tests/uop/hvx_helpers)
+        run: CLANG=clang-19 tests/uop/hvx_helpers/run.sh
+
       # The graph program emitter in Ruby (scripts/uopgen/targets/dsp_graph.rb) replaying captures of the tinygrad fork: the same
       # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
       - name: Hexagon graph program emitter (tests/uop/hexagon_graph)
@@ -115,103 +170,10 @@ jobs:
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
 
+      - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
+        run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh
+
       # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
       # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)
       - name: HMX uopgen ports (tests/uop/hmx)
         run: for t in tests/uop/hmx/run*.sh; do echo "== $t"; CLANG=clang-19 "$t"; done
-
-  hexagon-target:
-    runs-on: ubuntu-24.04
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      # ruby and rake bootstrap the mruby build and hexagon-predef.rb (scripts/setup-mruby.sh); python3 is not needed here.
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: ruby rake
-          qbe: "false"
-
-      - name: Install clang-19 and qemu-user (Hexagon)
-        run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static
-
-      - name: Hexagon EDG cache key
-        id: hexagon-key
-        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-
-      # build/edg-hex-base (with lib_linux_hexagon's predefined macros) is cached with the
-      # compiler: a cache hit skips setup-edg-hexagon.sh, the step that writes it.
-      - name: Restore the Hexagon EDG (linux_hexagon target)
-        id: hexagon-edg
-        uses: actions/cache@v6
-        with:
-          path: |
-            build/edg-hex
-            build/edg-hex-base
-          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
-
-      - name: Build the Hexagon EDG (linux_hexagon target)
-        if: steps.hexagon-edg.outputs.cache-hit != 'true'
-        run: scripts/setup-edg-hexagon.sh
-
-      - name: Build the mruby interpreter (runs tests/hexagon/flatlink.rb)
-        run: scripts/setup-mruby.sh
-
-      - name: Hexagon struct layout (linux_hexagon target vs clang's Hexagon ABI)
-        run: EDG_BUILD=$PWD/build/edg-hex EDG_BASE=$PWD/build/edg-hex-base CLANG=clang-19 EDG_TARGET=linux_hexagon tests/hexagon/layout.sh
-
-      - name: Hexagon checks on the linux_hexagon target (open toolchain, clang-19 + qemu-hexagon)
-        run: EDG_BUILD=$PWD/build/edg-hex EDG_BASE=$PWD/build/edg-hex-base CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static EDG_TARGET=linux_hexagon tests/hexagon/run.sh
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
-  pathb-hvx:
-    runs-on: ubuntu-24.04
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: ruby rake
-          qbe: "false"
-
-      - name: Path B harness cache key
-        id: pathb-key
-        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Path B harness
-        id: harness
-        uses: actions/cache@v6
-        with:
-          path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-
-      - name: Build the Path B harness
-        if: steps.harness.outputs.cache-hit != 'true'
-        run: scripts/setup-pathb.sh
-
-      - name: Build the mruby interpreter (runs scripts/mrb.rb)
-        run: scripts/setup-mruby.sh
-
-      - name: Install clang-19 and qemu-user (Hexagon)
-        run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static
-
-      - name: Path B IR to C+HVX checks (open toolchain, clang-19 + qemu-hexagon)
-        run: CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static tests/pathb-hvx/run.sh
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats

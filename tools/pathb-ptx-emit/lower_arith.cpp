@@ -321,6 +321,7 @@ bool g_addr_space = true;
 bool g_nc = true;
 bool g_device_checks = true;
 bool g_check_merge = true;
+bool g_check_prove = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;
@@ -393,7 +394,9 @@ void FnCtx::canon(const std::string &dest, const Ty &t) {
   }
 }
 
-bool FnCtx::arith(const std::string &h, const Node &x, const std::string &dest, const Ty &dty) {
+bool FnCtx::arith(const std::string &h0, const Node &x, const std::string &dest, const Ty &dty) {
+  // nadd, nsub and nmul compute what wadd, wsub and wmul do (their promise is for the element addresses, see Lin)
+  const std::string h = wrap_op(h0);
   if (h == "wadd" || h == "wsub" || h == "wmul") {
     Ty ty = parse_type(&at(x, 1));
     expect(dty, ty);

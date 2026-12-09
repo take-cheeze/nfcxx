@@ -1,6 +1,6 @@
 // The wasm explorer's compile without a server (docs/notes/pathb-wasm-frontend.md): the Path B front end built with
-// Emscripten (cpfe.wasm, PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh) and the mruby interpreter built with it
-// (mruby.wasm, scripts/setup-mruby-wasm.sh) running scripts/llvm-to-pathb.rb and scripts/pathb-wasm-emit.rb. It is
+// Emscripten (cpfe.wasm, PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh) and scripts/llvm-to-pathb.rb and
+// scripts/pathb-wasm-emit.rb compiled by mrbbc and built with it (scripts/setup-mrbbc-wasm.rb). It is
 // pipeline.cjs's compile, step for step, for the languages whose front end runs here: C++, C, LLVM IR and the IR (Rust
 // and Go need their compilers, so the server only). The C library and C++ library headers are not here: a program
 // that includes one compiles on the server only. It runs in the page's worker (index.html) and under node
@@ -8,9 +8,10 @@
 //
 // The assets (build-static.cjs writes them to inbrowser/ of the site):
 //   manifest.json        { gnuVersion }: the GNU version the server's front end runs with (scripts/host-sys.rb)
-//   cpfe.js, cpfe.wasm   the front end (createCpfe)          mruby.js, mruby.wasm   the interpreter (createMruby)
+//   cpfe.js, cpfe.wasm                       the front end (createCpfe)
+//   llvm-to-pathb.js, llvm-to-pathb.wasm     LLVM IR to the IR (createLlvmToPathb)
+//   pathb-wasm-emit.js, pathb-wasm-emit.wasm the IR to WebAssembly (createPathbWasmEmit)
 //   base.json            { path: text }: EDG's base directory (predefined macros, EDG's own headers)
-//   pathb-wasm-emit.rb, llvm-to-pathb.rb
 (function (root) {
   "use strict";
   const C = typeof module === "object" && module.exports ? require("./common.js") : root.nfcxxCommon;
@@ -20,7 +21,7 @@
   const utf8 = new TextEncoder();
   const text = (bytes) => new TextDecoder().decode(bytes);
 
-  // Runs a tool once: { factory (createCpfe or createMruby), module (its compiled WebAssembly.Module) }, a fresh
+  // Runs a tool once: { factory (createCpfe, createLlvmToPathb or createPathbWasmEmit), module (its compiled WebAssembly.Module) }, a fresh
   // instance with files ({ path: string or bytes }) in its file system. Resolves with
   // { status, stdout (bytes), stderr }.
   async function run(tool, argv, files, env, cwd) {
@@ -62,12 +63,11 @@
     return typeof btoa === "function" ? btoa(s) : Buffer.from(bytes).toString("base64");
   }
 
-  // The compiler for the assets: { cpfe, mruby (tools, as run takes them), base ({ path: text }), emitter, llvmToPathb
-  // (the scripts' text), gnuVersion }. compile(source, options) resolves as pipeline.cjs's compile.
+  // The compiler for the assets: { cpfe, llvmToPathb, emitter (tools, as run takes them), base ({ path: text }),
+  // gnuVersion }. compile(source, options) resolves as pipeline.cjs's compile.
   function makeCompiler(assets) {
     const baseFiles = {};
     for (const p of Object.keys(assets.base)) baseFiles[BASE + "/" + p] = assets.base[p];
-    const scripts = { "/scripts/pathb-wasm-emit.rb": assets.emitter, "/scripts/llvm-to-pathb.rb": assets.llvmToPathb };
     const strip = (s) => s.split(WORK + "/").join("");   // the diagnostics and the IR name prog.c, as the server's
 
     // pathb-dump --ir, as the pipeline runs it (scripts/pathb-dump.rb): hosted (the GNU version of the server's front end,
@@ -107,8 +107,7 @@
       if (language === "ir") {
         irText = C.stripIrComments(source);
       } else if (language === "llvm") {
-        const r = await run(assets.mruby, ["/scripts/llvm-to-pathb.rb", WORK + "/prog.ll"],
-          Object.assign({ [WORK + "/prog.ll"]: source }, scripts));
+        const r = await run(assets.llvmToPathb, [WORK + "/prog.ll"], { [WORK + "/prog.ll"]: source });
         if (r.status !== 0) return failed("front-end", r);
         irText = text(r.stdout);
         frontStderr = r.stderr;
@@ -121,9 +120,8 @@
         irText = strip(text(r.stdout));
         frontStderr = strip(r.stderr);
       }
-      const e = await run(assets.mruby,
-        ["/scripts/pathb-wasm-emit.rb", "--names", ...C.MODES[mode].emit, WORK + "/prog.ir"],
-        Object.assign({ [WORK + "/prog.ir"]: irText }, scripts));
+      const e = await run(assets.emitter, ["--names", ...C.MODES[mode].emit, WORK + "/prog.ir"],
+        { [WORK + "/prog.ir"]: irText });
       if (e.status !== 0) return failed("emit", e);
       // names: the server demangles the IR's names with c++filt (pipeline.cjs, demangleNames); there is none here
       return { ok: true, ir: irText, wasm: base64(e.stdout), names: {}, diagnostics: C.parseDiagnostics(frontStderr),
@@ -131,8 +129,8 @@
     };
   }
 
-  // The assets from a directory URL (a page or a worker): the tools' scripts must be loaded already (createCpfe and
-  // createMruby defined, e.g. by importScripts of inbrowser/cpfe.js and inbrowser/mruby.js).
+  // The assets from a directory URL (a page or a worker): the tools' scripts must be loaded already (createCpfe,
+  // createLlvmToPathb and createPathbWasmEmit defined, e.g. by importScripts of inbrowser/cpfe.js and the others).
   async function loadAssets(url) {
     const get = async (name, how) => {
       const r = await fetch(url + name);
@@ -140,13 +138,14 @@
       return how === "json" ? r.json() : r.text();
     };
     const wasm = async (name) => WebAssembly.compile(await (await fetch(url + name)).arrayBuffer());
-    const [manifest, base, emitter, llvmToPathb, cpfeModule, mrubyModule] = await Promise.all([
-      get("manifest.json", "json"), get("base.json", "json"), get("pathb-wasm-emit.rb"), get("llvm-to-pathb.rb"),
-      wasm("cpfe.wasm"), wasm("mruby.wasm")]);
+    const [manifest, base, cpfeModule, llvmModule, emitModule] = await Promise.all([
+      get("manifest.json", "json"), get("base.json", "json"),
+      wasm("cpfe.wasm"), wasm("llvm-to-pathb.wasm"), wasm("pathb-wasm-emit.wasm")]);
     return {
       cpfe: { factory: root.createCpfe, module: cpfeModule },
-      mruby: { factory: root.createMruby, module: mrubyModule },
-      base, emitter, llvmToPathb, gnuVersion: manifest.gnuVersion,
+      llvmToPathb: { factory: root.createLlvmToPathb, module: llvmModule },
+      emitter: { factory: root.createPathbWasmEmit, module: emitModule },
+      base, gnuVersion: manifest.gnuVersion,
     };
   }
 

@@ -465,6 +465,12 @@ void mrbbc_flt_new(MV *dst, long long bits) {
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
 typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
+/* Array#[], Array#[]= and Array#size inline (mrb_lower.cpp's emit_ary_get, emit_ary_set, emit_ary_size) tell an Array by
+ * that byte too, read MAry's len at offset 0 and items past len and cap, and read the frozen bit as bit 1 of the byte
+ * after the kind (marked, then frozen: the first bit-field is the low bit on the targets the route uses;
+ * rterr/ary_index_inline_frozen checks it) */
+typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
+typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
@@ -1139,9 +1145,10 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
+        /* as the ARRAY lowered outside a run (lower_array): one allocation of the exact size */
         n = code[2];
-        mrbbc_ary_new(tmp, n);
-        for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &r[code[1] + i]);
+        if (n == 0) mrbbc_ary_new(tmp, 0);
+        else mrbbc_ary_lit(tmp, &r[code[1]], n);
         *d = *tmp;
         code += 3;
         break;
@@ -2930,17 +2937,38 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (cls_of(cls) == builtin_cls(BC_DATA)) mrbbc_raise("NoMethodError", "undefined method 'new' for class Data");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(cls);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(cls));
   set_obj(dst, MRBBC_OBJ, o);
+}
+
+/* A new object of class c (rooted by the caller) with no ivars, and the inline slots its class's instances have needed (see
+ * MObj): an object whose ivars fit makes no allocation of its own per ivar. */
+RT_SHARED MObj *obj_new(MClass *c) {
+  unsigned n = c != NULL ? (unsigned)c->ivar_slots : 0;
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(MIvar));
+  o->cls = c;
+  o->nslot = (unsigned char)n;
+  return o;
 }
 
 static MIvar **ivars_of(const MV *self) {
   if (tag_of(self) == MRBBC_OBJ) return &obj_of(self)->ivars;
   if (tag_of(self) == MRBBC_CLS) return &cls_of(self)->ivars;
   return NULL;
+}
+
+/* A node for a new ivar of self (an object or a class, rooted by the caller), not yet on its list: an object's next free
+ * inline slot, else a GC_IVAR (which may collect). An object's class learns how many ivars its instances get. */
+static MIvar *ivar_new_node(const MV *self) {
+  if (tag_of(self) == MRBBC_OBJ) {
+    MObj *o = obj_of(self);
+    if (o->nadded < OBJ_SLOTS_MAX) {
+      o->nadded++;
+      if (o->cls != NULL && o->nadded > o->cls->ivar_slots) o->cls->ivar_slots = o->nadded;
+    }
+    if (o->nused < o->nslot) return &o->slot[o->nused++];
+  }
+  return gc_alloc(GC_IVAR, sizeof(MIvar));
 }
 
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
@@ -3148,7 +3176,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
     v->val = *val;
     return;
   }
-  v = gc_alloc(GC_IVAR, sizeof *v);
+  v = ivar_new_node(self);
   v->name = name;
   v->sym = intern(name);
   v->val = *val;
@@ -3444,6 +3472,15 @@ void mrbbc_aref(MV *dst, const MV *v, long i) {
   else {
     *dst = nil_value();
   }
+}
+
+/* The AREFs of 0 .. n-1 of r[0] into r[0] .. r[n-1] (a call asked a multi_ret method for its values and another method gave
+ * one value): the destructuring `a, b = x`, as mrbbc_aref does it. No allocation, so the value needs no root once r[0] is
+ * written. */
+void mrbbc_aref_spread(MV *r, long n) {
+  MV v = r[0];
+  long i;
+  for (i = n - 1; i >= 0; i--) mrbbc_aref(&r[i], &v, i);
 }
 
 void mrbbc_blk_args(MV *argv, const MV *blk) {
@@ -4474,12 +4511,22 @@ RT_SHARED int compare_result(int op, int c) {
 }
 
 /* Array storage: room for at least need items. */
+/* An array made by a literal of at most ARY_INLINE_MAX elements (mrbbc_ary_lit) keeps its items right after the MAry, in
+ * the same allocation; it moves them to a buffer of its own the first time it grows past them. */
+#define ARY_INLINE_MAX 8
+static int ary_inline(const MAry *a) { return a->items == (const MV *)(const void *)(a + 1); }
+
 static void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   long cap = a->cap ? a->cap : 4;
   MV *items;
   while (cap < need) cap *= 2;
-  items = realloc(a->items, (size_t)cap * sizeof(MV));
+  if (ary_inline(a)) {
+    items = malloc((size_t)cap * sizeof(MV));
+    if (items != NULL && a->len > 0) memcpy(items, a->items, (size_t)a->len * sizeof(MV));
+  } else {
+    items = realloc(a->items, (size_t)cap * sizeof(MV));
+  }
   if (items == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   gc_grow(a, (size_t)(cap - a->cap) * sizeof(MV));
   a->items = items;
@@ -4499,6 +4546,25 @@ RT_SHARED MV new_ary_value(long cap) {
 
 void mrbbc_ary_new(MV *dst, long cap) {
   MV v = new_ary_value(cap);
+  *dst = v;
+}
+
+/* An array literal [src[0], ..., src[n-1]] (OP_ARRAY): one allocation of the exact size, with the items inline when there
+ * are few of them. dst may be one of the sources. */
+void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
+  MAry *a;
+  MV v;
+  if (n > ARY_INLINE_MAX) {
+    v = new_ary_value(n);
+    a = ary_of(&v);
+  } else {
+    a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
+    a->items = (MV *)(void *)(a + 1);
+    a->cap = n;
+    set_obj(&v, MRBBC_ARY, a);
+  }
+  if (n > 0) memcpy(a->items, src, (size_t)n * sizeof(MV));
+  a->len = n;
   *dst = v;
 }
 
@@ -4527,13 +4593,6 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
     a->items[a->len++] = apost_item(src, i);
   }
   *dst = out;
-}
-
-void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n) {
-  long i;
-  mrbbc_ary_new(tmp, n);
-  for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &src[i]);
-  *dst = *tmp;
 }
 
 void mrbbc_ary_push(MV *ary, const MV *v) {
@@ -5337,6 +5396,14 @@ static void dbl_op(int op, MV *dst, double x, double y) {
     case MRBBC_OP_SUB: *dst = flt_value(x - y); return;
     case MRBBC_OP_MUL: *dst = flt_value(x * y); return;
     case MRBBC_OP_DIV: *dst = flt_value(x / y); return;
+    case MRBBC_OP_MOD: {
+      double r;
+      if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      r = fmod(x, y);
+      if ((r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0)) r += y;
+      *dst = flt_value(r);
+      return;
+    }
     case MRBBC_OP_LT: *dst = bool_value(x < y); return;
     case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
     case MRBBC_OP_GT: *dst = bool_value(x > y); return;
@@ -5901,7 +5968,10 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
     int64_t x = int_of(a), y;
-    if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer with a Float operand is not lowered yet");
+    if (tag_of(b) == MRBBC_FLT) {
+      dbl_op(op, dst, (double)x, flt_of(b));
+      return;
+    }
     if (tag_of(b) != MRBBC_INT) {
       snprintf(msg, sizeof msg, "%s can't be coerced into Integer", tag_of(b) == MRBBC_NIL ? "nil" : class_name(b));
       mrbbc_raise("TypeError", msg);
@@ -6246,7 +6316,7 @@ static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
     /* Integer's own %, &, |, ^ and >> too: a top-level def of one (an Object method) does not shadow them */
     case MRBBC_INT: return op <= MRBBC_OP_XOR || op == MRBBC_OP_SHR;
-    case MRBBC_FLT: return op <= MRBBC_OP_POW;
+    case MRBBC_FLT: return op <= MRBBC_OP_POW || op == MRBBC_OP_MOD;
     case MRBBC_STR: return (op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW) || op == MRBBC_OP_MOD;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ ||
                            op == MRBBC_OP_AND || op == MRBBC_OP_OR;
@@ -6330,6 +6400,15 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     *dst = bool_value(op == MRBBC_OP_AND ? x && y : op == MRBBC_OP_OR ? x || y : x != y);
     return;
   }
+  if (op >= MRBBC_OP_AND && op <= MRBBC_OP_XOR) {
+    if (tag_of(a) == MRBBC_FLT) no_method(op_method(op), a);
+    if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG) && tag_of(b) == MRBBC_FLT) {
+      char value[96], msg[160];
+      flo_format(value, flt_of(b));
+      snprintf(msg, sizeof msg, "%s can't be coerced into Integer", value);
+      mrbbc_raise("TypeError", msg);
+    }
+  }
   if (tag_of(a) == MRBBC_BIG || (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_BIG)) {
     big_binop(op, dst, a, b);
     return;
@@ -6366,6 +6445,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     return;
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
+      !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
       !(tag_of(a) == MRBBC_ARY && (op == MRBBC_OP_AND || op == MRBBC_OP_OR)))  /* Array#& and Array#| (ary_op) */
     no_method(op_method(op), a);
   switch (tag_of(a)) {
@@ -6573,10 +6653,10 @@ static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth
     k = (long)int_of(nth);
   }
   mark = gc_protect(&m);
-  region = onig_region_new();
+  region = rx_region_new();
   at = regex_search(rx_of(rxv), recv, 0, region);
   if (at >= 0) m = new_match(recv, region);
-  onig_region_free(region, 1);
+  rx_region_free(region);
   set_last_match(&m);
   if (at >= 0) {
     n = match_of(&m)->n;
@@ -7162,6 +7242,13 @@ void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *lim
 }
 
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */
+/* An Integer index as a C long. One outside long's range (an ILP32 target) is past either end of any Array or String, as
+ * LONG_MIN or LONG_MAX. */
+static long index_long(const MV *idx) {
+  const int64_t v = int_of(idx);
+  return v > (int64_t)LONG_MAX ? LONG_MAX : v < (int64_t)LONG_MIN ? LONG_MIN : (long)v;
+}
+
 static int ary_index(const MAry *a, long idx, long *out) {
   long i = idx;
   if (i < 0) i += a->len;
@@ -7231,7 +7318,7 @@ void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += a->len;
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
     return;
@@ -7283,7 +7370,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i;
-    if (ary_index(a, (long)int_of(idx), &i) && i < a->len) r = a->items[i];
+    if (ary_index(a, index_long(idx), &i) && i < a->len) r = a->items[i];
     *dst = r;
     return;
   }
@@ -7315,7 +7402,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     const MStr *s = str_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += s->len;
     if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
     *dst = r;
@@ -7325,7 +7412,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     long n, i;
     if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     n = match_of(recv)->n;
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if (i < 0) i += n;
     *dst = i >= 0 && i < n ? match_group(recv, i) : nil_value();
     return;
@@ -7373,7 +7460,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MV item = *v;
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen) {
     a = ary_of(recv);
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if ((unsigned long)i < (unsigned long)a->len) {
       a->items[i] = item;
       return;
@@ -7409,7 +7496,8 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[]= with a non-integer index is not implemented by mrbbc");
   check_mutable(recv);
   a = ary_of(recv);
-  i = (long)int_of(idx);
+  i = index_long(idx);
+  if (i == LONG_MAX) mrbbc_raise("IndexError", "index too big");
   if (i < 0) {
     char msg[96];
     if (i + a->len < 0) {
@@ -7627,6 +7715,84 @@ static double str_to_f(const MStr *s) {
 }
 
 static void send0_more(MV *dst, const MV *recv, int m);
+/* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. It runs no program
+ * code and allocates only an exception. */
+static MV vals_minmax(const MV *items, long n, int max) {
+  MV r = n ? items[0] : nil_value();
+  long i;
+  for (i = 1; i < n; i++) {
+    const MV *item = &items[i];
+    int c;
+    if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) c = int_of(item) < int_of(&r) ? -1 : int_of(item) > int_of(&r);
+    else if (is_num(item) && is_num(&r)) {
+      double x = num_double(item), y = num_double(&r);
+      if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
+      c = x < y ? -1 : x > y;
+    } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) c = str_order(item, &r);
+    else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) c = strcmp(sym_of(item), sym_of(&r));
+    else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) c = time_key_cmp(item, &r);
+    else mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
+                                                : "Array#min comparison of these values is not lowered yet");
+    if (max ? c > 0 : c < 0) r = *item;
+  }
+  return r;
+}
+
+/* `[src[0], ..., src[n-1]].min` (max 0) or `.max` (max 1) of a literal array that does not escape: the builtin's result,
+ * with no array made. dst may be one of the sources. */
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
+  MV r = vals_minmax(src, n, max);
+  *dst = r;
+}
+
+/* The blockless Array#sum (no argument) of n values, as the builtin computes it: Integers only (another element, or a sum
+ * past 64 bits, is NotImplementedError). It runs no program code. */
+static MV vals_sum(const MV *items, long n) {
+  int64_t total = 0;
+  long i;
+  for (i = 0; i < n; i++) {
+    const MV *x = &items[i];
+    if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
+      mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+  }
+  return int_value(total);
+}
+
+/* `[src[0], ..., src[n-1]].sum` of a literal array that does not escape. dst may be one of the sources. */
+/* A call asks a multi_ret method (mrb_lower.cpp) for its values in place of the array; the method takes the request on
+ * entry, before anything can raise or call. The request is the runtime's, so both tiers of nfcast-rb see it. */
+static long mrbbc_mret_req;
+void mrbbc_mret_ask(void) { mrbbc_mret_req = 1; }
+long mrbbc_mret_take(void) {
+  const long r = mrbbc_mret_req;
+  mrbbc_mret_req = 0;
+  return r;
+}
+
+void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
+  MV r = vals_sum(src, n);
+  *dst = r;
+}
+
+/* `[src[0], ..., src[n-1]][idx]` (GETIDX) of a literal array that does not escape: an Integer index is Array#[]'s element
+ * or nil, with no array made; another index (a Range, a Float, ...) gets the array, made then, and mrbbc_getidx. dst may be
+ * one of the sources or the index. */
+void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
+  MrbbcGCFrame frame;
+  MV roots[2];
+  if (tag_of(idx) == MRBBC_INT) {
+    int64_t i = int_of(idx);
+    if (i < 0) i += n;
+    *dst = i >= 0 && i < n ? src[i] : nil_value();
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[1] = *idx;
+  mrbbc_ary_lit(&roots[0], src, n);
+  mrbbc_getidx(dst, &roots[0], &roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
@@ -8148,23 +8314,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = int_value((unsigned char)str_of(recv)->p[0]);
       break;
     case MRBBC_M_MAX: {
-      long i;
       if (tag_of(recv) != MRBBC_ARY) no_method("max", recv);
-      r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
-      for (i = 1; i < ary_of(recv)->len; i++) {
-        const MV *item = &ary_of(recv)->items[i];
-        int greater;
-        if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) greater = int_of(item) > int_of(&r);
-        else if (is_num(item) && is_num(&r)) {
-          double x = num_double(item), y = num_double(&r);
-          if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
-          greater = x > y;
-        } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) greater = str_order(item, &r) > 0;
-        else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) greater = strcmp(sym_of(item), sym_of(&r)) > 0;
-        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) greater = time_key_cmp(item, &r) > 0;
-        else mrbbc_raise("NotImplementedError", "Array#max comparison of these values is not lowered yet");
-        if (greater) r = *item;
-      }
+      r = vals_minmax(ary_of(recv)->items, ary_of(recv)->len, 1);
       break;
     }
     case MRBBC_M_REVERSE: {
@@ -8257,20 +8408,19 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
-        MObj *o = gc_alloc(GC_OBJ, sizeof *o);
-        MIvar *v;
-        o->cls = obj_of(recv)->cls;
-        o->ivars = NULL;
-        o->sdefs = NULL;
+        MObj *o = obj_new(obj_of(recv)->cls);
+        MIvar *v, **tail = &o->ivars;
         set_obj(&copy, MRBBC_OBJ, o);
         mark = gc_protect(&copy);
+        /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
-          MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
+          MIvar *w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
           w->val = v->val;
-          w->next = obj_of(&copy)->ivars;
-          obj_of(&copy)->ivars = w;
+          w->next = NULL;
+          *tail = w;
+          tail = &w->next;
         }
         gc_unprotect(mark);
       }
@@ -14748,7 +14898,12 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
   long i, n;
   if (tag_of(recv) == MRBBC_STR && tag_of(other) == MRBBC_STR) { mrbbc_append(dst, recv, other); return; }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
-  if (tag_of(other) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+  if (tag_of(other) != MRBBC_ARY) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(other));
+    mrbbc_raise("TypeError", msg);
+  }
+  check_mutable(recv);
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *other;
@@ -17631,10 +17786,7 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   }
   set_obj(&klass, MRBBC_CLS, c);
   /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(&klass);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(&klass));
   set_obj(dst, MRBBC_OBJ, o);
   error->exception = *dst;
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
@@ -17897,8 +18049,14 @@ static void traverse(const void *p) {
     }
     case GC_OBJ: {
       const MObj *o = p;
+      const MIvar *v;
       mark_obj(o->cls);
-      mark_obj(o->ivars);
+      /* The ivar nodes, here rather than through each other (an inline slot is not an object: see MObj): a GC_IVAR node is
+       * marked without being traversed, as its value and the rest of the list are marked here. */
+      for (v = o->ivars; v != NULL; v = v->next) {
+        if (!obj_slot(o, v)) HDR(v)->marked = 1;
+        mark_value(&v->val);
+      }
       mark_obj(o->sdefs);
       mark_obj(o->ext);
       break;
@@ -18082,7 +18240,7 @@ static void free_object(GCHdr *h) {
       break;
     }
     case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf) free(((MStr *)p)->p); break;
-    case GC_ARY: free(((MAry *)p)->items); break;
+    case GC_ARY: if (!ary_inline(p)) free(((MAry *)p)->items); break;
     case GC_HASH:
       free(((MHash *)p)->keys);
       free(((MHash *)p)->vals);
@@ -18199,7 +18357,18 @@ void mrbbc_gc_set_threshold(long bytes) {
  *   mrbbc-gc: total BYTES peak BYTES collections N
  * total is every byte the objects took, peak the most at once (headers and owned buffers included). */
 static void gc_report(void) {
+  static const char *const kinds[GC_KIND_LIMIT] = {"?", "str", "ary", "hash", "vec", "obj", "ivar", "def", "cls", "int", "clo",
+                                                   "foreign", "flt", "regex", "match", "range", "big", "cpx"};
+  const char *stats = getenv("MRBBC_GC_STATS");
+  int k;
   fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)gc_total, (unsigned long)gc_peak, gc_runs);
+  if (stats == NULL || strcmp(stats, "2") != 0) return;
+  /* MRBBC_GC_STATS=2: also the objects allocated by kind (GC_STR, GC_ARY, ...; vec is a frame or a buffer of values) */
+  fprintf(stderr, "mrbbc-gc: allocs");
+  for (k = 1; k < GC_KIND_LIMIT; k++) {
+    if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
+  }
+  fprintf(stderr, "\n");
 }
 
 void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
@@ -19230,13 +19399,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         return;
       }
       if (tag_of(recv) == MRBBC_ARY) {
-        int64_t total = 0;
-        for (i = 0; i < ary_of(recv)->len; i++) {
-          const MV *x = &ary_of(recv)->items[i];
-          if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
-            mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
-        }
-        *dst = int_value(total);
+        *dst = vals_sum(ary_of(recv)->items, ary_of(recv)->len);
         return;
       }
       no_method("sum", recv);
@@ -19263,24 +19426,8 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     }
     case MRBBC_M_MIN: {
       /* Array#min with no block: the comparisons of Array#max, reversed (the first of equal elements is kept) */
-      MV r;
       if (tag_of(recv) != MRBBC_ARY) no_method("min", recv);
-      r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
-      for (i = 1; i < ary_of(recv)->len; i++) {
-        const MV *item = &ary_of(recv)->items[i];
-        int less;
-        if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) less = int_of(item) < int_of(&r);
-        else if (is_num(item) && is_num(&r)) {
-          double x = num_double(item), y = num_double(&r);
-          if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
-          less = x < y;
-        } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) less = str_order(item, &r) < 0;
-        else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) less = strcmp(sym_of(item), sym_of(&r)) < 0;
-        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) less = time_key_cmp(item, &r) < 0;
-        else mrbbc_raise("NotImplementedError", "Array#min comparison of these values is not lowered yet");
-        if (less) r = *item;
-      }
-      *dst = r;
+      *dst = vals_minmax(ary_of(recv)->items, ary_of(recv)->len, 0);
       return;
     }
     case MRBBC_M_MINMAX:
@@ -20460,17 +20607,18 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       }
       if (tag_of(recv) == MRBBC_ARY) {
         long j, orig_len;
+        check_mutable(recv);
+        for (i = 0; i < nargs; i++) {
+          if (tag_of(&args[i]) != MRBBC_ARY) {
+            snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(&args[i]));
+            mrbbc_raise("TypeError", msg);
+          }
+        }
         mrbbc_gc_enter(&frame, roots, 2);
         roots[0] = *recv;
-        check_mutable(&roots[0]);
         orig_len = ary_of(&roots[0])->len;
         for (i = 0; i < nargs; i++) {
-          long alen;
-          if (tag_of(&args[i]) != MRBBC_ARY) {
-            mrbbc_gc_leave(&frame);
-            mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
-          }
-          alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
+          long alen = ary_of(&args[i]) == ary_of(&roots[0]) ? orig_len : ary_of(&args[i])->len;
           for (j = 0; j < alen; j++) {
             roots[1] = ary_of(&args[i])->items[j];
             mrbbc_ary_push(&roots[0], &roots[1]);
@@ -22026,7 +22174,7 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
  * alternate form: 0x, 0b, 0 and a kept point). The width and precision are digits or * (the next argument). Types: d i u
  * (an Integer; a Float is truncated), x X o b B (an Integer's digits; a negative one only with a sign flag), f e E g G a A
  * (a Float), s (to_s) p (inspect) and c (an Integer's character or a String's first). A String's width counts characters
- * of a UTF-8 String. Named references (%<name>, %{name}), a Bignum and the two's complement digits of a negative number
+ * of a UTF-8 String. A Bignum and the two's complement digits of a negative number
  * without a sign flag are not lowered. */
 static int64_t fmt_int_arg(const MV *v) {
   char msg[160];
@@ -22038,7 +22186,12 @@ static int64_t fmt_int_arg(const MV *v) {
     return (int64_t)d;
   }
   if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
-  if (tag_of(v) == MRBBC_STR) mrbbc_raise("NotImplementedError", "format of a String as an Integer is not lowered yet");
+  if (tag_of(v) == MRBBC_STR) {
+    MV parsed;
+    kernel_integer_str(&parsed, v, 0, 1);
+    if (tag_of(&parsed) == MRBBC_INT) return int_of(&parsed);
+    mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
+  }
   snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(v));
   mrbbc_raise("TypeError", msg);
   return 0;
@@ -22049,7 +22202,11 @@ static double fmt_flt_arg(const MV *v) {
   if (tag_of(v) == MRBBC_FLT) return flt_of(v);
   if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
   if (tag_of(v) == MRBBC_BIG) return big_double_mv(v);
-  if (tag_of(v) == MRBBC_STR) mrbbc_raise("NotImplementedError", "format of a String as a Float is not lowered yet");
+  if (tag_of(v) == MRBBC_STR) {
+    MV parsed;
+    kernel_float(&parsed, v, 1);
+    return flt_of(&parsed);
+  }
   snprintf(msg, sizeof msg, "can't convert %s into Float", type_text(v));
   mrbbc_raise("TypeError", msg);
   return 0;
@@ -22079,12 +22236,51 @@ static long fmt_chars(const MStr *s, long n) {
   return c;
 }
 
+/* Named arguments are symbol keys in the single hash argument. unnumbered is the count of unnumbered arguments taken
+ * so far and numbered whether a numbered one was: a name after either is refused as mruby's check_name_arg does, with
+ * the name and its brackets in the message. */
+static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer, long unnumbered, int numbered) {
+  long start = *pos, end = start, key_id, index;
+  int shown;
+  char *name, msg[160];
+  const MV *arg;
+  while (end < fmt->len && fmt->p[end] != closer) end++;
+  if (end == fmt->len) mrbbc_raise("ArgumentError", "malformed name - unmatched parenthesis");
+  *pos = end + 1;
+  shown = (int)((end - start + 2) < 100 ? end - start + 2 : 100);   /* the name with its brackets */
+  if (unnumbered > 0) {
+    snprintf(msg, sizeof msg, "named%.*s after unnumbered(%ld)", shown, fmt->p + start - 1, unnumbered);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (numbered) {
+    snprintf(msg, sizeof msg, "named%.*s after numbered", shown, fmt->p + start - 1);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (ary_of(args)->len != 1 || tag_of(&ary_of(args)->items[0]) != MRBBC_HASH)
+    mrbbc_raise("ArgumentError", "one hash required");
+  arg = &ary_of(args)->items[0];
+  name = alloc((size_t)(end - start + 1));
+  memcpy(name, fmt->p + start, (size_t)(end - start));
+  name[end - start] = '\0';
+  key_id = intern_lookup(name);
+  free(name);
+  if (key_id >= 0) {
+    MV key = sym_value(key_id);
+    index = hash_index(hash_of(arg), &key);
+    if (index >= 0) return hash_of(arg)->vals[index];
+  }
+  snprintf(msg, sizeof msg, "key%.*s not found", shown, fmt->p + start - 1);
+  mrbbc_raise("KeyError", msg);
+  return nil_value();
+}
+
 /* argv[0 .. argc-1] are the arguments (argv is an Array value's items, read again after each call that may allocate). */
 static void format_into(MV *dst, const MV *fmt, const MV *args) {
   MV roots[2];
   MrbbcGCFrame frame;
   Buf b = BUF_INIT;
   long i = 0, next = 0;
+  const char *style = NULL;
   unsigned char enc;
   char msg[128];
   if (tag_of(fmt) != MRBBC_STR) {
@@ -22095,16 +22291,51 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
   mrbbc_gc_enter(&frame, roots, 2);
   roots[0] = *fmt;
   roots[1] = *args;
-#define FMT_NEXT() (next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] \
-                                                   : (mrbbc_raise("ArgumentError", "too few arguments"), nil_value()))
+#define FMT_NEXT() (style ? (snprintf(msg, sizeof msg, "unnumbered(%ld) mixed with %s", next + 1, style), \
+                             mrbbc_raise("ArgumentError", msg), nil_value()) : \
+                    next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] : \
+                    (mrbbc_raise("ArgumentError", "too few arguments"), nil_value()))
   while (i < str_of(&roots[0])->len) {
     const MStr *f = str_of(&roots[0]);
     char c = f->p[i++];
     int left = 0, plus = 0, space = 0, zero = 0, alt = 0, has_prec = 0;
-    long width = 0, prec = 0;
+    long width = 0, prec = 0, index = -1, scan;
+    int has_arg = 0;
     char conv;
     MV arg;
     if (c != '%') { buf_char(&b, c); continue; }
+    scan = i;
+    while (scan < f->len && f->p[scan] >= '0' && f->p[scan] <= '9') scan++;
+    if (scan > i && scan < f->len && f->p[scan] == '$') {
+      /* mruby's check_pos_arg, then GETNTHARG: the order and the messages of its refusals */
+      index = 0;
+      while (i < scan) {
+        if (index < 100000000) index = index * 10 + f->p[i] - '0';
+        i++;
+      }
+      if (next != 0) {
+        snprintf(msg, sizeof msg, "numbered(%ld) after unnumbered(%ld)", index, next);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (style && strcmp(style, "named") == 0) {
+        snprintf(msg, sizeof msg, "numbered(%ld) after named", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index < 1) {
+        snprintf(msg, sizeof msg, "invalid index - %ld$", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index > ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "too few arguments");
+      style = "numbered";
+      arg = ary_of(&roots[1])->items[index - 1];
+      has_arg = 1;
+      i++;
+    } else if (i < f->len && f->p[i] == '<') {
+      i++;
+      arg = fmt_named_arg(&roots[1], f, &i, '>', next, style && strcmp(style, "numbered") == 0);
+      style = "named";
+      has_arg = 1;
+    }
     for (; i < f->len; i++) {
       char fl = f->p[i];
       if (fl == '-') left = 1;
@@ -22153,13 +22384,22 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
       buf_char(&b, '%');
       continue;
     }
-    if (conv == '<' || conv == '{') mrbbc_raise("NotImplementedError", "format of a named reference is not lowered yet");
+    if (!has_arg && (conv == '<' || conv == '{')) {
+      arg = fmt_named_arg(&roots[1], f, &i, conv == '<' ? '>' : '}', next, style && strcmp(style, "numbered") == 0);
+      style = "named";
+      has_arg = 1;
+      if (conv == '{') conv = 's';
+      else {
+        if (i >= f->len) mrbbc_raise("ArgumentError", "malformed format string");
+        conv = f->p[i++];
+      }
+    }
     if (conv == '\n' || conv == '\0') {
       buf_char(&b, '%');
       buf_char(&b, conv);
       continue;
     }
-    arg = FMT_NEXT();
+    if (!has_arg) arg = FMT_NEXT();
     switch (conv) {
       case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'b': case 'B': {
         int64_t v = fmt_int_arg(&arg);
@@ -24987,10 +25227,7 @@ static void set_new(MV *dst, MClass *cls) {
   MrbbcGCFrame frame;
   MObj *o;
   mrbbc_gc_enter(&frame, r, 2);
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls != NULL ? cls : builtin_cls(BC_SET);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls != NULL ? cls : builtin_cls(BC_SET));
   set_obj(&r[0], MRBBC_OBJ, o);
   mrbbc_setiv(&r[0], "set", &r[1]);  /* the ivar first: storing into it later does not allocate */
   mrbbc_hash_new(&r[1], 0);

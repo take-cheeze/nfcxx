@@ -31,6 +31,78 @@ from run_phone_spec import block_inputs, generate  # noqa: E402
 STOP = (1, 16)  # <|plamo:bos|>, <|plamo:tag|>
 
 
+def batch_inputs(emb, spec, rows, cache_len, span):
+    """The block inputs for rows of several sequences (programs exported with export_q8b.py --batch, whose block keys take
+    the host's mask columns). spec: (sequence, token, position) per row, a sequence's rows contiguous and in position order.
+    Sequence s owns cache slots s * span .. s * span + span - 1 (position p at slot s * span + p): a row attends to its own
+    sequence's slots before the pass's first row of it, and to its own sequence's rows of the pass up to itself. Padding rows
+    attend to themselves only."""
+    H = emb.shape[1]
+    hidden = np.zeros((rows, H), np.float32)
+    pos = np.zeros(rows, np.int64)
+    mask = np.full((rows, cache_len + rows), -1e9, np.float32)
+    wsel = np.zeros((cache_len, rows), np.float32)
+    wmask = np.zeros((cache_len, 1), np.float32)
+    first = {}
+    for r, (s, t, p) in enumerate(spec):
+        first.setdefault(s, p)
+        assert 0 <= p < span, f"sequence {s}: position {p} outside its {span} slots"
+        hidden[r] = emb[t]
+        pos[r] = p
+        mask[r, s * span: s * span + first[s]] = 0.0
+        for r2 in range(r + 1):
+            if spec[r2][0] == s:
+                mask[r, cache_len + r2] = 0.0
+        wsel[s * span + p, r] = 1.0
+        wmask[s * span + p, 0] = 1.0
+    for r in range(len(spec), rows):
+        mask[r, cache_len + r] = 0.0
+    return hidden, pos, mask, wsel, wmask
+
+
+def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
+    """Greedy decoding of several prompts, batch of them at a time, over step(spec) -> the greedy token after each row
+    (spec as batch_inputs takes it). Each pass gives every decoding sequence one row first, then fills the rest with
+    prompt tokens of sequences still in their prefill; a finished sequence's slots go to the next prompt. A sequence stops
+    at eos, at max_new tokens or when its slots are full. Returns (outputs, passes, rows used)."""
+    outs = [[] for _ in prompts]
+    pending = list(range(len(prompts)))
+    live = {}  # slot group -> [prompt index, known tokens, fed count]
+    passes = rows_used = 0
+    while pending or live:
+        for g in range(batch):
+            if g not in live and pending:
+                i = pending.pop(0)
+                assert len(prompts[i]) < span, f"prompt {i} ({len(prompts[i])} tokens) does not fit {span} slots"
+                live[g] = [i, list(prompts[i]), 0]
+        dec = [g for g, (_, seq, fed) in live.items() if fed >= len(prompts[live[g][0]])]
+        pre = [g for g in live if g not in dec]
+        spec, take = [], {}
+        for g in dec + pre:
+            i, seq, fed = live[g]
+            k = min(len(seq) - fed, rows - len(spec))
+            if k <= 0:
+                continue
+            take[g] = k
+            spec += [(g, seq[fed + j], fed + j) for j in range(k)]
+        toks = step(spec)
+        passes += 1
+        rows_used += len(spec)
+        r = 0
+        for g, k in take.items():
+            i, seq, fed = live[g]
+            r += k
+            live[g][2] = fed = fed + k
+            if fed < len(seq):
+                continue  # more of the prompt to feed
+            t = int(toks[r - 1])
+            seq.append(t)
+            outs[i].append(t)
+            if t in eos or len(outs[i]) >= max_new or len(seq) >= span:
+                del live[g]
+    return outs, passes, rows_used
+
+
 def prompt(text, target):
     return ("<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>%s"
             "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>%s<|plamo:msg|>" % (text, target))
@@ -75,6 +147,11 @@ def main() -> int:
                     help="compare every step's logits (prompt and output) with the fp32 reference")
     ap.add_argument("--eval-ids", help="teacher-forced top-1 agreement and perplexity over these token ids (.npy or a,b,..)")
     ap.add_argument("--eval-from", type=int, default=0, help="also report top-1 agreement from this position on (the output)")
+    ap.add_argument("--batch", type=int, default=0,
+                    help="decode this many sequences at once (programs exported with export_q8b.py --batch): each owns "
+                         "cache-len / batch slots, a pass packs their rows (one per decoding sequence, prompts fill the rest)")
+    ap.add_argument("--batch-file", help="--batch: one text per line (default: --text)")
+    ap.add_argument("--out-ids", help="--batch: write each sequence's output token ids here (JSON)")
     ap.add_argument("--sim-head-terms", type=int, default=0, help="host LM head quantized like export_q8b's int4 head")
     a = ap.parse_args()
 
@@ -121,8 +198,10 @@ def main() -> int:
     per_prog = {}
     all_logits = []
 
-    def block(tokens, p0):
-        hidden, pos, mask, wsel, wmask = block_inputs(emb[np.asarray(tokens)], p0, RW, C_)
+    def run(feeds, n):
+        """one pass over the programs with these block inputs -> (logits [n, V] or None, the greedy token of each of the
+        first n rows)"""
+        hidden, pos, mask, wsel, wmask = feeds
         last_events.clear()  # this pass's events, every request's (--no-chain sends one per program)
         for name, lo, hi in groups:
             inputs = [hidden, pos, mask, wsel, wmask]
@@ -133,8 +212,8 @@ def main() -> int:
             resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
             tm["rpc"] += time.time() - tr
             last_events.extend(resp.profile)
-            if a.detail and len(tokens) == 1 and not hasattr(block, "shown"):
-                block.shown = 1
+            if a.detail and n == 1 and not hasattr(run, "shown"):
+                run.shown = 1
                 print("outputs", [o.shape for o in resp.outputs], "in bytes", sum(x.nbytes for x in inputs), flush=True)
             for e in resp.profile:
                 if e.name == "hexagon_run":
@@ -143,17 +222,48 @@ def main() -> int:
                     per_prog[prog] = per_prog.get(prog, 0.0) + e.duration_us / 1e6
             out0 = resp.outputs[0]
             if out0.size == RW:  # the last program ran the LM head: each row's greedy token
-                toks = out0.reshape(RW).astype(np.int64)[: len(tokens)]
-                lg = np.zeros((len(toks), head_T.shape[1]), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
-                lg[np.arange(len(toks)), toks] = 1.0
-                all_logits.append((p0, list(tokens), None))
-                return lg
+                return None, out0.reshape(RW).astype(np.int64)[:n]
             hidden = out0.reshape(RW, H).astype(np.float32)
         th = time.time()
-        lg = R.Plamo3Reference.rms(hidden[: len(tokens)], gain, 1.0) @ head_T
+        lg = R.Plamo3Reference.rms(hidden[:n], gain, 1.0) @ head_T
         tm["head"] += time.time() - th
+        return lg, lg.argmax(-1)
+
+    def block(tokens, p0):
+        lg, toks = run(block_inputs(emb[np.asarray(tokens)], p0, RW, C_), len(tokens))
         all_logits.append((p0, list(tokens), lg))
+        if lg is None:
+            lg = np.zeros((len(toks), head_T.shape[1]), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
+            lg[np.arange(len(toks)), toks] = 1.0
         return lg
+
+    if a.batch:
+        texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
+            else [a.text]
+        prompts = [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts]
+        span = C_ // a.batch
+
+        def step(spec):
+            return run(batch_inputs(emb, spec, RW, C_, span), len(spec))[1]
+
+        t0 = time.time()
+        outs, passes, rows_used = generate_batch(step, prompts, a.batch, RW, span, a.max_new, set(STOP))
+        dt = time.time() - t0
+        n_tok = sum(len(o) for o in outs)
+        for t, o in zip(texts, outs):
+            try:
+                print(f"{t} -> {tokenizer_call(a.checkpoint, 'decode', o)}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"{t} -> {o} (decode failed: {e})", flush=True)
+        if a.out_ids:
+            json.dump(outs, open(a.out_ids, "w"))
+        print(f"{len(prompts)} sequences, {a.batch} at a time: {n_tok} tokens in {dt:.2f}s ({n_tok / dt:.2f} tokens/s), "
+              f"{passes} passes ({dt / max(1, passes):.3f} s, {rows_used / max(1, passes):.1f} of {RW} rows each)", flush=True)
+        if a.profile:
+            pp = max(1, passes)
+            print(f"per pass: rpc {tm['rpc'] / pp:.3f}s (device {tm['device'] / pp:.3f}, transfer+worker "
+                  f"{(tm['rpc'] - tm['device']) / pp:.3f}) + head {tm['head'] / pp:.3f}", flush=True)
+        return 0
 
     if a.eval_ids:
         ev = (np.load(a.eval_ids).tolist() if a.eval_ids.endswith(".npy")

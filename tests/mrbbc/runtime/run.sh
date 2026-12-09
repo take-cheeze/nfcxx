@@ -22,8 +22,8 @@ cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc
 
 fail=0
 # mrbrt_crmath.c (the sin, cos, atan2, hypot and pow of a runtime on a target that is not hosted, such as the Wio Terminal):
-# crmath_test.c against the host's libm, and, with arm-none-eabi-gcc and qemu-system-arm, the same bits on the Wio's
-# Cortex-M4F (a hash of the results over random arguments, from the host and from the Wio test ELF under qemu).
+# crmath_test.c against the host's libm, and, with arm-none-eabi-gcc and qemu-system-arm, the same bits on a Cortex-M4F
+# (a hash of the results over random arguments, from the host and from the tests/mrbbc/cortex-m4 test ELF under qemu).
 if ! cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm; then
   echo "FAIL crmath_test: the build failed"
   fail=1
@@ -31,28 +31,28 @@ elif ! "$work/crmath_test"; then
   echo "FAIL crmath_test"
   fail=1
 elif command -v arm-none-eabi-gcc > /dev/null && command -v qemu-system-arm > /dev/null; then
-  wio=$root/tests/mrbbc/wio
+  m4=$root/tests/mrbbc/cortex-m4
   cpu="-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16"
   # shellcheck disable=SC2086
   if arm-none-eabi-gcc $cpu -std=c99 -Os -ffunction-sections -fdata-sections -Wall -Wextra -Werror -DCRMATH_TEST_HASH_ONLY \
-       -c -o "$work/crmath_test_wio.o" "$rt/crmath_test.c" &&
-     arm-none-eabi-gcc $cpu -std=c99 -Os -Wall -Wextra -Werror -c -o "$work/startup.o" "$wio/startup.c" &&
-     arm-none-eabi-gcc $cpu --specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T "$wio/wio.ld" -Wl,--gc-sections \
-       -o "$work/crmath_test.elf" "$work/startup.o" "$work/crmath_test_wio.o" -lm; then
+       -c -o "$work/crmath_test_m4.o" "$rt/crmath_test.c" &&
+     arm-none-eabi-gcc $cpu -std=c99 -Os -Wall -Wextra -Werror -c -o "$work/startup.o" "$m4/startup.c" &&
+     arm-none-eabi-gcc $cpu --specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T "$m4/cortex-m4.ld" -Wl,--gc-sections \
+       -o "$work/crmath_test.elf" "$work/startup.o" "$work/crmath_test_m4.o" -lm; then
     want=$("$work/crmath_test" hash 4000)
-    got=$("$wio/qemu.sh" "$work/crmath_test.elf")
+    got=$("$m4/qemu.sh" "$work/crmath_test.elf")
     if [ "$got" = "$want" ]; then
-      echo "crmath_test on the Wio (qemu-system-arm): the host's bits ($got)"
+      echo "crmath_test on the Cortex-M4F (qemu-system-arm): the host's bits ($got)"
     else
-      echo "FAIL crmath_test on the Wio: [$got], the host gives [$want]"
+      echo "FAIL crmath_test on the Cortex-M4F: [$got], the host gives [$want]"
       fail=1
     fi
   else
-    echo "FAIL crmath_test on the Wio: the build failed"
+    echo "FAIL crmath_test on the Cortex-M4F: the build failed"
     fail=1
   fi
 else
-  echo "crmath_test on the Wio: skipped (needs arm-none-eabi-gcc and qemu-system-arm)"
+  echo "crmath_test on the Cortex-M4F: skipped (needs arm-none-eabi-gcc and qemu-system-arm)"
 fi
 
 for th in "" 1; do

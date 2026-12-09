@@ -142,6 +142,8 @@ int main(int argc, char **argv) {
       options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--no-ic") {
       options.no_ic = true;
+    } else if (arg == "--no-live-roots") {
+      options.live_roots = false;
     } else if (arg == "--sym-ids") {
       options.sym_ids = true;
     } else if (arg == "--shared-dispatch") {
@@ -201,7 +203,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;

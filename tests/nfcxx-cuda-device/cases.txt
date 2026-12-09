@@ -41,3 +41,4 @@ obfuscate-option | NFCXX_OBFUSCATE_SEED=00ff | ptx-emit | mul2 | g0000.ptx | --o
 promote-unroll-struct-options | - | ptx-emit | mul2 | g0000.ptx | --promote-slots=0 --unroll=0 --struct-slots=0
 promote-option-over-env | NFCXX_PROMOTE_SLOTS=0 | ptx-emit | mul2 | g0000.ptx | --promote-slots=1
 obfuscate-env-and-option | NFCXX_OBFUSCATE_KERNELS=1 NFCXX_OBFUSCATE_SEED=00ff | ptx-emit | mul2 | g0000.ptx | --obfuscate-kernels --compile --out=/work/obj/mul2.o
+nsw-0 | NFCXX_CUDA_NSW=0 | ptx-emit | mul2 | g0000.ptx | -

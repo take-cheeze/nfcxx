@@ -489,7 +489,7 @@ class CudaDevicePlan
     with_span("pathb-dump --ir (device front end): #{File.basename(@src)}") do
       group(fail: front_end_message, fail_status: 2) do
         out_to("#{@dev}.ir")
-        run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+        run_cmd(pathb_dump, "--cuda-device", *nsw_opts, *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
       end
       ir_opt("#{@dev}.ir")
     end
@@ -503,6 +503,7 @@ class CudaDevicePlan
     inl << "--fast-math" if fast_math == "1"
     inl << "--checks=off" if device_checks == "0"
     inl << "--check-merge=off" if check_merge == "0"
+    inl << "--check-prove=off" if check_prove == "0"
     inl << "--nc=off" if read_only_cache == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
@@ -526,7 +527,7 @@ class CudaDevicePlan
 
     unless cache_hit?
       if @ext == "cubin"
-        names = @exec ? groups_on_disk : @groups
+        names = @exec ? busiest_first(groups_on_disk) : @groups
         with_span("ptxas: #{File.basename(@src)}") do
           # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
           # failure of any of them as 123 (the bash's xargs -P)
@@ -561,6 +562,10 @@ class CudaDevicePlan
   # NFCXX_CUDA_CHECK_MERGE=0: each check traps where it is. On by default: the checks of a run of loads and arithmetic
   # share one trap before the run's next store, call or branch (pathb-ptx-emit --check-merge), so the loads issue together
   def check_merge = env("NFCXX_CUDA_CHECK_MERGE", "1")
+  # NFCXX_CUDA_CHECK_PROVE=0: every check stays. On by default: a check that a range analysis of the function's registers
+  # shows can never fail is dropped, the ranges bounded by .maxntid and by the __builtin_assume checks (pathb-ptx-emit
+  # --check-prove, tools/pathb-ptx-emit/check_prove.cpp)
+  def check_prove = env("NFCXX_CUDA_CHECK_PROVE", "1")
   # NFCXX_CUDA_NC=0: loads through a kernel's `const T *__restrict__` parameters are plain ld.global, not ld.global.nc (the
   # read-only data cache, as nvcc's); on by default
   def read_only_cache = env("NFCXX_CUDA_NC", "1")
@@ -573,6 +578,16 @@ class CudaDevicePlan
   # default is 250000)
   def group_lines = (v = env("NFCXX_CUDA_GROUP_LINES")) ? ["--group-lines=#{v}"] : []
   def default_jobs = [[(env("NFCXX_NPROC") || Etc.nprocessors).to_i, 1].max, 16].min.to_s
+  # NFCXX_CUDA_RUNTIME_UNROLL=0: no unrolling of loops without a constant trip count (pathb-ir-opt.rb --runtime-unroll: a
+  # small innermost loop runs two trips per round where two are left, so their loads issue together); on by default
+  def runtime_unroll = env("NFCXX_CUDA_RUNTIME_UNROLL", "1")
+  # NFCXX_CUDA_NSW=0: signed integer arithmetic in device code wraps, as host code's does. On by default: signed + - * that
+  # C++ leaves undefined on overflow (int and wider, not after a conversion from an unsigned type) are marked in the IR
+  # (pathb-dump --nsw: nadd, nsub, nmul), and pathb-ptx-emit computes the element addresses they index in 64 bits (an int
+  # index plus a constant becomes a load offset, (i + c) * n a 64-bit row base plus c * n), as nvcc assumes too. nvcc has
+  # no -fwrapv for device code. The PTX path only: the AMD path's IR is not marked.
+  def nsw = env("NFCXX_CUDA_NSW", "1")
+  def nsw_opts = nsw == "1" && !amd? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -587,6 +602,7 @@ class CudaDevicePlan
     opts = v.split(",").reject(&:empty?).map { |p| "--#{p}" }
     opts << "--device-module"   # the device unit is a whole program: a kernel instance its wrapper calls is inlined
     opts << "--unswitch" unless unswitch == "0"
+    opts << "--runtime-unroll" unless runtime_unroll == "0"
     # the kernels are the roots: a function they do not reach is dropped before the passes spend their time on it (most of
     # an mmq instance's IR: the other types' template instances, which a folded dispatch table named)
     opts << "--kernel-roots=#{@dev}.kernels"
@@ -673,7 +689,10 @@ class CudaDevicePlan
     text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys
     text << "unswitch #{unswitch}\n" unless unswitch == "1"
     text << "group-lines #{env("NFCXX_CUDA_GROUP_LINES")}\n" if env("NFCXX_CUDA_GROUP_LINES")
+    text << "runtime-unroll #{runtime_unroll}\n" unless runtime_unroll == "1"
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
+    text << "check-prove #{check_prove}\n" unless check_prove == "1"
+    text << "nsw #{nsw}\n" unless nsw == "1"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")
@@ -718,6 +737,21 @@ class CudaDevicePlan
     return [] unless Dir.exist?(@groups_dir)
 
     Dir.children(@groups_dir).select { |f| f.start_with?("g") && f.end_with?(".ptx") }.sort
+  end
+
+  # --execute: the groups in the order ptxas takes them, most kernels first (the emitter's groups.txt lists each group's
+  # kernels; the groups have about the same number of PTX lines, and ptxas takes longer over more kernels), so the slowest
+  # do not start last. The cubins are the same in any order.
+  def busiest_first(names)
+    index = "#{@groups_dir}/groups.txt"
+    return names unless File.file?(index)
+
+    count = {}
+    File.foreach(index) do |l|
+      w = l.split
+      count[w[0]] = w.size - 1 unless w.empty?
+    end
+    names.each_with_index.sort_by { |g, i| [-(count[g] || 0), i] }.map(&:first)
   end
 
   def obfuscate_opts

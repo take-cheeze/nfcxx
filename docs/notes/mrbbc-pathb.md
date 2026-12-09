@@ -25,7 +25,7 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tests/mrbbc/reader/run.sh` | The reader suite. |
 | `tests/mrbbc/lower/*.rb`, `lower/rterr/`, `lower/err/`, `lower/run.sh` | The end-to-end suite. |
 | `scripts/pathb-c-emit.rb` | The C backend: the lowering's IR as C99 (see "The C backend and the Wio Terminal"). |
-| `tests/mrbbc/wio/build.sh`, `startup.c`, `wio.ld`, `qemu.sh` | A program for the Wio Terminal's Cortex-M4F, and its test ELF on qemu-system-arm. |
+| `tests/mrbbc/cortex-m4/startup.c`, `cortex-m4.ld`, `qemu.sh` | A test ELF for a Cortex-M4F (the Wio Terminal's part) on qemu-system-arm. |
 
 Run both suites from the repository root (they need `build/`, see docs/notes/mruby-scripting.md):
 
@@ -113,6 +113,10 @@ C11 gems can include the same headers and link `mruby_compat/mruby_c.cpp` (C++17
 The C subset covers native ROM methods, arguments, ivars, data and String operations used by StringIO;
 `mrb_funcall` accepts up to 16 arguments. Native gems can supply `IO` constants; Ruby host I/O and
 `SystemCallError._sys_fail` remain unsupported.
+
+A gem that names symbols with the fork's macros (`MRB_SYM`, `MRB_IVSYM`, ...) brings the program's presym table:
+`mruby_compat/gen_presym.rb OUT/nfcx_presym.h SOURCE_DIR...` over its native sources, with `OUT` on the include path of
+every unit. Without one every symbol is interned at run time and a macro use does not compile.
 
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
@@ -243,9 +247,8 @@ only: no part at all).
 
 ### rpg-maker-clone census
 
-`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
-whole closed world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent, and fails
-instead with `--require-world`) with
+rpg-maker-clone's `ruby scripts/bc2cpp-rpg/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]`
+lowers its whole closed world with
 `mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
 The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
 concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
@@ -253,8 +256,8 @@ methods are the names the closed build's non-core gems register (mruby-rgss with
 mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
 forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
 names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
-left out. CI runs it in the mrbc-snapshot job (which fetches the world and builds its mrbc) with `--require-world
---max-refusals 0`.
+left out. rpg-maker-clone's `bc2cpp-build` job runs it with `--require-world --max-refusals 0`, so a lowering gap its
+Ruby reaches fails there.
 
 At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
@@ -1450,6 +1453,50 @@ only in an IR register, is pinned to the caller's frame until its next splat cal
 holds a new value in a C local across an allocation protects it (`gc_protect`). `-DMRBBC_GC_CONSERVATIVE=1` scans the C
 stack instead (and keeps a set of object addresses to check its words against).
 
+#### Live roots
+
+The collector marks every register of every registered frame, so a register the function never reads again keeps its
+object alive until the register is written: a large Array in a local that the rest of the method does not use survives
+every collection of a long loop after it, and in `a = build; t += a.size; b = build` the first result is still reachable
+while the second is built. MMC (miura1729's mruby compiler) gives its collector a per-call-site table of the live slots
+(gctab). mrbbc instead stores nil into the dead registers (`live_clears` in `mrb_lower.cpp`), which needs no change to the
+runtime, the frame record or the marker:
+
+- Liveness is computed per instruction over the bytecode CFG (backward, to a fixed point): `reg_use` lists the registers
+  each opcode reads and writes (a call reads its receiver, arguments, keyword pairs and block register; a call without a
+  block reads the block register too, to be safe); an opcode it does not model (`ARGARY`, `BLKPUSH`, `KARG`, `TDEF`, ...)
+  reads every register. A store of nil into a register that is dead at that point is sound however control got there: no
+  path reads the register before writing it. So the analysis decides only where stores are worth their cost.
+- A forward pass tracks the registers that may hold an object (written by an instruction that can produce one, or a `MOVE`
+  of such a register, and not cleared since): the loads of immediates, the comparisons and `ADDI`/`SUBI` are not counted.
+- An edge of the CFG clears the held registers that are dead at its target and exposed there: a call (a send, `super`, a
+  block call, an opcode `reg_use` does not model) is reached from the target before anything writes them, so a collection
+  in it would mark them (an operator's slow path may allocate too, but it is not counted). The edges are: an edge into a pc a jump lands on (the start
+  of a loop, the code after it, an arm of a conditional), and a fall-through where a local variable (a register below
+  `nlocals`) dies; a temporary dies at nearly every instruction and is written again soon. An edge inside the innermost
+  loop that holds both of its ends clears nothing, so a loop's stores run once, on the edges that enter and leave it. The
+  stores of a fall-through go before the next instruction's label, those of a `JMP` before its jump, those of a taken
+  `JMPIF`/`JMPNOT`/`JMPNIL` in its taken branch (fused comparisons too); none where an earlier instruction's code already
+  did the next one (a literal run, a `def` run, an elided or fused instruction).
+- Never cleared: register 0 (self), the registers past the irep's `nregs` (the lowering's working space) and, in a frame
+  its closures keep (`c.heap`), the registers a block of the irep's subtree reads or writes (`GETUPVAR`, `SETUPVAR`, at any
+  level) and the parameters up to the block register (a block's `yield`, zsuper's `ARGARY` and `BLKPUSH` read those of
+  their method). An irep with a catch table is left alone: a handler reads registers after a raise from any pc of its
+  protected range, and the regions run in functions of their own.
+
+On the program of `a = build(100_000, "a"); t += a.size; b = build(...); c = build(...)` called three times, the peak of
+the objects drops from 115.4 MB to 35.6 MB (`MRBBC_GC_STATS=1`; 30.5 MB to 10.8 MB with `MRBBC_GC_THRESHOLD=1000000`).
+The benchmarks of the hot-path figure (arrays, blocks, strings, mandel, nn, vec, primes, divmod) collect at most once
+and keep their totals and peaks; their instruction counts (valgrind, layout 8) change by +0.10% (arrays), +0.06% (vec),
++0.05% (strings) and under +0.01% for the others. Without the `exposed` condition (every held dead register on the edges
+above) the stores cost up to +0.5% (blocks, nn) for the same memory. `--no-live-roots` leaves the registers alone. `tests/mrbbc/lower/gc_live_roots.rb` checks the paths (locals
+that die in straight-line code and in loops, optional and keyword parameters, a frame its block keeps, zsuper, a yield,
+rescue, ensure and retry around calls of methods that clear, `case`, `until` with `break`); run it with
+`MRBBC_GC_THRESHOLD=1` too.
+
+Not done: the argument vectors and temporaries in the frame's slots are still marked until the call site runs again, and
+a register that dies inside a loop keeps its value until the loop's next write of it.
+
 String literals and symbol names are data items of the IR module: `(data "mrbbc_strPC" (const (array N (const char)))
 (string "..."))` for a `STRING` at pc PC, and one `mrbbc_symK` per distinct symbol name. Temporaries that the array
 literals are built in are extra `MV` slots of the function.
@@ -1479,6 +1526,61 @@ paths against the pinned mruby: the small range's edges of layouts 4 and 8 and p
 conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
 give `nil`, a Symbol or `0`.
 
+#### Type facts
+
+The JIT's guards recorded once, ahead of time (`type_facts` in `mrb_lower.cpp`). A forward dataflow over each function's
+bytecode, iterated to a fixpoint, gives for each instruction the registers whose kind of value is proved on every path
+that reaches it: a small integer (the layout's unboxed one), an Integer (small, boxed or a Bignum) or a Float. At a join
+two facts meet: a small integer and an Integer give an Integer, other different kinds give nothing. Unlike KnownInts, the
+facts cross jumps and loop back edges.
+
+The sources, each sound on its own:
+
+- `LOADI*` (a small integer, or an Integer outside layout 4's range), `LOADL` of an Integer or a Float, and `MOVE`.
+- `+ - * /` of operands with facts: a Float with a Float or an Integer (either side) gives a Float, an Integer with an
+  Integer an Integer (boxed, or a Bignum, when it overflows; never a Float). These are the runtime's own operators, which
+  the lowering applies to every such pair (a program's `def +` in `Integer` or `Float` changes neither the lowered fast
+  paths nor mruby's). Neither runs program code, so they keep the facts that a call would drop.
+- In a build without mruby-complex (`--without-gem=complex`, where no Complex value exists), a Float on the left of
+  `+ - * /` gives a Float whatever the right operand is, since Float's operators give a Float or raise. With Complex,
+  `2.0 * c` of a Complex `c` is a Complex, so the right operand must be proved a number.
+
+Not a source: a guard that passed. After `x + y` the fast path knows `x` was a small integer, but the runtime's path
+joins it at the same place, so on that join nothing is known of `x`. Keeping the fact would need the code after the
+operator twice (the JIT has its side exit instead). Loop counters (`i += 1`) are therefore Integers, not small integers:
+their `+` may overflow.
+
+What drops facts:
+
+- A write: a send (`SEND`, `SSEND`, their `0` and `B` forms, `GETIDX`, `SETIDX`) drops every register from its first one
+  on, an instruction the pass does not model drops all of them.
+- Program code that may run (a send, an operator whose operands are not proved numbers, a constant read, `STRCAT`'s
+  `to_s`) drops the registers a nested block can set: every register a `SETUPVAR` of a nested irep names, at any level.
+- An edge the bytecode does not show: a catch handler, the begin and end of its range, an entry `ENTER` picks for the
+  optional parameters and a `JMPUW` target start with nothing, and so does a jump into or out of a protected range (an
+  ensure clause may run on the way). These pcs are also entries of the iteration, so that what follows them is joined in.
+
+What the operators do with them (`emit_int_op`, `emit_word_op`, `emit_flt_op`, `emit_binop_fast`):
+
+- An operand proved a small integer is not tested; with both proved, `< <= > >= == != & | ^` have no runtime path.
+- An operand proved a Float skips the integer path. Its double is loaded without the header test, and a Float with a
+  Float or a small integer has no runtime path at all.
+- With neither operand able to be a Float (both proved Integers), the Float path is not emitted.
+- In layout 16 the tag tests of proved small integers go, and an operand proved a Float goes straight to the runtime.
+
+| Program | Before | Type facts | And Float locals (below) |
+| --- | --- | --- | --- |
+| Mandelbrot | 270.6 M | 260.5 M | 135.0 M |
+| a perceptron | 96.1 M | 93.5 M | 92.2 M |
+| a 2D vector class | 190.6 M | 190.6 M | 188.3 M |
+
+Valgrind instruction counts, layout 8. Most of Mandelbrot's operands are locals computed from `size`, a parameter: with
+Complex in the build, `2.0 * x / size` is not proved a Float, so the facts take out only the tests of the literals and
+the counters' Float paths. `reginfo_types.rb` checks loops, joins of an Integer and a Float, overflow into a Bignum in a
+loop, a local made a String or `nil` in one branch, a block (called by `each`, later, and by a program operator) that
+sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
+`reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
+
 #### Accessors at their call sites
 
 miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,
@@ -1500,7 +1602,7 @@ The catalog's other entries, as mrbbc stands:
 | --- | --- |
 | boolean unboxing: `LT` then `JMPNOT` test the flags | Fused (above) |
 | literal folding: `LOADI R2, 0; EQ R1` compares with the constant | KnownInts (above) |
-| guard removal from the types the trace knows | KnownInts for constants; a self's class is not tracked |
+| guard removal from the types the trace knows | KnownInts for constants, type facts (small integer, Integer, Float) merged at joins; a self's class is not tracked |
 | overflow: compile as if none, invalidate the code when one happens | tagged `+`/`-` with an overflow test; the runtime boxes the result |
 | `MOVE` removal: the destination is an alias of the source | QBE forwards the store of a `MOVE` to the next load already; the store stays (a later read may need it) |
 | `LOADI` writes no type tag when the register held an integer | not needed in the word layouts (the tag is in the word) |
@@ -1591,6 +1693,32 @@ The perceptron's Floats come from Array elements and its results go back to them
 `float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
 a String and an object of the program meeting an unboxed result, and division by zero.
 
+##### Float locals across a loop's back edge
+
+A temporary stays unboxed only within straight-line code, so `zr = t` in a loop boxed a Float every iteration. A local
+can now keep its Float in a double too (`flt_local` in `lower_irep`), in a function with no catch table, for a local no
+nested block reads or sets (no `GETUPVAR` or `SETUPVAR` of it):
+
+- **The pair.** Such a local L has a double `dL` and a flag `fL` that says the Float is there, made at the very start of
+  the function's body. The flag is a value of the lowered code, so it is right after any join and around the back edge
+  without a dataflow; while it is set, L's slot keeps an older value, which is still valid for the collector.
+- **Setting it.** A `MOVE` into L of an operator's unboxed result (`float_unbox` now accepts such a `MOVE` as the
+  result's reader) or of another such local copies the pair. A `MOVE` of L into a temporary whose reader is a Float
+  operator copies the pair into the temporary's own `Unboxed` (a snapshot, so a later write of L does not change it).
+- **Boxing it.** Any other read boxes L into its slot first (`materialize`: `mrbbc_flt_box`, then the flag is cleared).
+  The loads, `MOVE`, `NOP`, `JMP`, the conditional jumps and the operators box only the locals they read; every other
+  instruction boxes all of them. A load or any other `MOVE` into L clears the flag. A run of literal loads
+  (`mrbbc_lit_run`) takes only loads into other registers then.
+- **Dead temporaries.** A temporary that an operator left unboxed must not be read after its reader until it is written
+  again. That was checked along straight-line code; in a function with no catch table it is now a liveness analysis
+  over the jumps (an instruction it does not model reads every register), so a sum whose `MOVE` into the local is
+  followed by the loop's `JMP` qualifies.
+
+In Mandelbrot's inner loop nothing is boxed any more: 260 M to 135 M instructions, no allocation left (see the table
+under "Type facts"). `float_unboxed_locals.rb` reads such locals by an operator, a send, a return, a test, a block (the
+local is not unboxed then), string interpolation, `==`, an increment and another local, with optional parameters, an
+Integer result turning into a Float, a `break` with a value, Infinity and NaN, and a loop of the main program.
+
 #### Symbols by the address of their name
 
 The lowered code passes a name as the address of a static string, the same at every run of a site. `intern` and
@@ -1601,6 +1729,177 @@ when the same bytes at another address name something else, such as a buffer reu
 
 The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
 run time with static ones.
+
+#### Instance variables inline
+
+An object's instance variables are a list of `MIvar` nodes at `MObj.ivars`, the last one set first. The first nodes of
+an object are not allocations of their own: `MObj` ends in `nslot` slots (`slot[]`) in the same allocation, and
+`ivar_new_node` hands out the next free slot before it allocates a `GC_IVAR` node. Slots go on the same list as heap
+nodes, so every walk of the list (lookup, the caches, `remove_instance_variable`, `dup` and `clone`, the compatibility
+layer's enumeration) is unchanged. A slot is never handed out twice: a removed instance variable's slot stays unused
+until the object is freed.
+
+The number of slots comes from the class. `MClass.ivar_slots` is the most instance variables any instance of the class
+has had, up to `OBJ_SLOTS_MAX` (8), and `obj_new` gives a new instance that many. So the first instance of a class
+allocates a node per instance variable, and the instances after it allocate none as long as they have no more. A class
+whose instances have no instance variables, such as most exception classes, adds no bytes to them. `mrbbc_alloc`
+(`new`), `dup` and `clone`, rescued exceptions, `Set` and `Enumerator::Lazy` objects use `obj_new`. Objects the runtime
+makes elsewhere have no slots and keep the heap nodes.
+
+A slot is not a GC object: it has no header, and `mark_obj` must never see it. The collector's `GC_OBJ` case therefore
+walks the object's list itself. It marks each node's value, and sets the mark bit of each heap node (`obj_slot` tells
+the two apart by address) without traversing it. A heap node of an object is never reached on its own in the precise
+collector, as only classes and globals hand their lists to `mark_obj`. Under `MRBBC_GC_CONSERVATIVE` a stack word can
+reach one; its traversal may then pass a slot address to `mark_obj`, which `set_has` rejects. The inline caches keep
+node pointers as before. A slot lives as long as its object, and a collection or a removal bumps the ivar epoch.
+
+`dup` and `clone` of a program object now copy the list in the original's order; they used to reverse it.
+
+On the vector benchmark (`class V` with `@x`, `@y`, `@z`, a `V.new` per operation) the ivar allocations fall from
+120,006 to 3, the bytes allocated from 13.4 MB to 11.8 MB, and the instructions from 190.6 M to 182.0 M.
+`ivar_inline_slots.rb` covers objects with more instance variables than the slots, instance variables set after `new`,
+`remove_instance_variable` of a slot, `dup` and `clone` with `initialize_copy`, and values that must survive
+collections (with `MRBBC_GC_THRESHOLD=1`).
+
+#### Arrays that do not escape
+
+An array literal (`ARRAY`, `ARRAY2`) reads consecutive registers, so `mrbbc_ary_lit` makes it in one call. The array has
+exactly that many slots. With at most 8 items, the items sit right after the `MAry` in the same allocation, so there is
+no second `malloc`. `ary_inline` tells such an array apart by its items pointer. `ary_reserve` moves the items to a buffer
+of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
+functions and `new_ary_value` assign or free an array's items.
+
+A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are three
+patterns:
+
+- **A builtin call.** A blockless call without arguments of `min`, `max`, `sum`, `first`, `last`, `size`, `length` or
+  `empty?` follows the array. Examples are `[a, b].max` and `[x, y, z].sum`. These builtins run no program code and keep
+  no reference to the array. The call must write the array's register, and neither the program, its gems nor its native
+  methods may define a method of that name. The lowering then emits the answer instead of the array and the `SEND`.
+  `first`, `last`, `size`, `length` and `empty?` become a move or a constant. `min` and `max` become `mrbbc_vals_minmax`,
+  and `sum` becomes `mrbbc_vals_sum`. Each runs on the registers the loop that `Array#min`, `#max` and `#sum` share, so
+  the results and errors are the same: `sum` takes only Integers, as the builtin does.
+- **A near index.** A `GETIDX` of the array's register comes after one instruction that sets the index. That instruction
+  is a `LOADI` of a small integer or a `MOVE` from another register (`[a, b][1]`, `[a, b][i]`). A constant index becomes
+  a move of the item (or nil). A register index becomes `mrbbc_vals_aref`, which makes the array only for an index that
+  is not an Integer (a Range, ...), and then calls `mrbbc_getidx`. Both run before the index's instruction, which may
+  overwrite an item.
+- **A far index.** A `GETIDX` comes after up to 16 instructions that neither read nor write the array's register, for
+  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions may be moves, loads,
+  arithmetic, blockless sends, and `GETIDX` or `ARRAY` on registers above it. The items are copied to a slot of the
+  function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
+
+The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` the program defines is called. In every
+pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
+exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
+array. The run's own `ARRAY` also makes one allocation now (`mrbbc_ary_lit`), not an empty array followed by a push per
+item. That matters in a loop at the top level.
+
+mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
+is nothing to fuse there.
+
+**Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
+values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
+
+- each `RETURN` (or `RETURN_BLK`) comes right after the `ARRAY` that writes its register, and no jump lands on it;
+- the body has no other return, no catch table and no block.
+
+A self call of such a method whose value is only destructured right after gets the values with no array (`mret_site`).
+`s, d = pair(i, 3)` is `SSEND a` followed by `AREF`s of `R[a]` for 0 .. n-1. The registers `R[a]` .. `R[a+n-1]` must be
+temporaries that the code after the `AREF`s writes before it reads them.
+
+The world stays open. The call looks the method up as any call does (`mrbbc_find_ic`). Only the branch for a method number
+whose body is a `multi_ret` body of the same n asks for the values. It calls `mrbbc_mret_ask` and then the body's
+function. The function takes the request and clears it on entry (`mrbbc_mret_take` in `root_frame`), before anything can
+raise or call. The request is the runtime's, not a cell of the module: nfcast-rb's compiled object has its own copies of
+the module's data, and a caller in one tier may call a function in the other. At the
+`ARRAY` before a return, the function then writes items 1 .. n-1 to the caller's registers after `ret`. It leaves item 0
+in the returned register, so the return writes it to `R[a]`. Without the request, the same function makes the array.
+
+When a call finds another method, the redefined one or any other, that method gives an ordinary value. `mrbbc_aref_spread`
+then destructures that value into `R[a]` .. `R[a+n-1]` as the `AREF`s would. After either path, the `AREF`s copy from
+`R[a+k]`. A method defined later with another length or a single value is handled the same way.
+
+Calls through `send`, a call with a receiver, and a value that is kept still get the array. `ary_multi_ret.rb` covers
+these cases:
+
+- returns from several places;
+- other lengths;
+- an exception before the return;
+- a method of a class;
+- redefinitions at run time to a single value and to three values.
+
+On the benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, `s, d = pair(i, 3)`), measured here
+with callgrind, the count falls from 148.6 M to 108.3 M instructions with the literal run's `mrbbc_ary_lit`. The
+`multi_ret` pair then brings it to 97.5 M. Array allocations fall from 150,000 to 100,000. The two arrays that remain are
+the arguments of `dist([i, 1], [2, i])`, which only indexes them (`p[0]`, `q[1]`).
+
+Removing them is the next step across methods: a parameter that the body only reads with a constant `GETIDX`/`GETIDX0`
+and never stores, passes on or returns. The design would be a second entry of such a body (`mrb_mN_v`) that takes those
+parameters as runs of values in the caller's frame. Calls through the same `find_ic` branches would select it, and with
+the same open-world fallback. The body's `GETIDX` of the parameter becomes a move, or `mrbbc_vals_aref` for an index that
+is not constant. It is not done: each such body would be lowered twice.
+
+`ary_literal_noescape.rb` covers inline arrays that grow, shrink and are copied, the fused `min` and `max` on mixed values,
+and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
+indexes. `ary_literal_noescape3.rb` defines `sum`, `first`, `last` and `empty?` on Array, and `size` and `length` on a
+class of its own, so those calls keep the array.
+
+`MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
+is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
+block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
+the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
+
+#### Array indexing inline
+
+The JIT's primitives (the blog's part 11, [mrbbc-miura-survey.md](mrbbc-miura-survey.md)) compile `Array#[]` and its
+kind at the send site. mrbbc now does the same for three of them, ahead of time:
+
+- `GETIDX` and `GETIDX0` (`a[i]`, `a[0]`): `emit_ary_get`.
+- `SETIDX` (`a[i] = v`): `emit_ary_set`.
+- `size` and `length` with no arguments (the zero-argument builtin's `SEND0`): `emit_ary_size`.
+
+Each tests the receiver in the lowered code and runs the operation there, then jumps past the runtime call, which stays
+as the slow path:
+
+- The receiver is an Array. In the word layouts it is an object word (8-aligned and not 0) whose header's kind byte, 4
+  bytes before the object, is `GC_ARY`, as the Floats test `GC_FLT`. In the 16-byte layout its tag byte is `MRBBC_ARY`
+  and the address is at offset 8.
+- The index is an Integer: a small one in the word layouts, a tagged int64 in the 16-byte one.
+- The index is in range. A negative index counts from the end: the sign mask of `i` adds the length, and one unsigned
+  comparison checks `0 <= i < len`.
+- For `[]=`, the frozen bit of the header (bit 1 of the byte after the kind) is clear.
+
+An index out of range, a Float or Bignum index, a Range, any other receiver (a Hash, a String, an object with its own
+`[]`) and a frozen Array go to the runtime as before. So do a read that gives `nil` and a write that grows the Array.
+The element address is `items + i * sizeof(MV)`, an `offset` by a register. The C emitter and the QBE emitter now
+accept such an offset; nfcast-rb already did.
+
+Where it applies:
+
+- The word layout must be as wide as a pointer (layout 8 on a 64-bit host, layout 4 on a 32-bit one).
+- The 16-byte layout needs an LP64 target, where the C `long` of `MAry`'s length is the index's int64.
+- Layout 4 on a 64-bit host keeps the calls.
+
+The runtime's `Array#[]` and `[]=` look up no program method (mruby's `OP_GETIDX` and `OP_SETIDX` do not either). Still,
+a program, gem or native method that defines `[]` or `[]=` turns that inline path off for the whole program.
+`size` and `length` run inline only on the builtin's path: with a program `size`, it is the branch where the lookup found
+none.
+
+`mrbrt.c` checks `GC_ARY`'s number and `MAry`'s field offsets at compile time. `rterr/ary_index_inline_frozen` checks the
+frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums loop (`p[0] - q[0]`) falls from 148.6 M to
+139.3 M instructions (6%). A small perceptron's training loop (`w[j] * row[j]`, `w[j] += ...`) falls from 96.1 M to
+86.3 M (10%); its remaining time is boxing Floats. `ary_index_inline.rb` covers:
+
+- in-range, negative and out-of-range indices, and `[][0]`;
+- a big index;
+- String, Hash and default-Hash receivers;
+- a Range index;
+- `[]=` that grows the Array, and a Hash `[]=`;
+- `size` and `length` of an Array, a String and a Hash;
+- a frozen Array.
+
+`ary_index_shadow.rb` has a class with its own `[]`, `[]=` and `size`.
 
 ### Opcodes
 
@@ -3332,6 +3631,16 @@ arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -st
   -Itests/mrbbc/runtime -c prog.c
 ```
 
+### WebAssembly
+
+The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled
+with emcc. A wasm module has no libuv, so the runtime's host I/O (`MRBBC_LIBUV=1`, the `mrbrt_uv.h` interface: files,
+directories, the environment, the working directory) is `tests/mrbbc/runtime/mrbrt_posix.c` there, the same functions on
+POSIX calls, which Emscripten maps to its in-memory file system; spawning a process returns `-ENOSYS`. Onigmo is built
+with emcc (`MRBBC_ONIGMO_HOST=wasm32-unknown-emscripten tests/mrbbc/runtime/onigmo.sh`). `scripts/setup-mrbbc-wasm.rb`
+builds the wasm explorer's two scripts this way (`docs/notes/pathb-wasm-frontend.md`, "The scripts in the browser"); their
+output is byte for byte CRuby's on the explorer's examples and `tests/pathb-ir`.
+
 ### The data model
 
 The lowering's IR used to be LP64 only: its `(layout ...)` header said `(long 8) (pointer 8)` and the IR's `long` meant
@@ -3385,8 +3694,8 @@ operand. Its choices:
 - `MRBBC_BACKEND=c`: the C backend with the host's `cc` (`-O1`; `MRBBC_C_CFLAGS` replaces it). QBE is not needed.
 - `MRBBC_TARGET=armhf`: lowered with `--pointer=4`, the program, the runtime and Onigmo cross-built for 32-bit Arm Linux in
   Thumb-2 (`-march=armv7-a+fp -mfloat-abi=hard`, static) and run under `qemu-arm`.
-- `MRBBC_TARGET=wio`: the Wio Terminal's Cortex-M4F (below), each program linked into the Wio's memory and run on
-  `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/wio/qemu.sh`).
+- `MRBBC_TARGET=cortex-m4`: the Wio Terminal's Cortex-M4F (below), each program linked into the Wio's memory and run on
+  `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/cortex-m4/qemu.sh`).
 
 Counts (x86-64 host with GCC 13, armhf GCC 13 and qemu-arm 8.2, arm-none-eabi GCC 13.2 with newlib 4.4 and
 qemu-system-arm 8.2; the suite has 504 value programs, 240 runtime errors and 44 refusals):
@@ -3395,7 +3704,7 @@ qemu-system-arm 8.2; the suite has 504 value programs, 240 runtime errors and 44
 | --- | --- |
 | `MRBBC_BACKEND=c`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
 | `MRBBC_TARGET=armhf`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
-| `MRBBC_TARGET=wio`, value 4 and 8 | all pass |
+| `MRBBC_TARGET=cortex-m4`, value 4 and 8 | all pass |
 
 On the Wio, `sin`, `cos`, `atan2`, `hypot` and `pow` are the runtime's own (`mrbrt_crmath.c`, see "libm on the Wio"
 below): with newlib's, `complex_ops` and `complex_palette` printed Floats that differ from CRuby's in the last digit (one
@@ -3406,19 +3715,21 @@ hash and runtime-error programs. The emitted C of all 729 programs also compiles
 ### The Wio Terminal
 
 The Wio Terminal's ATSAMD51P19 is a Cortex-M4F (Thumb-2, single-precision FPU) with 512 KiB of flash and 192 KiB of SRAM,
-no MMU, and newlib. `tests/mrbbc/wio/build.sh [--elf] PROGRAM.rb OUTDIR` builds a program for it with
+no MMU, and newlib. rpg-maker-clone's `app/wio/mrbbc/build.sh [--elf] PROGRAM.rb OUTDIR` builds a program for it with
 `-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -Os -ffunction-sections -fdata-sections`, in the 4-byte layout
 by default (`MRBBC_VALUE`; a 32-bit word is half the frames of the 8-byte one): OUTDIR gets `NAME.c`, `NAME.o`, `mrbrt.o`
 and `libonigmo.a`. With `--elf` it also links `NAME.elf` for qemu: `startup.c` (vector table, reset handler, FPU on,
-newlib's semihosting streams, the runtime's `driver.c` as main) and `wio.ld`, which holds the image to 512 KiB of flash at 0
-and 192 KiB of SRAM at 0x20000000, with the main stack (24 KiB, `MRBBC_WIO_STACK`) at its top and the heap below it.
+newlib's semihosting streams, the runtime's `driver.c` as main) and the linker script, which holds the image to 512 KiB of
+flash at 0 and 192 KiB of SRAM at 0x20000000, with the main stack (24 KiB) at its top and the heap below it. This
+repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4.ld` (`MRBBC_M4_STACK`), which
+`MRBBC_TARGET=cortex-m4` links.
 
 - Regexp: Onigmo cross-builds for `arm-none-eabi` (`onigmo.sh` with `MRBBC_ONIGMO_HOST=arm-none-eabi` and newlib's
   `nosys.specs` for configure's link tests), so nothing is stubbed. Its Unicode property and age tables take about
   270 KiB of flash in a program that uses Regexp, so the Wio build turns them off (`MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1`: `USE_UNICODE_PROPERTIES` and
   `USE_UNICODE_AGE_PROPERTIES` undefined in the unpacked `regenc.h`); `\p{...}` past the POSIX classes is then a syntax
   error, the rest of the Ruby syntax (classes, `\w`, `[[:alpha:]]`, case folding) is unchanged.
-  `MRBBC_WIO_UNICODE_PROPERTIES=1` keeps them for a part with more flash.
+  `build.sh`'s `MRBBC_WIO_UNICODE_PROPERTIES=1` keeps them for a part with more flash.
 - The heap: newlib's `_sbrk` (librdimon's, and the usual Arduino ones) refuses to grow the heap past the current stack
   pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
   `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
@@ -3511,152 +3822,10 @@ runtime has no at_exit handlers), so there is nothing else to run. Under `mrbbc_
 suite) nothing changed: `exit` flushes stdout and calls `exit()` at once, without the `ensure` clauses, and `exit!` flushes
 stdout and calls `_Exit()`.
 
-The Arduino API is a native binding, `tests/mrbbc/wio/mrbbc_arduino.c` (`mrbbc_arduino.h`): `pinMode`, `digitalWrite`,
-`digitalRead`, `analogRead`, `analogWrite`, `delay`, `millis` and `micros` are native methods (`mrbrt.h`,
-`MRBBC_NATIVE_ID_BASE`, as `tests/mrbbc/runtime/mruby_compat` registers a gem's) that call the Arduino core's C functions
-of those names. The Ruby side has two spellings, the same methods:
-
-- the Arduino C API's own names, without a receiver, as GR-CITRUS's mruby firmware has them: `pinMode(LED_BUILTIN, OUTPUT)`
-  (private methods of Object, so they also work inside any method);
-- module functions and constants of the module `Arduino`, as mruby-arduino has them:
-  `Arduino.digitalWrite(Arduino::LED_BUILTIN, Arduino::HIGH)`.
-
-`HIGH`, `LOW`, `INPUT`, `OUTPUT`, `INPUT_PULLUP` and `LED_BUILTIN` are constants at the top level and in `Arduino`, with the
-Seeed SAMD core's values (1, 0, 0, 1, 2, and 13 for the Wio's blue LED; `-DMRBBC_ARDUINO_LED_BUILTIN=n` and the like for
-another board). Each argument is an Integer (`TypeError`, "wrong argument type String (expected Integer)", otherwise; a
-wrong count is the runtime's `ArgumentError`); `digitalRead`, `analogRead`, `millis` and `micros` return an Integer, the
-others nil.
-
-`Serial` (also `Arduino::Serial`) is a module whose module functions are Arduino's `Serial` methods:
-
-- `Serial.begin(baud)` (nil);
-- `Serial.print(x)` and `Serial.println(x)`: `x.to_s`, the text Ruby's `print` gives (`nil` is empty, a Symbol its name,
-  `true`, `false`, an Integer, a Float as mruby writes it, `1.0e+20`; any other object its `to_s`), and `println` ends it
-  with `"\r\n"`, as Arduino's does (`Serial.println` alone writes only `"\r\n"`). Arduino's second argument (the base, or
-  a Float's digits) is not taken;
-- `Serial.write(x)`: an Integer is one byte (its low 8 bits, as `write(uint8_t)`), a String its bytes; anything else is a
-  `TypeError`;
-- `print`, `println` and `write` return the number of bytes written (an Integer);
-- `Serial.available` (an Integer), `Serial.read` (the next byte, or -1 when none is waiting, as Arduino's) and
-  `Serial.flush` (nil).
-
-The C side calls five shims with C linkage, which `mrbbc_arduino.h` declares and the sketch defines with the core's
-`Serial` (C++), as in the sketch below:
-
-```c
-void mrbbc_arduino_serial_begin(long baud);
-size_t mrbbc_arduino_serial_write(const char *data, size_t size);  /* the bytes taken */
-int mrbbc_arduino_serial_available(void);
-int mrbbc_arduino_serial_read(void);                               /* a byte, or -1 */
-void mrbbc_arduino_serial_flush(void);
-```
-
-`mrbbc_arduino.c` has weak definitions of them that do nothing (write takes nothing, available is 0, read is -1), so a
-sketch without them still links, and its Serial is silent. `build.sh --arduino` lowers the program with the fifteen names
-(the eight functions, and `begin`, `print`, `println`, `write`, `available`, `read` and `flush`) as native methods
-(`mrbbc_lower --native-method=NAME`) and adds `mrbbc_arduino.o` to OUTDIR. A native `print` or `puts` is reached with a
-receiver only: a call without one stays `Kernel#print` or `puts`, so `print "x"` still writes to stdout.
-`mrbbc_arduino_init()` defines the binding; it allocates, so it runs in the entry under the collector, before
-`mrb_irep_0`. It installs the runtime's one native method hook, so it does not combine with another native gem in the same
-program. Without `--arduino` nothing changes: the hosted
-builds and the lower suite do not see the binding.
-
-Output: `puts`, `print` and `p` write with `printf`/`fwrite` to newlib's stdout (and an error's report, with `mrbbc_run`,
-to stderr), so route those to the USB serial port with the core's `_write`, or write with `Serial` from Ruby:
-
-```ruby
-# blink.rb
-pinMode(LED_BUILTIN, OUTPUT)
-loop do
-  digitalWrite(LED_BUILTIN, HIGH)
-  delay(500)
-  digitalWrite(LED_BUILTIN, LOW)
-  delay(500)
-  Serial.println("up #{millis / 1000} s, A0 = #{analogRead(0)}")
-  exit 3 if Serial.read == 113  # "q" typed on the port: end this run with status 3
-end
-```
-
-```cpp
-// sketch.ino (Seeed SAMD core, board "Seeeduino Wio Terminal"); tests/mrbbc/wio/build.sh --arduino blink.rb out
-#include <Arduino.h>
-#include "mrbbc_arduino.h"    // tests/mrbbc/wio/mrbbc_arduino.h and tests/mrbbc/runtime/mrbrt.h; extern "C" under C++
-
-extern "C" void mrb_irep_0(MV *ret);
-
-// newlib's stdout and stderr: to the serial port (drop this if the core already routes _write)
-extern "C" int _write(int fd, const char *buf, int len) {
-  if (fd != 1 && fd != 2) return -1;
-  Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
-  return len;
-}
-
-// Ruby's Serial (mrbbc_arduino.h declares these extern "C")
-void mrbbc_arduino_serial_begin(long baud) { Serial.begin(baud); }
-size_t mrbbc_arduino_serial_write(const char *data, size_t size) {
-  return Serial.write(reinterpret_cast<const uint8_t *>(data), size);
-}
-int mrbbc_arduino_serial_available(void) { return Serial.available(); }
-int mrbbc_arduino_serial_read(void) { return Serial.read(); }
-void mrbbc_arduino_serial_flush(void) { Serial.flush(); }
-
-static void program(MV *ret) {
-  mrbbc_arduino_init();       // under the collector, before the program
-  mrb_irep_0(ret);
-}
-
-void setup() {
-  Serial.begin(115200);
-  while (!Serial) {}
-  setvbuf(stdout, nullptr, _IONBF, 0);  // each puts reaches the port at once
-}
-
-void loop() {
-  MV ret = {};                // nil
-  MrbbcCallError error;
-  switch (mrbbc_run_status(program, &ret, &error)) {
-    case MRBBC_RUN_OK:        // the program ended: print its value, as p does
-      mrbbc_print(&ret);
-      break;
-    case MRBBC_RUN_EXIT:      // exit or exit!: the board goes on
-      Serial.print("exit ");
-      Serial.println(mrbbc_run_exit_status());
-      break;
-    default:                  // MRBBC_RUN_ERROR: an uncaught error
-      Serial.print("uncaught ");
-      Serial.print(error.kind);
-      Serial.print(": ");
-      Serial.println(error.message);
-      break;
-  }
-  delay(1000);                // then run it again; or halt: while (true) {}
-}
-```
-
-Link `NAME.o`, `mrbbc_arduino.o`, `mrbrt.o`, `libonigmo.a` and `-lm` with the sketch. With the Arduino IDE, put them in a
-library folder (`libraries/mrbbc/src/cortex-m4/fpv4-sp-d16-hard/libmrbbc.a` made with
-`arm-none-eabi-ar rcs libmrbbc.a NAME.o mrbbc_arduino.o mrbrt.o`, plus `libonigmo.a`, `mrbrt.h` and `mrbbc_arduino.h` in
-`src/`, and `library.properties` with `precompiled=true` and `ldflags=-lmrbbc -lonigmo`); with PlatformIO
-(`platform = atmelsam`, `board = seeed_wio_terminal`), add the objects through `build_flags` (`-Lpath -lmrbbc -lonigmo`)
-or copy `NAME.c`, `mrbrt.c` and `mrbbc_arduino.c` into `src/` with `-DMRBBC_VALUE=4` and Onigmo's include directory. The
-`MRBBC_VALUE` of every object must be the same. The LCD and the other Wio peripherals have no binding yet; one is another
-native method in the same way.
-
-`tests/mrbbc/wio/arduino_test.sh` (CI's "lowering through C on 32-bit Arm (qemu)" leg, value 4 and 8) tests both on qemu:
-`build.sh --arduino --elf` links `arduino_stubs.c` in place of the core and the sketch. Its stubs print each call
-(`[digitalWrite(13, 1)]`) and keep a pretend board (a pin reads what was written to it, `INPUT_PULLUP` reads HIGH, A0 reads
-412, the clock moves only with `delay`), and its main calls `loop()` three times, each running
-`tests/mrbbc/wio/arduino/blink.rb` with `mrbbc_run_status`. The program blinks, reads a pin and A0, writes A0 / 4 with
-`Arduino.analogWrite`, rescues the `TypeError` of a String argument, and leaves the first run with a program class's error
-(`LevelError`) and the third with an `ArgumentError` of `Arduino.delay` without its argument; the second returns
-`[Arduino::LED_BUILTIN, Arduino.digitalRead(LED_BUILTIN), Arduino.millis]`. The same main runs
-`tests/mrbbc/wio/arduino/serial.rb`: its serial shims print each write as a C string (`[Serial "3.25\r\n"]`) and feed the
-scripted input `"hi\n"` to `read`. The program prints each kind of value with `Serial.print` and `println`, writes bytes and
-a String, reads the input (then -1), and rescues the `TypeError` of `Serial.write(1.5)`; its first run leaves with
-`exit!(5)` from a method (its `ensure` does not run), its second with `exit 3` from a method called in a `times` block (the
-`ensure` clauses on the way out run, and its `rescue Exception` does not take it), and its third returns: the main prints
-`loop 1 exited with status 5 (SystemExit: exit)` and goes on. Each output must be its `arduino/NAME.expected`, with exit
-status 0 and nothing on stderr.
+The Arduino API for such a program (`pinMode`, `digitalWrite`, ..., `Serial`, as native methods through
+`mrbbc_lower --native-method=NAME` and `MRBBC_NATIVE_ID_BASE`), a sketch that runs it with `mrbbc_run_status`, and the
+test that runs both on qemu are rpg-maker-clone's: `app/wio/mrbbc/` (`mrbbc_arduino.c`, `build.sh --arduino`,
+`arduino_test.sh`) and its `docs/mrbbc.md`, "Arduino sketches on the Wio".
 
 Limits: the C backend handles the IR the mrbbc lowering writes, not the general Path B IR (the C++ front end's IR still
 goes through QBE or wasm). On the Wio, Regexp has no Unicode properties by default, Float formatting and the transcendental

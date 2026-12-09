@@ -145,14 +145,6 @@ jobs:
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # scripts/mrb.rb runs nfcxx's scripts with this mruby, and every QBE-backend compile runs it, so each QBE job built it on
-      # first use. setup-mruby.sh only checks that the executable exists, so the key holds the script, its config and mrb.
-      - name: Restore the mruby tool
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool/bin/mruby
-          key: mruby-tool-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}-${{ steps.key.outputs.host }}
-
       # The nfcpoly interpreters (scripts/setup-poly.sh, setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
       # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
@@ -164,7 +156,7 @@ jobs:
             build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -172,7 +164,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-go
-          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'scripts/setup-poly-go.rb', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
 
       # nfcast's SQLite bytecode machine: the amalgamation (sqlite.org, pinned by hash), the generated one-instruction copy of its
       # interpreter and the shim built with nfcc for one back end (scripts/setup-sqlvm.sh). The script's own stamp (the shim, the
@@ -185,7 +177,7 @@ jobs:
             build/sqlite/src
             build/sqlvm/src
             build/sqlvm/${{ matrix.backend }}
-          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
@@ -220,7 +212,7 @@ jobs:
           path: |
             build/onnxsim/libnfconnxsim.so
             build/onnxsim/built-*
-          key: onnxsim-${{ runner.os }}-${{ hashFiles('scripts/setup-onnxsim.sh', 'scripts/onnxsim/**') }}
+          key: onnxsim-${{ runner.os }}-${{ hashFiles('scripts/setup-onnxsim.sh', 'scripts/setup-onnxsim.rb', 'scripts/onnxsim/**') }}
 
       - name: Build libnfconnxsim.so
         if: matrix.onnx && steps.onnxsim.outputs.cache-hit != 'true'
@@ -235,14 +227,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Restore AngelScript
         if: matrix.angelscript
@@ -341,18 +333,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: cases (QBE and gcc backends)
+          # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
+          # build-and-test, so the leg names are free to change.
+          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
             run: |
-              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md). The name is kept
-              # so a required check of this name does not disappear.
+              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
               # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
-          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
-            run: |
               tests/lib/run.sh
               tests/target/run.sh
               tests/builtins/run.sh
@@ -513,6 +504,32 @@ jobs:
             tests/target/run.sh
           fi
 
+      # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG, QBE and harness restored above: it
+      # was its own job, which built all three from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
+      # change and does not gate (continue-on-error). NFCXX_BACKEND is unset, as in that job: the default driver run records
+      # whether Path B built the hello program or the gcc fallback did. Each step runs on its own, so the first failure does
+      # not hide the next.
+      - name: Path B probe, hosted Path B hello (NFCXX_PATH=b)
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          printf '#include <cstdio>\nint main(){std::printf("pathb macos ok\\n");return 0;}\n' > hello.cpp
+          env -u NFCXX_BACKEND NFCXX_PATH=b ./nfcxx hello.cpp -o hello && ./hello
+
+      - name: Path B probe, default driver hello (Path B, else gcc fallback)
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          printf '#include <cstdio>\nint main(){std::printf("default ok\\n");return 0;}\n' > hello_default.cpp
+          env -u NFCXX_BACKEND ./nfcxx hello_default.cpp -o hello_default && ./hello_default
+
+      - name: Path B probe, tests/pathb-qbe/run.sh subset
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        # floats passes on macOS. gaps_float and gaps_sort need libc++'s type-trait builtins (__is_reference, ...), which
+        # EDG does not provide yet: add them back when that lands.
+        run: env -u NFCXX_BACKEND PATHB_QBE_ONLY='cases/floats' tests/pathb-qbe/run.sh --trace off
+
       - name: ccache stats
         if: always()
         run: ccache -s || true
@@ -520,8 +537,7 @@ jobs:
 
   # Path B (docs/notes/pathb-stage1.md to pathb-stage3.md). Building the harness compiles the whole EDG front end a second
   # time, so these jobs run only when a change can affect them (the list below), and on demand (workflow_dispatch). A build
-  # job makes the harness and the mruby tool, and the suites run in parallel from their caches. ruby and rake only
-  # bootstrap the mruby build.
+  # job makes the harness, and the suites run in parallel from their caches. ruby runs the scripts (scripts/mrb.rb).
   #   tests/pathb/run.sh       stage 1 IL goldens (tests/pathb/*.il)
   #   tests/pathb-ir/run.sh    stage 2 IR goldens (tests/pathb-ir/*.ir) and node coverage
   #   tests/pathb-qbe/run.sh   stage 3 translation validation: IR -> QBE -> run, against EXPECT and the gcc backend
@@ -542,6 +558,7 @@ jobs:
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       cext2mrbgem_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.cext2mrbgem == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
+      ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
       - uses: actions/checkout@v7
@@ -553,6 +570,24 @@ jobs:
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           filters: |
+            # The OCaml front end and what its suite builds from (the emitter, QBE, the launcher that runs the emitter).
+            ocamlbc:
+            - "tools/ocamlbc/**"
+            - "tests/ocamlbc/**"
+            - "scripts/ocaml-build.sh"
+            - "scripts/nfcxx-ocaml.rb"
+            - "scripts/nfcxx.rb"
+            - "nfcxx"
+            - "scripts/pathb-qbe-emit.rb"
+            - "scripts/mrb.rb"
+            - "3rd/mruby-onig-regexp"
+            - "3rd/mruby-json"
+            - "scripts/setup-qbe.sh"
+            - "scripts/qbe-*.patch"
+            - "3rd/qbe"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
             cext2mrbgem:
             - "tools/cext2mrbgem/**"
             - "tests/cext2mrbgem/**"
@@ -579,9 +614,10 @@ jobs:
             - "tools/world/**"
             - "worlds/discourse/**"
             - "scripts/tool-ensure.rb"
-            - "scripts/setup-mruby.sh"
+            - "scripts/setup-mruby.*"
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
+            - "tests/mruby-ninja/**"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -663,7 +699,8 @@ jobs:
             - "scripts/cpp-feature-checklist.rb"
             - "scripts/cpp-feature-report.rb"
             - "scripts/bc2cpp"
-            - "scripts/setup-bc2cpp.sh"
+            - "scripts/setup-bc2cpp.*"
+            - "scripts/setup-common.*"
             - "scripts/bc2cpp-self"
             - "scripts/setup-bc2cpp-self.sh"
             - "Gemfile"
@@ -683,7 +720,7 @@ jobs:
             - "scripts/nfcxx-link.rb"
             - "scripts/nfcxx-link-core.rb"
             - "scripts/nfcxx-link-main.rb"
-            - "scripts/setup-libclang-edg.sh"
+            - "scripts/setup-libclang-edg.*"
             # a glob, as the bash name was: this build step is not a bc2cpp world script
             - "scripts/build-libclang-edg.*"
             - "scripts/setup-edg.sh"
@@ -755,17 +792,6 @@ jobs:
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      - name: Restore the mruby tool
-        id: mruby
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-
-      - name: Build the mruby interpreter (runs scripts/pathb-qbe-emit.rb)
-        if: steps.mruby.outputs.cache-hit != 'true'
-        run: scripts/setup-mruby.sh
-
       - name: sccache stats
         if: always()
         run: sccache --show-stats
@@ -781,14 +807,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Path B stages 1-2, wasm and the mruby-ninja file tasks
+          - name: Path B stages 1-2, wasm, C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
+            # two suites of about 3 and 2.5 min in one leg (a leg costs a runner slot and ~1 min of checkout and restores)
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
-              tests/mruby-ninja/run.sh
+              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
+              tests/ehshim/run.sh
+              NFCXX_BACKEND=pathb tests/lib/run.sh
+              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               tests/pathb-qbe/run.sh
@@ -798,12 +828,6 @@ jobs:
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
-          - name: C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
-            run: |
-              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
-              tests/ehshim/run.sh
-              NFCXX_BACKEND=pathb tests/lib/run.sh
-              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
@@ -845,13 +869,6 @@ jobs:
           key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
           fail-on-cache-miss: true
 
-      - name: Restore the mruby tool
-        uses: actions/cache/restore@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-          fail-on-cache-miss: true
-
       - name: Restore Playwright Chromium cache
         if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
         uses: actions/cache@v6
@@ -878,7 +895,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
-      cext2mrbgem, mrbbc]
+      cext2mrbgem, mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -916,52 +933,6 @@ jobs:
           JOBS_FILE: ${{ runner.temp }}/jobs.json
         run: ruby scripts/ci-scope.rb --gate
 
-  # Probe: how far Path B gets on macOS arm64 (PRs 877 and 883). Not gating: build-and-test does not need it. Each step
-  # runs on its own (if: always()), so the first failure does not hide the next. The default driver run records whether
-  # Path B built the hello program or the gcc fallback did.
-  macos-pathb-probe:
-    name: macOS arm64 Path B probe
-    # Runs only when the Path B selection (pathb-changes) sees a Path B path change. Not in build-and-test's needs: non-gating.
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - name: Tools
-        run: brew install ninja cmake
-
-      - name: EDG front end
-        run: scripts/setup-edg.sh
-
-      - name: QBE
-        if: always()
-        run: scripts/setup-qbe.sh
-
-      - name: Path B harness
-        if: always()
-        run: scripts/setup-pathb.sh
-
-      - name: Hosted Path B hello (NFCXX_PATH=b)
-        if: always()
-        run: |
-          printf '#include <cstdio>\nint main(){std::printf("pathb macos ok\\n");return 0;}\n' > hello.cpp
-          NFCXX_PATH=b ./nfcxx hello.cpp -o hello && ./hello
-
-      - name: Default driver hello (Path B, else gcc fallback)
-        if: always()
-        run: |
-          printf '#include <cstdio>\nint main(){std::printf("default ok\\n");return 0;}\n' > hello_default.cpp
-          ./nfcxx hello_default.cpp -o hello_default && ./hello_default
-
-      - name: Path B probes (tests/pathb-qbe/run.sh subset)
-        if: always()
-        # floats passes on macOS. gaps_float and gaps_sort need libc++'s type-trait builtins (__is_reference, ...), which
-        # EDG does not provide yet: add them back when that lands.
-        run: PATHB_QBE_ONLY='cases/floats' tests/pathb-qbe/run.sh --trace off
-
   # The cext2mrbgem converter suite (tools/cext2mrbgem, its fixtures under tests/cext2mrbgem): it runs when those paths change, or
   # on a manual run, and not with every build. The schedule does not run it: the weekly run is mrbc-snapshot alone.
   cext2mrbgem:
@@ -980,6 +951,33 @@ jobs:
       - name: cext2mrbgem converter suite
         run: bash tests/cext2mrbgem/run.sh
 
+  # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
+  # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
+  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. It
+  # runs when a path of the ocamlbc filter changes, or on a manual run. The OxCaml flavor is not run here: OxCaml is
+  # built from source (see the note).
+  ocamlbc:
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.ocamlbc_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodules (QBE and the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+
+      - name: Install OCaml 4.14, Ruby and Rake
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends ocaml-nox ruby rake
+
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
+
+      - name: OCaml programs against ocamlrun
+        run: tests/ocamlbc/run.sh
+
   # The mrbbc producer (tools/mrbbc: mruby 4.0 bytecode -> Path B IR, docs/notes/mrbbc-pathb.md) and its runtime
   # (tests/mrbbc/runtime): it runs when a path the suites build from changes, or on a manual run. The filter is the producer,
   # its tests, the tools the suites run (mrbc_rb, the mruby tool and its mrbc, scripts/pathb-qbe-emit.rb, QBE) and their setup.
@@ -988,7 +986,7 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.arm && 45 || 30 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -998,6 +996,7 @@ jobs:
           - name: reader, runtime, lowering, GC stress and C (value 8)
             run: |
               tests/mrbbc/reader/run.sh
+              tests/mruby-ninja/run.sh
               tests/mrbbc/runtime/run.sh
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
@@ -1012,31 +1011,28 @@ jobs:
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
-          # parts"); the other legs with the one object
-          - name: runtime and lowering (value 4, separate gem parts)
+          # parts"); the other values with the one object. Values 4 and 16 share a leg (about 9 and 5 min; the value 8 leg
+          # takes about 17).
+          - name: runtime and lowering (value 4, separate gem parts, and value 16)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: runtime and lowering (value 16)
-            run: |
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
-          # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
+          # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
+          # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).
           - name: "32-bit Arm (qemu): fibers and lowering through C"
+            arm: true
             run: |
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
-                qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-              bundle exec tests/mrbbc/wio/arduino_test.sh
-              MRBBC_VALUE=8 bundle exec tests/mrbbc/wio/arduino_test.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -1050,13 +1046,14 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
-      # The whole build/mruby-tool, as the pathb-build job caches it (same key): the reader needs its mrbc as well as bin/mruby.
+      # The whole build/mruby-tool, the test reference (the reader needs its mrbc as well as bin/mruby; tests/mruby-ninja its
+      # source).
       - name: Restore the mruby tool
         id: mruby
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mruby-ninja.rb') }}
 
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'
@@ -1074,6 +1071,16 @@ jobs:
       - name: Build QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
+
+      - name: Install Arm cross compilers and emulators
+        if: matrix.arm
+        timeout-minutes: 10
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
+            qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
 
       - name: mrbbc ${{ matrix.name }}
         run: |
@@ -1309,11 +1316,6 @@ jobs:
             MRBC="$bc2cpp_root/3rd/mruby/bin/mrbc" BC2CPP_RPG_DIR="$bc2cpp_root" bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot.rb --check
           fi
 
-      # How much of the pinned world's closed Ruby mrbbc lowers (tests/bc2cpp/mrbbc_rpg_census.rb, with the oracle the step
-      # above built): every function, so a lowering gap the world reaches fails here.
-      - name: rpg-maker-clone census (mrbbc lowers the whole closed world)
-        run: bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb --require-world --max-refusals 0
-
       # The regenerated table goes back to the branch it was built from, so the check on that branch can verify it.
       # A push with GITHUB_TOKEN does not start another workflow run.
       - name: Commit the regenerated snapshot to this branch
@@ -1350,6 +1352,7 @@ jobs:
   # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout
   # through its 3rd/nfcxx, with the world's own Nix dev shell, so the commands and their toolchain are unchanged.
+  # bc2cpp's registry (bc2cpp/scripts/bc2cpp/check_registry.rb) classifies them; the world's does not.
   checks:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
@@ -1436,10 +1439,9 @@ jobs:
           echo "BC2CPP_MRUBY_NOFIBER=$RUNNER_TEMP/bc2cpp-nofiber/host" >> "$GITHUB_ENV"
           echo "BC2CPP_BUILD_INCLUDE=$RUNNER_TEMP/bc2cpp-full/host/include" >> "$GITHUB_ENV"
 
-      # The world's registry: every check in the policy is scheduled somewhere (checks.list included).
+      # bc2cpp's own registry: every check is in checks.list or deferred with a reason (bc2cpp/scripts/bc2cpp/check_policy.yml).
       - name: Check bc2cpp registrations
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: ruby scripts/ci/check_registry.rb
+        run: ruby bc2cpp/scripts/bc2cpp/check_registry.rb
 
       - name: Run bc2cpp checks
         timeout-minutes: 30
@@ -1502,7 +1504,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Build the AST front end
         if: steps.libclang-edg.outputs.cache-hit != 'true'

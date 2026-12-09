@@ -85,14 +85,14 @@ module NfcxxMrbbc
     # slower on the largest inputs)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
                status: false, script: "pathb-ir-opt.rb"),
-    # scripts/pathb-qbe-emit.rb, the mruby emitter of scripts/pathb-cc.rb (--emitter=mruby), which otherwise runs it under the
-    # mruby interpreter (scripts/mrb.rb): the executable is faster at every size (docs/notes/mrbbc-pathb-speed.md)
+    # scripts/pathb-qbe-emit.rb, the Ruby emitter of scripts/pathb-cc.rb (--emitter=mruby), which otherwise runs it under CRuby
+    # (scripts/mrb.rb): the executable is faster at every size (docs/notes/mrbbc-pathb-speed.md)
     Helper.new(name: "pathb-qbe-emit", var: "NFCXX_PATHB_QBE_EMIT_BACKEND", build: %w[scripts/pathb-qbe-emit.rb], stale: [],
                status: false, script: "pathb-qbe-emit.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
-  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of the mruby interpreter
+  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of CRuby
   # when the script it is given is this checkout's own file and the build is fresh (NFCXX_MRB_BACKEND, below). Built on
   # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all; each is on
   # tests/bc2cpp/worlds-mrbbc.list (its build matches CRuby) and tests/mrb-mrbbc checks it through mrb.rb. pathb-qbe-emit.rb
@@ -220,15 +220,15 @@ module NfcxxMrbbc
     end
   end
 
-  # scripts/mrb.rb's choice for SCRIPT (the path it was given): the native build to run in place of the interpreter, or nil to
-  # interpret. NFCXX_MRB_BACKEND: auto (the default; the build when SCRIPT is this checkout's own copy of a script that has
-  # one, and that build is fresh for the script's own NFCXX_<NAME>_BACKEND, where ruby means the interpreter here), mruby
-  # (always interpret) or mrbbc (the build, and Unavailable when there is none or it is not fresh).
+  # scripts/mrb.rb's choice for SCRIPT (the path it was given): the native build to run in place of CRuby, or nil to run it
+  # under CRuby. NFCXX_MRB_BACKEND: auto (the default; the build when SCRIPT is this checkout's own copy of a script that has
+  # one, and that build is fresh for the script's own NFCXX_<NAME>_BACKEND, where ruby means CRuby here too), ruby (always
+  # CRuby) or mrbbc (the build, and Unavailable when there is none or it is not fresh).
   def mrb_exe(script, env = ENV)
     mode = env["NFCXX_MRB_BACKEND"].to_s
     mode = "auto" if mode.empty?
-    raise Unavailable, "mrb: NFCXX_MRB_BACKEND must be auto, mruby or mrbbc" unless %w[auto mruby mrbbc].include?(mode)
-    return nil if mode == "mruby"
+    raise Unavailable, "mrb: NFCXX_MRB_BACKEND must be auto, ruby or mrbbc" unless %w[auto ruby mrbbc].include?(mode)
+    return nil if mode == "ruby"
 
     base = File.basename(script.to_s)
     helper = BUILDS.each_value.find { |h| h.script == base }

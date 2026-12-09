@@ -36,7 +36,8 @@ KEYS = {
 }
 
 
-def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, qdir, fuse_terms, kt_cache=False, split_attn=False, past_k_len=0):
+def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, qdir, fuse_terms, kt_cache=False, split_attn=False, past_k_len=0,
+               block_mask=False):
     nh, nkv, hd, inter = m.nh, m.nkv, m.hd, m.I
     g = nh // nkv
     p = f"model.layers.layers.{i}."
@@ -97,10 +98,15 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
         # multiple of 32 (C = 256): concatenating 248 cached and 8 new keys split a vector and became lane-by-lane code
         kt_n = b.node("Transpose", [k], perm=[0, 2, 1])  # [nkv, hd, rows]
         # The block's own keys take a constant causal mask: the host's is causal for the real rows, and padding rows'
-        # outputs are dropped
+        # outputs are dropped. With block_mask (--batch), the host's columns instead: rows of several sequences share a pass,
+        # and a row sees only its own sequence's rows
         mask_c = b.node("Slice", [mask, b.const(f"l{i}_m0", np.array([0], np.int64)),
                                   b.const(f"l{i}_mc", np.array([past_k_len], np.int64)), c["axl"]])
-        mask_n = b.const(f"l{i}_causal", np.where(np.tri(rows, dtype=bool), 0.0, -1e9).astype(np.float32))
+        if block_mask:
+            mask_n = b.node("Slice", [mask, b.const(f"l{i}_mc0", np.array([past_k_len], np.int64)),
+                                      b.const(f"l{i}_mc1", np.array([past_k_len + rows], np.int64)), c["axl"]])
+        else:
+            mask_n = b.const(f"l{i}_causal", np.where(np.tri(rows, dtype=bool), 0.0, -1e9).astype(np.float32))
         s_c = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, b.node("Unsqueeze", [past_k, c["ax1"]])]), c["scale"]]), mask_c])
         # the block's own keys (8): products on the vector unit, not the HMX. As MatMuls with N = 8, the kernels consuming
         # their output read it wrongly on the device (the scores' max over rows 1-4 saw only key 0), though the MatMul's
@@ -138,7 +144,8 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     return b.node("Add", [h1, mo]), k, v
 
 
-def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False):
+def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False,
+                block_mask=False):
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)
@@ -166,7 +173,7 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         for n, s in ((pk, kshape), (pv, [nkv, cache_len, hd])):
             inputs.append(h.make_tensor_value_info(n, T.FLOAT, s))
         hidden, k, v = layer_body(b, m, c, i, hidden, rope_cs, pk, pv, "attn_mask", rows, terms, qdir, fuse_terms, kt_cache, split_attn,
-                                  cache_len)
+                                  cache_len, block_mask)
         for past, new, s, t in ((pk, k, kshape, kt_cache), (pv, v, [nkv, cache_len, hd], False)):
             kept = b.node("Mul", [past, keep_t if t else keep_m])
             written = b.node("MatMul", [new, wsel_t] if t else ["wsel", new])
@@ -220,6 +227,8 @@ def main() -> int:
     ap.add_argument("--fuse-terms", action="store_true")
     ap.add_argument("--concat-attn", action="store_true",
                     help="attend over Concat(cache, block) with the K cache as [nkv, C, hd] (the earlier form)")
+    ap.add_argument("--batch", action="store_true",
+                    help="the block's own keys take the host's mask columns (run_q8b.py --batch: rows of several sequences)")
     ap.add_argument("--head", type=int, default=0, help="int4 terms of an LM head + ArgMax appended to the last program")
     a = ap.parse_args()
     m = R.Plamo3Reference.from_checkpoint(a.checkpoint)
@@ -229,7 +238,7 @@ def main() -> int:
         end = min(start + a.chunk - 1, hi)
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
-                    a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn)
+                    a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch)
         print("chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True)
         m._cache.clear()
     return 0

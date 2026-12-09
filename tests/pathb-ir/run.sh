@@ -114,6 +114,23 @@ for f in tests/pathb-ir/borrow/*.cpp; do
     echo "ok   $f (without the fact forms: the default output)"
   else echo "FAIL $f: the flag changes more than the fact forms"; fail=1; fi
 done
+# Signed arithmetic marked as not overflowing (pathb-dump --nsw, the CUDA device pass's IR; docs/notes/pathb-stage2.md 4e):
+# tests/pathb-ir/nsw/*.cpp are printed with --nsw and compared with the golden of the same name, whose comments say which
+# operations are marked. The flag only renames wadd, wsub, wmul to nadd, nsub, nmul, so with the names put back the output
+# must equal the default output.
+for f in tests/pathb-ir/nsw/*.cpp; do
+  n=$(basename "$f" .cpp)
+  if ! scripts/pathb-dump.rb --ir --nsw "$f" > "$tmp/nsw_$n.ir" 2> "$tmp/nsw_$n.err"; then
+    echo "FAIL (front end) $f"; head -5 "$tmp/nsw_$n.err"; fail=1; continue
+  fi
+  if [ $update = 1 ]; then ir_norm "$tmp/nsw_$n.ir" > "tests/pathb-ir/nsw/$n.ir"; echo "wrote tests/pathb-ir/nsw/$n.ir"; continue; fi
+  if diff -u <(ir_norm "tests/pathb-ir/nsw/$n.ir") <(ir_norm "$tmp/nsw_$n.ir") > "$tmp/nsw_$n.diff"; then echo "ok   $f (--nsw)"
+  else golden_diff "$f (--nsw)" "$tmp/nsw_$n.diff"; fi
+  scripts/pathb-dump.rb --ir "$f" > "$tmp/nsw_default_$n.ir" 2>/dev/null
+  if sed -E 's/\(n(add|sub|mul) /(w\1 /g' "$tmp/nsw_$n.ir" | cmp -s - "$tmp/nsw_default_$n.ir" && ! grep -qE '\(n(add|sub|mul) ' "$tmp/nsw_default_$n.ir"; then
+    echo "ok   $f (the marks renamed back: the default output)"
+  else echo "FAIL $f: --nsw changes more than the names of the marked operations"; fail=1; fi
+done
 # A failed write of the IR (a buffer that cannot grow under a memory cap, a full disk) is an error: the IR would be cut
 # short, and an exit status of 0 with a short IR only fails later, in its reader (llama.cpp's ggml-cuda.cu at 8 GB).
 if [ $update = 0 ] && [ -w /dev/full ]; then

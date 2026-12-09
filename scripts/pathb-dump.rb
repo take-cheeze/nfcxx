@@ -52,6 +52,9 @@ while i < args.size
   when "--borrow" then ENV["NFCXX_PATHB_BORROW"] = "1"
   when /\A--sanitize=/ then ENV["NFCXX_IR_SANITIZE"] = arg.delete_prefix("--sanitize=")
   when /\A--overflow=/ then ENV["NFCXX_IR_OVERFLOW"] = arg.delete_prefix("--overflow=")
+  # --nsw: signed + - * that C++ leaves undefined on overflow are nadd, nsub, nmul (be/nfcxx_ir.c ir_nsw; the CUDA device
+  # pass gives it, scripts/nfcxx-cuda-device.rb)
+  when "--nsw" then ENV["NFCXX_IR_NSW"] = "1"
   when "--cuda-device" then cuda_device = true
   when "--freestanding" then hosted = "0"
   when "--eh-runtime" then eh_runtime = true

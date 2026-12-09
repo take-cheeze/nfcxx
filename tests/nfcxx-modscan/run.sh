@@ -1,6 +1,6 @@
 #!/bin/bash
 # scripts/nfcxx-modscan.rb (the Ruby source scans of the C++ module build) must answer what nfcxx's bash did, for every module
-# source of tests/nfcxx-modules/src and for the edge cases written below:
+# source of tests/modules and for the edge cases written below:
 #   - mod_is_module_src (the grep test of the driver's module block): the same status (0, 1 or 2) as the original grep function
 #     in oracle-is-module.sh, and as nfcxx's thin call of the port, for each file and for the unreadable ones;
 #   - mod_decl_name, mod_imports and mod_check_src: the same name, the same imports, and the same exit status and message
@@ -52,7 +52,7 @@ printf '// caf\xe9 comment\nexport module latin;\nimport a;\n' > "$e/latin1_modu
 printf '\x00\nimport a;\n' > "$e/nul_then_import.cpp"
 : > "$e/empty.cpp"
 pass=0; fail=0
-files=("$root"/tests/nfcxx-modules/src/* "$e"/*)
+files=("$root"/tests/modules/*.cpp "$root"/tests/modules/*.cppm "$e"/*)
 for f in "${files[@]}"; do
   ok=1
   # the bash answers, in a subshell (mod_check_src exits 2 on a refusal)

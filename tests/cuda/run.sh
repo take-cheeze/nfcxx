@@ -193,5 +193,8 @@ fi
 "$root/tests/cuda/groups/run.sh" || fail=1
 # 6. Instances declared extern in a header are compiled only by the unit that defines them (tests/cuda/extern_inst/run.sh).
 "$root/tests/cuda/extern_inst/run.sh" || fail=1
+# 7. Signed arithmetic that does not overflow (NFCXX_CUDA_NSW): results with and without it, the 64-bit row addresses, and
+# a bounds check that still traps (tests/cuda/nsw/run.sh).
+"$root/tests/cuda/nsw/run.sh" || fail=1
 
 exit $fail

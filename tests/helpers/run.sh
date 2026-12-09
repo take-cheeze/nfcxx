@@ -3,7 +3,7 @@
 # scripts/spirv-emit.rb, scripts/pathb-cil.rb, and their library scripts/tool-ensure.rb) against the bash originals
 # (tests/helpers/oracle/*.sh). Each case builds two identical scratch trees, runs the bash original in one and the Ruby
 # port in the other, with the same environment and fake tools on PATH: a fake command (the compiler, mruby, pathb-dump)
-# that logs its arguments and prints its argv, a fake ninja that logs and builds the binary, and a fake setup-mruby.sh.
+# that logs its arguments and prints its argv, and a fake ninja that logs and builds the binary.
 # Compared: stdout, stderr, the exit status, the commands the fakes recorded, and the files the run left behind.
 # The only normalizations: the scratch tree's path, the mktemp directory names that head shows for the manifests, the
 # shell's "FILE: line N: " prefix on the bash side's own diagnostics, and the bash usage line's "scripts/pathb-cil" (the
@@ -72,18 +72,7 @@ mkdir -p "$root/build"
 cp "$FAKE_TOOLBIN" "$root/build/$(basename "$dir")" && chmod +x "$root/build/$(basename "$dir")"
 EOF
 
-cat > "$fake/setup-mruby.sh" <<'EOF'
-#!/bin/bash
-# A fake scripts/setup-mruby.sh: logs the call. FAKE_SETUP_RC exits with that status; FAKE_SETUP_NOCREATE=1 succeeds
-# without the interpreter; otherwise it builds build/mruby-tool/bin/mruby (a copy of the fake command).
-echo "setup-mruby.sh" >> "$FAKE_LOG"
-[ -z "${FAKE_SETUP_RC:-}" ] || exit "$FAKE_SETUP_RC"
-[ "${FAKE_SETUP_NOCREATE:-}" = 1 ] && exit 0
-root=$(cd "$(dirname "$0")/.." && pwd)
-mkdir -p "$root/build/mruby-tool/bin"
-cp "$FAKE_TOOLBIN" "$root/build/mruby-tool/bin/mruby" && chmod +x "$root/build/mruby-tool/bin/mruby"
-EOF
-chmod +x "$fake/toolbin" "$bin/ninja" "$fake/setup-mruby.sh"
+chmod +x "$fake/toolbin" "$bin/ninja"
 cp "$fake/toolbin" "$fake/mruby"; chmod +x "$fake/mruby"
 # the fake ruby: pathb-spirv-emit.rb runs as the fake command; every other script (the launchers, through their shebang) runs
 # with the real interpreter
@@ -111,10 +100,9 @@ make_tree() {
   cp "$repo/scripts/tool-ensure.rb" "$d/scripts/tool-ensure.rb"
   cp "$repo/scripts/nfcxx-mrbbc.rb" "$d/scripts/nfcxx-mrbbc.rb"   # mrb.rb's native builds (none in the scratch tree)
   cp "$fake/toolbin" "$d/scripts/pathb-dump.rb"
-  cp "$fake/setup-mruby.sh" "$d/scripts/setup-mruby.sh"
   chmod +x "$d"/scripts/mrb "$d"/scripts/weak-symbols "$d"/scripts/spirv-emit "$d"/scripts/pathb-cil \
     "$d"/scripts/mrb.rb "$d"/scripts/weak-symbols.rb "$d"/scripts/spirv-emit.rb "$d"/scripts/pathb-cil.rb \
-    "$d"/scripts/pathb-dump.rb "$d"/scripts/setup-mruby.sh
+    "$d"/scripts/pathb-dump.rb
   : > "$d/work/a.cpp"; : > "$d/work/b.c"; : > "$d/work/my file+x.cpp"
   : > "$d/tools/pathb-spirv-emit/emit.cpp"; touch -d @946684800 "$d/tools/pathb-spirv-emit/emit.cpp"
   for tok in $spec; do
@@ -196,14 +184,12 @@ for f in "$repo"/scripts/mrb.rb "$repo"/scripts/weak-symbols.rb "$repo"/scripts/
   "$REAL_RUBY" -c "$f" > /dev/null || { echo "FAIL syntax $f"; fail=$((fail + 1)); }
 done
 
-# mrb: the interpreter (MRB), the build of it when it is missing, and the refusals
+# mrb: CRuby (the real one, behind the fake ruby), an mruby interpreter named by MRB, and the refusal
 case_ mrb-exec mrb "MRB=@FAKE@/mruby" "scripts/x.rb" "a b" "" "--flag"
 case_ mrb-noargs mrb "MRB=@FAKE@/mruby"
-case_ mrb-built mrb "@mruby" "-e" "1"
-case_ mrb-empty-env mrb "MRB= @mruby" "x.rb"
-case_ mrb-setup mrb "" "x.rb"
-case_ mrb-setup-fails mrb "FAKE_SETUP_RC=3" "x.rb"
-case_ mrb-setup-no-binary mrb "FAKE_SETUP_NOCREATE=1" "x.rb"
+case_ mrb-ruby mrb "" "-e" "puts ARGV.inspect" "a b" ""
+case_ mrb-built-ignored mrb "@mruby" "-e" "puts 1"
+case_ mrb-empty-env mrb "MRB=" "-e" "exit 3"
 case_ mrb-not-exec mrb "MRB=@TREE@/notexec @notexec" "x.rb"
 
 # weak-symbols: the build of build/weak-symbols through tool-ensure, and the NFCXX_WEAK_SYMBOLS_RB route
@@ -247,8 +233,7 @@ case_ pc-name pathb-cil "$PC" -c -o "@TREE@/out/n.json" "work/my file+x.cpp"
 case_ pc-missing-input pathb-cil "$PC" work/none.cpp
 case_ pc-dump-fails pathb-cil "$PC FAKE_FAIL_NAME=pathb-dump.rb FAKE_FAIL_RC=1 FAKE_ERR=dump-broke" work/a.cpp
 case_ pc-emit-fails pathb-cil "$PC FAKE_FAIL_NAME=mruby FAKE_FAIL_RC=3" work/a.cpp
-case_ pc-setup pathb-cil "" -c -o "@TREE@/out/s.json" work/a.cpp
-case_ pc-setup-fails pathb-cil "FAKE_SETUP_RC=9" -c -o "@TREE@/out/t.json" work/a.cpp
+case_ pc-ruby pathb-cil "" -c -o "@TREE@/out/s.json" work/a.cpp
 case_ pc-dash-o pathb-cil "$PC" work/a.cpp -o
 
 echo "helpers: $pass passed, $fail failed"

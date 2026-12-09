@@ -31,6 +31,12 @@ case $name in
     for a in "$@"; do case $a in */pass1.log) log "CAT $a" ;; esac; done
     real cat "$@"; exit $? ;;
   cppfront)
+    # The Ruby driver creates the cache with FileUtils, so observe it at the first cppfront call.
+    case ${3-} in
+      */cpp2/*/*.cpp)
+        d=${3%/*}
+        if [ -d "$d" ] && ! grep -Fxq "RUN mkdir -p $d" "$NFCXX_STUB_LOG"; then log "RUN mkdir -p $d"; fi ;;
+    esac
     log "RUN cwd=$(pwd -P) $NFCXX_STUB_ROOT/build/cppfront $*"
     exit "$(fact cppfront-rc)" ;;
   sycl-integration-header.rb)

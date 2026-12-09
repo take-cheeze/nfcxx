@@ -785,9 +785,10 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                 writer_body.call(inline).include?('return arg;') &&
                 !writer_body.call(inline).include?('bc2cpp_embed_store'))
   end
-  suite.check('a read held across a direct call that unlinks it keeps its root',
-              roots.call(body_of.call(code, 'callee_unlinks')) &&
-              body_of.call(code, 'callee_unlinks').include?('GcRoot_zap$21_impl(M, '))
+  unlink_body = body_of.call(code, 'callee_unlinks')
+  unlink_start = unlink_body.index('GcRoot_zap$21_impl(M, ') || unlink_body.index('CALL_INLINE GcRoot#zap! (')
+  suite.check('a read held across an unlinking callee keeps its root before the callee runs',
+              unlink_start && roots.call(unlink_body[0...unlink_start]))
   suite.check('a read held only across clean direct calls is not rooted (ELEMENT_READ_SUMMARY)',
               body_of.call(code, 'clean_callee_between').include?('GcRoot_mark_all_impl(M, ') &&
               !roots.call(body_of.call(code, 'clean_callee_between')) && !code.include?('KEEP_SUMMARY'))

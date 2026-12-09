@@ -19,7 +19,7 @@
 # This is a line-by-line port of the Python original (tests/mruby/oracle/pathb-qbe-emit.py, deleted; the oracle port is tests/mruby/oracle/pathb-qbe-emit.rb) to mruby; the output,
 # the messages on stderr and the exit status are identical (tests/mruby/run.sh compares them). Notes on the port:
 #   - mruby has no Regexp: the three patterns of the original are character checks (as_int, reg?, qname?).
-#   - Integer constants go up to 2**64 - 1, so the interpreter needs mruby-bigint (scripts/mruby-tool-config.rb).
+#   - Integer constants go up to 2**64 - 1, so an mruby that runs it needs mruby-bigint (scripts/mruby-tool-config.rb).
 #   - Python's repr(float) (the shortest digits that read back the same double) is rebuilt in py_float_repr with
 #     exact bigint arithmetic, because mruby's own float formatting prints at most 15 significant digits.
 #   - A Python tuple prints as (a, b) in messages, so types (Arrays here) print with tyrepr.
@@ -1910,6 +1910,19 @@ def r_offset(fn, x)
   raise BadIR, "offset form" unless x.length == 3
   safe = $safe && fn.sp_safe[fn.cur_let]   # an access-only pointer into a slot (sp_safe_regs)
   a = safe ? fn.addr_opnd(x[1]) : fn.opnd(x[1], "l")
+  if reg?(x[2])
+    # a byte count in an integer register (signed): the address plus it
+    k = fn.opnd(x[2])
+    kl = k.t
+    if k.cls != "l"
+      kl = fn.tmp
+      fn.emit("#{kl} =l #{!k.ty.nil? && k.ty[0] == "int" && k.ty[2] && !k.ty[3] ? "extsw" : "extuw"} #{k.t}")
+    end
+    t = fn.tmp
+    fn.emit("#{t} =l add #{a.t}, #{kl}")
+    t = sp_derive(fn, a.t, t) if $safe && !safe
+    return Val.new(t, "l", ["ptr", nil])
+  end
   n = as_int(x[2])
   t = fn.tmp
   fn.emit("#{t} =l add #{a.t}, #{n}")

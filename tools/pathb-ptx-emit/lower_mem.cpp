@@ -1,6 +1,7 @@
 // The memory lowering of scripts/pathb-ptx-emit.rb (class Fn's rval branches load, load.v, bitcast, offset and index,
 // and the stmt branches store and store.v). Each function is the Ruby's branch, with the same order of fresh registers
 // and emitted lines, so the PTX text is the same.
+#include <algorithm>
 #include "lower_arith.hpp"
 
 namespace {
@@ -226,7 +227,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (const RegInfo *p = promoted_slot(at(x, 2))) {
       if (ty.kind == "int" && ty.is_bool) emit("setp.ne.u32 " + dest + ", " + p->ptx + ", 0;");
       else emit(field_mov(ty) + " " + dest + ", " + p->ptx + ";");
-      if (auto a = add_regs.find(p->ptx); a != add_regs.end()) add_regs[dest] = a->second;
+      if (const Lin *a = lin_get(p->ptx)) lin_set(dest, *a);
       return true;
     }
     Operand addr = operand(at(x, 2));
@@ -314,19 +315,138 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     Operand idx = operand(at(x, 2));
     std::string ireg = reg_of(idx.text, idx.ty);
     i128 size = as_int(&at(x, 3));
-    std::string off = fresh("rd");
-    if (auto a = add_regs.find(ireg); a != add_regs.end() && idx.ty.kind == "int" && idx.ty.is_signed && idx.ty.size == 4) {
-      // the index is a value plus a constant (emit_fn's let): the value's element, then the constant as a byte offset
-      std::string at_ = fresh("rd");
-      emit("mul.wide.s32 " + off + ", " + a->second.first + ", " + i128_text(size) + ";");
-      emit("add.s64 " + at_ + ", " + breg + ", " + off + ";");
-      emit("add.s64 " + dest + ", " + at_ + ", " + i128_text(size * a->second.second) + ";");
+    // The base and the index as sums (add_regs, Lin: emit_fn's value_facts), when either is known as one: the address is
+    // the base's W plus the index's W times the size, then each term M * S (mad.wide.s32), then the constants, where
+    // ptxas makes them the load's immediate offset. The terms that vary between unrolled copies (x * n's K * n) go last,
+    // the others in the order their registers were made (one made earlier, a value from before a loop, first), so
+    // that ptxas shares the leading parts among the copies and hoists the invariant ones. The address is the same
+    // (modulo 2^64): only the order of the sums differs, and each part is the exact value of the source's.
+    Lin lb{breg, {}, 0}, li;
+    bool fb = false, fi = false;
+    if (const Lin *pb = base.ty.kind == "ptr" && !param_addr.count(breg) ? lin_get(breg) : nullptr) {
+      lb = *pb;
+      fb = true;
+    }
+    if (const Lin *a = idx.ty.kind == "int" ? lin_get(ireg) : nullptr) {
+      li = *a;
+      fi = true;
     } else if (reg_class(idx.ty) == "r") {
-      emit("mul.wide.s32 " + off + ", " + ireg + ", " + i128_text(size) + ";");
-      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
+      li = Lin{"", {{ireg, 1, false}}, 0};
     } else {
-      emit("mul.lo.s64 " + off + ", " + ireg + ", " + i128_text(size) + ";");
-      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
+      li = Lin{ireg, {}, 0};
+    }
+    const long long z = static_cast<long long>(size);
+    auto small = [](long long v, int bits) { return v > -(1LL << bits) && v < (1LL << bits); };
+    bool lin = (fb || fi) && small(z, 20) && !lb.w.empty() && small(li.k, 40);
+    Lin all{lb.w, {}, lb.k + li.k * z};
+    if (lin) {
+      for (const LinTerm &t : li.t) {
+        if (!small(t.m, 31) || !small(t.m * z, 31)) lin = false;
+        lin_add(all, t.s, t.m * z, t.varies);
+      }
+      for (const LinTerm &t : lb.t) lin_add(all, t.s, t.m, t.varies);
+      std::vector<LinTerm> kept;
+      for (const LinTerm &t : all.t) {
+        if (!small(t.m, 31)) lin = false;
+        if (t.m != 0 || t.varies) kept.push_back(t);
+      }
+      all.t = kept;
+      if (all.t.size() > kLinTerms + 1 || !small(all.k, 40)) lin = false;
+    }
+    if (lin) {
+      auto num = [](const std::string &r) {
+        size_t i = r.size();
+        while (i > 0 && r[i - 1] >= '0' && r[i - 1] <= '9') i--;
+        return i < r.size() ? std::stoll(r.substr(i)) : 0LL;
+      };
+      std::stable_sort(all.t.begin(), all.t.end(), [&](const LinTerm &a, const LinTerm &b) {
+        if (a.varies != b.varies) return !a.varies;
+        return num(a.s) < num(b.s);
+      });
+      if (!li.w.empty()) {
+        std::string t = li.w;
+        if (z != 1)
+          t = memo_wide("mul64|" + gname(li.w) + "|" + std::to_string(z), [&] {
+            std::string r = fresh("rd");
+            emit("mul.lo.s64 " + r + ", " + li.w + ", " + std::to_string(z) + ";");
+            return r;
+          });
+        const std::string w0 = all.w;
+        all.w = memo_wide("add64|" + gname(w0) + "|" + gname(t), [&] {
+          std::string r = fresh("rd");
+          emit("add.s64 " + r + ", " + w0 + ", " + t + ";");
+          return r;
+        });
+      }
+      // each term as mul.wide.s32 and add.s64, which ptxas makes one IMAD.WIDE (it splits a mad.wide.s32 by a power of
+      // two into a shift, an IMAD.HI and a 64-bit add); the same part of an earlier address is reused (wide_memo). A term
+      // that varies between unrolled copies, after the same terms before it, is the previous copy's address plus the
+      // difference (row_steps): one 64-bit add of the sign-extended S a row, as nvcc's code steps flash_attn_ext_vec's K
+      // rows by nb11.
+      std::string cur = all.w;
+      for (const LinTerm &t : all.t) {
+        if (t.varies) {
+          const std::string rk = gname(cur) + "|" + gname(t.s);
+          auto rs = row_steps.find(rk);
+          std::string r = cur;
+          if (rs != row_steps.end() && t.m != rs->second.first) {
+            // the previous copy's address plus (M - M') * S, a 64-bit register computed once
+            const long long d = t.m - rs->second.first;
+            const std::string step = d == 1 ? wide_of(t.s) : memo_wide("step|" + gname(t.s) + "|" + std::to_string(d), [&] {
+              std::string q = fresh("rd");
+              emit("mul.wide.s32 " + q + ", " + t.s + ", " + std::to_string(d) + ";");
+              return q;
+            });
+            r = fresh("rd");
+            emit("add.s64 " + r + ", " + rs->second.second + ", " + step + ";");
+          } else if (rs != row_steps.end()) {
+            r = rs->second.second;
+          } else if (t.m != 0) {
+            std::string p = fresh("rd");
+            r = fresh("rd");
+            emit("mul.wide.s32 " + p + ", " + t.s + ", " + std::to_string(t.m) + ";");
+            emit("add.s64 " + r + ", " + cur + ", " + p + ";");
+          }
+          row_steps[rk] = {t.m, r};
+          cur = r;
+          continue;
+        }
+        const std::string c0 = cur;
+        cur = memo_wide("term|" + gname(c0) + "|" + gname(t.s) + "|" + std::to_string(t.m), [&] {
+          std::string p = fresh("rd"), r = fresh("rd");
+          emit("mul.wide.s32 " + p + ", " + t.s + ", " + std::to_string(t.m) + ";");
+          emit("add.s64 " + r + ", " + c0 + ", " + p + ";");
+          return r;
+        });
+      }
+      if (all.k != 0) emit("add.s64 " + dest + ", " + cur + ", " + std::to_string(all.k) + ";");
+      else emit("mov.u64 " + dest + ", " + cur + ";");
+      lin_set(dest, all);
+    } else {
+      std::string off = fresh("rd");
+      std::string b64 = breg;
+      i128 bk = 0;
+      if (fb && lb.t.empty() && !lb.w.empty()) {
+        // the base is a pointer plus a constant: the element is taken from the pointer, the constant added last
+        b64 = lb.w;
+        bk = lb.k;
+      }
+      auto sum = [&](const std::string &o, i128 k) {
+        if (k == 0) {
+          emit("add.s64 " + dest + ", " + b64 + ", " + o + ";");
+          return;
+        }
+        std::string at_ = fresh("rd");
+        emit("add.s64 " + at_ + ", " + b64 + ", " + o + ";");
+        emit("add.s64 " + dest + ", " + at_ + ", " + i128_text(k) + ";");
+      };
+      if (reg_class(idx.ty) == "r") {
+        emit("mul.wide.s32 " + off + ", " + ireg + ", " + i128_text(size) + ";");
+        sum(off, bk);
+      } else {
+        emit("mul.lo.s64 " + off + ", " + ireg + ", " + i128_text(size) + ";");
+        sum(off, bk);
+      }
     }
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
     if (shared_regs.count(breg)) shared_regs.insert(dest);
@@ -334,10 +454,17 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       // the element's shared-state address: the index times the size, in 32 bits (a shared address is below 2^32)
       const std::string sz = std::to_string(static_cast<int>(static_cast<long long>(size)));
       std::string t = fresh("r");
-      if (auto a = add_regs.find(ireg); a != add_regs.end() && idx.ty.kind == "int" && idx.ty.is_signed && idx.ty.size == 4) {
-        std::string u = fresh("r");
-        emit("mad.lo.s32 " + u + ", " + a->second.first + ", " + sz + ", " + tw->second + ";");
-        emit("add.s32 " + t + ", " + u + ", " + std::to_string(static_cast<int>(static_cast<long long>(size * a->second.second))) + ";");
+      bool sum32 = fi && li.w.empty() && !li.t.empty() && small(li.k * z, 31);
+      for (const LinTerm &lt : li.t) sum32 = sum32 && small(lt.m * z, 31);
+      if (sum32) {
+        // the index's sum: its terms, then its constant (a 32-bit sum: the shared address is below 2^32)
+        std::string cur = tw->second;
+        for (const LinTerm &lt : li.t) {
+          std::string u = fresh("r");
+          emit("mad.lo.s32 " + u + ", " + lt.s + ", " + std::to_string(lt.m * z) + ", " + cur + ";");
+          cur = u;
+        }
+        emit("add.s32 " + t + ", " + cur + ", " + std::to_string(static_cast<int>(li.k * z)) + ";");
       } else if (reg_class(idx.ty) == "r") {
         emit("mad.lo.s32 " + t + ", " + ireg + ", " + sz + ", " + tw->second + ";");
       } else {
@@ -409,13 +536,14 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       return true;
     }
     if (const RegInfo *p = promoted_slot(at(s, 2))) {
+      slot_stores[p->ptx]++;
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
       if (ty.kind == "int" && ty.is_bool) emit("selp.u32 " + p->ptx + ", 1, 0, " + val.text + ";");
       else emit(field_mov(ty) + " " + p->ptx + ", " + reg_of(val.text, ty) + ";");
       // the slot holds what the value is (a value plus a constant: an inlined callee's index parameter)
-      if (auto a = add_regs.find(reg_of(val.text, ty)); a != add_regs.end() && val.text[0] == '%') {
-        add_regs[p->ptx] = a->second;
+      if (const Lin *a = val.text[0] == '%' ? lin_get(reg_of(val.text, ty)) : nullptr) {
+        lin_set(p->ptx, *a);
         add_slot_regs.insert(p->ptx);
       } else {
         add_regs.erase(p->ptx);

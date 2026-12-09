@@ -1,0 +1,1 @@
+- mrbbc stores nil into registers that are dead (a liveness pass over the bytecode CFG; on loop entry and exit edges and where a local dies), so the collector no longer keeps their objects alive; `--no-live-roots` turns it off (`docs/notes/mrbbc-pathb.md`, "Live roots").

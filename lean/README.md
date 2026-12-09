@@ -44,3 +44,11 @@ run is fuel-bounded, and so is the nesting of calls.
 
 The checker also builds with nfcxx itself (LeanPathB -> Path B -> QBE) and must agree with the lake build on every
 golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md, "Self-hosting the IR checker").
+
+## Reorderings (`NfcxxIR/Poly.lean`)
+
+A verified validator for reordered instances, after PolCert (arXiv 2612.08368; `docs/notes/uop-validate.md`). `valid src tgt`
+holds when `tgt` runs `src`'s instances, each once, with every conflicting pair in the same order; `valid_sound` proves that
+`tgt` then ends in `src`'s state, for any meaning of the instances that respects their read and write locations.
+
+    nfcxx_ir poly FILE...   # traces from scripts/uopgen/uopgen.rb --validate --trace=FILE

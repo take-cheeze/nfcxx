@@ -1,6 +1,7 @@
 // One function of the module: scripts/pathb-ptx-emit.rb's class Fn from setup to text (the statements, the calls of the
 // module's functions, printf, the builtins that are not in lower_call.cpp). Each function is the Ruby one of the same
 // name, with the same order of fresh registers and emitted lines, so the PTX text is the same.
+#include <tuple>
 #include "emit_fn.hpp"
 
 #include <algorithm>
@@ -349,6 +350,10 @@ void Fn::label(const std::string &l) {
   // plus a constant, see add_regs) is forgotten. A let's register is set once, so its facts hold past it.
   for (const std::string &r : add_slot_regs) add_regs.erase(r);
   add_slot_regs.clear();
+  // (the parts computed before the label may not be on the other paths)
+  wide_memo.clear();
+  row_steps.clear();
+  label_epoch++;
 }
 
 std::string Fn::named_label(const std::string &name) {
@@ -689,8 +694,75 @@ void Fn::addr_facts() {
     if (e.kind == Node::Sym && (e.sig == '$' || e.sig == '@' || e.sig == '&')) return 'N';
     return dynshared(e) ? 'N' : 'X';
   });
+  // the null roots: a kernel's pointer parameter that no set changes is its own (and so is a pointer field of a byval
+  // parameter, below); a let, set or slot store of an offset, element address or cast of a value with a root has that
+  // root, when every definition agrees
+  std::unordered_map<std::string, std::string> root_val;
+  if (inline_depth_ == 0 && kernel) {
+    std::unordered_set<std::string> set_regs;
+    for (const auto &[k, e] : defs)
+      if (!tracked.count(k)) set_regs.insert(k);   // a set of a register no let defines (a parameter)
+    for (const auto &[k, e] : defs)
+      if (tracked.count(k) && k[0] == '%') {
+        // a let's register that a set also changes
+        size_t n = 0;
+        for (const auto &d : defs) n += d.first == k;
+        if (n > 1) set_regs.insert(k);
+      }
+    for (const std::string &k : tracked) root_val.emplace(k, "");
+    for (size_t k = 0; k < params.size(); k++) {
+      const std::string r = "%" + std::to_string(k);
+      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k]) && !set_regs.count(r)) root_val[r] = r;
+    }
+    // a let of a pointer field of a byval kernel parameter read in place (the fusion args' gate): the same value wherever
+    // it is read, so its register is a root as a parameter is
+    for (const auto &[k, e] : defs)
+      if (k[0] == '%' && tracked.count(k) && !set_regs.count(k) && head_of(*e) == "load" && e->items.size() == 3 &&
+          parse_type(&e->items[1]).kind == "ptr" && in_kernel_byval(e->items[2], 0))
+        root_val[k] = k;
+    std::function<std::string(const Node &)> root = [&](const Node &e) -> std::string {
+      if (e.kind == Node::Atom) {
+        auto v = root_val.find(e.text);
+        return v == root_val.end() ? "X" : v->second;
+      }
+      const std::string h = head_of(e);
+      if (h == "bitcast" && e.items.size() == 3) return root(e.items[2]);
+      if ((h == "offset" || h == "index") && e.items.size() >= 3) return root(e.items[1]);
+      if (h == "load" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '$') {
+        auto v = root_val.find("$" + e.items[2].text);
+        return v == root_val.end() ? "X" : v->second;
+      }
+      return "X";
+    };
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const auto &[k, e] : defs) {
+        auto v = root_val.find(k);
+        if (v == root_val.end() || v->second == "X" || v->first == v->second) continue;
+        const std::string d = root(*e);
+        const std::string m = d.empty() ? v->second : (v->second.empty() || v->second == d) ? d : "X";
+        if (m != v->second) {
+          v->second = m;
+          changed = true;
+        }
+      }
+    }
+  }
   addr_spaces_ = std::move(space_val);
   addr_nonnull_ = std::move(nonnull_val);
+  null_root_ = std::move(root_val);
+}
+
+// The kernel pointer parameter (or pointer field of a byval parameter) that the pointer atom is an offset, element address
+// or cast of, whatever the path to it (addr_facts), or "". C++ pointer arithmetic stays inside its object, so such a
+// pointer is null only where the root is (as addr_nonnull reasons): its null check tests the root, which does not change
+// in a loop, so the test is not
+// repeated with each element address, nor does it keep the address live past its load (in mul_mat_vec_q's unrolled
+// loop, the eight registers ptxas needed for the checks of both copies' addresses).
+std::string Fn::null_root(const std::string &atom) {
+  if (!addr_spaces_) addr_facts();
+  auto v = null_root_.find(atom);
+  return v == null_root_.end() || v->second.empty() || v->second == "X" ? "" : v->second;
 }
 
 std::string Fn::shared_twin_of(const Node &v) {
@@ -800,6 +872,7 @@ void Fn::compile() {
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
+  if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_merge) merge_check_traps();
 }
 
@@ -826,6 +899,7 @@ void Fn::merge_check_traps() {
   std::unordered_map<std::string, std::string> copy_of;  // register => the value it holds, when a mov copied it
   std::unordered_map<std::string, std::string> test_of;  // predicate => its setp's test of values
   std::unordered_set<std::string> run_tests;             // the tests in the run's condition
+  std::unordered_set<std::string> uniform;               // the predicates of vote.sync (the same in the whole warp)
   auto value = [&](const std::string &t) {
     if (t.empty() || t[0] != '%') return t;
     auto c = copy_of.find(t);
@@ -870,6 +944,12 @@ void Fn::merge_check_traps() {
       const size_t sp_ = l.find(' ', i);
       if (sp_ != std::string::npos && l.compare(sp_, std::string::npos, " trap;") == 0) {
         const std::string p = l.substr(i + 1, sp_ - i - 1);
+        if (uniform.count(p)) {
+          // a warp's trap (an assume check, Fn::call_site): or-ed with a thread's test it would not be uniform
+          flush();
+          out.push_back(l);
+          continue;
+        }
         auto t = test_of.find(p);
         if (t != test_of.end() && !run_tests.insert(t->second).second) continue;  // the run already tests it
         if (cond.empty()) {
@@ -893,8 +973,31 @@ void Fn::merge_check_traps() {
     if (o != std::string::npos) {
       const size_t e = l.find_first_of(". \t;", o);
       const std::string op = l.substr(o, e == std::string::npos ? std::string::npos : e - o);
+      if (op == "vote" && l[i] != '@') {
+        const std::vector<std::string> ops = operands(l, o);
+        if (!ops.empty() && !ops[0].empty()) uniform.insert(ops[0]);
+      }
       keeps = pure.count(op) > 0 && l.find_first_of("{}", o) == std::string::npos && op.back() != ':';
-      if (keeps) {
+      // a vector load (ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [a]) writes the registers of its braces and no memory: it
+      // stays in the run (llama.cpp's flash_attn_ext_vec reads each V row with one; a trap before each split the loads)
+      const bool vec_load = (op == "ld" || op == "ldu") && l.find('{', o) != std::string::npos;
+      if (vec_load) {
+        keeps = true;
+        const size_t a = l.find('{', o), b = l.find('}', a);
+        if (b == std::string::npos) {
+          keeps = false;
+        } else {
+          const std::string grp = l.substr(a + 1, b - a - 1);
+          for (size_t k = grp.find('%'); k != std::string::npos; k = grp.find('%', k + 1)) {
+            size_t e = k + 1;
+            while (e < grp.size() && (isalnum(static_cast<unsigned char>(grp[e])) || grp[e] == '_')) e++;
+            const std::string d = grp.substr(k, e - k);
+            version[d]++;
+            copy_of.erase(d);
+            test_of.erase(d);
+          }
+        }
+      } else if (keeps) {
         // the values: the first operand is the register written (a pure opcode writes one), the rest are read
         const std::vector<std::string> ops = operands(l, o);
         const bool guarded = l[i] == '@';
@@ -910,6 +1013,7 @@ void Fn::merge_check_traps() {
           version[d]++;
           copy_of.erase(d);
           test_of.erase(d);
+          uniform.erase(d);
           if (!v.empty()) copy_of[d] = v;
           if (!test.empty()) test_of[d] = test;
         }
@@ -1147,7 +1251,15 @@ void Fn::stmt(const Node &s) {
     const_regs.erase(dest);
     if (set_target(at(s, 1).text)) let_branch_[at(s, 1).text] = branch_id_;
     set_consts_.erase(at(s, 1).text);
+    // the register's generation: the same pure operation on the same operands again (an unrolled copy) keeps it, and
+    // its facts; any other value is a new one
+    if (std::string vk = set_target(at(s, 1).text) ? "" : value_key(at(s, 3)); vk.empty() || reg_vkey[dest] != vk) {
+      reg_gen[dest]++;
+      if (vk.empty()) reg_vkey.erase(dest);
+      else reg_vkey[dest] = vk;
+    }
     add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
+    ub_regs.erase(dest);
     local_regs.erase(dest);
     shared_twin.erase(dest);
     rval(at(s, 3), dest, ty);
@@ -1198,34 +1310,19 @@ void Fn::stmt(const Node &s) {
     // a comparison of constants: an if on it compiles the branch it takes (see h == "if")
     if (long long v = 0; ty.kind == "int" && ty.is_bool && !set_target(at(s, 1).text) && fold_int_cmp(at(s, 3), const_operand, v))
       const_regs[dest] = v;
-    // an int that is a value plus a constant (wadd or wsub; the constant a literal or a counter of an unrolled copy): an
-    // element address through it is the value's moved by the constant times the element size (lower_mem's index), so
-    // the load takes the constant as its offset, as nvcc's code does (llama.cpp's get_int_b2 reads x16[2*i + 1] beside
-    // x16[2*i], and mul_mat_vec_q's iqs + i in each unrolled copy). The sum may not wrap: signed overflow is undefined in
-    // CUDA C++ (--index-fold=off keeps the wrapping sum). A register a set changes is not used.
+    // what the value is as a sum (add_regs, Lin) and its range (ub_regs), for the element addresses: see value_facts. A
+    // register a set changes is not used.
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && !set_target(at(s, 1).text)) {
       // a copy of a register: the copy is what the register is
-      if (auto a = add_regs.find(regs.at(at(s, 3).text).ptx); a != add_regs.end()) add_regs[dest] = a->second;
+      const std::string &src = regs.at(at(s, 3).text).ptx;
+      if (const Lin *a = lin_get(src)) lin_set(dest, *a);
+      if (auto u = ub_regs.find(src); u != ub_regs.end()) ub_regs[dest] = u->second;
     }
-    if (set_target(at(s, 1).text)) add_regs.erase(dest);
-    if (g_index_fold && (head_of(at(s, 3)) == "wadd" || head_of(at(s, 3)) == "wsub")) {
-      const Node &rv = at(s, 3);
-      if (rv.items.size() == 4 && ty.kind == "int" && ty.is_signed && ty.size == 4 && !set_target(at(s, 1).text)) {
-        long long k = 0;
-        const Node *other = nullptr;
-        if (const_operand(rv.items[3], k)) other = &rv.items[2];
-        else if (head_of(rv) == "wadd" && const_operand(rv.items[2], k)) other = &rv.items[3];
-        if (other && other->kind == Node::Atom && regs.count(other->text) && !set_target(other->text) &&
-            !const_regs.count(regs.at(other->text).ptx)) {
-          if (head_of(rv) == "wsub") k = -k;
-          std::string base = regs.at(other->text).ptx;
-          if (auto b = add_regs.find(base); b != add_regs.end()) {
-            k += b->second.second;
-            base = b->second.first;
-          }
-          add_regs[dest] = {base, k};
-        }
-      }
+    if (set_target(at(s, 1).text)) {
+      add_regs.erase(dest);
+      ub_regs.erase(dest);
+    } else {
+      value_facts(at(s, 3), dest, ty);
     }
     // a pointer to a struct: the struct's alignment (from the module's aggregate table) is the object's
     if (head_of(at(s, 2)) == "ptr" && at(s, 2).items.size() == 2) {
@@ -1241,6 +1338,8 @@ void Fn::stmt(const Node &s) {
   } else if (h == "set") {
     auto it = regs.find(at(s, 1).text);
     if (it == regs.end()) throw BadIR("set of " + at(s, 1).text + " before its let");
+    reg_gen[it->second.ptx]++;  // a new value (the facts made from the old one no longer hold)
+    reg_vkey.erase(it->second.ptx);
     if (long long v = 0; it->second.ty.kind == "int" && !it->second.ty.is_bool && known_int(at(s, 2), v))
       set_consts_[at(s, 1).text] = {v, branch_id_};
     else
@@ -1340,16 +1439,36 @@ void Fn::stmt(const Node &s) {
     const int outer = branch_id_;
     branch_id_ = ++branch_seq_;
     const auto entry = slot_consts;  // each branch starts from it; the join keeps what both agree on
+    // the sums the promoted slots hold here (add_regs): the else branch starts from them, and the join keeps those of
+    // the slots neither branch stores (when no label in a branch lets another path in); their registers are set here
+    std::vector<std::tuple<std::string, Lin, unsigned>> slot_facts;
+    for (const std::string &r : add_slot_regs)
+      if (const Lin *a = lin_get(r)) slot_facts.emplace_back(r, *a, slot_stores[r]);
+    const auto memo0 = wide_memo;
+    const auto steps0 = row_steps;
+    const unsigned epoch0 = label_epoch;
+    auto keep_slot_facts = [&](bool all) {
+      for (const auto &[r, l, n] : slot_facts)
+        if (all || slot_stores[r] == n) {
+          add_regs[r] = l;
+          add_slot_regs.insert(r);
+        }
+      wide_memo = memo0;
+      row_steps = steps0;
+      label_epoch = epoch0;
+    };
     for (size_t i = 1; i < then_f->items.size(); i++) stmt(then_f->items[i]);
     auto after_then = std::exchange(slot_consts, entry);
     emit("bra " + lab_end + ";");
     label(lab_else);
+    if (!defines_label(then_f) && !(else_f && defines_label(else_f))) keep_slot_facts(true);
     branch_id_ = ++branch_seq_;
     if (else_f)
       for (size_t i = 1; i < else_f->items.size(); i++) stmt(else_f->items[i]);
     branch_id_ = outer;
     slot_consts = meet(after_then, slot_consts);
     label(lab_end);
+    if (!defines_label(then_f) && !(else_f && defines_label(else_f))) keep_slot_facts(false);
   } else if (h == "loop") {
     // repeat { body; L_cont: step }: break leaves to L_end, continue goes to L_cont (the step), as pathb-stage2 says
     const Node *body_f = nullptr, *step_f = nullptr;
@@ -1509,6 +1628,12 @@ void Fn::stmt(const Node &s) {
     if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
+    if (at(s, 1).kind == Node::Atom && g_addr_space)
+      if (const std::string r = null_root(at(s, 1).text); !r.empty() && r != at(s, 1).text && regs.count(r)) {
+        Node rn = at(s, 1);
+        rn.text = r;
+        p = operand(rn);
+      }
     if (p.text == "0") {
       emit("trap;");
     } else {
@@ -1922,6 +2047,41 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit("setp.ne.s32 " + pr + ", " + reg_of(pv.text, pv.ty) + ", 0;");
     emit("bar.red.or.pred " + q + ", 0, " + pr + ";");
     emit("selp.s32 " + dest + ", 1, 0, " + q + ";");
+    return;
+  }
+  if (cname == "__nfcxx_assume") {
+    // __builtin_assume(x) (tools/cuda-rewrite: __nfcxx_assume((bool)(x))). Without device checks there is no code. With
+    // them, x is a check of its own (a false x traps here), marked for Fn::prove_checks: the checks it dominates may use
+    // x as a fact, so the assumption is tested once instead of taken on trust.
+    if (n != 4) throw Refused("__nfcxx_assume takes one argument");
+    if (!dest.empty()) throw Refused("__nfcxx_assume has no value");
+    if (!g_device_checks) return;
+    Operand v = operand(at(x, 3));
+    if (v.ty.kind != "int") throw Refused("__nfcxx_assume: argument of type " + v.ty.kind);
+    std::string q = fresh("p");
+    if (v.ty.is_bool) {
+      if (v.text == "0" || v.text == "1") {
+        if (v.text == "0") emit("trap;");
+        return;
+      }
+      emit("not.pred " + q + ", " + reg_of(v.text, v.ty) + ";");
+    } else {
+      emit("setp.eq." + std::string(type_size(v.ty) == 8 ? "s64 " : "s32 ") + q + ", " + reg_of(v.text, v.ty) + ", 0;");
+    }
+    emit("// nfcxx-assume " + q);
+    if (g_sm_num >= 70) {
+      // the warp traps when any of its active threads fails (vote.sync.any): the branch around the trap is the same in
+      // every thread, so ptxas still knows the warp is converged after it. A thread's own trap (@q trap) would make it
+      // guard each later shuffle with a divergence test and a WARPSYNC copy: llama.cpp's flash_attn_ext_vec tests
+      // tid < nthreads before its main loop, and that loop ran so. A failing thread still traps (its own q is in the
+      // vote); the others trap with it, as the grid stops at any trap anyway. merge_check_traps keeps it apart.
+      const std::string m = fresh("r"), w = fresh("p");
+      emit("activemask.b32 " + m + ";");
+      emit("vote.sync.any.pred " + w + ", " + q + ", " + m + ";");
+      emit("@" + w + " trap;");
+    } else {
+      emit("@" + q + " trap;");
+    }
     return;
   }
   if (cname == "__nfcxx_syncwarp") {
@@ -2402,12 +2562,436 @@ static bool fold_int_cmp(const Node &rhs, const std::function<bool(const Node &,
   return true;
 }
 
+void FnCtx::lin_add(Lin &l, const std::string &s, long long m, bool varies) {
+  for (LinTerm &t : l.t)
+    if (t.s == s) {
+      t.m += m;
+      t.varies = t.varies || varies;
+      return;
+    }
+  l.t.push_back({s, m, varies, gen_of(s)});
+}
+
+const Lin *FnCtx::lin_get(const std::string &r) {
+  auto it = add_regs.find(r);
+  if (it == add_regs.end()) return nullptr;
+  bool ok = it->second.w.empty() || gen_of(it->second.w) == it->second.wg;
+  for (const LinTerm &t : it->second.t) ok = ok && gen_of(t.s) == t.g;
+  if (ok) return &it->second;
+  add_regs.erase(it);
+  return nullptr;
+}
+
+void FnCtx::lin_set(const std::string &r, Lin l) {
+  l.wg = gen_of(l.w);
+  for (LinTerm &t : l.t) t.g = gen_of(t.s);
+  add_regs[r] = std::move(l);
+}
+
+// The key of a let's value when it is a pure operation of registers and constants (the special registers, a load of a
+// promoted slot: its stores so far and the labels so far say which value it is), with each register named with its
+// generation; "" otherwise (a load, a call, ...). A let whose key is its register's last one gives it the same value
+// again (an unrolled copy of a statement whose operands did not change): the register keeps its generation.
+std::string Fn::value_key(const Node &rv) {
+  std::string out;
+  std::function<bool(const Node &)> put = [&](const Node &n) -> bool {
+    if (n.kind == Node::Atom) {
+      if (!n.text.empty() && n.text[0] == '%') {
+        auto r = regs.find(n.text);
+        if (r == regs.end() || set_target(n.text)) return false;
+        out += gname(r->second.ptx);
+      } else {
+        out += n.text;
+      }
+      return true;
+    }
+    if (n.kind == Node::Sym) {
+      out += n.sig;
+      out += n.text;
+      return true;
+    }
+    if (n.kind == Node::Str) return false;
+    static const std::set<std::string> pure = {"wadd", "wsub", "wmul", "nadd", "nsub", "nmul", "and", "or", "xor",
+                                               "cshl", "cshr", "iconv", "bitcast", "offset", "index", "const", "eq",
+                                               "ne", "lt.s", "lt.u", "le.s", "le.u", "not", "wneg"};
+    const std::string h = head_of(n);
+    out += '(';
+    if (h == "load" && n.items.size() == 3) {
+      const RegInfo *p = promoted_slot(n.items[2]);
+      if (!p) return false;
+      out += "load " + p->ptx + " " + std::to_string(slot_stores[p->ptx]) + " " + std::to_string(label_epoch);
+      // the counter of an unrolled copy (Fn::unroll_loop) has its copy's constant with no store: the constant is the value
+      if (n.items[2].kind == Node::Sym) {
+        if (auto c = const_slots.find(n.items[2].text); c != const_slots.end()) out += " c" + std::to_string(c->second);
+        if (auto c = slot_consts.find(n.items[2].text); c != slot_consts.end()) out += " k" + std::to_string(c->second.first);
+      }
+    } else if (h == "call" && n.items.size() == 3 && n.items[2].kind == Node::Sym &&
+               (n.items[2].text.rfind("__nfcxx_tid_", 0) == 0 || n.items[2].text.rfind("__nfcxx_ntid_", 0) == 0 ||
+                n.items[2].text.rfind("__nfcxx_ctaid_", 0) == 0 || n.items[2].text.rfind("__nfcxx_nctaid_", 0) == 0)) {
+      out += "call " + n.items[2].text;
+    } else if (pure.count(h) || (g_int_gpu && (h == "cdiv" || h == "crem"))) {
+      for (const Node &c : n.items) {
+        if (!put(c)) return false;
+        out += ' ';
+      }
+    } else if (n.items.empty() || n.items[0].kind != Node::Atom) {
+      return false;
+    } else if (h == "ptr" || h == "array" || h == "struct" || h == "fn") {
+      out += form_text(n);   // a type
+    } else {
+      return false;
+    }
+    out += ')';
+    return true;
+  };
+  return put(rv) ? out : "";
+}
+
+// The facts of a let's value for the element addresses (lower_mem's index): the range of a 32-bit integer (ub_regs) and the
+// value as a sum (add_regs, Lin). rv is the let's operation, dest its register (no set changes it), ty its type.
+//
+// A sum must be exact: the value the operation computes, not one modulo 2^32. That holds for nadd, nsub and nmul, the
+// signed arithmetic the IR marks as not overflowing (pathb-dump --nsw: C++ leaves its overflow undefined, and nvcc assumes
+// it away too), and for an unsigned or signed add or multiply whose operands' ranges keep the result below 2^31
+// (threadIdx.y * 32 + (threadIdx.x & ~7) + c in flash_attn_ext_vec, an unsigned sum). A wrapping form is not taken
+// otherwise: NFCXX_CUDA_NSW=0 leaves no marks, and an int index is then lowered as its 32-bit value.
+//   x + c, x - c         the operand's sum and the constant (an index plus a constant: the load's offset)
+//   x + y (in range)     a new 32-bit sum of the operand's part and y, with the operand's constant (a constant between
+//                        two terms, threadIdx.y * 32 + k0 + threadIdx.x / 8, still goes last)
+//   x * c, x << c        the operand's sum times c (x << c only in range: C++20 defines the shift's overflow)
+//   x * n (nmul)         x = W + M * S + K: (W * n + M * (S * n)) + K * n, the products in 64 bits (mul.wide) and K * n
+//                        the part that varies between unrolled copies (the rows (r + c) * nb11 of flash_attn_ext_vec)
+//   (iconv) x            the operand's sum, when the range shows the conversion keeps the value
+// Every 64-bit part is computed modulo 2^64; as the exact value fits 32 bits, the sum is that value sign-extended. The
+// facts only change addresses: the int register keeps its 32-bit value for every other use (a bounds check tests it).
+void Fn::value_facts(const Node &rv, const std::string &dest, const Ty &ty) {
+  const std::string h = head_of(rv);
+  // (a literal that is not an integer is not a known integer: the facts never refuse a form)
+  auto kint = [&](const Node &o, long long &k) {
+    try {
+      return known_int(o, k);
+    } catch (const BadIR &) {
+      return false;
+    }
+  };
+  // the PTX register of an operand that is a let's register (not changed by a set), or ""
+  auto reg = [&](const Node &o) -> std::string {
+    if (o.kind != Node::Atom || !regs.count(o.text) || set_target(o.text)) return "";
+    return regs.at(o.text).ptx;
+  };
+  auto i32_ty = [](const Ty &t) { return t.kind == "int" && !t.is_bool && t.size == 4; };
+  // the operand is in [0, u]: a constant, a register of ub_regs, or an unsigned integer narrower than 4 bytes
+  auto ub_of = [&](const Node &o, long long &u) -> bool {
+    long long k = 0;
+    if (kint(o, k)) {
+      u = k;
+      return k >= 0;
+    }
+    const std::string r = reg(o);
+    if (r.empty()) return false;
+    if (auto it = ub_regs.find(r); it != ub_regs.end()) {
+      u = it->second;
+      return true;
+    }
+    const Ty &t = regs.at(o.text).ty;
+    if (t.kind == "int" && !t.is_bool && !t.is_signed && t.size < 4) {
+      u = (1LL << (8 * t.size)) - 1;
+      return true;
+    }
+    return false;
+  };
+  constexpr long long kMax31 = 0x7fffffffLL;
+  if (i32_ty(ty)) {
+    const long long tmax = ty.is_signed ? kMax31 : 0xffffffffLL;
+    const std::string w = wrap_op(h);
+    long long u = -1;
+    if (h == "call" && rv.items.size() == 3 && rv.items[2].kind == Node::Sym && rv.items[2].sig == '&') {
+      // the special registers: a block has at most 1024 threads (64 in z), a grid 2^31 - 1 blocks in x and 65535 in y, z
+      static const std::map<std::string, long long> special = {
+          {"__nfcxx_tid_x", 1023},        {"__nfcxx_tid_y", 1023},       {"__nfcxx_tid_z", 63},
+          {"__nfcxx_ntid_x", 1024},       {"__nfcxx_ntid_y", 1024},      {"__nfcxx_ntid_z", 64},
+          {"__nfcxx_ctaid_x", kMax31 - 1}, {"__nfcxx_ctaid_y", 65534},    {"__nfcxx_ctaid_z", 65534},
+          {"__nfcxx_nctaid_x", kMax31},   {"__nfcxx_nctaid_y", 65535},   {"__nfcxx_nctaid_z", 65535}};
+      if (auto it = special.find(rv.items[2].text); it != special.end()) u = it->second;
+    } else if (rv.items.size() == 4 && (w == "and" || w == "wadd" || w == "wmul" || h == "cdiv" || h == "cshr" ||
+                                        h == "crem" || h == "cshl")) {
+      // (the operands of these are integers: a call's may be a float literal)
+      long long a = 0, b = 0, c = 0;
+      const bool ka = ub_of(rv.items[2], a), kb = ub_of(rv.items[3], b);
+      if (w == "and" && (ka || kb)) {
+        // a mask that is not negative bounds the value whatever the other operand is
+        u = ka && kb ? std::min(a, b) : (ka ? a : b);
+      } else if (w == "wadd" && ka && kb && a + b <= tmax) {
+        u = a + b;
+      } else if (w == "wmul" && ka && kb && (a == 0 || b <= tmax / a)) {
+        u = a * b;
+      } else if ((h == "cdiv" || h == "cshr") && ka && kint(rv.items[3], c) && c > 0) {
+        u = h == "cdiv" ? a / c : (c < 32 ? a >> c : 0);
+      } else if (h == "crem" && kint(rv.items[3], c) && c > 0 && (ka || !ty.is_signed)) {
+        u = ka ? std::min(a, c - 1) : c - 1;
+      } else if (h == "cshl" && ka && kint(rv.items[3], c) && c >= 0 && c < 31 && (a << c) <= tmax) {
+        u = a << c;
+      }
+    } else if (h == "iconv" && rv.items.size() == 3) {
+      long long a = 0;
+      if (ub_of(rv.items[2], a) && a <= tmax) u = a;
+    }
+    if (u >= 0) ub_regs[dest] = u;
+  }
+  // an 8-byte integer converted from a 4-byte one (dequantize_V's long long i0 of an unsigned in range): its sum, or the
+  // register itself, as the value is the same
+  if (ty.kind == "int" && !ty.is_bool && ty.size == 8 && h == "iconv" && rv.items.size() == 3 && g_index_fold) {
+    const std::string r = reg(rv.items[2]);
+    long long u = 0;
+    if (r.empty() || !i32_ty(regs.at(rv.items[2].text).ty)) return;
+    if (!regs.at(rv.items[2].text).ty.is_signed && !(ub_of(rv.items[2], u) && u <= kMax31)) return;
+    if (const Lin *a = lin_get(r)) lin_set(dest, *a);
+    else lin_set(dest, Lin{"", {{r, 1, false}}, 0});
+    return;
+  }
+  if (i32_ty(ty)) {
+    if (!g_index_fold) return;
+    const std::string w = wrap_op(h);
+    const bool nsw = (h == "nadd" || h == "nsub" || h == "nmul") && ty.is_signed;
+    // the result is exact: marked, or an add or multiply that the range shows does not wrap (and is an int's value)
+    auto ur = ub_regs.find(dest);
+    const bool exact = nsw || ((w == "wadd" || w == "wmul" || h == "cshl") && ur != ub_regs.end() && ur->second <= kMax31);
+    if (!exact && h != "iconv") return;
+    // the sum of an operand: its fact (known), or the register itself (an unsigned one only below 2^31, where its sign
+    // extension is its value)
+    auto lin_of = [&](const Node &o, Lin &l, bool &known) -> bool {
+      const std::string r = reg(o);
+      if (r.empty() || !i32_ty(regs.at(o.text).ty)) return false;
+      if (const Lin *a = lin_get(r)) {
+        l = *a;
+        known = true;
+        return true;
+      }
+      known = false;
+      long long u = 0;
+      if (!regs.at(o.text).ty.is_signed && !(ub_of(o, u) && u <= kMax31)) return false;
+      l = Lin{"", {{r, 1, false}}, 0};
+      return true;
+    };
+    auto small = [](long long v, int bits) { return v > -(1LL << bits) && v < (1LL << bits); };
+    auto fits = [&](const Lin &l) {
+      if (l.t.size() > kLinTerms || !small(l.k, 40)) return false;
+      for (const LinTerm &t : l.t)
+        if (!small(t.m, 31)) return false;
+      return true;
+    };
+    long long c = 0, oc = 0;
+    Lin l;
+    bool known = false;
+    if ((w == "wadd" || w == "wsub") && rv.items.size() == 4) {
+      const Node *other = nullptr;
+      if (kint(rv.items[3], c)) other = &rv.items[2];
+      else if (w == "wadd" && kint(rv.items[2], c)) other = &rv.items[3];
+      if (other) {
+        // x + c, x - c: the operand's sum and the constant (c may be 0: the first of the unrolled copies of x + c is a
+        // sum as the others are)
+        if (kint(*other, oc) || !lin_of(*other, l, known)) return;
+        l.k = w == "wsub" ? l.k - c : l.k + c;
+        if (fits(l)) lin_set(dest, l);
+        return;
+      }
+      // x + y, x - y: the terms of both. When the ranges keep the sum below 2^31 it is one 32-bit term instead: the sum
+      // itself, or, when an operand is a value S plus a constant K (K >= 0), S + y plus K (a constant between two terms,
+      // threadIdx.y * 32 + k0 + threadIdx.x / 8, still goes last)
+      Lin a, b;
+      bool ka = false, kb = false;
+      if (!lin_of(rv.items[2], a, ka) || !lin_of(rv.items[3], b, kb)) return;
+      if (w == "wadd" && ur != ub_regs.end() && ur->second <= kMax31) {
+        // an operand as a 32-bit part and a constant: a sum of terms with M >= 0 over registers in range and its K >= 0
+        // (the part is then computed in 32 bits, as it is below 2^31), or the register itself
+        struct Part {
+          std::string r;
+          const Lin *l = nullptr;
+          long long c = 0, u = 0;
+        };
+        auto part = [&](const Node &o, const Lin &l, bool k, Part &p) {
+          p = Part{reg(o), nullptr, 0, 0};
+          if (!ub_of(o, p.u)) return false;
+          if (!k || !l.w.empty() || l.t.empty() || l.k < 0) return true;
+          long long u = 0;
+          for (const LinTerm &t : l.t) {
+            auto su = ub_regs.find(t.s);
+            if (t.m < 0 || su == ub_regs.end() || (t.m && su->second > kMax31 / t.m)) return true;
+            u += t.m * su->second;
+            if (u > kMax31) return true;
+          }
+          p = Part{"", &l, l.k, u};
+          return true;
+        };
+        // the 32-bit register of a part (its terms in 32 bits: below 2^31, so none wraps)
+        auto part_reg = [&](const Part &p) {
+          if (!p.l) return p.r;
+          std::string cur;
+          for (const LinTerm &t : p.l->t) {
+            if (t.m == 1 && cur.empty()) {
+              cur = t.s;
+              continue;
+            }
+            const std::string c0 = cur;
+            cur = memo_wide("mad32|" + gname(t.s) + "|" + std::to_string(t.m) + "|" + gname(c0), [&] {
+              std::string r = fresh("r");
+              if (c0.empty()) emit("mul.lo.s32 " + r + ", " + t.s + ", " + std::to_string(t.m) + ";");
+              else emit("mad.lo.s32 " + r + ", " + t.s + ", " + std::to_string(t.m) + ", " + c0 + ";");
+              return r;
+            });
+          }
+          return cur;
+        };
+        Part pa, pb;
+        if (part(rv.items[2], a, ka, pa) && part(rv.items[3], b, kb, pb) && pa.u + pb.u <= kMax31) {
+          if (!pa.l && !pb.l) return;  // the sum is its own register
+          const std::string ra = part_reg(pa), rb = part_reg(pb);
+          const std::string t = memo_wide("add32|" + gname(ra) + "|" + gname(rb), [&] {
+            std::string r = fresh("r");
+            emit("add.s32 " + r + ", " + ra + ", " + rb + ";");
+            return r;
+          });
+          ub_regs[t] = pa.u + pb.u;
+          lin_set(dest, Lin{"", {{t, 1, false}}, pa.c + pb.c});
+          return;
+        }
+      }
+      const long long sg = w == "wsub" ? -1 : 1;
+      if (!b.w.empty()) {
+        if (sg < 0) return;
+        if (a.w.empty()) {
+          a.w = b.w;
+        } else {
+          std::string t = fresh("rd");
+          emit("add.s64 " + t + ", " + a.w + ", " + b.w + ";");
+          a.w = t;
+        }
+      }
+      for (const LinTerm &t : b.t) lin_add(a, t.s, sg * t.m, t.varies);
+      a.k += sg * b.k;
+      if (fits(a)) lin_set(dest, a);
+      return;
+    }
+    if ((w == "wmul" || h == "cshl") && rv.items.size() == 4) {
+      const Node *other = nullptr;
+      if (h == "cshl") {
+        if (kint(rv.items[3], c) && c >= 0 && c < 31) {
+          c = 1LL << c;
+          other = &rv.items[2];
+        }
+      } else if (kint(rv.items[3], c)) {
+        other = &rv.items[2];
+      } else if (kint(rv.items[2], c)) {
+        other = &rv.items[3];
+      }
+      if (other) {
+        // x * c: the operand's sum times c
+        if (kint(*other, oc) || !lin_of(*other, l, known) || !small(c, 20)) return;
+        if (!l.w.empty()) {
+          std::string t = fresh("rd");
+          emit("mul.lo.s64 " + t + ", " + l.w + ", " + std::to_string(c) + ";");
+          l.w = t;
+        }
+        for (LinTerm &t : l.t) t.m *= c;
+        l.k *= c;
+        if (fits(l)) lin_set(dest, l);
+        return;
+      }
+      if (h == "cshl") return;
+      // x * n with x a sum W + M * S ... + K: (W * n + M * (S * n) ...) + K * n, the products in 64 bits; K * n is the
+      // term that varies between the unrolled copies (goes last)
+      for (int i = 2; i <= 3; i++) {
+        Lin n;
+        bool nk = false;
+        if (!lin_of(rv.items[i], l, known) || !known || !lin_of(rv.items[5 - i], n, nk)) continue;
+        const std::string nr = reg(rv.items[5 - i]);
+        std::string part;
+        auto add_part = [&](const std::string &x) {
+          if (part.empty()) {
+            part = x;
+          } else {
+            const std::string p0 = part;
+            part = memo_wide("add64|" + gname(p0) + "|" + gname(x), [&] {
+              std::string t = fresh("rd");
+              emit("add.s64 " + t + ", " + p0 + ", " + x + ";");
+              return t;
+            });
+          }
+        };
+        for (const LinTerm &t : l.t) {
+          if (t.m == 0) continue;
+          add_part(memo_wide("mulw|" + gname(t.s) + "|" + gname(nr) + "|" + std::to_string(t.m), [&] {
+            std::string p = fresh("rd");
+            emit("mul.wide.s32 " + p + ", " + t.s + ", " + nr + ";");
+            if (t.m != 1) {
+              std::string q = fresh("rd");
+              emit("mul.lo.s64 " + q + ", " + p + ", " + std::to_string(t.m) + ";");
+              p = q;
+            }
+            return p;
+          }));
+        }
+        if (!l.w.empty())
+          add_part(memo_wide("mul64r|" + gname(l.w) + "|" + gname(nr), [&] {
+            std::string p = fresh("rd");
+            emit("mul.lo.s64 " + p + ", " + l.w + ", " + wide_of(nr) + ";");
+            return p;
+          }));
+        if (part.empty() || !small(l.k, 31)) return;
+        Lin r{part, {}, 0};
+        if (l.k != 0) r.t.push_back({nr, l.k, true});
+        lin_set(dest, r);
+        return;
+      }
+      return;
+    }
+    if (h == "iconv" && rv.items.size() == 3) {
+      // a conversion between int and unsigned int of a value in [0, 2^31): the same value
+      const std::string r = reg(rv.items[2]);
+      const Lin *it = r.empty() ? nullptr : lin_get(r);
+      long long u = 0;
+      if (it && i32_ty(regs.at(rv.items[2].text).ty) && ub_of(rv.items[2], u) && u <= kMax31) lin_set(dest, *it);
+    }
+    return;
+  }
+  // a pointer that is another plus a constant (offset, the address of a field; a bitcast keeps it) or an element address
+  // through sums (lower_mem's index): an element address through it (lower_mem's index) takes the pointer's parts first and
+  // the constant last, where it becomes the load's immediate offset as in nvcc's code (block_q4_0's qs at 2 and
+  // block_q8_1's at 4 in mul_mat_vec_q), instead of a 64-bit add before the index's. Pointer arithmetic is modulo 2^64,
+  // so the order of the sums does not change the address.
+  if (ty.kind == "ptr" && !param_addr.count(dest) && !local_regs.count(dest)) {
+    const Node *src = nullptr;
+    long long k = 0;
+    if (head_of(rv) == "offset" && rv.items.size() == 3 && rv.items[2].kind == Node::Atom) {
+      try {
+        k = static_cast<long long>(as_int(&rv.items[2]));
+        src = &rv.items[1];
+      } catch (const BadIR &) {
+        // not a byte count: no fact
+      }
+    } else if (head_of(rv) == "bitcast" && rv.items.size() == 3) {
+      src = &rv.items[2];
+    }
+    const std::string sr = src ? reg(*src) : "";
+    if (!sr.empty()) {
+      Lin l{sr, {}, 0};
+      bool known = false;
+      if (const Lin *b = lin_get(sr)) {
+        l = *b;
+        known = true;
+      }
+      l.k += k;
+      if (!l.w.empty() && l.w[0] == '%' && (known || k != 0) && l.k > -(1LL << 40) && l.k < (1LL << 40)) lin_set(dest, l);
+    }
+  }
+}
+
 // The value of an integer operation on constants: (OP T A B) for wadd, wsub, wmul, cdiv, crem, cshl, cshr, and, or and
 // xor, and (iconv T A), with each operand's value from val (a literal, or a register known to hold a constant). The
 // result is T's value (wrapped to its width, with its sign). Used by the struct-slot analysis and by the lowering, which
 // must agree on which element of a per-thread array an index names.
 static bool fold_int_op(const Node &rhs, const std::function<bool(const Node &, long long &)> &val, long long &out) {
-  std::string h = head_of(rhs);
+  std::string h = wrap_op(head_of(rhs));
   const bool binary = h == "wadd" || h == "wsub" || h == "wmul" || h == "cdiv" || h == "crem" || h == "cshl" ||
                       h == "cshr" || h == "and" || h == "or" || h == "xor";
   if (!((binary && rhs.items.size() == 4) || (h == "iconv" && rhs.items.size() == 3))) return false;
@@ -2650,7 +3234,7 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const
   const Node &ld = st.items[1], &add = st.items[2], &sto = st.items[3];
   if (!(head_of(ld) == "let" && ld.items.size() == 4 && is_load_of(ld.items[3], name))) return "step does not load the counter";
   const Node &w = add.items.size() == 4 ? add.items[3] : add;
-  const std::string sh = head_of(w);
+  const std::string sh = wrap_op(head_of(w));
   long long k = 0;
   if (!(head_of(add) == "let" && add.items.size() == 4 && w.items.size() == 4 && w.items[2].kind == Node::Atom &&
         w.items[2].text == ld.items[1].text && is_const_int(w.items[3], &k) &&

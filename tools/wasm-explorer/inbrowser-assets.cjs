@@ -1,6 +1,6 @@
 // The assets of the in-browser compile (inbrowser.js) from this checkout's builds: the front end
-// (PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh: build/pathb-wasm), the interpreter (scripts/setup-mruby-wasm.sh:
-// build/mruby-wasm), EDG's base directory, the two scripts and the GNU version. load() gives them as inbrowser.js's
+// (PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh: build/pathb-wasm), the two scripts built by mrbbc
+// (scripts/setup-mrbbc-wasm.rb: build/mrbbc-wasm), EDG's base directory and the GNU version. load() gives them as inbrowser.js's
 // makeCompiler takes them (under node); write(dir) writes them as the page loads them (build-static.cjs).
 const fs = require("fs");
 const path = require("path");
@@ -10,16 +10,16 @@ const root = path.resolve(__dirname, "..", "..");
 const files = {
   cpfeJs: path.join(root, "build", "pathb-wasm", "cmake", "bin", "cpfe.js"),
   cpfeWasm: path.join(root, "build", "pathb-wasm", "cmake", "bin", "cpfe.wasm"),
-  mrubyJs: path.join(root, "build", "mruby-wasm", "out", "wasm", "bin", "mruby.js"),
-  mrubyWasm: path.join(root, "build", "mruby-wasm", "out", "wasm", "bin", "mruby.wasm"),
+  llvmJs: path.join(root, "build", "mrbbc-wasm", "llvm-to-pathb.js"),
+  llvmWasm: path.join(root, "build", "mrbbc-wasm", "llvm-to-pathb.wasm"),
+  emitJs: path.join(root, "build", "mrbbc-wasm", "pathb-wasm-emit.js"),
+  emitWasm: path.join(root, "build", "mrbbc-wasm", "pathb-wasm-emit.wasm"),
   base: path.join(root, "build", "pathb-wasm", "edg-base"),
-  emitter: path.join(root, "scripts", "pathb-wasm-emit.rb"),
-  llvmToPathb: path.join(root, "scripts", "llvm-to-pathb.rb"),
 };
 
-// Both tools are built.
+// Every tool is built.
 function available() {
-  return ["cpfeJs", "cpfeWasm", "mrubyJs", "mrubyWasm", "base"].every((k) => fs.existsSync(files[k]));
+  return ["cpfeJs", "cpfeWasm", "llvmJs", "llvmWasm", "emitJs", "emitWasm", "base"].every((k) => fs.existsSync(files[k]));
 }
 
 // EDG's base directory as { relative path: text } (symbolic links followed).
@@ -40,10 +40,9 @@ function gnuVersion() {
 function load() {
   return {
     cpfe: { factory: require(files.cpfeJs), module: new WebAssembly.Module(fs.readFileSync(files.cpfeWasm)) },
-    mruby: { factory: require(files.mrubyJs), module: new WebAssembly.Module(fs.readFileSync(files.mrubyWasm)) },
+    llvmToPathb: { factory: require(files.llvmJs), module: new WebAssembly.Module(fs.readFileSync(files.llvmWasm)) },
+    emitter: { factory: require(files.emitJs), module: new WebAssembly.Module(fs.readFileSync(files.emitWasm)) },
     base: baseFiles(),
-    emitter: fs.readFileSync(files.emitter, "utf8"),
-    llvmToPathb: fs.readFileSync(files.llvmToPathb, "utf8"),
     gnuVersion: gnuVersion(),
   };
 }
@@ -51,8 +50,8 @@ function load() {
 // Writes the assets into dir (inbrowser/ of the site). Returns the total size in bytes.
 function write(dir) {
   fs.mkdirSync(dir, { recursive: true });
-  const copy = { "cpfe.js": files.cpfeJs, "cpfe.wasm": files.cpfeWasm, "mruby.js": files.mrubyJs,
-    "mruby.wasm": files.mrubyWasm, "pathb-wasm-emit.rb": files.emitter, "llvm-to-pathb.rb": files.llvmToPathb };
+  const copy = { "cpfe.js": files.cpfeJs, "cpfe.wasm": files.cpfeWasm, "llvm-to-pathb.js": files.llvmJs,
+    "llvm-to-pathb.wasm": files.llvmWasm, "pathb-wasm-emit.js": files.emitJs, "pathb-wasm-emit.wasm": files.emitWasm };
   for (const n of Object.keys(copy)) fs.copyFileSync(copy[n], path.join(dir, n));
   fs.writeFileSync(path.join(dir, "base.json"), JSON.stringify(baseFiles()));
   fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ gnuVersion: gnuVersion() }) + "\n");
