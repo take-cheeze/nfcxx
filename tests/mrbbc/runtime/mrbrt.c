@@ -4950,6 +4950,14 @@ static void dbl_op(int op, MV *dst, double x, double y) {
     case MRBBC_OP_SUB: *dst = flt_value(x - y); return;
     case MRBBC_OP_MUL: *dst = flt_value(x * y); return;
     case MRBBC_OP_DIV: *dst = flt_value(x / y); return;
+    case MRBBC_OP_MOD: {
+      double r;
+      if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      r = fmod(x, y);
+      if ((r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0)) r += y;
+      *dst = flt_value(r);
+      return;
+    }
     case MRBBC_OP_LT: *dst = bool_value(x < y); return;
     case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
     case MRBBC_OP_GT: *dst = bool_value(x > y); return;
@@ -5514,7 +5522,10 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
     int64_t x = int_of(a), y;
-    if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer with a Float operand is not lowered yet");
+    if (tag_of(b) == MRBBC_FLT) {
+      dbl_op(op, dst, (double)x, flt_of(b));
+      return;
+    }
     if (tag_of(b) != MRBBC_INT) {
       snprintf(msg, sizeof msg, "%s can't be coerced into Integer", tag_of(b) == MRBBC_NIL ? "nil" : class_name(b));
       mrbbc_raise("TypeError", msg);
@@ -5864,8 +5875,8 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
  * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
 static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
-    case MRBBC_INT:
-    case MRBBC_FLT: return op <= MRBBC_OP_POW;
+    case MRBBC_INT: return op <= MRBBC_OP_POW || (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR);
+    case MRBBC_FLT: return op <= MRBBC_OP_POW || op == MRBBC_OP_MOD;
     case MRBBC_STR: return (op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW) || op == MRBBC_OP_MOD;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ ||
                            op == MRBBC_OP_AND || op == MRBBC_OP_OR;
@@ -5925,6 +5936,15 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     *dst = bool_value(op == MRBBC_OP_AND ? x && y : op == MRBBC_OP_OR ? x || y : x != y);
     return;
   }
+  if (op >= MRBBC_OP_AND && op <= MRBBC_OP_XOR) {
+    if (tag_of(a) == MRBBC_FLT) no_method(op_method(op), a);
+    if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG) && tag_of(b) == MRBBC_FLT) {
+      char value[96], msg[160];
+      flo_format(value, flt_of(b));
+      snprintf(msg, sizeof msg, "%s can't be coerced into Integer", value);
+      mrbbc_raise("TypeError", msg);
+    }
+  }
   if (tag_of(a) == MRBBC_BIG || (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_BIG)) {
     big_binop(op, dst, a, b);
     return;
@@ -5961,6 +5981,7 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
+      !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
       !(tag_of(a) == MRBBC_ARY && (op == MRBBC_OP_AND || op == MRBBC_OP_OR)))  /* Array#& and Array#| (ary_op) */
     no_method(op_method(op), a);
   switch (tag_of(a)) {
@@ -13755,7 +13776,12 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
   long i, n;
   if (tag_of(recv) == MRBBC_STR && tag_of(other) == MRBBC_STR) { mrbbc_append(dst, recv, other); return; }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
-  if (tag_of(other) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+  if (tag_of(other) != MRBBC_ARY) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(other));
+    mrbbc_raise("TypeError", msg);
+  }
+  check_mutable(recv);
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *other;
@@ -19443,7 +19469,8 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
           long alen;
           if (tag_of(&args[i]) != MRBBC_ARY) {
             mrbbc_gc_leave(&frame);
-            mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+            snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(&args[i]));
+            mrbbc_raise("TypeError", msg);
           }
           alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
           for (j = 0; j < alen; j++) {
