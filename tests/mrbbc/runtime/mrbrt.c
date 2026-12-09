@@ -5860,7 +5860,8 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
  * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
 static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
-    case MRBBC_INT:
+    /* Integer's own %, &, |, ^ and >> too: a top-level def of one (an Object method) does not shadow them */
+    case MRBBC_INT: return op <= MRBBC_OP_XOR || op == MRBBC_OP_SHR;
     case MRBBC_FLT: return op <= MRBBC_OP_POW;
     case MRBBC_STR: return (op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW) || op == MRBBC_OP_MOD;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ ||

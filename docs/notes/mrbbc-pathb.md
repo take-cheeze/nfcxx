@@ -1364,6 +1364,23 @@ The catalog's other entries, as mrbbc stands:
 | `LAMBDA` Proc objects pooled; one-element `*args` kept unboxed (<https://qiita.com/miura1729/items/f6bab26eecfa1ebc78a8>) | not done: both need an escape proof of the Proc or the rest Array |
 | method inlining in general | not done (the JIT's own author calls it the source of most of its bugs) |
 
+[mrbbc-miura-survey.md](mrbbc-miura-survey.md) covers the rest of the author's work, including his blog series on the JIT
+and his ahead-of-time compiler mruby-meta-circular. It also has a plan for what mrbbc takes next.
+
+#### Integer division inline
+
+`/` and `%` on two small integers run inline in the word layouts (`emit_binop_fast`). The code untags both operands,
+divides with `cdiv` and `crem`, and moves the quotient and remainder toward minus infinity when the remainder and the
+divisor differ in sign. A divisor of 0 or -1 takes the runtime path.
+
+`builtin_op` now counts Integer's `%`, `&`, `|`, `^` and `>>` as builtins, as it already counted `+` and `/`. Two things
+follow:
+
+- These operators skip the method lookup.
+- A top-level `def %` (an Object method) no longer shadows `Integer#%`, which matches mruby.
+
+A sieve using `%` runs in 58% fewer instructions. `int_divmod_fast.rb` and `int_op_shadow.rb` check it.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):

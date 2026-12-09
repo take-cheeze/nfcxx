@@ -12,7 +12,7 @@
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset, load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
-# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul and cshr. Anything else is refused, never guessed.
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr. Anything else is refused, never guessed.
 #
 # The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
 # The IR's (layout ...) header says how big long and a pointer are, and the C checks that at compile time (a negative
@@ -766,7 +766,7 @@ class CEmit
       raise Refused, "cshr of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
       s = scalar(ot)
       "mrbbc_c_sar_#{s[4]}(#{operand(e[2], ot)}, #{shift_count(e[3], s)})"
-    when "cadd", "csub", "cmul"
+    when "cadd", "csub", "cmul", "cdiv", "crem"
       ot = e[1]
       raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
       s = scalar(ot)
@@ -927,7 +927,14 @@ MRBBC_C_INLINE int mrbbc_c_count_ll(long long n, int width) { if (n < 0 || n >= 
     return a * b; \
   }
 #endif
+/* the checked quotient and remainder (truncating, as C's): abort() for a zero divisor and for MIN / -1, as the IR's trap */
+#define MRBBC_C_DIVREM(sfx, T, MIN) \
+  MRBBC_C_INLINE T mrbbc_c_cdiv_##sfx(T a, T b) { if (b == 0 || (a == MIN && b == -1)) abort(); return a / b; } \
+  MRBBC_C_INLINE T mrbbc_c_crem_##sfx(T a, T b) { if (b == 0 || (a == MIN && b == -1)) abort(); return a % b; }
 #include <limits.h>
+MRBBC_C_DIVREM(i, int, INT_MIN)
+MRBBC_C_DIVREM(l, long, LONG_MIN)
+MRBBC_C_DIVREM(ll, long long, LLONG_MIN)
 MRBBC_C_CHECKED(i, int, unsigned int, INT_MIN, INT_MAX)
 MRBBC_C_CHECKED(l, long, unsigned long, LONG_MIN, LONG_MAX)
 MRBBC_C_CHECKED(ll, long long, unsigned long long, LLONG_MIN, LLONG_MAX)

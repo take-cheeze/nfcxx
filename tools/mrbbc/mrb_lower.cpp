@@ -715,7 +715,8 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     else emit_int_op(c, op, dst, lhs, rhs, 0, std::string(), cmp);
     return;
   }
-  const bool word_op = op == kOpEq || op == kOpNeq || op == kOpAnd || op == kOpOr || op == kOpXor || op == kOpShr;
+  const bool word_op = op == kOpEq || op == kOpNeq || op == kOpAnd || op == kOpOr || op == kOpXor || op == kOpShr ||
+                       op == kOpDiv || op == kOpMod;
   if (!word_layout() || !word_op) {
     call_binop(c, op, dst, lhs, rhs);
     set_cmp_from(c, cmp, dst);
@@ -743,6 +744,31 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     c.line("))");
     if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
     c.line("(goto " + done + ")");
+  } else if (op == kOpDiv || op == kOpMod) {
+    // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is not
+    // the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the range) takes
+    // the runtime's path. |q| <= |x| and |r| < |y| otherwise, so both are small integers.
+    std::string x = c.fresh(), y = c.fresh(), g0 = c.fresh(), g1 = c.fresh(), q = c.fresh(), r = c.fresh();
+    c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+    c.line("(let " + g0 + " bool (ne " + w + " " + y + " " + wconst(0) + "))");
+    c.line("(if " + g0 + " (then");
+    c.line("(let " + g1 + " bool (ne " + w + " " + y + " " + wconst(-1) + "))");
+    c.line("(if " + g1 + " (then");
+    c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
+    c.line("(let " + q + " " + w + " (cdiv " + w + " " + x + " " + y + "))");
+    c.line("(let " + r + " " + w + " (crem " + w + " " + x + " " + y + "))");
+    std::string nz = c.fresh(), sx = c.fresh(), neg = c.fresh();
+    c.line("(let " + nz + " bool (ne " + w + " " + r + " " + wconst(0) + "))");
+    c.line("(if " + nz + " (then");
+    c.line("(let " + sx + " " + w + " (xor " + w + " " + r + " " + y + "))");
+    c.line("(let " + neg + " bool (lt.s " + w + " " + sx + " " + wconst(0) + "))");
+    std::string q1 = c.fresh(), r1 = c.fresh();
+    c.line("(if " + neg + " (then");
+    c.line("(let " + q1 + " " + w + " (wsub " + w + " " + q + " " + wconst(1) + "))");
+    c.line("(let " + r1 + " " + w + " (wadd " + w + " " + r + " " + y + "))");
+    c.line("(set " + q + " " + q1 + ") (set " + r + " " + r1 + ")))))");
+    store_small(c, dst, op == kOpDiv ? q : r);
+    c.line("(goto " + done + ")))))");
   } else if (op == kOpShr) {
     std::string y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), x = c.fresh(), r = c.fresh();
     c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
@@ -776,10 +802,6 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
 void emit_binary(Ctx &c, int op, unsigned a, unsigned b, const long long *known = nullptr,
                  const std::string &cmp = std::string()) {
   std::string dst = c.reg(a), lhs = c.reg(a), rhs = c.reg(b);
-  if (op == kOpDiv) {
-    call_binop(c, op, dst, lhs, rhs);
-    return;
-  }
   emit_binop_fast(c, op, dst, lhs, rhs, known, cmp);
 }
 
