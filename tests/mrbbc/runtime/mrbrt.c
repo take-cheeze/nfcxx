@@ -3415,6 +3415,8 @@ RT_SHARED void buf_str(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
 
 RT_SHARED void buf_char(Buf *b, char c) { buf_put(b, &c, 1); }
 
+/* String#inspect of this build (byte strings): the named escapes, \# before #{ #$ #@, \xHH for other bytes that are
+ * not printable ASCII. */
 /* mruby's symname_p (src/symbol.c): whether a symbol's name prints with no quotes, as :NAME. Its identifier characters are
  * the ASCII letters, digits and _, and any byte from 0x80 up (MRB_UTF8 is not on). */
 static int sym_identchar(unsigned char c) {
@@ -3514,12 +3516,11 @@ id:
   return *m == '\0';
 }
 
-/* String#inspect uses \u escapes for unnamed ASCII controls in UTF-8 strings and \x escapes for invalid bytes.
- * The \x escape is upper case for Strings and lower case for mruby Symbol names. */
-static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper, int utf8);
-static void inspect_bytes(Buf *b, const char *s, long n) { inspect_bytes_hex(b, s, n, 1, 0); }
+/* hex: the case of a \xNN escape: CRuby's upper case for a String, mruby's lower case for a Symbol's name (sym_inspect) */
+static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper);
+static void inspect_bytes(Buf *b, const char *s, long n) { inspect_bytes_hex(b, s, n, 1); }
 
-static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper, int utf8) {
+static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
   long k;
   buf_char(b, '"');
   for (k = 0; k < n; k++) {
@@ -3544,7 +3545,7 @@ static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper, int utf8
           buf_char(b, (char)c);
         } else {
           char h[8];
-          snprintf(h, sizeof h, utf8 && c < 0x80 ? "\\u%04X" : upper ? "\\x%02X" : "\\x%02x", (unsigned)c);
+          snprintf(h, sizeof h, upper ? "\\x%02X" : "\\x%02x", (unsigned)c);
           buf_str(b, h);
         }
     }
@@ -3680,16 +3681,12 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       buf_str(b, h);
       break;
     }
-    case MRBBC_STR: {
-      const MStr *s = str_of(v);
-      inspect_bytes_hex(b, s->p, s->len, 1, s->enc == MRBBC_ENC_UTF8);
-      break;
-    }
+    case MRBBC_STR: inspect_bytes(b, str_of(v)->p, str_of(v)->len); break;
     case MRBBC_SYM:
       /* mruby's sym_inspect: the name with no quotes when it is a plain one, else the String#inspect of the name */
       buf_char(b, ':');
       if (symname_plain(sym_of(v))) buf_str(b, sym_of(v));
-      else inspect_bytes_hex(b, sym_of(v), (long)strlen(sym_of(v)), 0, 0);
+      else inspect_bytes_hex(b, sym_of(v), (long)strlen(sym_of(v)), 0);
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;

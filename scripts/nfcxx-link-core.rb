@@ -104,7 +104,8 @@ module NfcxxLink
       return usage("nfcxx-link: compile-clean takes OUT and the sources") if rest.empty?
       compile_clean(rest[0], rest[1..])
     else
-      usage("nfcxx-link: records-rm, cleanup or compile-clean (got #{cmd.inspect})")
+      # Commands are ASCII. Quote unknown argv bytes consistently across runtimes.
+      usage("nfcxx-link: records-rm, cleanup or compile-clean (got #{cmd.nil? ? "nil" : cmd.b.inspect})")
     end
   end
 
