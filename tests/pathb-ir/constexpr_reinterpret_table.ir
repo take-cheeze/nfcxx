@@ -1,0 +1,71 @@
+(ir-module "constexpr_reinterpret_table.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "rows" (const (array 2 (const (struct "Row")))) 32 8 (static) (init
+    (addr 0 (ptr void) &"_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1fEv" 0)
+    (scalar 8 int (const int 2))
+    (scalar 16 (ptr void) (null (ptr void)))
+    (scalar 24 int (const int 3))))
+(global "h" (const (struct "Handle")) 8 8 (static) (init
+    (addr 0 (ptr (const (struct "Row"))) @"rows" 0)))
+(global "h1" (const (struct "Handle")) 8 8 (static) (init
+    (addr 0 (ptr (const (struct "Row"))) @"rows" 16)))
+
+(function "_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1fEv"
+  (ret int)
+  (params)
+  (static)
+  (return (const int 5)))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "fp" (ptr (fn int ())) 8 8)
+  (let %0 bool (ne int (const int 0) (const int 0)))
+  (if %0
+    (then
+      (block
+        (return (const int 1)))))
+  (nonnull @"rows")
+  (let %1 (ptr void) (load (ptr void) @"rows"))
+  (let %2 (ptr (fn int ())) (bitcast (ptr (fn int ())) %1))
+  (store (ptr (fn int ())) $"fp" %2)
+  (let %3 (ptr (fn int ())) (load (ptr (fn int ())) $"fp"))
+  (nonnull %3)
+  (let %4 int (call int %3))
+  (nonnull @"rows")
+  (let %5 (ptr int) (offset @"rows" 8))
+  (let %6 int (load int %5))
+  (let %7 int (wadd int %4 %6))
+  (let %8 (ptr (const (struct "Row"))) (offset @"rows" 16))
+  (nonnull %8)
+  (let %9 (ptr int) (offset %8 8))
+  (let %10 int (load int %9))
+  (let %11 int (wadd int %7 %10))
+  (let %12 int (wsub int %11 (const int 10)))
+  (return %12))
+
+(function "_ZN6HandleC1EPK3Row"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "Handle")))) (param %1 "r" (ptr (const (struct "Row")))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "Handle"))) 8 8)
+  (slot "r" (ptr (const (struct "Row"))) 8 8)
+  (store (ptr (struct "Handle")) $"tmp" %0)
+  (store (ptr (const (struct "Row"))) $"r" %1)
+  (let %2 (ptr (const (struct "Row"))) (load (ptr (const (struct "Row"))) $"r"))
+  (let %3 (ptr (struct "Handle")) (load (ptr (struct "Handle")) $"tmp"))
+  (nonnull %3)
+  (store (ptr (const (struct "Row"))) %3 %2)
+  (return))
+
+(function "_ZN6HandleC2EPK3Row"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "Handle")))) (param %1 "tmp" (ptr (const (struct "Row")))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "Handle"))) 8 8)
+  (slot "tmp.1" (ptr (const (struct "Row"))) 8 8)
+  (store (ptr (struct "Handle")) $"tmp" %0)
+  (store (ptr (const (struct "Row"))) $"tmp.1" %1)
+  (let %2 (ptr (struct "Handle")) (load (ptr (struct "Handle")) $"tmp"))
+  (let %3 (ptr (const (struct "Row"))) (load (ptr (const (struct "Row"))) $"tmp.1"))
+  (eval (call void &"_ZN6HandleC1EPK3Row" %2 %3))
+  (return))

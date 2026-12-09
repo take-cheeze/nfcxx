@@ -40,6 +40,17 @@ refuse() {  # refuse FILE.cu MESSAGE-SUBSTRING
 }
 
 pass bounds.cu "launch_bounds: no error, 0 mismatches"
+# The bounds reach the PTX entries as nvcc writes them (.maxntid, and .minnctapersm when given): without .maxntid
+# ptxas caps a kernel at 64 registers (blocks of up to 1024 threads), which serialized flash_attn_ext_vec's loads.
+if NFCXX_CU_CACHE="$out/cucache" "$root/nfcxx" -c -I"$cuda/include" ../rewrite/launch_bounds.cu -o "$out/lbp.o" > "$out/lbp.log" 2>&1 \
+   && cat "$out"/cucache/cu/*/launch_bounds.groups/*.ptx > "$out/lbp.ptx" \
+   && grep -A2 -F '__nfcxx_k_scale_256_2(' "$out/lbp.ptx" > /dev/null \
+   && [ "$(grep -A8 -F '__nfcxx_k_scale_256_2(' "$out/lbp.ptx" | grep -E '^\.(maxntid|minnctapersm)' | tr '\n' ' ')" = ".maxntid 128 .minnctapersm 2 " ] \
+   && [ "$(grep -A8 -F '__nfcxx_k_copy_64(' "$out/lbp.ptx" | grep -E '^\.(maxntid|minnctapersm)' | tr '\n' ' ')" = ".maxntid 64 " ]; then
+  echo "pass launch_bounds ptx: .maxntid/.minnctapersm on the entries"
+else
+  echo "FAIL launch_bounds ptx"; grep -m5 -E 'error|refused' "$out/lbp.log"; fail=1
+fi
 pass async.cu "async: no error, 0 mismatches"
 pass decl_macro.cu "decl macro: no error, 14"
 pass enum_extern_block.cu "enum extern block: no error, 0 mismatches"
