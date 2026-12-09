@@ -9,13 +9,11 @@
 #   rebuilt: its time is refreshed. --check builds nothing and fails when a helper would be built (no bundler needed).
 #   --force rebuilds regardless. --cache-key prints a digest of every file the helpers can be built from (CI cache keys).
 require 'optparse'
-require 'open3'
-require_relative '../bc2cpp/tools/script_world/mrbbc_build'
-require_relative 'nfcxx-mrbbc'
+require_relative 'nfcxx-mrbbc-build'
 
 # a superset of what any helper's build reads (the stamp has the exact list): the cache key of build/mrbbc-scripts in CI
 CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/*
-                     tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/onigmo.sh scripts/nfcxx-mrbbc.rb
+                     tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/onigmo.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
                      scripts/setup-mrbbc-scripts.rb scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc.sh scripts/pathb-qbe-emit.rb
                      Gemfile.lock].freeze
 
@@ -45,26 +43,9 @@ if mode == :cache_key
   exit
 end
 
-cc = ENV.fetch('CC', 'cc')
-cc_version = begin
-  Open3.capture2e(cc, '--version')[0].lines.first.to_s.chomp
-rescue SystemCallError
-  ''
-end
 # what the build of HELPER depends on besides its input files
 settings = lambda do |helper|
-  ["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}",
-   "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}",
-   "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}", "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}",
-   "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}"]
-end
-# the stamp's inputs: files of the repository (gems installed under it excluded: Gemfile.lock stands for them) and the QBE and
-# lowerer executables wherever they are
-stamp_inputs = lambda do |paths|
-  tools = [ScriptWorldMrbbcBuild.qbe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
-  paths.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq.select do |name|
-    tools.include?(name) || (!name.start_with?('/') && !name.match?(%r{\A(?:vendor|\.bundle)/|/gems/}) && File.file?(File.join(root, name)))
-  end
+  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}"])
 end
 
 stale = []
@@ -79,12 +60,7 @@ targets.each do |target|
     stale << target
     next
   end
-  inputs = helper.stale + helper.build
-  built = ScriptWorldMrbbcBuild.build(sources: helper.build.map { |path| File.join(root, path) }, output: exe,
-                                      return_status: helper.status, inputs: inputs)
-  inputs += $LOADED_FEATURES + [File.expand_path(__FILE__)] +
-            NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: root) }
-  NfcxxMrbbc.write_stamp(exe, settings.call(helper), stamp_inputs.call(inputs))
-  puts built
+  puts NfcxxMrbbcBuild.build(exe, sources: helper.build.map { |path| File.join(root, path) }, settings: settings.call(helper),
+                              return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)])
 end
 abort "setup-mrbbc-scripts: missing or stale: #{stale.join(' ')}" unless stale.empty?

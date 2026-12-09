@@ -1,0 +1,1 @@
+mrbbc: integer `/` and `%` on small integers run inline. A top-level `def` of `%`, `&`, `|`, `^` or `>>` no longer shadows Integer's own operator. A survey of miura1729's mruby JIT and mruby-meta-circular ideas, with a plan, is in docs/notes/mrbbc-miura-survey.md.

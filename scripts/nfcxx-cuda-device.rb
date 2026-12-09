@@ -59,6 +59,7 @@
 # the amdgcn clang when NFCXX_AMDGPU_ARCH and NFCXX_AMDGPU_CLANG are not set, and a device image cache without --cache-key).
 
 require "digest"
+require "etc"
 require "open3"
 require "rbconfig"
 require "securerandom"
@@ -506,10 +507,10 @@ class CudaDevicePlan
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
         # the functions are compiled by NFCXX_EMIT_JOBS threads (default 4); the text does not depend on the count
-        run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--jobs=#{env("NFCXX_EMIT_JOBS", "4")}",
+        run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--jobs=#{env("NFCXX_EMIT_JOBS", default_jobs)}",
                 "--groups-dir=#{@groups_dir}",
                 "--max-const-bytes=#{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")}",
-                "--max-ptx-lines=#{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}", *kopts, "#{@dev}.ir")
+                "--max-ptx-lines=#{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}", *group_lines, *kopts, "#{@dev}.ir")
       end
     end
   end
@@ -530,7 +531,7 @@ class CudaDevicePlan
           # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
           # failure of any of them as 123 (the bash's xargs -P)
           status = group(soft: true) do
-            emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", "4")])
+            emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", default_jobs)])
             names.each do |g|
               run_cmd(@ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
             end
@@ -566,6 +567,12 @@ class CudaDevicePlan
   # NFCXX_CUDA_UNSWITCH=0: no loop unswitching in the IR passes (pathb-ir-opt.rb --unswitch: a loop that tests a local the
   # loop never writes, as llama.cpp's mul_mat_vec_q tests use_gate, becomes a copy for each outcome); on by default
   def unswitch = env("NFCXX_CUDA_UNSWITCH", "1")
+  # the workers of the emitter and of ptxas when NFCXX_EMIT_JOBS / NFCXX_PTXAS_JOBS are unset: the processors (NFCXX_NPROC,
+  # else the machine's), at most 16
+  # NFCXX_CUDA_GROUP_LINES=N: the lines after which a PTX module takes no more kernels (pathb-ptx-emit --group-lines; its
+  # default is 250000)
+  def group_lines = (v = env("NFCXX_CUDA_GROUP_LINES")) ? ["--group-lines=#{v}"] : []
+  def default_jobs = [[(env("NFCXX_NPROC") || Etc.nprocessors).to_i, 1].max, 16].min.to_s
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -585,7 +592,7 @@ class CudaDevicePlan
     opts << "--kernel-roots=#{@dev}.kernels"
     group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2) do
       out_to("#{ir}.opt")
-      # pathb-ir-opt.rb with its scalar replacement on forked workers (NFCXX_IR_OPT_JOBS, default 4)
+      # pathb-ir-opt.rb with its scalar replacement on forked workers (NFCXX_IR_OPT_JOBS, default the processors up to 16)
       run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt-par.rb", *opts, ir)
       run_cmd("mv", "#{ir}.opt", ir)
     end
@@ -665,6 +672,7 @@ class CudaDevicePlan
     text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
     text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys
     text << "unswitch #{unswitch}\n" unless unswitch == "1"
+    text << "group-lines #{env("NFCXX_CUDA_GROUP_LINES")}\n" if env("NFCXX_CUDA_GROUP_LINES")
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))

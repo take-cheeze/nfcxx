@@ -47,6 +47,9 @@ unless File.file?("#{src}/sqlite3.c") && Digest::SHA256.file("#{src}/sqlite3.c")
   end
 end
 
+# --src-only: only the checked amalgamation in build/sqlite/src (scripts/setup-sqlvm.sh, which builds its own copy).
+exit 0 if ARGV[0] == "--src-only"
+
 # SQLITE_THREADSAFE=1: the serialized mode, safe to share one connection set across threads. SQLITE_DQS=0: a double-quoted
 # word is an identifier, never a string literal (the SQL standard's reading).
 FileUtils.rm_rf(dest)

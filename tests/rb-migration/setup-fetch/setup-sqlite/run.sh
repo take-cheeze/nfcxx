@@ -64,4 +64,7 @@ rbm_case download-fails setup_none ""
 rbm_case zip-sha-mismatch setup_bad_zip ""
 rbm_case nfcc-fails setup_nfcc_fails ""
 rbm_case unzip-fails setup_unzip_fails ""
+rbm_case src-only setup_zip "" --src-only
+rbm_case src-only-cached setup_cached "" --src-only
+rbm_case src-only-download-fails setup_none "" --src-only
 rbm_summary

@@ -574,10 +574,11 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     return t;
   };
   auto over = [&](const Trial &t) { return t.lines > budget->max_ptx_lines || t.bytes > budget->max_const_bytes; };
+  const size_t target = std::min(budget->group_lines, budget->max_ptx_lines);
   for (size_t e : entries) {
     if (groups.empty()) start_group();
     Trial t = trial(e);
-    if (over(t) && !groups.back().kernels.empty()) {
+    if ((over(t) || t.lines > target) && !groups.back().kernels.empty()) {
       start_group();
       t = trial(e);
     }
