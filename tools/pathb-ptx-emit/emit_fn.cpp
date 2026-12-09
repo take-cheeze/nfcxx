@@ -2661,7 +2661,14 @@ std::string Fn::value_key(const Node &rv) {
 // facts only change addresses: the int register keeps its 32-bit value for every other use (a bounds check tests it).
 void Fn::value_facts(const Node &rv, const std::string &dest, const Ty &ty) {
   const std::string h = head_of(rv);
-  auto kint = [&](const Node &o, long long &k) { return known_int(o, k); };
+  // (a literal that is not an integer is not a known integer: the facts never refuse a form)
+  auto kint = [&](const Node &o, long long &k) {
+    try {
+      return known_int(o, k);
+    } catch (const BadIR &) {
+      return false;
+    }
+  };
   // the PTX register of an operand that is a let's register (not changed by a set), or ""
   auto reg = [&](const Node &o) -> std::string {
     if (o.kind != Node::Atom || !regs.count(o.text) || set_target(o.text)) return "";
@@ -2701,7 +2708,9 @@ void Fn::value_facts(const Node &rv, const std::string &dest, const Ty &ty) {
           {"__nfcxx_ctaid_x", kMax31 - 1}, {"__nfcxx_ctaid_y", 65534},    {"__nfcxx_ctaid_z", 65534},
           {"__nfcxx_nctaid_x", kMax31},   {"__nfcxx_nctaid_y", 65535},   {"__nfcxx_nctaid_z", 65535}};
       if (auto it = special.find(rv.items[2].text); it != special.end()) u = it->second;
-    } else if (rv.items.size() == 4) {
+    } else if (rv.items.size() == 4 && (w == "and" || w == "wadd" || w == "wmul" || h == "cdiv" || h == "cshr" ||
+                                        h == "crem" || h == "cshl")) {
+      // (the operands of these are integers: a call's may be a float literal)
       long long a = 0, b = 0, c = 0;
       const bool ka = ub_of(rv.items[2], a), kb = ub_of(rv.items[3], b);
       if (w == "and" && (ka || kb)) {
