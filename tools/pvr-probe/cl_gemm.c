@@ -13,6 +13,11 @@
  *   h16   the same in half precision: speed only, the products round (reported as max error)
  *   dot   acc += dot_4x8packed_ss_int(a, b)                   (cl_khr_integer_dot_product)
  *   i32   convert_int4(as_char4) both, integer multiply-adds
+ *   u64   no unpacking in the loop: two int8 multiply-adds per 32x32->64-bit integer multiply-add (SWAR). The host
+ *         offsets each value by 128 (to 0..255) and packs each pair of K values into one uint, A as a0 + a1*2^24
+ *         and B as b1 + b0*2^24, so bits 24..47 of their 64-bit product are a0*b0 + a1*b1. Each work-item sums
+ *         128 pairs in a 64-bit accumulator, adds those bits to a uint, and at the end takes the offsets back
+ *         out with the host's row sums of A and Bt. The packed inputs are twice the size.
  * GMAC/s is M*N*K over the median of REPS runs (after a second of warm-up), on the CPU clock.
  * The result is checked against the CPU on 4096 sampled elements of C.
  * -dump DIR writes each variant's program binary to DIR/NAME.bin; -bin FILE runs FILE instead of the source
@@ -105,9 +110,41 @@ static const char *kernel_src =
 	"  }\n"
 	"}\n";
 
-struct var { const char *name, *def; int exact; };
+/* u64: A and Bt hold one uint per pair of K values (K16 is still K/16, so a row is 2*K16 uint4); SA and SB are
+ * the row sums of the original A and Bt. Chunks of 32 uint4 (128 pairs) keep both 24-bit lanes in range:
+ * a0*b0 + a1*b1 <= 2*255^2 < 2^17 a pair, and the low lane a0*b1 < 2^16. Unsigned, so `(ulong)x * y` has no
+ * sign-extension terms. */
+static const char *kernel_u64_src =
+	"__kernel void gemm(__global const uint4 *A, __global const uint4 *Bt, __global int *C, uint K16, uint N,\n"
+	"                   __global const int *SA, __global const int *SB)\n"
+	"{\n"
+	"  uint n0 = get_global_id(0) * TN, m0 = get_global_id(1) * TM, K8 = 2 * K16;\n"
+	"  uint acc[TM][TN];\n"
+	"#pragma unroll\n  for (int i = 0; i < TM; ++i)\n#pragma unroll\n    for (int j = 0; j < TN; ++j) acc[i][j] = 0;\n"
+	"  __global const uint4 *pa = A + m0 * K8, *pb = Bt + n0 * K8;\n"
+	"  for (uint k0 = 0; k0 < K8; k0 += 32) {\n"
+	"    ulong s[TM][TN];\n"
+	"#pragma unroll\n    for (int i = 0; i < TM; ++i)\n#pragma unroll\n      for (int j = 0; j < TN; ++j) s[i][j] = 0;\n"
+	"    uint ke = min(k0 + 32, K8);\n"
+	"    for (uint kk = k0; kk < ke; ++kk) {\n"
+	"      uint4 a[TM], b[TN];\n"
+	"#pragma unroll\n      for (int i = 0; i < TM; ++i) a[i] = pa[i * K8 + kk];\n"
+	"#pragma unroll\n      for (int j = 0; j < TN; ++j) b[j] = pb[j * K8 + kk];\n"
+	"#pragma unroll\n      for (int i = 0; i < TM; ++i)\n#pragma unroll\n        for (int j = 0; j < TN; ++j)\n"
+	"          s[i][j] += (ulong)a[i].x * b[j].x + (ulong)a[i].y * b[j].y + (ulong)a[i].z * b[j].z + (ulong)a[i].w * b[j].w;\n"
+	"    }\n"
+	"#pragma unroll\n    for (int i = 0; i < TM; ++i)\n#pragma unroll\n      for (int j = 0; j < TN; ++j)\n"
+	"        acc[i][j] += (uint)(s[i][j] >> 24) & 0xffffffu;\n"
+	"  }\n"
+	"#pragma unroll\n  for (int i = 0; i < TM; ++i)\n#pragma unroll\n"
+	"    for (int j = 0; j < TN; ++j)\n"
+	"      C[(m0 + i) * N + n0 + j] = (int)acc[i][j] - 128 * (SA[m0 + i] + SB[n0 + j]) - (int)(16384 * 16 * K16);\n"
+	"}\n";
+
+struct var { const char *name, *def; int exact, packed; };
 static const struct var vars[] = {
-	{ "f32", "-DV_F32", 1 }, { "h16", "-DV_H16", 0 }, { "dot", "-DV_DOT", 1 }, { "i32", "-DV_I32", 1 },
+	{ "f32", "-DV_F32", 1, 0 }, { "h16", "-DV_H16", 0, 0 }, { "dot", "-DV_DOT", 1, 0 }, { "i32", "-DV_I32", 1, 0 },
+	{ "u64", "", 1, 1 },
 };
 
 static uint32_t rng = 12345;
@@ -194,6 +231,31 @@ int main(int argc, char **argv)
 	CLC(err);
 	CLC(p_clEnqueueWriteBuffer(q, bA, CL_TRUE, 0, (size_t)M * K, A, 0, NULL, NULL));
 	CLC(p_clEnqueueWriteBuffer(q, bB, CL_TRUE, 0, (size_t)N * K, Bt, 0, NULL, NULL));
+	/* u64's packed copies: one uint per pair of K values, offset to 0..255; and the row sums */
+	uint32_t *A2 = malloc((size_t)M * K * 2), *B2 = malloc((size_t)N * K * 2);
+	int32_t *SA = calloc(M, 4), *SB = calloc(N, 4);
+	for (size_t r = 0; r < M; r++)
+		for (size_t j = 0; j < K / 2; j++) {
+			const int8_t *x = A + r * K + 2 * j;
+			A2[r * K / 2 + j] = (uint32_t)(x[0] + 128) + ((uint32_t)(x[1] + 128) << 24);
+			SA[r] += x[0] + x[1];
+		}
+	for (size_t r = 0; r < N; r++)
+		for (size_t j = 0; j < K / 2; j++) {
+			const int8_t *x = Bt + r * K + 2 * j;
+			B2[r * K / 2 + j] = (uint32_t)(x[1] + 128) + ((uint32_t)(x[0] + 128) << 24);
+			SB[r] += x[0] + x[1];
+		}
+	cl_mem bSA = p_clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)M * 4, SA, &err);
+	CLC(err);
+	cl_mem bSB = p_clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)N * 4, SB, &err);
+	CLC(err);
+	cl_mem bA2 = p_clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)M * K * 2, NULL, &err);
+	CLC(err);
+	cl_mem bB2 = p_clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)N * K * 2, NULL, &err);
+	CLC(err);
+	CLC(p_clEnqueueWriteBuffer(q, bA2, CL_TRUE, 0, (size_t)M * K * 2, A2, 0, NULL, NULL));
+	CLC(p_clEnqueueWriteBuffer(q, bB2, CL_TRUE, 0, (size_t)N * K * 2, B2, 0, NULL, NULL));
 
 	for (size_t t = 0; t < sizeof vars / sizeof vars[0]; t++) {
 		const struct var *v = &vars[t];
@@ -220,7 +282,7 @@ int main(int argc, char **argv)
 			CLC(err);
 			opts[0] = 0;
 		} else {
-			prog = p_clCreateProgramWithSource(ctx, 1, &kernel_src, NULL, &err);
+			prog = p_clCreateProgramWithSource(ctx, 1, v->packed ? &kernel_u64_src : &kernel_src, NULL, &err);
 			CLC(err);
 			snprintf(opts, sizeof opts, "-cl-std=CL3.0 %s -DTM=%u -DTN=%u -DPAD=%u", v->def, tm, tn, pad);
 		}
@@ -248,11 +310,15 @@ int main(int argc, char **argv)
 		cl_kernel kern = p_clCreateKernel(prog, "gemm", &err);
 		CLC(err);
 		cl_uint k16 = K / 16, nn = N;
-		CLC(p_clSetKernelArg(kern, 0, sizeof bA, &bA));
-		CLC(p_clSetKernelArg(kern, 1, sizeof bB, &bB));
+		CLC(p_clSetKernelArg(kern, 0, sizeof bA, v->packed ? &bA2 : &bA));
+		CLC(p_clSetKernelArg(kern, 1, sizeof bB, v->packed ? &bB2 : &bB));
 		CLC(p_clSetKernelArg(kern, 2, sizeof bC, &bC));
 		CLC(p_clSetKernelArg(kern, 3, sizeof k16, &k16));
 		CLC(p_clSetKernelArg(kern, 4, sizeof nn, &nn));
+		if (v->packed) {
+			CLC(p_clSetKernelArg(kern, 5, sizeof bSA, &bSA));
+			CLC(p_clSetKernelArg(kern, 6, sizeof bSB, &bSB));
+		}
 		size_t gsz[2] = { N / tn, M / tm };
 		memset(C, 0x55, (size_t)M * N * 4);
 		CLC(p_clEnqueueWriteBuffer(q, bC, CL_TRUE, 0, (size_t)M * N * 4, C, 0, NULL, NULL));
