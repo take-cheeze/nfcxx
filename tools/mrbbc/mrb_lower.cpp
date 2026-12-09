@@ -490,6 +490,22 @@ void store_tag(Ctx &c, const std::string &dst, int tag) {
   c.line("(store unsigned_char " + p + " (const unsigned_char " + num(tag) + "))");
 }
 
+// The stores of nil into the registers regs (live_clears), as statements to put in a (then ...) or on lines of their own.
+std::string nil_stores(Ctx &c, const std::vector<unsigned> &regs) {
+  std::string s;
+  for (unsigned r : regs) {
+    const std::string p = c.fresh();
+    if (word_layout()) {
+      s += " (let " + p + " (ptr " + wty() + ") (offset " + c.reg(r) + " 0))\n  (store " + wty() + " " + p + " " +
+           wconst(word_of_tag(kTagNil)) + ")\n ";
+    } else {
+      s += " (let " + p + " (ptr unsigned_char) (offset " + c.reg(r) + " 0))\n  (store unsigned_char " + p +
+           " (const unsigned_char " + num(kTagNil) + "))\n ";
+    }
+  }
+  return s;
+}
+
 // The int64 of a value: its address plus 8, loaded (the 16-byte layout).
 std::string load_int(Ctx &c, const std::string &addr) {
   std::string p = c.fresh(), v = c.fresh();
@@ -5267,6 +5283,348 @@ bool comparison_op(int op) {
   return op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
 }
 
+// Live roots (docs/notes/mrbbc-pathb.md, "Live roots"; MMC's gctab): the collector marks every register of every frame, so a
+// register whose value the function never reads again keeps that value alive until the register is written. The lowering
+// stores nil into such dead registers at a few points of the control flow, so a collection after them does not keep their
+// objects. A store needs only that the register is dead where it is made: liveness (below) is computed over the bytecode
+// CFG with each opcode's reads (RegUse; an opcode it does not model reads every register), so a dead register is never
+// read again before it is written, on any path. Where the stores go (LiveClears) is a matter of cost, not of soundness.
+bool g_live_roots = true;
+
+// The registers an instruction reads (use) and writes (def; a subset is enough, a missed write only keeps a register live
+// longer), and whether it may put an object into def (ptr; the loads of immediates, the comparisons and ADDI/SUBI do not).
+// all: it reads every register (an opcode this table does not model).
+struct RegUse {
+  std::vector<unsigned> use, def;
+  bool all = false, ptr = true;
+};
+
+RegUse reg_use(const mrb::Insn &in) {
+  RegUse u;
+  const std::vector<std::uint32_t> &x = in.args;
+  auto range = [&](unsigned lo, unsigned hi) {
+    for (unsigned r = lo; r <= hi; ++r) u.use.push_back(r);
+  };
+  // a call: the receiver, the arguments (n = 15: one splat array), the keyword pairs (k = 15: one hash) and the block register
+  // (block_reg; a call without a block reads it too, to be safe)
+  auto call = [&](unsigned a, unsigned c) {
+    const unsigned n = c & 0x0f, k = c >> 4;
+    range(a, a + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k) + 1);
+    u.def.push_back(a);
+  };
+  switch (in.op) {
+    case mrb::OP_NOP: case mrb::OP_ENTER: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3: case mrb::OP_JMP:
+    case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE:
+      break;
+    case mrb::OP_MOVE: u.use.push_back(x[1]); u.def.push_back(x[0]); break;
+    case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
+    case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI8:
+    case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM: case mrb::OP_LOADNIL:
+    case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+      u.def.push_back(x[0]);
+      u.ptr = false;
+      break;
+    case mrb::OP_LOADSELF: u.use.push_back(0); u.def.push_back(x[0]); break;
+    case mrb::OP_LOADL: case mrb::OP_GETGV: case mrb::OP_GETSV: case mrb::OP_GETIV: case mrb::OP_GETCV: case mrb::OP_GETCONST:
+    case mrb::OP_GETUPVAR: case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_LAMBDA:
+    case mrb::OP_BLOCK: case mrb::OP_METHOD: case mrb::OP_OCLASS: case mrb::OP_TCLASS:
+      u.use.push_back(0);  // self, the receiver of an ivar or the self of a block
+      u.def.push_back(x[0]);
+      break;
+    case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
+    case mrb::OP_SETUPVAR: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL: case mrb::OP_RETURN:
+    case mrb::OP_RETURN_BLK: case mrb::OP_BREAK: case mrb::OP_MATCHERR:
+      u.use.push_back(0);
+      u.use.push_back(x[0]);
+      break;
+    case mrb::OP_RETSELF: u.use.push_back(0); break;
+    case mrb::OP_GETMCNST: case mrb::OP_INTERN: case mrb::OP_ARYSPLAT: case mrb::OP_SCLASS: case mrb::OP_MODULE:
+    case mrb::OP_EXEC:
+      u.use.push_back(0);
+      u.use.push_back(x[0]);
+      u.def.push_back(x[0]);
+      break;
+    case mrb::OP_SETMCNST: range(x[0], x[0] + 1); break;
+    case mrb::OP_GETIDX: case mrb::OP_ARYCAT: case mrb::OP_HASHCAT: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC:
+    case mrb::OP_CLASS: case mrb::OP_DEF:
+      u.use.push_back(0);
+      range(x[0], x[0] + 1);
+      u.def.push_back(x[0]);
+      break;
+    case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+      range(x[0], x[0] + 1);
+      u.def.push_back(x[0]);
+      break;
+    case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+      range(x[0], x[0] + 1);
+      u.def.push_back(x[0]);
+      u.ptr = false;
+      break;
+    case mrb::OP_ADDI: case mrb::OP_SUBI:
+      u.use.push_back(x[0]);
+      u.def.push_back(x[0]);
+      u.ptr = false;
+      break;
+    case mrb::OP_ADDILV: case mrb::OP_SUBILV:  // b and b+1: the working space of the method call
+      u.use.push_back(x[0]);
+      range(x[1], x[1] + 1);
+      u.def.push_back(x[0]);
+      break;
+    case mrb::OP_GETIDX0: range(x[0], x[0] + 1); u.use.push_back(x[1]); u.def.push_back(x[0]); break;
+    case mrb::OP_SETIDX: range(x[0], x[0] + 2); break;
+    case mrb::OP_ARRAY: range(x[0], x[0] + x[1]); u.def.push_back(x[0]); break;
+    case mrb::OP_ARRAY2: u.use.push_back(x[0]); range(x[1], x[1] + x[2]); u.def.push_back(x[0]); break;
+    case mrb::OP_ARYPUSH: range(x[0], x[0] + x[1]); break;
+    case mrb::OP_AREF: u.use.push_back(x[1]); u.def.push_back(x[0]); break;
+    case mrb::OP_ASET: u.use.push_back(x[0]); u.use.push_back(x[1]); break;
+    case mrb::OP_APOST: range(x[0], x[0] + x[2]); break;
+    case mrb::OP_STRCAT: range(x[0], x[0] + 1); break;
+    case mrb::OP_HASH: range(x[0], x[0] + 2 * x[1]); u.def.push_back(x[0]); break;
+    case mrb::OP_HASHADD: range(x[0], x[0] + 2 * x[1] + 1); break;
+    case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
+      u.use.push_back(0);
+      call(x[0], x[2]);
+      break;
+    case mrb::OP_SEND0: case mrb::OP_SSEND0:
+      u.use.push_back(0);
+      call(x[0], 0);
+      break;
+    case mrb::OP_SUPER:
+      u.use.push_back(0);
+      call(x[0], x[1]);
+      break;
+    case mrb::OP_BLKCALL:
+      range(x[0], x[0] + x[1] + 1);
+      u.def.push_back(x[0]);
+      break;
+    default:  // ARGARY, BLKPUSH, KARG, KEY_P, KEYEND, CALL, the catch opcodes, TDEF, SDEF, ALIAS, UNDEF, DEBUG, ERR, STOP, ...
+      u.all = true;
+      break;
+  }
+  return u;
+}
+
+// The nil stores of an irep (live_clears), by pc: `fall` before the instruction at pc, on the fall-through from the one
+// before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
+struct LiveClears {
+  std::map<std::size_t, std::vector<unsigned>> fall, taken;
+};
+
+// Where the nil stores go. Liveness (backward) gives the dead registers at each pc; a forward pass tracks the registers that
+// may hold an object (held: written by an instruction whose ptr is set, or a MOVE of such a register, and not cleared
+// since). An edge of the CFG into pc clears the held registers that are dead at pc and that a call after pc would still find
+// there (exposed, below), where a store is cheap and useful:
+//   - edges into a pc that a jump lands on (the start of a loop or of the code after it, an arm of an if), and fall-throughs
+//     in straight-line code where a local variable (a register below nlocals) dies: a temporary dies at nearly every
+//     instruction and is written again soon, a local can keep a large object for the rest of the function;
+//   - not an edge inside the innermost loop that holds both ends (a store there runs on every iteration): the stores of a
+//     loop are made once, on the edges that enter it and leave it.
+// A register is never cleared when something else may read it: register 0 (self), the registers past the irep's nregs (the
+// lowering's working space), and, in a frame that its closures keep (heap), the registers that a block in the irep's
+// subtree reads or writes (GETUPVAR, SETUPVAR) and the parameters and the block (a block's yield, zsuper's ARGARY and
+// BLKPUSH read those of their method's frame). An irep with a catch table is left alone (its handlers read registers after
+// a raise from any pc of a protected region, and its regions run in functions of their own).
+LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool heap) {
+  LiveClears out;
+  if (!g_live_roots || !irep.catches.empty() || insns.empty()) return out;
+  const unsigned N = irep.nregs;
+  const std::size_t n = insns.size();
+  if (N < 2) return out;
+  using Set = std::vector<bool>;
+  auto unite = [](Set &a, const Set &b) {
+    bool changed = false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (b[i] && !a[i]) a[i] = changed = true;
+    }
+    return changed;
+  };
+  std::map<std::size_t, std::size_t> at;  // pc -> index; the iseq end is n
+  for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
+  at[irep.iseq.size()] = n;
+  const std::set<std::size_t> landing = landing_pcs(irep, insns);
+  // the CFG: each instruction's successors; kind 0 is the fall-through, 1 the jump of a JMP or a conditional jump, 2 any other
+  struct Edge { std::size_t to; int kind; };
+  std::vector<std::vector<Edge>> succ(n);
+  std::vector<RegUse> uses(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    uses[i] = reg_use(in);
+    // the registers past nregs are never cleared, so their liveness is not needed
+    auto inside = [N](std::vector<unsigned> &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
+    inside(uses[i].use);
+    inside(uses[i].def);
+    auto edge = [&](std::size_t pc, int kind) {
+      const auto it = at.find(pc);
+      if (it == at.end()) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
+      succ[i].push_back({it->second, kind});
+    };
+    const std::size_t next = i + 1 < n ? insns[i + 1].pc : irep.iseq.size();
+    switch (in.op) {
+      case mrb::OP_JMP: edge(jump_target(in, s16(in.args.at(0))), 1); break;
+      case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+        edge(next, 0);
+        edge(jump_target(in, s16(in.args.at(1))), 1);
+        break;
+      case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE:
+      case mrb::OP_RETFALSE: case mrb::OP_BREAK: case mrb::OP_ERR: case mrb::OP_STOP:
+        break;
+      case mrb::OP_ENTER:
+        // the entries of the optional parameters: the JMPs after it and the instruction past them (landing_pcs)
+        for (std::size_t j = i + 1; j < n; ++j) {
+          edge(insns[j].pc, 2);
+          if (insns[j].op != mrb::OP_JMP) break;
+        }
+        break;
+      case mrb::OP_JMPUW:  // only with a catch table
+        return out;
+      default: edge(next, 0); break;
+    }
+  }
+  // liveness: live[i] is the registers live before instruction i (live[n], the end, is empty)
+  std::vector<Set> live(n + 1, Set(N, false));
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t i = n; i-- > 0;) {
+      Set s(N, false);
+      for (const Edge &e : succ[i]) unite(s, live[e.to]);
+      for (unsigned r : uses[i].def) {
+        if (r < N) s[r] = false;
+      }
+      if (uses[i].all) s.assign(N, true);
+      for (unsigned r : uses[i].use) s[r] = true;
+      if (unite(live[i], s)) changed = true;
+    }
+  }
+  // exposed[i]: the registers whose value before instruction i a call (a send, super, a block call, an opcode reg_use does not
+  // model) reaches before anything writes them: a collection inside that call would mark them. Clearing any other register
+  // frees nothing that the next write would not (an operator's slow path may allocate too, but runs no program code).
+  auto heavy = [&](std::size_t i) {
+    switch (insns[i].op) {
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB: case mrb::OP_SEND0: case mrb::OP_SSEND0:
+      case mrb::OP_SUPER: case mrb::OP_BLKCALL:
+        return true;
+      default:
+        return uses[i].all;
+    }
+  };
+  std::vector<Set> exposed(n + 1, Set(N, false));
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t i = n; i-- > 0;) {
+      Set s(N, false);
+      if (heavy(i)) {
+        s.assign(N, true);
+      } else {
+        for (const Edge &e : succ[i]) unite(s, exposed[e.to]);
+        for (unsigned r : uses[i].def) s[r] = false;
+      }
+      if (unite(exposed[i], s)) changed = true;
+    }
+  }
+  // the registers a store may clear
+  Set clearable(N, true);
+  clearable[0] = false;
+  if (heap) {
+    Params p;
+    const long last = body_params(irep, p) ? p.block_slot() : 1;
+    for (long r = 1; r <= last && r < static_cast<long>(N); ++r) clearable[r] = false;
+    std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &body) {
+      for (const mrb::Irep &child : body.reps) {
+        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+          if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
+        }
+        scan(child);
+      }
+    };
+    scan(irep);
+  }
+  // loops: the natural loop of each back edge (a jump to the same or an earlier pc), and the innermost one of each instruction
+  std::vector<std::set<std::size_t>> loops;
+  std::vector<std::vector<std::size_t>> pred(n);
+  for (std::size_t j = 0; j < n; ++j) {
+    for (const Edge &f : succ[j]) {
+      if (f.to < n) pred[f.to].push_back(j);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (const Edge &e : succ[i]) {
+      if (e.to == n || e.to > i) continue;
+      std::set<std::size_t> body = {e.to, i};
+      std::vector<std::size_t> work = {i};
+      while (!work.empty()) {
+        const std::size_t b = work.back();
+        work.pop_back();
+        if (b == e.to) continue;
+        for (std::size_t p : pred[b]) {
+          if (body.insert(p).second) work.push_back(p);
+        }
+      }
+      loops.push_back(std::move(body));
+    }
+  }
+  std::vector<long> inner(n + 1, -1);
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t l = 0; l < loops.size(); ++l) {
+      if (loops[l].count(i) != 0 && (inner[i] < 0 || loops[l].size() < loops[inner[i]].size())) inner[i] = static_cast<long>(l);
+    }
+  }
+  // which edges clear, and the registers each clears from held (forward to a fixed point)
+  auto clears = [&](std::size_t i, const Edge &e) {
+    if (e.to == n || e.kind == 2 || (inner[i] >= 0 && inner[i] == inner[e.to])) return false;
+    return true;
+  };
+  auto edge_regs = [&](std::size_t i, const Edge &e, const Set &held) {
+    std::vector<unsigned> regs;
+    if (!clears(i, e)) return regs;
+    const bool locals_only = e.kind == 0 && landing.count(insns[e.to].pc) == 0;
+    for (unsigned r = 0; r < N; ++r) {
+      if (held[r] && clearable[r] && !live[e.to][r] && exposed[e.to][r] && (!locals_only || r < irep.nlocals)) regs.push_back(r);
+    }
+    return regs;
+  };
+  std::vector<Set> held_in(n + 1, Set(N, false)), held_out(n, Set(N, false));
+  for (unsigned r = 0; r < irep.nlocals && r < N; ++r) held_in[0][r] = true;  // the parameters the prologue bound
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      Set h = held_in[i];
+      const RegUse &u = uses[i];
+      if (u.all) {
+        h.assign(N, true);
+      } else if (insns[i].op == mrb::OP_MOVE) {
+        if (insns[i].args[0] < N) h[insns[i].args[0]] = insns[i].args[1] < N && h[insns[i].args[1]];
+      } else {
+        for (unsigned r : u.def) {
+          if (r < N) h[r] = u.ptr;
+        }
+        // a call's arguments, a multiple assignment's targets: written by the runtime too (working space)
+        if (u.ptr) {
+          for (unsigned r : u.use) h[r] = h[r] || r != 0;
+        }
+      }
+      if (h != held_out[i]) {
+        held_out[i] = h;
+        changed = true;
+      }
+      for (const Edge &e : succ[i]) {
+        if (e.to == n) continue;
+        Set t = held_out[i];
+        for (unsigned r : edge_regs(i, e, held_out[i])) t[r] = false;
+        if (unite(held_in[e.to], t)) changed = true;
+      }
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (const Edge &e : succ[i]) {
+      std::vector<unsigned> regs = edge_regs(i, e, held_out[i]);
+      if (regs.empty()) continue;
+      if (e.kind == 0) out.fall[insns[e.to].pc] = regs;
+      else out.taken[insns[i].pc] = regs;
+    }
+  }
+  return out;
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -6305,6 +6663,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // register facts (KnownInts and Fused, above lower_irep)
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
   const KnownInts known = known_ints(insns, landing);
+  const LiveClears live_nil = live_clears(irep, insns, c.heap);
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -6400,6 +6759,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     Ctx &c = here != nullptr ? *here->ctx : oc;
     c.pc = in.pc;
     c.line("");
+    // Live roots: the fall-through from the instruction before clears the registers that die here (live_clears). Not
+    // where an earlier instruction's code already did this one's (a run, an elided or fused instruction).
+    if (auto lv = live_nil.fall.find(in.pc); lv != live_nil.fall.end() && here == nullptr && idx >= lit_run_end &&
+                                             idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
+      c.body << nil_stores(c, lv->second) << "\n";
+    }
     c.body << "  (label " << lbl(in.pc) << ")\n";
     try {
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
@@ -8408,6 +8773,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_JMP:
       case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
         emit_pops(c, pops(in.pc, jump_target(in, s16(x[0]))));
+        if (auto lv = live_nil.taken.find(in.pc); lv != live_nil.taken.end()) c.body << nil_stores(c, lv->second) << "\n";
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
@@ -8415,12 +8781,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_JMPNIL: {
         // a conditional jump out of a rescue clause pops $! on its taken edge only
         const std::size_t tgt = jump_target(in, s16(x[1]));
+        // Live roots: the taken edge clears the registers that die there (live_clears)
+        std::string clear;
+        if (auto lv = live_nil.taken.find(in.pc); lv != live_nil.taken.end()) clear = nil_stores(c, lv->second);
         if (fused_pc == in.pc && fused_ctx == &c) {
           // Fused: the comparison before set fused_var to the truth of R[a]
           fused_pc = SIZE_MAX;
           std::string taken;
           for (int i = 0, n = pops(in.pc, tgt); i < n; ++i) taken += " (eval (call void &\"mrbbc_errinfo_pop\"))";
-          taken += " (goto " + jump_to(tgt) + ")";
+          taken += clear + " (goto " + jump_to(tgt) + ")";
           if (in.op == mrb::OP_JMPIF) c.line("(if " + fused_var + " (then" + taken + "))");
           else c.line("(if " + fused_var + " (then) (else" + taken + "))");
           break;
@@ -8432,9 +8801,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           // a conditional jump out of a rescue clause pops $! on its taken edge only
           std::string taken = "(then";
           for (int i = 0; i < n; ++i) taken += " (eval (call void &\"mrbbc_errinfo_pop\"))";
-          c.line("(if " + cond + " " + taken + "\n  (goto " + jump_to(tgt) + ")))");
+          c.line("(if " + cond + " " + taken + clear + "\n  (goto " + jump_to(tgt) + ")))");
         } else {
-          c.line("(if " + cond + " (then (goto " + jump_to(tgt) + ")))");
+          c.line("(if " + cond + " (then" + clear + " (goto " + jump_to(tgt) + ")))");
         }
         break;
       }
@@ -9462,6 +9831,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_sym_ids = options.sym_ids;
   std::vector<std::string> out;
@@ -9546,6 +9916,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_sym_ids = options.sym_ids;
   const mrb::Irep &root = module.root;

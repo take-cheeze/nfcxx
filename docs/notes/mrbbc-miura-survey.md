@@ -178,7 +178,10 @@ In order of the expected gain on the programs above:
    branch refinement).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT).
-4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots.
+4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
+   form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
+   dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
+   as they are. Functions with a catch table are left alone; the frame's slots (argument vectors) are not pruned.
 
-Items 3 and 4 need a dataflow pass over the whole function, which mrbbc does not have yet: today its facts flow along
-straight-line code only.
+Item 3 needs a dataflow pass over the whole function. Item 4's liveness pass (`live_clears`, `reg_use` in
+`mrb_lower.cpp`) is the first such pass; the other facts still flow along straight-line code only.
