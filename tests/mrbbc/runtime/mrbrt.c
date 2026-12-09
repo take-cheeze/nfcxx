@@ -9058,8 +9058,9 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 2)", argc);
       mrbbc_raise("ArgumentError", message);
     }
+    /* a String's name is copied (persist_name): the method entry and the symbol table keep the pointer */
     if (tag_of(&argv[1]) == MRBBC_SYM) new_name = sym_of(&argv[1]);
-    else if (tag_of(&argv[1]) == MRBBC_STR) new_name = name_cstr(&argv[1], held, sizeof held);
+    else if (tag_of(&argv[1]) == MRBBC_STR) new_name = persist_name(name_cstr(&argv[1], held, sizeof held));
     else not_a_name(&argv[1]);
     if (tag_of(&argv[2]) == MRBBC_SYM) old = sym_of(&argv[2]);
     else if (tag_of(&argv[2]) == MRBBC_STR) old = name_cstr(&argv[2], held_old, sizeof held_old);
@@ -9101,7 +9102,8 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       MDef *d, saved;
       MClass *where = NULL;
       if (tag_of(&argv[k]) == MRBBC_SYM) name = sym_of(&argv[k]);
-      else if (tag_of(&argv[k]) == MRBBC_STR) name = name_cstr(&argv[k], held, sizeof held);
+      /* copied: add_def below keeps the pointer */
+      else if (tag_of(&argv[k]) == MRBBC_STR) name = persist_name(name_cstr(&argv[k], held, sizeof held));
       else not_a_name(&argv[k]);
       d = find_def(c->sdefs, name);
       if (d == NULL) {

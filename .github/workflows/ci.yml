@@ -976,6 +976,10 @@ jobs:
               bundle exec tests/mrbbc/lower/run.sh
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
+              # the tier's host links the libuv runtime (the lowering suite's host does not)
+              sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+              bundle exec tests/nfcast-rb/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
           # parts"); the other legs with the one object
