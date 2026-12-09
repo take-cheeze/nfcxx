@@ -91,6 +91,7 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 void mrbbc_int_new(MV *dst, long long i);
 /* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
 void mrbbc_flt_new(MV *dst, long long bits);
+void mrbbc_flt_lit(MV *dst, MV *cell, long long bits);
 /* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v);
 /* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */

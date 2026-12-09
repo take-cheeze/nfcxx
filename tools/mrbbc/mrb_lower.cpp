@@ -5966,10 +5966,28 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         const mrb::Pool &k = irep.pool[x[1]];
         if (k.kind == mrb::Pool::Kind::Float) {
-          // a Float constant: its bits (IEEE 754 binary64) make the value (mrbbc_flt_new, a boxed Float in the word layouts)
+          // a Float constant: its bits (IEEE 754 binary64) make the value. In the word layouts the boxed Float is made once,
+          // into a zeroed static cell of the site (mrbbc_flt_lit), and copied from there afterwards.
           std::int64_t bits;
           std::memcpy(&bits, &k.f, sizeof bits);
-          c.line("(eval (call void &\"mrbbc_flt_new\" " + c.reg(x[0]) + " (const long_long " + num(bits) + ")))");
+          if (word_layout()) {
+            const std::string item = "mrbbc_fltlit" + std::to_string(sh.ivar_ics++);
+            const int bytes = g_value_bytes;
+            sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " " << bytes
+                    << " (static) (init (zero 0 " << bytes << ")))\n";
+            const std::string cell = "@\"" + item + "\"";
+            const std::string w = wty(), v = c.fresh(), p = c.fresh(), have = c.fresh(), d = c.fresh();
+            c.line("(let " + p + " (ptr " + w + ") (offset " + cell + " 0))");
+            c.line("(let " + v + " " + w + " (load " + w + " " + p + "))");
+            c.line("(let " + have + " bool (ne " + w + " " + v + " " + wconst(0) + "))");
+            c.line("(if " + have + " (then");
+            c.line("(let " + d + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0))");
+            c.line("(store " + w + " " + d + " " + v + ")");
+            c.line(") (else (eval (call void &\"mrbbc_flt_lit\" " + c.reg(x[0]) + " " + cell + " (const long_long " +
+                   num(bits) + ")))))");
+          } else {
+            c.line("(eval (call void &\"mrbbc_flt_new\" " + c.reg(x[0]) + " (const long_long " + num(bits) + ")))");
+          }
           break;
         }
         std::int64_t value = k.i;

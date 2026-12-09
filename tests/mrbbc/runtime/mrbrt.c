@@ -346,12 +346,44 @@ static void raw_free(void *p, unsigned block) {
   *list = p;
 }
 #else
+/* Blocks of at most SMALL_BLOCK bytes (a boxed Float or Integer, a small object) are reused through a free list instead of
+ * going back to malloc: a Float loop frees and allocates one per operation. They come from slabs of 128, which are kept
+ * for good (the free list holds a peak's worth of small blocks). Not under a sanitizer, which must see each free. */
+#if defined(__SANITIZE_ADDRESS__) || defined(MRBBC_NO_SMALL_POOL)
+#define SMALL_BLOCK 0
+#else
+#define SMALL_BLOCK 32
+#endif
+static void *small_free;
 static void *raw_alloc(size_t n, unsigned *block) {
+  if (n <= SMALL_BLOCK) {
+    *block = 1;
+    if (small_free != NULL) {
+      void *p = small_free;
+      small_free = *(void **)p;
+      return p;
+    }
+    {
+      /* a slab of 128 blocks: the first one is returned, the others go on the free list (the slab is never freed) */
+      char *slab = malloc(128 * SMALL_BLOCK);
+      int i;
+      if (slab == NULL) return NULL;
+      for (i = 127; i >= 1; i--) {
+        *(void **)(slab + i * SMALL_BLOCK) = small_free;
+        small_free = slab + i * SMALL_BLOCK;
+      }
+      return slab;
+    }
+  }
   *block = 0;
   return malloc(n);
 }
 static void raw_free(void *p, unsigned block) {
-  (void)block;
+  if (block == 1) {
+    *(void **)p = small_free;
+    small_free = p;
+    return;
+  }
   free(p);
 }
 #endif
@@ -377,6 +409,30 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   double d;
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
+}
+/* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
+ * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
+ * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).
+ * In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
+void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
+#if MRBBC_VALUE == 16
+  (void)cell;
+  mrbbc_flt_new(dst, bits);
+#else
+  if (cell->w == 0) {
+    unsigned block;
+    GCHdr *h = raw_alloc(sizeof(GCHdr) + sizeof(double), &block); /* the arena under layout 4: a 32-bit address */
+    if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memset(h, 0, sizeof(GCHdr));
+    h->block = (uint16_t)block;
+    h->kind = GC_FLT;
+    h->size = sizeof(double);
+    h->marked = 1;
+    memcpy(h + 1, &bits, sizeof(double));
+    *cell = ptr_value(MRBBC_FLT, h + 1);
+  }
+  *dst = *cell;
+#endif
 }
 /* the bits (IEEE 754 binary64) of the Float v: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v) {
@@ -5871,7 +5927,29 @@ static int builtin_op(const MV *a, int op) {
   }
 }
 
+static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
+
+/* The lowered code's slow path of an operator. A Float with a Float or an Integer under + - * / and the comparisons is
+ * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
+ * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (op <= MRBBC_OP_NEQ && tag_of(a) == MRBBC_FLT) {
+    int tb = tag_of(b);
+    if (tb == MRBBC_FLT || tb == MRBBC_INT) {
+      double x = flt_of(a), y = tb == MRBBC_FLT ? flt_of(b) : (double)int_of(b);
+      if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tb == MRBBC_FLT && memcmp(&x, &y, sizeof x) == 0) {
+        /* mruby's == and != test identity first, and a Float's identity is its bits: a NaN equals itself */
+        *dst = bool_value(op == MRBBC_OP_EQ);
+        return;
+      }
+      dbl_op(op, dst, x, y);
+      return;
+    }
+  }
+  binop_rest(op, dst, a, b);
+}
+
+__attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
     int_shift(dst, a, b, 0);
     return;

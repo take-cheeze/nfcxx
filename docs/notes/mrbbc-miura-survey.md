@@ -49,7 +49,7 @@ This note lists the ideas by source and marks each one:
 | callinfo alignment | pad `mrb_callinfo` | no: mrbbc has its own frame layout |
 | guard removal | drop a type guard for a register whose type is already known | **done** for integer constants (KnownInts); **later** for a type that a guard proved earlier in the block |
 | literal folding | `LOADI R2, c; ADD R1` uses the immediate | **done** (KnownInts) |
-| primitive-izing frequent methods | `Integer#/`, `Array#[]` and similar compiled inline (the blog's part 11) | **done** for integer `/` and `%` (below); **next** for Float |
+| primitive-izing frequent methods | `Integer#/`, `Array#[]` and similar compiled inline (the blog's part 11) | **done** for integer `/` and `%`, and for Float in the runtime (below); **next**: Float inline in the lowered code |
 | instance creation | `new` plus `initialize` without the generic path | partly: `emit_new` calls `initialize` directly when the class is known |
 
 ## The other JIT articles
@@ -140,16 +140,32 @@ primes went from 480 M to 203 M instructions. `tests/mrbbc/lower/int_divmod_fast
 ranges against mruby (signs, -1, the most negative small integer, a Float divisor). `int_op_shadow.rb` checks the
 shadowing case.
 
+## Done in this round: Floats in the runtime
+
+The first part of plan item 1, without unboxing in the lowered code (see "Floats" in `mrbbc-pathb.md`):
+
+- an early Float path in `mrbbc_binop`;
+- a free list of small blocks fed by slabs;
+- one box per Float literal site.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel | 2.19 G | 0.75 G |
+| nn | 230 M | 97 M |
+| vec | 303 M | 228 M |
+
+In mandel, what is left is allocation and collection (about half) and the call into the runtime for each operation.
+
 ## Plan
 
 In order of the expected gain on the programs above:
 
-1. **Float fast paths and unboxed Float temporaries** (the JIT's unboxed doubles, MMC's `mrb_float2`):
-   - Inline Float `+ - * /` and the comparisons, on the boxed value's double, when both tags say Float (or one says
-     Integer).
+1. **Float fast paths and unboxed Float temporaries** (the JIT's unboxed doubles, MMC's `mrb_float2`). The runtime half is
+   done (above). Still to do:
+   - Inline Float `+ - * /` and the comparisons in the lowered code, on the boxed value's double, when both tags say Float
+     (or one says Integer).
    - Keep a Float result unboxed in a temporary while it feeds only another Float operation in the same straight-line
      block, and box it only when it is stored to a register that is read later, passed, or returned.
-   - Stop allocating for every Float `LOADL`: each literal becomes one boxed constant made once.
    - The C emitter needs the Float IR ops QBE already has (`fadd`, `fmul`, `lt.f`, `i2f` and the others).
 2. **Type facts beyond constants**: extend KnownInts to "this register holds a small integer" and "a Float" after a guard or
    an arithmetic result, so a second operation on the same value skips its tag test (the catalog's guard removal, MMC's

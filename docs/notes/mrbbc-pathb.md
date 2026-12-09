@@ -1381,6 +1381,34 @@ follow:
 
 A sieve using `%` runs in 58% fewer instructions. `int_divmod_fast.rb` and `int_op_shadow.rb` check it.
 
+#### Floats
+
+The word layouts box every Float, so a Float loop used to spend most of its time in the runtime's operator dispatch and
+the allocator. Three changes cut that, with no change to what a program sees:
+
+- `mrbbc_binop` (the slow path of every lowered operator) first checks for a Float with a Float or an Integer under
+  `+ - * /` and the comparisons. That check is small enough to need no stack frame; everything else goes to
+  `binop_rest`, the former body.
+- Blocks of at most 32 bytes come from a free list fed by slabs of 128 (`raw_alloc` without the arena). This covers a
+  boxed Float or Integer and a small object. The slabs are kept for good, so the list holds a peak's worth of small blocks.
+  Under AddressSanitizer every block still goes to `malloc` and `free`.
+- A Float literal (`LOADL` of a Float) makes its box once, into a zeroed static cell of its site (`mrbbc_flt_lit`). Every
+  later run loads the cell and copies it. The box is not on the collector's list and is born marked, so no collection
+  frees it or traces into it. In layout 4 the box comes from the arena, so its address fits in 32 bits. In layout 16 a
+  Float is no object and nothing changes.
+
+A Float `==` or `!=` with the same bits on both sides is now equal, NaN included. mruby tests identity first, and its
+word-boxed Float's identity is its bits. Before, mrbbc said `n == n` was false for a NaN `n`.
+
+| Program | Before | After |
+| --- | --- | --- |
+| Mandelbrot, 120×120, 50 iterations | 2.19 G | 0.75 G |
+| a perceptron, 5,000 epochs | 230 M | 97 M |
+| a 2D vector class with `attr_reader`s | 303 M | 228 M |
+
+Valgrind instruction counts, layout 8. `float_fast.rb` checks Float with Float and with Integer, NaN, the infinities, and
+literals in a loop and a block.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
