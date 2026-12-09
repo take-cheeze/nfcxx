@@ -71,28 +71,36 @@ struct Case {
 static int run_case(const Case& c, bool dpas, bool exact, double tol_xmx, int want_xmx = -1) {
   std::vector<Array> ref;
   for (const UOp* r : c.roots) ref.push_back(evaluate_array(r, c.feeds));
-  for (bool xmx : {false, true}) {
+  // without XMX, then XMX with each operand precision (a 16-bit product's error: about 2^-8 (bf16) or 2^-11 (fp16) per
+  // operand, relative to the largest output)
+  const struct { bool xmx; MatmulPrecision prec; double tol; const char* name; } runs[] = {
+      {false, MatmulPrecision::TF32, 0, "fp32"}, {true, MatmulPrecision::TF32, tol_xmx, "tf32"},
+      {true, MatmulPrecision::BF16, 2e-2, "bf16"}, {true, MatmulPrecision::FP16, 4e-3, "fp16"}};
+  int xmx_kernels = 0;
+  for (const auto& run : runs) {
+    const bool xmx = run.xmx;
     if (xmx && !dpas) continue;
     OpenCLOptions o;
     o.xmx = xmx;
+    o.matmul = run.prec;
     OpenCLProgram p = render_opencl(c.roots, o);
     if (std::getenv("TEST_OPENCL_KERNELS"))   // the kernels of each case, to see which paths it takes
-      for (const OpenCLKernel& k : p.kernels) std::printf("  %s xmx=%d: %s\n", c.label.c_str(), xmx, k.label.c_str());
+      for (const OpenCLKernel& k : p.kernels) std::printf("  %s %s: %s\n", c.label.c_str(), run.name, k.label.c_str());
     std::vector<Array> got;
     try {
       got = OpenCLModule::build(p)->run(c.feeds);
     } catch (const Error& e) {
       failed++;
-      std::printf("FAIL %s (xmx=%d): %s\n", c.label.c_str(), xmx, e.what());
+      std::printf("FAIL %s (%s): %s\n", c.label.c_str(), run.name, e.what());
       return 0;
     }
     for (size_t k = 0; k < ref.size(); k++) {
       const bool xmx_here = xmx && p.xmx_kernels > 0;
-      const bool ok = (exact && !xmx_here) ? same_bits(got[k], ref[k]) : rel_err(got[k], ref[k]) <= (xmx_here ? tol_xmx : 1e-6);
+      const bool ok = (exact && !xmx_here) ? same_bits(got[k], ref[k]) : rel_err(got[k], ref[k]) <= (xmx_here ? run.tol : 1e-6);
       checks++;
       if (!ok) {
         failed++;
-        std::printf("FAIL %s (xmx=%d) output %zu: rel err %.3g\n", c.label.c_str(), xmx, k, rel_err(got[k], ref[k]));
+        std::printf("FAIL %s (%s) output %zu: rel err %.3g\n", c.label.c_str(), run.name, k, rel_err(got[k], ref[k]));
       }
     }
     if (xmx) {
@@ -103,7 +111,7 @@ static int run_case(const Case& c, bool dpas, bool exact, double tol_xmx, int wa
           std::printf("FAIL %s: %d XMX kernel(s), expected %d\n", c.label.c_str(), p.xmx_kernels, want_xmx);
         }
       }
-      return p.xmx_kernels;
+      xmx_kernels = p.xmx_kernels;
     } else {
       checks++;
       if (p.xmx_kernels != 0) {
@@ -112,7 +120,7 @@ static int run_case(const Case& c, bool dpas, bool exact, double tol_xmx, int wa
       }
     }
   }
-  return 0;
+  return xmx_kernels;
 }
 
 int main() {
@@ -137,6 +145,15 @@ int main() {
     auto x = s.placeholder("x", {4, 6, 5});
     auto t = x.transpose({2, 0, 1}).slice(1, true, 1, true, 4).flip({0}).pad({1, 0, 2}, {0, 1, 0}).reshape({-1, 6}).max(0);
     run_case({"movement+max", {t.uop()}, {{"x", random_array({4, 6, 5}, 3)}}}, dpas, true, tf32, 0);
+  }
+  {  // transposes stored in 16-wide strips ([t16]): tails on both axes, a batch, a fused producer, axes between them
+    ut::Session s;
+    auto x = s.placeholder("x", {37, 50});
+    auto y = s.placeholder("y", {3, 20, 33});
+    auto z = s.placeholder("z", {2, 17, 3, 40});
+    run_case({"transposes", {x.transpose({1, 0}).uop(), (y * 2.0 + 1.0).swapaxes(1, 2).uop(), z.transpose({0, 3, 2, 1}).uop()},
+              {{"x", random_array({37, 50}, 20)}, {"y", random_array({3, 20, 33}, 21)}, {"z", random_array({2, 17, 3, 40}, 22)}}},
+             dpas, true, tf32, 0);
   }
   {  // softmax and RMSNorm-like rows, several outputs
     ut::Session s;
@@ -200,6 +217,22 @@ int main() {
     if (c.norm) A = A / ((A * A).sum(r - 1, true) / static_cast<double>(c.k) + 1e-6).sqrt();
     auto y = ut::matmul(A, B);
     run_case({c.label, {y.uop()}, {{"a", random_array(fa, 10)}, {"b", random_array(fb, 11)}}}, dpas, false, tf32, c.want);
+  }
+  // nodes stored in 16 bits ([h], 16-bit products only): a product's result that only a product reads (C, then A), an
+  // elementwise B (the VNNI read), a stored w^T ([t16] with 16-bit stores), and tails in M, N and K
+  struct H { const char* label; int64_t m, k, n, p; };
+  const H hs[] = {{"16-bit chain 64x64x96x48", 64, 64, 96, 48}, {"16-bit chain tails 37x72x40x56", 37, 72, 40, 56}};
+  for (const H& c : hs) {
+    ut::Session s;
+    auto a = s.placeholder("a", {c.m, c.k});
+    auto b = s.placeholder("b", {c.k, c.n});
+    auto w = s.placeholder("w", {c.p, c.n});
+    auto y = ut::matmul(ut::matmul(a, b * 0.5), w.transpose({1, 0}));
+    auto z = ut::matmul(s.placeholder("x", {256, c.n}), w.transpose({1, 0}));
+    run_case({c.label, {y.uop(), z.uop()},
+              {{"a", random_array({c.m, c.k}, 30)}, {"b", random_array({c.k, c.n}, 31)}, {"w", random_array({c.p, c.n}, 32)},
+               {"x", random_array({256, c.n}, 33)}}},
+             dpas, false, tf32, 3);
   }
   std::printf("test_opencl: %d checks, %d failed\n", checks, failed);
   return failed ? 1 : 0;

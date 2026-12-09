@@ -230,6 +230,7 @@ bool opencl_available(std::string* why, bool* dpas, const OpenCLDevice& dev) {
 struct OpenCLModule::Impl {
   Api api;
   handle device = nullptr, context = nullptr, queue = nullptr, program = nullptr;
+  handle program256 = nullptr;   // the same source built with 256 registers per thread, for the kernels that ask for it
   std::vector<handle> kernels;
   std::vector<handle> buffers;    // inputs, outputs, arena (nullptr when empty)
   std::vector<size_t> bytes;      // of each buffer
@@ -237,6 +238,7 @@ struct OpenCLModule::Impl {
     for (handle k : kernels) if (k) api.ReleaseKernel(k);
     for (handle b : buffers) if (b) api.ReleaseMemObject(b);
     if (program) api.ReleaseProgram(program);
+    if (program256) api.ReleaseProgram(program256);
     if (queue) api.ReleaseCommandQueue(queue);
     if (context) api.ReleaseContext(context);
   }
@@ -257,16 +259,25 @@ std::shared_ptr<OpenCLModule> OpenCLModule::build(const OpenCLProgram& p, const 
   check(rc, "clCreateContext");
   I.queue = I.api.CreateCommandQueue(I.context, I.device, kQueueProfiling, &rc);
   check(rc, "clCreateCommandQueue");
-  const char* src = p.source.c_str();
-  I.program = I.api.CreateProgramWithSource(I.context, 1, &src, nullptr, &rc);
-  check(rc, "clCreateProgramWithSource");
-  if (I.api.BuildProgram(I.program, 1, &I.device, std::getenv("NFCUOP_OPENCL_FLAGS") ? std::getenv("NFCUOP_OPENCL_FLAGS") : "-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt", nullptr, nullptr) != 0) {
-    size_t n = 0;
-    I.api.GetProgramBuildInfo(I.program, I.device, kProgramBuildLog, 0, nullptr, &n);
-    std::string log(n, '\0');
-    I.api.GetProgramBuildInfo(I.program, I.device, kProgramBuildLog, n, &log[0], nullptr);
-    throw Error("OpenCLModule: the program does not build on " + m->device_name_ + ":\n" + log);
-  }
+  const std::string flags = std::getenv("NFCUOP_OPENCL_FLAGS") ? std::getenv("NFCUOP_OPENCL_FLAGS") : "-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt";
+  auto build_program = [&](const std::string& source, const std::string& f) {
+    const char* src = source.c_str();
+    handle prog = I.api.CreateProgramWithSource(I.context, 1, &src, nullptr, &rc);
+    check(rc, "clCreateProgramWithSource");
+    if (I.api.BuildProgram(prog, 1, &I.device, f.c_str(), nullptr, nullptr) != 0) {
+      size_t n = 0;
+      I.api.GetProgramBuildInfo(prog, I.device, kProgramBuildLog, 0, nullptr, &n);
+      std::string log(n, '\0');
+      I.api.GetProgramBuildInfo(prog, I.device, kProgramBuildLog, n, &log[0], nullptr);
+      I.api.ReleaseProgram(prog);
+      throw Error("OpenCLModule: the program does not build on " + m->device_name_ + " (" + f + "):\n" + log);
+    }
+    return prog;
+  };
+  I.program = build_program(p.source, flags);
+  // Register mode is per program: the kernels that hold large tiles (OpenCLKernel::grf256) are a second program, so that the
+  // others keep 128 registers and twice the threads.
+  if (!p.source256.empty()) I.program256 = build_program(p.source256, flags + " -cl-intel-256-GRF-per-thread");
   // buffers: inputs, outputs, arena
   for (const CInput& in : p.inputs) I.bytes.push_back(static_cast<size_t>(numel(in.shape) * dtype_size(in.dtype)));
   for (const COutput& out : p.outputs) I.bytes.push_back(static_cast<size_t>(numel(out.shape) * dtype_size(out.dtype)));
@@ -277,7 +288,7 @@ std::shared_ptr<OpenCLModule> OpenCLModule::build(const OpenCLProgram& p, const 
     I.buffers.push_back(h);
   }
   for (const OpenCLKernel& k : p.kernels) {
-    handle h = I.api.CreateKernel(I.program, k.name.c_str(), &rc);
+    handle h = I.api.CreateKernel(k.grf256 ? I.program256 : I.program, k.name.c_str(), &rc);
     check(rc, "clCreateKernel");
     I.kernels.push_back(h);
     for (size_t a = 0; a < k.args.size(); a++)
