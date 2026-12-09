@@ -29,6 +29,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -53,6 +54,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -158,6 +160,11 @@ jobs:
 
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
+
+      # The tinygrad fork's kernel helpers in Ruby (scripts/uopgen/targets/hvx_helpers.rb): the fork's output over a grid of
+      # inputs, preludes found verbatim in kernels it generated, and the helpers compiled for v68 (docs/notes/uop-hvx-helpers.md)
+      - name: HVX kernel helpers (tests/uop/hvx_helpers)
+        run: CLANG=clang-19 tests/uop/hvx_helpers/run.sh
 
       # The graph program emitter in Ruby (scripts/uopgen/targets/dsp_graph.rb) replaying captures of the tinygrad fork: the same
       # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
