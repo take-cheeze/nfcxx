@@ -14,7 +14,7 @@ require "rbconfig"
 
 # The Ruby that runs the passes (the output does not depend on it). This script runs itself again, once, before it loads
 # the passes:
-# - with YJIT when a CRuby that has it is at hand (this one, PATHB_IR_OPT_RUBY, or the newest 3.3 or later in the Nix store);
+# - with YJIT when this Ruby has it, or under PATHB_IR_OPT_RUBY (a CRuby with YJIT, e.g. a newer one than the system's);
 # - with its string literals frozen (--enable=frozen-string-literal): pathb-ir-opt.rb compares atoms with literals such as
 #   "let" in every walk, and a literal that is not frozen is a new String each time it is evaluated (three quarters of what
 #   the scalar replacement allocated);
@@ -41,12 +41,6 @@ def ir_opt_ruby
   mine = ENV["PATHB_IR_OPT_RUBY"].to_s
   return [mine, ["--yjit"]] if !mine.empty? && yjit_ruby?(mine)
 
-  store = Dir.glob("/nix/store/*-ruby-[34].*/bin/ruby").filter_map do |r|
-    v = r[%r{-ruby-(\d+(?:\.\d+)*)/bin/ruby\z}, 1] or next
-    k = v.split(".").map(&:to_i)
-    [k, r] if (k <=> [3, 3]) >= 0
-  end
-  store.sort.reverse_each { |_, r| return [r, ["--yjit"]] if yjit_ruby?(r) }
   [RbConfig.ruby, []]
 end
 
