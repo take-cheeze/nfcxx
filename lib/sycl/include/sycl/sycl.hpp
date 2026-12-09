@@ -1677,6 +1677,8 @@ class device {
     return detail::ze_rt::get().device_name();
 #elif defined(NFCXX_SYCL_VULKAN) && !defined(__NFCXX_SYCL_DEVICE__)
     return detail::vk_rt::get().device_name();
+#elif defined(NFCXX_SYCL_SHOKADO) && !defined(__NFCXX_SYCL_DEVICE__)
+    return detail::rt_pipe::get().device_name();
 #else
     return "nfcxx WebGPU";
 #endif
@@ -1696,12 +1698,14 @@ class device {
   }
   unsigned info_of(info::device::max_work_item_dimensions *) const { return 3; }
   // OpenCL and Level Zero: the device's count (the EUs of an Intel GPU, as DPC++ reports it; ggml-sycl divides it by 16
-  // for its Xe cores, so 1 would give it none). Elsewhere 1.
+  // for its Xe cores, so 1 would give it none). Shokado: a Vulkan vendor extension's count when the device has one. Elsewhere 1.
   unsigned info_of(info::device::max_compute_units *) const {
 #if defined(NFCXX_SYCL_OPENCL) && !defined(__NFCXX_SYCL_DEVICE__)
     if (is_gpu()) return detail::cl_rt::get().compute_units();
 #elif defined(NFCXX_SYCL_LEVEL_ZERO) && !defined(__NFCXX_SYCL_DEVICE__)
     if (is_gpu()) return detail::ze_rt::get().compute_units();
+#elif defined(NFCXX_SYCL_SHOKADO) && !defined(__NFCXX_SYCL_DEVICE__)
+    if (is_gpu()) return detail::rt_pipe::get().compute_units();   // a vendor extension's count, else 1 (rt_shokado.hpp)
 #endif
     return 1;
   }

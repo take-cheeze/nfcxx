@@ -912,6 +912,12 @@ class CodeGen
         call_args << 'bc2cpp_given_opt'
       end
       out << entry_return_line(label, d, impl_name, "#{call_args.join(', ')}")
+    elsif !has_kwrest && !needs_blk_param && !has_blk && opt.to_i.zero? &&
+          arg_native_types.first(arg_names.size).none? { |t| t == :fixnum || t == :symbol } &&
+          (args_o = EntryGlue.args_o_lines(arg_names))
+      # ARGS_O (entry_glue.rb): mandatory `o` arguments only.
+      out << args_o
+      out << entry_return_line(label, d, impl_name, arg_names.join(', '))
     else
       # Each local's type must match what its mrb_get_args format character writes:
       # 'o' writes an mrb_value, 'i' (NATIVE_ARGS) an mrb_int*/mrb_sym*

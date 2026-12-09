@@ -1,7 +1,8 @@
 // Benchmark through nfcxx's numpy-like API (nfcuop::np): the same float32 expressions (add, mul, sqrt, sum over the vector;
 // square matmul) run on each back end the Session has (the interpreter, the C backend, ONNX Runtime and tinygrad), timed as
 // the median of RUNS runs after WARM warm-up runs, and checked against the interpreter. The WebGPU run of the elementwise and
-// sum cases is written as WebGPU cases for tests/uop/perf/run_webgpu.sh (matmul is refused by render_wgsl).
+// sum cases is written as WebGPU cases for tests/uop/perf/run_webgpu.sh (matmul is refused by render_wgsl: without fusion its
+// expanded n^3 product needs more than one dispatch dimension, docs/notes/uop-wgsl.md).
 //
 // Usage: bench_np [--max-n=N] [--only=OP] [--case-dir=DIR]  -> one JSON line per (case, back end) on stdout.
 // NFCUOP_TRACE=FILE writes the spans (one per run, and the build of each back end) as Chrome trace-event JSON.

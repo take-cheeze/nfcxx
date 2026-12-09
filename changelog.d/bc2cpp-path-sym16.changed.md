@@ -1,0 +1,1 @@
+bc2cpp: the owner class path and INSTANCE_TT path tables hold their presym ids as `uint16_t`, half of `mrb_sym`; a presym id past 16 bits fails the compile instead of truncating (PATH_SYM16; `BC2CPP_PATH_SYM16=0` keeps `mrb_sym`).

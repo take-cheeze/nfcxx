@@ -76,7 +76,9 @@ module ColdCompact
   # the result, and `tail`, the arms after the tier as one statement; nil for any other shape (a guarded range arm, a
   # proven operand). The tier (TaggedFixnum.tier) leaves the destination untouched when it reports an overflow and
   # then runs mrb_num_* on the operands; the tail must open with the Integer arm, which runs that same call on them
-  # (two Fixnums are Integers), so `if (!fast) tail` runs what the whole text runs.
+  # (two Fixnums are Integers), so `if (!fast) tail` runs what the whole text runs. A pair's tail may open with the
+  # Float arm instead, which returns undef for two Fixnums: the Integer arm was left out because what follows takes
+  # an Integer pair the same way (NUMERIC_OPERAND_PROOF's mrb_num_*, HEAP_INTEGER_SLOW's helper).
   def split_tail(text)
     div = split_div_tail(text)
     return div if div

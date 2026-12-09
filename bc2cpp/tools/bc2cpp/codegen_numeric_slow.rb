@@ -62,6 +62,19 @@ class CodeGen
     "r#{d} = bc2cpp_slow_#{key}#{float ? '_f' : ''}(M, #{([recv] + argv).join(', ')});\n"
   end
 
+  # HEAP_INTEGER_SLOW (BC2CPP_HEAP_INTEGER_SLOW=0 keeps the arm): whether `+ - *` keeps its Integer arm (a heap
+  # Integer, which the Fixnum test misses) before `fallback`. Not when the fallback is only this operator's
+  # NUMERIC_SLOW_PATH helper on the same operands: its first arm (numeric_slow_int_pair_source) computes any Integer
+  # pair in place as OP_MATH does, and the Float arm between them returns undef for an Integer pair.
+  def heap_integer_arm?(name, fallback, dest)
+    return false if fallback.include?('NUMERIC_OPERAND_PROOF')
+    return true if ENV['BC2CPP_HEAP_INTEGER_SLOW'] == '0'
+
+    lines = fallback.lines.map(&:strip).reject { |l| l.empty? || l.start_with?('//') }
+    key = NUMERIC_SLOW_KEYS.fetch(name)
+    !(lines.size == 1 && lines.first.match?(/\Ar#{dest} = bc2cpp_slow_#{key}(?:_f)?\(M, r#{dest}, [^;]+\);\z/))
+  end
+
   # Float#op may stay native while Integer's is Ruby (or the reverse): each receiver class is
   # admitted on its own.
   def numeric_slow_float_safe?(name, owners = %w[Integer Numeric])
