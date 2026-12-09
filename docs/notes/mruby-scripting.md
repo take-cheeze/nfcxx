@@ -306,7 +306,9 @@ interpreter is gone from the build: `scripts/mrb.rb` runs a script's fresh nativ
 Ruby that runs the launcher). The scripts were written to give the same output on mruby and CRuby, and the corpora that
 compare them still pass: `tests/mruby/run.sh` (each port against its oracle, both under CRuby), `tests/mrb-mrbbc`, and the
 suites that run the scripts (`tests/pathb-qbe`, the CIL, Hexagon, wasm and SPIR-V suites). No CI job builds the interpreter
-to run scripts any more, and `scripts/php-build.sh` takes its emitter from the same choice.
+to run scripts any more, and `scripts/php-build.sh` takes its emitter from the same choice. The wasm explorer's page, which ran
+`llvm-to-pathb.rb` and `pathb-wasm-emit.rb` on mruby built with Emscripten, runs their mrbbc builds compiled with emcc
+(`scripts/setup-mrbbc-wasm.rb`; `scripts/setup-mruby-wasm.sh` and `scripts/mruby-wasm-config.rb` are gone).
 
 `scripts/setup-mruby.sh` (with `scripts/mruby-tool-config.rb` and `scripts/mruby-ninja.rb`) stays, to build the pinned
 mruby 4.0.0 that tests compare with: `tests/mrbbc/reader` and `tests/mrbbc/lower` (its `mrbc` and `mruby` are the references

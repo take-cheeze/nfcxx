@@ -3323,6 +3323,16 @@ arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -st
   -Itests/mrbbc/runtime -c prog.c
 ```
 
+### WebAssembly
+
+The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled
+with emcc. A wasm module has no libuv, so the runtime's host I/O (`MRBBC_LIBUV=1`, the `mrbrt_uv.h` interface: files,
+directories, the environment, the working directory) is `tests/mrbbc/runtime/mrbrt_posix.c` there, the same functions on
+POSIX calls, which Emscripten maps to its in-memory file system; spawning a process returns `-ENOSYS`. Onigmo is built
+with emcc (`MRBBC_ONIGMO_HOST=wasm32-unknown-emscripten tests/mrbbc/runtime/onigmo.sh`). `scripts/setup-mrbbc-wasm.rb`
+builds the wasm explorer's two scripts this way (`docs/notes/pathb-wasm-frontend.md`, "The scripts in the browser"); their
+output is byte for byte CRuby's on the explorer's examples and `tests/pathb-ir`.
+
 ### The data model
 
 The lowering's IR used to be LP64 only: its `(layout ...)` header said `(long 8) (pointer 8)` and the IR's `long` meant

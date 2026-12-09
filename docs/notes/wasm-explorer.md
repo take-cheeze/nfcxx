@@ -156,20 +156,20 @@ On a static host the page reads the manifest and the examples' sources at start,
 mode's (`asan` and `lp64` share theirs) stores it once (`irFrom`). A permalink to an example works.
 
 **Compiling in the page.** When the in-browser compiler is built (`docs/notes/pathb-wasm-frontend.md`: the Path B front
-end and mruby, built with Emscripten), the static build writes it to `inbrowser/` (18.5 MB, about 4.8 MB as gzip: the
-front end's `cpfe.wasm` is 17.9 MB, mruby's 0.9 MB, EDG's base directory 0.3 MB), and any other source in C++, C, LLVM
+end and the scripts, built with Emscripten), the static build writes it to `inbrowser/` (20.8 MB, about 5.3 MB as gzip:
+the front end's `cpfe.wasm` is 17.9 MB, the two scripts' 2.6 MB, EDG's base directory 0.3 MB), and any other source in C++, C, LLVM
 IR or the IR is compiled in the page: `compile-worker.js` loads the tools the first time (the page says so in its
 status line), and runs `inbrowser.js`, which is `pipeline.cjs`'s compile with the same front end (`cpfe.wasm`, with the
 arguments of `pathb-dump --ir`, in Emscripten's in-memory file system) and the same scripts (`llvm-to-pathb.rb`,
-`pathb-wasm-emit.rb`, run by `mruby.wasm`). The result is the server's, byte for byte (`test-inbrowser.cjs`: every
+`pathb-wasm-emit.rb`, each compiled to wasm through mrbbc: `llvm-to-pathb.wasm`, `pathb-wasm-emit.wasm`). The result is the server's, byte for byte (`test-inbrowser.cjs`: every
 example in every mode, and `tests/wasm` and `tests/pathb-ir` the same way, 299 compiles). A compile takes 20 to 200 ms
 once the tools are loaded. What it cannot do: Rust and Go (their compilers are not in the page), programs that include
 the C or C++ library headers (the page has EDG's own headers only: the error says so), and demangling the frames of a
 trap (no `c++filt`). With "auto" (off at first on a static host) an edit compiles as on the live server. Without the
 tools, any other source gets a message that it needs the local server.
 
-The workflow builds the harness and the mruby tool as `ci.yml` does, and the in-browser compiler (Emscripten,
-`PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh`, `scripts/setup-mruby-wasm.sh`, each cached), checks it
+The workflow builds the harness as `ci.yml` does, and the in-browser compiler (Emscripten,
+`PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh`, `bundle exec ruby scripts/setup-mrbbc-wasm.rb`, each cached), checks it
 (`tests/pathb-wasm-frontend/run.sh`, `test-inbrowser.cjs`), runs the static build with `--require-inbrowser` (on pull
 requests too, without deploying), and deploys from `main`. The one-time repository setting is Settings > Pages > Source: GitHub
 Actions.
