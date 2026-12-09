@@ -666,8 +666,40 @@ Idx Renderer::src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_
       for (size_t k = 0; k < r; k++) if (src->shape[k] > 1) b.push_back({k, src->shape[k]});
       same = same && a.size() == b.size();
       for (size_t k = 0; same && k < a.size(); k++) same = a[k].second == b[k].second;
+      // with literal sizes the dimensions match in groups of equal products ([2, 6, 2048, 2048] and [2, 12288, 2048]: 2 | 6
+      // 2048 | 2048): only a group that merges or splits computes an index, from its own indices (dividing the flat index
+      // of the whole shape costs a division per source dimension, by large non-powers of two)
+      bool lit = true;
+      for (const Dim& d : dn) lit = lit && d.lit;
+      for (const Dim& d : ds) lit = lit && d.lit;
       if (same) {  // only size-1 dimensions came or went: indices carry over
         for (size_t k = 0; k < a.size(); k++) s[b[k].first] = idx[a[k].first];
+      } else if (lit) {
+        size_t i = 0, j = 0;
+        while (i < a.size() || j < b.size()) {
+          const size_t i0 = i, j0 = j;
+          int64_t pa = 1, pb = 1;
+          do {
+            if (pa <= pb && i < a.size()) pa *= a[i++].second;
+            else if (j < b.size()) pb *= b[j++].second;
+            else break;
+          } while (pa != pb);
+          std::string f;   // the flat index of the group
+          int64_t st = 1;
+          for (size_t k = i; k-- > i0;) {
+            const std::string t = st == 1 ? idx[a[k].first] : "(" + idx[a[k].first] + ") * " + std::to_string(st);
+            f = f.empty() ? t : t + " + " + f;
+            st *= a[k].second;
+          }
+          if (i - i0 > 1) f = g.bind(f);
+          st = 1;
+          for (size_t k = j; k-- > j0;) {
+            std::string e = st == 1 ? f : "(" + f + " / " + std::to_string(st) + ")";
+            if (k > j0) e = "(" + e + " % " + std::to_string(b[k].second) + ")";
+            s[b[k].first] = j - j0 > 1 ? g.bind(e) : e;
+            st *= b[k].second;
+          }
+        }
       } else {
         std::string f = g.bind(flat(idx, dn));
         std::vector<Dim> st = strides_of(ds);
@@ -1355,6 +1387,25 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   }
   used_.clear();
   used_.insert(out);
+  // 32-bit indices when this kernel's node, the nodes it inlines and the buffers it reads all fit (a program with a
+  // matmul has its [M, K, N] product, which does not, but the elementwise kernels around it do): the index math divides by
+  // the sizes, and 64-bit division is emulated on the GPU (on the B60 the [2, 6, 2048, 2048] elementwise kernels of
+  // attention ran at 180-250 GB/s with 64-bit indices)
+  const char* const saved_ix = ix_;
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore_ix{ix_, saved_ix};
+  if (!dyn_) {
+    bool small = numel(n->shape) <= INT32_MAX;
+    std::unordered_set<const UOp*> seen;
+    std::vector<const UOp*> stack(n->src.begin(), n->src.end());
+    while (small && !stack.empty()) {
+      const UOp* x = stack.back();
+      stack.pop_back();
+      if (!seen.insert(x).second) continue;
+      small = numel(x->shape) <= INT32_MAX;
+      if (!real_.count(x) && x->op != Op::Var && x->op != Op::Const) stack.insert(stack.end(), x->src.begin(), x->src.end());
+    }
+    ix_ = small ? "int32_t" : "int64_t";
+  }
   const std::vector<Dim> dn = dims(n);
   const size_t R = n->shape.size();
   Idx idx(R, "0");
@@ -1628,6 +1679,30 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
         force_real_.insert(cut);
       }
     }
+  // OpenCL: an elementwise node that several kernels read, each at its own elements (an elementwise op or a reduction over
+  // it, not a broadcast), is recomputed in each of them rather than stored when it is a few operations on stored nodes. A
+  // softmax's x - max and exp then cost no kernel and no round trip through memory of their own: the max, the sum and the
+  // division each read the scores, which is what they read from the stored copies before (on the B60 the [2, 6, 2048, 2048]
+  // attention scores' add and exp took 1.1 and 0.9 ms of a 11.5 ms layer).
+  std::unordered_map<const UOp*, std::vector<const UOp*>> users;
+  if (cl_)
+    for (const UOp* u : order_) for (const UOp* s : u->src) users[s].push_back(u);
+  auto recompute = [&](const UOp* u) {
+    if (!is_alu(u->op) || users[u].size() > 3) return false;
+    for (const UOp* v : users[u])
+      if (!(is_alu(v->op) && v->shape == u->shape) && !is_reduce(v->op)) return false;
+    int ops = 0;
+    std::unordered_set<const UOp*> seen;
+    std::vector<const UOp*> stack{u};
+    while (!stack.empty()) {
+      const UOp* x = stack.back();
+      stack.pop_back();
+      if (!seen.insert(x).second || real_.count(x) || x->op == Op::Var || x->op == Op::Const) continue;
+      if (!is_movement(x->op) && ++ops > 8) return false;
+      stack.insert(stack.end(), x->src.begin(), x->src.end());
+    }
+    return true;
+  };
   // what is stored in a buffer
   for (const UOp* u : order_) {
     if (u->op == Op::Const || u->op == Op::Var) {
@@ -1642,7 +1717,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       if (b->op != Op::Var && b->op != Op::Const) real_.insert(b);
       continue;
     }
-    if (is_root.count(u) || is_reduce(u->op) || (uses_[u] > 1 && !cheap(u)) || force_real_.count(u)) real_.insert(u);
+    if (is_root.count(u) || is_reduce(u->op) || force_real_.count(u)) real_.insert(u);
+    else if (uses_[u] > 1 && !cheap(u) && !(cl_ && recompute(u))) real_.insert(u);
   }
   // OpenCL with 16-bit DPAS products: a stored Float32 node that only such products read, each as an operand its 16-bit 2D block
   // read can load, is stored in 16 bits. The products round their operands to 16 bits as they load them, so rounding once
