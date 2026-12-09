@@ -894,7 +894,26 @@ void Fn::merge_check_traps() {
       const size_t e = l.find_first_of(". \t;", o);
       const std::string op = l.substr(o, e == std::string::npos ? std::string::npos : e - o);
       keeps = pure.count(op) > 0 && l.find_first_of("{}", o) == std::string::npos && op.back() != ':';
-      if (keeps) {
+      // a vector load (ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [a]) writes the registers of its braces and no memory: it
+      // stays in the run (llama.cpp's flash_attn_ext_vec reads each V row with one; a trap before each split the loads)
+      const bool vec_load = (op == "ld" || op == "ldu") && l.find('{', o) != std::string::npos;
+      if (vec_load) {
+        keeps = true;
+        const size_t a = l.find('{', o), b = l.find('}', a);
+        if (b == std::string::npos) {
+          keeps = false;
+        } else {
+          const std::string grp = l.substr(a + 1, b - a - 1);
+          for (size_t k = grp.find('%'); k != std::string::npos; k = grp.find('%', k + 1)) {
+            size_t e = k + 1;
+            while (e < grp.size() && (isalnum(static_cast<unsigned char>(grp[e])) || grp[e] == '_')) e++;
+            const std::string d = grp.substr(k, e - k);
+            version[d]++;
+            copy_of.erase(d);
+            test_of.erase(d);
+          }
+        }
+      } else if (keeps) {
         // the values: the first operand is the register written (a pure opcode writes one), the rest are read
         const std::vector<std::string> ops = operands(l, o);
         const bool guarded = l[i] == '@';

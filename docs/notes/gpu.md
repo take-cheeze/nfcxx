@@ -170,6 +170,8 @@ placeholders, and each device module is registered with the runtime.
   (`Fn::merge_check_traps`). A failing check still stops the kernel before anything is written, but a load it guards
   may run first: a null pointer can report an illegal address (the load's fault) instead of the trap. With the traps
   out of the way ptxas issues the run's loads together; llama.cpp's fused-gate mmvq went from 9.43 to 7.59 us.
+  A vector load (`ld.global.v4.b32 {...}`, a 16-byte row of K or V in flash attention) stays in the run as a scalar
+  load does: flash_attn_ext_vec's eight V rows were each behind their own trap (4.76 to 3.17 us per call).
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a

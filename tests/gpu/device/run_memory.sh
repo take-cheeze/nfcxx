@@ -57,6 +57,17 @@ if "$root/build/pathb-ptx-emit" --emit checks_dedupe.ir > "$out/dedupe.ptx" \
 else
   echo "merged checks, repeated tests: FAIL"; fail=1
 fi
+# 1d. a vector load stays in the run: checks_vecload.cpp's two index checks share one trap after both ld.global.v4 rows
+# (a trap before each kept the loads apart); --check-merge=off keeps two traps.
+if "$root/scripts/pathb-dump.rb" --ir --freestanding checks_vecload.cpp > "$out/vecload.ir" \
+   && "$root/build/pathb-ptx-emit" --emit "$out/vecload.ir" > "$out/vecload.ptx" \
+   && "$root/build/pathb-ptx-emit" --emit --check-merge=off "$out/vecload.ir" > "$out/vecload-off.ptx" \
+   && [ "$(grep -c 'trap;' "$out/vecload.ptx")" = 1 ] && [ "$(grep -c 'trap;' "$out/vecload-off.ptx")" = 2 ] \
+   && [ "$(awk '/trap;/{t=NR} /ld\.global\.v4/{l=NR} END{print (t>l) ? "yes" : "no"}' "$out/vecload.ptx")" = yes ]; then
+  echo "merged checks, vector loads: ok"
+else
+  echo "merged checks, vector loads: FAIL"; fail=1
+fi
 
 # 2. shared memory: the .shared declaration and the barrier are in the PTX; the reversal gives 0 mismatches.
 lower shared.cpp "$out/shared"
