@@ -82,18 +82,30 @@ module EcpArg
       abs(arg)
     end
   end
-end
 
-if $PROGRAM_NAME == __FILE__
-  if ARGV.first == "--batch"
-    _, moves, *args = ARGV
-    abort "ecp-arg: --batch MOVES ARG..." unless %w[0 1].include?(moves)
-    $stdout.binmode
-    answers = args.map { |arg| EcpArg.substitution(moves == "1" ? EcpArg.ecp_arg(arg) : arg) }
-    DriverState.write_groups($stdout, [["ecp", answers]])
-    DriverState.write_end($stdout)
-  else
-    abort "ecp-arg: one argument" unless ARGV.length == 1
-    puts EcpArg.ecp_arg(ARGV[0])
+  # the command line (see the top); the status. The Ruby entry below and the compiled helper (ecp-arg-main.rb,
+  # scripts/nfcxx-mrbbc.rb) both run it.
+  def main(argv)
+    argv = argv.map { |arg| arg.b }   # bytes: a path need not be valid in the locale's encoding
+    if argv.first == "--batch"
+      _, moves, *args = argv
+      unless %w[0 1].include?(moves)
+        $stderr.write("ecp-arg: --batch MOVES ARG...\n")
+        return 1
+      end
+      $stdout.binmode
+      answers = args.map { |arg| substitution(moves == "1" ? ecp_arg(arg) : arg) }
+      DriverState.write_groups($stdout, [["ecp", answers]])
+      DriverState.write_end($stdout)
+    else
+      unless argv.length == 1
+        $stderr.write("ecp-arg: one argument\n")
+        return 1
+      end
+      puts ecp_arg(argv[0])
+    end
+    0
   end
 end
+
+exit EcpArg.main(ARGV) if $PROGRAM_NAME == __FILE__

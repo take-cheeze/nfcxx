@@ -2850,7 +2850,8 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
     return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
            (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
            ((name == "absolute_path?" || name == "size" || name == "size?" || name == "zero?" || name == "empty?" ||
-             name == "symlink?" || name == "readlines" || name == "stat" || name == "lstat" || name == "mtime" ||
+             name == "symlink?" || name == "readlines" || name == "realpath" || name == "stat" || name == "lstat" ||
+             name == "mtime" ||
              name == "atime") && n == 1) ||
            (name == "utime" && n >= 2) ||
            ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
@@ -8698,11 +8699,27 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
-    for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-      const std::string hit = "%" + std::to_string(6 + m);
-      uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
-      uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 %5)) (return)))\n";
-    }
+    // split in halves, as mrbbc_user_call's branches are
+    int temp = 6;
+    std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
+      if (hi - lo <= 4) {
+        for (std::size_t m = lo; m < hi; ++m) {
+          const std::string hit = "%" + std::to_string(temp++);
+          uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
+          uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 %5)) (return)))\n";
+        }
+        return;
+      }
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const std::string below = "%" + std::to_string(temp++);
+      uc << "  (let " << below << " bool (lt.s int %0 (const int " << mid << ")))\n";
+      uc << "  (if " << below << " (then\n";
+      split(lo, mid);
+      uc << "  ) (else\n";
+      split(mid, hi);
+      uc << "  ))\n";
+    };
+    split(0, sh.methods.size());
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();

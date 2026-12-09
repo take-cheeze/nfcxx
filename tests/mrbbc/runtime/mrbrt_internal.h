@@ -139,6 +139,10 @@ typedef struct MStr {
   size_t cap;
   char *p;
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
+  /* str_ascii_only's cache: the length at which every byte was seen to be ASCII, 0 when unknown. check_mutable clears it
+   * (every mutation of a String passes there first), and a length that differs makes it stale, so String#[i, n] on a long
+   * ASCII text (a tokenizer's loop) scans the text once rather than once per call. */
+  long ascii_len;
   char inline_buf[MRBBC_STR_INLINE];
 } MStr;
 

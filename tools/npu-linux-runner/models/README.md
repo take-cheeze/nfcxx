@@ -228,10 +228,10 @@ val, 3925 images):
 - int4 weights do not combine with int8 activations: the compiler drops to FP16 convolutions. The same rewrite at 8
   bits (`--form dq`) keeps the int8 path (657 images/s). A 16-level FakeQuantize on the weights falls back the same
   way, and group-wise int4 scales are expanded to FP16 weights at compile time (42 MB).
-- Weight traffic does not bound int8. Magnitude-pruning the int8 weights to 50% zeros (the compiler then uses weight
-  sparsity on 56 ops) gives only +4%, and 75% gives +9% with the output broken.
-- Per-layer profiling (`PERF_COUNT`) of int8: the stem conv and layer1 (56x56, 64 to 256 channels) take about 36% of
-  the DPU time for about 17% of the MACs. The layer1 Adds alone take 4%.
+- Magnitude-pruning the int8 weights to 50% zeros (the compiler then uses weight sparsity on 56 ops) gives only +4%,
+  and 75% gives +9% with the output broken. Weight transfers bound only layer4 (see "Utilization and overlap").
+- The per-layer counters (`PERF_COUNT`) sum tile tasks per layer and overstate layer1; the task timeline ("Utilization
+  and overlap") shows the stem conv as the inefficient layer, and layer1 at the average.
 
 **A space-to-depth stem: +3%, exact.** `first_conv_s2d.py` rewrites the 7x7 stride-2 stem conv on 3 channels into a
 4x4 stride-1 conv on a 12-channel 112x112 input. The host makes that input from the image (`s2d_input`, a reshape
@@ -249,6 +249,79 @@ and a transpose). The weights are only rearranged, so onnxruntime gives the orig
 ~/venv-tinygrad/bin/python first_conv_s2d.py ~/models/resnet50_qdq_inet.onnx ~/models/resnet50_qdq_inet_s2d.onnx --check
 ~/venv-tinygrad/bin/python compile_knobs.py ~/models/resnet50_qdq_inet_s2d.onnx default -n 2000
 ```
+
+## Utilization and overlap
+
+The device reports 15.6 int8 TOPS and 7.8 FP16 TFLOPS (`DEVICE_GOPS`), one tile. ResNet50 is 4.09 G MACs, so
+the int8 space-to-depth model at 859 images/s does 7.0 TOPS, 45% of peak; FP16 at 436 images/s does 3.6 TFLOPS, 46%.
+
+**Task timeline.** The plugin does not hand out the raw profiling buffer that the compiler's `prof_parser` turns
+into a per-task trace (DPU tasks and each DMA engine). On takecheeze-h8, `~/openvino_git` carries a local, uncommitted
+six-line patch in `src/plugins/intel_npu/src/backend/src/zero_pipeline.cpp` (`Pipeline::get_profiling_info`): when
+`NPU_DUMP_RAW_PROFILING` names a file, it writes the buffer there. Then:
+
+```sh
+B=~/openvino_git/bin/intel64/Release; export LD_LIBRARY_PATH=$B:~/ze-loader/lib
+printf "PERF_COUNT YES\n" > pc.cfg
+$B/compile_tool -m resnet50_qdq_inet.onnx -d NPU -o p.blob -ip FP16 -op FP16 -c $PWD/pc.cfg
+NPU_DUMP_RAW_PROFILING=$PWD/raw.bin $B/infer_tool -m p.blob -d NPU -pc
+$B/prof_parser -b p.blob -p raw.bin -f json -o trace.json
+python trace_overlap.py trace.json --ideal
+```
+
+The trace assumes a 400 MHz profiling clock. One `infer_tool` inference catches the NPU at a varying clock: the span
+came out at 1207 (near the 1.16 ms per image measured under load) in one run and at 1991 in another. Compare ratios
+within one trace.
+
+int8 ResNet50, the trace near the loaded clock (time units of the trace):
+
+- DPU busy 923 of 1207 (76%); DMA busy 675, 59% of it under DPU work; exposed DMA 278 (23%); both idle 6.
+- At the slow clock the same blob shows 8% exposed DMA: the DPU slows down with the clock and the transfers do not.
+- The exposed transfers are layer4's weights (16 to 19 per tile, every layer4 conv) and the fc weights at the end
+  (32). layer4 holds 15 MB of the 26 MB of int8 weights for 20% of the MACs, so it streams weights faster than it
+  computes.
+- DPU time per stage against its share of the MACs: the stem conv takes 13.5% of DPU time for 2.9% of the MACs
+  (about a fifth of the average efficiency; space-to-depth brings it from 246 to 102), layer1 is average, and layer2
+  to layer4 run at 1.2 to 1.4 times the average.
+
+**The ideal schedule needs on-chip memory the NPU does not have.** `trace_overlap.py --ideal` keeps the compiler's
+task order and durations and moves weight loads as early as a budget of resident weight bytes allows. The replay
+without early prefetch gives 1169 against the measured 1207. With 2 MB of weights resident the makespan is 7% shorter,
+with 4 MB 11%, unlimited 21% (the DPU-bound 923-ish). NPU 5020 has 1.5 MB of CMX in all (`CMX_SIZE_1_5MB` in the
+compiler), shared with activations and weight tables, and at a 1 MB budget the model falls behind the compiler. So
+within one image the compiler's schedule is close to the best this memory allows. The prefetch window itself is a
+constant in the compiler (`_prefetchingLevelLimit = 35` levels in `feasible_memory_scheduler.hpp`), not an option.
+
+**Overlapping two images does not help either.** One graph with two images (weights shared), image B's input given
+a data dependency on image A at a chosen layer so that B's compute-heavy layers can run under A's layer4 transfers
+(images/s, two runs each):
+
+| graph | images/s |
+| --- | --- |
+| one image (baseline) | 815, 814 |
+| two images, lockstep | 785, 771 |
+| B starts at A's layer2 | 630, 631 |
+| B starts at A's layer3 | 705, 711 |
+| B starts at A's layer4 | 748, 749 |
+| B starts after A's fc | 769, 779 |
+
+The two-image blobs load every weight once per image (56 MB per request, not 2 x 26.6), spill twice as much (6.1 to
+6.5 MB against 2 x 1.5), and the interleaved ones take more DPU time (4115 against 3671 trace units): two images
+share the 1.5 MB CMX, so the tiles get smaller.
+
+**Other levers looked at:**
+
+- Per-layer strategies: `write-strategy-to-json=true` (a public option) writes `strategy_out.json` into the working
+  directory, one entry per layer (multi-cluster strategy, tiling such as `{"C": 4, "H": 1, ...}`, vertical fusion);
+  `read-strategy-from-json=true` reads an edited `strategy_in.json` from there. An unchanged file gives a
+  byte-identical blob. Eight output-channel tiles for fc instead of two: 845 against 858 images/s, the exposed fc load
+  50 against 32.
+- The compiler's private options (prefetch, vertical fusion, spill compression and others) are compiled out of the
+  release compiler. The developer flow (`vpux-translate --import-IE`, `vpux-opt --default-hw-mode=...`,
+  `vpux-translate --export-ELF`) accepts them but does not round-trip: the printed IR does not parse back
+  (`#const.Content` and `#const.FuseWeights` attributes). Rebuilding the compiler library with them is a full rebuild
+  of `~/npu_compiler_git` (2577 steps, about 9 hours at `-j2`; `-j4` runs takecheeze-h8's 7 GB out of memory). It
+  would not move the prefetch window, which is a constant.
 
 ## Why the whole graph stays ahead
 
@@ -268,8 +341,9 @@ of the compiler's single blob.
 
 ## Open items
 
-- The early layers: the stem and layer1 take about 36% of int8 DPU time for about 17% of the MACs (see "Compiler
-  options, weight compression, and a space-to-depth stem").
-
+- Less weight traffic in layer4, the one transfer-bound stage: its weights stream faster than it computes, and
+  1.5 MB of CMX leaves no room to prefetch them earlier (see "Utilization and overlap"). Weight compression is
+  compiled out of the release compiler, and int4 or pruning cost accuracy so far.
+- The stem: still about half the efficiency of the later stages after space-to-depth.
 - Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.
