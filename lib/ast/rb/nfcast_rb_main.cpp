@@ -6,20 +6,28 @@
 // The compiled tier: the same IR compiled (pathb-qbe-emit, QBE, cc -shared) into a shared object kept in a cache directory
 // under the digest of the IR and of the tools. A run whose object is in the cache runs compiled from its start. Otherwise the
 // program starts interpreted; after NFCAST_RB_TIER_AFTER interpreted calls of module functions it starts the compile in a
-// detached process, and when the object appears the module's functions run compiled from their next call (a call already
-// running stays interpreted to its end). A program that ends first leaves the compile running: the next run finds it cached.
+// detached process, and when the object appears the module's functions run compiled from their next call; a call already
+// running moves to compiled code at its next loop back-edge (on-stack replacement), or else stays interpreted to its end.
+// The interpreted loop back-edges count with the calls toward the compile's start. A program that ends first leaves the
+// compile running: the next run finds it cached.
 //
 //   NFCAST_RB_TIER=background (default) | sync (compile before the start when not cached) | off (interpret only)
-//   NFCAST_RB_TIER_AFTER=N  the interpreted calls before a background compile starts (default 2000; 0: at once)
+//   NFCAST_RB_TIER_AFTER=N  the interpreted calls and loop back-edges before a background compile starts (default 2000;
+//                          0: at once)
 //   NFCAST_RB_CACHE=DIR    the cache (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), made 0700
 //   NFCAST_RB_EMIT, QBE, CC  the tools of the compile (defaults: the repository's build/mrbbc-scripts/pathb-qbe-emit, or
 //                          scripts/pathb-qbe-emit.rb on scripts/mrb.rb when that is not built, build/qbe/qbe, and cc)
 //   NFCAST_RB_SO=PATH      run the module's functions from the shared object PATH where it defines them (no cache)
 //   NFCAST_RB_SO_AFTER=N   with NFCAST_RB_SO: switch to it after N interpreted calls, not at the start (a test of the mixed
 //                          run: interpreted frames below compiled ones and the other way round)
+//   NFCAST_RB_OSR_AFTER=N  with NFCAST_RB_SO: switch to it after N loop back-edges in the interpreter (or N calls with
+//                          NFCAST_RB_SO_AFTER, whichever comes first): the running loop moves to compiled code at once
+//                          (on-stack replacement)
 //   NFCAST_RB_VERBOSE=1    say on stderr when the tier compiles and when it switches
 //   NFCAST_RB_PRINT_VALUE=1  print the value the program returns the way mruby's p prints it (tests/mrbbc/runtime/driver.c)
-//   NFCAST_RB_STATS=1      print the counts of interpreted and compiled calls on stderr at exit
+//   NFCAST_RB_STATS=1      print the counts of interpreted and compiled calls, of the loop back-edges interpreted and of
+//                          the on-stack replacements on stderr at exit
+// --compiled-ir prints the module the tier compiles from PROGRAM.ir (the IR and its on-stack replacement entries) and exits.
 // --progname=NAME makes NAME the program's $0 in place of PROGRAM.ir (scripts/mrbbc-run passes the script's name).
 // --check only loads PROGRAM.ir: exit 0 when the interpreter takes it, else 2 with the reason (scripts/mrbbc-run asks first).
 #include <fcntl.h>
@@ -85,6 +93,7 @@ std::string quote(const std::string& s) {
 
 struct Tier {
   std::string ir_text, dir, key, so, emit, emit_cmd, qbe, cc;
+  std::string tmp;  // the compile's temporary files' prefix (compile_command)
   std::uint64_t after = 2000;
   bool started = false;
 } g_tier;
@@ -133,39 +142,44 @@ bool tier_setup(const std::string& ir_text) {
   return true;
 }
 
-// The compile as a shell command: the IR is written beside the entry first, each step writes a temporary file, and the
-// object is renamed into place last (a reader sees the whole object or none).
+// The compile as a shell command: the IR is written beside the entry first (with the on-stack replacement entries, and
+// without them: the fallback should the first not compile), each step writes a temporary file, and the object is renamed
+// into place last (a reader sees the whole object or none).
 std::string compile_command() {
   Tier& t = g_tier;
-  std::string tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
-  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; " + t.emit_cmd + " " + quote(tmp + ".ir") + " > " +
-         quote(tmp + ".ssa") + "; " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + "; " +
-         quote(t.cc) + " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; mv -f " +
-         quote(tmp + ".so") + " " + quote(t.so);
+  t.tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
+  const std::string& tmp = t.tmp;
+  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; build() { " + t.emit_cmd + " \"$1\" > " + quote(tmp + ".ssa") +
+         " && " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + " && " + quote(t.cc) +
+         " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; }; build " +
+         quote(tmp + ".ir") + " || build " + quote(tmp + ".plain.ir") + "; mv -f " + quote(tmp + ".so") + " " + quote(t.so);
 }
+// the module the tier compiles: the program's IR and its functions' on-stack replacement entries (nfcast_rb::osr_ir)
+std::string compiled_ir(const std::string& ir_text) { return ir_text + nfcast_rb::osr_ir(ir_text); }
 bool write_ir_copy() {
   Tier& t = g_tier;
-  std::string path = t.dir + "/." + t.key + "." + std::to_string(getpid()) + ".ir";
-  std::ofstream o(path, std::ios::binary);
-  o << t.ir_text;
-  return static_cast<bool>(o);
+  std::ofstream o(t.tmp + ".ir", std::ios::binary), plain(t.tmp + ".plain.ir", std::ios::binary);
+  o << compiled_ir(t.ir_text);
+  plain << t.ir_text;
+  return o && plain;
 }
 
 bool compile_sync() {
-  if (!write_ir_copy()) return false;
   std::string cmd = "{ " + compile_command() + "; } > /dev/null 2>&1";
+  if (!write_ir_copy()) return false;
   return std::system(cmd.c_str()) == 0;
 }
 
 void compile_detached() {
-  if (!write_ir_copy()) return;
   std::string cmd = compile_command();
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
-    // a grandchild in its own session: the compile outlives this program, and leaves no zombie
+    // a grandchild in its own session: the compile outlives this program, and leaves no zombie. It writes the IR it
+    // compiles itself (the on-stack replacement entries take a parse of the module): the program goes on meanwhile.
     setsid();
     if (fork() != 0) _exit(0);
+    if (!write_ir_copy()) _exit(1);
     int null = open("/dev/null", O_RDWR);
     if (null >= 0) {
       dup2(null, 0);
@@ -191,7 +205,8 @@ void switch_to(const std::string& so) {
 void tier_hook(nfcast_rb::Module* m, void*) {
   Tier& t = g_tier;
   if (!t.started) {
-    if (nfcast_rb::stats(m).interpreted_calls < t.after) return;
+    nfcast_rb::Stats s = nfcast_rb::stats(m);
+    if (s.interpreted_calls + s.back_edges < t.after) return;
     t.started = true;
     if (verbose()) std::fprintf(stderr, "nfcast-rb: compiling in the background (%s)\n", t.so.c_str());
     compile_detached();
@@ -204,17 +219,19 @@ void tier_hook(nfcast_rb::Module* m, void*) {
 }
 
 std::string g_so_after_path;
-std::uint64_t g_so_after = 0;
+std::uint64_t g_so_after = UINT64_MAX, g_osr_after = UINT64_MAX;
 void so_after_hook(nfcast_rb::Module* m, void*) {
-  if (nfcast_rb::stats(m).interpreted_calls < g_so_after) return;
+  nfcast_rb::Stats s = nfcast_rb::stats(m);
+  if (s.interpreted_calls < g_so_after && s.back_edges < g_osr_after) return;
   nfcast_rb::set_call_hook(m, 0, nullptr, nullptr);
   switch_to(g_so_after_path);
 }
 
 void print_stats() {
   nfcast_rb::Stats s = nfcast_rb::stats(g_m);
-  std::fprintf(stderr, "nfcast-rb: %llu interpreted calls, %llu compiled calls\n",
-               static_cast<unsigned long long>(s.interpreted_calls), static_cast<unsigned long long>(s.compiled_calls));
+  std::fprintf(stderr, "nfcast-rb: %llu interpreted calls, %llu compiled calls, %llu loop back-edges interpreted, %llu on-stack replacements\n",
+               static_cast<unsigned long long>(s.interpreted_calls), static_cast<unsigned long long>(s.compiled_calls),
+               static_cast<unsigned long long>(s.back_edges), static_cast<unsigned long long>(s.osr_entries));
 }
 }  // namespace
 
@@ -224,14 +241,15 @@ extern "C" void mrbbc_user_yield(MV* ret, const MV* blk, MV* argv, long argc) { 
 int main(int argc, char** argv) {
   // --progname=NAME: the program's $0 (and the name its errors start with) is NAME, not the IR's path
   const char* progname = nullptr;
-  bool check = false;
+  bool check = false, print_ir = false;
   for (; argc >= 2 && std::strncmp(argv[1], "--", 2) == 0; ++argv, --argc) {
     if (std::strncmp(argv[1], "--progname=", 11) == 0) progname = argv[1] + 11;
     else if (std::strcmp(argv[1], "--check") == 0) check = true;
+    else if (std::strcmp(argv[1], "--compiled-ir") == 0) print_ir = true;
     else break;
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS...]\n");
+    std::fprintf(stderr, "usage: nfcast-rb [--check] [--compiled-ir] [--progname=NAME] PROGRAM.ir [ARGS...]\n");
     return 2;
   }
   std::ifstream in(argv[1], std::ios::binary);
@@ -253,6 +271,13 @@ int main(int argc, char** argv) {
     if (!ok) std::fprintf(stderr, "nfcast-rb: %s: not a program (no mrb_irep_0, mrbbc_user_call or mrbbc_user_yield)\n", argv[1]);
     return ok ? 0 : 2;
   }
+  if (print_ir) {
+    // the module the compiled tier builds from PROGRAM.ir (with the on-stack replacement entries), on stdout
+    std::fwrite(text.str().data(), 1, text.str().size(), stdout);
+    std::string osr = nfcast_rb::osr_ir(text.str());
+    std::fwrite(osr.data(), 1, osr.size(), stdout);
+    return 0;
+  }
   std::string mode = env_or("NFCAST_RB_TIER", "background");
   // The world dump (docs/notes/mrbbc-world-dump.md): every method the program starts is seen by the interpreter, so it runs
   // interpreted (no compiled tier) and reports each start to the runtime, which writes the dump when the entry starts.
@@ -262,9 +287,12 @@ int main(int argc, char** argv) {
     mode = "off";
     unsetenv("NFCAST_RB_SO");
   }
-  if (const char* so = std::getenv("NFCAST_RB_SO"); so && *so && std::getenv("NFCAST_RB_SO_AFTER")) {
+  const char* so_after = std::getenv("NFCAST_RB_SO_AFTER");
+  const char* osr_after = std::getenv("NFCAST_RB_OSR_AFTER");
+  if (const char* so = std::getenv("NFCAST_RB_SO"); so && *so && (so_after || osr_after)) {
     g_so_after_path = so;
-    g_so_after = std::strtoull(std::getenv("NFCAST_RB_SO_AFTER"), nullptr, 10);
+    if (so_after) g_so_after = std::strtoull(so_after, nullptr, 10);
+    if (osr_after) g_osr_after = std::strtoull(osr_after, nullptr, 10);
     nfcast_rb::set_call_hook(g_m, 1, so_after_hook, nullptr);
   } else if (so && *so) {
     if (!nfcast_rb::use_compiled(g_m, so, &err)) std::fprintf(stderr, "nfcast-rb: %s: %s (interpreting)\n", so, err.c_str());
