@@ -28,6 +28,10 @@ Two differences from render_c:
   it, never through a movement op) is recomputed in each of them instead of stored, when it is at most 8 operations on
   stored nodes. A softmax's `x + mask` and `exp(x - max)` then have no kernel of their own: the max, the sum and the
   division each read the scores. The operations are the same, so the bits are too.
+- A Float32 reduction across rows (the axis is not the last, the last is at least 16 long: a bias's gradient) puts its
+  lanes on 16 adjacent outputs along the last axis instead (`[col]`); 16 sub-groups of a work-group each take every 16th
+  row, and the first adds their partial results in order from local memory. A sub-group per output read 16 lines per load
+  (135 GB/s); the [2048, 1536] -> [1536] sums of a layer's backward went from 0.37 to 0.17 ms.
 - An elementwise node whose kernel reads reductions along its last axis (of its own rows, at least 64 long) that no other
   kernel reads is one kernel with them (`[row k]`): a sub-group per row runs each reduction's `[sg]` loop, stores its value
   as its own kernel did and keeps it in a register, then the lanes store the row. The row is read again from the cache:
@@ -121,8 +125,8 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 | | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
 |---|---|---|---|
-| nfcuop OpenCL, XMX fp16 | 9.1 ms | 23.5 ms | 4.7e-4 / 1.1e-3 |
-| nfcuop OpenCL, XMX bf16 | 9.1 ms | 23.5 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX fp16 | 9.1 ms | 23.0 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 9.1 ms | 23.0 ms | 3.7e-3 / 8.4e-3 |
 | nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
 | nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
 | OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |
@@ -144,8 +148,6 @@ with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. 
 ## Not yet
 
 - The weights' 16-bit copies are made on every run (about 0.8 ms of the backward); a training step could keep them.
-- Column sums (a bias's or a norm weight's gradient, [2048, 1536] -> [1536]) run a sub-group per column, its lanes in 16
-  rows: 135 GB/s.
 - B contiguous along K (and tf32's A contiguous along M) without a copy: a shuffle after a block read, or staging in local
   memory.
 - Fusing the attention scores' scale, mask, exp and division into the products around them (flash attention).

@@ -1610,8 +1610,59 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   // read adjacent addresses when the axis is the contiguous one), then a sub-group reduction. One work-item walking the whole
   // axis reads 16 rows at once per sub-group and ran at a tenth of the bandwidth. The sum's order differs from the
   // interpreter's (16 partial sums), so short axes keep the serial loop.
-  bool sg = false;
-  if (n->dtype == DType::Float32 && is_reduce(n->op)) {
+  bool sg = false, col = false;
+  int64_t col_groups = 0;
+  // A reduction across rows (the axis is not the last, and the last is at least 16 long: a bias's gradient, [2048, 1536] to
+  // [1536]) with a sub-group per output puts its lanes in 16 rows, 16 lines per load (135 GB/s on the B60). Instead
+  // (`[col]`) the lanes take 16 adjacent outputs along the last axis, 16 sub-groups of a work-group each take every 16th
+  // row, and sub-group 0 adds their 16 partial results in order from local memory.
+  if (n->dtype == DType::Float32 && is_reduce(n->op) && !dyn_) {
+    const std::vector<Dim> ds = dims(n->src[0]);
+    std::vector<size_t> loops;
+    Idx probe = idx;
+    reduce_index(n, probe, ds, &loops);
+    const size_t Rn = n->shape.size();
+    if (loops.size() == 1 && loops[0] + 1 != Rn && ds[loops[0]].lit && ds[loops[0]].val >= 64 && dn[Rn - 1].lit && dn[Rn - 1].val >= 16) {
+      col = true;
+      const size_t ax = loops[0];
+      const int64_t N = dn[Rn - 1].val, T = (N + 15) / 16;
+      head.str("");
+      head << "  const int lane = get_sub_group_local_id(), sgi = get_sub_group_id();\n";
+      head << "  " << ix_ << " t = gid / " << T << ";\n";
+      head << "  const " << ix_ << " colo = gid % " << T << " * 16 + lane;\n";
+      head << "  const " << ix_ << " i" << Rn - 1 << " = min(colo, (" << ix_ << ")" << N - 1 << ");\n";
+      Idx cidx(Rn, "0");
+      cidx[Rn - 1] = "i" + std::to_string(Rn - 1);
+      int64_t others = 1;
+      for (size_t k = Rn - 1; k-- > 0;) {
+        if (dn[k].one()) continue;
+        cidx[k] = "i" + std::to_string(k);
+        head << "  const " << ix_ << " " << cidx[k] << " = t % " << dn[k].val << "; t /= " << dn[k].val << ";\n";
+        others *= dn[k].val;
+      }
+      col_groups = others * T;
+      std::vector<size_t> l2;
+      const Idx sidx = reduce_index(n, cidx, ds, &l2);
+      const bool sum = n->op == Op::ReduceSum;
+      KGen g = kgen();
+      const std::string v = elem(n->src[0], sidx, g);
+      const std::string rv = "r" + std::to_string(ax);
+      body_ << "  float acc = " << (sum ? "0.0f" : "NAN") << ";\n";
+      body_ << "  for (" << ix_ << " " << rv << " = sgi; " << rv << " < " << ds[ax].val << "; " << rv << " += 16) {\n";
+      for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+      body_ << "    const float v = " << v << ";\n";
+      body_ << "    acc = " << (sum ? "acc + v" : "fmax(acc, v)") << ";\n  }\n";
+      body_ << "  __local float part[256];\n  part[sgi * 16 + lane] = acc;\n  barrier(CLK_LOCAL_MEM_FENCE);\n";
+      body_ << "  if (sgi != 0 || colo >= " << N << ") return;\n";
+      body_ << "  for (int s = 1; s < 16; s++) acc = " << (sum ? "acc + part[s * 16 + lane]" : "fmax(acc, part[s * 16 + lane])") << ";\n";
+      const std::string at = flat(cidx, dn);
+      if (half_.count(n)) body_ << "  ((__global ushort*)" << out << ")[" << at << "] = nfc_st16(acc);\n";
+      else body_ << "  " << out << "[" << at << "] = acc;\n";
+      const std::string d = dual_buf(n);
+      if (!d.empty()) body_ << "  ((__global ushort*)" << d << ")[" << at << "] = nfc_st16(acc);\n";
+    }
+  }
+  if (!col && n->dtype == DType::Float32 && is_reduce(n->op)) {
     const std::vector<Dim> ds = dims(n->src[0]);
     std::vector<size_t> loops;
     const Idx sidx = reduce_index(n, idx, ds, &loops);
@@ -1636,18 +1687,19 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
     }
   }
   if (tiled >= 0) body_ << tbody.str();
-  else if (!sg) point(n, out, idx, dn, 1);
+  else if (!sg && !col) point(n, out, idx, dn, 1);
   std::swap(body_, saved);   // saved now holds the kernel's body
   OpenCLKernel k;
   k.name = kname;
-  k.label = label + (sg ? " [sg]" : "") + (tiled >= 0 ? " [t16]" : "");
+  k.label = label + (sg ? " [sg]" : "") + (col ? " [col]" : "") + (tiled >= 0 ? " [t16]" : "");
   std::string decls;
   const std::string params = cl_params(&k, &decls);
-  cl_src_ << (sg ? "__attribute__((intel_reqd_sub_group_size(16)))\n" : "") << "__kernel void " << kname << "(" << params << ") {  /* "
-          << k.label << " */\n" << decls << "  const " << ix_ << " gid = (" << ix_ << ")" << (sg ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
+  cl_src_ << (sg || col ? "__attribute__((intel_reqd_sub_group_size(16)))\n" : "") << "__kernel void " << kname << "(" << params << ") {  /* "
+          << k.label << " */\n" << decls << "  const " << ix_ << " gid = (" << ix_ << ")" << (sg || col ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
           << head.str() << saved.str() << "}\n\n";
-  k.global[0] = std::max<int64_t>(1, padded) * (sg ? 16 : 1);
+  k.global[0] = col ? col_groups * 256 : std::max<int64_t>(1, padded) * (sg ? 16 : 1);
   if (sg) k.local[0] = 16;
+  if (col) k.local[0] = 256;
   cl_prog_.kernels.push_back(k);
   prog_.kernel_names.push_back(label);
   prog_.kernels++;
