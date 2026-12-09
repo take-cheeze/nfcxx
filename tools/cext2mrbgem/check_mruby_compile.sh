@@ -4,11 +4,13 @@
 # usage: check_mruby_compile.sh CONVERTED_DIR GEM [GEM...]   (CONVERTED_DIR holds one converted gem per directory: CONVERTED_DIR/GEM)
 # MRUBY_LIB (optional) lists the mruby archives and link flags, space-separated (default: MRUBY's build/host/lib/libmruby.a and
 # the fork's default gembox pulls in mruby-onig-regexp, which bundles Onigmo when no system onig is found: its objects are in libmruby.a, so no -lonig is needed; MRUBY_LIB replaces the default).
-# MRUBY (default: the repo's own 3rd/mruby fork tree, HERE/../../3rd/mruby) is the mruby tree with build/host/lib/libmruby.a (built
-# from the fork with its own rake, a host build); MRUBY_UV (default /home/user/mruby-uv) is the mruby-uv tree that bcrypt's thread
+# MRUBY (default: the mruby fork that tests/bc2cpp/fetch.sh checks out with the pinned world, REPO/build/bc2cpp/rpg-maker-clone/3rd/mruby; this repository has no
+# mruby submodule, its own Ruby runs on mrbbc) is the mruby tree with build/host/lib/libmruby.a (built from the fork with its own
+# rake, a host build); MRUBY_UV (default /home/user/mruby-uv) is the mruby-uv tree that bcrypt's thread
 # header needs.
 HERE=$(cd "$(dirname "$0")" && pwd)
-MR=${MRUBY:-$HERE/../../3rd/mruby}
+MR=${MRUBY:-$HERE/../../build/bc2cpp/rpg-maker-clone/3rd/mruby}
+[ -d "$MR/include" ] || { echo "check_mruby_compile: no mruby tree at $MR (set MRUBY, or run tests/bc2cpp/fetch.sh)" >&2; exit 2; }
 UV=${MRUBY_UV:-/home/user/mruby-uv}
 ROOT=${1:?usage: check_mruby_compile.sh CONVERTED_DIR GEM...}; shift
 rc=0

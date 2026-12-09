@@ -4,6 +4,7 @@
 # compatibility layer) defines class Counter and runs the program. The output must be native_program/expected.txt.
 # Needs what the mrbbc backend needs: the pinned prism gem (Gemfile; `bundle install`), a C compiler, and the Onigmo library.
 # RUBY_CMD overrides the Ruby command (default `bundle exec ruby`), e.g. RUBY_CMD=ruby with the gems installed elsewhere.
+# MRBBC_BC2CPP_FLAGS goes to bc2cpp (for example "--mrbbc-no-ic --mrbbc-shared-dispatch", the Wio firmware's dispatch).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../../.." && pwd)
@@ -21,7 +22,7 @@ work=${TMPDIR:-/tmp}/native-program.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit
-OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc --mrbbc-value="$value" "$here/native_program/app.rb" > "$work/app.ir"
+OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc --mrbbc-value="$value" ${MRBBC_BC2CPP_FLAGS:-} "$here/native_program/app.rb" > "$work/app.ir"
 $ruby_cmd scripts/pathb-qbe-emit.rb "$work/app.ir" > "$work/app.ssa"
 build/qbe/qbe "$work/app.ssa" > "$work/app.s"
 cc -c -x assembler "$work/app.s" -o "$work/app.o"

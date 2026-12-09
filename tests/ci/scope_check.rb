@@ -103,7 +103,11 @@ bc2cpp_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').
 listed = bc2cpp_filter.fetch('bc2cpp').grep(%r{\Ascripts/[^*/]+\.rb\z}).map { |path| path.delete_prefix('scripts/') }
 check.call('bc2cpp worlds name scripts') { world_scripts.length > 10 }
 check.call("bc2cpp paths include every script a world compiles (#{(world_scripts - listed).join(' ')})") { (world_scripts - listed).empty? }
-check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts).join(' ')})") { (listed - world_scripts).empty? }
+# scripts/mrb.rb is the launcher that runs the native builds of the world scripts (tests/mrb-mrbbc), not a world script itself
+launchers = %w[mrb.rb]
+check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers).join(' ')})") do
+  (listed - world_scripts - launchers).empty?
+end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
 
@@ -213,7 +217,8 @@ mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby
                    # the Onigmo cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
                    'build/mrbbc-onigmo-armhf' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp],
                    'build/mrbbc-onigmo-m4f' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp] }
-mrbbc_runs = Dir[File.join(repo, 'tests/mrbbc/*/run.sh')].sort
+# tests/nfcast-rb/run.sh runs in the mrbbc job too (nfcast-rb's tier over the lowering suite's programs)
+mrbbc_runs = (Dir[File.join(repo, 'tests/mrbbc/*/run.sh')] + [File.join(repo, 'tests/nfcast-rb/run.sh')]).sort
 mrbbc_read = mrbbc_runs.flat_map { |file| File.read(file).scan(%r{\$root/([\w./-]+)}).flatten }.uniq.flat_map do |path|
   built = mrbbc_built_by.keys.find { |dir| path == dir || path.start_with?("#{dir}/") }
   if built then mrbbc_built_by.fetch(built)
@@ -233,7 +238,8 @@ check.call("the mrbbc filter covers what the suites read (#{mrbbc_read.reject(&m
   mrbbc_read.all?(&mrbbc_matches)
 end
 %w[tools/mrbbc/mrb_lower.cpp tests/mrbbc/lower/new.rb tests/mrbbc/runtime/mrbrt.c bc2cpp/tools/mrbc_rb/cli.rb
-   .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
+   .github/workflows/ci.yml scripts/ci-scope.rb lib/ast/rb/nfcast_rb.cpp bc2cpp/tools/script_world/mrbbc_runtime_cache.rb]
+  .each do |path|
   check.call("the mrbbc filter covers #{path}") { mrbbc_matches.call(path) }
 end
 %w[bc2cpp/tools/bc2cpp/bc2cpp.rb tools/lua54bc/a.cpp docs/notes/mrbbc-pathb.md].each do |path|

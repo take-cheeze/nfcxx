@@ -301,6 +301,66 @@ def count_refs(x, counts)
   end
 end
 
+# count_refs keyed by the atom itself (&"name"), which allocates nothing per atom
+def count_ref_atoms(x, counts)
+  x.each do |y|
+    if y.is_a?(Array)
+      count_ref_atoms(y, counts)
+    elsif y.is_a?(String) && y.length > 2 && y.start_with?("&\"")
+      counts[y] += 1
+    end
+  end
+end
+
+# The references of every form (count_refs), summed. cache (an array, by position in forms) keeps each form's own counts
+# while the form is the same object: the inliner's rounds count the module again, and most of its functions are unchanged.
+def module_ref_counts(forms, cache = nil)
+  counts = Hash.new(0)
+  forms.each_with_index do |f, i|
+    if cache && f.is_a?(Array)
+      e = cache[i]
+      unless e && e[0].equal?(f)
+        own = Hash.new(0)
+        count_ref_atoms(f, own)
+        e = cache[i] = [f, own]
+      end
+      e[1].each { |k, v| counts[unq(k)] += v }
+    else
+      count_refs(f, counts)
+    end
+  end
+  counts
+end
+
+# Facts of a function form that the inliner asks for again and again (its node_cost, node_count, asm_needs_constant? and the
+# part of its refusal that only the form decides), kept per function name while the name's form is the same object.
+$fn_facts = {}
+
+def fn_facts(fn)
+  name = fn[1]
+  e = $fn_facts[name]
+  return e if e && e[0].equal?(fn)
+  $fn_facts[name] = [fn, {}]
+end
+
+def fn_fact(fn, key)
+  h = fn_facts(fn)[1]
+  return h[key] if h.key?(key)
+  h[key] = yield
+end
+
+def fn_cost(fn)
+  fn_fact(fn, :cost) { node_cost(fn) }
+end
+
+def fn_count(fn)
+  fn_fact(fn, :count) { node_count(fn) }
+end
+
+def fn_asm_needs_constant?(fn)
+  fn_fact(fn, :asm) { asm_needs_constant?(fn) }
+end
+
 # --device-module: a callee referred to once, inlined, is dead after it (no other unit reaches it), so its copy does not count
 # toward the module's growth (st[:once_nodes], taken off the caller's growth), and it is removed after the rounds
 # ($once_inlined, drop_dead_once). A kernel instance, which only its launch wrapper calls, would otherwise use up the budget
@@ -309,20 +369,18 @@ $once_inlined = {}
 
 def note_once_inlined(cname, fn, st)
   return unless $device_module && $inline_once[cname]
-  st[:once_nodes] = (st[:once_nodes] || 0) + node_count(fn)
+  st[:once_nodes] = (st[:once_nodes] || 0) + fn_count(fn)
   $once_inlined[cname] = true
 end
 
-def drop_dead_once(forms)
+def drop_dead_once(forms, cache = nil)
   return forms if $once_inlined.empty?
-  counts = Hash.new(0)
-  forms.each { |f| count_refs(f, counts) }
+  counts = module_ref_counts(forms, cache)
   forms.reject { |f| head(f) == "function" && $once_inlined[unq(f[1])] && counts[unq(f[1])] == 0 }
 end
 
-def find_called_once(forms)
-  counts = Hash.new(0)
-  forms.each { |f| count_refs(f, counts) }
+def find_called_once(forms, cache = nil)
+  counts = module_ref_counts(forms, cache)
   once = {}
   forms.each do |f|
     next unless head(f) == "function"
@@ -427,7 +485,12 @@ end
 # cap_factor: the --max-callee multiple (LOCAL_ARG_CALLEE_FACTOR); skip_cap: the reason without the --max-callee test (a call
 # site that passes a local aggregate, slot_arg_call?)
 def refusal(fn, name, cap_factor = 1, skip_cap = false)
-  return "callee over --max-callee" if !skip_cap && $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
+  return "callee over --max-callee" if !skip_cap && $inline_max_callee > 0 && fn_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !fn_asm_needs_constant?(fn)
+  # the rest depends on the form and its name alone
+  fn_fact(fn, name) { form_refusal(fn, name) }
+end
+
+def form_refusal(fn, name)
   return "ctor/dtor" if fn.any? { |f| head(f) == "constructor" || head(f) == "destructor" }
   # Zero-cost exception tables (docs/notes/pathb-zero-cost-eh.md): a callee with landing pads is inlined with them
   # (eh_inline); a callee with a dynamic exception specification when spec_copyable? (spec_inlinable?: its filter is dropped).
@@ -608,8 +671,8 @@ def big_callers(fns)
 end
 
 def slot_arg_call?(call, fn, st)
-  return false unless $device_module && st[:fn] && node_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[unq(fn[1])]
-  agg = st[:agg_ptrs] ||= aggregate_slot_ptrs(st[:fn])
+  return false unless $device_module && st[:fn] && fn_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[unq(fn[1])]
+  agg = st[:agg_ptrs] ||= fn_fact(st[:fn], :agg) { aggregate_slot_ptrs(st[:fn]) }
   call.drop(3).any? { |a| a.is_a?(String) && (agg[:slots][a] || agg[:regs][a]) }
 end
 
@@ -643,6 +706,7 @@ def expand_call(s, fns, st)
   cname = unq(call[2])
   fn = fns[cname]
   return nil unless fn
+  st[:deps] << cname if st[:deps]
   # The reason depends only on the callee's form, so it is computed once per callee (inline_pass clears it when the callee changes).
   reason = st[:rc].fetch(cname) { st[:rc][cname] = refusal(fn, cname) }
   local_arg = $device_module && local_address_argument?(call)
@@ -657,27 +721,29 @@ def expand_call(s, fns, st)
     st[:refused][reason] = (st[:refused][reason] || 0) + 1
     return nil
   end
-  csec = section_of(fn)
+  csec = fn_fact(fn, :section) { section_of(fn) }
   if csec && csec != st[:section]
     st[:refused]["section"] = (st[:refused]["section"] || 0) + 1
     return nil
   end
   # A caller that has taken in its limit inlines nothing more: one setup function (ggml_vk_load_shaders, 14 MB of IL) must not
   # absorb a module's worth of copies, since QBE's memory grows with the size of a function.
-  if $inline_max_caller > 0 && st[:caller_size] + node_cost(fn) > $inline_max_caller
-    st[:refused]["caller over --max-caller"] = (st[:refused]["caller over --max-caller"] || 0) + 1
-    return nil
+  if $inline_max_caller > 0
+    if st[:caller_size] + fn_cost(fn) > $inline_max_caller
+      st[:refused]["caller over --max-caller"] = (st[:refused]["caller over --max-caller"] || 0) + 1
+      return nil
+    end
+    st[:caller_size] += fn_cost(fn)
   end
-  st[:caller_size] += node_cost(fn)
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
-  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+  if st[:over] && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
   end
   # A tier of the pass takes only callees up to its cap: the small ones are inlined everywhere before the budget goes to big ones.
-  return nil if st[:cap] && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > st[:cap]
+  return nil if st[:cap] && fn_cost(fn) > st[:cap]
   info = st[:ic].fetch(cname) { st[:ic][cname] = callee_info(fn) }
   # (A copy with its own filter under a caller with a specification of its own (eh[:filtered]) is inlined too: the caller's
   # filter is the last of the chains of the copy's pads, and a pad that has no list of its own gets it from QBE.)
@@ -899,20 +965,44 @@ def subst(x, map, st)
   x
 end
 
+# The list with its call statements expanded (expand_call), at any depth. A list in which nothing is expanded is returned as
+# it is (the same object), so the unchanged parts of a function are shared with its rewritten form, not copied.
 def rewrite(list, fns, st)
-  out = []
-  list.each do |s|
-    exp = s.is_a?(Array) ? expand_call(s, fns, st) : nil
-    if exp
-      st[:hoist].concat(exp[0])
-      out.concat(exp[1])
-    elsif s.is_a?(Array)
-      out << rewrite(s, fns, st)
-    else
+  out = nil
+  i = 0
+  n = list.length
+  while i < n
+    s = list[i]
+    if s.is_a?(Array)
+      # only a let or an eval is a call statement (call_statement)
+      h = s[0]
+      exp = h == "let" || h == "eval" ? expand_call(s, fns, st) : nil
+      if exp
+        out ||= list[0, i]
+        st[:hoist].concat(exp[0])
+        out.concat(exp[1])
+        # the caller's node_count grows by the copy's nodes less the call's (inline_pass sums it, instead of a walk of the
+        # rewritten function)
+        if st[:grown]
+          d = -node_count(s)
+          exp[1].each { |y| d += node_count(y) }
+          st[:grown] += d
+        end
+      else
+        r = rewrite(s, fns, st)
+        if out
+          out << r
+        elsif !r.equal?(s)
+          out = list[0, i]
+          out << r
+        end
+      end
+    elsif out
       out << s
     end
+    i += 1
   end
-  out
+  out || list
 end
 
 # The caller's exception tables after its inlining: its type table, the inlined pads after its own, and its pad slots
@@ -949,6 +1039,47 @@ def calls_module_function?(x, fns)
   x.any? { |y| calls_module_function?(y, fns) }
 end
 
+# The facts each round of inline_pass reads of the forms changed since the last round: their references (ref_cache, as
+# module_ref_counts keeps them), whether a function calls a function of the module (calls), its largest id (ids), and its
+# fn_facts as a callee. Computed when first read (this script is serial); scripts/pathb-ir-opt-par.rb computes them on forked
+# workers here.
+def inline_prefetch(_forms, _fns, _ref_cache, _calls, _ids); end
+
+# The facts inline_prefetch computes for a form f at position i of forms: [i, its references (count_ref_atoms), whether it
+# calls a function of fns, its largest id, its node_cost, asm_needs_constant?, form_refusal and aggregate_slot_ptrs] (all but
+# the references for a function only).
+def inline_form_facts(f, i, fns)
+  refs = Hash.new(0)
+  count_ref_atoms(f, refs)
+  return [i, refs] unless head(f) == "function"
+  c = calls_module_function?(f, fns)
+  [i, refs, c, c ? max_id(f) : nil, node_cost(f), asm_needs_constant?(f), form_refusal(f, unq(f[1])),
+   c && $device_module ? aggregate_slot_ptrs(f) : nil]
+end
+
+# Stores inline_form_facts r of forms[r[0]] in the caches of inline_pass.
+def inline_store_facts(forms, r, ref_cache, calls, ids)
+  f = forms[r[0]]
+  ref_cache[r[0]] = [f, r[1]]
+  return if r.size == 2
+  calls[f] = r[2]
+  ids[f] = r[3] if r[3]
+  h = fn_facts(f)[1]
+  h[:cost] = r[4]
+  h[:asm] = r[5]
+  h[unq(f[1])] = r[6]
+  h[:agg] = r[7] if r[7]
+end
+
+# Whether a visit of a caller by inline_pass would inline nothing again, as its last visit (memo: [form, cap, over, deps, copy
+# counter advance, refusal counts]). What expand_call decides for a call depends on the caller's form, the round's tier cap,
+# whether the module is over its growth budget, and for each callee the callee's form and whether it is called once: when none
+# of these has changed, every call is refused again, at the same point.
+def inline_noop?(memo, f, cap, over, fns)
+  return false unless memo[0].equal?(f) && memo[1] == cap && memo[2] == over
+  memo[3].all? { |c, g, once| fns[c].equal?(g) && $inline_once[c] == once }
+end
+
 def inline_pass(forms, max_depth, report)
   fns = {}
   forms.each { |f| fns[unq(f[1])] = f if head(f) == "function" }
@@ -959,7 +1090,6 @@ def inline_pass(forms, max_depth, report)
   inlined = 0
   counter = { k: 0 }
   reasons = {}   # callee name -> refusal reason (nil: inlinable); see expand_call
-  tiny_costs = IdentityMap.new   # callee form -> its node_cost, for the tiny test past the budget
   infos = {}     # callee name -> callee_info; dropped with the reason when the callee changes
   # A function's [[sycl::reqd_sub_group_size(N)]] is a top-level sycl-kernel-attr form that the emitter reads for the functions a
   # kernel reaches. A callee that carries one is inlined into its caller, so the caller gets the same attr (else the kernel
@@ -971,13 +1101,21 @@ def inline_pass(forms, max_depth, report)
   # of a function of the module at all (a function without one is never changed and counts no refusal, so its walk is skipped).
   ids = IdentityMap.new
   calls = IdentityMap.new
-  total = node_count(forms)   # the budget bounds the size of the IR (every node), the callee cap weighs the code
+  ref_cache = []   # each form's references while it is unchanged (module_ref_counts)
+  noop = {}        # function name -> its last visit that inlined nothing (inline_noop?)
+  # PATHB_IR_OPT_CALLEES lists the reasons of the last round's visits: each visit is made then
+  remember_noops = !(report && ENV["PATHB_IR_OPT_CALLEES"])
+  # node_count(forms), with each function's count kept (fn_count)
+  total = 1
+  forms.each { |f| total += head(f) == "function" ? fn_count(f) : node_count(f) }
+  # the budget bounds the size of the IR (every node), the callee cap weighs the code
   budget = $inline_max_growth > 0 ? total * $inline_max_growth : nil
   caps = $inline_tiers.select { |c| c > 0 && ($inline_max_callee <= 0 || c < $inline_max_callee) } + [nil]
   caps.each do |cap|
   max_depth.times do
     round = 0
-    $inline_once = find_called_once(forms)   # a round's inlining can add call sites: counted again each round
+    inline_prefetch(forms, fns, ref_cache, calls, ids)
+    $inline_once = find_called_once(forms, ref_cache)   # a round's inlining can add call sites: counted again each round
     reasons.clear
     forms.each_with_index do |f, i|
       next unless head(f) == "function"
@@ -988,20 +1126,44 @@ def inline_pass(forms, max_depth, report)
         next
       end
       name = unq(f[1])
+      # a visit that inlined nothing is made again only when something it read has changed (inline_noop?): its effects on the
+      # copy counter and the refusal counts are replayed instead
+      memo = noop[name]
+      if memo && inline_noop?(memo, f, cap, over, fns)
+        counter[:k] += memo[4]
+        memo[5].each { |r, n| refused[r] = (refused[r] || 0) + n }
+        next
+      end
       ehty = f.find { |x| head(x) == "eh-types" }
-      st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: node_cost(f), refused: refused, rc: reasons,
-             ic: infos, attrs: attrs, attr_from: [], over: over, tc: tiny_costs, cap: cap, section: section_of(f),
+      own_refused = {}
+      st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
+             ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f), deps: [], grown: 0,
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
                    next_pad: f.select { |x| head(x) == "eh-pad" }.map { |x| x[1].to_i }.max || 0 } }
       children = rewrite(f.drop(2), fns, st)
       children = eh_write_back(children, st) if st[:eh][:changed]
+      own_refused.each { |r, n| refused[r] = (refused[r] || 0) + n }
+      if st[:inlined] == 0
+        if remember_noops
+          deps = st[:deps].uniq.map { |c| [c, fns[c], $inline_once[c]] }
+          noop[name] = [f, cap, over, deps, st[:k] - counter[:k], own_refused]
+        end
+        counter[:k] = st[:k]
+        next
+      end
       counter[:k] = st[:k]
-      next if st[:inlined] == 0
       round += st[:inlined]
-      before = node_count(f)
+      before = fn_count(f)
       forms[i] = ["function", f[1]] + insert_slots(children, st[:hoist])
-      total += node_count(forms[i]) - before - (st[:once_nodes] || 0)
+      # its node_count: the caller's, what the copies added (st[:grown]) and the hoisted slots; a walk when the exception
+      # tables were rewritten (eh_write_back)
+      unless st[:eh][:changed]
+        now = before + st[:grown]
+        st[:hoist].each { |h| now += node_count(h) }
+        fn_facts(forms[i])[1][:count] = now
+      end
+      total += fn_count(forms[i]) - before - (st[:once_nodes] || 0)
       fns[name] = forms[i]
       reasons.delete(name)
       reasons.delete("#{name}\0local-arg")
@@ -1018,7 +1180,7 @@ def inline_pass(forms, max_depth, report)
   end
   end
   forms.concat(extra)
-  forms = drop_dead_once(forms) if $device_module
+  forms = drop_dead_once(forms, ref_cache) if $device_module
   if report
     $stderr.write("pathb-ir-opt: inlined #{inlined} calls\n")
     refused.keys.each { |r| $stderr.write("pathb-ir-opt: refused #{refused[r]} call(s): #{r}\n") }
@@ -2199,7 +2361,9 @@ end
 
 # The functions are independent: scripts/pathb-ir-opt-par.rb (CRuby) replaces this pass with one that shares them out among
 # forked workers. This script stays serial: the closed-world builds (bc2cpp, mrbbc) compile it, and they have no fork.
-def sroa_pass(forms, _jobs = 1)
+# unswitch: the workers unswitch each function after its scalar replacement too (--unswitch, unswitch_function), and set
+# $unswitched to the loops they unswitched; the serial pass leaves it to unswitch_pass.
+def sroa_pass(forms, _jobs = 1, _unswitch = false)
   forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
 end
 
@@ -2651,6 +2815,24 @@ def quoted_names(x, out)
   out
 end
 
+# The names each node of prune_pass names (quoted_names of its body), by node name, or nil: prune_pass then collects them as
+# it reaches each node. scripts/pathb-ir-opt-par.rb collects them for every node on forked workers (prune_node_names).
+def prune_names(_nodes, _entries); end
+
+# The names in quoted_names(body) that are keys of nodes or entries, each once (what prune_pass reaches through). memo: a
+# quoted name by its atom (nil for an atom that is not one), kept across calls.
+def prune_node_names(body, nodes, entries, memo, out = {})
+  body.each do |x|
+    if x.is_a?(Array)
+      prune_node_names(x, nodes, entries, memo, out)
+    elsif x.is_a?(String)
+      c = memo.fetch(x) { memo[x] = quoted_names(x, [])[0] }
+      out[c] = true if c && (nodes.key?(c) || entries.key?(c))
+    end
+  end
+  out
+end
+
 # The functions and objects (global, data) that the functions whose names contain substr reach. An object is reached only
 # when a reached function or object names it: the other top-level forms of a module (static tables of host code, for one)
 # are not roots, so the functions that only they name are dropped too. A name shared by two forms keeps both (a conservative
@@ -2704,12 +2886,13 @@ def prune_pass(forms, substr, report)
   # alias markers), so its target is reached: a static function that only an alias names is still defined for it.
   forms.each { |f| queue << unq(f[2]) if head(f) == "alias" && f[2] }
   seen = {}
+  named = prune_names(nodes, entries)
   until queue.empty?
     n = queue.pop
     next if seen[n]
     seen[n] = true
     if nodes.key?(n)
-      quoted_names(nodes[n].drop(2), []).each { |c| queue << c if (nodes.key?(c) || entries.key?(c)) && !seen[c] }
+      (named ? named[n] : quoted_names(nodes[n].drop(2), [])).each { |c| queue << c if (nodes.key?(c) || entries.key?(c)) && !seen[c] }
     end
     (entries[n] || []).each { |t| queue << t unless seen[t] }
   end
@@ -3090,8 +3273,12 @@ end
 # the gate's loads with the others, so the loop waits for memory four times instead of once, as nvcc's unswitched loop does).
 # Rule: S is a slot only ever loaded and stored by name (its address is not taken, so no call or pointer writes it), the
 # loop (nested loops included) has no store to S, and %r is not changed by a set. The test reads S before the loop, where
-# S has the value every read in the loop sees. A loop with a label, goto or asm block is left alone (its copies would share
-# names), and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
+# S has the value every read in the loop sees. The labels of the loop's second copy get fresh names (subst's label suffix),
+# so a loop with labels and gotos is unswitched when its gotos jump to its own labels and no goto outside jumps into it
+# (a switch's `break` inside the loop is one: llama.cpp's mul_mat_vec_q sums its rows in a loop that ends with
+# `if (use_gate) switch (glu_op) ...`, and the ifs on use_gate kept each row's reduction and store apart, so the block's last
+# warp did the four rows one after the other while the block held its registers). A loop with an asm block is left alone,
+# and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
 # first; the test made for it does not unswitch an enclosing loop again. GPU device modules only (--device-module).
 UNSWITCH_MAX_NODES = 40_000
 $unswitch_max_growth = 2.0   # a function grows by unswitching to at most this times its size
@@ -3130,7 +3317,7 @@ def us_named_only_slots(fn)
 end
 
 def us_new_acc
-  { stores: {}, sets: {}, lets: {}, opaque: false }
+  { stores: {}, sets: {}, lets: {}, opaque: false, labels: {}, gotos: Hash.new(0) }
 end
 
 def us_scan(x, acc)
@@ -3139,16 +3326,21 @@ def us_scan(x, acc)
   when "store" then acc[:stores][x[2]] = true if us_slot?(x[2])
   when "set" then acc[:sets][x[1]] = true
   when "let" then acc[:lets][x[1]] = x[3]
-  when "label", "goto", "asm-block" then acc[:opaque] = true
+  when "label" then x[1].is_a?(String) ? acc[:labels][x[1]] = true : acc[:opaque] = true
+  when "goto" then x[1].is_a?(String) ? acc[:gotos][x[1]] += 1 : acc[:opaque] = true
+  when "asm-block" then acc[:opaque] = true
   end
   x.each { |y| us_scan(y, acc) }
 end
 
 # The (if %r ...) of loop on a slot it may unswitch: [slot, type, the condition registers on it (a Hash)], or nil.
-def us_candidate(loop, simple, made)
+def us_candidate(loop, simple, made, fn_gotos)
   acc = us_new_acc
   us_scan(loop, acc)
   return nil if acc[:opaque]
+  # its gotos stay inside it, and nothing outside jumps to its labels
+  return nil unless acc[:gotos].all? { |l, n| acc[:labels].key?(l) && fn_gotos[l] == n }
+  return nil unless acc[:labels].keys.all? { |l| fn_gotos[l] == acc[:gotos][l] }
   first = nil
   type = nil
   find = lambda do |x, top|
@@ -3184,6 +3376,37 @@ def us_resolve(x, regs, side)
   x.map { |y| us_resolve(y, regs, side) }
 end
 
+def us_unroll_marker?(x)
+  x.is_a?(Array) && x[0] == "eval" && x.length == 2 && x[1].is_a?(Array) && x[1][0] == "call" &&
+    x[1][2] == "&\"__nfcxx_unroll\""
+end
+
+# A #pragma unroll marker is for the loop of the for-block after it, (block (store $I V) (loop ...)) (pathb-ptx-emit's
+# Fn::stmt). When that loop was unswitched, the for-block is (block (store $I V) (block (let %c ..) (if %c (then L')
+# (else L'')))): it becomes the test with a marked for-block in each arm, so both copies are unrolled as the loop was.
+def us_fix_markers(list, made)
+  out = []
+  i = 0
+  while i < list.length
+    a = list[i]
+    b = list[i + 1]
+    if us_unroll_marker?(a) && b.is_a?(Array) && b[0] == "block" && b.length == 3 && b[1].is_a?(Array) &&
+       b[1][0] == "store" && (u = b[2]).is_a?(Array) && u[0] == "block" && u.length == 3 &&
+       u[1].is_a?(Array) && u[1][0] == "let" && made.key?(u[1][1]) && u[2].is_a?(Array) && u[2][0] == "if" &&
+       u[2][2].is_a?(Array) && u[2][2][0] == "then" && u[2][2].length == 2 &&
+       u[2][3].is_a?(Array) && u[2][3][0] == "else" && u[2][3].length == 2
+      init = b[1]
+      arm = ->(side, l) { [side, copy_form(a), ["block", copy_form(init), l]] }
+      out << ["block", u[1], ["if", u[2][1], arm.("then", u[2][2][1]), arm.("else", u[2][3][1])]]
+      i += 2
+      next
+    end
+    out << a
+    i += 1
+  end
+  out
+end
+
 def unswitch_function(fn)
   return [0, fn] unless $device_module
   simple = us_named_only_slots(fn)
@@ -3192,11 +3415,14 @@ def unswitch_function(fn)
   budget = (node_count(fn) * ($unswitch_max_growth - 1)).to_i
   made = {}
   count = 0
+  fn_acc = us_new_acc
+  fn.each { |x| us_scan(x, fn_acc) if x.is_a?(Array) && x[0] != "slot" }
+  fn_gotos = fn_acc[:gotos]
   rewrite = lambda do |x|
     return x unless x.is_a?(Array)
     y = x.map { |c| rewrite.(c) }   # nested loops first
-    return y unless y[0] == "loop"
-    cand = us_candidate(y, simple, made)
+    return us_fix_markers(y, made) unless y[0] == "loop"
+    cand = us_candidate(y, simple, made, fn_gotos)
     return y unless cand
     slot, type, regs = cand
     n = node_count(y)
@@ -3209,7 +3435,14 @@ def unswitch_function(fn)
     us_scan(off, acc)
     map = {}
     atoms_flat(off).each { |a| map[a] = a if a.is_a?(String) && id_number(a) && !acc[:lets].key?(a) }
+    map[:label_k] = "us#{count}" unless acc[:labels].empty?   # the copy's labels: NAME.iusN
     off = subst(off, map, st)
+    unless acc[:labels].empty?
+      map.delete(:label_k)
+      renamed = us_new_acc
+      us_scan(off, renamed)
+      renamed[:gotos].each { |l, n| fn_gotos[l] += n }   # an enclosing loop counts the copy's gotos too
+    end
     made.keys.each { |r| made[map[r]] = true if acc[:lets].key?(r) && map.key?(r) }
     c = "%#{st[:next]}"
     st[:next] += 1
@@ -3217,7 +3450,7 @@ def unswitch_function(fn)
     count += 1
     ["block", ["let", c, type, ["load", type, slot]], ["if", c, ["then", on], ["else", off]]]
   end
-  out = fn.map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }
+  out = us_fix_markers(fn.map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }, made)
   [count, out]
 end
 
@@ -3315,6 +3548,7 @@ def main(argv)
     $stderr.write("pathb-ir-opt: no pass selected (--prune-unreachable=S, --strip-eh, --inline, --sroa, --forward)\n")
     return 1
   end
+  $inline_jobs = jobs   # the workers of prune_names and inline_prefetch (scripts/pathb-ir-opt-par.rb)
   begin
     forms = parse(tokenize(read_text(file)))
     # A SYCL device module (entry kernels named __nfcxx_sycl_entry_, the emitters' roots) drops its unreachable functions
@@ -3334,9 +3568,15 @@ def main(argv)
     # the callees that the inliner copied into every caller are not reached any more
     forms = prune_pass(forms, prune, report) if prune && inline
     forms = shrink_eh_frames_pass(forms, report) if shrink_eh
-    forms = sroa_pass(forms, jobs) if sroa
-    # after the scalar replacement has unrolled the loops it unrolls (a worker's function comes back as its text)
-    forms = unswitch_pass(forms, report) if unswitch
+    $unswitched = nil
+    forms = sroa_pass(forms, jobs, unswitch) if sroa
+    # after the scalar replacement has unrolled the loops it unrolls; the workers of pathb-ir-opt-par.rb have done it already
+    # when they set $unswitched
+    if unswitch && $unswitched
+      $stderr.write("pathb-ir-opt: unswitched #{$unswitched} loop(s)\n") if report
+    elsif unswitch
+      forms = unswitch_pass(forms, report)
+    end
     # a worker's function comes back as its text; a later pass reads forms
     forms = forms.map { |f| f.is_a?(String) ? parse(tokenize(f))[0] : f } if forward
     forms = forward_pass(forms, report) if forward
@@ -3344,7 +3584,14 @@ def main(argv)
     $stderr.write("error: #{e.message}\n")
     return 1
   end
-  forms.each { |f| $stdout.write(show_to(+"", f) << "\n") }
+  forms.each do |f|
+    if f.is_a?(String)   # a function as its text (the workers of pathb-ir-opt-par.rb)
+      $stdout.write(f)
+      $stdout.write("\n")
+    else
+      $stdout.write(show_to(+"", f) << "\n")
+    end
+  end
   0
 end
 

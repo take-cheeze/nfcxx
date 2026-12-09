@@ -591,6 +591,11 @@ jobs:
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-c-emit.rb"
             - "scripts/mrb.rb"
+            - "lib/ast/rb/**"
+            - "tests/nfcast-rb/**"
+            - "scripts/nfcast-rb-build.rb"
+            - "bc2cpp/tools/script_world/mrbbc_build.rb"
+            - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
             - "scripts/world-overlay.sh"
             - "scripts/world-discover.rb"
             - "scripts/discourse-discover.sh"
@@ -651,6 +656,8 @@ jobs:
             - "scripts/nfcxx-preprocess-main.rb"
             - "tests/driver-emithip/**"
             - "tests/driver-mrbbc/**"
+            - "tests/mrb-mrbbc/**"
+            - "scripts/mrb.rb"
             - "tests/mrbbc-run/**"
             - "scripts/mrbbc-run*"
             - "scripts/nfcxx-mrbbc*"
@@ -1053,13 +1060,19 @@ jobs:
               bundle exec tests/mrbbc/lower/run.sh
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
+              # the tier's host links the libuv runtime (the lowering suite's host does not)
+              sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+              bundle exec tests/nfcast-rb/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+              MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
           # parts"); the other legs with the one object
           - name: runtime and lowering (value 4, separate gem parts)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |
@@ -1186,6 +1199,8 @@ jobs:
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --all
+          # scripts/mrb.rb's native builds (tests/mrb-mrbbc, below): the most-run scripts; worlds-mrbbc.list covers the rest
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
@@ -1218,6 +1233,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_lookup.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_segmenter.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_services.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
@@ -1259,6 +1276,7 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
+          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck bash tests/mrb-mrbbc/run.sh
           MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
 

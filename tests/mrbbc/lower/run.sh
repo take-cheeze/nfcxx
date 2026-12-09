@@ -19,6 +19,8 @@
 #   tests/mrbbc/lower/run.sh
 # MRBBC_LOWER_ONLY=PATTERN runs only the programs whose name (without .rb) matches the shell pattern.
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
+# MRBBC_LOWER_FLAGS goes to the lowering of each value and runtime-error program (for example "--no-ic --sym-ids", the
+# Wio firmware's forms).
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address; -DMRBBC_SEPARATE_GEMS=1 compiles the gem parts apart).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
@@ -28,13 +30,16 @@
 # Cortex-M4F (tests/mrbbc/wio): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode property tables, each
 # program linked to the Wio's 512 KiB flash and 192 KiB SRAM (wio.ld) and run on qemu-system-arm's mps2-an386 with
 # semihosting (wio/qemu.sh). QBE is not needed by the C backend.
+# MRBBC_BACKEND=nfcast-rb runs each lowered program in nfcast-rb, the IR interpreter (lib/ast/rb, docs/notes/nfcast-rb.md),
+# instead of compiling it: the same IR, the same runtime and the same references (the host executable is built by
+# scripts/nfcast-rb-build.rb with NFCAST_RB_UNHOSTED=1, or taken from NFCAST_RB; QBE is not needed).
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor: CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
 # Complex, its fill runs out of memory on a Range past the end, and its >> of a negative Bignum truncates toward zero; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
@@ -54,6 +59,7 @@
 # NotImplementedError for String#[start, length] of a non-ASCII String.
 # time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
 # errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
+# meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
@@ -110,6 +116,8 @@
 # words its TypeError differently); refl_inherit, refl_main, refl_respond_to,
 # visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
 # method (the pinned mruby counts it).
+# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
+# MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -160,8 +168,10 @@ case $TARGET in
     ;;
   *) echo "mrbbc-lower: MRBBC_TARGET is host, armhf or wio, not $TARGET" >&2; exit 2 ;;
 esac
-case $BACKEND in qbe | c) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe or c, not $BACKEND" >&2; exit 2 ;; esac
+case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe, c or nfcast-rb, not $BACKEND" >&2; exit 2 ;; esac
+[ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
+LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -209,13 +219,30 @@ else
 fi
 # shellcheck disable=SC2086
 $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
+if [ "$BACKEND" = nfcast-rb ]; then
+  [ "$VALUE" = 8 ] || { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb needs MRBBC_VALUE=8" >&2; exit 2; }
+  if [ -z "${NFCAST_RB:-}" ]; then
+    NFCAST_RB=$work/nfcast-rb
+    # the runtime as the suite's programs link it: without libuv (the *_unhosted programs check its NotImplementedError)
+    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null || exit 1
+  fi
+fi
 
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
+  local flags=$LOWER_FLAGS
+  [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  if [ "$BACKEND" = nfcast-rb ]; then
+    # the program is the interpreter on the IR (its compiled tier off), printing the value the way driver.c does
+    printf '#!/bin/sh\nNFCAST_RB_TIER=off NFCAST_RB_PRINT_VALUE=1 exec "%s" "%s" "$@"\n' "$NFCAST_RB" "$work/$base.ir" > "$work/$base"
+    chmod +x "$work/$base"
+    return 0
+  fi
   if [ "$BACKEND" = c ]; then
     "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
@@ -428,6 +455,53 @@ small=$(dispatch_ir 60) big=$(dispatch_ir 120)
 if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / small)) -gt 25 ]; then
   echo "FAIL dispatch size: the IR of 60 methods is [$small] bytes, of 120 [$big] bytes (more than 2.5 times)"
   fail=1
+fi
+
+# --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
+# mrb_irep_0 hands the table over first. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
+if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
+  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
+    ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
+    grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
+    [ "$(sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1)" != '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab"))' ]; then
+    echo "FAIL sym ids: the IR of --sym-ids is not in its form"
+    fail=1
+  fi
+else
+  echo "FAIL sym ids: the lowering of --sym-ids failed"
+  fail=1
+fi
+
+# --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
+printf '[1].each { |x| x }\n' | sed 'p;p;p;p;p' > "$work/flat.rb"
+if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --flat-dispatch "$work/flat.rite" > "$work/flat.ir"; then
+  if sed -n '/^(function "mrbbc_user_yield"/,/^  (return))$/p' "$work/flat.ir" | grep -q '(lt\.s'; then
+    echo "FAIL flat dispatch: mrbbc_user_yield still splits its blocks"
+    fail=1
+  fi
+else
+  echo "FAIL flat dispatch: the lowering of --flat-dispatch failed"
+  fail=1
+fi
+
+# --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
+# blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
+# shellcheck disable=SC2086
+prune_fns() {
+  "$MRBC" -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
+}
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
+  kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
+  strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)
+  if [ -z "$kept" ] || [ -z "$pruned" ] || [ $((kept - pruned)) -ne 10 ] || [ "$strict" != 1 ] ||
+     ! grep -q 'prunes nothing' "$work/prune_strict.err"; then
+    echo "FAIL prune: $kept functions, $pruned with --prune-uncalled (10 fewer expected), $strict with =strict (1 expected)"
+    fail=1
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then
