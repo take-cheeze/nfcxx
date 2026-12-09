@@ -91,6 +91,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 void mrbbc_int_new(MV *dst, long long i);
 /* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
 void mrbbc_flt_new(MV *dst, long long bits);
+void mrbbc_flt_lit(MV *dst, MV *cell, long long bits);
+void mrbbc_flt_box(MV *dst, double d);
 /* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v);
 /* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */
@@ -895,6 +897,7 @@ void mrbbc_child_status(MV *dst);
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
+void mrbbc_hash_update(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);

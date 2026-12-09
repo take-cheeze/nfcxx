@@ -24,6 +24,12 @@ reachable from where this was written; Ubuntu 26.04's copy of the 26.2.4 one was
 (`http://archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_26.2.4.orig.tar.xz`, md5
 `d8ee81c058acce4f7ce7e5be1917ed2e`).
 
+Mesa 26.3.x builds too. Without root, nix supplies the dependencies and nixpkgs' prebuilt `mesa_clc` and
+`pco_clc` replace Mesa's own LLVM-based ones (the header of `build.sh` has the commands; the prebuilt tools
+must be the tarball's version). That is how D10's GEMM was compiled, with Mesa 26.3.1, whose output for the
+three examples below differs a little from 26.2.4's (saxpy 376 bytes and 7 temporaries, u8dot 576 and 8,
+reduce 4184 and 6).
+
 ## Use
 
 ```bash
@@ -72,6 +78,10 @@ program runs. The output says where each one goes, but `pco_cs` doesn't produce 
 | `examples/saxpy.comp` (two storage buffers, push constants) | 376 | 6 | vi0, cf0..2, sh0..9 |
 | `examples/u8dot.comp` (`unpack8` and a 4-lane byte dot) | 608 | 7 | vi0, cf0..2, sh0..11 |
 | `examples/reduce.comp` (shared memory, `barrier()`) | 3528 | 6 | vi0, cf0..2, shared memory at cf3.., sh0..7 |
+| `examples/gemm_i8.comp` (int8 GEMM, 4 × 4 block; Mesa 26.3.1) | 12936 | 89 | vi0, sh0..15 |
+
+`gemm_i8.comp` is written to be spliced into `cl_gemm`'s closed-driver kernel (`../gemm_splice.py`,
+docs/notes/pvr-probe.md D10), where it ran on the A733.
 
 All three come out byte-identical for `-d bxm` and `-d bxs`. yakogl's USC decoder (the one
 `usc_patch.py`'s offsets were found with) reads every group of all three.

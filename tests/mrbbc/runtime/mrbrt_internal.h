@@ -194,6 +194,7 @@ typedef struct MHash {
   MV dflt_val; /* the default value of Hash.new(x), when has_dflt */
   int has_dflt;
   int ident;    /* compare_by_identity: the keys are compared by identity, not by eql? */
+  struct MClass *cls; /* the program's subclass of Hash the hash is an instance of (`class Enum < Hash`), NULL for Hash */
   /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
    * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
    * code (an object, a bignum, ...), so the hash is searched in order until it changes. */

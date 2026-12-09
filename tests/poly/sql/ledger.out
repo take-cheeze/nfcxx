@@ -1,0 +1,10 @@
+inserted: 3
+charged: [['ann', 201], ['bob', 101]]
+audit: [['bal ann', 101], ['bal bob', 51]]
+rich: [['ann', 201, 301.5, 2], ['bob', 101, 151.5, 2]]
+rich again: [['ann', 201, 301.5, 2]]
+on nfcast: true
+fee calls: [[607]]
+null is nil: true
+error: true
+closed: true

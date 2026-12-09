@@ -174,6 +174,19 @@ jobs:
           path: build/poly-go
           key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
 
+      # nfcast's SQLite bytecode machine: the amalgamation (sqlite.org, pinned by hash), the generated one-instruction copy of its
+      # interpreter and the shim built with nfcc for one back end (scripts/setup-sqlvm.sh). The script's own stamp (the shim, the
+      # generated source and nfcc's revision) rebuilds a restored shim whose inputs changed.
+      - name: Restore the SQLite machine
+        if: matrix.sqlvm
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/sqlite/src
+            build/sqlvm/src
+            build/sqlvm/${{ matrix.backend }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
       # says the restored output is built from these inputs, so the restored files are touched to say so.
@@ -614,6 +627,8 @@ jobs:
             - "scripts/nfcxx-preprocess-main.rb"
             - "tests/driver-emithip/**"
             - "tests/driver-mrbbc/**"
+            - "tests/mrbbc-run/**"
+            - "scripts/mrbbc-run*"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -792,6 +807,8 @@ jobs:
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
                 tests/uop/wgsl/run.sh
+              # The uop OpenCL back end: the runner has no GPU, so this builds it and the bench, and the test prints SKIP.
+              tests/uop/opencl/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -1184,6 +1201,7 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
+          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
 
       - name: Golden, CLI and integration tests against the fork's mrbc
