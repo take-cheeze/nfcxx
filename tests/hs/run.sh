@@ -125,5 +125,10 @@ else
   grep -q 'one Haskell Main module per command' <<<"$out" && ok "two .hs inputs are refused" || bad "two .hs inputs" "$out"
 fi
 
+# 8. A literate Haskell Main module (.lhs)
+mkdir -p "$tmp/8"
+printf 'Bird-track literate source.\n\n> module Main where\n> main :: IO ()\n> main = print (sum [1 .. 10 :: Int])\n' > "$tmp/8/Lit.lhs"
+build "lhs" "$tmp/8/Lit.lhs" -o "$tmp/8/lit" && expect "a literate .lhs Main module" "$tmp/8/lit" "55"
+
 echo "hs ($NFCXX_BACKEND): $pass passed, $fail failed"
 [ $fail = 0 ]

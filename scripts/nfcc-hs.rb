@@ -108,11 +108,38 @@ module NfccHs
     raise Failed.new("nfcc: #{hs}: No such file or directory", 1) unless File.file?(hs)
 
     out = File.join(tmp, "#{File.basename(hs).sub(/\.l?hs\z/, "")}.c")
-    argv = [mhs, "-q", "-CR#{cache}", "-i#{File.dirname(hs)}", *mhs_opts, hs, "-o#{out}"]
+    # mhs unliterates a .lhs file only when it finds it by module name, and then the module must be named after the file, so a
+    # literate Main module is unliterated here (lines and columns kept) and given to mhs as a path
+    target = hs.end_with?(".lhs") ? unliterate(hs, tmp) : hs
+    argv = [mhs, "-q", "-CR#{cache}", "-i#{File.dirname(hs)}", *mhs_opts, target, "-o#{out}"]
     $stderr.puts(argv.join(" ")) if ENV["NFCC_HS_VERBOSE"].to_s == "1"
     raise Failed.new("", $?.exitstatus || 1) unless system(*argv)
 
     out
+  end
+
+  # TMP/lhs/<name>.hs: the code of the literate source LHS, Bird style ("> " lines) or \\begin{code} blocks, every other line
+  # blank and the ">" a space, so mhs's line and column numbers are the .lhs file's
+  def unliterate(lhs, tmp)
+    in_code = false
+    lines = File.readlines(lhs, chomp: true).map do |line|
+      if in_code
+        in_code = false if line.start_with?("\\end{code}")
+        in_code ? line : ""
+      elsif line.start_with?("\\begin{code}")
+        in_code = true
+        ""
+      elsif line.start_with?(">")
+        " #{line[1..]}"
+      else
+        ""
+      end
+    end
+    dir = File.join(tmp, "lhs")
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, "#{File.basename(lhs, ".lhs")}.hs")
+    File.write(path, lines.join("\n") + "\n")
+    path
   end
 
   # build/microhs/rts/BACKEND/libmhsrts.a, built by nfcc (this driver) with the environment's backend when it is missing or

@@ -2,7 +2,8 @@
 
 Status: **experimental.** `nfcc Main.hs -o prog` builds a Haskell program: MicroHs translates it to C and nfcc compiles that C
 and MicroHs's C runtime through its own pipeline (Path B and QBE by default, or the gcc backend). `tests/hs/run.sh`
-(7 cases) passes on both backends with no fallback to gcc. MicroHs's own test suite is being swept through nfcc (section 4).
+(8 cases) passes on both backends with no fallback to gcc. All 127 programs of MicroHs's own test list build and
+print their reference output on strict Path B (section 4).
 
 ## 1. Why MicroHs
 
@@ -45,6 +46,7 @@ Options of the step (removed before the rest of nfcc sees the command):
 | Option | Meaning |
 |---|---|
 | `-Xmhs OPT` | pass `OPT` to mhs, e.g. `-Xmhs -iDIR` (more module directories), `-Xmhs -XCPP` |
+| (input) | a `.hs` or literate `.lhs` Main module |
 | `--hs-runtime` | link MicroHs's runtime with no `.hs` input on the line: the link of an object made by `nfcc -c Main.hs` |
 
 `NFCC_HS_VERBOSE=1` prints the mhs command.
@@ -63,10 +65,18 @@ the result translates `Hello.hs` to the same C, byte for byte, as the `cc`-built
 ## 4. MicroHs's test suite through nfcc
 
 `tests/all.tests` of MicroHs at the pin (the programs MicroHs's `Tools/Tester.hs` runs), each built with
-`NFCXX_BACKEND=pathb nfcc ./NAME.hs -o NAME` (strict Path B) and its standard output compared with the test's reference.
-Partial run: 97 of the first 99 pass. `Catch` differed only in the source path its error messages print (`Catch.hs` for
-`./Catch.hs`, an artifact of how the sweep named the file, since fixed); `Lit` is a literate `.lhs` source, which nfcc did not
-take until `.lhs` inputs were added. The full numbers follow.
+`NFCXX_BACKEND=pathb nfcc ./NAME.hs -o NAME` (strict Path B: no unit is gcc's) and its standard output, with the test's
+standard input, compared with the reference.
+
+**127 of 127 programs pass.** The list has 128 rows; the last one (`-  itest.ref - itest.in --stdin -q`) checks MicroHs's
+interactive mode, not a program, and was not run. Two programs needed driver fixes found by the sweep: `Lit` is a literate
+`.lhs` source (now taken: mhs unliterates a file only when it finds it by module name, which also requires the module to be
+named after the file, so the driver unliterates a literate Main module itself, keeping lines and columns; imported `.lhs`
+modules are mhs's), and `Catch` compares error messages that print the source path, so the sweep names sources `./NAME.hs` as MicroHs's
+tester does. The sweep was not run on the gcc backend; `tests/hs/run.sh` is.
+
+The other targets of MicroHs's `tests/Makefile` (`errtest`, the FFI targets with their own C files, cpphs, the cache tests) were
+not run.
 
 ## 5. Limits
 
@@ -81,4 +91,5 @@ take until `.lhs` inputs were added. The full numbers follow.
   program's C, not the runtime archive.
 - A `foreign import ccall "f"` without a header leaves `f` undeclared in the translation, and the front end warns about an
   implicit declaration; `foreign import ccall "f.h f"` includes the header, as with MicroHs's own build.
-- Error messages from mhs name the `.hs` sources; a C diagnostic in the translation (unexpected) names the temporary file.
+- Error messages from mhs name the `.hs` sources (for a literate Main module, its unliterated copy in the temporary directory,
+  at the `.lhs` file's line and column); a C diagnostic in the translation (unexpected) names the temporary file.
