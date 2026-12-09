@@ -901,6 +901,13 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+/* The builtin iterators run as a loop in the caller (iter_inline): Array#each and map, Integer#times, upto and downto */
+enum { MRBBC_IT_EACH = 0, MRBBC_IT_MAP = 1, MRBBC_IT_TIMES = 2, MRBBC_IT_UPTO = 3, MRBBC_IT_DOWNTO = 4, MRBBC_IT_SLOTS = 7 };
+int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind);
+int mrbbc_it_ary(MV *st);
+int mrbbc_it_next(MV *st, int kind);
+void mrbbc_it_push(MV *st);
+void mrbbc_it_end(MV *dst, MV *st, int kind);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */

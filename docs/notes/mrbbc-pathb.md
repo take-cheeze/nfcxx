@@ -2134,6 +2134,81 @@ Not done:
   `emit_ary_get`'s inline read.
 - The `**` hash of `...`, which `mrbbc_bind` and `HASH`/`HASHCAT` still make at every call.
 
+#### Blocks that do not escape
+
+A literal block given to a builtin iterator made a closure (a `Clo` of the collector, about 250 bytes) at each `BLOCK`, put
+the frame of its maker on the heap (`c.heap`), and ran through the yield path at each step: the runtime's iterator,
+`mrbbc_yield`, the `mrbbc_user_yield` dispatcher and its `mrbbc_blk_id`, `_frame`, `_home`, `_disp` and `_args` calls.
+The survey's "pooled non-escaping LAMBDAs" (Plan item 3) is done for the case that dominates block code, a block that only a
+builtin iterator yields (`iter_inline` in `mrb_lower.cpp`):
+
+- **A site** (`iter_inline_sites`) is a `SENDB` of `each`, `map` or `collect` with no argument, `times`, or `upto` or
+  `downto` with one, with no keywords, whose block register (a temporary) the instruction just before writes with a
+  `BLOCK`. The name must be one that neither the program nor its native methods define: lower_send would take the call
+  as the runtime's builtin anyway (`mrbbc_iter`, `mrbbc_int_times`, `mrbbc_int_step`), and the program cannot redefine it
+  later. No jump and no catch-table edge lands on the `SENDB`, and it is not the `each` of a `to_enum` (`enum_each_site`).
+  The maker is a method or the main program, so the block's depth is 1 and its `disp` is empty. The block
+  (`iter_block_ok`) has no `&b` (`mrbbc_blk_param` reads the block a yield was handed), no keyword parameters, makes no
+  closure of its own (a heap block takes its closure from `mrbbc_blk_enter`), and is not a lambda's or a define_method's
+  body. A block with no `ENTER` (no parameters) is one.
+- **The loop** (`emit_iter_inline`). `mrbbc_it_begin` checks the receiver: a plain Array (not one of an Enumerator's
+  several values, `multi`) for each and map, an Integer for times, an Integer receiver and limit for upto and downto. It
+  fills a slot of 7 values of the frame (a root: receiver, limit, index, the argv `self, item`, the block's value, map's
+  result) and answers 1. Then each step takes the next item (`mrbbc_it_ary` reads the Array's length at each step, as
+  `mrbbc_iter` does; `mrbbc_it_next` steps the Integers, whose bounds are read once), calls the block's function
+  `mrb_bN(ret, argv, 1, frame, frame, frame)` directly (the frame and home a closure of this frame would give; the disp is
+  not read at depth 1), and for map pushes the value (`mrbbc_it_push`). `mrbbc_it_end` gives the value (the receiver, or
+  map's Array) and clears the slot.
+- **Exits.** A pending exit after the call (`mrbbc_unwinding`) ends the loop and goes to the call's `emit_block_site`, as
+  the runtime's iterator returns at once: a `break` is taken there (its home is this frame), a `return` from the block
+  passes on to the function's unwind exit, and `next` is the block's own return. An exception unwinds through the loop as
+  through the runtime's. `block_given?` and `yield` in the block read the method's block slot in the frame, as before.
+- **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
+  that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
+  and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
+- **The frame** (`iter_stack_frame`). A function whose every closure is the block of a site of each, times, upto or downto
+  keeps its frame on the stack. The builtins of the other path (`mrbbc_iter`'s each of an Array, a Hash, a Range, a Set or
+  a Lazy, `mrbbc_int_times`, `mrbbc_int_step`) yield the block during the call and keep no reference to it, so no closure
+  outlives the frame. map is not one: a Lazy's map keeps its block in the Enumerator. `live_clears` still keeps the
+  registers the blocks read (it is told the function has closures).
+- **The bind.** The block's prologue still binds its parameters (`mrbbc_bind`); its common case (only required
+  parameters, as many as given) is now tested before the shape is decoded, which spared the decoding's register saves on
+  every call of a block and of a method that is bound that way.
+
+- **Tiers.** In nfcast-rb a block function called directly in a loop can switch from its interpreted copy to its
+  compiled one in the middle of the loop, and each copy has its own data items. A frozen string literal
+  (`mrbbc_str_new_frozen`) was one String per address of its bytes, so the two copies of a site made two Strings
+  (`fstring_literal_site` under `tests/nfcast-rb/run.sh`). An address it has not seen now takes the String of a literal of
+  the same bytes, as CRuby's frozen literals of equal content are one object.
+
+The direct call does what `mrbbc_yield` did for such a block: `argv[0]` is self (R(0), which the closure copied), there is
+no handed block, no lambda arity, no `returns_here`, and the home is live. A program method that defines one of the names
+(`class Integer; def times`) turns the sites of that name off for the whole program, and the call dispatches as before.
+
+On the blocks benchmark (`sum_sq` and `count_if` with `a.each { }` over 20 values, and `3.times { }` in the main loop,
+20,000 rounds; valgrind, layout 8) the count falls from 466.4 M to 197.7 M instructions, and the allocations from 60,000
+closures and 40,001 heap frames to none. The bind's fast case brings arrays from 91.5 M to 85.5 M, vec from 179.8 M to
+175.8 M and nn from 81.4 M to 73.3 M (its 5,000 closures were the `data.each` block; the method keeps its heap frame for its `map`). `blocks_iter_inline.rb` covers each, map,
+collect, times, upto and downto with break, next, a return from the block, a raise and an ensure across it, `block_given?`
+and `yield` in the block, an Array that shrinks and grows under each, blocks without parameters and with an optional one,
+destructuring pairs, the fallback receivers (a Hash, a Range, an each_with_index's pairs), a frame that also makes a
+lambda (it stays on the heap), a `Fiber.yield` from the block, and Strings made in the block (run it with
+`MRBBC_GC_THRESHOLD=1` too). `blocks_iter_inline_redef.rb` defines `Integer#times` and a class's `each`.
+
+Not done:
+
+- A block made by a block (depth 2 and more): the direct call would need the creator's `disp` in the frame. Nested loops
+  run their inner loop through the yield path, and the outer block, which makes a closure, is not a site.
+- A block given to a program method that only `yield`s it or calls `blk.call` without storing it: the method's body
+  would need a second entry that takes the frame instead of a closure (MMC's blocks as direct calls), selected by the
+  same `find_ic` branches.
+- The other block builtins (`each_with_index`, `select`, `inject`, `each_with_object`, Hash#each ...), and a map site's
+  frame on the stack (map's other path would have to keep a Lazy's block).
+- A `LAMBDA` made in a loop is still a new closure each time; reusing a dead one needs the liveness of the value, which
+  `live_clears` does not export.
+- The block's own frame setup (`mrbbc_gc_enter`, which clears the frame with `memset`) and its bind are a third of what
+  remains per step; an entry of the block function that takes the item in a register would remove the bind.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
