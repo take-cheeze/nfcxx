@@ -1,0 +1,1 @@
+- Path B: SQLite crashed on every `JOIN`. QBE's induction pass (`3rd/qbe` `licm.c`, `ivsr`) could rewrite a use after a loop and then give up on that loop, leaving the use reading a temporary that nothing defined. `tests/pathb-qbe/cases/ivsr_giveup.cpp` covers it (take-cheeze/qbe#8).
