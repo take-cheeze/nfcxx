@@ -398,6 +398,7 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
+bool g_no_flt_inline = false;
 bool g_sym_ids = false;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
@@ -705,7 +706,7 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
 // pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
 // whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
 constexpr int kGcFlt = 12;
-bool flt_inline() { return word_layout() && g_value_bytes == g_pointer_bytes; }
+bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
 std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, const std::string &x) {
@@ -10848,6 +10849,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
+  g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
   std::vector<std::string> out;
   struct Reset {
@@ -10933,6 +10935,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
+  g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
   const mrb::Irep &root = module.root;
   Shared sh;
