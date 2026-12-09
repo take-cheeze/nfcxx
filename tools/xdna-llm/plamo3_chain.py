@@ -50,11 +50,13 @@ class ChainModel:
                               C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last])
         self.pre = None
         if pdir is not None:
-            import prefill8_design as PD
-            self.PD = PD
-            self.pre = PD.Prefill8(pdir)
+            import prefill_design as PD
+            self.pre = PD.MultiRow(pdir)
             self.pw = [{m: (self.pre.weight(z[m + "_q"]), z[m + "_s"].reshape(-1).astype(np.float32))
                         for m in ("qkv", "o", "gu", "d")} for z in Z]
+            hn = PD.SHAPES["head"][0]  # the LM head in PD.HEAD_PARTS launches (for verify passes)
+            self.phead = [(self.pre.weight(zh["q"][j:j + hn]), zh["s"].reshape(-1)[j:j + hn].astype(np.float32))
+                          for j in range(0, PD.VOCAB, hn)]
         print(f"weights packed in {time.time() - t:.1f} s", flush=True)
         g = lambda name: r.w(name).astype(np.float32)
         p = lambda i, n: g(f"model.layers.layers.{i}.{n}.weight")
@@ -163,40 +165,62 @@ class ChainModel:
         return o.reshape(n, nq)
 
     def _pmv(self, name, w, x):
-        """prompt pass GEMM: x [R, K] float32 -> [R, n] (bf16 inputs, int4 weights, row scales)."""
+        """multi-row GEMM: x [R, K] float32 -> [R, n] (bf16 inputs, int4 weights, row scales)."""
         W, s = w
         xb, xr = bf16_round(x)
         t = time.perf_counter()
-        raw = self.pre(name, W, xb)
+        self.pre.stage(name, xb)
+        raw = self.pre.run(name, W)
         self.t_npu += time.perf_counter() - t
         self.launches += 1
-        return ((raw - 136.0 * xr.sum(1, dtype=np.float64).astype(np.float32)) * s[:, None]).T
+        return self.pre.finish(raw, 136.0 * xr.sum(1, dtype=np.float64).astype(np.float32), s)
 
-    def prefill(self, toks):
-        """Prompt tokens through the 8-row passes (no logits): KV caches and positions advance."""
-        r, R = self.R, self.PD.R
+    def _head_rows(self, x):
+        """the LM head for R rows of the final-normed stream: x [R, HID] -> logits [R, vocab]"""
+        xb, xr = bf16_round(x)
+        fold = 136.0 * xr.sum(1, dtype=np.float64).astype(np.float32)
+        t = time.perf_counter()
+        self.pre.stage("head", xb)
+        out = np.empty((self.pre.nt, len(self.phead), self.phead[0][1].size), np.float32)
+        for j, (W, s) in enumerate(self.phead):
+            self.pre.finish(self.pre.run("head", W), fold, s, out=out[:, j])
+        self.t_npu += time.perf_counter() - t
+        self.launches += len(self.phead)
+        return out.reshape(self.pre.nt, -1)
+
+    def rows(self, toks, logits=False):
+        """up to R tokens at positions pos.. through all layers in one multi-row pass; KV caches and the position
+        advance by len(toks).  With logits, returns the next-token logits of every row [len(toks), vocab]."""
+        r, R = self.R, self.pre.nt
+        n = len(toks)
+        assert 0 < n <= R
 
         def rms(x, g):
             return x * (1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)) * g
 
-        for a in range(0, len(toks), R):
-            n = min(R, len(toks) - a)
-            h = np.zeros((R, C.HID), np.float32)
-            h[:n] = self.embed[toks[a:a + n]]
-            tabs = [self._rope_tables(self.pos + j) for j in range(n)]
-            for i in range(r.L):
-                w = self.pw[i]
-                gpm, gpre, gpost, _ = self.gains[i]
-                gin = self.g0 if i == 0 else self.gains[i - 1][3]
-                qkv = self._pmv("qkv", w["qkv"], rms(h, gin))
-                att = np.zeros((R, C.ATTN), np.float32)
-                att[:n] = self._attention_rows(i, qkv, self.pos, n, tabs)
-                h = h + rms(self._pmv("o", w["o"], att), gpm)
-                gu = self._pmv("gu", w["gu"], rms(h, gpre))
-                g = gu[:, :C.INTER]
-                act = g / (1 + np.exp(-g)) * gu[:, C.INTER:]
-                h = h + rms(self._pmv("d", w["d"], act), gpost)
-            self.pos += n
+        h = np.zeros((R, C.HID), np.float32)
+        h[:n] = self.embed[toks]
+        tabs = [self._rope_tables(self.pos + j) for j in range(n)]
+        for i in range(r.L):
+            w = self.pw[i]
+            gpm, gpre, gpost, _ = self.gains[i]
+            gin = self.g0 if i == 0 else self.gains[i - 1][3]
+            qkv = self._pmv("qkv", w["qkv"], rms(h, gin))
+            att = np.zeros((R, C.ATTN), np.float32)
+            att[:n] = self._attention_rows(i, qkv, self.pos, n, tabs)
+            h = h + rms(self._pmv("o", w["o"], att), gpm)
+            gu = self._pmv("gu", w["gu"], rms(h, gpre))
+            g = gu[:, :C.INTER]
+            act = g / (1 + np.exp(-g)) * gu[:, C.INTER:]
+            h = h + rms(self._pmv("d", w["d"], act), gpost)
+        self.pos += n
+        if logits:
+            return self._head_rows(rms(h, self.gains[r.L - 1][3]))[:n]
+
+    def prefill(self, toks):
+        """Prompt tokens through multi-row passes (no logits): KV caches and positions advance."""
+        for a in range(0, len(toks), self.pre.nt):
+            self.rows(toks[a:a + self.pre.nt])
 
     def step(self, tok):
         a = self.arena.a
@@ -219,31 +243,73 @@ class ChainModel:
         return qkv
 
 
-def cmd_run(a):
-    ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
-    m = ChainModel(a.checkpoint, a.qdir, a.bdir, pdir=a.prefill)
-    t0 = time.time()
+def lookup(ctx, n_draft, nmax=3, nmin=2):
+    """prompt lookup: the tokens that followed the latest earlier occurrence of the context's last n-gram (n from
+    nmax down to nmin) in the prompt and the output so far"""
+    for n in range(nmax, nmin - 1, -1):
+        if len(ctx) <= n:
+            continue
+        key = ctx[-n:]
+        for s in range(len(ctx) - n - 1, -1, -1):
+            if ctx[s:s + n] == key:
+                d = ctx[s + n:s + n + n_draft]
+                if d:
+                    return d
+    return []
+
+
+def start(m, ids):
+    """the prompt from position 0: returns the logits after its last token"""
+    m.pos = 0
     if m.pre is not None:
         m.prefill(ids[:-1])
     else:
         for tok in ids[:-1]:
             m.step(tok)
-    lg = m.step(ids[-1])
-    tp = time.time() - t0
-    out, steps, logits = [], [], [lg]
-    npu0 = m.t_npu
-    while len(out) < a.max_new:
+    return m.step(ids[-1])
+
+
+def decode(m, ids, lg, max_new, spec=False, on_logits=None):
+    """greedy decoding after the prompt (lg: its last logits): chain steps, or with spec, a multi-row verify pass
+    whenever prompt lookup proposes a draft.  Returns (tokens, decode passes)."""
+    out, passes = [], 0
+    while len(out) < max_new:
+        if on_logits:
+            on_logits(lg)
         nxt = int(np.argmax(lg))
         out.append(nxt)
-        if nxt in STOP:
+        if nxt in STOP or len(out) >= max_new:
             break
-        t = time.perf_counter()
-        lg = m.step(nxt)
-        steps.append(time.perf_counter() - t)
-        logits.append(lg)
-    gen = max(len(steps), 1)
-    print(f"prompt {len(ids)} tokens in {tp:.2f} s; {len(steps)} decode steps, {np.mean(steps)*1e3:.1f} ms/token "
-          f"(median {np.median(steps)*1e3:.1f}), NPU {(m.t_npu - npu0)/gen*1e3:.1f} ms/token")
+        d = lookup(ids + out, m.pre.nt - 1) if spec else []
+        passes += 1
+        if not d:
+            lg = m.step(nxt)
+            continue
+        L = m.rows([nxt] + d, logits=True)
+        j = 0
+        while j < len(d) and int(np.argmax(L[j])) == d[j] and d[j] not in STOP and len(out) < max_new:
+            if on_logits:
+                on_logits(L[j])
+            out.append(d[j])
+            j += 1
+        m.pos -= len(d) - j  # rows past the first miss are dropped (their KV entries get overwritten)
+        lg = L[j]
+        if len(out) >= max_new:
+            break
+    return out, passes
+
+
+def cmd_run(a):
+    ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
+    m = ChainModel(a.checkpoint, a.qdir, a.bdir, pdir=a.prefill)
+    logits = []
+    t0 = time.time()
+    lg = start(m, ids)
+    tp = time.time() - t0
+    out, passes = decode(m, ids, lg, a.max_new, spec=a.spec, on_logits=logits.append)
+    td = time.time() - t0 - tp
+    print(f"prompt {len(ids)} tokens in {tp:.2f} s; {len(out)} tokens in {passes} decode passes "
+          f"({len(out) / max(passes, 1):.2f} a pass), {td / max(len(out) - 1, 1) * 1e3:.1f} ms/token")
     print("output:", tokenizer_call(a.checkpoint, "decode", [t for t in out if t not in STOP]))
     if a.check:
         ref = reference_logits(a.checkpoint, ids + out[:-1], first=len(ids) - 1)
@@ -266,7 +332,8 @@ def main():
     r.add_argument("--target", default="en")
     r.add_argument("--max-new", type=int, default=64)
     r.add_argument("--check", action="store_true")
-    r.add_argument("--prefill", help="prefill8_design.py build dir: the prompt in 8-token passes")
+    r.add_argument("--prefill", help="prefill_design.py build dir: the prompt in multi-token passes")
+    r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes (--prefill)")
     a = ap.parse_args()
     if a.cmd == "build":
         import aie.iron as iron

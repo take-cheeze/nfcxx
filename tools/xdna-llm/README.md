@@ -8,8 +8,8 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | file | what |
 |---|---|
 | `chain_design.py`, `kernels/chain.cc` | decode: one launch per layer runs o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head) |
-| `prefill8_design.py`, `kernels/gemm8.cc` | prompt: 8 tokens a pass, one launch per matrix, glue on the host |
-| `plamo3_chain.py` | the decoder: prompt passes, then the chain; attention and the KV cache stay on the host |
+| `prefill_design.py`, `kernels/gemm_rows.cc` | multi-row passes (prompt, 8 tokens a pass; prompt-lookup verification): one launch per matrix, glue on the host |
+| `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); attention and the KV cache stay on the host |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
 | `probe_stream.py`, `kernels/probe*.cc` | DDR -> core streaming bandwidth probe |
 | `xdna_rt.py` | direct pyxrt runner: one xclbin/hardware context, several instruction streams |
@@ -20,8 +20,8 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 ```sh
 . ./env.sh
 $PY plamo3_chain.py build BUILD/chain          # ~1 min: 3 instruction streams (first, mid, last), one xclbin
-$PY prefill8_design.py BUILD/prefill8          # ~20 s: 4 instruction streams (qkv, o, gate_up, down)
-TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain --prefill BUILD/prefill8 --text "..." --target en --check
+$PY prefill_design.py BUILD/rows --tokens 8    # ~30 s: 5 instruction streams (qkv, o, gate_up, down, a sixth of the head)
+TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain --prefill BUILD/rows [--spec] --text "..." --target en --check
 ```
 
 `QDIR` holds `00.npz` .. `23.npz` (`{qkv,o,gu,d}_q` int8 codes in -8..7, `{..}_s` row scales) and `head.npz`
@@ -63,11 +63,22 @@ the runtime sequence drains them and then broadcasts whole vectors back in 512-f
 gathers cost a DDR round trip each, inside the launch). Only attention runs on the host, so a token is 25 launches.
 gate_up rows are packed so that each core gets matching gate and up groups and applies SwiGLU before emitting.
 
-**Prompt passes** run 8 tokens against each weight chunk. The weights stream K-slice major (`[kc][group][core]`) with
-x broadcast one 512-wide slice at a time, so a core keeps all its groups' accumulators (at most 40 groups x 16 rows x
-8 tokens) and the down projection (K = 10240) fits in one launch. The kernel unpacks a row's 32 nibbles once and
-multiplies them with each token's x (4 accumulators at a time: AIE2P has five accumulator registers, eight spill),
-then folds the four 32-lane sums with one shuffle tree.
+**Multi-row passes** run 8 tokens against each weight chunk. The weights stream K-slice major (`[kc][group][core]`)
+with x broadcast one 512-wide slice at a time, so a core keeps all its groups' accumulators (at most 40 groups x 16
+rows x 8 tokens) and the down projection (K = 10240) fits in one launch. In the kernel the 32 vector lanes are 16 rows
+x 2 k: one unpacked weight vector is multiplied with each token's x pair broadcast over the lanes (a 32-bit
+broadcast), 4 tokens at a time (AIE2P has five accumulator registers; more spill), and the two k phases are folded once
+a slice. The first version unpacked a row's 32 nibbles against 4 tokens and reduced each row with a shuffle tree after
+every 512 k, which cost as much as the MACs: the lanes-as-rows kernel is ~1.4x faster and runs at the DMA rate for 4
+and 8 tokens alike (gate_up 0.55 ms, down 0.32 ms with the NPU clock up, vs 0.79 and 0.44).
+
+**Prompt lookup** (`--spec`, the Intel build's trick). After each token, the last 3 (or 2) tokens are looked up in
+the prompt and the output so far; if they occurred before, the up to 7 tokens that followed are a draft, and one
+8-row pass (the prompt-pass machinery plus the LM head in 6 launches) checks the current token and the draft
+together: the leading draft tokens that match the greedy choices are kept, plus the next greedy token. Without a draft
+the decoder takes an ordinary chain step, so prose (which rarely repeats a 2-gram) loses little. Since the multi-row
+kernel is bandwidth-bound, 8 rows cost the same as 4. The output is the same token sequence as plain greedy
+decoding.
 
 ## Precision traps found on AIE2P
 
@@ -77,8 +88,11 @@ then folds the four 32-lane sums with one shuffle tree.
   `aie::set_rounding(aie::rounding_mode::conv_even)`; the chain then matches NumPy bf16 math to 3e-6. (Found by
   feeding exactly representable inputs, +-1 with unit gains, and recovering the device's GEMV input by least squares:
   it was 0.996 for +1 and 1.0 for -1.)
-- `aie::mmul<8, 8, 4, bfloat16, bfloat16>` is emulated (8 broadcast MACs per call); plain 32-lane bf16 MACs were ~3x
-  faster for 8 tokens.
+- `aie::mmul<8, 8, 4, bfloat16, bfloat16>` and `<4, 8, 4>` are emulated with broadcast MACs (Peano); plain 32-lane
+  bf16 MACs were 2-3x faster for 4 and 8 tokens.
+- The NPU clock moves on its own (power mode `default`; `xrt-smi configure --pmode` needs root, and the per-context QoS
+  hint `gops` changed nothing): the same 8-row launch measured 1.2 ms in one minute and 0.85 ms in the next, so
+  kernels are compared alternately in one process.
 - `aie::tanh` and `aie::exp2` return bf16: a SwiGLU built on them is ~0.5% off per element. `chain.cc` computes exp
   in fp32 (range reduction + a degree-8 polynomial) and refines `aie::inv` with Newton steps; it costs nothing
   measurable (the mid launch is the same 1.59 ms either way under the same load).
@@ -104,9 +118,23 @@ last (with the 140 MB head) 3.38 ms (54 GB/s): 27.3 ms of NPU a token against th
 part (attention over the cache, launch setup) is ~4 ms; attention with one RoPE table a token and fp32 norms instead
 of the reference's per-layer float64 helpers took it from ~7 ms.
 
-Prompt (8 tokens a pass, the 45-token paragraph): 0.64-0.71 s, 14-16 ms a token, under load average ~40 (one token a
-pass through the chain: ~40 ms a token). Per weight byte the 8-token kernel streams 0.32 ms per token-layer against
-0.55 for 4-token passes and ~1.3 for single tokens.
+Prompt (8 tokens a pass, the 45-token paragraph): 0.42 s, 9.2 ms a token on a quiet host (one token a pass through
+the chain: ~40 ms a token under load). In isolation the lanes-as-rows kernel makes an 8-token layer pass 1.21 ms
+(0.151 ms per token-layer) against 1.65 for the first kernel; end to end under load average ~30 the two are within
+noise (793 vs 826 ms for 44 tokens), the host glue between launches being the rest.
+
+Prompt lookup, alternated with plain decoding in one process (best of 3; `bench.py --spec` for one text) under load average ~25-30
+(plain decoding is ~47 ms/token there, 30 on a quiet host); the outputs are identical:
+
+| text | tokens | plain | `--spec` | tokens a pass |
+|---|---|---|---|---|
+| en->ja technical instructions (commands, flags, names) | 120 | 48.6 ms/token | 36.5 ms/token | 2.07 |
+| ja->en spec list (model names, numbers) | 88 | 47.7 | 37.8 | 1.69 |
+| ja->en weather paragraph (prose) | 44 | 46.9 | 48.2 | 1.02 |
+| en->ja GPL notice | 81 | 47.6 | 49.2 | 1.04 |
+
+A verify pass is 102 launches (4 a layer and 6 for the head) against the chain's 25, so it costs about 1.6 plain steps
+and pays off from ~1.6 tokens a pass; prose drafts are rare (2-gram minimum) but cost ~3% when they miss.
 
 The bench (`bench.py`, 6 runs): on a quiet host (load average 4) prompt 416 ms for 45 tokens (9.2 ms a token), decode
 30.1 ms/token (NPU 27.6), all six runs within 2%; under load average ~40, 639 ms and 41.1 ms/token (NPU 37.4).
@@ -123,7 +151,7 @@ DMA feeds it).
 | decode, end to end | 23.5 ms | 30.1 ms | 78% |
 | decode, mid launch (49.3 MB) | 0.875 ms | ~1.04 ms in the loop | 84% |
 | decode, last launch (layer + head, 184 MB) | 3.26 ms | 3.38 ms | 97% |
-| prompt, NPU part (8 tokens a pass) | 2.6 ms a token (layers only) | 7.3 ms a token (2.43 ms a layer pass) | 36% |
+| prompt, NPU part (8 tokens a pass) | 2.6 ms a token (layers only) | 7.3 ms a token (2.43 ms a layer pass); lanes-as-rows kernel in isolation, clock up: 3.6 ms (1.21) | 36%; 72% |
 | prompt, end to end | 2.6 ms a token | 9.2 ms a token | 28% |
 
 Where the 6.6 ms of decode goes: 25 launches x ~75 us of submit/complete is 1.9 ms; the in-launch DDR round trips of
@@ -132,15 +160,16 @@ Moving attention onto the cores (one launch a token) would recover most of the f
 LPDDR5X-8000 x 256-bit (256 GB/s) would allow 5.2 ms a token, but the NPU's DMA reaches about a fifth of that, and
 that is the bound we measure against.
 
-The prompt kernel is compute-bound: the 8-token passes stream weights at 15-22 GB/s (gate_up 21.8, down 20.3, qkv
-16.1, o 15.0), i.e. unpacking a 16 x 32 nibble row and eight 32-lane bf16 MACs cost more than the DMA delivers.
-Sixteen tokens a pass or a native bf16 `mmul` shape would be the next step; the host glue between passes (norms,
-attention, RoPE for 8 rows) is the other 1.9 ms a token.
+The first prompt kernel was compute-bound: its 8-token passes streamed weights at 15-22 GB/s, the per-row shuffle-tree
+reductions costing as much as the MACs. The lanes-as-rows kernel (above) streams at the DMA rate; what remains is the
+4 launches a layer and the host glue between them (norms, attention, RoPE for 8 rows), ~1.9 ms a token.
 
 For comparison, the same int4 codes on the Intel NPU (PR #2391) decode at 34-39 ms/token, and the Hexagon V68 build
 (`hexagon-llm`, Q8B) at 153 ms/token.
 
-Against the float32 reference (`--check`, teacher-forced on our tokens), with the chain and the 8-token prompt passes:
+Against the float32 reference (`--check`, teacher-forced on our tokens), with the chain and the 8-token prompt passes (the first kernel). With the lanes-as-rows kernel (a different fp32 summation order) the sentence is 11 of 11 again,
+the en->ja sentence flips a near tie and comes out NPUがデコーダ層を処理する間、ホストは… (21 of 22, error 0.167), and
+en->ja technical instructions are 119 of 120 (0.136); `--spec` gives the same tokens as plain decoding:
 
 | input | output | reference greedy = NPU | logit error, median (worst) |
 |---|---|---|---|

@@ -4,7 +4,7 @@ DRAM contention from other jobs swings single runs by tens of percent)."""
 import argparse, time
 import numpy as np
 import plamo3_chain as P
-from plamo3_xdna import STOP, prompt, tokenizer_call
+from plamo3_xdna import prompt, tokenizer_call
 
 ap = argparse.ArgumentParser()
 ap.add_argument("checkpoint")
@@ -15,33 +15,22 @@ ap.add_argument("--text", default="東京の天気は明日から崩れる見込
                 "山沿いでは雪になるところもあるということです。交通機関への影響にも注意が必要です。")
 ap.add_argument("--target", default="en")
 ap.add_argument("--runs", type=int, default=5)
+ap.add_argument("--spec", action="store_true", help="prompt lookup (needs --prefill)")
 a = ap.parse_args()
 ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
 m = P.ChainModel(a.checkpoint, a.qdir, a.bdir, pdir=a.prefill)
-best_p, best_d, rows = 1e9, 1e9, []
+best_p, best_d = 1e9, 1e9
 for run in range(a.runs):
-    m.pos = 0
     t = time.perf_counter()
-    if m.pre is not None:
-        m.prefill(ids[:-1])
-    else:
-        for tok in ids[:-1]:
-            m.step(tok)
-    lg = m.step(ids[-1])
+    lg = P.start(m, ids)
     tp = time.perf_counter() - t
-    n0, steps = m.t_npu, []
-    out = []
-    while len(out) < 80:
-        nxt = int(np.argmax(lg))
-        out.append(nxt)
-        if nxt in STOP:
-            break
-        t = time.perf_counter()
-        lg = m.step(nxt)
-        steps.append(time.perf_counter() - t)
-    d = float(np.mean(steps))
+    n0 = m.t_npu
+    t = time.perf_counter()
+    out, passes = P.decode(m, ids, lg, 200, spec=a.spec)
+    d = (time.perf_counter() - t) / max(len(out) - 1, 1)
     best_p, best_d = min(best_p, tp), min(best_d, d)
     print(f"run {run}: prompt {len(ids)} tokens {tp*1e3:.0f} ms ({tp/len(ids)*1e3:.1f} ms/token), "
-          f"{len(steps)} decode steps {d*1e3:.1f} ms/token (NPU {(m.t_npu-n0)/len(steps)*1e3:.1f})", flush=True)
+          f"{len(out)} tokens in {passes} decode passes, {d*1e3:.1f} ms/token (NPU {(m.t_npu-n0)/max(len(out)-1,1)*1e3:.1f})",
+          flush=True)
 print(f"best: prompt {best_p*1e3:.0f} ms ({best_p/len(ids)*1e3:.1f} ms/token), decode {best_d*1e3:.1f} ms/token, "
       f"output {len(out)} tokens")
