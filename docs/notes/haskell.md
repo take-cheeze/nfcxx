@@ -106,16 +106,25 @@ MicroHs's `make install` installs `base` with the packages MicroHs keeps in its 
 `directory`, `hashable`, `process`, `stm`, `integer-logarithms`). Other packages come from Hackage through `mcabal`, MicroHs's
 cabal. Two things decide how the setup uses it:
 
-- **No Stackage.** `mcabal install PKG` and `mcabal update` resolve versions through a Stackage snapshot
-  (`stackage-haddock.haskell.org`), which this environment's network refuses; `hackage.haskell.org` is allowed. So the setup
-  downloads each tarball from Hackage itself and runs `mcabal install` inside the unpacked package, which builds the package in
-  place and needs no snapshot. The price is that dependencies are not resolved: the list is in dependency order.
+- **No Stackage.** `mcabal install PKG`, `mcabal update` and `mcabal install --git=URL` resolve versions through a Stackage
+  snapshot (`stackage-haddock.haskell.org`), which this environment's network refuses; `hackage.haskell.org` and GitHub are
+  allowed. So the setup downloads each tarball from Hackage, or clones the repository, itself and runs `mcabal install` inside
+  the package directory, which builds the package in place and needs no snapshot.
+- **Dependencies from mcabal's report.** When that install stops with `dependency not installed: DEP`, the setup installs
+  `DEP` and tries again, to any depth. `DEP` comes from git when MicroHs's own `Makefile.packages` (at the pin) installs it
+  from a repository (19 packages: forks for MicroHs such as `dlist` and `bimap` on branch `mhs`, or heads newer than the Hackage
+  release, such as `binary`), else as its newest Hackage version. Version bounds are not solved: the version chosen has to
+  build. For example `scripts/setup-microhs.sh these` installs `binary` (git), `assoc` and `foldable1-classes-compat` before
+  `these-1.2.1`, and a program using `Data.These` and `Data.Binary` builds and runs through nfcc. A git source is the
+  repository's head when the setup runs, not a pinned commit.
 - **MicroHs's renames.** `mcabal` adds `ghc-compat` to every package built with mhs, and rewrites some dependencies to MicroHs
   forks: `containers` depends on `array`, which `mcabal` changes to `array-mhs` (also on Hackage). Both are in the default list.
 
 These install and are checked by `tests/hs/run.sh` case 9 (`Data.Map.Strict`, `Data.Set`, `Control.Monad.State`, `Data.Text`).
 MicroHs's `Makefile.packages` lists about 90 packages its author builds; any of them can be tried with
-`scripts/setup-microhs.sh NAME-VERSION`.
+`scripts/setup-microhs.sh PKG`, where `PKG` is `NAME-VERSION`, `NAME`, or `NAME=git+URL[#BRANCH]`. Not every package builds
+with MicroHs: `random-1.3.1` and `random-1.2.1.3` stop with errors in MicroHs's type checker (an undefined `ByteArray`, a kind
+mismatch), which is MicroHs's coverage of GHC's extensions, not the driver's.
 
 **Packages with C sources.** mcabal installs a package's `c-sources` into the package directory as `cbits/` (and its
 `include-dirs` as `include/`), and mhs adds `cbits/*.c` of every package the program uses to its C command. The driver takes
@@ -129,8 +138,8 @@ them from that command (section 2), so they are compiled by nfcc with the progra
   are found by import. Separate compilation of Haskell modules into separate objects is not possible with MicroHs's C output.
 - **C++ through the FFI.** `nfcxx Main.hs part.cpp -o prog` builds both, and `nfcxx -c` works on either (the link of the
   objects takes `--hs-runtime`). The FFI calls C functions, so what Haskell calls in C++ must be `extern "C"`.
-- **Packages** are installed only through the setup (section 5), without a dependency resolver. A program whose packages have
-  C sources is built in one command, not with `-c`.
+- **Packages** are installed only through the setup (section 5). Missing dependencies are installed, but version bounds are
+  not solved, and git sources are not pinned. A program whose packages have C sources is built in one command, not with `-c`.
 - The runtime is built with `-O2` whatever the command's options; `-fsanitize=` and `-m` options of the command reach the
   program's C, not the runtime archive.
 - A `foreign import ccall "f"` without a header leaves `f` undeclared in the translation, and the front end warns about an
