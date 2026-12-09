@@ -239,6 +239,8 @@ slow the NPU's DDR stream, so all three columns are above the quiet-host numbers
 |---|---|---|---|
 | decode step (25 launches) | 46.8 ms | 43.8 ms | 34.4 ms |
 | prompt, 45 tokens (6 passes, 582 launches) | 263 ms (6 passes in flight) | 346 ms | 205 ms |
+| decode step, load ~12-20 | 25.9 ms | 25.1 ms | 24.1 ms (floor 23.5) |
+| prompt, 45 tokens, load ~12-20 | **161 ms, 3.6 ms a token** (2 in flight: 198) | 185 ms | 146 ms |
 
 The prompt now runs within 1.3x of its queued time, and faster than its launches one at a time: the host work and
 the round trips hide behind the device. A decode step cannot queue: each launch needs the attention the host computes
