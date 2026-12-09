@@ -25,13 +25,21 @@ rejects = lambda do |label, &test|
 end
 
 [%w[bc2cpp/tools/bc2cpp/bc2cpp.rb], %w[tests/bc2cpp/fetch.sh], %w[docs/notes/test.md],
- %w[tools/mrbbc/mrb_lower.cpp], %w[tests/mrbbc/lower/a.rb],
+ %w[tests/mrbbc/lower/a.rb], %w[tests/mrbbc/nfcxx/run.sh],
  %w[tools/cext2mrbgem/a.rb], %w[tests/cext2mrbgem/run.sh],
  %w[tools/ocamlbc/ocaml_lower.cpp], %w[tests/ocamlbc/progs/a.ml],
  %w[bc2cpp/new.rb docs/new.md tests/bc2cpp/new.sh], ["docs/notes/\nbe/x.md"],
  ["docs/\xff.md".b]].each do |paths|
   check.call("isolated PR: #{paths.inspect}") do
     CiScope.select('pull_request', paths) == { 'full_ci' => 'false', 'changed' => 'false' }
+  end
+end
+
+# nfcpoly's Ruby engine is built from the lowerer and the runtime and runs mrbc_rb: the general suites test it
+%w[tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mruby_compat/mruby.h
+   bc2cpp/tools/mrbc_rb/cli.rb].each do |path|
+  check.call("shared isolated path keeps the general suites: #{path}") do
+    CiScope.select('pull_request', [path])['full_ci'] == 'true'
   end
 end
 
