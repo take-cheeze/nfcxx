@@ -8624,7 +8624,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     } else {
       int temp = 5;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
-      if (hi - lo <= 4) {
+      if (options.flat_dispatch || hi - lo <= 4) {
         for (std::size_t m = lo; m < hi; ++m) {
           const std::string hit = "%" + std::to_string(temp++);
           uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
@@ -8667,7 +8667,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     // (each iteration of a runtime iterator comes here), and the call returns
     int temp = 8;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
-      if (hi - lo <= 4) {
+      if (options.flat_dispatch || hi - lo <= 4) {
         for (std::size_t b = lo; b < hi; ++b) {
           const std::string hit = "%" + std::to_string(temp++);
           bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
@@ -8702,7 +8702,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     // split in halves, as mrbbc_user_call's branches are
     int temp = 6;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
-      if (hi - lo <= 4) {
+      if (options.flat_dispatch || hi - lo <= 4) {
         for (std::size_t m = lo; m < hi; ++m) {
           const std::string hit = "%" + std::to_string(temp++);
           uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";

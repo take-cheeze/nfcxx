@@ -40,6 +40,9 @@ struct LowerOptions {
   bool no_ic = false;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
+  // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
+  // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
+  bool flat_dispatch = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls
