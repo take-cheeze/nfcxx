@@ -24,6 +24,11 @@ struct nfcsq_carry {
   unsigned colCacheCtr;
   unsigned char resetSchemaOnFault;
   unsigned long long frame_steps; /* instructions run inside sub-programs (triggers, foreign key actions), summed */
+  /* Between two instructions of the program (not of a sub-program): go on with the instruction at PC? The caller syncs the registers
+   * for it and says yes when it is SQLite's to run too. Null: one instruction per call. */
+  int (*cont)(void *ctx, int pc);
+  void *ctx;
+  void *frame0; /* the statement's frame when the call started (nfcsq_step1 sets it) */
 };
 
 /* A register's value as the C++ side sees it. TEXT and BLOB point into the register (valid until it changes). CLEARED is the NULL
@@ -87,7 +92,8 @@ void nfcsq_prog_free(nfcsq_op *ops);
 /* The start of a run, as sqlite3_step does it for a statement that is not running yet (enters the connection's mutex, which
  * nfcsq_end leaves; resets a statement that ran to its end). SQLITE_OK, or an error code (SQLITE_SCHEMA: expired, reprepare). */
 int nfcsq_begin(struct sqlite3_stmt *st);
-/* Runs the instruction at PC with SQLite's own code. NFCSQ_STEPPED_RC with *NEXT set; SQLITE_DONE (it halted); SQLITE_ROW (an
+/* Runs the instruction at PC with SQLite's own code, and the ones after it while CARRY->cont agrees (a sub-program, which OP_Program
+ * enters, runs to its end). NFCSQ_STEPPED_RC with *NEXT set; SQLITE_DONE (it halted); SQLITE_ROW (an
  * OP_ResultRow, which the C++ side normally runs itself); SQLITE_ERROR (the statement was aborted: nfcsq_errmsg, nfcsq_rc). */
 #define NFCSQ_STEPPED_RC 1000
 int nfcsq_step1(struct sqlite3_stmt *st, struct nfcsq_carry *carry, int pc, int *next);

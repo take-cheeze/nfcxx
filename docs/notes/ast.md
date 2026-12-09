@@ -976,9 +976,11 @@ The machine runs these instructions:
 - `If`/`IfNot`/`IsNull`/`NotNull`, the counters (`IfPos`, `DecrJumpZero`, …)
 - `Function` when the function is one written in nfcast (below)
 
-**Instructions run by SQLite.** Every other instruction runs as SQLite's own code, for that one instruction. This covers cursors, b-trees, records, sorting, aggregates, built-in functions and transactions.
+**Instructions run by SQLite.** Every other instruction runs as SQLite's own code. This covers cursors, b-trees, records, sorting, aggregates, built-in functions and transactions.
 
-`scripts/setup-sqlvm.sh` makes `nfcsqExec1`, a copy of `sqlite3VdbeExec` that returns after one instruction. It does this with textual edits of the amalgamation, each checked to apply exactly once. Three locals of the loop live from one instruction to the next (`iCompare`, `colCacheCtr`, `resetSchemaOnFault`), so they are kept in a struct between calls.
+`scripts/setup-sqlvm.sh` makes `nfcsqExec1`, a copy of `sqlite3VdbeExec` that returns to the machine between two instructions. It does this with textual edits of the amalgamation, each checked to apply exactly once. Three locals of the loop live from one instruction to the next (`iCompare`, `colCacheCtr`, `resetSchemaOnFault`), so they are kept in a struct between calls.
+
+At the head of its loop, the copy asks the machine (`nfcsq_carry::cont`) whether to go on with the next instruction. The machine marks stale the registers the instruction just run wrote. If the next instruction is SQLite's too, it writes back the registers that instruction reads and says yes. So a run of SQLite's instructions is one call of the interpreter, which saves entering and leaving `sqlite3VdbeExec` (its set-up and its exit bookkeeping) at each one.
 
 The shim `nfcast_sqlvm_shim.c` includes the edited amalgamation, so it sees SQLite's internals. It also describes each opcode: its kind for the machine, and the registers it reads and writes. Examples:
 
@@ -995,6 +997,8 @@ An unknown opcode reads and writes every register.
 
 Before an instruction of SQLite's, the dirty registers it reads are written to `aMem`. After it, the registers it writes are marked stale and read again when the machine next needs them. Both sides always see the same values.
 
+An instruction reads a few registers, so their flags are checked directly. The list of dirty registers serves only an instruction that reads every register: one the shim has no case for. Such an instruction is costly, because it writes back every dirty register and later reloads every register. So the shim describes every instruction a common program uses (a `Delete` without a case cost a recursive query a fifth of its time).
+
 **A run.** `nfcsq_begin` and `nfcsq_end` do what `sqlite3Step` does around the interpreter:
 
 - the db mutex
@@ -1006,7 +1010,7 @@ An error halts the program as `abort_due_to_error` does. A statement whose schem
 
 **SQL functions in the script.** `sql_create_function` (`db:func`) registers a script function with SQLite. SQLite calls it through a trampoline when it runs a statement itself. The machine calls it directly, with the registers as its arguments (`script_calls`).
 
-**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. `nfcsq_step1` keeps calling the one-instruction copy until the frame's `OP_Halt` restores the program's frame. That copy reloads `aOp` and `aMem` from the statement at each call, so frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`.
+**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. While `p->pFrame` is not the frame the call started in, the copy goes on without asking the machine, until the frame's `OP_Halt` restores the program's frame. Frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`.
 
 **Refused.** These are refused at load time with `refused: ...`:
 
@@ -1025,10 +1029,15 @@ An error halts the program as `abort_due_to_error` does. A statement whose schem
 
 **Speed.** The bytecode is run, not compiled. `tests/ast/sqlvm/bench.cpp` times seven queries (200,000 rows, gcc back end, the best of 5 runs) and checks that the rows equal `sqlite3_step`'s:
 
-- On scans with arithmetic and comparisons, the machine runs 25 to 45 % of the instructions and is 1.4 to 3 times slower than `sqlite3_step`. The cost is crossing to SQLite's code for each cursor instruction, plus the register traffic.
-- On a query that calls a script SQL function per row, it is faster (18 ms against 21 ms), because there is no `sqlite3_value` round trip.
+- On scans with arithmetic and comparisons, the machine runs 25 to 45 % of the instructions and is 1.3 to 2.5 times slower than `sqlite3_step`. For example: `count(*)` with `%` and `>`, 12.4 against 5.1 ms; a recursive CTE of 300,000 steps, 92 against 37 ms.
+- On a query that calls a script SQL function per row, it is faster (16 ms against 20 ms), because there is no `sqlite3_value` round trip.
 
-Ways to make it faster: quickening by observed types, and compiling hot programs with the tier.
+Three changes took the machine from 1.4–3 times slower to these numbers:
+- running consecutive SQLite instructions in one call;
+- checking only the registers an instruction reads;
+- describing `Delete` and the other cursor and counter instructions.
+
+What remains is the crossing of each register between the two arrays: a `Column` result is read into nfcast, and a register nfcast wrote goes back before `MakeRecord`. This is the cost of keeping SQLite's cursors and records while running the rest in nfcast. Making the machine as fast as SQLite would take running `Column` and `MakeRecord` in nfcast, or compiling hot programs with the tier.
 
 **Tests.** `tests/ast/sqlvm/run.sh` runs on Path B and gcc:
 

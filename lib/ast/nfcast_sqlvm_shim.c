@@ -55,6 +55,20 @@ static int describe(Vdbe *p, int pc, nfcsq_op *o) {
     /* OP_Program (a trigger or a foreign key action): the sub-program runs to its end in nfcsq_step1. It reads the registers
      * of the program through OP_Param, and its frame is restored on return; nothing is known about which: every register. */
     case OP_Program: all(o); break;
+    /* instructions on cursors, counters and the schema that touch at most the registers named here (an instruction with no case
+     * reads and writes every register, which costs a write-back of every dirty register and a reload of every register) */
+    case OP_Delete: if (op->p3 > 0) rd(o, op->p3, op->p3); break;   /* P3: the rowid, for the pre-update hook */
+    case OP_RowCell: if (op->p3 > 0) rd(o, op->p3, op->p3); break;
+    case OP_FkCounter: case OP_FkIfZero: case OP_ResetCount: case OP_Expire: case OP_SetCookie: break;
+    case OP_Offset: case OP_VColumn: wr(o, op->p3, op->p3); break;
+    case OP_ReadCookie: wr(o, op->p3, op->p3); break;
+    case OP_Pagecount: case OP_MaxPgcnt: wr(o, op->p2, op->p2); break;
+    case OP_RowSetAdd: rd(o, op->p1, op->p1); rd(o, op->p2, op->p2); wr(o, op->p1, op->p1); break;
+    case OP_RowSetRead: rd(o, op->p1, op->p1); wr(o, op->p1, op->p1); wr(o, op->p3, op->p3); break;
+    case OP_RowSetTest: rd(o, op->p1, op->p1); rd(o, op->p3, op->p3); wr(o, op->p1, op->p1); break;
+    case OP_GetSubtype: rd(o, op->p1, op->p1); wr(o, op->p2, op->p2); break;
+    case OP_SetSubtype: rd(o, op->p1, op->p1); rd(o, op->p2, op->p2); wr(o, op->p2, op->p2); break;
+    case OP_ClrSubtype: rd(o, op->p1, op->p1); wr(o, op->p1, op->p1); break;
     /* ---- constants and moves ---- */
     case OP_Integer: k = NFCSQ_K_INTEGER; wr(o, op->p2, op->p2); break;
     case OP_Int64: k = NFCSQ_K_INT64; o->i64 = INT32_TO_64(op->p1, op->p3); wr(o, op->p2, op->p2); break;
@@ -276,16 +290,12 @@ int nfcsq_begin(sqlite3_stmt *st) {
 int nfcsq_step1(sqlite3_stmt *st, struct nfcsq_carry *carry, int pc, int *next) {
   Vdbe *p = (Vdbe *)st;
   int rc;
-  VdbeFrame *frame0 = p->pFrame;
+  /* OP_Program enters a sub-program (p->aOp and p->aMem become the frame's): nfcsqExec1 runs it to its OP_Halt, which restores this
+   * frame, before it returns. Nested triggers nest frames. */
+  carry->frame0 = p->pFrame;
   p->pc = pc;
   p->db->nVdbeExec++;
   rc = nfcsqExec1(p, carry);
-  /* OP_Program entered a sub-program (p->aOp and p->aMem are the frame's now): run it here, one instruction at a time as
-   * sqlite3VdbeExec does, until its OP_Halt (or an error) restores the program's frame. Nested triggers nest frames. */
-  while (rc == NFCSQ_STEPPED_RC && p->pFrame != frame0) {
-    carry->frame_steps++;
-    rc = nfcsqExec1(p, carry);
-  }
   p->db->nVdbeExec--;
   *next = p->pc;
   return rc;

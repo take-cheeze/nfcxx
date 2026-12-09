@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # nfcast's SQLite VDBE machine (docs/notes/ast.md, "SQLite bytecode"): generates build/sqlvm/src/sqlite3_sqlvm.c, the SQLite
 # amalgamation with one function added at the end of its vdbe.c part, nfcsqExec1: a copy of sqlite3VdbeExec, the bytecode
-# interpreter, that runs ONE instruction (the one at p->pc) and returns NFCSQ_STEPPED_RC with p->pc set to the next one. The copy is
+# interpreter, that runs the instruction at p->pc and the ones after it for as long as the caller's callback agrees (pCarry->cont; a
+# sub-program runs to its end), then returns NFCSQ_STEPPED_RC with p->pc set to the next one. The copy is
 # made from the real function by five textual replacements, each checked to apply exactly once, so the opcodes it runs are SQLite's
 # own code with the version's own macros around it. lib/ast/nfcast_sqlvm_shim.c includes the result.
 #
@@ -49,7 +50,11 @@ awk '
     else if (line ~ /^  u8 resetSchemaOnFault = 0;/) line = "  u8 resetSchemaOnFault = pCarry->resetSchemaOnFault;"
     else if (line ~ /^  u32 colCacheCtr = 0;/) line = "  u32 colCacheCtr = pCarry->colCacheCtr;"
     else if (line == "  for(pOp=&aOp[p->pc]; 1; pOp++){") {
-      line = line "\n    if( nfcsqStepped ){ p->pc = (int)(pOp - aOp); rc = NFCSQ_STEPPED_RC; goto vdbe_return; }\n    nfcsqStepped = 1;"
+      # Between two instructions: inside a sub-program (a trigger: p->pFrame is not the frame the call started in) go on; else go on
+      # while the caller (pCarry->cont, nfcast_sqlvm.cpp) says the next instruction is SQLite'"'"'s too (it syncs the registers for it).
+      line = line "\n    if( nfcsqStepped ){\n      if( p->pFrame!=(VdbeFrame*)pCarry->frame0 ){ pCarry->frame_steps++; }\n" \
+                  "      else if( pCarry->cont==0 || !pCarry->cont(pCarry->ctx, (int)(pOp - aOp)) ){\n" \
+                  "        p->pc = (int)(pOp - aOp); rc = NFCSQ_STEPPED_RC; goto vdbe_return;\n      }\n    }\n    nfcsqStepped = 1;"
       ++n_loop
     }
     else if (line == "  p->aCounter[SQLITE_STMTSTATUS_VM_STEP] += (int)nVmStep;") {
@@ -67,9 +72,9 @@ echo "generated $gen"
 
 dest=$root/build/sqlvm/$backend
 mkdir -p "$dest"
-# Rebuilt when the shim, the generated source or nfcc changed (compiling it takes minutes on Path B).
+# Rebuilt when the shim, the generated source, nfcc or QBE (Path B's code generator) changed (compiling it takes minutes on Path B).
 stamp=$(cat "$root/lib/ast/nfcast_sqlvm_shim.c" "$root/lib/ast/nfcast_sqlvm_shim.h" "$gen" | sha256sum 2>/dev/null || cat "$root/lib/ast/nfcast_sqlvm_shim.c" "$root/lib/ast/nfcast_sqlvm_shim.h" "$gen" | shasum -a 256)
-stamp="${stamp%% *} $(git -C "$root" rev-parse HEAD:nfcc 2>/dev/null || echo nfcc)"
+stamp="${stamp%% *} $(git -C "$root" rev-parse HEAD:nfcc 2>/dev/null || echo nfcc) $(git -C "$root" rev-parse HEAD:3rd/qbe 2>/dev/null || echo qbe)"
 if [ -f "$dest/nfcast_sqlvm_shim.o" ] && [ "$(cat "$dest/stamp" 2>/dev/null)" = "$stamp" ]; then
   echo "up to date: $dest/nfcast_sqlvm_shim.o"
   exit 0

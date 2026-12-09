@@ -171,7 +171,7 @@ void sql_trampoline(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   }
 }
 
-enum : std::uint8_t { R_STALE = 1, R_DIRTY = 2 };
+enum : std::uint8_t { R_STALE = 1, R_DIRTY = 2, R_LISTED = 4 /* compact() only */ };
 const int kSqlBodyKind = 0x5351;  // Node::node_kind of a SqlBody
 
 }  // namespace
@@ -227,9 +227,13 @@ struct Machine {
   sqlite3_stmt* st;
   Value* R = nullptr;  // the registers 0 .. nmem, on the nfcast stack
   std::vector<std::uint8_t> rs;
+  // The registers that may be dirty, for the instructions that read every register: a register is listed once each time it becomes
+  // dirty (an entry whose register is no longer dirty is skipped). Compacted when full.
   std::vector<int> dirty;
+  std::size_t ndirty = 0;
   nfcsq_carry carry{};
   bool started = false;  // nfcsq_begin succeeded and nfcsq_end has not been called
+  int cur = 0;           // the instruction SQLite's code is running (while nfcsq_step1 runs)
   std::uint64_t rows = 0;
 
   Machine(State& s, SqlBody& body) : S(s), b(body), st(body.st) {}
@@ -256,7 +260,10 @@ struct Machine {
   void put(int r, const Value& v) {
     std::uint8_t& s = rs[static_cast<std::size_t>(r)];
     R[r] = v;
-    if (!(s & R_DIRTY)) dirty.push_back(r);
+    if (!(s & R_DIRTY)) {
+      if (ndirty == dirty.size()) compact();
+      dirty[ndirty++] = r;
+    }
     s = R_DIRTY;
   }
   void flush(int r) {
@@ -266,32 +273,62 @@ struct Machine {
     rs[static_cast<std::size_t>(r)] = 0;
     ++b.stats.flushes;
   }
-  static bool in(const int* lo, const int* hi, int n, int r) {
-    for (int k = 0; k < n; ++k)
-      if (r >= lo[k] && r <= hi[k]) return true;
-    return false;
-  }
-  // Before SQLite runs O: the registers it reads that are newer here.
-  void flush_for(const nfcsq_op& o) {
-    if (dirty.empty()) return;
+  // Keeps the entries of dirty registers only (the list has room for every register: it cannot be full after this).
+  void compact() {
     std::size_t keep = 0;
-    for (std::size_t k = 0; k < dirty.size(); ++k) {
+    for (std::size_t k = 0; k < ndirty; ++k) {
       int r = dirty[k];
-      if (!(rs[static_cast<std::size_t>(r)] & R_DIRTY)) continue;  // written by SQLite since: nothing to write back
-      if (o.nr < 0 || in(o.r_lo, o.r_hi, o.nr, r)) flush(r);
-      else dirty[keep++] = r;
+      std::uint8_t& s = rs[static_cast<std::size_t>(r)];
+      if ((s & R_DIRTY) && !(s & R_LISTED)) {
+        s |= R_LISTED;
+        dirty[keep++] = r;
+      }
     }
-    dirty.resize(keep);
+    for (std::size_t k = 0; k < keep; ++k) rs[static_cast<std::size_t>(dirty[k])] &= static_cast<std::uint8_t>(~R_LISTED);
+    ndirty = keep;
+  }
+  // Before SQLite runs O: the registers it reads that are newer here. An instruction reads a few registers, so their flags are looked
+  // at; the list of dirty registers is for one that reads every register.
+  void flush_for(const nfcsq_op& o) {
+    if (ndirty == 0) return;
+    if (o.nr < 0) {
+      for (std::size_t k = 0; k < ndirty; ++k) {
+        int r = dirty[k];
+        if (rs[static_cast<std::size_t>(r)] & R_DIRTY) flush(r);  // not: written by SQLite since, or listed twice and flushed
+      }
+      ndirty = 0;
+      return;
+    }
+    for (int k = 0; k < o.nr; ++k) {
+      int hi = o.r_hi[k] < b.nmem ? o.r_hi[k] : b.nmem;
+      for (int r = o.r_lo[k] < 0 ? 0 : o.r_lo[k]; r <= hi; ++r)
+        if (rs[static_cast<std::size_t>(r)] & R_DIRTY) flush(r);
+    }
   }
   // After SQLite ran O: the registers it wrote are newer there.
   void stale_after(const nfcsq_op& o) {
     if (o.nw < 0) {
       std::fill(rs.begin(), rs.end(), R_STALE);
-      dirty.clear();
+      ndirty = 0;
       return;
     }
     for (int k = 0; k < o.nw; ++k)
       for (int r = o.w_lo[k]; r <= o.w_hi[k] && r <= b.nmem; ++r) rs[static_cast<std::size_t>(r)] = R_STALE;
+  }
+
+  // SQLite's code finished the instruction CUR and is about to run the one at PC: whether it may (the instruction is SQLite's too,
+  // and its registers are written back now) or must return to the machine. A run of SQLite's instructions is one call of its
+  // interpreter, which saves the work of entering and leaving it at each one. Called from C: throws nothing.
+  static int cont(void* ctx, int pc) {
+    Machine& m = *static_cast<Machine*>(ctx);
+    m.stale_after(m.b.ops[m.cur]);
+    if (pc < 0 || pc >= m.b.nop) return 0;
+    const nfcsq_op& o = m.b.ops[pc];
+    if (o.kind != NFCSQ_K_GENERIC) return 0;
+    m.flush_for(o);
+    m.cur = pc;
+    ++m.b.stats.generic;
+    return 1;
   }
 
   // An SQL error: ends the run and raises the message as a script error.
@@ -365,8 +402,11 @@ bool Machine::run(Frame& f, Table* out) {
   for (std::size_t k = 0; k < nreg; ++k) R[k] = Value();
   S.top = R + nreg;
   rs.assign(nreg, R_STALE);
-  dirty.clear();
+  dirty.assign(2 * nreg, 0);
+  ndirty = 0;
   carry = nfcsq_carry{};
+  carry.cont = &Machine::cont;
+  carry.ctx = this;
   const nfcsq_op* ops = b.ops;
   const int nop = b.nop;
   const Value* params = f.va;
@@ -696,10 +736,11 @@ bool Machine::run(Frame& f, Table* out) {
     if (o.kind != NFCSQ_K_GENERIC) ++b.stats.bailouts;
     ++b.stats.generic;
     flush_for(o);
+    cur = pc;
     rc = nfcsq_step1(st, &carry, pc, &next);
     b.stats.sub_steps += carry.frame_steps;
     carry.frame_steps = 0;
-    stale_after(o);
+    stale_after(ops[cur]);
     if (rc == NFCSQ_STEPPED_RC) {
       pc = next;
       continue;
@@ -707,7 +748,7 @@ bool Machine::run(Frame& f, Table* out) {
     if (rc == SQLITE_DONE) break;
     if (rc == SQLITE_ROW) {  // an OP_ResultRow run by SQLite (not normally): the row is in aMem
       std::fill(rs.begin(), rs.end(), R_STALE);
-      dirty.clear();
+      ndirty = 0;
       row(f, o, out);
       pc = next;
       continue;
