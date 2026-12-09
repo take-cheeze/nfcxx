@@ -18,7 +18,7 @@
               (let %10 int (wadd int %9 %8))
               (store int $"s" %10))
         (step (let %11 int (load int $"i"))
-              (let %12 int (wadd int %11 (const int 64)))
+              (let %12 int (nadd int %11 (const int 64)))
               (store int $"i" %12)))
   (let %13 int (load int $"s"))
   (return %13))

@@ -489,7 +489,7 @@ class CudaDevicePlan
     with_span("pathb-dump --ir (device front end): #{File.basename(@src)}") do
       group(fail: front_end_message, fail_status: 2) do
         out_to("#{@dev}.ir")
-        run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+        run_cmd(pathb_dump, "--cuda-device", *nsw_opts, *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
       end
       ir_opt("#{@dev}.ir")
     end
@@ -581,6 +581,13 @@ class CudaDevicePlan
   # NFCXX_CUDA_RUNTIME_UNROLL=0: no unrolling of loops without a constant trip count (pathb-ir-opt.rb --runtime-unroll: a
   # small innermost loop runs two trips per round where two are left, so their loads issue together); on by default
   def runtime_unroll = env("NFCXX_CUDA_RUNTIME_UNROLL", "1")
+  # NFCXX_CUDA_NSW=0: signed integer arithmetic in device code wraps, as host code's does. On by default: signed + - * that
+  # C++ leaves undefined on overflow (int and wider, not after a conversion from an unsigned type) are marked in the IR
+  # (pathb-dump --nsw: nadd, nsub, nmul), and pathb-ptx-emit computes the element addresses they index in 64 bits (an int
+  # index plus a constant becomes a load offset, (i + c) * n a 64-bit row base plus c * n), as nvcc assumes too. nvcc has
+  # no -fwrapv for device code. The PTX path only: the AMD path's IR is not marked.
+  def nsw = env("NFCXX_CUDA_NSW", "1")
+  def nsw_opts = nsw == "1" && !amd? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -685,6 +692,7 @@ class CudaDevicePlan
     text << "runtime-unroll #{runtime_unroll}\n" unless runtime_unroll == "1"
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
+    text << "nsw #{nsw}\n" unless nsw == "1"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")

@@ -116,6 +116,9 @@ class Fn : public FnCtx {
   void float_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void float_to_int_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
 bool set_target(const std::string &atom);
+  // the range and the sum a let's value is known as (ub_regs, add_regs), for the element addresses (lower_mem's index)
+  void value_facts(const Node &rv, const std::string &dest, const Ty &ty);
+  std::string value_key(const Node &rv);
 std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  // body => (its size, set targets)
   void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);

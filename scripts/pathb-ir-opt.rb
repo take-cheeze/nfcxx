@@ -2060,13 +2060,14 @@ def cprop_function(children)
         set_const.call(s[1], c)
       elsif h == "let" && s.length == 4 && const_form?(s[3])
         set_const.call(s[1], s[3])
-      elsif h == "let" && s.length == 4 && %w[wadd wsub wmul].include?(head(s[3])) && s[3].length == 4 &&
+      elsif h == "let" && s.length == 4 && %w[wadd wsub wmul nadd nsub nmul].include?(head(s[3])) && s[3].length == 4 &&
             s[3][1] == "int" && const_form?(resolve.call(s[3][2])) && const_form?(resolve.call(s[3][3])) &&
             int_text?(resolve.call(s[3][2])[2]) && int_text?(resolve.call(s[3][3])[2])
         a = resolve.call(s[3][2])[2].to_i
         b = resolve.call(s[3][3])[2].to_i
-        v = head(s[3]) == "wadd" ? a + b : (head(s[3]) == "wsub" ? a - b : a * b)
-        # wadd/wsub/wmul wrap in the type's width (int is 32 bits, two's complement)
+        v = %w[wadd nadd].include?(head(s[3])) ? a + b : (%w[wsub nsub].include?(head(s[3])) ? a - b : a * b)
+        # wadd/wsub/wmul wrap in the type's width (int is 32 bits, two's complement); nadd/nsub/nmul (pathb-dump --nsw) are
+        # the same operations whose overflow the program does not have, so their wrapped value is as good
         v = ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000
         set_const.call(s[1], ["const", "int", v.to_s])
       elsif h == "if" || h == "loop" || h == "switch" || h == "block" || SROA_CONTAINERS.include?(h)
@@ -2215,9 +2216,9 @@ end
 def unroll_step(op, v, c, t)
   bits = UNROLL_INT[t][0]
   r = case op
-      when "wadd" then v + c
-      when "wsub" then v - c
-      when "wmul" then v * c
+      when "wadd", "nadd" then v + c
+      when "wsub", "nsub" then v - c
+      when "wmul", "nmul" then v * c
       when "cshl" then c >= 0 && c < bits ? v << c : nil
       when "cshr" then c >= 0 && c < bits ? v >> c : nil
       end
@@ -2263,7 +2264,7 @@ def try_unroll(list, i, counter, escaped = {})
         head(step[1]) == "store" && step[1].length == 4 && step[1][2] == xdef[3][2]
     sop = step[1][3]
   end
-  return unroll_no(5) unless sop && %w[wadd wsub wmul cshl cshr].include?(head(sop)) && sop.length == 4 && sop[1] == ty &&
+  return unroll_no(5) unless sop && %w[wadd wsub wmul nadd nsub nmul cshl cshr].include?(head(sop)) && sop.length == 4 && sop[1] == ty &&
                              sop[2] == step[0][1] && (sc = unroll_const(sop[3], ty)) && step[0][2] == ty && step[0][3][1] == ty &&
                              (step.length == 2 || step[2][1] == ty) && (step.length == 3 || step[1][1] == ty)
   return unroll_no(6) if stores_slot?(prefix, slot) || stores_slot?(suffix, slot) || escaped[slot]
@@ -3492,7 +3493,8 @@ def ru_no(k)
 end
 
 # The counter's step: [slot register V, the stepped form (OP T V (const T C))] when step is (let V T (load T $S)) (let W T
-# (OP T V (const T C))) (store T $S W) or (let V T (load T $S)) (store T $S (OP T V (const T C))), OP wadd or wsub; else nil.
+# (OP T V (const T C))) (store T $S W) or (let V T (load T $S)) (store T $S (OP T V (const T C))), OP wadd or wsub (or
+# their nadd and nsub, pathb-dump --nsw); else nil.
 def ru_step(step, slot_atom, ty)
   return nil unless step.length >= 2 && head(step[0]) == "let" && step[0].length == 4 && step[0][2] == ty &&
                     step[0][3] == ["load", ty, slot_atom]
@@ -3504,7 +3506,7 @@ def ru_step(step, slot_atom, ty)
   else
     return nil
   end
-  return nil unless op.is_a?(Array) && %w[wadd wsub].include?(op[0]) && op.length == 4 && op[1] == ty && op[2] == v &&
+  return nil unless op.is_a?(Array) && %w[wadd wsub nadd nsub].include?(op[0]) && op.length == 4 && op[1] == ty && op[2] == v &&
                     unroll_const(op[3], ty)
   [v, op]
 end
@@ -3569,7 +3571,8 @@ end
 RU_UNSIGNED = { "int" => "unsigned_int", "long" => "unsigned_long", "long_long" => "unsigned_long_long" }.freeze
 
 # A signed counter that counts up to its bound by a power of two (x < N, x += C): the trips left are (N - 1 - x) / C + 1 when
-# the counter does not overflow, which signed arithmetic may not in C++ (the emitter's index fold assumes the same). The
+# the counter does not overflow, which signed arithmetic may not in C++: the step must be marked so (nadd, pathb-dump
+# --nsw; a wrapping wadd, as with NFCXX_CUDA_NSW=0, takes ru_loop's test before each trip instead). The
 # first trip then runs alone when the count is odd, and the loop runs two trips a round with one test, as nvcc's code
 # does: (block (block PREFIX' (if %c' (then PARITY (if %odd (then REST' STEP') (else))) (else)))
 # (loop (body PREFIX (if %c (then) (else (break))) REST STEP PREFIX'' REST'' STEP'') (step))). With the odd trip first,
@@ -3578,7 +3581,7 @@ RU_UNSIGNED = { "int" => "unsigned_int", "long" => "unsigned_long", "long_long" 
 def ru_peeled(prefix, test, suffix, step, cdef, xreg, sv, ty, counter)
   ut = RU_UNSIGNED[ty]
   c = unroll_const(sv[1][3], ty)
-  return nil unless ut && cdef[3][0] == "lt.s" && cdef[3][2] == xreg && cdef[3][3] != xreg && sv[1][0] == "wadd" &&
+  return nil unless ut && cdef[3][0] == "lt.s" && cdef[3][2] == xreg && cdef[3][3] != xreg && sv[1][0] == "nadd" &&
                     c && c > 0 && (c & (c - 1)).zero?
   i = prefix.index(cdef)
   p0 = rename_copy(prefix, counter)
