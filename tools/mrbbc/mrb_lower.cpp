@@ -750,6 +750,143 @@ void emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("(goto " + done + ")))");
 }
 
+// Arrays in the lowered code: Array#[] and Array#[]= of an Integer index (GETIDX, GETIDX0, SETIDX) and Array#size and
+// length run inline when the receiver is an Array (emit_ary_get, emit_ary_set, emit_ary_size), as the runtime's own fast
+// paths in mrbbc_getidx, mrbbc_setidx and mrbbc_send0 do; anything else falls through to the caller's runtime call. An
+// Array is an MAry (mrbrt_internal.h: long len, cap; MV *items) behind a GCHdr whose kind byte, 4 bytes before the object,
+// is GC_ARY, and whose next byte holds the frozen bit (bit 1); mrbrt.c checks both. The word layouts read the object
+// where a word is a pointer (as for the Floats, flt_inline). The 16-byte layout reads the tag byte and the address at
+// offset 8 on an LP64 target, where the C long of the length is as wide as the int64 of the index.
+constexpr int kGcAry = 2;
+constexpr int kTagAry = 5;
+bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
+// the IR type of an index and of an Array's length
+std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
+
+// Opens `if` blocks that run when the value at addr is an Array, adding their count to `opened` (the caller closes each
+// with "))"), and gives the MAry's address, a (ptr unsigned_char) register.
+std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
+  std::string pp = c.fresh(), p = c.fresh();
+  if (word_layout()) {
+    const std::string wt = wty(), w = load_word(c, addr);
+    std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), kp = c.fresh(), k = c.fresh(), is = c.fresh();
+    // an object: an 8-aligned, nonzero word (not a small integer, a symbol, nil, false or true)
+    c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+    c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+    c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+    c.line("(if " + al + " (then (if " + nz + " (then");
+    c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
+    c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+    c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcAry) + ")))");
+    c.line("(if " + is + " (then");
+    opened += 3;
+    return p;
+  }
+  const std::string is = tag_is(c, load_tag(c, addr), kTagAry);
+  c.line("(if " + is + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 8))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  opened += 1;
+  return p;
+}
+
+// Opens an `if` block that runs when the value at addr is an Integer of the inline range (a small one in a word layout),
+// adding it to `opened`, and gives the integer (of ary_ity()).
+std::string open_if_index(Ctx &c, const std::string &addr, int &opened) {
+  opened += 1;
+  if (word_layout()) {
+    const std::string it = ary_ity(), i = c.fresh(), w = load_word(c, addr);
+    c.line("(if " + word_is_int(c, w) + " (then");
+    c.line("(let " + i + " " + it + " (cshr " + it + " " + w + " " + wconst(1) + "))");
+    return i;
+  }
+  c.line("(if " + tag_is(c, load_tag(c, addr), kTagInt) + " (then");
+  return load_int(c, addr);
+}
+
+// The address of element i of the Array p when i is in range: a negative i counts from the end (i + len), as Array#[]
+// and Array#[]= take it. Opens an `if` block that runs when it is in range, adding it to `opened`. `idx_const` is set for
+// a constant index i >= 0 (GETIDX0's), which needs no adjustment.
+std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, bool idx_const, int &opened) {
+  const std::string it = ary_ity();
+  std::string lp = c.fresh(), len = c.fresh(), j = i, in = c.fresh();
+  c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
+  c.line("(let " + len + " " + it + " (load " + it + " " + lp + "))");
+  if (!idx_const) {
+    // i + (len when i < 0): the sign mask of i (an arithmetic shift) selects len
+    std::string s = c.fresh(), adj = c.fresh();
+    j = c.fresh();
+    const int bits = word_layout() ? g_value_bytes * 8 - 1 : 63;
+    c.line("(let " + s + " " + it + " (cshr " + it + " " + i + " (const " + it + " " + num(bits) + ")))");
+    c.line("(let " + adj + " " + it + " (and " + it + " " + s + " " + len + "))");
+    c.line("(let " + j + " " + it + " (wadd " + it + " " + i + " " + adj + "))");
+  }
+  // 0 <= j < len in one unsigned comparison
+  c.line("(let " + in + " bool (lt.u " + it + " " + j + " " + len + "))");
+  c.line("(if " + in + " (then");
+  opened += 1;
+  std::string ipp = c.fresh(), items = c.fresh(), off = c.fresh(), e = c.fresh();
+  c.line("(let " + ipp + " (ptr (ptr unsigned_char)) (offset " + p + " " + num(2 * g_pointer_bytes) + "))");
+  c.line("(let " + items + " (ptr unsigned_char) (load (ptr unsigned_char) " + ipp + "))");
+  c.line("(let " + off + " " + it + " (wmul " + it + " " + j + " (const " + it + " " + vsize() + ")))");
+  c.line("(let " + e + " (ptr unsigned_char) (offset " + items + " " + off + "))");
+  return e;
+}
+
+void close_ifs(Ctx &c, int opened) {
+  std::string s;
+  for (int k = 0; k < opened; ++k) s += "))";
+  c.line(s);
+}
+
+// dst = recv[idx] when recv is an Array and idx an Integer (in range: an index out of it gives nil, on the slow path),
+// then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0).
+void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
+                  const std::string &done) {
+  int opened = 0;
+  const std::string p = open_if_ary(c, recv, opened);
+  const std::string i = idx.empty() ? "(const " + ary_ity() + " " + num(idx_const) + ")" : open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, idx.empty(), opened);
+  c.line("(copy " + vsize() + " " + dst + " " + e + ")");
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// recv[idx] = val when recv is an Array that is not frozen and idx an Integer in range, then a jump to `done` (an index
+// past the end grows the Array, and a frozen one raises FrozenError: both on the slow path).
+void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
+  int opened = 0;
+  const std::string p = open_if_ary(c, recv, opened);
+  std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 2)))");
+  c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + thawed + " (then");
+  ++opened;
+  const std::string i = open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, false, opened);
+  c.line("(copy " + vsize() + " " + e + " " + val + ")");
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// dst = recv.size (or length) when recv is an Array, then a jump to `done`.
+void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done) {
+  int opened = 0;
+  const std::string p = open_if_ary(c, recv, opened);
+  const std::string it = ary_ity();
+  std::string lp = c.fresh(), len = c.fresh();
+  c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
+  c.line("(let " + len + " " + it + " (load " + it + " " + lp + "))");
+  if (word_layout()) store_small(c, dst, len);  // a length is in the small range
+  else store_int(c, dst, len);
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
 // A register whose Float the operator that wrote it left unboxed (float_unbox in lower_irep): the double, and the bool
 // that is set when it is there (otherwise the register holds the value, as always).
 struct Unboxed {
@@ -4053,7 +4190,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_include\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
            num(name == "include" ? 0 : 1) + ")))");
   } else if (zero) {
+    // Array#size and length inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
+    // its lookup did not find one in, so the receiver's is the builtin
+    std::string done;
+    if ((code == kMSize || code == kMLength) && ary_index_inline()) {
+      done = done_label(c);
+      emit_ary_size(c, c.reg(a), c.reg(a), done);
+    }
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
+    if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
   } else if (method_new) {
     c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
@@ -6789,19 +6934,36 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_aref\" " + c.reg(x[0]) + " " + c.reg(x[1]) + " (const long " + num(x[2]) + ")))");
         break;
       case mrb::OP_GETIDX:
-        // R[a] = R[a][R[a+1]]
-        c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
+      case mrb::OP_GETIDX0: {
+        // R[a] = R[a][R[a+1]] (GETIDX), R[a] = R[b][0] (GETIDX0; the scratch register a+1 of the VM's fallback is not
+        // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get), unless the
+        // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
+        // only keeps the inline path to the plain programs).
+        const bool zero_idx = in.op == mrb::OP_GETIDX0;
+        std::string done;
+        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+          done = done_label(c);
+          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+        }
+        if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
+        else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
+        if (!done.empty()) c.line("(label " + done + ")");
         break;
-      case mrb::OP_GETIDX0:
-        // R[a] = R[b][0]; the scratch register a+1 of the VM's fallback is not needed by the runtime
-        c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
-        break;
-      case mrb::OP_SETIDX:
-        // R[a][R[a+1]] = R[a+2]; the value of the assignment is left in R[a] (vm.c)
+      }
+      case mrb::OP_SETIDX: {
+        // R[a][R[a+1]] = R[a+2]; the value of the assignment is left in R[a] (vm.c). An Array that is not frozen with an
+        // Integer index in range is written inline (emit_ary_set), unless the program defines a []= (as for GETIDX).
+        std::string done;
+        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+          done = done_label(c);
+          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+        }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
                "))");
+        if (!done.empty()) c.line("(label " + done + ")");
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");
         break;
+      }
       case mrb::OP_ALIAS: {
         if (kind != Kind::Main && kind != Kind::Class)
           throw Refused("refused: ALIAS outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
