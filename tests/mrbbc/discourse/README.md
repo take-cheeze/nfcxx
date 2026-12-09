@@ -431,3 +431,52 @@ whole and unchanged. What they call outside themselves comes from `services_fixt
 
 Not covered: `post_action_result.rb` (it includes `has_errors.rb`, which needs ActiveModel), and non-ASCII log messages
 (`String#length` counts bytes natively).
+
+## Whole files with Rails dependencies: JsonApiKit names and version changes
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit.rb` compiles 26 files of the pinned `lib/json_api_kit` whole and
+unchanged, in load order:
+
+- the `Name` kinds: `Name` and `Name::ResourceScope`, and `Field`, `Filter`, `Sort`, `Anchor`, `Relationship`, `Member` and
+  `Type`, each a `Data.define` with a block that includes one of them;
+- the `VersionChange` pieces: the changes (`PassThrough`, `Rename`, `Merge`, `Split`, `TypeRename`), `NameChanges` with its
+  `Transformations` and `TypeRenames`, `Converter` and `Converter::Tuple`, and the declarations (`Declaration`,
+  `RenamedName`, `RenamedAttribute`, `MergedAttributes`, `SplitAttribute`);
+- `ExistingValues` and `ExistingValues::Previous`.
+
+The files use Ruby 3.4's `it` throughout, so the CRuby reference must be 3.4 or newer (the driver stops under an older
+Ruby). The ActiveSupport methods they call come from `json_api_kit_fixtures.rb`: `Array#many?` and `#sole`, `Object#try`
+(with a block, or a name the object answers), `deep_dup`, and `String#pluralize(count)` for the words the messages pluralize.
+`try(:arity)` calls `arity` by name, because mrbbc lowers `public_send` only for the program's methods.
+
+`json_api_kit_entry.rb` runs five groups:
+
+- names: `convert` and `convert_type` of each kind (a resource-scoped name converts its type too), `to_s`, `==` and
+  `eql?` of Data values, `to_h`, and the frozen `DERIVED_FROM_AN_ATTRIBUTE`.
+- declare: each declaration's transformations, and the `Fault` of each check (both converters or neither, at least two
+  names, one source name, distinct names, a callable that does not answer `call`, a converter of the wrong arity), and the
+  base class's `NotImplementedError`.
+- changes: `Transformations` up and down for renamed and merged attributes, `affects?`, `current_names` and
+  `previous_names` (an unknown name passes through via the hash's default proc), the `Conflict` of a name changed twice or two
+  names changed into one, `TypeRenames`, and a split's pairs.
+- convert: a converter's `Failure` and its `convert_names`, a tuple converter's `InvalidResult` for too few and too many
+  values, and the arity checks of a lambda, a splat lambda and a non-callable.
+- existing: `ExistingValues.for` and `Previous#fetch` over a stub change (the values a merge needs to go down, a
+  `deep_dup` of an Array, and the `ConversionFailure` of a converter that raises), and `Merge#current_pairs` that completes
+  its sources from the existing values.
+
+5 groups in three layouts with default/stress GC (30 comparisons). The runtime and lowering gained:
+
+- `Exception#message` as a self call in a program's exception class (`lower/exception_self_message.rb`).
+- `Hash#default_proc=` with a lambda or nil (`lower/hash_default_proc_set.rb`). A lambda that does not take two arguments is
+  not checked, unlike CRuby's TypeError. `Proc.new { }` does not make a block value natively, so the test uses lambdas.
+- A Symbol block naming a String case mapping or strip (`&:upcase`, `lower/sym_block_str_case.rb`).
+- `respond_to?(:call)`, `:arity`, `:parameters`, `:lambda?` and `:to_proc` of a block value. A builtin value that is not an
+  object or a class answers false for the first four.
+- `ScriptError` and `NotImplementedError` as classes (`lower/not_implemented_rescue.rb`). `rescue NotImplementedError` and
+  `rescue Exception` now take the runtime's own NotImplementedError, as CRuby's do; a bare rescue still does not.
+- `callable.call(*values)` on a block value in a program that defines its own `call`, and a kept Symbol block's `call`
+  (`index_by(&:previous_names)`, `lower/blk_call_splat_own_call.rb`).
+
+Not covered: `version_change.rb` itself (it reads `ApiVersion`, `Timeline` and Rails' `delegate`), `declarations.rb` with the
+default-sort and removed filter and sort changes, and the request, document and adapter layers.

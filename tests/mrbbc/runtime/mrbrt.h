@@ -664,7 +664,8 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
                        MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS, MRBBC_S1_HASH_DEFAULT_EQ,
-                       MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET };
+                       MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET,
+                       MRBBC_S1_HASH_DEFAULT_PROC_EQ };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,

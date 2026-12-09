@@ -141,8 +141,9 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_rails.rb` | `image_sizer.rb`, `slug.rb`, `enum.rb`, `notification_levels.rb`, `trust_level.rb` (with an ActiveSupport stand-in and SiteSetting/I18n/Emoji/CGI fixtures) |
 | `mrbbc_discourse_validators.rb` | 30 of `validators/*.rb` (with the ActiveSupport stand-in and SiteSetting/I18n/Category/UserNameSuggester fixtures) |
 | `mrbbc_discourse_services.rb` | `top_menu.rb`, `theme_metadata.rb`, `acl/permissions.rb`, `onebox/domain_checker.rb`, `markdown_endpoint/emoji_converter.rb`, `truncate_logs_formatter.rb` (with SiteSetting/UpcomingChanges/Discourse/Emoji/ActiveSupport fixtures) |
+| `mrbbc_discourse_json_api_kit.rb` | 26 of `json_api_kit/**/*.rb`: the `Name` kinds and the `VersionChange` declarations, name changes, converters and existing values (with ActiveSupport fixtures; a Ruby 3.4 reference) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
-Prism and replace their Rails dependencies with named fixtures. That is 60 whole files; most of them are among the 223 that lower cleanly.
-Most of the remaining clean files are `json_api_kit`, onebox engines, service steps and the validators that query models,
-which need ActiveRecord or Rails to run. None of this is a Discourse boot.
+Prism and replace their Rails dependencies with named fixtures. That is 86 whole files; most of them are among the 223 that lower cleanly.
+Most of the remaining clean files are the rest of `json_api_kit`, onebox engines, service steps and the validators that
+query models, which need ActiveRecord or Rails to run. None of this is a Discourse boot.

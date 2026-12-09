@@ -2306,6 +2306,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
   if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
   if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
+  if (strcmp(name, "ScriptError") == 0) return builtin_cls(BC_SCRIPT_ERROR);
+  if (strcmp(name, "NotImplementedError") == 0) return builtin_cls(BC_NOT_IMPLEMENTED_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -7784,7 +7786,8 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError", "RegexpError"};
+                                                "NoMatchingPatternError", "RegexpError", "ScriptError",
+                                                "NotImplementedError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7801,6 +7804,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a Regexp that does not compile (Regexp.new of a bad pattern) */
   if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* NotImplementedError is a ScriptError, outside StandardError: a bare rescue does not take it */
+  if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
+  if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
@@ -11643,6 +11649,19 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
     else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
       ans = 1;
+    /* the names of Proc and Method: a block value (a Proc or a Method) answers call, arity, parameters and to_proc, and a
+     * Proc lambda?; a builtin value that is not an object, a class or a host reference (an Integer, a String, an Array, nil...) answers none
+     * of call, arity, parameters and lambda? (to_proc is also Hash's and Symbol's) */
+    else if (tag_of(&roots[0]) == MRBBC_BLK && (strcmp(key, "call") == 0 || strcmp(key, "arity") == 0 ||
+                                                strcmp(key, "parameters") == 0 || strcmp(key, "to_proc") == 0))
+      ans = 1;
+    else if (tag_of(&roots[0]) == MRBBC_BLK && strcmp(key, "lambda?") == 0)
+      ans = !clo_of(&roots[0])->meth;
+    else if (tag_of(&roots[0]) != MRBBC_BLK && tag_of(&roots[0]) != MRBBC_OBJ && tag_of(&roots[0]) != MRBBC_CLS &&
+             tag_of(&roots[0]) != MRBBC_FOREIGN &&
+             (strcmp(key, "call") == 0 || strcmp(key, "arity") == 0 || strcmp(key, "parameters") == 0 ||
+              strcmp(key, "lambda?") == 0))
+      ans = 0;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
@@ -11749,9 +11768,22 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
         {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
         {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
         {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}};
+      /* the String case mappings and strips a Symbol block names (mrbbc_str_mut by code; map(&:upcase)) */
+      static const struct { const char *name; int code; } str_methods[] = {
+        {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}, {"downcase", MRBBC_S_DOWNCASE},
+        {"upcase", MRBBC_S_UPCASE}, {"capitalize", MRBBC_S_CAPITALIZE}, {"swapcase", MRBBC_S_SWAPCASE}};
       size_t t;
       for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
         if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
+      if (method < 0 && argc == 1 && tag_of(&argv[1]) == MRBBC_STR) {
+        for (t = 0; t < sizeof str_methods / sizeof str_methods[0]; t++) {
+          if (strcmp(name, str_methods[t].name) == 0) {
+            mrbbc_str_mut(ret, &argv[1], str_methods[t].code);
+            mrbbc_gc_leave(&frame);
+            return;
+          }
+        }
+      }
       if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
       mrbbc_send0(ret, &argv[1], method);
     }
@@ -14893,7 +14925,9 @@ void mrbbc_exit_bang(MV *dst, const MV *status, long argc) {
 int mrbbc_run_exit_status(void) { return exit_code; }
 
 void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
-  if (tag_of(&argv[0]) != MRBBC_BLK) mrbbc_no_method(&argv[0], "call");
+  /* a block given as &:name and kept (`def index_by(&names)`) is a Symbol, called as Symbol#to_proc's Proc (mrbbc_yield);
+   * as for mrbbc_call_block, a Symbol value that was never a block is called the same way, where CRuby has no Symbol#call */
+  if (tag_of(&argv[0]) != MRBBC_BLK && tag_of(&argv[0]) != MRBBC_SYM) mrbbc_no_method(&argv[0], "call");
   mrbbc_yield(dst, &argv[0], argv, argc);
 }
 
@@ -20168,6 +20202,22 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       hash_of(recv)->dflt = nil_value();
       hash_of(recv)->dflt_val = *arg;
       hash_of(recv)->has_dflt = 1;
+      *dst = *arg;
+      return;
+    }
+    case MRBBC_S1_HASH_DEFAULT_PROC_EQ: {
+      /* Hash#default_proc=: a proc or lambda the missing keys call with the hash and the key (it replaces a default
+       * value), or nil for none. A lambda's arity is not checked (CRuby's TypeError for one that does not take two). */
+      if (tag_of(recv) != MRBBC_HASH) no_method("default_proc=", recv);
+      if (tag_of(arg) != MRBBC_BLK && tag_of(arg) != MRBBC_NIL) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "wrong default_proc type %s (expected Proc)", class_name(arg));
+        mrbbc_raise("TypeError", msg);
+      }
+      check_mutable(recv);
+      hash_of(recv)->dflt = *arg;
+      hash_of(recv)->dflt_val = nil_value();
+      hash_of(recv)->has_dflt = 0;
       *dst = *arg;
       return;
     }
