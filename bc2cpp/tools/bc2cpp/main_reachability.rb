@@ -140,6 +140,17 @@ module MainReachability
     Result.new(labels: reached, dead_keys: dead, names: names, refusals: [], notes: notes.uniq, reasons: reasons)
   end
 
+  # The keys (Owner#name) whose bodies the pass may leave uncompiled when nothing reaches them. In general only the ones
+  # the build leaves out of its method tables (`unregistered`: CodeGen#unregistered_keys, the table-omission proof's): a
+  # registered name stays callable by name, and its body must be there. BC2CPP_BYTECODE_KEPT=1 says the build keeps every
+  # method's bytecode and installs the compiled entries over it (the script world, tools/script_world): a body left
+  # uncompiled there still runs, interpreted, so every body of `definitions` may be left out.
+  def prunable_keys(unregistered, definitions)
+    return unregistered unless ENV['BC2CPP_BYTECODE_KEPT'] == '1'
+
+    unregistered | definitions.values.flatten.to_set { |d| "#{d.owner}##{d.name}" }
+  end
+
   def finite_lookup?(irep, index, insn, names)
     program = BytecodeIR.for(irep)
     if %w[to_enum enum_for].include?(insn.sym.to_s) && !insn.positional_splat? && !insn.keyword_splat?

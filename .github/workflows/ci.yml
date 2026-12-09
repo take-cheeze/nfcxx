@@ -708,6 +708,8 @@ jobs:
             - "scripts/pathb-borrowck.rb"
             - "scripts/response-file.rb"
             - "scripts/driver-options.rb"
+            # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
+            - "scripts/mrbbc-world-dump.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
@@ -1234,6 +1236,13 @@ jobs:
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
+
+      # Compiling from the entry (docs/notes/mrbbc-world-dump.md): llvm-to-pathb.rb's script world, built with the world dump of
+      # its boot (scripts/mrbbc-world-dump.rb in nfcast-rb, which needs the libuv installed above) as BC2CPP_WORLD_DUMP. The
+      # cases must match the interpreter and main-root reachability must prune.
+      - name: bc2cpp build from the world dump (llvm-to-pathb)
+        timeout-minutes: 20
+        run: LLVM_PATHB_WORLD_DUMP=1 LLVM_PATHB_BENCH_REPEAT=1 bundle exec tests/bc2cpp/run_llvm_to_pathb.sh
 
   mrbbc-worlds:
     needs: pathb-changes

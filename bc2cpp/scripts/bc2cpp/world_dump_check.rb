@@ -9,6 +9,8 @@
 #   - a dump that is not one, or whose entry never ran, is refused;
 #   - with the dump, a reflective send of the boot (the top level and the class bodies) is a note: the pass prunes the
 #     bodies nothing reaches from the entry; without it the same send keeps every body;
+#   - the pass leaves out only the unregistered bodies (a registered name stays callable), and any body nothing reaches in a
+#     build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1, the script world: MainReachability.prunable_keys);
 #   - a reflective send in a method body still keeps every body.
 #
 # Usage: ruby scripts/bc2cpp/world_dump_check.rb
@@ -93,6 +95,22 @@ Dir.mktmpdir('world_dump_check') do |dir|
               with.dead_keys == Set['Game#unused'])
   without = analyze.call(boot, dump, false)
   suite.check('without it the send keeps every body', !without.refusals.empty? && without.dead_keys.empty?)
+
+  puts '-- the bodies the pass may leave out (MainReachability.prunable_keys)'
+  # As bc2cpp.rb runs it: every registered name a root (seed_named), the unregistered keys (none here) prunable.
+  prunable = lambda do |kept|
+    ENV['BC2CPP_BYTECODE_KEPT'] = kept
+    suite.compile(boot) do |ireps, root|
+      registry = build_registry(ireps, root).first
+      MainReachability.analyze(ireps, registry, dump, prunable_keys: MainReachability.prunable_keys(Set.new, registry), boot_world: true)
+    end
+  ensure
+    ENV.delete('BC2CPP_BYTECODE_KEPT')
+  end
+  suite.check('a registered body stays: its name is callable', prunable.call(nil).dead_keys.empty?)
+  kept = prunable.call('1')
+  suite.check("a build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1) prunes it (#{kept.dead_keys.to_a.sort.join(' ')})",
+              kept.dead_keys == Set['Game#unused'] && !kept.labels.empty?)
 
   puts '-- a reflective send after the entry'
   late = <<~RUBY
