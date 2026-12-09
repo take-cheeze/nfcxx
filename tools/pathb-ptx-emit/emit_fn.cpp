@@ -2049,6 +2049,16 @@ void Fn::float_builtin(const std::string &name, const Node &x, const std::string
     std::string t = fresh("f");
     emit("mul.rn" + ftz + ".f32 " + t + ", " + regs_[0] + ", 0f3FB8AA3B;");  // log2(e)
     emit("ex2.approx" + ftz + ".f32 " + dest + ", " + t + ";");
+  } else if (op == "tanh.approx.f32" && g_sm_num < 75) {
+    // tanh.approx is sm_75 and up: 1 - 2 / (2^(2x log2(e)) + 1), with the sign of x (exact at +-inf and 0)
+    std::string a = fresh("f"), b = fresh("f"), c = fresh("f"), d = fresh("f");
+    emit("abs.f32 " + a + ", " + regs_[0] + ";");
+    emit("mul.rn.ftz.f32 " + b + ", " + a + ", 0f4038AA3B;");  // 2 log2(e)
+    emit("ex2.approx.ftz.f32 " + b + ", " + b + ";");
+    emit("add.rn.ftz.f32 " + b + ", " + b + ", 0f3F800000;");
+    emit("div.approx.ftz.f32 " + c + ", 0f40000000, " + b + ";");
+    emit("sub.rn.ftz.f32 " + d + ", 0f3F800000, " + c + ";");
+    emit("copysign.f32 " + dest + ", " + regs_[0] + ", " + d + ";");
   } else if (e->is_symbol && op == "log") {
     std::string t = fresh("f");
     emit("lg2.approx" + ftz + ".f32 " + t + ", " + regs_[0] + ";");

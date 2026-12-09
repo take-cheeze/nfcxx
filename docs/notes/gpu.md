@@ -151,7 +151,10 @@ placeholders, and each device module is registered with the runtime.
   (`scripts/nfcxx-cuda` sets it for that flag, and `tests/llamacpp/cuda/build.sh` by default, as llama.cpp's CMake
   passes it): f32 arithmetic flushes subnormals (`.ftz`), division and square root are `div.approx.ftz.f32` and
   `sqrt.approx.ftz.f32`, the device pass defines `__USE_FAST_MATH__`, and with it `sinf` and `cosf` are
-  `sin.approx.ftz.f32` and `cos.approx.ftz.f32` (instead of the double-precision series). The half conversions are
+  `sin.approx.ftz.f32` and `cos.approx.ftz.f32` (instead of the double-precision series), and `tanhf` is
+  `tanh.approx.f32` (nvcc's `MUFU.TANH`; below sm_75, and on the AMD path, `1 - 2 / (exp(2|x|) + 1)` with the sign of
+  x) instead of a double-precision `expm1`: llama.cpp's GELU in the fused mul_mat_vec_q tail was 220 `DFMA`s and seven
+  calls of the f64 division routine per row, which ptxas allocated registers around. The half conversions are
   `cvt.f32.f16` and `cvt.rn.f16.f32` in every mode (they were bit manipulation in software).
 - **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
   checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot

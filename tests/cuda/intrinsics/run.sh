@@ -12,6 +12,7 @@
 #   pass:    bf16_class.cu (nv_bfloat16 as a 2-byte class: its operators, bit for bit against CUDA; a class with a destructor local).
 #   pass:    bf16_forms.cu (__float2bfloat16, __bfloat162float, __float22bfloat162_rn, __bfloat1622float2, __low2/high2bfloat16
 #            against CUDA host results, bit for bit, NaN canonical as the host).
+#   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
@@ -73,6 +74,7 @@ pass bf16_forms.cu "bf16 forms: no error, 0 mismatches"
 pass bf16_class.cu "bf16 class: no error, 0 mismatches"
 pass asm_ptx_widths.cu "ptx widths: no error, 0 mismatches"
 pass math_fns.cu "math_fns: no error, 9175155 checks, 0 mismatches"
+NFCXX_CUDA_FAST_MATH=1 pass tanh_fast.cu "tanh fast: no error, 0 mismatches"
 pass math2.cu "math2: no error, 0 mismatches"
 pass min_mixed_enum_class.cu "min mixed: no error, 0 mismatches"
 pass atomics.cu "atomics: no error, 0 mismatches"
