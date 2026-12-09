@@ -150,7 +150,7 @@ static void sess_read(void) {
 
 static int sess_open(PStr *id) {
   PStr *path = sess_file(id);
-  int fd = open(path->s, O_CREAT | O_RDWR, 0600);
+  int fd = open(phprt_fs(path->s), O_CREAT | O_RDWR, 0600);
   if (fd < 0) {
     warnf("session_start(): open(%s, O_RDWR) failed: %s (%d)", path->s, strerror(errno), errno);
     return 0;
@@ -402,7 +402,7 @@ static int session_builtin(int id, PV *r, PV *args, int nargs) {
         set_bool(r, 0);
         return 1;
       }
-      unlink(sess_path_used->s);
+      unlink(phprt_fs(sess_path_used->s));
       sess_close();
       sess_vars = 0;
       sess_id = NULL;
@@ -421,7 +421,7 @@ static int session_builtin(int id, PV *r, PV *args, int nargs) {
       }
       /* the old session: deleted, or written with the data as it is; the data goes on under the new id */
       if (given && phprt_truthy(a0)) {
-        unlink(sess_path_used->s);
+        unlink(phprt_fs(sess_path_used->s));
         sess_close();
       } else {
         sess_write();

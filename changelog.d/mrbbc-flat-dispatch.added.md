@@ -1,0 +1,1 @@
+- `mrbbc_lower --flat-dispatch` emits the id dispatchers (`mrbbc_user_call`, `mrbbc_user_call_kw`, `mrbbc_user_yield`) as one chain of tests, which a C compiler turns into a jump table, instead of a halving tree. The Wio world's dispatchers go from 98 KB to 26 KB.

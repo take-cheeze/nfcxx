@@ -202,6 +202,16 @@ if us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %24 bool (load bool
    && [ "$(us_fn flag_escapes "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
    && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 3 ]; then
   echo "unswitch: ok"; else echo "unswitch: FAIL"; fail=1; fi
+# label_loop's goto and label stay in the loop: the else copy's are renamed (sw.end.ius0), and the #pragma unroll marker
+# before its for-block is in both arms, each before a for-block of its own. goto_out jumps out of its loop: one loop.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --unswitch unswitch_label.ir > "$out/unswitch_label.ir" || fail=1
+ul=$(us_fn label_loop "$out/unswitch_label.ir")
+if [ "$(echo "$ul" | grep -o '(loop' | wc -l)" = 2 ] && echo "$ul" | grep -q '(goto "sw.end.ius0")' \
+   && echo "$ul" | grep -q '(label "sw.end.ius0")' && [ "$(echo "$ul" | grep -o '(label "sw.end")' | wc -l)" = 1 ] \
+   && echo "$ul" | grep -q '(then (eval (call void &"__nfcxx_unroll")) (block (store int $"i" (const int 0)) (loop' \
+   && echo "$ul" | grep -q '(else (eval (call void &"__nfcxx_unroll")) (block (store int $"i" (const int 0)) (loop' \
+   && [ "$(us_fn goto_out "$out/unswitch_label.ir" | grep -o '(loop' | wc -l)" = 1 ]; then
+  echo "unswitch labels: ok"; else echo "unswitch labels: FAIL"; fail=1; fi
 # scripts/pathb-ir-opt-par.rb --jobs=N (default 4): the functions are shared out among forked workers, and the result is
 # pathb-ir-opt.rb's serial pass, byte for byte.
 for f in helper.ir unroll.ir kernel_roots.ir; do

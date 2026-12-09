@@ -3664,6 +3664,7 @@ std::string blank_comments(const std::string &s);
 std::string dynamic_shared_rewrite(const std::string &s);
 bool g_device_mode = false;  // Ruby $device
 bool g_hip_mode = false;     // --hip: included headers keep their text (no launch-bounds or dynamic-shared rewrite)
+bool g_launch_bounds_used = false;  // a kernel body of the device unit got a __nfcxx_launch_bounds call
 
 // Ruby CondUnsupported (line 2179): a conditional the evaluator does not handle.
 struct CondUnsupported {
@@ -5598,6 +5599,11 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     if (at != std::string::npos)
       pre.replace(at, arch_line.size(), "#define __CUDA_ARCH__ " + std::to_string(device_cuda_arch()) + "\n");
     out += pre;
+    // the kernels' __launch_bounds__ (strip_launch_bounds): the arguments, and the call the emitter reads
+    if (g_launch_bounds_used)
+      out += "extern \"C\" void __nfcxx_launch_bounds(unsigned int, unsigned int);\n"
+             "constexpr unsigned int __nfcxx_lb_threads(unsigned int n, unsigned int = 0, unsigned int = 0) { return n; }\n"
+             "constexpr unsigned int __nfcxx_lb_blocks(unsigned int, unsigned int m = 0, unsigned int = 0) { return m; }\n";
   }
   out += device_decls();
   out += "\n";
@@ -5718,13 +5724,64 @@ std::string rewrite_is_same_v(const std::string &s) {
   return out;
 }
 
+// The start of the logical line holding s[i] (a line continued with a backslash belongs to the line before).
+static long logical_line_start(const std::string &s, long i) {
+  long b = i;
+  while (b > 0 && ch(s, b - 1) != '\n') b -= 1;
+  while (b >= 2 && ch(s, b - 2) == '\\') {
+    b -= 1;
+    while (b > 0 && ch(s, b - 1) != '\n') b -= 1;
+  }
+  return b;
+}
+
+// The `{` that opens the body of the function whose declaration continues at s[from], or -1 when a `;` at bracket
+// depth 0 ends a declaration first (a forward declaration has no body).
+static long function_body_open(const std::string &s, long from) {
+  long n = (long)s.size();
+  long depth = 0;
+  for (long i = from; i < n;) {
+    long e = skip_literal(s, i);
+    if (e >= 0) {
+      i = e;
+      continue;
+    }
+    int c = ch(s, i);
+    if (c == '(' || c == '[') {
+      depth += 1;
+    } else if (c == ')' || c == ']') {
+      depth -= 1;
+    } else if (depth == 0 && c == '{') {
+      return i;
+    } else if (depth == 0 && (c == ';' || c == '}')) {
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 // Ruby strip_launch_bounds (line 2860): __launch_bounds__(...) is removed with its argument list (newlines kept).
+// In the device unit (not --hip), the bounds go to the body of the kernel they qualify instead: its first statement
+// becomes `{ enum : unsigned int { __nfcxx_lb_n = __nfcxx_lb_threads(ARGS), __nfcxx_lb_m = __nfcxx_lb_blocks(ARGS) };
+// __nfcxx_launch_bounds(__nfcxx_lb_n, __nfcxx_lb_m); }`. The enumerators make the front end fold ARGS (a constexpr
+// call, a template parameter) in each instance, so the IR has the call with two constants; pathb-ptx-emit writes them
+// as the entry's .maxntid and .minnctapersm, as nvcc does. Without .maxntid, ptxas assumes blocks of up to 1024 threads
+// and caps a kernel at 64 registers (llama.cpp's flash_attn_ext_vec: its loads then come one at a time).
 std::string strip_launch_bounds(const std::string &s) {
   std::string out;
   long i = 0;
   long n = (long)s.size();
   const std::string lb = "__launch_bounds__";
+  long insert_at = -1;  // the body `{` that gets the bounds (device unit)
+  std::string insert;
   while (i < n) {
+    if (i == insert_at) {
+      out += "{" + insert;
+      insert_at = -1;
+      i += 1;
+      continue;
+    }
     long e = skip_literal(s, i);
     if (e >= 0) {
       out += sl(s, i, e);
@@ -5742,6 +5799,20 @@ std::string strip_launch_bounds(const std::string &s) {
         for (long q = i; q <= close; q++)
           if (ch(s, q) == '\n') nls += 1;
         out += std::string((size_t)nls, '\n');
+        long ls = logical_line_start(s, i);
+        while (ls < i && white_c(ch(s, ls))) ls += 1;
+        if (g_device_mode && !g_hip_mode && insert_at < 0 && ch(s, ls) != '#') {
+          long body = function_body_open(s, close + 1);
+          if (body >= 0) {
+            std::string args;
+            for (long q = j + 1; q < close; q++) args.push_back(white_c(ch(s, q)) ? ' ' : s[(size_t)q]);
+            insert_at = body;
+            insert = " { enum : unsigned int { __nfcxx_lb_n = __nfcxx_lb_threads(" + args +
+                     "), __nfcxx_lb_m = __nfcxx_lb_blocks(" + args +
+                     ") }; __nfcxx_launch_bounds(__nfcxx_lb_n, __nfcxx_lb_m); }";
+            g_launch_bounds_used = true;
+          }
+        }
         i = close + 1;
         continue;
       }
