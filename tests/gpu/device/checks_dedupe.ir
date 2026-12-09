@@ -1,0 +1,18 @@
+(ir-module "checks_dedupe.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "_Z3sumPKiPi"
+  (ret void)
+  (params (param %0 "p" (ptr (const int))) (param %1 "out" (ptr int)))
+  (nonnull %0)
+  (let %2 int (load int %0))
+  (let %3 (ptr (const int)) (index %0 (const int 1) 4))
+  (nonnull %0)
+  (let %4 int (load int %3))
+  (let %5 (ptr (const int)) (index %0 (const int 2) 4))
+  (nonnull %0)
+  (let %6 int (load int %5))
+  (let %7 int (wadd int %2 %4))
+  (let %8 int (wadd int %7 %6))
+  (nonnull %1)
+  (store int %1 %8)
+  (return))
