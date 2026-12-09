@@ -562,6 +562,19 @@ void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
+/* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
+ * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
+ * name's address takes a literal-pool word. */
+void mrbbc_symtab_init(const char *const *names);
+void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_getiv_i(MV *dst, const MV *self, int name);
+void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+void mrbbc_getconst_i(MV *dst, int name);
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
+void mrbbc_setconst_i(const MV *target, int name, const MV *val);
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_getglobal_i(MV *dst, int name);
 /* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
 void mrbbc_intern(MV *dst, const MV *string);
 

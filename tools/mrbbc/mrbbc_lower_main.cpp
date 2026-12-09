@@ -39,6 +39,8 @@ int main(int argc, char **argv) {
       options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--no-ic") {
       options.no_ic = true;
+    } else if (arg == "--sym-ids") {
+      options.sym_ids = true;
     } else if (arg == "--shared-dispatch") {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
@@ -79,7 +81,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--export-i64=NAME ...] [--native-method=NAME ...] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n", argv[0], argv[0]);
     return 2;
   }

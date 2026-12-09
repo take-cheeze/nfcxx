@@ -43,6 +43,9 @@ struct LowerOptions {
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
+  // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
+  // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
+  bool sym_ids = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

@@ -19,6 +19,8 @@
 #   tests/mrbbc/lower/run.sh
 # MRBBC_LOWER_ONLY=PATTERN runs only the programs whose name (without .rb) matches the shell pattern.
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
+# MRBBC_LOWER_FLAGS goes to the lowering of each value and runtime-error program (for example "--no-ic --sym-ids", the
+# Wio firmware's forms).
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address; -DMRBBC_SEPARATE_GEMS=1 compiles the gem parts apart).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
@@ -162,6 +164,7 @@ case $TARGET in
 esac
 case $BACKEND in qbe | c) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe or c, not $BACKEND" >&2; exit 2 ;; esac
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
+LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -214,7 +217,8 @@ $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c 
 build() {
   local rb=$1 base=$2
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $LOWER_FLAGS "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
   if [ "$BACKEND" = c ]; then
     "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
@@ -427,6 +431,23 @@ dispatch_ir() {
 small=$(dispatch_ir 60) big=$(dispatch_ir 120)
 if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / small)) -gt 25 ]; then
   echo "FAIL dispatch size: the IR of 60 methods is [$small] bytes, of 120 [$big] bytes (more than 2.5 times)"
+  fail=1
+fi
+
+# --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
+# mrb_irep_0 hands the table over first. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
+if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
+  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
+    ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
+    grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
+    [ "$(sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1)" != '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab"))' ]; then
+    echo "FAIL sym ids: the IR of --sym-ids is not in its form"
+    fail=1
+  fi
+else
+  echo "FAIL sym ids: the lowering of --sym-ids failed"
   fail=1
 fi
 

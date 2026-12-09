@@ -674,6 +674,20 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
 
 void mrbbc_sym(MV *dst, const char *name) { *dst = sym_value(intern(name)); }
 
+static const char *const *symtab;
+void mrbbc_symtab_init(const char *const *names) { symtab = names; }
+void mrbbc_sym_i(MV *dst, int name) { mrbbc_sym(dst, symtab[name]); }
+void mrbbc_getiv_i(MV *dst, const MV *self, int name) { mrbbc_getiv(dst, self, symtab[name]); }
+void mrbbc_setiv_i(const MV *self, int name, const MV *v) { mrbbc_setiv(self, symtab[name], v); }
+void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, symtab[name]); }
+void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, symtab[name], val); }
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def_in_mode(cls, symtab[name], id, min, max, flags, mode);
+}
+void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, symtab[name]); }
+
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
  * arena's. */
 static MClass *object_cls(void) {
