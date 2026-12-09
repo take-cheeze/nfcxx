@@ -15,5 +15,7 @@ are onnxsim's `tools/onnx-remote`. These scripts used to live in onnxsim's `scri
   - `compile_nfcxx.rb`: the same command with nfcxx's own code generator (`docs/notes/uop-onnx-dsp.md`), for models
     onnxsim has simplified. So far it covers int4 `MatMulNBits` only.
   - `check_outputs.py`: compares a runner's dumped outputs with onnxruntime.
+  - `board_low_latency.sh`: run as root on the Radxa Dragon Q8B after the worker starts. It keeps one CPU out of deep idle
+    for the worker and the cDSP's reply interrupt, which cuts about 2 ms from each FastRPC call (`plamo3/README.md`).
 
 The scripts need numpy and onnx (onnxruntime for the checks). Each one puts `common/` on `sys.path` itself.
