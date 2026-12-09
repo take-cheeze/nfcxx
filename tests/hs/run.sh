@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../.."
 root=$PWD; nfcc=$root/nfcc
 export NFCXX_BACKEND=${NFCXX_BACKEND:-pathb}
-[ -x "$root/build/microhs-src/bin/mhs" ] || { echo "FAIL: MicroHs is missing; run scripts/setup-microhs.sh" >&2; exit 1; }
+[ -x "$root/build/microhs/home/.mcabal/bin/mhs" ] || { echo "FAIL: MicroHs is missing; run scripts/setup-microhs.sh" >&2; exit 1; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
@@ -129,6 +129,68 @@ fi
 mkdir -p "$tmp/8"
 printf 'Bird-track literate source.\n\n> module Main where\n> main :: IO ()\n> main = print (sum [1 .. 10 :: Int])\n' > "$tmp/8/Lit.lhs"
 build "lhs" "$tmp/8/Lit.lhs" -o "$tmp/8/lit" && expect "a literate .lhs Main module" "$tmp/8/lit" "55"
+
+# 9. Installed packages: containers, mtl (with transformers), and text (part of MicroHs's base install)
+mkdir -p "$tmp/9"
+cat > "$tmp/9/Pkgs.hs" <<'EOF'
+module Main where
+import qualified Data.Map.Strict as M
+import qualified Data.Set as S
+import qualified Data.Text as T
+import Control.Monad.State
+main :: IO ()
+main = do
+  let m = M.fromListWith (+) [(w, 1 :: Int) | w <- words "a b a c b a"]
+  print (M.toList m, S.toList (S.fromList "mississippi"))
+  print (evalState (mapM (\x -> modify (+ x) >> get) [1 .. 5 :: Int]) 0)
+  putStrLn (T.unpack (T.toUpper (T.intercalate (T.pack ", ") (map T.pack ["x", "y"]))))
+EOF
+build "packages" "$tmp/9/Pkgs.hs" -o "$tmp/9/pkgs" && expect "packages: containers, mtl, text" "$tmp/9/pkgs" \
+'([("a",3),("b",2),("c",1)],"imps")
+[1,3,6,10,15]
+X, Y'
+
+# 10. nfcxx: a Haskell Main module and C++ in one command, the FFI through a header next to the .hs source
+mkdir -p "$tmp/10"
+cat > "$tmp/10/Main.hs" <<'EOF'
+module Main where
+import Foreign.C.Types
+foreign import ccall "vecsum.h vec_sum" vecSum :: CInt -> CInt
+main :: IO ()
+main = print (vecSum 10)
+EOF
+printf 'int vec_sum(int);\n' > "$tmp/10/vecsum.h"
+cat > "$tmp/10/vs.cpp" <<'EOF'
+#include <numeric>
+#include <vector>
+extern "C" int vec_sum(int n) { std::vector<int> v(n); std::iota(v.begin(), v.end(), 1); return std::accumulate(v.begin(), v.end(), 0); }
+EOF
+nfcc=$root/nfcxx build "nfcxx mixed" "$tmp/10/Main.hs" "$tmp/10/vs.cpp" -o "$tmp/10/mix" &&
+  expect "nfcxx: a .hs Main module and a .cpp in one command (FFI through a header)" "$tmp/10/mix" "55"
+cd "$tmp/10"
+if nfcc=$root/nfcxx build "nfcxx -c" -c Main.hs && nfcc=$root/nfcxx build "nfcxx -c" -c vs.cpp &&
+   nfcc=$root/nfcxx build "nfcxx -c" Main.o vs.o --hs-runtime -o mix-sep; then
+  expect "nfcxx: -c of .hs and .cpp, then a link with --hs-runtime" "$tmp/10/mix-sep" "55"
+fi
+cd "$root"
+
+# 11. A package with its own C sources (cpu: System.Cpuid calls cbits/cpuid.c), which mhs's C command names and the driver takes
+mkdir -p "$tmp/11"
+cat > "$tmp/11/Cpu.hs" <<'EOF'
+module Main where
+import System.Cpuid (cpuid)
+main :: IO ()
+main = do
+  (a, _, _, _) <- cpuid 0
+  putStrLn (if a > 0 then "cpuid ok" else "cpuid zero")
+EOF
+build "package C sources" "$tmp/11/Cpu.hs" -o "$tmp/11/cpu" && expect "a package's C sources (cpu's cbits)" "$tmp/11/cpu" "cpuid ok"
+if out=$("$nfcc" -c "$tmp/11/Cpu.hs" -o "$tmp/11/cpu.o" 2>&1); then
+  bad "-c with package C sources" "accepted"
+else
+  grep -q 'have C sources' <<<"$out" && ok "-c of a program whose packages have C sources is refused" \
+    || bad "-c with package C sources" "$(head -3 <<<"$out" | tr '\n' ' ')"
+fi
 
 echo "hs ($NFCXX_BACKEND): $pass passed, $fail failed"
 [ $fail = 0 ]
