@@ -160,6 +160,7 @@ class MultiRow:
         nmax = max(n for n, _ in SHAPES.values())
         self.X = self.rt.buf(0, (kmax // KC + 1) * KC * self.nt * 2, np.uint16)
         self.Y = self.rt.buf(2, nmax * self.nt * 4, np.float32)
+        self.xs = self.X.a[KC * self.nt:]  # where callers stage x for commit()
 
     def weight(self, q):
         b = self.rt.buf(1, q.size // 2)
@@ -168,14 +169,18 @@ class MultiRow:
         return b
 
     def stage(self, name, xb):
-        """x for every launch of this shape until the next stage() (written in place: no temporaries)"""
+        """x for every launch of this shape until the next stage(): xb [NT, k] bf16 bits"""
+        k = SHAPES[name][1]
+        NK, nt = k // KC, self.nt
+        np.copyto(self.xs[:NK * KC * nt].reshape(NK, KC // 2, nt, 2), xb.reshape(nt, NK, KC // 2, 2).transpose(1, 2, 0, 3))
+        self.commit(name)
+
+    def commit(self, name):
+        """x already staged in self.xs ([k/512][256][NT][2] bf16 pairs) for this shape's launches"""
         n, k = SHAPES[name]
-        nt, NK = self.nt, k // KC
-        size = (NK + 1) * KC * nt
+        NK = k // KC
         self.X.a[:4].view(np.int32)[:] = (n // (NCORE * ROWS), NK)
-        np.copyto(self.X.a[KC * nt:size].reshape(NK, KC // 2, nt, 2),
-                  xb.reshape(nt, NK, KC // 2, 2).transpose(1, 2, 0, 3))
-        self.X.bo.sync(self.pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE, size * 2, 0)
+        self.X.bo.sync(self.pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE, (NK + 1) * KC * self.nt * 2, 0)
 
     def run(self, name, W):
         """raw dot products as [n/16 groups, NT tokens, 16 rows] (a view of the output BO)"""
@@ -183,15 +188,6 @@ class MultiRow:
         self.rt.run(name, self.X, W, self.Y)
         self.Y.bo.sync(self.pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE, n * self.nt * 4, 0)
         return self.Y.a[:n * self.nt].reshape(n // ROWS, self.nt, ROWS)
-
-    def finish(self, raw, fold, scale, out=None):
-        """(raw - fold[token]) * scale[row] as [NT, n] float32, transposing on the way"""
-        g = raw.shape[0]
-        out = np.empty((self.nt, g * ROWS), np.float32) if out is None else out
-        o3 = out.reshape(self.nt, g, ROWS)
-        np.subtract(raw.transpose(1, 0, 2), fold[:, None, None], out=o3)
-        o3 *= scale.reshape(g, ROWS)
-        return out
 
     def __call__(self, name, W, xb):
         """xb: bf16 bits [NT, k] -> raw dot products [n, NT] (no fold, no scales)."""

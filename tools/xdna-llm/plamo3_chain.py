@@ -12,7 +12,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "hexagon-llm" / "common"))  # plamo3_reference, llm_reference
 import chain_design as C
-from plamo3_xdna import STOP, bf16_round, prompt, reference_logits, tokenizer_call
+from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
 class ChainModel:
@@ -25,8 +25,6 @@ class ChainModel:
         self.rt = Runner(Path(bdir) / "mid" / "final.xclbin")
         for k in C.KINDS:
             self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
-        self.arena = self.rt.buf(0, C.ARENA * 4, np.float32)
-        self.arena.a[:] = 0
         t = time.time()
         Z = [np.load(Path(qdir) / f"{i:02d}.npz") for i in range(r.L)]
         zh = np.load(Path(qdir) / "head.npz")
@@ -57,6 +55,11 @@ class ChainModel:
             hn = PD.SHAPES["head"][0]  # the LM head in PD.HEAD_PARTS launches (for verify passes)
             self.phead = [(self.pre.weight(zh["q"][j:j + hn]), zh["s"].reshape(-1)[j:j + hn].astype(np.float32))
                           for j in range(0, PD.VOCAB, hn)]
+            R = self.pre.nt
+            self.rh = np.zeros((R, C.HID), np.float32)
+            self.rqkv = np.zeros((R, C.QKV), np.float32)
+            self.ratt = np.zeros((R, C.ATTN), np.uint16)
+            self.fold, self.fold2 = np.zeros(R, np.float32), np.zeros(R, np.float32)
         print(f"weights packed in {time.time() - t:.1f} s", flush=True)
         g = lambda name: r.w(name).astype(np.float32)
         p = lambda i, n: g(f"model.layers.layers.{i}.{n}.weight")
@@ -66,8 +69,25 @@ class ChainModel:
             self.gains[i] = (0.2 + p(i, "post_mixer_norm"), 1.0 + p(i, "pre_mlp_norm"),
                              1.0 / 5 ** 1.5 + p(i, "post_mlp_norm"), nxt)
         self.g0 = 1.0 + p(0, "pre_mixer_norm")
+        # an arena per launch kind and layer, its gains and config written once: a step only writes the attention
+        # output and the residual stream
+        self.arenas = []
+        for i in range(-1, r.L):
+            b = self.rt.buf(0, C.ARENA * 4, np.float32)
+            a = b.a
+            a[:] = 0
+            if i < 0:
+                a[C.A_CFG:C.A_CFG + 3].view(np.int32)[:] = (0, 1, 8)
+                a[C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
+            else:
+                a[C.A_CFG:C.A_CFG + 3].view(np.int32)[:] = (1, 0, 210 if i == r.L - 1 else 8)
+                for off, gain in zip((C.A_GPM, C.A_GPRE, C.A_GPOST, C.A_GNEXT), self.gains[i]):
+                    a[off:off + C.HID] = gain
+            b.to_dev()
+            self.arenas.append(b)
         self.qn1 = [1.0 + p(i, "mixer.q_norm") for i in range(r.L)]
         self.kn1 = [1.0 + p(i, "mixer.k_norm") for i in range(r.L)]
+        self.ops = _hostops()
         self.scale = np.float32(1.0 / math.sqrt(r.hd))
         self.embed = r.src.f32("model.embed_tokens.weight")
         r._cache.clear()
@@ -77,145 +97,80 @@ class ChainModel:
         self.t_npu = 0.0
         self.launches = 0
 
-    def _sync(self, off, n, to_dev):
+    def _sync(self, buf, off, n, to_dev):
         d = self.pyxrt.xclBOSyncDirection
-        self.arena.bo.sync(d.XCL_BO_SYNC_BO_TO_DEVICE if to_dev else d.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, off * 4)
+        buf.bo.sync(d.XCL_BO_SYNC_BO_TO_DEVICE if to_dev else d.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, off * 4)
 
-    def _launch(self, kind, wts, g_last):
-        a = self.arena.a
-        a[C.A_CFG:C.A_CFG + 3].view(np.int32)[:] = (1, 0, g_last) if kind != "first" else (0, 1, g_last)
-        self._sync(0, C.A_H2, True)
+    def _launch(self, kind, arena, wts, g_last):
         t = time.perf_counter()
-        self.rt.run(kind, self.arena, wts)
+        self.rt.run(kind, arena, wts)
         self.t_npu += time.perf_counter() - t
         self.launches += 1
-        self._sync(C.A_H2, C.HID + g_last * C.NCORE * C.ROWS, False)
-        return a[C.A_LAST:C.A_LAST + g_last * C.NCORE * C.ROWS]
+        self._sync(arena, C.A_H2, C.HID + g_last * C.NCORE * C.ROWS, False)
+        return arena.a[C.A_LAST:C.A_LAST + g_last * C.NCORE * C.ROWS]
 
-    def _rope_tables(self, pos):
-        """cos and signed sin for this position: x*cos + roll(x, 64)*sin_s == the reference's rotate_half form."""
+    def _rope_cs(self, pos):
+        """[local, full]: cos then the signed sin, so that x*cos + roll(x, 64)*sin == the reference's rotate_half"""
         r = self.R
         out = []
         for full in (False, True):
-            inv = r.inv_full if full else r.inv_local
+            f = pos * (r.inv_full if full else r.inv_local)
             conc = r.conc if full else 1.0
-            f = pos * inv
-            c = np.concatenate([np.cos(f), np.cos(f)]) * conc
-            sn = np.sin(f) * conc
-            out.append((c.astype(np.float32), np.concatenate([-sn, sn]).astype(np.float32)))
+            c, sn = np.cos(f) * conc, np.sin(f) * conc
+            out.append(np.concatenate([c, c, -sn, sn]).astype(np.float32))
         return out
 
-    def _attention(self, i, qkv, tabs, pos=None):
+    def _attn(self, i, qkv, pos, cs, out):
+        """layer i's attention of one position (hostops.c): qkv (address) -> k/v into the cache, bf16 into out"""
         r = self.R
-        pos = self.pos if pos is None else pos
-        hd, half = r.hd, r.hd // 2
-        nq, nk = r.nh * hd, r.nkv * hd
         full = (i + 1) % r.pattern == 0
-        cos, sin = tabs[1 if full else 0]
-
-        def norm_rope(x, gain):
-            x = x * (1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)) * gain
-            return x * cos + np.concatenate([x[:, half:], x[:, :half]], axis=1) * sin
-
-        q = norm_rope(qkv[:nq].reshape(r.nh, hd), self.qn1[i])
-        self.k[i, :, pos] = norm_rope(qkv[nq:nq + nk].reshape(r.nkv, hd), self.kn1[i])
-        self.v[i, :, pos] = qkv[nq + nk:].reshape(r.nkv, hd)
         lo = 0 if full or r.window is None else max(0, pos - r.window + 1)
-        K = self.k[i, :, lo:pos + 1]
-        V = self.v[i, :, lo:pos + 1]
-        s = np.matmul(q.reshape(r.nkv, r.nh // r.nkv, hd), K.transpose(0, 2, 1)) * self.scale
-        s = np.exp(s - s.max(-1, keepdims=True))
-        s /= s.sum(-1, keepdims=True)
-        return np.matmul(s, V).reshape(-1)
+        rc = self.ops.attn_step(qkv, r.nh, r.nkv, r.hd, pos, lo, cs[1 if full else 0].ctypes.data,
+                                self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, self.k[i].ctypes.data,
+                                self.v[i].ctypes.data, self.k.shape[2], float(self.scale), out)
+        assert rc == 0, "hostops.c: unsupported attention shape"
 
-    def _attention_rows(self, i, qkv, pos0, n, tabs):
-        """attention of n consecutive rows (positions pos0..) of one layer: their k/v go into the cache first, then
-        one masked matmul over the cache."""
-        r = self.R
-        hd, half = r.hd, r.hd // 2
-        nq, nk = r.nh * hd, r.nkv * hd
-        full = (i + 1) % r.pattern == 0
-        cos = np.stack([tabs[j][1 if full else 0][0] for j in range(n)])[:, None]  # [n, 1, hd]
-        sin = np.stack([tabs[j][1 if full else 0][1] for j in range(n)])[:, None]
-
-        def norm_rope(x, gain):  # x [n, heads, hd]
-            x = x * (1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)) * gain
-            return x * cos + np.concatenate([x[..., half:], x[..., :half]], axis=-1) * sin
-
-        q = norm_rope(qkv[:n, :nq].reshape(n, r.nh, hd), self.qn1[i])
-        k = norm_rope(qkv[:n, nq:nq + nk].reshape(n, r.nkv, hd), self.kn1[i])
-        self.k[i, :, pos0:pos0 + n] = k.transpose(1, 0, 2)
-        self.v[i, :, pos0:pos0 + n] = qkv[:n, nq + nk:].reshape(n, r.nkv, hd).transpose(1, 0, 2)
-        end = pos0 + n
-        lo = 0 if full or r.window is None else max(0, pos0 - r.window + 1)
-        K = self.k[i, :, lo:end]
-        V = self.v[i, :, lo:end]
-        g = r.nh // r.nkv
-        qq = q.reshape(n, r.nkv, g, hd).transpose(1, 0, 2, 3).reshape(r.nkv, n * g, hd)
-        s = np.matmul(qq, K.transpose(0, 2, 1)) * self.scale  # [nkv, n*g, T]
-        kp = np.arange(lo, end)[None, :]
-        qp = np.repeat(np.arange(pos0, end), g)[:, None]
-        seen = kp <= qp
-        if not full and r.window is not None:
-            seen &= kp > qp - r.window
-        s = np.where(seen[None], s, -np.inf)
-        s = np.exp(s - s.max(-1, keepdims=True))
-        s /= s.sum(-1, keepdims=True)
-        o = np.matmul(s, V).reshape(r.nkv, n, g, hd).transpose(1, 0, 2, 3)
-        return o.reshape(n, nq)
-
-    def _pmv(self, name, w, x):
-        """multi-row GEMM: x [R, K] float32 -> [R, n] (bf16 inputs, int4 weights, row scales)."""
-        W, s = w
-        xb, xr = bf16_round(x)
+    def _rows_run(self, name, W):
+        """the staged input through one multi-row launch: raw [m/16, R, 16] (a view of the output BO)"""
         t = time.perf_counter()
-        self.pre.stage(name, xb)
+        self.pre.commit(name)
         raw = self.pre.run(name, W)
         self.t_npu += time.perf_counter() - t
         self.launches += 1
-        return self.pre.finish(raw, 136.0 * xr.sum(1, dtype=np.float64).astype(np.float32), s)
-
-    def _head_rows(self, x):
-        """the LM head for R rows of the final-normed stream: x [R, HID] -> logits [R, vocab]"""
-        xb, xr = bf16_round(x)
-        fold = 136.0 * xr.sum(1, dtype=np.float64).astype(np.float32)
-        t = time.perf_counter()
-        self.pre.stage("head", xb)
-        out = np.empty((self.pre.nt, len(self.phead), self.phead[0][1].size), np.float32)
-        for j, (W, s) in enumerate(self.phead):
-            self.pre.finish(self.pre.run("head", W), fold, s, out=out[:, j])
-        self.t_npu += time.perf_counter() - t
-        self.launches += len(self.phead)
-        return out.reshape(self.pre.nt, -1)
+        return raw
 
     def rows(self, toks, logits=False):
         """up to R tokens at positions pos.. through all layers in one multi-row pass; KV caches and the position
         advance by len(toks).  With logits, returns the next-token logits of every row [len(toks), vocab]."""
-        r, R = self.R, self.pre.nt
+        r, R, o = self.R, self.pre.nt, self.ops
         n = len(toks)
-        assert 0 < n <= R
-
-        def rms(x, g):
-            return x * (1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)) * g
-
-        h = np.zeros((R, C.HID), np.float32)
+        assert 0 < n <= R <= 16
+        P = lambda x: x.ctypes.data
+        X, fold, fold2, h, qkv, att = P(self.pre.xs), P(self.fold), P(self.fold2), self.rh, self.rqkv, self.ratt
+        h[:] = 0
         h[:n] = self.embed[toks]
-        tabs = [self._rope_tables(self.pos + j) for j in range(n)]
+        cs = [self._rope_cs(self.pos + j) for j in range(n)]
         for i in range(r.L):
             w = self.pw[i]
             gpm, gpre, gpost, _ = self.gains[i]
             gin = self.g0 if i == 0 else self.gains[i - 1][3]
-            qkv = self._pmv("qkv", w["qkv"], rms(h, gin))
-            att = np.zeros((R, C.ATTN), np.float32)
-            att[:n] = self._attention_rows(i, qkv, self.pos, n, tabs)
-            h = h + rms(self._pmv("o", w["o"], att), gpm)
-            gu = self._pmv("gu", w["gu"], rms(h, gpre))
-            g = gu[:, :C.INTER]
-            act = g / (1 + np.exp(-g)) * gu[:, C.INTER:]
-            h = h + rms(self._pmv("d", w["d"], act), gpost)
+            o.stage_rows(P(h), n, R, C.HID, P(gin), X, fold)
+            o.finish_rows(P(self._rows_run("qkv", w["qkv"][0])), C.QKV, R, fold, P(w["qkv"][1]), P(qkv), C.QKV)
+            for j in range(n):
+                self._attn(i, P(qkv) + j * C.QKV * 4, self.pos + j, cs[j], P(att) + j * C.ATTN * 2)
+            o.stage_bf16(P(att), n, R, C.ATTN, X, fold)
+            o.finish_res(P(self._rows_run("o", w["o"][0])), C.HID, R, n, fold, P(w["o"][1]), P(gpm), P(h))
+            o.stage_rows(P(h), n, R, C.HID, P(gpre), X, fold)
+            o.finish_swiglu(P(self._rows_run("gu", w["gu"][0])), 2 * C.INTER, R, n, fold, P(w["gu"][1]), X, fold2)
+            o.finish_res(P(self._rows_run("d", w["d"][0])), C.HID, R, n, fold2, P(w["d"][1]), P(gpost), P(h))
         self.pos += n
         if logits:
-            return self._head_rows(rms(h, self.gains[r.L - 1][3]))[:n]
+            o.stage_rows(P(h), n, R, C.HID, P(self.gains[r.L - 1][3]), X, fold)
+            hn = self.phead[0][1].size
+            out = np.empty((R, hn * len(self.phead)), np.float32)
+            for j, (W, sc) in enumerate(self.phead):
+                o.finish_rows(P(self._rows_run("head", W)), hn, R, fold, P(sc), P(out) + j * hn * 4, out.shape[1])
+            return out[:n]
 
     def prefill(self, toks):
         """Prompt tokens through multi-row passes (no logits): KV caches and positions advance."""
@@ -223,24 +178,45 @@ class ChainModel:
             self.rows(toks[a:a + self.pre.nt])
 
     def step(self, tok):
-        a = self.arena.a
-        a[C.A_H:C.A_H + C.HID] = self.embed[tok]
-        a[C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
-        qkv = self._launch("first", self.wts["first"], 8).copy()
-        tabs = self._rope_tables(self.pos)
-        for i in range(self.R.L):
-            att = self._attention(i, qkv, tabs)
-            a[C.A_ATT:C.A_ATT + C.ATTN // 2].view(np.uint16)[:] = bf16_round(att)[0]
-            a[C.A_H:C.A_H + C.HID] = a[C.A_H2:C.A_H2 + C.HID]
-            gpm, gpre, gpost, gnext = self.gains[i]
-            a[C.A_GPM:C.A_GPM + C.HID] = gpm
-            a[C.A_GPRE:C.A_GPRE + C.HID] = gpre
-            a[C.A_GPOST:C.A_GPOST + C.HID] = gpost
-            a[C.A_GNEXT:C.A_GNEXT + C.HID] = gnext
-            last = i == self.R.L - 1
-            qkv = self._launch("last" if last else "mid", self.wts[i], 210 if last else 8).copy()
+        r = self.R
+        prev = self.arenas[0]
+        prev.a[C.A_H:C.A_H + C.HID] = self.embed[tok]
+        self._sync(prev, C.A_H, C.HID, True)
+        self._launch("first", prev, self.wts["first"], 8)
+        cs = self._rope_cs(self.pos)
+        for i in range(r.L):
+            ar = self.arenas[i + 1]
+            a = ar.a
+            self._attn(i, prev.a[C.A_LAST:].ctypes.data, self.pos, cs, a[C.A_ATT:].ctypes.data)
+            a[C.A_H:C.A_H + C.HID] = prev.a[C.A_H2:C.A_H2 + C.HID]
+            self._sync(ar, C.A_ATT, C.ATTN // 2, True)
+            self._sync(ar, C.A_H, C.HID, True)
+            last = i == r.L - 1
+            qkv = self._launch("last" if last else "mid", ar, self.wts[i], 210 if last else 8)
+            prev = ar
         self.pos += 1
-        return qkv
+        return qkv.copy()
+
+
+def _hostops():
+    """hostops.c, built on first use (gcc) next to the source"""
+    import ctypes, subprocess
+    src, so = HERE / "hostops.c", HERE / "hostops.so"
+    if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
+        subprocess.run(["gcc", "-O3", "-march=native", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math",
+                        "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
+    lib = ctypes.CDLL(str(so))
+    P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    sig = {"attn_step": ([P, I, I, I, I, I, P, P, P, P, P, I, F, P], I),
+           "stage_rows": ([P, I, I, I, P, P, P], None),
+           "stage_bf16": ([P, I, I, I, P, P], None),
+           "finish_rows": ([P, I, I, P, P, P, I], None),
+           "finish_res": ([P, I, I, I, P, P, P, P], None),
+           "finish_swiglu": ([P, I, I, I, P, P, P, P], None)}
+    for name, (args, res) in sig.items():
+        f = getattr(lib, name)
+        f.argtypes, f.restype = args, res
+    return lib
 
 
 def lookup(ctx, n_draft, nmax=3, nmin=2):
