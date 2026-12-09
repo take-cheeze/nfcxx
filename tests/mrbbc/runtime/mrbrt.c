@@ -7207,6 +7207,13 @@ void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *lim
 }
 
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */
+/* An Integer index as a C long. One outside long's range (an ILP32 target) is past either end of any Array or String, as
+ * LONG_MIN or LONG_MAX. */
+static long index_long(const MV *idx) {
+  const int64_t v = int_of(idx);
+  return v > (int64_t)LONG_MAX ? LONG_MAX : v < (int64_t)LONG_MIN ? LONG_MIN : (long)v;
+}
+
 static int ary_index(const MAry *a, long idx, long *out) {
   long i = idx;
   if (i < 0) i += a->len;
@@ -7276,7 +7283,7 @@ void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += a->len;
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
     return;
@@ -7328,7 +7335,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i;
-    if (ary_index(a, (long)int_of(idx), &i) && i < a->len) r = a->items[i];
+    if (ary_index(a, index_long(idx), &i) && i < a->len) r = a->items[i];
     *dst = r;
     return;
   }
@@ -7360,7 +7367,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     const MStr *s = str_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += s->len;
     if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
     *dst = r;
@@ -7370,7 +7377,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     long n, i;
     if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     n = match_of(recv)->n;
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if (i < 0) i += n;
     *dst = i >= 0 && i < n ? match_group(recv, i) : nil_value();
     return;
@@ -7418,7 +7425,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MV item = *v;
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen) {
     a = ary_of(recv);
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if ((unsigned long)i < (unsigned long)a->len) {
       a->items[i] = item;
       return;
@@ -7454,7 +7461,8 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[]= with a non-integer index is not implemented by mrbbc");
   check_mutable(recv);
   a = ary_of(recv);
-  i = (long)int_of(idx);
+  i = index_long(idx);
+  if (i == LONG_MAX) mrbbc_raise("IndexError", "index too big");
   if (i < 0) {
     char msg[96];
     if (i + a->len < 0) {
