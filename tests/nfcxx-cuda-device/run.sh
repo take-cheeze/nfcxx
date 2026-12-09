@@ -53,7 +53,7 @@ while IFS= read -r line; do
   kernels=${kernels//,/ }; groups=${groups//,/ }
   read -r -a envw <<< "$envs"
   read -r -a argw <<< "$args"
-  allenv=(HOME="$w/home" CUDA_HOME="$w/cuda" "${envw[@]}")
+  allenv=(HOME="$w/home" CUDA_HOME="$w/cuda" NFCXX_NPROC=4 "${envw[@]}")   # NFCXX_NPROC: the goldens' 4 jobs
   nenv=(); for e in "${allenv[@]}"; do nenv+=("--nfcxx-env=$e"); done
   kargs=(); for k in $kernels; do kargs+=("--kernel=$k"); done
   gargs=(); for g in $groups; do gargs+=("--group=$g"); done

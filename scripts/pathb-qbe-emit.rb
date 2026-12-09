@@ -2,6 +2,7 @@
 #
 # Usage: scripts/mrb.rb scripts/pathb-qbe-emit.rb [--safe] [FILE.ir | -]   QBE IL on stdout (reads stdin for '-' or no argument)
 #          --safe: the checks of -fsafe-pointers (docs/notes/safe-pointers.md)
+#          --string-data (before --extern-data-got and the flags after it): string data as `b "..."` items
 #        scripts/mrb.rb scripts/pathb-qbe-emit.rb --append-weak IL.ssa ASM.s [TARGET]
 #                                                              append `.weak` lines for the IR (weak) definitions
 #
@@ -1972,6 +1973,7 @@ end
 # registered object gets one byte of padding, so the address one past its end is never another object's start.
 $safe = false
 $inline_copies = false
+$string_data = false
 SP_LEAVE = "#sp-leave"
 
 # A load or store at a slot or a global needs no check: the address is the object's own, the type its own.
@@ -3385,6 +3387,21 @@ def emit_global(mod, g)
   mod.out << "#{linkage}data $#{qsym(name)} = align #{align} { #{pieces.join(", ")} }"
 end
 
+# --string-data: BYTES as QBE string items, b "...", escaped for the assembler's .ascii (\" \\ and three-digit octal).
+def string_items(bytes)
+  s = "".b
+  bytes.each do |c|
+    if c == 34 || c == 92
+      s << 92 << c
+    elsif c >= 32 && c < 127
+      s << c
+    else
+      s << 92 << (48 + (c >> 6)) << (48 + ((c >> 3) & 7)) << (48 + (c & 7))
+    end
+  end
+  bytes.empty? ? [] : ["b \"#{s}\""]
+end
+
 def emit_string(mod, d)
   # (data "NAME" TYPE (string "..."))
   name = pstr(d[1])
@@ -3398,7 +3415,7 @@ def emit_string(mod, d)
   raise BadIR, "string data #{name} longer than its array" if raw.length > total
   raw = raw + [0] * (total - raw.length)
   mod.strings[name] = raw
-  parts = raw.map { |c| "b #{c}" }
+  parts = $string_data && raw.all? { |c| c < 256 } ? string_items(raw) : raw.map { |c| "b #{c}" }
   if $safe
     parts << "z 1"
     mod.sp_globals << [qsym(name), raw.length]
@@ -4038,6 +4055,13 @@ def main(argv)
     # Constant 8-to-32-byte copies as word loads and stores (see s_copy). Opt-in: the default output of every
     # other back end stays byte-identical (tests/mruby/oracle keeps the frozen emitter for that comparison).
     $inline_copies = true
+    args = args.drop(1)
+  end
+  if !args.empty? && args[0] == "--string-data"
+    # String data as QBE string items, `b "..."` (the assembler's .ascii), not a `b N` item per byte (a .byte line
+    # each): the same bytes, a fraction of the IL and assembly. Opt-in, as --inline-copies: the PHP front end's
+    # build (scripts/php-build.sh) passes it; the default output stays byte-identical to the oracle's.
+    $string_data = true
     args = args.drop(1)
   end
   if !args.empty? && args[0] == "--extern-data-got"

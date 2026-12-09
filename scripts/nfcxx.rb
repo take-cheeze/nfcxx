@@ -38,6 +38,9 @@
 #   file.php:      PHP 8.3 source (a subset): the PHP front end (tools/phpfe) and Path B build it; [-o out] [--emit-ir]
 #                  [--keep-intermediates]. Built alone, with no other input. scripts/nfcxx-php.rb, docs/notes/php-pathb.md.
 #   composer.json: a Composer project (installed), by the PHP route: [entry.php] [-o out]; the entry defaults to its "bin".
+#   file.ml:       OCaml source: ocamlc 4.14 compiles it to bytecode, the OCaml front end (tools/ocamlbc) lowers all of it to
+#                  Path B; [-o out] [--emit-ir] [--keep-intermediates]. Several .ml are one program, in link order; no other
+#                  input. scripts/nfcxx-ocaml.rb, docs/notes/ocaml-pathb.md.
 #   file.cpp2:     Cpp2 source, experimental: cppfront (build/cppfront, scripts/setup-cppfront.sh) translates it to C++ first.
 #                  docs/notes/cpp2.md.
 #   --trace=FILE: write a Chrome trace-event JSON file (open in ui.perfetto.dev); NFCXX_TRACE=FILE too.
@@ -104,6 +107,7 @@ require_relative "nfcxx-sycl"
 require_relative "nfcxx-syntax-only"
 require_relative "nfcxx-layout-dump"
 require_relative "nfcxx-php"
+require_relative "nfcxx-ocaml"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
@@ -115,6 +119,13 @@ SYCL_SCRIPT = File.join(root, "scripts", "nfcxx-sycl.rb")
 if (php_plan = NfcxxPhp.plan(ARGV))
   $stderr.write("nfcxx: driver: php\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
   exit NfcxxPhp.run(php_plan, ROOT)
+end
+
+# .ml inputs (scripts/nfcxx-ocaml.rb, docs/notes/ocaml-pathb.md): ocamlc, then the OCaml bytecode front end and Path B, by
+# scripts/ocaml-build.sh. No other route takes a .ml file.
+if (ocaml_plan = NfcxxOcaml.plan(ARGV))
+  $stderr.write("nfcxx: driver: ocaml\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
+  exit NfcxxOcaml.run(ocaml_plan, ROOT)
 end
 
 # The class layout dumps (-fdump-record-layouts, -fdump-vtable-layouts, -fdump-lang-class=, /d1reportAllClassLayout, ...; docs/notes/

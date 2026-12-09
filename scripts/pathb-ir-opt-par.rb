@@ -6,15 +6,16 @@
 # their results back in Marshal form, so the output is the serial pass's, byte for byte. pathb-ir-opt.rb itself stays
 # serial: the closed-world builds (bc2cpp, mrbbc) compile it, and they have no fork, pipes or Marshal.
 #   ruby scripts/pathb-ir-opt-par.rb [pathb-ir-opt.rb's options] [FILE.ir | -]
-# --jobs=N sets the workers (default NFCXX_IR_OPT_JOBS, or 4); the pass is serial with --unroll-limit (a count across
+# --jobs=N sets the workers (default NFCXX_IR_OPT_JOBS, or the processors up to 16); the pass is serial with --unroll-limit (a count across
 # functions), for a single function, or when a worker fails. The CUDA driver runs this (scripts/nfcxx-cuda-device.rb).
 
+require "etc"
 $pathb_ir_opt_lib = true
 require_relative "pathb-ir-opt"
 
 def default_jobs
   n = ENV["NFCXX_IR_OPT_JOBS"].to_i
-  n.positive? ? n : 4
+  n.positive? ? n : [Etc.nprocessors, 16].min
 end
 
 def sroa_pass(forms, jobs = 1)

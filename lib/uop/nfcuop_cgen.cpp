@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "nfcuop_arena.hpp"
+#include "nfcuop_opencl.hpp"
 
 namespace nfcuop {
 
@@ -24,6 +25,8 @@ namespace {
 
 // Every intermediate starts at a multiple of this many bytes in the arena (the widest scalar is 8 bytes).
 const int64_t kAlign = 16;
+// OpenCL intermediates start at multiples of 64 bytes: the base address a 2D block read needs.
+const int64_t kAlignOpenCL = 64;
 
 // The name of intermediate `t` in the planner. Zero-padded, so that the planner's tie-break by name orders equal sizes in the
 // order the kernels write them (an unpadded "10" would sort before "2").
@@ -66,8 +69,12 @@ const char* sfx(DType d) {
   return "?";
 }
 
+// Set while an OpenCL program is rendered: OpenCL C's 64-bit integer literals take an L suffix (long), not LL.
+bool g_opencl_literals = false;
+
 std::string lit(const Scalar& s) {
   char buf[96];
+  const char* ll = g_opencl_literals ? "L" : "LL";
   switch (s.dtype) {
     case DType::Bool: return s.i ? "((uint8_t)1)" : "((uint8_t)0)";
     case DType::Int32:
@@ -75,8 +82,8 @@ std::string lit(const Scalar& s) {
       return "((int32_t)" + std::to_string(s.i) + ")";
     case DType::Int8: return "((int8_t)" + std::to_string(s.i) + ")";
     case DType::Int64:
-      if (s.i == INT64_MIN) return "(-9223372036854775807LL - 1)";
-      return "((int64_t)" + std::to_string(s.i) + "LL)";
+      if (s.i == INT64_MIN) return std::string("(-9223372036854775807") + ll + " - 1)";
+      return "((int64_t)" + std::to_string(s.i) + ll + ")";
     case DType::Float32:
     case DType::Float64: {
       const char* t = s.dtype == DType::Float32 ? "float" : "double";
@@ -300,11 +307,200 @@ struct VExpr {
   bool mask = false;
 };
 
+// ---- strided views and matmuls (render_opencl) ----
+//
+// A strided view: element i of a node (a chain of movement ops over `base`) is base[off + sum_k i_k * st[k]], in elements of the
+// base's row-major storage. A dimension of size 1 has stride 0.
+struct View {
+  std::vector<int64_t> st;
+  int64_t off = 0;
+  const UOp* base = nullptr;
+};
+
+// The strides of `ns` for a reshape of a view with sizes `os` and strides `ost`; false when the reshape splits or merges
+// dimensions that are not contiguous in the view (no strided form).
+bool reshape_strides(const Shape& os, const std::vector<int64_t>& ost, const Shape& ns, std::vector<int64_t>* nst) {
+  std::vector<std::pair<int64_t, int64_t>> o;   // the source dimensions above 1: (size, stride)
+  for (size_t k = 0; k < os.size(); k++) if (os[k] != 1) o.push_back({os[k], ost[k]});
+  nst->assign(ns.size(), 0);
+  size_t i = 0, j = 0;
+  while (j < ns.size()) {
+    if (ns[j] == 1) { j++; continue; }
+    if (i >= o.size()) return false;
+    const size_t i0 = i;
+    int64_t po = o[i].first, pn = ns[j];
+    std::vector<size_t> js{j++};
+    while (po != pn) {
+      if (po < pn) {
+        if (++i >= o.size()) return false;
+        po *= o[i].first;
+      } else {
+        while (j < ns.size() && ns[j] == 1) j++;
+        if (j >= ns.size()) return false;
+        pn *= ns[j];
+        js.push_back(j++);
+      }
+    }
+    for (size_t q = i0; q < i; q++)
+      if (o[q].second != o[q + 1].second * o[q + 1].first) return false;   // the merged source dimensions are not contiguous
+    int64_t st = o[i].second;
+    for (auto it = js.rbegin(); it != js.rend(); ++it) {
+      (*nst)[*it] = st;
+      st *= ns[*it];
+    }
+    i++;
+  }
+  return i == o.size();
+}
+
+// The view of x over the node under its movement ops, or over the first node of `stop` (stored nodes) on the way; false for a
+// Const base, or for a Pad, a Flip or a reshape with no strided form on the way, which is then *cut (the node to store so
+// that the rest of the chain is a view of it).
+bool view_of(const UOp* x, View* v, const std::unordered_set<const UOp*>* stop = nullptr, const UOp** cut = nullptr) {
+  if (!is_movement(x->op) || (stop && stop->count(x))) {
+    if (x->op == Op::Const) return false;
+    v->base = x;
+    v->off = 0;
+    v->st.assign(x->shape.size(), 0);
+    int64_t st = 1;
+    for (size_t k = x->shape.size(); k-- > 0;) {
+      v->st[k] = x->shape[k] == 1 ? 0 : st;
+      st *= x->shape[k];
+    }
+    return true;
+  }
+  View s;
+  if (!view_of(x->src[0], &s, stop, cut)) return false;
+  const UOp* src = x->src[0];
+  const size_t r = src->shape.size();
+  v->base = s.base;
+  v->off = s.off;
+  v->st.assign(x->shape.size(), 0);
+  switch (x->op) {
+    case Op::Permute:
+      for (size_t k = 0; k < x->shape.size(); k++) v->st[k] = s.st[static_cast<size_t>(x->arg[k])];
+      break;
+    case Op::Expand:
+      for (size_t k = 0; k < r; k++) v->st[k] = src->shape[k] == 1 ? 0 : s.st[k];
+      break;
+    case Op::Shrink:
+      for (size_t k = 0; k < r; k++) {
+        v->off += x->arg[k] * s.st[k];
+        v->st[k] = x->shape[k] == 1 ? 0 : s.st[k];
+      }
+      break;
+    case Op::Reshape:
+      if (!reshape_strides(src->shape, s.st, x->shape, &v->st)) {
+        if (cut) *cut = x;
+        return false;
+      }
+      break;
+    default:   // Pad, Flip
+      if (cut) *cut = x;
+      return false;
+  }
+  return true;
+}
+
+// A Float32 ReduceSum over one axis (K) of a product of two strided views: a (batched) GEMM. `a` varies along M (not N), `b`
+// along N (not M), both along K; every other axis above 1 is a batch axis.
+struct MatMul {
+  View a, b;
+  size_t m = 0, n = 0, k = 0;
+  std::vector<size_t> batch;
+  int64_t M = 0, N = 0, K = 0, B = 1;
+};
+
+bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>* stop = nullptr, const UOp** cut = nullptr) {
+  if (r->op != Op::ReduceSum || r->dtype != DType::Float32) return false;
+  const UOp* p = r->src[0];
+  if (p->op != Op::Mul || p->dtype != DType::Float32) return false;
+  const Shape& sh = p->shape;
+  int kax = -1;
+  for (int64_t ax : r->arg) {
+    if (sh[static_cast<size_t>(ax)] == 1) continue;
+    if (kax >= 0) return false;   // more than one reduced axis
+    kax = static_cast<int>(ax);
+  }
+  if (kax < 0) return false;
+  View x, y;
+  if (!view_of(p->src[0], &x, stop, cut) || !view_of(p->src[1], &y, stop, cut)) return false;
+  std::vector<size_t> ms, ns, bs;
+  for (size_t k = 0; k < sh.size(); k++) {
+    if (static_cast<int>(k) == kax || sh[k] == 1) continue;
+    const bool xs = x.st[k] != 0, ys = y.st[k] != 0;
+    if (xs && !ys) ms.push_back(k);
+    else if (ys && !xs) ns.push_back(k);
+    else bs.push_back(k);
+  }
+  const size_t K = static_cast<size_t>(kax);
+  if (ms.empty() || ns.empty() || x.st[K] == 0 || y.st[K] == 0) return false;
+  // More than one axis of one operand only (the query heads of a group over one key head): the longest is M (or N), the others
+  // are batch axes, along which the other operand's stride is 0.
+  auto longest = [&](std::vector<size_t>& v) {
+    size_t best = v[0];
+    for (size_t a : v) if (sh[a] > sh[best]) best = a;
+    for (size_t a : v) if (a != best) bs.push_back(a);
+    v = {best};
+  };
+  longest(ms);
+  longest(ns);
+  std::sort(bs.begin(), bs.end());
+  mm->a = x;
+  mm->b = y;
+  mm->m = ms[0];
+  mm->n = ns[0];
+  mm->k = K;
+  mm->batch = bs;
+  mm->M = sh[mm->m];
+  mm->N = sh[mm->n];
+  mm->K = sh[K];
+  mm->B = 1;
+  for (size_t b : bs) mm->B *= sh[b];
+  // A DPAS tile is 8 x 16 x 8; a thinner product is a plain reduction.
+  return mm->M >= 8 && mm->N >= 16 && mm->K >= 8;
+}
+
+// The helper functions of the generated code (C and OpenCL C alike); the Int8 ones only when a node is Int8, so that other
+// programs are unchanged.
+std::string c_helpers(bool int8) {
+  std::ostringstream src;
+  src
+      << "static inline int32_t nfc_max_i32(int32_t a, int32_t b) { return a > b ? a : b; }\n"
+      << "static inline int64_t nfc_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }\n"
+      << "static inline float nfc_max_f32(float a, float b) { return a != a ? b : b != b ? a : a > b ? a : b; }\n"
+      << "static inline double nfc_max_f64(double a, double b) { return a != a ? b : b != b ? a : a > b ? a : b; }\n"
+      << "static inline uint8_t nfc_max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }\n"
+      << "static inline int32_t nfc_idiv_i32(int32_t a, int32_t b) { return b == 0 ? 0 : b == -1 ? (int32_t)((uint32_t)0 - (uint32_t)a) : a / b; }\n"
+      << "static inline int64_t nfc_idiv_i64(int64_t a, int64_t b) { return b == 0 ? 0 : b == -1 ? (int64_t)((uint64_t)0 - (uint64_t)a) : a / b; }\n"
+      << "static inline int32_t nfc_shl_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? 0 : (int32_t)((uint32_t)a << c); }\n"
+      << "static inline int32_t nfc_shr_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }\n"
+      << "static inline int64_t nfc_shl_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? 0 : (int64_t)((uint64_t)a << c); }\n"
+      << "static inline int64_t nfc_shr_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }\n"
+      << "static inline int32_t nfc_mod_i32(int32_t a, int32_t b) { return (b == 0 || b == -1) ? 0 : a % b; }\n"
+      << "static inline int64_t nfc_mod_i64(int64_t a, int64_t b) { return (b == 0 || b == -1) ? 0 : a % b; }\n"
+      << "static inline int32_t nfc_wrap32(int64_t v) { return (int32_t)(uint32_t)(uint64_t)v; }\n"
+      << "static inline int32_t nfc_f2i32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return INT32_MAX; if (v <= -2147483648.0) return INT32_MIN; return (int32_t)v; }\n"
+      << "static inline int64_t nfc_f2i64(double v) { if (v != v) return 0; if (v >= 9223372036854775808.0) return INT64_MAX; if (v <= -9223372036854775808.0) return INT64_MIN; return (int64_t)v; }\n";
+  // Int8 (quantized data): its helpers only in programs that have an Int8 node, so the others are unchanged
+  if (int8) src
+      << "static inline int8_t nfc_max_i8(int8_t a, int8_t b) { return a > b ? a : b; }\n"
+      << "static inline int8_t nfc_idiv_i8(int8_t a, int8_t b) { return b == 0 ? 0 : (int8_t)(uint8_t)(uint32_t)(a / b); }\n"
+      << "static inline int8_t nfc_mod_i8(int8_t a, int8_t b) { return (b == 0 || b == -1) ? 0 : (int8_t)(a % b); }\n"
+      << "static inline int8_t nfc_shl_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? 0 : (int8_t)(uint8_t)((uint32_t)a << c); }\n"
+      << "static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }\n"
+      << "static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }\n"
+      << "static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }\n"
+      ;
+  return src.str();
+}
+
 class Renderer {
  public:
-  explicit Renderer(bool dynamic_allowed, bool profile = false, bool hexagon = false)
-      : dyn_requested_(dynamic_allowed), profile_(profile), hex_(hexagon), ix_(hexagon ? "int32_t" : "int64_t") {}
+  explicit Renderer(bool dynamic_allowed, bool profile = false, bool hexagon = false, bool opencl = false, bool xmx = false)
+      : dyn_requested_(dynamic_allowed), profile_(profile), hex_(hexagon), ix_(hexagon ? "int32_t" : "int64_t"), cl_(opencl), xmx_(xmx) {}
   CProgram run(const std::vector<const UOp*>& roots);
+  OpenCLProgram take_opencl() { return std::move(cl_prog_); }
 
  private:
   std::vector<const UOp*> order_;
@@ -348,6 +544,21 @@ class Renderer {
   VExpr vexpr(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
   VExpr vexpr_op(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
   std::vector<int> src_coef(const UOp* n, const std::vector<int>& coef) const;
+
+  // OpenCL (render_opencl): each loop nest is a __kernel; used_ collects the buffers the kernel being generated names.
+  bool cl_;
+  bool xmx_;
+  std::set<std::string> used_;
+  std::unordered_set<const UOp*> force_real_;     // matmul operands' bases, stored so the DPAS kernel loads them at strides
+  std::map<std::string, DType> buf_dtype_;        // o<k> and tmp<t> -> dtype
+  std::ostringstream cl_src_;
+  OpenCLProgram cl_prog_;
+  void cl_kernel(const UOp* n, const std::string& out);
+  bool cl_matmul(const UOp* n, const std::string& out, const std::string& kname, std::ostringstream& o);
+  std::string cl_base(const UOp* b);
+  std::string cl_params(OpenCLKernel* k, std::string* decls);
+  void cl_finish(const std::vector<const UOp*>& temps, const ArenaPlan& plan, const std::vector<std::pair<const UOp*, int>>& dup,
+                 const std::unordered_map<const UOp*, int>& out_slot);
 };
 
 Dim Renderer::dim(const UOp* n, size_t k) const {
@@ -415,6 +626,7 @@ std::string Renderer::cast(const UOp* n, const std::string& a) {
 std::string Renderer::elem(const UOp* n, const Idx& idx, KGen& g) {
   if (real_.count(n)) {
     last_read_[n] = cur_kernel_;   // kernels are generated in order, so this is the last one that reads n
+    used_.insert(buf_.at(n));
     return buf_.at(n) + "[" + flat(idx, dims(n)) + "]";
   }
   return elem_op(n, idx, g);
@@ -498,7 +710,11 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
   const DType dt = n->dtype;
   const std::string T = ctype(dt);
   if (n->op == Op::Const) return lit(n->value);
-  if (n->op == Op::Var) return "in_" + std::to_string(in_index_.at(n->name)) + "[" + flat(idx, dims(n)) + "]";
+  if (n->op == Op::Var) {
+    const std::string in = "in_" + std::to_string(in_index_.at(n->name));
+    used_.insert(in);
+    return in + "[" + flat(idx, dims(n)) + "]";
+  }
   if (is_movement(n->op)) return movement(n, idx, g);
   if (is_reduce(n->op)) throw Error("render_c: a reduction must be materialized");
   auto S = [&](size_t k) { return elem(n->src[k], idx, g); };
@@ -512,6 +728,10 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
       if (hex_ && n->op == Op::Sqrt) return "((" + T + ")nfc_sqrt((double)(" + S(0) + ")))";   // the Hexagon helper, correctly rounded
       if (hex_) throw Error(std::string("render_hexagon: ") + name(n->op) + " needs libm, which a freestanding Hexagon program does not have");
       const char* f = libm_name(n->op);
+      if (cl_) {   // OpenCL C: rint for nearbyint; a Float32 op in float (sqrt correctly rounded: -cl-fp32-correctly-rounded-divide-sqrt)
+        if (n->op == Op::Round) f = "rint";
+        if (dt == DType::Float32) return "((float)" + std::string(f) + "((float)(" + S(0) + ")))";
+      }
       return "((" + T + ")" + f + "((double)(" + S(0) + ")))";  // in double, rounded, like the interpreter
     }
     case Op::CmpLt: { std::string a = S(0), b = S(1); return "((uint8_t)((" + a + ") < (" + b + ")))"; }
@@ -714,6 +934,10 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
 }
 
 void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
+  if (cl_) {
+    cl_kernel(n, out);
+    return;
+  }
   const Shape& shape = n->shape;
   const std::vector<Dim> dn = dims(n);
   std::ostringstream& o = body_;
@@ -787,6 +1011,284 @@ void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
   prog_.kernels++;
 }
 
+// ---- OpenCL ----
+
+std::string cl_type(DType d) { return ctype(d); }   // the C names are typedefs in the OpenCL prelude
+
+// The pointer of a matmul operand's base in the kernel being generated ("" when it is not stored).
+std::string Renderer::cl_base(const UOp* b) {
+  if (b->op == Op::Var) {
+    const std::string in = "in_" + std::to_string(in_index_.at(b->name));
+    used_.insert(in);
+    return in;
+  }
+  if (!real_.count(b)) return "";
+  last_read_[b] = cur_kernel_;
+  used_.insert(buf_.at(b));
+  return buf_.at(b);
+}
+
+// The parameter list of a kernel from used_ (inputs, outputs, then the arena when an intermediate is named), and the
+// declarations of the intermediates' pointers into the arena. Fills k->args.
+std::string Renderer::cl_params(OpenCLKernel* k, std::string* decls) {
+  const int ni = static_cast<int>(inputs_.size()), no = static_cast<int>(prog_.outputs.size());
+  std::vector<std::pair<int, std::string>> params;
+  bool arena = false;
+  std::ostringstream d;
+  for (const std::string& b : used_) {
+    if (b.rfind("in_", 0) == 0) {
+      const int i = std::stoi(b.substr(3));
+      params.push_back({i, "__global const " + cl_type(inputs_[static_cast<size_t>(i)].dtype) + "* restrict " + b});
+    } else if (b[0] == 'o') {
+      params.push_back({ni + std::stoi(b.substr(1)), "__global " + cl_type(buf_dtype_.at(b)) + "* " + b});
+    } else {   // tmp<t>
+      arena = true;
+      const std::string T = cl_type(buf_dtype_.at(b));
+      d << "  __global " << T << "* " << b << " = (__global " << T << "*)(arena + NFC_OFF" << b.substr(3) << ");\n";
+    }
+  }
+  if (arena) params.push_back({ni + no, "__global uchar* arena"});
+  std::sort(params.begin(), params.end());
+  std::string out;
+  for (const auto& pr : params) {
+    out += (out.empty() ? "" : ", ") + pr.second;
+    k->args.push_back(pr.first);
+  }
+  *decls = d.str();
+  return out;
+}
+
+// A DPAS GEMM kernel for n when it is a matmul whose operands' bases are stored; false otherwise (n is then a plain reduction).
+//
+// Work-group: 4 sub-groups of 16 lanes along N; each sub-group computes a 32 x 32 tile of C as 4 x 2 accumulators of 8 x 16
+// (float8 per lane: lane = column, element = row). Per K step of 8, lane l loads A rows m0 + 8 tm + 2 e + l / 8 at k0 + l % 8
+// (the tf32 A layout: float4, element e) and B column n0 + 16 tn + l at k0 .. k0 + 7 (float8). A row of C depends only on
+// that row of A and a column only on that column of B, so rows and columns past the edge are clamped to the last one and
+// their results are not stored; a K tail zeroes A past K.
+bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string& kname, std::ostringstream& o) {
+  MatMul mm;
+  if (!match_matmul(n, &mm, &real_)) return false;
+  if (mm.a.base->op != Op::Var && !real_.count(mm.a.base)) return false;
+  if (mm.b.base->op != Op::Var && !real_.count(mm.b.base)) return false;
+  const std::string pa = cl_base(mm.a.base), pb = cl_base(mm.b.base);
+  used_.insert(out);
+  OpenCLKernel k;
+  k.name = kname;
+  k.xmx = true;
+  k.flops = 2.0 * static_cast<double>(mm.M) * static_cast<double>(mm.N) * static_cast<double>(mm.K) * static_cast<double>(mm.B);
+  k.label = "matmul[xmx] " + std::to_string(mm.M) + "x" + std::to_string(mm.N) + "x" + std::to_string(mm.K) +
+            (mm.B > 1 ? " (batch " + std::to_string(mm.B) + ")" : "") + " A[m*" + std::to_string(mm.a.st[mm.m]) + " + k*" +
+            std::to_string(mm.a.st[mm.k]) + "] B[k*" + std::to_string(mm.b.st[mm.k]) + " + n*" + std::to_string(mm.b.st[mm.n]) + "]";
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  // C's strides: n's row-major strides (its K axis has size 1)
+  std::vector<int64_t> cst(n->shape.size(), 0);
+  for (int64_t st = 1, q = static_cast<int64_t>(n->shape.size()); q-- > 0;) {
+    cst[static_cast<size_t>(q)] = st;
+    st *= n->shape[static_cast<size_t>(q)];
+  }
+  const std::string IX = ix_;
+  auto L = [](int64_t v) { return std::to_string(v); };
+  const int64_t sAm = mm.a.st[mm.m], sAk = mm.a.st[mm.k], sBn = mm.b.st[mm.n], sBk = mm.b.st[mm.k];
+  const int64_t K8 = mm.K / 8 * 8;
+  // B contiguous along K (x @ w^T: both operands K-major): a lane would gather its column from 8 addresses in another row than its
+  // neighbours'. A 2D block read with transpose (cl_intel_subgroup_2d_block_io) loads the 16 x 8 block of B^T for the sub-group in
+  // one message, lane = n and element = k, zero past the edges. It needs a base aligned to 64 bytes (every buffer and arena slot
+  // is; the view's offset and batch strides must keep it), a pitch that is a multiple of 16 bytes and rows of at least 64 bytes.
+  bool block2d = sBk == 1 && sBn >= 16 && sBn % 4 == 0 && mm.K >= 16 && mm.b.off % 16 == 0 && mm.N <= (1 << 24) && mm.K <= (1 << 22);
+  for (size_t ax : mm.batch) block2d = block2d && mm.b.st[ax] % 16 == 0;
+  if (block2d) k.label += " [2d]";
+  o << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n" << decls;
+  o << "  const int l = get_sub_group_local_id();\n";
+  o << "  const " << IX << " n0 = (" << IX << ")get_group_id(0) * 128 + (" << IX << ")get_sub_group_id() * 32;\n";
+  o << "  const " << IX << " m0 = (" << IX << ")get_group_id(1) * 32;\n";
+  o << "  " << IX << " oa = " << mm.a.off << ", ob = " << mm.b.off << ", oc = 0;\n";
+  if (!mm.batch.empty()) {
+    o << "  " << IX << " bt = (" << IX << ")get_group_id(2);\n";
+    for (auto it = mm.batch.rbegin(); it != mm.batch.rend(); ++it) {
+      const size_t ax = *it;
+      o << "  { const " << IX << " q = bt % " << n->shape[ax] << "; bt /= " << n->shape[ax] << "; oa += q * " << mm.a.st[ax]
+        << "; ob += q * " << mm.b.st[ax] << "; oc += q * " << cst[ax] << "; }\n";
+    }
+  }
+  o << "  const __global float* A = " << pa << " + oa;\n  const __global float* B = " << pb << " + ob;\n  __global float* C = " << out << " + oc;\n";
+  o << "  const " << IX << " kl = (" << IX << ")(l & 7), lr = (" << IX << ")(l >> 3);\n";
+  for (int tm = 0; tm < 4; tm++)
+    for (int e = 0; e < 4; e++)
+      o << "  const " << IX << " ra" << tm << e << " = min(m0 + " << 8 * tm + 2 * e << " + lr, (" << IX << ")" << mm.M - 1 << ") * " << sAm << ";\n";
+  for (int tn = 0; tn < 2; tn++)
+    o << "  const " << IX << " cb" << tn << " = min(n0 + " << 16 * tn << " + (" << IX << ")l, (" << IX << ")" << mm.N - 1 << ") * " << sBn << ";\n";
+  for (int tm = 0; tm < 4; tm++)
+    for (int tn = 0; tn < 2; tn++) o << "  float8 c" << tm << tn << " = 0.0f;\n";
+  // The loads of one K step of 8 at k0 + 8 h (names suffixed with h), and its 8 DPAS instructions.
+  auto loads = [&](int h, bool tail) {
+    const std::string in = "    ", H = std::to_string(h), kb = h ? "(k0 + " + L(8 * h) + ")" : "k0";
+    if (tail) {
+      o << in << "const int kin" << H << " = " << kb << " + kl < " << mm.K << ";\n";
+      o << in << "const " << IX << " ka" << H << " = (kin" << H << " ? " << kb << " + kl : 0) * " << sAk << ";\n";
+    } else {
+      o << in << "const " << IX << " ka" << H << " = (" << kb << " + kl) * " << sAk << ";\n";
+    }
+    for (int tm = 0; tm < 4; tm++) {
+      o << in << "const float4 a" << tm << "_" << H << " = (float4)(";
+      for (int e = 0; e < 4; e++) o << (e ? ", " : "") << "A[ra" << tm << e << " + ka" << H << "]";
+      o << ")" << (tail ? " * (kin" + H + " ? 1.0f : 0.0f)" : "") << ";\n";
+    }
+    for (int tn = 0; tn < 2; tn++) {
+      const std::string b = "b" + std::to_string(tn) + "_" + H;
+      if (block2d) {
+        o << in << "uint8 u" << b << ";\n" << in << "intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)B, " << mm.K * 4 << ", " << mm.N
+          << ", " << sBn * 4 << ", (int2)((int)" << kb << ", (int)(n0 + " << 16 * tn << ")), (private uint*)&u" << b << ");\n";
+        o << in << "const float8 " << b << " = as_float8(u" << b << ");\n";
+      } else if (sBk == 1 && !tail) {
+        o << in << "const float8 " << b << " = vload8(0, B + cb" << tn << " + " << kb << ");\n";
+      } else {
+        o << in << "const float8 " << b << " = (float8)(";
+        for (int j = 0; j < 8; j++) {
+          const std::string kk = tail ? "min(" + kb + " + " + L(j) + ", (" + IX + ")" + L(mm.K - 1) + ")" : "(" + kb + " + " + L(j) + ")";
+          o << (j ? ", " : "") << "B[cb" << tn << " + " << kk << " * " << sBk << "]";
+        }
+        o << ");\n";
+      }
+    }
+  };
+  auto mads = [&](int h) {
+    const std::string H = std::to_string(h);
+    for (int tm = 0; tm < 4; tm++)
+      for (int tn = 0; tn < 2; tn++)
+        o << "    c" << tm << tn << " = intel_sub_group_tf32_tf32_matrix_mad_k8(a" << tm << "_" << H << ", b" << tn << "_" << H << ", c" << tm << tn << ");\n";
+  };
+  // One K step per iteration: unrolling two steps (both steps' loads first) spilled registers at 128 GRF and halved the
+  // throughput on the B60.
+  if (K8 > 0) {
+    o << "  for (" << IX << " k0 = 0; k0 < " << K8 << "; k0 += 8) {\n";
+    loads(0, false);
+    mads(0);
+    o << "  }\n";
+  }
+  if (mm.K % 8) {
+    o << "  {\n    const " << IX << " k0 = " << K8 << ";\n";
+    loads(0, true);
+    mads(0);
+    o << "  }\n";
+  }
+  for (int tn = 0; tn < 2; tn++) {
+    o << "  { const " << IX << " cn = n0 + " << 16 * tn << " + (" << IX << ")l;\n    if (cn < " << mm.N << ") {\n";
+    for (int tm = 0; tm < 4; tm++)
+      for (int i = 0; i < 8; i++)
+        o << "      if (m0 + " << 8 * tm + i << " < " << mm.M << ") C[(m0 + " << 8 * tm + i << ") * " << cst[mm.m] << " + cn * " << cst[mm.n]
+          << "] = c" << tm << tn << ".s" << i << ";\n";
+    o << "    }\n  }\n";
+  }
+  o << "}\n\n";
+  k.global[0] = (mm.N + 127) / 128 * 64;
+  k.global[1] = (mm.M + 31) / 32;
+  k.global[2] = mm.B;
+  k.local[0] = 64;
+  k.local[1] = 1;
+  k.local[2] = 1;
+  cl_prog_.kernels.push_back(k);
+  cl_prog_.xmx_kernels++;
+  return true;
+}
+
+// One loop nest as a __kernel: one work-item per element of n (a reduction loops over its axes inside it), or a DPAS GEMM.
+void Renderer::cl_kernel(const UOp* n, const std::string& out) {
+  cur_kernel_ = prog_.kernels;
+  def_[n] = cur_kernel_;
+  used_.clear();
+  const std::string kname = "k" + std::to_string(cur_kernel_);
+  const std::string label = std::string(name(n->op)) + " " + name(n->dtype) + to_string(n->shape);
+  std::ostringstream ko;
+  if (xmx_ && n->op == Op::ReduceSum && cl_matmul(n, out, kname, ko)) {
+    prog_.kernel_names.push_back(cl_prog_.kernels.back().label);
+    cl_src_ << ko.str();
+    prog_.kernels++;
+    return;
+  }
+  used_.clear();
+  used_.insert(out);
+  const std::vector<Dim> dn = dims(n);
+  const size_t R = n->shape.size();
+  Idx idx(R, "0");
+  std::ostringstream head;
+  int64_t st = 1;
+  for (size_t k = R; k-- > 0;) {
+    if (!dn[k].one()) {
+      idx[k] = "i" + std::to_string(k);
+      head << "  const " << ix_ << " " << idx[k] << " = gid";
+      if (st > 1) head << " / " << st;
+      if (st * dn[k].val < numel(n->shape)) head << " % " << dn[k].val;
+      head << ";\n";
+    }
+    st *= dn[k].val;
+  }
+  std::ostringstream saved;
+  std::swap(body_, saved);
+  // A Float32 reduction along one long axis: a sub-group of 16 per output, the lanes 16 apart along the axis (adjacent lanes
+  // read adjacent addresses when the axis is the contiguous one), then a sub-group reduction. One work-item walking the whole
+  // axis reads 16 rows at once per sub-group and ran at a tenth of the bandwidth. The sum's order differs from the
+  // interpreter's (16 partial sums), so short axes keep the serial loop.
+  bool sg = false;
+  if (n->dtype == DType::Float32 && is_reduce(n->op)) {
+    const std::vector<Dim> ds = dims(n->src[0]);
+    std::vector<size_t> loops;
+    const Idx sidx = reduce_index(n, idx, ds, &loops);
+    if (loops.size() == 1 && ds[loops[0]].lit && ds[loops[0]].val >= 64) {
+      sg = true;
+      const size_t ax = loops[0];
+      const bool sum = n->op == Op::ReduceSum;
+      KGen g = kgen();
+      const std::string v = elem(n->src[0], sidx, g);
+      body_ << "  float acc = " << (sum ? "0.0f" : "NAN") << ";\n";   // the max skips NaN (nfc_max_f32): NaN only when all are
+      body_ << "  for (" << ix_ << " r" << ax << " = (" << ix_ << ")get_sub_group_local_id(); r" << ax << " < " << ds[ax].val << "; r" << ax
+            << " += 16) {\n";
+      for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+      body_ << "    const float v = " << v << ";\n";
+      body_ << "    acc = " << (sum ? "acc + v" : "fmax(acc, v)") << ";\n  }\n";
+      if (sum) body_ << "  acc = sub_group_reduce_add(acc);\n";
+      else body_ << "  { const int any = sub_group_any(acc == acc); acc = sub_group_reduce_max(acc == acc ? acc : -INFINITY); if (!any) acc = NAN; }\n";
+      body_ << "  if (get_sub_group_local_id() == 0) " << out << "[" << flat(idx, dn) << "] = acc;\n";
+    }
+  }
+  if (!sg) point(n, out, idx, dn, 1);
+  std::swap(body_, saved);   // saved now holds the kernel's body
+  OpenCLKernel k;
+  k.name = kname;
+  k.label = label + (sg ? " [sg]" : "");
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  cl_src_ << (sg ? "__attribute__((intel_reqd_sub_group_size(16)))\n" : "") << "__kernel void " << kname << "(" << params << ") {  /* "
+          << k.label << " */\n" << decls << "  const " << ix_ << " gid = (" << ix_ << ")" << (sg ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
+          << head.str() << saved.str() << "}\n\n";
+  k.global[0] = std::max<int64_t>(1, numel(n->shape)) * (sg ? 16 : 1);
+  if (sg) k.local[0] = 16;
+  cl_prog_.kernels.push_back(k);
+  prog_.kernel_names.push_back(label);
+  prog_.kernels++;
+}
+
+void Renderer::cl_finish(const std::vector<const UOp*>& temps, const ArenaPlan& plan, const std::vector<std::pair<const UOp*, int>>& dup,
+                         const std::unordered_map<const UOp*, int>& out_slot) {
+  std::ostringstream src;
+  src << "/* generated by nfcuop (render_opencl): " << prog_.kernels << " kernel(s), " << cl_prog_.xmx_kernels << " on XMX, " << temps.size()
+      << " intermediate buffer(s) (" << prog_.arena_bytes << " arena byte(s)) */\n"
+      << "#pragma OPENCL FP_CONTRACT OFF\n"
+      << "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+      << "typedef uchar uint8_t;\ntypedef char int8_t;\ntypedef int int32_t;\ntypedef uint uint32_t;\ntypedef long int64_t;\ntypedef ulong uint64_t;\n"
+      << "#define INT32_MAX 2147483647\n#define INT32_MIN (-2147483647 - 1)\n"
+      << "#define INT64_MAX 9223372036854775807L\n#define INT64_MIN (-9223372036854775807L - 1)\n";
+  src << c_helpers(std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; })) << "\n";
+  for (size_t t = 0; t < temps.size(); t++) src << "#define NFC_OFF" << t << " " << plan.offsets.at(planner_name(t)) << "\n";
+  src << "\n" << cl_src_.str();
+  cl_prog_.source = src.str();
+  cl_prog_.inputs = inputs_;
+  cl_prog_.outputs = prog_.outputs;
+  cl_prog_.arena_bytes = prog_.arena_bytes;
+  cl_prog_.temporaries = static_cast<int>(temps.size());
+  for (const auto& d : dup) cl_prog_.copies.push_back({out_slot.at(d.first), d.second});
+}
+
 CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   if (roots.empty()) throw Error("render_c: no outputs");
   // the nodes, sources first, each once
@@ -798,6 +1300,11 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   if (hex_)   // the indices are int32_t
     for (const UOp* u : order_)
       if (numel(u->shape) > INT32_MAX) throw Error("render_hexagon: " + to_string(u->shape) + " has more than 2^31 - 1 elements");
+  if (cl_) {   // 32-bit indices when every node fits: GPU integer division is much cheaper in 32 bits
+    bool small = true;
+    for (const UOp* u : order_) small = small && numel(u->shape) <= INT32_MAX;
+    ix_ = small ? "int32_t" : "int64_t";
+  }
   std::unordered_set<const UOp*> is_root(roots.begin(), roots.end());
   for (const UOp* r : roots) uses_[r]++;
   // inputs
@@ -875,13 +1382,51 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     }
     prog_.checks = run_checks(order_, bound);
   }
+  // OpenCL with XMX: the bases of a matmul's operands are stored, so that its DPAS kernel loads them at strides
+  if (cl_ && xmx_)
+    for (const UOp* u : order_) {
+      MatMul mm;
+      // an operand that is not a strided view (heads merged by a reshape) is stored where it stops being one, then retried
+      for (int attempt = 0; attempt < 4; attempt++) {
+        const UOp* cut = nullptr;
+        if (match_matmul(u, &mm, &force_real_, &cut)) {
+          // B contiguous along K (x @ w^T) runs at half the speed of B contiguous along N (a lane's column is 8 rows of
+          // gathers, or a transposed 2D block read): store the transpose under the operand's broadcast once, then retry.
+          // Likewise A contiguous along M (a^T @ b) for A, which wants K.
+          auto transpose = [&](const UOp* operand) {
+            const UOp* perm = nullptr;
+            for (const UOp* x = operand; is_movement(x->op) && !force_real_.count(x); x = x->src[0])
+              if (x->op == Op::Permute) perm = x;
+            if (perm) force_real_.insert(perm);
+            return perm != nullptr;
+          };
+          // The copy reads and writes the operand once; the product reads it M (or N) / 32 times, so it pays from 256 on (a
+          // weight under 2048 tokens does; the [T, T] attention probabilities under a 128-wide head do not).
+          if (mm.b.st[mm.k] == 1 && mm.b.st[mm.n] != 1 && mm.M >= 256 && transpose(u->src[0]->src[1])) continue;
+          if (mm.a.st[mm.m] == 1 && mm.a.st[mm.k] != 1 && mm.N >= 256 && transpose(u->src[0]->src[0])) continue;
+          for (const UOp* b : {mm.a.base, mm.b.base})
+            if (b->op != Op::Var) force_real_.insert(b);
+          break;
+        }
+        if (!cut || force_real_.count(cut)) break;
+        force_real_.insert(cut);
+      }
+    }
   // what is stored in a buffer
   for (const UOp* u : order_) {
     if (u->op == Op::Const || u->op == Op::Var) {
       if (is_root.count(u)) real_.insert(u);  // an output that is a leaf is copied into its output buffer
       continue;
     }
-    if (is_root.count(u) || is_reduce(u->op) || (uses_[u] > 1 && !cheap(u))) real_.insert(u);
+    if (cl_ && !is_root.count(u) && is_movement(u->op) && uses_[u] > 1 && !cheap(u)) {
+      // OpenCL: a shared movement op (an operand broadcast to [M, K, N] for two matmuls) stores the node under it, not the
+      // broadcast, which can be thousands of times larger
+      const UOp* b = u;
+      while (is_movement(b->op)) b = b->src[0];
+      if (b->op != Op::Var && b->op != Op::Const) real_.insert(b);
+      continue;
+    }
+    if (is_root.count(u) || is_reduce(u->op) || (uses_[u] > 1 && !cheap(u)) || force_real_.count(u)) real_.insert(u);
   }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
@@ -903,6 +1448,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       buf_[u] = "tmp" + std::to_string(temps.size());
       temps.push_back(u);
     }
+    buf_dtype_[buf_[u]] = u->dtype;
   }
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
@@ -926,7 +1472,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   for (size_t t = 0; t < temps.size(); t++) {
     const UOp* u = temps[t];
     int64_t bytes = numel(u->shape) * dtype_bytes(u->dtype);   // a Hexagon program has the integer loops of the graph
-    if (!hex_ && !max_bytes(u, bound, !dyn_, &bytes)) {
+    if (!hex_ && !cl_ && !max_bytes(u, bound, !dyn_, &bytes)) {   // Hexagon and OpenCL programs have the integer sizes
       prog_.unplanned++;
       continue;
     }
@@ -934,7 +1480,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     auto lr = last_read_.find(u);
     ArenaTensor at;
     at.name = planner_name(t);
-    at.size = (bytes + kAlign - 1) / kAlign * kAlign;
+    const int64_t align = cl_ ? kAlignOpenCL : kAlign;
+    at.size = (bytes + align - 1) / align * align;
     at.start = start;
     at.end = lr == last_read_.end() ? start : std::max(start, lr->second);
     slot[t] = at.size;
@@ -942,7 +1489,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     tensors.push_back(at);
     prog_.naive_bytes += at.size;
   }
-  const ArenaPlan plan = plan_arena(tensors, kAlign);
+  const ArenaPlan plan = plan_arena(tensors, cl_ ? kAlignOpenCL : kAlign);
   prog_.arena_bytes = plan.arena_bytes;
   // The check that makes a bound safe: each planned intermediate must fit the slot its bound gave it.
   for (size_t t = 0; t < temps.size(); t++) {
@@ -952,6 +1499,10 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       throw Error("render_c: an intermediate of " + to_string(temps[t]->shape) + " needs " + std::to_string(need) + " bytes, its arena slot has " +
                   std::to_string(slot[t]) + " (a symbol bound is below its size, or a symbolic size was inferred wrongly)");
     }
+  }
+  if (cl_) {
+    cl_finish(temps, plan, dup, out_slot);
+    return prog_;
   }
   // The declarations: one arena (if any), the mallocs of the unplanned intermediates, then the typed pointers into the arena.
   std::ostringstream decl, release;
@@ -1012,33 +1563,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       << prog_.arena_bytes << " arena byte(s), " << prog_.unplanned << " malloc'd) */\n"
       << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n";
   }
-  src
-      << "static inline int32_t nfc_max_i32(int32_t a, int32_t b) { return a > b ? a : b; }\n"
-      << "static inline int64_t nfc_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }\n"
-      << "static inline float nfc_max_f32(float a, float b) { return a != a ? b : b != b ? a : a > b ? a : b; }\n"
-      << "static inline double nfc_max_f64(double a, double b) { return a != a ? b : b != b ? a : a > b ? a : b; }\n"
-      << "static inline uint8_t nfc_max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }\n"
-      << "static inline int32_t nfc_idiv_i32(int32_t a, int32_t b) { return b == 0 ? 0 : b == -1 ? (int32_t)((uint32_t)0 - (uint32_t)a) : a / b; }\n"
-      << "static inline int64_t nfc_idiv_i64(int64_t a, int64_t b) { return b == 0 ? 0 : b == -1 ? (int64_t)((uint64_t)0 - (uint64_t)a) : a / b; }\n"
-      << "static inline int32_t nfc_shl_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? 0 : (int32_t)((uint32_t)a << c); }\n"
-      << "static inline int32_t nfc_shr_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }\n"
-      << "static inline int64_t nfc_shl_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? 0 : (int64_t)((uint64_t)a << c); }\n"
-      << "static inline int64_t nfc_shr_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }\n"
-      << "static inline int32_t nfc_mod_i32(int32_t a, int32_t b) { return (b == 0 || b == -1) ? 0 : a % b; }\n"
-      << "static inline int64_t nfc_mod_i64(int64_t a, int64_t b) { return (b == 0 || b == -1) ? 0 : a % b; }\n"
-      << "static inline int32_t nfc_wrap32(int64_t v) { return (int32_t)(uint32_t)(uint64_t)v; }\n"
-      << "static inline int32_t nfc_f2i32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return INT32_MAX; if (v <= -2147483648.0) return INT32_MIN; return (int32_t)v; }\n"
-      << "static inline int64_t nfc_f2i64(double v) { if (v != v) return 0; if (v >= 9223372036854775808.0) return INT64_MAX; if (v <= -9223372036854775808.0) return INT64_MIN; return (int64_t)v; }\n";
-  // Int8 (quantized data): its helpers only in programs that have an Int8 node, so the others are unchanged
-  if (std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; })) src
-      << "static inline int8_t nfc_max_i8(int8_t a, int8_t b) { return a > b ? a : b; }\n"
-      << "static inline int8_t nfc_idiv_i8(int8_t a, int8_t b) { return b == 0 ? 0 : (int8_t)(uint8_t)(uint32_t)(a / b); }\n"
-      << "static inline int8_t nfc_mod_i8(int8_t a, int8_t b) { return (b == 0 || b == -1) ? 0 : (int8_t)(a % b); }\n"
-      << "static inline int8_t nfc_shl_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? 0 : (int8_t)(uint8_t)((uint32_t)a << c); }\n"
-      << "static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }\n"
-      << "static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }\n"
-      << "static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }\n"
-      ;
+  src << c_helpers(std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; }));
   src << "\n";
   if (profile_) {
     // one start and end per kernel, overwritten by each run; nfcuop_prof_read copies them out for the host
@@ -1083,6 +1608,16 @@ CProgram render_c(const std::vector<const UOp*>& roots, bool profile) {
 CProgram render_hexagon(const std::vector<const UOp*>& roots) {
   Renderer r(false, false, true);
   return r.run(roots);
+}
+
+OpenCLProgram render_opencl(const std::vector<const UOp*>& roots, const OpenCLOptions& options) {
+  struct Literals {   // OpenCL C's 64-bit literals while this program is rendered
+    Literals() { g_opencl_literals = true; }
+    ~Literals() { g_opencl_literals = false; }
+  } literals;
+  Renderer r(false, false, false, true, options.xmx);
+  r.run(roots);
+  return r.take_opencl();
 }
 
 void CModule::kernel_times(std::vector<double>& begin, std::vector<double>& end) const {

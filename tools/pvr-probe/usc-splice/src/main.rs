@@ -8,6 +8,8 @@ mod prog;
 use std::process::exit;
 
 const USAGE: &str = "usage:
+  usc-splice scan FILE
+      find the runs of groups in FILE that decode up to an end-of-program alignment block, longest first
   usc-splice list FILE --at OFF [--len N]
       decode and list the program at byte OFF of FILE (to its closing alignment block, or N bytes)
   usc-splice asm SRC.s
@@ -66,6 +68,24 @@ fn main() {
     let a = args();
     let cmd = a.pos.first().map(String::as_str).unwrap_or_else(|| die(USAGE));
     match cmd {
+        "scan" => {
+            let file = read(a.pos.get(1).unwrap_or_else(|| die(USAGE)));
+            /* Every start offset whose groups decode, one after another, to a group with an alignment block.
+             * Starts inside a longer run that end at the same place are the same program: keep the first. */
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            for s in 0..file.len() {
+                if let Ok(p) = prog::decode_program(&file[s..], None) {
+                    let end = s + p.last().map(|x| x.at + x.group.total).unwrap_or(0);
+                    if !runs.iter().any(|r| r.2 == end) {
+                        runs.push((s, p.len(), end));
+                    }
+                }
+            }
+            runs.sort_by_key(|r| std::cmp::Reverse(r.1));
+            for (s, n, e) in runs.iter().take(8) {
+                println!("0x{s:x}: {n} groups, to 0x{e:x}");
+            }
+        }
         "list" => {
             let file = read(a.pos.get(1).unwrap_or_else(|| die(USAGE)));
             let at = a.at.unwrap_or_else(|| die("list needs --at"));
