@@ -146,8 +146,8 @@ struct Reader {
 
 // ---- types ----
 
-// How a value of a type is kept in 64 bits.
-enum class Rep : std::uint8_t { Void, Bool, S8, U8, S16, U16, S32, U32, W64 };
+// How a value of a type is kept in 64 bits. F64: a double, as its bits.
+enum class Rep : std::uint8_t { Void, Bool, S8, U8, S16, U16, S32, U32, W64, F64 };
 
 struct Ty {
   Rep rep = Rep::W64;
@@ -164,8 +164,19 @@ static u64 norm(Rep r, u64 v) {
     case Rep::U16: return v & 0xffff;
     case Rep::S32: return static_cast<u64>(static_cast<i64>(static_cast<std::int32_t>(v)));
     case Rep::U32: return v & 0xffffffffu;
-    case Rep::W64: return v;
+    case Rep::W64: case Rep::F64: return v;
   }
+  return v;
+}
+
+static double f64_of(u64 v) {
+  double d;
+  std::memcpy(&d, &v, 8);
+  return d;
+}
+static u64 bits_of_f64(double d) {
+  u64 v;
+  std::memcpy(&v, &d, 8);
   return v;
 }
 
@@ -234,7 +245,7 @@ static Module* g_module = nullptr;  // the module the trampolines run (one per p
 
 static u64 call_native(void* p, const u64* a, int n) {
   using F = u64 (*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
-  // Every argument is of the integer class (a pointer, an integer or a bool; the module has no floating-point argument), so
+  // Every argument is of the integer class (a pointer, an integer or a bool; a call with a double is CallExtF's), so
   // the call passes 16 words: the callee reads the ones it takes, in the registers and stack slots the ABI gives them.
   using F6 = u64 (*)(u64, u64, u64, u64, u64, u64);
   if (n <= 6) {
@@ -388,7 +399,7 @@ struct LoadSlot64 final : Expr {  // (load long|ptr ADDR) where ADDR is a consta
   }
 };
 
-enum class Op : std::uint8_t { Add, Sub, Mul, Shl, Shr, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge };
+enum class Op : std::uint8_t { Add, Sub, Mul, Shl, Shr, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, Div, Rem };
 
 struct Bin final : Expr {
   Op op;
@@ -413,6 +424,20 @@ struct Bin final : Expr {
       case Op::And: return x & y;
       case Op::Or: return x | y;
       case Op::Xor: return norm(r, x ^ y);
+      case Op::Div: case Op::Rem: {
+        // cdiv and crem: the IR's checked division, whose divisor the lowered code has tested (0, and -1 for the
+        // smallest signed integer, take the runtime's path); the compiled code traps where this aborts
+        u64 mask = bits_of(r) == 64 ? ~u64{0} : ((u64{1} << bits_of(r)) - 1);
+        if ((y & mask) == 0 || (sgn && static_cast<i64>(y) == -1 && x == norm(r, u64{1} << (bits_of(r) - 1)))) {
+          std::fprintf(stderr, "nfcast-rb: %s out of range\n", op == Op::Div ? "cdiv" : "crem");
+          std::abort();
+        }
+        if (sgn) {
+          i64 a = static_cast<i64>(x), b = static_cast<i64>(y);
+          return norm(r, static_cast<u64>(op == Op::Div ? a / b : a % b));
+        }
+        return norm(r, op == Op::Div ? (x & mask) / (y & mask) : (x & mask) % (y & mask));
+      }
       case Op::Eq: return x == y;
       case Op::Ne: return x != y;
       default: break;
@@ -508,6 +533,56 @@ struct CallExt final : Expr {  // a call of a C function (the runtime)
     int n = static_cast<int>(args.size());
     for (int i = 0; i < n; ++i) a[i] = args[i]->eval(f);
     return norm(r, call_native(p, a, n));
+  }
+};
+
+// The Floats of the word layouts (mrb_lower.cpp's flt_inline): doubles, which the IR converts from integers (i2f), adds,
+// subtracts, multiplies, divides and compares (lt.f, le.f), loads from a Float object and passes to the runtime
+// (mrbbc_flt_box).
+enum class FOp : std::uint8_t { Add, Sub, Mul, Div, Lt, Le };
+template <FOp O>
+struct FBin final : Expr {
+  std::unique_ptr<Expr> a, b;
+  FBin(std::unique_ptr<Expr> x, std::unique_ptr<Expr> y) : a(std::move(x)), b(std::move(y)) {}
+  u64 eval(Frame& f) override {
+    double x = f64_of(a->eval(f)), y = f64_of(b->eval(f));
+    if constexpr (O == FOp::Add) return bits_of_f64(x + y);
+    else if constexpr (O == FOp::Sub) return bits_of_f64(x - y);
+    else if constexpr (O == FOp::Mul) return bits_of_f64(x * y);
+    else if constexpr (O == FOp::Div) return bits_of_f64(x / y);
+    else if constexpr (O == FOp::Lt) return x < y;
+    else return x <= y;
+  }
+};
+struct I2F final : Expr {  // (i2f double X): X is an integer, kept sign-extended (an unsigned one is below 2^63 here)
+  std::unique_ptr<Expr> x;
+  explicit I2F(std::unique_ptr<Expr> e) : x(std::move(e)) {}
+  u64 eval(Frame& f) override { return bits_of_f64(static_cast<double>(static_cast<i64>(x->eval(f)))); }
+};
+// A call of a C function that takes or returns a double: the integer-class arguments go in the integer registers and the
+// doubles in the floating-point ones, each in order (System V on x86-64 and AArch64), so the call passes 6 words and 8
+// doubles. The builder refuses a call that would need the stack.
+struct CallExtF final : Expr {
+  void* p;
+  Rep r;
+  std::vector<std::unique_ptr<Expr>> args;
+  std::vector<bool> is_f;
+  u64 eval(Frame& f) override {
+    u64 w[6] = {0, 0, 0, 0, 0, 0};
+    double d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int nw = 0, nd = 0;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      u64 v = args[i]->eval(f);
+      if (is_f[i]) d[nd++] = f64_of(v);
+      else w[nw++] = v;
+    }
+    if (r == Rep::F64) {
+      using G = double (*)(u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
+      return bits_of_f64(reinterpret_cast<G>(p)(w[0], w[1], w[2], w[3], w[4], w[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+                                                d[7]));
+    }
+    using G = u64 (*)(u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
+    return norm(r, reinterpret_cast<G>(p)(w[0], w[1], w[2], w[3], w[4], w[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
   }
 };
 
@@ -637,6 +712,7 @@ struct Builder {
       if (s == "int") return {Rep::S32, 4, 4};
       if (s == "unsigned_int" || s == "unsigned") return {Rep::U32, 4, 4};
       if (s == "long" || s == "long_long" || s == "unsigned_long" || s == "unsigned_long_long") return {Rep::W64, 8, 8};
+      if (s == "double") return {Rep::F64, 8, 8};
       fail("unsupported type " + s);
     }
     const std::string& h = t.head();
@@ -661,6 +737,19 @@ struct Builder {
     unsigned i = it->second;
     if (reg_rep.size() <= i) reg_rep.resize(i + 1, Rep::W64);
     return i;
+  }
+
+  // how the value of the expression X is kept: what a call needs of its arguments (a double goes in a floating-point
+  // register)
+  Rep rep_of(const Sx& x) {
+    if (x.kind == Sx::Atom && !x.text.empty() && x.text[0] == '%' && !slot_reg.count(x.text)) return reg_rep[reg_index(x)];
+    if (x.kind == Sx::List && x.kids.size() >= 2) {
+      const std::string& h = x.head();
+      if (h == "const" || h == "load" || h == "call" || h == "i2f" || h == "fadd" || h == "fsub" || h == "fmul" ||
+          h == "fdiv")
+        return type(x.kids[1]).rep;
+    }
+    return Rep::W64;
   }
 
   Fn* module_fn(const std::string& name) {
@@ -726,6 +815,7 @@ struct Builder {
     if (h == "const" && x.kids.size() == 3) {
       Ty t = type(x.kids[1]);
       const std::string& v = x.kids[2].text;
+      if (t.rep == Rep::F64) return std::make_unique<Const>(bits_of_f64(std::strtod(v.c_str(), nullptr)));
       u64 bits = v[0] == '-' ? static_cast<u64>(std::strtoll(v.c_str(), nullptr, 10)) : std::strtoull(v.c_str(), nullptr, 10);
       if (v == "true") bits = 1;
       if (v == "false") bits = 0;
@@ -770,6 +860,21 @@ struct Builder {
       }
       void* p = dlsym(RTLD_DEFAULT, target.text.c_str());
       if (!p) fail("unresolved function " + target.text);
+      std::vector<bool> is_f;
+      int nw = 0, nd = 0;
+      for (std::size_t i = 3; i < x.kids.size(); ++i) {
+        is_f.push_back(rep_of(x.kids[i]) == Rep::F64);
+        ++(is_f.back() ? nd : nw);
+      }
+      if (nd > 0 || t.rep == Rep::F64) {
+        if (nw > 6 || nd > 8) fail("a call of " + target.text + " with arguments on the stack and a double");
+        auto c = std::make_unique<CallExtF>();
+        c->p = p;
+        c->r = t.rep;
+        c->is_f = std::move(is_f);
+        for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(expr(x.kids[i]));
+        return c;
+      }
       auto c = std::make_unique<CallExt>();
       c->p = p;
       c->r = t.rep;
@@ -779,12 +884,24 @@ struct Builder {
     static const std::map<std::string, std::pair<Op, int>> ops = {
         {"wadd", {Op::Add, 0}}, {"wsub", {Op::Sub, 0}}, {"wmul", {Op::Mul, 0}}, {"wshl", {Op::Shl, 0}},
         {"cshl", {Op::Shl, 0}}, {"cshr", {Op::Shr, 0}}, {"and", {Op::And, 0}}, {"or", {Op::Or, 0}},
-        {"xor", {Op::Xor, 0}}, {"eq", {Op::Eq, 0}}, {"ne", {Op::Ne, 0}}, {"lt.s", {Op::Lt, 1}}, {"le.s", {Op::Le, 1}},
+        {"xor", {Op::Xor, 0}}, {"cdiv", {Op::Div, 0}}, {"crem", {Op::Rem, 0}}, {"eq", {Op::Eq, 0}}, {"ne", {Op::Ne, 0}}, {"lt.s", {Op::Lt, 1}}, {"le.s", {Op::Le, 1}},
         {"gt.s", {Op::Gt, 1}}, {"ge.s", {Op::Ge, 1}}, {"lt.u", {Op::Lt, 2}}, {"le.u", {Op::Le, 2}},
         {"gt.u", {Op::Gt, 2}}, {"ge.u", {Op::Ge, 2}}};
+    if (h == "i2f" && x.kids.size() == 3 && type(x.kids[1]).rep == Rep::F64) return std::make_unique<I2F>(expr(x.kids[2]));
+    if (x.kids.size() == 4 && (h == "fadd" || h == "fsub" || h == "fmul" || h == "fdiv" || h == "lt.f" || h == "le.f")) {
+      if (type(x.kids[1]).rep != Rep::F64) fail("(" + h + ") of a type other than double");
+      auto a = expr(x.kids[2]), b = expr(x.kids[3]);
+      if (h == "fadd") return std::make_unique<FBin<FOp::Add>>(std::move(a), std::move(b));
+      if (h == "fsub") return std::make_unique<FBin<FOp::Sub>>(std::move(a), std::move(b));
+      if (h == "fmul") return std::make_unique<FBin<FOp::Mul>>(std::move(a), std::move(b));
+      if (h == "fdiv") return std::make_unique<FBin<FOp::Div>>(std::move(a), std::move(b));
+      if (h == "lt.f") return std::make_unique<FBin<FOp::Lt>>(std::move(a), std::move(b));
+      return std::make_unique<FBin<FOp::Le>>(std::move(a), std::move(b));
+    }
     auto it = ops.find(h);
     if (it != ops.end() && x.kids.size() == 4) {
       Ty t = type(x.kids[1]);
+      if (t.rep == Rep::F64) fail("(" + h + ") of a double");
       Op op = it->second.first;
       bool sgn = it->second.second == 1 || (it->second.second == 0 && is_signed(t.rep));
       // the small-integer test: (eq long (and long X (const long 1)) (const long 1))
@@ -797,7 +914,7 @@ struct Builder {
       }
       // a comparison of a narrower type compares its normalized values: signed ones sign-extended, unsigned ones zero-
       // extended (norm), so the 64-bit comparison of BinT gives the narrow one's answer
-      bool fast = op != Op::Shl && op != Op::Shr && op != Op::Xor;
+      bool fast = op != Op::Shl && op != Op::Shr && op != Op::Xor && op != Op::Div && op != Op::Rem;
       if (fast) return bin_node(op, t.rep, sgn, x.kids[2], x.kids[3]);
       return std::make_unique<Bin>(op, t.rep, sgn, expr(x.kids[2]), expr(x.kids[3]));
     }
@@ -842,8 +959,43 @@ struct Builder {
         fn->label_pos[static_cast<std::size_t>(label(x.kids[1].text))] = out.size();
         continue;
       }
+      if (top && h == "if" && has_label(x)) {
+        flat_if(x, out);
+        continue;
+      }
       if (auto st = stmt(x)) out.push_back(std::move(st));
     }
+  }
+
+  static bool has_label(const Sx& x) {
+    if (x.kind != Sx::List) return false;
+    if (x.head() == "label") return true;
+    for (const Sx& k : x.kids)
+      if (has_label(k)) return true;
+    return false;
+  }
+
+  // An `if` at the top level with a label inside (the lowering puts some in its branches), flattened into the top level,
+  // where the labels are: (if C (then T...) (else E...)) becomes an if of two gotos, then T at one label and E at the
+  // other, and a goto past E at the end of T. Branches that have labels of their own are flattened in turn.
+  void flat_if(const Sx& x, std::vector<std::unique_ptr<Stmt>>& out) {
+    std::string base(1, '\0');
+    base += std::to_string(labels.size());
+    int lt = label(base + "then"), le = label(base + "else"), lend = label(base + "end");
+    auto s = std::make_unique<If>();
+    s->c = expr(x.kids[1]);
+    s->then_b.list.push_back(std::make_unique<Goto>(lt));
+    s->else_b.list.push_back(std::make_unique<Goto>(le));
+    out.push_back(std::move(s));
+    for (const char* part : {"then", "else"}) {
+      fn->label_pos[static_cast<std::size_t>(std::strcmp(part, "then") == 0 ? lt : le)] = out.size();
+      for (std::size_t i = 2; i < x.kids.size(); ++i) {
+        if (x.kids[i].head() != "then" && x.kids[i].head() != "else") fail("unexpected part of an if: " + x.kids[i].head());
+        if (x.kids[i].head() == part) stmts(x.kids[i].kids, 1, out, true);
+      }
+      if (std::strcmp(part, "then") == 0) out.push_back(std::make_unique<Goto>(lend));
+    }
+    fn->label_pos[static_cast<std::size_t>(lend)] = out.size();
   }
 
   int label(const std::string& name) {
@@ -981,6 +1133,9 @@ Module* load(const std::string& text, std::string* err) {
           if (k.head() == "params")
             for (std::size_t i = 1; i < k.kids.size(); ++i) f->params.push_back(b.type(k.kids[i].kids.back()));
         }
+        bool has_f = f->ret.rep == Rep::F64;
+        for (const Ty& t : f->params) has_f = has_f || t.rep == Rep::F64;
+        if (has_f) throw ParseError{f->name + ": a function of double parameters or result"};
         m->by_name[f->name] = f.get();
         m->fns.push_back(std::move(f));
       } else if (h == "ir-module" || h == "producer" || h == "abi-type") {
