@@ -38,6 +38,7 @@
 #include "mrb_gems.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10923,6 +10924,34 @@ void number_sym_ids(Shared &sh) {
 
 }  // namespace
 
+// --world-enter: a call of mrbbc_world_enter_call with the body's number and its call (argv, blk, argc, kw) at the start of
+// each method body mrb_mN, after its slots (docs/notes/mrbbc-world-image.md).
+static std::string world_enter_hooks(const std::string &text) {
+  static const std::string head = "(function \"mrb_m";
+  std::string out;
+  out.reserve(text.size() + text.size() / 16);
+  std::size_t from = 0;
+  for (std::size_t at = text.find(head); at != std::string::npos; at = text.find(head, from)) {
+    std::size_t digits = at + head.size(), end = digits;
+    while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) ++end;
+    std::size_t body = text.find('\n', at);
+    if (end == digits || end >= text.size() || text[end] != '"' || body == std::string::npos ||
+        text.find("(param %4 \"kw\" long)", at) > body) {
+      out.append(text, from, at + head.size() - from);
+      from = at + head.size();
+      continue;
+    }
+    ++body;
+    while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+    out.append(text, from, body - from);
+    out += "  (eval (call void &\"mrbbc_world_enter_call\" (const int " + text.substr(digits, end - digits) +
+           ") %1 %2 %3 %4))\n";
+    from = body;
+  }
+  out.append(text, from, std::string::npos);
+  return out;
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -11207,6 +11236,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.data << "))\n";
   }
   emit_i64_exports(sh, options);
+  if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes

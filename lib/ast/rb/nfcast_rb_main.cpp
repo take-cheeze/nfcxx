@@ -25,6 +25,9 @@
 //                          (on-stack replacement)
 //   NFCAST_RB_VERBOSE=1    say on stderr when the tier compiles and when it switches
 //   NFCAST_RB_PRINT_VALUE=1  print the value the program returns the way mruby's p prints it (tests/mrbbc/runtime/driver.c)
+//   MRBBC_WORLD_DUMP=FILE, MRBBC_WORLD_IMAGE=FILE (with MRBBC_WORLD_DUMP_AT=ENTRY)  the world dump and the world image, taken
+//                          when the entry starts (docs/notes/mrbbc-world-dump.md, mrbbc-world-image.md); interpreted only
+//   MRBBC_WORLD_RESTORE=FILE  run from the world image FILE: restored, then its entry called (no boot)
 //   NFCAST_RB_STATS=1      print the counts of interpreted and compiled calls, of the loop back-edges interpreted and of
 //                          the on-stack replacements on stderr at exit
 // --compiled-ir prints the module the tier compiles from PROGRAM.ir (the IR and its on-stack replacement entries) and exits.
@@ -55,6 +58,9 @@ int mrbbc_top_exited(void);
 void mrbbc_print(const MV* v);
 void mrbbc_world_dump_setup(const char* path, const char* at);
 void mrbbc_world_enter(int id);
+void mrbbc_world_enter_call(int id, const MV* argv, const MV* blk, long argc, long kw);
+void mrbbc_world_image_setup(const char* path);
+int mrbbc_world_start(MV* ret);
 }
 
 namespace {
@@ -281,9 +287,23 @@ int main(int argc, char** argv) {
   std::string mode = env_or("NFCAST_RB_TIER", "background");
   // The world dump (docs/notes/mrbbc-world-dump.md): every method the program starts is seen by the interpreter, so it runs
   // interpreted (no compiled tier) and reports each start to the runtime, which writes the dump when the entry starts.
-  if (const char* wd = std::getenv("MRBBC_WORLD_DUMP"); wd && *wd) {
+  // MRBBC_WORLD_IMAGE (docs/notes/mrbbc-world-image.md) writes the world image there too, with the entry's call.
+  const char* wd = std::getenv("MRBBC_WORLD_DUMP");
+  const char* wi = std::getenv("MRBBC_WORLD_IMAGE");
+  if ((wd && *wd) || (wi && *wi)) {
+    if (wi && *wi) mrbbc_world_image_setup(wi);
     mrbbc_world_dump_setup(wd, std::getenv("MRBBC_WORLD_DUMP_AT"));
-    nfcast_rb::set_enter_hook(g_m, [](int id, void*) { mrbbc_world_enter(id); }, nullptr);
+    nfcast_rb::set_enter_hook(
+        g_m,
+        [](int id, const std::uint64_t* a, int n, void*) {
+          // a method body's arguments: ret, argv, blk, argc, kw
+          if (n >= 5)
+            mrbbc_world_enter_call(id, reinterpret_cast<const MV*>(a[1]), reinterpret_cast<const MV*>(a[2]),
+                                   static_cast<long>(a[3]), static_cast<long>(a[4]));
+          else
+            mrbbc_world_enter(id);
+        },
+        nullptr);
     mode = "off";
     unsetenv("NFCAST_RB_SO");
   }
@@ -323,7 +343,8 @@ int main(int argc, char** argv) {
   if (progname) argv[1] = const_cast<char*>(progname);
   mrbbc_progname = argv[1];
   mrbbc_set_args(argc - 1, argv + 1);
-  mrbbc_run(entry, reinterpret_cast<MV*>(ret));
+  // MRBBC_WORLD_RESTORE=IMAGE (docs/notes/mrbbc-world-image.md): the world from the image, then the entry, without the boot
+  if ((wi && *wi) || !mrbbc_world_start(reinterpret_cast<MV*>(ret))) mrbbc_run(entry, reinterpret_cast<MV*>(ret));
   if (const char* pv = std::getenv("NFCAST_RB_PRINT_VALUE"); pv && *pv == '1' && !mrbbc_top_exited())
     mrbbc_print(reinterpret_cast<MV*>(ret));
   return 0;

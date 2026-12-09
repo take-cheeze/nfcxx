@@ -484,6 +484,7 @@ RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noretu
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED int random_default_used(void);
 RT_SHARED const char *sym_of(const MV *v);
 RT_SHARED void time_alloc(MV *dst);
 #if MRBBC_LIBUV

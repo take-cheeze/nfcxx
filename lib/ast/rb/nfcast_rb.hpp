@@ -53,8 +53,9 @@ Stats stats(Module* m);
 // The hook the tier uses: called every `every` interpreted calls and loop back-edges together (0 turns it off).
 void set_call_hook(Module* m, std::uint64_t every, void (*hook)(Module*, void*), void* data);
 
-// The hook the world dump uses: called with N at each interpreted start of a method body mrb_mN (nullptr turns it off).
-void set_enter_hook(Module* m, void (*hook)(int id, void*), void* data);
+// The hook the world dump and the world image use: called with N at each interpreted start of a method body mrb_mN, with the
+// call's arguments (ret, argv, blk, argc, kw: n of them, as words) (nullptr turns it off).
+void set_enter_hook(Module* m, void (*hook)(int id, const std::uint64_t* args, int n, void*), void* data);
 
 }  // namespace nfcast_rb
 
