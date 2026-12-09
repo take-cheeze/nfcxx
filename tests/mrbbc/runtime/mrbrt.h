@@ -590,6 +590,10 @@ void mrbbc_mret_ask(void);
 long mrbbc_mret_take(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
+void mrbbc_vargs_ask(long pos, const MV *items, long n);
+long mrbbc_vargs_take(void);
+void mrbbc_vargs_fill(MV *dst, long pos, long cap);
+void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);

@@ -177,6 +177,38 @@ std::string num(long long v) { return std::to_string(v); }
 // A label of an instruction, by its byte offset in the iseq.
 std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 
+// Array arguments that do not escape (vargs_body, vargs_sites; docs/notes/mrbbc-pathb.md, "Array arguments read by
+// index"). The most items a fused literal array argument has: a callee's slot of a parameter that it indexes with a
+// register or a negative constant keeps this many.
+constexpr unsigned kVargsCap = 8;
+// A method body's parameters that a self call may pass as runs of values instead of arrays: a required parameter, at
+// most the 14th, that the body only reads as the receiver of a GETIDX or GETIDX0 and never writes.
+struct VargsBody {
+  bool done = false;
+  std::map<unsigned, unsigned> caps;  // a parameter (its register, its argv position) -> the items its slot keeps
+  struct Use {
+    unsigned param = 0;
+    bool konst = false;  // the index is the constant k (a LOADI right before the GETIDX, or GETIDX0's 0)
+    long long k = 0;
+  };
+  std::map<std::size_t, Use> uses;  // a GETIDX or GETIDX0 that reads an item of such a parameter, by pc
+};
+// A self call that passes literal arrays as runs of values (vargs_sites): each fused argument's position, register,
+// item count and the caller's slot of its items; ids are the methods of the name whose bodies take every one of them.
+struct VargsArg {
+  unsigned pos = 0, reg = 0, n = 0;
+  std::size_t array_idx = 0;
+  std::string slot;
+};
+struct VargsCall {
+  std::vector<VargsArg> args;
+  std::set<int> ids;
+};
+struct VargsSites {
+  std::map<std::size_t, VargsCall> calls;  // by the SSEND's index
+  std::map<std::size_t, std::size_t> arrays;  // a fused ARRAY's index -> its SSEND's index
+};
+
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
@@ -194,6 +226,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, unsigned> multi_ret;  // multi_ret's answers (0: not such a body)
+  std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -350,6 +383,9 @@ struct Ctx {
   // a method whose returns give their values to the caller's registers when it asks (multi_ret): the long that root_frame
   // takes the request on entry (mrbbc_mret_take; nonzero: the caller asked)
   std::string mret;
+  // a method whose parameters a caller may pass as runs of values (vargs_body): the long mask of the argv positions the
+  // caller fused, that root_frame takes on entry (mrbbc_vargs_take)
+  std::string vmask;
   // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
   // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
   std::string pend_d, pend_flag;
@@ -3094,10 +3130,44 @@ std::string method_call(Shared &sh, int m, const std::string &argv, const std::s
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + args + "))";
 }
 
+// Array arguments that do not escape (vargs_sites): before the branches of a call whose literal arrays were not made, the
+// arrays are made in the argument vector (mrbbc_ary_lit of the items' slot) unless the id is one of the methods that take
+// them as values (asked: the ids the branches ask; none when the shared dispatcher runs the call).
+void emit_vargs_prelude(Ctx &c, const VargsCall &va, const std::string &id, const std::string &argv, const std::vector<int> &ids,
+                        bool asked) {
+  const std::string skip = "\"vs" + c.fresh().substr(1) + "\"";
+  if (asked) {
+    for (int m : ids) {
+      if (va.ids.count(m) == 0) continue;
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then (goto " + skip + ")))");
+    }
+  }
+  for (const VargsArg &a : va.args) {
+    const std::string p = c.fresh();
+    c.line("(let " + p + " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * a.pos)) + "))");
+    c.line("(eval (call void &\"mrbbc_ary_lit\" " + p + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
+  }
+  c.line("(label " + skip + ")");
+}
+
+// The requests of a branch that asks method m for its array arguments as values (mrbbc_vargs_ask: a position, the items).
+std::string vargs_asks(const VargsCall &va) {
+  std::string out;
+  for (const VargsArg &a : va.args) {
+    out += "(eval (call void &\"mrbbc_vargs_ask\" (const long " + num(a.pos) + ") $\"" + a.slot + "\" (const long " +
+           num(a.n) + "))) ";
+  }
+  return out;
+}
+
 // mret: the methods asked for their values (multi_ret), whose branch sets the cell first and the bool spread after.
+// va: a call whose literal array arguments were not made (vargs_sites); the branches of va's ids ask for them as values.
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
-                          const std::set<int> *mret = nullptr, const std::string &spread = "") {
+                          const std::set<int> *mret = nullptr, const std::string &spread = "",
+                          const VargsCall *va = nullptr) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
   if (named != sh.methods_named.end()) ids = named->second;
@@ -3110,6 +3180,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
+  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -3132,6 +3203,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
+        if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va) + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv);
@@ -5196,6 +5268,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
   }
+  // so does a method whose array parameters a caller may pass as values (vargs_body); the body copies them (emit_vargs_fill)
+  if (c.kind == Kind::Method && !c.vmask.empty() && region_data.empty()) {
+    out << "  (let " << c.vmask << " long (call long &\"mrbbc_vargs_take\"))\n";
+  }
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
   const std::string base = c.heap ? c.fresh() : "$\"frame\"";
   if (c.heap) {
@@ -5963,6 +6039,270 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Array arguments that do not escape (docs/notes/mrbbc-pathb.md, "Array arguments read by index"). A required parameter
+// j (at most the 14th) of a method body qualifies when the body reads it only as the receiver of an index:
+//   - GETIDX0 d j, with d and d+1 not j;
+//   - MOVE t j for a temporary t, then, in straight-line code that no jump lands in, GETIDX t (or GETIDX0 t t). The
+//     instructions in between are loads, moves, operators and sends that neither read nor write t;
+// and no instruction writes j (a reassignment), reads it otherwise (a store, a send, a return, zsuper's ARGARY, an opcode
+// reg_use does not model) or a block sees it. The body has no catch table, no block, no keyword or post parameters, and
+// no call of a name that reads locals (binding, eval, ...). A GETIDX's index is a constant when the instruction before it
+// is a LOADI of t+1. The caps: a parameter's slot keeps max(k) + 1 items when every index is a constant k >= 0, else
+// kVargsCap (mrbbc_vargs_aref reads them with the length).
+const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
+  VargsBody &vb = sh.vargs[&body];
+  if (vb.done) return vb;
+  vb.done = true;
+  if (!body.catches.empty() || !body.reps.empty() || sh.pruned.count(&body) != 0) return vb;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  if (insns.empty() || insns[0].op != mrb::OP_ENTER) return vb;
+  const std::uint32_t aspec = insns[0].args.at(0);
+  const unsigned req = (aspec >> 18) & 0x1f, post = (aspec >> 7) & 0x1f, key = (aspec >> 2) & 0x1f, kd = (aspec >> 1) & 1;
+  if (post != 0 || key != 0 || kd != 0) return vb;
+  static const std::set<std::string> reads_locals = {"binding", "local_variables", "eval", "instance_eval", "instance_exec",
+                                                     "class_eval", "class_exec", "module_eval", "module_exec"};
+  const std::set<std::size_t> landing = landing_pcs(body, insns);
+  std::set<unsigned> ok;
+  for (unsigned j = 1; j <= req && j <= 14 && j < body.nlocals; ++j) ok.insert(j);
+  std::map<std::size_t, VargsBody::Use> uses;
+  // between a MOVE t j and its GETIDX: an instruction that leaves t alone and does not jump
+  auto passes = [&](const mrb::Insn &m, unsigned t) {
+    switch (m.op) {
+      case mrb::OP_MOVE: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2:
+      case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
+      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
+      case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_LOADSELF: case mrb::OP_LOADL:
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
+      case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_GETIDX:
+      case mrb::OP_GETIDX0: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSEND0:
+      case mrb::OP_ARRAY: case mrb::OP_ARRAY2:
+        break;
+      default:
+        return false;
+    }
+    const RegUse u = reg_use(m);
+    if (u.all || m.args.empty() || m.args[0] == t) return false;
+    return std::find(u.use.begin(), u.use.end(), t) == u.use.end() && std::find(u.def.begin(), u.def.end(), t) == u.def.end();
+  };
+  for (std::size_t i = 1; i < insns.size() && !ok.empty(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (ext_prefix(in)) continue;
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
+         in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+        reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
+      return vb;
+    const RegUse u = reg_use(in);
+    if (u.all) return vb;
+    // a write of j (the operand A of any instruction but a jump's offset)
+    if (!in.args.empty() && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW) ok.erase(in.args[0]);
+    for (unsigned r : u.def) ok.erase(r);
+    for (unsigned r : u.use) {
+      if (ok.count(r) == 0) continue;
+      if (in.op == mrb::OP_GETIDX0 && in.args.at(1) == r && in.args[0] != r && in.args[0] + 1 != r) {
+        uses[in.pc] = {r, true, 0};
+        continue;
+      }
+      bool found = false;
+      const unsigned t = in.args[0];
+      if (in.op == mrb::OP_MOVE && in.args.at(1) == r && t >= body.nlocals) {
+        for (std::size_t k = i + 1; k < insns.size() && k <= i + 17; ++k) {
+          const mrb::Insn &m = insns[k];
+          if (landing.count(m.pc) != 0) break;
+          if (ext_prefix(m)) continue;
+          if ((m.op == mrb::OP_GETIDX && m.args[0] == t) ||
+              (m.op == mrb::OP_GETIDX0 && m.args[0] == t && m.args.at(1) == t)) {
+            VargsBody::Use use{r, m.op == mrb::OP_GETIDX0, 0};
+            const mrb::Insn *ld = k > i + 1 ? &insns[k - 1] : nullptr;
+            long long kv = 0;
+            if (!use.konst && ld != nullptr && ld->args.size() >= 1 && ld->args[0] == t + 1 && loadi_value(*ld, kv)) {
+              use.konst = true;
+              use.k = kv;
+            }
+            uses[m.pc] = use;
+            found = true;
+            break;
+          }
+          if (!passes(m, t)) break;
+        }
+      }
+      if (!found) ok.erase(r);
+    }
+  }
+  for (unsigned j : ok) vb.caps[j] = 0;
+  for (const auto &e : uses) {
+    auto cap = vb.caps.find(e.second.param);
+    if (cap == vb.caps.end()) continue;
+    vb.uses[e.first] = e.second;
+    const long long want = e.second.konst && e.second.k >= 0 ? e.second.k + 1 : static_cast<long long>(kVargsCap);
+    cap->second = static_cast<unsigned>(std::min<long long>(std::max<long long>(cap->second, want), kVargsCap));
+  }
+  return vb;
+}
+
+// A method number whose function honors a request for array arguments as values: a body lowered as a method (not an
+// accessor, a define_method or a run-time accessor body, or a pruned one) with qualifying parameters.
+const VargsBody *vargs_method(Shared &sh, int m) {
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr) return nullptr;
+  if (m == sh.dm_id || m == sh.dyn_reader || m == sh.dyn_writer || sh.accessors.count(m) != 0) return nullptr;
+  if (sh.pruned.count(sh.methods[m]) != 0) return nullptr;
+  const VargsBody &vb = vargs_body(sh, *sh.methods[m]);
+  return vb.caps.empty() ? nullptr : &vb;
+}
+
+// The self calls of irep that pass literal arrays as runs of values. A blockless SSEND of n positional arguments (1 to 14,
+// no keywords) whose argument R[a+pos] is a temporary that an ARRAY or ARRAY2 of 1 to kVargsCap items wrote, in
+// straight-line code before it (plain: no jump lands after the ARRAY, no protected region starts there) whose
+// instructions neither read nor write R[a+pos] and do not jump. The positions fused are the largest set some method of
+// the name takes (vargs_body); the site asks the methods that take all of them. The ARRAY copies its items to a slot of
+// the caller ("vitems" and its pc) instead of making the array; R[a+pos] is nil. A callee's registers start at R[a] (the
+// VM's frame of the call overlaps the caller's), so mrbc never reads an argument register after the call.
+VargsSites vargs_sites(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                       const std::function<bool(std::size_t, std::size_t)> &plain) {
+  VargsSites out;
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_SSEND) continue;
+    const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+    if (k != 0 || n == 0 || n == 15) continue;
+    auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
+    if (named == sh.methods_named.end()) continue;
+    std::vector<std::pair<int, const VargsBody *>> cands;
+    for (int m : named->second) {
+      if (const VargsBody *vb = vargs_method(sh, m)) cands.emplace_back(m, vb);
+    }
+    if (cands.empty()) continue;
+    std::vector<VargsArg> found;
+    for (unsigned pos = 1; pos <= n; ++pos) {
+      const unsigned r = a + pos;
+      if (r < irep.nlocals) continue;
+      for (std::size_t j = idx; j-- > 0 && j + 24 >= idx;) {
+        const mrb::Insn &m = insns[j];
+        if (ext_prefix(m)) continue;
+        const unsigned items = m.op == mrb::OP_ARRAY ? m.args.at(1) : m.op == mrb::OP_ARRAY2 ? m.args.at(2) : 0;
+        if ((m.op == mrb::OP_ARRAY || m.op == mrb::OP_ARRAY2) && m.args[0] == r) {
+          bool straight = items >= 1 && items <= kVargsCap;
+          for (std::size_t q = j + 1; straight && q <= idx; ++q) straight = plain(m.pc, insns[q].pc);
+          if (straight) found.push_back({pos, r, items, j, "vitems" + std::to_string(m.pc)});
+          break;
+        }
+        const RegUse u = reg_use(m);
+        const bool jumps = m.op == mrb::OP_JMP || m.op == mrb::OP_JMPIF || m.op == mrb::OP_JMPNOT ||
+                           m.op == mrb::OP_JMPNIL || m.op == mrb::OP_JMPUW;
+        if (u.all || jumps || m.args.empty() || m.args[0] == r ||
+            std::find(u.use.begin(), u.use.end(), r) != u.use.end() ||
+            std::find(u.def.begin(), u.def.end(), r) != u.def.end())
+          break;
+      }
+    }
+    if (found.empty()) continue;
+    std::vector<VargsArg> best;
+    for (const auto &cand : cands) {
+      std::vector<VargsArg> take;
+      for (const VargsArg &f : found) {
+        if (cand.second->caps.count(f.pos) != 0) take.push_back(f);
+      }
+      if (take.size() > best.size()) best = take;
+    }
+    if (best.empty()) continue;
+    VargsCall call;
+    call.args = best;
+    for (const auto &cand : cands) {
+      bool all = true;
+      for (const VargsArg &f : best) all = all && cand.second->caps.count(f.pos) != 0;
+      if (all) call.ids.insert(cand.first);
+    }
+    for (const VargsArg &f : best) out.arrays[f.array_idx] = idx;
+    out.calls[idx] = call;
+  }
+  return out;
+}
+
+// A fused ARRAY (vargs_sites) of R[src] .. R[src+n-1] into R[dst]: the items to the caller's slot, nil in R[dst].
+bool emit_vargs_array(Ctx &c, const VargsSites &vs, std::size_t idx, unsigned dst, unsigned src) {
+  const auto at = vs.arrays.find(idx);
+  if (at == vs.arrays.end()) return false;
+  for (const VargsArg &a : vs.calls.at(at->second).args) {
+    if (a.array_idx != idx) continue;
+    c.add_slot(a.slot, kV() * a.n);
+    for (unsigned i = 0; i < a.n; ++i) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + a.slot + "\" " + num(static_cast<long long>(kV() * i)) + "))");
+      c.line("(copy " + vsize() + " " + p + " " + c.reg(src + i) + ")");
+    }
+    store_tag(c, c.reg(dst), kTagNil);
+    return true;
+  }
+  return false;
+}
+
+// A fused call that the lowering did not pass to emit_method_branches (another path of SSEND: a builtin, the shared
+// dispatcher's find_and_call, ...): the arrays are made in their registers at mark, the start of the call's code.
+void emit_vargs_fallback(Ctx &c, const VargsSites &vs, std::size_t idx, std::streamoff mark, bool taken) {
+  const auto it = vs.calls.find(idx);
+  if (it == vs.calls.end() || taken) return;
+  std::string add;
+  for (const VargsArg &a : it->second.args) {
+    add += "  (eval (call void &\"mrbbc_ary_lit\" " + c.reg(a.reg) + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))\n";
+  }
+  std::string s = c.body.str();
+  s.insert(static_cast<std::size_t>(mark), add);
+  c.body.str("");
+  c.body << s;
+}
+
+// The callee's side (vargs_body): the mask of the positions its caller fused (root_frame's mrbbc_vargs_take), and for each
+// qualifying parameter j a slot "vargs" j of its length (an Integer) and its first caps[j] items, nil past the length,
+// which mrbbc_vargs_fill copies from the caller's slot when j was fused.
+void emit_vargs_fill(Ctx &c, Shared &sh, const mrb::Irep &irep) {
+  // (any body lowered as a method honors a request; vargs_method says which ones a call asks)
+  if (c.kind != Kind::Method) return;
+  const VargsBody &vb = vargs_body(sh, irep);
+  if (vb.caps.empty()) return;
+  c.vmask = c.fresh();
+  for (const auto &e : vb.caps) {
+    const std::string slot = "vargs" + std::to_string(e.first);
+    c.add_slot(slot, kV() * (1 + e.second));
+    const std::string t = c.fresh(), h = c.fresh();
+    c.line("(let " + t + " long (and long " + c.vmask + " (const long " + num(1LL << e.first) + ")))");
+    c.line("(let " + h + " bool (ne long " + t + " (const long 0)))");
+    c.line("(if " + h + " (then (eval (call void &\"mrbbc_vargs_fill\" $\"" + slot + "\" (const long " + num(e.first) +
+           ") (const long " + num(e.second) + ")))))");
+  }
+}
+
+// A GETIDX or GETIDX0 of a qualifying parameter's item (vargs_body's uses): when the caller fused the parameter, its
+// slot's item (a constant index in the slot) or mrbbc_vargs_aref, then a jump past the GETIDX's own code. Returns the
+// label the GETIDX's code ends with ("" for any other GETIDX).
+std::string emit_vargs_getidx(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (c.vmask.empty()) return "";
+  const VargsBody &vb = vargs_body(sh, irep);
+  const auto it = vb.uses.find(in.pc);
+  if (it == vb.uses.end()) return "";
+  const VargsBody::Use &use = it->second;
+  const unsigned cap = vb.caps.at(use.param);
+  const std::string slot = "$\"vargs" + std::to_string(use.param) + "\"";
+  const std::string own = "\"vn" + c.fresh().substr(1) + "\"", done = "\"vd" + c.fresh().substr(1) + "\"";
+  const std::string t = c.fresh(), z = c.fresh();
+  c.line("(let " + t + " long (and long " + c.vmask + " (const long " + num(1LL << use.param) + ")))");
+  c.line("(let " + z + " bool (eq long " + t + " (const long 0)))");
+  c.line("(if " + z + " (then (goto " + own + ")))");
+  const std::string dst = c.reg(in.args.at(0));
+  if (use.konst && use.k >= 0) {
+    if (use.k < static_cast<long long>(cap)) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset " + slot + " " + num(static_cast<long long>(kV()) * (1 + use.k)) + "))");
+      c.line("(copy " + vsize() + " " + dst + " " + p + ")");
+    } else {
+      store_tag(c, dst, kTagNil);
+    }
+  } else {
+    c.line("(eval (call void &\"mrbbc_vargs_aref\" " + dst + " " + slot + " " + c.reg(in.args.at(0) + 1) + "))");
+  }
+  c.line("(goto " + done + ")");
+  c.line("(label " + own + ")");
+  return done;
+}
+
 // The nil stores of an irep (live_clears), by pc: `fall` before the instruction at pc, on the fall-through from the one
 // before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
 struct LiveClears {
@@ -6373,6 +6713,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
     c.mret = c.fresh();
   }
+  emit_vargs_fill(c, sh, irep);
   // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
   // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
   // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
@@ -7264,6 +7605,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return true;
   };
+  // self calls that pass literal arrays as runs of values (vargs_sites)
+  const VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
+    return plain_pc(from, pc) && pc != pend_leave;
+  });
   // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
   // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
   // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
@@ -7735,7 +8080,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
              lit_plain(insns[j])) {
         const std::size_t before_len = code.size();
-        if (ary_fuse(j).kind != AryFuse::kNone || !lit_code(insns[j], code)) {
+        if (ary_fuse(j).kind != AryFuse::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
+            !lit_code(insns[j], code)) {
           code.resize(before_len);
           break;
         }
@@ -7758,6 +8104,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         sh.lit_names.resize(names_before);
       }
     }
+    const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
+    bool vtaken = false;
     if (!lit_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -8014,6 +8362,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("))");
           break;
         }
+        // an argument of a self call that takes it as values (vargs_sites): the items to a slot, no array
+        if (emit_vargs_array(c, vsites, idx, x[0], src)) break;
         const AryFuse fuse = ary_fuse(idx);
         if (fuse.kind == AryFuse::kSend) {
           const std::string &mname = fuse.name;
@@ -8123,6 +8473,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
         // only keeps the inline path to the plain programs).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
+        // an item of a parameter its caller passed as values (vargs_body): the slot's, then past this code
+        const std::string vdone = emit_vargs_getidx(c, sh, irep, in);
         // a far GETIDX of a literal array that is not made (ary_fuse) reads its items' slot
         if (!zero_idx) {
           const auto far = far_getidx.find(in.pc);
@@ -8140,6 +8492,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
         if (!done.empty()) c.line("(label " + done + ")");
+        if (!vdone.empty()) c.line("(label " + vdone + ")");
         break;
       }
       case mrb::OP_SETIDX: {
@@ -9383,8 +9736,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const unsigned nv = mret_site(idx, name, mret_ids);
           const std::string spread = nv != 0 ? c.fresh() : std::string();
           if (nv != 0) c.line("(let " + spread + " bool (const bool 0))");
+          // literal array arguments not made (vargs_sites): the branches ask for them as values or make them
+          const auto vcall = vsites.calls.find(idx);
+          vtaken = vcall != vsites.calls.end();
           emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
-                               spread);
+                               spread, vtaken ? &vcall->second : nullptr);
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +
@@ -10001,6 +10357,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
     }
+    emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
     if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK &&
         in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE && in.op != mrb::OP_RETTRUE &&

@@ -203,8 +203,9 @@ In order of the expected gain on the programs above:
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
    use is a blockless builtin (`min`, `max`, `sum`, `first`, `last`, `size`, `length`, `empty?`) or an index; and a
    method that always returns a literal of n values hands them to a caller that destructures them without an array.
-   Not done: arrays passed to a method that only indexes them (`dist([i, 1], [2, i])`; designed there), objects and
-   blocks that do not escape, pooled lambdas, `*args`.
+   **Done** too for literal arrays passed by a self call to a method that only indexes the parameter (`dist([i, 1],
+   [2, i])`; "Array arguments read by index" there): the caller asks for them as values and the method copies the items
+   to a slot of its frame. Not done: objects and blocks that do not escape, pooled lambdas, `*args`.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

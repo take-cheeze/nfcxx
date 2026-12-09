@@ -1828,11 +1828,8 @@ with callgrind, the count falls from 148.6 M to 108.3 M instructions with the li
 `multi_ret` pair then brings it to 97.5 M. Array allocations fall from 150,000 to 100,000. The two arrays that remain are
 the arguments of `dist([i, 1], [2, i])`, which only indexes them (`p[0]`, `q[1]`).
 
-Removing them is the next step across methods: a parameter that the body only reads with a constant `GETIDX`/`GETIDX0`
-and never stores, passes on or returns. The design would be a second entry of such a body (`mrb_mN_v`) that takes those
-parameters as runs of values in the caller's frame. Calls through the same `find_ic` branches would select it, and with
-the same open-world fallback. The body's `GETIDX` of the parameter becomes a move, or `mrbbc_vals_aref` for an index that
-is not constant. It is not done: each such body would be lowered twice.
+The method that only indexes them now takes them as values ("Array arguments read by index" below), so the benchmark
+makes no array at all.
 
 `ary_literal_noescape.rb` covers inline arrays that grow, shrink and are copied, the fused `min` and `max` on mixed values,
 and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
@@ -1843,6 +1840,91 @@ class of its own, so those calls keep the array.
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
 block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
 the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
+
+#### Array arguments read by index
+
+`dist([i, 1], [2, i])` made two arrays per call that `dist` only reads as `p[0]` and `q[1]`. The first design was a
+second entry of such a body (`mrb_mN_v`) that takes the parameters as runs of values, which lowers each body twice. The
+one built reuses `multi_ret`'s pattern instead: one body, and a request from the caller that the runtime holds.
+
+**The callee** (`vargs_body`). A required parameter j (at most the 14th) qualifies when the body reads it only as the
+receiver of an index:
+
+- `GETIDX0 d j`, where d and d+1 are not j;
+- `MOVE t j` for a temporary t, then `GETIDX t` (or `GETIDX0 t t`), in straight-line code that no jump lands in. The
+  instructions in between are loads, moves, operators, sends and indexes that neither read nor write t. mrbc writes
+  `p[1]` as `MOVE t p; LOADI_1 t+1; GETIDX t`.
+
+No instruction may write j (a reassignment), and none may read it in another way: a store, a send, a return, zsuper's
+`ARGARY`, or an opcode that `reg_use` does not model. The body has no catch table, no block (a block could see j as an
+upvar), and no keyword or post parameters. It calls no method whose name reads locals (`binding`, `eval`,
+`instance_eval`, ...; mrbbc has no Binding, but the check is cheap). Optional parameters, `*rest` and `&blk` may come with
+it: a required parameter is `argv[j]` whatever the count. A default value may index j too. A `GETIDX`'s index is a
+constant k when the instruction right before it is a `LOADI` of t+1.
+
+Such a method takes the mask of fused positions on entry, before anything can raise or call (`mrbbc_vargs_take` in
+`root_frame`, next to `mrbbc_mret_take`). A slot `vargs<j>` of its frame holds the parameter's length (an Integer) and its
+first items. For each fused j, the body's first lines copy them from the caller (`mrbbc_vargs_fill`). The frame is nil
+on entry, so an item past the length reads as nil. The slot keeps max(k) + 1 items when every index is a constant k >= 0.
+Otherwise it keeps `kVargsCap` (8), the most items a fused argument has.
+
+Each `GETIDX` of j tests j's bit (`emit_vargs_getidx`). When the bit is set, a constant index k >= 0 copies the slot's
+item, or stores nil past the slot. A register index or a negative constant calls `mrbbc_vargs_aref`. That is
+`mrbbc_vals_aref` of the slot's items: an Integer index gives the item or nil, and any other index (a Range, ...) makes
+the array and calls `mrbbc_getidx`. As in mruby, Array's `GETIDX` with an Integer index calls no `[]` that the program
+defines. With the bit clear, the `GETIDX` runs its own code (`emit_ary_get` and the runtime). The parameter's register
+holds nil, which the body never reads otherwise.
+
+**The caller** (`vargs_sites`). A candidate is a blockless `SSEND` with 1 to 14 positional arguments and no keywords. An
+argument `R[a+pos]` qualifies when it is a temporary that an `ARRAY` or `ARRAY2` of 1 to 8 items wrote. The code from
+the `ARRAY` to the `SSEND` must be straight-line: no jump lands in it (`plain_pc`, and not the ensure exit), no
+protected region starts there, and no instruction jumps. No instruction in it may read or write `R[a+pos]`. The fused
+positions are the largest set that some method of the name takes (`vargs_method` leaves out accessors, `define_method`
+and run-time accessor bodies, and pruned bodies). The site asks only the methods that take all of the fused positions.
+The `ARRAY` copies its items to a slot of the caller (`vitems<pc>`) and stores nil in `R[a+pos]` (`emit_vargs_array`). The
+slots are frame roots, so the collector keeps the items until the callee copies them, and after that too.
+
+Nothing that mrbc emits reads an argument register after the call: in the VM, the callee's frame starts at `R[a]`, so
+its registers overwrite `R[a+1]` and up. A literal run of the main program or a class body (`mrbbc_lit_run`) stops at a
+fused `ARRAY` and at its `SSEND`.
+
+**The open world.** The call looks the method up as before (`mrbbc_find_ic`). `emit_method_branches` gets the site
+(`va`). It first jumps past the fallback when the id is one of the asked methods. Otherwise it makes each array in the
+argument vector from the slot (`mrbbc_ary_lit`): this covers a method defined later, another method of the name, a
+`method_missing`, and an id that has no branch (`emit_vargs_prelude`). The branch of an asked method calls
+`mrbbc_vargs_ask(pos, items, n)` for each argument and then the body's function, which takes the request at once.
+With `--shared-dispatch` and more than one method, the dispatcher runs the call, so the arrays are always made. When
+another path of `SSEND` lowers the call (a builtin of the name, `--no-ic --shared-dispatch`'s `mrbbc_find_and_call`,
+...), `emit_vargs_fallback` puts the `mrbbc_ary_lit` of each array into its register at the start of the call's code.
+Calls with a receiver, `send` and `public_send`, `super` and blocks pass arrays and never ask, so the method reads its
+parameter as usual. The request lives in the runtime, as `multi_ret`'s does, so both tiers of nfcast-rb see it.
+
+On the benchmark of pairs and minimums, measured with callgrind (layout 8, QBE), the count falls from 91.5 M to 80.4 M
+instructions (12%). `MRBBC_GC_STATS=2` shows array allocations falling from 100,000 to 0. The output is the same. The
+blocks, strings, vec, nn and mandel benchmarks do not change.
+
+`ary_arg_index.rb` covers these cases:
+
+- constant indexes in range, past the end and negative;
+- register indexes in range, past the end, negative, and a Range;
+- an Integer, a Float and a String item;
+- parameters that escape: stored, returned, passed on, reassigned, read by `size`, or read through a local;
+- a default value, a default that indexes the parameter, `*rest`, `&blk`, `yield` and a keyword parameter;
+- a loop and a branch;
+- a method of a class called with and without a receiver;
+- `__send__` and a splat;
+- a wrong argument count;
+- run-time redefinitions to a method that keeps the arrays and to one that indexes them again.
+
+`ary_arg_index_send.rb` covers `send`, `public_send`, a receiver's method of the same name, a `method_missing`, and a call
+from a block. `rterr/ary_arg_index_item.rb` covers an error that a fused item raises.
+
+Not done:
+
+- a call with a receiver: its lookup is not a self call's, and it needs the same branch;
+- a parameter that the body passes on to another method that only indexes it;
+- a non-literal array argument, which already exists anyway;
+- arrays of more than 8 items.
 
 #### Array indexing inline
 
