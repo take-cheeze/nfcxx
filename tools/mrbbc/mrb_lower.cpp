@@ -354,6 +354,10 @@ struct Ctx {
   // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
   // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
   std::string pend_d, pend_flag;
+  // Type facts (lower_irep's type_facts): what the operator being lowered knows of its left and right operands (a TyK;
+  // 0 for nothing). Set around the lowering of ADD .. GE and ADDI .. SUBILV only, and read by emit_int_op, emit_word_op,
+  // emit_flt_op and emit_binop_fast, which leave out the tag tests (and the runtime's path) that the facts decide.
+  int ty_a = 0, ty_b = 0;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
 
@@ -445,6 +449,44 @@ std::string word_is_int(Ctx &c, const std::string &w) {
   c.line("(let " + m + " " + wty() + " (and " + wty() + " " + w + " " + wconst(1) + "))");
   c.line("(let " + b + " bool (eq " + wty() + " " + m + " " + wconst(1) + "))");
   return b;
+}
+
+// Type facts (type_facts, above lower_irep): what the lowering has proved of a register's value before an instruction.
+// kTySmall is a small integer (the layout's unboxed one: the low bit set in a word layout, the tag MRBBC_INT in layout 16),
+// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float. 0 (kTyNone) is nothing proved.
+enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3 };
+bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
+bool ty_can_int(int k) { return k != kTyFlt; }
+bool ty_num(int k) { return k != kTyNone; }
+
+// The type facts of the operator being lowered, in c.ty_a and c.ty_b for the scope's life.
+struct TyScope {
+  Ctx &c;
+  TyScope(Ctx &ctx, int a, int b) : c(ctx) {
+    c.ty_a = a;
+    c.ty_b = b;
+  }
+  ~TyScope() { c.ty_a = c.ty_b = kTyNone; }
+  TyScope(const TyScope &) = delete;
+  TyScope &operator=(const TyScope &) = delete;
+};
+
+// A condition of the lowered code that a type fact may decide at compile time: k is 0 (false), 1 (true) or 2 (the bool
+// register r, tested at run time).
+struct Cond {
+  int k = 0;
+  std::string r;
+};
+Cond cond_const(bool v) { return Cond{v ? 1 : 0, std::string()}; }
+Cond cond_reg(const std::string &r) { return Cond{2, r}; }
+Cond cond_and(Ctx &c, const Cond &a, const Cond &b) {
+  if (a.k == 0 || b.k == 0) return cond_const(false);
+  if (a.k == 1) return b;
+  if (b.k == 1) return a;
+  const std::string r = c.fresh();
+  c.line("(let " + r + " bool (const bool 0))");
+  c.line("(if " + a.r + " (then (set " + r + " " + b.r + ")))");
+  return cond_reg(r);
 }
 
 // A bool register that is true when the value is nil.
@@ -555,19 +597,24 @@ void call_binop(Ctx &c, int op, const std::string &dst, const std::string &lhs, 
 // cannot wrap, and the result is stored when it is in the small range. A result that is stored jumps to `done`; anything
 // else falls through to the caller's slow path (the runtime makes a boxed integer, or raises the overflow error past 64
 // bits). `cmp`, for a comparison, is set to its truth (Fused).
-void emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg, long long imm,
+//
+// An operand that the type facts prove a small integer (c.ty_a, c.ty_b) is not tested. With both proved, a comparison
+// always takes this path; it returns true then (the caller emits no slow path), and false otherwise.
+bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg, long long imm,
                   const std::string &done, const std::string &cmp = std::string()) {
   const bool is_imm = rhs_reg.empty();
   const std::string w = wty();
   const std::string va = load_word(c, lhs);
   const std::string vb = is_imm ? std::string() : load_word(c, rhs_reg);
-  // one test for both operands: the low bit of va & vb
-  std::string both = va;
-  if (!is_imm) {
+  // one test for the operands not proved small integers: the low bit of va & vb, of one of them, or none
+  const bool test_a = c.ty_a != kTySmall, test_b = !is_imm && c.ty_b != kTySmall;
+  std::string both = test_a ? va : vb;
+  if (test_a && test_b) {
     both = c.fresh();
     c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
   }
-  c.line("(if " + word_is_int(c, both) + " (then");
+  const bool open = test_a || test_b;
+  if (open) c.line("(if " + word_is_int(c, both) + " (then");
   if (op == kOpAdd || op == kOpSub) {
     const char *wop = op == kOpAdd ? "wadd" : "wsub";
     std::string d, r = c.fresh(), ok = c.fresh();
@@ -632,8 +679,10 @@ void emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
     c.line("))");
     if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
     c.line("(goto " + done + ")");
+    if (!open) return true;
   }
-  c.line("))");
+  if (open) c.line("))");
+  return false;
 }
 
 // Floats in the lowered code. A Float is a boxed double in the word layouts: an object (an 8-aligned, nonzero word) whose
@@ -694,47 +743,93 @@ void flt_operand(Ctx &c, const std::string &addr, const std::string &x, const st
   c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))))");
 }
 
+// The double of the boxed Float whose word is in addr (a type fact proved it one: no test).
+std::string flt_load(Ctx &c, const std::string &addr) {
+  std::string pp = c.fresh(), p = c.fresh(), dp = c.fresh(), d = c.fresh();
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + dp + " (ptr double) (offset " + p + " 0))");
+  c.line("(let " + d + " double (load double " + dp + "))");
+  return d;
+}
+
 // The Float fast path of + - * / and the four orderings, after the integer one: a Float with a Float or an Integer, or an
 // Integer with a Float (both classes' own operators, as the runtime's mrbbc_binop has them). The result is boxed by
 // mrbbc_flt_box (a comparison stores true or false and sets `cmp`), and the code jumps to `done`. Anything else falls
 // through to the caller's slow path. `rhs_reg` empty: the right operand is the immediate imm.
-void emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg, long long imm,
+//
+// The type facts (c.ty_a, c.ty_b) take out the tests they decide: a proved Float's double is loaded at once, a proved small
+// integer is converted at once, and a proved Integer is not tested for a Float. Nothing is emitted when neither operand
+// can be a Float. Returns true when the facts prove the path is always taken (a Float with a Float or a small integer):
+// the caller then emits no slow path.
+bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg, long long imm,
                  const std::string &done, const std::string &cmp) {
-  if (!flt_inline()) return;
+  if (!flt_inline()) return false;
+  const bool is_imm = rhs_reg.empty();
+  const int A = c.ty_a, B = is_imm ? kTySmall : c.ty_b;
+  // the path runs for a Float with a Float or an Integer, or an Integer with a Float: one of them can be a Float
+  if (!ty_can_flt(A) && !ty_can_flt(B)) return false;
   const std::string wt = wty();
+  // the path always runs: a Float with a Float or a small integer, or a small integer with a Float
+  const bool always = (A == kTyFlt && (B == kTyFlt || B == kTySmall)) || (A == kTySmall && B == kTyFlt);
   std::string x = c.fresh(), y = c.fresh(), ok = c.fresh();
   c.line("(let " + x + " double (i2f double (const " + wt + " 0)))");
   c.line("(let " + y + " double (i2f double (const " + wt + " 0)))");
   c.line("(let " + ok + " bool (const bool 0))");
-  const std::string va = load_word(c, lhs);
-  const std::string fa = word_flt(c, lhs, va, x);
-  const std::string ia = rhs_reg.empty() ? std::string() : word_is_int(c, va);
-  c.line("(if " + fa + " (then");
-  if (rhs_reg.empty()) {
-    std::string d = c.fresh();
-    c.line("(let " + d + " double (i2f double (const " + wt + " " + num(imm) + ")))");
-    c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1))");
-  } else {
-    const std::string vb = load_word(c, rhs_reg);
-    c.line("(if " + word_is_int(c, vb) + " (then");
-    const std::string d = int_to_double(c, vb);
-    c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1))) (else");
-    const std::string fb = word_flt(c, rhs_reg, vb, y);
-    c.line("(set " + ok + " " + fb + ")))");
+  const std::string va = A == kTyFlt ? std::string() : load_word(c, lhs);
+  // a Float on the left (with a Float or an Integer), and an Integer on the left (with a Float)
+  const bool f_left = ty_can_flt(A), i_left = !is_imm && ty_can_int(A) && ty_can_flt(B);
+  const std::string ia = i_left && A != kTySmall ? word_is_int(c, va) : std::string();
+  bool open_f = false;
+  if (f_left) {
+    if (A == kTyFlt) {
+      c.line("(set " + x + " " + flt_load(c, lhs) + ")");
+    } else {
+      const std::string fa = word_flt(c, lhs, va, x);
+      c.line("(if " + fa + " (then");
+      open_f = true;
+    }
+    if (is_imm) {
+      std::string d = c.fresh();
+      c.line("(let " + d + " double (i2f double (const " + wt + " " + num(imm) + ")))");
+      c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1))");
+    } else if (B == kTyFlt) {
+      c.line("(set " + y + " " + flt_load(c, rhs_reg) + ") (set " + ok + " (const bool 1))");
+    } else if (B == kTySmall) {
+      c.line("(set " + y + " " + int_to_double(c, load_word(c, rhs_reg)) + ") (set " + ok + " (const bool 1))");
+    } else {
+      const std::string vb = load_word(c, rhs_reg);
+      c.line("(if " + word_is_int(c, vb) + " (then");
+      const std::string d = int_to_double(c, vb);
+      c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1)))");
+      if (B == kTyNone) {
+        c.line("(else");
+        const std::string fb = word_flt(c, rhs_reg, vb, y);
+        c.line("(set " + ok + " " + fb + "))");
+      }
+      c.line(")");
+    }
+    if (open_f) c.line(")");
   }
-  c.line(")");
-  if (!rhs_reg.empty()) {
+  if (i_left) {
     // an Integer on the left, a Float on the right
-    c.line("(else (if " + ia + " (then");
-    const std::string vb = load_word(c, rhs_reg);
-    const std::string fb = word_flt(c, rhs_reg, vb, y);
-    c.line("(if " + fb + " (then");
-    const std::string d = int_to_double(c, va);
-    c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))))))");
-  } else {
-    c.line(")");
+    if (open_f) c.line("(else");
+    if (A != kTySmall) c.line("(if " + ia + " (then");
+    if (B == kTyFlt) {
+      c.line("(set " + y + " " + flt_load(c, rhs_reg) + ")");
+      c.line("(set " + x + " " + int_to_double(c, va) + ") (set " + ok + " (const bool 1))");
+    } else {
+      const std::string vb = load_word(c, rhs_reg);
+      const std::string fb = word_flt(c, rhs_reg, vb, y);
+      c.line("(if " + fb + " (then");
+      const std::string d = int_to_double(c, va);
+      c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))");
+    }
+    if (A != kTySmall) c.line("))");
+    if (open_f) c.line(")");
   }
-  c.line("(if " + ok + " (then");
+  if (open_f) c.line(")");
+  if (!always) c.line("(if " + ok + " (then");
   if (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) {
     const char *fop = op == kOpAdd ? "fadd" : op == kOpSub ? "fsub" : op == kOpMul ? "fmul" : "fdiv";
     std::string r = c.fresh();
@@ -752,7 +847,9 @@ void emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     c.line("))");
     if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
   }
-  c.line("(goto " + done + ")))");
+  c.line("(goto " + done + ")");
+  if (!always) c.line("))");
+  return always;
 }
 
 // Arrays in the lowered code: Array#[] and Array#[]= of an Integer index (GETIDX, GETIDX0, SETIDX) and Array#size and
@@ -965,6 +1062,9 @@ std::string done_label(Ctx &c) { return "\"ok" + c.fresh().substr(1) + "\""; }
 // `known_rhs` (with an empty rhs_reg) is a register that holds the immediate already (KnownInts below): the fast path
 // tests only the left operand and the slow path reads that register, so no slot is made for the immediate. `cmp`, for a
 // comparison, is a bool register the code sets to the truth of the result (Fused below).
+//
+// The type facts (c.ty_a, c.ty_b) leave out what they decide: the integer path when an operand is a Float, the Float path
+// when neither operand can be one, the tag test of a small integer, and the runtime's path when the inline one always runs.
 void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg,
                  long long imm, const std::string &known_rhs = std::string(), const std::string &cmp = std::string()) {
   const bool is_imm = rhs_reg.empty();
@@ -974,28 +1074,43 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     rhs_addr = known_rhs;
   } else if (is_imm) {
     imm_slot = "$\"imm" + std::to_string(c.pc) + "\"";
-    c.add_slot("imm" + std::to_string(c.pc), kV());
     rhs_addr = imm_slot;
   }
-  if (word_layout()) {
-    const std::string done = done_label(c);
-    emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
-    emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
-    if (!imm_slot.empty()) store_int_const(c, imm_slot, imm);  // the slow path needs the immediate as a value
+  bool slot_made = false;
+  // the immediate as a value, in its slot, for the slow path
+  auto imm_value = [&] {
+    if (imm_slot.empty()) return;
+    if (!slot_made) c.add_slot("imm" + std::to_string(c.pc), kV());
+    slot_made = true;
+    store_int_const(c, imm_slot, imm);
+  };
+  // the slow path: the runtime does the whole operation
+  auto slow = [&] {
+    imm_value();
     call_binop(c, op, dst, lhs, rhs_addr);
     set_cmp_from(c, cmp, dst);
+  };
+  const int A = c.ty_a, B = is_imm ? kTySmall : c.ty_b;
+  if (word_layout()) {
+    const std::string done = done_label(c);
+    bool always = false;
+    if (A != kTyFlt && B != kTyFlt) always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
+    if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
+    if (!always) slow();
     c.line("(label " + done + ")");
     return;
   }
-  std::string ok;
-  if (is_imm) {
-    ok = tag_is(c, load_tag(c, lhs), kTagInt);
-  } else {
-    std::string ta = load_tag(c, lhs), tb = load_tag(c, rhs_reg);
-    std::string ba = tag_is(c, ta, kTagInt), bb = tag_is(c, tb, kTagInt);
+  if (A == kTyFlt || B == kTyFlt) {
+    slow();
+    return;
+  }
+  const Cond oka = A == kTySmall ? cond_const(true) : cond_reg(tag_is(c, load_tag(c, lhs), kTagInt));
+  const Cond okb = B == kTySmall ? cond_const(true) : cond_reg(tag_is(c, load_tag(c, rhs_reg), kTagInt));
+  const Cond okc = cond_and(c, oka, okb);
+  std::string ok = okc.r;
+  if (okc.k != 2) {
     ok = c.fresh();
-    c.line("(let " + ok + " bool (const bool 0))");
-    c.line("(if " + ba + " (then (set " + ok + " " + bb + ")))");
+    c.line("(let " + ok + " bool (const bool " + num(okc.k) + "))");
   }
 
   // fast: x OP y on the integers; the result goes to dst (for comparisons, as a bool tag)
@@ -1023,7 +1138,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
         c.line("(let " + r + " " + i64ty() + " (" + cop + " " + i64ty() + " " + x + " " + y + "))");
         store_int(c, dst, r);
         c.line(") (else");
-        if (!imm_slot.empty()) store_int_const(c, imm_slot, imm);
+        imm_value();
         call_binop(c, op, dst, lhs, rhs_addr);
         c.line("))");
       } else {
@@ -1046,9 +1161,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     }
   }
   c.line(") (else");
-  if (!imm_slot.empty()) store_int_const(c, imm_slot, imm);  // the slow path needs the immediate as a value: an integer slot
-  call_binop(c, op, dst, lhs, rhs_addr);
-  set_cmp_from(c, cmp, dst);
+  slow();
   c.line("))");
 }
 
@@ -1078,82 +1191,93 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   }
   const std::string w = wty();
   const bool k = known != nullptr;
-  const std::string va = load_word(c, lhs);
-  const std::string vb = k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
   const std::string done = done_label(c);
-  // one test for both operands: the low bit of va & vb (of va alone for a known constant)
-  std::string both = va;
-  if (!k) {
-    both = c.fresh();
-    c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
-  }
-  c.line("(if " + word_is_int(c, both) + " (then");
-  if (op == kOpEq || op == kOpNeq) {
-    std::string r = c.fresh();
-    c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
-    c.line("(if " + r + " (then");
-    store_tag(c, dst, kTagTrue);
-    c.line(") (else");
-    store_tag(c, dst, kTagFalse);
-    c.line("))");
-    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
-    c.line("(goto " + done + ")");
-  } else if (op == kOpDiv || op == kOpMod) {
-    // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is not
-    // the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the range) takes
-    // the runtime's path. |q| <= |x| and |r| < |y| otherwise, so both are small integers.
-    std::string x = c.fresh(), y = c.fresh(), g0 = c.fresh(), g1 = c.fresh(), q = c.fresh(), r = c.fresh();
-    c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
-    c.line("(let " + g0 + " bool (ne " + w + " " + y + " " + wconst(0) + "))");
-    c.line("(if " + g0 + " (then");
-    c.line("(let " + g1 + " bool (ne " + w + " " + y + " " + wconst(-1) + "))");
-    c.line("(if " + g1 + " (then");
-    c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
-    c.line("(let " + q + " " + w + " (cdiv " + w + " " + x + " " + y + "))");
-    c.line("(let " + r + " " + w + " (crem " + w + " " + x + " " + y + "))");
-    std::string nz = c.fresh(), sx = c.fresh(), neg = c.fresh();
-    c.line("(let " + nz + " bool (ne " + w + " " + r + " " + wconst(0) + "))");
-    c.line("(if " + nz + " (then");
-    c.line("(let " + sx + " " + w + " (xor " + w + " " + r + " " + y + "))");
-    c.line("(let " + neg + " bool (lt.s " + w + " " + sx + " " + wconst(0) + "))");
-    std::string q1 = c.fresh(), r1 = c.fresh();
-    c.line("(if " + neg + " (then");
-    c.line("(let " + q1 + " " + w + " (wsub " + w + " " + q + " " + wconst(1) + "))");
-    c.line("(let " + r1 + " " + w + " (wadd " + w + " " + r + " " + y + "))");
-    c.line("(set " + q + " " + q1 + ") (set " + r + " " + r1 + ")))))");
-    store_small(c, dst, op == kOpDiv ? q : r);
-    c.line("(goto " + done + ")))))");
-  } else if (op == kOpShr) {
-    std::string y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), x = c.fresh(), r = c.fresh();
-    c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
-    c.line("(let " + g1 + " bool (le.s " + w + " " + wconst(0) + " " + y + "))");
-    c.line("(if " + g1 + " (then");
-    c.line("(let " + g2 + " bool (lt.s " + w + " " + y + " " + wconst(g_value_bytes * 8 - 1) + "))");
-    c.line("(if " + g2 + " (then");
-    c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
-    c.line("(let " + r + " " + w + " (cshr " + w + " " + x + " " + y + "))");
-    store_small(c, dst, r);
-    c.line("(goto " + done + ")))))");
-  } else {
-    std::string r = c.fresh(), p = c.fresh();
-    if (op == kOpXor) {
-      std::string t = c.fresh();
-      c.line("(let " + t + " " + w + " (xor " + w + " " + va + " " + vb + "))");
-      c.line("(let " + r + " " + w + " (or " + w + " " + t + " " + wconst(1) + "))");
-    } else {
-      c.line("(let " + r + " " + w + " (" + (op == kOpAnd ? "and " : "or ") + w + " " + va + " " + vb + "))");
+  // the type facts: an operand proved a Float leaves out the integer path, one proved a small integer its test; with both
+  // proved, ==, !=, &, | and ^ always take the inline path (`always`: no slow path)
+  const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
+  const bool open = test_a || test_b;
+  bool always = false;
+  if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt)) {
+    const std::string va = load_word(c, lhs);
+    const std::string vb =
+        k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
+    // one test for the operands not proved small integers: the low bit of va & vb (of va alone for a known constant)
+    std::string both = test_a ? va : vb;
+    if (test_a && test_b) {
+      both = c.fresh();
+      c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
     }
-    c.line("(let " + p + " (ptr " + w + ") (offset " + dst + " 0))");
-    c.line("(store " + w + " " + p + " " + r + ")");
-    c.line("(goto " + done + ")");
+    if (open) c.line("(if " + word_is_int(c, both) + " (then");
+    always = !open && (op == kOpEq || op == kOpNeq || op == kOpAnd || op == kOpOr || op == kOpXor);
+    if (op == kOpEq || op == kOpNeq) {
+      std::string r = c.fresh();
+      c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
+      c.line("(if " + r + " (then");
+      store_tag(c, dst, kTagTrue);
+      c.line(") (else");
+      store_tag(c, dst, kTagFalse);
+      c.line("))");
+      if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
+      c.line("(goto " + done + ")");
+    } else if (op == kOpDiv || op == kOpMod) {
+      // Integer#/ and #% floor (mruby's): the truncating quotient and remainder, moved down when the remainder's sign is
+      // not the divisor's. A divisor of 0 (ZeroDivisionError) or -1 (the quotient of the smallest integer leaves the
+      // range) takes the runtime's path. |q| <= |x| and |r| < |y| otherwise, so both are small integers.
+      std::string x = c.fresh(), y = c.fresh(), g0 = c.fresh(), g1 = c.fresh(), q = c.fresh(), r = c.fresh();
+      c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+      c.line("(let " + g0 + " bool (ne " + w + " " + y + " " + wconst(0) + "))");
+      c.line("(if " + g0 + " (then");
+      c.line("(let " + g1 + " bool (ne " + w + " " + y + " " + wconst(-1) + "))");
+      c.line("(if " + g1 + " (then");
+      c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
+      c.line("(let " + q + " " + w + " (cdiv " + w + " " + x + " " + y + "))");
+      c.line("(let " + r + " " + w + " (crem " + w + " " + x + " " + y + "))");
+      std::string nz = c.fresh(), sx = c.fresh(), neg = c.fresh();
+      c.line("(let " + nz + " bool (ne " + w + " " + r + " " + wconst(0) + "))");
+      c.line("(if " + nz + " (then");
+      c.line("(let " + sx + " " + w + " (xor " + w + " " + r + " " + y + "))");
+      c.line("(let " + neg + " bool (lt.s " + w + " " + sx + " " + wconst(0) + "))");
+      std::string q1 = c.fresh(), r1 = c.fresh();
+      c.line("(if " + neg + " (then");
+      c.line("(let " + q1 + " " + w + " (wsub " + w + " " + q + " " + wconst(1) + "))");
+      c.line("(let " + r1 + " " + w + " (wadd " + w + " " + r + " " + y + "))");
+      c.line("(set " + q + " " + q1 + ") (set " + r + " " + r1 + ")))))");
+      store_small(c, dst, op == kOpDiv ? q : r);
+      c.line("(goto " + done + ")))))");
+    } else if (op == kOpShr) {
+      std::string y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), x = c.fresh(), r = c.fresh();
+      c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+      c.line("(let " + g1 + " bool (le.s " + w + " " + wconst(0) + " " + y + "))");
+      c.line("(if " + g1 + " (then");
+      c.line("(let " + g2 + " bool (lt.s " + w + " " + y + " " + wconst(g_value_bytes * 8 - 1) + "))");
+      c.line("(if " + g2 + " (then");
+      c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
+      c.line("(let " + r + " " + w + " (cshr " + w + " " + x + " " + y + "))");
+      store_small(c, dst, r);
+      c.line("(goto " + done + ")))))");
+    } else {
+      std::string r = c.fresh(), p = c.fresh();
+      if (op == kOpXor) {
+        std::string t = c.fresh();
+        c.line("(let " + t + " " + w + " (xor " + w + " " + va + " " + vb + "))");
+        c.line("(let " + r + " " + w + " (or " + w + " " + t + " " + wconst(1) + "))");
+      } else {
+        c.line("(let " + r + " " + w + " (" + (op == kOpAnd ? "and " : "or ") + w + " " + va + " " + vb + "))");
+      }
+      c.line("(let " + p + " (ptr " + w + ") (offset " + dst + " 0))");
+      c.line("(store " + w + " " + p + " " + r + ")");
+      c.line("(goto " + done + ")");
+    }
+    if (open) c.line("))");
   }
-  c.line("))");
-  if (op == kOpDiv) {
-    if (k) emit_flt_op(c, op, dst, lhs, std::string(), *known, done, cmp);
-    else emit_flt_op(c, op, dst, lhs, rhs, 0, done, cmp);
+  if (op == kOpDiv && !always) {
+    if (k) always = emit_flt_op(c, op, dst, lhs, std::string(), *known, done, cmp);
+    else always = emit_flt_op(c, op, dst, lhs, rhs, 0, done, cmp);
   }
-  call_binop(c, op, dst, lhs, rhs);
-  set_cmp_from(c, cmp, dst);
+  if (!always) {
+    call_binop(c, op, dst, lhs, rhs);
+    set_cmp_from(c, cmp, dst);
+  }
   c.line("(label " + done + ")");
 }
 
@@ -5434,6 +5558,215 @@ KnownInts known_ints(const std::vector<mrb::Insn> &insns, const std::set<std::si
   return out;
 }
 
+// Type facts: for each instruction index, the registers whose kind of value (TyK: a small integer, an Integer, a Float) is
+// proved before it runs, on every path that reaches it. A forward dataflow over the function's bytecode, to a fixpoint:
+// facts flow along fallthroughs and jumps, and meet at a join (a small integer and an Integer give an Integer; any other
+// two different kinds give nothing). The operators (emit_int_op, emit_flt_op) leave out the tag tests the facts decide.
+//
+// The sources, each sound on its own:
+// - LOADI* (a small integer, or an Integer outside the layout's small range), LOADL of an Integer (small or not) or of a
+//   Float, and MOVE, which copies the fact.
+// - + - * / of two operands with facts: a Float with a Float or an Integer (either side) gives a Float, an Integer with an
+//   Integer an Integer (a boxed one or a Bignum when it overflows, never a Float; / floors). Both are the runtime's own
+//   operators (mrbbc_binop, its inline paths), which a top-level def does not shadow and the lowering applies to every
+//   such pair. When the build has no Complex (mruby-complex taken out: no_complex), a Float on the left with anything
+//   gives a Float too (Float#+ and the others give a Float or raise); with Complex a Complex operand gives a Complex.
+// - Not a passed guard: after `x + y` the fast path knows x was an integer, but the runtime's path joins it there, so on
+//   that join nothing is known of x. Keeping the fact would need the code after the operator twice.
+//
+// What forgets them:
+// - An instruction writes its destination: a send (SEND, SSEND, their 0 and B forms, GETIDX, SETIDX) every register from
+//   its first on; one this does not model every register.
+// - Program code may run (a send, an operator whose operands are not proved numbers, a constant or class variable read,
+//   STRCAT's to_s): it can call a block of this frame, which sets the frame's registers its SETUPVARs name (captured,
+//   from every block nested in this irep, at any level).
+// - Something lands where the bytecode shows no edge: a catch handler and the begin and end of its range, an entry ENTER
+//   picks, a JMPUW target (the ensure clause runs on the way), and a jump into or out of a protected range (an ensure
+//   clause may run on the way, see pend_targets). These start with nothing proved, as does the function's entry.
+using TypeFacts = std::vector<std::map<std::uint32_t, int>>;
+TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex) {
+  using Facts = std::map<std::uint32_t, int>;
+  const std::size_t n = insns.size();
+  TypeFacts out(n);
+  if (n == 0) return out;
+  std::map<std::size_t, std::size_t> index;
+  for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
+  // the registers a nested block may set (SETUPVAR's register, of any level)
+  std::set<std::uint32_t> captured;
+  std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
+    for (const mrb::Irep &child : ir.reps) {
+      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+        if (in.op == mrb::OP_SETUPVAR) captured.insert(in.args.at(1));
+      }
+      scan(child);
+    }
+  };
+  scan(irep);
+  // the pcs that start with nothing proved
+  std::set<std::size_t> top;
+  for (const mrb::Catch &h : irep.catches) {
+    top.insert(h.target);
+    top.insert(h.begin);
+    top.insert(h.end);
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_JMPUW) top.insert(jump_target(in, s16(in.args.at(0))));
+    if (in.op == mrb::OP_ENTER) {
+      for (std::size_t j = i + 1; j < n; ++j) {
+        top.insert(insns[j].pc);
+        if (insns[j].op != mrb::OP_JMP) break;
+      }
+    }
+  }
+  // the catch ranges a pc is in: an edge between pcs of different ranges starts its target with nothing proved
+  auto ranges = [&](std::size_t pc) {
+    std::vector<std::size_t> r;
+    for (std::size_t k = 0; k < irep.catches.size(); ++k) {
+      if (irep.catches[k].begin <= pc && pc < irep.catches[k].end) r.push_back(k);
+    }
+    return r;
+  };
+  auto join = [](int a, int b) {
+    if (a == b) return a;
+    if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+    return static_cast<int>(kTyNone);
+  };
+  auto kind_of = [](const Facts &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  // the kind of A OP B for + - * / (kTyNone: nothing proved)
+  auto arith = [&](int A, int B) {
+    if (A == kTyFlt && (ty_num(B) || no_complex)) return static_cast<int>(kTyFlt);
+    if (B == kTyFlt && ty_num(A)) return static_cast<int>(kTyFlt);
+    if (ty_num(A) && ty_num(B)) return static_cast<int>(kTyInt);
+    return static_cast<int>(kTyNone);
+  };
+  auto small = [](long long v) { return !word_layout() || (small_min() <= v && v <= small_max()); };
+  std::vector<bool> reached(n, false), forced(n, false);
+  std::vector<Facts> in_facts(n);
+  // the entries: the first instruction and every pc that starts with nothing proved (a handler, an entry ENTER picks),
+  // so that what follows them is joined in even where no modeled edge reaches them
+  std::vector<std::size_t> work = {0};
+  reached[0] = true;
+  for (std::size_t i = 0; i < n; ++i) {
+    forced[i] = top.count(insns[i].pc) != 0;
+    if (forced[i] && !reached[i]) {
+      reached[i] = true;
+      work.push_back(i);
+    }
+  }
+  auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
+    const auto it = index.find(to_pc);
+    if (it == index.end()) return;
+    const std::size_t j = it->second;
+    const bool force = forced[j] || ranges(from_pc) != ranges(to_pc);
+    if (!reached[j]) {
+      reached[j] = true;
+      if (!force) in_facts[j] = f;
+      work.push_back(j);
+      return;
+    }
+    Facts joined;
+    if (!force) {
+      for (const auto &e : in_facts[j]) {
+        const int k = join(e.second, kind_of(f, e.first));
+        if (k != kTyNone) joined[e.first] = k;
+      }
+    }
+    if (joined != in_facts[j]) {
+      in_facts[j] = std::move(joined);
+      work.push_back(j);
+    }
+  };
+  while (!work.empty()) {
+    const std::size_t i = work.back();
+    work.pop_back();
+    const mrb::Insn &in = insns[i];
+    Facts f = in_facts[i];
+    const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
+    auto forget_captured = [&] {
+      for (std::uint32_t r : captured) f.erase(r);
+    };
+    auto forget_from = [&](std::uint32_t r0) {
+      f.erase(f.lower_bound(r0), f.end());
+    };
+    long long v = 0;
+    bool ends = false;
+    if (ext_prefix(in)) {
+    } else if (loadi_value(in, v)) {
+      f[a] = kTySmall;
+    } else if (in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16 ||
+               in.op == mrb::OP_LOADI32) {
+      f[a] = kTyInt;  // outside the layout's small range
+    } else if (in.op == mrb::OP_LOADL) {
+      f.erase(a);
+      if (in.args.at(1) < irep.pool.size()) {
+        const mrb::Pool &k = irep.pool[in.args.at(1)];
+        if (k.kind == mrb::Pool::Kind::Float) f[a] = kTyFlt;
+        else if (k.kind == mrb::Pool::Kind::Int) f[a] = small(k.i) ? kTySmall : kTyInt;
+        else if (k.kind == mrb::Pool::Kind::BigInt) f[a] = kTyInt;
+      }
+    } else if (in.op == mrb::OP_MOVE) {
+      const int k = kind_of(f, in.args.at(1));
+      if (k != kTyNone) f[a] = k;
+      else f.erase(a);
+    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE ||
+               in.op == mrb::OP_LOADSELF || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_STRING ||
+               in.op == mrb::OP_FSTRING || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETIV || in.op == mrb::OP_GETGV ||
+               in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
+      f.erase(a);  // runs no program code: only the written register changes
+    } else if (in.op == mrb::OP_NOP || in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW || in.op == mrb::OP_JMPIF ||
+               in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL || in.op == mrb::OP_SETIV || in.op == mrb::OP_SETGV ||
+               in.op == mrb::OP_SETUPVAR) {
+    } else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV ||
+               in.op == mrb::OP_EQ || in.op == mrb::OP_LT || in.op == mrb::OP_LE || in.op == mrb::OP_GT ||
+               in.op == mrb::OP_GE) {
+      const int A = kind_of(f, a), B = kind_of(f, a + 1);
+      if (!ty_num(A) || !ty_num(B)) forget_captured();
+      const bool math = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+      const int r = math ? arith(A, B) : kTyNone;
+      if (r != kTyNone) f[a] = r;
+      else f.erase(a);
+    } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+      const int A = kind_of(f, a);
+      if (!ty_num(A)) forget_captured();
+      if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) f.erase(in.args.at(1));
+      const int r = arith(A, kTySmall);
+      if (r != kTyNone) f[a] = r;
+      else f.erase(a);
+    } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
+               in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
+      forget_captured();
+      forget_from(a);
+    } else if (in.op == mrb::OP_STRCAT || in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST ||
+               in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
+      forget_captured();
+      f.erase(a);
+    } else if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF ||
+               in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
+               in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP) {
+      ends = true;
+    } else {
+      f.clear();
+    }
+    if (ends) continue;
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
+      merge(in.pc, jump_target(in, s16(in.args.at(0))), f);
+      continue;
+    }
+    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+      merge(in.pc, jump_target(in, s16(in.args.at(1))), f);
+    }
+    if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (reached[i] && !forced[i]) out[i] = in_facts[i];
+  }
+  return out;
+}
+
 bool comparison_op(int op) {
   return op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
 }
@@ -6526,6 +6859,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // register facts (KnownInts and Fused, above lower_irep)
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
   const KnownInts known = known_ints(insns, landing);
+  // type facts (type_facts, above lower_irep); a build without mruby-complex has no Complex value
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+  const TypeFacts tyf = type_facts(irep, insns, no_complex);
+  auto ty_of = [&](std::size_t idx, std::uint32_t r) {
+    const auto it = tyf[idx].find(r);
+    return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
+  };
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -6554,8 +6897,83 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return true;
   };
+  // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
+  // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
+  // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
+  // (and writes none), so the sets are never too small. The edges are the fallthroughs, the jumps and ENTER's entries;
+  // without a catch table there is no other. (A local may also be read by a block after the return; dead_from asks only
+  // of temporaries, which no block sees.)
+  std::vector<std::vector<bool>> live;
+  if (irep.catches.empty() && flt_inline()) {
+    const std::size_t n = insns.size();
+    const std::size_t nr = std::max<std::size_t>(irep.nregs, 1) + kRegSlack;
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
+    std::vector<std::vector<std::size_t>> succ(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const mrb::Insn &in = insns[i];
+      auto edge = [&](std::size_t pc) {
+        const auto it = at.find(pc);
+        if (it != at.end()) succ[i].push_back(it->second);
+      };
+      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+          in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE || in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP)
+        continue;
+      if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
+        edge(jump_target(in, s16(in.args.at(0))));
+        continue;
+      }
+      if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+        edge(jump_target(in, s16(in.args.at(1))));
+      }
+      if (in.op == mrb::OP_ENTER) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+          edge(insns[j].pc);
+          if (insns[j].op != mrb::OP_JMP) break;
+        }
+      }
+      if (i + 1 < n) succ[i].push_back(i + 1);
+    }
+    live.assign(n, std::vector<bool>(nr, false));
+    for (bool more = true; more;) {
+      more = false;
+      for (std::size_t k = n; k-- > 0;) {
+        const mrb::Insn &in = insns[k];
+        std::vector<bool> l(nr, false);
+        for (std::size_t s2 : succ[k]) {
+          for (std::size_t r = 0; r < nr; ++r) l[r] = l[r] || live[s2][r];
+        }
+        const unsigned a = in.args.empty() ? 0 : in.args[0];
+        auto def = [&](unsigned r) { if (r < nr) l[r] = false; };
+        auto use = [&](unsigned r) { if (r < nr) l[r] = true; };
+        if (ext_prefix(in) || in.op == mrb::OP_NOP || in.op == mrb::OP_JMP) {
+        } else if (loads(in.op)) {
+          def(a);
+        } else if (in.op == mrb::OP_MOVE) {
+          def(a);
+          use(in.args.at(1));
+        } else if (float_operator(in.op) || in.op == mrb::OP_EQ) {
+          use(a);
+          use(a + 1);
+        } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV ||
+                   in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL ||
+                   in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK) {
+          use(a);
+        } else if (in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE ||
+                   in.op == mrb::OP_RETFALSE || in.op == mrb::OP_STOP) {
+        } else {
+          l.assign(nr, true);
+        }
+        if (l != live[k]) {
+          live[k] = std::move(l);
+          more = true;
+        }
+      }
+    }
+  }
   // R is written before it is read, from the instruction at j on
   auto dead_from = [&](std::size_t from, std::size_t j, unsigned R) {
+    if (!live.empty()) return j >= insns.size() || (R < live[j].size() && !live[j][R]);
     for (; j < insns.size(); ++j) {
       const mrb::Insn &in = insns[j];
       if (!plain_pc(from, in.pc) || ext_prefix(in)) return false;
@@ -6573,28 +6991,105 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return false;
   };
-  auto float_unbox = [&](std::size_t idx) {
+  // Unboxed Float locals (the JIT's unboxed doubles kept across a loop's back edge, MMC's mrb_float2 locals): a local L of
+  // a function with no catch table, which no block reads or sets (no GETUPVAR or SETUPVAR of it in a nested irep), may
+  // keep its Float in a double dL with a bool fL that says it is there (a function-wide pair, made before the first
+  // instruction, so the flag is right on every path whatever the joins). While fL is set, L's slot keeps an older value,
+  // which the collector may still see. The pair is set by a MOVE into L of an operator's unboxed result (float_unbox: the
+  // MOVE is that result's reader) or of another such local, and copied by a MOVE of L into a temporary whose reader is a
+  // Float operator (move_unbox: the temporary is unboxed for it, as an operator's result is). Every other instruction that
+  // may read L boxes it into its slot first (materialize): any instruction but the loads, MOVE, NOP, JMP and the Float and
+  // integer operators boxes them all, and those box the locals they read. A load or another MOVE into L clears fL.
+  const bool local_unbox = flt_inline() && irep.catches.empty() && kind != Kind::Class;
+  std::set<std::uint32_t> upvar_regs;  // the registers a nested irep reads or sets
+  if (local_unbox) {
+    std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
+      for (const mrb::Irep &child : ir.reps) {
+        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+          if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
+        }
+        scan(child);
+      }
+    };
+    scan(irep);
+  }
+  auto unbox_local = [&](std::uint32_t L) {
+    return local_unbox && L >= 1 && L < irep.nlocals && upvar_regs.count(L) == 0;
+  };
+  // The index of the instruction after insns[idx] that reads its register R (the operator's result, or the temporary a MOVE
+  // wrote), when that reader may take R unboxed: a Float operator in the same straight-line code, after which R is written
+  // before it is read again, or (to_local) a MOVE of R into a local that unbox_local allows, with the same condition after
+  // it. SIZE_MAX otherwise.
+  auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local) -> std::size_t {
     const mrb::Insn &p = insns[idx];
-    const unsigned R = p.args.at(0);
-    if (!flt_inline() || R < irep.nlocals) return false;
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
       const mrb::Insn &in = insns[j];
-      if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return false;
+      if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
       const unsigned a = in.args.empty() ? 0 : in.args[0];
       if (float_operator(in.op)) {
-        if (a == R) return true;                       // the reader writes R too
-        if (a + 1 == R) return dead_from(p.pc, j + 1, R);
+        if (a == R) return j;                       // the reader writes R too
+        if (a + 1 == R) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
-        if (a == R) return false;
+        if (a == R) return SIZE_MAX;
       } else if (in.op == mrb::OP_MOVE) {
-        if (a == R || in.args.at(1) == R) return false;
+        if (to_local && in.args.at(1) == R && a != R && unbox_local(a)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+        if (a == R || in.args.at(1) == R) return SIZE_MAX;
       } else if (loads(in.op)) {
-        if (a == R) return false;
+        if (a == R) return SIZE_MAX;
       } else {
-        return false;
+        return SIZE_MAX;
       }
     }
-    return false;
+    return SIZE_MAX;
+  };
+  auto float_unbox = [&](std::size_t idx) {
+    const unsigned R = insns[idx].args.at(0);
+    if (!flt_inline() || R < irep.nlocals) return false;
+    return unboxed_reader(idx, R, true) != SIZE_MAX;
+  };
+  // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag
+  std::set<std::uint32_t> flt_locals;
+  for (std::size_t i = 0; local_unbox && i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op != mrb::OP_ADD && in.op != mrb::OP_SUB && in.op != mrb::OP_MUL && in.op != mrb::OP_DIV) continue;
+    if (!float_unbox(i)) continue;
+    const std::size_t j = unboxed_reader(i, in.args.at(0), true);
+    if (insns[j].op == mrb::OP_MOVE) flt_locals.insert(insns[j].args.at(0));
+  }
+  for (bool more = !flt_locals.empty(); more;) {
+    more = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_MOVE && flt_locals.count(in.args.at(1)) != 0 && unbox_local(in.args.at(0)) &&
+          flt_locals.insert(in.args.at(0)).second)
+        more = true;
+    }
+  }
+  // (made at the very start of the body, before anything that may jump into it)
+  std::map<std::uint32_t, Unboxed> flt_local;
+  std::string pairs;
+  for (std::uint32_t L : flt_locals) {
+    const Unboxed u{oc.fresh(), oc.fresh()};
+    pairs += "  (let " + u.d + " double (i2f double (const " + wty() + " 0)))\n";
+    pairs += "  (let " + u.flag + " bool (const bool 0))\n";
+    flt_local[L] = u;
+  }
+  if (!pairs.empty()) {
+    const std::string prologue = oc.body.str();
+    oc.body.str(std::string());
+    oc.body << pairs << prologue;
+  }
+  // a MOVE of an unboxed local into a temporary that a Float operator reads (unboxed_reader)
+  auto move_unbox = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    return in.op == mrb::OP_MOVE && flt_local.count(in.args.at(1)) != 0 && in.args.at(0) >= irep.nlocals &&
+           unboxed_reader(idx, in.args.at(0), false) != SIZE_MAX;
+  };
+  // boxes the Float of a local whose flag is set into its slot
+  auto materialize = [&](Ctx &c, std::uint32_t L) {
+    const auto it = flt_local.find(L);
+    if (it == flt_local.end()) return;
+    c.line("(if " + it->second.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(L) + " " + it->second.d +
+           ")) (set " + it->second.flag + " (const bool 0))))");
   };
   // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
   //  - send: a blockless zero-argument min, max, sum, first, last, size, length or empty? of R[a] right after it, which
@@ -6758,6 +7253,25 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
     if (ext_prefix(in)) continue;
     const std::vector<std::uint32_t> &x = in.args;
+    // Unboxed Float locals (above): box what this instruction may read
+    if (!flt_local.empty()) {
+      const bool skipped = idx < def_run_end;
+      if (!skipped && (loads(in.op) || in.op == mrb::OP_NOP || in.op == mrb::OP_JMP)) {
+        const auto it = loads(in.op) ? flt_local.find(x[0]) : flt_local.end();
+        if (it != flt_local.end()) c.line("(set " + it->second.flag + " (const bool 0))");
+      } else if (!skipped && in.op == mrb::OP_MOVE) {
+        if (!move_unbox(idx) && flt_local.count(x[0]) == 0) materialize(c, x[1]);
+      } else if (!skipped && (float_operator(in.op) || in.op == mrb::OP_EQ || in.op == mrb::OP_ADDI ||
+                              in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV)) {
+        materialize(c, x[0]);
+        if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) materialize(c, x[1]);
+        else if (in.op != mrb::OP_ADDI && in.op != mrb::OP_SUBI) materialize(c, x[0] + 1);
+      } else if (!skipped && (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)) {
+        materialize(c, x[0]);
+      } else {
+        for (const auto &e : flt_local) materialize(c, e.first);
+      }
+    }
     auto jump_to = [&](std::size_t target) {
       if (!starts.count(target) && !ends.count(target)) {
         throw std::runtime_error("malformed: jump at pc " + std::to_string(in.pc) + " to " + std::to_string(target) +
@@ -6840,7 +7354,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       std::size_t ops = 0;
       const std::size_t names_before = sh.lit_names.size();
       make_run_stops();
-      while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here))) {
+      // (with unboxed Float locals, only loads into other registers: what boxes them or moves their pairs is per
+      // instruction)
+      auto lit_plain = [&](const mrb::Insn &d) {
+        return flt_local.empty() || (loads(d.op) && !d.args.empty() && flt_local.count(d.args[0]) == 0);
+      };
+      while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
+             lit_plain(insns[j])) {
         const std::size_t before_len = code.size();
         if (ary_fuse(j).kind != AryFuse::kNone || !lit_code(insns[j], code)) {
           code.resize(before_len);
@@ -6893,10 +7413,32 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw Refused("refused: ENTER with parameters is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         break;
-      case mrb::OP_MOVE:
+      case mrb::OP_MOVE: {
         if (idx < def_run_end) break;  // the self copy of a def self.name in a run (def_run)
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[1]) + ")");
+        // Unboxed Float locals (above): the pair moves with the value
+        const auto to = flt_local.find(x[0]), from = flt_local.find(x[1]);
+        const auto tmp = unboxed.find(x[1]);
+        if (to != flt_local.end()) {
+          if (tmp != unboxed.end()) {
+            c.line("(set " + to->second.d + " " + tmp->second.d + ") (set " + to->second.flag + " " + tmp->second.flag +
+                   ")");
+          } else if (from != flt_local.end()) {
+            c.line("(set " + to->second.d + " " + from->second.d + ") (set " + to->second.flag + " " +
+                   from->second.flag + ")");
+          } else {
+            c.line("(set " + to->second.flag + " (const bool 0))");
+          }
+        } else if (from != flt_local.end() && move_unbox(idx)) {
+          const Unboxed u{c.fresh(), c.fresh()};
+          c.line("(let " + u.d + " double (i2f double (const " + wty() + " 0)))");
+          c.line("(let " + u.flag + " bool (const bool 0))");
+          c.line("(set " + u.d + " " + from->second.d + ") (set " + u.flag + " " + from->second.flag + ")");
+          unboxed[x[0]] = u;
+        }
+        if (tmp != unboxed.end()) unboxed.erase(tmp);
         break;
+      }
       case mrb::OP_LOADSELF:  // R[a] = self, which is R[0] in every irep (the receiver of def self.name)
         if (idx < def_run_end) break;
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
@@ -6998,7 +7540,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           done_u = done_label(c);
           emit_unboxed_use(c, op, x[0], ua, ub, cmp, done_u);
         }
-        emit_binary(c, op, x[0], x[0] + 1, rhs_known, cmp);
+        {
+          const TyScope facts(c, ty_of(idx, x[0]), ty_of(idx, x[0] + 1));
+          emit_binary(c, op, x[0], x[0] + 1, rhs_known, cmp);
+        }
         if (!done_u.empty()) c.line("(label " + done_u + ")");
         unboxed.erase(x[0]);
         unboxed.erase(x[0] + 1);
@@ -7007,11 +7552,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.pend_flag.clear();
         break;
       }
-      case mrb::OP_ADDI: emit_immediate(c, kOpAdd, x[0], x[1]); break;
-      case mrb::OP_SUBI: emit_immediate(c, kOpSub, x[0], x[1]); break;
-      // ADDILV a b c: a is a local, b is working space, c the immediate (vm.c's OP_MATHILV)
-      case mrb::OP_ADDILV: emit_immediate(c, kOpAdd, x[0], x[2]); break;
-      case mrb::OP_SUBILV: emit_immediate(c, kOpSub, x[0], x[2]); break;
+      case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+        // ADDILV a b c: a is a local, b is working space, c the immediate (vm.c's OP_MATHILV)
+      {
+        const TyScope facts(c, ty_of(idx, x[0]), kTyNone);
+        emit_immediate(c, in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV ? kOpAdd : kOpSub, x[0],
+                       in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI ? x[1] : x[2]);
+        break;
+      }
       case mrb::OP_LOADL: {
         // an integer or a Float constant of the pool (LOADI32's range or wider); other constants are refused
         if (x[1] >= irep.pool.size()) {

@@ -69,8 +69,8 @@ exits; the optimizations are listed below.
 | --- | --- | --- |
 | code variants keyed by the predecessor pc and, for methods of fewer than 5 instructions, the caller pc (parts 2, 5, 7) | the same bytecode gets different machine code for each path into it; tiny methods get a copy per caller, which is how accessors were first inlined | no as such (needs the trace); its static parts are KnownInts and the accessor inlining |
 | inline call and return (part 8) | `ENTER` to `RETURN` of a callee compiled inside the caller's trace, with no VM round trip; about 2× mruby overall | no: mrbbc calls a compiled function already; it has no interpreter round trip to remove |
-| guards recorded once (parts 9, 13) | a guard records the type it proved in `reginfo`, so a later guard on the same register is skipped; `reginfo` is copied from the predecessor, so no merges are needed | **done** for constants; **next** for proved types (plan item 2). Without a trace mrbbc must merge at joins, or reset there as it does now |
-| primitives (part 11) | `mrbjit_define_primitive(class, name, generator)` registers a code generator for a C method; the send site runs it instead of calling the method. The author calls this the main source of the 2–4× | **done** for the operators the runtime treats as builtins (`builtin_op`), and for `Array#[]`, `Array#[]=` and `size` behind a class check ("Array indexing inline" in mrbbc-pathb.md); **next** for Float |
+| guards recorded once (parts 9, 13) | a guard records the type it proved in `reginfo`, so a later guard on the same register is skipped; `reginfo` is copied from the predecessor, so no merges are needed | **done** for constants and for types proved by constants and arithmetic, merged at joins (plan item 2); a passed guard is not a fact, as its slow path joins right after it |
+| primitives (part 11) | `mrbjit_define_primitive(class, name, generator)` registers a code generator for a C method; the send site runs it instead of calling the method. The author calls this the main source of the 2–4× | **done** for the operators the runtime treats as builtins (`builtin_op`), and for `Array#[]`, `Array#[]=` and `size` behind a class check ("Array indexing inline" in mrbbc-pathb.md); Float is inline in the lowered code (Floats in the lowered code, Type facts) |
 | `new` without `funcall` (part 12) | allocation plus a direct call of `initialize`; `RETURN Ra` in `initialize` rewritten to `RETURN R0` | **done** (`emit_new`); the return value is ignored, so no rewriting is needed |
 | mruby-mmm (blog, 2014-05-25) | `obj.move` hands an object back to its class's cache, and the next `new` reuses it; ao-bench 18% faster | **later**: the same thing done automatically is escape analysis |
 | PArray (Qiita) | `PVector4`: a vector of unboxed doubles, `+` and `-` with SSE; 4.7× the Array version on the JIT | no as a class; the unboxed doubles are plan item 1 |
@@ -166,19 +166,41 @@ See "Floats in the lowered code" in `mrbbc-pathb.md`:
 
 Mandelbrot went from 751 M to 261 M instructions: 2.19 G at the start, 88% fewer in all.
 
+## Done in this round: type facts and Float locals
+
+See "Type facts" and "Float locals across a loop's back edge" in `mrbbc-pathb.md`:
+
+- A forward dataflow over each function's bytecode (to a fixpoint, merging at joins) proves registers small integers,
+  Integers or Floats; the operators leave out the tag tests and the runtime paths the facts decide. The sources are
+  constants, `MOVE`s and the results of `+ - * /` on proved numbers; a guard that passed is not one, since the runtime's
+  path joins the fast path right after it.
+- A Float local that no block sees keeps its double and a flag across the loop's back edge, and is boxed only when
+  something other than a Float operator or a `MOVE` reads it. A liveness analysis of the temporaries replaces the
+  straight-line check of the unboxed temporaries.
+
+| Program | Before | Type facts | And Float locals |
+| --- | --- | --- | --- |
+| mandel | 270.6 M | 260.5 M | 135.0 M |
+| nn | 96.1 M | 93.5 M | 92.2 M |
+| vec | 190.6 M | 190.6 M | 188.3 M |
+
 ## Plan
 
 In order of the expected gain on the programs above:
 
 1. **Float fast paths and unboxed Float temporaries** (the JIT's unboxed doubles, MMC's `mrb_float2`): **done** (see
-   "Done in this round: Floats in the lowered code" above). What remains is a Float kept in a local across a loop's back
-   edge, which needs the dataflow pass of items 3 and 4.
-2. **Type facts beyond constants**: extend KnownInts to "this register holds a small integer" and "a Float" after a guard or
-   an arithmetic result, so a second operation on the same value skips its tag test (the catalog's guard removal, MMC's
-   branch refinement).
+   "Done in this round: Floats in the lowered code" above), and a Float local kept unboxed across a loop's back edge:
+   **done** (see "Done in this round: type facts and Float locals"). Not done: Float locals in a function with a catch
+   table (its protected regions are functions of their own) or that a block reads, and Floats in Array elements and
+   instance variables (nn, vec).
+2. **Type facts beyond constants**: **done** for "this register holds a small integer, an Integer or a Float" from
+   constants and arithmetic results, merged at joins (the catalog's guard removal). Not done: facts from a guard that
+   passed (MMC's branch refinement), which needs the code after the guard twice (one copy per outcome) or a loop
+   versioned on its operands' types; and, with Complex in the build, `Float op x` of an unproved `x` (it may be a
+   Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT).
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots.
 
-Items 3 and 4 need a dataflow pass over the whole function, which mrbbc does not have yet: today its facts flow along
-straight-line code only.
+Items 3 and 4 can build on the dataflow of item 2 (`type_facts`) and the liveness of the temporaries (`live` in
+`lower_irep`); the liveness would need a model of what each send reads to prune roots.
