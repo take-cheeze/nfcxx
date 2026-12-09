@@ -79,7 +79,7 @@ while IFS= read -r line; do
   (cd "$work" && env -i RUBY="$(command -v ruby)" PATH="$bin:/usr/bin:/bin" TMPDIR="$tmp" "${envs[@]}" NFCXX_FACTS="$sb/facts" NFCXX_STUB_LOG="$sb/log" \
      NFCXX_STUB_TMP="$tmp" NFCXX_STUB_ROOT="$root" bash "$root/driver" "${args[@]}" >"$sb/bout" 2>"$sb/berr"); orc=$?
 
-  norm() { sed -e "s#$tmp/[^ \"/]*#<tmp>#g" -e "s#$cache#<cache>#g" -e "s#$root#<root>#g" -e "s#$work#<work>#g" -e "s#$sb#<sb>#g"; }
+  norm() { sed -e "s#$tmp/[^ \"/]*#<tmp>#g" -E -e 's#cwd=<tmp>/tmp\.[^ /]+ #cwd=<tmp> #g' -e "s#$cache#<cache>#g" -e "s#$root#<root>#g" -e "s#$work#<work>#g" -e "s#$sb#<sb>#g"; }
   port_txt=$(norm < "$sb/pout")
   oracle_txt=$({ norm < "$sb/log"; echo "STATUS $orc"; })
   [ -s "$sb/bout" ] && oracle_txt+=$'\nSTDOUT-NOT-EMPTY'

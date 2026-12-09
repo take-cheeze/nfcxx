@@ -97,7 +97,7 @@ if [ $compile = 1 ] && [ -n "$csrc" ] && [ -f "$csrc" ] && [ -n "$obj" ]; then
     esac
   done
   ${CCBIN[@]+"${CCBIN[@]}"} ${build[@]+"${build[@]}"}
-  "$(dirname "$0")/weak-symbols" "$csrc" "$asmf"
+  "$(dirname "$0")/weak-symbols.rb" "$csrc" "$asmf"
   exec "${NFCXX_AS:-as}" -o "$obj" "$asmf"
 fi
 exec ${CCBIN[@]+"${CCBIN[@]}"} ${args[@]+"${args[@]}"}
