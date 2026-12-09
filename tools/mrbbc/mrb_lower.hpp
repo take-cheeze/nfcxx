@@ -40,6 +40,9 @@ struct LowerOptions {
   bool no_ic = false;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
+  // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
+  // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
+  bool sym_ids = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls
