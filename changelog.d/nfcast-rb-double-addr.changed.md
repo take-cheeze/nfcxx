@@ -1,0 +1,1 @@
+nfcast-rb: runs the lowering's double temporaries (fadd, fsub, fmul, fdiv, lt.f, le.f, i2f, and calls taking a double), C's cdiv/crem/cadd/csub/cmul, and globals initialized with the addresses of other items.

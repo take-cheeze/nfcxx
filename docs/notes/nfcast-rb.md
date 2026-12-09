@@ -19,11 +19,18 @@ interpreted and a compiled program therefore give the same results by constructi
 (below).
 
 The IR is low-level: functions of statements (`let`, `set`, `store`, `if`, `goto`, `label`, `eval`, `return`) over
-expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators). The
-interpreter (`nfcast_rb.cpp`):
+expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators, and the Float
+temporaries' `double` operators `fadd` `fsub` `fmul` `fdiv` `lt.f` `le.f` `i2f`). A global's initializer is zeros
+(`zero`) or the addresses of other globals and data items (`addr`, as the lowering's tables of names are), filled in once
+every item is placed. The interpreter (`nfcast_rb.cpp`):
 
 - parses the module's S-expressions and builds a node tree for each function. Each node's `eval` returns its value in 64
-  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended);
+  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended, a `double` as its bits);
+- runs C's signed `cadd` `csub` `cmul` `cdiv` `crem` with a defined result where C's has none (the lowering never lets
+  that happen): the wrapped one, and 0 for a division by zero;
+- passes a call's `double` arguments in the floating-point registers and the others in the integer ones
+  (`call_native_mixed`), as the C ABI does when each fits in a register. A call that would need the stack for them, or
+  that returns a `double`, is refused when the tree is built;
 - numbers each function's registers densely. The IR's numbers are sparse: a parameter can be `%90000`;
 - keeps a call's registers and slots on the C stack (`alloca`), and nothing that needs a destructor, because a Ruby raise
   is a `longjmp` through the runtime (`runtime_guard`) that crosses interpreter frames;
