@@ -150,9 +150,28 @@ y = schedule.run(x)
 The IRON backend streams tiles of the same shape and padding through one AIE core. It loads weights
 once per tile group and keeps intermediate activations in core-local memory. The input and output
 ObjectFifos each have two slots by default, so DMA can fill or drain one slot while the core uses the
-other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget conservatively
-accounts for FP32 activations, parameters, and FIFO slots. The scalar kernel uses FP32 arithmetic
-throughout the chain and converts the final result to FP16 on the host.
+other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget counts FP32 input and output once per FIFO slot, plus
+one copy of the parameters and each intermediate scratch buffer. The budget uses the largest
+possible tile footprint and excludes hardware alignment and compiler overhead. The scalar
+kernel uses FP32 arithmetic throughout the chain and converts the final result to FP16 on the host.
+
+The kernel supports `layout="chw"` and `layout="hwc"` for input and output FIFO data and
+intermediate scratch. The innermost output loop follows the contiguous dimension. Weight
+storage and reduction order are the same for both layouts. The default `layout="auto"`
+matches `host_layout`, which defaults to CHW. An explicit device layout can differ from the
+host layout. Packing and stitching perform the conversion at the tile boundary.
+
+```python
+# x_hwc is FP16 with shape (height, width, channels).
+schedule = XdnaConvSchedule(
+    (x_hwc.shape[2], *x_hwc.shape[:2]), layers,
+    tile_shape=(8, 16), host_layout="hwc", layout="auto",
+)
+y_hwc = schedule.run(x_hwc)
+```
+
+The shape passed to the constructor is always logical CHW. The returned array is contiguous
+in the selected host layout.
 
 Use MLIR-AIE/IRON 1.4.3 with Peano, XRT, an importable matching `pyxrt`, and an XDNA device. Run
 `XDNA_TEST=1 python -m unittest -v test_conv_xdna` in the configured environment. The test covers
