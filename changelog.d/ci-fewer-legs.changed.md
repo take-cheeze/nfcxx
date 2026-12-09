@@ -6,3 +6,6 @@
 - CI: the macOS arm64 Path B probe runs as non-gating steps of the macOS Path B leg, on the EDG, QBE and harness that leg
   restores from its caches (the probe's own job built all three from scratch, ~5.5 min of a ~9 min job, on a macOS runner);
   the mrbbc value 16 leg runs with value 4 (about 5 and 9 min; the value 8 leg takes about 17).
+- CI (Hexagon): the linux_hexagon target and Path B HVX checks run in the `hexagon` job (each was a job of its own, ~1.5 min
+  of the same checkout, toolchain, mruby and clang-19 set-up for 10-15 s of tests); `!cancelled()` keeps a failed group from
+  hiding the next.
