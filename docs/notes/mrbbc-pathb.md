@@ -1470,6 +1470,61 @@ paths against the pinned mruby: the small range's edges of layouts 4 and 8 and p
 conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
 give `nil`, a Symbol or `0`.
 
+#### Type facts
+
+The JIT's guards recorded once, ahead of time (`type_facts` in `mrb_lower.cpp`). A forward dataflow over each function's
+bytecode, iterated to a fixpoint, gives for each instruction the registers whose kind of value is proved on every path
+that reaches it: a small integer (the layout's unboxed one), an Integer (small, boxed or a Bignum) or a Float. At a join
+two facts meet: a small integer and an Integer give an Integer, other different kinds give nothing. Unlike KnownInts, the
+facts cross jumps and loop back edges.
+
+The sources, each sound on its own:
+
+- `LOADI*` (a small integer, or an Integer outside layout 4's range), `LOADL` of an Integer or a Float, and `MOVE`.
+- `+ - * /` of operands with facts: a Float with a Float or an Integer (either side) gives a Float, an Integer with an
+  Integer an Integer (boxed, or a Bignum, when it overflows; never a Float). These are the runtime's own operators, which
+  the lowering applies to every such pair (a program's `def +` in `Integer` or `Float` changes neither the lowered fast
+  paths nor mruby's). Neither runs program code, so they keep the facts that a call would drop.
+- In a build without mruby-complex (`--without-gem=complex`, where no Complex value exists), a Float on the left of
+  `+ - * /` gives a Float whatever the right operand is, since Float's operators give a Float or raise. With Complex,
+  `2.0 * c` of a Complex `c` is a Complex, so the right operand must be proved a number.
+
+Not a source: a guard that passed. After `x + y` the fast path knows `x` was a small integer, but the runtime's path
+joins it at the same place, so on that join nothing is known of `x`. Keeping the fact would need the code after the
+operator twice (the JIT has its side exit instead). Loop counters (`i += 1`) are therefore Integers, not small integers:
+their `+` may overflow.
+
+What drops facts:
+
+- A write: a send (`SEND`, `SSEND`, their `0` and `B` forms, `GETIDX`, `SETIDX`) drops every register from its first one
+  on, an instruction the pass does not model drops all of them.
+- Program code that may run (a send, an operator whose operands are not proved numbers, a constant read, `STRCAT`'s
+  `to_s`) drops the registers a nested block can set: every register a `SETUPVAR` of a nested irep names, at any level.
+- An edge the bytecode does not show: a catch handler, the begin and end of its range, an entry `ENTER` picks for the
+  optional parameters and a `JMPUW` target start with nothing, and so does a jump into or out of a protected range (an
+  ensure clause may run on the way). These pcs are also entries of the iteration, so that what follows them is joined in.
+
+What the operators do with them (`emit_int_op`, `emit_word_op`, `emit_flt_op`, `emit_binop_fast`):
+
+- An operand proved a small integer is not tested; with both proved, `< <= > >= == != & | ^` have no runtime path.
+- An operand proved a Float skips the integer path. Its double is loaded without the header test, and a Float with a
+  Float or a small integer has no runtime path at all.
+- With neither operand able to be a Float (both proved Integers), the Float path is not emitted.
+- In layout 16 the tag tests of proved small integers go, and an operand proved a Float goes straight to the runtime.
+
+| Program | Before | Type facts | And Float locals (below) |
+| --- | --- | --- | --- |
+| Mandelbrot | 270.6 M | 260.5 M | 135.0 M |
+| a perceptron | 96.1 M | 93.5 M | 92.2 M |
+| a 2D vector class | 190.6 M | 190.6 M | 188.3 M |
+
+Valgrind instruction counts, layout 8. Most of Mandelbrot's operands are locals computed from `size`, a parameter: with
+Complex in the build, `2.0 * x / size` is not proved a Float, so the facts take out only the tests of the literals and
+the counters' Float paths. `reginfo_types.rb` checks loops, joins of an Integer and a Float, overflow into a Bignum in a
+loop, a local made a String or `nil` in one branch, a block (called by `each`, later, and by a program operator) that
+sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
+`reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
+
 #### Accessors at their call sites
 
 miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,
@@ -1491,7 +1546,7 @@ The catalog's other entries, as mrbbc stands:
 | --- | --- |
 | boolean unboxing: `LT` then `JMPNOT` test the flags | Fused (above) |
 | literal folding: `LOADI R2, 0; EQ R1` compares with the constant | KnownInts (above) |
-| guard removal from the types the trace knows | KnownInts for constants; a self's class is not tracked |
+| guard removal from the types the trace knows | KnownInts for constants, type facts (small integer, Integer, Float) merged at joins; a self's class is not tracked |
 | overflow: compile as if none, invalidate the code when one happens | tagged `+`/`-` with an overflow test; the runtime boxes the result |
 | `MOVE` removal: the destination is an alias of the source | QBE forwards the store of a `MOVE` to the next load already; the store stays (a later read may need it) |
 | `LOADI` writes no type tag when the register held an integer | not needed in the word layouts (the tag is in the word) |
@@ -1581,6 +1636,32 @@ next one, so in `x * x - y * y + c` only the final sum is boxed.
 The perceptron's Floats come from Array elements and its results go back to them, so there is no temporary to keep.
 `float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
 a String and an object of the program meeting an unboxed result, and division by zero.
+
+##### Float locals across a loop's back edge
+
+A temporary stays unboxed only within straight-line code, so `zr = t` in a loop boxed a Float every iteration. A local
+can now keep its Float in a double too (`flt_local` in `lower_irep`), in a function with no catch table, for a local no
+nested block reads or sets (no `GETUPVAR` or `SETUPVAR` of it):
+
+- **The pair.** Such a local L has a double `dL` and a flag `fL` that says the Float is there, made at the very start of
+  the function's body. The flag is a value of the lowered code, so it is right after any join and around the back edge
+  without a dataflow; while it is set, L's slot keeps an older value, which is still valid for the collector.
+- **Setting it.** A `MOVE` into L of an operator's unboxed result (`float_unbox` now accepts such a `MOVE` as the
+  result's reader) or of another such local copies the pair. A `MOVE` of L into a temporary whose reader is a Float
+  operator copies the pair into the temporary's own `Unboxed` (a snapshot, so a later write of L does not change it).
+- **Boxing it.** Any other read boxes L into its slot first (`materialize`: `mrbbc_flt_box`, then the flag is cleared).
+  The loads, `MOVE`, `NOP`, `JMP`, the conditional jumps and the operators box only the locals they read; every other
+  instruction boxes all of them. A load or any other `MOVE` into L clears the flag. A run of literal loads
+  (`mrbbc_lit_run`) takes only loads into other registers then.
+- **Dead temporaries.** A temporary that an operator left unboxed must not be read after its reader until it is written
+  again. That was checked along straight-line code; in a function with no catch table it is now a liveness analysis
+  over the jumps (an instruction it does not model reads every register), so a sum whose `MOVE` into the local is
+  followed by the loop's `JMP` qualifies.
+
+In Mandelbrot's inner loop nothing is boxed any more: 260 M to 135 M instructions, no allocation left (see the table
+under "Type facts"). `float_unboxed_locals.rb` reads such locals by an operator, a send, a return, a test, a block (the
+local is not unboxed then), string interpolation, `==`, an increment and another local, with optional parameters, an
+Integer result turning into a Float, a `break` with a value, Infinity and NaN, and a loop of the main program.
 
 #### Symbols by the address of their name
 
