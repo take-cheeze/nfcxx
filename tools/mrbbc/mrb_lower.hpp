@@ -49,6 +49,8 @@ struct LowerOptions {
   // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
+  // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
+  bool no_mul_inline = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = false;

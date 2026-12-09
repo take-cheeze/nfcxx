@@ -399,6 +399,7 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
 bool g_no_flt_inline = false;
+bool g_no_mul_inline = false;
 bool g_sym_ids = false;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
@@ -1110,7 +1111,8 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   if (word_layout()) {
     const std::string done = done_label(c);
     bool always = false;
-    if (A != kTyFlt && B != kTyFlt) always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
+    if (A != kTyFlt && B != kTyFlt && !(g_no_mul_inline && op == kOpMul))
+      always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!always) slow();
     c.line("(label " + done + ")");
@@ -10850,6 +10852,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
+  g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   std::vector<std::string> out;
   struct Reset {
@@ -10936,6 +10939,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
+  g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   const mrb::Irep &root = module.root;
   Shared sh;
