@@ -8260,13 +8260,14 @@ static void str_encode_buf(Buf *out, const MV *recv, unsigned char from, unsigne
     if (from == MRBBC_ENC_UTF8 && inv) {
       /* the same encoding: its invalid sequences are replaced, one U+FFFD per maximal subpart */
       MV view = *recv;
-      int mark = 0;
-      if (str_of(recv)->enc != MRBBC_ENC_UTF8) {
+      /* gc_protect's mark is 0 when nothing else is protected: whether view is protected is its own flag */
+      int mark = 0, protect = str_of(recv)->enc != MRBBC_ENC_UTF8;
+      if (protect) {
         view = new_str_enc(MRBBC_ENC_UTF8, p, n);
         mark = gc_protect(&view);
       }
       mrbbc_str_scrub(&scrubbed, &view, &nilv, 0);
-      if (mark) gc_unprotect(mark);
+      if (protect) gc_unprotect(mark);
       p = str_of(&scrubbed)->p;
       n = str_of(&scrubbed)->len;
     }
