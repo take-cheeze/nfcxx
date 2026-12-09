@@ -1093,6 +1093,61 @@ struct Builder {
   }
 };
 
+// A global's static initializer (init ITEM*), as the emitter (scripts/pathb-qbe-emit.rb, global_items) reads it: zero-fill
+// items, scalar constants (and null) and addresses of a global, a data object or a function plus an addend. The storage is
+// already zero, so a zero item writes nothing.
+static void fill_init(Module& m, Builder& b, const std::string& name, const Sx& init, std::size_t size) {
+  unsigned char* mem = static_cast<unsigned char*>(m.globals.at(name));
+  auto put = [&](long long off, std::size_t n, u64 v) {
+    if (off < 0 || static_cast<std::size_t>(off) + n > size) throw ParseError{"global " + name + ": an item past its size"};
+    std::memcpy(mem + off, &v, n);  // little-endian: the low n bytes
+  };
+  for (const Sx& v : init.kids) {
+    if (v.kind != Sx::List) continue;
+    const std::string& h = v.head();
+    if (h == "zero") continue;
+    if (h == "scalar" && v.kids.size() == 4) {
+      const long long off = std::strtoll(v.kids[1].text.c_str(), nullptr, 10);
+      const Ty t = b.type(v.kids[2]);
+      const Sx& val = v.kids[3];
+      if (val.head() == "null") { put(off, t.size, 0); continue; }
+      if (val.head() != "const" || val.kids.size() != 3) throw ParseError{"global " + name + ": a scalar item of a non-constant"};
+      const std::string& text = val.kids[2].text;
+      if (t.rep == Rep::F64 && t.size == 4) {
+        const float f = std::strtof(text.c_str(), nullptr);
+        std::uint32_t w;
+        std::memcpy(&w, &f, 4);
+        put(off, 4, w);
+      } else if (t.rep == Rep::F64) {
+        put(off, 8, bits_of_f64(std::strtod(text.c_str(), nullptr)));
+      } else {
+        u64 bits = text[0] == '-' ? static_cast<u64>(std::strtoll(text.c_str(), nullptr, 10)) : std::strtoull(text.c_str(), nullptr, 10);
+        if (text == "true") bits = 1;
+        if (text == "false") bits = 0;
+        put(off, t.size, bits);
+      }
+      continue;
+    }
+    if (h == "addr" && v.kids.size() == 5 && v.kids[3].kind == Sx::Str) {
+      const long long off = std::strtoll(v.kids[1].text.c_str(), nullptr, 10);
+      const long long add = std::strtoll(v.kids[4].text.c_str(), nullptr, 10);
+      const Sx& target = v.kids[3];
+      void* p = nullptr;
+      if (target.prefix == '@') {
+        auto it = m.globals.find(target.text);
+        p = it != m.globals.end() ? it->second : dlsym(RTLD_DEFAULT, target.text.c_str());
+      } else if (target.prefix == '&') {
+        auto it = m.by_name.find(target.text);
+        p = it != m.by_name.end() ? tramp_of(it->second) : dlsym(RTLD_DEFAULT, target.text.c_str());
+      }
+      if (!p) throw ParseError{"global " + name + ": unresolved address item " + target.text};
+      put(off, 8, reinterpret_cast<u64>(static_cast<unsigned char*>(p) + add));
+      continue;
+    }
+    throw ParseError{"global " + name + ": an initializer item (" + h + ") the interpreter does not read"};
+  }
+}
+
 Module* load(const std::string& text, std::string* err) {
   auto m = std::make_unique<Module>();
   try {
@@ -1100,6 +1155,8 @@ Module* load(const std::string& text, std::string* err) {
     std::vector<Sx> top;
     while (!rd.at_end()) top.push_back(rd.read());
     Builder b(*m);
+    struct Init { std::string name; const Sx* form; std::size_t size; };
+    std::vector<Init> inits;  // the globals' initializers, filled once every global and function is known
     // first the globals, the data and the functions' names and signatures (calls refer to functions defined later)
     for (const Sx& x : top) {
       const std::string& h = x.head();
@@ -1111,9 +1168,7 @@ Module* load(const std::string& text, std::string* err) {
         if (h == "global") {
           size = std::strtoull(x.kids[3].text.c_str(), nullptr, 10);
           for (const Sx& k : x.kids)
-            if (k.head() == "init")
-              for (const Sx& v : k.kids)
-                if (v.kind == Sx::List && v.head() != "zero") throw ParseError{"global " + name + ": an initializer other than zero"};
+            if (k.head() == "init") inits.push_back({name, &k, size});
         } else {
           const Sx& init = x.kids[3];
           if (init.head() != "string" || init.kids.size() != 2) throw ParseError{"data " + name + ": not a string"};
@@ -1144,6 +1199,7 @@ Module* load(const std::string& text, std::string* err) {
         throw ParseError{"unsupported top-level form (" + h + ")"};
       }
     }
+    for (const Init& in : inits) fill_init(*m, b, in.name, *in.form, in.size);
     std::size_t k = 0;
     for (const Sx& x : top)
       if (x.head() == "function") b.function(x, m->fns[k++].get());
