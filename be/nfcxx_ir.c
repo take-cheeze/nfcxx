@@ -767,11 +767,36 @@ static const char *ir_rout_addr(a_routine_ptr r, const char **why);
 /* The name a routine is defined, called and addressed under. A routine returning long double that is defined here is
    __nfcxx_ldr_<symbol>; one defined elsewhere is reached through the call thunk __nfcxx_x87c_<symbol>, which has the
    same trailing-pointer signature and calls the C-convention symbol. */
+/* An always_inline gnu_inline function with a C++ name: gcc's intrinsics (`_lzcnt_u32` of <immintrin.h>,
+   _Z10_lzcnt_u32j) only exist as these bodies, which gcc always inlines. Path B has no inliner, so one that an emitted body
+   refers to is emitted (weak) after the unit's own routines; the rest of <immintrin.h>, whose bodies only refer to one
+   another, is not. (An extern "C" one, such as glibc's _FORTIFY_SOURCE wrapper of read, has the library's definition
+   behind it and its body calls that one by the same name: it stays skipped.) */
+static int ir_intr_only(a_routine_ptr r)
+{
+  return r->suppress_inline_body && r->definition_for_inlining_only && r->always_inline && r->source_corresp.name != NULL &&
+         strncmp(r->source_corresp.name, "_Z", 2) == 0;
+}
+static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
+static size_t ir_intr_n, ir_intr_cap;
+static int ir_intr_draining;     /* ir_function emits an intrinsic body only while the queue is emitted */
+static void ir_intr_want(a_routine_ptr r)
+{
+  size_t i;
+  for (i = 0; i < ir_intr_n; i++) if (ir_intr_q[i] == r) return;
+  if (ir_intr_n == ir_intr_cap) {
+    ir_intr_cap = ir_intr_cap ? ir_intr_cap * 2 : 16;
+    ir_intr_q = (a_routine_ptr *)realloc(ir_intr_q, ir_intr_cap * sizeof *ir_intr_q);
+  }
+  ir_intr_q[ir_intr_n++] = r;
+}
+
 static const char *ir_rout_name(a_routine_ptr r)
 {
   const char *n = ir_rout_sym(r);
   const char *op;
   char *s;
+  if (ir_intr_only(r)) ir_intr_want(r);
   /* __attribute__((weakref("target"))): the routine is a local name for a weak reference to target (an undefined
      target reads as a null address); every reference goes to the target's symbol, declared weak. */
   if (r->is_weakref && has_gnu_routine_supp(r) && gnu_routine_supp(r)->aliased_routine != NULL) {
@@ -8735,13 +8760,8 @@ static void ir_function(a_routine_ptr rout)
      the C library has the real one) is skipped. suppress_inline_body without that flag is an inline member of an
      `extern template` class such as std::allocator<char>::allocate, whose copy gcc inlines in the C back end's
      output. Path B has no inliner, so that body is emitted (weak), and the emitter keeps it only when something
-     refers to it.
-     An always_inline gnu_inline function with a C++ name is not in any library: gcc's intrinsics (`_lzcnt_u32` of
-     <immintrin.h>, _Z10_lzcnt_u32j) only exist as these bodies, which gcc always inlines. One the unit refers to is emitted
-     (weak) like the extern-template case, so a call of it links (the others, most of <immintrin.h>, are not). (An extern "C" one, such as glibc's _FORTIFY_SOURCE wrapper of read, has
-     the library's definition behind it and its body calls that one by the same name: it stays skipped.) */
-  if (rout->suppress_inline_body && rout->definition_for_inlining_only &&
-      !(rout->always_inline && rout->source_corresp.referenced && strncmp(ir_rout_name(rout), "_Z", 2) == 0)) return;
+     refers to it. An intrinsic body (ir_intr_only) is emitted from the queue of those referred to (ir_intr_want). */
+  if (ir_intr_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
   scope = scope_for_routine(rout);
   if (scope == NULL || scope->assoc_block == NULL) return;
 
@@ -9120,6 +9140,11 @@ void nfcxx_ir_back_end(void)
     if (rout->is_tls_init_alias && rout->function_def_number == NULL_function_def_number) ir_tls_init_alias(rout, scope);
     else ir_function(rout);
   }
+  /* The intrinsic bodies the emitted ones refer to; emitting one can queue more. */
+  ir_intr_draining = 1;
+  { size_t i; for (i = 0; i < ir_intr_n; i++) ir_function(ir_intr_q[i]); }
+  ir_intr_draining = 0;
+  ir_intr_n = 0;
   /* GNU ifunc (__attribute__((ifunc("resolver")))): an IFUNC symbol whose value is what its resolver returns, as gcc
      emits it (.type NAME, @gnu_indirect_function). The routine has no body here (ir_function skips it). A resolver that
      this unit does not define is refused by name (an unsupported top-level form). */
