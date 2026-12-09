@@ -1,0 +1,17 @@
+# LLMs on a Hexagon cDSP through onnx-remote
+
+Host-side scripts that export decoder LLMs as row-block ONNX programs, compile them with the tinygrad fork
+(`onnxsim/tinygrad`, `examples/dsp_graph_onnx.py`) and decode with them on `onnx-remote-hexagon-worker`. The worker's sources
+are onnxsim's `tools/onnx-remote`. These scripts used to live in onnxsim's `scripts/android/tinygrad_hexagon_bridge` and
+`scripts/axera`.
+
+- `plamo3/`: PLaMo 3 Translate 2B on the Radxa Dragon Q8B (V68, 0.194 s/token) and a Xiaomi 12S (V69).
+- `qwen3/`: Qwen3-1.7B on the Radxa Dragon Q8B.
+- `common/`: what both use:
+  - `onnx_remote_client.py`: a copy of onnxsim's dependency-free wire-protocol client.
+  - `plamo3_onnx.py`, `plamo3_reference.py`, `llm_reference.py`: graph builders and NumPy references.
+  - `plamo3_gptq.py`: group-wise int4 GPTQ.
+  - `compile_v69.sh`: the onnx-remote-compiler command.
+  - `check_outputs.py`: compares a runner's dumped outputs with onnxruntime.
+
+The scripts need numpy and onnx (onnxruntime for the checks). Each one puts `common/` on `sys.path` itself.

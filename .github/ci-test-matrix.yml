@@ -1,10 +1,12 @@
 # The entries of the `test` job's matrix in ci.yml (one job per entry). They live here, not in the workflow, so that the
 # selection step (scripts/ci-scope.rb, job pathb-changes) can leave entries out and the leg never starts: an entry with
 # `gcc_only: true` exists only for the gcc backend, which runs on pushes to main only (GCC_BACKEND, top of ci.yml). Every
-# other key is read by the job's steps as matrix.<key> (go, interp, sqlvm, onnx, suite, group, backend, pathb, dotnet, run, name).
+# other key is read by the job's steps as matrix.<key> (go, interp, sqlvm, onnx, suite, group, backend, pathb, dotnet, mrbbc, run, name).
+# mrbbc: true restores the driver's compiled helpers (built by the build job) so the entry's driver runs them, not its Ruby.
 # Mixed entries (qbe and gcc in one `run`) guard their gcc lines with `[ "$GCC_BACKEND" = 1 ]`.
 - name: cases and C++11/C++14 language feature probes (Path B and gcc)
   pathb: true   # NFCXX_BACKEND=pathb and FEATURE_ROUTES=pathb need the Path B harness
+  mrbbc: true   # the driver's compiled helpers (scripts/nfcxx-mrbbc.rb)
   run: |
     NFCXX_BACKEND=pathb tests/run.sh
     if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
@@ -40,6 +42,7 @@
     [ "$pfail" = 0 ]
 - name: driver options, nfcc, kernel, i386, determinism, float-to-integer
   pathb: true   # tests/nfcc/run.sh needs the Path B harness
+  mrbbc: true   # the driver's compiled helpers (scripts/nfcxx-mrbbc.rb)
   run: |
     tests/cxx-driver/run.sh
     tests/nfcc/run.sh

@@ -1,0 +1,591 @@
+From ac297fada4c0e11441f454f63160e5d04feae3de Mon Sep 17 00:00:00 2001
+From: take-cheeze <takechi101010@gmail.com>
+Date: Tue, 8 Dec 2026 22:33:46 +0900
+Subject: [PATCH] powervr: fuse integer mul-add and shift-mask; list int8_16 as
+ measured
+
+prepare.rs int_fusions, applied with fusion_pairs' fmad/fsat pairs:
+- an integer product read only by a sum is one imadd32(a, b, c)
+  (MachineOp::Imad, shapes IMAD) instead of imadd32(a, b, 0) then
+  imadd32(p, 1, c);
+- (x >> c) & (2^n - 1), the shift read only by the mask, is one ubfe group
+  instead of a shift group and a mask group.
+Both are exact (wrapping arithmetic). Operands that move to the outer group
+must not be rewritten in between, nor cross a loop edge, predicate or
+execution-mask change. Memory: a count byte per value and a sorted list of
+the candidate groups only (es3_pvr_random83 ran out of scratch with a
+4-byte slot per value).
+
+The packed byte dot of nfcxx tools/pvr-probe (fs_u8packed) adds 41
+operations per dot instead of 48: imadd32 8 -> 5, bbyp0bm 12 -> 4, plus 4
+msk_bbyp0s1 (ubfe); logical 6 and shift 6 stay.
+
+isa.rs INT8_16_OPS: umad8/imad8 (int8_16 mad, 1-byte and 3-byte ext_sel
+forms), which the generated OPS cannot list because Mesa's pco maps no op
+onto int8_16. Semantics documented as measured on an A733 BXM-4-64 (nfcxx
+docs/notes/pvr-probe.md D8): one scalar byte multiply-add, 8-bit result
+replicated, the 2-byte ext form unusable. Nothing selects it: it is no
+faster than imadd32 and overflows as a dot. instr.rs and ops_for read both
+tables (isa::all_ops).
+
+tests: chain.rs u8packed_dot_cost pins the op counts; isa.rs pins the
+int8_16 encodings to the board's (0xa8 umad8). usc_limits' model learns
+imad. pvr_fragment_bytes_pin re-pins R32UI (v * 3u + 1u is one imadd32).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EqPDeKRRF3uK88PifegQvL
+---
+ src/shaderc/online/powervr/chain.rs   |  53 ++++++
+ src/shaderc/online/powervr/instr.rs   |   4 +-
+ src/shaderc/online/powervr/isa.rs     |  60 ++++++-
+ src/shaderc/online/powervr/prepare.rs | 237 ++++++++++++++++++++++++--
+ src/shaderc/online/powervr/sel.rs     |   8 +-
+ src/shaderc/online/powervr/shapes.rs  |  16 ++
+ tests/pvr_fragment_bytes_pin.rs       |   3 +-
+ tests/usc_limits.rs                   |   2 +
+ 8 files changed, 362 insertions(+), 21 deletions(-)
+
+diff --git a/src/shaderc/online/powervr/chain.rs b/src/shaderc/online/powervr/chain.rs
+index b053046d3..598bc7423 100644
+--- a/src/shaderc/online/powervr/chain.rs
++++ b/src/shaderc/online/powervr/chain.rs
+@@ -3503,4 +3503,57 @@ mod tests {
+         }
+         assert!(differ.is_empty(), "{} pairs compute the position differently:\n{}", differ.len(), differ.join("\n\n"));
+     }
++
++    /// The packed-byte dot of docs/notes/pvr-probe.md (nfcxx `tools/pvr-probe`, `fs_u8packed`): four bytes of a
++    /// `uint` each, extracted and multiplied as integers. The histograms of the DOT=0 and DOT=1 builds; their
++    /// difference is what one dot costs in the loop body.
++    #[cfg(not(feature = "report-es2"))] // compiles GLSL ES 3.00, which a report-es2 build refuses (pp.rs out_of_scope)
++    fn u8packed_dot_ops(dot: bool) -> std::collections::BTreeMap<&'static str, i32> {
++        let src = std::format!(
++            "#version 300 es\n#define DOT {}\nprecision highp float; precision highp int; precision highp usampler2D;\n\
++             uniform usampler2D ta; uniform usampler2D tb; uniform int u_k; uniform uint u_stepu;\n\
++             out highp uvec4 o;\nvoid main() {{\n  ivec2 p = ivec2(gl_FragCoord.xy);\n\
++             uint a = texelFetch(ta, p, 0).r; uint b = texelFetch(tb, p, 0).r; uint acc = 0u;\n\
++             for (int i = 0; i < u_k; ++i) {{\n    a += u_stepu;\n#if DOT\n\
++             acc += (a & 0xffu) * (b & 0xffu) + ((a >> 8u) & 0xffu) * ((b >> 8u) & 0xffu)\n\
++             + ((a >> 16u) & 0xffu) * ((b >> 16u) & 0xffu) + (a >> 24u) * (b >> 24u);\n#endif\n  }}\n\
++             o = uvec4(acc + a, 0u, 0u, 1u);\n}}\n",
++            dot as u8
++        );
++        let (_, ops) = compile_targets(&src, &[TargetPack::Int(R32UI)]).expect("compiles");
++        let mut h = std::collections::BTreeMap::new();
++        for (n, _) in ops {
++            *h.entry(n).or_insert(0) += 1;
++        }
++        h
++    }
++
++    /// What one packed-byte dot adds to the loop body. Before `int_fusions`
++    /// (prepare.rs) it was 48 operations: `imadd32` 8 (four products, four
++    /// sums), `logical` 6, `shift` 6, `bbyp0bm` 12. The middle bytes' shift
++    /// and mask are now one `ubfe` group each, and three products ride the
++    /// sums (`imadd32(a, b, c)`).
++    #[test]
++    #[cfg(not(feature = "report-es2"))] // compiles GLSL ES 3.00, which a report-es2 build refuses (pp.rs out_of_scope)
++    fn u8packed_dot_cost() {
++        let (base, with) = (u8packed_dot_ops(false), u8packed_dot_ops(true));
++        let mut diff = std::vec::Vec::new();
++        for (n, c) in &with {
++            let d = c - base.get(n).copied().unwrap_or(0);
++            if d != 0 {
++                diff.push(std::format!("{n} {d:+}"));
++            }
++        }
++        std::eprintln!(
++            "u8packed: DOT=0 {} ops, DOT=1 {} ops; the dot adds: {}",
++            base.values().sum::<i32>(),
++            with.values().sum::<i32>(),
++            diff.join(", ")
++        );
++        let added = |n: &str| with.get(n).copied().unwrap_or(0) - base.get(n).copied().unwrap_or(0);
++        assert_eq!(added("imadd32"), 5, "four products, three of them fused with a sum, and the accumulation");
++        assert_eq!(added("msk_bbyp0s1"), 4, "the four middle-byte extracts are ubfe groups");
++        assert_eq!(added("bbyp0bm"), 4, "only the two `>> 24` shifts keep their own group (2 + 2 per operand)");
++        assert!(with.values().sum::<i32>() - base.values().sum::<i32>() <= 41);
++    }
+ }
+diff --git a/src/shaderc/online/powervr/instr.rs b/src/shaderc/online/powervr/instr.rs
+index f364b8fb0..2c14d7f4b 100644
+--- a/src/shaderc/online/powervr/instr.rs
++++ b/src/shaderc/online/powervr/instr.rs
+@@ -21,8 +21,8 @@
+ //! say which requirement defeated them so the caller can emit a separate
+ //! `mbyp` carrying the modifier instead.
+ 
++use super::isa::all_ops;
+ use super::isa::{BitSetId, Region, SetError};
+-use super::isa_tables::OPS;
+ use super::sel::Mods;
+ 
+ /// Why no encoded form of an operation will do.
+@@ -73,7 +73,7 @@ pub fn instr_region(
+     let mut first_missing: Option<NoForm> = None;
+     let mut best: Option<(Region, u8)> = None;
+ 
+-    for o in OPS.iter().filter(|o| o.name == op && o.phase == phase) {
++    for o in all_ops().filter(|o| o.name == op && o.phase == phase) {
+         any = true;
+         let set = set_of(o);
+         let bytes = super::isa::bit_set(set).variants[o.variant as usize].bytes;
+diff --git a/src/shaderc/online/powervr/isa.rs b/src/shaderc/online/powervr/isa.rs
+index fbee34a30..0eb4fb939 100644
+--- a/src/shaderc/online/powervr/isa.rs
++++ b/src/shaderc/online/powervr/isa.rs
+@@ -393,8 +393,41 @@ pub fn phase_variants(phase: u8, id: BitSetId) -> Option<&'static [u16]> {
+ 
+ /// The operations a decoded instruction region could be: every op whose form
+ /// and phase match and whose constant fields hold.
++/// The `int8_16` operations, which the generated [`super::isa_tables::OPS`]
++/// cannot list: Mesa's pco_isa.py encodes the instruction (main_op 5,
++/// `I_INT8_16` / `_EXT` / `_EXT_SEL`, variants 12-14 of the main set) but
++/// pco_map.py maps no operation onto it and pco_ops.py declares none, so
++/// tools/pco-isa has nothing to generate. Listed so the decoder and the
++/// listings name the instruction; nothing selects it.
++///
++/// What it computes was measured, not read: nfcxx's docs/notes/pvr-probe.md
++/// section D8, patched into closed-driver OpenCL binaries on a BXM-4-64
++/// (Allwinner A733), 512 to 4096 random cases each. It is ONE scalar
++/// operation: with `f` = 8bit, `byte(a, i) * byte(b, j) + byte(c, k)` (or the
++/// add or the multiply alone), the low 8 bits, replicated into all four
++/// bytes of the destination; with `f` = 16bit the same over halves. The
++/// 1-byte form reads element 0 of each source; `mad_0_1` takes the addend's
++/// element 0 and `mad_2_3` its element 2 (`s2ch` = ehi adds one). Only the
++/// 1-byte form and the 3-byte `int8_16_ext_sel` (variant 14) work: the board
++/// reads any `ext0` = 1 encoding as the 3-byte form, so the 2-byte
++/// `int8_16_ext` (variant 13) yields garbage and is left out. It issues at
++/// the `imadd32` rate, so it is one byte product per instruction, as
++/// `imadd32` is one 32-bit product: no use for a packed byte dot.
++pub static INT8_16_OPS: &[OpEnc] = &[
++    OpEnc { name: "umad8", phase: 0, set: 4, variant: 12, consts: &[("int8_16_op", 2), ("f", 0), ("s", 0)] },
++    OpEnc { name: "umad8", phase: 0, set: 4, variant: 14, consts: &[("int8_16_op", 2), ("f", 0), ("s", 0)] },
++    OpEnc { name: "imad8", phase: 0, set: 4, variant: 12, consts: &[("int8_16_op", 2), ("f", 0), ("s", 1)] },
++    OpEnc { name: "imad8", phase: 0, set: 4, variant: 14, consts: &[("int8_16_op", 2), ("f", 0), ("s", 1)] },
++];
++
++/// Every operation the encoder can name: the generated table, then
++/// [`INT8_16_OPS`].
++pub fn all_ops() -> impl Iterator<Item = &'static OpEnc> {
++    super::isa_tables::OPS.iter().chain(INT8_16_OPS.iter())
++}
++
+ pub fn ops_for(r: &Region, phase: u8) -> impl Iterator<Item = &'static OpEnc> + '_ {
+-    super::isa_tables::OPS.iter().filter(move |o| {
++    all_ops().filter(move |o| {
+         o.phase == phase
+             && o.set == r.set as u8
+             && o.variant == r.variant
+@@ -407,6 +440,31 @@ mod tests {
+     use super::*;
+     extern crate alloc;
+ 
++    /// [`INT8_16_OPS`] encode as the board read them (pvr-probe.md D8): the
++    /// 1-byte unsigned `mad_0_1` is 0xa8 (`main_op` 101, ext0 0, op 10,
++    /// signed 0, 8bit), the signed one 0xaa; the 3-byte form sets ext0
++    /// (0xb8); and each decodes back to its name.
++    #[test]
++    fn int8_16_ops_encode_as_the_board_read_them() {
++        use super::super::instr::instr_region;
++        use super::super::sel::Mods;
++        let none = [Mods::default(); 3];
++        for (op, byte0) in [("umad8", 0xa8u8), ("imad8", 0xaa)] {
++            let r = instr_region(op, PH_0, &none, &[]).expect("an encoded form");
++            assert_eq!(r.bytes(), 1, "{op}: the narrowest form");
++            let mut out = [0u8; 4];
++            assert_eq!(encode_region(&r, &mut out, 0), 1);
++            assert_eq!(out[0], byte0, "{op}");
++            assert!(ops_for(&r, PH_0).any(|o| o.name == op), "{op} decodes to itself");
++        }
++        let r = instr_region("umad8", PH_0, &none, &[("s1ch", 2)]).expect("the selecting form");
++        assert_eq!(r.bytes(), 3);
++        let mut out = [0u8; 4];
++        encode_region(&r, &mut out, 0);
++        assert_eq!(out[0], 0xb8);
++        assert_eq!(out[2] & 0x0c, 0x08, "s1ch e2 in byte 2 bits 3:2");
++    }
++
+     /// `encode` must be the exact inverse of `decode` for every value each
+     /// FIELD can actually hold.
+     ///
+diff --git a/src/shaderc/online/powervr/prepare.rs b/src/shaderc/online/powervr/prepare.rs
+index e7aaf34e9..da817c2ce 100644
+--- a/src/shaderc/online/powervr/prepare.rs
++++ b/src/shaderc/online/powervr/prepare.rs
+@@ -303,6 +303,10 @@ pub struct PrepareStats {
+     pub fused: u32,
+     /// Clamps to [0, 1] made one `fsat` ([`fusion_pairs`]).
+     pub saturated: u32,
++    /// Integer sums of a product made one `imadd32` ([`int_fusions`]).
++    pub int_fused: u32,
++    /// `(x >> c) & mask` made one `ubfe` ([`int_fusions`]).
++    pub bitfields: u32,
+ }
+ 
+ struct Prep<'a> {
+@@ -498,8 +502,18 @@ pub fn prepare_fused<'a>(
+     arena: &'a Arena<'a>,
+     invariant: &[IoSlot],
+ ) -> Result<(Selected<'a>, PrepareStats), PrepareError> {
+-    let pairs = fusion_pairs(sel, arena, invariant)?;
+-    prepare_with(sel, arena, pairs)
++    let floats = fusion_pairs(sel, arena, invariant)?;
++    let ints = int_fusions(sel, arena)?;
++    if ints.is_empty() {
++        return prepare_with(sel, arena, floats);
++    }
++    /* the two touch different groups (F32 against integer); one list in
++     * the outer groups' program order, as prepare_with walks it */
++    let all = arena.alloc_filled(floats.len() + ints.len(), ints[0])?;
++    all[..floats.len()].copy_from_slice(floats);
++    all[floats.len()..].copy_from_slice(ints);
++    all.sort_by_key(|q| (q.1, q.0));
++    prepare_with(sel, arena, all)
+ }
+ 
+ /// [`prepare_counted`], with `pairs` applied as it copies: each pair's
+@@ -548,6 +562,8 @@ fn prepare_with<'a>(
+     let mut p = Prep { arena, out, next, stats: PrepareStats::default() };
+     p.stats.fused = pairs.iter().filter(|q| q.2.op == SelOp::Alu(AluOp::Ffma)).count() as u32;
+     p.stats.saturated = pairs.iter().filter(|q| q.2.op == SelOp::Machine(MachineOp::Fsat)).count() as u32;
++    p.stats.int_fused = pairs.iter().filter(|q| q.2.op == SelOp::Machine(MachineOp::Imad)).count() as u32;
++    p.stats.bitfields = pairs.iter().filter(|q| q.2.op == SelOp::Machine(MachineOp::Ubfe)).count() as u32;
+     /* The products the pairs consume, sorted for the look-up. */
+     let products = arena.alloc_filled(pairs.len(), 0u32)?;
+     for (d, q) in products.iter_mut().zip(pairs) {
+@@ -560,13 +576,13 @@ fn prepare_with<'a>(
+         if products.binary_search(&(idx as u32)).is_ok() {
+             continue;
+         }
+-        let gr = match pairs.get(next_pair) {
+-            Some(q) if q.1 as usize == idx => {
+-                next_pair += 1;
+-                q.2
+-            }
+-            _ => *g0,
+-        };
++        /* one entry per group a fusion consumes, each naming the outer group
++         * and its replacement (every fusion today consumes one) */
++        let mut gr = *g0;
++        while let Some(q) = pairs.get(next_pair).filter(|q| q.1 as usize == idx) {
++            next_pair += 1;
++            gr = q.2;
++        }
+         let g = &gr;
+         /* `sqrt(x)` is `frcp(frsq(x))`, which is what pco emits for it (NIR
+          * `lower_fsqrt`; measured on a `sqrt(u)` shader with pco_shc
+@@ -1050,13 +1066,11 @@ pub fn fuse_mul_add<'a>(
+         if gone(i) {
+             continue;
+         }
+-        out[n] = match pairs.get(next) {
+-            Some(p) if p.1 as usize == i => {
+-                next += 1;
+-                p.2
+-            }
+-            _ => *g,
+-        };
++        out[n] = *g;
++        while let Some(p) = pairs.get(next).filter(|p| p.1 as usize == i) {
++            next += 1;
++            out[n] = p.2;
++        }
+         n += 1;
+     }
+     Ok((Selected { groups: out, ..*sel }, pairs.len() as u32))
+@@ -1349,6 +1363,197 @@ pub fn fusion_pairs<'a>(
+     Ok(pairs.into_slice())
+ }
+ 
++/// The integer rewrites [`prepare_fused`] applies beside [`fusion_pairs`]'s,
++/// in the same (consumed group, outer group, replacement) form, in outer
++/// program order.
++///
++/// - An integer product read only by a sum: one [`MachineOp::Imad`]
++///   (`imadd32(a, b, c)`), where selection leaves an `imadd32(a, b, 0)` and
++///   an `imadd32(p, 1, c)`. Wrapping arithmetic, so exact.
++/// - `(x >> c) & (2^n - 1)`, `c + n <= 32`, the shift read only by the mask:
++///   one [`MachineOp::Ubfe`] (`msk_bbyp0s1` + `logical` + `shift`, one group)
++///   in place of the shift's group and the mask's.
++///
++/// The packed byte dot (`(a & 0xff) * (b & 0xff) + ... + (a >> 24) * (b >>
++/// 24)`) gets both: its middle extracts become `ubfe`s and three of its four
++/// products ride the sums. It does NOT become `int8_16`: that instruction is
++/// one byte multiply-add with an 8-bit result ([`super::isa::INT8_16_OPS`]),
++/// so a dot of it would overflow and cost one instruction per byte product,
++/// as `imadd32` does.
++///
++/// Every value a consumed group defines must be defined once and read once
++/// (by the group that consumes it), and every operand that moves to the
++/// outer group must hold the same value there: nothing in between writes
++/// it, and no loop edge, predicate or execution-mask change lies between.
++pub fn int_fusions<'a>(sel: &Selected<'a>, arena: &'a Arena<'a>) -> Result<&'a [(u32, u32, SelGroup)], PrepareError> {
++    let int = |g: &SelGroup| matches!(g.ty, OpType::U32 | OpType::S32);
++    let is_ushr = |g: &SelGroup| matches!(g.op, SelOp::Alu(AluOp::Ushr) | SelOp::Machine(MachineOp::Ushr));
++    let worth = sel.groups.iter().any(|g| int(g) && matches!(g.op, SelOp::Alu(AluOp::Imul | AluOp::Iand)));
++    if !worth {
++        return Ok(&[]);
++    }
++    /* per value: definitions and reads (2 bits each, saturating); and, for
++     * the integer groups the rewrites can consume only, (value, group),
++     * sorted for the look-up -- a slot per value would be four bytes of the
++     * scratch a big program has left for every value it has */
++    let n = sel.vregs as usize;
++    let count = arena.alloc_filled(n, 0u8)?;
++    let bump = |v: u32, shift: u8, t: &mut [u8]| {
++        if let Some(c) = t.get_mut(v as usize) {
++            if (*c >> shift) & 3 < 3 {
++                *c += 1 << shift;
++            }
++        }
++    };
++    let consumable =
++        |g: &SelGroup| (int(g) && matches!(g.op, SelOp::Alu(AluOp::Imul | AluOp::Iand | AluOp::Iadd))) || is_ushr(g);
++    let mut n_cand = 0usize;
++    for g in sel.groups {
++        if let Some(SelDst::Virtual(v)) = g.dst {
++            let width = if matches!(g.op, SelOp::Sample { .. }) { 4 } else { g.op.dst_width() };
++            for k in 0..width {
++                bump(v.0 + k, 0, count);
++            }
++            n_cand += usize::from(consumable(g));
++        }
++        for s in g.srcs.iter().flatten() {
++            if let SelSrc::Virtual { v, .. } = s {
++                bump(v.0, 2, count);
++            }
++        }
++    }
++    let side = sel.outputs.iter().flat_map(|(_, c)| c.iter().flatten()).chain(sel.discard.iter());
++    for s in side.chain(sel.alpha_to_one.iter().flat_map(|(x, f)| [x, f])) {
++        if let SelSrc::Virtual { v, .. } = s {
++            bump(v.0, 2, count);
++        }
++    }
++    for (_, comps) in sel.inputs {
++        for v in comps.iter().flatten() {
++            bump(v.0, 0, count);
++        }
++    }
++    let defs = arena.alloc_filled(n_cand, (0u32, 0u32))?;
++    let mut c = 0;
++    for (i, g) in sel.groups.iter().enumerate() {
++        if let (Some(SelDst::Virtual(v)), true) = (g.dst, consumable(g)) {
++            defs[c] = (v.0, i as u32);
++            c += 1;
++        }
++    }
++    defs.sort_unstable_by_key(|e| e.0);
++    let (count, defs): (&[u8], &[(u32, u32)]) = (count, defs);
++    /* the groups already consumed, a bit each */
++    let used = arena.alloc_filled(sel.groups.len().div_ceil(64), 0u64)?;
++    let is_used = |u: &[u64], i: usize| u[i / 64] & (1 << (i % 64)) != 0;
++    let set_used = |u: &mut [u64], i: usize| u[i / 64] |= 1 << (i % 64);
++    /* the group defining `s`, when `s` is a plain value defined and read
++     * once, by a group this pass can consume */
++    let single = |s: Option<SelSrc>| -> Option<usize> {
++        let SelSrc::Virtual { v, mods } = s? else { return None };
++        if mods != Mods::default() || count.get(v.0 as usize).copied()? != 0b0101 {
++            return None;
++        }
++        defs.binary_search_by_key(&v.0, |e| e.0).ok().map(|k| defs[k].1 as usize)
++    };
++    let plain = |s: &Option<SelSrc>| match s {
++        Some(SelSrc::Virtual { mods, .. } | SelSrc::Fixed { mods, .. }) => *mods == Mods::default(),
++        Some(SelSrc::Imm(_)) => true,
++        None => false,
++    };
++    /* `s`, read by group `from`, still holds the same value at group `to` */
++    let groups = sel.groups;
++    let steady = |s: SelSrc, from: usize, to: usize| -> bool {
++        groups[from + 1..to].iter().all(|g| {
++            let fence = matches!(g.op, SelOp::LoopBegin | SelOp::LoopEnd | SelOp::Pred(_))
++                || matches!(g.op, SelOp::Machine(m) if m.is_cnd());
++            let width = if matches!(g.op, SelOp::Sample { .. }) { 4 } else { g.op.dst_width() };
++            let writes = match (s, g.dst) {
++                (SelSrc::Virtual { v, .. }, Some(SelDst::Virtual(d))) => (d.0..d.0 + width).contains(&v.0),
++                (SelSrc::Fixed { bank, reg, .. }, Some(SelDst::Fixed { bank: b, reg: r })) => {
++                    bank == b && (u32::from(r)..u32::from(r) + width).contains(&u32::from(reg))
++                }
++                _ => false,
++            };
++            !fence && !writes
++        })
++    };
++    let imm = |s: Option<SelSrc>| match s {
++        Some(SelSrc::Imm(k)) => Some(k),
++        _ => None,
++    };
++    let mut out: AVec<'a, (u32, u32, SelGroup)> = AVec::new();
++
++    for (j, g) in groups.iter().enumerate() {
++        if is_used(used, j) || !int(g) {
++            continue;
++        }
++        /* (x >> c) & (2^n - 1) */
++        if g.op == SelOp::Alu(AluOp::Iand) {
++            for k in 0..2 {
++                let Some(mask) = imm(g.srcs[1 - k]) else { continue };
++                if mask == 0 || mask == u32::MAX || mask & mask.wrapping_add(1) != 0 {
++                    continue;
++                }
++                let bits = mask.count_ones();
++                let Some(i) = single(g.srcs[k]).filter(|&i| i < j && !is_used(used, i)) else { continue };
++                let sh = &groups[i];
++                let Some(c) = imm(sh.srcs[1]) else { continue };
++                if !is_ushr(sh) || c == 0 || c + bits > 32 || !plain(&sh.srcs[0]) {
++                    continue;
++                }
++                let Some(x) = sh.srcs[0] else { continue };
++                if !steady(x, i, j) {
++                    continue;
++                }
++                let f = SelGroup {
++                    op: SelOp::Machine(MachineOp::Ubfe),
++                    ty: OpType::U32,
++                    dst: g.dst,
++                    srcs: [Some(x), Some(SelSrc::Imm(c)), Some(SelSrc::Imm(bits))],
++                };
++                set_used(used, i);
++                set_used(used, j);
++                out.push(arena, (i as u32, j as u32, f))?;
++                break;
++            }
++            continue;
++        }
++        /* a * b + c */
++        if g.op == SelOp::Alu(AluOp::Iadd) && plain(&g.srcs[0]) && plain(&g.srcs[1]) {
++            for k in 0..2 {
++                let Some(i) = single(g.srcs[k]).filter(|&i| i < j && !is_used(used, i)) else { continue };
++                let m = &groups[i];
++                if m.op != SelOp::Alu(AluOp::Imul) || !int(m) || !plain(&m.srcs[0]) || !plain(&m.srcs[1]) {
++                    continue;
++                }
++                let (Some(x), Some(y)) = (m.srcs[0], m.srcs[1]) else { continue };
++                if !steady(x, i, j) || !steady(y, i, j) {
++                    continue;
++                }
++                let f = SelGroup {
++                    op: SelOp::Machine(MachineOp::Imad),
++                    ty: g.ty,
++                    dst: g.dst,
++                    srcs: [Some(x), Some(y), g.srcs[1 - k]],
++                };
++                set_used(used, i);
++                set_used(used, j);
++                out.push(arena, (i as u32, j as u32, f))?;
++                break;
++            }
++        }
++    }
++    let out = out.into_slice();
++    if out.is_empty() {
++        return Ok(out);
++    }
++    let sorted = arena.alloc_filled(out.len(), out[0])?;
++    sorted.copy_from_slice(out);
++    sorted.sort_by_key(|q| (q.1, q.0));
++    Ok(sorted)
++}
++
+ /// The first shared register a source can NOT name directly: 256.
+ ///
+ /// The source forms carry an 11-bit register index (`3b11i`), but the
+diff --git a/src/shaderc/online/powervr/sel.rs b/src/shaderc/online/powervr/sel.rs
+index 455e109ef..4dccdab5f 100644
+--- a/src/shaderc/online/powervr/sel.rs
++++ b/src/shaderc/online/powervr/sel.rs
+@@ -570,6 +570,12 @@ pub enum MachineOp {
+     /// The branched `if` left (`cndend 1`): every instance active again
+     /// that was before it.
+     CndIfEnd,
++    /// `a * b + c` on 32-bit integers, one `imadd32`: an integer product
++    /// and the sum that alone reads it (prepare.rs [`fusion_pairs`]), as
++    /// [`MachineOp::Fsat`] is the clamp's. Wraps like `Imul` then `Iadd`.
++    ///
++    /// [`fusion_pairs`]: super::prepare::fusion_pairs
++    Imad,
+ }
+ 
+ impl MachineOp {
+@@ -614,7 +620,7 @@ impl SelOp {
+             SelOp::SampleGrad | SelOp::SampleAddr => 2,
+             SelOp::Add64 => 3,
+             SelOp::Alu(op) => SelGroup::arity(op),
+-            SelOp::Machine(MachineOp::Ubfe) => 3,
++            SelOp::Machine(MachineOp::Ubfe | MachineOp::Imad) => 3,
+             SelOp::Machine(MachineOp::PckCov | MachineOp::LoopTest | MachineOp::Tstz | MachineOp::MovS1) => 1,
+             SelOp::Machine(MachineOp::Ushr | MachineOp::Uge | MachineOp::UmulHi) => 2,
+             SelOp::Machine(MachineOp::Iabs | MachineOp::U2f | MachineOp::F2u | MachineOp::Fsat) => 1,
+diff --git a/src/shaderc/online/powervr/shapes.rs b/src/shaderc/online/powervr/shapes.rs
+index a7a4c7602..6ae3b091d 100644
+--- a/src/shaderc/online/powervr/shapes.rs
++++ b/src/shaderc/online/powervr/shapes.rs
+@@ -226,6 +226,21 @@ pub const IMUL: Template = Template {
+     iss: &[],
+ };
+ 
++/// `imadd32(a, b, c)`: [`IMUL`] with the sum's other operand on `s2`, the
++/// product and the sum that alone reads it in one group
++/// ([`MachineOp::Imad`], prepare.rs `fusion_pairs`).
++pub const IMAD: Template = Template {
++    name: "imad",
++    bitwise: false,
++    dst: true,
++    dst_w1: false,
++    header: &[],
++    steps: &[Step { op: "imadd32", phase: PH_0, fields: &[("s", "0"), ("s2neg", "0")] }],
++    slots: [Some(Arg::Op(0)), Some(Arg::Op(1)), Some(Arg::Op(2)), None, None, None],
++    mux: None,
++    iss: &[],
++};
++
+ /// `trans_conv` for `i2f32`: `unpck` of format s32 (element 0, no scale).
+ pub const I2F: Template = Template {
+     name: "i2f",
+@@ -813,6 +828,7 @@ pub fn template_for(op: SelOp) -> Option<&'static Template> {
+         SelOp::Machine(MachineOp::F2u) => Some(&F2U),
+         SelOp::Machine(MachineOp::Uge) => Some(&UGE),
+         SelOp::Machine(MachineOp::UmulHi) => Some(&UMULHI),
++        SelOp::Machine(MachineOp::Imad) => Some(&IMAD),
+         _ => None,
+     }
+ }
+diff --git a/tests/pvr_fragment_bytes_pin.rs b/tests/pvr_fragment_bytes_pin.rs
+index 529a35153..3afd36b5d 100644
+--- a/tests/pvr_fragment_bytes_pin.rs
++++ b/tests/pvr_fragment_bytes_pin.rs
+@@ -83,7 +83,8 @@ const PINS: [Pin; 10] = [
+     (0x7934c7a00e0d42e3, 0x40088621, 2, 0),
+     (0xcf4a59b48ed7d1d5, 0x80088621, 1, 0),
+     (0x090eb59d26529c64, 0xc0088621, 1, 0),
+-    (0xbd29d2ed1c61aeab, 0x120, 1, 0),
++    /* R32UI re-pinned: `v * 3u + 1u` is one `imadd32` now (prepare.rs int_fusions) */
++    (0x366813dffbe0ef95, 0x120, 1, 0),
+     (0xd31b2beb66769de6, 0x340, 2, 0),
+     (0xdbe30a921efd304e, 0x60, 1, 0),
+     (0x89c0d4ea66b6c5e4, 0x140, 4, 0),
+diff --git a/tests/usc_limits.rs b/tests/usc_limits.rs
+index d88c7c64d..254cda6d7 100644
+--- a/tests/usc_limits.rs
++++ b/tests/usc_limits.rs
+@@ -1315,6 +1315,7 @@ fn run_selected_from(
+             SelOp::Machine(MachineOp::F2u) => "f2u",
+             SelOp::Machine(MachineOp::Uge) => "uge",
+             SelOp::Machine(MachineOp::UmulHi) => "umulhi",
++            SelOp::Machine(MachineOp::Imad) => "imad",
+             SelOp::Alu(a) => match a {
+                 AluOp::Fadd => "fadd",
+                 AluOp::Fmul => "fmul",
+@@ -1418,6 +1419,7 @@ fn run_selected_from(
+             "i2b" => b(a[0] != 0),
+             "iadd" => a[0].wrapping_add(a[1]),
+             "imul" => a[0].wrapping_mul(a[1]),
++            "imad" => a[0].wrapping_mul(a[1]).wrapping_add(a[2]),
+             "i2f" => (a[0] as i32 as f32).to_bits(),
+             "f2i" => f(0) as i32 as u32,
+             "ineg" => a[0].wrapping_neg(),
+-- 
+2.54.0
+
