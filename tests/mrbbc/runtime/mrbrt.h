@@ -553,6 +553,8 @@ void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV *dst, long cap);
+void mrbbc_ary_lit(MV *dst, const MV *src, long n);
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);

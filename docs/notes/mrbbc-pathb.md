@@ -1581,6 +1581,38 @@ when the same bytes at another address name something else, such as a buffer reu
 The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
 run time with static ones.
 
+#### Arrays that do not escape
+
+An array literal (`ARRAY`, `ARRAY2`) reads consecutive registers, so `mrbbc_ary_lit` makes it in one call. The array has
+exactly that many slots. With at most 8 items, the items sit right after the `MAry` in the same allocation, so there is
+no second `malloc`. `ary_inline` tells such an array apart by its items pointer. `ary_reserve` moves the items to a buffer
+of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
+functions and `new_ary_value` assign or free an array's items.
+
+A literal array whose only use is a blockless `min` or `max` right after it never escapes. Examples are `[a, b].max` and
+`[x, y, z].min`. The pattern applies only when all of these hold:
+
+- the call writes the array's register;
+- no jump lands on the call, and it starts no protected region;
+- neither the program, its gems nor its native methods define a method of that name.
+
+Then the call is the builtin's, and the lowering emits `mrbbc_vals_minmax` on the registers instead of the array and the
+`SEND`. `vals_minmax` is the builtin's comparison loop, which `Array#min` and `Array#max` share, so the results and errors
+are the same.
+
+On a benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, a pair returned from a method), the count
+falls from 194 M to 103 M instructions. Array allocations fall from 200,000 to 150,000. The remaining arrays escape:
+- a pair returned from a method;
+- an argument passed to a method that indexes it.
+
+Removing them needs an analysis across methods. `ary_literal_noescape.rb` covers inline arrays that grow, shrink and are
+copied, the fused `min` and `max` on mixed values, and a `min` the program does not define.
+
+`MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
+is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
+block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
+the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
