@@ -94,7 +94,7 @@ done
 # composer/: a Composer project, installed in $work (path repositories, packagist off), built as php-build.sh --composer
 # builds it, then by the driver with an authoritative classmap. The packages' files outside their autoload paths that the
 # front end refuses are left out (build.php, classes/Excluded), and so is an autoloaded file php cannot parse
-# (src/bootstrap85.php); their tests/ are not compiled at all.
+# (src/bootstrap85.php); their tests/ and hidden directories (tools/.phpstan) are not compiled at all.
 nc=0
 if command -v composer > /dev/null 2>&1; then
   cw=$work/composer
@@ -118,7 +118,7 @@ if command -v composer > /dev/null 2>&1; then
       fi
       if ! grep -q "skipped $cw/app/vendor/phpfe-test/greet/build.php: refused" "$cw/$mode.err" ||
         ! grep -q "skipped $cw/app/vendor/phpfe-test/greet/src/bootstrap85.php: syntax error" "$cw/$mode.err" ||
-        grep -q '/tests/' "$cw/$mode.err"; then
+        grep -q -e '/tests/' -e '/\.phpstan/' "$cw/$mode.err"; then
         echo "FAIL composer $mode: the packages' other files: $(head -3 "$cw/$mode.err")"
         fail=1
       fi
@@ -132,6 +132,35 @@ if command -v composer > /dev/null 2>&1; then
       fi
     done
   fi
+  # the same project as Composer lays it out otherwise: the path repositories inside the project and linked, not
+  # copied (their real paths are not under vendor/, nor their tests the project's), vendor-dir lib/deps, and the APCu
+  # autoloader (which, without apcu, behaves as the plain one)
+  lw=$cw/linked
+  mkdir -p "$lw"
+  cp -r "$dir/composer/app/." "$lw/"
+  cp -r "$dir/composer/packages" "$lw/packages"
+  sed -i 's|"\.\./packages/\*", "options": {"symlink": false}|"packages/*", "options": {"symlink": true}|; s|"bin": \[|"config": {"vendor-dir": "lib/deps"},\n    "bin": [|' "$lw/composer.json"
+  sed -i "s|/../vendor/autoload.php|/../lib/deps/autoload.php|" "$lw/bin/app"
+  if ! (cd "$lw" && COMPOSER_HOME=$cw/home composer install --no-interaction --quiet --no-plugins --apcu-autoloader) > "$cw/linked-install.log" 2>&1 ||
+    ! [ -L "$lw/lib/deps/phpfe-test/greet" ]; then
+    echo "FAIL composer linked: install: $(head -3 "$cw/linked-install.log")"
+    fail=1
+  elif "$php" "$root/tools/phpfe/composer_files.php" "$lw" | grep -q -e '/tests/' -e "$lw/lib/deps/phpfe-test"; then
+    echo "FAIL composer linked: files: $("$php" "$root/tools/phpfe/composer_files.php" "$lw" | grep -e '/tests/' -e "$lw/lib/deps/phpfe-test" | head -3)"
+    fail=1
+  elif ! "$root/scripts/php-build.sh" --composer "$lw" -o "$cw/prog_linked" 2> "$cw/linked.err"; then
+    echo "FAIL composer linked: $(grep -v skipped "$cw/linked.err" | head -3)"
+    fail=1
+  else
+    (cd "$lw" && "$cw/prog_linked" > "$cw/linked.got" 2> /dev/null); gs=$?
+    (cd "$lw" && ref bin/app > "$cw/linked.want" 2> /dev/null); ws=$?
+    if [ "$gs" -ne "$ws" ] || ! cmp -s "$cw/linked.want" "$cw/linked.got"; then
+      echo "FAIL composer linked: status $gs (php $ws)"
+      diff -a "$cw/linked.want" "$cw/linked.got" | head -10
+      fail=1
+    fi
+  fi
+  nc=$((nc + 1))
   # a project without vendor/autoload.php is refused with the advice to install it
   mkdir -p "$cw/bare"
   echo '{"bin": ["main.php"]}' > "$cw/bare/composer.json"

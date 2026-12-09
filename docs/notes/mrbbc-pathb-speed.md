@@ -1,0 +1,162 @@
+# Native Path B helpers: speed against CRuby
+
+This note measures the Path B passes that mrbbc compiles to native helpers: `scripts/pathb-ir-opt.rb` and
+`scripts/pathb-qbe-emit.rb`. Each is timed as a native helper and under CRuby 3.3, with and without `--yjit`. The inputs
+are IR captured from real `./nfcxx --backend=pathb` compiles, and every time includes process startup. The note also
+lists the runtime and lowering hot spots that were fixed, and how the driver now picks between the native helper and
+CRuby. `scripts/pathb-ldrt.rb` is not covered: mrbbc refuses its `at_exit`, so it does not compile.
+
+## Method
+
+- **Inputs.** Every `tests/cases` case (65 cases) was compiled with `./nfcxx --backend=pathb`. `RUBY` pointed at a
+  wrapper that copied each `pathb-ir-opt.rb` input IR and its argv before it exec'd the real ruby. A second run used
+  `--emitter=mruby`, with `MRB` pointing at a wrapper that captured the `pathb-qbe-emit.rb` inputs the same way.
+  Duplicates were removed, which left 62 inputs for each pass. The largest are 2.4 MB for ir-opt and 1.4 MB for
+  qbe-emit. Three larger program IRs were added for qbe-emit:
+  - the ir-opt world's own program (5.3 MB);
+  - the qbe-emit world's own program (7.1 MB);
+  - `eh_libstdcxx_throw` (2.4 MB).
+- **Timing.** Each command ran on each input with that input's captured argv. The figure is the best wall time of 3
+  runs, process startup included. Outputs were compared byte for byte, plus exit status, against CRuby's, and there
+  were no differences.
+- **Profiling.** perf is not available on the host. The helpers were profiled with valgrind `--tool=callgrind` and
+  with gdb stack sampling. Compiled method numbers were mapped back to Ruby methods through the `mrbbc_def_mode`
+  symbols in the lowered IR.
+- **Builds.** "Before" is the helper built at 2128af11. "After" is the helper built from this change, with the same
+  QBE and the default `MRBBC_VALUE=8` runtime.
+
+## Results
+
+### pathb-ir-opt
+
+| Inputs | Before | After | CRuby | CRuby `--yjit` |
+| --- | --- | --- | --- | --- |
+| 56 inputs up to 400 KB (total) | 5.84 s | 1.17 s | 3.91 s | 3.92 s |
+| median input (about 3.5 KB) | 15 ms | 8 ms | 60 ms | 60 ms |
+| 313 KB | 3.30 s | 0.25 s | 0.23 s | 0.22 s |
+| 1.52 MB | - | 0.12 s | 0.26 s | 0.27 s |
+| 1.74 MB | - | 3.83 s | 1.48 s | 1.60 s |
+| 1.89 MB | - | 5.74 s | 2.26 s | 2.39 s |
+| 2.37 MB | 55 s to 126 s | 11.79 s | 4.13 s | 4.14 s |
+
+The native helper wins on small inputs because CRuby's startup and the script's load cost about 55 ms, while the native
+helper starts in about 1 ms. On large functions with deep inlining, the native helper is slower than CRuby by up to 3x.
+That remaining cost is in the runtime, not in the pass (see "Remaining hot spots"). Some 1.5 MB inputs are fast
+natively, so the slowdown depends on the shape of the input as well as its size. 512 KiB is the cutoff: every captured
+input up to 400 KB was faster natively, and the smallest input that was slower was 1.74 MB.
+
+### pathb-qbe-emit
+
+| Inputs | Before | After | CRuby | CRuby `--yjit` | mruby interpreter |
+| --- | --- | --- | --- | --- | --- |
+| 62 captured inputs (total) | 2.62 s | 1.81 s | 4.97 s | 5.03 s | 3.21 s |
+| largest captured input (1.4 MB) | - | 0.67 s | 0.64 s | - | - |
+| ir-opt program (5.3 MB) | 6.27 s | 3.94 s | 3.12 s | 3.09 s | - |
+| qbe-emit program (7.1 MB) | 8.58 s | 4.54 s | 3.80 s | 4.07 s | - |
+| `eh_libstdcxx_throw` (2.4 MB) | 0.97 s | 0.66 s | 0.78 s | 0.79 s | - |
+
+The driver runs `pathb-qbe-emit.rb` only with `--emitter=mruby`, and then under the mruby interpreter
+(`scripts/mrb.rb`), not CRuby. The native helper beats the interpreter at every captured size, so it gets no size
+cutoff.
+
+### End to end
+
+All 65 `tests/cases` cases were compiled with `./nfcxx --backend=pathb` (wall time for the whole set):
+
+| Run | ir-opt under CRuby | Native helpers (default, 512 KiB cutoff) | Native helpers forced for every size |
+| --- | --- | --- | --- |
+| default emitter | 74.1 s | 62.7 s | 91.4 s |
+| `--emitter=mruby` | 67.8 s (interpreter) | 64.4 s | - |
+
+The cases had the same results in every run. Three cases failed before this change and still fail (`reflection_*`),
+and five fail with `--emitter=mruby`, also before and after.
+
+## What was fixed
+
+The changes are in the mrbbc runtime (`tests/mrbbc/runtime/mrbrt.c`), the lowerer (`tools/mrbbc/mrb_lower.cpp`) and one
+script:
+
+- **Block dispatch.** `mrbbc_user_yield` and `mrbbc_user_call_kw` compared the block or method number against every
+  candidate in turn and did not stop at a hit. They now split the range in half until at most 4 candidates are left, and
+  each hit returns. This was the largest cost in pathb-ir-opt on big inputs: on the 2.4 MB
+  input, which dropped from about 126 s to 12 s.
+- **String ASCII check.** A String remembers that it is ASCII-only (`MStr.ascii_len`) until it is next mutated. Before,
+  `String#[]`, `size` and the related methods rescanned the bytes on every call. A slice of a String that is not
+  ASCII-only now raises NotImplementedError, as the other character-indexed methods already do. Before this change it
+  cut at a byte offset.
+- **Negative send cache.** A send to an Integer, String, Symbol or other builtin receiver with no user method of that
+  name used to look the name up on every call. The send inline cache now records the miss for the receiver's class and
+  is invalidated by the method epoch, like a hit.
+- **Small-object allocator.** Objects of up to 512 bytes come from per-size free lists carved from 64 KiB chunks,
+  instead of malloc and free for every object. ASan builds (`__SANITIZE_ADDRESS__`) and `MRBBC_MALLOC_OBJECTS` keep
+  plain malloc.
+- **Global variables.** `$name` lookups go through a 64-entry cache keyed by the name's address. Before, every lookup
+  scanned the whole global list with strcmp.
+- **Frozen string literals.** With `# frozen_string_literal: true`, each literal site now yields the same frozen String
+  every time, as in CRuby, instead of a new String per evaluation. `scripts/pathb-ir-opt.rb` now has the magic comment.
+  Its output is unchanged under CRuby with `--enable-frozen-string-literal`, checked on all 109 inputs of
+  `tests/pathb-ir-opt`.
+- **Smaller fast paths:**
+  - `is_a?` / `kind_of?` with a class argument skips the general reflection path;
+  - `String#getbyte`;
+  - `Array#<<`;
+  - the frozen check moved out of line (`frozen_error`).
+
+New tests:
+
+- `tests/mrbbc/lower/runtime_fast_paths.rb`: String slices before and after `<<` and `setbyte`, `getbyte` bounds, `<<`
+  on Array and String, `is_a?` against classes and modules, a builtin method redefined after its negative cache was
+  filled, and globals.
+- `tests/mrbbc/lower/fstring_literal_site.rb` (with a `.want`, because mruby ignores the magic comment).
+- `tests/mrbbc/lower/rterr/str_slice_after_mutation.rb`.
+
+`tests/driver-mrbbc/run.rb` now compares the native pathb-ir-opt helper with CRuby on every `tests/pathb-ir-opt` input,
+with the driver's pass set and with `--inline --sroa`.
+
+## How the driver uses the helpers
+
+`scripts/nfcxx-mrbbc.rb` registers `pathb-ir-opt` and `pathb-qbe-emit`. `scripts/setup-mrbbc-scripts.rb` builds them as
+it builds the other helpers. `scripts/pathb-cc.rb` uses them as follows:
+
+- `pathb-ir-opt`:
+  - It uses the native helper when the helper is built and fresh and the input is at most `NFCXX_IR_OPT_MRBBC_MAX`
+    bytes (default 524288). Otherwise it runs the script under CRuby.
+  - `NFCXX_PATHB_IR_OPT_BACKEND=mrbbc` forces the helper for every size. `=ruby` never uses it.
+  - If the helper fails and was not forced, the driver reruns the script under CRuby.
+- `pathb-qbe-emit` (`--emitter=mruby` only):
+  - It uses the native helper when it is fresh, for both the emit call and the `--append-weak` call. Otherwise it uses
+    `scripts/mrb.rb`.
+  - If the helper exits with a status other than 0 or 3 and was not forced, the driver reruns the script under the
+    interpreter.
+
+Both helpers take the same argv, stdin, stdout and exit status as the scripts.
+
+## Remaining hot spots
+
+On the large ir-opt inputs, after the fixes, most of the native time is in:
+
+- heap-allocated frames for methods whose locals are captured (`gc_enter_heap`);
+- closure objects, about 436 bytes each, allocated for every block call;
+- GC mark and sweep, with `memset` of fresh objects;
+- constant lookup (`getconst`).
+
+These are runtime design costs rather than local fixes. A chunk-walking sweep that freed pool objects in place was
+tried and was slower (16.3 s against 14.5 s on the 2.4 MB input). A larger GC growth factor made no difference.
+
+## Reproducing
+
+1. Build the helpers: `ruby scripts/setup-mrbbc-scripts.rb --all`. The binaries go to `build/mrbbc-scripts/`.
+2. Capture inputs. Point `RUBY` (for ir-opt) or `MRB` (for qbe-emit, with `--emitter=mruby`) at a wrapper script that
+   copies the last argument (the IR file) and the other arguments to a capture directory, then runs
+   `exec ruby "$@"`. With the wrapper in place, compile the cases with `./nfcxx --backend=pathb`.
+3. Time each input with its captured argv. For example:
+
+   ```sh
+   for f in cap/*.ir; do
+     args=$(cat "${f%.ir}.args")
+     /usr/bin/time -f "%e native" build/mrbbc-scripts/pathb-ir-opt $args "$f" >/dev/null
+     /usr/bin/time -f "%e cruby" ruby scripts/pathb-ir-opt.rb $args "$f" >/dev/null
+   done
+   ```
+
+   Take the best of several runs and compare the outputs.
