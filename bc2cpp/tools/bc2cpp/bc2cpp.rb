@@ -1598,22 +1598,14 @@ BC2CPP_MAIN = lambda do
   require_relative 'initializer_tables'
   gen.initializer_table_plan unless type_check_only
   main_reach = nil
-  main_ast = ENV['BC2CPP_MAIN_AST']
-  main_ast = nil if main_ast&.empty?
-  world_dump = ENV['BC2CPP_WORLD_DUMP']
-  world_dump = nil if world_dump&.empty?
-  if (main_ast || world_dump) && !type_check_only
+  require_relative 'main_roots'
+  main_ast = MainRoots.env_path('BC2CPP_MAIN_AST')
+  if (main_ast || MainRoots.env_path('BC2CPP_WORLD_DUMP')) && !type_check_only
     require_relative 'main_reachability'
-    # BC2CPP_WORLD_DUMP (world_dump.rb): the roots of the host that boots the program and calls its entry
-    main_roots = main_ast ? MainRoots.read(main_ast) : nil
-    if world_dump
-      require_relative 'world_dump'
-      main_roots = WorldDump.roots(WorldDump.read(world_dump), main_roots)
-    end
     definitions = CodeGen.block_self_bodies.merge(registry) { |_name, original, settled| (original + settled).uniq }
-    main_reach = MainReachability.analyze(ireps, definitions, main_roots, native_paths: native_paths || [],
+    main_reach = MainReachability.analyze(ireps, definitions, MainRoots.selected, native_paths: native_paths || [],
                                          prunable_keys: gen.unregistered_keys(lists: StaticDispatchLists.current), aliases: CodeGen.core_aliases || {},
-                                         boot_world: !world_dump.nil?)
+                                         boot_world: !MainRoots.env_path('BC2CPP_WORLD_DUMP').nil?)
     warn "== main-root reachability: #{main_reach.labels.size}/#{ireps.size} instruction sequences retained =="
     main_reach.refusals.each { |reason| warn "  retain all: #{reason}" }
     main_reach.notes.each { |reason| warn "  retain named roots: #{reason}" }
@@ -3466,9 +3458,9 @@ BC2CPP_MAIN = lambda do
   registration_owners, core_owners = bc2cpp_registration_owners(compiled.map { |m| m[:owner] })
   if main_reach && (report_dir = ENV['BC2CPP_MAIN_REPORT'])
     keys = definitions.values.flatten.to_set { |d| "#{d.owner}##{d.name}" }
-    evidence = MainReachability.analyze(ireps, definitions, main_roots, native_paths: native_paths || [],
+    evidence = MainReachability.analyze(ireps, definitions, MainRoots.selected, native_paths: native_paths || [],
                                         prunable_keys: keys, aliases: CodeGen.core_aliases || {}, seed_named: false, trace: true,
-                                        boot_world: !world_dump.nil?)
+                                        boot_world: !MainRoots.env_path('BC2CPP_WORLD_DUMP').nil?)
     entries = gen.named_registration_entries(compiled, registration_owners).map do |row|
       why = evidence.reasons.fetch(row[:name], [])
       row.merge(reasons: why, bounded_name_reached: evidence.names.include?(row[:name]))
@@ -3476,8 +3468,8 @@ BC2CPP_MAIN = lambda do
     FileUtils.mkdir_p(report_dir)
     report = { format: 1, symbol: symbol, build_name: ENV['BC2CPP_BUILD_NAME'], host_manifest: main_ast && File.expand_path(main_ast),
                host_digest: main_ast && Digest::SHA256.file(main_ast).hexdigest,
-               world_dump: world_dump && File.expand_path(world_dump),
-               world_digest: world_dump && Digest::SHA256.file(world_dump).hexdigest, omission_digest: StaticDispatchLists.current.digest,
+               world_dump: MainRoots.env_path('BC2CPP_WORLD_DUMP')&.then { |path| File.expand_path(path) },
+               world_digest: MainRoots.env_path('BC2CPP_WORLD_DUMP')&.then { |path| Digest::SHA256.file(path).hexdigest }, omission_digest: StaticDispatchLists.current.digest,
                native_inventory: ENV['BC2CPP_NATIVE_INVENTORY'],
                entries: entries, unresolved: evidence.notes, refusals: evidence.refusals,
                notice: 'Unreached entries are diagnostic candidates, not an omission proof.' }
