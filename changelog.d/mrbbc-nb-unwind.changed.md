@@ -1,0 +1,1 @@
+- `mrbbc_find_and_call_nb` returns whether an exit is pending for a send whose failure the runtime raises, so the site needs no `mrbbc_unwinding` call after it (about 27 KB off the Wio world). CI runs the lowering suite with the Wio firmware's flags too.
