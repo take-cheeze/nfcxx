@@ -7959,6 +7959,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+        bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic) {
           sh.user_call_kw = true;
@@ -7973,8 +7974,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                      symbol_data(sh, name) + "\"))");
             } else {
               sh.find_and_call_nb = true;
-              c.line("(eval (call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(meta) + ") " + c.reg(0) +
-                     " " + c.reg(x[0]) + " " + ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
+              // NB_UNWIND (see lower_send): the result is the unwind flag
+              nb_unwind = !(c.kind == Kind::Main && !sh.top_return);
+              const std::string call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
+                                       std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
+                                       c.reg(x[0]) + " " + ca.argv + " @\"" + symbol_data(sh, name) + "\")";
+              if (nb_unwind) {
+                const std::string r = c.fresh(), p = c.fresh();
+                c.line("(let " + r + " int " + call + ")");
+                c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+                emit_unwind_exit(c, p);
+              } else {
+                c.line("(eval " + call + ")");
+              }
             }
           } else {
             const std::string blk =
@@ -7997,7 +8009,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (in.op == mrb::OP_SSENDB) {
           emit_block_site(c, c.reg(x[0]), in.pc + in.len);
-        } else {
+        } else if (!nb_unwind) {
           emit_unwind_check(c);
         }
         break;
