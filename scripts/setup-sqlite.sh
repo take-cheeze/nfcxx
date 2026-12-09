@@ -30,6 +30,9 @@ if [ ! -f "$src/sqlite3.c" ] || [ "$(sha256_of "$src/sqlite3.c")" != "$c_sha256"
   mv "$tmp/sqlite-amalgamation-3540100/sqlite3.c" "$tmp/sqlite-amalgamation-3540100/sqlite3.h" "$src/"
 fi
 
+# --src-only: only the checked amalgamation in build/sqlite/src (scripts/setup-sqlvm.sh, which builds its own copy).
+[ "${1:-}" != --src-only ] || exit 0
+
 # SQLITE_THREADSAFE=1: the serialized mode, safe to share one connection set across threads. SQLITE_DQS=0: a double-quoted
 # word is an identifier, never a string literal (the SQL standard's reading).
 rm -rf "$dest"; mkdir -p "$dest"
