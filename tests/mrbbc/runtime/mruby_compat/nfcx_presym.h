@@ -357,7 +357,12 @@ enum {
 
 #define NFCX_PRESYM_COUNT 350
 
+/* one table for all the C++ units (an inline variable), not a copy in each */
+#ifdef __cplusplus
+inline const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {
+#else
 static const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {
+#endif
   NULL,
   "@_anim", /* MRB_IVSYM___anim */
   "@_bitmap", /* MRB_IVSYM___bitmap */
