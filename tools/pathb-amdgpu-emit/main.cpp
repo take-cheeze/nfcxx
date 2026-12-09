@@ -783,6 +783,11 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     barrier();
     return Val{r, *ty};
   }
+  if (name == "__nfcxx_launch_bounds") {
+    // a kernel's __launch_bounds__ (tools/cuda-rewrite): pathb-ptx-emit's .maxntid; a hint, dropped here
+    nargs(2);
+    return Val{"", kI32};
+  }
   if (name == "__nfcxx_syncwarp") {
     nargs(1);
     m_.declare("declare void @llvm.amdgcn.wave.barrier()");

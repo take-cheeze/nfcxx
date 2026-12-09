@@ -60,7 +60,12 @@ lines << '};'
 lines << ''
 lines << "#define NFCX_PRESYM_COUNT #{ids.size}"
 lines << ''
+lines << '/* one table for all the C++ units (an inline variable), not a copy in each */'
+lines << '#ifdef __cplusplus'
+lines << 'inline const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {'
+lines << '#else'
 lines << 'static const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {'
+lines << '#endif'
 lines << '  NULL,'
 ids.each { |id| lines << "  #{found[id].inspect}, /* #{id} */" }
 lines << '};'

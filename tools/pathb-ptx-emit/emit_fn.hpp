@@ -161,6 +161,9 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void copy_words(long long n, const Node &dst, const Node &src, long long typed);
   bool unroll_loop(const Node &init, const Node &loop);
   bool unroll_next_ = false;  // the statement that follows a __nfcxx_unroll() marker (--unroll=loops)
+  // A kernel's __launch_bounds__ (the rewriter's __nfcxx_launch_bounds(N, M) call at the start of its body): the entry's
+  // .maxntid N and, when M > 0, .minnctapersm M. 0: none.
+  long long maxntid_ = 0, minctas_ = 0;
   // The straight-line region being compiled (a branch of an if, a loop body, a switch arm, the code after a label), and
   // the region each IR register's let was compiled in: a set of a register to a struct slot in registers makes the
   // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
