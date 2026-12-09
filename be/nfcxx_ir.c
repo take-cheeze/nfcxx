@@ -6078,43 +6078,46 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
       /* The members overlap, so each eightbyte of the union is INTEGER when any member puts an integer or pointer in
          it, else SSE (the psABI merge). The union becomes leaves that are not its members': l (or w, h, b for a tail)
          for INTEGER, d or s for SSE. */
+      /* Each member is classified on its own and folded into the eightbytes' classes, so a union of many members (dn2cpp's
+         explicit layouts: a byte array and a padded struct per field) needs no room for all their leaves at once. */
       ir_leaf sub[IR_LEAF_MAX];
-      int sn = 0, k, i;
+      int sn, k, i;
       a_field_ptr f;
       unsigned long long nb = (sz + 7) / 8;
+      unsigned char *cl = (unsigned char *)calloc(nb ? nb : 1, 1);   /* per eightbyte: 1 INTEGER, 2 SSE, 4 long double */
       for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+        sn = 0;
         if (f->is_bit_field) {
-          if (sn >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
           sub[sn].off = 0; sub[sn].kind = 'b'; sn++;
-          continue;
+        } else if (!ir_abi_collect(f->type, 0, sub, &sn, why)) {
+          free(cl);
+          return 0;
         }
-        if (!ir_abi_collect(f->type, 0, sub, &sn, why)) return 0;
+        for (i = 0; i < sn; i++) {
+          unsigned long long lo = sub[i].off, len = sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8, e;
+          unsigned char c = sub[i].kind == 'm' ? 4 : (sub[i].kind == 's' || sub[i].kind == 'd') ? 2 : 1;
+          for (e = lo / 8; e < nb && e * 8 < lo + len; e++) cl[e] |= c;
+        }
       }
       for (k = 0; (unsigned long long)k < nb; k++) {
-        int is_int = 0, is_sse = 0, is_m = 0;
+        int is_int = (cl[k] & 1) != 0, is_sse = (cl[k] & 2) != 0, is_m = (cl[k] & 4) != 0;
         unsigned long long left = sz - (unsigned long long)k * 8 < 8 ? sz - (unsigned long long)k * 8 : 8, off = (unsigned long long)k * 8;
-        for (i = 0; i < sn; i++) {
-          if (sub[i].off >= off + 8 || sub[i].off + (sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8) <= off) continue;
-          if (sub[i].kind == 'm') { is_m = 1; continue; }
-          if (sub[i].kind == 's' || sub[i].kind == 'd') is_sse = 1; else is_int = 1;
-        }
-        /* a long double or _Float128 eightbyte merges into INTEGER only with an integer member in it (the psABI merge);
-           without one its class is X87 or SSE, which the thunks and the emitter do not describe */
-        if (is_m && !is_int) { *why = "long double or _Float128 without an integer member in an eightbyte"; return 0; }
+        if (is_m && !is_int) { *why = "long double or _Float128 without an integer member in an eightbyte"; free(cl); return 0; }
         if (!is_int && !is_sse) continue;
         if (!is_int) {
-          if (left != 8 && left != 4) { *why = "union with a float in an odd-sized eightbyte"; return 0; }
-          if (*n >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
+          if (left != 8 && left != 4) { *why = "union with a float in an odd-sized eightbyte"; free(cl); return 0; }
+          if (*n >= IR_LEAF_MAX) { *why = "too many members"; free(cl); return 0; }
           lv[*n].off = base + off; lv[*n].kind = left == 8 ? 'd' : 's'; (*n)++;
           continue;
         }
         while (left > 0) {
           unsigned long long chunk = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
-          if (*n >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
+          if (*n >= IR_LEAF_MAX) { *why = "too many members"; free(cl); return 0; }
           lv[*n].off = base + off; lv[*n].kind = chunk == 8 ? 'l' : chunk == 4 ? 'w' : chunk == 2 ? 'h' : 'b'; (*n)++;
           off += chunk; left -= chunk;
         }
       }
+      free(cl);
       return 1;
     }
     default:
