@@ -1,0 +1,1 @@
+- The mrbbc runtime builds with `MRBBC_NO_REGEXP=1` again (`String#[]` of a Regexp used Onigmo directly).

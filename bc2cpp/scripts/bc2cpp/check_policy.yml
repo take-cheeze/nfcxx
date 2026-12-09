@@ -1274,6 +1274,12 @@ checks:
     fixture_capabilities:
     - full_library
     - cxx
+  scripts/bc2cpp/world_dump_check.rb:
+    tier: fast
+    capabilities:
+    - mrbc
+    - native_sources
+    fixture_capabilities: []
   scripts/bc2cpp/zsuper_optional_check.rb:
     tier: runtime
     capabilities:

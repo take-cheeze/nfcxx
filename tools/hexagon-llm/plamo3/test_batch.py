@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""run_q8b.py's batched decoding on the host, no board: generate_batch over a stand-in model must give every prompt the
+tokens it gets alone, and batch_inputs must lay out the mask and cache writes as the --batch programs expect.
+
+The stand-in is a cache of tokens by (slot group, position), as the programs' KV caches are: a row's next token is a hash of
+what its own attention would see (its sequence's cached tokens before the pass, its own rows of the pass up to itself),
+so a row that saw another sequence's or a stale slot would choose differently.
+
+  python3 test_batch.py
+"""
+
+import os
+import sys
+import zlib
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "common"))
+from run_q8b import batch_inputs, generate_batch  # noqa: E402
+
+
+class Model:
+    def __init__(self, rows, cache_len, span, vocab=40):
+        self.rows, self.cache_len, self.span, self.vocab = rows, cache_len, span, vocab
+        self.slots = {}  # cache slot -> token
+        self.emb = np.arange(1000, dtype=np.float32)[:, None] * np.ones((1, 4), np.float32)
+
+    def step(self, spec):
+        assert 1 <= len(spec) <= self.rows
+        hidden, pos, mask, wsel, wmask = batch_inputs(self.emb, spec, self.rows, self.cache_len, self.span)
+        out = []
+        for r, (s, t, p) in enumerate(spec):
+            seen = [self.slots[c] for c in np.nonzero(mask[r, : self.cache_len] == 0)[0]]
+            seen += [spec[r2][1] for r2 in np.nonzero(mask[r, self.cache_len:] == 0)[0]]
+            assert hidden[r, 0] == t and pos[r] == p
+            out.append(2 + zlib.crc32(np.array(seen, np.int64).tobytes()) % (self.vocab - 2))
+        for c, r in zip(*np.nonzero(wsel)):  # the pass's cache writes
+            assert wmask[c, 0] == 1.0
+            self.slots[c] = spec[r][1]
+        assert int(wmask.sum()) == len(spec)
+        return np.array(out)
+
+
+def main():
+    rng = np.random.default_rng(3)
+    prompts = [list(rng.integers(2, 900, rng.integers(3, 40))) for _ in range(11)]
+    eos = {1}
+    rows, cache_len = 16, 1024  # 128 slots a sequence at batch 8: every prompt (< 40) + 30 tokens fits
+    alone = []
+    for pr in prompts:
+        m = Model(rows, cache_len, cache_len)
+        o, _, _ = generate_batch(m.step, [pr], 1, rows, cache_len, 30, eos)
+        alone += o
+    for batch in (2, 4, 8):
+        m = Model(rows, cache_len, cache_len // batch)
+        outs, passes, used = generate_batch(m.step, prompts, batch, rows, cache_len // batch, 30, eos)
+        assert outs == alone, f"batch {batch}: outputs differ from each prompt alone"
+        print(f"batch {batch}: {passes} passes, {used / passes:.1f} rows a pass, outputs equal to each prompt alone")
+    # a stand-in that cannot see the block's other sequences (the constant causal mask of a program exported without --batch)
+    # would differ: check the mask keeps sequences apart
+    spec = [(0, 5, 0), (0, 6, 1), (3, 7, 4), (3, 8, 5), (1, 9, 0)]
+    _, _, mask, _, _ = batch_inputs(np.zeros((10, 1), np.float32), spec, 8, 64, 16)
+    blk = mask[:, 64:] == 0
+    assert blk[:5, :5].tolist() == [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 1, 0], [0, 0, 0, 0, 1]]
+    assert (mask[2, :64] == 0).nonzero()[0].tolist() == [48, 49, 50, 51]  # sequence 3's positions 0-3
+    assert blk[5:, 5:].tolist() == np.eye(3, dtype=bool).tolist() and not mask[5:, :64].__eq__(0).any()
+    print("mask layout ok")
+
+
+if __name__ == "__main__":
+    main()

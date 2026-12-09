@@ -9,7 +9,7 @@
 #                           not only the ones the optcarrot world needs
 # Bumping the pin is a one-line change here; the mruby fork commit (3rd/mruby) comes with it. A new bc2cpp check needs no
 # bump: bc2cpp/scripts/bc2cpp/check_policy.yml, not the world's policy, classifies it.
-rpg_pin=f8c78120914c2873713073b856710e366d3c496d
+rpg_pin=0fd560148ef6b9166ff8b14b231d256c31c9357d
 rpg_url=https://github.com/take-cheeze/rpg-maker-clone
 # The submodules the optcarrot world reads: the mruby fork, the gems of the probe's closed world and optcarrot itself.
 bc2cpp_submodules=(3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-stringio 3rd/mruby-marshal 3rd/optcarrot)

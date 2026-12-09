@@ -27,8 +27,9 @@ build $root/build/pathb-ptx-emit.o/module.o: cxx module.cpp | ir.hpp
 build $root/build/pathb-ptx-emit.o/emit_fn.o: cxx emit_fn.cpp | ir.hpp emit_fn.hpp
 build $root/build/pathb-ptx-emit.o/emit_module.o: cxx emit_module.cpp | ir.hpp emit_fn.hpp emit_module.hpp
 build $root/build/pathb-ptx-emit.o/embed.o: cxx embed.cpp | ir.hpp
+build $root/build/pathb-ptx-emit.o/check_prove.o: cxx check_prove.cpp | ir.hpp lower_arith.hpp
 
-build $root/build/pathb-ptx-emit: link $root/build/pathb-ptx-emit.o/ir.o $root/build/pathb-ptx-emit.o/main.o $root/build/pathb-ptx-emit.o/lower_types.o $root/build/pathb-ptx-emit.o/eval_cases.o $root/build/pathb-ptx-emit.o/module_decls.o $root/build/pathb-ptx-emit.o/lower_arith.o $root/build/pathb-ptx-emit.o/lower_mem.o $root/build/pathb-ptx-emit.o/lower_call.o $root/build/pathb-ptx-emit.o/eval_arith.o $root/build/pathb-ptx-emit.o/module.o $root/build/pathb-ptx-emit.o/emit_fn.o $root/build/pathb-ptx-emit.o/emit_module.o $root/build/pathb-ptx-emit.o/embed.o
+build $root/build/pathb-ptx-emit: link $root/build/pathb-ptx-emit.o/ir.o $root/build/pathb-ptx-emit.o/main.o $root/build/pathb-ptx-emit.o/lower_types.o $root/build/pathb-ptx-emit.o/eval_cases.o $root/build/pathb-ptx-emit.o/module_decls.o $root/build/pathb-ptx-emit.o/lower_arith.o $root/build/pathb-ptx-emit.o/lower_mem.o $root/build/pathb-ptx-emit.o/lower_call.o $root/build/pathb-ptx-emit.o/eval_arith.o $root/build/pathb-ptx-emit.o/module.o $root/build/pathb-ptx-emit.o/emit_fn.o $root/build/pathb-ptx-emit.o/emit_module.o $root/build/pathb-ptx-emit.o/embed.o $root/build/pathb-ptx-emit.o/check_prove.o
 
 build all: phony $root/build/pathb-ptx-emit
 default all

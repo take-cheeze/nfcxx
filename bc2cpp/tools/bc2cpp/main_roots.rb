@@ -28,6 +28,26 @@ module MainRoots
 
   module_function
 
+  # The path an environment variable names, nil when unset or empty. bc2cpp.rb's BC2CPP_MAIN reads its inputs
+  # through this and selected rather than through locals: that lambda is at mruby's 255-local limit.
+  def env_path(name)
+    path = ENV[name]
+    path unless path.nil? || path.empty?
+  end
+
+  # The roots of the build's host: BC2CPP_MAIN_AST's, joined with BC2CPP_WORLD_DUMP's (world_dump.rb) -- the roots
+  # of the host that boots the program and calls its entry. Read once per process.
+  def selected
+    @selected ||= begin
+      roots = env_path('BC2CPP_MAIN_AST')&.then { |path| read(path) }
+      if (world = env_path('BC2CPP_WORLD_DUMP'))
+        require_relative 'world_dump'
+        roots = WorldDump.roots(WorldDump.read(world), roots)
+      end
+      roots
+    end
+  end
+
   def read(path)
     data = JSON.parse(File.read(path))
     raise 'BC2CPP_MAIN_AST: unsupported manifest format' unless data['format'] == 1
