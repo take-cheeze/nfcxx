@@ -5345,6 +5345,14 @@ static void dbl_op(int op, MV *dst, double x, double y) {
     case MRBBC_OP_SUB: *dst = flt_value(x - y); return;
     case MRBBC_OP_MUL: *dst = flt_value(x * y); return;
     case MRBBC_OP_DIV: *dst = flt_value(x / y); return;
+    case MRBBC_OP_MOD: {
+      double r;
+      if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      r = fmod(x, y);
+      if ((r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0)) r += y;
+      *dst = flt_value(r);
+      return;
+    }
     case MRBBC_OP_LT: *dst = bool_value(x < y); return;
     case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
     case MRBBC_OP_GT: *dst = bool_value(x > y); return;
@@ -5909,7 +5917,10 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
     int64_t x = int_of(a), y;
-    if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer with a Float operand is not lowered yet");
+    if (tag_of(b) == MRBBC_FLT) {
+      dbl_op(op, dst, (double)x, flt_of(b));
+      return;
+    }
     if (tag_of(b) != MRBBC_INT) {
       snprintf(msg, sizeof msg, "%s can't be coerced into Integer", tag_of(b) == MRBBC_NIL ? "nil" : class_name(b));
       mrbbc_raise("TypeError", msg);
@@ -6254,7 +6265,7 @@ static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
     /* Integer's own %, &, |, ^ and >> too: a top-level def of one (an Object method) does not shadow them */
     case MRBBC_INT: return op <= MRBBC_OP_XOR || op == MRBBC_OP_SHR;
-    case MRBBC_FLT: return op <= MRBBC_OP_POW;
+    case MRBBC_FLT: return op <= MRBBC_OP_POW || op == MRBBC_OP_MOD;
     case MRBBC_STR: return (op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW) || op == MRBBC_OP_MOD;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ ||
                            op == MRBBC_OP_AND || op == MRBBC_OP_OR;
@@ -6338,6 +6349,15 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     *dst = bool_value(op == MRBBC_OP_AND ? x && y : op == MRBBC_OP_OR ? x || y : x != y);
     return;
   }
+  if (op >= MRBBC_OP_AND && op <= MRBBC_OP_XOR) {
+    if (tag_of(a) == MRBBC_FLT) no_method(op_method(op), a);
+    if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG) && tag_of(b) == MRBBC_FLT) {
+      char value[96], msg[160];
+      flo_format(value, flt_of(b));
+      snprintf(msg, sizeof msg, "%s can't be coerced into Integer", value);
+      mrbbc_raise("TypeError", msg);
+    }
+  }
   if (tag_of(a) == MRBBC_BIG || (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_BIG)) {
     big_binop(op, dst, a, b);
     return;
@@ -6374,6 +6394,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     return;
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
+      !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
       !(tag_of(a) == MRBBC_ARY && (op == MRBBC_OP_AND || op == MRBBC_OP_OR)))  /* Array#& and Array#| (ary_op) */
     no_method(op_method(op), a);
   switch (tag_of(a)) {
@@ -14784,7 +14805,12 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
   long i, n;
   if (tag_of(recv) == MRBBC_STR && tag_of(other) == MRBBC_STR) { mrbbc_append(dst, recv, other); return; }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
-  if (tag_of(other) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+  if (tag_of(other) != MRBBC_ARY) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(other));
+    mrbbc_raise("TypeError", msg);
+  }
+  check_mutable(recv);
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *other;
@@ -20491,17 +20517,18 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       }
       if (tag_of(recv) == MRBBC_ARY) {
         long j, orig_len;
+        check_mutable(recv);
+        for (i = 0; i < nargs; i++) {
+          if (tag_of(&args[i]) != MRBBC_ARY) {
+            snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(&args[i]));
+            mrbbc_raise("TypeError", msg);
+          }
+        }
         mrbbc_gc_enter(&frame, roots, 2);
         roots[0] = *recv;
-        check_mutable(&roots[0]);
         orig_len = ary_of(&roots[0])->len;
         for (i = 0; i < nargs; i++) {
-          long alen;
-          if (tag_of(&args[i]) != MRBBC_ARY) {
-            mrbbc_gc_leave(&frame);
-            mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
-          }
-          alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
+          long alen = ary_of(&args[i]) == ary_of(&roots[0]) ? orig_len : ary_of(&args[i])->len;
           for (j = 0; j < alen; j++) {
             roots[1] = ary_of(&args[i])->items[j];
             mrbbc_ary_push(&roots[0], &roots[1]);
@@ -22057,7 +22084,7 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
  * alternate form: 0x, 0b, 0 and a kept point). The width and precision are digits or * (the next argument). Types: d i u
  * (an Integer; a Float is truncated), x X o b B (an Integer's digits; a negative one only with a sign flag), f e E g G a A
  * (a Float), s (to_s) p (inspect) and c (an Integer's character or a String's first). A String's width counts characters
- * of a UTF-8 String. Named references (%<name>, %{name}), a Bignum and the two's complement digits of a negative number
+ * of a UTF-8 String. A Bignum and the two's complement digits of a negative number
  * without a sign flag are not lowered. */
 static int64_t fmt_int_arg(const MV *v) {
   char msg[160];
@@ -22069,7 +22096,12 @@ static int64_t fmt_int_arg(const MV *v) {
     return (int64_t)d;
   }
   if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
-  if (tag_of(v) == MRBBC_STR) mrbbc_raise("NotImplementedError", "format of a String as an Integer is not lowered yet");
+  if (tag_of(v) == MRBBC_STR) {
+    MV parsed;
+    kernel_integer_str(&parsed, v, 0, 1);
+    if (tag_of(&parsed) == MRBBC_INT) return int_of(&parsed);
+    mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
+  }
   snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(v));
   mrbbc_raise("TypeError", msg);
   return 0;
@@ -22080,7 +22112,11 @@ static double fmt_flt_arg(const MV *v) {
   if (tag_of(v) == MRBBC_FLT) return flt_of(v);
   if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
   if (tag_of(v) == MRBBC_BIG) return big_double_mv(v);
-  if (tag_of(v) == MRBBC_STR) mrbbc_raise("NotImplementedError", "format of a String as a Float is not lowered yet");
+  if (tag_of(v) == MRBBC_STR) {
+    MV parsed;
+    kernel_float(&parsed, v, 1);
+    return flt_of(&parsed);
+  }
   snprintf(msg, sizeof msg, "can't convert %s into Float", type_text(v));
   mrbbc_raise("TypeError", msg);
   return 0;
@@ -22110,12 +22146,51 @@ static long fmt_chars(const MStr *s, long n) {
   return c;
 }
 
+/* Named arguments are symbol keys in the single hash argument. unnumbered is the count of unnumbered arguments taken
+ * so far and numbered whether a numbered one was: a name after either is refused as mruby's check_name_arg does, with
+ * the name and its brackets in the message. */
+static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer, long unnumbered, int numbered) {
+  long start = *pos, end = start, key_id, index;
+  int shown;
+  char *name, msg[160];
+  const MV *arg;
+  while (end < fmt->len && fmt->p[end] != closer) end++;
+  if (end == fmt->len) mrbbc_raise("ArgumentError", "malformed name - unmatched parenthesis");
+  *pos = end + 1;
+  shown = (int)((end - start + 2) < 100 ? end - start + 2 : 100);   /* the name with its brackets */
+  if (unnumbered > 0) {
+    snprintf(msg, sizeof msg, "named%.*s after unnumbered(%ld)", shown, fmt->p + start - 1, unnumbered);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (numbered) {
+    snprintf(msg, sizeof msg, "named%.*s after numbered", shown, fmt->p + start - 1);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (ary_of(args)->len != 1 || tag_of(&ary_of(args)->items[0]) != MRBBC_HASH)
+    mrbbc_raise("ArgumentError", "one hash required");
+  arg = &ary_of(args)->items[0];
+  name = alloc((size_t)(end - start + 1));
+  memcpy(name, fmt->p + start, (size_t)(end - start));
+  name[end - start] = '\0';
+  key_id = intern_lookup(name);
+  free(name);
+  if (key_id >= 0) {
+    MV key = sym_value(key_id);
+    index = hash_index(hash_of(arg), &key);
+    if (index >= 0) return hash_of(arg)->vals[index];
+  }
+  snprintf(msg, sizeof msg, "key%.*s not found", shown, fmt->p + start - 1);
+  mrbbc_raise("KeyError", msg);
+  return nil_value();
+}
+
 /* argv[0 .. argc-1] are the arguments (argv is an Array value's items, read again after each call that may allocate). */
 static void format_into(MV *dst, const MV *fmt, const MV *args) {
   MV roots[2];
   MrbbcGCFrame frame;
   Buf b = BUF_INIT;
   long i = 0, next = 0;
+  const char *style = NULL;
   unsigned char enc;
   char msg[128];
   if (tag_of(fmt) != MRBBC_STR) {
@@ -22126,16 +22201,51 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
   mrbbc_gc_enter(&frame, roots, 2);
   roots[0] = *fmt;
   roots[1] = *args;
-#define FMT_NEXT() (next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] \
-                                                   : (mrbbc_raise("ArgumentError", "too few arguments"), nil_value()))
+#define FMT_NEXT() (style ? (snprintf(msg, sizeof msg, "unnumbered(%ld) mixed with %s", next + 1, style), \
+                             mrbbc_raise("ArgumentError", msg), nil_value()) : \
+                    next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] : \
+                    (mrbbc_raise("ArgumentError", "too few arguments"), nil_value()))
   while (i < str_of(&roots[0])->len) {
     const MStr *f = str_of(&roots[0]);
     char c = f->p[i++];
     int left = 0, plus = 0, space = 0, zero = 0, alt = 0, has_prec = 0;
-    long width = 0, prec = 0;
+    long width = 0, prec = 0, index = -1, scan;
+    int has_arg = 0;
     char conv;
     MV arg;
     if (c != '%') { buf_char(&b, c); continue; }
+    scan = i;
+    while (scan < f->len && f->p[scan] >= '0' && f->p[scan] <= '9') scan++;
+    if (scan > i && scan < f->len && f->p[scan] == '$') {
+      /* mruby's check_pos_arg, then GETNTHARG: the order and the messages of its refusals */
+      index = 0;
+      while (i < scan) {
+        if (index < 100000000) index = index * 10 + f->p[i] - '0';
+        i++;
+      }
+      if (next != 0) {
+        snprintf(msg, sizeof msg, "numbered(%ld) after unnumbered(%ld)", index, next);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (style && strcmp(style, "named") == 0) {
+        snprintf(msg, sizeof msg, "numbered(%ld) after named", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index < 1) {
+        snprintf(msg, sizeof msg, "invalid index - %ld$", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index > ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "too few arguments");
+      style = "numbered";
+      arg = ary_of(&roots[1])->items[index - 1];
+      has_arg = 1;
+      i++;
+    } else if (i < f->len && f->p[i] == '<') {
+      i++;
+      arg = fmt_named_arg(&roots[1], f, &i, '>', next, style && strcmp(style, "numbered") == 0);
+      style = "named";
+      has_arg = 1;
+    }
     for (; i < f->len; i++) {
       char fl = f->p[i];
       if (fl == '-') left = 1;
@@ -22184,13 +22294,22 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
       buf_char(&b, '%');
       continue;
     }
-    if (conv == '<' || conv == '{') mrbbc_raise("NotImplementedError", "format of a named reference is not lowered yet");
+    if (!has_arg && (conv == '<' || conv == '{')) {
+      arg = fmt_named_arg(&roots[1], f, &i, conv == '<' ? '>' : '}', next, style && strcmp(style, "numbered") == 0);
+      style = "named";
+      has_arg = 1;
+      if (conv == '{') conv = 's';
+      else {
+        if (i >= f->len) mrbbc_raise("ArgumentError", "malformed format string");
+        conv = f->p[i++];
+      }
+    }
     if (conv == '\n' || conv == '\0') {
       buf_char(&b, '%');
       buf_char(&b, conv);
       continue;
     }
-    arg = FMT_NEXT();
+    if (!has_arg) arg = FMT_NEXT();
     switch (conv) {
       case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'b': case 'B': {
         int64_t v = fmt_int_arg(&arg);

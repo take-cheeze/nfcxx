@@ -164,7 +164,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-go
-          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-go-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-go.sh', 'scripts/setup-poly-go.rb', 'lib/poly/go/**') }}-${{ steps.key.outputs.go }}-${{ steps.key.outputs.host }}
 
       # nfcast's SQLite bytecode machine: the amalgamation (sqlite.org, pinned by hash), the generated one-instruction copy of its
       # interpreter and the shim built with nfcc for one back end (scripts/setup-sqlvm.sh). The script's own stamp (the shim, the
@@ -177,7 +177,7 @@ jobs:
             build/sqlite/src
             build/sqlvm/src
             build/sqlvm/${{ matrix.backend }}
-          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
@@ -212,7 +212,7 @@ jobs:
           path: |
             build/onnxsim/libnfconnxsim.so
             build/onnxsim/built-*
-          key: onnxsim-${{ runner.os }}-${{ hashFiles('scripts/setup-onnxsim.sh', 'scripts/onnxsim/**') }}
+          key: onnxsim-${{ runner.os }}-${{ hashFiles('scripts/setup-onnxsim.sh', 'scripts/setup-onnxsim.rb', 'scripts/onnxsim/**') }}
 
       - name: Build libnfconnxsim.so
         if: matrix.onnx && steps.onnxsim.outputs.cache-hit != 'true'
@@ -234,7 +234,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Restore AngelScript
         if: matrix.angelscript
@@ -614,7 +614,7 @@ jobs:
             - "tools/world/**"
             - "worlds/discourse/**"
             - "scripts/tool-ensure.rb"
-            - "scripts/setup-mruby.sh"
+            - "scripts/setup-mruby.*"
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
             - "tests/mruby-ninja/**"
@@ -699,7 +699,8 @@ jobs:
             - "scripts/cpp-feature-checklist.rb"
             - "scripts/cpp-feature-report.rb"
             - "scripts/bc2cpp"
-            - "scripts/setup-bc2cpp.sh"
+            - "scripts/setup-bc2cpp.*"
+            - "scripts/setup-common.*"
             - "scripts/bc2cpp-self"
             - "scripts/setup-bc2cpp-self.sh"
             - "Gemfile"
@@ -719,7 +720,7 @@ jobs:
             - "scripts/nfcxx-link.rb"
             - "scripts/nfcxx-link-core.rb"
             - "scripts/nfcxx-link-main.rb"
-            - "scripts/setup-libclang-edg.sh"
+            - "scripts/setup-libclang-edg.*"
             # a glob, as the bash name was: this build step is not a bc2cpp world script
             - "scripts/build-libclang-edg.*"
             - "scripts/setup-edg.sh"
@@ -985,7 +986,7 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.arm && 45 || 30 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -1023,18 +1024,15 @@ jobs:
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
-          # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
+          # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
+          # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).
           - name: "32-bit Arm (qemu): fibers and lowering through C"
+            arm: true
             run: |
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
-                qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-              bundle exec tests/mrbbc/wio/arduino_test.sh
-              MRBBC_VALUE=8 bundle exec tests/mrbbc/wio/arduino_test.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -1055,7 +1053,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mruby-ninja.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mruby-ninja.rb') }}
 
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'
@@ -1073,6 +1071,16 @@ jobs:
       - name: Build QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
+
+      - name: Install Arm cross compilers and emulators
+        if: matrix.arm
+        timeout-minutes: 10
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
+            qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
 
       - name: mrbbc ${{ matrix.name }}
         run: |
@@ -1308,11 +1316,6 @@ jobs:
             MRBC="$bc2cpp_root/3rd/mruby/bin/mrbc" BC2CPP_RPG_DIR="$bc2cpp_root" bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot.rb --check
           fi
 
-      # How much of the pinned world's closed Ruby mrbbc lowers (tests/bc2cpp/mrbbc_rpg_census.rb, with the oracle the step
-      # above built): every function, so a lowering gap the world reaches fails here.
-      - name: rpg-maker-clone census (mrbbc lowers the whole closed world)
-        run: bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb --require-world --max-refusals 0
-
       # The regenerated table goes back to the branch it was built from, so the check on that branch can verify it.
       # A push with GITHUB_TOKEN does not start another workflow run.
       - name: Commit the regenerated snapshot to this branch
@@ -1349,6 +1352,7 @@ jobs:
   # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout
   # through its 3rd/nfcxx, with the world's own Nix dev shell, so the commands and their toolchain are unchanged.
+  # bc2cpp's registry (bc2cpp/scripts/bc2cpp/check_registry.rb) classifies them; the world's does not.
   checks:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
@@ -1435,10 +1439,9 @@ jobs:
           echo "BC2CPP_MRUBY_NOFIBER=$RUNNER_TEMP/bc2cpp-nofiber/host" >> "$GITHUB_ENV"
           echo "BC2CPP_BUILD_INCLUDE=$RUNNER_TEMP/bc2cpp-full/host/include" >> "$GITHUB_ENV"
 
-      # The world's registry: every check in the policy is scheduled somewhere (checks.list included).
+      # bc2cpp's own registry: every check is in checks.list or deferred with a reason (bc2cpp/scripts/bc2cpp/check_policy.yml).
       - name: Check bc2cpp registrations
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: ruby scripts/ci/check_registry.rb
+        run: ruby bc2cpp/scripts/bc2cpp/check_registry.rb
 
       - name: Run bc2cpp checks
         timeout-minutes: 30
@@ -1501,7 +1504,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
       - name: Build the AST front end
         if: steps.libclang-edg.outputs.cache-hit != 'true'

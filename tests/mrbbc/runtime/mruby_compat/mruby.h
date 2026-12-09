@@ -28,9 +28,9 @@
 extern "C" {
 #endif
 
-/* Symbols are ids (mrb_sym). The generated table (nfcx_presym.h, gen_presym.rb) names the presym ids; other names are interned
- * after it, at run time. A runtime symbol (an MV of the mrbbc runtime) is made from a name and read back to one. */
-#include "nfcx_presym.h"
+/* Symbols are ids (mrb_sym). The program's table (nfcx_presym_table.h) names the presym ids; other names are interned after
+ * it, at run time. A runtime symbol (an MV of the mrbbc runtime) is made from a name and read back to one. */
+#include "nfcx_presym_table.h"
 inline char **nfcx_dyn_names = NULL;
 inline size_t nfcx_dyn_n = 0, nfcx_dyn_cap = 0;
 inline const char *nfcx_sym_name(mrb_sym s) {

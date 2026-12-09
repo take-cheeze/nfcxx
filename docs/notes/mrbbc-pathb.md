@@ -25,7 +25,7 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tests/mrbbc/reader/run.sh` | The reader suite. |
 | `tests/mrbbc/lower/*.rb`, `lower/rterr/`, `lower/err/`, `lower/run.sh` | The end-to-end suite. |
 | `scripts/pathb-c-emit.rb` | The C backend: the lowering's IR as C99 (see "The C backend and the Wio Terminal"). |
-| `tests/mrbbc/wio/build.sh`, `startup.c`, `wio.ld`, `qemu.sh` | A program for the Wio Terminal's Cortex-M4F, and its test ELF on qemu-system-arm. |
+| `tests/mrbbc/cortex-m4/startup.c`, `cortex-m4.ld`, `qemu.sh` | A test ELF for a Cortex-M4F (the Wio Terminal's part) on qemu-system-arm. |
 
 Run both suites from the repository root (they need `build/`, see docs/notes/mruby-scripting.md):
 
@@ -113,6 +113,10 @@ C11 gems can include the same headers and link `mruby_compat/mruby_c.cpp` (C++17
 The C subset covers native ROM methods, arguments, ivars, data and String operations used by StringIO;
 `mrb_funcall` accepts up to 16 arguments. Native gems can supply `IO` constants; Ruby host I/O and
 `SystemCallError._sys_fail` remain unsupported.
+
+A gem that names symbols with the fork's macros (`MRB_SYM`, `MRB_IVSYM`, ...) brings the program's presym table:
+`mruby_compat/gen_presym.rb OUT/nfcx_presym.h SOURCE_DIR...` over its native sources, with `OUT` on the include path of
+every unit. Without one every symbol is interned at run time and a macro use does not compile.
 
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
@@ -237,9 +241,8 @@ only: no part at all).
 
 ### rpg-maker-clone census
 
-`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
-whole closed world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent, and fails
-instead with `--require-world`) with
+rpg-maker-clone's `ruby scripts/bc2cpp-rpg/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]`
+lowers its whole closed world with
 `mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
 The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
 concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
@@ -247,8 +250,8 @@ methods are the names the closed build's non-core gems register (mruby-rgss with
 mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
 forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
 names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
-left out. CI runs it in the mrbc-snapshot job (which fetches the world and builds its mrbc) with `--require-world
---max-refusals 0`.
+left out. rpg-maker-clone's `bc2cpp-build` job runs it with `--require-world --max-refusals 0`, so a lowering gap its
+Ruby reaches fails there.
 
 At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
@@ -3421,8 +3424,8 @@ operand. Its choices:
 - `MRBBC_BACKEND=c`: the C backend with the host's `cc` (`-O1`; `MRBBC_C_CFLAGS` replaces it). QBE is not needed.
 - `MRBBC_TARGET=armhf`: lowered with `--pointer=4`, the program, the runtime and Onigmo cross-built for 32-bit Arm Linux in
   Thumb-2 (`-march=armv7-a+fp -mfloat-abi=hard`, static) and run under `qemu-arm`.
-- `MRBBC_TARGET=wio`: the Wio Terminal's Cortex-M4F (below), each program linked into the Wio's memory and run on
-  `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/wio/qemu.sh`).
+- `MRBBC_TARGET=cortex-m4`: the Wio Terminal's Cortex-M4F (below), each program linked into the Wio's memory and run on
+  `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/cortex-m4/qemu.sh`).
 
 Counts (x86-64 host with GCC 13, armhf GCC 13 and qemu-arm 8.2, arm-none-eabi GCC 13.2 with newlib 4.4 and
 qemu-system-arm 8.2; the suite has 504 value programs, 240 runtime errors and 44 refusals):
@@ -3431,7 +3434,7 @@ qemu-system-arm 8.2; the suite has 504 value programs, 240 runtime errors and 44
 | --- | --- |
 | `MRBBC_BACKEND=c`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
 | `MRBBC_TARGET=armhf`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
-| `MRBBC_TARGET=wio`, value 4 and 8 | all pass |
+| `MRBBC_TARGET=cortex-m4`, value 4 and 8 | all pass |
 
 On the Wio, `sin`, `cos`, `atan2`, `hypot` and `pow` are the runtime's own (`mrbrt_crmath.c`, see "libm on the Wio"
 below): with newlib's, `complex_ops` and `complex_palette` printed Floats that differ from CRuby's in the last digit (one
@@ -3442,19 +3445,21 @@ hash and runtime-error programs. The emitted C of all 729 programs also compiles
 ### The Wio Terminal
 
 The Wio Terminal's ATSAMD51P19 is a Cortex-M4F (Thumb-2, single-precision FPU) with 512 KiB of flash and 192 KiB of SRAM,
-no MMU, and newlib. `tests/mrbbc/wio/build.sh [--elf] PROGRAM.rb OUTDIR` builds a program for it with
+no MMU, and newlib. rpg-maker-clone's `app/wio/mrbbc/build.sh [--elf] PROGRAM.rb OUTDIR` builds a program for it with
 `-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -Os -ffunction-sections -fdata-sections`, in the 4-byte layout
 by default (`MRBBC_VALUE`; a 32-bit word is half the frames of the 8-byte one): OUTDIR gets `NAME.c`, `NAME.o`, `mrbrt.o`
 and `libonigmo.a`. With `--elf` it also links `NAME.elf` for qemu: `startup.c` (vector table, reset handler, FPU on,
-newlib's semihosting streams, the runtime's `driver.c` as main) and `wio.ld`, which holds the image to 512 KiB of flash at 0
-and 192 KiB of SRAM at 0x20000000, with the main stack (24 KiB, `MRBBC_WIO_STACK`) at its top and the heap below it.
+newlib's semihosting streams, the runtime's `driver.c` as main) and the linker script, which holds the image to 512 KiB of
+flash at 0 and 192 KiB of SRAM at 0x20000000, with the main stack (24 KiB) at its top and the heap below it. This
+repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4.ld` (`MRBBC_M4_STACK`), which
+`MRBBC_TARGET=cortex-m4` links.
 
 - Regexp: Onigmo cross-builds for `arm-none-eabi` (`onigmo.sh` with `MRBBC_ONIGMO_HOST=arm-none-eabi` and newlib's
   `nosys.specs` for configure's link tests), so nothing is stubbed. Its Unicode property and age tables take about
   270 KiB of flash in a program that uses Regexp, so the Wio build turns them off (`MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1`: `USE_UNICODE_PROPERTIES` and
   `USE_UNICODE_AGE_PROPERTIES` undefined in the unpacked `regenc.h`); `\p{...}` past the POSIX classes is then a syntax
   error, the rest of the Ruby syntax (classes, `\w`, `[[:alpha:]]`, case folding) is unchanged.
-  `MRBBC_WIO_UNICODE_PROPERTIES=1` keeps them for a part with more flash.
+  `build.sh`'s `MRBBC_WIO_UNICODE_PROPERTIES=1` keeps them for a part with more flash.
 - The heap: newlib's `_sbrk` (librdimon's, and the usual Arduino ones) refuses to grow the heap past the current stack
   pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
   `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
@@ -3547,152 +3552,10 @@ runtime has no at_exit handlers), so there is nothing else to run. Under `mrbbc_
 suite) nothing changed: `exit` flushes stdout and calls `exit()` at once, without the `ensure` clauses, and `exit!` flushes
 stdout and calls `_Exit()`.
 
-The Arduino API is a native binding, `tests/mrbbc/wio/mrbbc_arduino.c` (`mrbbc_arduino.h`): `pinMode`, `digitalWrite`,
-`digitalRead`, `analogRead`, `analogWrite`, `delay`, `millis` and `micros` are native methods (`mrbrt.h`,
-`MRBBC_NATIVE_ID_BASE`, as `tests/mrbbc/runtime/mruby_compat` registers a gem's) that call the Arduino core's C functions
-of those names. The Ruby side has two spellings, the same methods:
-
-- the Arduino C API's own names, without a receiver, as GR-CITRUS's mruby firmware has them: `pinMode(LED_BUILTIN, OUTPUT)`
-  (private methods of Object, so they also work inside any method);
-- module functions and constants of the module `Arduino`, as mruby-arduino has them:
-  `Arduino.digitalWrite(Arduino::LED_BUILTIN, Arduino::HIGH)`.
-
-`HIGH`, `LOW`, `INPUT`, `OUTPUT`, `INPUT_PULLUP` and `LED_BUILTIN` are constants at the top level and in `Arduino`, with the
-Seeed SAMD core's values (1, 0, 0, 1, 2, and 13 for the Wio's blue LED; `-DMRBBC_ARDUINO_LED_BUILTIN=n` and the like for
-another board). Each argument is an Integer (`TypeError`, "wrong argument type String (expected Integer)", otherwise; a
-wrong count is the runtime's `ArgumentError`); `digitalRead`, `analogRead`, `millis` and `micros` return an Integer, the
-others nil.
-
-`Serial` (also `Arduino::Serial`) is a module whose module functions are Arduino's `Serial` methods:
-
-- `Serial.begin(baud)` (nil);
-- `Serial.print(x)` and `Serial.println(x)`: `x.to_s`, the text Ruby's `print` gives (`nil` is empty, a Symbol its name,
-  `true`, `false`, an Integer, a Float as mruby writes it, `1.0e+20`; any other object its `to_s`), and `println` ends it
-  with `"\r\n"`, as Arduino's does (`Serial.println` alone writes only `"\r\n"`). Arduino's second argument (the base, or
-  a Float's digits) is not taken;
-- `Serial.write(x)`: an Integer is one byte (its low 8 bits, as `write(uint8_t)`), a String its bytes; anything else is a
-  `TypeError`;
-- `print`, `println` and `write` return the number of bytes written (an Integer);
-- `Serial.available` (an Integer), `Serial.read` (the next byte, or -1 when none is waiting, as Arduino's) and
-  `Serial.flush` (nil).
-
-The C side calls five shims with C linkage, which `mrbbc_arduino.h` declares and the sketch defines with the core's
-`Serial` (C++), as in the sketch below:
-
-```c
-void mrbbc_arduino_serial_begin(long baud);
-size_t mrbbc_arduino_serial_write(const char *data, size_t size);  /* the bytes taken */
-int mrbbc_arduino_serial_available(void);
-int mrbbc_arduino_serial_read(void);                               /* a byte, or -1 */
-void mrbbc_arduino_serial_flush(void);
-```
-
-`mrbbc_arduino.c` has weak definitions of them that do nothing (write takes nothing, available is 0, read is -1), so a
-sketch without them still links, and its Serial is silent. `build.sh --arduino` lowers the program with the fifteen names
-(the eight functions, and `begin`, `print`, `println`, `write`, `available`, `read` and `flush`) as native methods
-(`mrbbc_lower --native-method=NAME`) and adds `mrbbc_arduino.o` to OUTDIR. A native `print` or `puts` is reached with a
-receiver only: a call without one stays `Kernel#print` or `puts`, so `print "x"` still writes to stdout.
-`mrbbc_arduino_init()` defines the binding; it allocates, so it runs in the entry under the collector, before
-`mrb_irep_0`. It installs the runtime's one native method hook, so it does not combine with another native gem in the same
-program. Without `--arduino` nothing changes: the hosted
-builds and the lower suite do not see the binding.
-
-Output: `puts`, `print` and `p` write with `printf`/`fwrite` to newlib's stdout (and an error's report, with `mrbbc_run`,
-to stderr), so route those to the USB serial port with the core's `_write`, or write with `Serial` from Ruby:
-
-```ruby
-# blink.rb
-pinMode(LED_BUILTIN, OUTPUT)
-loop do
-  digitalWrite(LED_BUILTIN, HIGH)
-  delay(500)
-  digitalWrite(LED_BUILTIN, LOW)
-  delay(500)
-  Serial.println("up #{millis / 1000} s, A0 = #{analogRead(0)}")
-  exit 3 if Serial.read == 113  # "q" typed on the port: end this run with status 3
-end
-```
-
-```cpp
-// sketch.ino (Seeed SAMD core, board "Seeeduino Wio Terminal"); tests/mrbbc/wio/build.sh --arduino blink.rb out
-#include <Arduino.h>
-#include "mrbbc_arduino.h"    // tests/mrbbc/wio/mrbbc_arduino.h and tests/mrbbc/runtime/mrbrt.h; extern "C" under C++
-
-extern "C" void mrb_irep_0(MV *ret);
-
-// newlib's stdout and stderr: to the serial port (drop this if the core already routes _write)
-extern "C" int _write(int fd, const char *buf, int len) {
-  if (fd != 1 && fd != 2) return -1;
-  Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
-  return len;
-}
-
-// Ruby's Serial (mrbbc_arduino.h declares these extern "C")
-void mrbbc_arduino_serial_begin(long baud) { Serial.begin(baud); }
-size_t mrbbc_arduino_serial_write(const char *data, size_t size) {
-  return Serial.write(reinterpret_cast<const uint8_t *>(data), size);
-}
-int mrbbc_arduino_serial_available(void) { return Serial.available(); }
-int mrbbc_arduino_serial_read(void) { return Serial.read(); }
-void mrbbc_arduino_serial_flush(void) { Serial.flush(); }
-
-static void program(MV *ret) {
-  mrbbc_arduino_init();       // under the collector, before the program
-  mrb_irep_0(ret);
-}
-
-void setup() {
-  Serial.begin(115200);
-  while (!Serial) {}
-  setvbuf(stdout, nullptr, _IONBF, 0);  // each puts reaches the port at once
-}
-
-void loop() {
-  MV ret = {};                // nil
-  MrbbcCallError error;
-  switch (mrbbc_run_status(program, &ret, &error)) {
-    case MRBBC_RUN_OK:        // the program ended: print its value, as p does
-      mrbbc_print(&ret);
-      break;
-    case MRBBC_RUN_EXIT:      // exit or exit!: the board goes on
-      Serial.print("exit ");
-      Serial.println(mrbbc_run_exit_status());
-      break;
-    default:                  // MRBBC_RUN_ERROR: an uncaught error
-      Serial.print("uncaught ");
-      Serial.print(error.kind);
-      Serial.print(": ");
-      Serial.println(error.message);
-      break;
-  }
-  delay(1000);                // then run it again; or halt: while (true) {}
-}
-```
-
-Link `NAME.o`, `mrbbc_arduino.o`, `mrbrt.o`, `libonigmo.a` and `-lm` with the sketch. With the Arduino IDE, put them in a
-library folder (`libraries/mrbbc/src/cortex-m4/fpv4-sp-d16-hard/libmrbbc.a` made with
-`arm-none-eabi-ar rcs libmrbbc.a NAME.o mrbbc_arduino.o mrbrt.o`, plus `libonigmo.a`, `mrbrt.h` and `mrbbc_arduino.h` in
-`src/`, and `library.properties` with `precompiled=true` and `ldflags=-lmrbbc -lonigmo`); with PlatformIO
-(`platform = atmelsam`, `board = seeed_wio_terminal`), add the objects through `build_flags` (`-Lpath -lmrbbc -lonigmo`)
-or copy `NAME.c`, `mrbrt.c` and `mrbbc_arduino.c` into `src/` with `-DMRBBC_VALUE=4` and Onigmo's include directory. The
-`MRBBC_VALUE` of every object must be the same. The LCD and the other Wio peripherals have no binding yet; one is another
-native method in the same way.
-
-`tests/mrbbc/wio/arduino_test.sh` (CI's "lowering through C on 32-bit Arm (qemu)" leg, value 4 and 8) tests both on qemu:
-`build.sh --arduino --elf` links `arduino_stubs.c` in place of the core and the sketch. Its stubs print each call
-(`[digitalWrite(13, 1)]`) and keep a pretend board (a pin reads what was written to it, `INPUT_PULLUP` reads HIGH, A0 reads
-412, the clock moves only with `delay`), and its main calls `loop()` three times, each running
-`tests/mrbbc/wio/arduino/blink.rb` with `mrbbc_run_status`. The program blinks, reads a pin and A0, writes A0 / 4 with
-`Arduino.analogWrite`, rescues the `TypeError` of a String argument, and leaves the first run with a program class's error
-(`LevelError`) and the third with an `ArgumentError` of `Arduino.delay` without its argument; the second returns
-`[Arduino::LED_BUILTIN, Arduino.digitalRead(LED_BUILTIN), Arduino.millis]`. The same main runs
-`tests/mrbbc/wio/arduino/serial.rb`: its serial shims print each write as a C string (`[Serial "3.25\r\n"]`) and feed the
-scripted input `"hi\n"` to `read`. The program prints each kind of value with `Serial.print` and `println`, writes bytes and
-a String, reads the input (then -1), and rescues the `TypeError` of `Serial.write(1.5)`; its first run leaves with
-`exit!(5)` from a method (its `ensure` does not run), its second with `exit 3` from a method called in a `times` block (the
-`ensure` clauses on the way out run, and its `rescue Exception` does not take it), and its third returns: the main prints
-`loop 1 exited with status 5 (SystemExit: exit)` and goes on. Each output must be its `arduino/NAME.expected`, with exit
-status 0 and nothing on stderr.
+The Arduino API for such a program (`pinMode`, `digitalWrite`, ..., `Serial`, as native methods through
+`mrbbc_lower --native-method=NAME` and `MRBBC_NATIVE_ID_BASE`), a sketch that runs it with `mrbbc_run_status`, and the
+test that runs both on qemu are rpg-maker-clone's: `app/wio/mrbbc/` (`mrbbc_arduino.c`, `build.sh --arduino`,
+`arduino_test.sh`) and its `docs/mrbbc.md`, "Arduino sketches on the Wio".
 
 Limits: the C backend handles the IR the mrbbc lowering writes, not the general Path B IR (the C++ front end's IR still
 goes through QBE or wasm). On the Wio, Regexp has no Unicode properties by default, Float formatting and the transcendental

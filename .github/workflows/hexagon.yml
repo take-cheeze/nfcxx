@@ -98,8 +98,7 @@ jobs:
         id: hexagon-key
         run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
 
-      # build/edg-hex-base (with lib_linux_hexagon's predefined macros) is cached with the
-      # compiler: a cache hit skips setup-edg-hexagon.sh, the step that writes it.
+      # Restore both outputs and rerun setup so the Hexagon macro table is regenerated.
       - name: Restore the Hexagon EDG (linux_hexagon target)
         if: ${{ !cancelled() }}
         id: hexagon-edg
@@ -109,9 +108,11 @@ jobs:
             build/edg-hex
             build/edg-hex-base
           key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
+          restore-keys: |
+            hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-
 
       - name: Build the Hexagon EDG (linux_hexagon target)
-        if: ${{ !cancelled() && steps.hexagon-edg.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() }}
         run: scripts/setup-edg-hexagon.sh
 
       - name: Hexagon struct layout (linux_hexagon target vs clang's Hexagon ABI)

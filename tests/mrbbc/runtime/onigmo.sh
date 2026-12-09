@@ -10,7 +10,7 @@
 # CFLAGS the target's flags; give it a DIR of its own.
 # MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 builds without Onigmo's Unicode property and age tables (USE_UNICODE_PROPERTIES and
 # USE_UNICODE_AGE_PROPERTIES off in regenc.h): \p{...} beyond the POSIX classes is not recognized, and the library is
-# about 350 KiB smaller, which a 512 KiB flash needs (tests/mrbbc/wio/build.sh); give it a DIR of its own too.
+# about 350 KiB smaller, which a 512 KiB flash needs (MRBBC_TARGET=cortex-m4); give it a DIR of its own too.
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 dir=${1:-${MRBBC_ONIGMO_DIR:-$root/build/mrbbc-onigmo}}
