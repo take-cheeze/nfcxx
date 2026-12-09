@@ -699,7 +699,7 @@ class CudaDevicePlan
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
     text << "nsw #{nsw}\n" unless nsw == "1"
-    text << "occupancy #{occupancy}\n" unless occupancy == "1"
+    text << (occupancy == "1" ? sha_line(File.join(@root, "scripts", "ptxas-occupancy.rb")) : "occupancy #{occupancy}\n")
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")

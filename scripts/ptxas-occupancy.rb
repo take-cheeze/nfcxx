@@ -8,12 +8,15 @@
 # A kernel with __launch_bounds__ (.maxntid N in the PTX) leaves ptxas free to use up to 255 registers a thread, and it
 # picks a count from its own schedule, which can land just over an occupancy step: llama.cpp's fused-gate mul_mat_vec_q
 # (128 threads) took 88 registers, five blocks per SM, where 80 give six and ptxas fits the kernel in 80 without spilling
-# (22.4 -> 19.8 us per call for the FFN's 1216 blocks; nvcc's code takes 96 registers, five blocks, 21.2 us). For each
-# such entry (no .maxnreg of its own) the PTX gets `.maxnreg C`, C the most registers that still give the next block, and
-# ptxas runs again; a cap is kept only where that compile spills nothing and its stack frame is no larger, else the entry
-# is compiled as it was. Registers are counted as the GPU allocates them (in steps of 8 a thread, 64K a SM), with the SM's
-# warp and block limits and the kernel's static shared memory; a kernel whose next block is not reachable that way, or
-# more than one step away, is left alone. Only performance changes: the code is the same program either way.
+# (22.4 -> 19.3 us per call for the FFN's 1216 blocks; nvcc's code takes 96 registers, five blocks, 21.2 us). For each
+# such entry (no .maxnreg of its own) that keeps at most half the SM's warps resident, the PTX gets `.maxnreg C`, C the
+# most registers that still give the next block, and ptxas runs again; a cap is kept only where that compile spills
+# nothing and its stack frame is no larger, else the entry is compiled as it was. Registers are counted as the GPU
+# allocates them (in steps of 8 a thread, 64K a SM), with the SM's warp and block limits and the kernel's static shared
+# memory; a kernel whose next block is not reachable that way, or more than one step away, is left alone. A kernel with
+# more than half the warps already hides its latency: the q4_0 mul_mat_vec_q without the gate (10 blocks of 4 warps, 40
+# of 48) capped from 48 to 40 registers took 9.93 us per call in decode instead of 9.69. Only performance changes: the
+# code is the same program either way.
 #
 # The second ptxas run sees the same input and flags but the caps, so a failure of the first is reported as ptxas's own.
 # ptxas's messages (warnings) are printed once, from the run whose cubin is kept, without the -v lines this script adds.
@@ -108,6 +111,8 @@ bounds.each do |name, threads|
   next unless e[:regs] && e[:spill]&.zero?
   warps = (threads + 31) / 32
   now = blocks.call(e[:regs], warps, e[:smem])
+  # a kernel that already keeps half the SM's warps resident has the latency hiding a block more would add
+  next if now * warps * 2 > max_warps
   nxt = now + 1
   next if nxt * warps > max_warps || nxt > max_blocks
   next if e[:smem].positive? && nxt * (e[:smem] + 1024) > smem_sm
