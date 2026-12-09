@@ -30,7 +30,7 @@ class Tile:
 
 
 class _ConvSchedule:
-    def __init__(self, input_shape, layers, *, tile_shape, tile_bytes, requests):
+    def __init__(self, input_shape, layers, *, tile_shape, tile_bytes, requests, storage_bytes=2, io_slots=1, constant_dtypes=(np.float16,)):
         self.input_shape = tuple(map(index, input_shape))
         self.layers = tuple(layers)
         if len(self.input_shape) != 3 or min(self.input_shape) < 1 or not self.layers:
@@ -46,9 +46,9 @@ class _ConvSchedule:
             if weights.ndim != 4 or min(weights.shape) < 1 or weights.shape[1] != channels:
                 raise ValueError("expected nonempty OIHW weights matching the input channels")
             count, _, kh, kw = weights.shape
-            if (weights.dtype != np.float16 or layer.bias.dtype != np.float16
+            if (weights.dtype not in constant_dtypes or layer.bias.dtype not in constant_dtypes
                     or layer.bias.shape != (count,)):
-                raise ValueError("expected FP16 weights and one FP16 bias per output channel")
+                raise ValueError("expected supported floating-point weights and one bias per output channel")
             sh, sw = layer.stride
             top, left, bottom, right = layer.padding
             if min(sh, sw) < 1 or not (0 <= top < kh and 0 <= bottom < kh
@@ -66,19 +66,21 @@ class _ConvSchedule:
         if min(th, tw) < 1:
             raise ValueError("tile dimensions must be positive")
         th, tw = min(th, oh), min(tw, ow)
-        constant_bytes = sum(layer.weights.nbytes + layer.bias.nbytes for layer in self.layers)
+        constant_elements = sum(layer.weights.size + layer.bias.size for layer in self.layers)
 
         def footprint(height, width):
-            # Bound each FP16 activation by its unclipped receptive field and full shape.
+            # Bound each activation by its unclipped receptive field and full shape.
             count, _, _ = shapes[-1]
-            elements = count * height * width
-            for layer, (count, full_h, full_w) in zip(reversed(self.layers), reversed(shapes[:-1])):
+            elements = io_slots * count * height * width
+            for i in range(len(self.layers) - 1, -1, -1):
+                layer = self.layers[i]
+                count, full_h, full_w = shapes[i]
                 kh, kw = layer.weights.shape[2:]
                 sh, sw = layer.stride
                 height = min(full_h, (height - 1) * sh + kh)
                 width = min(full_w, (width - 1) * sw + kw)
-                elements += count * height * width
-            return constant_bytes + 2 * elements
+                elements += (io_slots if i == 0 else 1) * count * height * width
+            return storage_bytes * (constant_elements + elements)
 
         if tile_bytes is not None:
             if footprint(1, 1) > tile_bytes:

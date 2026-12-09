@@ -150,9 +150,28 @@ y = schedule.run(x)
 The IRON backend streams tiles of the same shape and padding through one AIE core. It loads weights
 once per tile group and keeps intermediate activations in core-local memory. The input and output
 ObjectFifos each have two slots by default, so DMA can fill or drain one slot while the core uses the
-other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget conservatively
-accounts for FP32 activations, parameters, and FIFO slots. The scalar kernel uses FP32 arithmetic
-throughout the chain and converts the final result to FP16 on the host.
+other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget counts FP32 input and output once per FIFO slot, plus
+one copy of the parameters and each intermediate scratch buffer. The budget uses the largest
+possible tile footprint and excludes hardware alignment and compiler overhead. The scalar
+kernel uses FP32 arithmetic throughout the chain and converts the final result to FP16 on the host.
+
+The kernel supports `layout="chw"` and `layout="hwc"` for input and output FIFO data and
+intermediate scratch. The innermost output loop follows the contiguous dimension. Weight
+storage and reduction order are the same for both layouts. The default `layout="auto"`
+matches `host_layout`, which defaults to CHW. An explicit device layout can differ from the
+host layout. Packing and stitching perform the conversion at the tile boundary.
+
+```python
+# x_hwc is FP16 with shape (height, width, channels).
+schedule = XdnaConvSchedule(
+    (x_hwc.shape[2], *x_hwc.shape[:2]), layers,
+    tile_shape=(8, 16), host_layout="hwc", layout="auto",
+)
+y_hwc = schedule.run(x_hwc)
+```
+
+The shape passed to the constructor is always logical CHW. The returned array is contiguous
+in the selected host layout.
 
 Use MLIR-AIE/IRON 1.4.3 with Peano, XRT, an importable matching `pyxrt`, and an XDNA device. Run
 `XDNA_TEST=1 python -m unittest -v test_conv_xdna` in the configured environment. The test covers
@@ -261,3 +280,91 @@ cost at the selected element width. They do not measure physical on-device traff
 
 See the [device handoff](../../../docs/notes/npu-device-handoff.md) for a serial versus buffered
 benchmark and the [layout survey](../../../docs/notes/npu-layout-survey.md) for layout experiments.
+
+### Scheduling a model with onnxsim annotations
+
+For a simplified batch-one NCHW ONNX model containing a linear chain of standard convolutions,
+constant FP16 or FP32 weights, optional bias, and optional ReLU, load the model and use it directly.
+
+```python
+import onnx
+from conv_estimate import estimate_onnx_schedules
+from conv_xdna import XdnaConvSchedule
+
+model = onnx.load("simplified-annotated.onnx")
+reports = estimate_onnx_schedules(model, candidates=[(8, 8), (8, 16)], element_bytes=4)
+schedule = XdnaConvSchedule.from_onnx(model, tile_shape=reports[0]["tile_shape"], host_layout="chw")
+```
+
+The estimator uses an onnxsim build that exposes `onnxsim.model_info.annotate_metadata`. It
+annotates the actual generated FP32 tile graphs so halo recomputation is reflected in their MAC
+and memory counts. With modeled rates, timing uses the annotated FLOPs. Existing model-level
+`onnxsim.*` totals are retained as a whole-model reference. You can also choose
+`cost_source="onnxsim"` in `estimate_schedules` for a chain built from `Conv` objects.
+
+The onnxsim peak is graph-level liveness. XDNA still budgets physical FP32 FIFO slots and
+scratch independently, and the estimate's `tile_bytes` constraint remains its logical FP16
+budget. `XdnaConvSchedule.from_onnx` reads the graph and any attached annotations with ONNX
+alone. It preserves FP32 constants while using the scheduler's existing FP16 host I/O.
+Grouped or dilated convolutions, symbolic input shapes, and graph branches are outside this path.
+
+### MatMul, Gemm, and Attention
+
+`estimate_onnx_schedules` also accepts a static ONNX graph with a single MatMul, Gemm, or
+Attention node. `OnnxOperatorSchedule` executes the same tile graphs through OpenVINO, with
+bounded requests per graph. The default device is `NPU`. Use `device="CPU"` for host validation.
+
+```python
+from conv_estimate import estimate_onnx_schedules
+from onnx_operator_schedule import OnnxOperatorSchedule
+
+reports = estimate_onnx_schedules(model, candidates=[None, (16, 64)])
+schedule = OnnxOperatorSchedule(model, tile_shape=reports[0]["tile_shape"], device="CPU")
+output = schedule.run(inputs_by_onnx_name)
+```
+
+- MatMul tiles the output rows and columns, supports broadcast batch dimensions, and keeps the
+  reduction dimension whole. Both operands must have rank two or greater.
+- Gemm retains `alpha`, `beta`, the transpose flags, and bias broadcasting. It supports two
+  rank-two matrix operands with an optional bias.
+- Attention tiles queries, keeps the complete key sequence and value width, and lowers to
+  MatMul, Softmax, and MatMul with scaling and optional square causal masking. For FP16 I/O
+  the tile graph uses FP32 arithmetic. Rank-four Q, K and V must have matching batch and head
+  dimensions. Explicit masks, grouped-query heads, and KV-cache inputs and outputs are outside
+  this path.
+
+The tile shape is expressed as output rows and columns. For Attention the column count must
+span the full value width. The estimator reports onnxsim MACs, graph peak bytes, and dynamic
+input and output transfer bytes. A `tile_bytes` limit filters candidate graphs by their annotated
+peak. Timing excludes constant transfers and uses the annotated FLOPs, which cover the matrix
+multiplications but do not account for the cost of Softmax. The operator tile path was checked
+against the ONNX reference through OpenVINO CPU. Device execution is pending.
+[ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)
+[ONNX Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
+
+### Inspecting workload and liveness metadata
+
+ONNX estimates include `source_model_workload` for the original graph. Each tile group
+estimated with onnxsim includes `workload` for the generated tile graph. These reports
+preserve the model totals and initializer count, per-node work and traffic, and each tensor's
+shape, dtype, byte count, producer and consumers when available. Node indices are zero-based.
+An output's last-use index is the number of nodes, representing the graph boundary.
+
+```python
+reports = estimate_onnx_schedules(model, candidates=[None], memory_plan=True)
+tile = reports[0]["groups"][0]["workload"]
+print(tile["activation_arena"])
+print(tile["split_boundaries"])
+```
+
+`memory_plan=True` invokes onnxsim's optional `annotate_memory_plan` on the tile graphs.
+The report exposes the activation arena size and each planned tensor's logical offset and
+size. Source reports read any annotations already attached to the source model. They do
+not regenerate its arena. The `split_boundaries` entries report bytes of produced tensors
+with consumers on both sides of a cut, excluding graph inputs and initializers. Values with
+unknown or symbolic sizes are counted separately. Symbolic expressions stay as strings.
+Scheduling still requires static dimensions.
+
+These are graph-level liveness and arena measurements. Device memory budgets, actual spill
+traffic, and vendor layout transformations remain backend-specific. XDNA exposes the same
+source workload on schedules constructed with `XdnaConvSchedule.from_onnx`.
