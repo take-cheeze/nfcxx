@@ -157,4 +157,21 @@ else
   echo "hoisted checks, overwritten null: FAIL"; fail=1
 fi
 
+# 6. dominated checks (pathb-ptx-emit --check-prove): dominated.cpp checks tile[y - 1][x] at each access; a check of the
+# same thread-invariant value as a passed check that dominates it, against no larger a bound, goes: one check of y - 1
+# and two of x (the y == 0 branch keeps its first) instead of two and five. 32 x 4 threads give the sums; 32 x 5 fail
+# the first check and trap.
+gcc -O2 -Wall -I"$cuda/include" -L"$cuda/lib64" launch_dominated.c -o "$out/launch_dominated" -lcudart
+k=_Z5stagePKfPf
+lower_sm dominated.cpp "$out/dominated" && lower_sm dominated.cpp "$out/undominated" --check-prove=off || fail=1
+if [ "$(grep -c 'setp.ge.u32 .*, 3;' "$out/dominated.ptx")" = 1 ] && [ "$(grep -c 'setp.ge.u32 .*, 32;' "$out/dominated.ptx")" = 2 ] \
+   && [ "$(grep -c 'setp.ge.u32 .*, 3;' "$out/undominated.ptx")" = 2 ] && [ "$(grep -c 'setp.ge.u32 .*, 32;' "$out/undominated.ptx")" = 5 ]; then
+  echo "dominated checks: ok"
+else
+  echo "dominated checks: FAIL"; fail=1
+fi
+if "$out/launch_dominated" "$out/dominated.cubin" $k 4; then echo "run dominated: ok"; else echo "run dominated: FAIL"; fail=1; fi
+st=0; "$out/launch_dominated" "$out/dominated.cubin" $k 5 >/dev/null 2>&1 || st=$?
+if [ $st = 3 ]; then echo "run dominated, y - 1 == 3 traps: ok"; else echo "run dominated, y - 1 == 3 traps: FAIL ($st)"; fail=1; fi
+
 exit $fail
