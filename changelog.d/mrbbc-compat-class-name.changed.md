@@ -1,0 +1,1 @@
+- mruby_compat names the class in "the core class ... is not available as a value in the mrbbc runtime".
