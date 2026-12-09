@@ -85,6 +85,26 @@ else
   cat "$out/mutant.log"; echo "groups mutant build: FAIL"; fail=1
 fi
 
+# 4b. A group target of 80 lines (NFCXX_CUDA_GROUP_LINES) under the default cap: the same split as the cap of 80, and a
+# kernel over the target on its own is a module of its own, not refused.
+if build target NFCXX_CUDA_GROUP_LINES=80; then
+  got=$(run target) && rc=0 || rc=$?
+  n=$(images target)
+  if [ "$rc" = 0 ] && [ "$got" = "$want" ] && [ "$n" -ge 2 ]; then
+    echo "groups line target: $n modules, results ok"
+  else
+    echo "groups line target: FAIL (exit $rc, modules $n): $got"; fail=1
+  fi
+else
+  cat "$out/target.log"; echo "groups line target build: FAIL"; fail=1
+fi
+rc=0; build tiny NFCXX_CUDA_GROUP_LINES=10 || rc=$?
+if [ "$rc" = 0 ] && got=$(run tiny) && [ "$got" = "$want" ]; then
+  echo "groups kernel over the target: own module, results ok"
+else
+  echo "groups kernel over the target: FAIL (exit $rc): $(tail -1 "$out/tiny.log")"; fail=1
+fi
+
 # 5. A kernel whose closure is over the budget alone is refused by the emitter (exit 3 from the driver's compile).
 rc=0; build refuse NFCXX_CUDA_MAX_PTX_LINES=10 || rc=$?
 if [ "$rc" = 3 ] && grep -q "alone needs" "$out/refuse.log"; then

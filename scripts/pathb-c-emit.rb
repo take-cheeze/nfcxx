@@ -10,7 +10,7 @@
 #   1  error: malformed IR text
 #
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
-# items that are char arrays, zeroed static globals (the inline-cache cells), functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
+# items that are char arrays, zeroed static globals (the inline-cache cells), static tables of data items' addresses, functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset, load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
 # le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
 # and i2f (from an integer). Anything else is refused, never guessed.
@@ -335,7 +335,7 @@ class CEmit
     globals.each do |g|
       raise BadIR, "global name #{text_of(g[1])}" unless g[1].is_a?(IRStr)
       raise Refused, "a second definition of #{g[1]}" if @data.key?(g[1].to_s)
-      @data[g[1].to_s] = "g_" + mangle(g[1].to_s) + ".b"
+      @data[g[1].to_s] = "g_" + mangle(g[1].to_s) + (address_table?(g) ? "" : ".b")
     end
 
     o = @out
@@ -353,6 +353,11 @@ class CEmit
     o << ""
     body = []
     fns.each { |f| body << emit_function(f) }
+    # the data items an address table that is used points to are used
+    globals.each do |g|
+      next unless @data_used[g[1].to_s] && address_table?(g)
+      g[6][1, g[6].length - 1].each { |it| @data_used[it[3].name] = true }
+    end
     datas.each { |d| o << emit_data(d) if @data_used[d[1].to_s] }
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
     o << ""
@@ -400,13 +405,46 @@ class CEmit
       end
     end
     lit << cur + "\"" if count > 0 || lit.empty?
+    # A NUL-terminated item with no other NUL is a string literal: the compiler and the linker merge equal ones, and one
+    # that ends another, across the module and the program's other objects.
+    if bytes[-1] == 0 && bytes.count(0) == 1
+      lit[-1] = lit[-1].sub(/\\000"\z/, "\"")
+      return "#define #{@data[d[1].to_s]} (#{lit.join(" \\\n  ")})"
+    end
     "static const char #{@data[d[1].to_s]}[#{n}] = #{lit.join("\n  ")};"
   end
 
   # A static global of the module that starts zeroed (the lowering's inline-cache cells):
   #   (global "NAME" TYPE SIZE ALIGN (static) (init (zero 0 SIZE)))
   # a static union of SIZE bytes and the widest scalars (alignment 8), which C zeroes.
+  # A table of addresses of the module's data items (the lowering's def tables):
+  #   (global "NAME" (const (array N (ptr char))) SIZE ALIGN (static) (init (addr OFF (ptr char) @"ITEM" 0) ...))
+  # with an address item at each pointer-sized offset, as a static const array of pointers.
+  def address_table?(g)
+    return false unless g.length == 7 && g[5] == ["static"]
+    ty = g[2]
+    init = g[6]
+    return false unless ty.is_a?(Array) && ty[0] == "const" && ty[1].is_a?(Array) && ty[1][0] == "array" && ty[1][2] == ["ptr", "char"]
+    n = ty[1][1].to_i
+    return false unless init.is_a?(Array) && init[0] == "init" && init.length == n + 1 && n > 0
+    return false unless g[3] == (n * @ptr_bytes).to_s && g[4] == @ptr_bytes.to_s
+    init[1, n].each_with_index.all? do |it, i|
+      it.is_a?(Array) && it.length == 5 && it[0] == "addr" && it[1] == (i * @ptr_bytes).to_s && it[2] == ["ptr", "char"] &&
+        it[3].is_a?(IRSym) && it[3].sig == "@" && it[4] == "0"
+    end
+  end
+
+  def emit_address_table(g)
+    items = g[6][1, g[6].length - 1].map do |it|
+      d = @data[it[3].name]
+      raise Refused, "global #{g[1]}: address of #{it[3].name}, not a data item" unless d && d.start_with?("d_")
+      d
+    end
+    "static const char *const g_#{mangle(g[1].to_s)}[#{items.length}] = {\n  #{items.each_slice(8).map { |s| s.join(", ") }.join(",\n  ")}};"
+  end
+
   def emit_global(g)
+    return emit_address_table(g) if address_table?(g)
     raise Refused, "global #{text_of(g)}" unless g.length == 7
     size = g[3].to_i
     align = g[4].to_i
@@ -526,6 +564,9 @@ class CEmit
     if name == "mrbbc_user_call_kw" && stmts.length >= 2 && (stmts.length - 2).even?
       n_disp = (stmts.length - 2) / 2
       fns = []
+      # A branch that calls a function with the dispatcher's own arguments is a table entry; any other call (a body
+      # --prune-uncalled left out calls mrbbc_no_method) is a case of a switch the empty entries fall to.
+      others = {}
       ok_tbl = n_disp.times.all? do |k|
         l_s = stmts[2 * k]
         i_s = stmts[2 * k + 1]
@@ -534,17 +575,36 @@ class CEmit
            i_s[2][1][0] == "eval" && i_s[2][1][1].is_a?(Array) && i_s[2][1][1][0] == "call"
           callee = i_s[2][1][1][2]
           if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
-            fns << callee.name
+            if i_s[2][1][1][3..] == params[1..].map { |q| q[1] }
+              fns << callee.name
+            else
+              fns << "0"
+              others[k] = i_s[2][1][1]
+            end
             true
           end
         end
       end
-      if ok_tbl && !fns.empty?
+      if ok_tbl && fns.any? { |f| f != "0" }
         out = [prototype(name) + " {"]
         out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
         fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
         out << "  };"
-        out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        if others.empty?
+          out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        else
+          used = others.values.flat_map { |c| c[3..].select { |a| reg?(a) } }.uniq
+          used.each do |r|
+            t = @regs[r]
+            out << (ptr_type?(t) ? "  void *r#{r[1..]} = (void *)p#{r[1..]};" : "  #{reg_ctype(t)} r#{r[1..]} = p#{r[1..]};")
+          end
+          out << "  if ((unsigned int)p0 < #{fns.length}u) {"
+          out << "    if (tbl[p0]) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+          out << "    switch (p0) {"
+          others.each { |k, c| out << "    case #{k}: #{call(c)}; return;" }
+          out << "    }"
+          out << "  }"
+        end
         out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"
         out << "}"
         return out.join("\n")

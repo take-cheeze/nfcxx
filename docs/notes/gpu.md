@@ -36,7 +36,21 @@ placeholders, and each device module is registered with the runtime.
 `tests/cuda/launch/run.sh` (run by `tests/cuda/run.sh`) covers the launch-path features of llama.cpp's CUDA backend.
 
 - **`__launch_bounds__`** (18 files): removed with its argument list, in the host and device units (`strip_launch_bounds`
-  in `tools/cuda-rewrite`). A compile hint, so nothing is lost. `bounds.cu` runs on the GPU.
+  in `tools/cuda-rewrite`). In the device unit the arguments move to the first statement of the kernel's body,
+  `{ enum : unsigned int { __nfcxx_lb_n = __nfcxx_lb_threads(ARGS), __nfcxx_lb_m = __nfcxx_lb_blocks(ARGS) };
+  __nfcxx_launch_bounds(__nfcxx_lb_n, __nfcxx_lb_m); }` (the enumerators make the front end fold a constexpr call or a
+  template parameter in each instance), and `pathb-ptx-emit` writes the call's constants as the entry's `.maxntid N` and
+  `.minnctapersm M`, as nvcc does (a forward declaration or a macro body only loses the text; the AMD emitter drops the
+  call). Not a mere hint: without `.maxntid` ptxas allows blocks of 1024 threads and caps the kernel at 64 registers,
+  and llama.cpp's `flash_attn_ext_vec` (D=64) then got 60 registers and issued its K and V row loads one or two at a
+  time; with `.maxntid 128` it gets 96 and batches them (6.23 -> 4.97 us a call). It is `.minnctapersm 1` that frees the registers (`.maxntid` alone: 56, no
+  batching). It also raises mul_mat_vec_q's registers as it does nvcc's (the fused q4_0 kernel 43 -> 96, nvcc 96; the
+  q4_0 one without the gate 40 -> 48, nvcc 47), which first cancelled the flash attention gain in decode: the fused
+  kernel's tail, one warp reducing four rows, was serial in nfcxx's code and costly at half the blocks an SM. With that
+  loop unswitched (`docs/notes/pathb-ir-passes.md`, "Loop unswitching") decode is 422.6 -> 442.6 tok/s against main
+  (`docs/notes/llamacpp.md`). A function named in the arguments must
+  be callable in device code (`__device__` or `__host__ __device__`), as all of llama.cpp's are. `bounds.cu` runs on the
+  GPU; `rewrite/launch_bounds.cu` checks the device unit and the PTX header.
 - **Dynamic extern shared memory** (13 files): `extern __shared__ T name[];` is removed and each `name[...]` becomes
   `((T *)__nfcxx_dynshared_addr())[...]` (`dynamic_shared_rewrite`). The launch's third configuration item already
   reaches `cudaLaunchConfig_t::dynamicSmemBytes`. The device side is lowered (`tests/cuda/launch/dynshared.cu` runs on the GPU). The IR
@@ -277,13 +291,14 @@ placeholders, and each device module is registered with the runtime.
   object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch
   table named, which the inliner folds away: the IR pass of `mmq-instance-q4_0.cu` went from 985 s (5 GB, 334 MB of IR
   out) to 104 s (768 MB, 24 MB), with the same SASS. The groups' ptxas runs are parallel again (`NFCXX_PTXAS_JOBS`,
-  default 4): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
+  default the processors up to 16): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
   whole compile of `mmq-instance-q4_0.cu` is 4m54s, from 35 minutes; ptxas is most of what is left. The driver
   runs `scripts/pathb-ir-opt-par.rb`, which loads `pathb-ir-opt.rb` and shares its scalar replacement out among forked
-  workers (`NFCXX_IR_OPT_JOBS`, default 4), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
+  workers (`NFCXX_IR_OPT_JOBS`, default the processors up to 16), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
   serial, since the script-world builds (bc2cpp, mrbbc) compile it and have no fork: the IR pass of
   `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s. The PTX emitter compiles the
-  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default 4), the same text for any count: each
+  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default the processors up to 16; `NFCXX_NPROC` sets the count
+  these defaults follow), the same text for any count: each
   function is set up first and a copy of it is compiled, so what a caller inlines from a callee (its parameters, slots
   and frame as setup left them) does not depend on which compiled first. The forms stay parsed until the last compile
   (a caller inlined from a fresh parse of a callee that had been compiled and released). Its emit of that file is 105 s
@@ -344,7 +359,11 @@ placeholders, and each device module is registered with the runtime.
   emitted when a function uses them), and the helper functions are `.func`s, not `.visible`, so a helper in two
   modules is allowed. A kernel over the budget on its own is refused (exit 3). A `.global` that two modules would both
   need cannot be split, and is refused. The driver budgets are `NFCXX_CUDA_MAX_CONST_BYTES` (default 65536) and
-  `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
+  `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Under that cap a module takes no more kernels once it has 250000 lines
+  (`pathb-ptx-emit --group-lines=N`), so a large file is several ptxas runs in parallel; a kernel over 250000 lines on
+  its own is a module of its own. llama.cpp's mmvq.cu (104 kernels, about 8M PTX lines) went from 5 groups of 2M lines
+  (ptxas 62 s, the largest group's) to 36 (19 s), and with 16 jobs instead of 4 its cold compile from 392 to 228 s on 32
+  processors. Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
   them with a kernel table per module; the runtime registry maps each host address to its kernel in whichever module
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
   A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not

@@ -1,0 +1,206 @@
+// nfcuop OpenCL rendering (nfcuop_opencl.hpp): the generated kernels against the interpreter on an OpenCL GPU.
+//   - without XMX: elementwise chains, reductions, movement ops, softmax and dtypes, bit for bit (Float32 + - * / sqrt are
+//     correctly rounded and contraction is off; exp2/log2/sin are OpenCL's float functions, compared within a few ulps)
+//   - with XMX (when the device has 16-lane DPAS with tf32): which reductions become DPAS kernels, and their values within
+//     tf32's error, on edge sizes (tails in M, N and K), transposed operands, batches and a fused producer
+// Prints SKIP when no OpenCL GPU can be opened (NFCUOP_OPENCL_* select it, nfcuop_opencl.hpp).
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "nfcuop_opencl.hpp"
+#include "nfcuop_ut.hpp"
+
+using namespace nfcuop;
+
+static int checks = 0, failed = 0;
+#define CHECK(cond)                                                                        \
+  do {                                                                                     \
+    checks++;                                                                              \
+    if (!(cond)) { failed++; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+  } while (0)
+
+static Array random_array(const Shape& shape, uint32_t seed, double scale = 1.0) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> nd(0.0, scale);
+  std::vector<double> v(static_cast<size_t>(numel(shape)));
+  for (double& x : v) x = static_cast<float>(nd(rng));
+  return Array::from_doubles(DType::Float32, shape, v);
+}
+
+// Max |a - b| / max |b| over the elements (NaN on either side must be NaN on both).
+static double rel_err(const Array& a, const Array& b) {
+  double num = 0, den = 0;
+  for (size_t i = 0; i < b.data.size(); i++) {
+    const double x = a.data[i].f, y = b.data[i].f;
+    if (std::isnan(x) || std::isnan(y)) {
+      if (std::isnan(x) != std::isnan(y)) return INFINITY;
+      continue;
+    }
+    num = std::max(num, std::fabs(x - y));
+    den = std::max(den, std::fabs(y));
+  }
+  return den > 0 ? num / den : num;
+}
+
+static bool same_bits(const Array& a, const Array& b) {
+  if (a.dtype != b.dtype || a.shape != b.shape) return false;
+  for (size_t i = 0; i < a.data.size(); i++) {
+    if (is_float(a.dtype)) {
+      const double x = a.data[i].f, y = b.data[i].f;
+      if (std::isnan(x) && std::isnan(y)) continue;
+      if (x != y || std::signbit(x) != std::signbit(y)) return false;
+    } else if (a.data[i].i != b.data[i].i) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct Case {
+  std::string label;
+  std::vector<const UOp*> roots;
+  std::map<std::string, Array> feeds;
+};
+
+// Runs a case with and without XMX; returns the XMX program's kernel count on XMX.
+static int run_case(const Case& c, bool dpas, bool exact, double tol_xmx, int want_xmx = -1) {
+  std::vector<Array> ref;
+  for (const UOp* r : c.roots) ref.push_back(evaluate_array(r, c.feeds));
+  for (bool xmx : {false, true}) {
+    if (xmx && !dpas) continue;
+    OpenCLOptions o;
+    o.xmx = xmx;
+    OpenCLProgram p = render_opencl(c.roots, o);
+    if (std::getenv("TEST_OPENCL_KERNELS"))   // the kernels of each case, to see which paths it takes
+      for (const OpenCLKernel& k : p.kernels) std::printf("  %s xmx=%d: %s\n", c.label.c_str(), xmx, k.label.c_str());
+    std::vector<Array> got;
+    try {
+      got = OpenCLModule::build(p)->run(c.feeds);
+    } catch (const Error& e) {
+      failed++;
+      std::printf("FAIL %s (xmx=%d): %s\n", c.label.c_str(), xmx, e.what());
+      return 0;
+    }
+    for (size_t k = 0; k < ref.size(); k++) {
+      const bool xmx_here = xmx && p.xmx_kernels > 0;
+      const bool ok = (exact && !xmx_here) ? same_bits(got[k], ref[k]) : rel_err(got[k], ref[k]) <= (xmx_here ? tol_xmx : 1e-6);
+      checks++;
+      if (!ok) {
+        failed++;
+        std::printf("FAIL %s (xmx=%d) output %zu: rel err %.3g\n", c.label.c_str(), xmx, k, rel_err(got[k], ref[k]));
+      }
+    }
+    if (xmx) {
+      if (want_xmx >= 0) {
+        checks++;
+        if (p.xmx_kernels != want_xmx) {
+          failed++;
+          std::printf("FAIL %s: %d XMX kernel(s), expected %d\n", c.label.c_str(), p.xmx_kernels, want_xmx);
+        }
+      }
+      return p.xmx_kernels;
+    } else {
+      checks++;
+      if (p.xmx_kernels != 0) {
+        failed++;
+        std::printf("FAIL %s: XMX kernels with xmx off\n", c.label.c_str());
+      }
+    }
+  }
+  return 0;
+}
+
+int main() {
+  std::string why;
+  bool dpas = false;
+  if (!opencl_available(&why, &dpas)) {
+    std::printf("SKIP test_opencl: %s\n", why.c_str());
+    return 0;
+  }
+  std::printf("test_opencl: DPAS %s\n", dpas ? "yes" : "no (the XMX cases are skipped)");
+  const double tf32 = 4e-3;   // tf32 operands: a 10-bit mantissa
+
+  {  // elementwise, broadcasting and a reduction, exact
+    ut::Session s;
+    auto x = s.placeholder("x", {7, 33});
+    auto y = s.placeholder("y", {33});
+    auto z = ((x * y + x / (y * y + 1.0)).sqrt() - x).sum(1, true) / 3.0;
+    run_case({"elementwise+sum", {z.uop()}, {{"x", random_array({7, 33}, 1)}, {"y", random_array({33}, 2)}}}, dpas, true, tf32, 0);
+  }
+  {  // movement ops: transpose, slice, flip, pad, reshape
+    ut::Session s;
+    auto x = s.placeholder("x", {4, 6, 5});
+    auto t = x.transpose({2, 0, 1}).slice(1, true, 1, true, 4).flip({0}).pad({1, 0, 2}, {0, 1, 0}).reshape({-1, 6}).max(0);
+    run_case({"movement+max", {t.uop()}, {{"x", random_array({4, 6, 5}, 3)}}}, dpas, true, tf32, 0);
+  }
+  {  // softmax and RMSNorm-like rows, several outputs
+    ut::Session s;
+    auto x = s.placeholder("x", {12, 40});
+    auto sm = x.softmax(1);
+    auto rn = x / ((x * x).sum(1, true) / 40.0 + 1e-6).sqrt();
+    run_case({"softmax+norm", {sm.uop(), rn.uop()}, {{"x", random_array({12, 40}, 4)}}}, dpas, false, tf32, 0);
+  }
+  {  // int32 and bool
+    ut::Session s;
+    auto a = s.placeholder("a", {5, 9}, DType::Int32);
+    auto b = s.placeholder("b", {5, 9}, DType::Int32);
+    auto r = ut::where(a < b, a * b - 7, ut::floor_divide(a, b + 100)).sum(0);
+    std::vector<double> va, vb;
+    for (int i = 0; i < 45; i++) { va.push_back((i * 37) % 23 - 11); vb.push_back((i * 11) % 19 - 9); }
+    run_case({"int32", {r.uop()}, {{"a", Array::from_doubles(DType::Int32, {5, 9}, va)}, {"b", Array::from_doubles(DType::Int32, {5, 9}, vb)}}},
+             dpas, true, tf32, 0);
+  }
+  {  // long reductions (a sub-group per output): along the contiguous axis and across rows, a max over NaN (skipped) and all-NaN
+    ut::Session s;
+    auto x = s.placeholder("x", {5, 300});
+    auto y = s.placeholder("y", {300, 7});
+    Array xa = random_array({5, 300}, 5);
+    xa.data[3].f = NAN;   // row 0: one NaN, skipped by the max
+    for (int i = 0; i < 300; i++) xa.data[4 * 300 + i].f = NAN;   // row 4: all NaN
+    run_case({"long sum/max", {x.sum(1).uop(), x.max(1).uop(), y.sum(0).uop(), y.max(0).uop()}, {{"x", xa}, {"y", random_array({300, 7}, 6)}}},
+             dpas, false, tf32, 0);
+  }
+  {  // grouped-query attention scores: 3 query heads over each of 2 key heads (the key broadcast along the group axis)
+    ut::Session s;
+    auto q = s.placeholder("q", {2, 3, 40, 32});
+    auto k = s.placeholder("k", {2, 1, 48, 32});
+    auto y = ut::matmul(q, k.broadcast_to({2, 3, 48, 32}).swapaxes(2, 3));
+    run_case({"mm grouped heads", {y.uop()}, {{"q", random_array({2, 3, 40, 32}, 7)}, {"k", random_array({2, 1, 48, 32}, 8)}}}, dpas, false, tf32, 1);
+  }
+  // matmuls: aligned, tails in M, N and K, a transposed B (x @ w^T), a transposed A, both stored transposed first (M or N from
+  // 256), a batch, a fused producer (the norm is stored and read at strides), and products too thin for a DPAS tile
+  struct MM { const char* label; int64_t b, m, k, n; bool ta, tb, norm; int want; };
+  const MM mms[] = {
+      {"mm 64x96x128", 1, 64, 96, 128, false, false, false, 1},
+      {"mm tails 37x45x50", 1, 37, 45, 50, false, false, false, 1},
+      {"mm x@w^T", 1, 48, 64, 80, false, true, false, 1},
+      {"mm a^T@b", 1, 40, 24, 33, true, false, false, 1},
+      {"mm x@w^T stored w^T", 1, 300, 40, 50, false, true, false, 1},
+      {"mm a^T@b stored a^T", 1, 24, 40, 260, true, false, false, 1},
+      {"mm batch 2x3", 6, 20, 24, 36, false, true, false, 1},
+      {"mm norm->proj", 1, 32, 64, 96, false, true, true, 1},
+      {"mm thin M=4", 1, 4, 32, 64, false, false, false, 0},
+      {"mm thin K=4", 1, 32, 4, 64, false, false, false, 0},
+  };
+  for (const MM& c : mms) {
+    ut::Session s;
+    const Shape sa = c.ta ? Shape{c.k, c.m} : Shape{c.m, c.k}, sb = c.tb ? Shape{c.n, c.k} : Shape{c.k, c.n};
+    Shape fa = sa, fb = sb;
+    if (c.b > 1) { fa.insert(fa.begin(), {2, c.b / 2}); fb.insert(fb.begin(), {2, c.b / 2}); }
+    auto a = s.placeholder("a", fa);
+    auto b = s.placeholder("b", fb);
+    const int64_t r = static_cast<int64_t>(fa.size());
+    auto A = c.ta ? a.swapaxes(r - 1, r - 2) : a;
+    auto B = c.tb ? b.swapaxes(r - 1, r - 2) : b;
+    if (c.norm) A = A / ((A * A).sum(r - 1, true) / static_cast<double>(c.k) + 1e-6).sqrt();
+    auto y = ut::matmul(A, B);
+    run_case({c.label, {y.uop()}, {{"a", random_array(fa, 10)}, {"b", random_array(fb, 11)}}}, dpas, false, tf32, c.want);
+  }
+  std::printf("test_opencl: %d checks, %d failed\n", checks, failed);
+  return failed ? 1 : 0;
+}

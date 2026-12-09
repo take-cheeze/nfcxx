@@ -117,15 +117,26 @@ A loop whose body tests a local scalar that the loop never writes becomes two co
 its `then` statements in `LOOP'` and its `else` statements in `LOOP''` (as a `block`, so `break` and `continue` keep their
 loop; the second copy's registers are renumbered). Conditions: `S` is only loaded and stored by name (its address is not taken,
 so no call or pointer writes it), nothing in the loop (nested loops included) stores to it, and the register is not changed by
-a `set`. A loop with a label, `goto` or asm block is left alone, and so is one over 40000 nodes or past the function's budget
-(it may at most double). Innermost loops first; the test made for an inner loop does not unswitch an enclosing one again. Only
-with `--device-module`; the CUDA driver passes it after `--sroa` (`NFCXX_CUDA_UNSWITCH=0` turns it off).
+a `set`. A loop with labels and `goto`s is unswitched when its gotos jump to its own labels and no goto outside jumps into
+it (a `switch`'s `break` is such a goto): the second copy's labels get the suffix `.iusN`. A loop with an asm block is left
+alone, and so is one over 40000 nodes or past the function's budget (it may at most double). Innermost loops first; the test
+made for an inner loop does not unswitch an enclosing one again. A `#pragma unroll` marker before the loop's for-block,
+`(eval (call void &"__nfcxx_unroll")) (block (store $I V) (loop ...))`, is moved into both arms, each before a for-block of
+its own, so both copies are unrolled. Only with `--device-module`; the CUDA driver passes it after `--sroa`
+(`NFCXX_CUDA_UNSWITCH=0` turns it off).
 
 Why: llama.cpp's `mul_mat_vec_q` with the fused gate tests `use_gate` between each row's two dot products. The ifs split the
 loop into blocks, and ptxas does not move the gate's loads above them, so the loop issues its loads in four batches and waits
 for memory four times; nvcc's loop is unswitched (two loops, the gate one a single block of 25 loads and then the 16 dp4a). See
 `docs/notes/llamacpp.md`, "Decode against nvcc", for the measurement: with the device checks on, their branches still split
 the loop and the gain is small.
+
+The same kernel's last part sums each row's partial sums across the warp in a `#pragma unroll` loop over the rows, which
+tests `use_gate` three times and ends in `switch (glu_op)`. Before labels were allowed, that loop was not unswitched: the
+warp left in each block (the others return before it) did the four rows' shuffle reductions and stores one row after the
+other, about 1850 cycles against nvcc's 540 (clock64 stamps in a microbenchmark). That cost little while the kernel had 43
+registers and ten blocks an SM, but with `__launch_bounds__` (96 registers, five blocks) the block's registers stay held
+through that tail; unswitched, the rows' reductions interleave as nvcc's do.
 
 ## Use
 
@@ -323,7 +334,21 @@ largest functions, on a 184-function sample of the inlined module, and with the 
 - Output: `show_to` appends to one buffer per top-level form.
 - Workers: the functions of `--sroa` are independent, so they are shared out by size among forked workers (`--jobs=N`,
   `NFCXX_IR_OPT_JOBS`, default: the processor count up to 8). Each worker sends back its functions' text. With
-  `--unroll-limit` (a count across functions) the pass stays serial.
+  `--unroll-limit` (a count across functions) the pass stays serial. A worker takes the next function as it is free (heaviest
+  first), and with `--unswitch` it unswitches the function too. Its function comes back as text, which `main` writes as it is:
+  loading the unrolled forms back (Marshal) took the parent longer than the output.
+- Inliner (`inline_pass`), on mmvq.cu's device unit (993 functions, 0.97M nodes in, 3M at the end, 455 kernels): 63 s to
+  about 17 s, the same output. Each round walked every function again: the callees' costs and refusals (`node_cost` of the
+  same callee for each call), the reference counts of the whole module (`find_called_once`), whether a caller calls a module
+  function at all, its largest id and its node count. Now the facts of a function form are kept while the form is the same
+  object (`fn_facts`, `module_ref_counts`), a caller's node count grows by what its copies add (`st[:grown]`) instead of a
+  walk, `rewrite` returns a list in which nothing was expanded as it is (the unchanged parts are shared, not copied, which also
+  halved the peak), and a caller whose last visit inlined nothing is not visited again while nothing it read has changed
+  (`inline_noop?`; its copy counter advance and refusal counts are replayed). The inlining itself stays serial, since a caller
+  reads its callees as the callers before it in the round left them, and the copy numbers `.iK` run through the module; under
+  `scripts/pathb-ir-opt-par.rb` the walks of each round's changed functions (`inline_form_facts`) and `prune_pass`'s names of
+  each function (`prune_node_names`) run on forked workers, with the garbage collector off there (a collection would mark,
+  and so copy, the whole heap the worker shares with the parent). `PATHB_IR_OPT_FORK_MIN=0` forks them for a small module.
 - Unreachable functions (`prune_pass`) are dropped before `--inline`, and again after it, from a SYCL device module.
   Such a module is one with functions named `__nfcxx_sycl_entry_`, which are the roots of all three emitters. The pass is
   on by default with `--inline` or `--sroa`. `--no-prune` keeps every function, and `--prune-unreachable=SUBSTR` names other

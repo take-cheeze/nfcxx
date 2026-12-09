@@ -18,6 +18,11 @@ specific to PLaMo:
 - **The fork's row reductions** (onnxsim/tinygrad#20). The softmax's second-stage max and sum (192 groups of 128 floats)
   had 64 groups as lanes and a scalar load per element, 434 us a call. They now load whole rows and transpose 32 x 32
   blocks in registers.
+- **The fork's int4 GEMM in chunks, codes by user DMA** (onnxsim/tinygrad#21). The threaded kernel handed its helpers one
+  slice and its HMX thread one ready flag per group of 4 K tiles. Those handoffs took 0.9 of the 2.15 ms of a 2560 x 20480
+  GEMM, so the kernel was bound by neither DDR nor the HMX. It now hands out chunks of up to 8 groups, and the user DMA
+  engine copies the codes into VTCM three column blocks ahead (2.15 -> 1.36 ms). The outputs are bit-identical. The int4
+  GEMMs went from 109 to 65 ms a pass.
 - **The LM head and the token choice on the DSP** (`--head 1`, in the last program). A pass returns one token id per row
   (`token_out`) instead of the hidden state. A plain `ArgMax` over the 107,520 logits compiles to slow reductions (35 ms in
   the model), so the graph takes it in two levels: `ReduceMax` per block of 128 logits, `ArgMax` over the block maxima,
@@ -43,12 +48,12 @@ pass `--warm` to send none (the old slots stay masked).
 | 4 x 6 layers, head and two-level argmax on the DSP | 0.194 | 0.181 s | 0.012 s |
 | the same, 248 cache slots | 0.181 | 0.169 s | 0.012 s |
 | the same, gigabit link | 0.178 | 0.174 s | 0.004 s |
-| 256 slots, attention without a concat, the fork's row reductions | **0.153** | 0.151 s | 0.002 s |
+| 256 slots, attention without a concat, the fork's row reductions | 0.153 | 0.151 s | 0.002 s |
+| the same, int4 GEMM in chunks with the codes by DMA (tinygrad#21) | **0.116** | 0.102 s | 0.002 s |
 
-(The 0.153 row is 6.5 tokens/s.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
+(The 0.116 row is 8.6 tokens/s.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
 picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps, with the head on the DSP too. On the device,
-about 112 ms of the 151 is int4 GEMMs at the DDR limit (the head's 12 ms included); the rest is attention, norms and
-per-program overhead (each program's run costs about 2-3 ms beyond its kernels). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
+about 65 ms of the 102 is int4 GEMMs (the head's 7.5 ms included; 109 ms before tinygrad#21); the rest is attention, norms and per-program overhead (each program's run costs about 2-3 ms beyond its kernels). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
 back at 1000). Device time per pass varied 169-174 ms between sessions. Transfer per pass then varied 4-55 ms between
 runs: the LAN dropped 6-10% of pings to the board, and TCP recovers each loss slowly. GPTQ (`../common/plamo3_gptq.py`, `--qdir`) is
 supported but untried: on the CPU it took 8-14 minutes a layer.

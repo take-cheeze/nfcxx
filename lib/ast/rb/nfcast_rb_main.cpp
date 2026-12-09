@@ -1,0 +1,274 @@
+// nfcast-rb's host executable: `nfcast-rb PROGRAM.ir [ARGS...]` runs the lowered Ruby program PROGRAM.ir (mrbbc's Path B IR)
+// in the interpreter, against the runtime this executable links (docs/notes/nfcast-rb.md). The runtime calls the module back
+// through mrbbc_user_call and mrbbc_user_yield, defined here: they forward to the module's own (interpreted or compiled).
+//
+// The compiled tier: the same IR compiled (pathb-qbe-emit, QBE, cc -shared) into a shared object kept in a cache directory
+// under the digest of the IR and of the tools. A run whose object is in the cache runs compiled from its start. Otherwise the
+// program starts interpreted; after NFCAST_RB_TIER_AFTER interpreted calls of module functions it starts the compile in a
+// detached process, and when the object appears the module's functions run compiled from their next call (a call already
+// running stays interpreted to its end). A program that ends first leaves the compile running: the next run finds it cached.
+//
+//   NFCAST_RB_TIER=background (default) | sync (compile before the start when not cached) | off (interpret only)
+//   NFCAST_RB_TIER_AFTER=N  the interpreted calls before a background compile starts (default 2000; 0: at once)
+//   NFCAST_RB_CACHE=DIR    the cache (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), made 0700
+//   NFCAST_RB_EMIT, QBE, CC  the tools of the compile (defaults: the repository's build/mrbbc-scripts/pathb-qbe-emit, or
+//                          scripts/pathb-qbe-emit.rb on scripts/mrb.rb when that is not built, build/qbe/qbe, and cc)
+//   NFCAST_RB_SO=PATH      run the module's functions from the shared object PATH where it defines them (no cache)
+//   NFCAST_RB_SO_AFTER=N   with NFCAST_RB_SO: switch to it after N interpreted calls, not at the start (a test of the mixed
+//                          run: interpreted frames below compiled ones and the other way round)
+//   NFCAST_RB_VERBOSE=1    say on stderr when the tier compiles and when it switches
+//   NFCAST_RB_PRINT_VALUE=1  print the value the program returns the way mruby's p prints it (tests/mrbbc/runtime/driver.c)
+//   NFCAST_RB_STATS=1      print the counts of interpreted and compiled calls on stderr at exit
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "nfcast_rb.hpp"
+
+extern "C" {
+struct MV;
+extern const char* mrbbc_progname;
+void mrbbc_set_args(int argc, char** argv);
+void mrbbc_run(void (*body)(MV*), MV* ret);
+int mrbbc_top_exited(void);
+void mrbbc_print(const MV* v);
+}
+
+namespace {
+nfcast_rb::Module* g_m;
+using UserCall = void (*)(int, MV*, MV*, MV*, long);
+using UserYield = void (*)(MV*, const MV*, MV*, long);
+UserCall g_user_call;
+UserYield g_user_yield;
+
+#ifndef NFCAST_RB_ROOT
+#define NFCAST_RB_ROOT "."
+#endif
+
+const char* env_or(const char* name, const char* fallback) {
+  const char* v = std::getenv(name);
+  return v && *v ? v : fallback;
+}
+bool verbose() { return std::getenv("NFCAST_RB_VERBOSE") && *std::getenv("NFCAST_RB_VERBOSE") == '1'; }
+
+// FNV-1a, twice with different offsets: a 128-bit name for the cache entry
+std::uint64_t fnv(const std::string& s, std::uint64_t h) {
+  for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+  return h;
+}
+std::string file_identity(const std::string& path) {
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0) return path + ":missing";
+  return path + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtime);
+}
+
+std::string quote(const std::string& s) {
+  std::string out = "'";
+  for (char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  return out + "'";
+}
+
+struct Tier {
+  std::string ir_text, dir, key, so, emit, emit_cmd, qbe, cc;
+  std::uint64_t after = 2000;
+  bool started = false;
+} g_tier;
+
+bool ensure_dir(const std::string& d) {
+  std::string cur;
+  for (std::size_t i = 0; i <= d.size(); ++i) {
+    if (i == d.size() || (d[i] == '/' && i > 0)) {
+      cur = d.substr(0, i);
+      if (mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    }
+  }
+  struct stat st;
+  // the cache's objects are loaded into this process: a directory another user can write to is refused
+  return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0;
+}
+
+bool tier_setup(const std::string& ir_text) {
+  Tier& t = g_tier;
+  t.ir_text = ir_text;
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
+  std::string base = xdg && *xdg ? xdg : std::string(env_or("HOME", "/tmp")) + "/.cache";
+  t.dir = env_or("NFCAST_RB_CACHE", (base + "/nfcast-rb").c_str());
+  t.emit = env_or("NFCAST_RB_EMIT", NFCAST_RB_ROOT "/build/mrbbc-scripts/pathb-qbe-emit");
+  t.emit_cmd = quote(t.emit);
+  if (!std::getenv("NFCAST_RB_EMIT") && access(t.emit.c_str(), X_OK) != 0) {
+    // the emitter as a script (setup-mrbbc-scripts.rb builds the native one)
+    t.emit = NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb";
+    t.emit_cmd = quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " + quote(t.emit);
+  }
+  t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
+  t.cc = env_or("CC", "cc");
+  t.after = std::strtoull(env_or("NFCAST_RB_TIER_AFTER", "2000"), nullptr, 10);
+  // the entry's name: the IR, the tools that compile it and the runtime it links against (this executable)
+  std::string id = ir_text + "\n" + file_identity(t.emit) + "\n" + file_identity(t.qbe) + "\n" + t.cc + "\n" +
+                   file_identity("/proc/self/exe");
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%016llx%016llx", static_cast<unsigned long long>(fnv(id, 14695981039346656037ull)),
+                static_cast<unsigned long long>(fnv(id, 0x6c62272e07bb0142ull)));
+  t.key = buf;
+  if (!ensure_dir(t.dir)) {
+    if (verbose()) std::fprintf(stderr, "nfcast-rb: cache %s unusable; interpreting only\n", t.dir.c_str());
+    return false;
+  }
+  t.so = t.dir + "/" + t.key + ".so";
+  return true;
+}
+
+// The compile as a shell command: the IR is written beside the entry first, each step writes a temporary file, and the
+// object is renamed into place last (a reader sees the whole object or none).
+std::string compile_command() {
+  Tier& t = g_tier;
+  std::string tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
+  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; " + t.emit_cmd + " " + quote(tmp + ".ir") + " > " +
+         quote(tmp + ".ssa") + "; " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + "; " +
+         quote(t.cc) + " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; mv -f " +
+         quote(tmp + ".so") + " " + quote(t.so);
+}
+bool write_ir_copy() {
+  Tier& t = g_tier;
+  std::string path = t.dir + "/." + t.key + "." + std::to_string(getpid()) + ".ir";
+  std::ofstream o(path, std::ios::binary);
+  o << t.ir_text;
+  return static_cast<bool>(o);
+}
+
+bool compile_sync() {
+  if (!write_ir_copy()) return false;
+  std::string cmd = "{ " + compile_command() + "; } > /dev/null 2>&1";
+  return std::system(cmd.c_str()) == 0;
+}
+
+void compile_detached() {
+  if (!write_ir_copy()) return;
+  std::string cmd = compile_command();
+  pid_t pid = fork();
+  if (pid < 0) return;
+  if (pid == 0) {
+    // a grandchild in its own session: the compile outlives this program, and leaves no zombie
+    setsid();
+    if (fork() != 0) _exit(0);
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) {
+      dup2(null, 0);
+      dup2(null, 1);
+      dup2(null, 2);
+    }
+    execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  waitpid(pid, nullptr, 0);
+}
+
+void switch_to(const std::string& so) {
+  std::string err;
+  if (!nfcast_rb::use_compiled(g_m, so, &err)) {
+    if (verbose()) std::fprintf(stderr, "nfcast-rb: %s: %s (interpreting)\n", so.c_str(), err.c_str());
+    return;
+  }
+  if (verbose()) std::fprintf(stderr, "nfcast-rb: running compiled (%s)\n", so.c_str());
+}
+
+// the call hook: start the compile once the program has run long enough interpreted, then watch for the object
+void tier_hook(nfcast_rb::Module* m, void*) {
+  Tier& t = g_tier;
+  if (!t.started) {
+    if (nfcast_rb::stats(m).interpreted_calls < t.after) return;
+    t.started = true;
+    if (verbose()) std::fprintf(stderr, "nfcast-rb: compiling in the background (%s)\n", t.so.c_str());
+    compile_detached();
+    return;
+  }
+  if (access(t.so.c_str(), R_OK) == 0) {
+    nfcast_rb::set_call_hook(m, 0, nullptr, nullptr);
+    switch_to(t.so);
+  }
+}
+
+std::string g_so_after_path;
+std::uint64_t g_so_after = 0;
+void so_after_hook(nfcast_rb::Module* m, void*) {
+  if (nfcast_rb::stats(m).interpreted_calls < g_so_after) return;
+  nfcast_rb::set_call_hook(m, 0, nullptr, nullptr);
+  switch_to(g_so_after_path);
+}
+
+void print_stats() {
+  nfcast_rb::Stats s = nfcast_rb::stats(g_m);
+  std::fprintf(stderr, "nfcast-rb: %llu interpreted calls, %llu compiled calls\n",
+               static_cast<unsigned long long>(s.interpreted_calls), static_cast<unsigned long long>(s.compiled_calls));
+}
+}  // namespace
+
+extern "C" void mrbbc_user_call(int id, MV* ret, MV* argv, MV* blk, long argc) { g_user_call(id, ret, argv, blk, argc); }
+extern "C" void mrbbc_user_yield(MV* ret, const MV* blk, MV* argv, long argc) { g_user_yield(ret, blk, argv, argc); }
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: nfcast-rb PROGRAM.ir [ARGS...]\n");
+    return 2;
+  }
+  std::ifstream in(argv[1], std::ios::binary);
+  if (!in) {
+    std::fprintf(stderr, "nfcast-rb: cannot read %s\n", argv[1]);
+    return 2;
+  }
+  std::stringstream text;
+  text << in.rdbuf();
+  std::string err;
+  g_m = nfcast_rb::load(text.str(), &err);
+  if (!g_m) {
+    std::fprintf(stderr, "nfcast-rb: %s: %s\n", argv[1], err.c_str());
+    return 2;
+  }
+  std::string mode = env_or("NFCAST_RB_TIER", "background");
+  if (const char* so = std::getenv("NFCAST_RB_SO"); so && *so && std::getenv("NFCAST_RB_SO_AFTER")) {
+    g_so_after_path = so;
+    g_so_after = std::strtoull(std::getenv("NFCAST_RB_SO_AFTER"), nullptr, 10);
+    nfcast_rb::set_call_hook(g_m, 1, so_after_hook, nullptr);
+  } else if (so && *so) {
+    if (!nfcast_rb::use_compiled(g_m, so, &err)) std::fprintf(stderr, "nfcast-rb: %s: %s (interpreting)\n", so, err.c_str());
+  } else if (mode != "off" && tier_setup(text.str())) {
+    if (access(g_tier.so.c_str(), R_OK) == 0) {
+      switch_to(g_tier.so);
+    } else if (mode == "sync") {
+      if (verbose()) std::fprintf(stderr, "nfcast-rb: compiling (%s)\n", g_tier.so.c_str());
+      if (compile_sync()) switch_to(g_tier.so);
+    } else if (g_tier.after == 0) {
+      g_tier.started = true;
+      compile_detached();
+      nfcast_rb::set_call_hook(g_m, 256, tier_hook, nullptr);
+    } else {
+      nfcast_rb::set_call_hook(g_m, 256, tier_hook, nullptr);
+    }
+  }
+  auto entry = reinterpret_cast<void (*)(MV*)>(nfcast_rb::function_address(g_m, "mrb_irep_0"));
+  g_user_call = reinterpret_cast<UserCall>(nfcast_rb::function_address(g_m, "mrbbc_user_call"));
+  g_user_yield = reinterpret_cast<UserYield>(nfcast_rb::function_address(g_m, "mrbbc_user_yield"));
+  if (!entry || !g_user_call || !g_user_yield) {
+    std::fprintf(stderr, "nfcast-rb: %s: not a program (no mrb_irep_0, mrbbc_user_call or mrbbc_user_yield)\n", argv[1]);
+    return 2;
+  }
+  if (const char* st = std::getenv("NFCAST_RB_STATS"); st && *st == '1') std::atexit(print_stats);
+  alignas(16) unsigned char ret[64] = {0};
+  // the program sees itself as argv[1] onward: its $0 is the IR's path
+  mrbbc_progname = argv[1];
+  mrbbc_set_args(argc - 1, argv + 1);
+  mrbbc_run(entry, reinterpret_cast<MV*>(ret));
+  if (const char* pv = std::getenv("NFCAST_RB_PRINT_VALUE"); pv && *pv == '1' && !mrbbc_top_exited())
+    mrbbc_print(reinterpret_cast<MV*>(ret));
+  return 0;
+}
