@@ -24,6 +24,7 @@ typedef struct nfcx_frame {
   mrb_int argc;            /* the arguments, not counting self */
   const mrb_value *argv;   /* argv[0] is the first argument (self is the runtime's argv[-1]) */
   mrb_value blk;           /* the block, or nil */
+  struct RProc *proc;      /* the method's proc when it was defined from one (mrb_proc_cfunc_env_get), else NULL */
 } nfcx_frame;
 
 inline nfcx_frame *nfcx_frames = NULL;
@@ -41,6 +42,7 @@ typedef struct nfcx_native {
   mrb_aspec aspec;
   uintptr_t owner;
   const char *name;
+  struct RProc *proc;  /* the proc it was defined from (mrb_define_method_raw), else NULL */
 } nfcx_native;
 
 inline nfcx_native *nfcx_natives = NULL;
@@ -58,6 +60,7 @@ static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t 
   nfcx_natives[nfcx_native_n].aspec = aspec;
   nfcx_natives[nfcx_native_n].owner = owner;
   nfcx_natives[nfcx_native_n].name = name;
+  nfcx_natives[nfcx_native_n].proc = NULL;
   return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
 }
 
@@ -87,6 +90,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.argc = argc;
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
+  f.proc = nfcx_natives[k].proc;
   nfcx_frames[nfcx_frame_n++] = f;
   r = nfcx_natives[k].fn(nfcx_M, f.self);
   nfcx_frame_n--;
@@ -715,11 +719,16 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, 
   return mrb_funcall_argv(M, recv, mrb_intern_cstr(M, name), argc, args);
 }
 
-/* exceptions: a class (or a name) is raised; exception objects are not in the runtime yet */
+/* exceptions: a String is raised as a RuntimeError; an exception object (mrb_exc_new_str, or one a rescue gave) is raised
+ * as itself, as Ruby's raise of it */
 static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
   (void)M;
   if (mrb_type(exc) == MRB_TT_STRING) mrbbc_raise("RuntimeError", RSTRING_PTR(exc));
-  mrbbc_raise("RuntimeError", "exception objects are not in the mrbbc runtime yet");
+  if (mrbbc_tag(&exc) == MRBBC_OBJ) {
+    mrb_value none = mrb_nil_value();
+    mrbbc_raise_call(&exc, 1, &none);
+  }
+  mrbbc_raise("TypeError", "exception object expected");
 }
 
 /* ---- API batch 3: VM frames, method records and the rest of the first list ----
@@ -729,10 +738,15 @@ static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
 typedef struct mrb_irep {
   const uint32_t *iseq;
 } mrb_irep;
+/* A proc here is only the C function of mrb_proc_new_cfunc_with_env (mruby_host.h) with its environment: fn, and nenv
+ * values in env (registered with the collector). */
 typedef struct RProc {
   union {
     const mrb_irep *irep;
   } body;
+  mrb_func_t fn;
+  int nenv;
+  mrb_value *env;
 } RProc;
 #define MRB_PROC_CFUNC_P(p) ((void)(p), 0)
 typedef struct mrb_callinfo {
@@ -751,6 +765,7 @@ typedef struct mrb_method_t {
   uint32_t flags;
   union {
     mrb_func_t func;
+    RProc *proc;  /* MRB_METHOD_FROM_PROC (mruby_host.h): flags without MRB_METHOD_FUNC_FL */
   } as;
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)

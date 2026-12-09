@@ -226,6 +226,16 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
  * whose mrb_get_args format has no ':' (and as the arity check counts them). */
 void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw);
+/* Several modules in one runtime (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"):
+ * each lowered with mrbbc_lower --module=BASE,..., so their method numbers are apart, all below MRBBC_NATIVE_ID_BASE. A
+ * module's dispatch hands a number outside its own to mrbbc_native_user_call (or _kw); with the hook set, a number below
+ * MRBBC_NATIVE_ID_BASE goes to the hook, which runs it in the module that has it (kw as mrbbc_user_call_kw's: 1 when the call
+ * gave keywords, their hash then in argv[argc+1]). Without it such a number is ignored, as a closed program's dispatch wants. */
+typedef void (*MrbbcModuleHook)(int id, MV *ret, MV *argv, MV *blk, long argc, long kw);
+void mrbbc_set_module_hook(MrbbcModuleHook hook);
+/* fn(name, data) for each method of each class and module (instance and singleton methods; a name may come more than once):
+ * the names a module lowered later looks up at run time (mrbbc_lower --native-methods) */
+void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data);
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);

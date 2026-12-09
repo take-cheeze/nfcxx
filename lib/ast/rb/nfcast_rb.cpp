@@ -236,6 +236,7 @@ struct Fn {
   void* osr = nullptr;  // the compiled continuation from a loop header (on-stack replacement, nfcast_rb_osr.inc), or null
   void* tramp = nullptr;                      // the trampoline into this function, once one is handed out
   int method_id = -1;                         // N of a method body mrb_mN (set_enter_hook), -1 for any other function
+  Module* mod = nullptr;                      // the module the function is of (its statistics and hooks)
 };
 
 struct Module {
@@ -251,8 +252,6 @@ struct Module {
   void* enter_data = nullptr;
   void* so = nullptr;
 };
-
-static Module* g_module = nullptr;  // the module the trampolines run (one per process)
 
 // ---- calls ----
 
@@ -279,7 +278,7 @@ static void exec_top(Fn* fn, Frame& f) {
 }
 
 static u64 call_fn(Fn* fn, const u64* a, int n) {
-  Module* m = g_module;
+  Module* m = fn->mod;
   if (fn->compiled) {
     ++m->stats.compiled_calls;
     return norm(fn->ret.rep, call_native(fn->compiled, a, n));
@@ -1755,6 +1754,7 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
       } else if (h == "function") {
         auto f = std::make_unique<Fn>();
         f->name = x.kids[1].text;
+        f->mod = m.get();
         for (const Sx& k : x.kids) {
           if (k.head() == "ret" && k.kids.size() == 2) f->ret = b.type(k.kids[1]);
           if (k.head() == "params")
@@ -1788,8 +1788,13 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
 Module* load(const std::string& text, std::string* err) {
   std::unique_ptr<Module> m = build(text, err, nullptr);
   if (!m) return nullptr;
-  g_module = m.get();
   return m.release();
+}
+
+std::vector<std::string> function_names(Module* m) {
+  std::vector<std::string> out;
+  for (const auto& f : m->fns) out.push_back(f->name);
+  return out;
 }
 
 std::string osr_ir(const std::string& text) {
