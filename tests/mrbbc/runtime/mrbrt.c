@@ -485,13 +485,28 @@ static void sym_rehash(void) {
   sym_table_cap = cap;
 }
 
+/* Symbols by the address of their name: the lowered code passes the same static string at every run of a site (an ivar
+ * name, a method name). An entry is filled only for the very pointer sym_names keeps for the symbol, which stays valid and
+ * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
+ * matches, since its address is not one sym_names keeps). */
+typedef struct SymCache { const char *name; long sym; } SymCache;
+static SymCache sym_cache[256];
+static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+
 static long intern(const char *name) {
   unsigned long i;
+  SymCache *e = sym_cache_slot(name);
+  if (e->name == name) return e->sym;
   if (2 * (sym_count + 1) > sym_table_cap) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     const char *n = sym_names[sym_table[i] - 1];
-    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (n == name) {
+      e->name = name;
+      e->sym = sym_table[i] - 1;
+      return e->sym;
+    }
+    if (strcmp(n, name) == 0) return sym_table[i] - 1;
   }
   if (sym_count == sym_cap) {
     long cap = sym_cap ? sym_cap * 2 : 32;
@@ -502,16 +517,25 @@ static long intern(const char *name) {
   }
   sym_names[sym_count] = name;
   sym_table[i] = sym_count + 1;
+  e->name = name;
+  e->sym = sym_count;
   return sym_count++;
 }
 
 static long intern_lookup(const char *name) {
   unsigned long i;
+  SymCache *e = sym_cache_slot(name);
+  if (e->name == name) return e->sym;
   if (sym_table_cap == 0) return -1;
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     const char *n = sym_names[sym_table[i] - 1];
-    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (n == name) {
+      e->name = name;
+      e->sym = sym_table[i] - 1;
+      return e->sym;
+    }
+    if (strcmp(n, name) == 0) return sym_table[i] - 1;
   }
   return -1;
 }
@@ -2665,6 +2689,7 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
   MIvar *v;
   long sym;
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+  if (*head == NULL) return NULL; /* a new object */
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
       e->owner = head;

@@ -1446,6 +1446,17 @@ The perceptron's Floats come from Array elements and its results go back to them
 `float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
 a String and an object of the program meeting an unboxed result, and division by zero.
 
+#### Symbols by the address of their name
+
+The lowered code passes a name as the address of a static string, the same at every run of a site. `intern` and
+`intern_lookup` keep a direct-mapped cache of 256 entries from that address to the symbol. An entry is filled only when the
+address is the one `sym_names` keeps for the symbol. That string stays valid and unchanged for good, so a hit is right even
+when the same bytes at another address name something else, such as a buffer reused for names built at run time.
+`ivar_node` also returns at once for an object with no instance variables yet, as in `initialize`.
+
+The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
+run time with static ones.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
