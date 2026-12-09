@@ -19447,6 +19447,11 @@ static void fiber_ctx_init(Fiber *f) {
   size_t usable = (MRBBC_FIBER_STACK + 15) / 16 * 16;
   char *m = malloc(canary + usable);
   int i;
+  if (m == NULL && stack_base != NULL && !gc_busy) {
+    /* out of memory in a small heap: the stacks of fibers no longer reachable go back with a collection, as in gc_alloc */
+    gc_collect();
+    m = malloc(canary + usable);
+  }
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
   gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
