@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
-# Pinned Discourse lib/image_sizer.rb and lib/slug.rb (tests/mrbbc/discourse/upstream, checked against manifest.json), compiled
-# whole and unchanged through mrbbc. Both depend on Rails: ActiveSupport's core extensions (blank?, present?, truncate,
+# Pinned Discourse lib/image_sizer.rb, lib/slug.rb, lib/enum.rb (a Hash subclass), lib/notification_levels.rb and
+# lib/trust_level.rb (tests/mrbbc/discourse/upstream, checked against manifest.json), compiled whole and unchanged through
+# mrbbc. They depend on Rails: ActiveSupport's core extensions (blank?, present?, truncate,
 # parameterize) come from active_support_prelude.rb, a stand-in written to ActiveSupport 8.1's definitions, and SiteSetting,
 # I18n.with_locale, Emoji::EMOJI_CODE_REGEXP and CGI.escape from rails_fixtures.rb and cgi_fixture.rb. The CRuby reference loads
 # the same files. Each case runs in three value layouts with default and stress GC and must match CRuby byte for byte.
@@ -21,7 +22,7 @@ upstream = File.join(fixtures, 'upstream')
 manifest = JSON.parse(File.read(File.join(upstream, 'manifest.json')))
 raise 'Discourse fixture pin is stale' unless manifest.fetch('pin') == File.read(File.join(root, 'worlds/discourse/PIN')).strip
 
-names = %w[image_sizer.rb slug.rb]
+names = %w[image_sizer.rb slug.rb enum.rb notification_levels.rb trust_level.rb]
 files = names.map do |name|
   path = File.join(upstream, name)
   raise "#{name} snapshot changed" unless Digest::SHA256.file(path).hexdigest == manifest.fetch('files').fetch(name)
@@ -92,7 +93,9 @@ cases = [
   ['slug', 'ascii', 'en', 'Keyword none', 'dflt', '-', 'none'],
   ['slug', 'ascii', 'en', 'Keyword nil', '-', '-', 'nil'],
   # the stand-in's own methods on their own
-  ['prelude', 'plain text here', '', '  ', "\t\n", 'Ünïcode Wörds ok', 'a b', 'x' * 9, 'long words go here', '%~*+']
+  ['prelude', 'plain text here', '', '  ', "\t\n", 'Ünïcode Wörds ok', 'a b', 'x' * 9, 'long words go here', '%~*+'],
+  # Enum (a Hash subclass) built every way, NotificationLevels and TrustLevel over it
+  ['enum']
 ]
 
 def reference(dir, name, requires, entry)
@@ -142,5 +145,5 @@ Dir.mktmpdir('mrbbc-discourse-rails') do |dir|
   end
 end
 real = ARGV.include?('--activesupport') ? ', checked against the real ActiveSupport' : ''
-puts "Discourse ImageSizer and Slug with the ActiveSupport stand-in: #{cases.size} cases, #{checks} checks passed " \
-     "(2 whole files, 3 layouts, default/stress GC#{real})"
+puts "Discourse ImageSizer, Slug, Enum, NotificationLevels and TrustLevel with the ActiveSupport stand-in: #{cases.size} " \
+     "cases, #{checks} checks passed (#{names.size} whole files, 3 layouts, default/stress GC#{real})"

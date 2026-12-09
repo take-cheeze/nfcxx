@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <limits.h>
 
 #include "phprt_int.h"
 
@@ -396,6 +397,20 @@ static PFn find_file(const char *path, PStr **found) {
     int64_t e = files ? arr_find_cstr(files, p->s) : -1;
     if (e >= 0) {
       *found = p;
+      return (PFn)ptr_of(&files->vals[e]);
+    }
+  }
+  /* through the file system: a path through a symbolic link (Composer's path repositories link the package into
+   * vendor/) or whose ".." follows one, by its real path, which the build registered and php's __FILE__ names */
+  if (!files) return NULL;
+  for (int i = 0; i < nb; i++) {
+    char joined[8192], real[PATH_MAX];
+    if (path[0] == '/') snprintf(joined, sizeof joined, "%s", path);
+    else snprintf(joined, sizeof joined, "%s/%s", bases[i], path);
+    if (!realpath(joined, real)) continue;
+    int64_t e = arr_find_cstr(files, real);
+    if (e >= 0) {
+      *found = cstr(real);
       return (PFn)ptr_of(&files->vals[e]);
     }
   }

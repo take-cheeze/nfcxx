@@ -526,6 +526,69 @@ tests, so a yaegi upgrade that fixes one shows up there:
 - Not tried: the rest of the language (struct tags, `unsafe`, cgo-free reflection of interpreted types, `select` with timeouts, labels
   beyond `continue`/`break`, channels of channels); only what the tests above use is known to work.
 
+## SQL
+
+`lib/poly/nfcpoly_sql.cpp` gives every language of a `Context` SQLite databases whose statements run on nfcast's SQLite bytecode
+machine (`ast.md`, "SQLite bytecode"). `nfcpoly::bind_sql(ctx)` registers two classes, which every language sees as it sees any
+registered class:
+
+| | |
+| --- | --- |
+| `SqlDb.new(path)` | a database (`":memory:"` for one in memory) with its own nfcast engine |
+| `db.exec(sql)` | runs SQL, any number of statements (`sqlite3_exec`) |
+| `db.rows(sql [, params])` | runs one statement on the machine and returns its rows (an array of arrays); `params` is an array bound to `?1 .. ?N`. A statement the machine refuses (an `EXPLAIN`) runs with `sqlite3_step` |
+| `db.prepare(sql)` | a `SqlStatement`: prepared once, run many times |
+| `db.func(name, nargs, fn)` | `fn`, a function of any language of the context, is the SQL function `name` (`nargs` -1: any number). The machine calls it directly as an nfcast native function; `sqlite3_step` calls it too |
+| `db.close()` | closes the database; its statements fail afterwards with "the database is closed" |
+| `st.run([params])` | the rows, as `rows` |
+| `st.listing()` | the program, one instruction a line, each marked `nfcast` or `sqlite` |
+| `st.runs`, `st.native`, `st.generic`, `st.sub_steps`, `st.script_calls` | what its runs did (`nfcast::SqlStats`) |
+
+The same statement in each language:
+
+```ruby
+db = SqlDb.new(":memory:")                                   # Ruby
+db.func("fee", 1, ->(x) { x * 2 + 1 })
+db.rows("UPDATE acct SET bal = fee(bal) WHERE bal > ? RETURNING owner, bal", [10])
+```
+```lua
+local db = SqlDb.new(":memory:")                             -- Lua and ast
+db:func("fee", 1, function(x) return x * 2 + 1 end)
+db:rows("UPDATE acct SET bal = fee(bal) WHERE bal > ? RETURNING owner, bal", {10})
+```
+```python
+db = SqlDb(":memory:")                                       # Python
+db.func("fee", 1, lambda x: x * 2 + 1)
+db.rows("UPDATE acct SET bal = fee(bal) WHERE bal > ? RETURNING owner, bal", [10])
+```
+```js
+const db = new SqlDb(":memory:");                            // JavaScript
+db.func("fee", 1, (x) => x * 2 + 1);
+db.rows("UPDATE acct SET bal = fee(bal) WHERE bal > ? RETURNING owner, bal", [10]);
+```
+```go
+db := NewSqlDb(":memory:")                                   // Go: rows are an any holding []any
+db.Func("fee", 1, func(x int) int { return x*2 + 1 })
+db.Rows("UPDATE acct SET bal = fee(bal) WHERE bal > ? RETURNING owner, bal", []any{10})
+```
+
+The values:
+
+- NULL is the language's nil (`nil`, `None`, `null`).
+- INTEGER is an integer, REAL a float, TEXT a string.
+- A BLOB is a string of its bytes. In Python, other bytes than UTF-8 text become `bytes`; in JavaScript, a `Uint8Array`.
+- A parameter is nil, a boolean (1 or 0), an integer, a float or a string, which binds as TEXT.
+- An SQL error, or an error of an SQL function, is an error of the script that ran the statement: a C++ `std::runtime_error` with SQLite's message, which each language raises as its own error.
+
+In Lua a row with a NULL before its last column is a table with a hole. `row[k]` is right, but `#row` is not the column count, and the row is no longer an array to the host.
+
+Each database has its own nfcast `State`, separate from the `ast` language's. A database lives as long as its `SqlDb` object or any of its statements, and it closes when the last of them goes. The statements are collected first, so the SQL functions are released while the engine still exists. A database made in one language can be handed to another (`tests/poly/sql.cpp` passes one through a bound function): it is one host object.
+
+**Tests.** `tests/poly/sql.cpp` runs with `POLY_PROGRAMS="host ops sql" tests/poly/run.sh`.
+
+- It runs the ledger example, `tests/poly/sql/ledger.{rb,lua,py,js,go}`, in every language; Lua's file serves for `lua` and `ast`. The example covers a trigger, an SQL function in the language, parameters, statements run twice, counters, a NULL, an SQL error and a closed database. Its output must equal `tests/poly/sql/ledger.out`, one text for all languages.
+- Then one database shared by all the languages of one context. Each language registers an SQL function and runs a statement that calls every function so far, each in its own language. An error raised by the first language's function is the error of a statement the last one runs.
+
 ## Lifetime
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the

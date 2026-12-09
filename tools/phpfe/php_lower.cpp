@@ -302,11 +302,18 @@ class Module {
     if (it != names_.end()) return it->second;
     std::string name = "phps_" + std::to_string(names_.size());
     names_[bytes] = name;
+    // printable ASCII as itself (a quarter of the escaped size: the emitter reads less), the other bytes in octal
     std::ostringstream esc;
     for (unsigned char c : bytes) {
-      char buf[8];
-      std::snprintf(buf, sizeof buf, "\\%03o", static_cast<unsigned>(c));
-      esc << buf;
+      if (c == '"' || c == '\\') {
+        esc << '\\' << c;
+      } else if (c >= 32 && c < 127) {
+        esc << c;
+      } else {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\%03o", static_cast<unsigned>(c));
+        esc << buf;
+      }
     }
     esc << "\\000";
     data_ << "(data \"" << name << "\" (array " << bytes.size() + 1 << " (const char)) (string \"" << esc.str()

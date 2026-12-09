@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# mrbbc-run SCRIPT [ARGS...]: run a Ruby script as a native executable that mrbbc compiles the first time and a persistent
+# cache keeps (docs/notes/mrbbc-run.md). This is the fast path: an entry that is fresh (scripts/nfcxx-mrbbc-fresh.sh: no input
+# its stamp lists is newer than it) runs straight from here, with no Ruby started. Anything else (a first run, an input that
+# changed, MRBBC_RUN=ruby, ...) goes to scripts/mrbbc-run.rb, which checks the inputs' digest, builds when it has to, and runs
+# a script mrbbc cannot compile under CRuby. MRBBC_RUN, MRBBC_RUN_CACHE, MRBBC_VALUE: see scripts/mrbbc-run.rb.
+set -uo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ruby=${RUBY:-ruby}
+if [ $# = 0 ]; then echo 'usage: mrbbc-run SCRIPT [ARGS...]' >&2; exit 2; fi
+mode=${MRBBC_RUN:-auto}
+if [ "$mode" != ruby ] && [ -f "$1" ] && script=$(realpath "$1" 2>/dev/null); then
+  cache=${MRBBC_RUN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/nfcxx-mrbbc-run}
+  key_text=$(printf 'mrbbc-run 1\n%s\n%s\n%s\n' "$script" "$root" "${MRBBC_VALUE:-8}")
+  if command -v sha256sum >/dev/null 2>&1; then key=$(printf '%s\n' "$key_text" | sha256sum)
+  else key=$(printf '%s\n' "$key_text" | shasum -a 256); fi
+  entry=$cache/${key%% *}
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  # a refused script under MRBBC_RUN=mrbbc is an error the Ruby side reports
+  if ! { [ "$mode" = mrbbc ] && [ -e "$entry/refused" ]; } && [ -O "$entry" ] && nfcxx_mrbbc_fresh "$root" "$entry/program"; then
+    shift
+    exec "$entry/program" "$@"
+  fi
+fi
+exec "$ruby" "$root/scripts/mrbbc-run.rb" "$@"

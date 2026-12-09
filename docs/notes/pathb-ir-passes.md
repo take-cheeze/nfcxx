@@ -334,7 +334,21 @@ largest functions, on a 184-function sample of the inlined module, and with the 
 - Output: `show_to` appends to one buffer per top-level form.
 - Workers: the functions of `--sroa` are independent, so they are shared out by size among forked workers (`--jobs=N`,
   `NFCXX_IR_OPT_JOBS`, default: the processor count up to 8). Each worker sends back its functions' text. With
-  `--unroll-limit` (a count across functions) the pass stays serial.
+  `--unroll-limit` (a count across functions) the pass stays serial. A worker takes the next function as it is free (heaviest
+  first), and with `--unswitch` it unswitches the function too. Its function comes back as text, which `main` writes as it is:
+  loading the unrolled forms back (Marshal) took the parent longer than the output.
+- Inliner (`inline_pass`), on mmvq.cu's device unit (993 functions, 0.97M nodes in, 3M at the end, 455 kernels): 63 s to
+  about 17 s, the same output. Each round walked every function again: the callees' costs and refusals (`node_cost` of the
+  same callee for each call), the reference counts of the whole module (`find_called_once`), whether a caller calls a module
+  function at all, its largest id and its node count. Now the facts of a function form are kept while the form is the same
+  object (`fn_facts`, `module_ref_counts`), a caller's node count grows by what its copies add (`st[:grown]`) instead of a
+  walk, `rewrite` returns a list in which nothing was expanded as it is (the unchanged parts are shared, not copied, which also
+  halved the peak), and a caller whose last visit inlined nothing is not visited again while nothing it read has changed
+  (`inline_noop?`; its copy counter advance and refusal counts are replayed). The inlining itself stays serial, since a caller
+  reads its callees as the callers before it in the round left them, and the copy numbers `.iK` run through the module; under
+  `scripts/pathb-ir-opt-par.rb` the walks of each round's changed functions (`inline_form_facts`) and `prune_pass`'s names of
+  each function (`prune_node_names`) run on forked workers, with the garbage collector off there (a collection would mark,
+  and so copy, the whole heap the worker shares with the parent). `PATHB_IR_OPT_FORK_MIN=0` forks them for a small module.
 - Unreachable functions (`prune_pass`) are dropped before `--inline`, and again after it, from a SYCL device module.
   Such a module is one with functions named `__nfcxx_sycl_entry_`, which are the roots of all three emitters. The pass is
   on by default with `--inline` or `--sroa`. `--no-prune` keeps every function, and `--prune-unreachable=SUBSTR` names other
