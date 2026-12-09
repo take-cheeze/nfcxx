@@ -207,7 +207,12 @@ In order of the expected gain on the programs above:
    [2, i])`; "Array arguments read by index" there): the caller asks for them as values and the method copies the items
    to a slot of its frame. `*args`: **done** for a rest parameter that the body only indexes, sizes or forwards in a
    splat call (see "Rest parameters that do not escape" in `mrbbc-pathb.md`): up to eight elements stay in frame
-   registers, with no Array, and a forwarding call passes them on directly. Not done: objects and blocks that do not
+   registers, with no Array, and a forwarding call passes them on directly. Instances of program classes: **done** as
+   reuse rather than stack allocation (see "Objects that do not escape" in `mrbbc-pathb.md`). A `new` whose
+   `initialize` only sets instance variables from its parameters skips the call. An instance that a method made or a
+   producer handed back is put in its class's pool where it dies, and the next such `new` reuses it. Run-time checks of
+   the method number and an escape epoch keep the open world. On vec this gives 179.8 M to 116.2 M instructions, with 5
+   objects allocated instead of 40003. Not done: stack allocation and scalar replacement of objects, blocks that do not
    escape, pooled lambdas, `*args` that a block builtin such as `each` walks.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the

@@ -18530,6 +18530,155 @@ void mrbbc_gc_set_threshold(long bytes) {
   gc_threshold = gc_forced ? (size_t)bytes : auto_threshold();
 }
 
+/* ---- Objects that do not escape (mrb_lower.cpp's esc_*; "Objects that do not escape" in mrbbc-pathb.md) ----
+ * The lowered code of a method keeps a flag per register that may hold an instance it owns: one it made (a new below) or
+ * one a method it called made and handed back (mrbbc_esc_ret, mrbbc_esc_take), that nothing else has seen. Where such an
+ * instance dies (its last register is written or dead after a call of a method that does not keep it), mrbbc_obj_dead
+ * puts it in its class's pool; the next new of the class takes it back. Every check the lowering cannot make ahead of time
+ * is the escape epoch: a method that was passed an instance it may not keep bumps it when it calls something that may
+ * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
+ * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
+ * every pool (esc_gen), so the pools need no marking. */
+static long esc_epoch = 1;
+static int esc_off;            /* the epoch ran out: nothing is reused any more */
+static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
+static MV esc_cell;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static int esc_cell_set;
+
+long mrbbc_esc_epoch(void) { return esc_epoch; }
+
+void mrbbc_esc_bump(void) {
+  if (esc_epoch == LONG_MAX) esc_off = 1;
+  else esc_epoch++;
+}
+
+/* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
+ * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
+void mrbbc_obj_dead(const MV *v, long e0) {
+  MObj *o;
+  MClass *c;
+  int i;
+  if (esc_off || e0 != esc_epoch || tag_of(v) != MRBBC_OBJ || is_main_object(v)) return;
+  o = obj_of(v);
+  c = o->cls;
+  if (HDR(o)->kind != GC_OBJ || c == NULL || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen) return;
+  if (c->esc_gen != gc_runs) {
+    c->esc_gen = gc_runs;
+    c->esc_n = 0;
+  }
+  for (i = 0; i < c->esc_n; i++) {
+    if (c->esc_pool[i] == o) return;
+  }
+  if (c->esc_n < (int)(sizeof c->esc_pool / sizeof c->esc_pool[0])) c->esc_pool[c->esc_n++] = o;
+}
+
+/* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
+ * method whose callers take sets the cell, so a caller never reads one that another method set. */
+void mrbbc_esc_ret(const MV *v, long own, long e0) {
+  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ;
+  if (esc_cell_set) esc_cell = *v;
+}
+
+int mrbbc_esc_take(const MV *v) {
+  const int r = esc_cell_set && same_value(&esc_cell, v);
+  esc_cell_set = 0;
+  return r;
+}
+
+/* A new site's cell (mrbbc_new_simple): the class it last saw and the method epoch then, and what that class's initialize
+ * does: count instance variables (-1: the fast path does not apply), names[i] set to args[idx[i]], in order. */
+#define SINIT_MAX 8
+typedef struct SInitCell {
+  MClass *cls;
+  unsigned long epoch;
+  const char *const *names;
+  long count;
+  long sym[SINIT_MAX];
+  unsigned char idx[SINIT_MAX];
+} SInitCell;
+typedef char sinit_cell_fits[sizeof(SInitCell) <= 128 ? 1 : -1];
+
+/* whether mrbbc_alloc makes an instance of c with obj_new, and mrbbc_find_init then only looks up a program initialize */
+static int new_plain(MClass *c) {
+  if (c == NULL || c->is_module || c->is_struct || c->is_data || c->name == NULL) return 0;
+  if (c == builtin_cls(BC_ARRAY) || c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRING) ||
+      c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
+      c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
+    return 0;
+  if (hash_subclass(c) || exception_class(c)) return 0;
+  return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
+}
+
+/* table: the program's simple initializers, each a descriptor "id count i0 i1 ..." then its count names, ending in an empty descriptor */
+static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *table) {
+  MDef *d;
+  cell->cls = c;
+  cell->epoch = meth_epoch;
+  cell->count = -1;
+  if (!new_plain(c)) return;
+  d = find_chain(c, "initialize", NULL);
+  if (d == NULL || d->has_proc || d->ivar != NULL || d->kd || d->min != n || d->max != n) return;
+  while (*table != NULL && **table != '\0') {
+    char *end;
+    const long id = strtol(table[0], &end, 10), count = strtol(end, &end, 10);
+    long i;
+    if (id == d->id) {
+      if (count > SINIT_MAX) return;
+      for (i = 0; i < count; i++) {
+        cell->idx[i] = (unsigned char)strtol(end, &end, 10);
+        cell->sym[i] = intern(table[1 + i]);
+      }
+      cell->names = table + 1;
+      cell->count = count;
+      return;
+    }
+    table += 1 + count;
+  }
+}
+
+/* an instance of c in the pool whose instance variables are exactly the cell's names, in order (it then becomes, with the
+ * values set in place, what a new instance with the initialize run is; the caches that name its nodes stay right) */
+static MObj *esc_pop(MClass *c, const SInitCell *cell) {
+  while (c->esc_gen == gc_runs && c->esc_n > 0) {
+    MObj *o = c->esc_pool[--c->esc_n];
+    MIvar *v = o->ivars;
+    long i = cell->count;
+    if (o->cls != c || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen || HDR(o)->kind != GC_OBJ) continue;
+    while (i > 0 && v != NULL && v->sym == cell->sym[i - 1]) {
+      v = v->next;
+      i--;
+    }
+    if (i == 0 && v == NULL) return o;
+  }
+  return NULL;
+}
+
+/* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
+ * variables set from its parameters) and cls is a plain class: the instance is a pooled one or a new one, with the instance
+ * variables set as that initialize sets them, without calling it. 0 when this does not apply (the caller's new runs). */
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+  SInitCell *cell = cellp;
+  MClass *c;
+  MObj *o;
+  long i;
+  if (tag_of(cls) != MRBBC_CLS) return 0;
+  c = cls_of(cls);
+  if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
+  if (cell->count < 0) return 0;
+  o = esc_pop(c, cell);
+  if (o != NULL) {
+    MIvar *v = o->ivars;
+    for (i = cell->count; i-- > 0; v = v->next) v->val = args[cell->idx[i]];
+    set_obj(dst, MRBBC_OBJ, o);
+    esc_reused++;
+    return 1;
+  }
+  o = obj_new(c);
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < cell->count; i++) mrbbc_setiv(dst, cell->names[i], &args[cell->idx[i]]);
+  return 1;
+}
+
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
  * while the entry runs; the collector is off once it returns. */
 /* MRBBC_GC_STATS=1: at exit, the heap's numbers on stderr (tests/mrbbc/lower/measure.sh reads them):
@@ -18547,6 +18696,7 @@ static void gc_report(void) {
   for (k = 1; k < GC_KIND_LIMIT; k++) {
     if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
   }
+  if (esc_reused != 0) fprintf(stderr, " reused %lu", esc_reused);
   fprintf(stderr, "\n");
 }
 
