@@ -1,17 +1,17 @@
-/* The memory of the Wio Terminal's ATSAMD51P19 (512 KiB flash at 0, 192 KiB SRAM at 0x20000000), for the test ELF that
- * tests/mrbbc/wio/build.sh --elf links and qemu-system-arm -M mps2-an386 runs (that board has more memory at the same
- * addresses: the program is held to the Wio's). startup.c is the vector table and the reset handler. The heap (newlib's
- * malloc) grows from `end` up to mrbbc_wio_heap_limit, below the main stack (MRBBC_WIO_STACK, 24 KiB, at the top of the
+/* The memory of a Cortex-M4F part the size of the Wio Terminal's ATSAMD51P19 (512 KiB flash at 0, 192 KiB SRAM at
+ * 0x20000000), for the test ELF that qemu-system-arm -M mps2-an386 runs (that board has more memory at the same addresses:
+ * the program is held to the smaller part's). startup.c is the vector table and the reset handler. The heap (newlib's
+ * malloc) grows from `end` up to mrbbc_m4_heap_limit, below the main stack (MRBBC_M4_STACK, 24 KiB, at the top of the
  * SRAM); startup.c's _sbrk checks that limit instead of the stack pointer, which is in the heap while a fiber runs. */
 MEMORY
 {
   FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 512K
   RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 192K
 }
-ENTRY(mrbbc_wio_reset)
+ENTRY(mrbbc_m4_reset)
 _estack = ORIGIN(RAM) + LENGTH(RAM);
-MRBBC_WIO_STACK = DEFINED(MRBBC_WIO_STACK) ? MRBBC_WIO_STACK : 24K;
-mrbbc_wio_heap_limit = _estack - MRBBC_WIO_STACK;
+MRBBC_M4_STACK = DEFINED(MRBBC_M4_STACK) ? MRBBC_M4_STACK : 24K;
+mrbbc_m4_heap_limit = _estack - MRBBC_M4_STACK;
 
 SECTIONS
 {
@@ -52,5 +52,5 @@ SECTIONS
   . = ALIGN(8);
   end = .;
   PROVIDE(_end = .);
-  ASSERT(end <= mrbbc_wio_heap_limit, "the static data does not leave room for the main stack")
+  ASSERT(end <= mrbbc_m4_heap_limit, "the static data does not leave room for the main stack")
 }
