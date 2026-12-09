@@ -2,7 +2,7 @@ name: ocamlbc
 
 # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
 # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
-# compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the mruby tool that runs the emitter, not EDG.
+# compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG.
 on:
   pull_request:
     paths:
@@ -29,8 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+      - name: Submodules (QBE and the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install OCaml 4.14, Ruby and Rake
         run: |

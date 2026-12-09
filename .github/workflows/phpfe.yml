@@ -2,7 +2,7 @@ name: phpfe
 
 # The PHP front end (tools/phpfe, docs/notes/php-pathb.md): PHP programs lowered to Path B IR, emitted through
 # scripts/pathb-qbe-emit.rb and QBE, linked with tools/phpfe/runtime, and compared with the output of the php CLI
-# (tests/phpfe/run.sh). It needs QBE and the mruby tool that runs the emitter, not EDG. The laravel job builds a fresh
+# (tests/phpfe/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. The laravel job builds a fresh
 # Laravel application's artisan with --composer and compares its commands with php's (tests/phpfe/laravel.sh).
 on:
   pull_request:
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
+      - name: Submodules (QBE and the mrbbc gems)
         run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install PHP with ast, pdo_sqlite and mysqli, Ruby, Rake and runtime libraries
@@ -103,8 +103,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+      - name: Submodules (QBE and the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install PHP with ast and Laravel's extensions, Composer, Ruby, Rake and runtime libraries
         run: |
