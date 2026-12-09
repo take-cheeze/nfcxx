@@ -18748,7 +18748,8 @@ int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   MClass *c;
   MObj *o;
   long i;
-  if (tag_of(cls) != MRBBC_CLS) return 0;
+  /* a world dump records the methods the boot enters (mrbbc_world_enter): initialize is called, as the program says */
+  if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
   c = cls_of(cls);
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
