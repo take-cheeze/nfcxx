@@ -744,7 +744,7 @@ static void do_proc_open(PV *r, PV *args, int nargs) {
         PStr *path = to_str(deref(&da->vals[1])), *m = to_str(deref(&da->vals[2]));
         int fl = m->s[0] == 'r' ? O_RDONLY : m->s[0] == 'a' ? O_WRONLY | O_CREAT | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC;
         if (strchr(m->s, '+')) fl = (fl & ~(O_RDONLY | O_WRONLY)) | O_RDWR;
-        child = open(path->s, fl, 0666);
+        child = open(phprt_fs(path->s), fl, 0666);
         if (child < 0) {
           warnf("proc_open(%s): Failed to open stream: %s", path->s, strerror(errno));
           set_bool(r, 0);
@@ -787,7 +787,7 @@ static void do_proc_open(PV *r, PV *args, int nargs) {
         dup2(fds[i][1], fds[i][0]);
         close(fds[i][1]);
       }
-    if (cwd && chdir(cwd) != 0) _exit(127);
+    if (cwd && chdir(phprt_fs(cwd)) != 0) _exit(127);
     if (envp) environ = envp;
     execvp(argv[0], argv);
     _exit(127);
@@ -1077,7 +1077,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FILETYPE: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      if (lstat(p->s, &st) != 0) {
+      if (lstat(phprt_fs(p->s), &st) != 0) {
         warnf("filetype(): Lstat failed for %s", p->s);
         set_bool(r, 0);
         return 1;
@@ -1092,7 +1092,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FILEGROUP: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      if (stat(p->s, &st) != 0) {
+      if (stat(phprt_fs(p->s), &st) != 0) {
         warnf("%s(): stat failed for %s", id == B_FILEINODE ? "fileinode" : id == B_FILEOWNER ? "fileowner" : "filegroup", p->s);
         set_bool(r, 0);
         return 1;
@@ -1113,7 +1113,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
         else { struct passwd *pw = getpwnam(nm->s); if (pw) idv = (long)pw->pw_uid; }
       }
       if (idv < 0) { set_bool(r, 0); return 1; }
-      int rc = id == B_CHGRP ? chown(p->s, (uid_t)-1, (gid_t)idv) : id == B_CHOWN ? chown(p->s, (uid_t)idv, (gid_t)-1) : lchown(p->s, (uid_t)idv, (gid_t)-1);
+      int rc = id == B_CHGRP ? chown(phprt_fs(p->s), (uid_t)-1, (gid_t)idv) : id == B_CHOWN ? chown(phprt_fs(p->s), (uid_t)idv, (gid_t)-1) : lchown(phprt_fs(p->s), (uid_t)idv, (gid_t)-1);
       if (rc != 0) warnf("%s(): %s", id == B_CHGRP ? "chgrp" : id == B_CHOWN ? "chown" : "lchown", strerror(errno));
       set_bool(r, rc == 0);
       return 1;
@@ -1249,7 +1249,10 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_STREAM_RESOLVE_INCLUDE_PATH: {
       PStr *p = to_str(deref(&args[0]));
       char buf[PATH_MAX];
-      if (p->len && realpath(p->s, buf)) set_pstr(r, cstr(buf));
+      if (p->len && realpath(phprt_fs(p->s), buf)) {
+        phprt_fs_back(buf, sizeof buf);
+        set_pstr(r, cstr(buf));
+      }
       else set_bool(r, 0);
       return 1;
     }
@@ -1426,7 +1429,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_CHDIR: {
       PStr *d = to_str(deref(&args[0]));
-      if (chdir(d->s) != 0) {
+      if (chdir(phprt_fs(d->s)) != 0) {
         warnf("chdir(): %s (errno %d)", strerror(errno), errno);
         set_bool(r, 0);
       } else {
@@ -1437,7 +1440,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_SYMLINK:
     case B_LINK: {
       PStr *t = to_str(deref(&args[0])), *l = to_str(deref(&args[1]));
-      int rc = id == B_SYMLINK ? symlink(t->s, l->s) : link(t->s, l->s);
+      int rc = id == B_SYMLINK ? symlink(phprt_fs(t->s), phprt_fs(l->s)) : link(phprt_fs(t->s), phprt_fs(l->s));
       if (rc != 0) warnf("%s(): %s", id == B_SYMLINK ? "symlink" : "link", strerror(errno));
       set_bool(r, rc == 0);
       return 1;
@@ -1445,11 +1448,16 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_READLINK: {
       PStr *p = to_str(deref(&args[0]));
       char buf[4096];
-      ssize_t n = readlink(p->s, buf, sizeof buf);
+      ssize_t n = readlink(phprt_fs(p->s), buf, sizeof buf);
       if (n < 0) {
         warnf("readlink(): %s", strerror(errno));
         set_bool(r, 0);
       } else {
+        if ((size_t)n < sizeof buf) {
+          buf[n] = 0;
+          phprt_fs_back(buf, sizeof buf);
+          n = (ssize_t)strlen(buf);
+        }
         set_pstr(r, new_str(buf, n));
       }
       return 1;
@@ -1458,7 +1466,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_LSTAT: {
       PStr *p = to_str(deref(&args[0]));
       struct stat st;
-      if ((id == B_STAT ? stat(p->s, &st) : lstat(p->s, &st)) != 0) {
+      if ((id == B_STAT ? stat(phprt_fs(p->s), &st) : lstat(phprt_fs(p->s), &st)) != 0) {
         warnf("%s(): %s failed for %s", id == B_STAT ? "stat" : "lstat", id == B_STAT ? "stat" : "Lstat", p->s);
         set_bool(r, 0);
       } else {
@@ -1684,7 +1692,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_HASH_FILE: {
       int fi = 1;
       PStr *p = to_str(deref(&args[fi]));
-      FILE *f = fopen(p->s, "rb");
+      FILE *f = fopen(phprt_fs(p->s), "rb");
       if (!f) {
         warnf("hash_file(%s): Failed to open stream: %s", p->s, strerror(errno));
         set_bool(r, 0);

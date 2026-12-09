@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #include "phprt_int.h"
 
@@ -338,6 +340,93 @@ void phprt_reg_file(const char *path, PFn fn) {
   set_ptr(arr_set_cstr(files, path), (void *)fn);
 }
 
+/* A program run elsewhere than where it was built (PHPFE_ROOT=DIR): the program keeps the paths of the build, its
+ * compiled files' (__FILE__, __DIR__ and the paths built from them, Composer's class maps among them), and the file
+ * system calls take them with the build's root (the directory the compiled files have in common) replaced by DIR.
+ * What the file system gives back (realpath, getcwd, glob) has DIR replaced by the build's root, so the program sees
+ * one tree, the build's, wherever it runs. */
+static int fs_ready;
+static char fs_old[PATH_MAX], fs_new[PATH_MAX];
+static size_t fs_old_len, fs_new_len;
+
+/* The build's root: the directory the compiled files have in common, into fs_old; 0 when it is only "/". */
+static int fs_build_root(void) {
+  size_t n = 0;
+  int first = 1;
+  for (int64_t i = 0; files && i < files->n; i++) {
+    PStr *k = files->keys[i].tag == PHP_STRING ? str(&files->keys[i]) : NULL;
+    if (!k || k->len == 0 || k->s[0] != '/') continue;
+    if (first) {
+      n = (size_t)k->len < sizeof fs_old - 1 ? (size_t)k->len : sizeof fs_old - 1;
+      memcpy(fs_old, k->s, n);
+      first = 0;
+    } else {
+      size_t j = 0;
+      while (j < n && j < (size_t)k->len && fs_old[j] == k->s[j]) j++;
+      n = j;
+    }
+  }
+  while (n > 0 && fs_old[n - 1] != '/') n--; /* a whole directory: up to its last '/' */
+  if (n > 0) n--;                             /* without that '/' */
+  fs_old[n] = 0;
+  return n > 0;
+}
+
+static void fs_init(void) {
+  fs_ready = 1;
+  const char *to = getenv("PHPFE_ROOT");
+  if (!to || !*to) return;
+  if (!realpath(to, fs_new)) {
+    fprintf(stderr, "PHPFE_ROOT=%s: %s\n", to, strerror(errno));
+    return;
+  }
+  if (!fs_build_root()) {
+    fprintf(stderr, "PHPFE_ROOT: the compiled files have no common directory but /: ignored\n");
+    return;
+  }
+  fs_old_len = strlen(fs_old);
+  fs_new_len = strlen(fs_new);
+  while (fs_new_len > 1 && fs_new[fs_new_len - 1] == '/') fs_new[--fs_new_len] = 0;
+}
+
+/* PREFIX is a whole leading directory of P (P itself or P/...). */
+static int fs_under(const char *p, const char *prefix, size_t len) {
+  return strncmp(p, prefix, len) == 0 && (p[len] == 0 || p[len] == '/');
+}
+
+const char *phprt_fs(const char *p) {
+  if (!fs_ready) fs_init();
+  if (!fs_new_len || !p || !fs_under(p, fs_old, fs_old_len)) return p;
+  static char bufs[4][PATH_MAX * 2];
+  static int k;
+  char *b = bufs[k++ & 3];
+  snprintf(b, sizeof bufs[0], "%s%s", fs_new, p + fs_old_len);
+  return b;
+}
+
+void phprt_fs_back(char *buf, size_t size) {
+  if (!fs_ready) fs_init();
+  if (!fs_new_len || !fs_under(buf, fs_new, fs_new_len)) return;
+  char tmp[PATH_MAX * 2];
+  snprintf(tmp, sizeof tmp, "%s%s", fs_old, buf + fs_new_len);
+  snprintf(buf, size, "%s", tmp);
+}
+
+void phprt_fs_check(const char *entry) {
+  struct stat st;
+  if (!fs_ready) fs_init();
+  if (fs_new_len || !entry || entry[0] != '/' || stat(entry, &st) == 0) return;
+  if (fs_build_root())
+    fprintf(stderr, "note: %s is not where the program was built; with the build's tree moved, run it with "
+                    "PHPFE_ROOT set to the new place of %s\n", entry, fs_old);
+}
+
+char *phprt_getcwd(char *buf, size_t size) {
+  if (!getcwd(buf, size)) return NULL;
+  phprt_fs_back(buf, size);
+  return buf;
+}
+
 /* PATH made absolute against DIR and normalized (no ., .. or //), without the file system. */
 static PStr *norm_path(const char *path, const char *dir) {
   Buf b = {0};
@@ -386,7 +475,7 @@ static PFn find_file(const char *path, PStr **found) {
   char cwd[4096], dir[4096];
   const char *bases[2];
   int nb = 0;
-  if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
+  if (!phprt_getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
   /* PHP: a path with ./ or ../ is relative to the working directory; another relative one is looked for in the
    * include_path (.) and then in the including file's directory */
   bases[nb++] = cwd;
@@ -407,7 +496,8 @@ static PFn find_file(const char *path, PStr **found) {
     char joined[8192], real[PATH_MAX];
     if (path[0] == '/') snprintf(joined, sizeof joined, "%s", path);
     else snprintf(joined, sizeof joined, "%s/%s", bases[i], path);
-    if (!realpath(joined, real)) continue;
+    if (!realpath(phprt_fs(joined), real)) continue;
+    phprt_fs_back(real, sizeof real);
     int64_t e = arr_find_cstr(files, real);
     if (e >= 0) {
       *found = cstr(real);
@@ -428,13 +518,13 @@ static int include_text(const char *path) {
   char cwd[4096], dir[4096];
   const char *bases[2];
   int nb = 0;
-  if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
+  if (!phprt_getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
   bases[nb++] = cwd;
   if (path[0] != '/' && strncmp(path, "./", 2) != 0 && strncmp(path, "../", 3) != 0)
     bases[nb++] = dir_of(phprt_file, dir, sizeof dir);
   for (int i = 0; i < nb; i++) {
     PStr *p = norm_path(path, bases[i]);
-    FILE *f = fopen(p->s, "rb");
+    FILE *f = fopen(phprt_fs(p->s), "rb");
     if (!f) continue;
     Buf b = {0};
     char chunk[65536];
