@@ -867,6 +867,7 @@ void Fn::compile() {
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
+  if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_merge) merge_check_traps();
 }
 
@@ -893,6 +894,7 @@ void Fn::merge_check_traps() {
   std::unordered_map<std::string, std::string> copy_of;  // register => the value it holds, when a mov copied it
   std::unordered_map<std::string, std::string> test_of;  // predicate => its setp's test of values
   std::unordered_set<std::string> run_tests;             // the tests in the run's condition
+  std::unordered_set<std::string> uniform;               // the predicates of vote.sync (the same in the whole warp)
   auto value = [&](const std::string &t) {
     if (t.empty() || t[0] != '%') return t;
     auto c = copy_of.find(t);
@@ -937,6 +939,12 @@ void Fn::merge_check_traps() {
       const size_t sp_ = l.find(' ', i);
       if (sp_ != std::string::npos && l.compare(sp_, std::string::npos, " trap;") == 0) {
         const std::string p = l.substr(i + 1, sp_ - i - 1);
+        if (uniform.count(p)) {
+          // a warp's trap (an assume check, Fn::call_site): or-ed with a thread's test it would not be uniform
+          flush();
+          out.push_back(l);
+          continue;
+        }
         auto t = test_of.find(p);
         if (t != test_of.end() && !run_tests.insert(t->second).second) continue;  // the run already tests it
         if (cond.empty()) {
@@ -960,8 +968,31 @@ void Fn::merge_check_traps() {
     if (o != std::string::npos) {
       const size_t e = l.find_first_of(". \t;", o);
       const std::string op = l.substr(o, e == std::string::npos ? std::string::npos : e - o);
+      if (op == "vote" && l[i] != '@') {
+        const std::vector<std::string> ops = operands(l, o);
+        if (!ops.empty() && !ops[0].empty()) uniform.insert(ops[0]);
+      }
       keeps = pure.count(op) > 0 && l.find_first_of("{}", o) == std::string::npos && op.back() != ':';
-      if (keeps) {
+      // a vector load (ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [a]) writes the registers of its braces and no memory: it
+      // stays in the run (llama.cpp's flash_attn_ext_vec reads each V row with one; a trap before each split the loads)
+      const bool vec_load = (op == "ld" || op == "ldu") && l.find('{', o) != std::string::npos;
+      if (vec_load) {
+        keeps = true;
+        const size_t a = l.find('{', o), b = l.find('}', a);
+        if (b == std::string::npos) {
+          keeps = false;
+        } else {
+          const std::string grp = l.substr(a + 1, b - a - 1);
+          for (size_t k = grp.find('%'); k != std::string::npos; k = grp.find('%', k + 1)) {
+            size_t e = k + 1;
+            while (e < grp.size() && (isalnum(static_cast<unsigned char>(grp[e])) || grp[e] == '_')) e++;
+            const std::string d = grp.substr(k, e - k);
+            version[d]++;
+            copy_of.erase(d);
+            test_of.erase(d);
+          }
+        }
+      } else if (keeps) {
         // the values: the first operand is the register written (a pure opcode writes one), the rest are read
         const std::vector<std::string> ops = operands(l, o);
         const bool guarded = l[i] == '@';
@@ -977,6 +1008,7 @@ void Fn::merge_check_traps() {
           version[d]++;
           copy_of.erase(d);
           test_of.erase(d);
+          uniform.erase(d);
           if (!v.empty()) copy_of[d] = v;
           if (!test.empty()) test_of[d] = test;
         }
@@ -2051,6 +2083,41 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit("setp.ne.s32 " + pr + ", " + reg_of(pv.text, pv.ty) + ", 0;");
     emit("bar.red.or.pred " + q + ", 0, " + pr + ";");
     emit("selp.s32 " + dest + ", 1, 0, " + q + ";");
+    return;
+  }
+  if (cname == "__nfcxx_assume") {
+    // __builtin_assume(x) (tools/cuda-rewrite: __nfcxx_assume((bool)(x))). Without device checks there is no code. With
+    // them, x is a check of its own (a false x traps here), marked for Fn::prove_checks: the checks it dominates may use
+    // x as a fact, so the assumption is tested once instead of taken on trust.
+    if (n != 4) throw Refused("__nfcxx_assume takes one argument");
+    if (!dest.empty()) throw Refused("__nfcxx_assume has no value");
+    if (!g_device_checks) return;
+    Operand v = operand(at(x, 3));
+    if (v.ty.kind != "int") throw Refused("__nfcxx_assume: argument of type " + v.ty.kind);
+    std::string q = fresh("p");
+    if (v.ty.is_bool) {
+      if (v.text == "0" || v.text == "1") {
+        if (v.text == "0") emit("trap;");
+        return;
+      }
+      emit("not.pred " + q + ", " + reg_of(v.text, v.ty) + ";");
+    } else {
+      emit("setp.eq." + std::string(type_size(v.ty) == 8 ? "s64 " : "s32 ") + q + ", " + reg_of(v.text, v.ty) + ", 0;");
+    }
+    emit("// nfcxx-assume " + q);
+    if (g_sm_num >= 70) {
+      // the warp traps when any of its active threads fails (vote.sync.any): the branch around the trap is the same in
+      // every thread, so ptxas still knows the warp is converged after it. A thread's own trap (@q trap) would make it
+      // guard each later shuffle with a divergence test and a WARPSYNC copy: llama.cpp's flash_attn_ext_vec tests
+      // tid < nthreads before its main loop, and that loop ran so. A failing thread still traps (its own q is in the
+      // vote); the others trap with it, as the grid stops at any trap anyway. merge_check_traps keeps it apart.
+      const std::string m = fresh("r"), w = fresh("p");
+      emit("activemask.b32 " + m + ";");
+      emit("vote.sync.any.pred " + w + ", " + q + ", " + m + ";");
+      emit("@" + w + " trap;");
+    } else {
+      emit("@" + q + " trap;");
+    }
     return;
   }
   if (cname == "__nfcxx_syncwarp") {
