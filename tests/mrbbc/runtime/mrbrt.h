@@ -307,11 +307,13 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 
 /* mrbgem layers (tools/mrbbc/mrb_gems.hpp): a send site of a name a gem the build leaves out defines (NoMethodError for a
- * receiver that finds it only there; tokens lists those receivers, " C D. "), the program's symbols such names for
- * dynamic sends and respond_to?, and the classes of those gems (their constants NameError). */
+ * receiver that finds it only there; tokens lists those receivers, " C D. "); and, once at the start of the program, the
+ * lowering's static tables, each sorted by strcmp: the classes of those gems (their constants NameError), and the program's
+ * symbols that name their methods with the tokens of each (for dynamic sends and respond_to?). The runtime keeps the
+ * tables' pointers. */
 void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens);
-void mrbbc_gem_layer(const char *name, const char *tokens);
-void mrbbc_gem_hide_const(const char *name);
+void mrbbc_gem_tables(const char *const *hidden, long nhidden, const char *const *names, const char *const *tokens,
+                      long nlayers);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));

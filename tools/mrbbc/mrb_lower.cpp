@@ -1464,6 +1464,21 @@ std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
   return "@\"mrbbc_defn" + n + "\" @\"mrbbc_defi" + n + "\" (const long " + std::to_string(rows.size()) + ")";
 }
 
+// A static table of names (the mrbgem layers' tables, mrbbc_gem_tables): a constant array of the addresses of their
+// strings, as def_table's. Its operand; empty for no names.
+std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vector<std::string> &names) {
+  if (names.empty()) return "";
+  const std::string item = prefix + std::to_string(sh.serial++);
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  std::ostringstream t;
+  t << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
+    << " (static) (init";
+  for (std::size_t i = 0; i < names.size(); ++i) t << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
+  t << "))\n";
+  sh.data << t.str();
+  return "@\"" + item + "\"";
+}
+
 // A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
 // MRBBC_IVAR_IC_BYTES (48) bytes, its operand returned.
 // A new inline-cache cell for a send site (mrbbc_find_ic): a zeroed static global of MRBBC_SEND_IC_BYTES (48) bytes.
@@ -6431,15 +6446,34 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
-    // dynamic send or respond_to? of a program symbol may name (mrbbc_gem_layer)
+    // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
+    // by name, handed to the runtime in one call (mrbbc_gem_tables)
     if (sh.gems) {
-      for (const std::string &cls : sh.gems->hidden_classes())
-        c.line("(eval (call void &\"mrbbc_gem_hide_const\" @\"" + symbol_data(sh, cls) + "\"))");
+      std::vector<std::string> hidden(sh.gems->hidden_classes().begin(), sh.gems->hidden_classes().end());
+      std::vector<std::pair<std::string, std::string>> layers;
       for (const std::string &name : sh.program_syms) {
         const std::string &tokens = sh.gems->tokens(name);
-        if (!tokens.empty())
-          c.line("(eval (call void &\"mrbbc_gem_layer\" @\"" + symbol_data(sh, name) + "\" @\"" +
-                 symbol_data(sh, " " + tokens + " ") + "\"))");
+        if (!tokens.empty()) layers.emplace_back(name, " " + tokens + " ");
+      }
+      std::sort(hidden.begin(), hidden.end());
+      hidden.erase(std::unique(hidden.begin(), hidden.end()), hidden.end());
+      std::sort(layers.begin(), layers.end());
+      layers.erase(std::unique(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first == b.first; }),
+                   layers.end());
+      if (!hidden.empty() || !layers.empty()) {
+        std::vector<std::string> names, tokens;
+        for (const auto &l : layers) {
+          names.push_back(l.first);
+          tokens.push_back(l.second);
+        }
+        // an empty table's operand is the other table's address: the runtime reads none of a table of 0 names, and
+        // not every backend takes a null pointer operand (pathb-c-emit.rb)
+        std::string h = gem_name_table(sh, "mrbbc_gemh", hidden), n = gem_name_table(sh, "mrbbc_gemn", names),
+                    t = gem_name_table(sh, "mrbbc_gemt", tokens);
+        if (hidden.empty()) h = n;
+        if (layers.empty()) n = t = h;
+        c.line("(eval (call void &\"mrbbc_gem_tables\" " + h + " (const long " + std::to_string(hidden.size()) + ") " + n +
+               " " + t + " (const long " + std::to_string(layers.size()) + ")))");
       }
     }
   }
