@@ -15,7 +15,7 @@ Transfer modes:
 
 Usage:
   python run_model.py MODEL.onnx --cut block --group 1 [--mode chain] [--precision FP16] [--repeat 20] [--profile]
-                      [--streams N [--async]]
+                      [--streams N [--async]] [--batch N [--unroll]]
 """
 import argparse
 import os
@@ -243,6 +243,51 @@ def run(segs, feeds, outputs, mode, dtype, times=None):
     return [np.array(env[k].data if isinstance(env[k], ov.Tensor) else env[k], np.float32) for k in outputs]
 
 
+def set_batch(model, n):
+    """The model with batch n: dim 0 of every graph input and output set to n, and the stored shapes of intermediates
+    dropped (they are inferred again). For graphs whose batch is fixed only at the boundary, such as ResNet50 with
+    Flatten; a Reshape with a constant batch of 1 inside the graph would still need its shape changed."""
+    for v in list(model.graph.input) + list(model.graph.output):
+        v.type.tensor_type.shape.dim[0].dim_value = n
+    del model.graph.value_info[:]
+    for node in model.graph.node:
+        if node.op_type == "Reshape":
+            raise SystemExit("--batch: the graph has a Reshape (node %s); its target shape is not rewritten" % node.name)
+    return model
+
+
+def unroll_batch(model, n):
+    """The model with batch n as n independent batch-1 copies of the graph in one model: Split on axis 0, every node
+    copied per image with renamed tensors, the weights shared, and the copies' outputs joined with Concat. One device
+    call still runs the whole batch, but the compiler sees no batch dimension inside the graph (see README: the NPU
+    compiler's own batch handling gives wrong results for images 1..n-1 at batch 2 to 8)."""
+    import onnx
+    from onnx import helper
+    g = model.graph
+    inits = {i.name for i in g.initializer}
+    inp, out = g.input[0], g.output[0]
+    nodes = [helper.make_node("Split", [inp.name, "unroll_split_sizes"], ["%s__img%d" % (inp.name, k) for k in range(n)],
+                              axis=0)]
+    sizes = onnx.numpy_helper.from_array(np.ones(n, np.int64), "unroll_split_sizes")
+    for k in range(n):
+        ren = lambda t: t if (not t or t in inits) else "%s__img%d" % (t, k)  # noqa: E731
+        for node in g.node:
+            c = onnx.NodeProto()
+            c.CopyFrom(node)
+            c.name = "%s__img%d" % (node.name, k)
+            c.input[:] = [ren(t) for t in node.input]
+            c.output[:] = [ren(t) for t in node.output]
+            nodes.append(c)
+    nodes.append(helper.make_node("Concat", ["%s__img%d" % (out.name, k) for k in range(n)], [out.name], axis=0))
+    del g.node[:]
+    g.node.extend(nodes)
+    g.initializer.append(sizes)
+    for v in (inp, out):
+        v.type.tensor_type.shape.dim[0].dim_value = n
+    del g.value_info[:]
+    return model
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
@@ -256,10 +301,15 @@ def main():
     ap.add_argument("--streams", type=int, default=0, help="also measure throughput with N images in flight")
     ap.add_argument("--async", dest="use_async", action="store_true",
                     help="drive the --streams lanes with completion callbacks instead of one thread per lane")
+    ap.add_argument("--batch", type=int, default=1, help="images per inference (rewrites the model's batch dimension)")
+    ap.add_argument("--unroll", action="store_true",
+                    help="with --batch: n batch-1 copies of the graph in one model instead of a batch dimension")
     args = ap.parse_args()
 
     import onnxruntime as ort
     model = onnx.load(args.model)
+    if args.batch > 1:
+        model = unroll_batch(model, args.batch) if args.unroll else set_batch(model, args.batch)
     t = time.time()
     segs = build(model, args.cut, args.group, args.precision)
     t_build = time.time() - t
@@ -268,8 +318,12 @@ def main():
     shape = [d.dim_value or 1 for d in inp.type.tensor_type.shape.dim]
     x = np.random.default_rng(args.seed).standard_normal(shape, dtype=np.float32)
     out_name = model.graph.output[0].name
-    ref = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"]).run([out_name], {inp.name: x})[0]
+    src = args.model if args.batch == 1 else model.SerializeToString()
+    ref = ort.InferenceSession(src, providers=["CPUExecutionProvider"]).run([out_name], {inp.name: x})[0]
     got = run(segs, {inp.name: x}, [out_name], args.mode, dtype)[0].reshape(ref.shape)
+    # Top-1 per image of the batch.
+    top_got, top_ref = got.reshape(args.batch, -1).argmax(1), ref.reshape(args.batch, -1).argmax(1)
+    top_ok = bool((top_got == top_ref).all())
     ts, per = [], {}
     for _ in range(args.repeat):
         t = time.perf_counter()
@@ -277,12 +331,13 @@ def main():
         ts.append(time.perf_counter() - t)
     calls = sum(1 for s in segs if s.req is not None)
     diff = float(np.abs(got - ref).max())
-    print("cut=%s%s mode=%s io=%s | device calls %d | build %.1fs | median %.2f ms, min %.2f ms | max diff %.4g "
-          "(ref max %.3g) | top-1 %d vs %d %s" % (
-              args.cut, " group=%d" % args.group if args.cut == "block" else "", args.mode, args.precision, calls,
-              t_build, 1e3 * float(np.median(ts)), 1e3 * min(ts), diff, float(np.abs(ref).max()),
-              int(got.argmax()), int(ref.argmax()), "PASS" if got.argmax() == ref.argmax() else "FAIL"), flush=True)
-    ok = got.argmax() == ref.argmax()
+    print("cut=%s%s mode=%s io=%s batch=%d | device calls %d | build %.1fs | median %.2f ms, min %.2f ms "
+          "(%.2f ms per image) | max diff %.4g (ref max %.3g) | top-1 %s vs %s %s" % (
+              args.cut, " group=%d" % args.group if args.cut == "block" else "", args.mode, args.precision, args.batch,
+              calls, t_build, 1e3 * float(np.median(ts)), 1e3 * min(ts), 1e3 * float(np.median(ts)) / args.batch, diff,
+              float(np.abs(ref).max()), ",".join(map(str, top_got[:8])), ",".join(map(str, top_ref[:8])),
+              "PASS" if top_ok else "FAIL"), flush=True)
+    ok = top_ok
     if args.streams:
         if args.use_async:
             ips, outs = throughput_async(segs, args.streams, args.repeat, {inp.name: x}, [out_name], dtype)
@@ -290,6 +345,7 @@ def main():
             ips, outs = throughput(segs, args.streams, args.repeat, {inp.name: x}, [out_name], args.mode, dtype)
         lanes_ok = all(np.array_equal(o.reshape(got.shape), got) for o in outs)
         ok = ok and lanes_ok
+        ips *= args.batch  # the lanes count inferences; each is a batch
         print("streams=%d%s | %.1f images/s (%.2f ms per image) | lane outputs equal the single run: %s" % (
             args.streams, " async" if args.use_async else "", ips, 1e3 / ips, lanes_ok), flush=True)
     if args.profile:

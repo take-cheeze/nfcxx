@@ -203,15 +203,27 @@ an operand into VTCM once, before the loops, and its vector loads read the copy 
 - **When.** The copy is `nfc_dma_start` (the user DMA engine with `--dma=udma`, the shim otherwise) before the loops. The loop's
   first `nfc_dma_wait` waits for it, or a wait right after it when the kernel has no double-buffered copy.
 - **Alignment.** The copy starts at the range's first element rounded down to 32, so a load aligned in the buffer stays aligned.
+- **In chunks** (`chunk_plan`). In a reduction whose staged operands' rows move by a fixed step along a reduced axis (`B[k, :]`
+  along `k`), the operands are staged in chunks of `kc` rows, about `--vtcm-chunk=BYTES` (default 256 KB) of them, `kc * d` a
+  multiple of 32 elements so each chunk's copy starts aligned. A chunk loop around the kernel's loops waits for chunk `c`, starts
+  the copy of `c + 1` into the other half, and runs the loops over `k` in `[nfc_k0, nfc_k1)`; each accumulator starts from the
+  sums of the chunks before it, read back from the output (`nfc_k0 ? nfc_vld(out) : 0`). The scalar tail computes its whole sum in
+  the first chunk. Such a kernel has no double-buffered row copies: their wait at every row would wait for the next chunk too (a
+  wait is for every copy started), and with `B` in VTCM they gained nothing. Two chunks have to fit in the VTCM given; else the
+  kernel runs as one chunk on the buffers where they are. An operand larger than the VTCM is staged so; one that is one chunk
+  anyway is staged whole as above. The kernel name says `[vtcm chunks kc]`.
 
 Tests: `script_runs` renders every batch with `--overlap=dma --vtcm=0` and `--dma=udma --vtcm=0 --tile=2` (any size, so the small
-batches stage too) with `NFC_VTCM_TEST`, which binds a static array as the VTCM on the host and under qemu. Once, with the copies
+batches stage too), and in chunks with `--overlap=dma --vtcm=0 --vtcm-chunk=0` (as few rows as stay aligned, so a last chunk is
+short), `--dma=udma --vtcm=0 --vtcm-chunk=4096 --tile=2` and `--auto --vtcm=0 --vtcm-chunk=0 --tile=3` (at least 6 chunked kernels; linking them needed one more `flatlink.rb` form, a
+predicated store to an absolute address, `if (p0.new) memw(##sym) = Rt`: `v[3:0]` in bits 6:3, `v[5:4]` in bits 17:16), with `NFC_VTCM_TEST`, which binds a static array as the VTCM on the host and under qemu. Once, with the copies
 removed, the results must differ. Binding it needed one more form in `tests/hexagon/flatlink.rb` and its oracle: `R_HEX_6_X` on a
 predicated store of an extended immediate (`if (p0) memw(Rs+#u6) = ##sym`, `v[4:0]` in bits 4:0 and `v[5]` in bit 13, checked
 against llvm-mc encodings of all 12 forms).
 
-On a V68 cDSP the `[16,1024] @ [1024,256]` int32 matmul runs in 628 µs with `--dma=udma --vtcm`, against about 1,950 µs plain and
-1,440 µs with `--dma=udma` (`docs/notes/uop-hexagon-measure.md`, "On a device").
+On a V68 cDSP the `[16,1024] @ [1024,256]` int32 matmul runs in 628 µs with `--dma=udma --vtcm` and `B` whole, 612 µs in chunks,
+against about 1,950 µs plain and 1,440 µs with `--dma=udma`; a `[16,4096] @ [4096,256]` one, whose 4 MB `B` does not fit the
+2 MB of VTCM given, in 2,290 µs in chunks against 25,800 to 30,200 µs plain (`docs/notes/uop-hexagon-measure.md`, "On a device").
 
 ### Per kernel (`--auto`)
 

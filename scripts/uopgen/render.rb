@@ -144,7 +144,7 @@ module UopGen
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
     def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil,
-                   auto: false)
+                   auto: false, vtcm_chunk: STAGE_CHUNK)
       @g = graph
       # --auto: per kernel, the copies (--overlap=dma) for a reduction, l2fetch (--prefetch) for the rest; operands staged as --vtcm
       @auto = auto && target == "hexagon"
@@ -152,6 +152,7 @@ module UopGen
       @prefetch = (prefetch || @auto) && target == "hexagon"
       @vtcm_min = target == "hexagon" ? vtcm : nil   # --vtcm[=MIN]: stage invariant vector operands of at least MIN bytes in VTCM
       @dma = (dma || udma || @vtcm_min) && target == "hexagon"
+      @vtcm_chunk = vtcm_chunk   # --vtcm-chunk: the bytes of rows per chunk of a reduction's staged operands
       @udma = udma   # --dma=udma: nfc_dma_start / nfc_dma_wait on the user DMA engine (HVX.udma), not the copy shim
       @remap = nil
       @aligned = nil
@@ -159,6 +160,7 @@ module UopGen
       @dma_bufs = []
       @l2fetch_used = false
       @stage = nil
+      @chunk = nil
       @vtcm_need = 0     # the most VTCM bytes one kernel stages
       @stage_max = 0     # the most copies one kernel stages (user DMA ring slots)
       @loads = nil
@@ -346,7 +348,9 @@ module UopGen
         at = "(#{at}) - (#{d[:lo0]} + #{d[:outer]} * #{d[:d]})"
         buf = d[:cur]
       elsif step == 1 && (sg = @stage && @stage[buf])   # --vtcm: the kernel's copy in VTCM (vector loads only; a splat reads the buffer)
-        at = "(#{at}) - #{sg[:lo]}" if sg[:lo].positive?
+        if sg[:kc] then at = "(#{at}) - #{sg[:kb]}"   # this chunk's copy, or the buffer itself (nfc_kb 0) without VTCM
+        elsif sg[:lo].positive? then at = "(#{at}) - #{sg[:lo]}"
+        end
         buf = sg[:cur]
       end
       @aligned_used ||= ld == "nfc_vlda"
@@ -471,10 +475,16 @@ module UopGen
       start = n.op == "REDUCE_SUM" ? "0" : "INT32_MIN"
       f = n.op == "REDUCE_SUM" ? "nfc_vadd" : "nfc_vmax"
       acc = exprs.size == 1 ? ["vacc"] : (0...exprs.size).map { |t| "vacc#{t}" }
-      lines = acc.map { |a| [depth, "nfc_vi32 #{a} = nfc_vsplat(#{start});"] }
+      # --vtcm chunks: the reduction over chunk [nfc_k0, nfc_k1) of its chunked axis, from the sums of the chunks before it
+      ck = @chunk && loops.any? { |ax| "r#{ax}" == @chunk[:ax] }
+      lines = acc.zip(vidxs).map do |a, v|
+        init = ck ? "nfc_k0 ? nfc_vld(&#{out}[#{UopGen.flat(v, n.shape)}]) : nfc_vsplat(#{start})" : "nfc_vsplat(#{start})"
+        [depth, "nfc_vi32 #{a} = #{init};"]
+      end
       d2 = depth
       loops.each do |ax|
-        lines << [d2, "for (#{@ix} r#{ax} = 0; r#{ax} < #{ds[ax]}; r#{ax}++) {"]
+        lo, hi = ck && "r#{ax}" == @chunk[:ax] ? %w[nfc_k0 nfc_k1] : [0, ds[ax]]
+        lines << [d2, "for (#{@ix} r#{ax} = #{lo}; r#{ax} < #{hi}; r#{ax}++) {"]
         d2 += 1
       end
       lines.concat(g.stmts.map { |s| [d2, s] })
@@ -517,7 +527,7 @@ module UopGen
       emit(depth, "for (; j + #{K_LANES} <= #{n.shape[l]}; j += #{K_LANES}) {")
       lines.each { |d, s| emit(d, s) }
       emit(depth, "}")
-      emit(depth, "for (; j < #{n.shape[l]}; j++) {")
+      emit(depth, "for (; j < #{n.shape[l]}#{TAIL_ONCE if @chunk}; j++) {")
       point(n, out, vidx, depth + 1)
       emit(depth, "}")
     end
@@ -720,24 +730,70 @@ module UopGen
     STAGE_MAX = (1 << 24) - 1
     STAGE_MIN = 262_144   # --vtcm's default minimum
 
-    def stage_plan(outer, last, ranges, dma)
+    def stage_plan(outer, last, ranges, dma, rvars = [])
       return {} if @loads.empty? || last < 1
       r = ranges.reject { |k, _| k == outer }
       at0 = footprint(@loads, r, { outer => 0 })
       atl = footprint(@loads, r, { outer => last })
       plans = {}
-      off = 0
       at0.each do |buf, (lo, hi, _numel, bytes)|
         next if dma.key?(buf) || atl[buf][0] != lo || atl[buf][1] != hi
         mine = @loads.select { |b, *| b == buf }
         next if mine.any? { |_, at, g, lanes| lanes != K_LANES || (g.stmts + [at]).any? { |e| e.match?(%r{[/%?]}) } }
         lo -= lo % K_LANES
         n = (hi - lo + 1) * bytes
-        next if n < @vtcm_min || n > STAGE_MAX
-        plans[buf] = { lo: lo, bytes: n, off: off, cur: "nfc_stg#{plans.size}" }
-        off += (n + 127) / 128 * 128
+        next if n < @vtcm_min
+        plans[buf] = { lo: lo, bytes: n, esize: bytes, cur: "nfc_stg#{plans.size}" }
+      end
+      plans.reject! { |_, sg| sg[:bytes] > STAGE_MAX } unless chunk_plan(plans, r, outer, rvars)
+      off = 0
+      plans.each_value do |sg|
+        sg[:off] = off
+        off += sg[:kc] ? 2 * sg[:half] : (sg[:bytes] + 127) / 128 * 128
       end
       plans
+    end
+
+    # A reduction's staged operands in chunks along a reduced axis (the rows of B along k), two chunks in VTCM at a time: chunk c + 1
+    # is copied while the loops compute on chunk c, and an operand larger than the VTCM is staged all the same. Every staged buffer has
+    # to read rows that move by a fixed step d along the same reduction variable (the footprint at rv = 0, 1 and its last value). A
+    # chunk is about STAGE_CHUNK bytes of rows: kc rows, kc * d a multiple of 32 elements, so each chunk's copy starts aligned where the
+    # whole one did. Fills in kc, d, f (the elements of one row's span), rv, rlen, half (bytes per chunk buffer) and kb; nil, with
+    # nothing filled in, when there would be one chunk or a buffer's rows do not move so.
+    STAGE_CHUNK = 262_144   # --vtcm-chunk's default
+    TAIL_ONCE = " && nfc_k0 == 0"   # a scalar tail computes its whole reduction from the buffers: in the first chunk only
+
+    def chunk_plan(plans, r, outer, rvars)
+      return nil if plans.empty?
+      rvars.each do |rv|
+        rlast = r[rv][1]
+        next if rlast < 1
+        rr = r.reject { |k, _| k == rv }
+        f0 = footprint(@loads, rr, { outer => 0, rv => 0 })
+        f1 = footprint(@loads, rr, { outer => 0, rv => 1 })
+        fl = footprint(@loads, rr, { outer => 0, rv => rlast })
+        rows = plans.to_h do |buf, sg|
+          lo0, hi0 = f0[buf]
+          lo1, hi1 = f1[buf]
+          d = lo1 - lo0
+          ok = d.positive? && hi1 - lo1 == hi0 - lo0 && fl[buf][0] == lo0 + rlast * d && lo0 - sg[:lo] < K_LANES
+          [buf, ok && { d: d, f: hi0 - sg[:lo] + 1 }]
+        end
+        next unless rows.values.all?
+        row_bytes = plans.sum { |buf, sg| rows[buf][:d] * sg[:esize] }
+        q = rows.values.map { |x| K_LANES / K_LANES.gcd(x[:d]) }.reduce(1) { |x, y| x.lcm(y) }
+        kc = [@vtcm_chunk / row_bytes, 1].max
+        kc = (kc + q - 1) / q * q
+        return nil if kc > rlast   # one chunk: staged whole
+        spans = plans.to_h { |buf, sg| [buf, ((kc - 1) * rows[buf][:d] + rows[buf][:f]) * sg[:esize]] }
+        return nil if spans.values.max > STAGE_MAX
+        plans.each do |buf, sg|
+          sg.merge!(kc: kc, d: rows[buf][:d], f: rows[buf][:f], rv: rv, rlen: rlast + 1, half: (spans[buf] + 127) / 128 * 128,
+                    kb: sg[:cur].sub("stg", "kb"))
+        end
+        return plans
+      end
+      nil
     end
 
     # ---- int8 matmuls in vrmpy ----
@@ -909,8 +965,17 @@ module UopGen
         outer, step, last = if looped.any? then [idx[looped[0]], 1, shape[looped[0]] - 1]
                             elsif tiled then [idx[m], @tile, (shape[m] - @tile) / @tile * @tile]
                             end
+        dma_bufs_before = @dma_bufs.size
         dma = dma_plan(outer, last, ranges) if kdma && looped.any?
-        stage = @vtcm_min && outer ? stage_plan(outer, last, ranges, dma) : {}
+        rvars = REDUCE.include?(n.op) ? n.arg.map { |a| "r#{a}" }.select { |v| ranges.key?(v) } : []
+        stage = @vtcm_min && outer ? stage_plan(outer, last, ranges, dma, rvars) : {}
+        if stage.values.any? { |sg| sg[:kc] } && dma.any?
+          # chunked: no double-buffered row copies, whose wait at every row would wait for the next chunk's copy too (a wait is for
+          # every copy started); the kernel reads its other operands where they are
+          dma = {}
+          @dma_bufs.pop(@dma_bufs.size - dma_bufs_before)
+          stage = stage_plan(outer, last, ranges, dma, rvars)
+        end
         @aligned, @aligned_vars = aligned_loads(ranges.keys, dma), ranges.keys if kdma || stage.any?
         pre, inner = kpre ? prefetch_lines(n, outer, step, last, ranges, dma.merge(stage)) : [[], []]
         @l2fetch_used ||= pre.any? || inner.any?
@@ -927,22 +992,46 @@ module UopGen
         end + inner
         @remap = dma
       end
+      chunk = stage.values.find { |sg| sg[:kc] }
       unless stage.empty?
-        kname += " [vtcm]"
-        need = stage.values.sum { |sg| (sg[:bytes] + 127) / 128 * 128 }
+        kname += chunk ? " [vtcm chunks #{chunk[:kc]}]" : " [vtcm]"
+        need = stage.values.sum { |sg| sg[:kc] ? 2 * sg[:half] : (sg[:bytes] + 127) / 128 * 128 }
         @vtcm_need = [@vtcm_need, need].max
         @stage_max = [@stage_max, stage.size].max
-        decls = stage.map { |b, sg| "const int32_t* #{sg[:cur]} = &#{b}[#{sg[:lo]}];" }
-        starts = stage.map do |b, sg|
-          "#{sg[:cur]} = (const int32_t*)(nfc_vtcm + #{sg[:off]}); nfc_dma_start(nfc_vtcm + #{sg[:off]}, &#{b}[#{sg[:lo]}], #{sg[:bytes]});"
+        if chunk
+          # the chunk loop: wait for chunk c (started before the loop, or by chunk c - 1), start chunk c + 1, compute on chunk c
+          kc, rl = chunk[:kc], chunk[:rlen]
+          span = ->(sg, rows) { "((#{rows}) - 1) * #{sg[:d] * sg[:esize]} + #{sg[:f] * sg[:esize]}" }
+          decls = ["const int nfc_chk = nfc_vtcm_bytes >= #{need};", "const #{@ix} nfc_kc = nfc_chk ? #{kc} : #{rl};"] +
+                  stage.flat_map { |b, sg| ["const int32_t* #{sg[:cur]} = #{b};", "#{@ix} #{sg[:kb]} = 0;"] }
+          first = stage.map { |b, sg| "  nfc_dma_start(nfc_vtcm + #{sg[:off]}, &#{b}[#{sg[:lo]}], #{span[sg, kc]});" }
+          pre = decls + ["if (nfc_chk) {", *first, "}"] + pre
+          lines = ["const #{@ix} nfc_k1 = nfc_k0 + nfc_kc < #{rl} ? nfc_k0 + nfc_kc : #{rl};", "if (nfc_chk) {", "  nfc_dma_wait();"]
+          stage.each do |b, sg|
+            at = ->(k) { "nfc_vtcm + #{sg[:off]} + #{k} * #{sg[:half]}" }
+            lines << "  #{sg[:cur]} = (const int32_t*)(#{at["((nfc_k0 / nfc_kc) & 1)"]}); #{sg[:kb]} = #{sg[:lo]} + nfc_k0 * #{sg[:d]};"
+            lines << "  if (nfc_k1 < #{rl}) nfc_dma_start(#{at["(((nfc_k0 / nfc_kc) + 1) & 1)"]}, &#{b}[#{sg[:lo]} + nfc_k1 * #{sg[:d]}], " \
+                     "#{span[sg, "nfc_k1 + nfc_kc < #{rl} ? nfc_kc : #{rl} - nfc_k1"]});"
+          end
+          @chunk = { ax: chunk[:rv], rlen: rl, lines: lines + ["}"] }
+        else
+          decls = stage.map { |b, sg| "const int32_t* #{sg[:cur]} = &#{b}[#{sg[:lo]}];" }
+          starts = stage.map do |b, sg|
+            "#{sg[:cur]} = (const int32_t*)(nfc_vtcm + #{sg[:off]}); nfc_dma_start(nfc_vtcm + #{sg[:off]}, &#{b}[#{sg[:lo]}], #{sg[:bytes]});"
+          end
+          wait = dma.empty? ? ["  nfc_dma_wait();"] : []   # else the loop's first wait, which waits for every copy started
+          pre = decls + ["if (nfc_vtcm_bytes >= #{need}) {", *starts.map { |x| "  #{x}" }, *wait, "}"] + pre
         end
-        wait = dma.empty? ? ["  nfc_dma_wait();"] : []   # else the loop's first wait, which waits for every copy started
-        pre = decls + ["if (nfc_vtcm_bytes >= #{need}) {", *starts.map { |x| "  #{x}" }, *wait, "}"] + pre
         @stage = stage
       end
       @kernel_names << kname
       @body << "  { /* #{kname} */\n"
       pre.each { |s| emit(depth, s) }
+      if @chunk
+        emit(depth, "for (#{@ix} nfc_k0 = 0; nfc_k0 < #{@chunk[:rlen]}; nfc_k0 += nfc_kc) {")
+        depth += 1
+        @chunk[:lines].each { |s| emit(depth, s) }
+      end
       looped.each_with_index do |k, i|
         emit(depth, "for (#{@ix} #{idx[k]} = 0; #{idx[k]} < #{shape[k]}; #{idx[k]}++) {")
         depth += 1
@@ -960,7 +1049,7 @@ module UopGen
         emit(depth + 1, "for (; j + #{K_LANES} <= #{shape[l]}; j += #{K_LANES}) {")
         body.each { |d, s| emit(d, s) }
         emit(depth + 1, "}")
-        emit(depth + 1, "for (; j < #{shape[l]}; j++) {")
+        emit(depth + 1, "for (; j < #{shape[l]}#{TAIL_ONCE if @chunk}; j++) {")
         @tile.times { |t| point(n, out, tile_row(vidx, m, t), depth + 2) }
         emit(depth + 1, "}")
         emit(depth, "}")
@@ -977,9 +1066,14 @@ module UopGen
         depth -= 1
         emit(depth, "}")
       end
+      if @chunk
+        depth -= 1
+        emit(depth, "}")
+      end
       @body << "  }\n"
       @kernels += 1
       @remap = nil
+      @chunk = nil
       @stage = nil
       @aligned = nil
     end

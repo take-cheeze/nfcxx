@@ -56,6 +56,11 @@ The checked program is equivalent to it, up to the operations themselves, when:
    token;
 3. each output byte ends holding the same token (the same last writer).
 
+**Partial sums.** `--vtcm-chunk` stages a reduction's `B` in chunks, and each chunk adds to the sum the chunk before stored. A
+store that reads the value its own instance holds now resumes that instance: it counts as one write, and its dependences are
+those of all its parts. Each part gets its own token, and the last part takes the instance's name at the end. So a sum
+restarted, a part read by anything but the next part, or a part that resumes from an older one still fails rules 1 or 2.
+
 Out-of-bounds accesses, reads of memory never written, and a `goto done` taken are errors too.
 
 **What it does not check:** the operations. A `vadd` where a `vsub` belongs gives the same tokens. That is what the bit-exact runs
@@ -92,8 +97,9 @@ matmul (4M multiply-adds) would take minutes, so `--validate` is for development
 
 ## The auditor (`fuzz.rb`)
 
-This follows PolCert's RQ3: random graphs, each rendered with 13 option sets: tiles 2/3/4, `--prefetch`, `--overlap=dma`,
-`--dma=udma`, `--vtcm=0`, `--auto` and their mixes, and `--no-vector`. Each program goes through the validator. With `--exec`,
+This follows PolCert's RQ3: random graphs, each rendered with 15 option sets: tiles 2/3/4, `--prefetch`, `--overlap=dma`,
+`--dma=udma`, `--vtcm=0`, `--auto`, `--vtcm-chunk` (128 and 256 bytes, so that the small graphs are chunked) and their mixes,
+and `--no-vector`. Each program goes through the validator. With `--exec`,
 each is also compiled with the host's `cc` and run against the scalar program on random inputs, bit for bit (differential
 execution, which checks the operations too).
 
@@ -114,6 +120,10 @@ The graphs aim at what polyhedral optimizers get wrong:
 
 No failures: uopgen's current schedules are right on everything the auditor generates. Across the 40 graphs the programs had 45
 tiled kernels, 92 with DMA, 17 staged in VTCM, and 6 int8 matmuls in vrmpy.
+
+**On 2026-12-09**, after `--vtcm-chunk` landed: 40 graphs and 600 programs with the two chunk option sets, all also run with
+`--exec`, no failures. The first run flagged the chunked reductions as written 2 or 3 times, which led to the partial-sum rule
+above; the programs themselves were right (bit-exact).
 
 ## The Lean checker (`lean/NfcxxIR/Poly.lean`)
 

@@ -163,6 +163,7 @@ void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
+void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -294,6 +295,13 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
  * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): a send site of a name a gem the build leaves out defines (NoMethodError for a
+ * receiver that finds it only there; tokens lists those receivers, " C D. "), the program's symbols such names for
+ * dynamic sends and respond_to?, and the classes of those gems (their constants NameError). */
+void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens);
+void mrbbc_gem_layer(const char *name, const char *tokens);
+void mrbbc_gem_hide_const(const char *name);
+
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
 /* raise and fail of a self call (0-2 positional arguments): an uncaught exception of RuntimeError for a String first
@@ -308,7 +316,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second);
  * block of two or more parameters takes one array argument splatted (not strict). Returns the number of optional
  * parameters the call gave, which the body's jumps choose the defaults by. Nothing is checked here: the count is checked by
  * mrbbc_find. */
-long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict, long fast);
+long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape);
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 
 /* Keyword parameters (vm.c's KEY_P, KARG and KEYEND) on the kdict of a method: whether it has the key, its value (the key is
@@ -368,6 +376,8 @@ void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
 void mrbbc_unwind_top(MV *ret, MV *frame);
+int mrbbc_unwind_check(MV *ret, MV *frame);
+int mrbbc_unwind_top_check(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
 /* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure
@@ -404,7 +414,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_HASH_INVERT, MRBBC_M_UNIQ_BANG,
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
-                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT };
+                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
+                    MRBBC_M_ASCII_ONLY_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,

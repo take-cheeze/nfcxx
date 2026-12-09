@@ -24,7 +24,7 @@ module UopGen
     OPTION_SETS = [
       {}, { tile: 2 }, { tile: 3 }, { tile: 4 }, { prefetch: true }, { dma: true }, { dma: true, tile: 2, prefetch: true },
       { udma: true, tile: 3 }, { vtcm: 0 }, { dma: true, vtcm: 0, tile: 2 }, { auto: true }, { auto: true, vtcm: 0, tile: 2 },
-      { vector: false }
+      { vtcm: 0, vtcm_chunk: 128 }, { vtcm: 0, vtcm_chunk: 256, tile: 2, dma: true }, { vector: false }
     ].freeze
 
     # A graph under construction: nodes as graph_json writes them.

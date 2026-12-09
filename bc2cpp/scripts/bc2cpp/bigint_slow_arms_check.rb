@@ -9,10 +9,12 @@
 #
 #   generated code (needs a host mrbc)
 #     - the closed `>>` helper keeps its bigint arm under MRB_USE_BIGINT;
+#     - HEAP_INTEGER_SLOW: `+ - *` whose fallback is the slow helper have no Integer arm of their own, which
+#       BC2CPP_HEAP_INTEGER_SLOW=0 keeps;
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
 #     - the fixture is compiled with the library's -DMRB_USE_BIGINT when libmruby.a has mruby-bigint;
 #     - interpreted and compiled runs print the same for optcarrot's Integer#[] shim and the slow-path operators
-#       over bigint, fixnum, Float and mixed operands.
+#       over bigint, heap Integer, fixnum, Float and mixed operands, `x + 1` and `x - 1` included.
 #
 # Usage: MRBC=path/to/mrbc [BC2CPP_MRUBY_FULL=dir | BC2CPP_FULL_BUILD_DIR=dir] ruby scripts/bc2cpp/bigint_slow_arms_check.rb
 
@@ -49,6 +51,8 @@ SRC = <<~'RUBY'
     def mod(x, y); x % y; end
     def add(x, y); x + y; end
     def sub(x, y); x - y; end
+    def inc(x); x + 1; end
+    def dec(x); x - 1; end
     def xor(x, y); x ^ y; end
     def band(x, y); x & y; end
     def bor(x, y); x | y; end
@@ -67,6 +71,20 @@ rshift = code[/^static mrb_value bc2cpp_slow_rshift\w*\(mrb_state\* M.*?^\}/m].t
 check.call('the closed >> helper keeps its bigint arm under MRB_USE_BIGINT',
            rshift.include?('#ifdef MRB_USE_BIGINT') && rshift.include?('mrb_bint_rshift('))
 check.call('no #error in the generated code', !code.include?('#error'))
+# The Integer arm sits between the Fixnum test and the fallback: `} else if (mrb_integer_p(rD)...) {`.
+heap_arms = ->(text) { text.scan(/^\} else if \(mrb_integer_p\(r\d+\)(?: && mrb_integer_p\(r\d+\))?\) \{\n\s*r\d+ = mrb_num_(add|sub|mul)\(/).flatten }
+slow_calls = code.scan(/= bc2cpp_slow_(add|sub|mul)(?:_f)?\(M, /).flatten
+check.call("HEAP_INTEGER_SLOW: + - * reach their slow helper (#{slow_calls.tally})", (%w[add sub mul] - slow_calls).empty?)
+check.call('HEAP_INTEGER_SLOW: no Integer arm in front of the slow helper', heap_arms.call(code).empty?)
+saved = ENV['BC2CPP_HEAP_INTEGER_SLOW']
+ENV['BC2CPP_HEAP_INTEGER_SLOW'] = '0'
+begin
+  kept = Dir.mktmpdir('bc2cpp-bigint-slow-kept') { |kdir| Bc2cppFixtureRuntime.generate(SRC, kdir, core: true, only_owners: OWNERS).first }
+ensure
+  ENV['BC2CPP_HEAP_INTEGER_SLOW'] = saved
+end
+check.call("BC2CPP_HEAP_INTEGER_SLOW=0 keeps the Integer arms (#{heap_arms.call(kept).tally})",
+           (%w[add sub mul] - heap_arms.call(kept)).empty?)
 
 DRIVER = <<~'RUBY'
   show = lambda do |name, &blk|
@@ -79,7 +97,8 @@ DRIVER = <<~'RUBY'
   end
   o = BsOps.new
   big = 2**70
-  vals = [big, -big, big + 1, 2**62, 5, -3, 1.5]
+  # 2**62 and -2**62 - 1 pass a word-boxed 62-bit Fixnum (heap Integers); 2**61 is a Fixnum whose sum overflows it.
+  vals = [big, -big, big + 1, 2**62, -(2**62) - 1, 2**61, 5, -3, 1.5]
   show.call('bit') { vals.reject { |v| v.is_a?(Float) }.map { |v| [o.bit(v, 0), o.bit(v, 70), o.bit(v, 3)] } }
   vals.each do |x|
     show.call("shr #{x}") { [o.shr(x, 1), o.shr(x, 70), o.shr(x, -2)] }
@@ -92,7 +111,7 @@ DRIVER = <<~'RUBY'
 
       show.call("bits #{x} #{y}") { [o.xor(x, y), o.band(x, y), o.bor(x, y)] }
     end
-    show.call("unary #{x}") { [o.neg(x), o.rnd(x)] }
+    show.call("unary #{x}") { [o.neg(x), o.rnd(x), o.inc(x), o.dec(x)] }
   end
   puts 'end'
 RUBY

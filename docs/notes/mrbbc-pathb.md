@@ -136,6 +136,93 @@ variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` an
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
 
+### mrbgem layers
+
+The runtime implements the builtins of every mrbgem of mruby it covers, but a real mruby build has only the gems of its
+build config. The lowering can take gems out, so a program sees the builtin methods and classes of its own build:
+
+```sh
+build/mrbbc/mrbbc_lower --without-gem=string-ext --without-gem=math program.rite > program.ir   # remove gems
+build/mrbbc/mrbbc_lower --gems=print,sprintf program.rite > program.ir                         # only these gems
+build/mrbbc/mrbbc_lower --gems=enumerator --list-gems                                         # what a build keeps
+```
+
+`--gems=GEM,...` is the build's gem list: those gems and their dependencies (an empty list leaves only the core).
+`--without-gem=GEM` takes a gem out, and with it every gem that depends on it (`--without-gem=fiber` also removes
+mruby-enumerator, mruby-enum-lazy, mruby-enum-chain and mruby-stringio). Both may be given; the `mruby-` prefix is
+optional; an unknown gem is a usage error (exit 2). `--list-gems` prints the gems, a removed one with a leading `-`. With
+neither option, or when nothing is removed, the output is the same as before. For bc2cpp's `--backend=mrbbc`,
+`BC2CPP_MRBBC_GEMS=gem,...` (set, even empty) and `BC2CPP_MRBBC_WITHOUT_GEMS=gem,...` pass them on.
+
+A removed gem's builtins and classes are gone for the program, as in mruby built without it:
+
+- A call of a method that only removed gems define is NoMethodError ("undefined method 'each_char' for String"). This
+  covers a send with a receiver, a self call (`format(...)` without mruby-sprintf, in a method or at the top level), a
+  `send`/`public_send` of a literal or dynamic name, and `respond_to?`, which answers false.
+- A class that only removed gems define is NameError ("uninitialized constant Math").
+- A method that a kept gem or the core also provides along the receiver's ancestors stays (Kernel#puts is both mruby-print's
+  and mruby-io's). A program's own definition always wins: reopening `String` to define `swapcase` works without
+  mruby-string-ext. Without mruby-math, a program's `module Math` is its own module (with the gem, reopening the core
+  module is refused as before); the same holds for the other classes of a removed gem.
+
+The table of which gem defines what is `tools/mrbbc/mrbbc_gem_layers.inc`, generated from the pinned mruby
+(`3rd/mruby`, the fork whose sources `mrbbc_builtin_names.inc` also comes from) by `tools/mrbbc/gen_gem_layers.rb`:
+
+```sh
+ruby tools/mrbbc/gen_gem_layers.rb > tools/mrbbc/mrbbc_gem_layers.inc
+```
+
+It reads each gem's C registrations (`mrb_define_method`, `_class_method`, `_module_function`, `_singleton_method`,
+`_method_raw`, `_method_id`, `mrb_define_alias`, with the class each receiver variable was assigned), its mrblib defs, aliases
+and attr_* (read with Prism), the classes it defines at the top level, and its mrbgem.rake dependencies. The core (`src/`,
+`mrblib/`) is never removed. The builtin classes' ancestors (Integer: Integral, Numeric, Comparable; Array, Hash and Range:
+Enumerable; and so on) are listed in the generator. A registration whose receiver it cannot resolve (a function parameter,
+`mrb->top_self`) is reported on stderr and left out: such a method is never hidden.
+
+How it works (`tools/mrbbc/mrb_gems.hpp`): for each method name, the lowering resolves every builtin class's lookup (its
+instances', and for a class its own singleton chain then Class's or Module's) against the providers that remain. The
+receivers that lose the name become a token list (`" String Array Hash. "`: instances of String, the class Hash itself). Each
+SEND and SSEND of such a name, and each literal `send`, calls `mrbbc_gem_guard(recv, name, tokens)` first. The guard
+returns when the program defines the method for the receiver (its singleton, its class chain, a reopened builtin);
+otherwise it walks the receiver's program classes up to the first builtin class (checking builtin modules they include) and
+raises NoMethodError when that class is a token. The top-level prologue registers the removed gems' classes
+(`mrbbc_gem_hide_const`, checked by `mrbbc_getconst` after the program's own classes) and, for the program's symbols that
+have tokens, those tokens (`mrbbc_gem_layer`, read by `mrbbc_find_dyn` and `respond_to?`). Sites of names no removed gem
+defines get no guard.
+
+Limits: only builtins listed in the table are layered (a runtime builtin of a name no gem registers stays), the per-gem
+membership is the fork's (send is mruby-metaprog's there), and a blockless Enumerator chain that the lowering fuses
+(`xs.map.with_index`) is checked by its first call's name only. Checks: `tests/bc2cpp/mrbbc_gem_layers.rb` (fixture
+`tests/mrbbc/gem_layers`: a build with every gem, one without mruby-string-ext, mruby-sprintf and mruby-math, one with
+mruby-print only, and a program with its own Math in place of mruby-math's, in the three value layouts under GC stress; the dependency closure of `--list-gems`; and, when `3rd/mruby`
+is checked out, that the generated table is current).
+
+#### The runtime's gem parts
+
+The builtins of four gems are files of their own next to `mrbrt.c`: `mrbrt_gem_complex.c` (mruby-complex),
+`mrbrt_gem_time.c` (mruby-time), `mrbrt_gem_random.c` (mruby-random: Random, Kernel#rand and srand, Array#shuffle and
+sample) and `mrbrt_gem_enum_lazy.c` (mruby-enum-lazy). What the parts share (the object types, the value accessors and the
+prototypes of the functions one part calls in another) is `mrbrt_internal.h`. There are two ways to build them:
+
+- By default `mrbrt.c` `#include`s each part where its section was, and the runtime is one object with every function
+  static, as before: every build command that compiles `mrbrt.c` alone still works.
+- With `-DMRBBC_SEPARATE_GEMS=1`, `mrbrt.c` and each part are compiled apart and linked together. A function the parts share
+  is `RT_SHARED` (static in one unit; external with hidden visibility when they are apart) and a shared variable
+  `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, so a build may leave out the part of a gem
+  it removes. A predicate answers no (nothing is a Time class or a Lazy); the others raise NotImplementedError naming the
+  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_hide_const`),
+  and the guard of each send site of its methods raises NoMethodError first. eql?, Process.clock_gettime and
+  File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and work without mruby-time.
+
+The object cache (`bc2cpp/tools/script_world/mrbbc_runtime_cache.rb`) keys an object by its source and the files that
+source `#include`s with quotes, transitively, not by the whole runtime directory. `MrbbcRuntimeCache.runtime_objects(cc,
+flags, removed:)` gives the separate objects without the parts of the removed gems, and `removed_gems(lower, args)` reads
+them from `mrbbc_lower --list-gems`. The script-world builder (`mrbbc_build.rb`) passes `BC2CPP_MRBBC_GEMS` and
+`BC2CPP_MRBBC_WITHOUT_GEMS` on to the lowering and links that way. As a result, an edit to one part recompiles that part's object only,
+and a build without the gem never compiles or links its part. An edit to `mrbrt.c` or a shared header still recompiles
+everything. `tests/bc2cpp/mrbbc_gem_layers.rb` links its builds that remove gems from the separate objects (mruby-print
+only: no part at all).
+
 ### rpg-maker-clone census
 
 `bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
@@ -730,7 +817,9 @@ layouts with default/stress GC. They needed:
   character raises NotImplementedError rather than being left unmapped (`str_case_options.rb`, `rterr/str_case_option_*`).
   The case mappings without an option stay ASCII-only, as the pinned mruby's are, so TextCleaner's inputs change case only
   in ASCII letters and in U+0130/U+0131.
-Unicode case mapping in general, Enumerators, and the Rails-dependent `Slug`, `Enum` and `ImageSizer` remain outside.
+Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer` and `Slug` are
+compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb` with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`);
+`Enum`, a subclass of Hash, remains outside.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated

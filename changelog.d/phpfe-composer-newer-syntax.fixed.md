@@ -1,0 +1,1 @@
+- phpfe: `--composer` skips a file of a package's autoload paths that php cannot parse (a newer PHP's syntax, such as symfony/polyfill-uuid's `bootstrap85.php`, which a Laravel 13 application installs) instead of failing the build.

@@ -317,8 +317,8 @@ module UopGen
         @tokens = []
         @tok_id = {}
         @regions = {}
-        @writes = {}        # [kernel, label, element] -> [count, Set of tokens]
-        @order = []         # the instances in the order of their stores
+        @writes = {}        # [kernel, label, element] -> [count, Set of tokens, versions]
+        @order = {}         # the instances in the order of their (last) stores
         @errors = []
         @pending = []       # copies started and not waited for: [dst region, dst off, src region, src off, bytes, start site]
         @kernel = -1
@@ -390,10 +390,23 @@ module UopGen
           end
         end
         error("copies never waited for") unless @pending.empty?
+        finish_versions
         self
       rescue Fail => e
         error(e.message)
         self
+      end
+
+      # The last part of a resumed instance holds its value: it takes the instance's own name, and the first part a part's name.
+      def finish_versions
+        @writes.each do |key, w|
+          next if w[2].zero?
+          name = "#{key[1]}[#{key[2]}]"
+          first = @tok_id[name]
+          last = @tok_id["#{name}~#{w[2]}"]
+          @tokens[first] = "#{name}~0"
+          @tokens[last] = name
+        end
       end
 
       # ---- memory ----
@@ -441,11 +454,23 @@ module UopGen
         e, rem = (ptr.off - ptr.lbase).divmod(ptr.esize)
         raise Fail, "misaligned store into #{ptr.label}" unless rem.zero?
         key = [@kernel, ptr.label, e]
-        w = (@writes[key] ||= [0, nil])
-        w[0] += 1
-        w[1] = deps
-        @order << key
-        t = tok("#{ptr.label}[#{e}]")
+        name = "#{ptr.label}[#{e}]"
+        w = (@writes[key] ||= [0, nil, 0])
+        cur = w[0].positive? && @tok_id[w[2].zero? ? name : "#{name}~#{w[2]}"]
+        if cur && deps.include?(cur)
+          # a partial sum resumed (--vtcm chunks: each chunk adds to what the chunk before stored): one instance, whose
+          # dependences are those of all its parts. Each part has its own token, so a read of a part other than the last (by
+          # the instance itself, or by anything else) is a dependence the reference does not have; finish renames the last.
+          w[1] = w[1] | (deps - [cur])
+          w[2] += 1
+          name = "#{name}~#{w[2]}"
+        else
+          w[0] += 1
+          w[1] = deps
+        end
+        @order.delete(key)
+        @order[key] = true
+        t = tok(name)
         n.times { |b| r[ptr.off + b] = t }
         @stats[:stores] += 1
       end
@@ -833,7 +858,7 @@ module UopGen
       out = +""
       [["source", report.ref], ["target", report.runs[0]]].each do |label, m|
         out << "#{label} #{m.order.size}\n"
-        m.order.each do |key|
+        m.order.each_key do |key|
           deps = m.writes[key][1].map { |t| loc[m.tokens[t]] }.sort
           out << "#{id[key]} #{loc["#{key[1]}[#{key[2]}]"]} | #{deps.join(" ")}\n"
         end

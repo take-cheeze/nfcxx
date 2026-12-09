@@ -9,7 +9,8 @@ provider. Per model it reports:
 
 Imagenette (https://github.com/fastai/imagenette) is 10 ImageNet classes; a class folder is the ImageNet synset, so
 the label is that synset's ImageNet-1k index (SYNSETS below). Preprocessing: resize the shorter side to 256
-(bilinear), center crop 224, ImageNet mean and std, NCHW float32.
+(bilinear), center crop 224, ImageNet mean and std, NCHW float32. A model with a 12-channel input (made by
+first_conv_s2d.py) gets the image in space-to-depth layout.
 
 Usage:
   python eval_imagenette.py --data ~/imagenette2-320/val fp32=resnet50_opset17.onnx int8=resnet50_qdq_inet.onnx \
@@ -28,6 +29,7 @@ import onnx
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_model  # noqa: E402
+from first_conv_s2d import s2d_input  # noqa: E402
 
 SYNSETS = {
     "n01440764": 0,    # tench
@@ -109,14 +111,17 @@ def main():
         model = onnx.load(path)
         segs = run_model.build(model, "whole", 1, args.precision)
         sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-        runs.append((name, segs, sess, model.graph.input[0].name, model.graph.output[0].name, Counter()))
+        s2d = model.graph.input[0].type.tensor_type.shape.dim[1].dim_value == 12  # from first_conv_s2d.py
+        runs.append((name, segs, sess, model.graph.input[0].name, model.graph.output[0].name, s2d, Counter()))
     data = images(os.path.expanduser(args.data), args.per_class)
     t0 = time.time()
     for i, (path, label) in enumerate(data, 1):
         x = preprocess(path)
-        for name, segs, sess, iname, oname, c in runs:
-            got = run_model.run(segs, {iname: x}, [oname], "chain", dtype)[0].reshape(-1)
-            ref = sess.run([oname], {iname: x})[0].reshape(-1)
+        xs = s2d_input(x)
+        for name, segs, sess, iname, oname, s2d, c in runs:
+            x_in = xs if s2d else x
+            got = run_model.run(segs, {iname: x_in}, [oname], "chain", dtype)[0].reshape(-1)
+            ref = sess.run([oname], {iname: x_in})[0].reshape(-1)
             c.add(got, ref, label)
         if i % 500 == 0 or i == len(data):
             print("%d/%d images, %.0f s" % (i, len(data), time.time() - t0), flush=True)

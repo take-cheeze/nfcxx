@@ -65,6 +65,25 @@ bugs.each do |name, (f, why)|
   check(r.errors.any? { |e| e.match?(why) }, "#{name}: caught for another reason: #{r.errors.first}")
 end
 
+# 2b. --vtcm chunks (B staged along k in chunks, each chunk adding to what the one before stored): the partial sums are one
+# instance, and a chunk that restarts the sum, runs a tail again, or reads the wrong chunk buffer is caught
+chunked = { vtcm: 0, vtcm_chunk: 128 }
+csrc = V.render(mm, "hexagon", chunked)
+check(csrc.include?("[vtcm chunks 4]"), "the matmul is staged in chunks")
+check(V.check(mm, target: "hexagon", opts: chunked, source: csrc).ok, "chunked")
+{
+  "chunk restarts the sum" => [->(s) { s.sub("nfc_k0 ? nfc_vld(&tmp0[(i0) * 40 + j]) : nfc_vsplat(0)", "nfc_vsplat(0)") }, /written 2 times/],
+  "tail in every chunk" => [->(s) { s.sub("j < 40 && nfc_k0 == 0; j++", "j < 40; j++") }, /written 2 times/],
+  "chunk wrong half" => [->(s) { s.sub("+ ((nfc_k0 / nfc_kc) & 1) * 640", "+ (((nfc_k0 / nfc_kc) + 1) & 1) * 640") }, /under way|wrong values/],
+  "chunk no wait" => [->(s) { s.sub("if (nfc_chk) {\n        nfc_dma_wait();", "if (nfc_chk) {\n        ;") }, /under way/],
+}.each do |name, (f, why)|
+  m = f[csrc]
+  check(m != csrc, "#{name}: the mutation did not apply")
+  r = V.check(mm, target: "hexagon", opts: chunked, source: m)
+  check(!r.ok, "#{name}: not caught")
+  check(r.errors.any? { |e| e.match?(why) }, "#{name}: caught for another reason: #{r.errors.first}")
+end
+
 # 3. the arena: two intermediates placed at the same bytes while both live (a broken liveness plan) is a clobbered read
 chain = load(UopGen::Fuzz.graph(8))   # two intermediates, at arena + 0 and + 112
 good = V.render(chain, "hexagon", {})

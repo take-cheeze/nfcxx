@@ -256,16 +256,21 @@ end
 tail_site = lambda do |body, test, op, rhs|
   body.match(/if \(mrb_likely\(#{test}\) && !mrb_unlikely\(bc2cpp_fixnum_#{op}\((r\d+), #{rhs}, \1\)\)\) \{\n  \} else \{\n(?:  \/\/[^\n]*\n)*  \1 = (bc2cpp_compact_\h{16})\(M, \1(?:, r\d+)?\);\n  \}/)
 end
-{ 'add' => %w[add mrb_num_add], 'sub' => %w[sub mrb_num_sub], 'mul' => %w[mul mrb_num_mul],
-  'addi' => %w[add mrb_num_add], 'subi' => %w[sub mrb_num_sub] }.each do |name, (op, slow)|
+# HEAP_INTEGER_SLOW: the slow helper the fallback calls takes a heap Integer, so no mrb_num_* arm precedes it.
+{ 'add' => %w[add mrb_num_add], 'sub' => %w[sub mrb_num_sub], 'mul' => %w[mul mrb_num_mul] }.each do |name, (op, slow)|
   body = code_of(code, "TfOps_#{name}")
-  imm = name.end_with?('i')
-  m = tail_site.call(body, imm ? 'mrb_fixnum_p\\(r\\d+\\)' : 'BC2CPP_FIXNUM_PAIR_P\\(r\\d+, r\\d+\\)', op,
-                     imm ? 'mrb_fixnum_value\\(1\\)' : 'r\\d+')
+  m = tail_site.call(body, 'BC2CPP_FIXNUM_PAIR_P\\(r\\d+, r\\d+\\)', op, 'r\\d+')
   helper = m && code[/^static __attribute__\(\(noinline, cold\)\) mrb_value #{m[2]}\(.*?^\}$/m]
-  check.call("#{name}: the Fixnum tier is inline and one helper holds the Integer, Float and fallback arms (COLD_COMPACT_TAIL)",
-             m && helper && helper.include?("= #{slow}(M, a0, ") && !helper.include?('bc2cpp_fixnum_') &&
-               !body.include?(slow) && (imm || helper.include?("bc2cpp_num_#{name}_float(M, a0, a1)")))
+  check.call("#{name}: the Fixnum tier is inline and one helper holds the Float and fallback arms (COLD_COMPACT_TAIL)",
+             m && helper && helper.match?(/= bc2cpp_slow_#{op}(?:_f)?\(M, a0, /) && !helper.include?("#{slow}(M, a0, ") &&
+               !helper.include?('bc2cpp_fixnum_') && !body.include?(slow) &&
+               helper.include?("bc2cpp_num_#{name}_float(M, a0, a1)"))
+end
+# With no Integer arm left, `x + 1` has only the slow helper after its tier, which needs no helper of its own.
+{ 'addi' => %w[add mrb_num_add], 'subi' => %w[sub mrb_num_sub] }.each do |name, (op, slow)|
+  body = code_of(code, "TfOps_#{name}")
+  check.call("#{name}: the Fixnum tier, then only the slow helper (HEAP_INTEGER_SLOW)",
+             body.match?(/if \(mrb_likely\(mrb_fixnum_p\((r\d+)\)\)\) \{\n  if \(mrb_unlikely\(bc2cpp_fixnum_#{op}\(\1, mrb_fixnum_value\(1\), \1\)\)\) \{ \1 = #{slow}\(M, \1, mrb_fixnum_value\(1\)\); \}\n\} else \{\n(?:\s*\/\/[^\n]*\n)*\s*\1 = bc2cpp_slow_#{op}(?:_f)?\(M, \1, mrb_fixnum_value\(1\)\);\n/))
 end
 dv = code_of(code, 'TfOps_dv')
 dv_call = dv.match(/= bc2cpp_div_int_pair\(M, (r\d+), (r\d+)\);\n  \} else \{\n(?:  \/\/[^\n]*\n)*  \1 = (bc2cpp_compact_\h{16})\(M, \1, \2\);/)
