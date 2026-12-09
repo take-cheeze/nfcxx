@@ -564,16 +564,30 @@ void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
+/* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
+ * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
+ * name's address takes a literal-pool word. */
+void mrbbc_symtab_init(const char *const *names);
+void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_getiv_i(MV *dst, const MV *self, int name);
+void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+void mrbbc_getconst_i(MV *dst, int name);
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
+void mrbbc_setconst_i(const MV *target, int name, const MV *val);
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_getglobal_i(MV *dst, int name);
 /* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
 void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV *dst, long cap);
+/* ARRAY in one call: dst = a new array of the n values at src, in one allocation; dst may be in src. */
+void mrbbc_ary_lit(MV *dst, const MV *src, long n);
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
-/* ARRAY in one call: tmp (a root) = a new array of the n values at src, then dst = tmp; dst may be in src. */
-void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n);
 
 /* Splats (vm.c's mrb_ary_splat, see mrbrt.c): dst = splat(v); ARYCAT appends splat(src) to dst (or takes it when dst is nil).
  * A splat call's arguments are the elements of an array: mrbbc_splat_argv gives a vector of self and those elements (its count

@@ -730,6 +730,20 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
 
 void mrbbc_sym(MV *dst, const char *name) { *dst = sym_value(intern(name)); }
 
+static const char *const *symtab;
+void mrbbc_symtab_init(const char *const *names) { symtab = names; }
+void mrbbc_sym_i(MV *dst, int name) { mrbbc_sym(dst, symtab[name]); }
+void mrbbc_getiv_i(MV *dst, const MV *self, int name) { mrbbc_getiv(dst, self, symtab[name]); }
+void mrbbc_setiv_i(const MV *self, int name, const MV *v) { mrbbc_setiv(self, symtab[name], v); }
+void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, symtab[name]); }
+void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, symtab[name], val); }
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def_in_mode(cls, symtab[name], id, min, max, flags, mode);
+}
+void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, symtab[name]); }
+
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
  * arena's. */
 static MClass *object_cls(void) {
@@ -4446,12 +4460,22 @@ RT_SHARED int compare_result(int op, int c) {
 }
 
 /* Array storage: room for at least need items. */
+/* An array made by a literal of at most ARY_INLINE_MAX elements (mrbbc_ary_lit) keeps its items right after the MAry, in
+ * the same allocation; it moves them to a buffer of its own the first time it grows past them. */
+#define ARY_INLINE_MAX 8
+static int ary_inline(const MAry *a) { return a->items == (const MV *)(const void *)(a + 1); }
+
 static void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   long cap = a->cap ? a->cap : 4;
   MV *items;
   while (cap < need) cap *= 2;
-  items = realloc(a->items, (size_t)cap * sizeof(MV));
+  if (ary_inline(a)) {
+    items = malloc((size_t)cap * sizeof(MV));
+    if (items != NULL && a->len > 0) memcpy(items, a->items, (size_t)a->len * sizeof(MV));
+  } else {
+    items = realloc(a->items, (size_t)cap * sizeof(MV));
+  }
   if (items == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   gc_grow(a, (size_t)(cap - a->cap) * sizeof(MV));
   a->items = items;
@@ -4471,6 +4495,25 @@ RT_SHARED MV new_ary_value(long cap) {
 
 void mrbbc_ary_new(MV *dst, long cap) {
   MV v = new_ary_value(cap);
+  *dst = v;
+}
+
+/* An array literal [src[0], ..., src[n-1]] (OP_ARRAY): one allocation of the exact size, with the items inline when there
+ * are few of them. dst may be one of the sources. */
+void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
+  MAry *a;
+  MV v;
+  if (n > ARY_INLINE_MAX) {
+    v = new_ary_value(n);
+    a = ary_of(&v);
+  } else {
+    a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)n * sizeof(MV));
+    a->items = (MV *)(void *)(a + 1);
+    a->cap = n;
+    set_obj(&v, MRBBC_ARY, a);
+  }
+  if (n > 0) memcpy(a->items, src, (size_t)n * sizeof(MV));
+  a->len = n;
   *dst = v;
 }
 
@@ -4499,13 +4542,6 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
     a->items[a->len++] = apost_item(src, i);
   }
   *dst = out;
-}
-
-void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n) {
-  long i;
-  mrbbc_ary_new(tmp, n);
-  for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &src[i]);
-  *dst = *tmp;
 }
 
 void mrbbc_ary_push(MV *ary, const MV *v) {
@@ -7620,6 +7656,36 @@ static double str_to_f(const MStr *s) {
 }
 
 static void send0_more(MV *dst, const MV *recv, int m);
+/* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. It runs no program
+ * code and allocates only an exception. */
+static MV vals_minmax(const MV *items, long n, int max) {
+  MV r = n ? items[0] : nil_value();
+  long i;
+  for (i = 1; i < n; i++) {
+    const MV *item = &items[i];
+    int c;
+    if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) c = int_of(item) < int_of(&r) ? -1 : int_of(item) > int_of(&r);
+    else if (is_num(item) && is_num(&r)) {
+      double x = num_double(item), y = num_double(&r);
+      if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
+      c = x < y ? -1 : x > y;
+    } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) c = str_order(item, &r);
+    else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) c = strcmp(sym_of(item), sym_of(&r));
+    else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) c = time_key_cmp(item, &r);
+    else mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
+                                                : "Array#min comparison of these values is not lowered yet");
+    if (max ? c > 0 : c < 0) r = *item;
+  }
+  return r;
+}
+
+/* `[src[0], ..., src[n-1]].min` (max 0) or `.max` (max 1) of a literal array that does not escape: the builtin's result,
+ * with no array made. dst may be one of the sources. */
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
+  MV r = vals_minmax(src, n, max);
+  *dst = r;
+}
+
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
@@ -8141,23 +8207,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = int_value((unsigned char)str_of(recv)->p[0]);
       break;
     case MRBBC_M_MAX: {
-      long i;
       if (tag_of(recv) != MRBBC_ARY) no_method("max", recv);
-      r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
-      for (i = 1; i < ary_of(recv)->len; i++) {
-        const MV *item = &ary_of(recv)->items[i];
-        int greater;
-        if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) greater = int_of(item) > int_of(&r);
-        else if (is_num(item) && is_num(&r)) {
-          double x = num_double(item), y = num_double(&r);
-          if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
-          greater = x > y;
-        } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) greater = str_order(item, &r) > 0;
-        else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) greater = strcmp(sym_of(item), sym_of(&r)) > 0;
-        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) greater = time_key_cmp(item, &r) > 0;
-        else mrbbc_raise("NotImplementedError", "Array#max comparison of these values is not lowered yet");
-        if (greater) r = *item;
-      }
+      r = vals_minmax(ary_of(recv)->items, ary_of(recv)->len, 1);
       break;
     }
     case MRBBC_M_REVERSE: {
@@ -17743,7 +17794,7 @@ static void free_object(GCHdr *h) {
       break;
     }
     case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf) free(((MStr *)p)->p); break;
-    case GC_ARY: free(((MAry *)p)->items); break;
+    case GC_ARY: if (!ary_inline(p)) free(((MAry *)p)->items); break;
     case GC_HASH:
       free(((MHash *)p)->keys);
       free(((MHash *)p)->vals);
@@ -17860,7 +17911,18 @@ void mrbbc_gc_set_threshold(long bytes) {
  *   mrbbc-gc: total BYTES peak BYTES collections N
  * total is every byte the objects took, peak the most at once (headers and owned buffers included). */
 static void gc_report(void) {
+  static const char *const kinds[GC_KIND_LIMIT] = {"?", "str", "ary", "hash", "vec", "obj", "ivar", "def", "cls", "int", "clo",
+                                                   "foreign", "flt", "regex", "match", "range", "big", "cpx"};
+  const char *stats = getenv("MRBBC_GC_STATS");
+  int k;
   fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)gc_total, (unsigned long)gc_peak, gc_runs);
+  if (stats == NULL || strcmp(stats, "2") != 0) return;
+  /* MRBBC_GC_STATS=2: also the objects allocated by kind (GC_STR, GC_ARY, ...; vec is a frame or a buffer of values) */
+  fprintf(stderr, "mrbbc-gc: allocs");
+  for (k = 1; k < GC_KIND_LIMIT; k++) {
+    if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
+  }
+  fprintf(stderr, "\n");
 }
 
 void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
@@ -18924,24 +18986,8 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     }
     case MRBBC_M_MIN: {
       /* Array#min with no block: the comparisons of Array#max, reversed (the first of equal elements is kept) */
-      MV r;
       if (tag_of(recv) != MRBBC_ARY) no_method("min", recv);
-      r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
-      for (i = 1; i < ary_of(recv)->len; i++) {
-        const MV *item = &ary_of(recv)->items[i];
-        int less;
-        if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) less = int_of(item) < int_of(&r);
-        else if (is_num(item) && is_num(&r)) {
-          double x = num_double(item), y = num_double(&r);
-          if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
-          less = x < y;
-        } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) less = str_order(item, &r) < 0;
-        else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) less = strcmp(sym_of(item), sym_of(&r)) < 0;
-        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) less = time_key_cmp(item, &r) < 0;
-        else mrbbc_raise("NotImplementedError", "Array#min comparison of these values is not lowered yet");
-        if (less) r = *item;
-      }
-      *dst = r;
+      *dst = vals_minmax(ary_of(recv)->items, ary_of(recv)->len, 0);
       return;
     }
     case MRBBC_M_MINMAX:
