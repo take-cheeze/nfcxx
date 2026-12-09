@@ -32,7 +32,7 @@ fi
 
 export HOME=$out/home # MicroHs's install and mcabal write under $HOME/.mcabal
 prefix=$HOME/.mcabal
-pkgs=${MICROHS_PACKAGES:-ghc-compat-0.5.11.0 array-mhs-0.5.8.1 containers-0.8.1 transformers-0.6.3.0 mtl-2.3.2}
+pkgs=${MICROHS_PACKAGES:-ghc-compat-0.5.11.0 array-mhs-0.5.8.1 containers-0.8.1 transformers-0.6.3.0 mtl-2.3.2 cpu-0.1.2}
 if [ $# -gt 0 ]; then
   pkgs="$*"
   [ -x "$prefix/bin/mhs" ] || { echo "setup-microhs: MicroHs is not installed; run scripts/setup-microhs.sh first" >&2; exit 1; }

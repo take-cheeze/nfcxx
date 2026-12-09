@@ -92,12 +92,22 @@ module NfccHs
       check_built
       k = inputs[0]
       src_dir = File.dirname(rest[k])
-      rest[k] = translate(rest[k], mhs_opts, tmp)
-      # the translation is in TMP, so the headers that foreign imports name ("f.h f") are found next to the .hs source
-      rest.concat(["-I#{src_dir}", *runtime_includes])
+      t = translate(rest[k], mhs_opts, tmp)
+      rest[k] = t[:c]
+      # the translation is in TMP, so the headers that foreign imports name ("f.h f") are found next to the .hs source; the
+      # packages' include directories and defines are mhs's own (see package_parts)
+      rest.concat(["-I#{src_dir}", *t[:cflags], *runtime_includes])
+      unless t[:cfiles].empty?
+        unless linking
+          raise Failed.new("nfcc: #{t[:cfiles].join(", ")}: the program's packages have C sources, which a -c compile of a " \
+                           "Haskell program cannot put in its one object; build it in one command", 2)
+        end
+        rest.concat(t[:cfiles])
+      end
+      link_opts = t[:link]
       runtime ||= linking
     end
-    rest.concat([runtime_archive, "-lm"]) if runtime && linking
+    rest.concat([runtime_archive, *link_opts.to_a, "-lm"]) if runtime && linking
     rest
   end
 
@@ -111,16 +121,53 @@ module NfccHs
   def translate(hs, mhs_opts, tmp)
     raise Failed.new("nfcc: #{hs}: No such file or directory", 1) unless File.file?(hs)
 
-    out = File.join(tmp, "#{File.basename(hs).sub(/\.l?hs\z/, "")}.c")
+    name = File.basename(hs).sub(/\.l?hs\z/, "")
+    out = File.join(tmp, "#{name}.c")
     # mhs unliterates a .lhs file only when it finds it by module name, and then the module must be named after the file, so a
     # literate Main module is unliterated here (lines and columns kept) and given to mhs as a path
     target = hs.end_with?(".lhs") ? unliterate(hs, tmp) : hs
-    # -a clears the package path (no ~/.mcabal of the user), -aDIR names the install's
-    argv = [mhs, "-q", "-a", "-a#{packages}", "-i#{File.dirname(hs)}", *mhs_opts, target, "-o#{out}"]
+    # mhs builds an executable (no .c output), with scripts/nfcc-hs-record.rb as its C compiler through the "environment"
+    # target: the record is mhs's C command, so the packages' include directories, C files and link options are what mhs's own
+    # build would use. -a clears the package path (no ~/.mcabal of the user), -aDIR names the install's.
+    record = File.join(tmp, "record")
+    FileUtils.mkdir_p(record)
+    env = { "CC" => File.join(ROOT, "scripts/nfcc-hs-record.rb"), "MHSCCFLAGS" => "", "MHSCCLIBS" => "", "MHSCONF" => "unix",
+            "NFCC_HS_RECORD" => record }
+    argv = [mhs, "-q", "-tenvironment", "-a", "-a#{packages}", "-i#{File.dirname(hs)}", *mhs_opts, target,
+            "-o#{File.join(record, "a.out")}"]
     $stderr.puts(argv.join(" ")) if ENV["NFCC_HS_VERBOSE"].to_s == "1"
-    raise Failed.new("", $?.exitstatus || 1) unless system(*argv)
+    raise Failed.new("", $?.exitstatus || 1) unless system(env, *argv)
 
-    out
+    FileUtils.mv(File.join(record, "prog.c"), out)
+    package_parts(File.readlines(File.join(record, "argv"), chomp: true)).merge(c: out)
+  end
+
+  # what mhs's C command (ARGV, as scripts/nfcc-hs-record.rb recorded it) adds for the program's packages: cflags (-I, -D, -U:
+  # the packages' include directories, -D__MHS__, -optc options), cfiles (the packages' cbits/*.c and C files given to mhs) and
+  # link (the rest: -optl options, the packages' link options). Left out: the runtime's own files and directories (the driver
+  # has its own), the program's C, and -o.
+  def package_parts(argv)
+    parts = { cflags: [], cfiles: [], link: [] }
+    skip = false
+    i_eval = argv.index { |a| %w[eval.c eval.o].include?(File.basename(a)) }
+    argv.each_with_index do |a, i|
+      if skip
+        skip = false
+        next
+      end
+      next if i.zero? # the recorder itself
+      next if i_eval && i >= i_eval && i <= i_eval + 1 # eval.c or eval.o, then the program's C
+      next if a.start_with?("-o")
+      next if a.end_with?("/src/runtime/main.c") || a.match?(%r{/src/runtime(/[^/]+)?\z})
+      if a.start_with?("-I", "-D", "-U")
+        parts[:cflags] << a
+      elsif a.end_with?(".c")
+        parts[:cfiles] << a
+      else
+        parts[:link] << a
+      end
+    end
+    parts
   end
 
   # TMP/lhs/<name>.hs: the code of the literate source LHS, Bird style ("> " lines) or \\begin{code} blocks, every other line

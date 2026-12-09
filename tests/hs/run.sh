@@ -174,5 +174,23 @@ if nfcc=$root/nfcxx build "nfcxx -c" -c Main.hs && nfcc=$root/nfcxx build "nfcxx
 fi
 cd "$root"
 
+# 11. A package with its own C sources (cpu: System.Cpuid calls cbits/cpuid.c), which mhs's C command names and the driver takes
+mkdir -p "$tmp/11"
+cat > "$tmp/11/Cpu.hs" <<'EOF'
+module Main where
+import System.Cpuid (cpuid)
+main :: IO ()
+main = do
+  (a, _, _, _) <- cpuid 0
+  putStrLn (if a > 0 then "cpuid ok" else "cpuid zero")
+EOF
+build "package C sources" "$tmp/11/Cpu.hs" -o "$tmp/11/cpu" && expect "a package's C sources (cpu's cbits)" "$tmp/11/cpu" "cpuid ok"
+if out=$("$nfcc" -c "$tmp/11/Cpu.hs" -o "$tmp/11/cpu.o" 2>&1); then
+  bad "-c with package C sources" "accepted"
+else
+  grep -q 'have C sources' <<<"$out" && ok "-c of a program whose packages have C sources is refused" \
+    || bad "-c with package C sources" "$(head -3 <<<"$out" | tr '\n' ' ')"
+fi
+
 echo "hs ($NFCXX_BACKEND): $pass passed, $fail failed"
 [ $fail = 0 ]
