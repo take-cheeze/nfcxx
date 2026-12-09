@@ -570,7 +570,14 @@ class Renderer {
   // the products whose 2D block reads can load it read instead. shadow_ maps the operand to its copy; owned_ holds the copies.
   std::unordered_map<const UOp*, const UOp*> shadow_;
   std::deque<UOp> owned_;
-  std::unordered_set<const UOp*> dual_;   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
+  std::unordered_set<const UOp*> dual_;
+  // Row fusion: an elementwise node -> the reductions along its last axis that only it reads (in order). One kernel with
+  // a sub-group per row computes them, then the row. fused_ holds the reductions (no kernel of their own); local_ names
+  // the value of one while its row's kernel is generated.
+  std::unordered_map<const UOp*, std::vector<const UOp*>> rowfuse_;
+  std::unordered_set<const UOp*> fused_;
+  std::unordered_map<const UOp*, std::string> local_;
+  void cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label);   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
   // The 16-bit copy of n that the kernel being generated writes beside n, or "" (then the copy has a kernel of its own).
   std::string dual_buf(const UOp* n) {
     auto sh = shadow_.find(n);
@@ -658,6 +665,10 @@ std::string Renderer::cast(const UOp* n, const std::string& a) {
 }
 
 std::string Renderer::elem(const UOp* n, const Idx& idx, KGen& g) {
+  if (!local_.empty()) {
+    auto lv = local_.find(n);
+    if (lv != local_.end()) return lv->second;
+  }
   if (real_.count(n)) {
     last_read_[n] = cur_kernel_;   // kernels are generated in order, so this is the last one that reads n
     used_.insert(buf_.at(n));
@@ -1416,6 +1427,76 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   return true;
 }
 
+// A row-fused kernel (rowfuse_): a sub-group per row of n (all its axes but the last). Each reduction of the group runs the
+// loop of a [sg] reduction kernel (lanes 16 apart along the row, then a sub-group reduction), stores its value as that kernel
+// did, and is read from a private variable after it; then the lanes store the row of n, 16 apart.
+void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label) {
+  const std::vector<Dim> dn = dims(n);
+  const size_t R = n->shape.size();
+  const int64_t L = dn[R - 1].val, rows = numel(n->shape) / L;
+  Idx idx(R, "0");
+  std::ostringstream head;
+  int64_t st = 1;
+  for (size_t k = R - 1; k-- > 0;) {
+    if (!dn[k].one()) {
+      idx[k] = "i" + std::to_string(k);
+      head << "  const " << ix_ << " " << idx[k] << " = gid";
+      if (st > 1) head << " / " << st;
+      if (st * dn[k].val < rows) head << " % " << dn[k].val;
+      head << ";\n";
+    }
+    st *= dn[k].val;
+  }
+  std::ostringstream saved;
+  std::swap(body_, saved);
+  const std::vector<const UOp*>& group = rowfuse_.at(n);
+  for (size_t j = 0; j < group.size(); j++) {
+    const UOp* r = group[j];
+    def_[r] = cur_kernel_;
+    used_.insert(buf_.at(r));
+    const std::vector<Dim> ds = dims(r->src[0]);
+    Idx ridx = idx;
+    ridx[R - 1] = "0";
+    std::vector<size_t> loops;
+    const Idx sidx = reduce_index(r, ridx, ds, &loops);
+    const size_t ax = loops.at(0);
+    const bool sum = r->op == Op::ReduceSum;
+    const std::string acc = "acc" + std::to_string(j), rv = "r" + std::to_string(ax);
+    KGen g = kgen();
+    const std::string v = elem(r->src[0], sidx, g);
+    body_ << "  float " << acc << " = " << (sum ? "0.0f" : "NAN") << ";\n";
+    body_ << "  for (" << ix_ << " " << rv << " = (" << ix_ << ")get_sub_group_local_id(); " << rv << " < " << ds[ax].val << "; " << rv << " += 16) {\n";
+    for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+    body_ << "    const float v = " << v << ";\n";
+    body_ << "    " << acc << " = " << (sum ? acc + " + v" : "fmax(" + acc + ", v)") << ";\n  }\n";
+    if (sum) body_ << "  " << acc << " = sub_group_reduce_add(" << acc << ");\n";
+    else
+      body_ << "  { const int any = sub_group_any(" << acc << " == " << acc << "); " << acc << " = sub_group_reduce_max(" << acc << " == " << acc
+            << " ? " << acc << " : -INFINITY); if (!any) " << acc << " = NAN; }\n";
+    body_ << "  if (get_sub_group_local_id() == 0) " << buf_.at(r) << "[" << flat(ridx, dims(r)) << "] = " << acc << ";\n";
+    local_[r] = acc;
+  }
+  idx[R - 1] = "i" + std::to_string(R - 1);
+  body_ << "  for (" << ix_ << " " << idx[R - 1] << " = (" << ix_ << ")get_sub_group_local_id(); " << idx[R - 1] << " < " << L << "; " << idx[R - 1]
+        << " += 16) {\n";
+  point(n, out, idx, dn, 2);
+  body_ << "  }\n";
+  for (const UOp* r : group) local_.erase(r);
+  std::swap(body_, saved);
+  OpenCLKernel k;
+  k.name = kname;
+  k.label = label + " [row " + std::to_string(group.size()) + "]";
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  cl_src_ << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
+          << decls << "  const " << ix_ << " gid = (" << ix_ << ")get_group_id(0);\n" << head.str() << saved.str() << "}\n\n";
+  k.global[0] = rows * 16;
+  k.local[0] = 16;
+  cl_prog_.kernels.push_back(k);
+  prog_.kernel_names.push_back(k.label);
+  prog_.kernels++;
+}
+
 // One loop nest as a __kernel: one work-item per element of n (a reduction loops over its axes inside it), or a DPAS GEMM.
 void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   cur_kernel_ = prog_.kernels;
@@ -1447,9 +1528,13 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
       stack.pop_back();
       if (!seen.insert(x).second) continue;
       small = numel(x->shape) <= INT32_MAX;
-      if (!real_.count(x) && x->op != Op::Var && x->op != Op::Const) stack.insert(stack.end(), x->src.begin(), x->src.end());
+      if ((!real_.count(x) || fused_.count(x)) && x->op != Op::Var && x->op != Op::Const) stack.insert(stack.end(), x->src.begin(), x->src.end());
     }
     ix_ = small ? "int32_t" : "int64_t";
+  }
+  if (rowfuse_.count(n)) {
+    cl_row_kernel(n, out, kname, label);
+    return;
   }
   const std::vector<Dim> dn = dims(n);
   const size_t R = n->shape.size();
@@ -1838,6 +1923,69 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       order_ = std::move(o2);
     }
   }
+  // OpenCL row fusion (rowfuse_): a softmax's max and sum and its division are one kernel, a sub-group per row. The
+  // reductions run their loops as their own kernels did (the same bits), and the row is read again from the cache rather
+  // than from memory: the [2, 6, 2048, 2048] scores were read three times.
+  if (cl_ && !dyn_) {
+    auto cone = [&](const UOp* from, std::unordered_set<const UOp*>& seen, std::unordered_set<const UOp*>& reads) {
+      std::vector<const UOp*> stack(from->src.begin(), from->src.end());
+      while (!stack.empty()) {
+        const UOp* x = stack.back();
+        stack.pop_back();
+        if (!seen.insert(x).second) continue;
+        if (real_.count(x) || x->op == Op::Var || x->op == Op::Const) reads.insert(x);
+        else stack.insert(stack.end(), x->src.begin(), x->src.end());
+      }
+    };
+    std::unordered_map<const UOp*, std::unordered_set<const UOp*>> reads_of;   // real node -> the stored nodes its kernel reads
+    std::unordered_map<const UOp*, int> pos;
+    for (const UOp* u : order_) {
+      pos[u] = static_cast<int>(pos.size());
+      if (!real_.count(u) || u->op == Op::Var || u->op == Op::Const) continue;
+      std::unordered_set<const UOp*> seen;
+      cone(u, seen, reads_of[u]);
+    }
+    std::unordered_map<const UOp*, int> readers;   // stored node -> kernels that read it
+    for (const auto& kv : reads_of) for (const UOp* x : kv.second) readers[x]++;
+    auto row_reduce = [&](const UOp* r, const Shape& rows) {
+      if (!real_.count(r) || !is_reduce(r->op) || r->dtype != DType::Float32 || is_root.count(r) || half_.count(r) || shadow_.count(r) || fused_.count(r))
+        return false;
+      const size_t R = rows.size();
+      if (r->arg.size() != 1 || r->arg[0] != static_cast<int64_t>(R - 1) || r->src[0]->shape != rows) return false;
+      Shape rs = rows;
+      rs.back() = 1;
+      return r->shape == rs;
+    };
+    for (const UOp* n : order_) {
+      if (!real_.count(n) || is_reduce(n->op) || is_movement(n->op) || n->op == Op::Var || n->op == Op::Const || n->shape.empty() ||
+          n->shape.back() < 64 || dual_.count(n) || fused_.count(n) || rowfuse_.count(n))
+        continue;
+      // the group: the reductions n reads, and those their sources read, each read by no other kernel
+      std::vector<const UOp*> group, todo{n};
+      std::unordered_set<const UOp*> in_group;
+      bool ok = true;
+      while (ok && !todo.empty()) {
+        const UOp* x = todo.back();
+        todo.pop_back();
+        for (const UOp* r : reads_of[x]) {
+          if (in_group.count(r) || !row_reduce(r, n->shape)) continue;
+          in_group.insert(r);
+          group.push_back(r);
+          todo.push_back(r);
+        }
+      }
+      if (group.empty()) continue;
+      for (const UOp* r : group) {   // every kernel that reads r is in the group (n or another of its reductions)
+        int inside = reads_of[n].count(r) ? 1 : 0;
+        for (const UOp* y : group) inside += reads_of[y].count(r) ? 1 : 0;
+        ok = ok && readers[r] == inside;
+      }
+      if (!ok) continue;
+      std::sort(group.begin(), group.end(), [&](const UOp* a, const UOp* b) { return pos[a] < pos[b]; });
+      for (const UOp* r : group) fused_.insert(r);
+      rowfuse_[n] = group;
+    }
+  }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
   std::vector<std::pair<const UOp*, int>> dup;  // (root, output index) that copy another output
@@ -1863,7 +2011,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
   for (const UOp* u : order_) {
-    if (!real_.count(u) || dual_.count(u)) continue;
+    if (!real_.count(u) || dual_.count(u) || fused_.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }

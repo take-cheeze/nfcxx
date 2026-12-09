@@ -162,6 +162,21 @@ int main() {
     auto rn = x / ((x * x).sum(1, true) / 40.0 + 1e-6).sqrt();
     run_case({"softmax+norm", {sm.uop(), rn.uop()}, {{"x", random_array({12, 40}, 4)}}}, dpas, false, tf32, 0);
   }
+  {  // rows fused with their reductions ([row]): a masked softmax (a NaN in one row), an RMSNorm, and a softmax whose max is
+     // also an output (stored by its own kernel; the sum is fused)
+    ut::Session s;
+    auto x = s.placeholder("x", {2, 3, 300});
+    auto m = s.placeholder("m", {3, 300});
+    auto y = s.placeholder("y", {4, 200});
+    auto sm = (x * 0.5 + m.reshape({1, 3, 300})).softmax(2);
+    auto rn = y / ((y * y).sum(1, true) / 200.0 + 1e-6).sqrt();
+    auto ym = y.max(1, true);
+    auto sm2 = (y - ym).exp() / (y - ym).exp().sum(1, true);
+    Array xa = random_array({2, 3, 300}, 30);
+    xa.data[300 + 7].f = NAN;
+    run_case({"row fusion", {sm.uop(), rn.uop(), sm2.uop(), ym.uop()}, {{"x", xa}, {"m", random_array({3, 300}, 31)}, {"y", random_array({4, 200}, 32)}}},
+             dpas, false, tf32, 0);
+  }
   {  // int32 and bool
     ut::Session s;
     auto a = s.placeholder("a", {5, 9}, DType::Int32);
