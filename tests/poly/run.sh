@@ -11,10 +11,15 @@
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend> and DIR/ops-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
+#   POLY_PROGRAMS="host ops sql"   the test programs (default: host ops). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
+#                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 langs=${POLY_LANGS:-"ruby lua python ast js go astro"}
+programs=${POLY_PROGRAMS:-"host ops"}
+astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
   defs=(); incs=(-I lib/poly); srcs=(); libs=(); built=(); bad=0
@@ -37,7 +42,7 @@ for be in $backends; do
           echo "SKIP $be poly python: python3-config or Python.h not found (apt-get install python3-dev)"
         fi ;;
       ast)
-        defs+=(-DTEST_AST); incs+=(-I lib/ast); srcs+=(lib/poly/nfcpoly_ast.cpp lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp); built+=(ast) ;;
+        defs+=(-DTEST_AST); incs+=(-I lib/ast); srcs+=(lib/poly/nfcpoly_ast.cpp "${astsrcs[@]}"); built+=(ast) ;;
       astro)
         out=$(NFCXX_BACKEND=$be scripts/setup-poly-astro.sh 2>&1); rc=$?
         if [ $rc = 3 ]; then echo "SKIP $be poly astro: $(tail -1 <<<"$out" | sed 's/^setup-poly-astro: //')"; continue
@@ -53,10 +58,17 @@ for be in $backends; do
   done
   [ $bad = 0 ] || { fail=1; continue; }
   [ ${#built[@]} -gt 0 ] || { echo "SKIP $be poly: no language available"; continue; }
+  sqlobjs=()
+  case " $programs " in *" sql "*)
+    if ! out=$(NFCXX_BACKEND=$be scripts/setup-sqlvm.sh 2>&1); then echo "FAIL $be poly sql (setup-sqlvm)"; grep -v warning <<<"$out" | tail -20; fail=1; continue; fi
+    case " ${built[*]} " in *" ast "*) ;; *) incs+=(-I lib/ast); srcs+=("${astsrcs[@]}") ;; esac
+    incs+=(-I build/sqlvm/src); srcs+=(lib/ast/nfcast_sqlvm.cpp lib/poly/nfcpoly_sql.cpp)
+    sqlobjs=(build/sqlvm/$be/nfcast_sqlvm_shim.o -lpthread -ldl -lm) ;;
+  esac
   jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   need_build=0
-  for t in host ops; do
-    args=("${defs[@]}" "${incs[@]}" tests/poly/$t.cpp lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}")
+  for t in $programs; do
+    args=("${defs[@]}" "${incs[@]}" tests/poly/$t.cpp lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}" "${sqlobjs[@]}")
     cached=$(bin_cache_file "$t-$be" "NFCXX_BACKEND=$be" ./nfcxx "${args[@]}")
     eval "cached_$t=\$cached"
     if [ -n "$cached" ] && [ -x "$cached" ]; then
@@ -68,8 +80,7 @@ for be in $backends; do
   if [ "$need_build" = 1 ]; then
     objdir="$tmp/objs-$be"; mkdir -p "$objdir"
     all_srcs=(lib/poly/nfcpoly.cpp "${srcs[@]}")
-    [ -x "$tmp/host-$be" ] || all_srcs+=(tests/poly/host.cpp)
-    [ -x "$tmp/ops-$be" ] || all_srcs+=(tests/poly/ops.cpp)
+    for t in $programs; do [ -x "$tmp/$t-$be" ] || all_srcs+=(tests/poly/$t.cpp); done
     pids=()
     for f in "${all_srcs[@]}"; do
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
@@ -84,10 +95,10 @@ for be in $backends; do
     fi
     shared_objs=("$objdir/lib_poly_nfcpoly.cpp.o")
     for f in "${srcs[@]}"; do shared_objs+=("$objdir/$(printf '%s' "$f" | tr '/' '_').o"); done
-    for t in host ops; do
+    for t in $programs; do
       [ -x "$tmp/$t-$be" ] && continue
       tobj="$objdir/$(printf '%s' "tests/poly/$t.cpp" | tr '/' '_').o"
-      if ! out=$(NFCXX_BACKEND=$be ./nfcxx "$tobj" "${shared_objs[@]}" "${libs[@]}" -o "$tmp/$t-$be" 2>&1); then
+      if ! out=$(NFCXX_BACKEND=$be ./nfcxx "$tobj" "${shared_objs[@]}" "${libs[@]}" "${sqlobjs[@]}" -o "$tmp/$t-$be" 2>&1); then
         echo "FAIL $be poly/$t (link)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; continue 2
       fi
       eval "cached=\$cached_$t"
@@ -96,14 +107,14 @@ for be in $backends; do
   fi
   rm -f "$tmp"/run-*.rc
   pids=()
-  for t in host ops; do
+  for t in $programs; do
     [ -x "$tmp/$t-$be" ] || continue
     [ -z "${POLY_OUT:-}" ] || { mkdir -p "$POLY_OUT" && cp "$tmp/$t-$be" "$POLY_OUT/$t-$be"; }
-    (if out=$("$tmp/$t-$be" 2>&1); then echo 0 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
+    (if out=$("$tmp/$t-$be" tests/poly/sql 2>&1); then echo 0 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
-  for t in host ops; do
+  for t in $programs; do
     [ -f "$tmp/run-$t.rc" ] || continue
     if [ "$(cat "$tmp/run-$t.rc")" = 0 ]; then
       echo "ok   $be poly/$t [${built[*]}]: $(tail -1 "$tmp/run-$t.out")"
