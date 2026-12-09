@@ -788,6 +788,11 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     nargs(2);
     return Val{"", kI32};
   }
+  if (name == "__nfcxx_assume") {
+    // __builtin_assume(x) (tools/cuda-rewrite): a hint, dropped here (its argument is evaluated, without effects)
+    nargs(1);
+    return Val{"", kI32};
+  }
   if (name == "__nfcxx_syncwarp") {
     nargs(1);
     m_.declare("declare void @llvm.amdgcn.wave.barrier()");

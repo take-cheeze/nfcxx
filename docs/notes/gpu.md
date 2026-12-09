@@ -172,6 +172,22 @@ placeholders, and each device module is registered with the runtime.
   out of the way ptxas issues the run's loads together; llama.cpp's fused-gate mmvq went from 9.43 to 7.59 us.
   A vector load (`ld.global.v4.b32 {...}`, a 16-byte row of K or V in flash attention) stays in the run as a scalar
   load does: flash_attn_ext_vec's eight V rows were each behind their own trap (4.76 to 3.17 us per call).
+- **Proved checks** (`NFCXX_CUDA_CHECK_PROVE=0`, `pathb-ptx-emit --check-prove=off` to turn off; on by default): a check
+  that cannot fail is dropped (`tools/pathb-ptx-emit/check_prove.cpp`). Each 32- and 64-bit register of the function
+  gets an interval holding every value any of its definitions can write (the hull over all definitions, iterated to a
+  fixpoint; a register that keeps growing, or one written by a form the pass does not model, is unknown), and a check
+  `setp.ge.u32 P, I, N; @P trap;` whose `I` stays below `N` loses its trap. The thread indices start bounded by the
+  entry's `.maxntid` (`__launch_bounds__`: a larger block does not launch) or the hardware limits. `__builtin_assume(x)`
+  in device code is `__nfcxx_assume((bool)(x))` (the rewrite's prelude): with checks on it is a check of its own, so the
+  assumption is tested once, not trusted, and the checks its trap dominates may use `x`: a bound on an expression of
+  thread indices (`32*threadIdx.y + threadIdx.x < 128`) bounds each index in it (`threadIdx.y <= 3`). The indices are
+  constant in a thread, so that bound holds for the thread's whole run once it passed the assume, which every thread
+  reaching a dominated check has. Nothing moves: a check is kept or removed, so an access the analysis cannot bound still
+  traps where it did. An assume no dropped check needed is only a hint, and its test goes too (flash_attn_combine_results'
+  `tid < D`). The assume's trap is a warp vote (`vote.sync.any`, sm_70+): one thread's own trap before a loop made
+  ptxas guard every later shuffle with a divergence test (`BRA.DIV` and a `WARPSYNC` copy), the vote's branch is uniform.
+  flash_attn_ext_vec (`__builtin_assume(tid < nthreads)`): its KQ tile indexes are proved below 1024, the main loop has no
+  trap left, 3.17 to 2.89 us per call (nvcc 2.53; 2.78 with every check off).
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
