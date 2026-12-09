@@ -443,6 +443,35 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
 }
+/* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
+ * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
+typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
+typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
+void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
+/* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
+ * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
+ * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).
+ * In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
+void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
+#if MRBBC_VALUE == 16
+  (void)cell;
+  mrbbc_flt_new(dst, bits);
+#else
+  if (cell->w == 0) {
+    unsigned block;
+    GCHdr *h = raw_alloc(sizeof(GCHdr) + sizeof(double), &block); /* the arena under layout 4: a 32-bit address */
+    if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memset(h, 0, sizeof(GCHdr));
+    h->block = (uint16_t)block;
+    h->kind = GC_FLT;
+    h->size = sizeof(double);
+    h->marked = 1;
+    memcpy(h + 1, &bits, sizeof(double));
+    *cell = ptr_value(MRBBC_FLT, h + 1);
+  }
+  *dst = *cell;
+#endif
+}
 /* the bits (IEEE 754 binary64) of the Float v: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v) {
   double d = flt_of(v);
@@ -489,13 +518,28 @@ static void sym_rehash(void) {
   sym_table_cap = cap;
 }
 
+/* Symbols by the address of their name: the lowered code passes the same static string at every run of a site (an ivar
+ * name, a method name). An entry is filled only for the very pointer sym_names keeps for the symbol, which stays valid and
+ * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
+ * matches, since its address is not one sym_names keeps). */
+typedef struct SymCache { const char *name; long sym; } SymCache;
+static SymCache sym_cache[256];
+static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+
 static long intern(const char *name) {
   unsigned long i;
+  SymCache *e = sym_cache_slot(name);
+  if (e->name == name) return e->sym;
   if (2 * (sym_count + 1) > sym_table_cap) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     const char *n = sym_names[sym_table[i] - 1];
-    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (n == name) {
+      e->name = name;
+      e->sym = sym_table[i] - 1;
+      return e->sym;
+    }
+    if (strcmp(n, name) == 0) return sym_table[i] - 1;
   }
   if (sym_count == sym_cap) {
     long cap = sym_cap ? sym_cap * 2 : 32;
@@ -506,16 +550,25 @@ static long intern(const char *name) {
   }
   sym_names[sym_count] = name;
   sym_table[i] = sym_count + 1;
+  e->name = name;
+  e->sym = sym_count;
   return sym_count++;
 }
 
 static long intern_lookup(const char *name) {
   unsigned long i;
+  SymCache *e = sym_cache_slot(name);
+  if (e->name == name) return e->sym;
   if (sym_table_cap == 0) return -1;
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     const char *n = sym_names[sym_table[i] - 1];
-    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (n == name) {
+      e->name = name;
+      e->sym = sym_table[i] - 1;
+      return e->sym;
+    }
+    if (strcmp(n, name) == 0) return sym_table[i] - 1;
   }
   return -1;
 }
@@ -762,22 +815,27 @@ static MDef *find_def(MDef *d, const char *name) {
 /* A count outside min..max is mruby's ArgumentError, whose message names the required count only (vm.c's ENTER gives
  * argnum_error(m1+m2)), even when the method has optional parameters. The keyword hash of a call counts as a positional
  * argument when the method has no keyword parameters (vm.c's check_argument_count and ENTER). */
+/* (out of line: its message buffer would give every check_arity, a send's hot path, a stack frame and a canary) */
+static void arity_error(const MDef *d, long argc, long kw, long count) __attribute__((noreturn, noinline));
+static void arity_error(const MDef *d, long argc, long kw, long count) {
+  char msg[128];
+  long given;
+  /* the count mruby's message gives (vm.c's argnum_error reads ci->n): a body of required parameters only (the fast path of
+   * ENTER, where the count is checked before the keyword hash is counted) and a body with keyword parameters give the
+   * positional arguments, and a call of no positional arguments but keywords counts the hash as one; any other body
+   * (optional, rest or post parameters) gives the count with the keyword hash */
+  if (!d->kd && d->max != d->min) given = count;
+  else given = argc + (argc == 0 && kw == 1 ? 1 : 0);
+  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, d->min);
+  mrbbc_raise("ArgumentError", msg);
+}
+
 static int check_arity(const MDef *d, long argc, long kw) {
   /* kw: 0 for no keyword argument, 1 for keywords, 2 for an empty `**h` splat (see mrbbc_kw_flag). Keywords count as a
    * positional argument of a method without keyword parameters; an empty splat does so only for the fast path of ENTER. */
-  long count = argc + (kw == 1 && !d->kd ? 1 : 0), given;
+  long count = argc + (kw == 1 && !d->kd ? 1 : 0);
   if (kw == 2 && !d->kd && d->fast) count = argc + 1;
-  if (count < d->min || (d->max >= 0 && count > d->max)) {
-    char msg[128];
-    /* the count mruby's message gives (vm.c's argnum_error reads ci->n): a body of required parameters only (the fast path of
-     * ENTER, where the count is checked before the keyword hash is counted) and a body with keyword parameters give the
-     * positional arguments, and a call of no positional arguments but keywords counts the hash as one; any other body
-     * (optional, rest or post parameters) gives the count with the keyword hash */
-    if (!d->kd && d->max != d->min) given = count;
-    else given = argc + (argc == 0 && kw == 1 ? 1 : 0);
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, d->min);
-    mrbbc_raise("ArgumentError", msg);
-  }
+  if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
   pending_alias_owner = d->alias_owner;
   pending_dyn_ivar = d->ivar;
   pending_dm_proc = d->has_proc ? &d->proc : NULL;
@@ -2769,6 +2827,7 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
   MIvar *v;
   long sym;
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+  if (*head == NULL) return NULL; /* a new object */
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
       e->owner = head;
@@ -6039,7 +6098,8 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
  * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
 static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
-    case MRBBC_INT:
+    /* Integer's own %, &, |, ^ and >> too: a top-level def of one (an Object method) does not shadow them */
+    case MRBBC_INT: return op <= MRBBC_OP_XOR || op == MRBBC_OP_SHR;
     case MRBBC_FLT: return op <= MRBBC_OP_POW;
     case MRBBC_STR: return (op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW) || op == MRBBC_OP_MOD;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ ||
@@ -6049,7 +6109,29 @@ static int builtin_op(const MV *a, int op) {
   }
 }
 
+static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
+
+/* The lowered code's slow path of an operator. A Float with a Float or an Integer under + - * / and the comparisons is
+ * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
+ * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (op <= MRBBC_OP_NEQ && tag_of(a) == MRBBC_FLT) {
+    int tb = tag_of(b);
+    if (tb == MRBBC_FLT || tb == MRBBC_INT) {
+      double x = flt_of(a), y = tb == MRBBC_FLT ? flt_of(b) : (double)int_of(b);
+      if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tb == MRBBC_FLT && memcmp(&x, &y, sizeof x) == 0) {
+        /* mruby's == and != test identity first, and a Float's identity is its bits: a NaN equals itself */
+        *dst = bool_value(op == MRBBC_OP_EQ);
+        return;
+      }
+      dbl_op(op, dst, x, y);
+      return;
+    }
+  }
+  binop_rest(op, dst, a, b);
+}
+
+__attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
     int_shift(dst, a, b, 0);
     return;

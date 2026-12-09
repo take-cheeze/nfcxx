@@ -1,0 +1,1 @@
+mrbbc: Float arithmetic is faster in the word layouts: an early Float path in the runtime's operator and one box per Float literal site. A Mandelbrot loop runs in about a third of the instructions. A NaN now equals itself under `==`, as in mruby.

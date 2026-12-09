@@ -1,0 +1,1 @@
+mrbbc: in layout 8 on 64-bit hosts (and layout 4 on 32-bit ones), the compiled code does Float `+ - * /` and the orderings itself, and keeps a temporary that only the next Float operator reads as an unboxed double. A Mandelbrot loop runs in about a third of the instructions it took before. The C emitter supports `double` and its operations.

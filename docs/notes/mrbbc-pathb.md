@@ -1413,9 +1413,11 @@ register is a load and a store of its word (two for the 16-byte layout), not the
 `memmove` call.
 
 Integer operators have an inline fast path when every operand is a small integer. In a word layout, `<`, `<=`, `>`, `>=`
-compare the words (the tagging keeps the order); `+`, `-` and `*` shift the integers out, compute with wrapping
-operations (`*` only for factors of at most half the word, so the product cannot wrap) and store the result when it is in
-the small range. Otherwise `mrbbc_binop` runs, which boxes a larger result. In the 16-byte layout `+`, `-` and `*` are the
+compare the words (the tagging keeps the order); `+` and `-` compute on the tagged words (`x + (y - 1)`, `x - (y - 1)`)
+with a wrapping operation and store the result unless it overflowed the word, which is exactly when it leaves the small
+range; `*` shifts the integers out (only for factors of at most half the word, so the product cannot wrap) and stores the
+result when it is in the small range. Otherwise `mrbbc_binop` runs, which boxes a larger result. See "Register facts"
+for the constants and fused branches. In the 16-byte layout `+`, `-` and `*` are the
 IR's checked `cadd`, `csub` and `cmul` (they trap on overflow). Everything else calls `mrbbc_binop`, which does the rest of
 mruby's rules for integers, strings, arrays and symbols (`==` compares contents: strings by bytes, arrays element by
 element).
@@ -1430,6 +1432,154 @@ stack instead (and keeps a set of object addresses to check its words against).
 String literals and symbol names are data items of the IR module: `(data "mrbbc_strPC" (const (array N (const char)))
 (string "..."))` for a `STRING` at pc PC, and one `mrbbc_symK` per distinct symbol name. Temporaries that the array
 literals are built in are extra `MV` slots of the function.
+
+### Register facts
+
+Three ideas of [miura1729/mruby](https://github.com/miura1729/mruby)'s JIT (`include/mruby/jitcode.h`), made static. That
+JIT compiles a trace from the values it sees, keeps for each VM register its type and, for a `LOADI`, its constant
+(`mrbjit_reginfo`: `type`, `constp`, `MRBJIT_REG_IMMIDATE`), and exits to the interpreter when a guard fails. Ahead of time
+there is no interpreter to exit to, so the lowering uses only what holds on every path:
+
+| JIT (`jitcode.h`) | mrbbc (`mrb_lower.cpp`) |
+| --- | --- |
+| `gen_type_guard` returns early for a register whose type `reginfo` already records, and an operand in `MRBJIT_REG_IMMIDATE` is an immediate | KnownInts: before each instruction, the registers that hold a small integer constant (a `LOADI*`, copied by `MOVE`). `ADD`, `SUB`, `MUL`, `EQ`, `LT`, `LE`, `GT`, `GE` with such a right operand test only the left one and use the constant; the slow path reads the register, so no slot is made for it |
+| `ent_jmpif_inline` / `ent_jmpnot_inline`: a comparison followed by `JMPIF` or `JMPNOT` branches on the flags (`ignor_inst_cnt = 2`) | Fused: a comparison whose result register the next instruction (`JMPIF` or `JMPNOT`) tests sets a bool on both of its paths (the integer comparison, or the truth of the value `mrbbc_binop` stored); the jump tests that bool instead of loading the value back. The value is still stored |
+| `OVERFLOW_CHECK_GEN`: add the payloads, then `jno` | `+` and `-` on the tagged words of the word layouts, with the overflow told by the signs (`emit_word_op`), and one tag test for both operands (`x & y`); the fast path jumps past the slow path (no flag to test after it) |
+
+The facts flow only along straight-line code. A pc something can reach other than from the instruction before (a jump
+target, a catch handler or its range's ends, an entry `ENTER` picks for the optional parameters) starts with none, and
+every instruction that may run program code (a send, an operator on an object, a yield) forgets all of them: a block can
+set a local of the frame (`SETUPVAR`). A fused pair must be in the same function or protected region, and its jump must
+not start a region or be the ensure clause's exit.
+
+The inner loop of `while j < 1000; c += 1 if j == 500; c = c + 3; j += 1; end` runs in 39% fewer instructions (valgrind,
+layout 8), and a mix of `fib(30)` and two integer loops about 20% faster. `tests/mrbbc/lower/reginfo_*.rb` check the
+paths against the pinned mruby: the small range's edges of layouts 4 and 8 and past 64 bits, constants across a
+conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
+give `nil`, a Symbol or `0`.
+
+#### Accessors at their call sites
+
+miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,
+linked from the overview "mrubyのJITの概要", <https://qiita.com/miura1729/items/a1828849ec8fec596e74>) names accessor inlining
+the one that helps most where it applies: a method of three instructions whose second is `GETIV` or `SETIV`. In mrbbc the
+accessors `attr_reader`, `attr_writer` and `attr_accessor` define (`Shared::accessors`) were functions of their own that
+read through the shared, uncached `mrbbc_getiv`. Now the branch of a send site's dispatch that the lookup picks for an
+accessor (`emit_method_branches`, `emit_accessor_inline`) reads or writes the receiver's instance variable itself, through
+an inline-cache cell of that site (`emit_getiv`'s cell check in the lowered code, `mrbbc_setiv_ic`); a writer gives its
+argument. The lookup (`mrbbc_find_ic`) still chooses the method and checks the count and the visibility, so a
+redefinition, a subclass's override, an alias and a frozen receiver behave as before. The runtime's `check_arity`, on the
+hit path of every send, moves its error message out of line (`arity_error`), so the hit needs no stack frame of its own.
+A loop of reader and writer calls through a method (`x * x + y * y` with `attr_reader`s) runs in 30% fewer instructions.
+`accessor_inline.rb` and `rterr/accessor_inline_frozen.rb` check it.
+
+The catalog's other entries, as mrbbc stands:
+
+| JIT optimization | mrbbc |
+| --- | --- |
+| boolean unboxing: `LT` then `JMPNOT` test the flags | Fused (above) |
+| literal folding: `LOADI R2, 0; EQ R1` compares with the constant | KnownInts (above) |
+| guard removal from the types the trace knows | KnownInts for constants; a self's class is not tracked |
+| overflow: compile as if none, invalidate the code when one happens | tagged `+`/`-` with an overflow test; the runtime boxes the result |
+| `MOVE` removal: the destination is an alias of the source | QBE forwards the store of a `MOVE` to the next load already; the store stays (a later read may need it) |
+| `LOADI` writes no type tag when the register held an integer | not needed in the word layouts (the tag is in the word) |
+| `SEND :call` and `CALL` merged | `b.call` on a block parameter is a yield (see "Blocks") |
+| method redefinition: patched entry points and callers | method epochs invalidate the send and ivar caches (see "Lookup speed") |
+| `LAMBDA` Proc objects pooled; one-element `*args` kept unboxed (<https://qiita.com/miura1729/items/f6bab26eecfa1ebc78a8>) | not done: both need an escape proof of the Proc or the rest Array |
+| method inlining in general | not done (the JIT's own author calls it the source of most of its bugs) |
+
+[mrbbc-miura-survey.md](mrbbc-miura-survey.md) covers the rest of the author's work, including his blog series on the JIT
+and his ahead-of-time compiler mruby-meta-circular. It also has a plan for what mrbbc takes next.
+
+#### Integer division inline
+
+`/` and `%` on two small integers run inline in the word layouts (`emit_binop_fast`). The code untags both operands,
+divides with `cdiv` and `crem`, and moves the quotient and remainder toward minus infinity when the remainder and the
+divisor differ in sign. A divisor of 0 or -1 takes the runtime path.
+
+`builtin_op` now counts Integer's `%`, `&`, `|`, `^` and `>>` as builtins, as it already counted `+` and `/`. Two things
+follow:
+
+- These operators skip the method lookup.
+- A top-level `def %` (an Object method) no longer shadows `Integer#%`, which matches mruby.
+
+A sieve using `%` runs in 58% fewer instructions. `int_divmod_fast.rb` and `int_op_shadow.rb` check it.
+
+#### Floats
+
+The word layouts box every Float, so a Float loop used to spend most of its time in the runtime's operator dispatch and
+the allocator. Three changes cut that, with no change to what a program sees:
+
+- `mrbbc_binop` (the slow path of every lowered operator) first checks for a Float with a Float or an Integer under
+  `+ - * /` and the comparisons. That check is small enough to need no stack frame; everything else goes to
+  `binop_rest`, the former body.
+- A boxed Float comes from the object pool's free lists (`raw_alloc`, "the collector"), not from `malloc`. This branch
+  first had a pool of its own for blocks of up to 32 bytes; main's size-class pool, which covers every object up to
+  512 bytes, replaced it when the branches met.
+- A Float literal (`LOADL` of a Float) makes its box once, into a zeroed static cell of its site (`mrbbc_flt_lit`). Every
+  later run loads the cell and copies it. The box is not on the collector's list and is born marked, so no collection
+  frees it or traces into it. In layout 4 the box comes from the arena, so its address fits in 32 bits. In layout 16 a
+  Float is no object and nothing changes.
+
+A Float `==` or `!=` with the same bits on both sides is now equal, NaN included. mruby tests identity first, and its
+word-boxed Float's identity is its bits. Before, mrbbc said `n == n` was false for a NaN `n`.
+
+| Program | Before | After |
+| --- | --- | --- |
+| Mandelbrot, 120×120, 50 iterations | 2.19 G | 0.75 G |
+| a perceptron, 5,000 epochs | 230 M | 97 M |
+| a 2D vector class with `attr_reader`s | 303 M | 228 M |
+
+Valgrind instruction counts, layout 8. `float_fast.rb` checks Float with Float and with Integer, NaN, the infinities, and
+literals in a loop and a block.
+
+##### Floats in the lowered code
+
+Where a value word is as wide as a pointer (layout 8 on a 64-bit host, layout 4 on a 32-bit one such as the Wio Terminal),
+the lowered code also does Float arithmetic itself (`emit_flt_op`, after the integer fast path):
+
+- **The test.** A word is a Float when it is 8-aligned, nonzero, and the header's kind byte is `GC_FLT`. With 4- and
+  8-byte pointers that byte is 4 bytes before the object; `mrbrt.c` checks the place and the value 12 at compile time.
+- **The operation.** A Float with a Float or a small Integer, or a small Integer with a Float, under `+ - * /`, `<`, `<=`,
+  `>` and `>=`, runs on the doubles. A result is boxed by `mrbbc_flt_box`; a comparison stores `true` or `false`.
+  Anything else (a Bignum, an object, `nil`) goes to the runtime as before.
+
+The JIT's unboxed doubles and MMC's `mrb_float2` locals, for the temporaries an expression makes. `float_unbox` in
+`lower_irep` picks an operator `+ - * /` whose result register R:
+
+- is a temporary, not a local, so no block can see it;
+- is read next by a Float operator (`+ - * /` or an ordering) in the same straight-line code;
+- is written again, after that reader, before anything reads it.
+
+In between, and after the reader until that write, there may be only loads, `MOVE`s, those operators and `ADDI`/`SUBI`,
+none of them reading R. No jump may land there and no protected region may start there.
+
+Such an operator's Float result stays in a double, with a flag that says it is there; R keeps its old value, which is still
+a valid value for the collector. The reader (`emit_unboxed_use`) works on the double when the flag is set and its other
+operand is a Float or a small Integer. Otherwise it boxes the doubles into their registers first and takes its ordinary
+path, so a `nil`, a String or an object meets a boxed Float, as before. A reader can leave its own result unboxed for the
+next one, so in `x * x - y * y + c` only the final sum is boxed.
+
+| Program | Runtime Floats (above) | Inline | Inline and unboxed |
+| --- | --- | --- | --- |
+| Mandelbrot | 751 M | 674 M | 261 M |
+| a perceptron | 97 M | 92 M | 92 M |
+| a 2D vector class | 228 M | 222 M | 222 M |
+
+The perceptron's Floats come from Array elements and its results go back to them, so there is no temporary to keep.
+`float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
+a String and an object of the program meeting an unboxed result, and division by zero.
+
+#### Symbols by the address of their name
+
+The lowered code passes a name as the address of a static string, the same at every run of a site. `intern` and
+`intern_lookup` keep a direct-mapped cache of 256 entries from that address to the symbol. An entry is filled only when the
+address is the one `sym_names` keeps for the symbol. That string stays valid and unchanged for good, so a hit is right even
+when the same bytes at another address name something else, such as a buffer reused for names built at run time.
+`ivar_node` also returns at once for an object with no instance variables yet, as in `initialize`.
+
+The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
+run time with static ones.
 
 ### Opcodes
 
@@ -3198,8 +3348,10 @@ operand. Its choices:
   the inline-cache cells) are zeroed static unions of the same kind, and `@"NAME"` is their address.
 - Arithmetic: `wadd`, `wsub`, `wmul` and `wshl` are computed in the unsigned type and converted back (the conversion is
   implementation-defined, modulo 2^n on every compiler in use; no signed overflow); `cadd`, `csub` and `cmul` call
-  `abort()` on overflow (`__builtin_*_overflow`, or portable checks without GCC or Clang); `cshr` is an arithmetic shift
-  that never shifts a negative number; a shift count must be a constant below the width or is checked at run time.
+  `abort()` on overflow (`__builtin_*_overflow`, or portable checks without GCC or Clang), and `cdiv` and `crem` on a
+  zero divisor and on the smallest value divided by -1; `cshr` is an arithmetic shift that never shifts a negative
+  number; a shift count must be a constant below the width or is checked at run time. On `double`: `fadd`, `fsub`,
+  `fmul`, `fdiv`, the ordered comparisons `lt.f` and `le.f`, and `i2f` from an integer register or constant.
 - Registers are locals declared at the top of the function and initialized, so a `goto` skips no initialization. A `let` or
   `set` whose register is never read (transitively) is dropped, but a call is kept for its effect, so the C has no unused
   variables; it compiles with `-std=c99 -Wall -Wextra -Werror` at `-O1`, `-O2` and `-Os` with GCC (host, armhf and
