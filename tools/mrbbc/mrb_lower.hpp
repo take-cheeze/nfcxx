@@ -46,6 +46,12 @@ struct LowerOptions {
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = false;
+  // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
+  // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
+  // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
+  bool prune_uncalled = false;
+  bool prune_strict = false;
+  std::vector<std::string> keep_names;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls
