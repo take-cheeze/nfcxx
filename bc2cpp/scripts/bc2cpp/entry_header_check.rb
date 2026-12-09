@@ -153,10 +153,13 @@ Dir.mktmpdir('bc2cpp-entry-header') do |dir|
   %w[tick add count label boom].each do |name|
     check.call("EntryGame##{name} is the direct form", header.include?("#define BC2CPP_ENTRY_EntryGame_#{name} 1\n"))
   end
+  # The code outside SHARED_ENTRY's printed runtime (shared_entry.rb), whose shared entries make the mrb_get_args
+  # calls of the wrappers they stand for: what the wrappers themselves read their arguments with.
+  wrappers_of = ->(text) { text.sub(%r{// SHARED_ENTRY \(shared_entry\.rb\).*?^#endif\n}m, '') }
   # ARGS_O (entry_glue.rb): an all-`o` registered wrapper reads its arguments through the shared helper.
   check.call('an all-o wrapper reads its arguments with bc2cpp_args_o',
              code.include?('bc2cpp_args_o(M, 1);') && code.include?('bc2cpp_args_o(M, 2);') &&
-               !code.match?(/mrb_get_args\(M, "oo?", &/))
+               !wrappers_of.call(code).match?(/mrb_get_args\(M, "oo?", &/))
   check.call('the struct exit hands its fields to the scalar bc2cpp_cfunc_result',
              code.include?('bc2cpp_cfunc_result(mrb_value v, mrb_state* M, int ai)'))
   Dir.mktmpdir('bc2cpp-entry-glue-off') do |off_dir|
@@ -165,7 +168,7 @@ Dir.mktmpdir('bc2cpp-entry-header') do |dir|
     ENV.delete('BC2CPP_ENTRY_GLUE')
     off ||= ''
     check.call('BC2CPP_ENTRY_GLUE=0 keeps mrb_get_args and the by-value exit',
-               off.include?('mrb_get_args(M, "oo", &') && !off.include?('bc2cpp_args_o') &&
+               wrappers_of.call(off).include?('mrb_get_args(M, "oo", &') && !off.include?('bc2cpp_args_o') &&
                  off.include?('bc2cpp_cfunc_result(Bc2cppCfuncExit e)'))
   end
   check.call('EntryGame#gather (rest argument) stays by name', header.include?("#define BC2CPP_ENTRY_EntryGame_gather 0\n"))
