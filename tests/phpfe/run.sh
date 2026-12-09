@@ -132,6 +132,22 @@ if command -v composer > /dev/null 2>&1; then
       fi
     done
   fi
+  # the program run where the project was moved (PHPFE_ROOT), its paths still the build's; without PHPFE_ROOT a note
+  # names the build's root
+  if [ -x "$cw/prog_authoritative" ] && mv "$cw/app" "$cw/moved"; then
+    (cd "$cw/moved" && PHPFE_ROOT="$cw/moved" "$cw/prog_authoritative" > "$cw/moved.got" 2> /dev/null); gs=$?
+    (cd "$cw/moved" && "$cw/prog_authoritative" > /dev/null 2> "$cw/moved.err")
+    mv "$cw/moved" "$cw/app"
+    if [ "$gs" -ne 0 ] || ! cmp -s "$cw/authoritative.want" "$cw/moved.got"; then
+      echo "FAIL composer moved: status $gs"
+      diff -a "$cw/authoritative.want" "$cw/moved.got" | head -10
+      fail=1
+    elif ! grep -q "PHPFE_ROOT set to the new place of $cw/app\$" "$cw/moved.err"; then
+      echo "FAIL composer moved: no note without PHPFE_ROOT: $(head -2 "$cw/moved.err")"
+      fail=1
+    fi
+    nc=$((nc + 1))
+  fi
   # the same project as Composer lays it out otherwise: the path repositories inside the project and linked, not
   # copied (their real paths are not under vendor/, nor their tests the project's), vendor-dir lib/deps, and the APCu
   # autoloader (which, without apcu, behaves as the plain one)
