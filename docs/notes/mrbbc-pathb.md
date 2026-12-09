@@ -1447,6 +1447,50 @@ only in an IR register, is pinned to the caller's frame until its next splat cal
 holds a new value in a C local across an allocation protects it (`gc_protect`). `-DMRBBC_GC_CONSERVATIVE=1` scans the C
 stack instead (and keeps a set of object addresses to check its words against).
 
+#### Live roots
+
+The collector marks every register of every registered frame, so a register the function never reads again keeps its
+object alive until the register is written: a large Array in a local that the rest of the method does not use survives
+every collection of a long loop after it, and in `a = build; t += a.size; b = build` the first result is still reachable
+while the second is built. MMC (miura1729's mruby compiler) gives its collector a per-call-site table of the live slots
+(gctab). mrbbc instead stores nil into the dead registers (`live_clears` in `mrb_lower.cpp`), which needs no change to the
+runtime, the frame record or the marker:
+
+- Liveness is computed per instruction over the bytecode CFG (backward, to a fixed point): `reg_use` lists the registers
+  each opcode reads and writes (a call reads its receiver, arguments, keyword pairs and block register; a call without a
+  block reads the block register too, to be safe); an opcode it does not model (`ARGARY`, `BLKPUSH`, `KARG`, `TDEF`, ...)
+  reads every register. A store of nil into a register that is dead at that point is sound however control got there: no
+  path reads the register before writing it. So the analysis decides only where stores are worth their cost.
+- A forward pass tracks the registers that may hold an object (written by an instruction that can produce one, or a `MOVE`
+  of such a register, and not cleared since): the loads of immediates, the comparisons and `ADDI`/`SUBI` are not counted.
+- An edge of the CFG clears the held registers that are dead at its target and exposed there: a call (a send, `super`, a
+  block call, an opcode `reg_use` does not model) is reached from the target before anything writes them, so a collection
+  in it would mark them (an operator's slow path may allocate too, but it is not counted). The edges are: an edge into a pc a jump lands on (the start
+  of a loop, the code after it, an arm of a conditional), and a fall-through where a local variable (a register below
+  `nlocals`) dies; a temporary dies at nearly every instruction and is written again soon. An edge inside the innermost
+  loop that holds both of its ends clears nothing, so a loop's stores run once, on the edges that enter and leave it. The
+  stores of a fall-through go before the next instruction's label, those of a `JMP` before its jump, those of a taken
+  `JMPIF`/`JMPNOT`/`JMPNIL` in its taken branch (fused comparisons too); none where an earlier instruction's code already
+  did the next one (a literal run, a `def` run, an elided or fused instruction).
+- Never cleared: register 0 (self), the registers past the irep's `nregs` (the lowering's working space) and, in a frame
+  its closures keep (`c.heap`), the registers a block of the irep's subtree reads or writes (`GETUPVAR`, `SETUPVAR`, at any
+  level) and the parameters up to the block register (a block's `yield`, zsuper's `ARGARY` and `BLKPUSH` read those of
+  their method). An irep with a catch table is left alone: a handler reads registers after a raise from any pc of its
+  protected range, and the regions run in functions of their own.
+
+On the program of `a = build(100_000, "a"); t += a.size; b = build(...); c = build(...)` called three times, the peak of
+the objects drops from 115.4 MB to 35.6 MB (`MRBBC_GC_STATS=1`; 30.5 MB to 10.8 MB with `MRBBC_GC_THRESHOLD=1000000`).
+The benchmarks of the hot-path figure (arrays, blocks, strings, mandel, nn, vec, primes, divmod) collect at most once
+and keep their totals and peaks; their instruction counts (valgrind, layout 8) change by +0.10% (arrays), +0.06% (vec),
++0.05% (strings) and under +0.01% for the others. Without the `exposed` condition (every held dead register on the edges
+above) the stores cost up to +0.5% (blocks, nn) for the same memory. `--no-live-roots` leaves the registers alone. `tests/mrbbc/lower/gc_live_roots.rb` checks the paths (locals
+that die in straight-line code and in loops, optional and keyword parameters, a frame its block keeps, zsuper, a yield,
+rescue, ensure and retry around calls of methods that clear, `case`, `until` with `break`); run it with
+`MRBBC_GC_THRESHOLD=1` too.
+
+Not done: the argument vectors and temporaries in the frame's slots are still marked until the call site runs again, and
+a register that dies inside a loop keeps its value until the loop's next write of it.
+
 String literals and symbol names are data items of the IR module: `(data "mrbbc_strPC" (const (array N (const char)))
 (string "..."))` for a `STRING` at pc PC, and one `mrbbc_symK` per distinct symbol name. Temporaries that the array
 literals are built in are extra `MV` slots of the function.
@@ -1476,6 +1520,61 @@ paths against the pinned mruby: the small range's edges of layouts 4 and 8 and p
 conditional's join and a block that sets the local, comparisons of Floats and Strings, and a program `<` and `==` that
 give `nil`, a Symbol or `0`.
 
+#### Type facts
+
+The JIT's guards recorded once, ahead of time (`type_facts` in `mrb_lower.cpp`). A forward dataflow over each function's
+bytecode, iterated to a fixpoint, gives for each instruction the registers whose kind of value is proved on every path
+that reaches it: a small integer (the layout's unboxed one), an Integer (small, boxed or a Bignum) or a Float. At a join
+two facts meet: a small integer and an Integer give an Integer, other different kinds give nothing. Unlike KnownInts, the
+facts cross jumps and loop back edges.
+
+The sources, each sound on its own:
+
+- `LOADI*` (a small integer, or an Integer outside layout 4's range), `LOADL` of an Integer or a Float, and `MOVE`.
+- `+ - * /` of operands with facts: a Float with a Float or an Integer (either side) gives a Float, an Integer with an
+  Integer an Integer (boxed, or a Bignum, when it overflows; never a Float). These are the runtime's own operators, which
+  the lowering applies to every such pair (a program's `def +` in `Integer` or `Float` changes neither the lowered fast
+  paths nor mruby's). Neither runs program code, so they keep the facts that a call would drop.
+- In a build without mruby-complex (`--without-gem=complex`, where no Complex value exists), a Float on the left of
+  `+ - * /` gives a Float whatever the right operand is, since Float's operators give a Float or raise. With Complex,
+  `2.0 * c` of a Complex `c` is a Complex, so the right operand must be proved a number.
+
+Not a source: a guard that passed. After `x + y` the fast path knows `x` was a small integer, but the runtime's path
+joins it at the same place, so on that join nothing is known of `x`. Keeping the fact would need the code after the
+operator twice (the JIT has its side exit instead). Loop counters (`i += 1`) are therefore Integers, not small integers:
+their `+` may overflow.
+
+What drops facts:
+
+- A write: a send (`SEND`, `SSEND`, their `0` and `B` forms, `GETIDX`, `SETIDX`) drops every register from its first one
+  on, an instruction the pass does not model drops all of them.
+- Program code that may run (a send, an operator whose operands are not proved numbers, a constant read, `STRCAT`'s
+  `to_s`) drops the registers a nested block can set: every register a `SETUPVAR` of a nested irep names, at any level.
+- An edge the bytecode does not show: a catch handler, the begin and end of its range, an entry `ENTER` picks for the
+  optional parameters and a `JMPUW` target start with nothing, and so does a jump into or out of a protected range (an
+  ensure clause may run on the way). These pcs are also entries of the iteration, so that what follows them is joined in.
+
+What the operators do with them (`emit_int_op`, `emit_word_op`, `emit_flt_op`, `emit_binop_fast`):
+
+- An operand proved a small integer is not tested; with both proved, `< <= > >= == != & | ^` have no runtime path.
+- An operand proved a Float skips the integer path. Its double is loaded without the header test, and a Float with a
+  Float or a small integer has no runtime path at all.
+- With neither operand able to be a Float (both proved Integers), the Float path is not emitted.
+- In layout 16 the tag tests of proved small integers go, and an operand proved a Float goes straight to the runtime.
+
+| Program | Before | Type facts | And Float locals (below) |
+| --- | --- | --- | --- |
+| Mandelbrot | 270.6 M | 260.5 M | 135.0 M |
+| a perceptron | 96.1 M | 93.5 M | 92.2 M |
+| a 2D vector class | 190.6 M | 190.6 M | 188.3 M |
+
+Valgrind instruction counts, layout 8. Most of Mandelbrot's operands are locals computed from `size`, a parameter: with
+Complex in the build, `2.0 * x / size` is not proved a Float, so the facts take out only the tests of the literals and
+the counters' Float paths. `reginfo_types.rb` checks loops, joins of an Integer and a Float, overflow into a Bignum in a
+loop, a local made a String or `nil` in one branch, a block (called by `each`, later, and by a program operator) that
+sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
+`reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
+
 #### Accessors at their call sites
 
 miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,
@@ -1497,7 +1596,7 @@ The catalog's other entries, as mrbbc stands:
 | --- | --- |
 | boolean unboxing: `LT` then `JMPNOT` test the flags | Fused (above) |
 | literal folding: `LOADI R2, 0; EQ R1` compares with the constant | KnownInts (above) |
-| guard removal from the types the trace knows | KnownInts for constants; a self's class is not tracked |
+| guard removal from the types the trace knows | KnownInts for constants, type facts (small integer, Integer, Float) merged at joins; a self's class is not tracked |
 | overflow: compile as if none, invalidate the code when one happens | tagged `+`/`-` with an overflow test; the runtime boxes the result |
 | `MOVE` removal: the destination is an alias of the source | QBE forwards the store of a `MOVE` to the next load already; the store stays (a later read may need it) |
 | `LOADI` writes no type tag when the register held an integer | not needed in the word layouts (the tag is in the word) |
@@ -1588,6 +1687,32 @@ The perceptron's Floats come from Array elements and its results go back to them
 `float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
 a String and an object of the program meeting an unboxed result, and division by zero.
 
+##### Float locals across a loop's back edge
+
+A temporary stays unboxed only within straight-line code, so `zr = t` in a loop boxed a Float every iteration. A local
+can now keep its Float in a double too (`flt_local` in `lower_irep`), in a function with no catch table, for a local no
+nested block reads or sets (no `GETUPVAR` or `SETUPVAR` of it):
+
+- **The pair.** Such a local L has a double `dL` and a flag `fL` that says the Float is there, made at the very start of
+  the function's body. The flag is a value of the lowered code, so it is right after any join and around the back edge
+  without a dataflow; while it is set, L's slot keeps an older value, which is still valid for the collector.
+- **Setting it.** A `MOVE` into L of an operator's unboxed result (`float_unbox` now accepts such a `MOVE` as the
+  result's reader) or of another such local copies the pair. A `MOVE` of L into a temporary whose reader is a Float
+  operator copies the pair into the temporary's own `Unboxed` (a snapshot, so a later write of L does not change it).
+- **Boxing it.** Any other read boxes L into its slot first (`materialize`: `mrbbc_flt_box`, then the flag is cleared).
+  The loads, `MOVE`, `NOP`, `JMP`, the conditional jumps and the operators box only the locals they read; every other
+  instruction boxes all of them. A load or any other `MOVE` into L clears the flag. A run of literal loads
+  (`mrbbc_lit_run`) takes only loads into other registers then.
+- **Dead temporaries.** A temporary that an operator left unboxed must not be read after its reader until it is written
+  again. That was checked along straight-line code; in a function with no catch table it is now a liveness analysis
+  over the jumps (an instruction it does not model reads every register), so a sum whose `MOVE` into the local is
+  followed by the loop's `JMP` qualifies.
+
+In Mandelbrot's inner loop nothing is boxed any more: 260 M to 135 M instructions, no allocation left (see the table
+under "Type facts"). `float_unboxed_locals.rb` reads such locals by an operator, a send, a return, a test, a block (the
+local is not unboxed then), string interpolation, `==`, an increment and another local, with optional parameters, an
+Integer result turning into a Float, a `break` with a value, Infinity and NaN, and a loop of the main program.
+
 #### Symbols by the address of their name
 
 The lowered code passes a name as the address of a static string, the same at every run of a site. `intern` and
@@ -1599,6 +1724,37 @@ when the same bytes at another address name something else, such as a buffer reu
 The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
 run time with static ones.
 
+#### Instance variables inline
+
+An object's instance variables are a list of `MIvar` nodes at `MObj.ivars`, the last one set first. The first nodes of
+an object are not allocations of their own: `MObj` ends in `nslot` slots (`slot[]`) in the same allocation, and
+`ivar_new_node` hands out the next free slot before it allocates a `GC_IVAR` node. Slots go on the same list as heap
+nodes, so every walk of the list (lookup, the caches, `remove_instance_variable`, `dup` and `clone`, the compatibility
+layer's enumeration) is unchanged. A slot is never handed out twice: a removed instance variable's slot stays unused
+until the object is freed.
+
+The number of slots comes from the class. `MClass.ivar_slots` is the most instance variables any instance of the class
+has had, up to `OBJ_SLOTS_MAX` (8), and `obj_new` gives a new instance that many. So the first instance of a class
+allocates a node per instance variable, and the instances after it allocate none as long as they have no more. A class
+whose instances have no instance variables, such as most exception classes, adds no bytes to them. `mrbbc_alloc`
+(`new`), `dup` and `clone`, rescued exceptions, `Set` and `Enumerator::Lazy` objects use `obj_new`. Objects the runtime
+makes elsewhere have no slots and keep the heap nodes.
+
+A slot is not a GC object: it has no header, and `mark_obj` must never see it. The collector's `GC_OBJ` case therefore
+walks the object's list itself. It marks each node's value, and sets the mark bit of each heap node (`obj_slot` tells
+the two apart by address) without traversing it. A heap node of an object is never reached on its own in the precise
+collector, as only classes and globals hand their lists to `mark_obj`. Under `MRBBC_GC_CONSERVATIVE` a stack word can
+reach one; its traversal may then pass a slot address to `mark_obj`, which `set_has` rejects. The inline caches keep
+node pointers as before. A slot lives as long as its object, and a collection or a removal bumps the ivar epoch.
+
+`dup` and `clone` of a program object now copy the list in the original's order; they used to reverse it.
+
+On the vector benchmark (`class V` with `@x`, `@y`, `@z`, a `V.new` per operation) the ivar allocations fall from
+120,006 to 3, the bytes allocated from 13.4 MB to 11.8 MB, and the instructions from 190.6 M to 182.0 M.
+`ivar_inline_slots.rb` covers objects with more instance variables than the slots, instance variables set after `new`,
+`remove_instance_variable` of a slot, `dup` and `clone` with `initialize_copy`, and values that must survive
+collections (with `MRBBC_GC_THRESHOLD=1`).
+
 #### Arrays that do not escape
 
 An array literal (`ARRAY`, `ARRAY2`) reads consecutive registers, so `mrbbc_ary_lit` makes it in one call. The array has
@@ -1607,29 +1763,137 @@ no second `malloc`. `ary_inline` tells such an array apart by its items pointer.
 of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
 functions and `new_ary_value` assign or free an array's items.
 
-A literal array whose only use is a blockless `min` or `max` right after it never escapes. Examples are `[a, b].max` and
-`[x, y, z].min`. The pattern applies only when all of these hold:
+A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are three
+patterns:
 
-- the call writes the array's register;
-- no jump lands on the call, and it starts no protected region;
-- neither the program, its gems nor its native methods define a method of that name.
+- **A builtin call.** A blockless call without arguments of `min`, `max`, `sum`, `first`, `last`, `size`, `length` or
+  `empty?` follows the array. Examples are `[a, b].max` and `[x, y, z].sum`. These builtins run no program code and keep
+  no reference to the array. The call must write the array's register, and neither the program, its gems nor its native
+  methods may define a method of that name. The lowering then emits the answer instead of the array and the `SEND`.
+  `first`, `last`, `size`, `length` and `empty?` become a move or a constant. `min` and `max` become `mrbbc_vals_minmax`,
+  and `sum` becomes `mrbbc_vals_sum`. Each runs on the registers the loop that `Array#min`, `#max` and `#sum` share, so
+  the results and errors are the same: `sum` takes only Integers, as the builtin does.
+- **A near index.** A `GETIDX` of the array's register comes after one instruction that sets the index. That instruction
+  is a `LOADI` of a small integer or a `MOVE` from another register (`[a, b][1]`, `[a, b][i]`). A constant index becomes
+  a move of the item (or nil). A register index becomes `mrbbc_vals_aref`, which makes the array only for an index that
+  is not an Integer (a Range, ...), and then calls `mrbbc_getidx`. Both run before the index's instruction, which may
+  overwrite an item.
+- **A far index.** A `GETIDX` comes after up to 16 instructions that neither read nor write the array's register, for
+  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions may be moves, loads,
+  arithmetic, blockless sends, and `GETIDX` or `ARRAY` on registers above it. The items are copied to a slot of the
+  function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
 
-Then the call is the builtin's, and the lowering emits `mrbbc_vals_minmax` on the registers instead of the array and the
-`SEND`. `vals_minmax` is the builtin's comparison loop, which `Array#min` and `Array#max` share, so the results and errors
-are the same.
+The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` the program defines is called. In every
+pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
+exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
+array. The run's own `ARRAY` also makes one allocation now (`mrbbc_ary_lit`), not an empty array followed by a push per
+item. That matters in a loop at the top level.
 
-On a benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, a pair returned from a method), the count
-falls from 194 M to 103 M instructions. Array allocations fall from 200,000 to 150,000. The remaining arrays escape:
-- a pair returned from a method;
-- an argument passed to a method that indexes it.
+mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
+is nothing to fuse there.
 
-Removing them needs an analysis across methods. `ary_literal_noescape.rb` covers inline arrays that grow, shrink and are
-copied, the fused `min` and `max` on mixed values, and a `min` the program does not define.
+**Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
+values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
+
+- each `RETURN` (or `RETURN_BLK`) comes right after the `ARRAY` that writes its register, and no jump lands on it;
+- the body has no other return, no catch table and no block.
+
+A self call of such a method whose value is only destructured right after gets the values with no array (`mret_site`).
+`s, d = pair(i, 3)` is `SSEND a` followed by `AREF`s of `R[a]` for 0 .. n-1. The registers `R[a]` .. `R[a+n-1]` must be
+temporaries that the code after the `AREF`s writes before it reads them.
+
+The world stays open. The call looks the method up as any call does (`mrbbc_find_ic`). Only the branch for a method number
+whose body is a `multi_ret` body of the same n asks for the values. It calls `mrbbc_mret_ask` and then the body's
+function. The function takes the request and clears it on entry (`mrbbc_mret_take` in `root_frame`), before anything can
+raise or call. The request is the runtime's, not a cell of the module: nfcast-rb's compiled object has its own copies of
+the module's data, and a caller in one tier may call a function in the other. At the
+`ARRAY` before a return, the function then writes items 1 .. n-1 to the caller's registers after `ret`. It leaves item 0
+in the returned register, so the return writes it to `R[a]`. Without the request, the same function makes the array.
+
+When a call finds another method, the redefined one or any other, that method gives an ordinary value. `mrbbc_aref_spread`
+then destructures that value into `R[a]` .. `R[a+n-1]` as the `AREF`s would. After either path, the `AREF`s copy from
+`R[a+k]`. A method defined later with another length or a single value is handled the same way.
+
+Calls through `send`, a call with a receiver, and a value that is kept still get the array. `ary_multi_ret.rb` covers
+these cases:
+
+- returns from several places;
+- other lengths;
+- an exception before the return;
+- a method of a class;
+- redefinitions at run time to a single value and to three values.
+
+On the benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, `s, d = pair(i, 3)`), measured here
+with callgrind, the count falls from 148.6 M to 108.3 M instructions with the literal run's `mrbbc_ary_lit`. The
+`multi_ret` pair then brings it to 97.5 M. Array allocations fall from 150,000 to 100,000. The two arrays that remain are
+the arguments of `dist([i, 1], [2, i])`, which only indexes them (`p[0]`, `q[1]`).
+
+Removing them is the next step across methods: a parameter that the body only reads with a constant `GETIDX`/`GETIDX0`
+and never stores, passes on or returns. The design would be a second entry of such a body (`mrb_mN_v`) that takes those
+parameters as runs of values in the caller's frame. Calls through the same `find_ic` branches would select it, and with
+the same open-world fallback. The body's `GETIDX` of the parameter becomes a move, or `mrbbc_vals_aref` for an index that
+is not constant. It is not done: each such body would be lowered twice.
+
+`ary_literal_noescape.rb` covers inline arrays that grow, shrink and are copied, the fused `min` and `max` on mixed values,
+and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
+indexes. `ary_literal_noescape3.rb` defines `sum`, `first`, `last` and `empty?` on Array, and `size` and `length` on a
+class of its own, so those calls keep the array.
 
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
 block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
 the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
+
+#### Array indexing inline
+
+The JIT's primitives (the blog's part 11, [mrbbc-miura-survey.md](mrbbc-miura-survey.md)) compile `Array#[]` and its
+kind at the send site. mrbbc now does the same for three of them, ahead of time:
+
+- `GETIDX` and `GETIDX0` (`a[i]`, `a[0]`): `emit_ary_get`.
+- `SETIDX` (`a[i] = v`): `emit_ary_set`.
+- `size` and `length` with no arguments (the zero-argument builtin's `SEND0`): `emit_ary_size`.
+
+Each tests the receiver in the lowered code and runs the operation there, then jumps past the runtime call, which stays
+as the slow path:
+
+- The receiver is an Array. In the word layouts it is an object word (8-aligned and not 0) whose header's kind byte, 4
+  bytes before the object, is `GC_ARY`, as the Floats test `GC_FLT`. In the 16-byte layout its tag byte is `MRBBC_ARY`
+  and the address is at offset 8.
+- The index is an Integer: a small one in the word layouts, a tagged int64 in the 16-byte one.
+- The index is in range. A negative index counts from the end: the sign mask of `i` adds the length, and one unsigned
+  comparison checks `0 <= i < len`.
+- For `[]=`, the frozen bit of the header (bit 1 of the byte after the kind) is clear.
+
+An index out of range, a Float or Bignum index, a Range, any other receiver (a Hash, a String, an object with its own
+`[]`) and a frozen Array go to the runtime as before. So do a read that gives `nil` and a write that grows the Array.
+The element address is `items + i * sizeof(MV)`, an `offset` by a register. The C emitter and the QBE emitter now
+accept such an offset; nfcast-rb already did.
+
+Where it applies:
+
+- The word layout must be as wide as a pointer (layout 8 on a 64-bit host, layout 4 on a 32-bit one).
+- The 16-byte layout needs an LP64 target, where the C `long` of `MAry`'s length is the index's int64.
+- Layout 4 on a 64-bit host keeps the calls.
+
+The runtime's `Array#[]` and `[]=` look up no program method (mruby's `OP_GETIDX` and `OP_SETIDX` do not either). Still,
+a program, gem or native method that defines `[]` or `[]=` turns that inline path off for the whole program.
+`size` and `length` run inline only on the builtin's path: with a program `size`, it is the branch where the lookup found
+none.
+
+`mrbrt.c` checks `GC_ARY`'s number and `MAry`'s field offsets at compile time. `rterr/ary_index_inline_frozen` checks the
+frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums loop (`p[0] - q[0]`) falls from 148.6 M to
+139.3 M instructions (6%). A small perceptron's training loop (`w[j] * row[j]`, `w[j] += ...`) falls from 96.1 M to
+86.3 M (10%); its remaining time is boxing Floats. `ary_index_inline.rb` covers:
+
+- in-range, negative and out-of-range indices, and `[][0]`;
+- a big index;
+- String, Hash and default-Hash receivers;
+- a Range index;
+- `[]=` that grows the Array, and a Hash `[]=`;
+- `size` and `length` of an Array, a String and a Hash;
+- a frozen Array.
+
+`ary_index_shadow.rb` has a class with its own `[]`, `[]=` and `size`.
 
 ### Opcodes
 

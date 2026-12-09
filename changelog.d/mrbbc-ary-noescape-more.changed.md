@@ -1,0 +1,1 @@
+mrbbc: a literal array used only by a blockless `sum`, `first`, `last`, `size`, `length`, `empty?` or an index makes no array, a literal run's array is one allocation, and a self call of a method that returns a literal array of fixed length, destructured right away, gets the values without the array.

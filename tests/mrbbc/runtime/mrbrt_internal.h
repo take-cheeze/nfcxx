@@ -279,14 +279,29 @@ typedef struct MClass {
   struct MClass **pres;
   long npre, cappre;
   int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  int ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
+                         * OBJ_SLOTS_MAX */
 } MClass;
 
+/* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
+ * of their own but the slots at the end of the object (slot[0..nslot), the first nused of them taken, in the order the
+ * ivars were added): the GC marks their values through the object and frees them with it. A node past the slots is a
+ * GC_IVAR of its own. A slot is never taken twice (a removed ivar's slot stays unused), so nadded, the nodes ever added
+ * (counted up to OBJ_SLOTS_MAX), is what the class's ivar_slots learns from. */
+#define OBJ_SLOTS_MAX 8
 typedef struct MObj {
   MClass *cls;
   MIvar *ivars;
   MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
   struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
+  unsigned char nslot, nused, nadded;
+  MIvar slot[];
 } MObj;
+
+/* whether v is one of o's inline slots */
+static inline int obj_slot(const MObj *o, const MIvar *v) {
+  return (uintptr_t)v >= (uintptr_t)o->slot && (uintptr_t)v < (uintptr_t)(o->slot + o->nslot);
+}
 
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
@@ -304,6 +319,7 @@ enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2
 
 /* the collector and the Integer helper that the value accessors below use */
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
+RT_SHARED MObj *obj_new(MClass *c);
 RT_SHARED double big_double_mv(const MV *v);
 
 #if MRBBC_VALUE != 16
@@ -450,6 +466,7 @@ RT_SHARED void cpx_format(Buf *b, const MV *v);
 RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m);
 RT_SHARED void flo_format(char *out, double f);
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
+RT_SHARED MObj *obj_new(MClass *c);
 RT_SHARED int gc_protect(const MV *v);
 RT_SHARED void gc_unprotect(int mark);
 RT_SHARED MHash *hash_of(const MV *v);

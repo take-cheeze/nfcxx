@@ -465,6 +465,12 @@ void mrbbc_flt_new(MV *dst, long long bits) {
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
 typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
+/* Array#[], Array#[]= and Array#size inline (mrb_lower.cpp's emit_ary_get, emit_ary_set, emit_ary_size) tell an Array by
+ * that byte too, read MAry's len at offset 0 and items past len and cap, and read the frozen bit as bit 1 of the byte
+ * after the kind (marked, then frozen: the first bit-field is the low bit on the targets the route uses;
+ * rterr/ary_index_inline_frozen checks it) */
+typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
+typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
@@ -1139,9 +1145,10 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
+        /* as the ARRAY lowered outside a run (lower_array): one allocation of the exact size */
         n = code[2];
-        mrbbc_ary_new(tmp, n);
-        for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &r[code[1] + i]);
+        if (n == 0) mrbbc_ary_new(tmp, 0);
+        else mrbbc_ary_lit(tmp, &r[code[1]], n);
         *d = *tmp;
         code += 3;
         break;
@@ -2916,17 +2923,38 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (cls_of(cls) == builtin_cls(BC_DATA)) mrbbc_raise("NoMethodError", "undefined method 'new' for class Data");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(cls);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(cls));
   set_obj(dst, MRBBC_OBJ, o);
+}
+
+/* A new object of class c (rooted by the caller) with no ivars, and the inline slots its class's instances have needed (see
+ * MObj): an object whose ivars fit makes no allocation of its own per ivar. */
+RT_SHARED MObj *obj_new(MClass *c) {
+  unsigned n = c != NULL ? (unsigned)c->ivar_slots : 0;
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(MIvar));
+  o->cls = c;
+  o->nslot = (unsigned char)n;
+  return o;
 }
 
 static MIvar **ivars_of(const MV *self) {
   if (tag_of(self) == MRBBC_OBJ) return &obj_of(self)->ivars;
   if (tag_of(self) == MRBBC_CLS) return &cls_of(self)->ivars;
   return NULL;
+}
+
+/* A node for a new ivar of self (an object or a class, rooted by the caller), not yet on its list: an object's next free
+ * inline slot, else a GC_IVAR (which may collect). An object's class learns how many ivars its instances get. */
+static MIvar *ivar_new_node(const MV *self) {
+  if (tag_of(self) == MRBBC_OBJ) {
+    MObj *o = obj_of(self);
+    if (o->nadded < OBJ_SLOTS_MAX) {
+      o->nadded++;
+      if (o->cls != NULL && o->nadded > o->cls->ivar_slots) o->cls->ivar_slots = o->nadded;
+    }
+    if (o->nused < o->nslot) return &o->slot[o->nused++];
+  }
+  return gc_alloc(GC_IVAR, sizeof(MIvar));
 }
 
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
@@ -3134,7 +3162,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
     v->val = *val;
     return;
   }
-  v = gc_alloc(GC_IVAR, sizeof *v);
+  v = ivar_new_node(self);
   v->name = name;
   v->sym = intern(name);
   v->val = *val;
@@ -3430,6 +3458,15 @@ void mrbbc_aref(MV *dst, const MV *v, long i) {
   else {
     *dst = nil_value();
   }
+}
+
+/* The AREFs of 0 .. n-1 of r[0] into r[0] .. r[n-1] (a call asked a multi_ret method for its values and another method gave
+ * one value): the destructuring `a, b = x`, as mrbbc_aref does it. No allocation, so the value needs no root once r[0] is
+ * written. */
+void mrbbc_aref_spread(MV *r, long n) {
+  MV v = r[0];
+  long i;
+  for (i = n - 1; i >= 0; i--) mrbbc_aref(&r[i], &v, i);
 }
 
 void mrbbc_blk_args(MV *argv, const MV *blk) {
@@ -7191,6 +7228,13 @@ void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *lim
 }
 
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */
+/* An Integer index as a C long. One outside long's range (an ILP32 target) is past either end of any Array or String, as
+ * LONG_MIN or LONG_MAX. */
+static long index_long(const MV *idx) {
+  const int64_t v = int_of(idx);
+  return v > (int64_t)LONG_MAX ? LONG_MAX : v < (int64_t)LONG_MIN ? LONG_MIN : (long)v;
+}
+
 static int ary_index(const MAry *a, long idx, long *out) {
   long i = idx;
   if (i < 0) i += a->len;
@@ -7260,7 +7304,7 @@ void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += a->len;
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
     return;
@@ -7312,7 +7356,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i;
-    if (ary_index(a, (long)int_of(idx), &i) && i < a->len) r = a->items[i];
+    if (ary_index(a, index_long(idx), &i) && i < a->len) r = a->items[i];
     *dst = r;
     return;
   }
@@ -7344,7 +7388,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     const MStr *s = str_of(recv);
-    long i = (long)int_of(idx);
+    long i = index_long(idx);
     if (i < 0) i += s->len;
     if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
     *dst = r;
@@ -7354,7 +7398,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     long n, i;
     if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     n = match_of(recv)->n;
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if (i < 0) i += n;
     *dst = i >= 0 && i < n ? match_group(recv, i) : nil_value();
     return;
@@ -7402,7 +7446,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MV item = *v;
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen) {
     a = ary_of(recv);
-    i = (long)int_of(idx);
+    i = index_long(idx);
     if ((unsigned long)i < (unsigned long)a->len) {
       a->items[i] = item;
       return;
@@ -7438,7 +7482,8 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[]= with a non-integer index is not implemented by mrbbc");
   check_mutable(recv);
   a = ary_of(recv);
-  i = (long)int_of(idx);
+  i = index_long(idx);
+  if (i == LONG_MAX) mrbbc_raise("IndexError", "index too big");
   if (i < 0) {
     char msg[96];
     if (i + a->len < 0) {
@@ -7684,6 +7729,54 @@ static MV vals_minmax(const MV *items, long n, int max) {
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
   MV r = vals_minmax(src, n, max);
   *dst = r;
+}
+
+/* The blockless Array#sum (no argument) of n values, as the builtin computes it: Integers only (another element, or a sum
+ * past 64 bits, is NotImplementedError). It runs no program code. */
+static MV vals_sum(const MV *items, long n) {
+  int64_t total = 0;
+  long i;
+  for (i = 0; i < n; i++) {
+    const MV *x = &items[i];
+    if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
+      mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+  }
+  return int_value(total);
+}
+
+/* `[src[0], ..., src[n-1]].sum` of a literal array that does not escape. dst may be one of the sources. */
+/* A call asks a multi_ret method (mrb_lower.cpp) for its values in place of the array; the method takes the request on
+ * entry, before anything can raise or call. The request is the runtime's, so both tiers of nfcast-rb see it. */
+static long mrbbc_mret_req;
+void mrbbc_mret_ask(void) { mrbbc_mret_req = 1; }
+long mrbbc_mret_take(void) {
+  const long r = mrbbc_mret_req;
+  mrbbc_mret_req = 0;
+  return r;
+}
+
+void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
+  MV r = vals_sum(src, n);
+  *dst = r;
+}
+
+/* `[src[0], ..., src[n-1]][idx]` (GETIDX) of a literal array that does not escape: an Integer index is Array#[]'s element
+ * or nil, with no array made; another index (a Range, a Float, ...) gets the array, made then, and mrbbc_getidx. dst may be
+ * one of the sources or the index. */
+void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
+  MrbbcGCFrame frame;
+  MV roots[2];
+  if (tag_of(idx) == MRBBC_INT) {
+    int64_t i = int_of(idx);
+    if (i < 0) i += n;
+    *dst = i >= 0 && i < n ? src[i] : nil_value();
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[1] = *idx;
+  mrbbc_ary_lit(&roots[0], src, n);
+  mrbbc_getidx(dst, &roots[0], &roots[1]);
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
@@ -8301,20 +8394,19 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
-        MObj *o = gc_alloc(GC_OBJ, sizeof *o);
-        MIvar *v;
-        o->cls = obj_of(recv)->cls;
-        o->ivars = NULL;
-        o->sdefs = NULL;
+        MObj *o = obj_new(obj_of(recv)->cls);
+        MIvar *v, **tail = &o->ivars;
         set_obj(&copy, MRBBC_OBJ, o);
         mark = gc_protect(&copy);
+        /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
-          MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
+          MIvar *w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
           w->val = v->val;
-          w->next = obj_of(&copy)->ivars;
-          obj_of(&copy)->ivars = w;
+          w->next = NULL;
+          *tail = w;
+          tail = &w->next;
         }
         gc_unprotect(mark);
       }
@@ -17693,10 +17785,7 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   }
   set_obj(&klass, MRBBC_CLS, c);
   /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(&klass);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(&klass));
   set_obj(dst, MRBBC_OBJ, o);
   error->exception = *dst;
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
@@ -17959,8 +18048,14 @@ static void traverse(const void *p) {
     }
     case GC_OBJ: {
       const MObj *o = p;
+      const MIvar *v;
       mark_obj(o->cls);
-      mark_obj(o->ivars);
+      /* The ivar nodes, here rather than through each other (an inline slot is not an object: see MObj): a GC_IVAR node is
+       * marked without being traversed, as its value and the rest of the list are marked here. */
+      for (v = o->ivars; v != NULL; v = v->next) {
+        if (!obj_slot(o, v)) HDR(v)->marked = 1;
+        mark_value(&v->val);
+      }
       mark_obj(o->sdefs);
       mark_obj(o->ext);
       break;
@@ -19303,13 +19398,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         return;
       }
       if (tag_of(recv) == MRBBC_ARY) {
-        int64_t total = 0;
-        for (i = 0; i < ary_of(recv)->len; i++) {
-          const MV *x = &ary_of(recv)->items[i];
-          if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
-            mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
-        }
-        *dst = int_value(total);
+        *dst = vals_sum(ary_of(recv)->items, ary_of(recv)->len);
         return;
       }
       no_method("sum", recv);
@@ -25137,10 +25226,7 @@ static void set_new(MV *dst, MClass *cls) {
   MrbbcGCFrame frame;
   MObj *o;
   mrbbc_gc_enter(&frame, r, 2);
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls != NULL ? cls : builtin_cls(BC_SET);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls != NULL ? cls : builtin_cls(BC_SET));
   set_obj(&r[0], MRBBC_OBJ, o);
   mrbbc_setiv(&r[0], "set", &r[1]);  /* the ivar first: storing into it later does not allocate */
   mrbbc_hash_new(&r[1], 0);

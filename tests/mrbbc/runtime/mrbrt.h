@@ -585,6 +585,11 @@ void mrbbc_ary_new(MV *dst, long cap);
 /* ARRAY in one call: dst = a new array of the n values at src, in one allocation; dst may be in src. */
 void mrbbc_ary_lit(MV *dst, const MV *src, long n);
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
+void mrbbc_vals_sum(MV *dst, const MV *src, long n);
+void mrbbc_mret_ask(void);
+long mrbbc_mret_take(void);
+void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
+void mrbbc_aref_spread(MV *r, long n);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);

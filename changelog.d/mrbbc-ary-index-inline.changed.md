@@ -1,0 +1,1 @@
+- mrbbc: `Array#[]` and `Array#[]=` with an Integer index and `Array#size`/`length` now run inline in the lowered code. The runtime call still handles anything else (`docs/notes/mrbbc-pathb.md`, "Array indexing inline").

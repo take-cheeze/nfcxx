@@ -21,8 +21,7 @@ static void lazy_new(MV *dst, const MV *src, const MV *ops) {
   roots[0] = *src;
   roots[1] = *ops;
   cls = builtin_cls(BC_LAZY);  /* made (allocated) before the object, which nothing roots yet */
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls;
+  o = obj_new(cls);
   set_obj(&roots[2], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[2], "src", &roots[0]);
   mrbbc_setiv(&roots[2], "ops", &roots[1]);

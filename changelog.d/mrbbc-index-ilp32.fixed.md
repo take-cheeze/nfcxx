@@ -1,0 +1,1 @@
+- mrbbc: on a 32-bit target (armhf), an Array or String index outside the C long range (`a[2**40]`) no longer wraps to a small index. It reads as past the end, and `Array#[]=` with it raises IndexError.
