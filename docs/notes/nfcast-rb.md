@@ -220,7 +220,8 @@ The interpreter's job is to start at once and run while the compile happens. On 
 
 ## Several modules and run-time definitions
 
-nfcpoly's Ruby language (`lib/poly/nfcpoly_mruby.cpp`) evaluates snippets one after another in one interpreter. A later
+nfcpoly's Ruby language (`lib/poly/nfcpoly_rb.cpp`, `poly.md`) evaluates snippets one after another in one interpreter, which is a
+World: it is built on what this section describes. A later
 snippet calls the methods of an earlier one, and reopens and subclasses its classes. C++ defines classes and functions
 at run time, and calls Ruby by name. mrbbc lowers a closed program, so these are the parts it lacked.
 
@@ -278,6 +279,13 @@ builtin-name checks.
   - a funcall hook for names neither a program nor the layer has.
 
   `nfcast_rb_mruby.hpp` installs both hooks for a World.
+- A C interface (`nfcast_rb_capi.h`: `nfcast_rb_open`, `nfcast_rb_eval`, `nfcast_rb_send`, `nfcast_rb_collect`) over the one
+  World of a process, for a host whose C++ is not the library's: nfcpoly's Ruby links the World as a shared library built by the
+  system's c++ (`scripts/setup-poly-rb.sh`) and calls only these from code nfcxx compiled.
+- `x.call(...)` of a value that is not a block (`mrbbc_call_any`) runs a `call` method defined at run time, a native method
+  or another module's, when the receiver has one (a closed program lowers `call` that way only when it defines none).
+- `eval` keeps the module of each source it ran (with the external names it was compiled for): the same source again runs that
+  module's top level again instead of compiling another module. A host that evaluates one snippet in a loop does not grow.
 
 **The compile step.** `PipelineCompiler` runs `mrbc_rb` and then `mrbbc_lower --module` as programs. It stands in for a
 compiler built into the host: an in-process mrbc_rb and lowerer implement `Compiler::compile` with the same request (the
@@ -290,7 +298,9 @@ compiled too (the tier's `compile` of its IR), but the World does not do that ye
 - A module without the keyword dispatcher gets keyword arguments as a trailing hash.
 - A name both builtin and defined later than a module's compile is the builtin at that module's call sites.
 - Exceptions cross C++ frames as the runtime's longjmp: a C++ function between a raise and its rescue is not unwound.
-  mruby built as C++ throws instead.
+  The mruby layer compiled with `NFCX_MRUBY_CXX_EXCEPTION` (nfcpoly's) throws in C++ code instead: `mrb_raise` there, and the
+  error of a protected `mrb_funcall` or `mrb_yield`, is a C++ exception (`nfcx_cxx_raise`), and a native method's C++ runs
+  inside a `try` and raises into the runtime after it returned (`mruby.h`).
 - The layer keeps the runtime's objects past `mrb_close`. A C data object's `dfree` runs when the collector frees it,
   not at close.
 
@@ -336,4 +346,5 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
 - The interpreter does not specialize on values (no nodes that rewrite themselves at run time, no inlining). Its nodes
   specialize on the IR's shapes when they are made, because the IR has already resolved Ruby's dynamic operations into
   runtime calls with their own inline caches.
-- The trampolines are global, 2048 of them for all the modules of a process.
+- The trampolines are global, 2048 of them for all the modules of a process (`NFCAST_RB_TRAMPOLINES` sets another number;
+  nfcpoly's engine has 8192). A World takes about four a module.

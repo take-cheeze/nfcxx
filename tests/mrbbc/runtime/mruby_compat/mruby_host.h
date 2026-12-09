@@ -1,5 +1,5 @@
 /* The embedding side of the compatibility layer (included from mruby.h): what a host that runs Ruby source calls (nfcpoly's
- * Ruby language, lib/poly/nfcpoly_mruby.cpp): a state, source loaded at run time, exception objects made and raised from C,
+ * Ruby language, lib/poly/nfcpoly_rb.cpp): a state, source loaded at run time, exception objects made and raised from C,
  * and methods defined from a C function with an environment (a proc).
  *
  * The layer has no compiler: mrb_load_nstring_cxt runs source through nfcx_load_hook, which the host installs (an nfcast-rb
@@ -7,7 +7,9 @@
  *
  * Not here: finalizers at mrb_close (the runtime's objects outlive the state: a C data's dfree runs when the collector frees
  * it, not at close), and a VM to unwind: a raise is the runtime's longjmp, so C++ frames between the raise and its handler
- * are not unwound (mruby built as C++ throws instead). */
+ * are not unwound (mruby built as C++ throws instead). A host whose C++ keeps a try stack that a longjmp must not cross (EDG's
+ * setjmp-based exceptions: nfcxx) defines NFCX_MRUBY_CXX_EXCEPTION: then a raise in C++ code is a C++ exception
+ * (nfcx_cxx_raise, mruby.h), and the runtime's longjmp stays inside the runtime's protected calls (nfcx_raise_cxx below). */
 #ifndef NFCX_MRUBY_HOST_H
 #define NFCX_MRUBY_HOST_H
 
@@ -196,5 +198,27 @@ static inline void mrb_define_method_raw(mrb_state *M, RClass *c, mrb_sym mid, m
   nfcx_define(&t, c->singleton, name, m.as.proc->fn, MRB_ARGS_ANY());
   nfcx_natives[nfcx_native_n - 1].proc = m.as.proc;
 }
+
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* the layer's raise in C++ code (mruby.h, NFCX_MRUBY_CXX_EXCEPTION): the runtime makes the exception object (its raise,
+ * caught at once), and the object is thrown */
+struct nfcx_raise_job {
+  const char *cls, *msg;
+};
+static inline void nfcx_raise_body(void *p) {
+  struct nfcx_raise_job *j = (struct nfcx_raise_job *)p;
+  (mrbbc_raise)(j->cls, j->msg);
+}
+[[noreturn]] inline void nfcx_raise_cxx(const char *cls, const char *msg) {
+  struct nfcx_raise_job j = {cls, msg};
+  MrbbcCallError err;
+  if (nfcx_runtime_zone) (mrbbc_raise)(cls, msg);
+  memset(&err, 0, sizeof err);
+  nfcx_runtime_zone = 1;
+  mrbbc_protect(nfcx_raise_body, &j, &err);
+  nfcx_runtime_zone = 0;
+  throw nfcx_cxx_raise(nfcx_error_object(nfcx_M, &err));
+}
+#endif
 
 #endif

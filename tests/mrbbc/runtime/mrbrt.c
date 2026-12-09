@@ -3304,9 +3304,24 @@ void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc) {
   mrbbc_yield(ret, blk, argv, argc);
 }
 
-/* recv.call(args) for a name the program does not define: a lambda or block value is yielded; any other receiver has no call. */
+/* recv.call(argv[1..argc]) of a receiver that is not a block value: its method call, when one is defined at run time (a native
+ * method, or another module's: several modules, nfcpoly's Ruby). argv[0] is free for the receiver. 0 when there is none. */
+static int call_method_of(MV *ret, const MV *recv, MV *argv, const MV *blk, long argc) {
+  MV b = blk != NULL ? *blk : nil_value();
+  int id = mrbbc_find_send(recv, "call", argc, 0);
+  if (id < 0) return 0;
+  argv[0] = *recv;
+  mrbbc_user_call(id, ret, argv, &b, argc);
+  return 1;
+}
+
+/* recv.call(args) for a name the program does not define: a lambda or block value is yielded; any other receiver has no call
+ * unless one is defined at run time (call_method_of). */
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc) {
-  if (tag_of(recv) != MRBBC_BLK) mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  if (tag_of(recv) != MRBBC_BLK) {
+    if (call_method_of(ret, recv, argv, NULL, argc)) return;
+    mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  }
   mrbbc_yield(ret, recv, argv, argc);
 }
 
@@ -11578,7 +11593,10 @@ void mrbbc_blk_param(MV *dst) {
 }
 
 void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk) {
-  if (tag_of(recv) != MRBBC_BLK) mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  if (tag_of(recv) != MRBBC_BLK) {
+    if (call_method_of(ret, recv, argv, blk, argc)) return;
+    mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  }
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_NIL)
     mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
   yield_given = *blk;

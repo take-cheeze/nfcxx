@@ -64,6 +64,24 @@ static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t 
   return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
 }
 
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* the C function's call as C++ code: 0 when it returned (its value in *r), 1 when it raised (the error in *exc), 2 when another
+ * C++ exception left it. The try is in a function of its own, which always returns: a C++ implementation whose exceptions
+ * keep a stack of handler records (setjmp-based ones do) pushes one for a function with a try, and the hook that calls this
+ * leaves by a raise (a longjmp), which would leave that record behind. */
+static inline int nfcx_native_call_cxx(mrb_func_t fn, mrb_value self, mrb_value *r, mrb_value *exc) {
+  try {
+    *r = fn(nfcx_M, self);
+    return 0;
+  } catch (const nfcx_cxx_raise &e) {
+    *exc = e.exc;
+    return 1;
+  } catch (...) {
+    return 2;
+  }
+}
+#endif
+
 /* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
 static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
   int k = id - MRBBC_NATIVE_ID_BASE;
@@ -75,14 +93,14 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   if (nfcx_frame_n == nfcx_frame_cap) {
     int cap = nfcx_frame_cap ? nfcx_frame_cap * 2 : 16;
     nfcx_frame *p = (nfcx_frame *)realloc(nfcx_frames, sizeof *p * (size_t)cap);
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    if (p == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
     nfcx_frames = p;
     nfcx_frame_cap = cap;
   }
   /* the call's values live in a buffer the collector scans while the method runs: self, the arguments, then the block. The
    * buffer is filled after mrbbc_gc_enter, which clears the slots it roots. */
   buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
-  if (buf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
   mrbbc_gc_enter(&gc, buf, argc + 2);
   for (long j = 0; j <= argc; j++) buf[j] = argv[j];
   buf[argc + 1] = *blk;
@@ -92,10 +110,29 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.blk = buf[argc + 1];
   f.proc = nfcx_natives[k].proc;
   nfcx_frames[nfcx_frame_n++] = f;
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+  /* the C function runs as C++ code; what it throws is raised here, after the C++ frames are gone (NFCX_MRUBY_CXX_EXCEPTION) */
+  {
+    int failed, saved = nfcx_runtime_zone;
+    mrb_value exc = mrb_nil_value();
+    nfcx_runtime_zone = 0;
+    failed = nfcx_native_call_cxx(nfcx_natives[k].fn, f.self, &r, &exc);
+    nfcx_runtime_zone = saved;
+    nfcx_frame_n--;
+    mrbbc_gc_leave(&gc);
+    free(buf);
+    if (failed == 1) {
+      mrb_value none = mrb_nil_value();
+      mrbbc_raise_call(&exc, 1, &none);
+    }
+    if (failed == 2) (mrbbc_raise)("RuntimeError", "a C++ exception left a native method");
+  }
+#else
   r = nfcx_natives[k].fn(nfcx_M, f.self);
   nfcx_frame_n--;
   mrbbc_gc_leave(&gc);
   free(buf);
+#endif
   *ret = r;
   return 1;
 }
@@ -358,20 +395,49 @@ static inline mrb_bool mrb_block_given_p(mrb_state *M) {
   return !mrb_nil_p(nfcx_top_frame()->blk);
 }
 
-static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
-  MV *vec;
+static inline mrb_value nfcx_yield_raw(mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  MV *vec, small[16];
   mrb_value ret;
   mrb_int k;
-  (void)M;
-  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
-  vec = (MV *)malloc(sizeof(MV) * (size_t)(argc + 1));
+  vec = argc < 16 ? small : (MV *)malloc(sizeof(MV) * (size_t)(argc + 1));
   if (vec == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   vec[0] = mrb_nil_value();
   for (k = 0; k < argc; k++) vec[k + 1] = argv[k];
   mrbbc_yield(&ret, &blk, vec, (long)argc);
-  free(vec);
+  if (vec != small) free(vec);
   return ret;
 }
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+struct nfcx_yield_job {
+  mrb_value blk;
+  mrb_int argc;
+  const mrb_value *argv;
+  mrb_value ret;
+};
+static inline void nfcx_yield_body(void *p) {
+  struct nfcx_yield_job *j = (struct nfcx_yield_job *)p;
+  j->ret = nfcx_yield_raw(j->blk, j->argc, j->argv);
+}
+/* the yield, protected as mrb_funcall is: a raise in the block comes out as a C++ throw (in C++ code) */
+static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  struct nfcx_yield_job j = {blk, argc, argv, mrb_nil_value()};
+  MrbbcCallError err;
+  int saved = nfcx_runtime_zone, ok;
+  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  memset(&err, 0, sizeof err);
+  nfcx_runtime_zone = 1;
+  ok = mrbbc_protect(nfcx_yield_body, &j, &err);
+  nfcx_runtime_zone = saved;
+  if (!ok) nfcx_raise_error(M, &err);
+  return j.ret;
+}
+#else
+static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  (void)M;
+  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  return nfcx_yield_raw(blk, argc, argv);
+}
+#endif
 static inline mrb_value mrb_yield(mrb_state *M, mrb_value blk, mrb_value arg) { return mrb_yield_argv(M, blk, 1, &arg); }
 
 /* ---- objects, instances and C data ---- */
@@ -724,6 +790,9 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, 
 static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
   (void)M;
   if (mrb_type(exc) == MRB_TT_STRING) mrbbc_raise("RuntimeError", RSTRING_PTR(exc));
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+  if (mrbbc_tag(&exc) == MRBBC_OBJ && !nfcx_runtime_zone) throw nfcx_cxx_raise(exc);
+#endif
   if (mrbbc_tag(&exc) == MRBBC_OBJ) {
     mrb_value none = mrb_nil_value();
     mrbbc_raise_call(&exc, 1, &none);

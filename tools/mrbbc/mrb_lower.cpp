@@ -6869,7 +6869,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       oc.line("(store long " + at(56) + " (const long 0))");
     } else {
       oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      oc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+      if (top) {
+        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
+        oc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      } else {
+        oc.line("(store long " + at(48) + " %3)");
+      }
       oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
     }
     {
@@ -6935,7 +6940,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       pc.line("(store long " + at(56) + " (const long 0))");
     } else {
       pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      pc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+      if (top) {
+        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
+        pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      } else {
+        pc.line("(store long " + at(48) + " %3)");
+      }
       pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
     }
     {
@@ -10327,8 +10337,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       word(48, "%3", "(ptr (struct \"MV\"))");
       word(56, "%4", "(ptr (struct \"MV\"))");
       word(64, "%5", "(ptr (struct \"MV\"))");
-    } else if (kind == Kind::Class) {
-      // a class body: blk, and the address of the body's visibility slot
+    } else if (kind == Kind::Class || kind == Kind::Main) {
+      // a class body: blk, and the address of the body's visibility slot; the main program: ret, and the same address
       word(40, "%2", "(ptr (struct \"MV\"))");
       word(48, "%3", "(ptr unsigned_char)");
     } else {
@@ -10370,8 +10380,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         rbody.replace(at, rsave_tok.size(), sv);
       }
     }
-    if (kind == Kind::Class) {
-      // a class body's visibility slot is the outer function's (word 48 of the record, %3)
+    if (kind == Kind::Class || kind == Kind::Main) {
+      // a class body's (or the main program's) visibility slot is the outer function's (word 48 of the record, %3)
       const std::string vis_tok = "$\"visibility\"";
       for (std::size_t at = rbody.find(vis_tok); at != std::string::npos; at = rbody.find(vis_tok, at + 2)) {
         rbody.replace(at, vis_tok.size(), "%3");

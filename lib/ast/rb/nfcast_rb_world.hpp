@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "mrbrt.h"  // the runtime's values (tests/mrbbc/runtime, on the include path)
@@ -76,7 +77,9 @@ class World {
   static World* current();
 
   // Compile SOURCE as the next module and run its top level: true with its value in *ret, false with the error. A raise
-  // in the top level is an error too (the module stays loaded: what it defined before the raise stays defined).
+  // in the top level is an error too (the module stays loaded: what it defined before the raise stays defined). A source
+  // that an earlier eval loaded, with the same external names, is not compiled again: that module's top level runs again
+  // (what the compile of the same request would give, without the compile or a new module).
   bool eval(const std::string& source, MV* ret, RunError* err, const std::string& filename = "(eval)");
   // The same with IR made ahead of time, lowered with --module=method_base(),block_base() (a later IR's numbers must be past
   // this one's: next_method_base() and next_block_base() after it).
@@ -121,6 +124,7 @@ class World {
 
   Compiler* compiler_;
   std::vector<Entry> mods_;
+  std::unordered_map<std::string, std::size_t> evaluated_;  // a request's source and external names: its module
   int method_base_ = 0, block_base_ = 0;
   bool prelude_ = false;
 };

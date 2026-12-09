@@ -306,7 +306,12 @@ static u64 call_fn(Fn* fn, const u64* a, int n) {
 }
 
 // The trampolines: C function pointers into the interpreter, one per module function whose address the C code gets.
-constexpr int kTramps = 2048;
+// NFCAST_RB_TRAMPOLINES sets how many (each is a function of its own, so more cost compile time): a World takes about four a
+// module, and nfcpoly's Ruby, which loads a module per new snippet, builds with more (scripts/setup-poly-rb.rb).
+#ifndef NFCAST_RB_TRAMPOLINES
+#define NFCAST_RB_TRAMPOLINES 2048
+#endif
+constexpr int kTramps = NFCAST_RB_TRAMPOLINES;
 static Fn* g_tramp_fn[kTramps];
 static int g_tramps_used = 0;
 
