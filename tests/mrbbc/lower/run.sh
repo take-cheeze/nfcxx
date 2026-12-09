@@ -28,13 +28,16 @@
 # Cortex-M4F (tests/mrbbc/wio): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode property tables, each
 # program linked to the Wio's 512 KiB flash and 192 KiB SRAM (wio.ld) and run on qemu-system-arm's mps2-an386 with
 # semihosting (wio/qemu.sh). QBE is not needed by the C backend.
+# MRBBC_BACKEND=nfcast-rb runs each lowered program in nfcast-rb, the IR interpreter (lib/ast/rb, docs/notes/nfcast-rb.md),
+# instead of compiling it: the same IR, the same runtime and the same references (the host executable is built by
+# scripts/nfcast-rb-build.rb with NFCAST_RB_UNHOSTED=1, or taken from NFCAST_RB; QBE is not needed).
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor: CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
 # Complex, its fill runs out of memory on a Range past the end, and its >> of a negative Bignum truncates toward zero; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
@@ -54,6 +57,7 @@
 # NotImplementedError for String#[start, length] of a non-ASCII String.
 # time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
 # errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
+# meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
@@ -160,7 +164,8 @@ case $TARGET in
     ;;
   *) echo "mrbbc-lower: MRBBC_TARGET is host, armhf or wio, not $TARGET" >&2; exit 2 ;;
 esac
-case $BACKEND in qbe | c) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe or c, not $BACKEND" >&2; exit 2 ;; esac
+case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe, c or nfcast-rb, not $BACKEND" >&2; exit 2 ;; esac
+[ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
@@ -209,6 +214,14 @@ else
 fi
 # shellcheck disable=SC2086
 $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
+if [ "$BACKEND" = nfcast-rb ]; then
+  [ "$VALUE" = 8 ] || { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb needs MRBBC_VALUE=8" >&2; exit 2; }
+  if [ -z "${NFCAST_RB:-}" ]; then
+    NFCAST_RB=$work/nfcast-rb
+    # the runtime as the suite's programs link it: without libuv (the *_unhosted programs check its NotImplementedError)
+    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null || exit 1
+  fi
+fi
 
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
@@ -216,6 +229,12 @@ build() {
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  if [ "$BACKEND" = nfcast-rb ]; then
+    # the program is the interpreter on the IR (its compiled tier off), printing the value the way driver.c does
+    printf '#!/bin/sh\nNFCAST_RB_TIER=off NFCAST_RB_PRINT_VALUE=1 exec "%s" "%s" "$@"\n' "$NFCAST_RB" "$work/$base.ir" > "$work/$base"
+    chmod +x "$work/$base"
+    return 0
+  fi
   if [ "$BACKEND" = c ]; then
     "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
