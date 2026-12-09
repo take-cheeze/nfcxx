@@ -78,14 +78,15 @@ for r in "$work"/r_*; do
   if [ "$(cat "$r")" = OK ]; then ok=$((ok + 1)); else cat "$r"; fail=1; fi
 done
 
-# the background compile: fib(30) runs long enough interpreted (about 1.3 million calls) for the compile to finish first
+# the background compile: fib(33) runs long enough interpreted (about 11 million calls, a second or more) for the compile to
+# finish first; fib(30) no longer did on CI once the interpreter got faster (0.3 s here)
 cat > "$work/long.rb" << 'EOF'
 def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
-puts fib(30)
+puts fib(33)
 EOF
 lower "$work/long.rb" long || { echo "FAIL background: lowering"; fail=1; }
 got=$(NFCAST_RB_CACHE=$work/cache_bg NFCAST_RB_TIER_AFTER=100 NFCAST_RB_VERBOSE=1 NFCAST_RB_STATS=1 "$X" "$work/long.ir" 2> "$work/bg.err")
-if [ "$got" != 832040 ] || ! grep -q '^nfcast-rb: compiling in the background' "$work/bg.err" ||
+if [ "$got" != 3524578 ] || ! grep -q '^nfcast-rb: compiling in the background' "$work/bg.err" ||
    ! grep -q '^nfcast-rb: running compiled' "$work/bg.err" || grep -q ' 0 compiled calls' "$work/bg.err"; then
   echo "FAIL background: output [$got], stderr:"; cat "$work/bg.err"; fail=1
 fi
