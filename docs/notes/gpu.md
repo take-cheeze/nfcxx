@@ -219,6 +219,12 @@ placeholders, and each device module is registered with the runtime.
   and compiles again, keeping the cap only where nothing spills and the stack frame does not grow (a kernel past half
   the warps hides its latency already: the q4_0 mul_mat_vec_q without the gate went from 9.69 to 9.93 us at 12 blocks). With `.maxntid` ptxas may use up to 255 registers and lands where its schedule
   takes it: the fused-gate mul_mat_vec_q took 88 (five blocks of 128 threads an SM) and fits in 80 (six).
+- **Dead frames** (`NFCXX_CUDA_DEAD_FRAME=0`, `pathb-ptx-emit --dead-frame=off` to keep them; on by default): a function
+  whose frame pointer only feeds address computations nothing reads (unguarded adds of constants and copies, in the
+  prologue and the body: the slots of an inlined helper whose accesses all became registers, as flash_attn_ext_vec's
+  `dequantize_V` tmp and `Q_reg`) loses those lines and its `.local` depot (`Fn::drop_dead_frame`). ptxas drops the dead
+  adds itself but keeps the stack: flash_attn_ext_vec had 48 bytes of stack (`STACK:48`, nvcc 0) and an `IADD R1` in
+  its prologue, about 25 ns a call in the microbenchmark below. `tests/cuda/nsw/frame.cu`.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses as sums** (`pathb-ptx-emit --index-fold=on`, the default; `NFCXX_CUDA_NSW=0` takes away the
@@ -256,15 +262,17 @@ placeholders, and each device module is registered with the runtime.
     unrolled copy gives its counter) and at a set. A fact a
     promoted slot carries is forgotten at a label (a merge of paths), except at an if's else and join, which keep the
     slots neither branch stored (and the parts computed before the if).
-  - **Parts made in an if move up** (`NFCXX_CUDA_HOIST_PARTS=0`, `pathb-ptx-emit --hoist-parts=off` to keep them in the
-    branch): a part wide_memo makes inside an if (`mul.wide.s32`, `add.s64`, `cvt`) moves up before the outermost
-    enclosing if whose code so far writes none of its operands (`FnCtx::hoist_part`; not out of a loop or a switch,
-    and not when a branch defines a label), and the ifs' else and join keep it, as a part made before them. A pointer
-    read from a slot in registers is that register while no store changes it (a store gives the register its next
-    generation), so the part does not depend on the branch's copy. flash_attn_ext_vec reads its mask row
-    `maskh[i_KQ]` behind `if (mask)` in each of its 8 unrolled copies: each copy made `maskh + i_KQ * 2` again (an
-    IMAD.WIDE and a register each); now one base and the loads' offsets `+0x2` ... `+0xe`, as nvcc's. The main loop
-    goes from 450 to 443 SASS instructions (nvcc 444), its IMADs from 25 to 18. `tests/cuda/nsw/masked.cu`.
+  - **Parts made in an if move up** (opt-in: `NFCXX_CUDA_HOIST_PARTS=1`, `pathb-ptx-emit --hoist-parts=on`): a part
+    wide_memo makes inside an if (`mul.wide.s32`, `add.s64`, `cvt`) moves up before the outermost enclosing if whose code
+    so far writes none of its operands (`FnCtx::hoist_part`; not out of a loop or a switch, and not when a branch defines
+    a label), and the ifs' else and join keep it, as a part made before them. A pointer read from a slot in registers is
+    that register while no store changes it (a store gives the register its next generation), so the part does not
+    depend on the branch's copy. flash_attn_ext_vec reads its mask row `maskh[i_KQ]` behind `if (mask)` in each of its 8
+    unrolled copies: each copy made `maskh + i_KQ * 2` again (an IMAD.WIDE and a register each); with the hoist, one base
+    and the loads' offsets `+0x2` ... `+0xe`, as nvcc's, and the main loop goes from 450 to 443 SASS instructions (nvcc
+    444), its IMADs from 25 to 18. It is off because the kernel got slower all the same: 2.35 -> 2.46 us in a warm-L2
+    microbenchmark (the pointer facts alone, 2.38), 2.71 -> 2.74 us in decode; the schedules differ only in the order of
+    the prologue's divisions, and the time moves with it. `tests/cuda/nsw/masked.cu`.
   - **Not covered.** mul_mat_vec_q indexes with unsigned arithmetic (`kbx_offset + i*stride_row_x + kbx`, `stride_row_x`
     a `uint32_t`), which wraps by definition and has no range: its loop is unchanged (nvcc's pointer induction
     variables, `y += 0x1200`, are still open). `--runtime-unroll` counts a loop's trips from its bound only when the

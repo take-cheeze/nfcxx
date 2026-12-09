@@ -541,7 +541,9 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
     }
     if (const RegInfo *p = promoted_slot(at(s, 2))) {
       slot_stores[p->ptx]++;
-      reg_gen[p->ptx]++;  // a new value: the facts and parts made from the old one no longer hold
+      // a new value: the facts and parts made from the old one no longer hold (with --hoist-parts a load's fact names the
+      // slot's register)
+      if (g_hoist_parts) reg_gen[p->ptx]++;
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
       if (ty.kind == "int" && ty.is_bool) emit("selp.u32 " + p->ptx + ", 1, 0, " + val.text + ";");

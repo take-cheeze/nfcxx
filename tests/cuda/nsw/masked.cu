@@ -1,8 +1,8 @@
-// An element address made inside an if, again in each unrolled copy (NFCXX_CUDA_HOIST_PARTS, docs/notes/gpu.md "Element
-// addresses as sums"): flash_attn_ext_vec reads its mask row m[i + k] behind `if (mask)` in each of 8 unrolled copies.
-// The 64-bit part m + i * 4 is made in the first copy's branch and moves up before that if, so the other copies reuse
-// it (their loads are that register plus 4 * k). The results are the host's with a mask and without one (the branches
-// not taken), and with NFCXX_CUDA_HOIST_PARTS=0.
+// An element address made inside an if, again in each unrolled copy (NFCXX_CUDA_HOIST_PARTS=1, docs/notes/gpu.md
+// "Element addresses as sums"): flash_attn_ext_vec reads its mask row m[i + k] behind `if (mask)` in each of 8 unrolled
+// copies. With the hoist, the 64-bit part m + i * 4 made in the first copy's branch moves up before that if, so the
+// other copies reuse it (their loads are that register plus 4 * k). The results are the host's with a mask and without
+// one (the branches not taken), with the hoist and without it (the default).
 #include <cuda_runtime.h>
 #include <stdio.h>
 

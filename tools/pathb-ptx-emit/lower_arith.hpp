@@ -93,8 +93,11 @@ extern bool g_device_checks;
 extern bool g_check_merge;
 // --assume-sink=off: an assume's warp trap stays where the assume is (Fn::merge_check_traps holds it to the end of its run)
 extern bool g_assume_sink;
-// --hoist-parts=off: an address part made inside an if stays there (FnCtx::hoist_part)
+// --hoist-parts=on: an address part made inside an if moves up before it (FnCtx::hoist_part). Off by default: it makes
+// the SASS smaller (flash_attn_ext_vec's mask rows) but measured slower (docs/notes/gpu.md)
 extern bool g_hoist_parts;
+// --dead-frame=off: a function keeps its local depot when only dead address computations read it (Fn::drop_dead_frame)
+extern bool g_dead_frame;
 // --check-prove=off: every check stays. On by default: a check that a range analysis of the function's registers shows
 // can never fail is dropped (prove_checks in check_prove.cpp); the ranges use the thread index limits (.maxntid) and the
 // facts of the __builtin_assume checks that dominate the check.

@@ -1081,6 +1081,65 @@ void Fn::compile() {
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
   if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_merge) merge_check_traps();
+  if (g_dead_frame) drop_dead_frame();
+}
+
+void Fn::drop_dead_frame() {
+  if (!sp_set_ || sp.empty() || spl.empty()) return;
+  // the %registers of a line, in order
+  auto regs_of = [](const std::string &l) {
+    std::vector<std::string> r;
+    for (size_t k = l.find('%'); k != std::string::npos; k = l.find('%', k + 1)) {
+      size_t e = k + 1;
+      while (e < l.size() && (isalnum(static_cast<unsigned char>(l[e])) || l[e] == '_' || l[e] == '.')) e++;
+      while (e > k + 1 && l[e - 1] == '.') e--;
+      r.push_back(l.substr(k, e - k));
+    }
+    return r;
+  };
+  // the frame pointer's two definitions (mov of the depot, cvta.local), then the registers made from it by an unguarded
+  // add of a constant or a copy, in the prologue and the body; any other mention of them (a load, a store, a call's
+  // argument, a guarded line) keeps the frame
+  std::unordered_set<std::string> frame = {sp, spl};
+  auto derives = [&](const std::string &l) {
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l[i] == '@') return false;
+    const bool add = l.compare(i, 8, "add.u64 ") == 0 || l.compare(i, 8, "add.s64 ") == 0;
+    const bool mov = l.compare(i, 8, "mov.u64 ") == 0 || l.compare(i, 8, "mov.b64 ") == 0;
+    if (!add && !mov) return false;
+    const std::vector<std::string> rs = regs_of(l);
+    if (rs.size() != 2 || !frame.count(rs[1])) return false;
+    if (add && l.substr(l.rfind(',') + 1).find('%') != std::string::npos) return false;
+    frame.insert(rs[0]);
+    return true;
+  };
+  std::vector<bool> pro_drop(prologue_.size(), false), drop(lines.size(), false);
+  for (size_t k = 0; k < prologue_.size(); k++) {
+    const std::vector<std::string> rs = regs_of(prologue_[k]);
+    if (!rs.empty() && (rs[0] == sp || rs[0] == spl) && (rs.size() == 1 || frame.count(rs[1]))) pro_drop[k] = true;
+    else pro_drop[k] = derives(prologue_[k]);
+  }
+  for (size_t k = 0; k < lines.size(); k++) drop[k] = derives(lines[k]);
+  auto used = [&](const std::vector<std::string> &v, const std::vector<bool> &d) {
+    for (size_t k = 0; k < v.size(); k++) {
+      if (d[k]) continue;
+      for (const std::string &r : regs_of(v[k]))
+        if (frame.count(r)) return true;
+    }
+    return false;
+  };
+  if (used(prologue_, pro_drop) || used(lines, drop)) return;
+  auto keep = [](std::vector<std::string> &v, const std::vector<bool> &d) {
+    std::vector<std::string> out;
+    out.reserve(v.size());
+    for (size_t k = 0; k < v.size(); k++)
+      if (!d[k]) out.push_back(std::move(v[k]));
+    v = std::move(out);
+  };
+  keep(prologue_, pro_drop);
+  keep(lines, drop);
+  sp_set_ = false;
+  frame_ = 0;
 }
 
 void Fn::merge_check_traps() {
