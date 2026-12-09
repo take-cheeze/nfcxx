@@ -419,6 +419,8 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
+bool g_no_flt_inline = false;
+bool g_no_mul_inline = false;
 bool g_sym_ids = false;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
@@ -726,7 +728,7 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
 // pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
 // whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
 constexpr int kGcFlt = 12;
-bool flt_inline() { return word_layout() && g_value_bytes == g_pointer_bytes; }
+bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
 std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, const std::string &x) {
@@ -1130,7 +1132,8 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   if (word_layout()) {
     const std::string done = done_label(c);
     bool always = false;
-    if (A != kTyFlt && B != kTyFlt) always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
+    if (A != kTyFlt && B != kTyFlt && !(g_no_mul_inline && op == kOpMul))
+      always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!always) slow();
     c.line("(label " + done + ")");
@@ -1480,6 +1483,21 @@ std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
   sh.data << names.str();
   add_data(sh, "mrbbc_defi" + n, info);
   return "@\"mrbbc_defn" + n + "\" @\"mrbbc_defi" + n + "\" (const long " + std::to_string(rows.size()) + ")";
+}
+
+// A static table of names (the mrbgem layers' tables, mrbbc_gem_tables): a constant array of the addresses of their
+// strings, as def_table's. Its operand; empty for no names.
+std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vector<std::string> &names) {
+  if (names.empty()) return "";
+  const std::string item = prefix + std::to_string(sh.serial++);
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  std::ostringstream t;
+  t << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
+    << " (static) (init";
+  for (std::size_t i = 0; i < names.size(); ++i) t << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
+  t << "))\n";
+  sh.data << t.str();
+  return "@\"" + item + "\"";
 }
 
 // A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
@@ -6471,15 +6489,34 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
-    // dynamic send or respond_to? of a program symbol may name (mrbbc_gem_layer)
+    // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
+    // by name, handed to the runtime in one call (mrbbc_gem_tables)
     if (sh.gems) {
-      for (const std::string &cls : sh.gems->hidden_classes())
-        c.line("(eval (call void &\"mrbbc_gem_hide_const\" @\"" + symbol_data(sh, cls) + "\"))");
+      std::vector<std::string> hidden(sh.gems->hidden_classes().begin(), sh.gems->hidden_classes().end());
+      std::vector<std::pair<std::string, std::string>> layers;
       for (const std::string &name : sh.program_syms) {
         const std::string &tokens = sh.gems->tokens(name);
-        if (!tokens.empty())
-          c.line("(eval (call void &\"mrbbc_gem_layer\" @\"" + symbol_data(sh, name) + "\" @\"" +
-                 symbol_data(sh, " " + tokens + " ") + "\"))");
+        if (!tokens.empty()) layers.emplace_back(name, " " + tokens + " ");
+      }
+      std::sort(hidden.begin(), hidden.end());
+      hidden.erase(std::unique(hidden.begin(), hidden.end()), hidden.end());
+      std::sort(layers.begin(), layers.end());
+      layers.erase(std::unique(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first == b.first; }),
+                   layers.end());
+      if (!hidden.empty() || !layers.empty()) {
+        std::vector<std::string> names, tokens;
+        for (const auto &l : layers) {
+          names.push_back(l.first);
+          tokens.push_back(l.second);
+        }
+        // an empty table's operand is the other table's address: the runtime reads none of a table of 0 names, and
+        // not every backend takes a null pointer operand (pathb-c-emit.rb)
+        std::string h = gem_name_table(sh, "mrbbc_gemh", hidden), n = gem_name_table(sh, "mrbbc_gemn", names),
+                    t = gem_name_table(sh, "mrbbc_gemt", tokens);
+        if (hidden.empty()) h = n;
+        if (layers.empty()) n = t = h;
+        c.line("(eval (call void &\"mrbbc_gem_tables\" " + h + " (const long " + std::to_string(hidden.size()) + ") " + n +
+               " " + t + " (const long " + std::to_string(layers.size()) + ")))");
       }
     }
   }
@@ -10940,6 +10977,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
+  g_no_flt_inline = options.no_flt_inline;
+  g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);
   std::vector<std::string> out;
@@ -11027,6 +11066,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
+  g_no_flt_inline = options.no_flt_inline;
+  g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);
   const mrb::Irep &root = module.root;

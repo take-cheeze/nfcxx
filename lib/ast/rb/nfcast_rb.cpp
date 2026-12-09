@@ -1004,7 +1004,7 @@ struct Builder {
 
   bool constant(const Sx& x) {
     if (x.kind != Sx::List) return is_reg(x) && const_reg.count(x.text);
-    if (x.head() == "const") return true;
+    if (x.head() == "const" || x.head() == "null") return true;
     if (x.head() == "load" || x.head() == "call" || x.head() == "offset" || x.head() == "cdiv" || x.head() == "crem")
       return false;
     if (!movable(x, false, false)) return false;
@@ -1056,7 +1056,7 @@ struct Builder {
   static bool movable(const Sx& x, bool loads, bool calls) {
     if (x.kind != Sx::List) return true;
     const std::string& h = x.head();
-    if (h == "const") return true;
+    if (h == "const" || h == "null") return true;
     std::size_t from = 2;  // past the head and the type
     if (h == "offset") {
       from = 1;
@@ -1169,6 +1169,7 @@ struct Builder {
       if (v == "false") bits = 0;
       return std::make_unique<Const>(norm(t.rep, bits));
     }
+    if (h == "null" && x.kids.size() == 2) return std::make_unique<Const>(0);  // (null TYPE): a null pointer
     if (h == "offset" && x.kids.size() == 3) {
       if (long long c = slot_const(x); c >= 0) return std::make_unique<SlotAddr>(static_cast<std::size_t>(c));
       const Sx& k = x.kids[2];
