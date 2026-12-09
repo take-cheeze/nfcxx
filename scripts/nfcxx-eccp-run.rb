@@ -27,8 +27,9 @@ def trace_now
   Process.clock_gettime(Process::CLOCK_REALTIME, :microsecond)
 end
 
+# (the compiled helper has no RbConfig: it runs the ruby on PATH there; the driver always passes NFCXX_TRACE_PENDING when it traces)
 def ruby_bin
-  ENV["RUBY"] || RbConfig.ruby
+  ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby")
 end
 
 # trace_end: the span from start to now, with the fields the bash writes (its trace_end)
@@ -45,44 +46,50 @@ def trace_span(start)
   end
 end
 
-cd = nil
-envs = {}
-argv = nil
-rest = ARGV.dup
-while (arg = rest.shift)
-  case arg
-  when "--" then argv = rest; break
-  when /\A--cd=(.*)\z/m then cd = Regexp.last_match(1)
-  when /\A--env=(.*)\z/m
-    name, eq, value = Regexp.last_match(1).partition("=")
-    envs[name] = value if eq == "="
-  else
-    warn "nfcxx: scripts/nfcxx-eccp-run.rb: unknown option #{arg}"
-    exit 2
+# the command line (see the usage above); its status. The script runs it, and so does the compiled helper
+# (scripts/nfcxx-eccp-run-main.rb, built through mrbbc by scripts/setup-mrbbc-scripts.rb).
+def nfcxx_eccp_run_main(args)
+  cd = nil
+  envs = {}
+  argv = nil
+  rest = args.dup
+  while (arg = rest.shift)
+    case arg
+    when "--" then argv = rest; break
+    when /\A--cd=(.*)\z/m then cd = $1
+    when /\A--env=(.*)\z/m
+      name, eq, value = $1.partition("=")
+      envs[name] = value if eq == "="
+    else
+      warn "nfcxx: scripts/nfcxx-eccp-run.rb: unknown option #{arg}"
+      exit 2
+    end
   end
-end
-abort "nfcxx: scripts/nfcxx-eccp-run.rb: no command" if argv.nil? || argv.empty?
+  abort "nfcxx: scripts/nfcxx-eccp-run.rb: no command" if argv.nil? || argv.empty?
 
-start = trace_on? ? trace_now : 0
-opts = {}
-if cd && !cd.empty?
-  unless Dir.exist?(cd)
-    warn "cd: #{cd}: No such file or directory"
-    exit 1
+  start = trace_on? ? trace_now : 0
+  opts = {}
+  if cd && !cd.empty?
+    unless Dir.exist?(cd)
+      warn "cd: #{cd}: No such file or directory"
+      exit 1
+    end
+    opts[:chdir] = cd
   end
-  opts[:chdir] = cd
+  begin
+    pid = Process.spawn(envs, [argv[0], argv[0]], *argv[1..], **opts)
+  rescue Errno::ENOENT
+    warn "#{argv[0]}: No such file or directory"
+    exit 127
+  rescue Errno::EACCES
+    warn "#{argv[0]}: Permission denied"
+    exit 126
+  end
+  Process.wait(pid)
+  status = $?.exitstatus || 128 + $?.termsig
+  return status unless status == 0
+  trace_span(start) if trace_on?
+  0
 end
-begin
-  pid = Process.spawn(envs, [argv[0], argv[0]], *argv[1..], **opts)
-rescue Errno::ENOENT
-  warn "#{argv[0]}: No such file or directory"
-  exit 127
-rescue Errno::EACCES
-  warn "#{argv[0]}: Permission denied"
-  exit 126
-end
-Process.wait(pid)
-status = $?.exitstatus || 128 + $?.termsig
-exit status unless status == 0
-trace_span(start) if trace_on?
-exit 0
+
+exit nfcxx_eccp_run_main(ARGV) if $PROGRAM_NAME == __FILE__

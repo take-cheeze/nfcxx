@@ -6,11 +6,15 @@
 # a failed build gives its status. tests/driver-ensure-tool/run.sh checks the port against goldens recorded from the bash function.
 #
 #   ruby scripts/nfcxx-ensure-tool.rb DIR OUT      status 0, or the build's status, 1 when the lock is stuck
+#
+# The compiled helper (nfcxx-ensure-tool-main.rb, scripts/nfcxx-mrbbc.rb) runs the same NfcxxEnsureTool.main.
 
 module NfcxxEnsureTool
   module_function
 
-  SOURCES = %w[*.c *.cpp *.h *.hpp *.inc *.rb].freeze   # find -maxdepth 1 -type f -name, as the bash had it
+  # find -maxdepth 1 -type f -name '*.c' (and the other extensions), as File.fnmatch? matched them: the name ends with the
+  # extension and does not start with a dot (a wildcard does not match a leading dot)
+  EXTENSIONS = %w[.c .cpp .h .hpp .inc .rb].freeze
   POLLS = 3000
 
   # tool_fresh: OUT is an executable file, and no source of DIR is newer than it
@@ -22,10 +26,13 @@ module NfcxxEnsureTool
   end
 
   def sources(dir)
-    Dir.children(dir).map { |n| File.join(dir, n) }
-       .select { |p| File.file?(p) && SOURCES.any? { |pat| File.fnmatch?(pat, File.basename(p)) } }
+    Dir.children(dir).select { |n| source_name?(n) }.map { |n| File.join(dir, n) }.select { |p| File.file?(p) }
   rescue SystemCallError
     []
+  end
+
+  def source_name?(name)
+    !name.start_with?(".") && EXTENSIONS.any? { |ext| name.end_with?(ext) }
   end
 
   def cxx
@@ -68,9 +75,15 @@ module NfcxxEnsureTool
   rescue Errno::EEXIST
     false
   end
+
+  # the command line: DIR OUT; the status
+  def main(argv)
+    unless argv.size == 2
+      $stderr.write("nfcxx-ensure-tool: DIR OUT\n")
+      return 1
+    end
+    ensure_tool(argv[0], argv[1])
+  end
 end
 
-if $PROGRAM_NAME == __FILE__
-  abort "nfcxx-ensure-tool: DIR OUT" unless ARGV.size == 2
-  exit NfcxxEnsureTool.ensure_tool(ARGV[0], ARGV[1])
-end
+exit NfcxxEnsureTool.main(ARGV) if $PROGRAM_NAME == __FILE__

@@ -1,0 +1,1 @@
+- phpfe: `--composer` builds a project whose path repositories are linked into the vendor directory (Composer's default `symlink`), lie inside the project (their tests are no longer compiled as the project's), or use a custom `vendor-dir`: an `include` through a symbolic link now finds the compiled-in file by its real path.

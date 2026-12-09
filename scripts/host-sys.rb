@@ -38,7 +38,8 @@ module HostSys
 
   # --clang_version value (major*10000 + minor*100 + patch, capped at 20.0.0) or nil
   def clang_version
-    ver = version_line(cxx)[/version ([0-9][0-9.]*)/, 1]
+    m = version_line(cxx).match(/version ([0-9][0-9.]*)/)
+    ver = m && m[1]
     return nil if ver.nil? || ver.empty?
 
     maj, min, pat = ver.split(".")
@@ -64,8 +65,8 @@ module HostSys
 
   # host_qbe_target: QBE's default target for this host (arm64_apple, arm64, amd64_apple or amd64_sysv)
   def qbe_target
-    m = IO.popen(["uname", "-m"], &:read).chomp
-    s = IO.popen(["uname", "-s"], &:read).chomp
+    m = Open3.capture2("uname", "-m").first.chomp
+    s = Open3.capture2("uname", "-s").first.chomp
     case m
     when "arm64", "aarch64" then s == "Darwin" ? "arm64_apple" : "arm64"
     else s == "Darwin" ? "amd64_apple" : "amd64_sysv"
@@ -93,30 +94,40 @@ module HostSys
   rescue SystemCallError
     []
   end
-end
 
-# The command line the bash scripts call (one function per run, the bash name and arguments):
-#   ruby scripts/host-sys.rb host_dialect | host_clang_version | host_gnu_version | host_qbe_target
-#   ruby scripts/host-sys.rb host_sys_includes [c]      one directory per line
-#   ruby scripts/host-sys.rb abs_path PATH
-if $PROGRAM_NAME == __FILE__
-  fn, *args = ARGV
-  case fn
-  when "abs_path"
-    puts HostSys.abs_path(args.fetch(0) { abort "host-sys: abs_path needs a path" })
-  when "host_dialect"
-    puts HostSys.dialect
-  when "host_clang_version"
-    v = HostSys.clang_version
-    puts v if v
-  when "host_gnu_version"
-    v = HostSys.gnu_version
-    puts v if v
-  when "host_qbe_target"
-    puts HostSys.qbe_target
-  when "host_sys_includes"
-    HostSys.sys_includes(args.fetch(0, "c++")).each { |d| puts d }
-  else
-    abort "host-sys: unknown function #{fn.inspect}"
+  # The command line the bash scripts call (one function per run, the bash name and arguments); the status:
+  #   ruby scripts/host-sys.rb host_dialect | host_clang_version | host_gnu_version | host_qbe_target
+  #   ruby scripts/host-sys.rb host_sys_includes [c]      one directory per line
+  #   ruby scripts/host-sys.rb abs_path PATH
+  # The Ruby entry below and the compiled helper (host-sys-main.rb, scripts/nfcxx-mrbbc.rb) both run it.
+  def main(argv)
+    fn, *args = argv
+    case fn
+    when "abs_path"
+      if args.empty?
+        $stderr.write("host-sys: abs_path needs a path\n")
+        return 1
+      end
+      puts abs_path(args[0])
+    when "host_dialect"
+      puts dialect
+    when "host_clang_version"
+      v = clang_version
+      puts v if v
+    when "host_gnu_version"
+      v = gnu_version
+      puts v if v
+    when "host_qbe_target"
+      puts qbe_target
+    when "host_sys_includes"
+      sys_includes(args.fetch(0, "c++")).each { |d| puts d }
+    else
+      # the name as bytes, so the message is the same in any locale (and in the compiled helper)
+      $stderr.write("host-sys: unknown function #{(fn && fn.b).inspect}\n")
+      return 1
+    end
+    0
   end
 end
+
+exit HostSys.main(ARGV) if $PROGRAM_NAME == __FILE__

@@ -1,0 +1,184 @@
+# miura1729's mruby optimizations, and what mrbbc can take from them
+
+Hideki Miura (miura1729) has spent more than ten years making mruby fast in two quite different ways:
+
+- **mruby JIT** (<https://github.com/miura1729/mruby>, branch `master`): a tracing JIT inside the mruby VM. It records
+  the types it sees while the interpreter runs, emits x86 code with Xbyak, and exits back to the interpreter when a guard
+  fails. Its notes are on Qiita (links below).
+- **mruby-meta-circular, "MMC"** (<https://github.com/miura1729/mruby-meta-circular>): an ahead-of-time compiler written
+  in mruby. It builds SSA from RITE bytecode, runs a whole-program type inference, and writes C.
+
+mrbbc (`tools/mrbbc`, see [mrbbc-pathb.md](mrbbc-pathb.md)) is closer to MMC in shape: it is ahead of time and reads RITE.
+In its rules it is closer to the JIT: it supports all of mruby and gives the same answers as mruby, overflow and
+redefinition included. A JIT idea transfers when the fact it relies on can be proved statically. An MMC idea transfers
+when it does not depend on MMC's closed-world, no-overflow assumptions, or when mrbbc can keep a guarded fallback.
+
+This note lists the ideas by source and marks each one:
+
+- **done**: in mrbbc now; the section of `mrbbc-pathb.md` that describes it is named.
+- **next**: transferable; planned below.
+- **later**: transferable, but needs an analysis mrbbc does not yet have.
+- **no**: depends on runtime feedback or on an assumption mrbbc does not make.
+
+## Sources
+
+| Source | Content |
+| --- | --- |
+| "mrubyのJITの概要" (<https://qiita.com/miura1729/items/a1828849ec8fec596e74>, 2017) | overview of the JIT: trace recording, `reginfo`, guards, side exits |
+| "mrubyのJITの最適化事典" (<https://qiita.com/miura1729/items/391e6d86dec94f4322cc>, 2014) | the catalog of the JIT's optimizations, thirteen entries |
+| "mrubyの可変引数最適化" (<https://qiita.com/miura1729/items/f6bab26eecfa1ebc78a8>, 2015) | `*args` with one element kept without an Array; rewriting `OP_ENTER` |
+| "mrubyのJITにおけるメソッド再定義の対処方法" (<https://qiita.com/miura1729/items/1ab49d34acf3e9e447f8>, 2015) | redefinition: patching the compiled entry and the callers |
+| "mruby-inlineドキュメント" (<https://qiita.com/miura1729/items/31995c886f8c9f5b3ffc>, 2016) | inline C in Ruby source, by patching instructions |
+| `include/mruby/jitcode.h`, `src/jit.c` in miura1729/mruby | the code generator: `gen_type_guard`, `ent_jmpif_inline`, `OVERFLOW_CHECK_GEN` and others |
+| mruby-meta-circular `mrblib/` (`typeinf.rb`, `type*.rb`, `cgen_c*.rb`, `saa.rb`) and its write-ups (Qiita 86018639e649089fa7dc, d04e86e708dd00cf3814, 9b932933c673a0b4f34e) | MMC's type inference, escape analysis and C generation |
+| "あなとみー おぶ mrubyのJIT", parts 1 to 13, on the author's Hatena Diary (`miura1729.hatenadiary.org`, formerly `d.hatena.ne.jp/miura1729`, 2013–2014) | how the JIT is built: dispatch hooks, the VM-state struct, code variants, inline call and return, guards, primitives, `new`, type inference |
+| Qiita: "PArray" (daf853b4b5d45f4166c6), the 64-bit port (11d6d7f85ea9ce7230fe), tail calls (0d1be13512821be2e410), the JIT2 plan (770349b167e62fce9d7b); the blog entry on mruby-mmm (2014-05-25) | SIMD vectors, x64 register pinning, object reuse |
+
+## The JIT's catalog
+
+| Optimization | What the JIT does | mrbbc |
+| --- | --- | --- |
+| `MOVE` removal | the destination becomes an alias of the source in `reginfo` | no: the registers are memory slots the GC scans; QBE already forwards the store to the next load |
+| boolean unboxing | `LT` then `JMPIF`/`JMPNOT` branch on the CPU flags | **done** (Register facts: fused comparisons) |
+| `LOADI` without a type tag | skip writing the tag when the register already held an integer | not needed: the tag is in the word in layouts 4 and 8 |
+| `CALL` merged into `SEND` | `b.call` compiled like any other send | **done**: `b.call` on a block parameter is a yield (Blocks) |
+| `LAMBDA` optimization | Proc objects pooled and reused when they do not escape | **later**: needs escape analysis (see MMC) |
+| method inlining | inline the callee's trace | no for now: the author names it the source of most of his bugs; mrbbc would need a guard on the receiver's class and the method epoch, plus a deopt path |
+| accessor inlining | three-instruction `GETIV`/`SETIV` methods become a load or a store | **done** (Register facts: Accessors at their call sites) |
+| arithmetic overflow | compile as if none, invalidate the code on the first overflow | **done** another way: tagged `+`/`-` with an overflow test, `jno` style |
+| callinfo alignment | pad `mrb_callinfo` | no: mrbbc has its own frame layout |
+| guard removal | drop a type guard for a register whose type is already known | **done** for integer constants (KnownInts); **later** for a type that a guard proved earlier in the block |
+| literal folding | `LOADI R2, c; ADD R1` uses the immediate | **done** (KnownInts) |
+| primitive-izing frequent methods | `Integer#/`, `Array#[]` and similar compiled inline (the blog's part 11) | **done** for integer `/` and `%`, and for Float in the runtime (below); **next**: Float inline in the lowered code |
+| instance creation | `new` plus `initialize` without the generic path | partly: `emit_new` calls `initialize` directly when the class is known |
+
+## The other JIT articles
+
+| Idea | mrbbc |
+| --- | --- |
+| varargs: a `*args` that holds one element is kept in a register, and `OP_ENTER` is rewritten | **later**: needs proof that the rest Array does not escape |
+| redefinition: patch the compiled entry and every caller when a method is redefined | **done** another way: a global method epoch invalidates the inline caches (Optcarrot's route: Lookup speed) |
+| mruby-inline: C code inside Ruby source | no: mrbbc's native methods are written in the runtime (`mruby_compat`, Native mrbgem methods) |
+
+## The blog series
+
+"あなとみー おぶ mrubyのJIT" explains how the JIT works inside. Most of it is about how a trace is recorded and how it
+exits; the optimizations are listed below.
+
+| Idea | What the JIT does | mrbbc |
+| --- | --- | --- |
+| code variants keyed by the predecessor pc and, for methods of fewer than 5 instructions, the caller pc (parts 2, 5, 7) | the same bytecode gets different machine code for each path into it; tiny methods get a copy per caller, which is how accessors were first inlined | no as such (needs the trace); its static parts are KnownInts and the accessor inlining |
+| inline call and return (part 8) | `ENTER` to `RETURN` of a callee compiled inside the caller's trace, with no VM round trip; about 2× mruby overall | no: mrbbc calls a compiled function already; it has no interpreter round trip to remove |
+| guards recorded once (parts 9, 13) | a guard records the type it proved in `reginfo`, so a later guard on the same register is skipped; `reginfo` is copied from the predecessor, so no merges are needed | **done** for constants; **next** for proved types (plan item 2). Without a trace mrbbc must merge at joins, or reset there as it does now |
+| primitives (part 11) | `mrbjit_define_primitive(class, name, generator)` registers a code generator for a C method; the send site runs it instead of calling the method. The author calls this the main source of the 2–4× | **done** for the operators the runtime treats as builtins (`builtin_op`); **next** for Float, then `Array#[]`, `Array#[]=` and `size` behind the existing class check |
+| `new` without `funcall` (part 12) | allocation plus a direct call of `initialize`; `RETURN Ra` in `initialize` rewritten to `RETURN R0` | **done** (`emit_new`); the return value is ignored, so no rewriting is needed |
+| mruby-mmm (blog, 2014-05-25) | `obj.move` hands an object back to its class's cache, and the next `new` reuses it; ao-bench 18% faster | **later**: the same thing done automatically is escape analysis |
+| PArray (Qiita) | `PVector4`: a vector of unboxed doubles, `+` and `-` with SSE; 4.7× the Array version on the JIT | no as a class; the unboxed doubles are plan item 1 |
+| x64 port (Qiita) | 32-bit offsets from a pinned `mrb`; fixed registers for regs, `mrb`, `mrb->c`; slower than x86 because of the fixed roles | no: QBE and the C compiler allocate registers |
+| tail calls (Qiita) | mruby's `TAILCALL` exists but is off: it breaks `local_variables` and gains little | no |
+
+The author's later plan ("JIT2", and the MMC write-ups) points the same way as mrbbc's plan below:
+- an SSA IR with type inference;
+- types widened to "any" as soon as the analysis gets expensive, the lesson MMC taught.
+
+## MMC
+
+MMC is a whole-program compiler. It assumes the program is closed (no `eval`, no later redefinition) and that integers do
+not overflow. Its main ideas:
+
+| Idea | How MMC does it | mrbbc |
+| --- | --- | --- |
+| SSA from RITE | `saa.rb`, `irep.rb` | mrbbc lowers instruction by instruction to Path B IR; QBE or the C compiler builds SSA from the memory slots it can prove local |
+| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **later**: mrbbc compiles one body per method; specialization would need a guarded dispatch, since mrbbc keeps an open world |
+| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | **later**: a natural extension of KnownInts from constants to "small integer" and "Float" facts |
+| unboxed numbers | `mrb_int` and `mrb_float2` locals in the C code | **next** for Float temporaries (below) |
+| escape analysis ("place" sets) | objects, Arrays and Procs that do not escape are `alloca`ed; objects returned one or two levels up are bump-allocated in the caller's area | **later**: the largest win on allocation-bound programs (vec, nn below), and the base for the `LAMBDA` and varargs ideas |
+| instance variables as C structs | a class's ivars become a fixed struct | no: mrbbc keeps mruby's open ivar tables; the accessor inline cache covers much of the cost |
+| static dispatch | a call site with one possible class is a direct call; two classes give a two-way branch | partly: mrbbc's inline caches check the class and the epoch first; a direct call needs the closed world |
+| blocks as direct calls | a non-escaping block is a C function with a stack env struct; captured locals are copied in and out | **later**: needs escape analysis |
+| liveness-pruned GC roots (gctab) | only the live slots are roots at each call | **later**: mrbbc scans every register slot of every frame |
+| thread support | pthread mutexes around shared objects | no: not in mrbbc's scope |
+
+The pitfalls MMC's own record shows, which mrbbc should avoid:
+
+- Literals, symbols and escape facts were part of a type's identity, so the number of specializations exploded.
+- There are no overflow checks, so results differ from mruby past `mrb_int`.
+- The fixpoint iteration is capped at five rounds, so the inference is not sound in general.
+- optcarrot never finishes compiling.
+
+mrbbc's rule is the opposite: every fact must hold on every path, and anything unproved takes the general path.
+
+## Where the time goes now
+
+Valgrind instruction counts, layout 8, QBE backend, before the work below. The programs are scratch benchmarks: a
+Mandelbrot loop, a prime sieve using `%`, a 2D vector class with `attr_reader`s, and a small neural network step.
+
+| Program | Instructions | Main costs |
+| --- | --- | --- |
+| mandel | 2.22 G | `mrbbc_binop` about 35%; then malloc, free and `gc_alloc` for boxed Floats (every Float `LOADL` and every Float result allocates) |
+| primes | 480 M | `intern_lookup` and `find_def_sym`: `Integer#%` went through the full lookup, since `builtin_op` did not count it as Integer's own |
+| vec | 305 M | malloc for objects and Floats, `ivar_node`, `check_mutable` |
+| nn | 232 M | `mrbbc_binop` and Float allocation |
+
+Floats are the common cost: the word layouts box every Float.
+
+## Done in this round: integer `/` and `%`, and Integer's own operators
+
+The catalog's "primitive-izing frequent methods", for integer division:
+
+- `/` and `%` with two small integers run inline (`emit_binop_fast` in `mrb_lower.cpp`). The code untags both, divides with
+  the checked `cdiv` and `crem`, and moves the quotient and remainder toward minus infinity when the remainder's sign
+  differs from the divisor's, as Ruby does. A divisor of 0 (ZeroDivisionError) or -1 (the quotient may not fit) takes the
+  runtime path. The 16-byte layout still calls the runtime for every division.
+- The C emitter (`scripts/pathb-c-emit.rb`) learns `cdiv` and `crem`.
+- `builtin_op` in the runtime now counts `%`, `&`, `|`, `^` and `>>` among Integer's own methods, as it already did for
+  `+`, `-`, `*`, `/` and the comparisons. This is a speed fix and a correctness fix:
+  - Before, these operators always went through the method lookup.
+  - A top-level `def %` (a method of Object) shadowed `Integer#%`. In mruby it does not.
+
+primes went from 480 M to 203 M instructions. `tests/mrbbc/lower/int_divmod_fast.rb` checks the edges of both small
+ranges against mruby (signs, -1, the most negative small integer, a Float divisor). `int_op_shadow.rb` checks the
+shadowing case.
+
+## Done in this round: Floats in the runtime
+
+The first part of plan item 1, without unboxing in the lowered code (see "Floats" in `mrbbc-pathb.md`):
+
+- an early Float path in `mrbbc_binop`;
+- small blocks from a free list instead of `malloc` (now the runtime's object pool);
+- one box per Float literal site.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel | 2.19 G | 0.75 G |
+| nn | 230 M | 97 M |
+| vec | 303 M | 228 M |
+
+In mandel, what is left is allocation and collection (about half) and the call into the runtime for each operation.
+
+## Done in this round: Floats in the lowered code
+
+See "Floats in the lowered code" in `mrbbc-pathb.md`:
+
+- The lowered code tests a Float by its header's kind byte and does `+ - * /` and the orderings on the doubles.
+- A temporary that only the next Float operator reads stays a double, and is boxed only when something else needs it.
+- The C emitter learned `double`, `fadd`, `fsub`, `fmul`, `fdiv`, `lt.f`, `le.f` and `i2f`.
+
+Mandelbrot went from 751 M to 261 M instructions: 2.19 G at the start, 88% fewer in all.
+
+## Plan
+
+In order of the expected gain on the programs above:
+
+1. **Float fast paths and unboxed Float temporaries** (the JIT's unboxed doubles, MMC's `mrb_float2`): **done** (see
+   "Done in this round: Floats in the lowered code" above). What remains is a Float kept in a local across a loop's back
+   edge, which needs the dataflow pass of items 3 and 4.
+2. **Type facts beyond constants**: extend KnownInts to "this register holds a small integer" and "a Float" after a guard or
+   an arithmetic result, so a second operation on the same value skips its tag test (the catalog's guard removal, MMC's
+   branch refinement).
+3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
+   non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT).
+4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots.
+
+Items 3 and 4 need a dataflow pass over the whole function, which mrbbc does not have yet: today its facts flow along
+straight-line code only.

@@ -7,6 +7,7 @@
 #       prints gnu_opts=(...) for the driver to eval.
 
 require "shellwords"
+require_relative "nfcxx-mrbbc"
 
 module NfcxxGnuOpts
   module_function
@@ -17,7 +18,8 @@ module NfcxxGnuOpts
     root = opts.fetch("root")
     words =
       if dialect == "clang"
-        cv = IO.popen([ENV["RUBY"] || "ruby", File.join(root, "scripts", "host-sys.rb"), "host_clang_version"], err: File::NULL, &:read).to_s
+        cmd = NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || "ruby", root: root)   # the compiled helper when fresh
+        cv = IO.popen([*cmd, "host_clang_version"], err: File::NULL, &:read).to_s
         cv = cv.sub(/\n+\z/, "")
         cv.empty? ? [] : ["--clang_version=#{cv}"]
       elsif !gnu.empty?
