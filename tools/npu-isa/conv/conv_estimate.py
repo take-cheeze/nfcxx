@@ -9,6 +9,7 @@ import numpy as np
 from conv_metis import dma_delay
 from conv_onnx import conv_chain, onnxsim_metrics, tile_model
 from conv_schedule import _ConvSchedule
+from onnx_operator_schedule import OPERATORS, OnnxOperatorPlan
 
 
 @dataclass(frozen=True)
@@ -93,10 +94,13 @@ def _onnxsim_counts(schedule, tile, element_bytes):
 
 
 def estimate_onnx_schedules(model, candidates=(None,), **options):
-    """Plan directly from a simplified ONNX chain and carry through any annotated model totals."""
-    input_shape, layers = conv_chain(model)
+    """Plan a simplified convolution chain or a single ONNX matrix operator."""
     options.setdefault("cost_source", "onnxsim")
-    reports = estimate_schedules(input_shape, layers, candidates, **options)
+    if len(model.graph.node) == 1 and model.graph.node[0].op_type in OPERATORS:
+        reports = _estimate_operator_schedules(model, candidates, **options)
+    else:
+        input_shape, layers = conv_chain(model)
+        reports = estimate_schedules(input_shape, layers, candidates, **options)
     source = onnxsim_metrics(model)
     if source:
         for report in reports:
@@ -115,6 +119,74 @@ def _pipeline_seconds(count, slots, read, compute, write):
         available[slot] = write_end
     return write_end
 
+
+
+def _tile_timing(counts, tiles, requests, rates, ops_key):
+    read = rates.dma_start_seconds + counts["input_bytes"] / rates.input_bytes_per_second
+    compute = rates.dispatch_seconds + counts[ops_key] / rates.ops_per_second
+    write = rates.dma_start_seconds + counts["output_bytes"] / rates.output_bytes_per_second
+    return {
+        "stage_seconds_per_tile": {"read": read, "compute": compute, "write": write},
+        "serial_seconds": tiles * (read + compute + write),
+        "ideal_pipeline_seconds": read + compute + write + (tiles - 1) * max(read, compute, write),
+        "pipeline_seconds": _pipeline_seconds(tiles, requests, read, compute, write),
+    }
+
+
+def _estimate_operator_schedules(model, candidates, *, tile_bytes=None, requests=2, element_bytes=1,
+                                 rates=None, cost_source="onnxsim"):
+    import onnx
+    from onnxsim.model_info import annotate_metadata
+
+    if cost_source != "onnxsim":
+        raise ValueError("matrix operators require the onnxsim cost source")
+    requests, element_bytes = index(requests), index(element_bytes)
+    if min(requests, element_bytes) < 1:
+        raise ValueError("requests and element_bytes must be positive")
+    plan = OnnxOperatorPlan(model)
+    seen, cache, reports = set(), {}, []
+    for candidate in candidates:
+        tile_shape, tiles_by_graph = plan.tiles(candidate)
+        if tile_shape in seen:
+            continue
+        seen.add(tile_shape)
+        groups = []
+        for key, tiles in tiles_by_graph.items():
+            if key not in cache:
+                annotated = annotate_metadata(onnx.load_model_from_string(key))
+                metrics = onnxsim_metrics(annotated)
+                graph = annotated.graph
+                value_bytes = {value.name: int(entry.value) for value in (*graph.input, *graph.output)
+                               for entry in value.metadata_props if entry.key == "onnxsim.bytes"}
+                cache[key] = {
+                    "onnxsim_macs": metrics["macs"],
+                    "onnxsim_flops": metrics["flops"],
+                    "onnxsim_memory_access_bytes": metrics["mem_access"],
+                    "onnxsim_peak_bytes": metrics["memory_footprint"],
+                    "input_bytes": element_bytes * sum(value_bytes[x.name] for x in graph.input) // plan.dtype.itemsize,
+                    "output_bytes": element_bytes * value_bytes[graph.output[0].name] // plan.dtype.itemsize,
+                    "constant_bytes": sum(onnx.numpy_helper.to_array(x).nbytes for x in graph.initializer),
+                }
+            per_tile = cache[key]
+            group = {"tiles": len(tiles), "per_tile": per_tile.copy()}
+            if rates is not None:
+                group.update(_tile_timing(per_tile, len(tiles), requests, rates, "onnxsim_flops"))
+            groups.append(group)
+        peak = max(group["per_tile"]["onnxsim_peak_bytes"] for group in groups)
+        if tile_bytes is not None and peak > tile_bytes:
+            continue
+        report = {
+            "operator": plan.op, "cost_source": cost_source, "tile_shape": tile_shape,
+            "tiles": sum(group["tiles"] for group in groups), "groups": groups,
+            "onnxsim_peak_bytes": peak,
+            "totals": {key: sum(group["tiles"] * group["per_tile"][key] for group in groups)
+                       for key in groups[0]["per_tile"] if key not in ("onnxsim_peak_bytes", "constant_bytes")},
+        }
+        if rates is not None:
+            for key in ("serial_seconds", "ideal_pipeline_seconds", "pipeline_seconds"):
+                report[key] = sum(group[key] for group in groups)
+        reports.append(report)
+    return reports if rates is None else sorted(reports, key=lambda report: report["pipeline_seconds"])
 
 def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=None, requests=2,
                        element_bytes=1, rates=None, cost_source="tinygrad"):
@@ -159,13 +231,7 @@ def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=No
                 "per_tile": per_tile.copy(),
             }
             if rates is not None:
-                read = rates.dma_start_seconds + per_tile["input_bytes"] / rates.input_bytes_per_second
-                compute = rates.dispatch_seconds + per_tile[ops_key] / rates.ops_per_second
-                write = rates.dma_start_seconds + per_tile["output_bytes"] / rates.output_bytes_per_second
-                group["stage_seconds_per_tile"] = {"read": read, "compute": compute, "write": write}
-                group["serial_seconds"] = len(tiles) * (read + compute + write)
-                group["ideal_pipeline_seconds"] = read + compute + write + (len(tiles) - 1) * max(read, compute, write)
-                group["pipeline_seconds"] = _pipeline_seconds(len(tiles), schedule.requests, read, compute, write)
+                group.update(_tile_timing(per_tile, len(tiles), schedule.requests, rates, ops_key))
             groups.append(group)
 
         report = {

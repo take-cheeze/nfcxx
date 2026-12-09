@@ -307,3 +307,37 @@ scratch independently, and the estimate's `tile_bytes` constraint remains its lo
 budget. `XdnaConvSchedule.from_onnx` reads the graph and any attached annotations with ONNX
 alone. It preserves FP32 constants while using the scheduler's existing FP16 host I/O.
 Grouped or dilated convolutions, symbolic input shapes, and graph branches are outside this path.
+
+### MatMul, Gemm, and Attention
+
+`estimate_onnx_schedules` also accepts a static ONNX graph with a single MatMul, Gemm, or
+Attention node. `OnnxOperatorSchedule` executes the same tile graphs through OpenVINO, with
+bounded requests per graph. The default device is `NPU`. Use `device="CPU"` for host validation.
+
+```python
+from conv_estimate import estimate_onnx_schedules
+from onnx_operator_schedule import OnnxOperatorSchedule
+
+reports = estimate_onnx_schedules(model, candidates=[None, (16, 64)])
+schedule = OnnxOperatorSchedule(model, tile_shape=reports[0]["tile_shape"], device="CPU")
+output = schedule.run(inputs_by_onnx_name)
+```
+
+- MatMul tiles the output rows and columns, supports broadcast batch dimensions, and keeps the
+  reduction dimension whole. Both operands must have rank two or greater.
+- Gemm retains `alpha`, `beta`, the transpose flags, and bias broadcasting. It supports two
+  rank-two matrix operands with an optional bias.
+- Attention tiles queries, keeps the complete key sequence and value width, and lowers to
+  MatMul, Softmax, and MatMul with scaling and optional square causal masking. For FP16 I/O
+  the tile graph uses FP32 arithmetic. Rank-four Q, K and V must have matching batch and head
+  dimensions. Explicit masks, grouped-query heads, and KV-cache inputs and outputs are outside
+  this path.
+
+The tile shape is expressed as output rows and columns. For Attention the column count must
+span the full value width. The estimator reports onnxsim MACs, graph peak bytes, and dynamic
+input and output transfer bytes. A `tile_bytes` limit filters candidate graphs by their annotated
+peak. Timing excludes constant transfers and uses the annotated FLOPs, which cover the matrix
+multiplications but do not account for the cost of Softmax. The operator tile path was checked
+against the ONNX reference through OpenVINO CPU. Device execution is pending.
+[ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)
+[ONNX Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
