@@ -182,3 +182,47 @@ y = schedule.run(x)
 The ONNX path can be checked on CPU with `python -m unittest -v test_conv_ort`. Set `QNN_TEST=1`
 on a Qualcomm system with `onnxruntime_qnn` installed to exercise the HTP plug-in. HTP hardware
 verification is pending.
+
+### Axelera Metis via Voyager
+
+```python
+from conv_metis import MetisConvSchedule
+
+schedule = MetisConvSchedule(
+    x.shape, layers, model_dir="metis-build", tile_shape=(16, 32),
+)
+schedule.compile(lambda: iter(calibration_images))
+y = schedule.run(x)
+```
+
+Use Voyager's Python compiler and low-level runtime. Supply representative FP16 or FP32 CHW
+calibration images of the full scheduled input shape. The scheduler crops them with the same halos
+used at inference and compiles one batch-one model per distinct tile graph. It reuses artifacts for
+identical graphs in the build directory. Use a separate build directory when changing calibration.
+The runtime packs quantized NHWC input and depads and dequantizes output before stitching CHW FP16
+tiles. Internal precision follows Voyager's calibrated INT8 compilation.
+
+Each tile graph contains the whole convolution chain and the scheduler requires a compiled artifact
+without CPU preamble or postamble. Voyager controls physical placement of intermediates and any
+device-memory spills. Each group runs on one Metis core. For groups of three or more tiles the
+runtime enables DMA double buffering, ignores the first two results, and submits two dummy inputs
+to drain the last two real results. Use `double_buffer=False` for serial inference. Smaller groups
+run serially to avoid the fill/drain overhead.
+[Voyager double buffering guide](https://docs.axelera.ai/sdk/tutorials/axruntime-python/double-buffering/)
+
+Run `python -m unittest -v test_conv_metis` to check halo crops, quantized packing, and delayed
+result ordering with a simulated runtime. With Voyager and Metis hardware configured, set
+`METIS_TEST=1` to compare serial and double-buffered inference and check the dequantized result
+against the convolution reference.
+
+### Where tunneling and overlap happen
+
+| Backend | Intermediate activations | Transfer and compute |
+| --- | --- | --- |
+| AMD XDNA | The AIE kernel keeps them in core-local scratch across consecutive layers. | Two input and output FIFO slots let device DMA run while the core computes another tile. |
+| Axelera Metis | A tile runs as a single compiled AIPU graph. Voyager chooses memory placement. | AxRuntime double buffering pipelines host–device DMA with inference across equal-signature tiles. |
+| Intel OpenVINO | A tile runs as a single compiled graph. OpenVINO chooses CMX placement and spills. | The request pool overlaps host work with inference. The plugin controls device DMA. |
+| Qualcomm QNN | A tile runs as a complete provider graph. QNN chooses placement. | The request pool overlaps host work with inference. The provider controls device DMA. |
+
+Each backend transfers the tile's input halo and stitches the final tile output. Adjacent tiles can
+recompute a shared halo. Device-side overlap throughput gains have not been measured.

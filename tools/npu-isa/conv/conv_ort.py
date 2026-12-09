@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from conv_onnx import tile_model
 from conv_schedule import _ConvSchedule
 
 
@@ -43,42 +44,13 @@ class OrtConvSchedule(_ConvSchedule):
             options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         self.models = {}
         for signature, tiles in self.groups.items():
-            model = self._onnx_model(tiles[0])
+            model = tile_model(self.layers, self.input_shape[0], self.output_shape[0], tiles[0])
             session = ort.InferenceSession(model.SerializeToString(), sess_options=options,
                                            providers=providers)
             if provider not in session.get_providers():
                 raise RuntimeError(f"ONNX Runtime failed to activate {provider}")
             session.disable_fallback()
             self.models[signature] = session
-
-    def _onnx_model(self, tile):
-        from onnx import TensorProto, helper, numpy_helper
-
-        spatial, padding = tile.signature
-        nodes = []
-        constants = []
-        source = "input"
-        for i, (layer, pads) in enumerate(zip(self.layers, padding)):
-            weights, bias, conv = f"weights{i}", f"bias{i}", f"conv{i}"
-            constants.append(numpy_helper.from_array(layer.weights.astype(np.float32), weights))
-            constants.append(numpy_helper.from_array(layer.bias.astype(np.float32), bias))
-            nodes.append(helper.make_node("Conv", [source, weights, bias], [conv],
-                                          pads=pads, strides=layer.stride))
-            source = conv
-            if layer.relu:
-                source = f"relu{i}"
-                nodes.append(helper.make_node("Relu", [conv], [source]))
-
-        top, left, bottom, right = tile.output
-        input_shape = [1, self.input_shape[0], *spatial]
-        output_shape = [1, self.output_shape[0], bottom - top, right - left]
-        graph = helper.make_graph(
-            nodes, "conv_tile",
-            [helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape)],
-            [helper.make_tensor_value_info(source, TensorProto.FLOAT, output_shape)],
-            initializer=constants,
-        )
-        return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
 
     @contextmanager
     def _request_pool(self, model, count):
