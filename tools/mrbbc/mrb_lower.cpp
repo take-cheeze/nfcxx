@@ -317,6 +317,26 @@ struct Shared {
   bool param_shapes = false;
 };
 
+// An open-world module (LowerOptions::module_mode; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"): its
+// method and block numbers start at g_method_base and g_block_base, past those of the modules loaded before it into the same
+// runtime, a send of a name it does not define is looked up at run time instead of refused, and a method number the lookup
+// finds outside its own is another module's (or a native method's), which the runtime's dispatch runs
+// (mrbbc_native_user_call). A closed program has both bases 0.
+bool g_module_mode = false;
+int g_method_base = 0, g_block_base = 0;
+// The number of the next method or block body (its function is mrb_m<number> or mrb_b<number>), and the body of a number.
+int next_method_id(const Shared &sh) { return g_method_base + static_cast<int>(sh.methods.size()); }
+int next_block_id(const Shared &sh) { return g_block_base + static_cast<int>(sh.blocks.size()); }
+int method_end(const Shared &sh) { return next_method_id(sh); }
+const mrb::Irep *method_body(const Shared &sh, int id) { return sh.methods[static_cast<std::size_t>(id - g_method_base)]; }
+void set_module_options(const LowerOptions &options) {
+  g_module_mode = options.module_mode;
+  g_method_base = options.module_mode ? options.method_base : 0;
+  g_block_base = options.module_mode ? options.block_base : 0;
+  if (g_method_base < 0 || g_block_base < 0 || g_method_base >= 16384)
+    throw std::runtime_error("the module's method base is 0 to 16383 and its block base not negative");
+}
+
 // The state of one function's lowering: the fresh IR register numbers, the body, and the MV slots beyond the frame (their
 // names and sizes in bytes). %0 is the ret parameter; a method has %1 the argument vector and %2 the block; a block has
 // %1 the argument vector, %2 the argument count, %3 the frame it was made in and %4 its home (the frame of the method a
@@ -2667,7 +2687,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   auto add_def = [&](std::uint32_t child, std::uint32_t sym, std::size_t pc, bool singleton) {
     const mrb::Irep *body = &child_at(irep, child, pc);
     if (sh.method_ids.count(body) == 0) {
-      sh.method_ids[body] = static_cast<int>(sh.methods.size());
+      sh.method_ids[body] = next_method_id(sh);
       sh.methods.push_back(body);
     }
     const std::string name = sym_at(irep, sym, pc);
@@ -2756,7 +2776,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         for (bool writer : {false, true}) {
           if (writer ? call == "attr_reader" : call == "attr_writer") continue;
           const std::string mname = writer ? attr + "=" : attr;
-          const int id = static_cast<int>(sh.methods.size());
+          const int id = next_method_id(sh);
           sh.methods.push_back(nullptr);
           sh.accessors[id] = {"@" + attr, writer};
           site.emplace_back(mname, id, writer);
@@ -2770,11 +2790,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
       const std::string call = sym_at(irep, in.args[1], in.pc);
       if (call != "attr_writer" && sh.dyn_reader < 0) {
-        sh.dyn_reader = static_cast<int>(sh.methods.size());
+        sh.dyn_reader = next_method_id(sh);
         sh.methods.push_back(nullptr);
       }
       if (call != "attr_reader" && sh.dyn_writer < 0) {
-        sh.dyn_writer = static_cast<int>(sh.methods.size());
+        sh.dyn_writer = next_method_id(sh);
         sh.methods.push_back(nullptr);
       }
     }
@@ -2808,7 +2828,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (data_names(irep, insns, i, data_members)) {
       auto &site = sh.data_sites[{&irep, in.pc}];
       for (const std::string &m : data_members) {
-        const int get = static_cast<int>(sh.methods.size());
+        const int get = next_method_id(sh);
         sh.methods.push_back(nullptr);
         sh.accessors[get] = {m, false};
         site.emplace_back(m, get);
@@ -2845,10 +2865,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (!members.empty()) {
         auto &site = sh.struct_sites[{&irep, in.pc}];
         for (const std::string &m : members) {
-          const int get = static_cast<int>(sh.methods.size());
+          const int get = next_method_id(sh);
           sh.methods.push_back(nullptr);
           sh.accessors[get] = {"@" + m, false};
-          const int set = static_cast<int>(sh.methods.size());
+          const int set = next_method_id(sh);
           sh.methods.push_back(nullptr);
           sh.accessors[set] = {"@" + m, true};
           site.emplace_back(m, get, set);
@@ -2875,7 +2895,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
       if ((call == "define_method" || call == "define_singleton_method") && dk == 0 && dn != 15 && nargs >= 1) {
         if (sh.dm_id < 0) {
-          sh.dm_id = static_cast<int>(sh.methods.size());
+          sh.dm_id = next_method_id(sh);
           sh.methods.push_back(nullptr);
         }
         const mrb::Irep *body = nullptr;
@@ -2900,7 +2920,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (in.op == mrb::OP_LAMBDA) sh.lambda_bodies.insert(body);
       if (sh.block_ids.count(body) == 0) {
-        sh.block_ids[body] = static_cast<int>(sh.blocks.size());
+        sh.block_ids[body] = next_block_id(sh);
         sh.blocks.push_back(body);
       }
       if (child_home_main) sh.top_blocks.insert(body);
@@ -3089,8 +3109,8 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
 // The call of method number m with the IR arguments args (ret argv blk argc kw): its function, or for a body --prune-uncalled
 // left out, NoMethodError on the receiver argv[0] (PRUNE_UNCALLED: only a send of a computed name gets there).
 std::string method_call(Shared &sh, int m, const std::string &argv, const std::string &args) {
-  if (m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() && sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) != 0)
-    return "(eval (call void &\"mrbbc_no_method\" " + argv + " @\"" + symbol_data(sh, sh.method_names.at(sh.methods[m])) + "\"))";
+  if (m >= g_method_base && m < method_end(sh) && method_body(sh, m) != nullptr && sh.pruned.count(method_body(sh, m)) != 0)
+    return "(eval (call void &\"mrbbc_no_method\" " + argv + " @\"" + symbol_data(sh, sh.method_names.at(method_body(sh, m))) + "\"))";
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + args + "))";
 }
 
@@ -3237,11 +3257,21 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
 // gives a function whose mrb_get_args format has no ':' (the hash is the last argument, as check_arity counts it too).
 void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, const std::string &argv, const std::string &blk,
                       const std::string &argc, const std::string &kw, unsigned k) {
-  if (k == 0)
-    c.line("(eval (call void &\"mrbbc_native_user_call\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + "))");
-  else
-    c.line("(eval (call void &\"mrbbc_native_user_call_kw\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + " " + kw +
-           "))");
+  const std::string call =
+      k == 0 ? "(eval (call void &\"mrbbc_native_user_call\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + "))"
+             : "(eval (call void &\"mrbbc_native_user_call_kw\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + " " +
+                   kw + "))";
+  if (!g_module_mode) {
+    c.line(call);
+    return;
+  }
+  // a module: the runtime's dispatch runs only a number outside the module's own (another module's method, or a native
+  // one), as the branches before this ran the module's own; a number below 0 (none found) it ignores
+  const std::string below = c.fresh(), inside = c.fresh();
+  c.line("(let " + below + " bool (lt.s int " + id + " (const int " + num(g_method_base) + ")))");
+  c.line("(if " + below + " (then " + call + "))");
+  c.line("(let " + inside + " bool (lt.s int " + id + " (const int " + num(method_end(c.sh)) + ")))");
+  c.line("(if " + inside + " (then) (else " + call + "))");
 }
 
 // R[a] = R[a].new(R[a+1] .. R[a+n]) for a class: the instance is made (mrbbc_alloc, which raises for another receiver), its
@@ -3302,8 +3332,7 @@ void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std:
     const bool shared0 =
         emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
     if (sh.native_names.count("initialize") != 0 && !shared0)
-      c.line("(eval (call void &\"mrbbc_native_user_call\" " + id0 + " " + c.reg(a) + " $\"" + argv + "\" " + nb0 + " (const long " +
-             num(n) + ")))");
+      emit_native_call(c, id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0, 0);
     emit_unwind_check(c);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
     if (n == 1) c.line("))");
@@ -3728,7 +3757,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
-  const bool native = sh.native_names.count(name) != 0;
+  bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
@@ -4244,7 +4273,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
-    if (sh.unknown_const_recv == in.pc) {
+    if (sh.unknown_const_recv == in.pc && !g_module_mode) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
       c.line("(eval (call void &\"mrbbc_send_unknown_const\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
       if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -4252,7 +4281,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time): the
     // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
-    if (!dyn_attr_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
+    // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
+    if (g_module_mode) native = true;
+    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
@@ -4310,7 +4341,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       }
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-      if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if ((native || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else {
@@ -7581,9 +7612,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     auto named = sh.methods_named.find(name);
     if (named == sh.methods_named.end()) return 0;
     for (int m : named->second) {
-      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr) continue;
-      if (sh.accessors.count(m) != 0 || sh.pruned.count(sh.methods[m]) != 0) continue;
-      if (multi_ret(sh, *sh.methods[m]) == nv) ids.insert(m);
+      if (m < g_method_base || m >= method_end(sh) || method_body(sh, m) == nullptr) continue;
+      if (sh.accessors.count(m) != 0 || sh.pruned.count(method_body(sh, m)) != 0) continue;
+      if (multi_ret(sh, *method_body(sh, m)) == nv) ids.insert(m);
     }
     return ids.empty() ? 0 : nv;
   };
@@ -8599,6 +8630,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                num(number_of(sh.method_ids, *home, "method")) + ") @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw +
                " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
+        // a module: the superclass's method may be another module's (or a native one), which the runtime's dispatch runs
+        if (g_module_mode) emit_native_call(c, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw, k);
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
         // -1: the builtin initialize (nil), or a builtin of a Data or Struct the lookup chose (mrbbc_super_builtin runs it)
@@ -9383,8 +9416,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const unsigned nv = mret_site(idx, name, mret_ids);
           const std::string spread = nv != 0 ? c.fresh() : std::string();
           if (nv != 0) c.line("(let " + spread + " bool (const bool 0))");
-          emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
-                               spread);
+          const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw,
+                                                           nv != 0 ? &mret_ids : nullptr, spread);
+          // a module: self's method of the name may be another module's (a subclass's override defined later)
+          if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +
@@ -10506,7 +10541,8 @@ std::string shape_table(const std::vector<std::string> &lines) {
 // The data items of the parameter lists (param_shape, shape_table): mrbbc_blk_shapes, a line per block by its number, and
 // mrbbc_meth_shapes, a line per method by its number (U for an accessor or a body the lowering makes itself).
 void param_shapes_data(Shared &sh) {
-  std::vector<std::string> blocks, methods;
+  // a module's numbers start at its bases: the lines of the numbers below are another module's, unknown here (U)
+  std::vector<std::string> blocks(static_cast<std::size_t>(g_block_base), "U"), methods(static_cast<std::size_t>(g_method_base), "U");
   for (const mrb::Irep *b : sh.blocks) {
     const auto lit = sh.literal_block_of.find(b);
     const bool lambda = (sh.lambda_bodies.count(b) != 0) ||
@@ -10514,8 +10550,8 @@ void param_shapes_data(Shared &sh) {
     blocks.push_back(param_shape(b, lambda));
   }
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-    const bool special = static_cast<int>(m) == sh.dm_id || static_cast<int>(m) == sh.dyn_reader ||
-                         static_cast<int>(m) == sh.dyn_writer;
+    const int id = g_method_base + static_cast<int>(m);
+    const bool special = id == sh.dm_id || id == sh.dyn_reader || id == sh.dyn_writer;
     methods.push_back(special ? std::string("U") : param_shape(sh.methods[m], true));
   }
   add_data(sh, "mrbbc_blk_shapes", shape_table(blocks));
@@ -10849,6 +10885,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_sym_ids = options.sym_ids;
+  set_module_options(options);
   std::vector<std::string> out;
   struct Reset {
     ~Reset() { g_report = nullptr; }
@@ -10857,6 +10894,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
@@ -10872,10 +10910,10 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   scan(module.root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0)
-      scan(*sh.methods[m], "mrb_m" + std::to_string(m), Kind::Method);  // an accessor has no body
+      scan(*sh.methods[m], "mrb_m" + std::to_string(g_method_base + static_cast<int>(m)), Kind::Method);  // an accessor has no body
   }
   for (std::size_t k = 0; k < sh.classes.size(); ++k) scan(*sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
-  for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(b), Kind::Block);
+  for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
   if (functions != nullptr) *functions = 1 + sh.methods.size() + sh.classes.size() + sh.blocks.size();
   return out;
 }
@@ -10934,16 +10972,18 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_sym_ids = options.sym_ids;
+  set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-    const int id = static_cast<int>(m);
+    const int id = g_method_base + static_cast<int>(m);
     std::string name;
     if (id == sh.dm_id) {
       continue;  // the define_method body has no name of its own either (emit_method_branches adds it to every name)
@@ -10972,23 +11012,24 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   } while (changed);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-    if (static_cast<int>(m) == sh.dm_id) {
-      lower_dm_body(sh, static_cast<int>(m));
-    } else if (static_cast<int>(m) == sh.dyn_reader || static_cast<int>(m) == sh.dyn_writer) {
-      lower_dyn_accessor(sh, static_cast<int>(m), static_cast<int>(m) == sh.dyn_writer);
+    const int id = g_method_base + static_cast<int>(m);
+    if (id == sh.dm_id) {
+      lower_dm_body(sh, id);
+    } else if (id == sh.dyn_reader || id == sh.dyn_writer) {
+      lower_dyn_accessor(sh, id, id == sh.dyn_writer);
     } else if (sh.methods[m] == nullptr) {
-      lower_accessor(sh, static_cast<int>(m));
+      lower_accessor(sh, id);
     } else if (sh.pruned.count(sh.methods[m]) != 0) {
       continue;  // a pruned body: mrbbc_user_call raises NoMethodError for it (method_call)
     } else {
-      lower_irep(sh, *sh.methods[m], "mrb_m" + std::to_string(m), Kind::Method);
+      lower_irep(sh, *sh.methods[m], "mrb_m" + std::to_string(id), Kind::Method);
     }
   }
   for (std::size_t k = 0; k < sh.classes.size(); ++k) {
     lower_irep(sh, *sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
   }
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) {
-    lower_irep(sh, *sh.blocks[b], "mrb_b" + std::to_string(b), Kind::Block);
+    lower_irep(sh, *sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
   }
   // mrbbc_user_call(id, ret, argv, blk, argc): the runtime calls the program's method number id (an operator, to_s or inspect
   // of an instance of a program class, found on the receiver's class by mrbbc_find_send's rule). One branch per method.
@@ -10998,7 +11039,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
     // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
-    if (sh.methods.size() > 16384)
+    if (static_cast<std::size_t>(method_end(sh)) > 16384)
       throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
     // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
     // time and a Method's call take this path); a number outside them is a native method's
@@ -11026,9 +11067,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       uc << "  ))\n";
     };
     if (!sh.methods.empty()) {
-      uc << "  (let %" << temp << " bool (lt.s int %0 (const int " << sh.methods.size() << ")))\n";
+      uc << "  (let %" << temp << " bool (lt.s int %0 (const int " << method_end(sh) << ")))\n";
       uc << "  (if %" << temp++ << " (then\n";
-      split(0, sh.methods.size());
+      split(static_cast<std::size_t>(g_method_base), static_cast<std::size_t>(method_end(sh)));
       uc << "  ))\n";
     }
     uc << "  (eval (call void &\"mrbbc_native_user_call\" %0 %1 %2 %3 %4))\n";
@@ -11070,7 +11111,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       split(mid, hi);
       bc << "  ))\n";
     };
-    if (!sh.blocks.empty()) split(0, sh.blocks.size());
+    if (!sh.blocks.empty())
+      split(static_cast<std::size_t>(g_block_base), static_cast<std::size_t>(g_block_base) + sh.blocks.size());
     bc << "  (return))\n";
     sh.functions += bc.str();
   }
@@ -11103,7 +11145,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       split(mid, hi);
       uc << "  ))\n";
     };
-    split(0, sh.methods.size());
+    split(static_cast<std::size_t>(g_method_base), static_cast<std::size_t>(method_end(sh)));
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();

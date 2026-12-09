@@ -11477,14 +11477,41 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+/* Several modules (mrbrt.h, mrbbc_set_module_hook): a module calls this only for a number outside its own, which the hook
+ * hands to the module that has it. Without the hook (one closed program) a program number is ignored, as before. */
+static MrbbcModuleHook module_hook = NULL;
+void mrbbc_set_module_hook(MrbbcModuleHook hook) { module_hook = hook; }
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
-  if (id < MRBBC_NATIVE_ID_BASE) return;
+  if (id < MRBBC_NATIVE_ID_BASE) {
+    if (module_hook != NULL && id >= 0) module_hook(id, ret, argv, blk, argc, 0);
+    return;
+  }
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
 void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) {
+  if (id < MRBBC_NATIVE_ID_BASE && module_hook != NULL) {
+    if (id >= 0) module_hook(id, ret, argv, blk, argc, kw);
+    return;
+  }
   mrbbc_native_user_call(id, ret, argv, blk, argc + (kw == 1 ? 1 : 0));
+}
+
+/* every name a method has in a class or module (its instance and singleton methods), duplicates included: the program's
+ * classes and modules, Object (the top level's methods) and the core classes made so far (reopened ones) */
+static void each_def_name(const MClass *c, void (*fn)(const char *name, void *data), void *data) {
+  const MDef *d;
+  for (d = c->defs; d != NULL; d = d->next) fn(d->name, data);
+  for (d = c->sdefs; d != NULL; d = d->next) fn(d->name, data);
+}
+void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data) {
+  MClass *c;
+  int k;
+  for (c = class_registry; c != NULL; c = c->next) each_def_name(c, fn, data);
+  each_def_name(object_cls(), fn, data);
+  for (k = 0; k < BC_COUNT; k++)
+    if (bcls[k] != NULL) each_def_name(bcls[k], fn, data);
 }
 
 static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
@@ -18409,15 +18436,19 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   }
   r.entry = entry;
   r.ret = ret;
-  stack_base = __builtin_frame_address(0);
+  /* a run inside a run (a host's C function that runs another module's top level, nfcast-rb's World): the stack the
+   * collector scans still starts at the outer run's frame, and the outer result slot is marked again once this run ends */
+  void *outer_base = stack_base;
+  MV *outer_ret = entry_ret;
+  if (outer_base == NULL) stack_base = __builtin_frame_address(0);
   entry_ret = ret;
   if (run_status_depth++ == 0) run_status_guard = runtime_guard;
   exit_pending = exit_bang = 0;
   ok = mrbbc_protect(run_entry, &r, err);
   run_status_guard = previous_run_guard;
   run_status_depth--;
-  entry_ret = NULL;
-  stack_base = NULL;
+  entry_ret = outer_ret;
+  stack_base = outer_base;
   /* a SystemExit that exit or exit! raised (a rescue in C, mrbbc_protect, may have taken one and the run gone on) */
   exited = !ok && exit_pending && strcmp(err->kind, "SystemExit") == 0;
   exit_pending = exit_bang = 0;
