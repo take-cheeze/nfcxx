@@ -209,4 +209,19 @@ for f in helper.ir unroll.ir kernel_roots.ir; do
   "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt-par.rb" --inline --sroa --jobs=3 "$f" > "$out/jobs3.ir" || fail=1
   if cmp -s "$out/jobs1.ir" "$out/jobs3.ir"; then echo "forked sroa $f: ok"; else echo "forked sroa $f: FAIL"; fail=1; fi
 done
+# The CUDA driver's options (scripts/nfcxx-cuda-device.rb): the workers also unswitch after the scalar replacement, and with
+# PATHB_IR_OPT_FORK_MIN=0 the names of the pruning and the facts of the inliner's rounds come from workers too (forked
+# only for a large module otherwise). Each is the serial pass, byte for byte.
+for f in helper.ir unroll.ir kernel_roots.ir slot_arg.ir unswitch.ir tiers.ir; do
+  roots=()
+  [ "$f" = kernel_roots.ir ] && roots=(--kernel-roots=kernel_roots.kernels)
+  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa --device-module --unswitch "${roots[@]}" --report "$f" \
+    > "$out/dev1.ir" 2> "$out/dev1.err" || fail=1
+  PATHB_IR_OPT_FORK_MIN=0 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt-par.rb" --inline --sroa --device-module --unswitch \
+    "${roots[@]}" --report --jobs=3 "$f" > "$out/dev3.ir" 2> "$out/dev3.err" || fail=1
+  # the report lines of the passes (not the workers' scalar replacement notes, which come in their own order)
+  if cmp -s "$out/dev1.ir" "$out/dev3.ir" &&
+     diff <(grep -E 'inlined|refused|unswitched|kept' "$out/dev1.err") <(grep -E 'inlined|refused|unswitched|kept' "$out/dev3.err") >/dev/null; then
+    echo "forked device passes $f: ok"; else echo "forked device passes $f: FAIL"; fail=1; fi
+done
 exit $fail

@@ -224,7 +224,7 @@ What differs from the regex scan, and why:
   (rb_enc_get_index), `RB_SPECIAL_CONST_P` (mrb_immediate_p), `rb_convert_type` (mrb_convert_type).
 - `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.
   `rb_enc_name` and `rb_enc_str_coderange` (the broken-byte check) stay refused: the fork's encoding header is not in this
-  tree (`3rd/mruby` is a submodule), so their mappings cannot be checked here.
+  tree (this repository has no mruby submodule), so their mappings cannot be checked here.
 - `rb_ext_ractor_safe` and the `ruby/util.h` include are dropped with a warning
   (`WARNINGS.txt`, printed to stderr). Dropped items never make the output buildable by
   themselves.
