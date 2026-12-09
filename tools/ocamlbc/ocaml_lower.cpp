@@ -1,4 +1,4 @@
-// OCaml 4.14 bytecode -> Path B IR (the producer rule is docs/notes/pathb-stage2.md section 1; the design is
+// OCaml 4.14 and OxCaml bytecode -> Path B IR (the producer rule is docs/notes/pathb-stage2.md section 1; the design is
 // docs/notes/ocaml-pathb.md).
 //
 //   ocaml_lower prog.byte --data prog_data.c > prog.ir
@@ -459,7 +459,7 @@ class Lowerer {
     out << "(ir-module \"" << source;
     if (part) out << "#" << part;
     out << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))\n";
-    out << "(producer \"ocaml-4.14-bytecode\")\n";
+    out << (ox_ ? "(producer \"oxcaml-bytecode\")\n" : "(producer \"ocaml-4.14-bytecode\")\n");
     out << "(global \"caml_global_data\" long 8 8 (extern))\n";
     if (ox_) {
       out << "(global \"ocrt_stack_threshold_off\" long 8 8 (extern))\n";
@@ -519,6 +519,8 @@ class Lowerer {
   std::map<int, std::map<int, int>> env_known_;  // function code -> env field -> the code of the closure it holds
   std::vector<int> guests_;  // regions whose function bodies are copied into the one being lowered
   std::set<int> guest_set_;
+  bool in_guest_ = false;
+  bool self_refs_ = false;  // the region's code takes the closure of its own group
   int guest_words_ = 0;
   std::vector<int> ret_targets_;  // the return points of this region's calls to its own function or group   // when >= 0: accu is a closure of the region's group whose code is this entry
   std::vector<int> region_of_;
@@ -936,10 +938,14 @@ class Lowerer {
   void return_transfer(const std::string &rpc) {
     CacheState s = save_state();
     canonicalize();
-    for (int t : ret_targets_) {
-      std::string hit = let("bool", "(eq long " + rpc + " " + code_ptr(t) + ")");
-      labels_.insert(t);
-      line("(if " + hit + " (then (goto " + label(t) + ")))");
+    // A function returns into its own region only when it called itself: through its group (OFFSETCLOSURE) or as a
+    // callee copied into the region.
+    if (in_guest_ || self_refs_) {
+      for (int t : ret_targets_) {
+        std::string hit = let("bool", "(eq long " + rpc + " " + code_ptr(t) + ")");
+        labels_.insert(t);
+        line("(if " + hit + " (then (goto " + label(t) + ")))");
+      }
     }
     transfer(rpc);
     restore_state(s);
@@ -968,14 +974,17 @@ class Lowerer {
   }
   // A bool: no pending action (caml_something_to_do is 0; OxCaml: young_ptr >= young_limit, Caml_check_gc_interrupt).
   // `fresh`: a volatile read, for CHECK_SIGNALS and POPTRAP (a loop with no other memory traffic).
-  std::string nothing_to_do(bool fresh) {
+  std::string nothing_to_do(bool fresh) { return pending_test(fresh, false); }
+  std::string something_to_do(bool fresh) { return pending_test(fresh, true); }
+  std::string pending_test(bool fresh, bool pending) {
     if (!ox_) {
       std::string f = let("int", std::string(fresh ? "(load.v" : "(load") + " int @\"caml_something_to_do\")");
-      return let("bool", "(eq int " + f + " (const int 0))");
+      return let("bool", std::string(pending ? "(ne" : "(eq") + " int " + f + " (const int 0))");
     }
     std::string lim = let("long", std::string(fresh ? "(load.v" : "(load") + " long " + cs_addr(kYoungLimit) + ")");
     std::string yp = let("long", "(load long " + cs_addr(kYoungPtr) + ")");
-    return let("bool", "(le.u unsigned_long " + lim + " " + yp + ")");
+    return pending ? let("bool", "(lt.u unsigned_long " + yp + " " + lim + ")")
+                   : let("bool", "(le.u unsigned_long " + lim + " " + yp + ")");
   }
   // Restore_after_c_call's caml_update_young_limit_after_c_call (OxCaml): an action set while in C.
   void after_c_call() {
@@ -1851,7 +1860,7 @@ class Lowerer {
 
   // Pending actions (signals, a GC request): leave to the dispatcher at `resume`, which runs them first.
   void signal_check_leave(int resume) {
-    std::string c = let("bool", "(eq int " + let("int", "(iconv int " + nothing_to_do(true) + ")") + " (const int 0))");
+    std::string c = something_to_do(true);
     line("(if " + c + " (then");
     leave(code_ptr(resume));
     line("))");
@@ -1887,8 +1896,17 @@ class Lowerer {
     auto entry_of = [&](int st0, int en0) { return st0 + 1 < en0 && code_[st0] == RESTART ? st0 + 1 : st0; };
     fn_entry_ = entry_of(start, end);
     ret_targets_.clear();
+    self_refs_ = false;
     for (int pc = start; pc < end;) {
       const Insn &in = insns_[insn_at_[pc]];
+      switch (in.op) {
+        case OFFSETCLOSURE: case OFFSETCLOSUREM3: case OFFSETCLOSURE0: case OFFSETCLOSURE3: case PUSHOFFSETCLOSURE:
+        case PUSHOFFSETCLOSUREM3: case PUSHOFFSETCLOSURE0: case PUSHOFFSETCLOSURE3:
+          self_refs_ = true;
+          break;
+        default:
+          break;
+      }
       int t = in.op == PUSH_RETADDR ? pc + 1 + arg(pc, 1)
               : (in.op == APPLY1 || in.op == APPLY2 || in.op == APPLY3) ? pc + in.len : -1;
       if (t >= start && t < end && ret_targets_.size() < kMaxReturnCompares) ret_targets_.push_back(t);
@@ -1936,7 +1954,9 @@ class Lowerer {
       int entry = guests_[g];
       auto [gs, ge] = regions_[std::size_t(region_of_[entry])];
       fn_entry_ = entry_of(gs, ge);
+      in_guest_ = true;
       lower_run(body_from(entry, kMaxGuestWords), true);
+      in_guest_ = false;
     }
     host_region_ = -1;
     std::string body;
@@ -1959,6 +1979,7 @@ class Lowerer {
     std::string a1 = let("(ptr long)", "(index %0 " + cl(1) + " 8)");
     std::string a2 = let("(ptr long)", "(index %0 " + cl(2) + " 8)");
     std::string a3 = let("(ptr long)", "(index %0 " + cl(3) + " 8)");
+    std::string a5 = ox_ ? let("(ptr long)", "(index %0 " + cl(5) + " 8)") : "";
     std::string head = o_.str();
     std::ostringstream f;
     f << "(function \"ocf_" << r << "\" (ret long) (params (param %0 \"st\" (ptr long)) (param %1 \"entry\" long))\n";
@@ -1971,7 +1992,7 @@ class Lowerer {
     f << "  (let %6 long (p2i long @\"ocb_code\"))\n";
     // Caml_state: a global in 4.14; thread-local in OxCaml, where the dispatcher passes it in st[5].
     if (ox_)
-      f << "  (let %7 (ptr long) (load (ptr long) (index %0 (const long 5) 8)))\n";
+      f << "  (let %7 (ptr long) (load (ptr long) " << a5 << "))\n";
     else
       f << "  (let %7 (ptr long) (load (ptr long) @\"Caml_state\"))\n";
     f << "  (let %9 long (const long 0))\n";
