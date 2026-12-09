@@ -35,4 +35,11 @@ foreach (['phpfe-test/greet', 'phpfe-test/legacy', 'phpfe-test/absent'] as $p) {
     echo $p, ': ', InstalledVersions::isInstalled($p) ? InstalledVersions::getPrettyVersion($p) : 'not installed', "\n";
 }
 echo count(ClassLoader::getRegisteredLoaders()), " loader\n";
+
+// The project's paths as the program sees them: the same wherever it runs (PHPFE_ROOT when it was moved).
+$top = dirname(__DIR__);
+var_dump(realpath(__DIR__ . '/../src/Report/Summary.php') === "$top/src/Report/Summary.php");
+var_dump(getcwd() === $top);
+var_dump(array_map('basename', glob("$top/src/Report/*.php")));
+var_dump(strlen(file_get_contents("$top/composer.json")) > 0, is_dir("$top/vendor/composer"));
 exit($s->total() === 6 ? 0 : 1);
