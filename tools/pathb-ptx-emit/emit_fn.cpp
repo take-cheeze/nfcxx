@@ -839,6 +839,8 @@ std::string Fn::null_root(const std::string &atom) {
 // fused-gate mul_mat_vec_q 16 registers (96 against 80: five blocks an SM instead of six) wherever it was in the body.
 std::vector<const Node *> Fn::hoist_loop_checks(const Node &body) {
   std::vector<const Node *> hits;
+  // a label in the body: a goto may enter it without passing the preheader
+  if (defines_label(&body)) return hits;
   if (!top_lets_) {
     top_lets_.emplace();
     for (const Node *s : body_) {

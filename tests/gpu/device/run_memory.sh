@@ -124,7 +124,8 @@ fi
 # 5. hoisted checks (pathb-ptx-emit --check-hoist, on by default): hoist.cpp's loop reads *(x + i * 32 + t) on every trip;
 # its null check tests the parameter x once, before the loop's head label, under the loop's entry test, and the loop has
 # no trap left (with --check-hoist=off the trap is inside). A null x with n == 0 does not trap, with n == 4 it does.
-# Mutant: a loop body that leaves before its read (a break first) keeps its check inside.
+# Mutants: a loop body that leaves before its read (a break first), and one with a label a goto enters by, keep their
+# checks inside.
 in_loop_traps() { # the traps between the label a later bra goes back to and that bra
   awk '/^\$L[0-9]+:/ { lab[substr($1, 1, length($1) - 1)] = NR } /trap;/ { tr[NR] = 1 }
        /bra \$L[0-9]+;/ { l = $NF; sub(/;/, "", l); if (l in lab && lab[l] < NR) for (i = lab[l]; i < NR; i++) if (i in tr) n++ }
@@ -146,6 +147,10 @@ if [ $st = 3 ]; then echo "run hoist, null x traps: ok"; else echo "run hoist, n
 sed 's/for (int i = 0; i < n; i++) s += \*(x + i \* 32 + t);/for (int i = 0; i < n; i++) { if (s > 1e30f) break; s += *(x + i * 32 + t); }/' hoist.cpp > "$out/mut_hoist.cpp"
 lower_sm "$out/mut_hoist.cpp" "$out/mut_hoist" || fail=1
 if [ "$(in_loop_traps "$out/mut_hoist.ptx")" = 1 ]; then echo "mutant hoist past a break: kept"; else echo "mutant hoist past a break: FAIL"; fail=1; fi
+# a label in the body (a goto may enter the loop without passing the preheader): the check stays inside
+sed 's/for (int i = 0; i < n; i++) s += \*(x + i \* 32 + t);/int i = 0; if (n > 1000) goto in; for (; i < n; i++) { s += *(x + i * 32 + t); in: ; }/' hoist.cpp > "$out/mut_hoist_label.cpp"
+lower_sm "$out/mut_hoist_label.cpp" "$out/mut_hoist_label" || fail=1
+if [ "$(in_loop_traps "$out/mut_hoist_label.ptx")" -ge 1 ]; then echo "mutant hoist into a labelled body: kept"; else echo "mutant hoist into a labelled body: FAIL"; fail=1; fi
 # hoist2.cpp: the pointer local is null, then x, before any read: its root is x and the check is hoisted. Mutant: x only
 # under a condition (the null may be read): the check stays in the loop.
 lower_sm hoist2.cpp "$out/hoist2" || fail=1
@@ -159,13 +164,13 @@ fi
 
 # 6. dominated checks (pathb-ptx-emit --check-prove): dominated.cpp checks tile[y - 1][x] at each access; a check of the
 # same thread-invariant value as a passed check that dominates it, against no larger a bound, goes: one check of y - 1
-# and two of x (the y == 0 branch keeps its first) instead of two and five. 32 x 4 threads give the sums; 32 x 5 fail
-# the first check and trap.
+# and two of x (the y == 0 branch keeps its first); with --check-prove=off five of each (the tile[0], tile[1] and tile[2]
+# of the y == 0 branch are checked against 3 too). 32 x 4 threads give the sums; 32 x 5 fail the first check and trap.
 gcc -O2 -Wall -I"$cuda/include" -L"$cuda/lib64" launch_dominated.c -o "$out/launch_dominated" -lcudart
 k=_Z5stagePKfPf
 lower_sm dominated.cpp "$out/dominated" && lower_sm dominated.cpp "$out/undominated" --check-prove=off || fail=1
 if [ "$(grep -c 'setp.ge.u32 .*, 3;' "$out/dominated.ptx")" = 1 ] && [ "$(grep -c 'setp.ge.u32 .*, 32;' "$out/dominated.ptx")" = 2 ] \
-   && [ "$(grep -c 'setp.ge.u32 .*, 3;' "$out/undominated.ptx")" = 2 ] && [ "$(grep -c 'setp.ge.u32 .*, 32;' "$out/undominated.ptx")" = 5 ]; then
+   && [ "$(grep -c 'setp.ge.u32 .*, 3;' "$out/undominated.ptx")" = 5 ] && [ "$(grep -c 'setp.ge.u32 .*, 32;' "$out/undominated.ptx")" = 5 ]; then
   echo "dominated checks: ok"
 else
   echo "dominated checks: FAIL"; fail=1
