@@ -172,6 +172,7 @@ static void exec(sqlite3* db, const char* sql) {
 }
 
 static const char* kSchema = R"SQL(
+PRAGMA foreign_keys = ON;
 CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, c REAL, d TEXT, e BLOB, f);
 CREATE INDEX t_b ON t(b);
 CREATE INDEX t_dc ON t(d COLLATE NOCASE, c);
@@ -183,6 +184,22 @@ CREATE TABLE g(a INT, b INT GENERATED ALWAYS AS (a * 10) VIRTUAL, c TEXT GENERAT
 CREATE TABLE chk(x INT CHECK (x > 0), y TEXT NOT NULL, z INT UNIQUE);
 CREATE TABLE log(msg TEXT);
 CREATE TRIGGER chk_ins AFTER INSERT ON chk BEGIN INSERT INTO log VALUES ('ins ' || new.x); END;
+CREATE TABLE acct(id INTEGER PRIMARY KEY, owner TEXT, bal INT);
+CREATE TABLE xfer(id INTEGER PRIMARY KEY, src INT REFERENCES acct(id) ON DELETE CASCADE, amt INT);
+CREATE TABLE audit(n INTEGER PRIMARY KEY, what TEXT, v);
+CREATE TRIGGER acct_guard BEFORE UPDATE OF bal ON acct WHEN new.bal < 0 BEGIN SELECT RAISE(ABORT, 'overdrawn'); END;
+CREATE TRIGGER acct_upd AFTER UPDATE OF bal ON acct BEGIN
+  INSERT INTO audit(what, v) VALUES ('bal ' || old.id, new.bal - old.bal);
+END;
+CREATE TRIGGER xfer_ins AFTER INSERT ON xfer BEGIN
+  UPDATE acct SET bal = bal - new.amt WHERE id = new.src;
+  INSERT INTO audit(what, v) VALUES ('xfer', new.amt * 1.5);
+END;
+CREATE TRIGGER acct_del BEFORE DELETE ON acct BEGIN INSERT INTO audit(what, v) VALUES ('del ' || old.owner, NULL); END;
+CREATE VIEW rich AS SELECT id, owner, bal FROM acct WHERE bal >= 100;
+CREATE TRIGGER rich_ins INSTEAD OF INSERT ON rich BEGIN INSERT INTO acct(owner, bal) VALUES (upper(new.owner), max(new.bal, 100)); END;
+CREATE TABLE cnt(k INTEGER PRIMARY KEY, c INT);
+CREATE TRIGGER cnt_chain AFTER INSERT ON cnt WHEN new.k < 5 BEGIN INSERT INTO cnt VALUES (new.k + 1, new.c * 2); END;
 )SQL";
 
 static void fill(sqlite3* db) {
@@ -196,6 +213,7 @@ INSERT INTO t VALUES (5, 10, 1e300, 'apple pie', x'01', x'02');
 INSERT INTO t VALUES (6, -7, 0.0, '12', NULL, '7.0');
 INSERT INTO t VALUES (7, 9223372036854775807, 2.5, ' 3 ', NULL, -9223372036854775808);
 INSERT INTO t VALUES (8, 3, 3, 'APPLE', NULL, 'apple');
+INSERT INTO acct(owner, bal) VALUES ('ann', 100), ('bob', 50), ('cy', 0);
 INSERT INTO u VALUES (1, 'one', 1.0), (2, 'two', 2.5), (2, 'deux', 2.25), (3, 'three', NULL), (10, 'ten', -1);
 INSERT INTO w(grp, val, r) VALUES ('a', 1, 0.5), ('a', 5, 1.5), ('b', 2, NULL), ('b', 7, 2.0), ('c', NULL, 3.0), ('a', 3, -1.0), ('c', 4, 4.0);
 INSERT INTO g(a) VALUES (1), (2), (NULL);
@@ -360,6 +378,17 @@ int main() {
     {"REPLACE INTO big VALUES (3, 'replaced')", {}},
     {"DELETE FROM big WHERE k > 250", {}},
     {"INSERT INTO w(grp, val) VALUES ('z', 1), ('z', 2), ('z', 3)", {}},
+    // triggers and foreign key actions: sub-programs (OP_Program)
+    {"INSERT INTO chk VALUES (9, 'z', 9)", {}},
+    {"INSERT INTO xfer(src, amt) VALUES (1, 30), (2, 20)", {}},
+    {"INSERT INTO xfer(src, amt) VALUES (?, ?)", {P_int(2), P_int(40)}},
+    {"UPDATE acct SET bal = bal + 5 WHERE owner <> 'cy' RETURNING id, bal", {}},
+    {"UPDATE acct SET bal = bal - 1000 WHERE id = 1", {}},
+    {"INSERT INTO rich(owner, bal) VALUES ('dee', 7), ('eve', 500)", {}},
+    {"DELETE FROM acct WHERE id = 2", {}},
+    {"INSERT INTO cnt VALUES (1, 3)", {}},
+    {"PRAGMA recursive_triggers = 1", {}},
+    {"INSERT INTO cnt VALUES (0, 1)", {}},
   };
   for (const Case& c : writes) {
     std::vector<std::string> a = by_sqlite(dbA, c.sql, c.params);
@@ -371,7 +400,7 @@ int main() {
       b = by_sqlite(dbB, c.sql, c.params);  // keep the two databases the same
     }
     check(a == b, c.sql + "\nsqlite3_step:\n" + join(a) + "nfcast:\n" + join(b));
-    for (const char* tab : {"t", "u", "w", "big", "g", "chk", "log"}) {
+    for (const char* tab : {"t", "u", "w", "big", "g", "chk", "log", "acct", "xfer", "audit", "cnt"}) {
       std::string q = std::string("SELECT * FROM ") + tab + " ORDER BY 1, 2";
       std::vector<std::string> ta = by_sqlite(dbA, q, {}), tb = by_sqlite(dbB, q, {});
       check(ta == tb, "after: " + c.sql + "\ntable " + tab + " differs:\nsqlite3_step:\n" + join(ta) + "nfcast:\n" + join(tb));
@@ -422,11 +451,26 @@ int main() {
     check(nfcast::sql_stats(fn).reprepares == 1, "one reprepare");
     S.unpin(pin);
   }
-  // Refused programs: EXPLAIN, and a trigger (OP_Program).
+  // A trigger's sub-program runs with SQLite's code: its instructions are counted apart, nothing is refused.
   {
-    std::string e1, e2;
+    std::string err;
+    nfcast::Closure* cl = nfcast::sql_load(S, dbB, "INSERT INTO xfer(src, amt) VALUES (3, 0)", &err);
+    check(cl != nullptr, "a trigger statement loads: " + err);
+    if (cl) {
+      Value fn = Value::function(cl);
+      int pin = S.pin(fn);
+      nfcast::sql_run(S, fn, nullptr, 0, [](const Value*, int) {});
+      by_sqlite(dbA, "INSERT INTO xfer(src, amt) VALUES (3, 0)", {});
+      nfcast::SqlStats st = nfcast::sql_stats(fn);
+      check(st.sub_steps > 10 && st.native > 0, "sub-program steps counted: " + std::to_string(st.sub_steps));
+      S.unpin(pin);
+    }
+    check(refused == 0, "no statement of the lists was refused");
+  }
+  // Refused programs: EXPLAIN; errors of prepare.
+  {
+    std::string e1;
     check(nfcast::sql_load(S, dbB, "EXPLAIN SELECT 1", &e1) == nullptr && e1 == "refused: an EXPLAIN statement", "EXPLAIN is refused: " + e1);
-    check(nfcast::sql_load(S, dbB, "INSERT INTO chk VALUES (9, 'z', 9)", &e2) == nullptr && e2 == "refused: Program", "a trigger is refused: " + e2);
     std::string e3;
     check(nfcast::sql_load(S, dbB, "SELECT 1; SELECT 2", &e3) == nullptr && e3 == "more than one SQL statement", "two statements: " + e3);
     std::string e4;

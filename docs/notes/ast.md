@@ -1006,9 +1006,10 @@ An error halts the program as `abort_due_to_error` does. A statement whose schem
 
 **SQL functions in the script.** `sql_create_function` (`db:func`) registers a script function with SQLite. SQLite calls it through a trampoline when it runs a statement itself. The machine calls it directly, with the registers as its arguments (`script_calls`).
 
+**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. `nfcsq_step1` keeps calling the one-instruction copy until the frame's `OP_Halt` restores the program's frame. That copy reloads `aOp` and `aMem` from the statement at each call, so frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`.
+
 **Refused.** These are refused at load time with `refused: ...`:
 
-- `OP_Program`: a trigger or a foreign-key action, which runs a sub-program
 - an `EXPLAIN` statement
 - a database not in UTF-8
 - more than one statement in the SQL

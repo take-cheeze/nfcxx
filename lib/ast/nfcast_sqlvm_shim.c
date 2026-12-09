@@ -52,7 +52,9 @@ static int describe(Vdbe *p, int pc, nfcsq_op *o) {
       if (op->opcode == OP_Halt && op->p3 > 0) rd(o, op->p3, op->p3);
       break;
     case OP_HaltIfNull: rd(o, op->p3, op->p3); break;
-    case OP_Program: return 1;
+    /* OP_Program (a trigger or a foreign key action): the sub-program runs to its end in nfcsq_step1. It reads the registers
+     * of the program through OP_Param, and its frame is restored on return; nothing is known about which: every register. */
+    case OP_Program: all(o); break;
     /* ---- constants and moves ---- */
     case OP_Integer: k = NFCSQ_K_INTEGER; wr(o, op->p2, op->p2); break;
     case OP_Int64: k = NFCSQ_K_INT64; o->i64 = INT32_TO_64(op->p1, op->p3); wr(o, op->p2, op->p2); break;
@@ -274,9 +276,16 @@ int nfcsq_begin(sqlite3_stmt *st) {
 int nfcsq_step1(sqlite3_stmt *st, struct nfcsq_carry *carry, int pc, int *next) {
   Vdbe *p = (Vdbe *)st;
   int rc;
+  VdbeFrame *frame0 = p->pFrame;
   p->pc = pc;
   p->db->nVdbeExec++;
   rc = nfcsqExec1(p, carry);
+  /* OP_Program entered a sub-program (p->aOp and p->aMem are the frame's now): run it here, one instruction at a time as
+   * sqlite3VdbeExec does, until its OP_Halt (or an error) restores the program's frame. Nested triggers nest frames. */
+  while (rc == NFCSQ_STEPPED_RC && p->pFrame != frame0) {
+    carry->frame_steps++;
+    rc = nfcsqExec1(p, carry);
+  }
   p->db->nVdbeExec--;
   *next = p->pc;
   return rc;

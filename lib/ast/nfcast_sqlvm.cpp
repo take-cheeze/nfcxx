@@ -697,6 +697,8 @@ bool Machine::run(Frame& f, Table* out) {
     ++b.stats.generic;
     flush_for(o);
     rc = nfcsq_step1(st, &carry, pc, &next);
+    b.stats.sub_steps += carry.frame_steps;
+    carry.frame_steps = 0;
     stale_after(o);
     if (rc == NFCSQ_STEPPED_RC) {
       pc = next;
@@ -1046,7 +1048,7 @@ void lib_stats(State& S, Args a, Rets& r, Native&) {
     std::uint64_t v;
   } f[] = {{"runs", st.runs}, {"native", st.native}, {"generic", st.generic}, {"bailouts", st.bailouts},
            {"flushes", st.flushes}, {"loads", st.loads}, {"rows", st.rows}, {"script_calls", st.script_calls},
-           {"reprepares", st.reprepares}};
+           {"reprepares", st.reprepares}, {"sub_steps", st.sub_steps}};
   for (const auto& e : f) t->set_str(S, S.str(e.k), Value::integer(static_cast<std::int64_t>(e.v)));
   r.push(Value::table(t));
 }

@@ -50,10 +50,13 @@ self_q = db:prepare("SELECT again()")
 print(pcall(self_q))
 print(#q(0))
 
--- a trigger is refused by the machine; rows falls back to SQLite
+-- a trigger: its sub-program runs with SQLite's code inside the machine's run
 db:exec("CREATE TABLE l(x); CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO l VALUES (new.id * 10); END")
-print(pcall(function() return db:prepare("INSERT INTO p(name) VALUES ('t')") end))
-print(db:rows("INSERT INTO p(name) VALUES ('t') RETURNING id")[1][1], db:rows("SELECT x FROM l")[1][1])
+local trig = db:prepare("INSERT INTO p(name) VALUES ('t') RETURNING id")
+print(trig()[1][1], db:rows("SELECT x FROM l")[1][1], sql.stats(trig).sub_steps > 0)
+-- an EXPLAIN is refused by the machine; rows falls back to SQLite
+print(pcall(function() return db:prepare("EXPLAIN SELECT 1") end))
+print(#db:rows("EXPLAIN SELECT 1") > 0)
 
 -- the schema changes under a prepared statement: it is prepared again
 local all = db:prepare("SELECT * FROM p WHERE id = 1")

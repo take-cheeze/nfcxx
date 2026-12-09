@@ -23,6 +23,7 @@ struct nfcsq_carry {
   int iCompare;
   unsigned colCacheCtr;
   unsigned char resetSchemaOnFault;
+  unsigned long long frame_steps; /* instructions run inside sub-programs (triggers, foreign key actions), summed */
 };
 
 /* A register's value as the C++ side sees it. TEXT and BLOB point into the register (valid until it changes). CLEARED is the NULL

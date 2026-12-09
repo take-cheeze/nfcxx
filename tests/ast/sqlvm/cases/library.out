@@ -17,9 +17,10 @@ false	no way
 5
 false	the statement is already running
 5
-false	refused: Program
-6	60
+6	60	true
+false	refused: an EXPLAIN statement
+true
 4
 5	more	1
 true	true	true
-false	tests/ast/sqlvm/cases/library.lua:68: the database is closed
+false	tests/ast/sqlvm/cases/library.lua:71: the database is closed

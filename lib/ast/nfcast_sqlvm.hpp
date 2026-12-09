@@ -25,7 +25,7 @@ namespace nfcast {
 // value made by sql_blob a BLOB), runs the statement to its end and returns an array of rows; a row is an array of its columns
 // (NULL is nil) with the field n, the number of columns. An SQL error is a script error whose value is SQLite's message.
 // Null with *ERR set when SQLite cannot prepare the SQL, or when the machine refuses the program: "refused: ..." (an EXPLAIN
-// statement, a database not in UTF-8, a trigger or foreign key action, which runs a sub-program, OP_Program). DB must stay open
+// statement, a database not in UTF-8). A trigger or foreign key action (OP_Program) runs its sub-program with SQLite's code. DB must stay open
 // while the function lives (close it with sqlite3_close_v2, or after the State).
 Closure* sql_load(State& S, sqlite3* db, std::string_view sql, std::string* err);
 
@@ -46,6 +46,7 @@ struct SqlStats {
   std::uint64_t loads = 0;       // registers read from SQLite's register array after an instruction of SQLite's changed them
   std::uint64_t rows = 0;        // result rows
   std::uint64_t script_calls = 0;  // calls of SQL functions written in nfcast, made by the machine without SQLite's function call
+  std::uint64_t sub_steps = 0;   // instructions of sub-programs (triggers, foreign key actions), all run by SQLite's code
   std::uint64_t reprepares = 0;  // runs restarted on a new program after the schema changed (SQLITE_SCHEMA)
 };
 SqlStats sql_stats(const Value& fn);
