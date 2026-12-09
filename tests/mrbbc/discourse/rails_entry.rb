@@ -1,9 +1,11 @@
-# Entry point for tests/bc2cpp/mrbbc_discourse_rails.rb: the pinned lib/image_sizer.rb and lib/slug.rb, with the ActiveSupport
-# stand-in (active_support_prelude.rb) and the SiteSetting/I18n/Emoji/CGI fixtures (rails_fixtures.rb).
+# Entry point for tests/bc2cpp/mrbbc_discourse_rails.rb: the pinned lib/image_sizer.rb, lib/slug.rb, lib/enum.rb,
+# lib/notification_levels.rb and lib/trust_level.rb, with the ActiveSupport stand-in (active_support_prelude.rb) and the
+# SiteSetting/I18n/Emoji/CGI fixtures (rails_fixtures.rb).
 #
 #   image resize|crop SITE_MAX_W SITE_MAX_H WIDTH HEIGHT [OPT_MAX_W OPT_MAX_H]   values: nil, s:TEXT, f:FLOAT or an Integer
 #   slug SETTING LOCALE TEXT [DEFAULT [MAX_LENGTH [METHOD]]]                       SETTING/METHOD: a name or nil; '-' omits
 #   prelude TEXT...                                                                the stand-in's own methods
+#   enum                                                                           Enum, NotificationLevels and TrustLevel
 def value(arg)
   return nil if arg == 'nil'
   return arg[2..] if arg.start_with?('s:')
@@ -20,8 +22,9 @@ def show(v)
   when Float then "f#{v}"
   when String then "s#{v.bytesize}:#{v}"
   when Symbol then "y#{v}"
+  when Range then "#{show(v.begin)}..#{show(v.end)}"
   when Array then "[#{v.map { |x| show(x) }.join(',')}]"
-  when Hash then "{#{v.map { |k, x| "#{show(k)}=>#{show(x)}" }.join(',')}}"
+  when Hash then "#{v.class == Hash ? '' : v.class}{#{v.map { |k, x| "#{show(k)}=>#{show(x)}" }.join(',')}}"
   else "?#{v.class}"
   end
 end
@@ -67,4 +70,64 @@ when 'prelude'
   a = [1, 2, { start: 0 }]
   o = a.extract_options!
   puts "#{show(o)} #{show(a)} #{show([1, 2].extract_options!)} #{show([].extract_options!)}"
+when 'enum'
+  # a user of TrustLevel.calculate: the attributes it reads
+  user_class = Class.new do
+    attr_reader :manual_locked_trust_level, :group_granted_trust_level, :invited_user
+
+    def initialize(manual, group, invited)
+      @manual_locked_trust_level = manual
+      @group_granted_trust_level = group
+      @invited_user = invited
+    end
+  end
+  invite_class = Class.new do
+    attr_reader :redeemed_at
+
+    def initialize(at) = @redeemed_at = at
+  end
+
+  fruits = Enum.new(:apple, :orange, :kiwi)
+  enums = [fruits, Enum.new(:apple, :b, :c, start: 0), Enum.new(apple: 1, orange: 2, kiwi: 3), Enum.new(apple: 5, pear: 5),
+           Enum.new, Enum.new(:one, start: 7)]
+  enums.each do |e|
+    puts [show(e), e.size, show(e[:apple]), show(e[1]), show(e[5]), show(e[:nope]), show(e[99]), e.valid?(:apple),
+          e.valid?(1), e.is_a?(Hash), e.empty?].join(' ')
+  end
+  puts [show(fruits.only(:apple, :kiwi, :zz)), show(fruits.only), show(fruits.except(:orange)),
+        show(fruits.except(:apple, :orange, :kiwi)), show(fruits)].join(' ')
+  liked = Enum.new(like: 2)
+  merged = liked.merge(fruits)
+  liked.merge!(spam: 7, like: 3)
+  puts [show(merged), show(liked), show(fruits.keys), show(fruits.values), show(fruits.key(2)), show(fruits.fetch(:kiwi)),
+        fruits == { apple: 1, orange: 2, kiwi: 3 }, { apple: 1, orange: 2, kiwi: 3 } == fruits, Enum.superclass == Hash,
+        show(fruits.map { |k, v| "#{k}=#{v}" }), show(fruits.select { |_, v| v.odd? }), show(fruits.dup), show(fruits.to_a)].join(' ')
+  copy = fruits.dup
+  copy[:fig] = 4
+  copy.delete(:apple)
+  puts "#{show(copy)} #{show(copy[:fig])} #{show(copy[4])} #{show(fruits)}"
+
+  levels = NotificationLevels.all
+  topic = NotificationLevels.topic_levels
+  puts [show(levels), show(levels[:normal]), show(levels[:regular]), show(levels[1]), show(levels[4]),
+        show(topic[:watching_first_post]), show(topic[4]), NotificationLevels.all.equal?(levels)].join(' ')
+
+  puts [show(TrustLevel.levels), show(TrustLevel.levels[:leader]), show(TrustLevel.levels[2]), TrustLevel.levels.equal?(TrustLevel.levels),
+        show(TrustLevel[3]), TrustLevel.valid?(0), TrustLevel.valid?(5), TrustLevel.valid?(-1), TrustLevel.valid?(2.5),
+        TrustLevel.compare(nil, 0), TrustLevel.compare(nil, 1), TrustLevel.compare(3, 2), show(TrustLevel.valid_range),
+        TrustLevel.name(0), TrustLevel.name(4), TrustLevel.name(9)].join(' ')
+  [-1, 5, nil, :leader].each do |bad|
+    TrustLevel[bad]
+    puts 'no error'
+  rescue InvalidTrustLevel => e
+    puts "#{e.class} #{e.message} #{e.is_a?(StandardError)}"
+  end
+  [[nil, nil, nil], [3, 1, nil], [0, 4, nil], [nil, 2, invite_class.new(nil)], [nil, nil, invite_class.new(17)],
+   [nil, 0, invite_class.new(17)]].each do |manual, group, invited|
+    puts show(TrustLevel.calculate(user_class.new(manual, group, invited)))
+  end
+  SiteSetting.set(:default_trust_level, 2)
+  SiteSetting.set(:default_invitee_trust_level, 3)
+  puts [show(TrustLevel.calculate(user_class.new(nil, nil, nil))), show(TrustLevel.calculate(user_class.new(nil, 1, invite_class.new(1)))),
+        show(TrustLevel.calculate(user_class.new(1, 4, nil)))].join(' ')
 end

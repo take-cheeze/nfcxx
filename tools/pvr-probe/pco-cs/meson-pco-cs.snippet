@@ -1,0 +1,22 @@
+
+# pco_cs: tools/pvr-probe/pco-cs of nfcxx (not part of Mesa). Appended by its build.sh.
+pco_cs = executable(
+  'pco_cs',
+  ['pco_cs.c'],
+  include_directories : [
+    pvr_includes,
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  link_with : [
+    libpowervr_common,
+    libpowervr_compiler,
+  ],
+  dependencies : [
+    pvr_deps,
+    idep_nir,
+  ],
+  c_args : pvr_flags,
+  build_by_default : false,
+)

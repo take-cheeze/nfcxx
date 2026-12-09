@@ -1,13 +1,31 @@
 #!/usr/bin/env ruby
-# Build a driver CLI as a standalone executable through mrbbc -> Path B -> QBE.
-# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=nfcxx-state-records|nfcxx-emit-hip|nfcxx-sanitize] [OUTPUT_DIR]
+# Build the driver's compiled helpers (scripts/nfcxx-mrbbc.rb, HELPER_LIST) as standalone executables through
+# mrbbc -> Path B -> QBE, into build/mrbbc-scripts, each with its stamp (NAME.stamp: the build's inputs and their digest, which
+# the driver's freshness check reads). Runs under bundle exec (bc2cpp needs the Gemfile's prism); scripts/setup-mrbbc-scripts.sh
+# checks the prerequisites first and is the usual way in.
+#
+# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=NAME | --all] [--check | --force] [OUTPUT_DIR]
+#   (default: --script=nfcxx-state-records). A helper whose stamp's digest matches the current inputs and settings is not
+#   rebuilt: its time is refreshed. --check builds nothing and fails when a helper would be built (no bundler needed).
+#   --force rebuilds regardless. --cache-key prints a digest of every file the helpers can be built from (CI cache keys).
 require 'optparse'
-require_relative '../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'nfcxx-mrbbc-build'
 
-target = 'nfcxx-state-records'
+# a superset of what any helper's build reads (the stamp has the exact list): the cache key of build/mrbbc-scripts in CI
+CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/*
+                     tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/onigmo.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
+                     scripts/setup-mrbbc-scripts.rb scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc.sh scripts/pathb-qbe-emit.rb
+                     Gemfile.lock].freeze
+
+targets = ['nfcxx-state-records']
+mode = :build
 parser = OptionParser.new do |opts|
-  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME] [OUTPUT_DIR]'
-  opts.on('--script=NAME', %w[nfcxx-state-records nfcxx-emit-hip nfcxx-sanitize]) { |name| target = name }
+  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME | --all] [--check | --force | --cache-key] [OUTPUT_DIR]'
+  opts.on('--script=NAME', NfcxxMrbbc::HELPERS.keys) { |name| targets = [name] }
+  opts.on('--all', 'every helper') { targets = NfcxxMrbbc::HELPERS.keys }
+  opts.on('--check', 'build nothing; fail when a helper is missing or stale') { mode = :check }
+  opts.on('--force', 'rebuild even when the stamp says the inputs are unchanged') { mode = :force }
+  opts.on('--cache-key', 'print a digest of every file the helpers are built from') { mode = :cache_key }
 end
 begin
   parser.parse!
@@ -15,12 +33,34 @@ rescue OptionParser::ParseError => e
   abort e.message
 end
 abort parser.to_s if ARGV.size > 1
-root = File.expand_path('..', __dir__)
+root = NfcxxMrbbc::ROOT
 output = File.expand_path(ARGV.fetch(0, File.join(root, 'build/mrbbc-scripts')))
-sources = case target
-          when 'nfcxx-state-records' then %w[nfcxx-state.rb nfcxx-state-records-main.rb]
-          when 'nfcxx-emit-hip' then %w[nfcxx-emit-hip-core.rb nfcxx-emit-hip-main.rb]
-          when 'nfcxx-sanitize' then %w[nfcxx-sanitize-core.rb nfcxx-sanitize-main.rb]
-          end
-puts ScriptWorldMrbbcBuild.build(sources: sources.map { |name| File.join(root, 'scripts', name) },
-                                output: File.join(output, target), return_status: target != 'nfcxx-state-records')
+
+if mode == :cache_key
+  files = NfcxxMrbbc::HELPER_LIST.flat_map { |h| h.build + h.stale } +
+          CACHE_KEY_FILES.flat_map { |pattern| Dir.glob(pattern, base: root).sort }
+  puts NfcxxMrbbc.inputs_digest([], files.uniq)
+  exit
+end
+
+# what the build of HELPER depends on besides its input files
+settings = lambda do |helper|
+  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}"])
+end
+
+stale = []
+targets.each do |target|
+  helper = NfcxxMrbbc::HELPERS.fetch(target)
+  exe = File.join(output, target)
+  if mode != :force && NfcxxMrbbc.up_to_date!(exe, settings.call(helper))
+    puts exe
+    next
+  end
+  if mode == :check
+    stale << target
+    next
+  end
+  puts NfcxxMrbbcBuild.build(exe, sources: helper.build.map { |path| File.join(root, path) }, settings: settings.call(helper),
+                              return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)])
+end
+abort "setup-mrbbc-scripts: missing or stale: #{stale.join(' ')}" unless stale.empty?

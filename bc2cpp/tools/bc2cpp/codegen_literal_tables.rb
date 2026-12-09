@@ -207,7 +207,12 @@ class CodeGen
       return nil unless BytecodeIR::Ops::LOADI_OPS.include?(insn.op)
 
       lit = insn.paren_value || BytecodeIR::OperandModel.imm_operand(insn)
-      value = Integer(lit.to_s, exception: false)
+      # Not Integer(..., exception: false): mruby reads the keyword Hash as a base (ShardOutput.count).
+      value = begin
+        Integer(lit.to_s)
+      rescue ArgumentError, TypeError
+        nil
+      end
       value && value.between?(-0x8000_0000, 0x7fff_ffff) ? LiteralNode.new(:int, idx, value) : nil
     end
   end
