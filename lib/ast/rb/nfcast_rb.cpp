@@ -2,8 +2,8 @@
 //
 // A module is parsed from its S-expression text, then each function becomes a tree of nodes (Expr, Stmt): an expression
 // node returns its value as 64 bits (an int is kept sign-extended, a bool as 0 or 1, a pointer as its address), a statement
-// returns the statement that runs next. A function's statements are linked: an `if` is a branch to the first statement of
-// one block or the other, a goto a link to its label's statement (Builder, "control flow").
+// runs and then tail-calls the statement after it. A function's statements are linked: an `if` is a branch to the first
+// statement of one block or the other, a goto a link to its label's statement (Builder, "control flow").
 //
 // A raise in the runtime longjmps past the interpreter's frames (mrbrt.c's runtime_guard). The interpreter holds nothing
 // that needs a destructor while it runs: a call's registers and slots are on the C stack (alloca), the arguments of a call
@@ -207,9 +207,13 @@ struct Expr {
   virtual u64 eval(Frame& f) = 0;
 };
 
-// A statement returns the statement that runs next: its `next`, an arm of a branch, the target of a goto, or null when the
-// function returns. Builder links a function's statements so, the `if`s flattened into branches and a forward goto into
-// the links that lead to it ("control flow" in Builder).
+// A statement does its work and then runs the statement that follows it (its `next`, or an arm of a branch) by a tail
+// call, so a run of statements is a chain of jumps, not a loop of calls. The chain ends at a backward goto, which returns
+// its target to exec_top's loop, and at a return or the function's end, which return null. Builder links a function's
+// statements so, the `if`s flattened into branches and a forward goto into the links that lead to it ("control flow" in
+// Builder). The tail calls need the compiler's sibling-call optimization (-O2, or -foptimize-sibling-calls, which
+// scripts/nfcast-rb-build.rb passes); without it a run is a recursion, as deep as the statements between two backward
+// gotos.
 struct Stmt {
   Stmt* next = nullptr;
   virtual ~Stmt() = default;
@@ -264,8 +268,8 @@ static u64 call_native(void* p, const u64* a, int n) {
                                 w[14], w[15]);
 }
 
-// The loop that runs a function's statements: each returns the next. A loop goes round through a Goto node (a backward
-// goto); every other transfer is a link that Builder set.
+// The loop that runs a function's statements: a chain of them runs until a backward goto (a Goto node, the one place a
+// loop goes round) returns its target, or the function returns (null). Every other transfer is a link that Builder set.
 static void exec_top(Fn* fn, Frame& f) {
   for (Stmt* s = fn->entry; s;) s = s->exec(f);
 }
@@ -711,7 +715,7 @@ struct SetRegT final : Stmt {  // (let %r E), (set %r E)
   SetRegT(E&& x, unsigned r) : i(r), e(std::move(x)) {}
   Stmt* exec(Frame& f) override {
     f.regs[i] = e.E::eval(f);
-    return next;
+    return next->exec(f);
   }
 };
 template <class E>
@@ -720,7 +724,7 @@ struct EvalT final : Stmt {  // (eval E)
   explicit EvalT(E&& x) : e(std::move(x)) {}
   Stmt* exec(Frame& f) override {
     e.E::eval(f);
-    return next;
+    return next->exec(f);
   }
 };
 template <class E>
@@ -731,7 +735,7 @@ struct StoreSlotT final : Stmt {  // (store long|ptr|double ADDR E), ADDR a cons
   Stmt* exec(Frame& f) override {
     u64 v = e.E::eval(f);
     std::memcpy(f.slots + off, &v, 8);
-    return next;
+    return next->exec(f);
   }
 };
 template <class E>
@@ -743,7 +747,7 @@ struct StoreRegOffT final : Stmt {  // (store long|ptr|double (offset %r k) E)
   Stmt* exec(Frame& f) override {
     u64 v = e.E::eval(f);
     std::memcpy(reinterpret_cast<void*>(f.regs[reg] + static_cast<u64>(k)), &v, 8);
-    return next;
+    return next->exec(f);
   }
 };
 struct Store final : Stmt {
@@ -753,7 +757,7 @@ struct Store final : Stmt {
   Stmt* exec(Frame& f) override {
     u64 v = val->eval(f);
     store_rep(r, reinterpret_cast<void*>(addr->eval(f)), v);
-    return next;
+    return next->exec(f);
   }
 };
 // (if C (then ...) (else ...)): the arms are the first statements of the blocks, or where an empty one leads
@@ -765,7 +769,7 @@ template <class E>
 struct BranchT final : Branch {
   E e;
   explicit BranchT(E&& x) : e(std::move(x)) {}
-  Stmt* exec(Frame& f) override { return e.E::eval(f) ? then_ : else_; }
+  Stmt* exec(Frame& f) override { return (e.E::eval(f) ? then_ : else_)->exec(f); }
 };
 // (let %r E) (if %r ...): the register set and the branch taken in one statement
 template <class E>
@@ -776,7 +780,7 @@ struct SetBranchT final : Branch {
   Stmt* exec(Frame& f) override {
     u64 v = e.E::eval(f);
     f.regs[i] = v;
-    return v ? then_ : else_;
+    return (v ? then_ : else_)->exec(f);
   }
 };
 template <class E, class C>
@@ -787,15 +791,20 @@ struct LoadBranchT final : Branch {
   LoadBranchT(E&& x, C&& y, unsigned r) : i(r), e(std::move(x)), c(std::move(y)) {}
   Stmt* exec(Frame& f) override {
     f.regs[i] = e.E::eval(f);
-    return c.C::eval(f) ? then_ : else_;
+    return (c.C::eval(f) ? then_ : else_)->exec(f);
   }
 };
-// A backward goto: the statement through which every loop goes round. (A forward goto is no statement: Builder::jump
-// links the statements before it to its label.)
+// A backward goto: the statement through which every loop goes round, back to exec_top. (A forward goto is no statement:
+// Builder::jump links the statements before it to its label.)
 struct Goto final : Stmt {
   Stmt* to = nullptr;
   Stmt* exec(Frame&) override { return to; }
 };
+// Where a function's statements run out: it returns. Every link that would lead nowhere leads here.
+struct End final : Stmt {
+  Stmt* exec(Frame&) override { return nullptr; }
+};
+static End g_end;
 struct Return final : Stmt {
   std::unique_ptr<Expr> x;  // null for (return)
   Stmt* exec(Frame& f) override {
@@ -1441,8 +1450,12 @@ struct Builder {
   }
 
   void finish() {
-    for (int k : here) labels[static_cast<std::size_t>(k)].bound = true;  // at null: the function returns
+    for (int k : here) {
+      labels[static_cast<std::size_t>(k)].at = &g_end;  // the function returns there
+      labels[static_cast<std::size_t>(k)].bound = true;
+    }
     here.clear();
+    for (Stmt** l : open) *l = &g_end;
     open.clear();
     for (Label& l : labels) {
       if (!l.placed) fail("a goto to a label the function does not have");
