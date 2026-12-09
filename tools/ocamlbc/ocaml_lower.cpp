@@ -42,6 +42,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -447,17 +448,172 @@ class Lowerer {
     line("(let " + r + " " + type + " " + rv + ")");
     return r;
   }
-  void set(const char *r, const std::string &operand) { line("(set " + std::string(r) + " " + operand + ")"); }
+  void set(const std::string &r, const std::string &operand) { line("(set " + r + " " + operand + ")"); }
 
-  std::string sp_addr(int k) { return let("(ptr long)", "(index " + std::string(SP) + " " + cl(k) + " 8)"); }
-  std::string sp_load(int k) { return let("long", "(load long " + sp_addr(k) + ")"); }
-  void sp_store(int k, const std::string &v) { line("(store long " + sp_addr(k) + " " + v + ")"); }
+  // ---- the stack cache ----------------------------------------------------------------------------------------
+  // Inside a basic block the stack lives in IR registers: cache_ maps a word offset from the SP register to the
+  // register that holds that slot, vofs_ is where the bytecode's sp is relative to the SP register, and accu_dbl_,
+  // when set, is a double register that holds accu unboxed (ACCU's register is then stale). Slots pushed in the block
+  // (offsets below vofs_'s start) exist only in the cache until canonicalize() writes them back: at every block end,
+  // before every operation that hands the stack to someone else (a call, a return, a trap frame), and before a
+  // label. Where the GC, a C primitive or a raise can see the stack without the block ending (the allocation slow
+  // path, a C call, a bounds error), spill() writes the dirty slots and reload() reads them back afterwards (the GC
+  // moves blocks, a callback can move the stack), so the cache is the same on both sides of such a branch.
+  // An unboxed double slot is written as Val_unit there: it is boxed before anything else can read it.
+  // In raw_ mode (the operations lowered as the interpreter does them) the cache is empty and the helpers work on
+  // memory.
+  struct Slot {
+    std::string reg;
+    bool dbl = false;
+    bool dirty = false;
+  };
+  struct CacheState {
+    std::map<int, Slot> cache;
+    int vofs = 0;
+    std::string accu_dbl;
+  };
+  std::map<int, Slot> cache_;
+  int vofs_ = 0;
+  std::string accu_dbl_;
+  bool raw_ = false;
+  int cur_pc_ = 0;
+
+  CacheState save_state() const { return {cache_, vofs_, accu_dbl_}; }
+  void restore_state(const CacheState &s) {
+    cache_ = s.cache;
+    vofs_ = s.vofs;
+    accu_dbl_ = s.accu_dbl;
+  }
+  void reset_state() {
+    cache_.clear();
+    vofs_ = 0;
+    accu_dbl_.clear();
+  }
+
+  std::string mem_addr(int off) { return let("(ptr long)", "(index " + std::string(SP) + " " + cl(off) + " 8)"); }
+  std::string sp_addr(int k) { return mem_addr(k); }
+  std::string copy(const char *type, const std::string &v) { return let(type, v); }
+
+  // sp[k] as a boxed value (an unboxed double slot is boxed first, and stays boxed).
+  std::string sp_load(int k) {
+    if (raw_) return let("long", "(load long " + mem_addr(k) + ")");
+    int off = vofs_ + k;
+    auto it = cache_.find(off);
+    if (it != cache_.end()) {
+      if (it->second.dbl) box_slot(off);
+      return cache_[off].reg;
+    }
+    std::string r = let("long", "(load long " + mem_addr(off) + ")");
+    cache_[off] = {r, false, false};
+    return r;
+  }
+  // sp[k] as a double: the slot holds a boxed float or an unboxed double.
+  std::string sp_dval(int k) {
+    if (!raw_) {
+      auto it = cache_.find(vofs_ + k);
+      if (it != cache_.end() && it->second.dbl) return it->second.reg;
+    }
+    return double_val(sp_load(k));
+  }
+  void sp_store(int k, const std::string &v) {
+    if (raw_) {
+      line("(store long " + mem_addr(k) + " " + v + ")");
+      return;
+    }
+    cache_[vofs_ + k] = {copy("long", v), false, true};
+  }
   void sp_add(int k) {
-    if (k != 0) set(SP, sp_addr(k));
+    if (raw_) {
+      if (k != 0) set(SP, mem_addr(k));
+      return;
+    }
+    vofs_ += k;
+    cache_.erase(cache_.begin(), cache_.lower_bound(vofs_));
   }
   void push(const std::string &v) {
+    if (raw_) {
+      sp_add(-1);
+      line("(store long " + std::string(SP) + " " + v + ")");
+      return;
+    }
     sp_add(-1);
-    line("(store long " + std::string(SP) + " " + v + ")");
+    sp_store(0, v);
+  }
+  void push_accu() {
+    if (accu_dbl_.empty()) {
+      push(ACCU);
+      return;
+    }
+    sp_add(-1);
+    cache_[vofs_] = {accu_dbl_, true, true};
+  }
+  void set_accu(const std::string &v) {
+    set(ACCU, v);
+    accu_dbl_.clear();
+  }
+  // accu as a double; accu as a boxed value (boxing an unboxed accu).
+  std::string accu_dval() { return accu_dbl_.empty() ? double_val(ACCU) : accu_dbl_; }
+  void need_accu() {
+    if (accu_dbl_.empty()) return;
+    std::string b = box_double(accu_dbl_, cur_pc_);
+    set_accu(b);
+  }
+  // ACC k: an unboxed slot stays unboxed in accu.
+  void acc_from(int k) {
+    if (!raw_) {
+      auto it = cache_.find(vofs_ + k);
+      if (it != cache_.end() && it->second.dbl) {
+        accu_dbl_ = it->second.reg;
+        return;
+      }
+    }
+    set_accu(sp_load(k));
+  }
+  void box_slot(int off) {
+    std::string b = box_double(cache_[off].reg, cur_pc_);
+    cache_[off] = {copy("long", b), false, true};
+  }
+  // Write the cache back: afterwards the SP register is the bytecode's sp, memory holds the stack and accu is boxed.
+  void canonicalize() {
+    if (raw_) return;
+    need_accu();
+    for (auto &e : cache_)
+      if (e.second.dbl) box_slot(e.first);
+    for (auto &e : cache_)
+      if (e.second.dirty) line("(store long " + mem_addr(e.first) + " " + e.second.reg + ")");
+    if (vofs_ != 0) set(SP, mem_addr(vofs_));
+    cache_.clear();
+    vofs_ = 0;
+  }
+  // Make the stack visible to the GC or to a C function (Setup_for_gc with accu, Setup_for_c_call without): the dirty
+  // slots are written, then accu (with_accu), env and the code pointer of `pc` are pushed below the bytecode's sp and
+  // extern_sp points at them. The compile-time state does not change.
+  void spill(int pc, bool with_accu) {
+    for (auto &e : cache_) {
+      if (e.second.dbl) line("(store long " + mem_addr(e.first) + " " + val_int(0) + ")");
+      else if (e.second.dirty) line("(store long " + mem_addr(e.first) + " " + e.second.reg + ")");
+    }
+    int base = vofs_ - (with_accu ? 3 : 2);
+    int k = base;
+    if (with_accu) line("(store long " + mem_addr(k++) + " " + (accu_dbl_.empty() ? std::string(ACCU) : val_int(0)) + ")");
+    line("(store long " + mem_addr(k++) + " " + ENV + ")");
+    line("(store long " + mem_addr(k++) + " " + code_ptr(pc) + ")");
+    line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + mem_addr(base) + ")") + ")");
+  }
+  // After the call: the stack may have moved (a callback grew it) and the GC may have moved blocks.
+  void reload(bool with_accu) {
+    int base = vofs_ - (with_accu ? 3 : 2);
+    std::string e = let("long", "(load long " + cs_addr(kExternSp) + ")");
+    std::string p = let("(ptr long)", "(i2p (ptr long) " + e + ")");
+    set(SP, let("(ptr long)", "(index " + p + " " + cl(-base) + " 8)"));
+    int k = base;
+    if (with_accu) {
+      if (accu_dbl_.empty()) set(ACCU, let("long", "(load long " + mem_addr(k) + ")"));
+      ++k;
+    }
+    set(ENV, let("long", "(load long " + mem_addr(k) + ")"));
+    for (auto &s : cache_)
+      if (!s.second.dbl) set(s.second.reg, let("long", "(load long " + mem_addr(s.first) + ")"));
   }
   // The address of field i of the block v (a long).
   std::string field_addr(const std::string &v, std::int64_t i) {
@@ -489,15 +645,21 @@ class Lowerer {
   }
 
   // Store the machine state into st and return `what` (a code pointer or a status): through the region's one exit
-  // block, which stores the state.
+  // block, which stores the state. The cache is written back on this path only: the compile-time state is kept for
+  // the code that follows (the other arm of a branch).
   void leave(const std::string &what) {
+    CacheState s = save_state();
+    canonicalize();
     set(RET, what);
     line("(goto \"X\")");
+    restore_state(s);
   }
   // A transfer to a code pointer known only at run time (a call, a return): when it lands in this region, and the
   // dispatcher has nothing to do first (the stack check and pending actions of interp.c's check_stacks), it goes
   // through the region's entry switch without leaving.
   void transfer(const std::string &target) {
+    CacheState s = save_state();
+    canonicalize();
     std::string off = let("long", "(cshr long " + let("long", "(wsub long " + target + " " + std::string(CODE) + ")") + " " + cl(2) + ")");
     std::string rel = let("long", "(wsub long " + off + " " + cl(region_start_) + ")");
     std::string in = let("bool", "(lt.u unsigned_long " + rel + " " + cl(region_end_ - region_start_) + ")");
@@ -506,13 +668,15 @@ class Lowerer {
     std::string spi = let("long", "(p2i long " + std::string(SP) + ")");
     std::string room = let("bool", "(le.u unsigned_long " + thr + " " + spi + ")");
     line("(if " + room + " (then");
-    std::string f = let("int", "(load.v int @\"caml_something_to_do\")");
+    // A plain load: every path back here stores to the stack, which QBE cannot tell from this global.
+    std::string f = let("int", "(load int @\"caml_something_to_do\")");
     std::string quiet = let("bool", "(eq int " + f + " (const int 0))");
     line("(if " + quiet + " (then");
     set(ENTRY, off);
     line("(goto \"E\")");
     line("))))))");
     leave(target);
+    restore_state(s);
   }
 
   void leave_status(int status, int pc) {
@@ -521,30 +685,18 @@ class Lowerer {
   }
   void jump(int from_pc, int target) {
     if (region_of_[target] == region_of_[from_pc]) {
+      CacheState s = save_state();
+      canonicalize();
       labels_.insert(target);
       line("(goto " + label(target) + ")");
+      restore_state(s);
     } else {
       leave(code_ptr(target));
     }
   }
 
-  // The interpreter's Setup_for_gc / Restore_after_gc around a call that can run the GC.
-  void gc_save(int pc) {
-    sp_add(-3);
-    sp_store(0, ACCU);
-    sp_store(1, ENV);
-    sp_store(2, code_ptr(pc));
-    line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + std::string(SP) + ")") + ")");
-  }
-  void gc_restore() {
-    std::string e = let("long", "(load long " + cs_addr(kExternSp) + ")");
-    set(SP, let("(ptr long)", "(i2p (ptr long) " + e + ")"));
-    set(ACCU, sp_load(0));
-    set(ENV, sp_load(1));
-    sp_add(3);
-  }
-
   // Alloc_small: a block of wosize (<= Max_young_wosize) words in the minor heap. Its fields are not initialized.
+  // The slow path is the interpreter's Setup_for_gc / Restore_after_gc around the GC.
   std::string alloc_small(std::int64_t wosize, int tag, int pc) {
     std::string yp_addr = cs_addr(kYoungPtr);
     std::string yp = let("long", "(load long " + yp_addr + ")");
@@ -553,9 +705,9 @@ class Lowerer {
     std::string lim = let("long", "(load long " + cs_addr(kYoungLimit) + ")");
     std::string low = let("bool", "(lt.u unsigned_long " + nyp + " " + lim + ")");
     line("(if " + low + " (then");
-    gc_save(pc);
+    spill(pc, true);
     line("(eval (call void &\"ocrt_alloc_small_slow\" " + cl(wosize) + "))");
-    gc_restore();
+    reload(true);
     line("))");
     std::string hp = let("long", "(load long " + cs_addr(kYoungPtr) + ")");
     std::string hpp = let("(ptr long)", "(i2p (ptr long) " + hp + ")");
@@ -570,10 +722,7 @@ class Lowerer {
 
   // Raise from C as the C primitive would (Setup_for_c_call, then a function that does not return).
   void raise_from_c(int pc, const char *fn) {
-    sp_add(-2);
-    sp_store(0, ENV);
-    sp_store(1, code_ptr(pc + 2));
-    line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + std::string(SP) + ")") + ")");
+    spill(pc + 2, false);
     line("(eval (call void &\"" + std::string(fn) + "\"))");
     line("(unreachable)");
   }
@@ -607,7 +756,7 @@ class Lowerer {
     return let("double", "(load double " + let("(ptr double)", "(i2p (ptr double) " + v + ")") + ")");
   }
   std::string box_double(const std::string &d, int pc) {
-    std::string b = alloc_small(1, kDoubleTag, pc + 2);
+    std::string b = alloc_small(1, kDoubleTag, pc);
     line("(store double " + let("(ptr double)", "(i2p (ptr double) " + b + ")") + " " + d + ")");
     return b;
   }
@@ -617,6 +766,7 @@ class Lowerer {
       bool generic = prim != "caml_array_get_addr";
       std::string arr = ACCU;
       std::string idx = long_val(arg_val(1));
+      if (generic) arg_val(1);
       if (generic) {
         // A float array (Double_array_tag) boxes its element: the C primitive does that.
         std::string isf = let("bool", "(eq long " + tag_of(arr) + " " + cl(kDoubleArrayTag) + ")");
@@ -626,13 +776,15 @@ class Lowerer {
       }
       if (prim != "caml_array_unsafe_get") bound_check(pc, idx, wosize_of(arr));
       std::string p = let("(ptr long)", "(i2p (ptr long) " + arr + ")");
-      set(ACCU, let("long", "(load long " + let("(ptr long)", "(index " + p + " " + idx + " 8)") + ")"));
+      set_accu(let("long", "(load long " + let("(ptr long)", "(index " + p + " " + idx + " 8)") + ")"));
       if (generic) line("))");
       return true;
     }
     if (nargs == 3 && (prim == "caml_array_set_addr" || prim == "caml_array_unsafe_set" || prim == "caml_array_set")) {
       bool generic = prim != "caml_array_set_addr";
       std::string arr = ACCU;
+      arg_val(1);
+      arg_val(2);
       if (generic) {
         std::string isf = let("bool", "(eq long " + tag_of(arr) + " " + cl(kDoubleArrayTag) + ")");
         line("(if " + isf + " (then");
@@ -644,12 +796,12 @@ class Lowerer {
       if (prim != "caml_array_unsafe_set") bound_check(pc, idx, wosize_of(arr));
       std::string p = let("(ptr long)", "(i2p (ptr long) " + arr + ")");
       modify(let("(ptr long)", "(index " + p + " " + idx + " 8)"), v);
-      set(ACCU, val_int(0));
+      set_accu(val_int(0));
       if (generic) line("))");
       return true;
     }
     if (nargs == 1 && (prim == "caml_ml_string_length" || prim == "caml_ml_bytes_length")) {
-      set(ACCU, val_long(string_length(ACCU)));
+      set_accu(val_long(string_length(ACCU)));
       return true;
     }
     if (nargs == 2 && (prim == "caml_string_get" || prim == "caml_bytes_get")) {
@@ -657,7 +809,7 @@ class Lowerer {
       bound_check(pc, idx, string_length(ACCU));
       std::string a = let("long", "(wadd long " + std::string(ACCU) + " " + idx + ")");
       std::string c = let("unsigned_char", "(load unsigned_char " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + a + ")") + ")");
-      set(ACCU, val_long(let("long", "(iconv long " + c + ")")));
+      set_accu(val_long(let("long", "(iconv long " + c + ")")));
       return true;
     }
     if (nargs == 3 && prim == "caml_bytes_set") {
@@ -667,29 +819,44 @@ class Lowerer {
       std::string a = let("long", "(wadd long " + std::string(ACCU) + " " + idx + ")");
       line("(store unsigned_char " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + a + ")") + " " +
            let("unsigned_char", "(iconv unsigned_char " + v + ")") + ")");
-      set(ACCU, val_int(0));
+      set_accu(val_int(0));
       return true;
     }
+    // Float primitives work on unboxed doubles: the result stays unboxed in accu until something needs it boxed.
     static const std::map<std::string, const char *> farith = {
         {"caml_add_float", "fadd"}, {"caml_sub_float", "fsub"}, {"caml_mul_float", "fmul"}, {"caml_div_float", "fdiv"}};
     if (nargs == 2 && farith.count(prim)) {
-      std::string a = double_val(ACCU), b = double_val(arg_val(1));
-      std::string r = let("double", std::string("(") + farith.at(prim) + " double " + a + " " + b + ")");
-      set(ACCU, box_double(r, pc));
+      std::string a = accu_dval(), b = sp_dval(0);
+      accu_dbl_ = let("double", std::string("(") + farith.at(prim) + " double " + a + " " + b + ")");
       return true;
     }
     if (nargs == 1 && prim == "caml_neg_float") {
-      set(ACCU, box_double(let("double", "(fneg double " + double_val(ACCU) + ")"), pc));
+      accu_dbl_ = let("double", "(fneg double " + accu_dval() + ")");
+      return true;
+    }
+    static const std::map<std::string, const char *> libm1 = {
+        {"caml_sqrt_float", "sqrt"}, {"caml_exp_float", "exp"},   {"caml_log_float", "log"},
+        {"caml_sin_float", "sin"},   {"caml_cos_float", "cos"},   {"caml_tan_float", "tan"},
+        {"caml_floor_float", "floor"}, {"caml_ceil_float", "ceil"}, {"caml_abs_float", "fabs"},
+        {"caml_atan_float", "atan"}};
+    if (nargs == 1 && libm1.count(prim)) {
+      accu_dbl_ = let("double", std::string("(call double &\"") + libm1.at(prim) + "\" " + accu_dval() + ")");
+      return true;
+    }
+    static const std::map<std::string, const char *> libm2 = {{"caml_atan2_float", "atan2"}, {"caml_power_float", "pow"}};
+    if (nargs == 2 && libm2.count(prim)) {
+      std::string a = accu_dval(), b = sp_dval(0);
+      accu_dbl_ = let("double", std::string("(call double &\"") + libm2.at(prim) + "\" " + a + " " + b + ")");
       return true;
     }
     if (nargs == 1 && prim == "caml_float_of_int") {
-      set(ACCU, box_double(let("double", "(i2f double " + long_val(ACCU) + ")"), pc));
+      accu_dbl_ = let("double", "(i2f double " + long_val(ACCU) + ")");
       return true;
     }
     // caml_eq_float ...: IEEE comparisons (false on NaN except <>).
     if (nargs == 2 && (prim == "caml_eq_float" || prim == "caml_neq_float" || prim == "caml_lt_float" ||
                        prim == "caml_le_float" || prim == "caml_gt_float" || prim == "caml_ge_float")) {
-      std::string a = double_val(ACCU), b = double_val(arg_val(1));
+      std::string a = accu_dval(), b = sp_dval(0);
       std::string c;
       if (prim == "caml_eq_float") c = "(eq double " + a + " " + b + ")";
       else if (prim == "caml_neq_float") c = "(ne double " + a + " " + b + ")";
@@ -697,36 +864,60 @@ class Lowerer {
       else if (prim == "caml_le_float") c = "(le.f double " + a + " " + b + ")";
       else if (prim == "caml_gt_float") c = "(lt.f double " + b + " " + a + ")";
       else c = "(le.f double " + b + " " + a + ")";
-      set(ACCU, bool_val(let("bool", c)));
+      set_accu(bool_val(let("bool", c)));
+      return true;
+    }
+    // Float arrays (Double_wosize is 1): the element is read and written unboxed.
+    if (nargs == 2 && (prim == "caml_floatarray_get" || prim == "caml_floatarray_unsafe_get")) {
+      std::string idx = long_val(arg_val(1));
+      if (prim == "caml_floatarray_get") bound_check(pc, idx, wosize_of(ACCU));
+      std::string p = let("(ptr double)", "(i2p (ptr double) " + std::string(ACCU) + ")");
+      accu_dbl_ = let("double", "(load double " + let("(ptr double)", "(index " + p + " " + idx + " 8)") + ")");
+      return true;
+    }
+    if (nargs == 3 && (prim == "caml_floatarray_set" || prim == "caml_floatarray_unsafe_set")) {
+      std::string idx = long_val(arg_val(1));
+      std::string d = sp_dval(1);
+      if (prim == "caml_floatarray_set") bound_check(pc, idx, wosize_of(ACCU));
+      std::string p = let("(ptr double)", "(i2p (ptr double) " + std::string(ACCU) + ")");
+      line("(store double " + let("(ptr double)", "(index " + p + " " + idx + " 8)") + " " + d + ")");
+      set_accu(val_int(0));
       return true;
     }
     return false;
   }
 
+  // The primitives inline_prim lowers with accu read as a double: accu is not boxed for them.
+  static bool float_accu_prim(const std::string &prim) {
+    static const std::set<std::string> p = {
+        "caml_add_float", "caml_sub_float", "caml_mul_float", "caml_div_float", "caml_neg_float", "caml_sqrt_float",
+        "caml_exp_float", "caml_log_float", "caml_sin_float", "caml_cos_float", "caml_tan_float", "caml_floor_float",
+        "caml_ceil_float", "caml_abs_float", "caml_atan_float", "caml_atan2_float", "caml_power_float", "caml_eq_float",
+        "caml_neq_float", "caml_lt_float", "caml_le_float", "caml_gt_float", "caml_ge_float"};
+    return p.count(prim) != 0;
+  }
+
   // Setup_for_c_call, the call, Restore_after_c_call.
   void c_call(int pc, const std::string &prim, int nargs) {
+    if (!float_accu_prim(prim)) need_accu();
     if (nargs > 0 && inline_prim(pc, prim, nargs)) return;
+    need_accu();
     generic_c_call(pc, prim, nargs);
   }
   void generic_c_call(int pc, const std::string &prim, int nargs) {
-    // Setup_for_c_call stores pc + 1 (pc being past the opcode): the word after the opcode.
-    sp_add(-2);
-    sp_store(0, ENV);
-    sp_store(1, code_ptr(pc + 2));
-    line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + std::string(SP) + ")") + ")");
+    // The arguments first (boxing one can allocate), then Setup_for_c_call: it stores pc + 1 (pc being past the
+    // opcode), the word after the opcode.
     std::string args;
     if (nargs < 0) {
-      args = " " + let("(ptr long)", "(index " + std::string(SP) + " " + cl(2) + " 8)") + " (const int " +
-             std::to_string(-nargs) + ")";
+      args = " " + mem_addr(vofs_) + " (const int " + std::to_string(-nargs) + ")";
     } else {
       args = std::string(" ") + ACCU;
-      for (int k = 1; k < nargs; ++k) args += " " + sp_load(1 + k);
+      for (int k = 1; k < nargs; ++k) args += " " + sp_load(k - 1);
     }
-    set(ACCU, let("long", "(call long &\"" + prim + "\"" + args + ")"));
-    std::string e = let("long", "(load long " + cs_addr(kExternSp) + ")");
-    set(SP, let("(ptr long)", "(i2p (ptr long) " + e + ")"));
-    set(ENV, sp_load(0));
-    sp_add(2);
+    spill(pc + 2, false);
+    std::string r = let("long", "(call long &\"" + prim + "\"" + args + ")");
+    reload(false);
+    set_accu(r);
   }
 
   std::string prim_name(int idx) const {
@@ -748,47 +939,98 @@ class Lowerer {
     line("))");
   }
 
+  // The operations lowered as the interpreter does them, on memory: they hand the stack to a runtime helper, or they
+  // are rare. (Calls and returns build their frame in the cache: transfer() writes it back.)
+  bool raw_op(const Insn &in) const {
+    int pc = in.pc;
+    switch (in.op) {
+      case RESTART: case GRAB: case CLOSUREREC: case PUSHTRAP: case POPTRAP: case RAISE: case RERAISE:
+      case RAISE_NOTRACE: case CHECK_SIGNALS: case C_CALLN: case STOP: case GETPUBMET: case GETDYNMET: case SWITCH:
+        return true;
+      case CLOSURE:
+        return arg(pc, 1) > kMaxYoungWosize - 2;
+      case MAKEBLOCK:
+        return arg(pc, 1) > kMaxYoungWosize;
+      case MAKEFLOATBLOCK:
+        return arg(pc, 1) > kMaxYoungWosize;
+      default:
+        return false;
+    }
+  }
+  // The operations that do not need accu boxed: they overwrite it, push it, leave it alone or read it as a double.
+  static bool keeps_unboxed_accu(int op) {
+    switch (op) {
+      case ACC0: case ACC1: case ACC2: case ACC3: case ACC4: case ACC5: case ACC6: case ACC7: case ACC:
+      case PUSH: case PUSHACC0: case PUSHACC1: case PUSHACC2: case PUSHACC3: case PUSHACC4: case PUSHACC5:
+      case PUSHACC6: case PUSHACC7: case PUSHACC: case POP: case CONST0: case CONST1: case CONST2: case CONST3:
+      case CONSTINT: case PUSHCONST0: case PUSHCONST1: case PUSHCONST2: case PUSHCONST3: case PUSHCONSTINT:
+      case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4: case ENVACC: case PUSHENVACC1: case PUSHENVACC2:
+      case PUSHENVACC3: case PUSHENVACC4: case PUSHENVACC: case GETGLOBAL: case PUSHGETGLOBAL: case GETGLOBALFIELD:
+      case PUSHGETGLOBALFIELD: case ATOM0: case ATOM: case PUSHATOM0: case PUSHATOM: case OFFSETCLOSURE:
+      case OFFSETCLOSUREM3: case OFFSETCLOSURE0: case OFFSETCLOSURE3: case PUSHOFFSETCLOSURE:
+      case PUSHOFFSETCLOSUREM3: case PUSHOFFSETCLOSURE0: case PUSHOFFSETCLOSURE3: case PUSH_RETADDR:
+      case C_CALL1: case C_CALL2: case C_CALL3: case C_CALL4: case C_CALL5: case MAKEFLOATBLOCK:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   void lower(const Insn &in) {
+    cur_pc_ = in.pc;
+    if (raw_op(in)) {
+      canonicalize();
+      raw_ = true;
+      lower_op(in);
+      raw_ = false;
+    } else {
+      if (!keeps_unboxed_accu(in.op)) need_accu();
+      lower_op(in);
+    }
+    if (ends_flow(in.op)) reset_state();
+  }
+
+  void lower_op(const Insn &in) {
     int pc = in.pc;
     int op = in.op;
     switch (op) {
       case ACC0: case ACC1: case ACC2: case ACC3: case ACC4: case ACC5: case ACC6: case ACC7:
-        set(ACCU, sp_load(op - ACC0));
+        acc_from(op - ACC0);
         break;
       case PUSH: case PUSHACC0:
-        push(ACCU);
+        push_accu();
         break;
       case PUSHACC1: case PUSHACC2: case PUSHACC3: case PUSHACC4: case PUSHACC5: case PUSHACC6: case PUSHACC7:
-        push(ACCU);
-        set(ACCU, sp_load(op - PUSHACC0));
+        push_accu();
+        acc_from(op - PUSHACC0);
         break;
       case PUSHACC:
-        push(ACCU);
-        set(ACCU, sp_load(arg(pc, 1)));
+        push_accu();
+        acc_from(arg(pc, 1));
         break;
       case ACC:
-        set(ACCU, sp_load(arg(pc, 1)));
+        acc_from(arg(pc, 1));
         break;
       case POP:
         sp_add(arg(pc, 1));
         break;
       case ASSIGN:
         sp_store(arg(pc, 1), ACCU);
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4:
-        set(ACCU, field_load(ENV, op - ENVACC1 + 1));
+        set_accu(field_load(ENV, op - ENVACC1 + 1));
         break;
       case PUSHENVACC1: case PUSHENVACC2: case PUSHENVACC3: case PUSHENVACC4:
-        push(ACCU);
-        set(ACCU, field_load(ENV, op - PUSHENVACC1 + 1));
+        push_accu();
+        set_accu(field_load(ENV, op - PUSHENVACC1 + 1));
         break;
       case PUSHENVACC:
-        push(ACCU);
-        set(ACCU, field_load(ENV, arg(pc, 1)));
+        push_accu();
+        set_accu(field_load(ENV, arg(pc, 1)));
         break;
       case ENVACC:
-        set(ACCU, field_load(ENV, arg(pc, 1)));
+        set_accu(field_load(ENV, arg(pc, 1)));
         break;
       case PUSH_RETADDR: {
         int ret = pc + 1 + arg(pc, 1);
@@ -865,15 +1107,16 @@ class Lowerer {
       case CLOSURE: {
         int nvars = arg(pc, 1);
         int target = pc + 2 + arg(pc, 2);
-        if (nvars > 0) push(ACCU);
+        if (nvars > 0) push_accu();
         if (nvars <= kMaxYoungWosize - 2) {
+          for (int i = 0; i < nvars; ++i) sp_load(i);  // boxed before the block exists
           std::string b = alloc_small(2 + nvars, kClosureTag, pc + 3);
           for (int i = 0; i < nvars; ++i) field_store(b, i + 2, sp_load(i));
           field_store(b, 0, code_ptr(target));
           field_store(b, 1, cl(kClosinfo02));
-          set(ACCU, b);
+          set_accu(b);
         } else {
-          set(ACCU, let("long", "(call long &\"ocrt_closure_shr\" " + std::string(SP) + " " + cl(nvars) + " " +
+          set_accu(let("long", "(call long &\"ocrt_closure_shr\" " + std::string(SP) + " " + cl(nvars) + " " +
                                     code_ptr(target) + ")"));
         }
         sp_add(nvars);
@@ -884,7 +1127,7 @@ class Lowerer {
         int nvars = arg(pc, 2);
         std::int64_t envofs = std::int64_t(nfuncs) * 3 - 1;
         std::int64_t blksize = envofs + nvars;
-        if (nvars > 0) push(ACCU);
+        if (nvars > 0) push_accu();
         std::string b;
         if (blksize <= kMaxYoungWosize) {
           b = alloc_small(blksize, kClosureTag, pc + 3 + nfuncs);
@@ -893,9 +1136,9 @@ class Lowerer {
           b = let("long", "(call long &\"ocrt_closurerec_shr\" " + std::string(SP) + " " + cl(blksize) + " " +
                               cl(envofs) + " " + cl(nvars) + ")");
         }
-        set(ACCU, b);
+        set_accu(b);
         sp_add(nvars);
-        push(ACCU);
+        push_accu();
         field_store(ACCU, 0, code_ptr(pc + 3 + arg(pc, 3)));
         field_store(ACCU, 1, cl((envofs << 1) | 1));
         std::int64_t eo = envofs;
@@ -910,57 +1153,58 @@ class Lowerer {
         break;
       }
       case PUSHOFFSETCLOSURE: case OFFSETCLOSURE:
-        if (op == PUSHOFFSETCLOSURE) push(ACCU);
-        set(ACCU, let("long", "(wadd long " + std::string(ENV) + " " + cl(8LL * arg(pc, 1)) + ")"));
+        if (op == PUSHOFFSETCLOSURE) push_accu();
+        set_accu(let("long", "(wadd long " + std::string(ENV) + " " + cl(8LL * arg(pc, 1)) + ")"));
         break;
       case PUSHOFFSETCLOSUREM3: case OFFSETCLOSUREM3:
-        if (op == PUSHOFFSETCLOSUREM3) push(ACCU);
-        set(ACCU, let("long", "(wsub long " + std::string(ENV) + " " + cl(24) + ")"));
+        if (op == PUSHOFFSETCLOSUREM3) push_accu();
+        set_accu(let("long", "(wsub long " + std::string(ENV) + " " + cl(24) + ")"));
         break;
       case PUSHOFFSETCLOSURE0: case OFFSETCLOSURE0:
-        if (op == PUSHOFFSETCLOSURE0) push(ACCU);
-        set(ACCU, ENV);
+        if (op == PUSHOFFSETCLOSURE0) push_accu();
+        set_accu(ENV);
         break;
       case PUSHOFFSETCLOSURE3: case OFFSETCLOSURE3:
-        if (op == PUSHOFFSETCLOSURE3) push(ACCU);
-        set(ACCU, let("long", "(wadd long " + std::string(ENV) + " " + cl(24) + ")"));
+        if (op == PUSHOFFSETCLOSURE3) push_accu();
+        set_accu(let("long", "(wadd long " + std::string(ENV) + " " + cl(24) + ")"));
         break;
       case PUSHGETGLOBAL: case GETGLOBAL: {
-        if (op == PUSHGETGLOBAL) push(ACCU);
+        if (op == PUSHGETGLOBAL) push_accu();
         std::string g = let("long", "(load long @\"caml_global_data\")");
-        set(ACCU, field_load(g, arg(pc, 1)));
+        set_accu(field_load(g, arg(pc, 1)));
         break;
       }
       case PUSHGETGLOBALFIELD: case GETGLOBALFIELD: {
-        if (op == PUSHGETGLOBALFIELD) push(ACCU);
+        if (op == PUSHGETGLOBALFIELD) push_accu();
         std::string g = let("long", "(load long @\"caml_global_data\")");
-        set(ACCU, field_load(field_load(g, arg(pc, 1)), arg(pc, 2)));
+        set_accu(field_load(field_load(g, arg(pc, 1)), arg(pc, 2)));
         break;
       }
       case SETGLOBAL: {
         std::string g = let("long", "(load long @\"caml_global_data\")");
         line("(eval (call void &\"caml_modify\" " + field_addr(g, arg(pc, 1)) + " " + ACCU + "))");
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       }
       case PUSHATOM0: case ATOM0: case PUSHATOM: case ATOM: {
-        if (op == PUSHATOM0 || op == PUSHATOM) push(ACCU);
+        if (op == PUSHATOM0 || op == PUSHATOM) push_accu();
         int tag = (op == ATOM || op == PUSHATOM) ? arg(pc, 1) : 0;
         std::string t = let("(ptr long)", "(load (ptr long) @\"caml_atom_table\")");
         std::string a = let("(ptr long)", "(index " + t + " " + cl(tag + 1) + " 8)");
-        set(ACCU, let("long", "(p2i long " + a + ")"));
+        set_accu(let("long", "(p2i long " + a + ")"));
         break;
       }
       case MAKEBLOCK: case MAKEBLOCK1: case MAKEBLOCK2: case MAKEBLOCK3: {
         std::int64_t wosize = op == MAKEBLOCK ? arg(pc, 1) : op - MAKEBLOCK1 + 1;
         int tag = op == MAKEBLOCK ? arg(pc, 2) : arg(pc, 1);
         if (wosize <= kMaxYoungWosize) {
+          for (int i = 1; i < wosize; ++i) sp_load(i - 1);  // boxed before the block exists
           std::string b = alloc_small(wosize, tag, pc + in.len);
           field_store(b, 0, ACCU);
           for (int i = 1; i < wosize; ++i) field_store(b, i, sp_load(i - 1));
-          set(ACCU, b);
+          set_accu(b);
         } else {
-          set(ACCU, let("long", "(call long &\"ocrt_makeblock_shr\" " + std::string(ACCU) + " " + SP + " " +
+          set_accu(let("long", "(call long &\"ocrt_makeblock_shr\" " + std::string(ACCU) + " " + SP + " " +
                                     cl(wosize) + " " + cl(tag) + ")"));
         }
         sp_add(int(wosize - 1));
@@ -968,51 +1212,53 @@ class Lowerer {
       }
       case MAKEFLOATBLOCK: {
         std::int64_t size = arg(pc, 1);
+        std::vector<std::string> d{accu_dval()};
+        for (int i = 1; i < size; ++i) d.push_back(sp_dval(i - 1));
         std::string b;
         if (size <= kMaxYoungWosize) {
           b = alloc_small(size, kDoubleArrayTag, pc + 2);
         } else {
           b = let("long", "(call long &\"caml_alloc_shr\" " + cl(size) + " " + cl(kDoubleArrayTag) + ")");
         }
-        line("(store long " + field_addr(b, 0) + " " + field_load(ACCU, 0) + ")");
-        for (int i = 1; i < size; ++i) line("(store long " + field_addr(b, i) + " " + field_load(sp_load(i - 1), 0) + ")");
+        std::string bp = let("(ptr double)", "(i2p (ptr double) " + b + ")");
+        for (int i = 0; i < size; ++i)
+          line("(store double " + let("(ptr double)", "(index " + bp + " " + cl(i) + " 8)") + " " + d[i] + ")");
         sp_add(int(size - 1));
-        set(ACCU, b);
+        set_accu(b);
         break;
       }
       case GETFIELD0: case GETFIELD1: case GETFIELD2: case GETFIELD3:
-        set(ACCU, field_load(ACCU, op - GETFIELD0));
+        set_accu(field_load(ACCU, op - GETFIELD0));
         break;
       case GETFIELD:
-        set(ACCU, field_load(ACCU, arg(pc, 1)));
+        set_accu(field_load(ACCU, arg(pc, 1)));
         break;
       case GETFLOATFIELD: {
-        std::string bits = field_load(ACCU, arg(pc, 1));
-        std::string b = alloc_small(1, kDoubleTag, pc + 2);
-        field_store(b, 0, bits);
-        set(ACCU, b);
+        std::string a = let("(ptr double)", "(index " + let("(ptr double)", "(i2p (ptr double) " + std::string(ACCU) + ")") + " " + cl(arg(pc, 1)) + " 8)");
+        accu_dbl_ = let("double", "(load double " + a + ")");
         break;
       }
       case SETFIELD0: case SETFIELD1: case SETFIELD2: case SETFIELD3: case SETFIELD: {
         int i = op == SETFIELD ? arg(pc, 1) : op - SETFIELD0;
         modify(field_addr(ACCU, i), pop_top());
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       }
       case SETFLOATFIELD: {
-        std::string v = pop_top();
-        field_store(ACCU, arg(pc, 1), field_load(v, 0));
-        set(ACCU, val_int(0));
+        std::string d = sp_dval(0);
+        sp_add(1);
+        line("(store double " + let("(ptr double)", "(index " + let("(ptr double)", "(i2p (ptr double) " + std::string(ACCU) + ")") + " " + cl(arg(pc, 1)) + " 8)") + " " + d + ")");
+        set_accu(val_int(0));
         break;
       }
       case VECTLENGTH:
         // Double_wosize is 1: a float array has as many words as elements.
-        set(ACCU, val_long(wosize_of(ACCU)));
+        set_accu(val_long(wosize_of(ACCU)));
         break;
       case GETVECTITEM: {
         std::string i = long_val(pop_top());
         std::string p = let("(ptr long)", "(i2p (ptr long) " + std::string(ACCU) + ")");
-        set(ACCU, let("long", "(load long " + let("(ptr long)", "(index " + p + " " + i + " 8)") + ")"));
+        set_accu(let("long", "(load long " + let("(ptr long)", "(index " + p + " " + i + " 8)") + ")"));
         break;
       }
       case SETVECTITEM: {
@@ -1021,14 +1267,14 @@ class Lowerer {
         std::string p = let("(ptr long)", "(i2p (ptr long) " + std::string(ACCU) + ")");
         modify(let("(ptr long)", "(index " + p + " " + i + " 8)"), v);
         sp_add(2);
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       }
       case GETSTRINGCHAR: case GETBYTESCHAR: {
         std::string i = long_val(pop_top());
         std::string a = let("long", "(wadd long " + std::string(ACCU) + " " + i + ")");
         std::string c = let("unsigned_char", "(load unsigned_char " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + a + ")") + ")");
-        set(ACCU, val_long(let("long", "(iconv long " + c + ")")));
+        set_accu(val_long(let("long", "(iconv long " + c + ")")));
         break;
       }
       case SETBYTESCHAR: {
@@ -1038,7 +1284,7 @@ class Lowerer {
         std::string c = let("unsigned_char", "(iconv unsigned_char " + v + ")");
         line("(store unsigned_char " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + a + ")") + " " + c + ")");
         sp_add(2);
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       }
       case BRANCH:
@@ -1082,7 +1328,7 @@ class Lowerer {
         break;
       }
       case BOOLNOT:
-        set(ACCU, let("long", "(wsub long " + cl(4) + " " + ACCU + ")"));
+        set_accu(let("long", "(wsub long " + cl(4) + " " + ACCU + ")"));
         break;
       case PUSHTRAP: {
         int handler = pc + 1 + arg(pc, 1);
@@ -1119,70 +1365,66 @@ class Lowerer {
         break;
       case C_CALLN: {
         int nargs = arg(pc, 1);
-        push(ACCU);
+        push_accu();
         // Setup_for_c_call stores pc + 1 with pc past the first operand: c_call stores the word after the opcode + 1.
         c_call(pc + 1, prim_name(arg(pc, 2)), -nargs);
         sp_add(nargs);
         break;
       }
       case CONST0: case CONST1: case CONST2: case CONST3:
-        set(ACCU, val_int(op - CONST0));
+        set_accu(val_int(op - CONST0));
         break;
       case CONSTINT:
-        set(ACCU, val_int(arg(pc, 1)));
+        set_accu(val_int(arg(pc, 1)));
         break;
       case PUSHCONST0: case PUSHCONST1: case PUSHCONST2: case PUSHCONST3:
-        push(ACCU);
-        set(ACCU, val_int(op - PUSHCONST0));
+        push_accu();
+        set_accu(val_int(op - PUSHCONST0));
         break;
       case PUSHCONSTINT:
-        push(ACCU);
-        set(ACCU, val_int(arg(pc, 1)));
+        push_accu();
+        set_accu(val_int(arg(pc, 1)));
         break;
       case NEGINT:
-        set(ACCU, let("long", "(wsub long " + cl(2) + " " + ACCU + ")"));
+        set_accu(let("long", "(wsub long " + cl(2) + " " + ACCU + ")"));
         break;
       case ADDINT: {
         std::string t = pop_top();
         std::string a = let("long", "(wadd long " + std::string(ACCU) + " " + t + ")");
-        set(ACCU, let("long", "(wsub long " + a + " " + cl(1) + ")"));
+        set_accu(let("long", "(wsub long " + a + " " + cl(1) + ")"));
         break;
       }
       case SUBINT: {
         std::string t = pop_top();
         std::string a = let("long", "(wsub long " + std::string(ACCU) + " " + t + ")");
-        set(ACCU, let("long", "(wadd long " + a + " " + cl(1) + ")"));
+        set_accu(let("long", "(wadd long " + a + " " + cl(1) + ")"));
         break;
       }
       case MULINT: {
         std::string t = long_val(pop_top());
-        set(ACCU, val_long(let("long", "(wmul long " + long_val(ACCU) + " " + t + ")")));
+        set_accu(val_long(let("long", "(wmul long " + long_val(ACCU) + " " + t + ")")));
         break;
       }
       case DIVINT: case MODINT: {
         std::string d = long_val(pop_top());
         std::string z = let("bool", "(eq long " + d + " " + cl(0) + ")");
         line("(if " + z + " (then");
-        sp_add(-2);
-        sp_store(0, ENV);
-        sp_store(1, code_ptr(pc + 2));
-        line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + std::string(SP) + ")") + ")");
-        line("(eval (call void &\"caml_raise_zero_divide\"))");
-        line("(unreachable)))");
+        raise_from_c(pc, "caml_raise_zero_divide");
+        line("))");
         std::string a = long_val(ACCU);
         // min_int / -1 cannot overflow: the operands are 63-bit.
-        set(ACCU, val_long(let("long", std::string(op == DIVINT ? "(cdiv" : "(crem") + " long " + a + " " + d + ")")));
+        set_accu(val_long(let("long", std::string(op == DIVINT ? "(cdiv" : "(crem") + " long " + a + " " + d + ")")));
         break;
       }
       case ANDINT:
-        set(ACCU, let("long", "(and long " + std::string(ACCU) + " " + pop_top() + ")"));
+        set_accu(let("long", "(and long " + std::string(ACCU) + " " + pop_top() + ")"));
         break;
       case ORINT:
-        set(ACCU, let("long", "(or long " + std::string(ACCU) + " " + pop_top() + ")"));
+        set_accu(let("long", "(or long " + std::string(ACCU) + " " + pop_top() + ")"));
         break;
       case XORINT: {
         std::string x = let("long", "(xor long " + std::string(ACCU) + " " + pop_top() + ")");
-        set(ACCU, let("long", "(or long " + x + " " + cl(1) + ")"));
+        set_accu(let("long", "(or long " + x + " " + cl(1) + ")"));
         break;
       }
       case LSLINT: case LSRINT: case ASRINT: {
@@ -1191,10 +1433,10 @@ class Lowerer {
         if (op == LSLINT) {
           std::string a = let("long", "(wsub long " + std::string(ACCU) + " " + cl(1) + ")");
           std::string s = let("long", "(cshl long " + a + " " + n + ")");
-          set(ACCU, let("long", "(wadd long " + s + " " + cl(1) + ")"));
+          set_accu(let("long", "(wadd long " + s + " " + cl(1) + ")"));
         } else {
           std::string s = let("long", std::string("(cshr ") + (op == LSRINT ? "unsigned_long " : "long ") + ACCU + " " + n + ")");
-          set(ACCU, let("long", "(or long " + s + " " + cl(1) + ")"));
+          set_accu(let("long", "(or long " + s + " " + cl(1) + ")"));
         }
         break;
       }
@@ -1211,7 +1453,7 @@ class Lowerer {
           case ULTINT: c = "(lt.u unsigned_long " + std::string(ACCU) + " " + t + ")"; break;
           default: c = "(le.u unsigned_long " + t + " " + ACCU + ")"; break;
         }
-        set(ACCU, bool_val(let("bool", c)));
+        set_accu(bool_val(let("bool", c)));
         break;
       }
       case BEQ: case BNEQ: case BLTINT: case BLEINT: case BGTINT: case BGEINT: case BULTINT: case BUGEINT: {
@@ -1232,31 +1474,31 @@ class Lowerer {
         break;
       }
       case OFFSETINT:
-        set(ACCU, let("long", "(wadd long " + std::string(ACCU) + " " + cl(2LL * arg(pc, 1)) + ")"));
+        set_accu(let("long", "(wadd long " + std::string(ACCU) + " " + cl(2LL * arg(pc, 1)) + ")"));
         break;
       case OFFSETREF: {
         std::string a = field_addr(ACCU, 0);
         std::string v = let("long", "(load long " + a + ")");
         line("(store long " + a + " " + let("long", "(wadd long " + v + " " + cl(2LL * arg(pc, 1)) + ")") + ")");
-        set(ACCU, val_int(0));
+        set_accu(val_int(0));
         break;
       }
       case ISINT:
-        set(ACCU, val_long(let("long", "(and long " + std::string(ACCU) + " " + cl(1) + ")")));
+        set_accu(val_long(let("long", "(and long " + std::string(ACCU) + " " + cl(1) + ")")));
         break;
       case GETMETHOD: {
         std::string obj = sp_load(0);
         std::string meths = field_load(obj, 0);
         std::string p = let("(ptr long)", "(i2p (ptr long) " + meths + ")");
-        set(ACCU, let("long", "(load long " + let("(ptr long)", "(index " + p + " " + long_val(ACCU) + " 8)") + ")"));
+        set_accu(let("long", "(load long " + let("(ptr long)", "(index " + p + " " + long_val(ACCU) + " 8)") + ")"));
         break;
       }
       case GETPUBMET:
-        push(ACCU);
-        set(ACCU, let("long", "(call long &\"ocrt_getdynmet\" " + std::string(ACCU) + " " + val_int(arg(pc, 1)) + ")"));
+        push_accu();
+        set_accu(let("long", "(call long &\"ocrt_getdynmet\" " + std::string(ACCU) + " " + val_int(arg(pc, 1)) + ")"));
         break;
       case GETDYNMET:
-        set(ACCU, let("long", "(call long &\"ocrt_getdynmet\" " + sp_load(0) + " " + ACCU + ")"));
+        set_accu(let("long", "(call long &\"ocrt_getdynmet\" " + sp_load(0) + " " + ACCU + ")"));
         break;
       case STOP:
         leave(cl(kStatusStop));
@@ -1286,7 +1528,7 @@ class Lowerer {
   void reload_state() {
     std::string s = let("long", "(load long %0)");
     set(SP, let("(ptr long)", "(i2p (ptr long) " + s + ")"));
-    set(ACCU, let("long", "(load long " + let("(ptr long)", "(index %0 " + cl(1) + " 8)") + ")"));
+    set_accu(let("long", "(load long " + let("(ptr long)", "(index %0 " + cl(1) + " 8)") + ")"));
     set(ENV, let("long", "(load long " + let("(ptr long)", "(index %0 " + cl(2) + " 8)") + ")"));
     set(EXTRA, let("long", "(load long " + let("(ptr long)", "(index %0 " + cl(3) + " 8)") + ")"));
   }
@@ -1300,19 +1542,38 @@ class Lowerer {
     region_start_ = start;
     region_end_ = end;
     // Body first (it records the labels that are jumped to), then the head with the entry switch.
-    std::vector<std::pair<int, std::string>> parts;
+    // The instructions a label can be put at (an entry, a branch target): the stack cache is written back before
+    // them.
+    std::set<int> block_starts;
+    for (int pc = start; pc < end;) {
+      const Insn &in = insns_[insn_at_[pc]];
+      if (entries_.count(pc)) block_starts.insert(pc);
+      for (int t : branch_targets(in))
+        if (t >= start && t < end) block_starts.insert(t);
+      pc += in.len;
+    }
+    reset_state();
+    std::vector<std::tuple<int, std::string, std::string>> parts;
     for (int pc = start; pc < end;) {
       const Insn &in = insns_[insn_at_[pc]];
       if (entries_.count(pc)) labels_.insert(pc);
       o_.str("");
       o_.clear();
+      if (block_starts.count(pc)) {
+        cur_pc_ = pc;
+        canonicalize();
+      }
+      std::string pre = o_.str();
+      o_.str("");
+      o_.clear();
       lower(in);
       pc += in.len;
       if (pc >= end && !ends_flow(in.op)) leave(code_ptr(pc));
-      parts.push_back({in.pc, o_.str()});
+      parts.push_back({in.pc, pre, o_.str()});
     }
     std::string body;
-    for (auto &[ipc, text] : parts) {
+    for (auto &[ipc, pre, text] : parts) {
+      body += pre;
       if (labels_.count(ipc)) body += "  (label " + label(ipc) + ")\n";
       body += text;
     }

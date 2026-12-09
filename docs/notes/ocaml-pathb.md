@@ -49,8 +49,7 @@ The other language producers (Lua 5.4, MicroPython, mruby, Squirrel, CPython) de
 bytecode, and so does this one. ocamlc has done the type checking, pattern match compilation, closure conversion and
 the layout of every value already; its bytecode is a small stack machine (149 opcodes, `caml/instruct.h`) whose
 semantics are one C file (`runtime/interp.c`). Lowering it keeps the whole language, objects, functors, GADTs and the
-standard library included, without a second implementation of any of it. The cost is that the code keeps the
-interpreter's stack machine (see "Performance").
+standard library included, without a second implementation of any of it. The cost is that the code keeps the interpreter's calling convention (see "Performance").
 
 ## Lowering
 
@@ -119,10 +118,37 @@ The state is the interpreter's, so the runtime sees no difference:
   (`Invalid_argument "index out of bounds"`) as their C definitions: `caml_array_get_addr`, `caml_array_set_addr`,
   `caml_array_get`, `caml_array_set`, `caml_array_unsafe_get`, `caml_array_unsafe_set` (the generic ones call C for a
   float array), `caml_ml_string_length`, `caml_ml_bytes_length`, `caml_string_get`, `caml_bytes_get`,
-  `caml_bytes_set`, `caml_add_float`, `caml_sub_float`, `caml_mul_float`, `caml_div_float`, `caml_neg_float`,
-  `caml_float_of_int` and the six float comparisons.
+  `caml_bytes_set`, `caml_floatarray_get`, `caml_floatarray_set` and their unsafe forms, `caml_add_float`,
+  `caml_sub_float`, `caml_mul_float`, `caml_div_float`, `caml_neg_float`, `caml_float_of_int`, the six float
+  comparisons, and the float functions that are one libm call (`sqrt`, `exp`, `log`, `sin`, `cos`, `tan`, `atan`,
+  `atan2`, `floor`, `ceil`, `fabs`, `pow`: the C primitive is that call and a box).
 - **Methods.** `GETPUBMET` and `GETDYNMET` look the method up by binary search (`ocrt_getdynmet`); the interpreter's
   cache in the code array is not written.
+
+### The stack cache and unboxed floats
+
+Inside a basic block the top of the stack lives in IR registers, not in memory: the lowering keeps a map from stack
+slot (a word offset from the sp register) to the register that holds it, and where the bytecode's sp is relative to
+the sp register. A push, a pop or an `ACC` changes only that map, and a slot loaded once is not loaded again. The map is
+written back (`canonicalize()`: the dirty slots stored, sp moved) at every point where the stack is handed on: before a
+label, on every jump, call, return and exit to the dispatcher, and before the operations still lowered on memory as the
+interpreter does them (`RESTART`, `GRAB`, `CLOSUREREC`, the trap frame operations, `RAISE`, `CHECK_SIGNALS`,
+`C_CALLN`, the method lookups, `SWITCH` and the blocks of more than 256 words). A jump writes it back on its own path
+only, so the fall-through path keeps it.
+
+Where the GC, a primitive or a raise can see the stack without the block ending (the allocation slow path, a C call,
+the bounds and division errors), the dirty slots are stored first and every cached slot is loaded back afterwards: the
+GC moves blocks, and a callback can move the whole stack, so sp is recomputed from `extern_sp`. The map is the same on
+both sides of such a call, so the code that follows does not care which side ran.
+
+Floats are unboxed in the same span. `GETFLOATFIELD`, a float array read, the float primitives and `float_of_int`
+leave a double in a register as accu, and a push keeps it unboxed in its slot. A float consumer (the arithmetic and the
+comparisons, `SETFLOATFIELD`, a float array write, `MAKEFLOATBLOCK`) reads the double directly. Anything else boxes it
+first: an operation that reads accu as a value, a slot read as a value (it stays boxed, so it is boxed once), and the
+write-back at the end of the block. While a slot is unboxed its memory holds `Val_unit` for the GC. In `nbody` the
+float temporaries of a loop body are never allocated. One visible difference remains: `==` between two reads of the
+same unboxed float can be false where ocamlrun gives true (physical equality of floats is unspecified, and ocamlopt
+differs from ocamlrun the same way).
 
 ### Backtraces
 
@@ -150,6 +176,7 @@ runs the bytecode with ocamlrun and the native executable built from the same by
 | `callbacks` | `at_exit`, `Gc.finalise`, `Format`: callbacks from C into regions |
 | `arrays` | the inline primitives, their bounds errors, generic arrays of floats and of boxed values |
 | `bench_nbody`, `bench_spectral` | float arithmetic, mutable float records, float arrays |
+| `floats` | unboxed floats: captured by closures, stored in tuples and arrays, live across a raise and a handler, across minor collections; the libm primitives, float comparisons with NaN |
 | `backtrace` | `-g`: `Printexc.print_backtrace` and the uncaught-exception backtrace |
 | `marshal` | `Marshal` of data and of a closure (`Marshal.Closures`: the code pointer is an offset into the code array, checked against its digest) |
 | `stackoverflow` | unbounded recursion raises `Stack_overflow` at the OCaml stack's limit |
@@ -166,16 +193,20 @@ without flags:
 
 | Program | ocamlrun | Path B | ocamlopt |
 | --- | --- | --- | --- |
-| `bench_nbody` (200,000 steps) | 0.40 s | 0.16 s | 0.02 s |
-| `bench_spectral` (n = 300) | 0.12 s | 0.07 s | 0.01 s |
-| `bench_trees` (depth 16) | 0.50 s | 0.49 s | 0.13 s |
-| `fib 35` | 0.25 s | 0.21 s | 0.04 s |
+| `bench_nbody` (200,000 steps) | 0.40 s | 0.020 s | 0.012 s |
+| `bench_spectral` (n = 300) | 0.13 s | 0.053 s | 0.013 s |
+| `bench_trees` (depth 16) | 0.40 s | 0.30 s | 0.11 s |
+| `fib 35` | 0.25 s | 0.13 s | 0.04 s |
 
-The lowered code is faster than the interpreter where the work is in the instructions (float arithmetic, arrays) and
-about even where it is in the GC or in calls. It stays well behind ocamlopt: every local is a slot of the OCaml stack
-in memory, every float is boxed, and the calling convention is the interpreter's. The next steps, none of them built:
-caching the stack in IR registers between the points where the GC can run (the stack depth is static at each pc in
-ocamlc's output), unboxed floats inside a region, direct calls between regions for known closures.
+(Best of three. Before the stack cache and unboxed floats, Path B took 0.16 s, 0.07 s, 0.49 s and 0.21 s.)
+
+Float code inside a function is now close to ocamlopt (`nbody`). What remains is the bytecode's calling convention.
+Arguments, return addresses and `extra_args` go through the OCaml stack in memory. Every call and return dispatches on a
+code pointer known only at run time (the region's entry switch, or the dispatcher). A float crosses a call boxed
+(`spectral` boxes the result of `eval_a` and the float reference it assigns on every iteration). `fib` and `trees`
+are almost only calls, so they stay 3 to 4 times behind ocamlopt. Closing that gap needs direct calls between known
+functions with arguments in registers: recovering function boundaries and arities from the bytecode, or starting from
+ocamlc's Lambda instead of its bytecode. Neither is built.
 
 A build takes longer than ocamlopt's: about 8 s for a program that uses `Printf` (24 IR modules on 4 cores), mostly
 the emitter.
