@@ -1936,6 +1936,12 @@ builtin iterator yields (`iter_inline` in `mrb_lower.cpp`):
   parameters, as many as given) is now tested before the shape is decoded, which spared the decoding's register saves on
   every call of a block and of a method that is bound that way.
 
+- **Tiers.** In nfcast-rb a block function called directly in a loop can switch from its interpreted copy to its
+  compiled one in the middle of the loop, and each copy has its own data items. A frozen string literal
+  (`mrbbc_str_new_frozen`) was one String per address of its bytes, so the two copies of a site made two Strings
+  (`fstring_literal_site` under `tests/nfcast-rb/run.sh`). An address it has not seen now takes the String of a literal of
+  the same bytes, as CRuby's frozen literals of equal content are one object.
+
 The direct call does what `mrbbc_yield` did for such a block: `argv[0]` is self (R(0), which the closure copied), there is
 no handed block, no lambda arity, no `returns_here`, and the home is live. A program method that defines one of the names
 (`class Integer; def times`) turns the sites of that name off for the whole program, and the call dispatches as before.

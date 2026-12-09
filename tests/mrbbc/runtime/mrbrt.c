@@ -708,8 +708,20 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  v = new_str_value(p, n);
-  HDR(ptr_of(&v))->frozen = 1;
+  /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
+   * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
+   * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
+  v = nil_value();
+  for (k = 0; k < frozen_lits_cap; k++) {
+    if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
+      v = frozen_lits[k].v;
+      break;
+    }
+  }
+  if (tag_of(&v) == MRBBC_NIL) {
+    v = new_str_value(p, n);
+    HDR(ptr_of(&v))->frozen = 1;
+  }
   if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
     size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
     FrozenLit *table = calloc(cap, sizeof *table);
