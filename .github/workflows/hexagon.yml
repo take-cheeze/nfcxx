@@ -29,6 +29,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -51,6 +52,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -102,6 +104,11 @@ jobs:
 
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
+
+      # The tinygrad fork's kernel helpers in Ruby (scripts/uopgen/targets/hvx_helpers.rb): the fork's output over a grid of
+      # inputs, preludes found verbatim in kernels it generated, and the helpers compiled for v68 (docs/notes/uop-hvx-helpers.md)
+      - name: HVX kernel helpers (tests/uop/hvx_helpers)
+        run: CLANG=clang-19 tests/uop/hvx_helpers/run.sh
 
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
