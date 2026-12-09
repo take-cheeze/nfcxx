@@ -249,7 +249,7 @@ int dump_class_entries(mrb_state* M, struct RBasic* obj, void* data) {
 // BC2CPP_HOST_MT_HEAP=1: the heap (mutable) method-table entries once the gems
 // are initialised, one "TRACE_HOST_MT_HEAP <class> <method> <kind> <offset>"
 // line each (offset: the C function's, from the load base), then a summary.
-// scripts/bc2cpp/rom_method_tables_check.rb reads both.
+// rpg-maker-clone's scripts/bc2cpp-rpg/rom_method_tables_check.rb reads both.
 uintptr_t load_base = 0;
 int load_base_cb(struct dl_phdr_info* info, size_t, void*) {
   load_base = info->dlpi_addr;
