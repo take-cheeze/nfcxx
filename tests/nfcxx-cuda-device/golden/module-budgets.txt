@@ -3,7 +3,7 @@ RUN @WORK@/case/root/build/cuda-rewrite -I@REPO@/tests/nfcxx-cuda-device/fixture
 RUN @WORK@/case/root/build/cuda-rewrite -I@REPO@/tests/nfcxx-cuda-device/fixtures -DCUDART_VERSION=12040 -DCUDA_VERSION=12040 --device --kernels=@WORK@/case/tmp/mul2.dev.kernels @REPO@/tests/nfcxx-cuda-device/fixtures/mul2.cu
 RUN ensure_tool @WORK@/case/root/tools/pathb-ptx-emit @WORK@/case/root/build/pathb-ptx-emit
 RUN rm -rf @WORK@/case/tmp/mul2.groups
-RUN @WORK@/case/root/scripts/pathb-dump.rb --cuda-device -DCUDART_VERSION=12040 -DCUDA_VERSION=12040 --ir --freestanding @WORK@/case/tmp/mul2.dev.cpp
+RUN @WORK@/case/root/scripts/pathb-dump.rb --cuda-device --nsw -DCUDART_VERSION=12040 -DCUDA_VERSION=12040 --ir --freestanding @WORK@/case/tmp/mul2.dev.cpp
 RUN ruby @WORK@/case/root/scripts/pathb-ir-opt-par.rb --inline --sroa --device-module --unswitch --runtime-unroll --kernel-roots=@WORK@/case/tmp/mul2.dev.kernels @WORK@/case/tmp/mul2.dev.ir
 RUN mv @WORK@/case/tmp/mul2.dev.ir.opt @WORK@/case/tmp/mul2.dev.ir
 RUN @WORK@/case/root/build/pathb-ptx-emit --emit --sm=75 --f2i=convert --int=gpu --fmad=on --jobs=4 --groups-dir=@WORK@/case/tmp/mul2.groups --max-const-bytes=32768 --max-ptx-lines=500 --kernel=mul2 @WORK@/case/tmp/mul2.dev.ir

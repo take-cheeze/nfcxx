@@ -218,8 +218,15 @@ if [ "$(echo "$ul" | grep -o '(loop' | wc -l)" = 2 ] && echo "$ul" | grep -q '(g
 # trip (%11, the counter plus 64, against the bound) before its body, two trips under the test, the last trip and a break
 # otherwise. bound_written stores its bound in the loop, warp_op's body has a warp shuffle (a test would split the warp),
 # nested's outer loop has a loop in it, and marked's loop is the one of a #pragma unroll (the emitter unrolls it
-# whole): they stay as they were (nested's inner loop is unrolled). Without --device-module nothing changes.
+# whole): they stay as they were (nested's inner loop is unrolled). Without --device-module nothing changes. strided_sum's
+# step is nadd (pathb-dump --nsw: the signed counter does not overflow); as a wrapping wadd (NFCXX_CUDA_NSW=0) the trip
+# count is not computed: the loop tests the next trip before each body, as unsigned_sum's.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --runtime-unroll runtime_unroll.ir > "$out/ru.ir" || fail=1
+sed 's/(let %12 int (nadd int %11 (const int 64)))/(let %12 int (wadd int %11 (const int 64)))/' runtime_unroll.ir > "$out/ru_wrap_in.ir"
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --runtime-unroll "$out/ru_wrap_in.ir" > "$out/ru_wrap.ir" || fail=1
+rw=$(us_fn strided_sum "$out/ru_wrap.ir")
+if ! echo "$rw" | grep -q 'cshr' && echo "$rw" | grep -qF '(wadd int %3 (const int 64))' && [ "$(echo "$rw" | grep -o '(index %0 ' | wc -l)" = 3 ]; then
+  echo "runtime unroll of a wrapping counter: ok"; else echo "runtime unroll of a wrapping counter: FAIL"; fail=1; fi
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --runtime-unroll runtime_unroll.ir > "$out/ru_host.ir" || fail=1
 ru=$(us_fn strided_sum "$out/ru.ir")
 uu=$(us_fn unsigned_sum "$out/ru.ir")

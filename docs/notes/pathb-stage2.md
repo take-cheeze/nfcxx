@@ -123,6 +123,17 @@ one). The choice is ours, not EDG's, and it is part of the IR's semantics.
   wrap (`wadd` etc.), because `tests/cases/signed_overflow_wraps.cpp` states that nfcxx must give signed overflow
   wrapping semantics. `NFCXX_IR_OVERFLOW=trap` switches them to `c*` ops, which trap on overflow; that is the
   UB-free choice when wrapping is not wanted.
+- `nadd nsub nmul` (no signed wrap): the values of `wadd wsub wmul`, and a promise that the exact result fits the type
+  (the program's own signed overflow, which C++ leaves undefined, did not happen). **Not emitted by default**: only
+  `NFCXX_IR_NSW=1` (`pathb-dump --nsw`) marks them, and only the CUDA device pass for the PTX target sets it
+  (`scripts/nfcxx-cuda-device.rb`, `NFCXX_CUDA_NSW=0` to turn it off), where nvcc assumes the same; host code keeps
+  wrapping. Marked: `+ - *` (also `+=`, `++`) whose type after the usual arithmetic conversions is a signed integer
+  type of at least `int`'s width, none of whose operands is a conversion from an unsigned type at least as wide
+  (`(int)u + 1` stays `wadd`). Never unsigned arithmetic, narrower types (a `short`'s `++` is wrapping), pointer
+  arithmetic, the checked `c` forms, or unary `-`. A consumer that has no use for the promise reads them as the `w`
+  forms (that is always correct); `pathb-ptx-emit` computes the element addresses they index in 64 bits
+  (`docs/notes/gpu.md`, "Element addresses as sums"), and `pathb-ir-opt.rb --runtime-unroll` counts the trips of a
+  loop only when its signed counter's step is `nadd`.
 - Float ops (`fadd fsub fmul fdiv fneg`) are IEEE binary and never trap.
 
 Division truncates toward zero and `crem` takes the sign of the dividend, as in C++. The shift family is defined on the
@@ -351,6 +362,7 @@ STMT      ::= (let %N TYPE RVALUE) | (set %N OPERAND) | (store[.v] TYPE ADDR VAL
 RVALUE    ::= OPERAND | (rdtsc) | (load[.v] TYPE ADDR) | (offset ADDR N) | (index BASE IDX SIZE) | (pdiff A B SIZE)
             | (bfload[.v] TYPE UNIT ADDR BOFF WIDTH)                         bit-field load (5a)
             | (wadd|wsub|wmul T A B) | (wneg T A) | (cadd|csub|cmul|cdiv|crem|cshl|cshr T A B) | (cneg T A)
+            | (nadd|nsub|nmul T A B)                                         wadd.. without signed overflow (--nsw, 4e)
             | (fadd|fsub|fmul|fdiv T A B) | (fneg T A) | (and|or|xor T A B) | (not T A)
             | (eq|ne T A B) | (lt.s|lt.u|lt.f|le.s|le.u|le.f T A B)           result type bool
             | (iconv|bitcast|i2p|p2i|cf2i|i2f|u2f|fconv TYPE A)               conversions
