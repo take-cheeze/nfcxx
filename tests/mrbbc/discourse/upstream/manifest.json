@@ -58,6 +58,12 @@
     "acl/permissions.rb": "3c63f2693d525fb416e9f41c1566a1ae230ddf9e0541b2c8897d6101aef5c0a5",
     "onebox/domain_checker.rb": "50977edff0fcf691bfdf6b4359808a5ea17d85bf0596eb01b4dcba7efdff8d8a",
     "markdown_endpoint/emoji_converter.rb": "a774533c60bd64c90cef7bd001beec901f384b51a81a28de36ba47c8630d8439",
-    "truncate_logs_formatter.rb": "8b4e3ac457e832363c0429d382d1715b5e5d19bc2fc09fe0921cfcf585de9497"
+    "truncate_logs_formatter.rb": "8b4e3ac457e832363c0429d382d1715b5e5d19bc2fc09fe0921cfcf585de9497",
+    "validators/allowed_iframes_validator.rb": "58dfb88ae871653f6a5b624320e3d70ba267a757a62250f411a4eb12349f3ffc",
+    "validators/csp_script_src_validator.rb": "ffe7ee74ff18d6eb00b115af9ff0956924027f3989c125b38608d1f84dbd34e5",
+    "validators/css_color_validator.rb": "7b88bf09e058160c25cc482072f13237a6eefdda1b881308102f354640e03409",
+    "validators/video_conversion_enabled_validator.rb": "dd7b1827a59b0a3664737dfdbcad8010caee168932dca7aff994959074d820ce",
+    "validators/random_username_word_list_validator.rb": "459e0722c162e201fbc929c6a159f8acac0c2eaa5005e3348e3fb096f15f6eee",
+    "validators/allow_uncategorized_topics_validator.rb": "aa496a4c302c428d534d699b8c29d22164db46bf79126826f04366fb6d39fea4"
   }
 }

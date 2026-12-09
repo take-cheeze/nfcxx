@@ -2,7 +2,7 @@
 # the ActiveSupport stand-in (active_support_prelude.rb) and the SiteSetting/I18n/CategoriesController fixtures
 # (validators_fixtures.rb).
 #
-#   GROUP   one of lists, numbers, logins, email, locale, misc, regex
+#   GROUP   one of lists, numbers, logins, email, locale, misc, regex, more
 #
 # Each line is one validator under one set of settings: for every value, valid_value? and then error_message.
 def show(v)
@@ -110,5 +110,20 @@ when 'misc'
   [[], [1], [1, 2]].each { |list| check(SelectableAvatarsModeValidator.new, %w[disabled everyone], selectable_avatars: list) }
   ['', 'https://avatars.example.com/{username}', ' '].each do |url|
     check(UnicodeUsernameValidator.new, %w[t f], external_system_avatars_url: url)
+  end
+when 'more'
+  check(AllowedIframesValidator.new, ['https://example.com/embed/', 'https://a.example/x|http://b.example/y/z', 'https://example.com',
+                                      'ftp://example.com/x', 'https://a/|bad', ''])
+  check(CspScriptSrcValidator.new, ["'unsafe-eval'", "'wasm-unsafe-eval'|'sha256-abc+/='", "'sha512-x_y-z=='",
+                                    "'sha1-abc'", "unsafe-eval", "'unsafe-eval'|'unsafe-inline'", ''])
+  check(CssColorValidator.new, ['#fff', '#FFFFFF', '#ffff', 'red', 'RebeccaPurple', 'AliceBlue', 'notacolor', '', nil])
+  [['aws_mediaconvert', '', false, 'k', 's'], ['aws_mediaconvert', 'arn', false, '', 's'], ['aws_mediaconvert', 'arn', true, '', ''],
+   ['aws_mediaconvert', 'arn', false, 'k', 's'], ['other', '', false, '', '']].each do |service, arn, iam, key, secret|
+    check(VideoConversionEnabledValidator.new, %w[f t], video_conversion_service: service, mediaconvert_role_arn: arn,
+                                                        s3_use_iam_profile: iam, s3_access_key_id: key, s3_secret_access_key: secret)
+  end
+  check(RandomUsernameWordListValidator.new, ['alpha|beta', 'Alpha|beta', 'ok|no way', '', '|', 'a.b|c-d', 'x_|y', nil])
+  [1, 3].each do |id|
+    check(AllowUncategorizedTopicsValidator.new, %w[f t], uncategorized_category_id: id)
   end
 end

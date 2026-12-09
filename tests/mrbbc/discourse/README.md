@@ -346,7 +346,7 @@ natively, as CRuby's `to_h`, `except` and `invert` do.
 
 ## Whole files with Rails dependencies: the site-setting validators
 
-`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 24 of the pinned `lib/validators/*.rb` whole and
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 30 of the pinned `lib/validators/*.rb` whole and
 unchanged: the validators a site setting names in `config/site_settings.yml`. Each has `valid_value?(value)` and
 `error_message`, and they read `SiteSetting`, call `I18n.t` and use ActiveSupport's `blank?`/`present?`. These come from
 `active_support_prelude.rb` and `validators_fixtures.rb`, which both the CRuby reference and the native build load:
@@ -356,8 +356,11 @@ unchanged: the validators a site setting names in `config/site_settings.yml`. Ea
   own method) and `enforce_second_factor?` (an enum setting, whose `?` form gives its value) are settings here too.
 - `I18n.t`: the key and its interpolation options, marked (there are no translations).
 - `CategoriesController::MIN_CATEGORIES_TOPICS`, as the pinned controller defines it (5).
+- `Category.exists?(id)`: true for the fixture's categories 1 and 2.
+- `UserNameSuggester.sanitize_username`: a simplified stand-in (downcase, drop characters outside `[a-z0-9_.-]`, strip
+  leading and trailing punctuation). The pinned suggester reads site settings and Unicode tables.
 
-`validators_entry.rb` runs seven groups. For every value, each line prints `valid_value?` and then `error_message`, because
+`validators_entry.rb` runs eight groups. For every value, each line prints `valid_value?` and then `error_message`, because
 several validators keep state from one call for the next (`@valid`, `@error_message_key`, `@regexp`).
 
 - lists: `ColorListValidator` (`\h{6}` per `|`-separated item; empty items, a trailing `|`, `\z` against a newline) and
@@ -376,14 +379,21 @@ several validators keep state from one call for the next (`@valid`, `@error_mess
   `LanguageSwitcherSettingValidator`.
 - misc: `SearchTokenizeChineseValidator`, `SearchTokenizeJapaneseValidator`, `ExternalSystemAvatarsValidator`,
   `SelectableAvatarsModeValidator` and `UnicodeUsernameValidator`.
+- more: `AllowedIframesValidator` and `CspScriptSrcValidator` (each `|`-separated item against an anchored regexp, in an
+  `it` block), `CssColorValidator` (hex forms and the named colors, case-insensitive, and nil),
+  `VideoConversionEnabledValidator` through each of its error keys, `RandomUsernameWordListValidator` and
+  `AllowUncategorizedTopicsValidator`.
 
-7 groups in three layouts with default/stress GC (42 comparisons). The runtime gained `String#[](regexp)` and
+8 groups in three layouts with default/stress GC (48 comparisons). The runtime gained `String#[](regexp)` and
 `String#[](regexp, n)` (`lower/str_regex_aref.rb`; a negative `n` counts as CRuby counts it) and the `RegexpError` class,
 which `rescue RegexpError` needs (`lower/regexp_error_rescue.rb`).
 
-Not covered: `allowed_iframes_validator.rb` and `csp_script_src_validator.rb`. Their blocks use Ruby 3.4's `it`, which the
-CRuby 3.3 reference reads as a method call. Also not covered are the validators that query models (`Category`,
-`UserNameSuggester`), parse with `Mail`, or read files and other services.
+The CRuby reference is the Ruby that runs the driver, and it must be 3.4 or newer, because two validators' blocks use `it`.
+The driver stops with a message under an older Ruby. mrbbc compiles `it` as `_1`.
+
+Not covered: the validators that query models beyond `Category.exists?`, parse with `Mail` (`EmailAddressValidator`) or
+JSON schemas (`ObjectsSettingValidator`), connect to a server (`POP3PollingEnabledSettingValidator`), or read files and other
+services.
 
 ## Whole files with Rails dependencies: TopMenu, ThemeMetadata, Acl::Permissions, DomainChecker, EmojiConverter and TruncateLogsFormatter
 
