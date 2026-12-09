@@ -1844,6 +1844,89 @@ is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows 
 block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
 the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
 
+#### Objects that do not escape
+
+MMC allocates an object that does not leave its frame on the stack. mrbbc cannot do that, because the open world may
+still see the object: `object_id`, `dup`, `freeze`, `instance_variable_get`, a redefined method, `method_missing`.
+Instead it **reuses** an instance once the lowering has proved it dead, and it checks at run time everything the
+lowering cannot prove. The code is in `mrb_lower.cpp` (`simple_init`, `esc_flow`, `esc_prepare`, `esc_plan`,
+`esc_send_hook`, `esc_new_fast`, `esc_sinit_data`) and in `mrbrt.c` (`mrbbc_new_simple`, `mrbbc_obj_dead`,
+`mrbbc_esc_ret`, `mrbbc_esc_take`, `mrbbc_esc_epoch`, `mrbbc_esc_bump`).
+
+**A simple new.** A *simple initializer* is an `initialize` whose body is only `ENTER` (required parameters),
+`MOVE` and `SETIV` of parameters (each name once, at most 8), and a final `RETURN`. An example is
+`def initialize(x, y) = (@x = x; @y = y)`. A `C.new(args)` site (no keywords, no splat, no block) calls
+`mrbbc_new_simple` first when the program has a simple initializer of that arity. The site's cell holds the class it
+last saw and `meth_epoch`. When the class is plain (what `mrbbc_alloc` makes with `obj_new`) and its `initialize`, found
+as `find_chain` finds it, is one of those bodies by method number, the call makes the instance and sets its instance
+variables in the order the initializer sets them. It does not call `initialize`. Otherwise it returns 0, and the
+site's usual code runs (`mrbbc_alloc`, `mrbbc_find_init`, the call). A redefined `initialize` or `new` changes the
+method number or the epoch, so the cell is filled again. When the program defines a `new`, the site's lookup finds it
+before this code runs.
+
+**Ownership.** In the lowered code of a method, a bool per register says "this register holds an instance this frame
+owns": nothing but this frame's registers has seen it. Two things give ownership:
+
+- a simple new that took the fast path;
+- a call of a *producer*: a method whose return may give an instance it owns. The method calls `mrbbc_esc_ret` at every
+  return, and the caller calls `mrbbc_esc_take` in the branch of that method's number, which compares the value.
+
+`esc_flow` computes, per register and instruction, which sources the register may hold: the parameters (self is 0)
+and the owning sites. A use that may let a value out clears the flags of every register that may hold the same
+instance, before the use runs. Such uses are a store (`SETIV`, `SETGV`, ...), an operator, an index, a call with a block,
+`super`, the operands of a new, or a call that is not guarded. A write clears the register's own flag. A call may write
+every register from `a` up (a multi-value spread). A `MOVE` hands the flag over when the source dies there. An array
+literal clears every flag, because it may do a later `SEND`'s or `GETIDX`'s work (`ary_fuse`).
+
+**Calls.** A blockless send without keywords or splat dispatches on the number of the method the lookup found
+(`emit_method_branches`). `esc_prepare` gives each method body of the program a summary, iterated to a fixpoint: the
+parameters it never lets out (`keeps`) and whether it is a producer. At a send whose operands may be tracked, the
+site's hook (`esc_send_hook`) sets a bool when the number is an accessor (only the receiver tracked) or a body whose
+summary keeps every tracked position. Any other method counts as unsafe: a redefinition, `define_method`,
+`method_missing`, `send`, a builtin such as `dup`, `object_id` or `freeze`, or a native method. After an unsafe call,
+the code clears the flags of what the call was passed. If the frame passed one of its own parameters, it also calls
+`mrbbc_esc_bump`: the frame's caller owns that instance, and the bump means no frame that started before it reuses
+anything. Each frame reads the epoch (`e0`) when it starts. `mrbbc_obj_dead` and `mrbbc_esc_ret` do nothing once it
+has moved.
+
+**Death.** An owned operand of a guarded call dies there when the call writes its register or it is dead after the call
+(`reg_use` liveness) and no register live after the call may hold it. Before the call, its value and flag are saved.
+After the call, when the call was safe, `mrbbc_obj_dead` puts the instance in its class's pool. A return does the same
+for the owned registers it does not return. `mrbbc_obj_dead` takes only an instance that is a plain object of its class:
+not frozen, with no singleton methods and no extension. The pool holds 4 per class and drops duplicates.
+`mrbbc_new_simple` takes an instance from the pool only when its instance variables are exactly the initializer's names
+in its order. One that gained `@z` through `instance_variable_set` stays out. It then stores the values in the existing
+nodes, so the ivar inline caches stay right. A pooled instance is still on the collector's list and stays valid. A
+collection (`gc_runs`) empties every pool, so pools need no marking, and the precise collector marks the instance
+variables as before.
+
+Only method bodies with no block, no catch table, no heap frame and only the opcodes `esc_modeled` lists are analyzed.
+The main program and class bodies are not. A body the analysis refuses keeps today's code. When the fast new applies,
+the site still runs the rest of its usual code.
+
+`obj_noescape.rb` covers reuse in loops and an alias, a global, an array, an ivar, `self`, `dup`, `freeze`,
+`object_id`, a subclass, an exception, a method redefined with `def`, `define_method`, a redefined `initialize` with
+another layout, and `method_missing`. `obj_noescape_meta.rb` (CRuby's value) covers `send`, `public_send` and
+`instance_variable_get` and `instance_variable_set`. On `bench2/vec.rb` (40003 `Vec.new`), `MRBBC_GC_STATS=2` shows
+`obj 5 ... reused 39998`, and the instruction count falls from 179.8 M to 116.2 M. The setivs that miss their cache,
+`mrbbc_find_init` and `gc_alloc` go away. nn makes no program objects, so it does not change.
+
+What escapes and why, in vec:
+
+- `Vec#add` and `Vec#scale` return their new instance. They are producers, and `run` takes ownership of the result.
+- The arguments of `new` are stored in the instance, so a Float an operator boxed into it escapes. Float boxing (`flt`
+  220001) is now the largest remaining allocation.
+- `run`'s last `acc` escapes as the return value.
+
+Not done:
+
+- an `initialize` with defaults, computed values or calls; an instance whose instance variables a method other than
+  `initialize` adds;
+- blocks and bodies with a catch table;
+- reuse across a collection;
+- stack allocation proper, and scalar replacement (the instance variables in registers). Both need the object never to
+  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined.
+
 #### Array indexing inline
 
 The JIT's primitives (the blog's part 11, [mrbbc-miura-survey.md](mrbbc-miura-survey.md)) compile `Array#[]` and its

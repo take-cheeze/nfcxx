@@ -588,6 +588,15 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 void mrbbc_vals_sum(MV *dst, const MV *src, long n);
 void mrbbc_mret_ask(void);
 long mrbbc_mret_take(void);
+/* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
+ * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
+ * epoch; an owned instance that died; and the owned value a method returns to its caller. */
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table);
+long mrbbc_esc_epoch(void);
+void mrbbc_esc_bump(void);
+void mrbbc_obj_dead(const MV *v, long e0);
+void mrbbc_esc_ret(const MV *v, long own, long e0);
+int mrbbc_esc_take(const MV *v);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 
