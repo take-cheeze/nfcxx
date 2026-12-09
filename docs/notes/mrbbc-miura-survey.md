@@ -199,8 +199,16 @@ In order of the expected gain on the programs above:
    versioned on its operands' types; and, with Complex in the build, `Float op x` of an unproved `x` (it may be a
    Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
-   non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT).
-4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots.
+   non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT). **Done** for literal arrays (see "Arrays
+   that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
+   use is a blockless builtin (`min`, `max`, `sum`, `first`, `last`, `size`, `length`, `empty?`) or an index; and a
+   method that always returns a literal of n values hands them to a caller that destructures them without an array.
+   Not done: arrays passed to a method that only indexes them (`dist([i, 1], [2, i])`; designed there), objects and
+   blocks that do not escape, pooled lambdas, `*args`.
+4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
+   form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
+   dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
+   as they are. Functions with a catch table are left alone; the frame's slots (argument vectors) are not pruned.
 
-Items 3 and 4 can build on the dataflow of item 2 (`type_facts`) and the liveness of the temporaries (`live` in
-`lower_irep`); the liveness would need a model of what each send reads to prune roots.
+Item 3 (escape analysis) can build on the two whole-function passes that exist now: the type facts of item 2
+(`type_facts`) and the register liveness of item 4 (`live_clears`, `reg_use` in `mrb_lower.cpp`).

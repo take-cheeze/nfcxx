@@ -1441,6 +1441,50 @@ only in an IR register, is pinned to the caller's frame until its next splat cal
 holds a new value in a C local across an allocation protects it (`gc_protect`). `-DMRBBC_GC_CONSERVATIVE=1` scans the C
 stack instead (and keeps a set of object addresses to check its words against).
 
+#### Live roots
+
+The collector marks every register of every registered frame, so a register the function never reads again keeps its
+object alive until the register is written: a large Array in a local that the rest of the method does not use survives
+every collection of a long loop after it, and in `a = build; t += a.size; b = build` the first result is still reachable
+while the second is built. MMC (miura1729's mruby compiler) gives its collector a per-call-site table of the live slots
+(gctab). mrbbc instead stores nil into the dead registers (`live_clears` in `mrb_lower.cpp`), which needs no change to the
+runtime, the frame record or the marker:
+
+- Liveness is computed per instruction over the bytecode CFG (backward, to a fixed point): `reg_use` lists the registers
+  each opcode reads and writes (a call reads its receiver, arguments, keyword pairs and block register; a call without a
+  block reads the block register too, to be safe); an opcode it does not model (`ARGARY`, `BLKPUSH`, `KARG`, `TDEF`, ...)
+  reads every register. A store of nil into a register that is dead at that point is sound however control got there: no
+  path reads the register before writing it. So the analysis decides only where stores are worth their cost.
+- A forward pass tracks the registers that may hold an object (written by an instruction that can produce one, or a `MOVE`
+  of such a register, and not cleared since): the loads of immediates, the comparisons and `ADDI`/`SUBI` are not counted.
+- An edge of the CFG clears the held registers that are dead at its target and exposed there: a call (a send, `super`, a
+  block call, an opcode `reg_use` does not model) is reached from the target before anything writes them, so a collection
+  in it would mark them (an operator's slow path may allocate too, but it is not counted). The edges are: an edge into a pc a jump lands on (the start
+  of a loop, the code after it, an arm of a conditional), and a fall-through where a local variable (a register below
+  `nlocals`) dies; a temporary dies at nearly every instruction and is written again soon. An edge inside the innermost
+  loop that holds both of its ends clears nothing, so a loop's stores run once, on the edges that enter and leave it. The
+  stores of a fall-through go before the next instruction's label, those of a `JMP` before its jump, those of a taken
+  `JMPIF`/`JMPNOT`/`JMPNIL` in its taken branch (fused comparisons too); none where an earlier instruction's code already
+  did the next one (a literal run, a `def` run, an elided or fused instruction).
+- Never cleared: register 0 (self), the registers past the irep's `nregs` (the lowering's working space) and, in a frame
+  its closures keep (`c.heap`), the registers a block of the irep's subtree reads or writes (`GETUPVAR`, `SETUPVAR`, at any
+  level) and the parameters up to the block register (a block's `yield`, zsuper's `ARGARY` and `BLKPUSH` read those of
+  their method). An irep with a catch table is left alone: a handler reads registers after a raise from any pc of its
+  protected range, and the regions run in functions of their own.
+
+On the program of `a = build(100_000, "a"); t += a.size; b = build(...); c = build(...)` called three times, the peak of
+the objects drops from 115.4 MB to 35.6 MB (`MRBBC_GC_STATS=1`; 30.5 MB to 10.8 MB with `MRBBC_GC_THRESHOLD=1000000`).
+The benchmarks of the hot-path figure (arrays, blocks, strings, mandel, nn, vec, primes, divmod) collect at most once
+and keep their totals and peaks; their instruction counts (valgrind, layout 8) change by +0.10% (arrays), +0.06% (vec),
++0.05% (strings) and under +0.01% for the others. Without the `exposed` condition (every held dead register on the edges
+above) the stores cost up to +0.5% (blocks, nn) for the same memory. `--no-live-roots` leaves the registers alone. `tests/mrbbc/lower/gc_live_roots.rb` checks the paths (locals
+that die in straight-line code and in loops, optional and keyword parameters, a frame its block keeps, zsuper, a yield,
+rescue, ensure and retry around calls of methods that clear, `case`, `until` with `break`); run it with
+`MRBBC_GC_THRESHOLD=1` too.
+
+Not done: the argument vectors and temporaries in the frame's slots are still marked until the call site runs again, and
+a register that dies inside a loop keeps its value until the loop's next write of it.
+
 String literals and symbol names are data items of the IR module: `(data "mrbbc_strPC" (const (array N (const char)))
 (string "..."))` for a `STRING` at pc PC, and one `mrbbc_symK` per distinct symbol name. Temporaries that the array
 literals are built in are extra `MV` slots of the function.
