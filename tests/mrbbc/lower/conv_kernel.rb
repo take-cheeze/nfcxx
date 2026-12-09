@@ -1,0 +1,1 @@
+[Integer("42"), Integer(42), Integer(4.9), Integer("  -42  "), Integer("0x10"), Integer("010"), Integer("0b101"), Integer("4_2"), Float("3.5"), Float(4), Array(nil), Array([1, 2]), Array("ab"), Array(5), Array({a: 1}), Integer("ff", 16)]
