@@ -20,10 +20,12 @@
 #include <cstring>
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -147,7 +149,8 @@ struct Reader {
 // ---- types ----
 
 // How a value of a type is kept in 64 bits.
-enum class Rep : std::uint8_t { Void, Bool, S8, U8, S16, U16, S32, U32, W64 };
+// F64 is a double, kept as its 64 bits
+enum class Rep : std::uint8_t { Void, Bool, S8, U8, S16, U16, S32, U32, W64, F64 };
 
 struct Ty {
   Rep rep = Rep::W64;
@@ -164,7 +167,7 @@ static u64 norm(Rep r, u64 v) {
     case Rep::U16: return v & 0xffff;
     case Rep::S32: return static_cast<u64>(static_cast<i64>(static_cast<std::int32_t>(v)));
     case Rep::U32: return v & 0xffffffffu;
-    case Rep::W64: return v;
+    case Rep::W64: case Rep::F64: return v;
   }
   return v;
 }
@@ -246,6 +249,22 @@ static u64 call_native(void* p, const u64* a, int n) {
   for (int i = 0; i < n; ++i) w[i] = a[i];
   return reinterpret_cast<F>(p)(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13],
                                 w[14], w[15]);
+}
+
+// A call whose arguments include doubles (the bits in FMASK are the double ones): the integer-class arguments go in the
+// integer registers and the doubles in the floating-point ones, each class in its own order (the SysV x86-64 and AAPCS64
+// conventions both assign the two classes apart), so the callee is called through a type of 6 words and 8 doubles. The
+// builder refuses a call that would need the stack.
+static u64 call_native_mixed(void* p, const u64* a, int n, unsigned fmask) {
+  using F = u64 (*)(u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
+  u64 w[6] = {0, 0, 0, 0, 0, 0};
+  double d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int nw = 0, nd = 0;
+  for (int i = 0; i < n; ++i) {
+    if (fmask >> i & 1) std::memcpy(&d[nd++], &a[i], 8);
+    else w[nw++] = a[i];
+  }
+  return reinterpret_cast<F>(p)(w[0], w[1], w[2], w[3], w[4], w[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
 }
 
 static int exec_top(Fn* fn, Frame& f);
@@ -502,13 +521,91 @@ struct CallMod final : Expr {  // a call of a module function
 struct CallExt final : Expr {  // a call of a C function (the runtime)
   void* p;
   Rep r;
+  unsigned fmask = 0;  // the arguments that are doubles
   std::vector<std::unique_ptr<Expr>> args;
   u64 eval(Frame& f) override {
     u64 a[kMaxArgs];
     int n = static_cast<int>(args.size());
     for (int i = 0; i < n; ++i) a[i] = args[i]->eval(f);
-    return norm(r, call_native(p, a, n));
+    return norm(r, fmask ? call_native_mixed(p, a, n, fmask) : call_native(p, a, n));
   }
+};
+
+// ---- checked arithmetic (cadd, csub, cmul, cdiv, crem): a signed overflow or a zero divisor traps, as abort() ----
+
+enum class COp : std::uint8_t { Add, Sub, Mul, Div, Rem };
+template <typename T>
+static u64 checked(COp op, u64 xv, u64 yv) {
+  T x = static_cast<T>(xv), y = static_cast<T>(yv), r = 0;
+  bool bad = false;
+  switch (op) {
+    case COp::Add: bad = __builtin_add_overflow(x, y, &r); break;
+    case COp::Sub: bad = __builtin_sub_overflow(x, y, &r); break;
+    case COp::Mul: bad = __builtin_mul_overflow(x, y, &r); break;
+    case COp::Div:
+    case COp::Rem:
+      bad = y == 0 || (x == std::numeric_limits<T>::min() && y == -1);
+      if (!bad) r = op == COp::Div ? x / y : x % y;
+      break;
+  }
+  if (bad) std::abort();
+  return static_cast<u64>(static_cast<i64>(r));
+}
+struct CBin final : Expr {
+  COp op;
+  Rep r;
+  std::unique_ptr<Expr> a, b;
+  CBin(COp o, Rep rep, std::unique_ptr<Expr> x, std::unique_ptr<Expr> y)
+      : op(o), r(rep), a(std::move(x)), b(std::move(y)) {}
+  u64 eval(Frame& f) override {
+    u64 x = a->eval(f), y = b->eval(f);
+    switch (r) {
+      case Rep::S8: return checked<std::int8_t>(op, x, y);
+      case Rep::S16: return checked<std::int16_t>(op, x, y);
+      case Rep::S32: return checked<std::int32_t>(op, x, y);
+      default: return checked<i64>(op, x, y);
+    }
+  }
+};
+
+// ---- doubles ----
+
+static double as_f(u64 v) {
+  double d;
+  std::memcpy(&d, &v, 8);
+  return d;
+}
+static u64 of_f(double d) {
+  u64 v;
+  std::memcpy(&v, &d, 8);
+  return v;
+}
+enum class FOp : std::uint8_t { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge };
+struct FBin final : Expr {
+  FOp op;
+  std::unique_ptr<Expr> a, b;
+  FBin(FOp o, std::unique_ptr<Expr> x, std::unique_ptr<Expr> y) : op(o), a(std::move(x)), b(std::move(y)) {}
+  u64 eval(Frame& f) override {
+    double x = as_f(a->eval(f)), y = as_f(b->eval(f));
+    switch (op) {
+      case FOp::Add: return of_f(x + y);
+      case FOp::Sub: return of_f(x - y);
+      case FOp::Mul: return of_f(x * y);
+      case FOp::Div: return of_f(x / y);
+      case FOp::Eq: return x == y;
+      case FOp::Ne: return x != y;
+      case FOp::Lt: return x < y;
+      case FOp::Le: return x <= y;
+      case FOp::Gt: return x > y;
+      case FOp::Ge: return x >= y;
+    }
+    return 0;
+  }
+};
+struct I2F final : Expr {  // a signed integer (kept sign-extended) to a double
+  std::unique_ptr<Expr> x;
+  explicit I2F(std::unique_ptr<Expr> e) : x(std::move(e)) {}
+  u64 eval(Frame& f) override { return of_f(static_cast<double>(static_cast<i64>(x->eval(f)))); }
 };
 
 // ---- statement nodes ----
@@ -563,10 +660,24 @@ struct StoreSlot64 final : Stmt {  // (store long|ptr ADDR V) where ADDR is a co
 };
 struct Block {
   std::vector<std::unique_ptr<Stmt>> list;
+  std::vector<std::pair<int, std::size_t>> labels;  // the labels inside this block (label number, index in list)
   int exec(Frame& f) {
-    for (auto& s : list) {
-      int c = s->exec(f);
-      if (c != ON) return c;
+    std::size_t pc = 0, n = list.size();
+    while (pc < n) {
+      int c = list[pc]->exec(f);
+      if (c == ON) {
+        ++pc;
+        continue;
+      }
+      if (c == GOTO && !labels.empty()) {
+        // a goto to a label of this block resumes here; any other leaves the block
+        auto it = std::find_if(labels.begin(), labels.end(), [&](const auto& l) { return l.first == f.target; });
+        if (it != labels.end()) {
+          pc = it->second;
+          continue;
+        }
+      }
+      return c;
     }
     return ON;
   }
@@ -592,6 +703,8 @@ struct Return final : Stmt {
   }
 };
 
+constexpr std::size_t kNestedLabel = SIZE_MAX - 1;  // label_pos of a label inside a block (Block::labels has it)
+
 static int exec_top(Fn* fn, Frame& f) {
   std::size_t pc = 0, n = fn->body.size();
   while (pc < n) {
@@ -600,6 +713,10 @@ static int exec_top(Fn* fn, Frame& f) {
       ++pc;
     } else if (c == GOTO) {
       pc = fn->label_pos[f.target];
+      if (pc == kNestedLabel) {
+        std::fprintf(stderr, "nfcast-rb: %s: a goto into a block from outside it\n", fn->name.c_str());
+        std::abort();
+      }
     } else {
       return c;
     }
@@ -620,6 +737,7 @@ struct Builder {
   std::unordered_map<std::string, int> defs;
   std::unordered_map<std::string, std::size_t> slot_reg;
   std::vector<Rep> reg_rep;  // the type of each register (its let), for the operations on it
+  std::unordered_set<std::string> f64_regs;  // the registers a let gives the type double (found before the body is built)
   explicit Builder(Module& mod) : m(mod) {}
 
   [[noreturn]] void fail(const std::string& what) { throw ParseError{fn ? fn->name + ": " + what : what}; }
@@ -637,6 +755,7 @@ struct Builder {
       if (s == "int") return {Rep::S32, 4, 4};
       if (s == "unsigned_int" || s == "unsigned") return {Rep::U32, 4, 4};
       if (s == "long" || s == "long_long" || s == "unsigned_long" || s == "unsigned_long_long") return {Rep::W64, 8, 8};
+      if (s == "double") return {Rep::F64, 8, 8};
       fail("unsupported type " + s);
     }
     const std::string& h = t.head();
@@ -672,7 +791,19 @@ struct Builder {
     if (x.kind != Sx::List) return;
     const std::string& h = x.head();
     if ((h == "let" || h == "set") && x.kids.size() >= 3 && x.kids[1].kind == Sx::Atom) ++defs[x.kids[1].text];
+    if (h == "let" && x.kids.size() == 4 && x.kids[1].kind == Sx::Atom && x.kids[2].kind == Sx::Atom &&
+        x.kids[2].text == "double")
+      f64_regs.insert(x.kids[1].text);
     for (const Sx& k : x.kids) count_defs(k);
+  }
+
+  // whether the expression X is a double
+  bool is_f64(const Sx& x) {
+    if (x.kind == Sx::Atom) return !x.text.empty() && x.text[0] == '%' && f64_regs.count(x.text);
+    const std::string& h = x.head();
+    if (h == "i2f" || h == "fadd" || h == "fsub" || h == "fmul" || h == "fdiv") return true;
+    if ((h == "load" || h == "call" || h == "const") && x.kids.size() >= 2) return x.kids[1].kind == Sx::Atom && x.kids[1].text == "double";
+    return false;
   }
 
   // the constant offset into the slots that the address expression X is, or -1
@@ -763,6 +894,9 @@ struct Builder {
       if (target.kind != Sx::Str || target.prefix != '&') fail("an indirect call");
       if (x.kids.size() - 3 > kMaxArgs) fail("a call of more than 16 arguments");
       if (Fn* f = module_fn(target.text)) {
+        if (t.rep == Rep::F64) fail("a module function that returns a double");
+        for (std::size_t i = 3; i < x.kids.size(); ++i)
+          if (is_f64(x.kids[i])) fail("a double argument of a module function");
         auto c = std::make_unique<CallMod>();
         c->fn = f;
         for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(expr(x.kids[i]));
@@ -773,8 +907,37 @@ struct Builder {
       auto c = std::make_unique<CallExt>();
       c->p = p;
       c->r = t.rep;
-      for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(expr(x.kids[i]));
+      if (t.rep == Rep::F64) fail("a call of " + target.text + " that returns a double");
+      int nw = 0, nd = 0;
+      for (std::size_t i = 3; i < x.kids.size(); ++i) {
+        if (is_f64(x.kids[i])) {
+          c->fmask |= 1u << (i - 3);
+          ++nd;
+        } else {
+          ++nw;
+        }
+        c->args.push_back(expr(x.kids[i]));
+      }
+      if (c->fmask && (nw > 6 || nd > 8)) fail("a call of " + target.text + " whose arguments do not fit in registers");
       return c;
+    }
+    static const std::map<std::string, FOp> fops = {
+        {"fadd", FOp::Add}, {"fsub", FOp::Sub}, {"fmul", FOp::Mul}, {"fdiv", FOp::Div}, {"eq.f", FOp::Eq},
+        {"ne.f", FOp::Ne},  {"lt.f", FOp::Lt},  {"le.f", FOp::Le},  {"gt.f", FOp::Gt},  {"ge.f", FOp::Ge}};
+    if (auto fi = fops.find(h); fi != fops.end() && x.kids.size() == 4) {
+      if (type(x.kids[1]).rep != Rep::F64) fail(h + " of a type other than double");
+      return std::make_unique<FBin>(fi->second, expr(x.kids[2]), expr(x.kids[3]));
+    }
+    static const std::map<std::string, COp> cops = {
+        {"cadd", COp::Add}, {"csub", COp::Sub}, {"cmul", COp::Mul}, {"cdiv", COp::Div}, {"crem", COp::Rem}};
+    if (auto ci = cops.find(h); ci != cops.end() && x.kids.size() == 4) {
+      Rep r = type(x.kids[1]).rep;
+      if (r != Rep::S8 && r != Rep::S16 && r != Rep::S32 && r != Rep::W64) fail(h + " of an unsigned type");
+      return std::make_unique<CBin>(ci->second, r, expr(x.kids[2]), expr(x.kids[3]));
+    }
+    if (h == "i2f" && x.kids.size() == 3) {
+      if (type(x.kids[1]).rep != Rep::F64) fail("i2f into a type other than double");
+      return std::make_unique<I2F>(expr(x.kids[2]));
     }
     static const std::map<std::string, std::pair<Op, int>> ops = {
         {"wadd", {Op::Add, 0}}, {"wsub", {Op::Sub, 0}}, {"wmul", {Op::Mul, 0}}, {"wshl", {Op::Shl, 0}},
@@ -832,14 +995,21 @@ struct Builder {
     }
   }
 
-  void stmts(const std::vector<Sx>& xs, std::size_t from, std::vector<std::unique_ptr<Stmt>>& out, bool top) {
+  // the statements of XS from FROM into OUT; BLK is the block OUT belongs to, or null at the function's top level
+  void stmts(const std::vector<Sx>& xs, std::size_t from, std::vector<std::unique_ptr<Stmt>>& out, Block* blk) {
     for (std::size_t i = from; i < xs.size(); ++i) {
       const Sx& x = xs[i];
       const std::string& h = x.head();
       if (h == "slot") continue;
       if (h == "label") {
-        if (!top) fail("a label inside a block");
-        fn->label_pos[static_cast<std::size_t>(label(x.kids[1].text))] = out.size();
+        int l = label(x.kids[1].text);
+        if (fn->label_pos[static_cast<std::size_t>(l)] != SIZE_MAX) fail("a label defined twice");
+        if (blk) {
+          blk->labels.emplace_back(l, out.size());
+          fn->label_pos[static_cast<std::size_t>(l)] = kNestedLabel;
+        } else {
+          fn->label_pos[static_cast<std::size_t>(l)] = out.size();
+        }
         continue;
       }
       if (auto st = stmt(x)) out.push_back(std::move(st));
@@ -887,9 +1057,9 @@ struct Builder {
       for (std::size_t i = 2; i < x.kids.size(); ++i) {
         const Sx& part = x.kids[i];
         if (part.head() == "then") {
-          stmts(part.kids, 1, s->then_b.list, false);
+          stmts(part.kids, 1, s->then_b.list, &s->then_b);
         } else if (part.head() == "else") {
-          stmts(part.kids, 1, s->else_b.list, false);
+          stmts(part.kids, 1, s->else_b.list, &s->else_b);
         } else {
           fail("unexpected part of an if: " + part.head());
         }
@@ -912,6 +1082,7 @@ struct Builder {
     reg_rep.clear();
     reg_map.clear();
     defs.clear();
+    f64_regs.clear();
     slot_reg.clear();
     count_defs(x);
     // the slots, in order, each aligned
@@ -934,7 +1105,7 @@ struct Builder {
     for (std::size_t i = 2; i < body_from; ++i)
       if (x.kids[i].head() == "params")
         for (std::size_t k = 1; k < x.kids[i].kids.size(); ++k) reg_index(x.kids[i].kids[k].kids[1]);
-    stmts(x.kids, body_from, f->body, true);
+    stmts(x.kids, body_from, f->body, nullptr);
     for (std::size_t p : f->label_pos)
       if (p == SIZE_MAX) fail("a goto to a label the function does not have");
     fn = nullptr;
@@ -961,7 +1132,8 @@ Module* load(const std::string& text, std::string* err) {
           for (const Sx& k : x.kids)
             if (k.head() == "init")
               for (const Sx& v : k.kids)
-                if (v.kind == Sx::List && v.head() != "zero") throw ParseError{"global " + name + ": an initializer other than zero"};
+                if (v.kind == Sx::List && v.head() != "zero" && v.head() != "addr")
+                  throw ParseError{"global " + name + ": an initializer other than zero or an address"};
         } else {
           const Sx& init = x.kids[3];
           if (init.head() != "string" || init.kids.size() != 2) throw ParseError{"data " + name + ": not a string"};
@@ -987,6 +1159,39 @@ Module* load(const std::string& text, std::string* err) {
         continue;
       } else {
         throw ParseError{"unsupported top-level form (" + h + ")"};
+      }
+    }
+    // then the globals' address initializers, (addr OFFSET TYPE @"name" ADDEND) or &"name": the address of a global, the
+    // data or a function, at OFFSET in the global (every global has been allocated above, so the order does not matter)
+    for (const Sx& x : top) {
+      if (x.head() != "global") continue;
+      const std::string& name = x.kids[1].text;
+      auto* base = static_cast<unsigned char*>(m->globals[name]);
+      std::size_t size = std::strtoull(x.kids[3].text.c_str(), nullptr, 10);
+      for (const Sx& k : x.kids) {
+        if (k.head() != "init") continue;
+        for (const Sx& v : k.kids) {
+          if (v.head() != "addr") continue;
+          if (v.kids.size() != 5) throw ParseError{"global " + name + ": malformed addr"};
+          std::size_t off = std::strtoull(v.kids[1].text.c_str(), nullptr, 10);
+          if (off + 8 > size) throw ParseError{"global " + name + ": an addr past its end"};
+          const Sx& t = v.kids[3];
+          u64 addr = 0;
+          if (t.kind == Sx::Str && t.prefix == '@') {
+            auto it = m->globals.find(t.text);
+            if (it == m->globals.end()) throw ParseError{"global " + name + ": unknown global " + t.text};
+            addr = reinterpret_cast<u64>(it->second);
+          } else if (t.kind == Sx::Str && t.prefix == '&') {
+            auto it = m->by_name.find(t.text);
+            void* p = it != m->by_name.end() ? tramp_of(it->second) : dlsym(RTLD_DEFAULT, t.text.c_str());
+            if (!p) throw ParseError{"global " + name + ": unresolved function " + t.text};
+            addr = reinterpret_cast<u64>(p);
+          } else {
+            throw ParseError{"global " + name + ": an addr of neither a global nor a function"};
+          }
+          addr += static_cast<u64>(std::strtoll(v.kids[4].text.c_str(), nullptr, 10));
+          std::memcpy(base + off, &addr, 8);
+        }
       }
     }
     std::size_t k = 0;

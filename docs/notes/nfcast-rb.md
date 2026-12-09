@@ -19,16 +19,21 @@ interpreted and a compiled program therefore give the same results by constructi
 (below).
 
 The IR is low-level: functions of statements (`let`, `set`, `store`, `if`, `goto`, `label`, `eval`, `return`) over
-expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators). The
-interpreter (`nfcast_rb.cpp`):
+expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators, the checked
+`cadd`/`csub`/`cmul`/`cdiv`/`crem`, and on `double` `i2f`, `fadd`/`fsub`/`fmul`/`fdiv` and the `.f` comparisons). A
+global's initializer is `zero`s and `(addr OFFSET TYPE @"name" ADDEND)`s, the addresses of the data (the tables of
+names) written into it before any function runs. The interpreter (`nfcast_rb.cpp`):
 
 - parses the module's S-expressions and builds a node tree for each function. Each node's `eval` returns its value in 64
-  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended);
+  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended, a `double` its 64 bits);
 - numbers each function's registers densely. The IR's numbers are sparse: a parameter can be `%90000`;
 - keeps a call's registers and slots on the C stack (`alloca`), and nothing that needs a destructor, because a Ruby raise
   is a `longjmp` through the runtime (`runtime_guard`) that crosses interpreter frames;
 - calls the runtime's functions directly, found with `dlsym` in the host executable, which links the runtime with
-  `-rdynamic`. Every argument is of the integer class, so a call passes 6 words, or 16 for a longer one;
+  `-rdynamic`. A call of integer-class arguments passes 6 words, or 16 for a longer one. A call with `double` arguments
+  (`mrbbc_flt_box`) passes its integer-class ones as 6 words and its doubles as 8 doubles, the two classes assigned to
+  registers apart, as the SysV x86-64 and AAPCS64 conventions do; one that would need the stack is refused. A module
+  function that takes or returns a `double` is refused;
 - reaches the module's own functions from C through trampolines: one C function per module function whose address the
   runtime gets. These are `mrbbc_user_call`, `mrbbc_user_yield`, and the bodies `mrbbc_protect` runs;
 - folds the commonest shapes:
@@ -38,8 +43,9 @@ interpreter (`nfcast_rb.cpp`):
     constant);
   - the small-integer test `(eq (and X 1) 1)` is one node.
 
-Labels are only at a function's top level. A `goto` inside an `if` returns to the top-level loop, which resumes at the
-label.
+A label is at a function's top level or inside an `if`'s branch. A `goto` returns `GOTO` up through the blocks that
+hold it until one holds its label, which resumes there; the top-level loop resumes at a top-level label. A `goto` into a
+block from outside it aborts.
 
 ## The compiled tier
 
