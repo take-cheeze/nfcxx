@@ -15,6 +15,42 @@ import chain_design as C
 from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
+class ChainRows:
+    """8-token GEMMs on the chain's xclbin (its rows_<shape> instruction streams), with prefill_design.MultiRow's
+    interface: weight(q) -> BO; stage x into xs ([k/512][256][8][2] bf16 pairs), commit(name), run(name, W) -> raw
+    [n/16, 8, 16].  The decoder then never switches hardware contexts."""
+
+    def __init__(self, rt, bdir):
+        import pyxrt
+        self.rt, self.nt, self.dirs = rt, C.NT, pyxrt.xclBOSyncDirection
+        for s in C.SHAPES:
+            rt.add_insts("rows_" + s, Path(bdir) / ("rows_" + s) / "insts.bin")
+        self.ar = rt.buf(0, C.ARENA * 4, np.float32)
+        self.ar.a[:] = 0
+        self.xs = self.ar.a[C.A_X:C.A_Y].view(np.uint16)
+
+    def weight(self, q):
+        b = self.rt.buf(1, q.size // 2 // C.CODEB * C.CHUNKB)
+        b.a[:] = C.pack_rows(q)
+        b.to_dev()
+        return b
+
+    def _sync(self, off, n, to_dev):
+        d = self.dirs.XCL_BO_SYNC_BO_TO_DEVICE if to_dev else self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE
+        self.ar.bo.sync(d, n * 4, off * 4)
+
+    def commit(self, name):
+        self.ar.a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("rows_" + name)
+        self._sync(C.A_CFG, 8, True)
+        self._sync(C.A_X, C.SHAPES[name][1] * self.nt // 2, True)
+
+    def run(self, name, W):
+        n = C.SHAPES[name][0]
+        self.rt.run("rows_" + name, self.ar, W)
+        self._sync(C.A_Y, n * self.nt, False)
+        return self.ar.a[C.A_Y:C.A_Y + n * self.nt].reshape(n // C.ROWS, self.nt, C.ROWS)
+
+
 class ChainModel:
     def __init__(self, ckpt, qdir, bdir, max_len=4096, pdir=None):
         import plamo3_reference as R
@@ -47,14 +83,17 @@ class ChainModel:
                               C.pack_matrix(z["gu_q"], z["gu_s"].reshape(-1), order),
                               C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last])
         self.pre = None
-        if pdir is not None:
+        if (Path(bdir) / "rows_qkv").exists():  # multi-row passes on the chain's own xclbin
+            self.pre = ChainRows(self.rt, bdir)
+        elif pdir is not None:  # a separate prefill_design.py build (a hardware context switch each way)
             import prefill_design as PD
             self.pre = PD.MultiRow(pdir)
+        if self.pre is not None:
             self.pw = [{m: (self.pre.weight(z[m + "_q"]), z[m + "_s"].reshape(-1).astype(np.float32))
                         for m in ("qkv", "o", "gu", "d")} for z in Z]
-            hn = PD.SHAPES["head"][0]  # the LM head in PD.HEAD_PARTS launches (for verify passes)
+            hn = C.SHAPES["head"][0]  # the LM head in C.HEAD_PARTS launches (for verify passes)
             self.phead = [(self.pre.weight(zh["q"][j:j + hn]), zh["s"].reshape(-1)[j:j + hn].astype(np.float32))
-                          for j in range(0, PD.VOCAB, hn)]
+                          for j in range(0, C.VOCAB, hn)]
             R = self.pre.nt
             self.rh = np.zeros((R, C.HID), np.float32)
             self.rqkv = np.zeros((R, C.QKV), np.float32)
@@ -77,10 +116,10 @@ class ChainModel:
             a = b.a
             a[:] = 0
             if i < 0:
-                a[C.A_CFG:C.A_CFG + 3].view(np.int32)[:] = (0, 1, 8)
+                a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("first")
                 a[C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
             else:
-                a[C.A_CFG:C.A_CFG + 3].view(np.int32)[:] = (1, 0, 210 if i == r.L - 1 else 8)
+                a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("last" if i == r.L - 1 else "mid")
                 for off, gain in zip((C.A_GPM, C.A_GPRE, C.A_GPOST, C.A_GNEXT), self.gains[i]):
                     a[off:off + C.HID] = gain
             b.to_dev()
@@ -308,8 +347,8 @@ def main():
     r.add_argument("--target", default="en")
     r.add_argument("--max-new", type=int, default=64)
     r.add_argument("--check", action="store_true")
-    r.add_argument("--prefill", help="prefill_design.py build dir: the prompt in multi-token passes")
-    r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes (--prefill)")
+    r.add_argument("--prefill", help="prefill_design.py build dir, for a chain build without rows_* streams")
+    r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes")
     a = ap.parse_args()
     if a.cmd == "build":
         import aie.iron as iron

@@ -7,8 +7,8 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 
 | file | what |
 |---|---|
-| `chain_design.py`, `kernels/chain.cc` | decode: one launch per layer runs o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head) |
-| `prefill_design.py`, `kernels/gemm_rows.cc` | multi-row passes (prompt, 8 tokens a pass; prompt-lookup verification): one launch per matrix, glue on the host |
+| `chain_design.py`, `kernels/chain.cc` | decode: one launch per layer runs o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); in the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
+| `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test; `--prefill` for chain builds without the multi-row mode) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); attention and the KV cache stay on the host |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: attention of one position, and the multi-row passes' norms, bf16 staging, scales, residuals and SwiGLU |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
@@ -20,9 +20,9 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 
 ```sh
 . ./env.sh
-$PY plamo3_chain.py build BUILD/chain          # ~1 min: 3 instruction streams (first, mid, last), one xclbin
-$PY prefill_design.py BUILD/rows --tokens 8    # ~30 s: 5 instruction streams (qkv, o, gate_up, down, a sixth of the head)
-TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain --prefill BUILD/rows [--spec] --text "..." --target en --check
+$PY plamo3_chain.py build BUILD/chain   # ~3 min: one xclbin, 8 instruction streams (first, mid, last; rows_qkv, _o,
+                                        # _gu, _d and rows_head, a sixth of the LM head)
+TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain [--spec] --text "..." --target en --check
 ```
 
 `QDIR` holds `00.npz` .. `23.npz` (`{qkv,o,gu,d}_q` int8 codes in -8..7, `{..}_s` row scales) and `head.npz`
@@ -74,9 +74,26 @@ error 2.3e-7, NumPy's float32 exp 2.0e-7) so that it vectorizes.
 **One launch a token does not fit.** Fusing attention into the chain (the bf16 KV cache streamed through the weight
 FIFOs, every core taking every 8th block of 8 positions of its kv head, an online softmax, and the 32 partial results
 combined by all cores) needs about 14 KB of kernels on top of the chain's control code, which alone is 6.2 KB; the
-core program memory is 16 KB and the chain already uses 15.8 KB. fp32 multiplies are emulated with bf16 products and
+core program memory is 16 KB and the chain used 15.8 KB (14.7 KB with the faster glue below, and 16.0 KB again with the
+multi-row mode merged in). fp32 multiplies are emulated with bf16 products and
 cost ~200 B of code each, out-of-line helpers included. Doing it would mean giving up fp32 where the chain needs it,
 or cores with different roles, which costs a quarter of the weight stream or ~3% padded rows.
+
+**Glue math.** The norms, residual updates and SwiGLU run on every core between the GEMVs, and the weight stream
+waits for them. A mid-layer launch with that math removed but the same data movement was 78 us faster (0.948 vs
+1.026 ms) and within 11 us of the GEMVs alone: the cross-core gathers themselves are cheap. `aie::mul` on fp32
+vectors spends nine bf16 products, and the loops were latency-bound at 11 cycles an element for the residual update.
+`chain.cc` now splits each fp32 operand into bf16 hi + lo and keeps three products (a_hi b_hi + a_hi b_lo + a_lo b_hi,
+relative error < 2^-16), 32 lanes an iteration: 1.9 cycles an element for the residual update, 0.7 for the
+norm-to-bf16, 0.34 for the sums of squares, and SiLU half its cycles. Deeper weight FIFOs to ride out the glue do not
+build: past depth 2 the core's FIFO bookkeeping is unrolled past program memory.
+
+**One xclbin for both modes.** A different xclbin is a different hardware context, and switching costs ~4 ms each way
+(the first chain launch after a pass on a separate multi-row xclbin took 4.2-5.2 ms, against 0.3 ms on the merged
+one), twice per prompt-lookup verify pass. The chain's core program therefore also runs the multi-row GEMM: the config
+piece picks the mode, x arrives in the chain's 2 KB pieces, the multi-row chunks are padded to the chain's 4160 B, and
+the accumulators reuse the GEMV input buffer. With the shared rsqrt and the embedding load folded into the
+sum-of-squares kernel it fits: 15,968 of the 16,384 bytes of program memory.
 
 **Multi-row passes** run 8 tokens against each weight chunk. The weights stream K-slice major (`[kc][group][core]`)
 with x broadcast one 512-wide slice at a time, so a core keeps all its groups' accumulators (at most 40 groups x 16
@@ -112,8 +129,9 @@ decoding.
   in fp32 (range reduction + a degree-8 polynomial) and refines `aie::inv` with Newton steps; it costs nothing
   measurable (the mid launch is the same 1.59 ms either way under the same load).
 - `aie::invsqrt` is an approximation; `chain.cc` adds two Newton steps (it did not change the outputs measured here).
-- fp32 elementwise multiplies (emulated through bf16 products) are fp32-accurate: the residual update matches NumPy to
-  1e-7.
+- fp32 elementwise multiplies are emulated through bf16 products (`aie::mul`: nine of them, fp32-accurate; the
+  residual update matched NumPy to 1e-7). `chain.cc` now uses three (relative error < 2^-16); the `--check` tokens and
+  logit errors are unchanged (11/11 0.140, 21/22 0.168, 43/44 0.187).
 
 ## Measured
 
@@ -161,22 +179,43 @@ measurable.
 The bench (`bench.py`, 6 runs): on a quiet host (load average 4) prompt 416 ms for 45 tokens (9.2 ms a token), decode
 30.1 ms/token (NPU 27.6), all six runs within 2%; under load average ~40, 639 ms and 41.1 ms/token (NPU 37.4).
 
+With the three-product glue and the merged xclbin, load average ~20-28: prompt 257 ms for 45 tokens (5.7 ms a
+token), decode **26.5 ms/token (NPU 25.6, host 0.9)**, all six runs within 2%. Prompt lookup there (best of 4):
+
+| text | plain | `--spec` |
+|---|---|---|
+| en->ja technical instructions | 27.4 ms/token | 20.0 |
+| ja->en spec list | 31.1 | 23.2 |
+| ja->en weather paragraph | 26.5 | 27.5 |
+
+A chain step and a verify pass take 70.3 ms together on the merged xclbin against 73.5 ms with the separate one
+(minimums of 75; medians 81.3 and 86.7).
+
 ### Against the ideal
 
-Quiet host, the 45-token paragraph. The ideal is the weight stream at the 56.3 GB/s the NPU's shim DMA reaches
+The 45-token paragraph. The ideal is the weight stream at the 56.3 GB/s the NPU's shim DMA reaches
 (`probe_stream.py --nchunks 4096`); compute is not the limit in decode (the GEMV inner loop runs ~3x faster than the
-DMA feeds it).
+DMA feeds it). The first rows were measured on a quiet host before the C host side, the faster glue and the merged
+xclbin; the others under load average ~20-28 with all three.
 
 | | ideal | measured | of ideal |
 |---|---|---|---|
-| decode, NPU part (25 launches) | 23.5 ms (1.32 GB at 56.3 GB/s) | 27.6 ms | 85% |
-| decode, end to end | 23.5 ms | 30.1 ms | 78% |
+| decode, NPU part (25 launches), now | 23.5 ms (1.32 GB at 56.3 GB/s) | 25.6 ms | 92% |
+| decode, end to end, now | 23.5 ms | **26.5 ms** | 89% |
+| prompt, end to end, now | 2.6 ms a token | **5.7 ms a token** | 45% |
+| decode, NPU part (25 launches), before | 23.5 ms (1.32 GB at 56.3 GB/s) | 27.6 ms | 85% |
+| decode, end to end, before | 23.5 ms | 30.1 ms | 78% |
 | decode, mid launch (49.3 MB) | 0.875 ms | ~1.04 ms in the loop | 84% |
 | decode, last launch (layer + head, 184 MB) | 3.26 ms | 3.38 ms | 97% |
 | prompt, NPU part (8 tokens a pass) | 2.6 ms a token (layers only) | 7.3 ms a token (2.43 ms a layer pass); lanes-as-rows kernel in isolation, clock up: 3.6 ms (1.21) | 36%; 72% |
-| prompt, end to end | 2.6 ms a token | 9.2 ms a token | 28% |
+| prompt, end to end, before | 2.6 ms a token | 9.2 ms a token | 28% |
 
-Where the 6.6 ms of decode goes (quiet host, before `hostops.c`): 25 launches x ~75 us of submit/complete is 1.9 ms;
+What is left of decode's 3 ms: 25 launches at ~75-90 us each, of which submitting is 15-35 us and the rest
+completion (polling the run state instead of a blocking wait changes nothing: 107 vs 105 us for an empty launch), ~2
+ms; the host's attention and syncs ~0.9 ms. Fewer launches would need attention on the cores, which does not fit
+(Design).
+
+Where the 6.6 ms of decode went before (quiet host, before `hostops.c`): 25 launches x ~75 us of submit/complete is 1.9 ms;
 the in-launch DDR round trips of the cross-core gathers (3 a layer) and pipeline fill ~2.2 ms; host attention, the KV
 cache and launch setup ~2.5 ms, which `hostops.c` cuts by about 60% (above; not yet measured on a quiet host). One
 launch a token would also remove the first; it does not fit the cores' program memory (Design). Submitting costs
