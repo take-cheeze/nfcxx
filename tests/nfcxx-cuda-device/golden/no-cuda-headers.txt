@@ -8,5 +8,5 @@ RUN ruby @WORK@/case/root/scripts/pathb-ir-opt-par.rb --inline --sroa --device-m
 RUN mv @WORK@/case/tmp/mul2.dev.ir.opt @WORK@/case/tmp/mul2.dev.ir
 RUN @WORK@/case/root/build/pathb-ptx-emit --emit --sm=75 --f2i=convert --int=gpu --fmad=on --jobs=4 --groups-dir=@WORK@/case/tmp/mul2.groups --max-const-bytes=65536 --max-ptx-lines=1000000 --kernel=mul2 @WORK@/case/tmp/mul2.dev.ir
 JOBS 4
-RUN @WORK@/case/nocuda/bin/ptxas -arch=sm_75 @WORK@/case/tmp/mul2.groups/g0000.ptx -o @WORK@/case/tmp/mul2.groups/g0000.cubin
+RUN ruby @WORK@/case/root/scripts/ptxas-occupancy.rb @WORK@/case/nocuda/bin/ptxas -arch=sm_75 @WORK@/case/tmp/mul2.groups/g0000.ptx -o @WORK@/case/tmp/mul2.groups/g0000.cubin
 RUN @WORK@/case/root/build/pathb-ptx-emit --embed --groups=@WORK@/case/tmp/mul2.groups --ext=cubin @WORK@/case/tmp/mul2.dev.ir @WORK@/case/tmp/mul2.dev.kernels @WORK@/case/tmp/mul2.dev.kernels.addr

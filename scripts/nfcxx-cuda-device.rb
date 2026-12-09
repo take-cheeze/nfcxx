@@ -534,7 +534,9 @@ class CudaDevicePlan
           status = group(soft: true) do
             emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", default_jobs)])
             names.each do |g|
-              run_cmd(@ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
+              # through scripts/ptxas-occupancy.rb (NFCXX_CUDA_OCCUPANCY=0: ptxas alone)
+              pre = occupancy == "1" ? [env("RUBY", "ruby"), "#{@root}/scripts/ptxas-occupancy.rb"] : []
+              run_cmd(*pre, @ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
             end
           end
           raise CudaStop.new(status) unless status.zero?
@@ -587,6 +589,10 @@ class CudaDevicePlan
   # index plus a constant becomes a load offset, (i + c) * n a 64-bit row base plus c * n), as nvcc assumes too. nvcc has
   # no -fwrapv for device code. The PTX path only: the AMD path's IR is not marked.
   def nsw = env("NFCXX_CUDA_NSW", "1")
+  # NFCXX_CUDA_OCCUPANCY=0: ptxas alone. On by default: a kernel with __launch_bounds__ whose register count misses one
+  # more block per SM by one allocation step (8 registers a thread) is compiled again with that cap, kept when nothing
+  # spills (scripts/ptxas-occupancy.rb)
+  def occupancy = env("NFCXX_CUDA_OCCUPANCY", "1")
   def nsw_opts = nsw == "1" && !amd? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
@@ -693,6 +699,7 @@ class CudaDevicePlan
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
     text << "nsw #{nsw}\n" unless nsw == "1"
+    text << "occupancy #{occupancy}\n" unless occupancy == "1"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")
