@@ -315,18 +315,33 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     std::string ireg = reg_of(idx.text, idx.ty);
     i128 size = as_int(&at(x, 3));
     std::string off = fresh("rd");
+    // the base is a pointer plus a constant (emit_fn's let: a field's address): the element is taken from the pointer and
+    // the constant added last, with the index's, so that it is the load's immediate offset
+    std::string b64 = breg;
+    i128 bk = 0;
+    if (auto pb = add_regs.find(breg); pb != add_regs.end() && base.ty.kind == "ptr" && !param_addr.count(breg)) {
+      b64 = pb->second.first;
+      bk = pb->second.second;
+    }
+    auto sum = [&](const std::string &o, i128 k) {
+      if (k == 0) {
+        emit("add.s64 " + dest + ", " + b64 + ", " + o + ";");
+        return;
+      }
+      std::string at_ = fresh("rd");
+      emit("add.s64 " + at_ + ", " + b64 + ", " + o + ";");
+      emit("add.s64 " + dest + ", " + at_ + ", " + i128_text(k) + ";");
+    };
     if (auto a = add_regs.find(ireg); a != add_regs.end() && idx.ty.kind == "int" && idx.ty.is_signed && idx.ty.size == 4) {
       // the index is a value plus a constant (emit_fn's let): the value's element, then the constant as a byte offset
-      std::string at_ = fresh("rd");
       emit("mul.wide.s32 " + off + ", " + a->second.first + ", " + i128_text(size) + ";");
-      emit("add.s64 " + at_ + ", " + breg + ", " + off + ";");
-      emit("add.s64 " + dest + ", " + at_ + ", " + i128_text(size * a->second.second) + ";");
+      sum(off, bk + size * a->second.second);
     } else if (reg_class(idx.ty) == "r") {
       emit("mul.wide.s32 " + off + ", " + ireg + ", " + i128_text(size) + ";");
-      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
+      sum(off, bk);
     } else {
       emit("mul.lo.s64 " + off + ", " + ireg + ", " + i128_text(size) + ";");
-      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
+      sum(off, bk);
     }
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
     if (shared_regs.count(breg)) shared_regs.insert(dest);

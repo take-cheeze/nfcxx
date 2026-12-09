@@ -333,18 +333,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: cases (QBE and gcc backends)
+          # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
+          # build-and-test, so the leg names are free to change.
+          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
             run: |
-              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md). The name is kept
-              # so a required check of this name does not disappear.
+              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
               # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
-          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
-            run: |
               tests/lib/run.sh
               tests/target/run.sh
               tests/builtins/run.sh
@@ -505,6 +504,32 @@ jobs:
             tests/target/run.sh
           fi
 
+      # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG, QBE and harness restored above: it
+      # was its own job, which built all three from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
+      # change and does not gate (continue-on-error). NFCXX_BACKEND is unset, as in that job: the default driver run records
+      # whether Path B built the hello program or the gcc fallback did. Each step runs on its own, so the first failure does
+      # not hide the next.
+      - name: Path B probe, hosted Path B hello (NFCXX_PATH=b)
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          printf '#include <cstdio>\nint main(){std::printf("pathb macos ok\\n");return 0;}\n' > hello.cpp
+          env -u NFCXX_BACKEND NFCXX_PATH=b ./nfcxx hello.cpp -o hello && ./hello
+
+      - name: Path B probe, default driver hello (Path B, else gcc fallback)
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          printf '#include <cstdio>\nint main(){std::printf("default ok\\n");return 0;}\n' > hello_default.cpp
+          env -u NFCXX_BACKEND ./nfcxx hello_default.cpp -o hello_default && ./hello_default
+
+      - name: Path B probe, tests/pathb-qbe/run.sh subset
+        if: always() && matrix.backend == 'pathb' && needs.pathb-changes.outputs.changed == 'true'
+        continue-on-error: true
+        # floats passes on macOS. gaps_float and gaps_sort need libc++'s type-trait builtins (__is_reference, ...), which
+        # EDG does not provide yet: add them back when that lands.
+        run: env -u NFCXX_BACKEND PATHB_QBE_ONLY='cases/floats' tests/pathb-qbe/run.sh --trace off
+
       - name: ccache stats
         if: always()
         run: ccache -s || true
@@ -562,6 +587,7 @@ jobs:
             - "lib/ast/rb/**"
             - "tests/nfcast-rb/**"
             - "scripts/nfcast-rb-build.rb"
+            - "scripts/mrbbc-world-dump.rb"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
             - "scripts/world-overlay.sh"
@@ -762,13 +788,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Path B stages 1-2 and wasm
+          - name: Path B stages 1-2, wasm, C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
+            # two suites of about 3 and 2.5 min in one leg (a leg costs a runner slot and ~1 min of checkout and restores)
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
+              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
+              tests/ehshim/run.sh
+              NFCXX_BACKEND=pathb tests/lib/run.sh
+              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               tests/pathb-qbe/run.sh
@@ -778,12 +809,6 @@ jobs:
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
-          - name: C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
-            run: |
-              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
-              tests/ehshim/run.sh
-              NFCXX_BACKEND=pathb tests/lib/run.sh
-              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
@@ -889,52 +914,6 @@ jobs:
           JOBS_FILE: ${{ runner.temp }}/jobs.json
         run: ruby scripts/ci-scope.rb --gate
 
-  # Probe: how far Path B gets on macOS arm64 (PRs 877 and 883). Not gating: build-and-test does not need it. Each step
-  # runs on its own (if: always()), so the first failure does not hide the next. The default driver run records whether
-  # Path B built the hello program or the gcc fallback did.
-  macos-pathb-probe:
-    name: macOS arm64 Path B probe
-    # Runs only when the Path B selection (pathb-changes) sees a Path B path change. Not in build-and-test's needs: non-gating.
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - name: Tools
-        run: brew install ninja cmake
-
-      - name: EDG front end
-        run: scripts/setup-edg.sh
-
-      - name: QBE
-        if: always()
-        run: scripts/setup-qbe.sh
-
-      - name: Path B harness
-        if: always()
-        run: scripts/setup-pathb.sh
-
-      - name: Hosted Path B hello (NFCXX_PATH=b)
-        if: always()
-        run: |
-          printf '#include <cstdio>\nint main(){std::printf("pathb macos ok\\n");return 0;}\n' > hello.cpp
-          NFCXX_PATH=b ./nfcxx hello.cpp -o hello && ./hello
-
-      - name: Default driver hello (Path B, else gcc fallback)
-        if: always()
-        run: |
-          printf '#include <cstdio>\nint main(){std::printf("default ok\\n");return 0;}\n' > hello_default.cpp
-          ./nfcxx hello_default.cpp -o hello_default && ./hello_default
-
-      - name: Path B probes (tests/pathb-qbe/run.sh subset)
-        if: always()
-        # floats passes on macOS. gaps_float and gaps_sort need libc++'s type-trait builtins (__is_reference, ...), which
-        # EDG does not provide yet: add them back when that lands.
-        run: PATHB_QBE_ONLY='cases/floats' tests/pathb-qbe/run.sh --trace off
-
   # The cext2mrbgem converter suite (tools/cext2mrbgem, its fixtures under tests/cext2mrbgem): it runs when those paths change, or
   # on a manual run, and not with every build. The schedule does not run it: the weekly run is mrbc-snapshot alone.
   cext2mrbgem:
@@ -982,18 +961,18 @@ jobs:
               # the tier's host links the libuv runtime (the lowering suite's host does not)
               sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
               bundle exec tests/nfcast-rb/run.sh
+              bundle exec tests/mrbbc/world_dump/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
-          # parts"); the other legs with the one object
-          - name: runtime and lowering (value 4, separate gem parts)
+          # parts"); the other values with the one object. Values 4 and 16 share a leg (about 9 and 5 min; the value 8 leg
+          # takes about 17).
+          - name: runtime and lowering (value 4, separate gem parts, and value 16)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: runtime and lowering (value 16)
-            run: |
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
