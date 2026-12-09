@@ -1139,9 +1139,10 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
+        /* as the ARRAY lowered outside a run (lower_array): one allocation of the exact size */
         n = code[2];
-        mrbbc_ary_new(tmp, n);
-        for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &r[code[1] + i]);
+        if (n == 0) mrbbc_ary_new(tmp, 0);
+        else mrbbc_ary_lit(tmp, &r[code[1]], n);
         *d = *tmp;
         code += 3;
         break;
@@ -3430,6 +3431,15 @@ void mrbbc_aref(MV *dst, const MV *v, long i) {
   else {
     *dst = nil_value();
   }
+}
+
+/* The AREFs of 0 .. n-1 of r[0] into r[0] .. r[n-1] (a call asked a multi_ret method for its values and another method gave
+ * one value): the destructuring `a, b = x`, as mrbbc_aref does it. No allocation, so the value needs no root once r[0] is
+ * written. */
+void mrbbc_aref_spread(MV *r, long n) {
+  MV v = r[0];
+  long i;
+  for (i = n - 1; i >= 0; i--) mrbbc_aref(&r[i], &v, i);
 }
 
 void mrbbc_blk_args(MV *argv, const MV *blk) {
@@ -7663,6 +7673,44 @@ static MV vals_minmax(const MV *items, long n, int max) {
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
   MV r = vals_minmax(src, n, max);
   *dst = r;
+}
+
+/* The blockless Array#sum (no argument) of n values, as the builtin computes it: Integers only (another element, or a sum
+ * past 64 bits, is NotImplementedError). It runs no program code. */
+static MV vals_sum(const MV *items, long n) {
+  int64_t total = 0;
+  long i;
+  for (i = 0; i < n; i++) {
+    const MV *x = &items[i];
+    if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
+      mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+  }
+  return int_value(total);
+}
+
+/* `[src[0], ..., src[n-1]].sum` of a literal array that does not escape. dst may be one of the sources. */
+void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
+  MV r = vals_sum(src, n);
+  *dst = r;
+}
+
+/* `[src[0], ..., src[n-1]][idx]` (GETIDX) of a literal array that does not escape: an Integer index is Array#[]'s element
+ * or nil, with no array made; another index (a Range, a Float, ...) gets the array, made then, and mrbbc_getidx. dst may be
+ * one of the sources or the index. */
+void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
+  MrbbcGCFrame frame;
+  MV roots[2];
+  if (tag_of(idx) == MRBBC_INT) {
+    int64_t i = int_of(idx);
+    if (i < 0) i += n;
+    *dst = i >= 0 && i < n ? src[i] : nil_value();
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[1] = *idx;
+  mrbbc_ary_lit(&roots[0], src, n);
+  mrbbc_getidx(dst, &roots[0], &roots[1]);
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
@@ -18927,13 +18975,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         return;
       }
       if (tag_of(recv) == MRBBC_ARY) {
-        int64_t total = 0;
-        for (i = 0; i < ary_of(recv)->len; i++) {
-          const MV *x = &ary_of(recv)->items[i];
-          if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
-            mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
-        }
-        *dst = int_value(total);
+        *dst = vals_sum(ary_of(recv)->items, ary_of(recv)->len);
         return;
       }
       no_method("sum", recv);
