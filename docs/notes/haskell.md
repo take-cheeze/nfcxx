@@ -84,8 +84,8 @@ named after the file, so the driver unliterates a literate Main module itself, k
 modules are mhs's), and `Catch` compares error messages that print the source path, so the sweep names sources `./NAME.hs` as MicroHs's
 tester does.
 
-On the gcc backend (`NFCXX_BACKEND=gcc`), after the move to the installed MicroHs and its precompiled packages (section 2):
-**127 of 127 pass** as well.
+After the move to the installed MicroHs and its precompiled packages (section 2), the sweep was run again on both backends:
+**127 of 127 pass on strict Path B and 127 of 127 on gcc.**
 
 The other targets of MicroHs's `tests/Makefile` (`errtest`, the FFI targets with their own C files, cpphs, the cache tests) were
 not run.
