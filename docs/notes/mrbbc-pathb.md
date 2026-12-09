@@ -237,9 +237,8 @@ only: no part at all).
 
 ### rpg-maker-clone census
 
-`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
-whole closed world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent, and fails
-instead with `--require-world`) with
+rpg-maker-clone's `ruby scripts/bc2cpp-rpg/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]`
+lowers its whole closed world with
 `mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
 The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
 concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
@@ -247,8 +246,8 @@ methods are the names the closed build's non-core gems register (mruby-rgss with
 mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
 forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
 names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
-left out. CI runs it in the mrbc-snapshot job (which fetches the world and builds its mrbc) with `--require-world
---max-refusals 0`.
+left out. rpg-maker-clone's `bc2cpp-build` job runs it with `--require-world --max-refusals 0`, so a lowering gap its
+Ruby reaches fails there.
 
 At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,

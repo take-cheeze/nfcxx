@@ -1344,11 +1344,6 @@ jobs:
             MRBC="$bc2cpp_root/3rd/mruby/bin/mrbc" BC2CPP_RPG_DIR="$bc2cpp_root" bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot.rb --check
           fi
 
-      # How much of the pinned world's closed Ruby mrbbc lowers (tests/bc2cpp/mrbbc_rpg_census.rb, with the oracle the step
-      # above built): every function, so a lowering gap the world reaches fails here.
-      - name: rpg-maker-clone census (mrbbc lowers the whole closed world)
-        run: bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb --require-world --max-refusals 0
-
       # The regenerated table goes back to the branch it was built from, so the check on that branch can verify it.
       # A push with GITHUB_TOKEN does not start another workflow run.
       - name: Commit the regenerated snapshot to this branch
@@ -1385,6 +1380,7 @@ jobs:
   # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout
   # through its 3rd/nfcxx, with the world's own Nix dev shell, so the commands and their toolchain are unchanged.
+  # bc2cpp's registry (bc2cpp/scripts/bc2cpp/check_registry.rb) classifies them; the world's does not.
   checks:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
@@ -1471,10 +1467,9 @@ jobs:
           echo "BC2CPP_MRUBY_NOFIBER=$RUNNER_TEMP/bc2cpp-nofiber/host" >> "$GITHUB_ENV"
           echo "BC2CPP_BUILD_INCLUDE=$RUNNER_TEMP/bc2cpp-full/host/include" >> "$GITHUB_ENV"
 
-      # The world's registry: every check in the policy is scheduled somewhere (checks.list included).
+      # bc2cpp's own registry: every check is in checks.list or deferred with a reason (bc2cpp/scripts/bc2cpp/check_policy.yml).
       - name: Check bc2cpp registrations
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: ruby scripts/ci/check_registry.rb
+        run: ruby bc2cpp/scripts/bc2cpp/check_registry.rb
 
       - name: Run bc2cpp checks
         timeout-minutes: 30
