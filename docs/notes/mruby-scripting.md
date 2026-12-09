@@ -1,7 +1,8 @@
 # Scripting with mruby instead of Python
 
 Goal: the build's own helper scripts run on a small mruby interpreter that the repository builds itself,
-so `python3` stops being a host-tool requirement. mruby is C99, MIT licensed, and it already builds with
+so `python3` stops being a host-tool requirement. (Stage 8, below: they now run under CRuby, the bootstrap dependency, or
+as native mrbbc builds; the interpreter is built only as a test reference.) mruby is C99, MIT licensed, and it already builds with
 nfcc (`tests/realworld/run_mruby.sh`), so the interpreter can be built by the compiler it serves.
 
 ## Stage 1 (done): infrastructure and the two pilot scripts
@@ -282,7 +283,7 @@ bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --scrip
 | --- | --- |
 | `scripts/nfcxx-mrbbc.rb`, `MRB_SCRIPT_LIST` | The scripts with a native build, as entries of the driver helpers' registry: `pathb-cil-emit`, `pathb-borrowck`, `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-spirv-emit`, `pathb-spirv-kernel-emit`, `pathb-ssa-structurize`, `llvm-to-pathb`, `sycl-rewrite`, `cpp-feature-checklist`, `cpp-feature-report`, `driver-options`, `response-file`, plus the driver's own `pathb-qbe-emit` and `pathb-ir-opt` (`HELPER_LIST`). Each is built from the unchanged script, whose own `exit` sets the status. `pathb-ssa` is left out: its `if $0 == __FILE__` main does not run in a native build. |
 | `scripts/setup-mrbbc-scripts.rb` | Builds them (`--script=NAME`, repeatable, or `--mrb-scripts`; `--all` builds only the driver helpers) with the helpers' stamps (the build's inputs and their digest). |
-| `scripts/mrb.rb` | Without `MRB`, it runs `build/mrbbc-scripts/NAME` for this checkout's own `scripts/NAME.rb` when its stamp says it is fresh (`NfcxxMrbbc.mrb_exe`). `NFCXX_MRB_BACKEND`: `auto` (the default; the script's own `NFCXX_<NAME>_BACKEND=ruby` also interprets), `mruby` (always interpret), `mrbbc` (the native build or exit 1: none for that script, or it is stale). `MRB=<exe>` still names the interpreter and turns the native route off. |
+| `scripts/mrb.rb` | Without `MRB`, it runs `build/mrbbc-scripts/NAME` for this checkout's own `scripts/NAME.rb` when its stamp says it is fresh (`NfcxxMrbbc.mrb_exe`), else CRuby (stage 8). `NFCXX_MRB_BACKEND`: `auto` (the default; the script's own `NFCXX_<NAME>_BACKEND=ruby` also picks CRuby), `ruby` (always CRuby), `mrbbc` (the native build or exit 1: none for that script, or it is stale). `MRB=<exe>` names an mruby interpreter to run the script on instead. |
 | `tests/mrb-mrbbc/run.sh` | The table against the native world list, the backend choice and its refusals, and each built script through `scripts/mrb.rb` against CRuby: no arguments, a missing input, and for the emitters the IR of `tests/pathb-ir` (byte for byte, stderr and status). `MRB_MRBBC_REQUIRE=NAME,...` fails when those are not built. CI builds `pathb-qbe-emit` (with `--all`), `pathb-wasm-emit`, `pathb-wgsl-emit` and `pathb-borrowck` and requires them. |
 
 The native builds follow CRuby where CRuby and mruby differ, since their worlds compare with CRuby (for example the shortest
@@ -294,13 +295,27 @@ mruby and CRuby 3.4 say `for nil`); the exception class and the status are the s
 Through `scripts/mrb.rb` on `tests/pathb-ir/thread_local_init.ir` (2.4 MB), launcher included: `pathb-qbe-emit` 1.29 s on the
 interpreter, 0.55 s native; `pathb-borrowck` 1.60 s and 0.44 s.
 
-Still on the interpreter: the scripts not in the table (`pathb-ssa.rb`, `cil-link.rb`, `qbe2cil.rb`, the bundle worlds `pathb-egraph`,
-`pathb-structure` and `pathb-ssa-qbe`, which load other scripts, and the rest), and every script when nothing is built. The native build needs CRuby with the Gemfile's Prism, QBE and libuv, so it
-does not remove the bootstrap below; it removes the interpreter from the runs that follow.
+Under CRuby (stage 8): the scripts not in the table (`pathb-ssa.rb`, `cil-link.rb`, `qbe2cil.rb`, the bundle worlds
+`pathb-egraph`, `pathb-structure` and `pathb-ssa-qbe`, which load other scripts, and the rest), and every script when nothing
+is built.
+
+## Stage 8: CRuby is the bootstrap dependency; mruby only a test reference
+
+The build needs a CRuby anyway (it built the interpreter, and the native builds need it with the Gemfile's Prism), so the
+interpreter is gone from the build: `scripts/mrb.rb` runs a script's fresh native build, else the script under CRuby (the
+Ruby that runs the launcher). The scripts were written to give the same output on mruby and CRuby, and the corpora that
+compare them still pass: `tests/mruby/run.sh` (each port against its oracle, both under CRuby), `tests/mrb-mrbbc`, and the
+suites that run the scripts (`tests/pathb-qbe`, the CIL, Hexagon, wasm and SPIR-V suites). No CI job builds the interpreter
+to run scripts any more, and `scripts/php-build.sh` takes its emitter from the same choice.
+
+`scripts/setup-mruby.sh` (with `scripts/mruby-tool-config.rb` and `scripts/mruby-ninja.rb`) stays, to build the pinned
+mruby 4.0.0 that tests compare with: `tests/mrbbc/reader` and `tests/mrbbc/lower` (its `mrbc` and `mruby` are the references
+of the lowering), `tests/nfcast-rb`, `tests/mruby-ninja`, and `ASTRO_GEN=mruby` of `tests/realworld/run_astro.sh`. CI builds
+it only in the mrbbc job. `MRB=build/mruby-tool/bin/mruby` runs a script on it, for example to compare it with CRuby.
 
 ## Bootstrap caveat
 
-Building mruby needs a CRuby (stdlib only) and ninja; the rake gem is not needed. `setup-mruby.sh` runs
+(Before stage 8; now this builds only the test reference.) Building mruby needs a CRuby (stdlib only) and ninja; the rake gem is not needed. `setup-mruby.sh` runs
 `scripts/mruby-ninja.rb generate`, which evaluates the build config (`scripts/mruby-tool-config.rb`) and each gem's
 `mrbgem.rake` against a small stub of the rake DSL, then writes `build.ninja`; ninja builds it. The generator
 refuses any mrbgem.rake call it does not model, so a gem it cannot handle fails the setup rather than building

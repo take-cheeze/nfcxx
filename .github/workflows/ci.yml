@@ -145,14 +145,6 @@ jobs:
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # scripts/mrb.rb runs nfcxx's scripts with this mruby, and every QBE-backend compile runs it, so each QBE job built it on
-      # first use. setup-mruby.sh only checks that the executable exists, so the key holds the script, its config and mrb.
-      - name: Restore the mruby tool
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool/bin/mruby
-          key: mruby-tool-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}-${{ steps.key.outputs.host }}
-
       # The nfcpoly interpreters (scripts/setup-poly.sh, setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
       # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
@@ -164,7 +156,7 @@ jobs:
             build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -235,7 +227,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -581,6 +573,7 @@ jobs:
             - "scripts/setup-mruby.sh"
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
+            - "tests/mruby-ninja/**"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -751,17 +744,6 @@ jobs:
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      - name: Restore the mruby tool
-        id: mruby
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-
-      - name: Build the mruby interpreter (runs scripts/pathb-qbe-emit.rb)
-        if: steps.mruby.outputs.cache-hit != 'true'
-        run: scripts/setup-mruby.sh
-
       - name: sccache stats
         if: always()
         run: sccache --show-stats
@@ -777,14 +759,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Path B stages 1-2, wasm and the mruby-ninja file tasks
+          - name: Path B stages 1-2 and wasm
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
-              tests/mruby-ninja/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               tests/pathb-qbe/run.sh
@@ -839,13 +820,6 @@ jobs:
         with:
           path: build/pathb
           key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-          fail-on-cache-miss: true
-
-      - name: Restore the mruby tool
-        uses: actions/cache/restore@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
           fail-on-cache-miss: true
 
       - name: Restore Playwright Chromium cache
@@ -994,6 +968,7 @@ jobs:
           - name: reader, runtime, lowering, GC stress and C (value 8)
             run: |
               tests/mrbbc/reader/run.sh
+              tests/mruby-ninja/run.sh
               tests/mrbbc/runtime/run.sh
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
@@ -1043,13 +1018,14 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
-      # The whole build/mruby-tool, as the pathb-build job caches it (same key): the reader needs its mrbc as well as bin/mruby.
+      # The whole build/mruby-tool, the test reference (the reader needs its mrbc as well as bin/mruby; tests/mruby-ninja its
+      # source).
       - name: Restore the mruby tool
         id: mruby
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mruby-ninja.rb') }}
 
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'

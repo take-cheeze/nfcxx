@@ -41,10 +41,8 @@ jobs:
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends ruby rake
 
-      - name: Build QBE and the mruby tool
-        run: |
-          scripts/setup-qbe.sh
-          scripts/setup-mruby.sh
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
 
       - name: Compiled modules from earlier runs
         uses: actions/cache@v6

@@ -61,17 +61,6 @@ jobs:
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      - name: Restore the mruby tool
-        id: mruby
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-
-      - name: Build the mruby interpreter
-        if: steps.mruby.outputs.cache-hit != 'true'
-        run: scripts/setup-mruby.sh
-
       # The Rust examples: rustc's LLVM IR, which llvm-to-pathb.rb reads, changes between releases, so the version is
       # pinned (the runner's rustup installs it), with llvm-tools for the llvm-dis of the module after LTO.
       - name: Install the pinned Rust toolchain

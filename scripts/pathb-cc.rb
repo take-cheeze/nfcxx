@@ -71,7 +71,7 @@ rescue NfcxxMrbbc::Unavailable => e
 end
 
 # The status of scripts/pathb-qbe-emit.rb (the mruby emitter) on ARGS: its compiled helper (scripts/nfcxx-mrbbc.rb,
-# pathb-qbe-emit) when it is built and fresh, else the script under the mruby interpreter (scripts/mrb.rb). The helper is
+# pathb-qbe-emit) when it is built and fresh, else the script under CRuby (scripts/mrb.rb). The helper is
 # faster at every size (docs/notes/mrbbc-pathb-speed.md). A helper that fails other than by a refusal (status 3) is run
 # again as the script. NFCXX_PATHB_QBE_EMIT_BACKEND=ruby always runs the script; =mrbbc always the helper.
 def qbe_emit_status(*args, **io)

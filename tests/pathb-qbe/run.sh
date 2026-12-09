@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Path B stage 3: translation validation of the IR -> QBE emitter (scripts/pathb-qbe-emit.rb, run by the mruby interpreter, scripts/mrb.rb).
+# Path B stage 3: translation validation of the IR -> QBE emitter (scripts/pathb-qbe-emit.rb, run by scripts/mrb.rb: its native build or CRuby).
 #
 # For each program: scripts/pathb-dump.rb --ir (the harness) -> scripts/pathb-qbe-emit.rb -> build/qbe/qbe ->
 # cc -c -> link with EDG's runtime the way eccp links (-L build/edg/lib -lC -lstdc++ -lgcc_s -lpthread -lm -latomic; libC.a first, so EDG's EH runtime and operator new/delete win) -> run.
