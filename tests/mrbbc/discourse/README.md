@@ -343,3 +343,81 @@ of a Range, Hash or Set, and `[]` of a program class's own `self.[]` (`TrustLeve
 `lower/ary_zip_enum.rb`). Not covered: a block to the subclass's `new` (a default proc), its `ancestors`, and the Hash
 methods where CRuby and mruby disagree on the result's class (`to_h`, `except`, `invert`, `compact`). These return a plain Hash
 natively, as CRuby's `to_h`, `except` and `invert` do.
+
+## Whole files with Rails dependencies: the site-setting validators
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 24 of the pinned `lib/validators/*.rb` whole and
+unchanged: the validators a site setting names in `config/site_settings.yml`. Each has `valid_value?(value)` and
+`error_message`, and they read `SiteSetting`, call `I18n.t` and use ActiveSupport's `blank?`/`present?`. These come from
+`active_support_prelude.rb` and `validators_fixtures.rb`, which both the CRuby reference and the native build load:
+
+- `SiteSetting`: the settings the validators read, assigned by the entry before each run. A setting the entry did not assign
+  raises KeyError, so a validator that reads an unexpected setting fails the test. `email_polling_enabled?` (Discourse's
+  own method) and `enforce_second_factor?` (an enum setting, whose `?` form gives its value) are settings here too.
+- `I18n.t`: the key and its interpolation options, marked (there are no translations).
+- `CategoriesController::MIN_CATEGORIES_TOPICS`, as the pinned controller defines it (5).
+
+`validators_entry.rb` runs seven groups. For every value, each line prints `valid_value?` and then `error_message`, because
+several validators keep state from one call for the next (`@valid`, `@error_message_key`, `@regexp`).
+
+- lists: `ColorListValidator` (`\h{6}` per `|`-separated item; empty items, a trailing `|`, `\z` against a newline) and
+  `MarkdownLinkifyTldsValidator`.
+- regex: `RegexpListValidator` on lists that compile and lists that do not. The rescue of `RegexpError` keeps the failing
+  pattern. The message is Onigmo's in CRuby and mruby-onig's natively, so it is left out of the comparison. The group also
+  runs the `RegexSettingValidation` mixin in a host class, with and without `regex:` and `regex_error:`.
+- numbers: `CategorySearchPriorityWeightsValidator` (low, high and another name, whose key `String#[](regexp, 1)` finds
+  nil), `CategoriesTopicsValidator`, `DeleteRejectedEmailAfterDaysValidator`, `ContentLocalizationLocalesValidator` and
+  `DefaultComposerCategoryValidator`.
+- logins: `EnableLocalLoginsViaCodeValidator` through each of its error keys, `EnableLocalLoginsViaEmailValidator`,
+  `EnableSsoValidator` (an empty or blank URL, a short secret, enforced second factor) and `SsoOverridesEmailValidator`.
+- email: `EnablePrivateEmailMessagesValidator`, `ReplyByEmailEnabledValidator` and `GoogleOauth2HdGroupsValidator` (blank,
+  nil and whitespace-only settings).
+- locale: `AllowUserLocaleEnabledValidator`, `ContentLocalizationCrawlerParamValidator` and
+  `LanguageSwitcherSettingValidator`.
+- misc: `SearchTokenizeChineseValidator`, `SearchTokenizeJapaneseValidator`, `ExternalSystemAvatarsValidator`,
+  `SelectableAvatarsModeValidator` and `UnicodeUsernameValidator`.
+
+7 groups in three layouts with default/stress GC (42 comparisons). The runtime gained `String#[](regexp)` and
+`String#[](regexp, n)` (`lower/str_regex_aref.rb`; a negative `n` counts as CRuby counts it) and the `RegexpError` class,
+which `rescue RegexpError` needs (`lower/regexp_error_rescue.rb`).
+
+Not covered: `allowed_iframes_validator.rb` and `csp_script_src_validator.rb`. Their blocks use Ruby 3.4's `it`, which the
+CRuby 3.3 reference reads as a method call. Also not covered are the validators that query models (`Category`,
+`UserNameSuggester`), parse with `Mail`, or read files and other services.
+
+## Whole files with Rails dependencies: TopMenu, ThemeMetadata, Acl::Permissions, DomainChecker, EmojiConverter and TruncateLogsFormatter
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_services.rb` compiles the pinned `lib/top_menu.rb`, `theme_metadata.rb`,
+`acl/permissions.rb`, `onebox/domain_checker.rb`, `markdown_endpoint/emoji_converter.rb` and `truncate_logs_formatter.rb`
+whole and unchanged. What they call outside themselves comes from `services_fixtures.rb`: `SiteSetting.blocked_onebox_domains`,
+`UpcomingChanges.enabled?` (true, false, or the ArgumentError of a change not registered yet), `Discourse.filters` and
+`anonymous_filters` as the pinned `lib/discourse.rb` defines them, `Emoji` (the pinned code regexp, and a small table for
+`custom?`, `resolve_alias` and `lookup_unicode`), and ActiveSupport's `Logger::SimpleFormatter` and
+`TaggedLogging::Formatter` (only the names: the formatter defines its own `call`). `services_entry.rb` runs five groups:
+
+- menu: `TopMenu.choices`, `crawler_homepage_choices` and `homepage_choices` for each `UpcomingChanges` answer, the rescue
+  of its ArgumentError included, and `ThemeMetadata::OFFICIAL_THEMES` (a Set's `to_a`).
+- acl: `Acl::Permissions.new`. It checks each name against `/\A[a-z][a-z0-9_]*\z/` and `respond_to?(name, true)`, defines a
+  singleton reader with `define_singleton_method`, and freezes. Valid, repeated and invalid names, and a name the object
+  answers already (`values`).
+- domains: `Onebox::DomainChecker.is_blocked?` against nil, empty and `|`-separated settings in mixed case, with exact,
+  subdomain, look-alike, empty, nil and Symbol hosts.
+- emoji: `MarkdownEndpoint::EmojiConverter.convert`. Its `gsub` block reads `Regexp.last_match(1)` and covers custom emoji,
+  aliases, skin tones, unknown and denied codes, nil and an Integer.
+- logs: `TruncateLogsFormatter#call` with one argument and with four, under and over the limit, with trailing newlines
+  kept, and a zero limit.
+
+5 groups in three layouts with default/stress GC (30 comparisons). The runtime and lowering gained:
+
+- `Regexp.last_match` and `last_match(n)` (`lower/regexp_last_match.rb`). The last match is one global here, not CRuby's
+  per-frame `$~`, so a block that runs other matches before reading it would see theirs. The fixtures run none.
+- `respond_to?` of a builtin method name on an instance of a plain program class (`lower/respond_to_plain_object.rb`). That
+  means no builtin class, Struct, Data or `extend` in its chain. Before, any name some mruby builtin class has (IO's
+  `read`, Method's `owner`) was refused. Now such an object answers false for every name outside
+  `mrbbc_object_names.inc`. That table is the union of CRuby's and the pinned mruby's Object, Kernel and BasicObject
+  methods, generated by `scripts/mrbbc-object-names.rb`. A name inside it (`freeze`, `inspect`) is still refused, so the acl
+  group does not pass those names.
+- `respond_to?` of an object's own singleton methods (`define_singleton_method`, `def obj.x`).
+
+Not covered: `post_action_result.rb` (it includes `has_errors.rb`, which needs ActiveModel), and non-ASCII log messages
+(`String#length` counts bytes natively).

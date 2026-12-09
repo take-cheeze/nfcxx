@@ -92,7 +92,22 @@ module NfcxxMrbbc
     # (add further helpers here, one entry each)
   ].freeze
 
+  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of the mruby interpreter
+  # when the script it is given is this checkout's own file and the build is fresh (NFCXX_MRB_BACKEND, below). Built on
+  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all; each is on
+  # tests/bc2cpp/worlds-mrbbc.list (its build matches CRuby) and tests/mrb-mrbbc checks it through mrb.rb. pathb-qbe-emit.rb
+  # and pathb-ir-opt.rb are HELPER_LIST's. Not pathb-ssa.rb: its `if $0 == __FILE__` main does not run in a native build.
+  MRB_SCRIPT_LIST = %w[pathb-cil-emit pathb-borrowck pathb-wasm-emit pathb-wgsl-emit pathb-spirv-emit pathb-spirv-kernel-emit
+                       pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
+                       driver-options response-file].map do |name|
+    Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
+               status: false, script: "#{name}.rb")
+  end.freeze
+
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze
+
+  # every native build: the driver's helpers and mrb.rb's scripts (what setup-mrbbc-scripts.rb --script=NAME accepts)
+  BUILDS = (HELPER_LIST + MRB_SCRIPT_LIST).to_h { |h| [h.name, h] }.freeze
 
   # the helper that replaces the Ruby subprocess SCRIPT (a file name under scripts/), or nil
   def for_script(script) = HELPER_LIST.find { |h| h.script == script }
@@ -119,7 +134,7 @@ module NfcxxMrbbc
 
   # the sources of NAME (repository-relative): what it is compiled from and its Ruby loader
   def sources(name)
-    h = HELPERS.fetch(name)
+    h = BUILDS.fetch(name)
     h.stale + h.build
   end
 
@@ -191,7 +206,7 @@ module NfcxxMrbbc
 
   # the executable to run for NAME, or nil for the in-process Ruby; Unavailable when NFCXX_<NAME>_BACKEND=mrbbc and it is not fresh
   def exe(name, env = ENV)
-    var = HELPERS.fetch(name).var
+    var = BUILDS.fetch(name).var
     mode = env[var].to_s
     mode = "auto" if mode.empty?
     case mode
@@ -203,6 +218,28 @@ module NfcxxMrbbc
     else
       raise Unavailable, "#{var} must be auto, ruby or mrbbc"
     end
+  end
+
+  # scripts/mrb.rb's choice for SCRIPT (the path it was given): the native build to run in place of the interpreter, or nil to
+  # interpret. NFCXX_MRB_BACKEND: auto (the default; the build when SCRIPT is this checkout's own copy of a script that has
+  # one, and that build is fresh for the script's own NFCXX_<NAME>_BACKEND, where ruby means the interpreter here), mruby
+  # (always interpret) or mrbbc (the build, and Unavailable when there is none or it is not fresh).
+  def mrb_exe(script, env = ENV)
+    mode = env["NFCXX_MRB_BACKEND"].to_s
+    mode = "auto" if mode.empty?
+    raise Unavailable, "mrb: NFCXX_MRB_BACKEND must be auto, mruby or mrbbc" unless %w[auto mruby mrbbc].include?(mode)
+    return nil if mode == "mruby"
+
+    base = File.basename(script.to_s)
+    helper = BUILDS.each_value.find { |h| h.script == base }
+    own = File.join(ROOT, "scripts", base)
+    listed = helper && File.file?(script.to_s) && File.identical?(script.to_s, own)
+    if mode == "mrbbc"
+      raise Unavailable, "mrb: #{script} has no native build (scripts/nfcxx-mrbbc.rb)" unless listed
+      return exe_path(helper.name) if fresh?(helper.name)
+      raise Unavailable, "mrb: #{helper.name}: native build missing or stale; run scripts/setup-mrbbc-scripts.rb --script=#{helper.name}"
+    end
+    listed ? exe(helper.name, env) : nil
   end
 
   # run the executable: [stdout, stderr, status] (binary strings); nil when it could not be started, so the caller falls back

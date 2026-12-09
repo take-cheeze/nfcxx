@@ -1362,12 +1362,12 @@ check test "$rc" -eq 2
 check grep -q 'arg  stuck point (integer as VALUE): arg is an integer parameter' "$work/api_st_foreach_mrb/REFUSALS.txt"
 # 2g. rb_enc_str_coderange and rb_enc_name (rinku's encoding calls): the converted gem's coderange agrees with the UTF-8,
 # ASCII-8BIT and US-ASCII rules, checked by running the converted code against the fork's libmruby (nfcx_enc_test.c). The
-# run is SKIPped when the fork is not built (3rd/mruby/build/host/lib/libmruby.a).
+# run is SKIPped when the fork is not built (MRUBY_BUILD/build/host/lib/libmruby.a; default the fork tests/bc2cpp/fetch.sh checks out).
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_enc_coderange tools/cext2mrbgem/fixtures/api_enc_coderange/ext/api_enc_coderange "$work/api_enc_coderange" > "$work/api_enc_coderange.log" 2>&1 || rc=$?
 check test "$rc" -eq 0
 check test -f "$work/api_enc_coderange/include/nfcx_enc.h"
 check grep -qF 'return nfcx_enc_coderange(str) == (3 << 20)' "$work/api_enc_coderange/src/api_enc_coderange.c"
-enc_mr=${MRUBY_BUILD:-$root/3rd/mruby}
+enc_mr=${MRUBY_BUILD:-$root/build/bc2cpp/rpg-maker-clone/3rd/mruby}
 if [ -f "$enc_mr/build/host/lib/libmruby.a" ]; then
   eb=$work/enc_harness; rm -rf "$eb"; mkdir -p "$eb"
   einc="-I $work/api_enc_coderange/include -I $enc_mr/include -I $enc_mr/mrbgems/mruby-encoding/include -I $enc_mr/mrbgems/mruby-bigint/include"
@@ -2698,7 +2698,7 @@ leg=corpus
 naming=$root_work/naming
 rm -rf "$naming"; mkdir -p "$naming/src/foo-1.0/ext/foo/a" "$naming/src/foo-1.0/ext/foo/b" "$naming/src/bar-2.1.3/ext/bar"
 for d in foo-1.0/ext/foo/a foo-1.0/ext/foo/b bar-2.1.3/ext/bar; do cp tools/cext2mrbgem/fixtures/tiny/ext/tiny/* "$naming/src/$d/"; done
-NFCX_MRUBY_INCLUDE="$root/3rd/mruby/include" bash tools/cext2mrbgem/run_corpus.sh "$naming/src" "$naming/out" > "$naming/log.txt" 2>&1 || true
+NFCX_MRUBY_INCLUDE="$root/tests/mrbbc/runtime/mruby_compat" bash tools/cext2mrbgem/run_corpus.sh "$naming/src" "$naming/out" > "$naming/log.txt" 2>&1 || true
 check test -d "$naming/out/bar"
 check test -d "$naming/out/foo-a"
 check test -d "$naming/out/foo-b"

@@ -4,8 +4,8 @@
 # the driver's freshness check reads). Runs under bundle exec (bc2cpp needs the Gemfile's prism); scripts/setup-mrbbc-scripts.sh
 # checks the prerequisites first and is the usual way in.
 #
-# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=NAME | --all] [--check | --force] [OUTPUT_DIR]
-#   (default: --script=nfcxx-state-records). A helper whose stamp's digest matches the current inputs and settings is not
+# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=NAME... | --all | --mrb-scripts] [--check | --force] [OUTPUT_DIR]
+#   (default: --script=nfcxx-state-records; --script repeats; --mrb-scripts builds scripts/mrb.rb's MRB_SCRIPT_LIST). A helper whose stamp's digest matches the current inputs and settings is not
 #   rebuilt: its time is refreshed. --check builds nothing and fails when a helper would be built (no bundler needed).
 #   --force rebuilds regardless. --cache-key prints a digest of every file the helpers can be built from (CI cache keys).
 require 'optparse'
@@ -18,11 +18,13 @@ CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc
                      Gemfile.lock].freeze
 
 targets = ['nfcxx-state-records']
+explicit = nil
 mode = :build
 parser = OptionParser.new do |opts|
-  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME | --all] [--check | --force | --cache-key] [OUTPUT_DIR]'
-  opts.on('--script=NAME', NfcxxMrbbc::HELPERS.keys) { |name| targets = [name] }
+  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME... | --all | --mrb-scripts] [--check | --force | --cache-key] [OUTPUT_DIR]'
+  opts.on('--script=NAME', NfcxxMrbbc::BUILDS.keys) { |name| (explicit ||= []) << name; targets = explicit }
   opts.on('--all', 'every helper') { targets = NfcxxMrbbc::HELPERS.keys }
+  opts.on('--mrb-scripts', 'every script of scripts/mrb.rb') { targets = NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name) }
   opts.on('--check', 'build nothing; fail when a helper is missing or stale') { mode = :check }
   opts.on('--force', 'rebuild even when the stamp says the inputs are unchanged') { mode = :force }
   opts.on('--cache-key', 'print a digest of every file the helpers are built from') { mode = :cache_key }
@@ -37,7 +39,7 @@ root = NfcxxMrbbc::ROOT
 output = File.expand_path(ARGV.fetch(0, File.join(root, 'build/mrbbc-scripts')))
 
 if mode == :cache_key
-  files = NfcxxMrbbc::HELPER_LIST.flat_map { |h| h.build + h.stale } +
+  files = NfcxxMrbbc::BUILDS.values.flat_map { |h| h.build + h.stale } +
           CACHE_KEY_FILES.flat_map { |pattern| Dir.glob(pattern, base: root).sort }
   puts NfcxxMrbbc.inputs_digest([], files.uniq)
   exit
@@ -50,7 +52,7 @@ end
 
 stale = []
 targets.each do |target|
-  helper = NfcxxMrbbc::HELPERS.fetch(target)
+  helper = NfcxxMrbbc::BUILDS.fetch(target)
   exe = File.join(output, target)
   if mode != :force && NfcxxMrbbc.up_to_date!(exe, settings.call(helper))
     puts exe
