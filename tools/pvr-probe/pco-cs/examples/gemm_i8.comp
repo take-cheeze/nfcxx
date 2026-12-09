@@ -1,0 +1,38 @@
+#version 450
+// int8 GEMM body for splicing into cl_gemm's closed-driver f32 kernel (docs/notes/pvr-probe.md D10).
+// The same computation as cl_gemm's f32 variant with TM = TN = 4: C[m0+i][n0+j] = sum_k A[m0+i][k] * Bt[n0+j][k],
+// A and Bt read 16 bytes (a uvec4) at a time, bytes sign-extended to float, float accumulators.
+// n0 and m0 are push constants only so that pco reads them from registers that a splice renames to the
+// donor kernel's (r59 = 4 * get_global_id(0), r60 = 4 * get_global_id(1)); nothing dispatches this shader.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer BA { uvec4 A[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BB { uvec4 Bt[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BC { int C[]; };
+layout(push_constant) uniform PC { uint K16; uint N; uint n0; uint m0; } pc;
+
+vec4 bytes(uint w) { return vec4(bitfieldExtract(int(w), 0, 8), bitfieldExtract(int(w), 8, 8), bitfieldExtract(int(w), 16, 8), bitfieldExtract(int(w), 24, 8)); }
+
+void main()
+{
+	uint n0 = pc.n0, m0 = pc.m0, K16 = pc.K16;
+	float acc[4][4];
+	for (int i = 0; i < 4; ++i)
+		for (int j = 0; j < 4; ++j)
+			acc[i][j] = 0.0;
+	for (uint kk = 0u; kk < K16; ++kk) {
+		uvec4 a[4], b[4];
+		for (int i = 0; i < 4; ++i) a[i] = A[(m0 + uint(i)) * K16 + kk];
+		for (int j = 0; j < 4; ++j) b[j] = Bt[(n0 + uint(j)) * K16 + kk];
+		for (int c = 0; c < 4; ++c) {
+			vec4 x[4], y[4];
+			for (int i = 0; i < 4; ++i) x[i] = bytes(a[i][c]);
+			for (int j = 0; j < 4; ++j) y[j] = bytes(b[j][c]);
+			for (int i = 0; i < 4; ++i)
+				for (int j = 0; j < 4; ++j)
+					acc[i][j] += dot(x[i], y[j]);
+		}
+	}
+	for (int i = 0; i < 4; ++i)
+		for (int j = 0; j < 4; ++j)
+			C[(m0 + uint(i)) * pc.N + n0 + uint(j)] = int(roundEven(acc[i][j]));
+}
