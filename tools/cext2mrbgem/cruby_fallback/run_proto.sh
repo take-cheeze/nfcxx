@@ -3,12 +3,13 @@
 #   test/cf_test.c  - the CRuby side alone (no mruby): boots the embedded VM, loads the original extension, calls it with
 #                     Marshal bytes at the boundary
 #   test/fb_e2e.c   - mruby calls the CRuby extension through the glue (Marshal.dump / Marshal.load), in one process
-# usage: run_proto.sh [MRUBY_TREE]   (default: REPO/3rd/mruby). The fork's host build with mruby-marshal (mruby_config.rb) goes
+# usage: run_proto.sh [MRUBY_TREE]   (default: MRUBY, else REPO/build/bc2cpp/rpg-maker-clone/3rd/mruby, the fork tests/bc2cpp/fetch.sh checks out). The fork's host build with mruby-marshal (mruby_config.rb) goes
 # to WORK/mruby-build; the CRuby headers and libruby come from the ruby on PATH, which must be a libruby.so build.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
-MT=${1:-$REPO/3rd/mruby}
+MT=${1:-${MRUBY:-$REPO/build/bc2cpp/rpg-maker-clone/3rd/mruby}}
+[ -d "$MT/include" ] || { echo "run_proto: no mruby tree at $MT (pass one, set MRUBY, or run tests/bc2cpp/fetch.sh)" >&2; exit 2; }
 WORK=${NFCX_CRUBY_PROTO_WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
 RAKE=${RAKE:-rake}
@@ -17,7 +18,7 @@ RUBY_ARCH_INC=$(ruby -e 'print RbConfig::CONFIG["arch"]')
 RUBY_LIBDIR=$(ruby -e 'print RbConfig::CONFIG["libdir"]')
 CFLAGS="-std=c99 -Wall -Wno-unused-parameter -Werror"
 
-# the fork's host build with mruby-marshal, in its own build directory (the submodule's build is left alone)
+# the fork's host build with mruby-marshal, in its own build directory (the tree's own build is left alone)
 if [ ! -f "$WORK/mruby-build/host/lib/libmruby.a" ]; then
   (cd "$MT" && MRUBY_CONFIG="$HERE/mruby_config.rb" MRUBY_BUILD_DIR="$WORK/mruby-build" "$RAKE" -j8 >"$WORK/mruby-build.log" 2>&1) \
     || { tail -20 "$WORK/mruby-build.log"; exit 1; }
