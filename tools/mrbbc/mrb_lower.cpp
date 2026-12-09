@@ -1462,9 +1462,9 @@ std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
 }
 
 // A static table of names (the mrbgem layers' tables, mrbbc_gem_tables): a constant array of the addresses of their
-// strings, as def_table's. Its operand; a null pointer for no names.
+// strings, as def_table's. Its operand; empty for no names.
 std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vector<std::string> &names) {
-  if (names.empty()) return "(null (ptr (ptr char)))";
+  if (names.empty()) return "";
   const std::string item = prefix + std::to_string(sh.serial++);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
   std::ostringstream t;
@@ -6463,9 +6463,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           names.push_back(l.first);
           tokens.push_back(l.second);
         }
-        c.line("(eval (call void &\"mrbbc_gem_tables\" " + gem_name_table(sh, "mrbbc_gemh", hidden) + " (const long " +
-               std::to_string(hidden.size()) + ") " + gem_name_table(sh, "mrbbc_gemn", names) + " " +
-               gem_name_table(sh, "mrbbc_gemt", tokens) + " (const long " + std::to_string(layers.size()) + ")))");
+        // an empty table's operand is the other table's address: the runtime reads none of a table of 0 names, and
+        // not every backend takes a null pointer operand (pathb-c-emit.rb)
+        std::string h = gem_name_table(sh, "mrbbc_gemh", hidden), n = gem_name_table(sh, "mrbbc_gemn", names),
+                    t = gem_name_table(sh, "mrbbc_gemt", tokens);
+        if (hidden.empty()) h = n;
+        if (layers.empty()) n = t = h;
+        c.line("(eval (call void &\"mrbbc_gem_tables\" " + h + " (const long " + std::to_string(hidden.size()) + ") " + n +
+               " " + t + " (const long " + std::to_string(layers.size()) + ")))");
       }
     }
   }
