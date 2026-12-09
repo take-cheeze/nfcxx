@@ -30,7 +30,7 @@ class Tile:
 
 
 class _ConvSchedule:
-    def __init__(self, input_shape, layers, *, tile_shape, tile_bytes, requests, storage_bytes=2, io_slots=1):
+    def __init__(self, input_shape, layers, *, tile_shape, tile_bytes, requests, storage_bytes=2, io_slots=1, constant_dtypes=(np.float16,)):
         self.input_shape = tuple(map(index, input_shape))
         self.layers = tuple(layers)
         if len(self.input_shape) != 3 or min(self.input_shape) < 1 or not self.layers:
@@ -46,9 +46,9 @@ class _ConvSchedule:
             if weights.ndim != 4 or min(weights.shape) < 1 or weights.shape[1] != channels:
                 raise ValueError("expected nonempty OIHW weights matching the input channels")
             count, _, kh, kw = weights.shape
-            if (weights.dtype != np.float16 or layer.bias.dtype != np.float16
+            if (weights.dtype not in constant_dtypes or layer.bias.dtype not in constant_dtypes
                     or layer.bias.shape != (count,)):
-                raise ValueError("expected FP16 weights and one FP16 bias per output channel")
+                raise ValueError("expected supported floating-point weights and one bias per output channel")
             sh, sw = layer.stride
             top, left, bottom, right = layer.padding
             if min(sh, sw) < 1 or not (0 <= top < kh and 0 <= bottom < kh

@@ -39,3 +39,37 @@ class EstimateTest(unittest.TestCase):
             stages = group["stage_seconds_per_tile"].values()
             self.assertAlmostEqual(group["ideal_pipeline_seconds"],
                                    sum(stages) + (group["tiles"] - 1) * max(stages))
+
+    def test_onnxsim_model_info_estimates(self):
+        try:
+            import onnx
+            from onnxsim.model_info import annotate_metadata
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+        from conv_estimate import estimate_onnx_schedules
+        from conv_onnx import conv_chain, tile_model
+        from conv_schedule import Tile
+
+        weights = np.full((2, 2, 3, 3), 0.1, dtype=np.float32)
+        bias = np.zeros(2, dtype=np.float32)
+        layers = [Conv(weights, bias, relu=True), Conv(weights, bias)]
+        tile = Tile((0, 0, 4, 8), (0, 0, 8, 12), ((0, 0, 0, 0),) * 2)
+        model = annotate_metadata(tile_model(layers, 2, 2, tile))
+        input_shape, restored = conv_chain(model)
+        self.assertEqual(input_shape, (2, 8, 12))
+        np.testing.assert_array_equal(restored[0].weights, weights)
+        self.assertTrue(restored[0].relu)
+        rates = Rates(1e9, 1e9, 1e9)
+        reports = estimate_onnx_schedules(model, [None, (4, 2)], rates=rates)
+        full, = (r for r in reports if r["tiles"] == 1)
+        self.assertEqual(full["cost_source"], "onnxsim")
+        self.assertEqual(full["totals"]["onnxsim_macs"], (6 * 10 + 4 * 8) * 2 * 2 * 9)
+        self.assertEqual(full["totals"]["intermediate_roundtrip_bytes"], 2 * (2 * 6 * 10))
+        self.assertEqual(full["onnxsim_peak_bytes"], full["source_model_onnxsim"]["memory_footprint"])
+        self.assertAlmostEqual(full["groups"][0]["stage_seconds_per_tile"]["compute"],
+                               full["totals"]["onnxsim_flops"] / rates.ops_per_second)
+
+        model.graph.node[0].attribute.append(onnx.helper.make_attribute("group", 2))
+        with self.assertRaisesRegex(ValueError, "ungrouped"):
+            estimate_onnx_schedules(model)

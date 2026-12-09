@@ -119,11 +119,22 @@ class XdnaConvSchedule(_ConvSchedule):
         self.layout = host_layout if layout == "auto" else layout
         # Only the input and output FIFOs have multiple slots. Parameters and scratch are resident.
         super().__init__(input_shape, layers, tile_shape=tile_shape, tile_bytes=tile_bytes,
-                         requests=requests, storage_bytes=4, io_slots=requests)
+                         requests=requests, storage_bytes=4, io_slots=requests,
+                         constant_dtypes=(np.float16, np.float32))
         self.params = np.concatenate([
             value.ravel() for layer in self.layers for value in (layer.weights, layer.bias)
         ]).astype(np.float32)
         self.design = _make_design()
+
+    @classmethod
+    def from_onnx(cls, model, **options):
+        """Schedule an ONNX chain and retain any attached onnxsim model metrics."""
+        from conv_onnx import conv_chain, onnxsim_metrics
+
+        shape, layers = conv_chain(model)
+        schedule = cls(shape, layers, **options)
+        schedule.source_model_onnxsim = onnxsim_metrics(model)
+        return schedule
 
     def run(self, x):
         import aie.iron as iron

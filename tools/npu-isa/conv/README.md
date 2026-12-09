@@ -280,3 +280,30 @@ cost at the selected element width. They do not measure physical on-device traff
 
 See the [device handoff](../../../docs/notes/npu-device-handoff.md) for a serial versus buffered
 benchmark and the [layout survey](../../../docs/notes/npu-layout-survey.md) for layout experiments.
+
+### Scheduling a model with onnxsim annotations
+
+For a simplified batch-one NCHW ONNX model containing a linear chain of standard convolutions,
+constant FP16 or FP32 weights, optional bias, and optional ReLU, load the model and use it directly.
+
+```python
+import onnx
+from conv_estimate import estimate_onnx_schedules
+from conv_xdna import XdnaConvSchedule
+
+model = onnx.load("simplified-annotated.onnx")
+reports = estimate_onnx_schedules(model, candidates=[(8, 8), (8, 16)], element_bytes=4)
+schedule = XdnaConvSchedule.from_onnx(model, tile_shape=reports[0]["tile_shape"], host_layout="chw")
+```
+
+The estimator uses an onnxsim build that exposes `onnxsim.model_info.annotate_metadata`. It
+annotates the actual generated FP32 tile graphs so halo recomputation is reflected in their MAC
+and memory counts. With modeled rates, timing uses the annotated FLOPs. Existing model-level
+`onnxsim.*` totals are retained as a whole-model reference. You can also choose
+`cost_source="onnxsim"` in `estimate_schedules` for a chain built from `Conv` objects.
+
+The onnxsim peak is graph-level liveness. XDNA still budgets physical FP32 FIFO slots and
+scratch independently, and the estimate's `tile_bytes` constraint remains its logical FP16
+budget. `XdnaConvSchedule.from_onnx` reads the graph and any attached annotations with ONNX
+alone. It preserves FP32 constants while using the scheduler's existing FP16 host I/O.
+Grouped or dilated convolutions, symbolic input shapes, and graph branches are outside this path.
