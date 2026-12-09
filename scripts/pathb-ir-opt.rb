@@ -3609,10 +3609,28 @@ def runtime_unroll_function(fn)
   escaped = unroll_escaped_slots(fn.drop(2))
   counter = { n: max_id(fn) }
   count = 0
+  # the loops a #pragma unroll asks to unroll whole (the for-block after the marker, us_fix_markers): the scalar
+  # replacement unrolls those of at most UNROLL_MAX trips, and the emitter the others (Fn::unroll_loop), whose copies make
+  # the indices of per-thread arrays constants: runtime-unrolled, mul_mat_vec_q's tmp[j][i] for 5 columns went to the
+  # frame (15.3 -> 25.1 us)
+  marked = {}
+  find = lambda do |x|
+    return unless x.is_a?(Array)
+    x.each_with_index do |a, i|
+      b = x[i + 1]
+      if us_unroll_marker?(a) && b.is_a?(Array) && b[0] == "block"
+        l = b.find { |c| c.is_a?(Array) && c[0] == "loop" }
+        marked[l.object_id] = true if l
+      end
+      find.(a)
+    end
+  end
+  find.(fn)
   rewrite = lambda do |x|
     return x unless x.is_a?(Array)
+    skip = marked[x.object_id]
     y = x.map { |c| rewrite.(c) }   # nested loops first: only an innermost loop is unrolled
-    return y unless head(y) == "loop" && y.length == 3 && head(y[1]) == "body" && head(y[2]) == "step"
+    return y unless !skip && head(y) == "loop" && y.length == 3 && head(y[1]) == "body" && head(y[2]) == "step"
     r = ru_loop(y, counter, escaped)
     return y unless r
     count += 1
