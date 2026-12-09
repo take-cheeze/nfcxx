@@ -689,8 +689,75 @@ void Fn::addr_facts() {
     if (e.kind == Node::Sym && (e.sig == '$' || e.sig == '@' || e.sig == '&')) return 'N';
     return dynshared(e) ? 'N' : 'X';
   });
+  // the null roots: a kernel's pointer parameter that no set changes is its own (and so is a pointer field of a byval
+  // parameter, below); a let, set or slot store of an offset, element address or cast of a value with a root has that
+  // root, when every definition agrees
+  std::unordered_map<std::string, std::string> root_val;
+  if (inline_depth_ == 0 && kernel) {
+    std::unordered_set<std::string> set_regs;
+    for (const auto &[k, e] : defs)
+      if (!tracked.count(k)) set_regs.insert(k);   // a set of a register no let defines (a parameter)
+    for (const auto &[k, e] : defs)
+      if (tracked.count(k) && k[0] == '%') {
+        // a let's register that a set also changes
+        size_t n = 0;
+        for (const auto &d : defs) n += d.first == k;
+        if (n > 1) set_regs.insert(k);
+      }
+    for (const std::string &k : tracked) root_val.emplace(k, "");
+    for (size_t k = 0; k < params.size(); k++) {
+      const std::string r = "%" + std::to_string(k);
+      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k]) && !set_regs.count(r)) root_val[r] = r;
+    }
+    // a let of a pointer field of a byval kernel parameter read in place (the fusion args' gate): the same value wherever
+    // it is read, so its register is a root as a parameter is
+    for (const auto &[k, e] : defs)
+      if (k[0] == '%' && tracked.count(k) && !set_regs.count(k) && head_of(*e) == "load" && e->items.size() == 3 &&
+          parse_type(&e->items[1]).kind == "ptr" && in_kernel_byval(e->items[2], 0))
+        root_val[k] = k;
+    std::function<std::string(const Node &)> root = [&](const Node &e) -> std::string {
+      if (e.kind == Node::Atom) {
+        auto v = root_val.find(e.text);
+        return v == root_val.end() ? "X" : v->second;
+      }
+      const std::string h = head_of(e);
+      if (h == "bitcast" && e.items.size() == 3) return root(e.items[2]);
+      if ((h == "offset" || h == "index") && e.items.size() >= 3) return root(e.items[1]);
+      if (h == "load" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '$') {
+        auto v = root_val.find("$" + e.items[2].text);
+        return v == root_val.end() ? "X" : v->second;
+      }
+      return "X";
+    };
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const auto &[k, e] : defs) {
+        auto v = root_val.find(k);
+        if (v == root_val.end() || v->second == "X" || v->first == v->second) continue;
+        const std::string d = root(*e);
+        const std::string m = d.empty() ? v->second : (v->second.empty() || v->second == d) ? d : "X";
+        if (m != v->second) {
+          v->second = m;
+          changed = true;
+        }
+      }
+    }
+  }
   addr_spaces_ = std::move(space_val);
   addr_nonnull_ = std::move(nonnull_val);
+  null_root_ = std::move(root_val);
+}
+
+// The kernel pointer parameter (or pointer field of a byval parameter) that the pointer atom is an offset, element address
+// or cast of, whatever the path to it (addr_facts), or "". C++ pointer arithmetic stays inside its object, so such a
+// pointer is null only where the root is (as addr_nonnull reasons): its null check tests the root, which does not change
+// in a loop, so the test is not
+// repeated with each element address, nor does it keep the address live past its load (in mul_mat_vec_q's unrolled
+// loop, the eight registers ptxas needed for the checks of both copies' addresses).
+std::string Fn::null_root(const std::string &atom) {
+  if (!addr_spaces_) addr_facts();
+  auto v = null_root_.find(atom);
+  return v == null_root_.end() || v->second.empty() || v->second == "X" ? "" : v->second;
 }
 
 std::string Fn::shared_twin_of(const Node &v) {
@@ -1227,6 +1294,62 @@ void Fn::stmt(const Node &s) {
         }
       }
     }
+    // a constant times a value plus a constant (wmul, or cshl by a constant): the constant times the value, plus the
+    // product of the constants (get_int_b2's x16[2*i] with i = iqs + 1 in mul_mat_vec_q's second unrolled copy is the
+    // first copy's element plus 2). The product of the value is a new register; ptxas merges it with the same product
+    // elsewhere. As above, the int may not wrap.
+    if (g_index_fold && (head_of(at(s, 3)) == "wmul" || head_of(at(s, 3)) == "cshl")) {
+      const Node &rv = at(s, 3);
+      if (rv.items.size() == 4 && ty.kind == "int" && ty.is_signed && ty.size == 4 && !set_target(at(s, 1).text)) {
+        long long c = 0;
+        const Node *other = nullptr;
+        if (head_of(rv) == "cshl") {
+          if (const_operand(rv.items[3], c) && c >= 0 && c < 31) {
+            c = 1LL << c;
+            other = &rv.items[2];
+          }
+        } else if (const_operand(rv.items[3], c)) {
+          other = &rv.items[2];
+        } else if (const_operand(rv.items[2], c)) {
+          other = &rv.items[3];
+        }
+        if (other && other->kind == Node::Atom && regs.count(other->text) && !set_target(other->text)) {
+          auto a = add_regs.find(regs.at(other->text).ptx);
+          if (a != add_regs.end() && a->second.second != 0 && c > -(1LL << 20) && c < (1LL << 20) &&
+              a->second.second > -(1LL << 30) && a->second.second < (1LL << 30)) {
+            std::string t = fresh("r");
+            emit("mul.lo.s32 " + t + ", " + a->second.first + ", " + std::to_string(c) + ";");
+            add_regs[dest] = {t, a->second.second * c};
+          }
+        }
+      }
+    }
+    // a pointer that is another plus a constant (offset, the address of a field; a bitcast keeps it): an element address
+    // through it (lower_mem's index) adds the constant last, where it becomes the load's immediate offset as in nvcc's
+    // code (block_q4_0's qs at 2 and block_q8_1's at 4 in mul_mat_vec_q), instead of a 64-bit add before the index's.
+    // Pointer arithmetic is modulo 2^64, so the order of the sums does not change the address.
+    if (ty.kind == "ptr" && !set_target(at(s, 1).text) && !param_addr.count(dest) && !local_regs.count(dest)) {
+      const Node &rv = at(s, 3);
+      const Node *src = nullptr;
+      long long k = 0;
+      if (head_of(rv) == "offset" && rv.items.size() == 3 && rv.items[2].kind == Node::Atom) {
+        try {
+          k = static_cast<long long>(as_int(&rv.items[2]));
+          src = &rv.items[1];
+        } catch (const BadIR &) {
+          // not a byte count: no fact
+        }
+      }
+      else if (head_of(rv) == "bitcast" && rv.items.size() == 3) src = &rv.items[2];
+      if (src && src->kind == Node::Atom && regs.count(src->text) && !set_target(src->text)) {
+        std::string base = regs.at(src->text).ptx;
+        if (auto b = add_regs.find(base); b != add_regs.end()) {
+          k += b->second.second;
+          base = b->second.first;
+        }
+        if (!base.empty() && base[0] == '%' && k != 0 && k > -(1LL << 30) && k < (1LL << 30)) add_regs[dest] = {base, k};
+      }
+    }
     // a pointer to a struct: the struct's alignment (from the module's aggregate table) is the object's
     if (head_of(at(s, 2)) == "ptr" && at(s, 2).items.size() == 2) {
       const Node &pointee = at(s, 2).items[1];
@@ -1509,6 +1632,12 @@ void Fn::stmt(const Node &s) {
     if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
+    if (at(s, 1).kind == Node::Atom && g_addr_space)
+      if (const std::string r = null_root(at(s, 1).text); !r.empty() && r != at(s, 1).text && regs.count(r)) {
+        Node rn = at(s, 1);
+        rn.text = r;
+        p = operand(rn);
+      }
     if (p.text == "0") {
       emit("trap;");
     } else {
