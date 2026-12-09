@@ -296,16 +296,33 @@ static int ir_is_i128(a_type_ptr t)
   return s->kind == tk_integer && !is_bool_type(s) && f_size_of_type(s) == 16;
 }
 
-/* A 16-byte object of the IR that is not an aggregate (its value is the address of an object that is copied). */
+/* A GNU vector (docs/notes/pathb-vectors.md): an object of its size in the IR, whose value is its address, like a _Float128.
+   Every operation on one is a call of a helper that gcc compiles (ir_vec_helper); between Path B routines it is passed in
+   memory and returned through a hidden pointer. */
+static int ir_is_vec(a_type_ptr t)
+{
+  if (t == NULL) return 0;
+  return skip_typerefs(t)->kind == tk_vector;
+}
+
+/* An object of the IR that is not an aggregate (its value is the address of an object that is copied): a 16-byte number
+   or a vector. */
 static int ir_is_obj16(a_type_ptr t)
 {
-  return ir_is_x87(t) || ir_is_i128(t) || ir_is_f128(t);
+  return ir_is_x87(t) || ir_is_i128(t) || ir_is_f128(t) || ir_is_vec(t);
+}
+
+/* A value passed in memory and returned through (sret ...) between Path B routines, with an SSE class in the C convention:
+   _Float128 or a vector. */
+static int ir_is_sseobj(a_type_ptr t)
+{
+  return ir_is_f128(t) || ir_is_vec(t);
 }
 
 /* A value that is the address of its object: an aggregate, a long double, a _Float128 or a 128-bit integer. */
 static int ir_is_memval(a_type_ptr t)
 {
-  return ir_is_aggregate(t) || ir_is_x87(t) || ir_is_i128(t) || ir_is_f128(t);
+  return ir_is_aggregate(t) || ir_is_x87(t) || ir_is_i128(t) || ir_is_f128(t) || ir_is_vec(t);
 }
 
 /* A value that the C calling convention returns as a struct (in registers or through a hidden pointer): an
@@ -2703,6 +2720,7 @@ static an_expr_node_ptr ir_operand(an_expr_node_ptr e, int i)
 static ir_val ir_rval(an_expr_node_ptr e);
 static ir_val ir_lval(an_expr_node_ptr e);
 static ir_val ir_rval_op(an_expr_node_ptr e);
+static ir_val ir_vec_builtin_op(an_expr_node_ptr e);
 static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap);
 #if defined(__aarch64__) && defined(__linux__)
 static ir_val ir_vaarg_aggregate_a64(an_expr_node_ptr e, const char *ap);
@@ -2813,6 +2831,8 @@ static ir_val ir_rval(an_expr_node_ptr e)
     }
     case enk_operation:
       return ir_rval_op(e);
+    case enk_builtin_operation:
+      return ir_vec_builtin_op(e);
     case enk_result_of_overriding_function:
       return ir_roof(e);
 #if IR_EH_TABLES
@@ -3281,6 +3301,16 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       }
       return ir_subobject(p.s, (unsigned long long)fe->variant.field.ptr->offset, e->type, vol);
     }
+    case eok_vector_subscript: { /* an element of a vector: the vector's address plus the index times the element size */
+      ir_val base, idx;
+      if (a0 == NULL || a1 == NULL || !ir_is_vec(a0->type)) break;
+      ir_note(0, k, 1);
+      base = a0->is_lvalue ? ir_lval(a0) : ir_rval(a0);
+      idx = ir_rval(a1);
+      if (ir_is_i128(idx.t)) idx = ir_mk_value(ir_i128_count(idx), integer_type(ik_long));
+      ir_emit(ir_fmt("(bounds %s %llu)", idx.s, ir_size_of(a0->type) / ir_size_of(e->type)));
+      return ir_elem_addr(base.s, idx.s, e->type, vol || base.vol);
+    }
     case eok_subscript: {
       ir_val base, idx;
       if (a0 == NULL || a1 == NULL) break;
@@ -3356,6 +3386,300 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
   }
 }
 
+/* ---------------------------------------------------------------- GNU vectors (docs/notes/pathb-vectors.md)
+
+   QBE has no vector registers, so a vector is an object of its size in the IR (ir_is_vec) and every operation that is not a
+   copy is a call of a small helper written in GNU C++ and compiled by gcc: `a + b` on two vectors, a comparison, `!`, a fill,
+   a `__builtin_ia32_*` call. The front end writes the helpers it needs to the file NFCXX_IR_VEC_HELPERS names, one per
+   line (T: a typedef, H: a helper), and pathb-cc compiles them and links them into the object (scripts/pathb-cc.rb,
+   vec_helpers). A helper takes a vector by address (`const V *aK`, read as `*aK`) and a scalar by value, writes a vector
+   result through its first parameter `V *d`, and returns a scalar result. Its name is a hash of its text, so the same
+   helper in two units is one weak symbol. The target options of the routine that contains the operation (its `target`
+   attributes and `#pragma GCC target`) are the helper's, so the instruction is the one gcc would use there. */
+
+static FILE *ir_vh_out;
+static int ir_vh_failed;
+static char **ir_vh_seen;
+static int ir_vh_nseen, ir_vh_cap;
+
+/* 1 when s was not written yet (and records it). */
+static int ir_vh_first(const char *s)
+{
+  int i;
+  for (i = 0; i < ir_vh_nseen; i++) if (strcmp(ir_vh_seen[i], s) == 0) return 0;
+  if (ir_vh_nseen == ir_vh_cap) {
+    ir_vh_cap = ir_vh_cap ? ir_vh_cap * 2 : 64;
+    ir_vh_seen = (char **)realloc(ir_vh_seen, (size_t)ir_vh_cap * sizeof *ir_vh_seen);
+  }
+  ir_vh_seen[ir_vh_nseen] = (char *)malloc(strlen(s) + 1);
+  strcpy(ir_vh_seen[ir_vh_nseen++], s);
+  return 1;
+}
+
+static FILE *ir_vh_file(void)
+{
+  const char *p;
+  if (ir_vh_out != NULL || ir_vh_failed) return ir_vh_out;
+  p = getenv("NFCXX_IR_VEC_HELPERS");
+  if (p == NULL || *p == '\0' || (ir_vh_out = fopen(p, "w")) == NULL) ir_vh_failed = 1;
+  return ir_vh_out;
+}
+
+/* The C spelling of a scalar or vector type for a helper, or NULL. A vector gets a typedef (nfv_ELEM_SIZE). */
+static char *ir_vh_ctype(a_type_ptr t)
+{
+  a_type_ptr s;
+  if (t == NULL) return NULL;
+  s = skip_typerefs(t);
+  switch (s->kind) {
+    case tk_void:
+      return (char *)"void";
+    case tk_integer: {
+      unsigned long long sz = ir_size_of(s);
+      int sg = is_signed_integral_type(s);
+      if (is_bool_type(s)) return (char *)"bool";
+      if (s->variant.integer.int_kind == ik_char) return (char *)"char";
+      if (sz == 1) return (char *)(sg ? "signed char" : "unsigned char");
+      if (sz == 2) return (char *)(sg ? "short" : "unsigned short");
+      if (sz == 4) return (char *)(sg ? "int" : "unsigned int");
+      if (sz == 8) {
+        if (s->variant.integer.int_kind == ik_long_long) return (char *)"long long";
+        if (s->variant.integer.int_kind == ik_unsigned_long_long) return (char *)"unsigned long long";
+        return (char *)(sg ? "long" : "unsigned long");
+      }
+      return NULL;
+    }
+    case tk_float:
+      switch (s->variant.float_kind) {
+        case fk_float: case fk_std_float32: return (char *)"float";
+        case fk_double: case fk_std_float64: return (char *)"double";
+        case fk_float16: case fk_std_float16: return (char *)"_Float16";
+        default: return NULL;
+      }
+    case tk_pointer: {
+      a_type_ptr pt = s->variant.pointer.type;
+      char *in = ir_vh_ctype(pt);
+      if (in == NULL) return NULL;
+      return ir_fmt("%s%s *", (get_type_qualifiers(pt) & TQ_CONST) ? "const " : "", in);
+    }
+    case tk_vector: {
+      char *el = ir_vh_ctype(s->variant.vector.element_type), *nm, *p;
+      unsigned long long sz = ir_size_of(s);
+      FILE *f;
+      if (el == NULL || skip_typerefs(s->variant.vector.element_type)->kind == tk_pointer) return NULL;
+      nm = ir_fmt("nfv_%s_%llu", el, sz);
+      for (p = nm; *p; p++) if (*p == ' ') *p = '_';
+      f = ir_vh_file();
+      if (f != NULL && ir_vh_first(nm))
+        /* aligned(1): a Path B object is aligned to at most 16 (QBE), so a 32-byte vector must not be read with an aligned load */
+        fprintf(f, "T\ttypedef %s __attribute__((vector_size(%llu), aligned(1))) %s;\n", el, sz, nm);
+      return nm;
+    }
+    default:
+      return NULL;
+  }
+}
+
+/* The target options of the routine being lowered: the strings of its target attributes, comma-separated. */
+static char *ir_vh_target(void)
+{
+  a_routine_ptr r = ir_cur_scope != NULL ? ir_cur_scope->variant.routine.ptr : NULL;
+  an_attribute_ptr ap;
+  char *out = (char *)"";
+  if (r == NULL) return out;
+  for (ap = r->source_corresp.attributes; ap != NULL; ap = ap->next) {
+    an_attribute_arg_ptr aap;
+    if (ap->kind != (an_attribute_kind)ak_target) continue;
+    for (aap = ap->arguments; aap != NULL; aap = aap->next) {
+      if ((aap->kind == (an_attribute_arg_kind)aak_token || aap->kind == (an_attribute_arg_kind)aak_raw_token) &&
+          aap->variant.token[0] == '"' && strcmp(aap->variant.token, "\"default\"") != 0)
+        out = ir_fmt("%s%s%s", out, *out ? "," : "", aap->variant.token);
+    }
+  }
+  return out;
+}
+
+static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
+{
+  for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+  return h;
+}
+
+/* A call of a helper whose body is BODY (a C++ expression over a0..aN-1, with the vector operands written *aK), for the
+   operand values ops of the types tys (NULL: the operand's own type), with a result of type rt. Returns the result
+   (a fresh vector object, a scalar, or void), or a gap. cst[k], when not NULL, is the text of a constant operand that the
+   body has in place of aK (an immediate of a builtin). */
+static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, const char *const *cst, const char *why)
+{
+  FILE *f = ir_vh_file();
+  char *params = (char *)"", *args = (char *)"", *rct, *proto, *name, *tgt = ir_vh_target();
+  int k, vres = ir_is_vec(rt), vd = rt == NULL || ir_is_void(rt);
+  unsigned long long h;
+  ir_val d;
+  if (f == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: no NFCXX_IR_VEC_HELPERS file)", why), 0, (int)eok_call);
+  rct = vd ? (char *)"void" : ir_vh_ctype(rt);
+  if (rct == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: result type)", why), 0, (int)eok_call);
+  if (vres) params = ir_fmt("%s *d", rct);
+  for (k = 0; k < n; k++) {
+    char *ct;
+    if (cst != NULL && cst[k] != NULL) continue;
+    ct = ir_vh_ctype(ops[k].t);
+    if (ct == NULL || (ir_is_memval(ops[k].t) && !ir_is_vec(ops[k].t)))
+      return ir_gap(rt, ir_fmt("%s (vector helper: operand %d type)", why, k), 0, (int)eok_call);
+    if (ir_is_vec(ops[k].t)) params = ir_fmt("%s%sconst %s *a%d", params, *params ? ", " : "", ct, k);
+    else params = ir_fmt("%s%s%s a%d", params, *params ? ", " : "", ct, k);
+    args = ir_fmt("%s %s", args, ops[k].s);
+  }
+  h = ir_vh_hash(tgt, 1469598103934665603ULL);
+  h = ir_vh_hash(rct, h); h = ir_vh_hash(params, h); h = ir_vh_hash(body, h);
+  name = ir_fmt("__nfcxx_vh_%016llx", h);
+  proto = ir_fmt("%s %s(%s)", vres ? "void" : rct, name, params);
+  if (ir_vh_first(name))
+    fprintf(f, "H\t%s\t%s\t%s\t%s%s;\n", name, tgt, proto, vres ? "*d = " : vd ? "" : "return ", body);
+  if (vres) {
+    d = ir_temp(rt);
+    ir_emit(ir_fmt("(eval (call void &\"%s\" %s%s))", name, d.s, args));
+    return ir_mk_value(d.s, rt);
+  }
+  if (vd) {
+    ir_emit(ir_fmt("(eval (call void &\"%s\"%s))", name, args));
+    return ir_mk_void();
+  }
+  return ir_mk_value(ir_let(ir_valtext(rt), ir_fmt("(call %s &\"%s\"%s)", ir_valtext(rt), name, args)), rt);
+}
+
+/* The text of operand k in a helper's body: *aK for a vector, aK for a scalar. */
+static char *ir_vh_opnd(ir_val *ops, int k)
+{
+  return ir_fmt(ir_is_vec(ops[k].t) ? "(*a%d)" : "a%d", k);
+}
+
+/* The C++ operator of a vector operation, or NULL. */
+static const char *ir_vh_opname(an_expr_operator_kind k, int *unary)
+{
+  *unary = 0;
+  switch (k) {
+    case eok_negate: *unary = 1; return "-";
+    case eok_unary_plus: *unary = 1; return "+";
+    case eok_complement: *unary = 1; return "~";
+    case eok_vector_not: *unary = 1; return "!";
+    case eok_add: return "+";
+    case eok_subtract: return "-";
+    case eok_multiply: return "*";
+    case eok_divide: return "/";
+    case eok_remainder: return "%";
+    case eok_shiftl: return "<<";
+    case eok_shiftr: return ">>";
+    case eok_and: return "&";
+    case eok_or: return "|";
+    case eok_xor: return "^";
+    case eok_vector_eq: return "==";
+    case eok_vector_ne: return "!=";
+    case eok_vector_gt: return ">";
+    case eok_vector_lt: return "<";
+    case eok_vector_ge: return ">=";
+    case eok_vector_le: return "<=";
+    case eok_vector_land: return "&&";
+    case eok_vector_lor: return "||";
+    default: return NULL;
+  }
+}
+
+/* A unary or binary operator on vectors (rt: the result type) for the operand values a and b (b unused for unary). */
+static ir_val ir_vec_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_val b)
+{
+  ir_val ops[2];
+  int unary;
+  const char *op = ir_vh_opname(k, &unary);
+  ops[0] = a;
+  ops[1] = b;
+  if (op == NULL) return ir_gap(rt, ir_fmt("vector op %s", nfcxx_eok_name(k) != NULL ? nfcxx_eok_name(k) : "?"), 0, (int)k);
+  if (unary) return ir_vh_call(rt, ir_fmt("%s%s", op, ir_vh_opnd(ops, 0)), ops, 1, NULL, "vector op");
+  return ir_vh_call(rt, ir_fmt("%s %s %s", ir_vh_opnd(ops, 0), op, ir_vh_opnd(ops, 1)), ops, 2, NULL, "vector op");
+}
+
+/* Does the operation e work on vectors (its type or its first operand's is one)? Only the kinds lowered by ir_vec_op. */
+static int ir_vec_op_applies(an_expr_node_ptr e)
+{
+  an_expr_operator_kind k = e->variant.operation.kind;
+  an_expr_node_ptr a0 = ir_operand(e, 0);
+  int unary;
+  if (!(ir_is_vec(e->type) || (a0 != NULL && ir_is_vec(a0->type)))) return 0;
+  return ir_vh_opname(k, &unary) != NULL || k == eok_vector_fill || k == eok_vector_question || k == eok_vector_subscript;
+}
+
+static ir_val ir_vec_op(an_expr_node_ptr e)
+{
+  an_expr_operator_kind k = e->variant.operation.kind;
+  an_expr_node_ptr a0 = ir_operand(e, 0), a1 = ir_operand(e, 1), a2 = a1 != NULL ? a1->next : NULL;
+  ir_val ops[3];
+  int unary;
+  if (k == eok_vector_subscript) { /* an element: read through its address (ir_lval_op) */
+    ir_val a = ir_lval_op(e);
+    if (a.s == NULL) return a;
+    return ir_load(a);
+  }
+  if (k == eok_vector_fill) { /* every element is the scalar, converted to the element type */
+    char *el;
+    ops[0] = ir_rval(a0);
+    el = ir_vh_ctype(skip_typerefs(e->type)->variant.vector.element_type);
+    if (el == NULL) return ir_gap(e->type, "vector fill (element type)", 0, (int)k);
+    ir_note(0, k, 1);
+    return ir_vh_call(e->type, ir_fmt("%s{} + (%s)%s", ir_vh_ctype(e->type), el, ir_vh_opnd(ops, 0)), ops, 1, NULL, "vector fill");
+  }
+  if (k == eok_vector_question) {
+    if (a0 == NULL || a1 == NULL || a2 == NULL) return ir_gap(e->type, "vector ?:", 0, (int)k);
+    ops[0] = ir_rval(a0); ops[1] = ir_rval(a1); ops[2] = ir_rval(a2);
+    ir_note(0, k, 1);
+    return ir_vh_call(e->type, ir_fmt("%s ? %s : %s", ir_vh_opnd(ops, 0), ir_vh_opnd(ops, 1), ir_vh_opnd(ops, 2)), ops, 3, NULL, "vector ?:");
+  }
+  (void)ir_vh_opname(k, &unary);
+  ops[0] = ir_rval(a0);
+  if (!unary) ops[1] = ir_rval(a1);
+  else ops[1] = ops[0];
+  ir_note(0, k, 1);
+  return ir_vec_arith(k, e->type, ops[0], ops[1]);
+}
+
+/* __builtin_shuffle, __builtin_shufflevector and __builtin_convertvector: a helper with the same built-in. The index list of
+   __builtin_shufflevector is constants (written into the body), the type operand of __builtin_convertvector is the result
+   type. */
+static ir_val ir_vec_builtin_op(an_expr_node_ptr e)
+{
+  a_builtin_operation_kind bk = e->variant.builtin_operation.kind;
+  const char *nm = bk == bok_builtin_shuffle ? "shuffle" : bk == bok_builtin_shufflevector ? "shufflevector"
+                 : bk == bok_builtin_convertvector ? "convertvector" : NULL;
+  an_expr_node_ptr op;
+  ir_val ops[16];
+  const char *cst[16];
+  char *body;
+  int n = 0;
+  if (nm == NULL) return ir_gap(e->type, "node builtin_operation", 2, (int)e->kind);
+  body = ir_fmt("__builtin_%s(", nm);
+  for (op = e->variant.builtin_operation.operands; op != NULL; op = op->next) {
+    if (n == 16) return ir_gap(e->type, ir_fmt("__builtin_%s (operands)", nm), 2, (int)e->kind);
+    cst[n] = NULL;
+    if (op->kind == enk_type_operand) { /* __builtin_convertvector(V, T): T is the result type */
+      char *ct = ir_vh_ctype(e->type);
+      if (ct == NULL) return ir_gap(e->type, ir_fmt("__builtin_%s (type)", nm), 2, (int)e->kind);
+      ops[n] = ir_mk_void();
+      cst[n] = ct;
+    } else {
+      ops[n] = ir_rval(op);
+      if (ir_is_integer(ops[n].t) && strncmp(ops[n].s, "(const ", 7) == 0) {
+        const char *v = strrchr(ops[n].s, ' ');
+        cst[n] = ir_fmt("%.*s", (int)strlen(v + 1) - 1, v + 1);
+      } else if (bk == bok_builtin_shufflevector && n >= 2) {
+        return ir_gap(e->type, "__builtin_shufflevector (index not constant)", 2, (int)e->kind);
+      }
+    }
+    body = ir_fmt("%s%s%s", body, n ? ", " : "", cst[n] != NULL ? cst[n] : ir_vh_opnd(ops, n));
+    n++;
+  }
+  ir_note(2, enk_builtin_operation, 1);
+  return ir_vh_call(e->type, ir_fmt("%s)", body), ops, n, cst, ir_fmt("__builtin_%s", nm));
+}
+
 /* Value-valued operators. */
 static ir_val ir_rval_op(an_expr_node_ptr e)
 {
@@ -3365,6 +3689,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
   const char *mn;
   int ok = 1;
 
+  if (ir_vec_op_applies(e)) return ir_vec_op(e);
   switch (k) {
     case eok_dot_field:
     case eok_points_to_field:
@@ -3718,6 +4043,13 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
     cur = ir_load(lhs);
+    if (ir_is_vec(lhs.t)) { /* a vector: the operator's helper, then a copy into the left operand */
+      nv = ir_vec_arith(base, lhs.t, cur, rhs);
+      if (nv.s == NULL) return nv;
+      ir_copy(lhs.t, lhs.s, nv.s);
+      ir_note(0, k, 1);
+      return want_addr ? lhs : ir_mk_value(lhs.s, lhs.t);
+    }
     if ((base == eok_padd || base == eok_psubtract) && ir_is_i128(rhs.t)) rhs = ir_mk_value(ir_i128_count(rhs), integer_type(ik_long));
     if (base == eok_padd || base == eok_psubtract) {
       char *idx = rhs.s;
@@ -4422,6 +4754,41 @@ static long long ir_const_arg(an_expr_node_ptr n)
 
 /* Built-ins that no code here lowers and that have no C library function of the same name either: calling
    `__builtin_NAME` as a function would only fail at link time with a symbol nobody can explain. */
+/* A built-in that a vector helper calls (docs/notes/pathb-vectors.md): an x86 one (__builtin_ia32_*), or any whose result or
+   argument is a vector (__builtin_shuffle, ...). */
+static int ir_vh_builtin_applies(an_expr_node_ptr e, const char *name)
+{
+  an_expr_node_ptr arg;
+  if (strncmp(name, "ia32_", 5) == 0 && strcmp(name, "ia32_pause") != 0) return 1;
+  if (ir_is_vec(e->type)) return 1;
+  for (arg = ir_operand(e, 1); arg != NULL; arg = arg->next) if (ir_is_vec(arg->type)) return 1;
+  return 0;
+}
+
+/* The call of a built-in in a helper: its arguments are the helper's, but an integer constant (an immediate, which the
+   instruction encodes) is written into the body. */
+static ir_val ir_vh_builtin(an_expr_node_ptr e, const char *name)
+{
+  ir_val ops[16];
+  const char *cst[16];
+  char *body = ir_fmt("__builtin_%s(", name);
+  an_expr_node_ptr arg;
+  int n = 0;
+  for (arg = ir_operand(e, 1); arg != NULL; arg = arg->next, n++) {
+    if (n == 16) return ir_gap(e->type, ir_fmt("builtin %s (vector helper: arguments)", name), 0, (int)eok_call);
+    ops[n] = ir_rval(arg);
+    cst[n] = NULL;
+    if (ir_is_integer(ops[n].t) && !ir_is_i128(ops[n].t) && strncmp(ops[n].s, "(const ", 7) == 0) {
+      const char *v = strrchr(ops[n].s, ' ');
+      char *ct = ir_vh_ctype(ops[n].t);
+      if (v != NULL && ct != NULL) cst[n] = ir_fmt("(%s)%.*s", ct, (int)strlen(v + 1) - 1, v + 1);
+    }
+    body = ir_fmt("%s%s%s", body, n ? ", " : "", cst[n] != NULL ? cst[n] : ir_vh_opnd(ops, n));
+  }
+  ir_note(0, eok_call, 1);
+  return ir_vh_call(e->type, ir_fmt("%s)", body), ops, n, cst, ir_fmt("builtin %s", name));
+}
+
 static int ir_builtin_unlowerable(const char *n)
 {
   static const char *const names[] = {
@@ -4914,6 +5281,10 @@ static int ir_builtin_call(an_expr_node_ptr e, const char *name, ir_val *out)
     *out = ir_mk_value(ir_let("int", ir_fmt("(call int &\"__nfcxx_cpu_supports\" %s)", a.s)), e->type);
     return 1;
   }
+  if (ir_vh_builtin_applies(e, name)) {
+    *out = ir_vh_builtin(e, name);
+    return 1;
+  }
   if (ir_builtin_unlowerable(name)) {
     *out = ir_gap(e->type, ir_fmt("builtin %s (no lowering)", name), 0, (int)eok_call);
     return 1;
@@ -5066,6 +5437,7 @@ static char *ir_abi_ty(a_type_ptr t)
   if (ir_x87_mem(t)) return (char *)"(struct \"__nfcxx_ld\")";
   if (ir_is_i128(t)) return (char *)"(struct \"__nfcxx_i128\")";
   if (ir_is_f128(t)) return (char *)"(struct \"__nfcxx_f128\")";
+  if (ir_is_vec(t)) return ir_fmt("(struct \"__nfcxx_vec%llu\")", ir_size_of(t));
   return ir_capture_type(t, 1);
 }
 
@@ -5341,6 +5713,18 @@ static int ir_sig_has_f128(a_type_ptr ft)
   return 0;
 }
 
+/* Does a routine type take or return a vector? (an SSE register in the C convention: docs/notes/pathb-vectors.md) */
+static int ir_sig_has_vec(a_type_ptr ft)
+{
+  a_param_type_ptr p;
+  if (ft == NULL) return 0;
+  if (ir_is_vec(ft->variant.routine.return_type)) return 1;
+  if (ft->variant.routine.extra_info == NULL) return 0;
+  for (p = ft->variant.routine.extra_info->param_type_list; p != NULL; p = p->next)
+    if (ir_is_vec(p->type)) return 1;
+  return 0;
+}
+
 /* The C symbols (linkage names) that a wrapper in be/nfcxx_ldrt.c serves: __nfcxx_f128w_ + the name. */
 static int ir_f128_wrapped(const char *sym)
 {
@@ -5382,7 +5766,7 @@ static ir_val ir_call(an_expr_node_ptr e)
   a64_act[0] = '\0';
   int f128w = 0; /* a routine defined elsewhere with a _Float128 in its signature: called through its wrapper */
   if (xk == 2 && !ir_a64_on() && f->kind == enk_routine && ir_x87_rout_kind(f->variant.routine.ptr) == 0) xk = 0; /* EDG runtime: sret */
-  int agg_ret = (ir_is_cabi_agg(e->type) || ir_is_f128(e->type)) && xk == 0;
+  int agg_ret = (ir_is_cabi_agg(e->type) || ir_is_sseobj(e->type)) && xk == 0;
   int x87_ret = xk != 0;
   int x87_first = 0; /* variadic callee: the result pointer is the first argument */
   int vthunk = 0;    /* variadic callee defined elsewhere: a call thunk made for the shape of this call */
@@ -5420,6 +5804,9 @@ static ir_val ir_call(an_expr_node_ptr e)
       for (i = 0; i < sizeof tab / sizeof tab[0]; i++) if (strcmp(bsym, tab[i][0]) == 0) bsym = tab[i][1];
     }
     a64_cname = bsym != NULL ? bsym : ir_rout_sym(f->variant.routine.ptr);
+    if (bsym == NULL && f->variant.routine.ptr->function_def_number == NULL_function_def_number &&
+        ir_sig_has_vec(ir_callee_fn_type(f)))
+      return ir_gap(e->type, ir_fmt("call of %s (vector in the signature, defined elsewhere)", ir_rout_name(f->variant.routine.ptr)), 0, (int)eok_call);
     if (f->variant.routine.ptr->function_def_number == NULL_function_def_number &&
         ir_sig_has_f128(ir_callee_fn_type(f))) {
       /* a routine defined elsewhere that takes or returns a _Float128 (an SSE register in the C convention), a library
@@ -5663,6 +6050,20 @@ static ir_val ir_cast(an_expr_node_ptr e)
   if (ir_is_aggregate(dst)) {
     ir_note(0, eok_cast, 1);
     return ir_mk_value(a.s, dst);
+  }
+  if (ir_is_vec(dst) || ir_is_vec(a.t)) { /* a GNU vector cast reinterprets the bytes of an object of the same size */
+    ir_val tmp;
+    if (a.t == NULL || ir_size_of(dst) != ir_size_of(a.t) || ir_is_aggregate(a.t) || (ir_is_memval(a.t) && !ir_is_vec(a.t)) ||
+        (ir_is_memval(dst) && !ir_is_vec(dst)))
+      return ir_gap(dst, "cast (vector of another size or kind)", 0, (int)eok_cast);
+    ir_note(0, eok_cast, 1);
+    if (ir_is_vec(dst) && ir_is_vec(a.t)) return ir_mk_value(a.s, dst);
+    if (ir_is_vec(dst)) { /* a scalar of the vector's size: stored into a fresh vector */
+      tmp = ir_temp(dst);
+      ir_emit(ir_fmt("(store %s %s %s)", a.ty, tmp.s, a.s));
+      return ir_mk_value(tmp.s, dst);
+    }
+    return ir_mk_value(ir_let(ir_valtext(dst), ir_fmt("(load %s %s)", ir_valtext(dst), a.s)), dst);
   }
   if (ir_is_i128(dst) || ir_is_i128(a.t)) {
     ir_note(0, eok_cast, 1);
@@ -6353,6 +6754,22 @@ static void ir_abi_note(a_type_ptr t)
     }
     return;
   }
+  if (ir_is_vec(t)) { /* a vector between Path B routines: in memory, the result through a hidden pointer (sret) */
+    static unsigned char done[8];   /* by log2 of the size: 8 to 64 bytes and more */
+    /* QBE has no type alignment past 16, and a value of the memory class only goes through a pointer to the caller's copy:
+       16 is enough, because the helpers read a vector through an aligned(1) type (ir_vh_ctype). */
+    unsigned long long sz = ir_size_of(t), al = ir_align_of(t) > 16 ? 16 : ir_align_of(t);
+    int k = 0;
+    while (k < 7 && (1ULL << k) < sz) k++;
+    if (!done[k]) {
+      done[k] = 1;
+      ir_buf_begin(&ir_out_types);
+      fprintf(nf_out, "(abi-type \"__nfcxx_vec%llu\" %llu %llu (memory))\n", sz, sz, al);
+      if (ir_borrow) fprintf(nf_out, "(borrow-layout (struct \"__nfcxx_vec%llu\") %llu %llu (field \"bytes\" 0 (array %llu unsigned_char)))\n", sz, sz, al, sz);
+      ir_buf_end(&ir_out_types);
+    }
+    return;
+  }
   if (ir_is_f128(t)) { /* _Float128 between Path B routines: in memory, the result through a hidden pointer (sret) */
     static int done;
     if (!done) {
@@ -6629,6 +7046,28 @@ static void ir_init_constant(ir_val dst, a_constant_ptr c, a_type_ptr t)
     ir_note(4, dik_constant, 1);
     return;
   }
+  if (c->kind == ck_aggregate && s->kind == tk_vector) { /* a vector: a store per element, the rest zero */
+    a_type_ptr elem = s->variant.vector.element_type;
+    unsigned long long esz = ir_size_of(elem), n = esz ? ir_size_of(t) / esz : 0, i = 0;
+    a_constant_ptr ce;
+    for (ce = c->variant.aggregate.first_constant; ce != NULL && i < n; ce = ce->next, i++) {
+      ir_val v;
+      if (ce->kind == ck_designator || ce->kind == ck_init_repeat || ce->kind == ck_aggregate) {
+        ir_note(4, dik_constant, 0);
+        ir_emit("(unsupported init vector-constant)");
+        return;
+      }
+      v = ir_constant(ce, elem);
+      ir_store(elem, ir_subobject(dst.s, i * esz, elem, 0).s, v.s, 0);
+    }
+    if (i < n && !ir_zero_bytes(dst.s, i * esz, (n - i) * esz, esz)) {
+      ir_note(4, dik_constant, 0);
+      ir_emit("(unsupported init vector-constant)");
+      return;
+    }
+    ir_note(4, dik_constant, 1);
+    return;
+  }
   if (c->kind == ck_aggregate) {
     /* Any other aggregate kind with an initializer list: not lowered yet. */
     ir_note(4, dik_constant, 0);
@@ -6841,6 +7280,20 @@ static void ir_gi_items(unsigned long long off, a_constant_ptr c, a_type_ptr t)
       return;
     }
     fprintf(nf_out, "\n    (bytes %llu %llu %s)", off, sz, ir_string_data(c));
+    return;
+  }
+  if (c->kind == ck_aggregate && s->kind == tk_vector) { /* a vector: its elements in order, the rest zero */
+    a_type_ptr elem = s->variant.vector.element_type;
+    unsigned long long esz = ir_size_of(elem), n = esz ? ir_size_of(t) / esz : 0, i = 0;
+    a_constant_ptr ce;
+    for (ce = c->variant.aggregate.first_constant; ce != NULL && i < n; ce = ce->next, i++) {
+      if (ce->kind == ck_designator || ce->kind == ck_init_repeat || ce->kind == ck_aggregate) {
+        ir_gi_unsupported("vector constant");
+        return;
+      }
+      ir_gi_items(off + i * esz, ce, elem);
+    }
+    if (i < n) fprintf(nf_out, "\n    (zero %llu %llu)", off + i * esz, (n - i) * esz);
     return;
   }
   if (c->kind == ck_aggregate && s->kind == tk_array) {
@@ -8821,11 +9274,11 @@ static void ir_function(a_routine_ptr rout)
      byval: the register is the address of the callee's copy, and the variable is that copy. */
   ir_buf_open(&params);
   ir_buf_begin(&params);
-  if ((ir_is_cabi_agg(ret) || ir_is_f128(ret)) && !ir_x87_kind(ret)) {
+  if ((ir_is_cabi_agg(ret) || ir_is_sseobj(ret)) && !ir_x87_kind(ret)) {
     ir_sret = ir_newreg();
     ir_abi_note(ret);
     fprintf(nf_out, " (sret %s ", ir_sret);
-    if (ir_is_i128(ret) || ir_is_f128(ret)) fputs(ir_abi_ty(ret), nf_out);
+    if (ir_is_i128(ret) || ir_is_sseobj(ret)) fputs(ir_abi_ty(ret), nf_out);
     else nf_put_type(ret);
     fputc(')', nf_out);
   }
@@ -8842,7 +9295,7 @@ static void ir_function(a_routine_ptr rout)
     if (ir_is_memval(param->type)) {
       ir_abi_note(param->type);
       fputs(" (byval ", nf_out);
-      if (ir_x87_mem(param->type) || ir_is_i128(param->type) || ir_is_f128(param->type)) fputs(ir_abi_ty(param->type), nf_out);
+      if (ir_x87_mem(param->type) || ir_is_i128(param->type) || ir_is_sseobj(param->type)) fputs(ir_abi_ty(param->type), nf_out);
       else nf_put_type(param->type);
       /* the copy's size and alignment (ir_size_of, ir_align_of): a consumer copies the object without knowing the struct */
       fprintf(nf_out, " %llu %llu", ir_size_of(param->type), ir_align_of(param->type));
