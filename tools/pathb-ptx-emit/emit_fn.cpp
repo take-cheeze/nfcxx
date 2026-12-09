@@ -49,6 +49,45 @@ bool defines_label(const Node *x) {
   return false;
 }
 
+// Whether x names the slot $slot anywhere.
+bool names_slot(const Node &x, const std::string &slot) {
+  if (x.kind == Node::Sym) return x.sig == '$' && x.text == slot;
+  for (const Node &c : x.items)
+    if (names_slot(c, slot)) return true;
+  return false;
+}
+
+// Whether x may leave the straight path or be entered from elsewhere: a break, continue, goto, return, label or switch.
+bool has_jump(const Node &x) {
+  const std::string &h = head_of(x);
+  if (h == "break" || h == "continue" || h == "goto" || h == "return" || h == "label" || h == "switch") return true;
+  for (const Node &c : x.items)
+    if (has_jump(c)) return true;
+  return false;
+}
+
+// The statement x after a store of a pointer to $slot (a slot whose address is not taken): 1 when x stores a pointer to
+// the slot on every path through it before anything reads the slot (the earlier store is dead: no load sees its value),
+// 0 when x may read the slot or leave the straight path, -1 when it does neither (the next statement decides).
+// llama.cpp's mul_mat_vec_q sets vgate = nullptr and then vgate = fusion.gate: the null is never read.
+int slot_overwritten(const Node &x, const std::string &slot) {
+  const std::string &h = head_of(x);
+  if (h == "store" && x.items.size() == 4 && x.items[2].kind == Node::Sym && x.items[2].sig == '$' &&
+      x.items[2].text == slot)
+    return !names_slot(x.items[3], slot) && parse_type(&x.items[1]).kind == "ptr" ? 1 : 0;
+  if (h == "block") {
+    for (size_t i = 1; i < x.items.size(); i++)
+      if (const int r = slot_overwritten(x.items[i], slot); r >= 0) return r;
+    return -1;
+  }
+  if (names_slot(x, slot)) return 0;
+  if (h == "let" || h == "set" || h == "store" || h == "eval" || h == "nonnull" || h == "bounds" || h == "loc" ||
+      h == "likely" || h == "unlikely")
+    return -1;
+  if (h == "if" && !has_jump(x)) return -1;
+  return 0;
+}
+
 // The slots under x whose address is taken (named anywhere but as the address of a load or store: an offset, a cast,
 // a call's argument, a copy), and the slots a store under x writes. A slot whose address is not taken changes only by
 // its stores, so the constant a store puts in it is what a load reads until the next store or a join of paths.
@@ -595,6 +634,29 @@ void Fn::addr_facts() {
   }
   std::vector<std::pair<std::string, const Node *>> defs;  // (register or slot, the value it is given)
   std::unordered_set<std::string> tracked;                // the pointer registers and slots that defs describe
+  // the pointer stores to slots that a later store overwrites before any load (slot_overwritten): no value is read from
+  // them, so they are no definitions
+  std::unordered_set<const Node *> dead;
+  auto dead_in = [&](size_t n, const std::function<const Node &(size_t)> &item) {
+    for (size_t i = 0; i < n; i++) {
+      const Node &c = item(i);
+      if (head_of(c) != "store" || c.items.size() != 4 || c.items[2].kind != Node::Sym || c.items[2].sig != '$' ||
+          taken.count(c.items[2].text) || parse_type(&c.items[1]).kind != "ptr")
+        continue;
+      for (size_t j = i + 1; j < n; j++)
+        if (const int r = slot_overwritten(item(j), c.items[2].text); r >= 0) {
+          if (r == 1) dead.insert(&c);
+          break;
+        }
+    }
+  };
+  std::function<void(const Node &)> find_dead = [&](const Node &x) {
+    if (x.kind != Node::List) return;
+    dead_in(x.items.size(), [&](size_t i) -> const Node & { return x.items[i]; });
+    for (const Node &c : x.items) find_dead(c);
+  };
+  dead_in(body_.size(), [&](size_t i) -> const Node & { return *body_[i]; });
+  for (const Node *s : body_) find_dead(*s);
   std::function<void(const Node &)> scan = [&](const Node &x) {
     if (x.kind != Node::List) return;
     const std::string h = head_of(x);
@@ -610,7 +672,7 @@ void Fn::addr_facts() {
       const std::string k = "$" + x.items[2].text;
       if (parse_type(&x.items[1]).kind == "ptr") {
         tracked.insert(k);
-        defs.emplace_back(k, &x.items[3]);
+        if (!dead.count(&x)) defs.emplace_back(k, &x.items[3]);
       } else {
         space_val[k] = nonnull_val[k] = 'X';
       }
@@ -763,6 +825,149 @@ std::string Fn::null_root(const std::string &atom) {
   if (!addr_spaces_) addr_facts();
   auto v = null_root_.find(atom);
   return v == null_root_.end() || v->second.empty() || v->second == "X" ? "" : v->second;
+}
+
+// --check-hoist: before a loop, the null checks of its body that test a root (null_root) whose register holds its value
+// here and in every trip (a kernel's pointer parameter, or a let of the function's top level before any label), when the
+// check runs on every trip before the body can leave its straight code. The body is
+//   (let ...)* (if C (then) (else (break))) S...   or   S...
+// the lets computing the entry test C from slots and arithmetic, and S the straight code: lets, sets, stores, checks and
+// blocks of them, up to the first if, loop, call (but the unroll marker and the special registers), jump or anything else.
+// The lets of the test are compiled here too, and one trap tests (root == 0 || ...) && C: the loop's first trip would
+// reach each of the checks with the same root, so the trap is the one it would take, only earlier (before loads and
+// stores of the trip that a trap ends anyway); later trips see the same root. A trap inside the loop cost llama.cpp's
+// fused-gate mul_mat_vec_q 16 registers (96 against 80: five blocks an SM instead of six) wherever it was in the body.
+std::vector<const Node *> Fn::hoist_loop_checks(const Node &body) {
+  std::vector<const Node *> hits;
+  if (!top_lets_) {
+    top_lets_.emplace();
+    for (const Node *s : body_) {
+      if (head_of(*s) == "label") break;
+      if (head_of(*s) == "let" && s->items.size() == 4 && s->items[1].kind == Node::Atom) top_lets_->insert(s->items[1].text);
+    }
+  }
+  // a value the preheader may compute again: constants, registers, slot loads and arithmetic (no call, no memory load,
+  // no division, which may trap)
+  std::function<bool(const Node &)> plain = [&](const Node &v) -> bool {
+    if (v.kind != Node::List) return true;
+    const std::string &h = head_of(v);
+    if (h == "call" || h == "copy" || h == "div" || h == "rem" || h == "cdiv" || h == "crem" || h == "udiv" ||
+        h == "urem" || h == "sdiv" || h == "srem")
+      return false;
+    if (h == "load") return v.items.size() == 3 && v.items[2].kind == Node::Sym && v.items[2].sig == '$';
+    for (size_t i = 1; i < v.items.size(); i++)
+      if (!plain(v.items[i])) return false;
+    return true;
+  };
+  size_t i = 1;
+  std::vector<const Node *> prefix;
+  const Node *guard = nullptr;
+  bool enter_when = true;  // the loop is entered when C is enter_when
+  for (; i < body.items.size(); i++) {
+    const Node &x = body.items[i];
+    const std::string &h = head_of(x);
+    if (h == "let" && x.items.size() == 4 && x.items[1].kind == Node::Atom && plain(x.items[3]) && !set_target(x.items[1].text)) {
+      prefix.push_back(&x);
+      continue;
+    }
+    if (h == "if" && x.items.size() >= 3 && x.items[1].kind == Node::Atom) {
+      const Node *then_f = nullptr, *else_f = nullptr;
+      for (size_t k = 2; k < x.items.size(); k++) {
+        if (!then_f && head_of(x.items[k]) == "then") then_f = &x.items[k];
+        else if (!else_f && head_of(x.items[k]) == "else") else_f = &x.items[k];
+      }
+      auto is_break = [](const Node *f) { return f && f->items.size() == 2 && head_of(f->items[1]) == "break"; };
+      auto empty = [](const Node *f) { return !f || f->items.size() == 1; };
+      if (then_f && empty(then_f) && is_break(else_f)) guard = &x;
+      else if (then_f && is_break(then_f) && empty(else_f)) guard = &x, enter_when = false;
+    }
+    break;
+  }
+  if (guard) {
+    i++;
+  } else {
+    prefix.clear();
+    i = 1;
+  }
+  std::vector<std::string> roots;
+  auto special_call = [](const Node &v) {
+    if (head_of(v) != "call" || v.items.size() < 3 || v.items[2].kind != Node::Sym || v.items[2].sig != '&') return false;
+    // the device intrinsics that compute a value (dp4a, the half conversions, the special registers) and the unroll marker:
+    // not a barrier, a warp operation, an atomic, an assume (a check of its own), a sleep or a fence
+    const std::string &n = v.items[2].text;
+    if (n.rfind("__nfcxx_", 0) != 0) return false;
+    for (const char *bad : {"sync", "atomic", "assume", "sleep", "pdl", "fence", "shfl", "vote", "reduce", "match",
+                            "clock", "timer", "trap", "printf", "launch", "activemask", "lanemask"})
+      if (n.find(bad) != std::string::npos) return false;
+    return true;
+  };
+  // no call but the special ones
+  std::function<bool(const Node &)> callless = [&](const Node &v) -> bool {
+    if (v.kind != Node::List) return true;
+    if (head_of(v) == "call") return special_call(v);
+    for (const Node &c : v.items)
+      if (!callless(c)) return false;
+    return true;
+  };
+  // false at the end of the straight code
+  std::function<bool(const Node &)> walk = [&](const Node &x) -> bool {
+    const std::string &h = head_of(x);
+    if (h == "block") {
+      for (size_t k = 1; k < x.items.size(); k++)
+        if (!walk(x.items[k])) return false;
+      return true;
+    }
+    if (h == "nonnull") {
+      if (x.items.size() == 2 && x.items[1].kind == Node::Atom) {
+        const std::string r = null_root(x.items[1].text);
+        const bool fixed = r.size() > 1 && r[0] == '%' &&
+                           ((std::all_of(r.begin() + 1, r.end(), ::isdigit) && std::stoul(r.substr(1)) < params.size()) ||
+                            top_lets_->count(r));
+        if (fixed && regs.count(r)) {
+          hits.push_back(&x);
+          if (std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
+        }
+      }
+      return true;
+    }
+    if (h == "bounds" || h == "loc" || h == "likely" || h == "unlikely") return true;
+    if (h == "let" || h == "set" || h == "store" || h == "eval") return callless(x);
+    return false;
+  };
+  for (; i < body.items.size(); i++)
+    if (!walk(body.items[i])) break;
+  if (hits.empty()) return hits;
+  for (const Node *p : prefix) stmt(*p);
+  std::string c;
+  if (guard) {
+    Operand g = operand(guard->items[1]);
+    if (!(reg_class(g.ty) == "p" && !g.text.empty() && g.text[0] == '%')) return {};
+    c = g.text;
+    if (!enter_when) {
+      std::string n = fresh("p");
+      emit("not.pred " + n + ", " + c + ";");
+      c = n;
+    }
+  }
+  std::string q;
+  for (const std::string &r : roots) {
+    const RegInfo &ri = regs.at(r);
+    std::string t = fresh("p");
+    emit("setp.eq.u64 " + t + ", " + ri.ptx + ", 0;");
+    if (!q.empty()) {
+      std::string o = fresh("p");
+      emit("or.pred " + o + ", " + q + ", " + t + ";");
+      t = o;
+    }
+    q = t;
+  }
+  if (!c.empty()) {
+    std::string a = fresh("p");
+    emit("and.pred " + a + ", " + q + ", " + c + ";");
+    q = a;
+  }
+  emit("@" + q + " trap;");
+  return hits;
 }
 
 std::string Fn::shared_twin_of(const Node &v) {
@@ -1477,6 +1682,9 @@ void Fn::stmt(const Node &s) {
       if (!step_f && head_of(s.items[i]) == "step") step_f = &s.items[i];
     }
     if (!body_f || !step_f) throw BadIR("loop without body and step");
+    std::vector<const Node *> hoisted;
+    if (g_check_hoist && g_device_checks && g_addr_space && kernel && inline_depth_ == 0) hoisted = hoist_loop_checks(*body_f);
+    for (const Node *c : hoisted) hoisted_checks_.insert(c);
     std::string top = new_label();
     std::string lab_cont = new_label();
     std::string lab_end = new_label();
@@ -1495,6 +1703,7 @@ void Fn::stmt(const Node &s) {
     slot_consts = head;
     branch_id_ = outer;
     loops_.pop_back();
+    for (const Node *c : hoisted) hoisted_checks_.erase(hoisted_checks_.find(c));
     emit("bra " + top + ";");
     label(lab_end);
   } else if (h == "switch") {
@@ -1626,6 +1835,8 @@ void Fn::stmt(const Node &s) {
     if (!g_device_checks) return;
     // a pointer that is never null (Fn::addr_nonnull): the address of a slot or object, or computed from one
     if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
+    // tested before its loop (hoist_loop_checks)
+    if (hoisted_checks_.count(&s)) return;
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
     if (at(s, 1).kind == Node::Atom && g_addr_space)

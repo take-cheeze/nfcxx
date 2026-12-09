@@ -121,4 +121,40 @@ else
   echo "mutant proved index: FAIL (not caught: status $st)"; fail=1
 fi
 
+# 5. hoisted checks (pathb-ptx-emit --check-hoist, on by default): hoist.cpp's loop reads *(x + i * 32 + t) on every trip;
+# its null check tests the parameter x once, before the loop's head label, under the loop's entry test, and the loop has
+# no trap left (with --check-hoist=off the trap is inside). A null x with n == 0 does not trap, with n == 4 it does.
+# Mutant: a loop body that leaves before its read (a break first) keeps its check inside.
+in_loop_traps() { # the traps between the label a later bra goes back to and that bra
+  awk '/^\$L[0-9]+:/ { lab[substr($1, 1, length($1) - 1)] = NR } /trap;/ { tr[NR] = 1 }
+       /bra \$L[0-9]+;/ { l = $NF; sub(/;/, "", l); if (l in lab && lab[l] < NR) for (i = lab[l]; i < NR; i++) if (i in tr) n++ }
+       END { print n + 0 }' "$1"
+}
+gcc -O2 -Wall -I"$cuda/include" -L"$cuda/lib64" launch_hoist.c -o "$out/launch_hoist" -lcudart
+k=_Z10sum_columnPKfPfi
+lower_sm hoist.cpp "$out/hoist" && lower_sm hoist.cpp "$out/nohoist" --check-hoist=off || fail=1
+if [ "$(in_loop_traps "$out/hoist.ptx")" = 0 ] && [ "$(in_loop_traps "$out/nohoist.ptx")" = 1 ] \
+   && grep -q 'and.pred' "$out/hoist.ptx"; then
+  echo "hoisted checks: ok"
+else
+  echo "hoisted checks: FAIL"; fail=1
+fi
+if "$out/launch_hoist" "$out/hoist.cubin" $k ok 37; then echo "run hoist: ok"; else echo "run hoist: FAIL"; fail=1; fi
+if "$out/launch_hoist" "$out/hoist.cubin" $k null 0; then echo "run hoist, null x and no trip: ok"; else echo "run hoist, null x and no trip: FAIL"; fail=1; fi
+st=0; "$out/launch_hoist" "$out/hoist.cubin" $k null 4 >/dev/null 2>&1 || st=$?
+if [ $st = 3 ]; then echo "run hoist, null x traps: ok"; else echo "run hoist, null x traps: FAIL ($st)"; fail=1; fi
+sed 's/for (int i = 0; i < n; i++) s += \*(x + i \* 32 + t);/for (int i = 0; i < n; i++) { if (s > 1e30f) break; s += *(x + i * 32 + t); }/' hoist.cpp > "$out/mut_hoist.cpp"
+lower_sm "$out/mut_hoist.cpp" "$out/mut_hoist" || fail=1
+if [ "$(in_loop_traps "$out/mut_hoist.ptx")" = 1 ]; then echo "mutant hoist past a break: kept"; else echo "mutant hoist past a break: FAIL"; fail=1; fi
+# hoist2.cpp: the pointer local is null, then x, before any read: its root is x and the check is hoisted. Mutant: x only
+# under a condition (the null may be read): the check stays in the loop.
+lower_sm hoist2.cpp "$out/hoist2" || fail=1
+sed 's/^  p = x;/  if (n > 100) p = x;/' hoist2.cpp > "$out/mut_hoist2.cpp"
+lower_sm "$out/mut_hoist2.cpp" "$out/mut_hoist2" || fail=1
+if [ "$(in_loop_traps "$out/hoist2.ptx")" = 0 ] && [ "$(in_loop_traps "$out/mut_hoist2.ptx")" = 1 ]; then
+  echo "hoisted checks, overwritten null: ok"
+else
+  echo "hoisted checks, overwritten null: FAIL"; fail=1
+fi
+
 exit $fail
