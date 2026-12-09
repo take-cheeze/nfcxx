@@ -104,6 +104,8 @@ static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const 
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
 static void hash_invert(MV *dst, const MV *recv);
 static MV enum_elements(const MV *recv, const char *name);
+static void pattern_eqq(MV *dst, const MV *pat, const MV *x);
+static int range_span(const MV *rv, long len, long *start, long *count);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
 static void hash_init(const MV *hash, const MV *argv, long argc, long kw);
@@ -5076,8 +5078,9 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   h = hash_of(&roots[0]);
   k = hash_index(h, &roots[1]);
   if (k < 0) {
-    /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. */
-    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1])) {
+    /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. A
+     * compare_by_identity hash keeps the very key, as both Rubies do. */
+    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->ident) {
       roots[3] = new_str_enc(str_of(&roots[1])->enc, str_of(&roots[1])->p, str_of(&roots[1])->len);
       HDR(ptr_of(&roots[3]))->frozen = 1;
     } else roots[3] = roots[1];
@@ -6448,7 +6451,9 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
  * the vector of the arguments after the new object). A match copies the subject (new_match), so a MatchData keeps its
  * groups when the String changes. Positions are byte offsets, as the subject's bytes are (no character indices). */
 /* Compiles the pattern of src (len bytes, the Ruby syntax, the options flags) into rx, which keeps a copy of the source.
- * A pattern that does not compile raises RegexpError. */
+ * A pattern that does not compile raises RegexpError. RX_NOENC in flags (the n of /.../n, Regexp.new's "n" encoding
+ * argument) compiles it for bytes (ASCII-8BIT) instead of UTF-8; the other bits are Onigmo's options. */
+#define RX_NOENC 0x100
 #if MRBBC_NO_REGEXP
 static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   (void)rx, (void)src, (void)len, (void)flags;
@@ -6460,8 +6465,8 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   OnigRegex re = NULL;
   int status;
   char *copy;
-  status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)flags, ONIG_ENCODING_UTF8,
-                    ONIG_SYNTAX_RUBY, &einfo);
+  status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)(flags & ~(long)RX_NOENC),
+                    (flags & RX_NOENC) ? ONIG_ENCODING_ASCII : ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
   if (status != ONIG_NORMAL) {
     OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
     char msg[640];
@@ -6490,11 +6495,17 @@ static void regex_init(const MV *obj, long argc, long kw) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", given);
     mrbbc_raise("ArgumentError", msg);
   }
-  if (kw != 0 || given == 3) mrbbc_raise("NotImplementedError", "the encoding argument of Regexp.new is not lowered yet");
+  /* the encoding argument: "n" or "N" (what a /.../n literal passes, codegen.c), and nil, are taken; the others are not */
+  if (kw != 0) mrbbc_raise("NotImplementedError", "the keyword arguments of Regexp.new are not lowered yet");
+  if (given == 3) {
+    const MV *e = &obj[3];
+    if (tag_of(e) == MRBBC_STR && str_of(e)->len == 1 && (str_of(e)->p[0] == 'n' || str_of(e)->p[0] == 'N')) flags = RX_NOENC;
+    else if (tag_of(e) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "the encoding argument of Regexp.new is not lowered yet");
+  }
   if (tag_of(pat) == MRBBC_REGEXP) {
     src = rx_of(pat)->src;
     len = rx_of(pat)->srclen;
-    flags = rx_of(pat)->flags;
+    flags |= rx_of(pat)->flags;
   } else if (tag_of(pat) == MRBBC_STR) {
     src = str_of(pat)->p;
     len = str_of(pat)->len;
@@ -6503,7 +6514,7 @@ static void regex_init(const MV *obj, long argc, long kw) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(pat));
     mrbbc_raise("TypeError", msg);
   }
-  if (argc == 2) {
+  if (argc >= 2) {
     /* the options, as mruby-onig reads them: an Integer (IGNORECASE 1, EXTENDED 2, MULTILINE 4), true (IGNORECASE), or a
      * String with the letters i, x and m. A regex literal passes its letters as the String ("m" for /x/m). */
     const MV *f = &obj[2];
@@ -6794,6 +6805,7 @@ static void regex_inspect(Buf *b, const MV *v) {
   if (rx->flags & 4) buf_char(b, 'm');
   if (rx->flags & 1) buf_char(b, 'i');
   if (rx->flags & 2) buf_char(b, 'x');
+  if (rx->flags & RX_NOENC) buf_char(b, 'n');
 }
 
 static void match_inspect(Buf *b, const MV *v) {
@@ -10085,6 +10097,12 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
   }
   p = str_of(recv)->p;
   len = str_of(recv)->len;
+  if (which == MRBBC_S_BYTESLICE && n == 1 && tag_of(first) == MRBBC_RANGE) {
+    /* byteslice(range): the bytes of the range (range_span resolves it as [] does), nil when it starts outside */
+    long start = 0, count = 0;
+    *dst = range_span(first, len, &start, &count) ? new_str_enc(str_of(recv)->enc, p + start, count) : nil_value();
+    return;
+  }
   if (which == MRBBC_S_BYTESLICE) {
     long long i = str_to_index(first), l = n == 2 ? str_to_index(second) : 1;
     if (i < 0) i += len;
@@ -10102,10 +10120,27 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
     return;
   }
   {
-    /* index and rindex of the String pattern (a TypeError for any other): the first start at or after the offset, the
-     * last start at or before it (past the end clamps to the end, before the start finds nothing). */
+    /* index and rindex of the String pattern (a TypeError for any other; index also takes a Regexp): the first start at or
+     * after the offset, the last start at or before it (past the end clamps to the end, before the start finds nothing). */
     const char *q;
     long nlen, from;
+    if (which == MRBBC_S_INDEX && tag_of(first) == MRBBC_REGEXP) {
+      /* index(regexp[, offset]): the start of the first match at or after the offset, which sets $~ (nil when none) */
+      OnigRegion *region;
+      MV m = nil_value();
+      long at = -1;
+      int mark = gc_protect(&m);
+      from = n == 2 ? (long)str_to_index(second) : 0;
+      if (from < 0) from += len;
+      region = rx_region_new();
+      if (from >= 0 && from <= len) at = regex_search(rx_of(first), recv, from, region);
+      if (at >= 0) m = new_match(recv, region);
+      rx_region_free(region);
+      set_last_match(&m);
+      gc_unprotect(mark);
+      *dst = at < 0 ? nil_value() : int_value(at);
+      return;
+    }
     if (tag_of(first) != MRBBC_STR) {
       char message[160];
       snprintf(message, sizeof message, "%s cannot be converted to String", type_text(first));
@@ -11443,6 +11478,19 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
     else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
       ans = 1;
+    /* nil, true and false: their classes' own methods (NilClass's, TrueClass's and FalseClass's, CRuby's and mruby's), and
+     * no other builtin name but Object's (those are refused below, as for any object) */
+    else if ((tag_of(&roots[0]) == MRBBC_NIL || tag_of(&roots[0]) == MRBBC_TRUE || tag_of(&roots[0]) == MRBBC_FALSE) &&
+             !object_method_name(key)) {
+      static const char *const nil_methods[] = {"&", "|", "^", "===", "to_s", "inspect", "to_a", "to_h", "to_i", "to_f",
+                                                "to_r", "to_c", "rationalize", "=~", "nil?", NULL};
+      const int nil = tag_of(&roots[0]) == MRBBC_NIL;
+      int m;
+      ans = 0;
+      /* true and false have the first six (& | ^ === to_s inspect) */
+      for (m = 0; nil_methods[m] != NULL && (nil || m < 6); m++)
+        if (strcmp(key, nil_methods[m]) == 0) ans = 1;
+    }
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
@@ -14980,6 +15028,12 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   n = integer ? 1 : str_of(&roots[1])->len;
   /* mruby permits appending an empty String even to a frozen receiver. Conversion errors precede freeze checks. */
   if (n > 0) check_mutable(&roots[0]);
+  /* a String with non-ASCII bytes in another encoding: an ASCII-only receiver takes its encoding, and one with non-ASCII
+   * bytes of its own is incompatible (String#<< as CRuby's rb_str_append checks it) */
+  if (!integer && n > 0 && str_of(&roots[1])->enc != s->enc && !str_ascii_only(str_of(&roots[1]))) {
+    if (!str_ascii_only(s)) raise_incompatible(s->enc, str_of(&roots[1])->enc);
+    s->enc = str_of(&roots[1])->enc;
+  }
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
   str_reserve(s, (size_t)(s->len + n) + 1);
   /* Read the source buffer after reserve: self-append may have moved that same buffer. */
@@ -14995,7 +15049,33 @@ typedef struct JoinFrame {
   const struct JoinFrame *prev;
 } JoinFrame;
 
-static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const MStr *sep) {
+/* The encoding of a join's result, as CRuby's rb_ary_join builds it: the first element's when that is a String (else
+ * UTF-8, this runtime's default), then each piece appended (separators too) as String#<< takes it: an ASCII-only piece
+ * keeps the encoding, a piece onto ASCII-only bytes gives its own, and two encodings with non-ASCII bytes are
+ * incompatible. hi: the bytes so far have a non-ASCII one. */
+typedef struct JoinEnc {
+  unsigned char enc;
+  int started, hi;
+} JoinEnc;
+
+static void join_enc_piece(JoinEnc *je, const MStr *piece) {
+  int piece_hi;
+  if (!je->started) {
+    je->started = 1;
+    je->enc = piece->enc;
+    je->hi = !str_ascii_only(piece);
+    return;
+  }
+  piece_hi = !str_ascii_only(piece);
+  if (!piece_hi) return;
+  if (piece->enc != je->enc) {
+    if (je->hi) raise_incompatible(je->enc, piece->enc);
+    je->enc = piece->enc;
+  }
+  je->hi = 1;
+}
+
+static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const MStr *sep, JoinEnc *je) {
   MV roots[2];
   MrbbcGCFrame frame;
   JoinFrame here;
@@ -15010,14 +15090,21 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const
   }
   for (i = 0; i < here.array->len; i++) {
     /* join_ary of the pinned mruby: the separator goes before every element past the first, at every level. */
-    if (i > 0 && sep != NULL) buf_put(buffer, sep->p, (size_t)sep->len);
+    if (i > 0 && sep != NULL) {
+      join_enc_piece(je, sep);
+      buf_put(buffer, sep->p, (size_t)sep->len);
+    }
     roots[1] = here.array->items[i];
     if (tag_of(&roots[1]) == MRBBC_ARY) {
-      join_into(buffer, &roots[1], &here, sep);
+      join_into(buffer, &roots[1], &here, sep, je);
     } else {
       /* mruby's Array#join uses to_s here, not CRuby's to_str/to_ary coercion protocol. */
+      if (tag_of(&roots[1]) != MRBBC_STR && !je->started) je->started = 1;  /* a first non-String: the default */
       roots[1] = to_s_string(&roots[1]);
-      if (!mrbbc_unwinding()) buf_put(buffer, str_of(&roots[1])->p, (size_t)str_of(&roots[1])->len);
+      if (!mrbbc_unwinding()) {
+        join_enc_piece(je, str_of(&roots[1]));
+        buf_put(buffer, str_of(&roots[1])->p, (size_t)str_of(&roots[1])->len);
+      }
     }
     if (mrbbc_unwinding()) break;
   }
@@ -15026,9 +15113,10 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const
 
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
+  JoinEnc je = {MRBBC_ENC_UTF8, 0, 0};
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
-  join_into(&buffer, recv, NULL, NULL);
-  if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
+  join_into(&buffer, recv, NULL, NULL, &je);
+  if (!mrbbc_unwinding()) *dst = new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
 }
 
@@ -15036,6 +15124,7 @@ static void join_value(MV *dst, const MV *recv) {
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
   Buf buffer = BUF_INIT;
   const MStr *s = NULL;
+  JoinEnc je = {MRBBC_ENC_UTF8, 0, 0};
   if (tag_of(recv) != MRBBC_ARY && uri_hook(dst, recv, sep, "join")) return;  /* URI.join(str) */
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
@@ -15050,8 +15139,8 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
     }
     s = str_of(sep);
   }
-  join_into(&buffer, recv, NULL, s);
-  if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
+  join_into(&buffer, recv, NULL, s, &je);
+  if (!mrbbc_unwinding()) *dst = new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
 }
 
@@ -19359,6 +19448,19 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       }
       sys_send0(dst, recv, m);
       return;
+    case MRBBC_M_TIMES_ARY: {
+      /* Integer#times without a block, where the next call consumes it (the lowering checks): the Array 0...n, the
+       * approximation of the Enumerator, as each_index's is */
+      MV out;
+      int64_t cnt;
+      if (tag_of(recv) != MRBBC_INT) no_method("times", recv);
+      cnt = int_of(recv);
+      if (cnt > (1LL << 24)) mrbbc_raise("NotImplementedError", "times of more than 2**24 values without a block is not lowered yet");
+      out = new_ary_value(cnt > 0 ? (long)cnt : 0);
+      for (i = 0; i < cnt; i++) ary_of(&out)->items[ary_of(&out)->len++] = int_value(i);
+      *dst = out;
+      return;
+    }
     case MRBBC_M_EACH_INDEX: {
       /* each_index without a block: the Array of the indices (the approximation of the Enumerator, as each_char's is) */
       MV out;
@@ -19736,6 +19838,101 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         mrbbc_ary_push(&out, &slice);
       }
       gc_unprotect(mark);
+      *dst = out;
+      return;
+    }
+    case MRBBC_S1_ANY_P:
+    case MRBBC_S1_NONE_P:
+    case MRBBC_S1_ALL_P: {
+      /* Enumerable#any?(pattern), none?(pattern) and all?(pattern): pattern === element (a Class, a Regexp, a Range, a
+       * program class's ===, else ==), stopping at the first element that decides the answer */
+      const char *mname = which == MRBBC_S1_ANY_P ? "any?" : which == MRBBC_S1_NONE_P ? "none?" : "all?";
+      MV roots[4];
+      MrbbcGCFrame frame;
+      int found = 0;
+      mrbbc_gc_enter(&frame, roots, 4);
+      roots[0] = enum_elements(recv, mname);
+      roots[1] = *arg;
+      for (i = 0; i < ary_of(&roots[0])->len; i++) {
+        roots[2] = ary_of(&roots[0])->items[i];
+        pattern_eqq(&roots[3], &roots[1], &roots[2]);
+        if (mrbbc_unwinding()) break;
+        if (mrbbc_truthy_ptr(&roots[3]) == (which != MRBBC_S1_ALL_P)) {
+          found = 1;
+          break;
+        }
+      }
+      mrbbc_gc_leave(&frame);
+      *dst = bool_value(which == MRBBC_S1_ANY_P ? found : !found);
+      return;
+    }
+    case MRBBC_S1_DIV: {
+      /* Integer#div and Float#div: the quotient floored to an Integer (ZeroDivisionError for a zero divisor) */
+      MV q = nil_value();
+      double x, y;
+      if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_BIG && tag_of(recv) != MRBBC_FLT) no_method("div", recv);
+      if ((tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) && (tag_of(arg) == MRBBC_INT || tag_of(arg) == MRBBC_BIG)) {
+        mrbbc_binop(MRBBC_OP_DIV, &q, recv, arg);
+        *dst = q;
+        return;
+      }
+      if ((tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT) || (tag_of(arg) != MRBBC_INT && tag_of(arg) != MRBBC_FLT))
+        mrbbc_raise("NotImplementedError", "div of these operands is not lowered yet");
+      x = tag_of(recv) == MRBBC_FLT ? flt_of(recv) : (double)int_of(recv);
+      y = tag_of(arg) == MRBBC_FLT ? flt_of(arg) : (double)int_of(arg);
+      if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      *dst = flo_to_int(floor(x / y));
+      return;
+    }
+    case MRBBC_S1_FIND: {
+      /* Encoding.find(name): the Encoding object of a name the runtime has (UTF-8, ASCII-8BIT or BINARY, US-ASCII or
+       * ASCII; case does not matter), the Encoding itself for an Encoding; ArgumentError for any other name. find of an
+       * Enumerable without a block (an Enumerator's ifnone in CRuby) is not lowered; any other receiver has no find. */
+      static const char *const names[] = {"UTF-8", "ASCII-8BIT", "BINARY", "US-ASCII", "ASCII"};
+      static const int index[] = {0, 1, 1, 2, 2};
+      const MStr *s;
+      size_t k;
+      if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || is_set(recv))
+        mrbbc_raise("NotImplementedError", "find with an argument and no block is not lowered yet");
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_ENCODING)) no_method("find", recv);
+      if (is_encoding_object(arg)) {
+        *dst = *arg;
+        return;
+      }
+      if (tag_of(arg) != MRBBC_STR) {
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(arg));
+        mrbbc_raise("TypeError", msg);
+      }
+      s = str_of(arg);
+      for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        long j = 0;
+        if ((long)strlen(names[k]) != s->len) continue;
+        while (j < s->len && toupper((unsigned char)s->p[j]) == names[k][j]) j++;
+        if (j == s->len) {
+          *dst = enc_objects[index[k]];
+          return;
+        }
+      }
+      snprintf(msg, sizeof msg, "unknown encoding name - %.*s", (int)(s->len < 80 ? s->len : 80), s->p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    case MRBBC_S1_POP_N: {
+      /* Array#pop(n): the last n elements (all of them when the array is shorter), removed, as a new array */
+      MV out;
+      long take, from;
+      if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
+      if (tag_of(arg) != MRBBC_INT) {
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(arg));
+        mrbbc_raise("TypeError", msg);
+      }
+      if (int_of(arg) < 0) mrbbc_raise("ArgumentError", "negative array size");
+      check_mutable(recv);
+      n = ary_of(recv)->len;
+      take = int_of(arg) < n ? (long)int_of(arg) : n;
+      out = new_ary_value(take);
+      from = ary_of(recv)->len - take;
+      for (i = 0; i < take; i++) ary_of(&out)->items[ary_of(&out)->len++] = ary_of(recv)->items[from + i];
+      ary_of(recv)->len = from;
       *dst = out;
       return;
     }
@@ -21776,6 +21973,21 @@ static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, con
   }
   if (tag_of(&roots[0]) == MRBBC_HASH) mrbbc_send0(&roots[0], &roots[0], MRBBC_M_TO_A);
   roots[4] = nil_value();  /* argv[0] of the yield: the receiver slot; argv[1] is roots[5] */
+  if (which == MRBBC_B_SUM) {
+    /* sum { |x| ... }: 0 + each block value, with the + of the values (Integer, Float, or a program's +) */
+    roots[2] = int_value(0);
+    for (i = 0; i < ary_of(&roots[0])->len; i++) {
+      roots[5] = ary_of(&roots[0])->items[i];
+      mrbbc_yield(&roots[6], &roots[1], &roots[4], 1);
+      if (mrbbc_unwinding()) break;
+      mrbbc_binop(MRBBC_OP_ADD, &roots[3], &roots[2], &roots[6]);
+      if (mrbbc_unwinding()) break;
+      roots[2] = roots[3];
+    }
+    *dst = roots[2];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (which == MRBBC_B_PARTITION) {
     roots[2] = new_ary_value(0);
     roots[3] = new_ary_value(0);
@@ -21823,7 +22035,8 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
 #endif
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
-                                      "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair"};
+                                      "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
+                                      "sum"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;

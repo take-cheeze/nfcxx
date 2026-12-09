@@ -72,14 +72,15 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67,
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
-    kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89;
+    kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
-              kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13;
+              kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
+              kS1AnyP = 14, kS1NoneP = 15, kS1AllP = 16, kS1Div = 17, kS1PopN = 18, kS1Find = 19;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
-              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25;
+              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
@@ -1685,6 +1686,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "real?") code = kMRealP;
   else if (name == "compare_by_identity") code = kMCompareByIdentity;
   else if (name == "sum") code = kMSum;               // String#sum (16 bits) and Array#sum of Integers
+  else if (name == "__times_ary") code = kMTimesAry;  // a blockless Integer#times a map, each, ... consumes (OP_SEND0)
   else return false;
   return true;
 }
@@ -2218,6 +2220,7 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
     --j;
   }
   for (unsigned k = n; k > 0; --k) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;  // a LOADSYM(EXT2) of a symbol past 255, or the call's own prefix
     if (j == 0) return {};
     const mrb::Insn &ld = insns[--j];
     if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
@@ -2230,6 +2233,7 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
     }
     if (!plain_symbol(names[k - 1])) return {};
   }
+  if (j > 0 && ext_prefix(insns[j - 1])) --j;
   if (j == 0) return {};
   const mrb::Insn &recv = insns[--j];
   if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
@@ -2364,6 +2368,7 @@ bool data_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std:
     --j;
   }
   for (unsigned k = n; k > 0; --k) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;  // as in struct_names
     if (j == 0) return false;
     const mrb::Insn &ld = insns[--j];
     if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return false;
@@ -2379,6 +2384,7 @@ bool data_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std:
       if (names[m] == names[k - 1]) return false;
     }
   }
+  if (j > 0 && ext_prefix(insns[j - 1])) --j;
   if (j == 0) return false;
   const mrb::Insn &recv = insns[--j];
   return recv.op == mrb::OP_GETCONST && recv.args[0] == in.args[0] && sym_at(irep, recv.args[1], recv.pc) == "Data";
@@ -3732,8 +3738,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
-  // arguments' conversions run no program code (a path is a String), so there is no unwind check.
-  if (!dispatch && !has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
+  // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
+  // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
+  // Location#join next to File.join).
+  if (!native && !has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
       host_class_method(sh.host_const_recv, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     sh.shadow.insert(name);
@@ -3917,7 +3925,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
   // runtime's NoMethodError, which a program class's compile method would take the place of otherwise.
-  const bool is_compile = name == "compile" && !has_blk && (n == 1 || n == 2) && k == 0;
+  const bool is_compile = name == "compile" && !has_blk && n >= 1 && n <= 3 && k == 0;  // 3: /.../n (its "n")
   const bool is_new = (name == "new" && !has_blk) || is_compile;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
   // Array#first ignores keyword arguments (mruby passes them to it as none: first(n: 1) is first), so a first with keywords
@@ -3926,7 +3934,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a block decides the result of these (max, min, sort, uniq, count; chars and bytes yield), so a call with one is not
   // the zero-argument builtin: it is lowered by its block form below, or refused
   const bool blk_matters = name == "max" || name == "min" || name == "minmax" || name == "sort" || name == "uniq" || name == "count" ||
-                           name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!";
+                           name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!" || name == "sum";
   const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code) && (!blk_matters || !has_blk);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
@@ -4069,13 +4077,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by" && !dispatch;
   // Integer#divmod(other) (mrbbc_divmod): the floored quotient and remainder as a pair
   const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod" && !dispatch;
-  // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other) (mrbbc_send1_more)
-  const int send1_more = (!has_blk && n == 1 && k == 0 && !dispatch)
+  // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other), any?(pattern), none?(pattern),
+  // all?(pattern), Integer#div(other), Array#pop(n) and Encoding.find(name) (mrbbc_send1_more); with a program method of
+  // the name (dispatch), the builtin of a receiver that has none (String#count beside Prism's CodeUnitsCache#count)
+  const int send1_more = (!has_blk && n == 1 && k == 0)
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
          name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice :
          name == "each_cons" ? kS1EachCons : name == "default=" ? kS1HashDefaultEq :
-         name == "begin" ? kS1MatchBegin : name == "end" ? kS1MatchEnd : name == "offset" ? kS1MatchOffset : -1) : -1;
+         name == "begin" ? kS1MatchBegin : name == "end" ? kS1MatchEnd : name == "offset" ? kS1MatchOffset :
+         name == "any?" ? kS1AnyP : name == "none?" ? kS1NoneP : name == "all?" ? kS1AllP : name == "div" ? kS1Div :
+         name == "pop" ? kS1PopN : name == "find" ? kS1Find : -1) : -1;
   // count, none?, delete_if, sort, sort! and inject and reduce with a block, each_cons(n) and Integer#step(limit[, step])
   // (mrbbc_blk_misc)
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
@@ -4093,7 +4105,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
          n == 0 && name == "uniq!" ? kBUniqBang : n == 0 && name == "partition" ? kBPartition :
          n == 0 && name == "sort_by!" ? kBSortByBang : n == 0 && name == "max_by" ? kBMaxBy : n == 0 && name == "min_by" ? kBMinBy :
-         n == 0 && name == "each_pair" ? kBEachPair : -1)
+         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : -1)
       // Integer#step also when the program defines a step of its own (optcarrot's NES#step): an Integer receiver has no
       // program method, so the dispatch falls through to it
       : (has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kBStep : -1;
@@ -9514,6 +9526,30 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
         // Hash of with to_h (`KEYS.each_char.with_index.to_h`), consumes it too: the three are the [char, index] pairs
         // and their Hash (char_index_sites, enum_pairs).
+// A blockless Integer#times or String#each_byte whose Enumerator the next send on the same register consumes (map,
+// each, select, each_slice, ... with a block, or to_a): the Array of its values, 0...n or the bytes (kMTimesAry,
+// kMBytes), as each_char's approximation is. Any other use is refused.
+if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+  bool consumed = false;
+  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
+    const mrb::Insn &nx = insns[j];
+    if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL ||
+        nx.op == mrb::OP_LOADINEG || (nx.op >= mrb::OP_LOADI__1 && nx.op <= mrb::OP_LOADI_7) ||
+        nx.op == mrb::OP_LOADI8 || nx.op == mrb::OP_LOADI16)
+      continue;
+    if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+        nx.args[0] == x[0]) {
+      const std::string nn = method_name(nx.args[1]);
+      static const std::set<std::string> consumers = {"map", "each", "select", "filter_map", "flat_map", "each_slice",
+                                                      "each_with_index", "to_a", "sum", "reject", "collect"};
+      consumed = consumers.count(nn) != 0 && sh.defined.count(nn) == 0 && (nn == "to_a" || nx.op == mrb::OP_SENDB);
+    }
+    break;
+  }
+  if (!consumed) refuse_method(name, "without a block is not lowered unless map, each, select, ... consumes it (pc " + std::to_string(in.pc) + ")");
+  lower_send(c, sh, in, name == "times" ? "__times_ary" : "bytes", x[0], n, k, false, SendMode::kDirect);
+  break;
+}
         if ((name == "each_char" || name == "each_line") && in.op == mrb::OP_SEND0 && n == 0 && k == 0 &&
             sh.defined.count(name) == 0) {
           bool consumed = false;
@@ -9521,14 +9557,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             return j < insns.size() && insns[j].op == mrb::OP_SEND0 && insns[j].args.size() >= 2 &&
                    insns[j].args[0] == x[0] && method_name(insns[j].args[1]) == want && sh.defined.count(want) == 0;
           };
+          // or the block call right after (its BLOCK first) of the pairs: sum, map, each, ... (`each_char.with_index.sum { |c, i| }`)
+          auto pairs_block_call = [&](std::size_t j) {
+            static const std::set<std::string> consumers = {"map", "each", "select", "sum", "filter_map", "flat_map", "reject",
+                                                            "all?", "any?", "count", "find", "each_with_object", "to_h"};
+            return j + 1 < insns.size() && insns[j].op == mrb::OP_BLOCK && insns[j + 1].op == mrb::OP_SENDB &&
+                   insns[j + 1].args[0] == x[0] && consumers.count(method_name(insns[j + 1].args[1])) != 0 &&
+                   sh.defined.count(method_name(insns[j + 1].args[1])) == 0;
+          };
+          const bool pairs_to_h = send0_on(idx + 2, "to_h");
           if (name == "each_char" && (send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) &&
-              send0_on(idx + 2, "to_h")) {
+              (pairs_to_h || pairs_block_call(idx + 2))) {
+            const std::size_t last = pairs_to_h ? idx + 2 : idx + 3;
             bool landing = false;
             for (const mrb::Insn &jmp : insns) {
               if (!is_jump_op(jmp.op)) continue;
               const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
               const std::size_t t = jump_target(jmp, s16(off));
-              if (t > in.pc && t <= insns[idx + 2].pc) landing = true;
+              if (t > in.pc && t <= insns[last].pc) landing = true;
             }
             if (!landing) {
               consumed = true;

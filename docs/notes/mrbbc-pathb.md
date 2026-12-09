@@ -2943,7 +2943,8 @@ range). `acc_*.rb` and their `rterr`/`err` cases check these paths.
 
 Also lowered: `Array#include?` using the runtime's existing element equality (including a program object's `==` and
 its pending nonlocal returns), and zero-argument `Array#pop` (nil when empty, FrozenError on a frozen receiver even
-when empty). The counted pop form is still refused. The element being compared by `include?` is rooted independently
+when empty). The counted form `pop(n)` is CRuby's (the last n elements as an Array; the pinned mruby has none, see
+`lower/mrbc_rb_builtins.want`). The element being compared by `include?` is rooted independently
 so its equality method can mutate the receiver. The existing equality limitations still apply, including Hash equality.
 
 Refused: a block form of split, a Hash replacement, the assignment of `$~`, a `byteslice` with a Range,
