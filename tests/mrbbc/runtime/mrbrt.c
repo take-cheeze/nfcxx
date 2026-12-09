@@ -347,7 +347,8 @@ static void raw_free(void *p, unsigned block) {
   *(void **)p = *list;
   *list = p;
 }
-#else
+#elif defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
+/* AddressSanitizer sees every object (a use after a sweep is reported), so each one is malloc's own */
 static void *raw_alloc(size_t n, unsigned *block) {
   *block = 0;
   return malloc(n);
@@ -355,6 +356,65 @@ static void *raw_alloc(size_t n, unsigned *block) {
 static void raw_free(void *p, unsigned block) {
   (void)block;
   free(p);
+}
+#else
+/* The small objects (the header and up to POOL_SMALL bytes, most of a program's: strings, arrays, closures, frames) come
+ * from free lists by size class of 16 bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
+ * list. A malloc and a free per object were a quarter of the time of an allocating program (scripts/pathb-ir-opt.rb, see
+ * docs/notes/mrbbc-pathb-speed.md). The bigger ones are malloc's (block 0). */
+#define POOL_SMALL 512
+/* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
+ * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
+#ifndef MRBBC_POOL_CHUNK
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_POOL_CHUNK ((size_t)64 * 1024)
+#else
+#define MRBBC_POOL_CHUNK ((size_t)4 * 1024)
+#endif
+#endif
+#define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
+static void *pool_free[POOL_SMALL / 16 + 1];
+static char *pool_next, *pool_end;
+
+static void *raw_alloc(size_t n, unsigned *block) {
+  size_t k, sz;
+  void *p;
+  if (n > POOL_SMALL) {
+    *block = 0;
+    return malloc(n);
+  }
+  k = (n + 15) / 16;
+  sz = k * 16;
+  *block = (unsigned)k;
+  if (pool_free[k] != NULL) {
+    p = pool_free[k];
+    pool_free[k] = *(void **)p;
+    return p;
+  }
+  if ((size_t)(pool_end - pool_next) < sz) {
+    char *chunk = malloc(POOL_CHUNK);
+    if (chunk == NULL) return NULL;
+    /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
+    while (pool_end - pool_next >= 16) {
+      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+      *(void **)pool_next = pool_free[j];
+      pool_free[j] = pool_next;
+      pool_next += j * 16;
+    }
+    pool_next = chunk;
+    pool_end = chunk + POOL_CHUNK;
+  }
+  p = pool_next;
+  pool_next += sz;
+  return p;
+}
+static void raw_free(void *p, unsigned block) {
+  if (block == 0) {
+    free(p);
+    return;
+  }
+  *(void **)p = pool_free[block];
+  pool_free[block] = p;
 }
 #endif
 
@@ -460,6 +520,16 @@ static long intern_lookup(const char *name) {
 RT_SHARED const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
 
 
+/* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible); a yes is cached in the
+ * String (MStr.ascii_len) until it changes */
+static int str_ascii_only(const MStr *s) {
+  long k;
+  if (s->len > 0 && s->ascii_len == s->len) return 1;
+  for (k = 0; k < s->len; k++)
+    if ((unsigned char)s->p[k] >= 0x80) return 0;
+  ((MStr *)s)->ascii_len = s->len;
+  return 1;
+}
 
 static MStr *new_str_storage(long n) {
   MStr *s;
@@ -538,10 +608,48 @@ void mrbbc_str_new(MV *dst, const char *p, long n) {
   *dst = v;
 }
 
-/* A frozen string literal: the same bytes, and a string whose header prevents mutation */
+/* A frozen string literal: the same bytes, and a string whose header prevents mutation. A literal site (its bytes' address,
+ * one data item per site) makes its String once, as CRuby makes one object of a frozen literal, and the collector keeps it
+ * (mrbbc_gc_register): a `x == "name"` of a script under `# frozen_string_literal: true` then allocates nothing. */
+typedef struct FrozenLit { const char *p; long n; MV v; } FrozenLit;
+static FrozenLit *frozen_lits;
+static size_t frozen_lits_cap, frozen_lits_n;
+
+void mrbbc_gc_register(const MV *v);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
-  MV v = new_str_value(p, n);
+  size_t k, mask;
+  MV v;
+  if (frozen_lits_cap != 0) {
+    mask = frozen_lits_cap - 1;
+    for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {
+      if (frozen_lits[k].p == p && frozen_lits[k].n == n) {
+        *dst = frozen_lits[k].v;
+        return;
+      }
+    }
+  }
+  v = new_str_value(p, n);
   HDR(ptr_of(&v))->frozen = 1;
+  if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
+    size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
+    FrozenLit *table = calloc(cap, sizeof *table);
+    if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < frozen_lits_cap; i++) {
+      if (frozen_lits[i].p == NULL) continue;
+      for (k = ((uintptr_t)frozen_lits[i].p >> 3) & (cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      table[k] = frozen_lits[i];
+    }
+    free(frozen_lits);
+    frozen_lits = table;
+    frozen_lits_cap = cap;
+  }
+  mask = frozen_lits_cap - 1;
+  for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {}
+  frozen_lits[k].p = p;
+  frozen_lits[k].n = n;
+  frozen_lits[k].v = v;
+  frozen_lits_n++;
+  mrbbc_gc_register(&v);
   *dst = v;
 }
 
@@ -2751,10 +2859,20 @@ void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name) {
  * global that is not set reads as nil. */
 static MIvar *gvar_head = NULL;
 
+/* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
+ * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
+#define GVAR_CACHE 64
+static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
 static MIvar *gvar_find(const char *name) {
   MIvar *g;
+  size_t k = ((uintptr_t)name >> 3) % GVAR_CACHE;
+  if (gvar_cache[k].name == name && strcmp(gvar_cache[k].g->name, name) == 0) return gvar_cache[k].g;
   for (g = gvar_head; g != NULL; g = g->next) {
-    if (strcmp(g->name, name) == 0) return g;
+    if (strcmp(g->name, name) == 0) {
+      gvar_cache[k].name = name;
+      gvar_cache[k].g = g;
+      return g;
+    }
   }
   return NULL;
 }
@@ -3137,13 +3255,18 @@ static int value_frozen(const MV *v) {
   }
 }
 
+static void frozen_error(const MV *v) __attribute__((noreturn, noinline, cold));
+static void frozen_error(const MV *v) {
+  char msg[256];
+  const char *name = tag_of(v) == MRBBC_CLS && cls_of(v)->is_module ? "Module" : class_name(v);
+  snprintf(msg, sizeof msg, "can't modify frozen %s", name);
+  mrbbc_raise("FrozenError", msg);
+}
+
+/* (every mutation passes here: the error is out of line, so the check is a few instructions) */
 RT_SHARED void check_mutable(const MV *v) {
-  if (value_frozen(v)) {
-    char msg[256];
-    const char *name = tag_of(v) == MRBBC_CLS && cls_of(v)->is_module ? "Module" : class_name(v);
-    snprintf(msg, sizeof msg, "can't modify frozen %s", name);
-    mrbbc_raise("FrozenError", msg);
-  }
+  if (value_frozen(v)) frozen_error(v);
+  if (tag_of(v) == MRBBC_STR) str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
 }
 
 RT_SHARED const char *type_text(const MV *v) {
@@ -4750,9 +4873,8 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     /* String#[index] and String#[start, length] of an ASCII-only String (the characters are the bytes); a non-ASCII String
      * is not lowered (its characters are not bytes) */
     const MStr *t = str_of(recv);
-    long i, len = t->len, start, count;
-    for (i = 0; i < len; i++)
-      if ((unsigned char)t->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#[] of a non-ASCII String is not lowered yet");
+    long len = t->len, start, count;
+    if (!str_ascii_only(t)) mrbbc_raise("NotImplementedError", "String#[] of a non-ASCII String is not lowered yet");
     start = (long)int_arg(&args[0]);
     if (argc == 1) {
       if (start < 0) start += len;
@@ -5594,13 +5716,6 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   big_binop(op, dst, a, b);
 }
 
-/* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible) */
-static int str_ascii_only(const MStr *s) {
-  long k;
-  for (k = 0; k < s->len; k++)
-    if ((unsigned char)s->p[k] >= 0x80) return 0;
-  return 1;
-}
 
 /* String on the left: + (concatenation), * (repetition) and the comparisons. */
 static void str_op(int op, MV *dst, const MV *a, const MV *b) {
@@ -8251,6 +8366,14 @@ void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n
 }
 
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
+  if (which == MRBBC_S_GETBYTE && tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_INT) {
+    /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below) */
+    const MStr *t = str_of(recv);
+    int64_t idx = int_of(arg);
+    if (idx < 0) idx += t->len;
+    *dst = idx < 0 || idx >= t->len ? nil_value() : int_value((unsigned char)t->p[idx]);
+    return;
+  }
   if (which == MRBBC_S_FORCE_ENCODING) {
     /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). */
     if (tag_of(recv) != MRBBC_STR) no_method("force_encoding", recv);
@@ -9648,8 +9771,12 @@ typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
 /* mrbbc_find_ic, with the caller's self for finder 1 (NULL: none) */
 static int find_ic_from(int finder, const MV *caller, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
-  int plain, id;
-  if (ic->epoch == meth_epoch) {
+  int plain, id, prim = tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_CLS && tag_of(recv) != MRBBC_FOREIGN;
+  if (ic->epoch == meth_epoch && ic->def == NULL) {
+    /* a value of a core class (a String, an Array, a Hash...) whose class has no program method of the name: its builtin */
+    if (prim && ic->cls == class_of_value(recv)) return -1;
+    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
+  } else if (ic->epoch == meth_epoch) {
     if (same_value(&ic->recv, recv))
       return finder == 1 ? visible_arity_from(ic->def, caller, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
     plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
@@ -9669,6 +9796,18 @@ static int find_ic_from(int finder, const MV *caller, const MV *recv, const char
       ic->def = d;
       ic->epoch = meth_epoch;
       ic->recv = *recv;
+    }
+  }
+  if (prim && id < 0) {
+    /* Each finder's answer for a value of a core class is its class's (class_of_value) and the name's: no singleton methods. A
+     * miss (the builtin method runs) is kept too, so that the builtins a program calls on its Hashes and Arrays ([] and the
+     * like) do not search the program's methods at every call. */
+    MClass *c = class_of_value(recv);
+    if (c != NULL) {
+      ic->cls = c;
+      ic->def = NULL;
+      ic->epoch = meth_epoch;
+      ic->recv = nil_value();
     }
   }
   return id;
@@ -10300,7 +10439,22 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
 static MV respond_all;
 static int respond_all_on;
+static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
+  if (which == MRBBC_R_IS_A && tag_of(arg) == MRBBC_CLS && !cls_of(arg)->is_module) {
+    /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
+     * (the receiver and the argument are the caller's registers) */
+    MClass *c = class_of_value(recv);
+    if (c != NULL) {
+      while (c != NULL && c != cls_of(arg)) c = super_cls(c);
+      *dst = bool_value(c != NULL);
+      return;
+    }
+  }
+  reflect_full(dst, recv, arg, which);
+}
+
+static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MV roots[2];
   MrbbcGCFrame frame;
   MClass *from;
@@ -13802,6 +13956,13 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   long n;
   char byte = 0;
   int integer;
+  if (tag_of(recv) == MRBBC_ARY) {
+    /* Array#<<, the common case: a push allocates no object, so it needs no frame */
+    MV ary = *recv;
+    mrbbc_ary_push(&ary, value);
+    *dst = ary;
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *value;
@@ -14070,11 +14231,14 @@ static int host_constant(MV *dst, const char *name) {
 void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
-  if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
-    *dst = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
-    return;
+  fd = -1;
+  if (name[0] == '$' && (name[1] == '0' || name[1] == 'P' || name[1] == 's')) {
+    if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
+      *dst = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+      return;
+    }
+    fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
   }
-  fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
   g = gvar_find(name);
   if (g != NULL) {
     *dst = g->val;

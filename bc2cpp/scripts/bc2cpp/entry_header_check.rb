@@ -153,13 +153,13 @@ Dir.mktmpdir('bc2cpp-entry-header') do |dir|
   %w[tick add count label boom].each do |name|
     check.call("EntryGame##{name} is the direct form", header.include?("#define BC2CPP_ENTRY_EntryGame_#{name} 1\n"))
   end
-  # ARGS_O (entry_glue.rb): an all-`o` registered wrapper reads its arguments through the shared helper.
-  wrappers = { 'EntryMade_initialize' => 1, 'EntryGame_pair' => 2 }
-  check.call('the all-o fixture wrappers read their arguments with bc2cpp_args_o',
-             wrappers.all? do |name, arity|
-               body = code[/^static mrb_value #{name}\(mrb_state\* M, mrb_value self\) \{\n(.*?)^\}/m, 1]
-               body && body.include?("bc2cpp_args_o(M, #{arity});") && !body.include?('mrb_get_args(')
-             end)
+  # ARGS_O (entry_glue.rb): an all-`o` registered wrapper reads its arguments through the shared helper. The
+  # SHARED_ENTRY bodies printed with the runtime (shared_entry.rb) make their own mrb_get_args call, so the wrappers are
+  # looked at without them.
+  wrappers = code.sub(%r{^// SHARED_ENTRY \(shared_entry\.rb\).*?^#endif\n}m, '')
+  check.call('an all-o wrapper reads its arguments with bc2cpp_args_o',
+             wrappers.include?('bc2cpp_args_o(M, 1);') && wrappers.include?('bc2cpp_args_o(M, 2);') &&
+               !wrappers.match?(/mrb_get_args\(M, "oo?", &/))
   check.call('the struct exit hands its fields to the scalar bc2cpp_cfunc_result',
              code.include?('bc2cpp_cfunc_result(mrb_value v, mrb_state* M, int ai)'))
   Dir.mktmpdir('bc2cpp-entry-glue-off') do |off_dir|

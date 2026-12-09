@@ -61,12 +61,12 @@ module ScriptWorldMrbbcBuild
                .to_h { |key| [key, nil] }
       env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                  'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
-      # the build's gems reach the lowering, as they choose the runtime's gem parts below (gem_args)
-      env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
       # the Ruby steps list the files they load (record_features.rb) when the caller wants the inputs
       features = File.join(dir, 'features')
       record = inputs ? ['-r', File.join(__dir__, 'record_features.rb')] : []
       record_env = inputs ? { 'MRBBC_BUILD_FEATURES' => features } : { 'MRBBC_BUILD_FEATURES' => nil }
+      # the build's gems reach the lowering, as they choose the runtime's gem parts below (gem_args)
+      env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
       ir = File.join(dir, 'program.ir')
       File.binwrite(ir, capture(env.merge(record_env), RbConfig.ruby, *record, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                '--backend=mrbbc', "--mrbbc-value=#{value}",
@@ -97,7 +97,8 @@ module ScriptWorldMrbbcBuild
         loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), File.join(root, 'scripts/pathb-qbe-emit.rb')]
         inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
                                                 File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
-                      c_dependencies(cc, cflags, %w[mrbrt.c mrbrt_uv.c uv_driver.c].map { |c| File.join(runtime, c) }),
+                      c_dependencies(cc, cflags, ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'mrbrt_uv.c', 'uv_driver.c']
+                                                  .map { |c| File.join(runtime, c) }),
                       [qbe, lower, onig_lib], lower_sources)
       end
       File.rename(exe, File.join(output, target))
