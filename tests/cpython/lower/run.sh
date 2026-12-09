@@ -11,8 +11,8 @@
 # compiled. lower/interp_*.py import a module that pycc cannot see they need (importlib.import_module of a name made at
 # run time): they run without it, and that module runs on the interpreter.
 #
-#   PYTHON=python3 MRB=/path/to/mruby tests/cpython/lower/run.sh [NAME...]
-# The emitter runs under mruby: MRB names the mruby interpreter (scripts/mrb.rb builds one when MRB is unset). Exit 77
+#   PYTHON=python3 tests/cpython/lower/run.sh [NAME...]
+# The emitter runs through scripts/mrb.rb (its native build when fresh, else CRuby; MRB names an mruby to use instead). Exit 77
 # (skip) when PYTHON is not a CPython 3.13. NAMEs (e.g. class_def, rterr/arity) select programs.
 set -u
 shopt -s nullglob

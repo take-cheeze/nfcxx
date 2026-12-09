@@ -3,8 +3,8 @@
 Status: **builds and matches the native front end.** `PATHB_EMSCRIPTEN=1 scripts/setup-pathb.sh` builds the Path B
 harness (EDG with `be/nfcxx_be.c` and `be/nfcxx_ir.c`, `docs/notes/pathb-stage1.md`) as a WebAssembly module. On the
 151 C and C++ files of `tests/pathb-wasm-frontend/run.sh` its IR is byte for byte the native front end's on 149, and
-the other two are known differences where the browser build is the correct one (below). With mruby built with
-Emscripten too (`scripts/setup-mruby-wasm.sh`, for the emitter), the wasm explorer's static site compiles C, C++, LLVM
+the other two are known differences where the browser build is the correct one (below). With the scripts built
+for the browser too (`scripts/setup-mrbbc-wasm.rb`, through mrbbc), the wasm explorer's static site compiles C, C++, LLVM
 IR and the IR in the page, with the server's result byte for byte (`docs/notes/wasm-explorer.md`, "Static build").
 
 ## Build and run
@@ -68,14 +68,19 @@ A wasm64 (memory64) build would have made the host LP64 like the native one, wit
 the alignment and integer settings. Chrome and Firefox ship memory64, Safari did not (2025), so the front end stays
 wasm32, which every browser runs. SoftFloat is needed either way: wasm64's `long double` is binary128 too.
 
-## mruby for the browser
+## The scripts in the browser
 
-`scripts/setup-mruby-wasm.sh` builds the interpreter of `scripts/mrb.rb` with Emscripten (mruby's own `emscripten`
-toolchain, wasm exceptions for its `setjmp`), `createMruby` like `createCpfe`: `build/mruby-wasm/out/wasm/bin/mruby.js`
-and `mruby.wasm` (0.9 MB, 0.3 MB gzip). Its `Integer` is 64-bit (`MRB_INT64`, with `MRB_NO_BOXING`, which mruby needs
-for it on a 32-bit target): mruby's default on wasm32 is 32-bit, and with it the emitter's output changed (a LEB128
-encoding of a 64-bit value). `tools/wasm-explorer/inbrowser.js` runs both tools; its stdout is captured as bytes
-(`FS.init`), since the emitter writes a binary module there.
+The page runs `scripts/llvm-to-pathb.rb` and `scripts/pathb-wasm-emit.rb` as programs of their own, not through an
+interpreter: `bundle exec ruby scripts/setup-mrbbc-wasm.rb` lowers each with mrbbc for wasm32 (`bc2cpp --backend=mrbbc
+--mrbbc-pointer=4`, a 64-bit `VALUE`, as the scripts compute LEB128 encodings and masks of 64-bit values), writes it as C
+(`scripts/pathb-c-emit.rb`) and compiles it with emcc together with the mrbbc runtime and Onigmo built with emcc. The
+runtime's host I/O is `tests/mrbbc/runtime/mrbrt_posix.c` there (the `mrbrt_uv.h` interface on POSIX calls, without
+libuv; spawning a process is `ENOSYS`). Each is a module like the front end's, `createLlvmToPathb` and
+`createPathbWasmEmit` like `createCpfe`: `build/mrbbc-wasm/llvm-to-pathb.{js,wasm}` (1.2 MB, 0.37 MB gzip) and
+`pathb-wasm-emit.{js,wasm}` (1.4 MB, 0.42 MB gzip). A stamp (`NAME.stamp`) skips a build whose inputs are unchanged.
+`tools/wasm-explorer/inbrowser.js` runs the three tools; stdout is captured as bytes (`FS.init`), since the emitter
+writes a binary module there. Until 2026-12 the page ran the scripts with mruby built with Emscripten
+(`scripts/setup-mruby-wasm.sh`, removed with the mruby interpreter's other non-test uses).
 
 ## Next steps
 

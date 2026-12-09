@@ -23,8 +23,8 @@ on:
       - "scripts/setup-edg.sh"
       - "scripts/host-sys.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.*"
-      - "scripts/mruby-tool-config.rb"
+      - "scripts/setup-mrbbc-wasm.rb"
+      - "tests/mrbbc/runtime/**"
       - ".github/workflows/wasm-explorer-pages.yml"
       - ".github/workflows/wasm-explorer-build.yml"
   pull_request:
@@ -42,8 +42,8 @@ on:
       - "scripts/setup-edg.sh"
       - "scripts/host-sys.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.*"
-      - "scripts/mruby-tool-config.rb"
+      - "scripts/setup-mrbbc-wasm.rb"
+      - "tests/mrbbc/runtime/**"
       - ".github/workflows/wasm-explorer-pages.yml"
       - ".github/workflows/wasm-explorer-build.yml"
   workflow_dispatch:

@@ -18,23 +18,21 @@
 #   7. scripts/cil-link.rb (the Python oracle tests/mruby/oracle/cil-link.py): tests/mruby/cil-link.sh (the CIL text, the exit status and the output of the linked
 #      programs, over the fragments of tests/cil/cases and tests/pathb-cil/cases, and hand-written fragments).
 # Parts whose tools are missing (EDG, QBE, hexagon clang, the Path B harness) are skipped with a message.
-#   CLANG (default clang)   MRB (an existing mruby executable; default build/mruby-tool/bin/mruby)
+#   CLANG (default clang)   MRB (an mruby interpreter to run the scripts on, a reference; default: scripts/mrb.rb's CRuby or
+#   native builds)
 #   PATHB_CPFE, PATHB_BASE  the Path B harness (default build/pathb/...), as for tests/pathb-qbe/run.sh
 cd "$(dirname "$0")/../.."
 root=$PWD; oracle=$root/tests/mruby/oracle; clang=${CLANG:-clang}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0; pass=0; skip=0
 
-if [ ! -x "${MRB:-$root/build/mruby-tool/bin/mruby}" ]; then
-  command -v ruby >/dev/null || { echo "SKIP mruby: ruby (needed to build mruby) not installed"; exit 0; }
-  "$root/scripts/setup-mruby.sh" || { echo "FAIL mruby: setup-mruby.sh failed"; exit 1; }
-fi
+command -v ruby >/dev/null || { echo "SKIP mruby: no ruby"; exit 0; }
 mrb=$root/scripts/mrb.rb
 
-# Sanity: the interpreter works and has the gems the scripts use.
+# Sanity: the Ruby that runs the scripts works and has what they use.
 got=$("$mrb" -e 'puts [1, 258].pack("vV").unpack("vV").inspect + format("%04x", 255) + Set.new([1]).size.to_s' 2>&1)
-if [ "$got" != '[1, 258]00ff1' ]; then echo "FAIL mruby: interpreter sanity check gave '$got'"; exit 1; fi
-echo "ok   mruby interpreter (pack, sprintf, Set)"
+if [ "$got" != '[1, 258]00ff1' ]; then echo "FAIL mruby: script Ruby sanity check gave '$got'"; exit 1; fi
+echo "ok   script Ruby (pack, sprintf, Set)"
 
 report() { # report <ok|fail|skip> message
   case $1 in

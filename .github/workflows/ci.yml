@@ -145,14 +145,6 @@ jobs:
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # scripts/mrb.rb runs nfcxx's scripts with this mruby, and every QBE-backend compile runs it, so each QBE job built it on
-      # first use. setup-mruby.sh only checks that the executable exists, so the key holds the script, its config and mrb.
-      - name: Restore the mruby tool
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool/bin/mruby
-          key: mruby-tool-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}-${{ steps.key.outputs.host }}
-
       # The nfcpoly interpreters (scripts/setup-poly.sh, setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
       # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
@@ -164,7 +156,7 @@ jobs:
             build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -235,7 +227,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -545,8 +537,7 @@ jobs:
 
   # Path B (docs/notes/pathb-stage1.md to pathb-stage3.md). Building the harness compiles the whole EDG front end a second
   # time, so these jobs run only when a change can affect them (the list below), and on demand (workflow_dispatch). A build
-  # job makes the harness and the mruby tool, and the suites run in parallel from their caches. ruby and rake only
-  # bootstrap the mruby build.
+  # job makes the harness, and the suites run in parallel from their caches. ruby runs the scripts (scripts/mrb.rb).
   #   tests/pathb/run.sh       stage 1 IL goldens (tests/pathb/*.il)
   #   tests/pathb-ir/run.sh    stage 2 IR goldens (tests/pathb-ir/*.ir) and node coverage
   #   tests/pathb-qbe/run.sh   stage 3 translation validation: IR -> QBE -> run, against EXPECT and the gcc backend
@@ -579,7 +570,7 @@ jobs:
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           filters: |
-            # The OCaml front end and what its suite builds from (the emitter, QBE, the mruby tool that runs the emitter).
+            # The OCaml front end and what its suite builds from (the emitter, QBE, the launcher that runs the emitter).
             ocamlbc:
             - "tools/ocamlbc/**"
             - "tests/ocamlbc/**"
@@ -589,9 +580,6 @@ jobs:
             - "nfcxx"
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/mrb.rb"
-            - "scripts/setup-mruby.sh"
-            - "scripts/mruby-tool-config.rb"
-            - "scripts/mruby-ninja.rb"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -629,6 +617,7 @@ jobs:
             - "scripts/setup-mruby.*"
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
+            - "tests/mruby-ninja/**"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -803,17 +792,6 @@ jobs:
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      - name: Restore the mruby tool
-        id: mruby
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-
-      - name: Build the mruby interpreter (runs scripts/pathb-qbe-emit.rb)
-        if: steps.mruby.outputs.cache-hit != 'true'
-        run: scripts/setup-mruby.sh
-
       - name: sccache stats
         if: always()
         run: sccache --show-stats
@@ -829,7 +807,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Path B stages 1-2, wasm, the mruby-ninja file tasks, C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
+          - name: Path B stages 1-2, wasm, C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
             # two suites of about 3 and 2.5 min in one leg (a leg costs a runner slot and ~1 min of checkout and restores)
             run: |
               tests/pathb/run.sh
@@ -837,7 +815,6 @@ jobs:
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
-              tests/mruby-ninja/run.sh
               FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
@@ -890,13 +867,6 @@ jobs:
         with:
           path: build/pathb
           key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-          fail-on-cache-miss: true
-
-      - name: Restore the mruby tool
-        uses: actions/cache/restore@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
           fail-on-cache-miss: true
 
       - name: Restore Playwright Chromium cache
@@ -983,7 +953,7 @@ jobs:
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
   # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
-  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the mruby tool that runs the emitter, not EDG. It
+  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. It
   # runs when a path of the ocamlbc filter changes, or on a manual run. The OxCaml flavor is not run here: OxCaml is
   # built from source (see the note).
   ocamlbc:
@@ -994,25 +964,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json
+      - name: Submodules (QBE and the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install OCaml 4.14, Ruby and Rake
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends ocaml-nox ruby rake
 
-      - name: Restore the mruby tool
-        id: mruby
-        uses: actions/cache@v6
-        with:
-          path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
-
-      - name: Build QBE and the mruby tool
-        run: |
-          scripts/setup-qbe.sh
-          [ "${{ steps.mruby.outputs.cache-hit }}" = true ] || scripts/setup-mruby.sh
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
 
       - name: OCaml programs against ocamlrun
         run: tests/ocamlbc/run.sh
@@ -1035,6 +996,7 @@ jobs:
           - name: reader, runtime, lowering, GC stress and C (value 8)
             run: |
               tests/mrbbc/reader/run.sh
+              tests/mruby-ninja/run.sh
               tests/mrbbc/runtime/run.sh
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
@@ -1084,13 +1046,14 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
-      # The whole build/mruby-tool, as the pathb-build job caches it (same key): the reader needs its mrbc as well as bin/mruby.
+      # The whole build/mruby-tool, the test reference (the reader needs its mrbc as well as bin/mruby; tests/mruby-ninja its
+      # source).
       - name: Restore the mruby tool
         id: mruby
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mruby-ninja.rb') }}
 
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'

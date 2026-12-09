@@ -12,10 +12,9 @@
 # (the oneAPI compiler lib dir: libiomp5, libsvml). Needs spirv-val on PATH, the OpenCL headers (OPENCL_INCLUDE) and
 # libOpenCL.so.1; skips (exit 0) when one is missing, and a backend whose runtime reports no device (exit 70) is skipped.
 set -uo pipefail
-# Tool paths set up for this checkout (each overridable from the environment): the mruby interpreter sycl-build uses for its
-# build helpers, the pathb cpfe and its edg-base (the main checkout's build, since a worktree has no build/ or 3rd/), and the
+# Tool paths set up for this checkout (each overridable from the environment): the pathb cpfe and its edg-base (the main
+# checkout's build, since a worktree has no build/ or 3rd/), and the
 # nixpkgs spirv-tools bin dir that holds spirv-val. The oneAPI runtime comes from scripts/oneapi-env.sh (sourced by sycl-build).
-export MRB=${MRB:-/home/takecheeze/dev/nfcxx/build/mruby-tool/bin/mruby}
 export PATHB_CPFE=${PATHB_CPFE:-/home/takecheeze/dev/nfcxx/build/pathb/cmake/bin/cpfe}
 export PATHB_BASE=${PATHB_BASE:-/home/takecheeze/dev/nfcxx/build/pathb/edg-base}
 export SPIRV_TOOLS_BIN=${SPIRV_TOOLS_BIN:-/nix/store/a59ih1cm29v453x15gnlhqlryj5q7q2n-spirv-tools-1.4.357.0/bin}

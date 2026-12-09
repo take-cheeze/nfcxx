@@ -194,7 +194,7 @@ check.call("the ocamlbc filter covers what the suite reads (#{ocamlbc_read.rejec
   ocamlbc_read.all?(&ocamlbc_matches)
 end
 %w[tools/ocamlbc/ocaml_lower.cpp tools/ocamlbc/runtime/ocamlrt_ox.c tests/ocamlbc/progs-ox/effects.ml
-   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/setup-qbe.sh 3rd/qbe scripts/setup-mruby.sh
+   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/setup-qbe.sh 3rd/qbe scripts/mrb.rb
    .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the ocamlbc filter covers #{path}") { ocamlbc_matches.call(path) }
 end

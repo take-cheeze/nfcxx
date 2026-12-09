@@ -2,7 +2,7 @@ name: Hexagon
 
 # Hexagon checks (docs/notes/hexagon.md, docs/notes/uop-hexagon.md). Kept out of the main CI job, and run only when a change
 # can affect them: the EDG front end that generates the C, the Hexagon harness (tests/hexagon/flatlink.rb
-# runs on the mruby interpreter, scripts/mrb.rb), the test cases it runs, nfcuop's Hexagon rendering, or the workflow itself.
+# runs under scripts/mrb.rb), the test cases it runs, nfcuop's Hexagon rendering, or the workflow itself.
 # Runs nightly (schedule) and on demand too (workflow_dispatch).
 on:
   schedule:
@@ -18,8 +18,6 @@ on:
       - "scripts/gen-c-target.rb"
       - "scripts/hexagon-predef.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.*"
-      - "scripts/mruby-tool-config.rb"
       - "scripts/pathb-dump.rb"
       - "scripts/pathb-hvx-emit.rb"
       - "tests/hexagon/**"
@@ -44,8 +42,6 @@ on:
       - "scripts/gen-c-target.rb"
       - "scripts/hexagon-predef.rb"
       - "scripts/mrb.rb"
-      - "scripts/setup-mruby.*"
-      - "scripts/mruby-tool-config.rb"
       - "scripts/pathb-dump.rb"
       - "scripts/pathb-hvx-emit.rb"
       - "tests/hexagon/**"
@@ -79,14 +75,11 @@ jobs:
         with:
           submodules: true
 
-      # ruby and rake only bootstrap the mruby build (scripts/setup-mruby.sh); python3 is not needed here.
+      # ruby runs the scripts (scripts/mrb.rb) and hexagon-predef.rb; python3 is not needed here.
       - uses: ./.github/actions/toolchain
         with:
           packages: ruby rake
           qbe: "false"
-
-      - name: Build the mruby interpreter (runs tests/hexagon/flatlink.rb)
-        run: scripts/setup-mruby.sh
 
       - name: Install clang-19 and qemu-user (Hexagon)
         run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static
@@ -98,7 +91,7 @@ jobs:
         run: CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static tests/hexagon/run.sh
 
       # The linux_hexagon target and the Path B HVX checks were jobs of their own: each spent ~1.5 min on the checkout,
-      # toolchain, mruby and clang-19 set-up above for 10-15 s of tests, so they share this job. !cancelled(): a failure in
+      # toolchain and clang-19 set-up above for 10-15 s of tests, so they share this job. !cancelled(): a failure in
       # one group does not hide the next.
       - name: Hexagon EDG cache key
         if: ${{ !cancelled() }}

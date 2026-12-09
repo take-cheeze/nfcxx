@@ -19,7 +19,7 @@
 # This is a line-by-line port of the Python original (tests/mruby/oracle/pathb-qbe-emit.py, deleted; the oracle port is tests/mruby/oracle/pathb-qbe-emit.rb) to mruby; the output,
 # the messages on stderr and the exit status are identical (tests/mruby/run.sh compares them). Notes on the port:
 #   - mruby has no Regexp: the three patterns of the original are character checks (as_int, reg?, qname?).
-#   - Integer constants go up to 2**64 - 1, so the interpreter needs mruby-bigint (scripts/mruby-tool-config.rb).
+#   - Integer constants go up to 2**64 - 1, so an mruby that runs it needs mruby-bigint (scripts/mruby-tool-config.rb).
 #   - Python's repr(float) (the shortest digits that read back the same double) is rebuilt in py_float_repr with
 #     exact bigint arithmetic, because mruby's own float formatting prints at most 15 significant digits.
 #   - A Python tuple prints as (a, b) in messages, so types (Arrays here) print with tyrepr.
