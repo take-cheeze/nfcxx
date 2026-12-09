@@ -123,7 +123,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-wasm
-          key: mruby-wasm-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/setup-mruby-wasm.sh', 'scripts/mruby-wasm-config.rb', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
+          key: mruby-wasm-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/setup-mruby-wasm.sh', 'scripts/setup-mruby-wasm.rb', 'scripts/mruby-wasm-config.rb', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
 
       - name: Build the in-browser compiler
         if: steps.pathbwasm.outputs.cache-hit != 'true' || steps.mrubywasm.outputs.cache-hit != 'true'
