@@ -19,39 +19,60 @@ interpreted and a compiled program therefore give the same results by constructi
 (below).
 
 The IR is low-level: functions of statements (`let`, `set`, `store`, `if`, `goto`, `label`, `eval`, `return`) over
-expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators, the checked
-`cdiv` and `crem`, and the `double` operators of the lowering's Float fast paths: `i2f`, `fadd`, `fsub`, `fmul`, `fdiv`,
-`lt.f` and the other comparisons). A global's initializer may hold `zero`, `scalar`, `addr` and `bytes` items (mrbbc's
-names tables are arrays of data addresses). The interpreter (`nfcast_rb.cpp`):
+expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators, and the double
+operators of the word layouts' inline Floats). The interpreter (`nfcast_rb.cpp`):
 
 - parses the module's S-expressions and builds a node tree for each function. Each node's `eval` returns its value in 64
-  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended, a `double` as its bits);
+  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended);
 - numbers each function's registers densely. The IR's numbers are sparse: a parameter can be `%90000`;
 - keeps a call's registers and slots on the C stack (`alloca`), and nothing that needs a destructor, because a Ruby raise
   is a `longjmp` through the runtime (`runtime_guard`) that crosses interpreter frames;
 - calls the runtime's functions directly, found with `dlsym` in the host executable, which links the runtime with
-  `-rdynamic`. A call of integer-class arguments passes 6 words, or 16 for a longer one. A call with a `double`
-  argument or result (`mrbbc_flt_box`) goes through a type of 6 integer and 8 `double` parameters: SysV x86-64 and
-  AAPCS64 each fill the integer and the floating-point registers in their own order, so the callee reads the ones it
-  takes. More of either is refused, as is a module function with a `double` parameter that C calls (a trampoline takes
-  integer words only);
+  `-rdynamic`. Every argument is of the integer class: a call of up to 6 arguments goes through a pointer of its own
+  arity, a longer one passes 16 words. A call with a double (`mrbbc_flt_box`) passes 6 words and 8 doubles, which System V
+  puts in separate registers;
+- keeps a double as its 64 bits, and evaluates the inline Float code (`i2f`, `fadd`, `fsub`, `fmul`, `fdiv`, `lt.f`,
+  `le.f`) and the checked integer division (`cdiv`, `crem`) the lowering emits;
 - reaches the module's own functions from C through trampolines: one C function per module function whose address the
   runtime gets. These are `mrbbc_user_call`, `mrbbc_user_yield`, and the bodies `mrbbc_protect` runs;
-- folds the commonest shapes:
-  - a register defined once as a constant address in the frame's slots disappears into the loads and stores that use it;
-  - loads and stores at constant slot offsets are single nodes;
+- rewrites each function's statements before it makes their nodes:
+  - a register defined once as a constant address in the frame's slots disappears into the loads and stores that use it,
+    and one defined once by a constant expression into its uses; an `if` on a constant keeps the block it takes;
+  - a register defined once and read once, by a later statement of the same block, is replaced there by its expression
+    when that keeps the order of memory effects: the expression may load only if nothing in between calls, and call only
+    if it moves to the very next statement and that statement reads no memory first. So
+    `(let %a (and %x 1)) (let %b (eq %a 1)) (if %b ...)` is one test, `(if (eq (and %x 1) 1) ...)`;
+- makes nodes that specialize on the IR's shapes:
+  - loads and stores at constant slot offsets, at a register plus a constant, and at constant addresses (a global's
+    fields: `(offset @"g" k)` is folded) are single nodes;
   - comparisons and arithmetic have one node class per operator and operand shape (two registers; a register and a
-    constant);
-  - the small-integer test `(eq (and X 1) 1)` is one node.
+    constant, also when the constant is on the left of a comparison; two operands read in place); two constants fold;
+  - the small-integer tests `(eq (and X 1) 1)` and `(eq (and (and X Y) 1) 1)` are one node;
+  - the commonest statements are templates over the expression they evaluate, held by value, so that the statement and
+    its expression are one call: a register's assignment, a store, an `eval` of a call, a branch, and the pairs
+    `(let %r E) (if %r ...)` and `(let %r (load ...)) (if C ...)` where C reads `%r`;
+  - a call's arguments that are registers, constants, slot addresses or loads are read in place, without a call of a node.
 
-A `goto` inside an `if` returns to the top-level loop, which resumes at the label. A label inside an `if` (mrbbc puts
-the end of an operator's fast path there) is reached by flattening that `if` into the top level: a jump to its `else`
-part unless the condition holds, the `then` part, a jump past the `else` part, then the `else` part.
+## Control flow
+
+A function's statements are linked, not listed (`Builder`, "control flow"). Each statement does its work and then
+tail-calls the statement after it: its `next`, or the first statement of one arm of a branch. An `if` is such a branch, a
+forward `goto` is no statement at all but the links that lead to its label, and labels may be anywhere, also inside an
+`if`'s blocks. A backward `goto` is a `Goto` node: it returns its target to `exec_top`'s loop, which runs the chain from
+there, so `Goto::exec` and `exec_top` are where every loop goes round. A `return`, or the end of the function (`End`),
+returns null and the call ends. The chain is a chain of jumps only with the compiler's sibling-call optimization, which
+the build asks for (`-foptimize-sibling-calls`); without it, it is a recursion as deep as the statements between two
+backward gotos.
+
+A call's slots are zeroed on entry except the register frame and the GC record, which `mrbbc_gc_enter` sets, the rule of
+the C emitter (`scripts/pathb-c-emit.rb`).
 
 ## The compiled tier
 
-The host (`nfcast_rb_main.cpp`, built by `scripts/nfcast-rb-build.rb` into `build/nfcast-rb/nfcast-rb`) runs
-`nfcast-rb PROGRAM.ir [ARGS...]`. Its compiled tier:
+The host (`nfcast_rb_main.cpp`, built by `scripts/nfcast-rb-build.rb` into `build/nfcast-rb/nfcast-rb`, with a stamp of its
+inputs beside it) runs `nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS...]`. `--progname` makes NAME the program's
+`$0` (and the name its uncaught errors start with) in place of the IR's path. `--check` only loads the IR and says whether the
+interpreter takes it. Its compiled tier:
 
 - **The cache.** An entry is a shared object named by a 128-bit digest of the IR text, the emitter, QBE, the C compiler
   and the host executable. The default directory is `${XDG_CACHE_HOME:-~/.cache}/nfcast-rb` (`NFCAST_RB_CACHE`). It is
@@ -94,16 +115,46 @@ calls of module functions):
 
 | run | time |
 | --- | --- |
-| nfcast-rb, interpreted (`NFCAST_RB_TIER=off`) | 0.33 s |
+| nfcast-rb, interpreted (`NFCAST_RB_TIER=off`) | 0.14 s (0.33 s before the control flow and node changes below) |
 | nfcast-rb, first run (`background`: interpreted, then compiled once ready) | 0.19 s |
 | nfcast-rb, `sync` first run (compiles before the start) | 0.07 s |
 | nfcast-rb, a cached run (compiled from the start) | 0.02 s |
 | mruby 4.0 (`build/mruby-tool/bin/mruby`) | 0.04 s |
 | CRuby 4.0 | 0.08 s |
 
-The interpreter is about 8 times slower than mruby's VM. Its nodes are a few machine instructions each, while mruby's
-opcodes are whole Ruby operations; most of its time is spent in register assignments and conditionals. Folding the
-slot-address registers and specializing the operators took it from 0.69 s to 0.33 s. The design leaves speed to the tier.
+(The tier rows are as measured before the interpreter's changes.)
+
+`tests/nfcast-rb/bench.sh` times the interpreter on four programs of `tests/nfcast-rb/bench` against mruby's VM: best of 5,
+wall-clock, the load of the IR included, on one machine (x86-64, GCC 13):
+
+| program | what it does | before | now | mruby 4.0 |
+| --- | --- | --- | --- | --- |
+| `fib_loop` | `fib(27)` and a 300,000-iteration `while` loop | 0.326 s | 0.137 s | 0.047 s |
+| `objects` | 150,000 rounds of small methods, attribute readers and writers, `Vec.new` | 0.462 s | 0.216 s | 0.069 s |
+| `blocks` | `each`, `map`, `select`, `each_with_index` and `Hash#each` over 2,000 elements, 30 times | 0.103 s | 0.047 s | 0.041 s |
+| `strings` | 60,000 interpolations and appends | 0.074 s | 0.057 s | 0.025 s |
+
+"Before" is the interpreter of a list of statements per function, each statement a virtual call that returned how control
+left it, and each expression another (with the Float support of 4686b2cfd). What paid, measured on `fib_loop` (wall-clock;
+callgrind's instruction counts in parentheses):
+
+| change | time | instructions |
+| --- | --- | --- |
+| before | 0.33 s | 3.53 G |
+| linked statements (forward gotos and ifs as links), statement templates over a by-value expression, the rewriting (slot and single-use registers), calls by arity | 0.19 s | 1.39 G |
+| constant folding (registers, operators, ifs), constants on the left, shift and xor nodes, call nodes per result type | | 1.21 G |
+| load-and-test branches, the two-register small-integer test, arguments read without a branch, substitution past lets | | 1.17 G |
+| loads at constant addresses, operands read in place for any operator | 0.14 s | 1.16 G |
+| statements tail-call the next (only a backward goto returns to the loop) | 0.137 s (7%) | 1.16 G |
+
+Tried and dropped, as no faster within the noise (±5%): pairing adjacent straight-line statements into one node, masked
+tag tests and more operand kinds (a byte load, a load through a loaded pointer).
+
+The interpreter is now 1.1 to 3 times slower than mruby's VM. What is left is mostly the count of statements: the IR
+spells out each Ruby operation's fast path (a fixnum test, the operation, an overflow test, the store of the result, the
+Float path), about 3.5 times as many statements as mruby runs opcodes on `fib_loop`, and each call of a Ruby method is
+seven calls of the runtime (`mrbbc_method_enter`, `mrbbc_bind`, two `mrbbc_find_ic`, two `mrbbc_unwind_check`,
+`mrbbc_gc_leave`) that the compiled code makes too. The design leaves speed to the tier.
 The interpreter's job is to start at once and run while the compile happens. On the suite's largest program
 (`ensure_several`, 250 KB of IR), mrbc_rb plus the lowering take 0.22 s. The compile (emitter, QBE, `cc -shared`) takes
 0.25 s more. The interpreter parses that IR and runs the whole program in 0.016 s.
@@ -111,7 +162,7 @@ The interpreter's job is to start at once and run while the compile happens. On 
 ## Tests
 
 - `MRBBC_BACKEND=nfcast-rb tests/mrbbc/lower/run.sh` runs the whole lowering suite in the interpreter, against the same
-  references as the compiled programs. That is 668 value programs and 382 runtime errors. The host for this is built
+  references as the compiled programs. That is 683 value programs and 383 runtime errors. The host for this is built
   without libuv (`NFCAST_RB_UNHOSTED=1`), as the suite's programs are.
 - `tests/nfcast-rb/run.sh` runs each value program of the suite five ways and requires the same output and status from
   each: interpreted, compiled by `sync`, compiled from the cache (with no interpreted call), and switched to compiled
@@ -128,10 +179,11 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
 ## Limits
 
 - `MRBBC_VALUE=8` only, and an x86-64 or AArch64 System V host: the calls pass every argument as an integer word.
-- The program comes as IR. `mrbc_rb` and `mrbbc_lower` make it; nfcast-rb does not read Ruby itself yet, and
-  `scripts/mrbbc-run` is not wired to it.
+- The program comes as IR. `mrbc_rb` and `mrbbc_lower` make it; nfcast-rb does not read Ruby itself. `scripts/mrbbc-run`
+  makes the IR of a script and runs it here while the script's native build goes on (`mrbbc-run.md`).
 - No on-stack replacement: a long loop in one call stays interpreted until that call returns. The top-level program
   (`mrb_irep_0`) never switches in the run that compiles.
-- The interpreter does not specialize on values (no rewriting nodes, no inlining). Its nodes specialize on the IR's shapes
-  only, because the IR has already resolved Ruby's dynamic operations into runtime calls.
+- The interpreter does not specialize on values (no nodes that rewrite themselves at run time, no inlining). Its nodes
+  specialize on the IR's shapes when they are made, because the IR has already resolved Ruby's dynamic operations into
+  runtime calls with their own inline caches.
 - One module per process: the trampolines are global, and there are 2048 of them.

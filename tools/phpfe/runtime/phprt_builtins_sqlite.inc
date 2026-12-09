@@ -191,7 +191,7 @@ static int sqlite_builtin(PV *r, PV *args, int nargs) {
     PStr *path = to_str(ARG(1));
     int flags = nargs > 2 ? (int)get_long(ARG(2)) : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(path->s, &db, flags | (strncmp(path->s, "file:", 5) ? 0 : SQLITE_OPEN_URI), NULL);
+    int rc = sqlite3_open_v2(phprt_fs(path->s), &db, flags | (strncmp(path->s, "file:", 5) ? 0 : SQLITE_OPEN_URI), NULL);
     if (rc != SQLITE_OK) {
       sq_error_pair(r, rc, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
       if (db) sqlite3_close(db);

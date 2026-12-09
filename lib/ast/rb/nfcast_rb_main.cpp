@@ -1,6 +1,7 @@
-// nfcast-rb's host executable: `nfcast-rb PROGRAM.ir [ARGS...]` runs the lowered Ruby program PROGRAM.ir (mrbbc's Path B IR)
-// in the interpreter, against the runtime this executable links (docs/notes/nfcast-rb.md). The runtime calls the module back
-// through mrbbc_user_call and mrbbc_user_yield, defined here: they forward to the module's own (interpreted or compiled).
+// nfcast-rb's host executable: `nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS...]` runs the lowered Ruby program PROGRAM.ir
+// (mrbbc's Path B IR) in the interpreter, against the runtime this executable links (docs/notes/nfcast-rb.md). The runtime
+// calls the module back through mrbbc_user_call and mrbbc_user_yield, defined here: they forward to the module's own
+// (interpreted or compiled).
 //
 // The compiled tier: the same IR compiled (pathb-qbe-emit, QBE, cc -shared) into a shared object kept in a cache directory
 // under the digest of the IR and of the tools. A run whose object is in the cache runs compiled from its start. Otherwise the
@@ -19,6 +20,8 @@
 //   NFCAST_RB_VERBOSE=1    say on stderr when the tier compiles and when it switches
 //   NFCAST_RB_PRINT_VALUE=1  print the value the program returns the way mruby's p prints it (tests/mrbbc/runtime/driver.c)
 //   NFCAST_RB_STATS=1      print the counts of interpreted and compiled calls on stderr at exit
+// --progname=NAME makes NAME the program's $0 in place of PROGRAM.ir (scripts/mrbbc-run passes the script's name).
+// --check only loads PROGRAM.ir: exit 0 when the interpreter takes it, else 2 with the reason (scripts/mrbbc-run asks first).
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -217,8 +220,16 @@ extern "C" void mrbbc_user_call(int id, MV* ret, MV* argv, MV* blk, long argc) {
 extern "C" void mrbbc_user_yield(MV* ret, const MV* blk, MV* argv, long argc) { g_user_yield(ret, blk, argv, argc); }
 
 int main(int argc, char** argv) {
+  // --progname=NAME: the program's $0 (and the name its errors start with) is NAME, not the IR's path
+  const char* progname = nullptr;
+  bool check = false;
+  for (; argc >= 2 && std::strncmp(argv[1], "--", 2) == 0; ++argv, --argc) {
+    if (std::strncmp(argv[1], "--progname=", 11) == 0) progname = argv[1] + 11;
+    else if (std::strcmp(argv[1], "--check") == 0) check = true;
+    else break;
+  }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: nfcast-rb PROGRAM.ir [ARGS...]\n");
+    std::fprintf(stderr, "usage: nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS...]\n");
     return 2;
   }
   std::ifstream in(argv[1], std::ios::binary);
@@ -233,6 +244,12 @@ int main(int argc, char** argv) {
   if (!g_m) {
     std::fprintf(stderr, "nfcast-rb: %s: %s\n", argv[1], err.c_str());
     return 2;
+  }
+  if (check) {
+    bool ok = nfcast_rb::function_address(g_m, "mrb_irep_0") && nfcast_rb::function_address(g_m, "mrbbc_user_call") &&
+              nfcast_rb::function_address(g_m, "mrbbc_user_yield");
+    if (!ok) std::fprintf(stderr, "nfcast-rb: %s: not a program (no mrb_irep_0, mrbbc_user_call or mrbbc_user_yield)\n", argv[1]);
+    return ok ? 0 : 2;
   }
   std::string mode = env_or("NFCAST_RB_TIER", "background");
   if (const char* so = std::getenv("NFCAST_RB_SO"); so && *so && std::getenv("NFCAST_RB_SO_AFTER")) {
@@ -264,7 +281,8 @@ int main(int argc, char** argv) {
   }
   if (const char* st = std::getenv("NFCAST_RB_STATS"); st && *st == '1') std::atexit(print_stats);
   alignas(16) unsigned char ret[64] = {0};
-  // the program sees itself as argv[1] onward: its $0 is the IR's path
+  // the program sees itself as argv[1] onward: its $0 is the IR's path, or --progname's
+  if (progname) argv[1] = const_cast<char*>(progname);
   mrbbc_progname = argv[1];
   mrbbc_set_args(argc - 1, argv + 1);
   mrbbc_run(entry, reinterpret_cast<MV*>(ret));
