@@ -44,9 +44,11 @@ placeholders, and each device module is registered with the runtime.
   call). Not a mere hint: without `.maxntid` ptxas allows blocks of 1024 threads and caps the kernel at 64 registers,
   and llama.cpp's `flash_attn_ext_vec` (D=64) then got 60 registers and issued its K and V row loads one or two at a
   time; with `.maxntid 128` it gets 96 and batches them (6.23 -> 4.97 us a call). It is `.minnctapersm 1` that frees the registers (`.maxntid` alone: 56, no
-  batching), and it also moves mul_mat_vec_q's q4_0/q8_0 kernels without the gate from 40 to 50 registers (nvcc: 47
-  and 56): their 896-block launch then fits 9 blocks an SM instead of 12, 10.38 -> 11.43 us a call, which cancels the
-  flash attention gain in decode (384 -> 383 tok/s with every unit rebuilt; 388 with only the fattn-vec unit). A function named in the arguments must
+  batching). It also raises mul_mat_vec_q's registers as it does nvcc's (the fused q4_0 kernel 43 -> 96, nvcc 96; the
+  q4_0 one without the gate 40 -> 48, nvcc 47), which first cancelled the flash attention gain in decode: the fused
+  kernel's tail, one warp reducing four rows, was serial in nfcxx's code and costly at half the blocks an SM. With that
+  loop unswitched (`docs/notes/pathb-ir-passes.md`, "Loop unswitching") decode is 422.6 -> 442.6 tok/s against main
+  (`docs/notes/llamacpp.md`). A function named in the arguments must
   be callable in device code (`__device__` or `__host__ __device__`), as all of llama.cpp's are. `bounds.cu` runs on the
   GPU; `rewrite/launch_bounds.cu` checks the device unit and the PTX header.
 - **Dynamic extern shared memory** (13 files): `extern __shared__ T name[];` is removed and each `name[...]` becomes

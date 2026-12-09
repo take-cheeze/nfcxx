@@ -117,15 +117,26 @@ A loop whose body tests a local scalar that the loop never writes becomes two co
 its `then` statements in `LOOP'` and its `else` statements in `LOOP''` (as a `block`, so `break` and `continue` keep their
 loop; the second copy's registers are renumbered). Conditions: `S` is only loaded and stored by name (its address is not taken,
 so no call or pointer writes it), nothing in the loop (nested loops included) stores to it, and the register is not changed by
-a `set`. A loop with a label, `goto` or asm block is left alone, and so is one over 40000 nodes or past the function's budget
-(it may at most double). Innermost loops first; the test made for an inner loop does not unswitch an enclosing one again. Only
-with `--device-module`; the CUDA driver passes it after `--sroa` (`NFCXX_CUDA_UNSWITCH=0` turns it off).
+a `set`. A loop with labels and `goto`s is unswitched when its gotos jump to its own labels and no goto outside jumps into
+it (a `switch`'s `break` is such a goto): the second copy's labels get the suffix `.iusN`. A loop with an asm block is left
+alone, and so is one over 40000 nodes or past the function's budget (it may at most double). Innermost loops first; the test
+made for an inner loop does not unswitch an enclosing one again. A `#pragma unroll` marker before the loop's for-block,
+`(eval (call void &"__nfcxx_unroll")) (block (store $I V) (loop ...))`, is moved into both arms, each before a for-block of
+its own, so both copies are unrolled. Only with `--device-module`; the CUDA driver passes it after `--sroa`
+(`NFCXX_CUDA_UNSWITCH=0` turns it off).
 
 Why: llama.cpp's `mul_mat_vec_q` with the fused gate tests `use_gate` between each row's two dot products. The ifs split the
 loop into blocks, and ptxas does not move the gate's loads above them, so the loop issues its loads in four batches and waits
 for memory four times; nvcc's loop is unswitched (two loops, the gate one a single block of 25 loads and then the 16 dp4a). See
 `docs/notes/llamacpp.md`, "Decode against nvcc", for the measurement: with the device checks on, their branches still split
 the loop and the gain is small.
+
+The same kernel's last part sums each row's partial sums across the warp in a `#pragma unroll` loop over the rows, which
+tests `use_gate` three times and ends in `switch (glu_op)`. Before labels were allowed, that loop was not unswitched: the
+warp left in each block (the others return before it) did the four rows' shuffle reductions and stores one row after the
+other, about 1850 cycles against nvcc's 540 (clock64 stamps in a microbenchmark). That cost little while the kernel had 43
+registers and ten blocks an SM, but with `__launch_bounds__` (96 registers, five blocks) the block's registers stay held
+through that tail; unswitched, the rows' reductions interleave as nvcc's do.
 
 ## Use
 

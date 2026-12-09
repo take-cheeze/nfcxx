@@ -3089,8 +3089,12 @@ end
 # the gate's loads with the others, so the loop waits for memory four times instead of once, as nvcc's unswitched loop does).
 # Rule: S is a slot only ever loaded and stored by name (its address is not taken, so no call or pointer writes it), the
 # loop (nested loops included) has no store to S, and %r is not changed by a set. The test reads S before the loop, where
-# S has the value every read in the loop sees. A loop with a label, goto or asm block is left alone (its copies would share
-# names), and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
+# S has the value every read in the loop sees. The labels of the loop's second copy get fresh names (subst's label suffix),
+# so a loop with labels and gotos is unswitched when its gotos jump to its own labels and no goto outside jumps into it
+# (a switch's `break` inside the loop is one: llama.cpp's mul_mat_vec_q sums its rows in a loop that ends with
+# `if (use_gate) switch (glu_op) ...`, and the ifs on use_gate kept each row's reduction and store apart, so the block's last
+# warp did the four rows one after the other while the block held its registers). A loop with an asm block is left alone,
+# and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
 # first; the test made for it does not unswitch an enclosing loop again. GPU device modules only (--device-module).
 UNSWITCH_MAX_NODES = 40_000
 $unswitch_max_growth = 2.0   # a function grows by unswitching to at most this times its size
@@ -3129,7 +3133,7 @@ def us_named_only_slots(fn)
 end
 
 def us_new_acc
-  { stores: {}, sets: {}, lets: {}, opaque: false }
+  { stores: {}, sets: {}, lets: {}, opaque: false, labels: {}, gotos: Hash.new(0) }
 end
 
 def us_scan(x, acc)
@@ -3138,16 +3142,21 @@ def us_scan(x, acc)
   when "store" then acc[:stores][x[2]] = true if us_slot?(x[2])
   when "set" then acc[:sets][x[1]] = true
   when "let" then acc[:lets][x[1]] = x[3]
-  when "label", "goto", "asm-block" then acc[:opaque] = true
+  when "label" then x[1].is_a?(String) ? acc[:labels][x[1]] = true : acc[:opaque] = true
+  when "goto" then x[1].is_a?(String) ? acc[:gotos][x[1]] += 1 : acc[:opaque] = true
+  when "asm-block" then acc[:opaque] = true
   end
   x.each { |y| us_scan(y, acc) }
 end
 
 # The (if %r ...) of loop on a slot it may unswitch: [slot, type, the condition registers on it (a Hash)], or nil.
-def us_candidate(loop, simple, made)
+def us_candidate(loop, simple, made, fn_gotos)
   acc = us_new_acc
   us_scan(loop, acc)
   return nil if acc[:opaque]
+  # its gotos stay inside it, and nothing outside jumps to its labels
+  return nil unless acc[:gotos].all? { |l, n| acc[:labels].key?(l) && fn_gotos[l] == n }
+  return nil unless acc[:labels].keys.all? { |l| fn_gotos[l] == acc[:gotos][l] }
   first = nil
   type = nil
   find = lambda do |x, top|
@@ -3183,6 +3192,37 @@ def us_resolve(x, regs, side)
   x.map { |y| us_resolve(y, regs, side) }
 end
 
+def us_unroll_marker?(x)
+  x.is_a?(Array) && x[0] == "eval" && x.length == 2 && x[1].is_a?(Array) && x[1][0] == "call" &&
+    x[1][2] == "&\"__nfcxx_unroll\""
+end
+
+# A #pragma unroll marker is for the loop of the for-block after it, (block (store $I V) (loop ...)) (pathb-ptx-emit's
+# Fn::stmt). When that loop was unswitched, the for-block is (block (store $I V) (block (let %c ..) (if %c (then L')
+# (else L'')))): it becomes the test with a marked for-block in each arm, so both copies are unrolled as the loop was.
+def us_fix_markers(list, made)
+  out = []
+  i = 0
+  while i < list.length
+    a = list[i]
+    b = list[i + 1]
+    if us_unroll_marker?(a) && b.is_a?(Array) && b[0] == "block" && b.length == 3 && b[1].is_a?(Array) &&
+       b[1][0] == "store" && (u = b[2]).is_a?(Array) && u[0] == "block" && u.length == 3 &&
+       u[1].is_a?(Array) && u[1][0] == "let" && made.key?(u[1][1]) && u[2].is_a?(Array) && u[2][0] == "if" &&
+       u[2][2].is_a?(Array) && u[2][2][0] == "then" && u[2][2].length == 2 &&
+       u[2][3].is_a?(Array) && u[2][3][0] == "else" && u[2][3].length == 2
+      init = b[1]
+      arm = ->(side, l) { [side, copy_form(a), ["block", copy_form(init), l]] }
+      out << ["block", u[1], ["if", u[2][1], arm.("then", u[2][2][1]), arm.("else", u[2][3][1])]]
+      i += 2
+      next
+    end
+    out << a
+    i += 1
+  end
+  out
+end
+
 def unswitch_function(fn)
   return [0, fn] unless $device_module
   simple = us_named_only_slots(fn)
@@ -3191,11 +3231,14 @@ def unswitch_function(fn)
   budget = (node_count(fn) * ($unswitch_max_growth - 1)).to_i
   made = {}
   count = 0
+  fn_acc = us_new_acc
+  fn.each { |x| us_scan(x, fn_acc) if x.is_a?(Array) && x[0] != "slot" }
+  fn_gotos = fn_acc[:gotos]
   rewrite = lambda do |x|
     return x unless x.is_a?(Array)
     y = x.map { |c| rewrite.(c) }   # nested loops first
-    return y unless y[0] == "loop"
-    cand = us_candidate(y, simple, made)
+    return us_fix_markers(y, made) unless y[0] == "loop"
+    cand = us_candidate(y, simple, made, fn_gotos)
     return y unless cand
     slot, type, regs = cand
     n = node_count(y)
@@ -3208,7 +3251,14 @@ def unswitch_function(fn)
     us_scan(off, acc)
     map = {}
     atoms_flat(off).each { |a| map[a] = a if a.is_a?(String) && id_number(a) && !acc[:lets].key?(a) }
+    map[:label_k] = "us#{count}" unless acc[:labels].empty?   # the copy's labels: NAME.iusN
     off = subst(off, map, st)
+    unless acc[:labels].empty?
+      map.delete(:label_k)
+      renamed = us_new_acc
+      us_scan(off, renamed)
+      renamed[:gotos].each { |l, n| fn_gotos[l] += n }   # an enclosing loop counts the copy's gotos too
+    end
     made.keys.each { |r| made[map[r]] = true if acc[:lets].key?(r) && map.key?(r) }
     c = "%#{st[:next]}"
     st[:next] += 1
@@ -3216,7 +3266,7 @@ def unswitch_function(fn)
     count += 1
     ["block", ["let", c, type, ["load", type, slot]], ["if", c, ["then", on], ["else", off]]]
   end
-  out = fn.map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }
+  out = us_fix_markers(fn.map { |x| x.is_a?(Array) && x[0] != "slot" ? rewrite.(x) : x }, made)
   [count, out]
 end
 
