@@ -29,6 +29,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hexagon_graph/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -51,6 +52,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hexagon_graph/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -102,6 +104,11 @@ jobs:
 
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
+
+      # The graph program emitter in Ruby (scripts/uopgen/targets/dsp_graph.rb) replaying captures of the tinygrad fork: the same
+      # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
+      - name: Hexagon graph program emitter (tests/uop/hexagon_graph)
+        run: tests/uop/hexagon_graph/run.sh
 
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
