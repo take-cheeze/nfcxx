@@ -1910,6 +1910,19 @@ def r_offset(fn, x)
   raise BadIR, "offset form" unless x.length == 3
   safe = $safe && fn.sp_safe[fn.cur_let]   # an access-only pointer into a slot (sp_safe_regs)
   a = safe ? fn.addr_opnd(x[1]) : fn.opnd(x[1], "l")
+  if reg?(x[2])
+    # a byte count in an integer register (signed): the address plus it
+    k = fn.opnd(x[2])
+    kl = k.t
+    if k.cls != "l"
+      kl = fn.tmp
+      fn.emit("#{kl} =l #{!k.ty.nil? && k.ty[0] == "int" && k.ty[2] && !k.ty[3] ? "extsw" : "extuw"} #{k.t}")
+    end
+    t = fn.tmp
+    fn.emit("#{t} =l add #{a.t}, #{kl}")
+    t = sp_derive(fn, a.t, t) if $safe && !safe
+    return Val.new(t, "l", ["ptr", nil])
+  end
   n = as_int(x[2])
   t = fn.tmp
   fn.emit("#{t} =l add #{a.t}, #{n}")

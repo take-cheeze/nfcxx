@@ -11,7 +11,7 @@
 #
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), static tables of data items' addresses, functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
-# if/then/else, label, goto and return over the operations offset, load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
+# if/then/else, label, goto and return over the operations offset (by a constant or an integer register), load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
 # le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
 # and i2f (from an integer). Anything else is refused, never guessed.
 #
@@ -789,6 +789,12 @@ class CEmit
     when "offset"
       raise Refused, "offset to a #{text_of(t)}" unless ptr_type?(t)
       k = e[2]
+      if reg?(k)
+        # a byte count in an integer register (signed)
+        kt = text_of(reg_type(k))
+        raise Refused, "offset by a register of type #{kt}" unless %w[int long long_long].include?(kt)
+        return "(void *)((unsigned char *)#{pointer(e[1])} + #{reg_ref(k)})"
+      end
       raise BadIR, "offset #{text_of(e)}" unless k.is_a?(String) && k.to_i.to_s == k
       return pointer(e[1]) if k == "0"
       "(void *)((unsigned char *)#{pointer(e[1])} + #{k})"

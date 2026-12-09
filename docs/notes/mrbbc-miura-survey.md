@@ -49,7 +49,7 @@ This note lists the ideas by source and marks each one:
 | callinfo alignment | pad `mrb_callinfo` | no: mrbbc has its own frame layout |
 | guard removal | drop a type guard for a register whose type is already known | **done** for integer constants (KnownInts); **later** for a type that a guard proved earlier in the block |
 | literal folding | `LOADI R2, c; ADD R1` uses the immediate | **done** (KnownInts) |
-| primitive-izing frequent methods | `Integer#/`, `Array#[]` and similar compiled inline (the blog's part 11) | **done** for integer `/` and `%`, and for Float in the runtime (below); **next**: Float inline in the lowered code |
+| primitive-izing frequent methods | `Integer#/`, `Array#[]` and similar compiled inline (the blog's part 11) | **done** for integer `/` and `%`, for Float in the runtime (below), and for `Array#[]`, `Array#[]=` and `size` in the lowered code (mrbbc-pathb.md, "Array indexing inline") |
 | instance creation | `new` plus `initialize` without the generic path | partly: `emit_new` calls `initialize` directly when the class is known |
 
 ## The other JIT articles
@@ -70,7 +70,7 @@ exits; the optimizations are listed below.
 | code variants keyed by the predecessor pc and, for methods of fewer than 5 instructions, the caller pc (parts 2, 5, 7) | the same bytecode gets different machine code for each path into it; tiny methods get a copy per caller, which is how accessors were first inlined | no as such (needs the trace); its static parts are KnownInts and the accessor inlining |
 | inline call and return (part 8) | `ENTER` to `RETURN` of a callee compiled inside the caller's trace, with no VM round trip; about 2× mruby overall | no: mrbbc calls a compiled function already; it has no interpreter round trip to remove |
 | guards recorded once (parts 9, 13) | a guard records the type it proved in `reginfo`, so a later guard on the same register is skipped; `reginfo` is copied from the predecessor, so no merges are needed | **done** for constants; **next** for proved types (plan item 2). Without a trace mrbbc must merge at joins, or reset there as it does now |
-| primitives (part 11) | `mrbjit_define_primitive(class, name, generator)` registers a code generator for a C method; the send site runs it instead of calling the method. The author calls this the main source of the 2–4× | **done** for the operators the runtime treats as builtins (`builtin_op`); **next** for Float, then `Array#[]`, `Array#[]=` and `size` behind the existing class check |
+| primitives (part 11) | `mrbjit_define_primitive(class, name, generator)` registers a code generator for a C method; the send site runs it instead of calling the method. The author calls this the main source of the 2–4× | **done** for the operators the runtime treats as builtins (`builtin_op`), and for `Array#[]`, `Array#[]=` and `size` behind a class check ("Array indexing inline" in mrbbc-pathb.md); **next** for Float |
 | `new` without `funcall` (part 12) | allocation plus a direct call of `initialize`; `RETURN Ra` in `initialize` rewritten to `RETURN R0` | **done** (`emit_new`); the return value is ignored, so no rewriting is needed |
 | mruby-mmm (blog, 2014-05-25) | `obj.move` hands an object back to its class's cache, and the next `new` reuses it; ao-bench 18% faster | **later**: the same thing done automatically is escape analysis |
 | PArray (Qiita) | `PVector4`: a vector of unboxed doubles, `+` and `-` with SSE; 4.7× the Array version on the JIT | no as a class; the unboxed doubles are plan item 1 |

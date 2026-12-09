@@ -465,6 +465,12 @@ void mrbbc_flt_new(MV *dst, long long bits) {
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
 typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
+/* Array#[], Array#[]= and Array#size inline (mrb_lower.cpp's emit_ary_get, emit_ary_set, emit_ary_size) tell an Array by
+ * that byte too, read MAry's len at offset 0 and items past len and cap, and read the frozen bit as bit 1 of the byte
+ * after the kind (marked, then frozen: the first bit-field is the low bit on the targets the route uses;
+ * rterr/ary_index_inline_frozen checks it) */
+typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
+typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the

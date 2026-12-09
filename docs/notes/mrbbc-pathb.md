@@ -1656,6 +1656,57 @@ is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows 
 block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
 the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
 
+#### Array indexing inline
+
+The JIT's primitives (the blog's part 11, [mrbbc-miura-survey.md](mrbbc-miura-survey.md)) compile `Array#[]` and its
+kind at the send site. mrbbc now does the same for three of them, ahead of time:
+
+- `GETIDX` and `GETIDX0` (`a[i]`, `a[0]`): `emit_ary_get`.
+- `SETIDX` (`a[i] = v`): `emit_ary_set`.
+- `size` and `length` with no arguments (the zero-argument builtin's `SEND0`): `emit_ary_size`.
+
+Each tests the receiver in the lowered code and runs the operation there, then jumps past the runtime call, which stays
+as the slow path:
+
+- The receiver is an Array. In the word layouts it is an object word (8-aligned and not 0) whose header's kind byte, 4
+  bytes before the object, is `GC_ARY`, as the Floats test `GC_FLT`. In the 16-byte layout its tag byte is `MRBBC_ARY`
+  and the address is at offset 8.
+- The index is an Integer: a small one in the word layouts, a tagged int64 in the 16-byte one.
+- The index is in range. A negative index counts from the end: the sign mask of `i` adds the length, and one unsigned
+  comparison checks `0 <= i < len`.
+- For `[]=`, the frozen bit of the header (bit 1 of the byte after the kind) is clear.
+
+An index out of range, a Float or Bignum index, a Range, any other receiver (a Hash, a String, an object with its own
+`[]`) and a frozen Array go to the runtime as before. So do a read that gives `nil` and a write that grows the Array.
+The element address is `items + i * sizeof(MV)`, an `offset` by a register. The C emitter and the QBE emitter now
+accept such an offset; nfcast-rb already did.
+
+Where it applies:
+
+- The word layout must be as wide as a pointer (layout 8 on a 64-bit host, layout 4 on a 32-bit one).
+- The 16-byte layout needs an LP64 target, where the C `long` of `MAry`'s length is the index's int64.
+- Layout 4 on a 64-bit host keeps the calls.
+
+The runtime's `Array#[]` and `[]=` look up no program method (mruby's `OP_GETIDX` and `OP_SETIDX` do not either). Still,
+a program, gem or native method that defines `[]` or `[]=` turns that inline path off for the whole program.
+`size` and `length` run inline only on the builtin's path: with a program `size`, it is the branch where the lookup found
+none.
+
+`mrbrt.c` checks `GC_ARY`'s number and `MAry`'s field offsets at compile time. `rterr/ary_index_inline_frozen` checks the
+frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums loop (`p[0] - q[0]`) falls from 148.6 M to
+139.3 M instructions (6%). A small perceptron's training loop (`w[j] * row[j]`, `w[j] += ...`) falls from 96.1 M to
+86.3 M (10%); its remaining time is boxing Floats. `ary_index_inline.rb` covers:
+
+- in-range, negative and out-of-range indices, and `[][0]`;
+- a big index;
+- String, Hash and default-Hash receivers;
+- a Range index;
+- `[]=` that grows the Array, and a Hash `[]=`;
+- `size` and `length` of an Array, a String and a Hash;
+- a frozen Array.
+
+`ary_index_shadow.rb` has a class with its own `[]`, `[]=` and `size`.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
