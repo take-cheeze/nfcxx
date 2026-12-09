@@ -7904,6 +7904,37 @@ long mrbbc_mret_take(void) {
   return r;
 }
 
+/* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
+ * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
+ * outlives the call), the method takes the mask of the positions on entry, before anything can raise or call, and copies
+ * each fused parameter's length and items to a slot of its own frame (mrbbc_vargs_fill). Like mrbbc_mret_req, the
+ * request is the runtime's, so both tiers of nfcast-rb see it. */
+#define MRBBC_VARGS_POS 15
+static long mrbbc_vargs_req;
+static const MV *mrbbc_vargs_items[MRBBC_VARGS_POS];
+static long mrbbc_vargs_len[MRBBC_VARGS_POS];
+void mrbbc_vargs_ask(long pos, const MV *items, long n) {
+  mrbbc_vargs_req |= 1L << pos;
+  mrbbc_vargs_items[pos] = items;
+  mrbbc_vargs_len[pos] = n;
+}
+long mrbbc_vargs_take(void) {
+  const long r = mrbbc_vargs_req;
+  mrbbc_vargs_req = 0;
+  return r;
+}
+/* dst[0] = the length (an Integer), dst[1 .. cap] = the first items (the frame's nil past the length) */
+void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
+  const long n = mrbbc_vargs_len[pos];
+  long i;
+  dst[0] = int_value(n);
+  for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+}
+/* `param[idx]` of a fused parameter's slot (mrbbc_vargs_fill): mrbbc_vals_aref of its items */
+void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx) {
+  mrbbc_vals_aref(dst, slot + 1, (long)int_of(&slot[0]), idx);
+}
+
 void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
   MV r = vals_sum(src, n);
   *dst = r;
