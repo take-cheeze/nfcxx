@@ -5,8 +5,9 @@
 # the setup scripts of tests/poly/run.sh.
 #   NFCXX_BACKEND=gcc|pathb   (default: both; the interpreters of the setup scripts are built by Path B or gcc, not qbe)
 #   POLY_LANGS="ruby lua python js go"   (default: all five; one that cannot be built here is skipped with a SKIP line)
-#   UOP_HOST=1              build with the host g++ and the interpreters of scripts/setup-poly-host.sh (mruby, Lua and QuickJS built
-#                           with gcc; Go as scripts/setup-poly-go.sh builds it; the system CPython), for a machine where nfcxx is
+#   UOP_HOST=1              build with the host g++ and the interpreters of scripts/setup-poly-host.sh (Lua and QuickJS built with
+#                           gcc; Ruby's nfcast-rb engine and Go as scripts/setup-poly-rb.sh and setup-poly-go.sh build them; the
+#                           system CPython), for a machine where nfcxx is
 #                           not built. No sanitizers: the interpreters are not clean under them.
 #   UOP_POLY_OUT=DIR        keep the test program as DIR/test_poly-<label>
 # The model that test writes (model.onnx and model.json, built by the first language) is checked by tests/uop/onnx_check.py when numpy, onnx and
@@ -26,16 +27,10 @@ run_with() {
   for l in $langs; do
     case $l in
       ruby)
-        if [ "$be" = host ]; then
-          out=$(scripts/setup-poly-host.sh ruby 2>&1); rc=$?
-          if [ $rc = 3 ]; then echo "SKIP $label uop/poly ruby: $(tail -1 <<<"$out" | sed 's/^setup-poly-host: //')"; continue
-          elif [ $rc != 0 ]; then echo "FAIL $label uop/poly ruby (mruby build)"; tail -20 <<<"$out"; bad=1; continue; fi
-          dir=build/poly-host/ruby
-        else
-          if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly.sh 2>&1); then echo "FAIL $label uop/poly ruby (mruby build)"; tail -20 <<<"$out"; bad=1; continue; fi
-          dir=build/poly/$be
-        fi
-        defs+=(-DTEST_RUBY); incs+=(-I $dir/include); srcs+=(lib/poly/nfcpoly_mruby.cpp); libs+=($dir/lib/libmruby.a); built+=(ruby) ;;
+        # nfcast-rb: one engine library for every back end and the host (scripts/setup-poly-rb.sh, built with cc and c++)
+        if ! out=$(scripts/setup-poly-rb.sh 2>&1); then echo "FAIL $label uop/poly ruby (nfcast-rb engine build)"; tail -20 <<<"$out"; bad=1; continue; fi
+        defs+=(-DTEST_RUBY); incs+=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb); srcs+=(lib/poly/nfcpoly_rb.cpp)
+        libs+=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb"); built+=(ruby) ;;
       lua)
         if [ "$be" = host ]; then
           out=$(scripts/setup-poly-host.sh lua 2>&1); rc=$?
@@ -90,11 +85,14 @@ run_with() {
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       objs+=("$obj")
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-      (NFCXX_BACKEND=$be "${cc[@]}" -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1) &
+      (NFCXX_BACKEND=$be "${cc[@]}" -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || rm -f "$obj") &
       pids+=($!)
     done
     cbad=0
-    for p in "${pids[@]}"; do wait "$p" || cbad=1; done
+    # a compile's result is its object: bash can lose the status of a job the `jobs` poll above already saw end ("wait: pid
+    # ... is not a child of this shell", 127), so the status of wait is not used
+    for p in "${pids[@]}"; do wait "$p" 2>/dev/null; done
+    for o in "${objs[@]}"; do [ -s "$o" ] || cbad=1; done
     if [ "$cbad" = 1 ]; then
       echo "FAIL $label uop/test_poly (build)"; cat "$objdir"/*.log | grep -v 'prelinker' | head -40; fail=1; return
     elif ! out=$(NFCXX_BACKEND=$be "${cc[@]}" "${objs[@]}" "${libs[@]}" "${extra[@]}" -o "$tmp/$label/test_poly" 2>&1); then

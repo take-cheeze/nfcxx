@@ -183,13 +183,26 @@ bool World::eval(const std::string& source, MV* ret, RunError* err, const std::s
     if (err) *err = RunError{"ScriptError", "nfcast-rb: the World has no compiler", false, true};
     return false;
   }
+  CompileRequest req = next_request(source, filename);
+  // the key of the request: the source, then the external names (a different set may lower the sends differently)
+  std::string key = source;
+  key += '\0';
+  for (const std::string& n : req.extern_names) {
+    key += n;
+    key += '\n';
+  }
+  auto seen = evaluated_.find(key);
+  if (seen != evaluated_.end()) return run(mods_[seen->second].entry, ret, err);
   std::string ir, msg;
   bool syntax = false;
-  if (!compiler_->compile(next_request(source, filename), &ir, &msg, &syntax)) {
+  if (!compiler_->compile(req, &ir, &msg, &syntax)) {
     if (err) *err = RunError{syntax ? "SyntaxError" : "ScriptError", msg, syntax, true};
     return false;
   }
-  return load_ir(ir, ret, err);
+  const std::size_t index = mods_.size();
+  const bool ok = load_ir(ir, ret, err);
+  if (mods_.size() > index) evaluated_.emplace(std::move(key), index);
+  return ok;
 }
 
 bool World::load_ir(const std::string& ir, MV* ret, RunError* err) {

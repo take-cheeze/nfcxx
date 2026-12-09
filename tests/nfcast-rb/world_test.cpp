@@ -1,5 +1,5 @@
 // nfcast-rb's World under the mruby API (tests/nfcast-rb/multi.sh): Ruby source loaded at run time as several modules of one
-// runtime, through the calls nfcpoly's Ruby language makes (lib/poly/nfcpoly_mruby.cpp). Checks:
+// runtime, through the calls nfcpoly's Ruby language makes (lib/poly/nfcpoly_rb.cpp). Checks:
 //   - two loads sharing classes: the second calls the first's methods, reopens its class and subclasses it;
 //   - methods defined from C++ (a Kernel function with an environment, a C data class) called from Ruby;
 //   - Ruby called from C++ (mrb_funcall of program methods and of builtins; World::call);
@@ -72,6 +72,14 @@ mrb_value box_get(mrb_state* mrb, mrb_value self) {
   return mrb_fixnum_value(d ? d->v : -1);
 }
 
+// Box#call(k): a native method named call, which a module's `x.call(...)` reaches (the runtime's mrbbc_call_any)
+mrb_value box_call(mrb_state* mrb, mrb_value self) {
+  mrb_int k = 0;
+  mrb_get_args(mrb, "i", &k);
+  BoxData* d = static_cast<BoxData*>(mrb_data_get_ptr(mrb, self, &box_type));
+  return mrb_fixnum_value((d ? d->v : -1) * k);
+}
+
 struct CallJob {
   mrb_value self;
   const char* name;
@@ -122,6 +130,7 @@ int main(int argc, char** argv) {
   MRB_SET_INSTANCE_TT(box, MRB_TT_CDATA);
   mrb_define_method(M, box, "initialize", box_init, MRB_ARGS_REQ(1));
   mrb_define_method(M, box, "get", box_get, MRB_ARGS_NONE());
+  mrb_define_method(M, box, "call", box_call, MRB_ARGS_REQ(1));
 
   // ---- the first load: a class, a top-level method, a call of a C++ function ----
   mrb_value r = load(cxt,
@@ -230,7 +239,9 @@ int main(int argc, char** argv) {
         "a raise in a top level is the load's error");
   r = load(cxt, "later + twice(1)\n");
   check(M->exc == nullptr && mrb_integer(r) == 9, "the raising load's definitions stay, and later loads run");
-  check(world.module_count() >= 6, "the modules are all loaded");
+  r = load(cxt, "b = Box.new(7)\n[b.call(3), ->(x) { x + 1 }.call(1)]\n");
+  check(M->exc == nullptr && inspect(r) == "[21, 2]", "x.call of a native method named call, and of a lambda");
+  check(world.module_count() >= 7, "the modules are all loaded");
 
   mrb_ccontext_free(M, cxt);
   mrb_close(M);
