@@ -661,6 +661,9 @@ jobs:
             - "scripts/mrb.rb"
             - "tests/mrbbc-run/**"
             - "scripts/mrbbc-run*"
+            # mrbbc-run runs a script in nfcast-rb while its native build goes on (tests/mrbbc-run builds the host)
+            - "lib/ast/rb/**"
+            - "scripts/nfcast-rb-build*"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"

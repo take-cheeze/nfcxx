@@ -35,10 +35,37 @@ module ScriptWorldMrbbcBuild
     args + ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" }
   end
 
+  # the lowerer, the default one (re)built when it is missing or older than its sources
+  def self.ensure_lower
+    lower = self.lower
+    abort "mrbbc lowerer not executable: #{lower}" if ENV.key?('BC2CPP_MRBBC_LOWER') && !File.executable?(lower)
+    if !ENV.key?('BC2CPP_MRBBC_LOWER') &&
+       (!File.executable?(lower) || lower_sources.any? { |src| File.mtime(src) > File.mtime(lower) })
+      capture(File.join(ROOT, 'scripts/setup-mrbbc.sh'))
+    end
+    lower
+  end
+
+  # The Path B IR of SOURCES (in load order): bc2cpp's mrbbc backend, mrbc_rb then LOWER, the first step of a build, and what
+  # nfcast-rb interprets (scripts/mrbbc-run.rb runs it there while the build goes on). DIR is a scratch directory (bc2cpp's
+  # world root). RECORD and RECORD_ENV: the ruby options and environment that make the step list the files it loaded.
+  # Aborts (SystemExit) when the lowering fails or refuses the program.
+  def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {})
+    env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
+             .to_h { |key| [key, nil] }
+    env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
+               'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
+    # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
+    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
+    capture(env.merge(record_env), RbConfig.ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+            '--backend=mrbbc', "--mrbbc-value=#{value}", *sources)
+  end
+
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
   # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
   # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
-  def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil)
+  # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
+  def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -47,30 +74,16 @@ module ScriptWorldMrbbcBuild
     qbe = self.qbe
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
     uv = Shellwords.split(capture('pkg-config', '--cflags', '--libs', 'libuv'))
-    lower = self.lower
-    abort "mrbbc lowerer not executable: #{lower}" if ENV.key?('BC2CPP_MRBBC_LOWER') && !File.executable?(lower)
-    # the default lowerer is (re)built when it is missing or older than its sources
-    if !ENV.key?('BC2CPP_MRBBC_LOWER') &&
-       (!File.executable?(lower) || lower_sources.any? { |src| File.mtime(src) > File.mtime(lower) })
-      capture(File.join(root, 'scripts/setup-mrbbc.sh'))
-    end
+    lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     FileUtils.mkdir_p(output)
     Dir.mktmpdir(".#{target}-", output) do |dir|
-      env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
-               .to_h { |key| [key, nil] }
-      env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
-                 'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
       # the Ruby steps list the files they load (record_features.rb) when the caller wants the inputs
       features = File.join(dir, 'features')
       record = inputs ? ['-r', File.join(__dir__, 'record_features.rb')] : []
       record_env = inputs ? { 'MRBBC_BUILD_FEATURES' => features } : { 'MRBBC_BUILD_FEATURES' => nil }
-      # the build's gems reach the lowering, as they choose the runtime's gem parts below (gem_args)
-      env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
       ir = File.join(dir, 'program.ir')
-      File.binwrite(ir, capture(env.merge(record_env), RbConfig.ruby, *record, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                               '--backend=mrbbc', "--mrbbc-value=#{value}",
-                               *sources))
+      File.binwrite(ir, lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env))
       ssa = File.join(dir, 'program.ssa')
       File.binwrite(ssa, capture(record_env, RbConfig.ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
       asm = File.join(dir, 'program.s')
@@ -102,6 +115,7 @@ module ScriptWorldMrbbcBuild
                       [qbe, lower, onig_lib], lower_sources)
       end
       File.rename(exe, File.join(output, target))
+      File.rename(ir, ir_output) if ir_output
     end
     File.join(output, target)
   end
