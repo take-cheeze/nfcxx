@@ -29,9 +29,31 @@ front end's `refused:` line.
 ```
 prog.php  --php with php-ast, tools/phpfe/php_ast_dump.php-->  PHP's syntax tree, as text
           --tools/phpfe/php_tree.cpp, php_lower.cpp-->  Path B IR, (producer "php")
-          --scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb)-->  QBE IL  --build/qbe/qbe-->  assembly
-          --cc, with tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
+          --scripts/pathb-qbe-emit.rb --string-data (on build/mruby-tool/bin/mruby)-->  QBE IL  --build/qbe/qbe-->  assembly
+          --cc -c-->  an object a file (build/phpfe/cache)  --cc -no-pie (lld or gold when installed), with
+          tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
 ```
+
+### Build cost
+
+Each file is compiled on its own, `-j N` at a time (all cores by default), and its object is kept in a cache,
+`build/phpfe/cache` (`PHPFE_CACHE=DIR` moves it, `PHPFE_CACHE=` turns it off; `--keep` does not use it). The key is a
+hash of the file's path and contents and of the tools (php_lower, the emitter, mruby, QBE, php-build.sh, the lowering
+flags, and php's and php-ast's versions), so a build compiles only the files that changed, and a change to a tool
+compiles everything again. A module's symbols are prefixed by a hash of its path (`php_lower --id h...`), the same in
+every build, so a cached object links as it is. Nothing removes old objects: `rm -rf build/phpfe/cache` does.
+
+What a file costs (a sample of a Laravel application's): php_lower about 30 ms (most of it php starting and parsing),
+the emitter about 90 ms (about 1.2 microseconds a byte of code IR, a fifth of that for string data), QBE 20 ms, the
+assembler 8 ms. The emitter runs on mruby itself (through `scripts/mrb.rb` it started CRuby first, 65 ms a file), and
+string data goes through it as text: php_lower writes printable bytes as themselves, and `--string-data` makes them
+`b "..."` items, the assembler's `.ascii` (a `.byte` line a byte before: two thirds of the assembly). The program is
+linked as a position-dependent executable (QBE's code is not position-independent; GNU ld spent 20 seconds on the
+text relocations of a PIE over 10000 objects) and by lld (half a second) or gold when the system has one.
+
+For the Laravel application below, on 4 cores: 12.5 minutes before these changes, 6.6 minutes from an empty cache, and
+5.3 since `--composer` leaves out hidden directories (10500 files to 8700); 4.4 seconds when nothing changed and 4.7 seconds after an edit of one file. What remains of a cold build is the
+emitter's work, in proportion to the IR's size: a native emitter, or less IR per PHP construct, is what would cut it.
 
 The front end is a producer in the sense of docs/notes/pathb-stage2.md section 1: it emits only forms the IR already
 has, and PHP's value model lives in the runtime, reached through `(call ...)`. The emitter needs no change.
@@ -182,7 +204,8 @@ and `InstalledVersions`) loads the compiled-in files by their paths. `tools/phpf
 from `composer.json` and `vendor/composer/installed.json`:
 
 - **Required** (a refusal fails the build): every `*.php` of the project outside its vendor directory (`config.vendor-dir`;
-  `.git` and `node_modules` are passed over), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
+  `.git` and `node_modules` are passed over, and so is a package's directory inside the project, such as a path
+  repository's), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
   installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`. A file
   of a package's `psr-4`, `psr-0` or `classmap` paths that php cannot parse is skipped instead: it is in a newer PHP's
   syntax, which the package includes only behind a `PHP_VERSION_ID` test (symfony/polyfill-uuid's `bootstrap85.php`).
@@ -190,20 +213,28 @@ from `composer.json` and `vendor/composer/installed.json`:
   their code includes by path (translation tables, Carbon's `lazy/`, resources), except those under a directory of
   tests, fixtures, docs, examples or benchmarks, which are not compiled at all.
 
+No file under a hidden directory is compiled: `.git`, and the development tools packages keep with their own
+dependencies (phpunit's `tools/.php-scoper/vendor`, the sebastian/* packages' `tools/.phpstan/vendor`: about 4000 files
+in a Laravel 13 application, which no code includes).
+
 The entry is the file named on the command line, else the first `bin` of `composer.json` (a script without the `.php`
 extension is fine). `--composer` implies `--defer-missing`, since packages call the functions of extensions they test
 for with `function_exists`; it combines with `--root`, `--skip-refused` and `--php-strict-types` (a package's files
 under `vendor/` give their declarations and are not checked). A project that is not installed (no
 `vendor/autoload.php`) is refused with status 1. `__DIR__` and `__FILE__` keep the build's paths, so the program runs
-against the project where it was built (data files, `installed.php`).
+against the project where it was built (data files, `installed.php`). Files are compiled in by their real paths, and an
+`include` of a path through a symbolic link (a path repository with `symlink`, Composer's default, links the package
+into the vendor directory) finds the file by its real path, as php's `__FILE__` names it. Composer 1's
+`installed.json` (a list, without `install-path`) is read too, and `--apcu-autoloader` changes nothing without apcu.
 
 `tests/phpfe/run.sh` installs `tests/phpfe/composer/app` with `composer` (its packages are path repositories, with
 Packagist off) and compares its bin with php's, built by `--composer` and, after `composer dump-autoload
---classmap-authoritative`, by the driver. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
+--classmap-authoritative`, by the driver; then once more with the packages linked from inside the project, vendor-dir
+`lib/deps` and `--apcu-autoloader`. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
 
 A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of
-which `--composer` compiles 10500, in about 12 minutes on 4 cores) builds with no option but the entry:
+which `--composer` compiles 8700, in about 5.3 minutes on 4 cores, then seconds from the cache; "Build cost") builds with no option but the entry:
 `scripts/php-build.sh artisan --composer DIR -o prog` skips only symfony/polyfill-uuid's `bootstrap85.php` (PHP 8.5
 syntax), and the program prints what `php artisan` prints for `--version`, `list`, `about`, `env`, `route:list`
 (`--json` too), `config:show app`, `migrate:status`, `event:list`, `schedule:list`, `help migrate`, `db:show`,
@@ -212,6 +243,9 @@ answers under `prog --serve` as `php -S` does (`APP_DEBUG=false`): the welcome p
 "rendered in" time, the 404 page, and 405 for a method a route does not take. The Blade views must be compiled before
 the build (see "Whole programs"): `php artisan view:cache` compiles the application's, but not the framework's own
 (`/up`'s `health-up.blade.php`), which php compiles into `storage/framework/views` the first time it serves the page.
+`tests/phpfe/laravel.sh DIR` runs `view:cache`, builds an installed application's `artisan` and compares those
+commands' stdout and status with php's; CI's `laravel` job (`.github/workflows/phpfe.yml`) runs it on a fresh
+application with the framework at 13.45, keeping `build/phpfe/cache` between runs.
 
 ## Runtime (tools/phpfe/runtime)
 
