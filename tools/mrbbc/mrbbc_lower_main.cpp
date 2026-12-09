@@ -13,6 +13,9 @@
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
 //
+// --trace-reflection makes each reflective call site of a method body report the names it is called with (the world dump's
+// reflective_sites; docs/notes/mrbbc-world-dump.md).
+//
 // --dump-layer=LAYER prints one layer of the world dump (docs/notes/mrbbc-world-dump.md) as JSON: "core" (the classes and
 // methods of mruby's core) or a gem (the classes and methods it adds, and the gems it depends on), from the gem table. The
 // layers under a program's app layer (the dump its run writes) are the core and the gems of its build (--list-gems).
@@ -150,6 +153,8 @@ int main(int argc, char **argv) {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
+    } else if (arg == "--trace-reflection") {
+      options.trace_reflection = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -203,7 +208,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;

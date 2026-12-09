@@ -307,6 +307,10 @@ struct Shared {
   // a define_method or an alias_method of a name the lowering does not see: a send of a literal name the program does not
   // define looks it up at run time, as a name value (lower_send_family)
   bool dyn_names = false;
+  // --trace-reflection (LowerOptions::trace_reflection, trace_reflection_sites): the reflective call sites of the method
+  // bodies, by their irep and pc -> the body's method number and the site's path in it ("1.0": the irep is the body's child 1's
+  // child 0; "": the body itself)
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<int, std::string>> reflect_sites;
   // a send of the family with keyword arguments and a name known at run time calls the module's mrbbc_user_call_kw
   mutable bool user_call_kw = false;
   mutable bool find_and_call = false;
@@ -1370,6 +1374,14 @@ void add_data(Shared &sh, const std::string &name, const std::string &bytes) {
   sh.data << "(data \"" << name << "\" (const (array " << bytes.size() + 1 << " (const char))) (string \"" << ir_bytes(bytes)
           << "\\000\"))\n";
 }
+
+// The world dump's reflective sites (--trace-reflection; docs/notes/mrbbc-world-dump.md): the calls of these names with a
+// name argument (the first argument, or the first element of a splat of arguments). bc2cpp's WorldDump (world_dump.rb,
+// TRACED_REFLECTION) reads the same list: a site is a method body (its owner, name and whether it is a singleton method),
+// the path from the body's irep to the irep holding the call, and the call's pc, which both read off the same bytecode.
+const std::set<std::string> kTracedReflection = {"send", "__send__", "public_send", "method", "public_method",
+                                                 "singleton_method", "instance_method", "public_instance_method",
+                                                 "respond_to?"};
 
 // A symbol's name, as a static string shared by every use of the symbol in the module.
 std::string symbol_data(Shared &sh, const std::string &name) {
@@ -6184,6 +6196,36 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
   return out;
 }
 
+// --trace-reflection: the reflective call sites (kTracedReflection) of each method body, its blocks and their blocks, by their
+// irep and pc (Shared::reflect_sites). A child irep that is a method body of its own (a def in the body) has its own sites.
+void trace_reflection_sites(Shared &sh) {
+  std::function<void(const mrb::Irep &, int, const std::string &)> walk = [&](const mrb::Irep &irep, int id,
+                                                                            const std::string &path) {
+    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+      if (in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB && in.op != mrb::OP_SSEND && in.op != mrb::OP_SSENDB) continue;
+      if ((in.args.at(2) & 0x0fu) == 0) continue;  // no name argument (n = 0; keywords only)
+      if (kTracedReflection.count(sym_at(irep, in.args.at(1), in.pc)) != 0) sh.reflect_sites[{&irep, in.pc}] = {id, path};
+    }
+    for (std::size_t i = 0; i < irep.reps.size(); ++i) {
+      if (sh.method_ids.count(&irep.reps[i]) != 0) continue;
+      walk(irep.reps[i], id, path.empty() ? std::to_string(i) : path + "." + std::to_string(i));
+    }
+  };
+  for (const auto &body : sh.method_ids) walk(*body.first, body.second, "");
+}
+
+// The report of a reflective site (Shared::reflect_sites) before its call: the name argument R[a+1] (n = 15: the Array of the
+// splatted arguments, whose first element is the name) goes to mrbbc_world_site with the site.
+void emit_reflect_site(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  auto it = sh.reflect_sites.find({&irep, in.pc});
+  if (it == sh.reflect_sites.end()) return;
+  const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0fu;
+  c.line("(eval (call void &\"mrbbc_world_site\" (const int " + num(it->second.first) + ") @\"" +
+         symbol_data(sh, it->second.second) + "\" (const long " + num(static_cast<long long>(in.pc)) + ") @\"" +
+         symbol_data(sh, sym_at(irep, in.args.at(1), in.pc)) + "\" " + c.reg(a + 1) + " (const int " + num(n == 15 ? 1 : 0) +
+         ")))");
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -7758,6 +7800,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         sh.lit_names.resize(names_before);
       }
     }
+    if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
     if (!lit_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -10970,6 +11013,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       }
     }
   } while (changed);
+  if (options.trace_reflection) trace_reflection_sites(sh);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (static_cast<int>(m) == sh.dm_id) {
