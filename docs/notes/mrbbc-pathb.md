@@ -821,6 +821,7 @@ layouts with default/stress GC. They needed:
 Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer` and `Slug` are
 compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb` with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`);
 `Enum`, a subclass of Hash, remains outside.
+24 of the site-setting validators (`lib/validators`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated

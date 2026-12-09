@@ -329,3 +329,44 @@ counts characters, so the entry calls `truncate` on ASCII text only. Slug trunca
 
 `lib/enum.rb` is not covered: `Enum` subclasses Hash, and an instance of a program subclass of Hash is a plain object to the
 runtime, without Hash's methods.
+
+## Whole files with Rails dependencies: the site-setting validators
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 24 of the pinned `lib/validators/*.rb` whole and
+unchanged: the validators a site setting names in `config/site_settings.yml`. Each has `valid_value?(value)` and
+`error_message`, and they read `SiteSetting`, call `I18n.t` and use ActiveSupport's `blank?`/`present?`. These come from
+`active_support_prelude.rb` and `validators_fixtures.rb`, which both the CRuby reference and the native build load:
+
+- `SiteSetting`: the settings the validators read, assigned by the entry before each run. A setting the entry did not assign
+  raises KeyError, so a validator that reads an unexpected setting fails the test. `email_polling_enabled?` (Discourse's
+  own method) and `enforce_second_factor?` (an enum setting, whose `?` form gives its value) are settings here too.
+- `I18n.t`: the key and its interpolation options, marked (there are no translations).
+- `CategoriesController::MIN_CATEGORIES_TOPICS`, as the pinned controller defines it (5).
+
+`validators_entry.rb` runs seven groups. For every value, each line prints `valid_value?` and then `error_message`, because
+several validators keep state from one call for the next (`@valid`, `@error_message_key`, `@regexp`).
+
+- lists: `ColorListValidator` (`\h{6}` per `|`-separated item; empty items, a trailing `|`, `\z` against a newline) and
+  `MarkdownLinkifyTldsValidator`.
+- regex: `RegexpListValidator` on lists that compile and lists that do not. The rescue of `RegexpError` keeps the failing
+  pattern. The message is Onigmo's in CRuby and mruby-onig's natively, so it is left out of the comparison. The group also
+  runs the `RegexSettingValidation` mixin in a host class, with and without `regex:` and `regex_error:`.
+- numbers: `CategorySearchPriorityWeightsValidator` (low, high and another name, whose key `String#[](regexp, 1)` finds
+  nil), `CategoriesTopicsValidator`, `DeleteRejectedEmailAfterDaysValidator`, `ContentLocalizationLocalesValidator` and
+  `DefaultComposerCategoryValidator`.
+- logins: `EnableLocalLoginsViaCodeValidator` through each of its error keys, `EnableLocalLoginsViaEmailValidator`,
+  `EnableSsoValidator` (an empty or blank URL, a short secret, enforced second factor) and `SsoOverridesEmailValidator`.
+- email: `EnablePrivateEmailMessagesValidator`, `ReplyByEmailEnabledValidator` and `GoogleOauth2HdGroupsValidator` (blank,
+  nil and whitespace-only settings).
+- locale: `AllowUserLocaleEnabledValidator`, `ContentLocalizationCrawlerParamValidator` and
+  `LanguageSwitcherSettingValidator`.
+- misc: `SearchTokenizeChineseValidator`, `SearchTokenizeJapaneseValidator`, `ExternalSystemAvatarsValidator`,
+  `SelectableAvatarsModeValidator` and `UnicodeUsernameValidator`.
+
+7 groups in three layouts with default/stress GC (42 comparisons). The runtime gained `String#[](regexp)` and
+`String#[](regexp, n)` (`lower/str_regex_aref.rb`; a negative `n` counts as CRuby counts it) and the `RegexpError` class,
+which `rescue RegexpError` needs (`lower/regexp_error_rescue.rb`).
+
+Not covered: `allowed_iframes_validator.rb` and `csp_script_src_validator.rb`. Their blocks use Ruby 3.4's `it`, which the
+CRuby 3.3 reference reads as a method call. Also not covered are the validators that query models (`Category`,
+`UserNameSuggester`), parse with `Mail`, or read files and other services.

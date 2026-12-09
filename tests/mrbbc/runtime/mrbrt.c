@@ -2099,6 +2099,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
   if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
+  if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -4837,6 +4838,7 @@ long mrbbc_kw_flag(const MV *h) {
  * Array (fetch, delete, drop and the two-argument []); any other receiver is NoMethodError of the method's name. No program
  * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
  * arguments are the frame's registers already; the slices built below are protected while they grow. */
+static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth);
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
@@ -4887,6 +4889,10 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
     if (count > len - start) count = len - start;
     *dst = new_str_enc(t->enc, t->p + start, count);
+    return;
+  }
+  if (which == MRBBC_A_SLICE && argc == 2 && tag_of(recv) == MRBBC_STR && tag_of(&args[0]) == MRBBC_REGEXP) {
+    str_regex_aref(dst, recv, &args[0], &args[1]);
     return;
   }
   if (which == MRBBC_A_SLICE && argc == 1) {
@@ -6232,6 +6238,34 @@ static MV match_group(const MV *m, long k) {
   return new_str_enc(str_of(&x->str)->enc, str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
 }
 
+/* String#[](regexp) and String#[](regexp, n): group n of the first match (the whole match without n), or nil; it sets the last
+ * match ($~), as CRuby's rb_str_subpat does. A negative n counts from the last group, and one that reaches group 0 or
+ * past it is nil (rb_reg_nth_match). A named group (a String or Symbol n) is not lowered. */
+static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth) {
+  OnigRegion *region;
+  MV m = nil_value(), out = nil_value();
+  long at, k = 0, n;
+  int mark;
+  if (nth) {
+    if (tag_of(nth) != MRBBC_INT)
+      mrbbc_raise("NotImplementedError", "String#[] of a Regexp and a named or non-Integer group is not lowered yet");
+    k = (long)int_of(nth);
+  }
+  mark = gc_protect(&m);
+  region = onig_region_new();
+  at = regex_search(rx_of(rxv), recv, 0, region);
+  if (at >= 0) m = new_match(recv, region);
+  onig_region_free(region, 1);
+  set_last_match(&m);
+  if (at >= 0) {
+    n = match_of(&m)->n;
+    if (k < 0) k = k + n > 0 ? k + n : n;
+    if (k < n) out = match_group(&m, k);
+  }
+  gc_unprotect(mark);
+  *dst = out;
+}
+
 static const char *regex_name(int which) {
   switch (which) {
     case MRBBC_RX_MATCH_OP: return "=~";
@@ -6914,6 +6948,10 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     *dst = int_value(i < 0 ? 0 : i >= 63 ? (v < 0 ? 1 : 0) : (int64_t)((v >> i) & 1));
     return;
   }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_REGEXP) {
+    str_regex_aref(dst, recv, idx, NULL);
+    return;
+  }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_STR) {
     const MStr *s = str_of(recv), *pattern = str_of(idx);
     long i;
@@ -7144,7 +7182,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError"};
+                                                "NoMatchingPatternError", "RegexpError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7159,6 +7197,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_MATH_DOMAIN_ERROR || k == BC_UNCAUGHT_THROW_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
   /* case/in's error (MATCHERR), as mruby's */
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a Regexp that does not compile (Regexp.new of a bad pattern) */
+  if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
