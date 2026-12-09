@@ -24,6 +24,21 @@ Two differences from render_c:
   consecutive elements of the last axis, stored with one `vstore16`, and lets adjacent lanes take adjacent elements of the
   source's contiguous axis, so each load of a sub-group reads one line. The axis with fewer 16-wide tiles is walked
   innermost. The stored [1536, 8960] weight transposes went from 0.72 to 0.38 ms (about 290 GB/s).
+- An elementwise node that up to 3 kernels read element for element (an elementwise op of its shape, or a reduction over
+  it, never through a movement op) is recomputed in each of them instead of stored, when it is at most 8 operations on
+  stored nodes. A softmax's `x + mask` and `exp(x - max)` then have no kernel of their own: the max, the sum and the
+  division each read the scores. The operations are the same, so the bits are too.
+- A Float32 operand of a 16-bit product that other kernels read as well, or that is an input, gets a 16-bit copy (an
+  identity Reshape stored in 16 bits) that the products whose 2D block reads can load read instead. The kernel that
+  stores the operand writes the copy beside it (elementwise, reductions, products); an input is converted by a kernel of
+  its own. Rounding where the copy is stored is the rounding the product did as it loaded, so the bits do not change. The
+  backward pass's products went from 25-35 to 40-51 TFLOPS.
+
+Each kernel picks its index type: 32-bit when its node, the nodes it inlines and the buffers it reads have fewer than 2^31
+elements. The index math divides by the sizes, and 64-bit division is emulated: with 64-bit indices (which a program's
+[M, K, N] matmul products forced on every kernel) the [2, 6, 2048, 2048] elementwise kernels ran at 180-250 GB/s. A
+reshape with literal sizes maps its indices group by group (dimensions with equal products, e.g. [6, 2048] and [12288]),
+so a merge is `i2 * 2048 + i3`, not a division per source dimension of the flat index.
 
 ## Matrix products on DPAS
 
@@ -102,17 +117,18 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 | | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
 |---|---|---|---|
-| nfcuop OpenCL, XMX fp16 | 14.1 ms | 36.2 ms | 4.7e-4 / 1.1e-3 |
-| nfcuop OpenCL, XMX bf16 | 14.1 ms | 36.2 ms | 3.7e-3 / 8.4e-3 |
-| nfcuop OpenCL, XMX tf32 | 18.7 ms | 44.6 ms | 1.95e-3 / 6.1e-3 |
+| nfcuop OpenCL, XMX fp16 | 9.8 ms | 28.0 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 9.8 ms | 28.0 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
 | nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
 | OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |
 | tinygrad CL + XMX (tf32, onnxsim) | 24.3 ms | 51.3 ms | |
 
 The program build (with the driver's cache cold) takes about 2 s forward and 9 s backward for the 16-bit precisions. The
-slowest products left are the attention gradients `P^T @ dO` (10-13 TFLOPS with 16 bits, 7 with tf32). The products now
-take less than half of the layer: the rest is the unfused attention scores, Float32 elementwise kernels over
-[2, 6, 2048, 2048] at 1.6-2.5 ms each.
+slowest products left are the attention gradients `P^T @ dO` (19-21 TFLOPS with 16 bits, with 2 x 4 tiles in 4 x 1
+sub-groups for an A read transposed). The rest of the forward is mostly the softmax (max and sum 0.55 ms each, the division
+1.2 ms over [2, 6, 2048, 2048]); the backward has two 1.6 ms reductions for RoPE's rotate-half (a one-hot sum over 128
+with run-time indices) and the softmax gradient's elementwise kernels at 1.2 ms each.
 
 ## Device selection
 
@@ -123,8 +139,8 @@ with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. 
 
 ## Not yet
 
-- A 16-bit copy beside the Float32 one for a product's operand that other kernels also read, or that is an input (the
-  backward pass's six products still at 25-34 TFLOPS, about 7.8 ms): the producer could store both, an input be converted.
+- The weights' 16-bit copies are made on every run (about 0.8 ms of the backward); a training step could keep them.
+- RoPE's rotate-half as a gather rather than a one-hot sum.
 - B contiguous along K (and tf32's A contiguous along M) without a copy: a shuffle after a block read, or staging in local
   memory.
 - Fusing the attention scores' scale, mask, exp and division into the products around them (flash attention).

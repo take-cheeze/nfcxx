@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -565,6 +566,23 @@ class Renderer {
   std::set<std::string> used_;
   std::unordered_set<const UOp*> force_real_;     // matmul operands' bases, stored so the DPAS kernel loads them at strides
   std::unordered_set<const UOp*> half_;           // Float32 nodes stored in 16 bits (fp16 or bf16): only 16-bit DPAS products read them
+  // A Float32 GEMM operand that other kernels read too (or an input): a 16-bit copy (an identity Reshape stored in half_) that
+  // the products whose 2D block reads can load it read instead. shadow_ maps the operand to its copy; owned_ holds the copies.
+  std::unordered_map<const UOp*, const UOp*> shadow_;
+  std::deque<UOp> owned_;
+  std::unordered_set<const UOp*> dual_;   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
+  // The 16-bit copy of n that the kernel being generated writes beside n, or "" (then the copy has a kernel of its own).
+  std::string dual_buf(const UOp* n) {
+    auto sh = shadow_.find(n);
+    if (!cl_ || sh == shadow_.end() || n->op == Op::Var || half_.count(n)) return "";
+    dual_.insert(sh->second);
+    def_[sh->second] = cur_kernel_;
+    used_.insert(buf_.at(sh->second));
+    return buf_.at(sh->second);
+  }
+  bool shadow_ok(const MatMul& mm, bool a) const {
+    return a ? block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) && mm.N >= 256 : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2) && mm.M >= 256;
+  }
   std::map<std::string, DType> buf_dtype_;        // o<k> and tmp<t> -> dtype
   std::ostringstream cl_src_;
   std::ostringstream cl_src256_;   // the kernels built with 256 registers (OpenCLKernel::grf256)
@@ -963,7 +981,12 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
     KGen g = kgen();
     std::string v = elem_op(n, idx, g);
     for (const std::string& s : g.stmts) o << pad(depth) << s << "\n";
-    o << pad(depth) << store << " = " << put(v) << ";\n";
+    const std::string d = dual_buf(n);
+    if (!d.empty())
+      o << pad(depth) << "{ const float nfc_v = " << v << "; " << store << " = nfc_v; ((__global ushort*)" << d << ")[" << flat(idx, dn)
+        << "] = nfc_st16(nfc_v); }\n";
+    else
+      o << pad(depth) << store << " = " << put(v) << ";\n";
     return;
   }
   const UOp* src = n->src[0];
@@ -981,6 +1004,8 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
   o << pad(d2) << "if (first) { acc = v; first = 0; } else acc = "
     << alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, "acc", "v") << ";\n";
   for (size_t k = 0; k < loops.size(); k++) o << pad(--d2) << "}\n";
+  const std::string d = dual_buf(n);
+  if (!d.empty()) o << pad(depth + 1) << "((__global ushort*)" << d << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
   o << pad(depth) << store << " = " << put("acc") << "; }\n";
 }
 
@@ -1121,6 +1146,16 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   if (!match_matmul(n, &mm, &real_)) return false;
   if (mm.a.base->op != Op::Var && !real_.count(mm.a.base)) return false;
   if (mm.b.base->op != Op::Var && !real_.count(mm.b.base)) return false;
+  {   // the 16-bit copies of the operands, where this product can read them
+    auto sa = shadow_.find(mm.a.base), sb = shadow_.find(mm.b.base);
+    const bool ua = sa != shadow_.end() && shadow_ok(mm, true), ub = sb != shadow_.end() && shadow_ok(mm, false);
+    if (mm.a.base == mm.b.base) {
+      if (ua && ub) mm.a.base = mm.b.base = sa->second;
+    } else {
+      if (ua) mm.a.base = sa->second;
+      if (ub) mm.b.base = sb->second;
+    }
+  }
   const std::string pa = cl_base(mm.a.base), pb = cl_base(mm.b.base);
   used_.insert(out);
   OpenCLKernel k;
@@ -1132,6 +1167,7 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
             std::to_string(mm.M) + "x" + std::to_string(mm.N) + "x" + std::to_string(mm.K) +
             (mm.B > 1 ? " (batch " + std::to_string(mm.B) + ")" : "") + " A[m*" + std::to_string(mm.a.st[mm.m]) + " + k*" +
             std::to_string(mm.a.st[mm.k]) + "] B[k*" + std::to_string(mm.b.st[mm.k]) + " + n*" + std::to_string(mm.b.st[mm.n]) + "]";
+  const std::string dual = dual_buf(n);   // a 16-bit copy of C stored beside it
   std::string decls;
   const std::string params = cl_params(&k, &decls);
   // C's strides: n's row-major strides (its K axis has size 1)
@@ -1171,6 +1207,10 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   // give lane = row, element = column, i.e. lane = k and element = m for A, lane = n and element = k for B (two per tile).
   const bool aT2d = k16 && !a2d && !hA && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K);
   const bool bT2d = k16 && !b2d && !hB && block2d_surface(mm, mm.b, mm.k, mm.n, mm.K, mm.N);
+  // A^T through transposed reads: 2 x 4 tiles in work-groups of 4 x 1 sub-groups ran the 2048 x 128 x 12288 products of the
+  // attention backward (dV and dK, A the [T, T] probabilities) at 19-21 TFLOPS on the B60, against 10-16 with 4 x 4 in 2 x 2
+  if (aT2d && !std::getenv("NFCUOP_OPENCL_GEMM")) TM = 2, TN = 4, WGM = 4, WGN = 1;
+  k.grf256 = TM * TN > 8;
   if (block2d) k.label += " [2d]";
   if (a2d || b2d || aT2d || bT2d)
     k.label += std::string(" [2d") + (a2d ? " A" : aT2d ? " A^T" : "") + (b2d ? " B" : bT2d ? " B^T" : "") + "]";
@@ -1191,6 +1231,7 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   auto ty = [](bool h) { return std::string(h ? "ushort" : "float"); };
   o << "  const __global " << ty(hA) << "* A = (const __global " << ty(hA) << "*)" << pa << " + oa;\n  const __global " << ty(hB) << "* B = (const __global "
     << ty(hB) << "*)" << pb << " + ob;\n  __global " << ty(hC) << "* C = (__global " << ty(hC) << "*)" << out << " + oc;\n";
+  if (!dual.empty()) o << "  __global ushort* D = (__global ushort*)" << dual << " + oc;\n";
   o << "  const " << IX << " kl = (" << IX << ")(l & 7), lr = (" << IX << ")(l >> 3);\n";
   for (int tm = 0; tm < TM; tm++)
     for (int e = 0; e < 4; e++)
@@ -1354,9 +1395,13 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   for (int tn = 0; tn < TN; tn++) {
     o << "  { const " << IX << " cn = n0 + " << 16 * tn << " + (" << IX << ")l;\n    if (cn < " << mm.N << ") {\n";
     for (int tm = 0; tm < TM; tm++)
-      for (int i = 0; i < 8; i++)
-        o << "      if (m0 + " << 8 * tm + i << " < " << mm.M << ") C[(m0 + " << 8 * tm + i << ") * " << cst[mm.m] << " + cn * " << cst[mm.n]
-          << "] = " << (hC ? "nfc_st16(" : "") << "c" << tm << tn << ".s" << i << (hC ? ")" : "") << ";\n";
+      for (int i = 0; i < 8; i++) {
+        const std::string at = "(m0 + " + std::to_string(8 * tm + i) + ") * " + std::to_string(cst[mm.m]) + " + cn * " + std::to_string(cst[mm.n]);
+        const std::string c = "c" + std::to_string(tm) + std::to_string(tn) + ".s" + std::to_string(i);
+        o << "      if (m0 + " << 8 * tm + i << " < " << mm.M << ") { C[" << at << "] = " << (hC ? "nfc_st16(" + c + ")" : c) << ";";
+        if (!dual.empty()) o << " D[" << at << "] = nfc_st16(" << c << ");";
+        o << " }\n";
+      }
     o << "    }\n  }\n";
   }
   o << "}\n\n";
@@ -1501,6 +1546,8 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
       else body_ << "  { const int any = sub_group_any(acc == acc); acc = sub_group_reduce_max(acc == acc ? acc : -INFINITY); if (!any) acc = NAN; }\n";
       if (half_.count(n)) body_ << "  if (get_sub_group_local_id() == 0) ((__global ushort*)" << out << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
       else body_ << "  if (get_sub_group_local_id() == 0) " << out << "[" << flat(idx, dn) << "] = acc;\n";
+      const std::string d = dual_buf(n);
+      if (!d.empty()) body_ << "  if (get_sub_group_local_id() == 0) ((__global ushort*)" << d << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
     }
   }
   if (tiled >= 0) body_ << tbody.str();
@@ -1754,6 +1801,42 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       if (real_.count(u) && u->dtype == DType::Float32 && !is_root.count(u) && u->op != Op::Var && u->op != Op::Const && reads[u] > 0 &&
           reads[u] == gemm_reads[u])
         half_.insert(u);
+    // the others: a 16-bit copy when a product that reads at least 8 times as many elements as the operand has can use it.
+    // Converting in the product cost the 2048 x 8960 x 1536 projections of a layer's backward 40% of their speed on the B60;
+    // the copy reads the operand once.
+    std::vector<const UOp*> want;
+    for (const UOp* r : order_) {
+      MatMul mm;
+      if (!real_.count(r) || r->op != Op::ReduceSum || dyn_ || !match_matmul(r, &mm, &real_)) continue;
+      if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
+      for (int side = 0; side < 2; side++) {
+        const UOp* x = side == 0 ? mm.a.base : mm.b.base;
+        if (x->dtype != DType::Float32 || half_.count(x) || shadow_.count(x) || !shadow_ok(mm, side == 0)) continue;
+        if (mm.a.base == mm.b.base && !(shadow_ok(mm, true) && shadow_ok(mm, false))) continue;
+        owned_.emplace_back();
+        UOp& c = owned_.back();
+        c.op = Op::Reshape;
+        c.dtype = x->dtype;
+        c.src = {x};
+        c.id = x->id;
+        c.shape = x->shape;
+        c.sym = x->sym;
+        shadow_[x] = &c;
+        real_.insert(&c);
+        half_.insert(&c);
+        want.push_back(x);
+      }
+    }
+    if (!want.empty()) {   // each copy right after its operand (an input's first)
+      std::vector<const UOp*> o2;
+      for (const UOp* x : want) if (x->op == Op::Var) o2.push_back(shadow_.at(x));
+      for (const UOp* u : order_) {
+        o2.push_back(u);
+        auto sh = shadow_.find(u);
+        if (sh != shadow_.end() && u->op != Op::Var) o2.push_back(sh->second);
+      }
+      order_ = std::move(o2);
+    }
   }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
@@ -1780,7 +1863,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
   for (const UOp* u : order_) {
-    if (!real_.count(u)) continue;
+    if (!real_.count(u) || dual_.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }
