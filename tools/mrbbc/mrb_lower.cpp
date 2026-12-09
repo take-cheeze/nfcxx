@@ -4509,12 +4509,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     const int f_arg = finder | fail_kind;
     std::string call;
+    bool nb_unwind = false;
     if (fc_const_ak) {
       const int kw_v = k == 0 ? 0 : 1;
       const int meta = f_arg | (kw_v << 4) | (static_cast<int>(n) << 6);
       if (!has_blk) {
         sh.find_and_call_nb = true;
-        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(meta) + ") " + c.reg(0) + " " +
+        // NB_UNWIND: a site whose failure the runtime raises takes the unwind flag as the result (mrbbc_find_and_call_nb)
+        // instead of a call of mrbbc_unwinding after it
+        nb_unwind = fail_kind != 0 && !(c.kind == Kind::Main && !c.sh.top_return);
+        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " +
+               c.reg(0) + " " +
                c.reg(a) + " " + sd_argv + " @\"" + symbol_data(sh, name) + "\")";
       } else {
         sh.find_and_call_blk = true;
@@ -4525,7 +4530,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       call = "(call int &\"mrbbc_find_and_call\" (const long " + std::to_string(f_arg) + ") " + c.reg(0) + " " +
              c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\" " + sd_argc + " " + sd_kw + ")";
     }
-    if (fail_kind != 0) {
+    if (nb_unwind) {
+      const std::string r = c.fresh(), p = c.fresh();
+      c.line("(let " + r + " int " + call + ")");
+      c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+      emit_unwind_exit(c, p);
+    } else if (fail_kind != 0) {
       c.line("(eval " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -9737,10 +9747,20 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
        << "  (store long $\"nilb\" (const long 0))\n"
        << "  (let %5 long (and long %0 (const long 15)))\n"
-       << "  (let %7 long (cshr long %0 (const int 6)))\n"
+       << "  (let %6 long (cshr long %0 (const int 6)))\n"
+       << "  (let %7 long (and long %6 (const long 15)))\n"
        << "  (let %8 long (cshr long %0 (const int 4)))\n"
        << "  (let %9 long (and long %8 (const long 3)))\n"
        << "  (let %10 int (call int &\"mrbbc_find_and_call\" %5 %1 %2 %3 $\"nilb\" %4 %7 %9))\n"
+       // NB_UNWIND (bit 10): the result is whether an exit is pending, not the method found
+       << "  (let %11 long (and long %0 (const long 1024)))\n"
+       << "  (let %12 bool (ne long %11 (const long 0)))\n"
+       << "  (if %12 (then\n"
+       << "    (let %13 bool (call bool &\"mrbbc_unwinding\"))\n"
+       << "    (let %14 int (const int 0))\n"
+       << "    (let %15 int (const int 1))\n"
+       << "    (if %13 (then (set %14 %15)))\n"
+       << "    (return %14)))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
   }
