@@ -226,3 +226,30 @@ against the convolution reference.
 
 Each backend transfers the tile's input halo and stitches the final tile output. Adjacent tiles can
 recompute a shared halo. Device-side overlap throughput gains have not been measured.
+
+### Estimating schedules with tinygrad
+
+Install `tinygrad==0.14.0` and pass the same convolution chain and input shape used by the runtime.
+The estimator lowers one FP32 tinygrad graph per distinct tile signature using the Python renderer.
+It reports kernel count, operations, and memory traffic estimates without executing inference.
+Transport bytes use the requested element width, which defaults to one byte for Metis INT8.
+The planner's tile budget is still its logical FP16 working-set estimate.
+
+```python
+from conv_estimate import Rates, estimate_schedules
+
+estimates = estimate_schedules(
+    x.shape, layers, candidates=[None, (12, 24), (12, 16), (8, 8)],
+    requests=2, element_bytes=1,
+    rates=Rates(10e9, 1e9, 1e9, dma_start_seconds=1e-6, dispatch_seconds=2e-6),
+)
+print(estimates[0]["tile_shape"], estimates[0]["totals"])
+```
+
+Omit `rates` to get counts without latency estimates. With rates, the estimator ranks candidates
+using a pipeline with independent input DMA, compute, and output DMA, bounded by the number of
+buffer slots. It drains between tile signatures. The model excludes constant transfers, DMAs for
+vendor-specific alignment and spills, and Metis dummy submissions from timing. It reports the
+actual number of submits required by the Metis backend separately, including the dummy submissions.
+The intermediate round-trip bytes show what passing every intermediate through the host would
+cost at the selected element width. They do not measure physical on-device traffic or spills.

@@ -19,6 +19,10 @@ def _window(info, logical_shape):
     return tuple(slice(before, -after if after else None) for before, after in info.padding)
 
 
+def dma_delay(tile_count, double_buffer):
+    return 2 if double_buffer and tile_count > 2 else 0
+
+
 def _run_tiles(instance, tiles, x, output, input_info, output_info, delay):
     tile = tiles[0]
     top, left, bottom, right = tile.output
@@ -117,11 +121,11 @@ class MetisConvSchedule(_ConvSchedule):
                         raise ValueError("Metis tile model must place the entire convolution chain on the AIPU")
                     input_info, = model.inputs()
                     output_info, = model.outputs()
-                    buffered = self.double_buffer and len(tiles) > 2
+                    delay = dma_delay(len(tiles), self.double_buffer)
                     instance = connection.load_model_instance(model, num_sub_devices=1, aipu_cores=1,
-                                                              double_buffer=buffered)
+                                                              double_buffer=bool(delay))
                     try:
-                        _run_tiles(instance, tiles, x, output, input_info, output_info, 2 if buffered else 0)
+                        _run_tiles(instance, tiles, x, output, input_info, output_info, delay)
                     finally:
                         instance.release()
                 finally:
