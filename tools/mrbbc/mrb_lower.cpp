@@ -4516,9 +4516,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       if (!has_blk) {
         sh.find_and_call_nb = true;
         // NB_UNWIND: a site whose failure the runtime raises takes the unwind flag as the result (mrbbc_find_and_call_nb)
-        // instead of a call of mrbbc_unwinding after it
-        nb_unwind = fail_kind != 0 && !(c.kind == Kind::Main && !c.sh.top_return);
-        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " +
+        // instead of a call of mrbbc_unwinding after it. NB_SEND0: a fallback that is one builtin of the receiver into
+        // itself (mrbbc_send0 R R m) is run by mrbbc_find_and_call_nb too, m in the meta.
+        const std::string s0 = "  (eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int ";
+        long send0 = -1;
+        if (fail_kind == 0 && fb.compare(0, s0.size(), s0) == 0 && fb.find('\n') == fb.size() - 1 &&
+            fb.compare(fb.size() - 4, 4, ")))\n") == 0) {
+          const std::string digits = fb.substr(s0.size(), fb.size() - 4 - s0.size());
+          if (!digits.empty() && digits.size() <= 3 && digits.find_first_not_of("0123456789") == std::string::npos)
+            send0 = std::stol(digits);
+        }
+        nb_unwind = (fail_kind != 0 || send0 >= 0) && !(c.kind == Kind::Main && !c.sh.top_return);
+        if (!nb_unwind) send0 = -1;
+        const long m = meta | (nb_unwind ? 1L << 10 : 0) | (send0 >= 0 ? (1L << 11) | (send0 << 12) : 0);
+        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(m) + ") " +
                c.reg(0) + " " +
                c.reg(a) + " " + sd_argv + " @\"" + symbol_data(sh, name) + "\")";
       } else {
@@ -7987,6 +7998,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+        bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic) {
           sh.user_call_kw = true;
@@ -8001,8 +8013,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                      symbol_data(sh, name) + "\"))");
             } else {
               sh.find_and_call_nb = true;
-              c.line("(eval (call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(meta) + ") " + c.reg(0) +
-                     " " + c.reg(x[0]) + " " + ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
+              // NB_UNWIND (see lower_send): the result is the unwind flag
+              nb_unwind = !(c.kind == Kind::Main && !sh.top_return);
+              const std::string call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
+                                       std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
+                                       c.reg(x[0]) + " " + ca.argv + " @\"" + symbol_data(sh, name) + "\")";
+              if (nb_unwind) {
+                const std::string r = c.fresh(), p = c.fresh();
+                c.line("(let " + r + " int " + call + ")");
+                c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+                emit_unwind_exit(c, p);
+              } else {
+                c.line("(eval " + call + ")");
+              }
             }
           } else {
             const std::string blk =
@@ -8025,7 +8048,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (in.op == mrb::OP_SSENDB) {
           emit_block_site(c, c.reg(x[0]), in.pc + in.len);
-        } else {
+        } else if (!nb_unwind) {
           emit_unwind_check(c);
         }
         break;
@@ -9780,6 +9803,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %8 long (cshr long %0 (const int 4)))\n"
        << "  (let %9 long (and long %8 (const long 3)))\n"
        << "  (let %10 int (call int &\"mrbbc_find_and_call\" %5 %1 %2 %3 $\"nilb\" %4 %7 %9))\n"
+       // NB_SEND0 (bit 11): no method found runs the builtin (meta >> 12) of dst into dst
+       << "  (let %16 long (and long %0 (const long 2048)))\n"
+       << "  (let %17 bool (ne long %16 (const long 0)))\n"
+       << "  (if %17 (then\n"
+       << "    (let %18 bool (lt.s int %10 (const int 0)))\n"
+       << "    (if %18 (then\n"
+       << "      (let %19 long (cshr long %0 (const int 12)))\n"
+       << "      (eval (call void &\"mrbbc_send0\" %2 %2 %19))))))\n"
        // NB_UNWIND (bit 10): the result is whether an exit is pending, not the method found
        << "  (let %11 long (and long %0 (const long 1024)))\n"
        << "  (let %12 bool (ne long %11 (const long 0)))\n"
