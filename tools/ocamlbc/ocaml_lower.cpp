@@ -136,6 +136,9 @@ constexpr int kOxStackSp = 0, kOxStackHandler = 2;
 // caml/mlvalues.h
 constexpr int kMaxYoungWosize = 256;
 constexpr std::size_t kMaxReturnCompares = 4;
+constexpr std::size_t kMaxGuests = 6;       // known callees copied into one region
+constexpr int kMaxGuestWords = 160;         // the largest body copied (bytecode words)
+constexpr int kMaxGuestWordsTotal = 480;
 constexpr int kClosureTag = 247, kInfixTag = 249, kDoubleTag = 253, kDoubleArrayTag = 254;
 // Make_closinfo(0, delta), and OxCaml's Make_closinfo(0, delta, is_last) (64-bit: is_last is bit 55).
 std::int64_t closinfo(bool ox, std::int64_t delta, bool is_last) {
@@ -333,6 +336,105 @@ class Lowerer {
       int next = i.pc + i.len;
       if (falls && next < n && region_of_[next] != region_of_[i.pc]) entries_.insert(next);
     }
+    analyze_env();
+  }
+
+  // Which closure an environment field holds. A closure's environment is immutable, so when every CLOSURE (or
+  // CLOSUREREC) that makes closures of code L stores the closure of code M in the same variable, ENVACC of that
+  // field in L's body gives a closure whose code is M: a known callee. The values come from a walk of each straight
+  // run of code (reset at every label) that follows the closures made, pushed and reloaded on the stack.
+  void analyze_env() {
+    std::set<int> labels(entries_.begin(), entries_.end());
+    for (const Insn &i : insns_)
+      for (int t : branch_targets(i)) labels.insert(t);
+    std::map<int, std::map<int, int>> facts;  // code -> env field -> code (-1: differs between sites)
+    std::vector<int> stk;                      // abstract stack, top at the back; -1 unknown
+    int acc = -1;
+    bool valid = false;                        // false: the stack's contents are unknown
+    auto top = [&](std::size_t k) { return valid && k < stk.size() ? stk[stk.size() - 1 - k] : -1; };
+    auto pop = [&](std::int64_t k) {
+      if (!valid || std::int64_t(stk.size()) < k) { stk.clear(); valid = true; return; }  // deeper: unknown
+      stk.resize(stk.size() - std::size_t(k));
+    };
+    auto push = [&](int v) { if (!valid) { stk.clear(); valid = true; } stk.push_back(v); };
+    auto record = [&](int code, int field, int v) {
+      auto &f = facts[code];
+      auto it = f.find(field);
+      if (it == f.end()) f[field] = v;
+      else if (it->second != v) it->second = -1;
+    };
+    for (const Insn &i : insns_) {
+      int pc = i.pc;
+      if (labels.count(pc)) { stk.clear(); valid = false; acc = -1; }
+      switch (i.op) {
+        case ACC0: case ACC1: case ACC2: case ACC3: case ACC4: case ACC5: case ACC6: case ACC7:
+          acc = top(std::size_t(i.op - ACC0)); break;
+        case ACC: acc = top(std::size_t(arg(pc, 1))); break;
+        case PUSH: case PUSHACC0: push(acc); break;
+        case PUSHACC1: case PUSHACC2: case PUSHACC3: case PUSHACC4: case PUSHACC5: case PUSHACC6: case PUSHACC7:
+          push(acc); acc = top(std::size_t(i.op - PUSHACC0)); break;
+        case PUSHACC: push(acc); acc = top(std::size_t(arg(pc, 1))); break;
+        case POP: pop(arg(pc, 1)); break;
+        case ASSIGN:
+          if (valid && std::size_t(arg(pc, 1)) < stk.size()) stk[stk.size() - 1 - std::size_t(arg(pc, 1))] = acc;
+          acc = -1; break;
+        case CLOSURE: {
+          int nvars = arg(pc, 1), target = pc + 2 + arg(pc, 2);
+          if (nvars > 0) push(acc);
+          for (int v = 0; v < nvars; ++v) record(target, 2 + v, top(std::size_t(v)));
+          pop(nvars);
+          acc = target;
+          break;
+        }
+        case CLOSUREREC: {
+          int nfuncs = arg(pc, 1), nvars = arg(pc, 2);
+          int envofs = nfuncs * 3 - 1;
+          if (nvars > 0) push(acc);
+          for (int k = 0; k < nfuncs; ++k) {
+            int target = pc + 3 + arg(pc, 3 + k);
+            for (int v = 0; v < nvars; ++v) record(target, envofs + v - 3 * k, top(std::size_t(v)));
+          }
+          pop(nvars);
+          for (int k = 0; k < nfuncs; ++k) push(pc + 3 + arg(pc, 3 + k));
+          acc = pc + 3 + arg(pc, 3);  // accu is the first closure
+          break;
+        }
+        // Stack effects known, values not.
+        case CONST0: case CONST1: case CONST2: case CONST3: case CONSTINT: case ATOM0: case ATOM: case GETGLOBAL:
+        case GETGLOBALFIELD: case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4: case ENVACC: case GETFIELD0:
+        case GETFIELD1: case GETFIELD2: case GETFIELD3: case GETFIELD: case GETFLOATFIELD: case OFFSETINT:
+        case NEGINT: case BOOLNOT: case ISINT: case VECTLENGTH: case OFFSETREF: case SETGLOBAL: case C_CALL1:
+        case CHECK_SIGNALS: case BRANCHIF: case BRANCHIFNOT:
+          acc = -1; break;
+        case PUSHCONST0: case PUSHCONST1: case PUSHCONST2: case PUSHCONST3: case PUSHCONSTINT: case PUSHATOM0:
+        case PUSHATOM: case PUSHGETGLOBAL: case PUSHGETGLOBALFIELD: case PUSHENVACC1: case PUSHENVACC2:
+        case PUSHENVACC3: case PUSHENVACC4: case PUSHENVACC:
+          push(acc); acc = -1; break;
+        case ADDINT: case SUBINT: case MULINT: case DIVINT: case MODINT: case ANDINT: case ORINT: case XORINT:
+        case LSLINT: case LSRINT: case ASRINT: case EQ: case NEQ: case LTINT: case LEINT: case GTINT: case GEINT:
+        case ULTINT: case UGEINT: case GETVECTITEM: case GETSTRINGCHAR: case GETBYTESCHAR: case SETFIELD0:
+        case SETFIELD1: case SETFIELD2: case SETFIELD3: case SETFIELD: case SETFLOATFIELD: case C_CALL2:
+          pop(1); acc = -1; break;
+        case SETVECTITEM: case SETBYTESCHAR: case C_CALL3: pop(2); acc = -1; break;
+        case C_CALL4: pop(3); acc = -1; break;
+        case C_CALL5: pop(4); acc = -1; break;
+        case C_CALLN: pop(arg(pc, 1) - 1); acc = -1; break;
+        case MAKEBLOCK: pop(arg(pc, 1) - 1); acc = -1; break;
+        case MAKEBLOCK1: acc = -1; break;
+        case MAKEBLOCK2: pop(1); acc = -1; break;
+        case MAKEBLOCK3: pop(2); acc = -1; break;
+        case MAKEFLOATBLOCK: pop(arg(pc, 1) - 1); acc = -1; break;
+        case APPLY1: case APPLY2: case APPLY3: pop(i.op - APPLY1 + 1); acc = -1; break;
+        case APPLY: pop(arg(pc, 1) + 3); acc = -1; break;
+        case PUSH_RETADDR: push(-1); push(-1); push(-1); break;
+        default:
+          stk.clear(); valid = false; acc = -1; break;
+      }
+    }
+    for (auto &[code, f] : facts) {
+      for (auto &[field, v] : f)
+        if (v >= 0) env_known_[code][field] = v;
+    }
   }
 
   // The IR, as modules of about `part_bytes` bytes each (one when part_bytes is 0): the regions do not call each
@@ -414,6 +516,10 @@ class Lowerer {
   std::map<int, std::pair<std::vector<int>, int>> rec_group_;
   int fn_entry_ = -1;     // the entry of the function this region is the body of
   int accu_known_ = -1;
+  std::map<int, std::map<int, int>> env_known_;  // function code -> env field -> the code of the closure it holds
+  std::vector<int> guests_;  // regions whose function bodies are copied into the one being lowered
+  std::set<int> guest_set_;
+  int guest_words_ = 0;
   std::vector<int> ret_targets_;  // the return points of this region's calls to its own function or group   // when >= 0: accu is a closure of the region's group whose code is this entry
   std::vector<int> region_of_;
   std::vector<std::pair<int, int>> regions_;
@@ -422,7 +528,7 @@ class Lowerer {
   std::ostringstream o_;
   int next_reg_ = 0;
   std::set<int> labels_;
-  int region_start_ = 0, region_end_ = 0;
+  int region_start_ = 0, region_end_ = 0, host_region_ = -1;
 
   int arg(int pc, int k) const {
     if (pc + k >= int(code_.size())) throw std::runtime_error("operand past the end of CODE at " + std::to_string(pc));
@@ -753,6 +859,50 @@ class Lowerer {
     if (j < 0 || j >= std::int64_t(it->second.first.size())) return;
     accu_known_ = it->second.first[j];
   }
+  // accu = env field n: a known closure when analyze_env says so.
+  void note_env_closure(std::int64_t n) {
+    auto it = env_known_.find(fn_entry_);
+    if (it == env_known_.end()) return;
+    auto f = it->second.find(int(n));
+    if (f != it->second.end()) accu_known_ = f->second;
+  }
+  // The function body of `region` as reached from its entry `entry`: the instructions that fall through or branch
+  // from it within the region, up to its returns and calls. Empty when it is too large to copy.
+  std::vector<int> body_from(int entry, int limit) const {
+    int r = region_of_[entry];
+    auto [start, end] = regions_[std::size_t(r)];
+    std::set<int> seen;
+    std::vector<int> work{entry};
+    int words = 0;
+    while (!work.empty()) {
+      int pc = work.back();
+      work.pop_back();
+      if (pc < start || pc >= end || !seen.insert(pc).second) continue;
+      const Insn &in = insns_[std::size_t(insn_at_[pc])];
+      words += in.len;
+      if (words > limit) return {};
+      if (!ends_flow(in.op)) work.push_back(pc + in.len);
+      for (int t : branch_targets(in)) work.push_back(t);
+    }
+    return std::vector<int>(seen.begin(), seen.end());
+  }
+  // A known callee in another region is copied into this one (as a guest) when it is small: the call and its return
+  // become jumps within the region.
+  bool take_guest(int entry) {
+    int r = region_of_[entry];
+    if (guest_set_.count(r)) return true;
+    if (guests_.size() >= kMaxGuests) return false;
+    std::vector<int> body = body_from(entry, kMaxGuestWords);
+    if (body.empty()) return false;
+    int words = 0;
+    for (int pc : body) words += insns_[std::size_t(insn_at_[pc])].len;
+    if (guest_words_ + words > kMaxGuestWordsTotal) return false;
+    guest_words_ += words;
+    guest_set_.insert(r);
+    guests_.push_back(entry);
+    return true;
+  }
+
   // The transfer of APPLY*, APPTERM* and RETURN's over-application: to accu's code. When accu's code is known and in
   // this region (a self or sibling call), the jump goes straight to its label after interp.c's stack and signal
   // checks; known but elsewhere, the dispatcher gets the code pointer without a load.
@@ -762,7 +912,7 @@ class Lowerer {
       return;
     }
     int entry = accu_known_;
-    if (region_of_[entry] != region_of_[cur_pc_]) {
+    if (region_of_[entry] != region_of_[cur_pc_] && region_of_[entry] != host_region_ && !take_guest(entry)) {
       leave(code_ptr(entry));
       return;
     }
@@ -1165,17 +1315,21 @@ class Lowerer {
         break;
       case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4:
         set_accu(field_load(ENV, op - ENVACC1 + 1));
+        note_env_closure(op - ENVACC1 + 1);
         break;
       case PUSHENVACC1: case PUSHENVACC2: case PUSHENVACC3: case PUSHENVACC4:
         push_accu();
         set_accu(field_load(ENV, op - PUSHENVACC1 + 1));
+        note_env_closure(op - PUSHENVACC1 + 1);
         break;
       case PUSHENVACC:
         push_accu();
         set_accu(field_load(ENV, arg(pc, 1)));
+        note_env_closure(arg(pc, 1));
         break;
       case ENVACC:
         set_accu(field_load(ENV, arg(pc, 1)));
+        note_env_closure(arg(pc, 1));
         break;
       case PUSH_RETADDR: {
         int ret = pc + 1 + arg(pc, 1);
@@ -1273,6 +1427,7 @@ class Lowerer {
                                     code_ptr(target) + ")"));
         }
         sp_add(nvars);
+        accu_known_ = target;
         break;
       }
       case CLOSUREREC: {
@@ -1725,18 +1880,12 @@ class Lowerer {
     auto [start, end] = regions_[r];
     region_start_ = start;
     region_end_ = end;
-    fn_entry_ = start + 1 < end && code_[start] == RESTART && rec_group_.count(start + 1) ? start + 1 : start;
-    // Body first (it records the labels that are jumped to), then the head with the entry switch.
-    // The instructions a label can be put at (an entry, a branch target): the stack cache is written back before
-    // them.
-    std::set<int> block_starts;
-    for (int pc = start; pc < end;) {
-      const Insn &in = insns_[insn_at_[pc]];
-      if (entries_.count(pc)) block_starts.insert(pc);
-      for (int t : branch_targets(in))
-        if (t >= start && t < end) block_starts.insert(t);
-      pc += in.len;
-    }
+    host_region_ = r;
+    guests_.clear();
+    guest_set_.clear();
+    guest_words_ = 0;
+    auto entry_of = [&](int st0, int en0) { return st0 + 1 < en0 && code_[st0] == RESTART ? st0 + 1 : st0; };
+    fn_entry_ = entry_of(start, end);
     ret_targets_.clear();
     for (int pc = start; pc < end;) {
       const Insn &in = insns_[insn_at_[pc]];
@@ -1745,26 +1894,51 @@ class Lowerer {
       if (t >= start && t < end && ret_targets_.size() < kMaxReturnCompares) ret_targets_.push_back(t);
       pc += in.len;
     }
-    reset_state();
     std::vector<std::tuple<int, std::string, std::string>> parts;
-    for (int pc = start; pc < end;) {
-      const Insn &in = insns_[insn_at_[pc]];
-      if (entries_.count(pc)) labels_.insert(pc);
-      o_.str("");
-      o_.clear();
-      if (block_starts.count(pc)) {
-        cur_pc_ = pc;
-        canonicalize();
-        accu_known_ = -1;  // other paths reach the label
+    // Lowers the instructions `pcs` (ascending) of one region. The instructions a label can be put at (an entry, a
+    // branch target, one not reached by falling through) start a block: the stack cache is written back before them.
+    auto lower_run = [&](const std::vector<int> &pcs, bool guest) {
+      std::set<int> in_run(pcs.begin(), pcs.end());
+      std::set<int> block_starts;
+      int prev_next = -1;
+      for (int pc : pcs) {
+        const Insn &in = insns_[insn_at_[pc]];
+        if (entries_.count(pc) || pc != prev_next) block_starts.insert(pc);
+        for (int t : branch_targets(in))
+          if (in_run.count(t)) block_starts.insert(t);
+        prev_next = ends_flow(in.op) ? -1 : pc + in.len;
       }
-      std::string pre = o_.str();
-      o_.str("");
-      o_.clear();
-      lower(in);
-      pc += in.len;
-      if (pc >= end && !ends_flow(in.op)) leave(code_ptr(pc));
-      parts.push_back({in.pc, pre, o_.str()});
+      reset_state();
+      for (std::size_t k = 0; k < pcs.size(); ++k) {
+        int pc = pcs[k];
+        const Insn &in = insns_[insn_at_[pc]];
+        if (entries_.count(pc) && !guest) labels_.insert(pc);
+        o_.str("");
+        o_.clear();
+        if (block_starts.count(pc)) {
+          cur_pc_ = pc;
+          canonicalize();
+          accu_known_ = -1;  // other paths reach the label
+        }
+        std::string pre = o_.str();
+        o_.str("");
+        o_.clear();
+        lower(in);
+        int next = pc + in.len;
+        if (!ends_flow(in.op) && (k + 1 == pcs.size() || pcs[k + 1] != next)) leave(code_ptr(next));
+        parts.push_back({in.pc, pre, o_.str()});
+      }
+    };
+    std::vector<int> host;
+    for (int pc = start; pc < end; pc += insns_[insn_at_[pc]].len) host.push_back(pc);
+    lower_run(host, false);
+    for (std::size_t g = 0; g < guests_.size(); ++g) {
+      int entry = guests_[g];
+      auto [gs, ge] = regions_[std::size_t(region_of_[entry])];
+      fn_entry_ = entry_of(gs, ge);
+      lower_run(body_from(entry, kMaxGuestWords), true);
     }
+    host_region_ = -1;
     std::string body;
     for (auto &[ipc, pre, text] : parts) {
       body += pre;
