@@ -27,6 +27,7 @@ end
 [%w[bc2cpp/tools/bc2cpp/bc2cpp.rb], %w[tests/bc2cpp/fetch.sh], %w[docs/notes/test.md],
  %w[tools/mrbbc/mrb_lower.cpp], %w[tests/mrbbc/lower/a.rb],
  %w[tools/cext2mrbgem/a.rb], %w[tests/cext2mrbgem/run.sh],
+ %w[tools/ocamlbc/ocaml_lower.cpp], %w[tests/ocamlbc/progs/a.ml],
  %w[bc2cpp/new.rb docs/new.md tests/bc2cpp/new.sh], ["docs/notes/\nbe/x.md"],
  ["docs/\xff.md".b]].each do |paths|
   check.call("isolated PR: #{paths.inspect}") do
@@ -110,16 +111,17 @@ end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
 
-def outcomes(full, pathb, bc2cpp = false, cext = false, mrbbc = false)
+def outcomes(full, pathb, bc2cpp = false, cext = false, mrbbc = false, ocamlbc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
     'full_ci' => full.to_s, 'changed' => pathb.to_s,
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'bc2cpp_changed' => bc2cpp.to_s,
     'cext2mrbgem_changed' => cext.to_s,
-    'mrbbc_changed' => mrbbc.to_s
+    'mrbbc_changed' => mrbbc.to_s,
+    'ocamlbc_changed' => ocamlbc.to_s
   } } }
   [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp], [CiScope::CEXT_JOBS, cext],
-   [CiScope::MRBBC_JOBS, mrbbc]].each do |names, enabled|
+   [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
   end
   needs[CiScope::SELF_AOT_JOB] = { 'result' => bc2cpp ? 'success' : 'skipped' }
@@ -157,6 +159,52 @@ rejects.call('no mrbbc change: a job that ran anyway is a selection mismatch') {
   needs['pathb-changes']['outputs']['mrbbc_changed'] = value
   rejects.call("invalid mrbbc changed=#{value.inspect}") { CiScope.validate(needs) }
 end
+
+# ocamlbc: its job is selected by its own filter, alone or with the rest, and must have run when selected.
+check.call('ocamlbc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, true), nil, 'pull_request'); true }
+check.call('ocamlbc change with the rest: its job is required') { CiScope.validate(outcomes(true, true, true, true, true, true), nil, 'pull_request'); true }
+%w[skipped failure cancelled].each do |status|
+  needs = outcomes(false, false, false, false, false, true)
+  needs['ocamlbc']['result'] = status
+  rejects.call("ocamlbc change: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
+end
+needs = outcomes(false, false)
+needs['ocamlbc']['result'] = 'success'
+rejects.call('no ocamlbc change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
+['', 'unknown', nil, true].each do |value|
+  needs = outcomes(false, false, false, false, false, true)
+  needs['pathb-changes']['outputs']['ocamlbc_changed'] = value
+  rejects.call("invalid ocamlbc changed=#{value.inspect}") { CiScope.validate(needs) }
+end
+ocamlbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
+                                           .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('ocamlbc')
+ocamlbc_matches = lambda do |path|
+  ocamlbc_filter.any? do |glob|
+    glob.end_with?('/**') ? path.start_with?(glob.delete_suffix('**')) : File.fnmatch?(glob, path, File::FNM_PATHNAME)
+  end
+end
+# What the suite reads ($root/PATH in tests/ocamlbc/run.sh and in the build script it runs), and the build inputs.
+ocamlbc_read = %w[tests/ocamlbc/run.sh scripts/ocaml-build.sh].flat_map do |file|
+  File.read(File.join(repo, file)).scan(%r{\$root/([\w./-]+)}).flatten
+end.uniq.reject { |path| path.start_with?('build/') }.map do |path|
+  File.directory?(File.join(repo, path)) ? "#{path}/a" : path
+end
+check.call('the ocamlbc scripts name repository paths') { ocamlbc_read.length >= 3 }
+check.call("the ocamlbc filter covers what the suite reads (#{ocamlbc_read.reject(&ocamlbc_matches).join(' ')})") do
+  ocamlbc_read.all?(&ocamlbc_matches)
+end
+%w[tools/ocamlbc/ocaml_lower.cpp tools/ocamlbc/runtime/ocamlrt_ox.c tests/ocamlbc/progs-ox/effects.ml
+   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/setup-qbe.sh 3rd/qbe scripts/setup-mruby.sh
+   .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
+  check.call("the ocamlbc filter covers #{path}") { ocamlbc_matches.call(path) }
+end
+%w[tools/mrbbc/mrb_lower.cpp bc2cpp/tools/bc2cpp/bc2cpp.rb docs/notes/ocaml-pathb.md].each do |path|
+  check.call("the ocamlbc filter leaves out #{path}") { !ocamlbc_matches.call(path) }
+end
+check.call('the ocamlbc job runs tests/ocamlbc/run.sh') do
+  ci_workflow.fetch('jobs').fetch('ocamlbc').fetch('steps').any? { |step| step['run'].to_s.include?('tests/ocamlbc/run.sh') }
+end
+check.call('no separate ocamlbc workflow') { !File.exist?(File.join(repo, '.github/workflows/ocamlbc.yml')) }
 
 # The mrbbc filter (ci.yml, pathb-changes) covers what the suites read: every repository path a tests/mrbbc/*/run.sh names as
 # $root/PATH, and, for a build output, the scripts and submodules that build it. The job runs every suite, and the lowering

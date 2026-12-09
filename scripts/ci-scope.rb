@@ -7,9 +7,10 @@ require 'yaml'
 
 # Select CI coverage and validate the required aggregate check.
 module CiScope
-  # These trees have their own jobs in ci.yml (bc2cpp, mrbbc, cext2mrbgem). Every unlisted path keeps
+  # These trees have their own jobs in ci.yml (bc2cpp, mrbbc, cext2mrbgem, ocamlbc). Every unlisted path keeps
   # the general compiler suites enabled; Markdown under docs is isolated too.
-  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/ tools/cext2mrbgem/ tests/cext2mrbgem/].freeze
+  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/ tools/cext2mrbgem/ tests/cext2mrbgem/
+                         tools/ocamlbc/ tests/ocamlbc/].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
@@ -24,6 +25,8 @@ module CiScope
   CEXT_JOBS = %w[cext2mrbgem].freeze
   # The mrbbc suites of ci.yml (tests/mrbbc): required whenever mrbbc-changes reports a change to their paths (or on a manual run).
   MRBBC_JOBS = %w[mrbbc].freeze
+  # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
+  OCAMLBC_JOBS = %w[ocamlbc].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
   SELF_AOT_JOB = 'self-aot'
 
@@ -87,9 +90,13 @@ module CiScope
     unless %w[true false].include?(mrbbc_changed)
       raise ArgumentError, 'mrbbc selection output is missing or invalid'
     end
+    ocamlbc_changed = outputs['ocamlbc_changed']
+    unless %w[true false].include?(ocamlbc_changed)
+      raise ArgumentError, 'ocamlbc selection output is missing or invalid'
+    end
 
     [[FULL_JOBS, full], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed], [CEXT_JOBS, cext_changed],
-     [MRBBC_JOBS, mrbbc_changed]].each do |names, enabled|
+     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
         actual = needs.fetch(name, {})['result']
