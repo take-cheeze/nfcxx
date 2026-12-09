@@ -2724,26 +2724,40 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   mrbbc_getconst(dst, name);
 }
 
-/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): the classes of the gems the program's build leaves out. The lowering registers
- * them at the start of the program (mrbbc_gem_hide_const); a constant of one the program does not define is a NameError. */
-static const char **gem_hidden_consts;
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): what the gems the program's build leaves out took away, as the lowering's static
+ * tables (mrbbc_gem_tables), each sorted by strcmp:
+ * - gem_hidden_consts: the classes of those gems. A constant of one the program does not define is a NameError.
+ * - gem_layer_names / gem_layer_tokens: the program's symbols that those gems define as methods, with the receivers that
+ *   find them only there (" C D. "). A dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site
+ *   does (gem_removed_dyn, below).
+ * The tables are the program's constant data: the runtime keeps the pointers, and nothing is copied or built at start. */
+static const char *const *gem_hidden_consts;
 static long gem_nhidden;
-void mrbbc_gem_hide_const(const char *name) {
-  const char **v = realloc(gem_hidden_consts, (size_t)(gem_nhidden + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_hidden_consts = v;
-  gem_hidden_consts[gem_nhidden++] = name;
+static const char *const *gem_layer_names, *const *gem_layer_tokens;
+static long gem_nlayers;
+void mrbbc_gem_tables(const char *const *hidden, long nhidden, const char *const *names, const char *const *tokens,
+                      long nlayers) {
+  gem_hidden_consts = hidden;
+  gem_nhidden = nhidden;
+  gem_layer_names = names;
+  gem_layer_tokens = tokens;
+  gem_nlayers = nlayers;
   meth_epoch++;
 }
-static long gem_nlayers;  /* the names of mrbbc_gem_layer ("mrbgem layers" below) */
-static int gem_removed_dyn(const MV *recv, const char *name);
-static int gem_const_hidden(const char *name) {
-  long i;
-  for (i = 0; i < gem_nhidden; i++) {
-    if (strcmp(gem_hidden_consts[i], name) == 0) return 1;
+/* the index of name in a table of n names sorted by strcmp, or -1 */
+static long gem_find(const char *const *v, long n, const char *name) {
+  long lo = 0, hi = n;
+  while (lo < hi) {
+    long mid = lo + (hi - lo) / 2;
+    int c = strcmp(v[mid], name);
+    if (c == 0) return mid;
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
   }
-  return 0;
+  return -1;
 }
+static int gem_removed_dyn(const MV *recv, const char *name);
+static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
@@ -10629,24 +10643,11 @@ void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens) {
   if (gem_removed(recv, name, tokens)) no_method(name, recv);
 }
 
-/* The names of the program's symbols that removed gems define, with their tokens, registered at the start of the program:
- * a dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site does. */
-typedef struct GemLayer { const char *name, *tokens; } GemLayer;
-static GemLayer *gem_layers;
-static long gem_nlayers;
-void mrbbc_gem_layer(const char *name, const char *tokens) {
-  GemLayer *v = realloc(gem_layers, (size_t)(gem_nlayers + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_layers = v;
-  gem_layers[gem_nlayers].name = name;
-  gem_layers[gem_nlayers++].tokens = tokens;
-}
+/* A dynamic send (mrbbc_find_dyn) and respond_to? of a program symbol that a removed gem defines (gem_layer_names, the
+ * "mrbgem layers" tables above) check it as a send site does. */
 static int gem_removed_dyn(const MV *recv, const char *name) {
-  long i;
-  for (i = 0; i < gem_nlayers; i++) {
-    if (strcmp(gem_layers[i].name, name) == 0) return gem_removed(recv, name, gem_layers[i].tokens);
-  }
-  return 0;
+  long i = gem_find(gem_layer_names, gem_nlayers, name);
+  return i >= 0 && gem_removed(recv, name, gem_layer_tokens[i]);
 }
 
 /* ---- the world dump (docs/notes/mrbbc-world-dump.md) ----
@@ -10869,9 +10870,9 @@ int mrbbc_world_dump(const char *path) {
   for (i = 0; i < gem_nlayers; i++) {
     if (i) fputc(',', f);
     fputs("{\"name\":", f);
-    world_str(f, gem_layers[i].name);
+    world_str(f, gem_layer_names[i]);
     fputs(",\"tokens\":", f);
-    world_str(f, gem_layers[i].tokens);
+    world_str(f, gem_layer_tokens[i]);
     fputc('}', f);
   }
   fputs("]},\n\"classes\":[", f);
@@ -26397,7 +26398,7 @@ static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_
  * With MRBBC_SEPARATE_GEMS, a build without a gem leaves its object (mrbrt_gem_*.c) out of the link: these weak definitions
  * take the place of the functions the rest of the runtime calls in it. A predicate answers no (nothing is a Time class or a
  * Lazy); the others are reached only with a value of the gem's (a Complex, a Time), which nothing makes without the gem, or
- * through a class the lowering hides (mrbbc_gem_hide_const), so each raises NotImplementedError naming the gem. */
+ * through a class the lowering hides (mrbbc_gem_tables), so each raises NotImplementedError naming the gem. */
 static void gem_absent(const char *gem) __attribute__((noreturn));
 static void gem_absent(const char *gem) {
   char msg[120];
