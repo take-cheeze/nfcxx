@@ -111,6 +111,10 @@ int main(int argc, char **argv) {
       g_check_merge = true;
     } else if (a == "--check-merge=off") {
       g_check_merge = false;
+    } else if (a == "--check-prove=on") {
+      g_check_prove = true;
+    } else if (a == "--check-prove=off") {
+      g_check_prove = false;
     } else if (a == "--inline=device") {
       g_inline_device = true;
     } else if (a == "--inline=off") {
@@ -151,13 +155,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--check-prove=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--check-prove=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }

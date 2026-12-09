@@ -269,8 +269,10 @@ def bc2cpp_closed_world_prerequisites(gems_root)
 end
 
 def bc2cpp_main_prerequisites
+  world = ENV['BC2CPP_WORLD_DUMP']
+  world = world && !world.empty? && File.file?(world) ? [world] : []
   path = ENV['BC2CPP_MAIN_AST']
-  return [] if path.nil? || path.empty?
+  return world if path.nil? || path.empty?
 
   require_relative 'main_roots'
   MainRoots.read(path)
@@ -282,7 +284,7 @@ def bc2cpp_main_prerequisites
     NativeInventory.read(inventory)
     paths << inventory
   end
-  paths
+  paths + world
 end
 
 # The whole-program mrblib source set every *-compiled mrbgem.rake feeds into
@@ -854,6 +856,7 @@ def bc2cpp_compiled_gem_job(spec, gems_root)
   env['MRBC'] = mrbc if mrbc
   env['BC2CPP_NATIVE_VM_DIR'] = spec.build.instance_variable_get(:@native_vm_dir)
   env['BC2CPP_MAIN_AST'] = ENV['BC2CPP_MAIN_AST'] if ENV['BC2CPP_MAIN_AST']
+  env['BC2CPP_WORLD_DUMP'] = ENV['BC2CPP_WORLD_DUMP'] if ENV['BC2CPP_WORLD_DUMP']
   env['BC2CPP_NATIVE_INVENTORY'] = ENV['BC2CPP_NATIVE_INVENTORY'] if ENV['BC2CPP_NATIVE_INVENTORY']
   env['BC2CPP_SHARDS'] = bc2cpp_gem_shards.to_s
   [env, bc2cpp_closed_world_srcs(spec, gems_root), "#{spec.build_dir}/#{this_gem[:out_symbol]}_gen.cpp"]
@@ -884,7 +887,7 @@ def bc2cpp_compiled_gem_shards(spec, generated, prereqs)
   File.write(stamp, "#{shards}\n") unless File.exist?(stamp) && File.read(stamp) == "#{shards}\n"
   Rake::Task[generated].enhance([stamp])
   main_stamp = File.join(spec.build_dir, 'bc2cpp_main_roots')
-  main_mode = "#{ENV['BC2CPP_MAIN_AST']}\n#{ENV['BC2CPP_NATIVE_INVENTORY']}\n#{"implicit_state\n" if bc2cpp_implicit_state(spec)}"
+  main_mode = "#{ENV['BC2CPP_MAIN_AST']}\n#{ENV['BC2CPP_NATIVE_INVENTORY']}\n#{ENV['BC2CPP_WORLD_DUMP']}\n#{"implicit_state\n" if bc2cpp_implicit_state(spec)}"
   File.write(main_stamp, main_mode) unless File.exist?(main_stamp) && File.read(main_stamp) == main_mode
   Rake::Task[generated].enhance([main_stamp, *bc2cpp_main_prerequisites])
   # COLD_COMPACT (cold_compact.rb): the switches and the cold list choose which sites the generated file outlines.

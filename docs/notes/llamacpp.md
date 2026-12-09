@@ -195,7 +195,8 @@ French-speaking world"); later tokens differ in wording, as float contraction an
 `NFCXX_CUDA_CHECKS=0` (no device null and bounds checks) gained 3% at the stage it was measured; the checks stay on by default.
 
 Open: mul_mat_vec_q's inner loop still has more address arithmetic than nvcc's (signed overflow wraps in nfcxx, so `i + 1`
-does not fold into an offset), generic loads where nvcc has `ld.global.nc` and `ld.shared`, and flash_attn_ext_vec's
+does not fold into an offset; closed since, see "The dot-product loop" below), generic loads where nvcc has `ld.global.nc`
+and `ld.shared`, and flash_attn_ext_vec's
 half2 K reads are 2-byte loads (the IR's scalar replacement splits the 16-byte copy into half fields).
 
 ### Remeasured (2026-12-08)
@@ -250,3 +251,42 @@ latency needs the occupancy.
 
 Correctness with unswitching: `test-backend-ops test -b CUDA0 -o MUL_MAT` 1187/1187 and `-o MUL_MAT_ID` 869/869 (the nvfp4
 failures above no longer occur at this llama.cpp and main), `tests/cuda/run.sh` passes, the generated text is unchanged.
+
+### The dot-product loop (2026-12-09)
+
+The q4_0 mmvq without the gate (`mul_mat_vec_q<Q4_0, 1, true>`, K = 4864, 896 blocks of 4 warps, two or three trips of
+the `kbx` loop per thread) against nvcc's code for the same instance, SASS from `cuobjdump -sass`:
+
+- nvcc unrolls the loop by two at run time: the odd trip first, then 69 instructions for two trips, whose 20 loads issue
+  together (one round of DRAM latency for two trips). Per trip one `IMAD.WIDE` for x's block and one 64-bit add of a
+  loop-invariant offset; the fields (`qs` at +2 and +4), `get_int_b2`'s second pair and the second trip's block are load
+  immediates (`[R14.64+0x482]`); y's pointer is an induction variable (+0x1200 a round).
+- nfcxx ran one trip a round (43 instructions, 10 loads), with 8 address instructions a trip: a 64-bit add of the field
+  offset before each `IMAD.WIDE` of an index, a second `IMAD.WIDE` for `2*(iqs + 1)` (a constant times a value plus a
+  constant did not fold), and `ISETP.EQ.U64` null checks of the element addresses, merged but keeping them live.
+
+Measured with a driver-API harness (best of 8 graphs of 1000 launches, weights rotated through 256 MB): nvcc 9.62 us,
+nvcc with `#pragma unroll 1` on the loop 10.21, nfcxx 10.28. The unrolling is most of it, but unrolled as it was, the
+nfcxx loop needed 56 registers (9 blocks an SM; the RTX 5050 has 20 SMs, so the 896 blocks run in waves) and took 10.34.
+
+- `pathb-ptx-emit`: a pointer plus a constant (a field's `offset`) is an `add_regs` fact, and an element address through
+  it adds the constant last, where it is the load's offset; `wmul`/`cshl` of a value plus a constant folds the same way;
+  a null check of a pointer computed (offsets, element addresses, casts, through slots) from a kernel pointer parameter
+  or a pointer field of a byval parameter tests that root, which is loop-invariant (hoisted by ptxas) and does not keep
+  the element addresses live: 48 registers with the unrolled loop.
+- `pathb-ir-opt.rb --runtime-unroll` (driver default; `NFCXX_CUDA_RUNTIME_UNROLL=0` turns it off): an innermost loop of at
+  most 2000 IR nodes with a counter stepped by a constant, its test made of the counter and slots it does not store, and
+  no call but pure intrinsics, runs two trips a round. A signed counter counting up by a power of two runs the odd trip
+  first, as nvcc's code does (10.06 us with the odd trip last; nvcc's own code written that way: 9.81); other loops test
+  the next trip before each body. The fused gate loop (about 2700 nodes) stays rolled, as nvcc's does, and so does the
+  loop of a `#pragma unroll`, which the emitter unrolls whole: runtime-unrolled, the 5-column mmvq's `tmp[j][i]` went to
+  the frame (15.3 -> 25.1 us a call) and the mma flash-attention kernel took 16.6 us instead of 11.0.
+
+Per call, the harness: 10.28 -> 9.64 us (nvcc 9.62); in decode (nsys, nvcc with PDL off): 10.38 -> 9.50 (nvcc 9.47). The
+fused small-K kernel's loops (one trip, not unrolled) lose their checks and field adds: 1216 blocks 23.09 -> 22.34 (nvcc
+21.08), 224 blocks 3.55 -> 3.53 (3.27), 32 blocks 1.27 -> 1.30 (1.14); what is left of its gap is outside the loop.
+
+Decode (every ggml-cuda unit rebuilt, the three builds interleaved, six runs each, machine idle): cuda/lb-mmvq 443.2,
+this 453.9, nvcc 502.0 tok/s. GPU kernel time per 128-token run 246.7 -> 240.5 ms (rms_norm and
+flash_attn_combine_results, whose loops are runtime-unrolled too, 2.18 -> 1.95 and 1.06 -> 0.90 us). test-backend-ops
+MUL_MAT 1187/1187, MUL_MAT_ID 869/869, FLASH_ATTN_EXT 2924/2924; the generated text is unchanged.

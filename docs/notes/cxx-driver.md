@@ -47,7 +47,7 @@ once), and the flag wins when both are given. Tool and host locations stay varia
 | `-fuse-ld=NAME` | `NFCXX_LD=NAME` | the linker (`ld.NAME` on PATH) |
 | `--promote-slots=on\|off`, `--unroll=on\|off`, `--struct-slots=on\|off` | `NFCXX_PROMOTE_SLOTS`, `NFCXX_UNROLL`, `NFCXX_STRUCT_SLOTS` (0 or 1) | optimizations of .cu device code (`docs/notes/gpu.md`) |
 | | `NFCXX_SM`, `NFCXX_SM_DETECT` (0 or 1) | the SM of .cu device code (`120a`, `86`); unset, the machine's GPU's from `nvidia-smi` (75 without a GPU, or with `NFCXX_SM_DETECT=0`) (`docs/notes/gpu.md`) |
-| | `NFCXX_CUDA_FMAD`, `NFCXX_CUDA_FAST_MATH`, `NFCXX_CUDA_CHECKS`, `NFCXX_CUDA_CHECK_MERGE` (0 or 1) | float contraction (default on), nvcc's `-use_fast_math` (default off), device null and bounds checks (default on) and one trap per run of checked loads (default on) of .cu device code (`docs/notes/gpu.md`) |
+| | `NFCXX_CUDA_FMAD`, `NFCXX_CUDA_FAST_MATH`, `NFCXX_CUDA_CHECKS`, `NFCXX_CUDA_CHECK_MERGE`, `NFCXX_CUDA_CHECK_PROVE` (0 or 1) | float contraction (default on), nvcc's `-use_fast_math` (default off), device null and bounds checks (default on), one trap per run of checked loads (default on) and the removal of checks a range analysis proves (default on) of .cu device code (`docs/notes/gpu.md`) |
 | `--pathb-c=gcc` | `NFCXX_PATHB_C=gcc` | with Path B, the .c inputs go through `gcc-cc` |
 | `--dialect=`, `--obfuscate-kernels`, `--cuda-driver=`, `--module-dir=` | `NFCXX_DIALECT`, `NFCXX_OBFUSCATE_KERNELS`, `NFCXX_CUDA_DRIVER` | as before |
 
