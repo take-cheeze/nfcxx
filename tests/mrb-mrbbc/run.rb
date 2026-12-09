@@ -1,0 +1,76 @@
+# scripts/mrb.rb's native builds (scripts/nfcxx-mrbbc.rb, SCRIPTS): the table agrees with the scripts and the native worlds,
+# NFCXX_MRB_BACKEND picks as documented, and each built script, run through scripts/mrb.rb, gives CRuby's stdout, stderr and
+# exit status on its inputs.
+#   ruby tests/mrb-mrbbc/run.rb
+# MRB_MRBBC_REQUIRE=NAME,... : those scripts must be built and fresh (else a script that is not built is skipped).
+require "open3"
+require "rbconfig"
+root = File.expand_path("../..", __dir__)
+require File.join(root, "scripts/nfcxx-mrbbc")
+
+$pass = 0
+$fail = 0
+def expect(label, ok, detail = nil)
+  if ok then $pass += 1 else $fail += 1; puts "FAIL #{label}#{detail ? ": #{detail}" : ""}" end
+end
+
+# 1. every listed script still ends with its tail, and its world is on the native list (so its whole corpus passes natively)
+worlds = File.readlines(File.join(root, "tests/bc2cpp/worlds-mrbbc.list")).map { |l| l.split.first }.compact
+NfcxxMrbbc::SCRIPTS.each do |name, tail|
+  expect("#{name}: tail", File.read(File.join(root, "scripts", "#{name}.rb")).end_with?(tail))
+  expect("#{name}: on worlds-mrbbc.list", worlds.include?(name.tr("-", "_")))
+end
+
+# 2. the backend choice
+qbe_emit = File.join(root, "scripts/pathb-qbe-emit.rb")
+expect("mruby mode interprets", NfcxxMrbbc.script_exe(qbe_emit, { "NFCXX_MRB_BACKEND" => "mruby" }).nil?)
+expect("auto: an unlisted script is interpreted", NfcxxMrbbc.script_exe(File.join(root, "scripts/qbe-prep.rb"), {}).nil?)
+expect("auto: a listed name outside scripts/ is interpreted", NfcxxMrbbc.script_exe("/nonexistent/pathb-qbe-emit.rb", {}).nil?)
+[[{ "NFCXX_MRB_BACKEND" => "fast" }, qbe_emit, /must be auto, mruby or mrbbc/],
+ [{ "NFCXX_MRB_BACKEND" => "mrbbc" }, File.join(root, "scripts/qbe-prep.rb"), /has no native build/]].each do |env, script, message|
+  NfcxxMrbbc.script_exe(script, env)
+  expect("#{env.values.first} #{File.basename(script)}: refused", false, "no refusal")
+rescue NfcxxMrbbc::Unavailable => e
+  expect("#{env.values.first} #{File.basename(script)}: refused", e.message.match?(message), e.message)
+end
+out, err, st = Open3.capture3({ "NFCXX_MRB_BACKEND" => "fast", "MRB" => nil }, RbConfig.ruby, File.join(root, "scripts/mrb.rb"), qbe_emit)
+expect("mrb.rb: a bad NFCXX_MRB_BACKEND exits 1", st.exitstatus == 1 && out.empty? && err.include?("must be auto, mruby or mrbbc"),
+       "#{st.exitstatus} #{err.inspect}")
+
+# 3. each built script through scripts/mrb.rb against CRuby
+ir = Dir[File.join(root, "tests/pathb-ir/*.ir")].sort
+inputs = {
+  "pathb-qbe-emit" => ir.map { |f| [f] } + [["--no-prune", ir.first]],
+  "pathb-wasm-emit" => ir.first(20).map { |f| [f] },
+  "pathb-wgsl-emit" => ir.first(20).map { |f| [f] },
+  "pathb-borrowck" => ir.first(20).map { |f| [f] },
+}
+required = ENV.fetch("MRB_MRBBC_REQUIRE", "").split(",")
+(required - NfcxxMrbbc::SCRIPTS.keys).each { |name| expect("MRB_MRBBC_REQUIRE #{name}", false, "not a native script") }
+NfcxxMrbbc::SCRIPTS.each_key do |name|
+  unless NfcxxMrbbc.fresh?(name)
+    if required.include?(name) then expect("#{name}: built and fresh", false, "run ruby scripts/setup-mrbbc-scripts.rb --script=#{name}")
+    else puts "skip #{name}: not built (ruby scripts/setup-mrbbc-scripts.rb --script=#{name})" end
+    next
+  end
+  script = File.join(root, "scripts", "#{name}.rb")
+  expect("#{name}: mrb.rb picks the native build", NfcxxMrbbc.script_exe(script, {}) == NfcxxMrbbc.exe_path(name))
+  # every script: no arguments, and a missing input; the Path B emitters: real IR as well
+  cases = [[], [File.join(root, "tests/mrb-mrbbc/no-such-input.ir")]] + inputs.fetch(name, [])
+  cases.each do |args|
+    want = Open3.capture3(RbConfig.ruby, script, *args, chdir: root, binmode: true)
+    got = Open3.capture3({ "NFCXX_MRB_BACKEND" => "mrbbc", "MRB" => nil }, RbConfig.ruby, File.join(root, "scripts/mrb.rb"), script,
+                         *args, chdir: root, binmode: true)
+    # an uncaught exception: compiled code has no locations or backtrace, and its message wording can differ by Ruby version, so
+    # its class is compared (the worlds' corpora compare whole messages on the inputs they cover)
+    crash = want[1][/\(([A-Z][\w:]*)\)$/, 1] if want[2].exitstatus == 1
+    got_err = crash ? got[1][/\(([A-Z][\w:]*)\)$/, 1] : got[1]
+    same = want[0] == got[0] && (crash || want[1]) == got_err && want[2].exitstatus == got[2].exitstatus
+    expect("#{name} #{args.map { |a| File.basename(a) }.join(" ")}", same,
+           "status #{want[2].exitstatus} vs #{got[2].exitstatus}; stdout #{want[0] == got[0] ? "same" : "differs"}; " \
+           "stderr #{want[1] == got[1] ? "same" : "#{want[1][0, 200].inspect} vs #{got[1][0, 200].inspect}"}")
+  end
+end
+
+puts "mrb-mrbbc: #{$pass} passed, #{$fail} failed"
+exit($fail.zero? ? 0 : 1)

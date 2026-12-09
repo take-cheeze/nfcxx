@@ -31,12 +31,49 @@ module NfcxxMrbbc
                               %w[scripts/nfcxx-state.rb scripts/nfcxx-state-records.rb scripts/nfcxx-state-records-main.rb] + RUNTIME],
   }.freeze
 
+  # Whole scripts with a native build: scripts/mrb.rb runs build/mrbbc-scripts/NAME in place of the mruby interpreter when it is
+  # fresh (NFCXX_MRB_BACKEND, below). NAME => the script's closing statements, which the build replaces with `main(ARGV)` (its
+  # Integer is the exit status, as `exit(rc) if rc != 0` makes it). Each one passes its world's whole corpus natively against
+  # CRuby (tests/bc2cpp/worlds-mrbbc.list); a script is listed here only then. The build is
+  # `ruby scripts/setup-mrbbc-scripts.rb --script=NAME` (or --all).
+  MAIN_TAIL = "rc = main(ARGV)\nexit(rc) if rc != 0\n"
+  SCRIPTS = {
+    "pathb-qbe-emit" => MAIN_TAIL, "pathb-cil-emit" => MAIN_TAIL, "pathb-borrowck" => MAIN_TAIL,
+    "pathb-wasm-emit" => MAIN_TAIL, "pathb-wgsl-emit" => MAIN_TAIL, "pathb-spirv-emit" => MAIN_TAIL,
+    "pathb-spirv-kernel-emit" => MAIN_TAIL, "pathb-ssa-structurize" => MAIN_TAIL, "llvm-to-pathb" => MAIN_TAIL,
+    "sycl-rewrite" => MAIN_TAIL, "cpp-feature-checklist" => MAIN_TAIL, "cpp-feature-report" => MAIN_TAIL,
+    "driver-options" => MAIN_TAIL, "response-file" => MAIN_TAIL,
+    "pathb-ssa" => "if $0 == __FILE__\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n",
+    "pathb-ir-opt" => "unless $pathb_ir_opt_lib\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n",
+  }.freeze
+
   class Unavailable < StandardError; end
 
   def exe_path(name) = File.join(ROOT, "build", "mrbbc-scripts", name)
 
-  # the sources of NAME (repository-relative), as its launcher lists them
-  def sources(name) = HELPERS.fetch(name)[1]
+  # the sources of NAME (repository-relative): a helper's as its launcher lists them; a whole script's file and the runtime
+  def sources(name)
+    return HELPERS[name][1] if HELPERS.key?(name)
+    raise KeyError, "no native build named #{name}" unless SCRIPTS.key?(name)
+    ["scripts/#{name}.rb", *RUNTIME]
+  end
+
+  # The native build scripts/mrb.rb runs for SCRIPT (a path, its first argument), or nil to interpret SCRIPT with mruby.
+  # NFCXX_MRB_BACKEND: auto (the default; the build when SCRIPT is one of SCRIPTS, this checkout's own file, and the build is
+  # fresh), mruby (always the interpreter) or mrbbc (the build, and Unavailable when there is none or it is stale).
+  def script_exe(script, env = ENV)
+    mode = env["NFCXX_MRB_BACKEND"].to_s
+    mode = "auto" if mode.empty?
+    raise Unavailable, "mrb: NFCXX_MRB_BACKEND must be auto, mruby or mrbbc" unless %w[auto mruby mrbbc].include?(mode)
+    return nil if mode == "mruby"
+    name = File.basename(script.to_s, ".rb")
+    own = File.join(ROOT, "scripts", "#{name}.rb")
+    listed = SCRIPTS.key?(name) && File.file?(script.to_s) && File.identical?(script.to_s, own)
+    return exe_path(name) if listed && fresh?(name)
+    return nil if mode == "auto"
+    raise Unavailable, "mrb: #{script} has no native build (NFCXX_MRB_BACKEND=mrbbc runs only #{SCRIPTS.keys.join(", ")})" unless listed
+    raise Unavailable, "mrb: #{name}: native build missing or stale; run ruby scripts/setup-mrbbc-scripts.rb --script=#{name}"
+  end
 
   def fresh?(name)
     exe = exe_path(name)

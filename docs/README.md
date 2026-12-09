@@ -124,6 +124,7 @@ covers say so.
 | Safe pointers (`nfcxx -fsafe-pointers`; `docs/notes/safe-pointers.md`) | Out-of-bounds accesses, pointer arithmetic that leaves its object, use after free (also after heavy churn), use after return, double free, calls of the wrong type and of data, each reported with the C++ source line; correct programs (containers, exceptions, threads) run clean, and the Path B probes give the same results with and without the flag (`SAFEPTR_SWEEP=1 tests/safeptr/run.sh`) | ci.yml |
 | Tracing (`--trace=FILE`, `NFCXX_TRACE`) | Valid trace-event JSON with the driver and backend spans, both backends, exit code unchanged (`tests/trace/run.sh`, needs python3) | ci.yml |
 | mruby scripting (`scripts/mrb.rb`, `*.rb`) | Every ported script gives output byte-identical to its Python original (`tests/mruby/run.sh`; Path B and Hexagon parts need the harness and a clang with the Hexagon target, else they skip) | ci.yml (Path A parts, and with the harness) |
+| Native script builds (`scripts/mrb.rb` without an interpreter; `docs/notes/mruby-scripting.md`, stage 7) | `scripts/mrb.rb` runs the fresh mrbbc build of a listed script; each built script gives CRuby's stdout, stderr and status on its inputs, the IR of `tests/pathb-ir` for the emitters (`tests/mrb-mrbbc/run.sh`; needs QBE, libuv and the Gemfile's Prism) | ci.yml (mrbbc job) |
 
 Every `tests/*/run.sh` and `tests/realworld/*.sh` is wired into a workflow, with these exceptions:
 `tests/builtins/fe_matrix.sh` prints a table (EDG acceptance of each builtin in three dialects) and has no pass/fail,

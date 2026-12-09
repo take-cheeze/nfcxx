@@ -3,10 +3,23 @@
 # Builds it first with scripts/setup-mruby.sh when build/mruby-tool/bin/mruby is missing.
 # The Ruby port of the bash launcher (its original is tests/helpers/oracle/mrb.sh): the same decisions, messages and
 # exit statuses. MRB names the interpreter; it must be executable (nothing is built for it).
+# Without MRB, a script with a native mrbc build (scripts/nfcxx-mrbbc.rb, SCRIPTS: pathb-qbe-emit.rb and the others) runs as
+# that executable when it is built and fresh (ruby scripts/setup-mrbbc-scripts.rb --all): the same output as CRuby, and
+# no interpreter needed. NFCXX_MRB_BACKEND=mruby always interprets; NFCXX_MRB_BACKEND=mrbbc requires the native build.
 require_relative 'tool-ensure'
+require_relative 'nfcxx-mrbbc'
 
 root = File.expand_path('..', __dir__)
 mrb_env = ENV['MRB'].to_s
+if mrb_env.empty? && !ARGV.empty?
+  begin
+    native = NfcxxMrbbc.script_exe(ARGV[0])
+  rescue NfcxxMrbbc::Unavailable => e
+    $stderr.puts e.message
+    exit 1
+  end
+  ToolEnsure.exec_program(native, *ARGV.drop(1)) if native
+end
 exe = mrb_env.empty? ? File.join(root, 'build/mruby-tool/bin/mruby') : mrb_env
 unless File.executable?(exe)
   unless mrb_env.empty?
