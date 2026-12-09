@@ -95,7 +95,8 @@ modules are mhs's), and `Catch` compares error messages that print the source pa
 tester does.
 
 After the move to the installed MicroHs and its precompiled packages (section 2), the sweep was run again on both backends:
-**127 of 127 pass on strict Path B and 127 of 127 on gcc.**
+**127 of 127 pass on strict Path B and 127 of 127 on gcc.** After the move to mhs's own C command (section 2), Path B was
+run once more: 127 of 127.
 
 The other targets of MicroHs's `tests/Makefile` (`errtest`, the FFI targets with their own C files, cpphs, the cache tests) were
 not run.
