@@ -23,7 +23,7 @@ expressions (constants, registers, slot and global addresses, `offset`, `load`, 
 operators of the word layouts' inline Floats). The interpreter (`nfcast_rb.cpp`):
 
 - parses the module's S-expressions and builds a node tree for each function. Each node's `eval` returns its value in 64
-  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended);
+  bits, normalized by its type (`bool` 0 or 1, `int` sign-extended, a `double` as its bits);
 - numbers each function's registers densely. The IR's numbers are sparse: a parameter can be `%90000`;
 - keeps a call's registers and slots on the C stack (`alloca`), and nothing that needs a destructor, because a Ruby raise
   is a `longjmp` through the runtime (`runtime_guard`) that crosses interpreter frames;
@@ -44,6 +44,8 @@ operators of the word layouts' inline Floats). The interpreter (`nfcast_rb.cpp`)
 Labels are at a function's top level. A `goto` inside an `if` returns to the top-level loop, which resumes at the label. The
 lowering puts some labels inside an `if`'s branches. Such an `if` is flattened into the top level: an `if` of two gotos,
 then each branch at a label of its own.
+A `goto` to a label at or before the statement it is in, in the text, is a loop's back-edge: the point of on-stack
+replacement (below).
 
 ## The compiled tier
 
@@ -67,10 +69,11 @@ interpreter takes it. Its compiled tier:
 - **The modes** (`NFCAST_RB_TIER`):
   - `background` (the default). A program whose entry is cached runs compiled from its start. Otherwise it starts
     interpreted. After `NFCAST_RB_TIER_AFTER` interpreted calls of module functions (default 2000) it starts the compile
-    in a detached process, in its own session. The interpreter watches for the object every 256 calls. Once the object
-    appears, each module function runs its compiled body from its next call. A call already running in the interpreter
-    finishes there: there is no on-stack replacement. A program that ends before the compile does leaves the compile
-    running, and the next run finds the entry.
+    in a detached process, in its own session; the loop back-edges the interpreter takes count with the calls, so a
+    program that is one long loop compiles too. The interpreter watches for the object every 256 calls and back-edges.
+    Once the object appears, each module function runs its compiled body from its next call, and a call already running
+    in the interpreter moves to compiled code at its next loop back-edge (on-stack replacement, below). A program that
+    ends before the compile does leaves the compile running, and the next run finds the entry.
   - `sync` compiles before the start when the entry is missing, as `scripts/mrbbc-run` does.
   - `off` only interprets.
 - **The switch** happens at module function boundaries:
@@ -82,9 +85,47 @@ interpreter takes it. Its compiled tier:
     a cache is only an optimization.
 
 `NFCAST_RB_SO=PATH` loads a given object instead of the cache. Add `NFCAST_RB_SO_AFTER=N` to switch to it after N
-interpreted calls, at a chosen point; the tests use this. `NFCAST_RB_STATS=1` prints the interpreted and compiled call
-counts at exit. `NFCAST_RB_VERBOSE=1` says when the tier compiles and when it switches. `NFCAST_RB_PRINT_VALUE=1` prints
+interpreted calls, or `NFCAST_RB_OSR_AFTER=N` after N loop back-edges, at a chosen point; the tests use these.
+`NFCAST_RB_STATS=1` prints at exit the interpreted and compiled call counts, the back-edges the interpreter took and the
+on-stack replacements. `nfcast-rb --compiled-ir PROGRAM.ir` prints the module the tier compiles.
+`NFCAST_RB_VERBOSE=1` says when the tier compiles and when it switches. `NFCAST_RB_PRINT_VALUE=1` prints
 the program's value the way mruby's `p` does (`tests/mrbbc/runtime/driver.c`).
+
+## On-stack replacement
+
+A call that is running in the interpreter when the compiled object arrives moves to compiled code at its next loop
+back-edge, and the compiled code finishes the call. Without it a loop stays interpreted until its call returns, and the
+top-level program (`mrb_irep_0`, called once) never switches in the run that compiles it.
+
+The compiled object has an entry for it: for each function with a loop (a backward `goto`), the tier adds to the module it
+compiles a function `NAME__nfcast_osr(slots, regs, label)`, made from the function's IR (`nfcast_rb::osr_ir`,
+`nfcast_rb_osr.inc`) and compiled by the same emitter, QBE and `cc` as the rest. The interpreter calls it at the back-edge
+with its frame, and returns its result as the call's:
+
+- **The slots are the interpreter's.** This is the crux. The call's GC frames (`$"gcf"`, `$"frame"`) were linked into the
+  precise GC's chain by address (`mrbbc_gc_enter`, `mrbbc_method_enter`) at the call's start, in the interpreter's slot
+  memory. The entry has no slots of its own: each `$"slot"` of the body is `(offset slots K)`, K being the slot's offset in
+  the interpreter's layout. The compiled continuation goes on with the same memory, unlinks the frame itself
+  (`mrbbc_gc_leave`) and returns. The interpreter's frame stays on the C stack below it (the entry is called from the
+  interpreter's loop), so the memory lives as long as the continuation. Nothing is copied or registered again.
+- **The registers come from the interpreter's array.** The entry declares each register the interpreter has, loaded from
+  `regs` at its dense number (8 bytes each); each `let` of it in the body becomes a `set`. A register folded into a slot
+  address is that address. A register local to a stretch of straight code is left alone: it appears only after its
+  `let`, in the rest of the `let`'s block, before the block's next label. An entry at a label starts before such a
+  `let`.
+- **It starts at the loop header**: the interpreter's number of the label selects a `goto` to it. A loop header is a label
+  a later `goto` in the text goes to, which is the interpreter's back-edge also where it flattened an `if` with labels;
+  the interpreter calls the entry only at those labels.
+
+A raise is a `longjmp`, which crosses the compiled continuation and the interpreter's frame below it as it crosses any
+frames; a `rescue` or `ensure` in the function is the runtime's `mrbbc_protect` around a body that is a module function of
+its own, which switches at its call or its own back-edge. A recursive function switches in each interpreted frame that
+reaches a back-edge.
+
+The cost is in the compile. Each function with a loop is emitted twice. On the suite's largest program
+(`ensure_several`, 23 functions with loops), the compiled module goes from 250 KB of IR to 435 KB, and the compile
+(emitter, QBE, `cc -shared`) from 0.21 s to 0.37 s. Should the emitter refuse an entry, the tier compiles the module
+without them (the program then switches at calls only); `tests/nfcast-rb/run.sh` checks that it never has to.
 
 ## Speed
 
@@ -100,6 +141,19 @@ calls of module functions):
 | mruby 4.0 (`build/mruby-tool/bin/mruby`) | 0.04 s |
 | CRuby 4.0 | 0.08 s |
 
+A long loop at the top level, `while i < 20_000_000; s += i & 7; i += 1; end` (no call in the loop):
+
+| run | time |
+| --- | --- |
+| nfcast-rb, interpreted (`NFCAST_RB_TIER=off`) | 3.8 s |
+| nfcast-rb before on-stack replacement: every run interpreted (the loop alone did not start the compile) | 4.6 s |
+| nfcast-rb, first run (`background`: the loop moves to compiled code after about 250,000 iterations) | 0.15 s |
+| nfcast-rb, a cached run | 0.08 s |
+| mruby 4.0 | 0.87 s |
+
+Counting the back-edges costs the interpreter nothing measurable (3.8 s interpreted, with the counting, against 4.1 s to
+4.6 s before it).
+
 The interpreter is about 8 times slower than mruby's VM. Its nodes are a few machine instructions each, while mruby's
 opcodes are whole Ruby operations; most of its time is spent in register assignments and conditionals. Folding the
 slot-address registers and specializing the operators took it from 0.69 s to 0.33 s. The design leaves speed to the tier.
@@ -112,9 +166,14 @@ The interpreter's job is to start at once and run while the compile happens. On 
 - `MRBBC_BACKEND=nfcast-rb tests/mrbbc/lower/run.sh` runs the whole lowering suite in the interpreter, against the same
   references as the compiled programs. That is 683 value programs and 383 runtime errors. The host for this is built
   without libuv (`NFCAST_RB_UNHOSTED=1`), as the suite's programs are.
-- `tests/nfcast-rb/run.sh` runs each value program of the suite five ways and requires the same output and status from
-  each: interpreted, compiled by `sync`, compiled from the cache (with no interpreted call), and switched to compiled
-  after 1, 3 and 10 interpreted calls. Then it checks:
+- `tests/nfcast-rb/run.sh` runs each value program of the suite several ways and requires the same output and status from
+  each: interpreted, compiled by `sync`, compiled from the cache (with no interpreted call), switched to compiled after
+  1, 3 and 10 interpreted calls, and switched at the 1st and the 5th loop back-edge (on-stack replacement). It checks
+  that each compiled object has all its on-stack replacement entries. Then it checks:
+  - on-stack replacement in a program of loops at the top level and in methods (`while`, `until`, `loop`, `each`), with
+    locals, objects, strings and a hash computed across the switch, and a raise rescued and an `ensure` run after it,
+    switched at 14 points across its loops; and a long top-level loop whose first run moves to compiled code once the
+    background compile is done;
   - the background switch on a long `fib(30)`;
   - one cache entry per IR, and no leftover temporary files;
   - the refusal of a world-writable cache directory.
@@ -129,8 +188,9 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
 - `MRBBC_VALUE=8` only, and an x86-64 or AArch64 System V host: the calls pass every argument as an integer word.
 - The program comes as IR. `mrbc_rb` and `mrbbc_lower` make it; nfcast-rb does not read Ruby itself. `scripts/mrbbc-run`
   makes the IR of a script and runs it here while the script's native build goes on (`mrbbc-run.md`).
-- No on-stack replacement: a long loop in one call stays interpreted until that call returns. The top-level program
-  (`mrb_irep_0`) never switches in the run that compiles.
+- On-stack replacement happens at loop back-edges only. A long call without a loop of its own (one that spends its
+  time in a call of the runtime, or in a block it yields to) stays interpreted until it returns; the calls it makes
+  switch.
 - The interpreter does not specialize on values (no rewriting nodes, no inlining). Its nodes specialize on the IR's shapes
   only, because the IR has already resolved Ruby's dynamic operations into runtime calls.
 - One module per process: the trampolines are global, and there are 2048 of them.

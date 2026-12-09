@@ -224,6 +224,8 @@ struct Fn {
   std::vector<std::unique_ptr<Stmt>> body;  // the top level
   std::vector<std::size_t> label_pos;       // label number -> index in body
   void* compiled = nullptr;                 // the compiled body (use_compiled), or null
+  void* osr = nullptr;                      // the compiled continuation at a loop header (on-stack replacement), or null
+  std::vector<bool> osr_header;             // label number -> whether the continuation can start there (a loop header)
   void* tramp = nullptr;                    // the trampoline into this function, once one is handed out
 };
 
@@ -667,6 +669,8 @@ struct Return final : Stmt {
   }
 };
 
+static bool osr_back_edge(Fn* fn, Frame& f);
+
 static int exec_top(Fn* fn, Frame& f) {
   std::size_t pc = 0, n = fn->body.size();
   while (pc < n) {
@@ -674,7 +678,10 @@ static int exec_top(Fn* fn, Frame& f) {
     if (c == ON) {
       ++pc;
     } else if (c == GOTO) {
-      pc = fn->label_pos[f.target];
+      std::size_t to = fn->label_pos[f.target];
+      // a backward goto: a loop's back-edge, where the call can move to compiled code (osr_back_edge)
+      if (to <= pc && osr_back_edge(fn, f)) return RETURN;
+      pc = to;
     } else {
       return c;
     }
@@ -1093,7 +1100,11 @@ struct Builder {
   }
 };
 
-Module* load(const std::string& text, std::string* err) {
+// ---- on-stack replacement ----
+#include "nfcast_rb_osr.inc"
+
+// The module of TEXT, its tree built. With osr_out, also the IR of each function's on-stack replacement entry (osr_function).
+static std::unique_ptr<Module> build(const std::string& text, std::string* err, std::string* osr_out) {
   auto m = std::make_unique<Module>();
   try {
     Reader rd(text);
@@ -1145,14 +1156,30 @@ Module* load(const std::string& text, std::string* err) {
       }
     }
     std::size_t k = 0;
-    for (const Sx& x : top)
-      if (x.head() == "function") b.function(x, m->fns[k++].get());
+    for (const Sx& x : top) {
+      if (x.head() != "function") continue;
+      Fn* f = m->fns[k++].get();
+      b.function(x, f);
+      osr_mark(b, x, f);
+      if (osr_out) osr_function(b, x, *osr_out);
+    }
   } catch (const ParseError& e) {
     if (err) *err = e.msg;
     return nullptr;
   }
+  return m;
+}
+
+Module* load(const std::string& text, std::string* err) {
+  std::unique_ptr<Module> m = build(text, err, nullptr);
+  if (!m) return nullptr;
   g_module = m.get();
   return m.release();
+}
+
+std::string osr_ir(const std::string& text) {
+  std::string out;
+  return build(text, nullptr, &out) ? out : std::string();
 }
 
 void* function_address(Module* m, const char* name) {
@@ -1175,6 +1202,7 @@ bool use_compiled(Module* m, const std::string& path, std::string* err) {
     // the compiled code each call the other only at a module function's boundary (here, and through the trampolines)
     void* p = dlsym(so, f->name.c_str());
     if (p) f->compiled = p;
+    if (p) f->osr = dlsym(so, (f->name + kOsrSuffix).c_str());
   }
   return true;
 }
