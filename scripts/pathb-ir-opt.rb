@@ -3460,12 +3460,13 @@ end
 # 4864-column matrix with nvcc's own code built either way). The loop is the form try_unroll reads, (loop (body PREFIX
 # (if %c (then) (else (break))) REST) (step V W STORE)), its counter a slot stepped by wadd or wsub of a constant and stored
 # nowhere else, PREFIX only lets of arithmetic and of slot loads (the counter, or a slot the loop does not store and whose
-# address is not taken), so the test of the next trip can run before REST:
+# address is not taken). A signed counter counting up by a power of two runs its odd trip first and then two trips a round
+# (ru_peeled); any other loop tests the next trip before REST:
 #   (loop (body PREFIX (if %c (then) (else (break)))
 #     (let %n T (OP T %x (const T C))) PREFIX' with the counter's loads replaced by %n, its test %c'
 #     (if %c' (then REST STEP PREFIX'' REST'' STEP'') (else REST''' STEP''' (break)))) (step))
 # The test is the one the next round would make (the same values, wrapping as it does), so the loop runs the trips it ran.
-# A copy of REST is in each arm: a barrier or warp operation in it would not be reached by the lanes of the other arm, so a
+# A copy of REST is under a test: a barrier or warp operation in it would not be reached by the lanes on the other side, so a
 # loop with a call other than of a pure intrinsic, an asm block, a label, a goto or a return is left alone, and so is one over
 # RUNTIME_UNROLL_MAX_NODES nodes (the q4_0 kernel's loop with the fused gate, about 2700, stays rolled as nvcc's does). GPU
 # device modules only (--device-module).
@@ -3550,6 +3551,8 @@ def ru_loop(loop_s, counter, escaped)
     end
   end
   return ru_no(9) unless ok
+  peeled = ru_peeled(prefix, body[j], suffix, step, cdef, xreg, sv, ty, counter)
+  return peeled if peeled
   # the next trip's test, before REST: PREFIX with the counter's loads replaced by the stepped value
   counter[:n] += 1
   nreg = "%#{counter[:n]}"
@@ -3561,6 +3564,44 @@ def ru_loop(loop_s, counter, escaped)
   new_body = ["body"] + prefix + [body[j], ["let", nreg, ty, stepped]] + guard +
              [["if", gcond, ["then"] + pair, ["else"] + last]]
   ["loop", new_body, ["step"]]
+end
+
+RU_UNSIGNED = { "int" => "unsigned_int", "long" => "unsigned_long", "long_long" => "unsigned_long_long" }.freeze
+
+# A signed counter that counts up to its bound by a power of two (x < N, x += C): the trips left are (N - 1 - x) / C + 1 when
+# the counter does not overflow, which signed arithmetic may not in C++ (the emitter's index fold assumes the same). The
+# first trip then runs alone when the count is odd, and the loop runs two trips a round with one test, as nvcc's code
+# does: (block (block PREFIX' (if %c' (then PARITY (if %odd (then REST' STEP') (else))) (else)))
+# (loop (body PREFIX (if %c (then) (else (break))) REST STEP PREFIX'' REST'' STEP'') (step))). With the odd trip first,
+# mul_mat_vec_q's q4_0 kernel of 4864 columns takes 9.64 us, as nvcc's, against 10.06 with the odd trip last (nvcc's own
+# code written either way: 9.65 and 9.81). Any other loop: nil (ru_loop tests the next trip before each body instead).
+def ru_peeled(prefix, test, suffix, step, cdef, xreg, sv, ty, counter)
+  ut = RU_UNSIGNED[ty]
+  c = unroll_const(sv[1][3], ty)
+  return nil unless ut && cdef[3][0] == "lt.s" && cdef[3][2] == xreg && cdef[3][3] != xreg && sv[1][0] == "wadd" &&
+                    c && c > 0 && (c & (c - 1)).zero?
+  i = prefix.index(cdef)
+  p0 = rename_copy(prefix, counter)
+  c0 = p0[i][1]
+  x0 = p0[i][3][2]
+  n0 = p0[i][3][3]
+  ids = []
+  7.times do
+    counter[:n] += 1
+    ids << "%#{counter[:n]}"
+  end
+  one = ["const", ut, "1"]
+  parity = [["let", ids[5], ut, ["iconv", ut, n0]],
+            ["let", ids[6], ut, ["iconv", ut, x0]],
+            ["let", ids[0], ut, ["wsub", ut, ids[5], ids[6]]],
+            ["let", ids[1], ut, ["wsub", ut, ids[0], one]],
+            ["let", ids[2], ut, ["cshr", ut, ids[1], ["const", "int", (c.bit_length - 1).to_s]]],
+            ["let", ids[3], ut, ["and", ut, ids[2], one]],
+            ["let", ids[4], "bool", ["eq", ut, ids[3], ["const", ut, "0"]]],
+            ["if", ids[4], ["then"] + rename_copy(suffix + step, counter), ["else"]]]
+  peel = ["block"] + p0 + [["if", c0, ["then"] + parity, ["else"]]]
+  pair = ["loop", ["body"] + prefix + [test] + suffix + step + rename_copy(prefix + suffix + step, counter), ["step"]]
+  ["block", peel, pair]
 end
 
 def runtime_unroll_function(fn)
