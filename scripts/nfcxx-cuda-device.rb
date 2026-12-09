@@ -526,7 +526,7 @@ class CudaDevicePlan
 
     unless cache_hit?
       if @ext == "cubin"
-        names = @exec ? groups_on_disk : @groups
+        names = @exec ? busiest_first(groups_on_disk) : @groups
         with_span("ptxas: #{File.basename(@src)}") do
           # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
           # failure of any of them as 123 (the bash's xargs -P)
@@ -718,6 +718,21 @@ class CudaDevicePlan
     return [] unless Dir.exist?(@groups_dir)
 
     Dir.children(@groups_dir).select { |f| f.start_with?("g") && f.end_with?(".ptx") }.sort
+  end
+
+  # --execute: the groups in the order ptxas takes them, most kernels first (the emitter's groups.txt lists each group's
+  # kernels; the groups have about the same number of PTX lines, and ptxas takes longer over more kernels), so the slowest
+  # do not start last. The cubins are the same in any order.
+  def busiest_first(names)
+    index = "#{@groups_dir}/groups.txt"
+    return names unless File.file?(index)
+
+    count = {}
+    File.foreach(index) do |l|
+      w = l.split
+      count[w[0]] = w.size - 1 unless w.empty?
+    end
+    names.each_with_index.sort_by { |g, i| [-(count[g] || 0), i] }.map(&:first)
   end
 
   def obfuscate_opts
