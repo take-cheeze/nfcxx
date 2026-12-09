@@ -62,9 +62,11 @@ contents and of the compilers and flags. `auto` and `background` never build a h
 in a detached process, for the next run; meanwhile the run does as without the host. `MRBBC_RUN=interp` builds a missing or
 stale host before it runs.
 
-On a small script, the first run in nfcast-rb takes about 0.7 s: 0.5 s of it is the lowering and 0.15 s mrbc-run's own Ruby
-start. Compiling first takes about 1.5 s. The gain grows with the build: the lowering does not grow much with the script, and
-the native build does.
+On a small script, the steps of an interpreted first run take about 0.85 s on their own: 0.7 s for the IR step (Ruby, bundler
+and the lowering), 0.14 s for mrbc-run's own Ruby, a few milliseconds for the check and the interpreter's start. The native
+build runs beside them, so the first run competes with it for the processor. One measurement on a busy 4-core machine: 1.5 s
+for the interpreted first run, 2.4 s for a first run that compiles first, 0.1 s for CRuby. The gain grows with the build: the
+lowering grows little with the script, the native build more.
 
 ## The cache
 
