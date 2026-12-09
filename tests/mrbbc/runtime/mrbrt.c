@@ -19461,18 +19461,18 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       }
       if (tag_of(recv) == MRBBC_ARY) {
         long j, orig_len;
-        mrbbc_gc_enter(&frame, roots, 2);
-        roots[0] = *recv;
-        check_mutable(&roots[0]);
-        orig_len = ary_of(&roots[0])->len;
+        check_mutable(recv);
         for (i = 0; i < nargs; i++) {
-          long alen;
           if (tag_of(&args[i]) != MRBBC_ARY) {
-            mrbbc_gc_leave(&frame);
             snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(&args[i]));
             mrbbc_raise("TypeError", msg);
           }
-          alen = ary_of(&args[i])->items == ary_of(&roots[0])->items ? orig_len : ary_of(&args[i])->len;
+        }
+        mrbbc_gc_enter(&frame, roots, 2);
+        roots[0] = *recv;
+        orig_len = ary_of(&roots[0])->len;
+        for (i = 0; i < nargs; i++) {
+          long alen = ary_of(&args[i]) == ary_of(&roots[0]) ? orig_len : ary_of(&args[i])->len;
           for (j = 0; j < alen; j++) {
             roots[1] = ary_of(&args[i])->items[j];
             mrbbc_ary_push(&roots[0], &roots[1]);
