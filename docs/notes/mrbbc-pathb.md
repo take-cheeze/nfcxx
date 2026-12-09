@@ -197,10 +197,16 @@ receivers that lose the name become a token list (`" String Array Hash. "`: inst
 SEND and SSEND of such a name, and each literal `send`, calls `mrbbc_gem_guard(recv, name, tokens)` first. The guard
 returns when the program defines the method for the receiver (its singleton, its class chain, a reopened builtin);
 otherwise it walks the receiver's program classes up to the first builtin class (checking builtin modules they include) and
-raises NoMethodError when that class is a token. The top-level prologue registers the removed gems' classes
-(`mrbbc_gem_hide_const`, checked by `mrbbc_getconst` after the program's own classes) and, for the program's symbols that
-have tokens, those tokens (`mrbbc_gem_layer`, read by `mrbbc_find_dyn` and `respond_to?`). Sites of names no removed gem
-defines get no guard.
+raises NoMethodError when that class is a token. Sites of names no removed gem defines get no guard.
+
+The rest of the layering is static data. The lowering writes two tables into the program's constant data, each a sorted
+array of string addresses:
+- the removed gems' classes, which `mrbbc_getconst` checks after the program's own classes;
+- the program's symbols that have tokens, beside an array of those tokens, which `mrbbc_find_dyn` and `respond_to?` read.
+
+The top-level prologue hands both tables to the runtime in one call, `mrbbc_gem_tables`. The runtime keeps the pointers
+and searches the tables by binary search. Nothing is copied, allocated or registered name by name at start. A build that
+removes nothing makes no call.
 
 Limits: only builtins listed in the table are layered (a runtime builtin of a name no gem registers stays), the per-gem
 membership is the fork's (send is mruby-metaprog's there), and a blockless Enumerator chain that the lowering fuses
@@ -222,7 +228,7 @@ prototypes of the functions one part calls in another) is `mrbrt_internal.h`. Th
   is `RT_SHARED` (static in one unit; external with hidden visibility when they are apart) and a shared variable
   `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, so a build may leave out the part of a gem
   it removes. A predicate answers no (nothing is a Time class or a Lazy); the others raise NotImplementedError naming the
-  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_hide_const`),
+  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_tables`),
   and the guard of each send site of its methods raises NoMethodError first. eql?, Process.clock_gettime and
   File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and work without mruby-time.
 
