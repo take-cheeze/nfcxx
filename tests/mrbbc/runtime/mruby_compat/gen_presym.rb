@@ -7,7 +7,8 @@
 #
 #   ruby gen_presym.rb OUT_HEADER SOURCE_DIR...
 #
-# The header is committed; rerun it when a source adds a symbol.
+# A program writes its own table over its own native sources (rpg-maker-clone commits one) and puts its directory on the include
+# path; mruby_compat reads it through nfcx_presym_table.h. Every unit of the program must see the same one.
 
 out, *dirs = ARGV
 abort 'usage: gen_presym.rb OUT_HEADER SOURCE_DIR...' if out.nil? || dirs.empty?
