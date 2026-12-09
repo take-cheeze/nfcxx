@@ -258,3 +258,6 @@ vendor-specific alignment and spills, and Metis dummy submissions from timing. I
 actual number of submits required by the Metis backend separately, including the dummy submissions.
 The intermediate round-trip bytes show what passing every intermediate through the host would
 cost at the selected element width. They do not measure physical on-device traffic or spills.
+
+See the [device handoff](../../../docs/notes/npu-device-handoff.md) for a serial versus buffered
+benchmark and the [layout survey](../../../docs/notes/npu-layout-survey.md) for layout experiments.
