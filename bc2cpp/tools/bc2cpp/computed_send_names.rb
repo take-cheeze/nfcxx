@@ -165,7 +165,7 @@ end
       return nil unless count.positive?
 
       names = []
-      (offset...count).step(stride) do |k|
+      offset.step(count - 1, stride) do |k| # Integer#step: the mruby runners have no Range#step
         defs = ComputedSendNames.reaching(irep, at, first + k)
         return nil unless defs
         defs.each do |definition|

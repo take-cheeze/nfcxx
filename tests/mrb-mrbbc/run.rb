@@ -1,4 +1,5 @@
-# scripts/mrb.rb's native builds (scripts/nfcxx-mrbbc.rb, SCRIPTS): the table agrees with the scripts and the native worlds,
+# scripts/mrb.rb's native builds (scripts/nfcxx-mrbbc.rb: MRB_SCRIPT_LIST, pathb-qbe-emit and pathb-ir-opt): the table
+# agrees with the scripts and the native worlds,
 # NFCXX_MRB_BACKEND picks as documented, and each built script, run through scripts/mrb.rb, gives CRuby's stdout, stderr and
 # exit status on its inputs.
 #   ruby tests/mrb-mrbbc/run.rb
@@ -14,21 +15,24 @@ def expect(label, ok, detail = nil)
   if ok then $pass += 1 else $fail += 1; puts "FAIL #{label}#{detail ? ": #{detail}" : ""}" end
 end
 
-# 1. every listed script still ends with its tail, and its world is on the native list (so its whole corpus passes natively)
+# 1. every script is built from itself alone, and its world is on the native list (so its whole corpus passes natively)
+NAMES = NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name) + %w[pathb-qbe-emit pathb-ir-opt]
 worlds = File.readlines(File.join(root, "tests/bc2cpp/worlds-mrbbc.list")).map { |l| l.split.first }.compact
-NfcxxMrbbc::SCRIPTS.each do |name, tail|
-  expect("#{name}: tail", File.read(File.join(root, "scripts", "#{name}.rb")).end_with?(tail))
+NAMES.each do |name|
+  helper = NfcxxMrbbc::BUILDS.fetch(name)
+  expect("#{name}: built from scripts/#{name}.rb", helper.build == ["scripts/#{name}.rb"] && helper.script == "#{name}.rb")
   expect("#{name}: on worlds-mrbbc.list", worlds.include?(name.tr("-", "_")))
 end
+expect("--all leaves mrb.rb's scripts out", (NfcxxMrbbc::HELPERS.keys & NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)).empty?)
 
 # 2. the backend choice
 qbe_emit = File.join(root, "scripts/pathb-qbe-emit.rb")
-expect("mruby mode interprets", NfcxxMrbbc.script_exe(qbe_emit, { "NFCXX_MRB_BACKEND" => "mruby" }).nil?)
-expect("auto: an unlisted script is interpreted", NfcxxMrbbc.script_exe(File.join(root, "scripts/qbe-prep.rb"), {}).nil?)
-expect("auto: a listed name outside scripts/ is interpreted", NfcxxMrbbc.script_exe("/nonexistent/pathb-qbe-emit.rb", {}).nil?)
+expect("mruby mode interprets", NfcxxMrbbc.mrb_exe(qbe_emit, { "NFCXX_MRB_BACKEND" => "mruby" }).nil?)
+expect("auto: an unlisted script is interpreted", NfcxxMrbbc.mrb_exe(File.join(root, "scripts/qbe-prep.rb"), {}).nil?)
+expect("auto: a listed name outside scripts/ is interpreted", NfcxxMrbbc.mrb_exe("/nonexistent/pathb-qbe-emit.rb", {}).nil?)
 [[{ "NFCXX_MRB_BACKEND" => "fast" }, qbe_emit, /must be auto, mruby or mrbbc/],
  [{ "NFCXX_MRB_BACKEND" => "mrbbc" }, File.join(root, "scripts/qbe-prep.rb"), /has no native build/]].each do |env, script, message|
-  NfcxxMrbbc.script_exe(script, env)
+  NfcxxMrbbc.mrb_exe(script, env)
   expect("#{env.values.first} #{File.basename(script)}: refused", false, "no refusal")
 rescue NfcxxMrbbc::Unavailable => e
   expect("#{env.values.first} #{File.basename(script)}: refused", e.message.match?(message), e.message)
@@ -46,15 +50,17 @@ inputs = {
   "pathb-borrowck" => ir.first(20).map { |f| [f] },
 }
 required = ENV.fetch("MRB_MRBBC_REQUIRE", "").split(",")
-(required - NfcxxMrbbc::SCRIPTS.keys).each { |name| expect("MRB_MRBBC_REQUIRE #{name}", false, "not a native script") }
-NfcxxMrbbc::SCRIPTS.each_key do |name|
+(required - NAMES).each { |name| expect("MRB_MRBBC_REQUIRE #{name}", false, "not a native script") }
+NAMES.each do |name|
   unless NfcxxMrbbc.fresh?(name)
     if required.include?(name) then expect("#{name}: built and fresh", false, "run ruby scripts/setup-mrbbc-scripts.rb --script=#{name}")
     else puts "skip #{name}: not built (ruby scripts/setup-mrbbc-scripts.rb --script=#{name})" end
     next
   end
   script = File.join(root, "scripts", "#{name}.rb")
-  expect("#{name}: mrb.rb picks the native build", NfcxxMrbbc.script_exe(script, {}) == NfcxxMrbbc.exe_path(name))
+  expect("#{name}: mrb.rb picks the native build", NfcxxMrbbc.mrb_exe(script, {}) == NfcxxMrbbc.exe_path(name))
+  var = NfcxxMrbbc::BUILDS.fetch(name).var
+  expect("#{name}: #{var}=ruby interprets", NfcxxMrbbc.mrb_exe(script, { var => "ruby" }).nil?)
   # every script: no arguments, and a missing input; the Path B emitters: real IR as well
   cases = [[], [File.join(root, "tests/mrb-mrbbc/no-such-input.ir")]] + inputs.fetch(name, [])
   cases.each do |args|

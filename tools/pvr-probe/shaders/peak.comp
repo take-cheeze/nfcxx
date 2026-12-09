@@ -1,0 +1,117 @@
+#version 450
+// vk_peak's shaders (docs/notes/pvr-probe.md, section D). gen_peak.sh compiles one SPIR-V module per variant.
+//
+// ALU variants: independent dependency chains of a 4-wide op, so the compiler cannot fold the loop and the
+// scheduler has instruction-level parallelism to hide latency.
+//   -DV_F32     highp vec4 fma            -DV_F32MP  mediump vec4 a*m+c (RelaxedPrecision)
+//   -DV_F16     f16vec4 fma               -DV_F16MA  f16vec4 a*m+c
+//   -DV_I32 / -DV_I16 / -DV_I8   uvec4 / u16vec4 / u8vec4 a*m+c
+//   -DV_DOT8    dotPacked4x8EXT + c       -DV_DOT8SAT  dotPacked4x8AccSatEXT
+//   -DV_EMU8    the packed byte dot written out with shifts, masks and imul
+//   -DV_U8F     unpackUnorm4x8 then a float dot
+// Shape: -DCH2 / -DCH4 / -DCH16 chains (default 8), -DREP=n repeats of the block per loop iteration (default 1).
+// Memory variants: -DV_COPY (one uvec4 per invocation), -DV_READ (pc.k strided uvec4 reads per invocation).
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x_id = 0) in;
+layout(push_constant) uniform PC { uint k; uint n; float fm; float fc; uint um; uint uc; } pc;
+layout(std430, binding = 0) buffer Out { uvec4 v[]; } o;
+layout(std430, binding = 1) readonly buffer In { uvec4 v[]; } inb;
+
+#if defined(CH2)
+#define CHAINS(S) S(0) S(1)
+#define SUMX x0 + x1
+#elif defined(CH4)
+#define CHAINS(S) S(0) S(1) S(2) S(3)
+#define SUMX x0 + x1 + x2 + x3
+#elif defined(CH16)
+#define CHAINS(S) S(0) S(1) S(2) S(3) S(4) S(5) S(6) S(7) S(8) S(9) S(10) S(11) S(12) S(13) S(14) S(15)
+#define SUMX x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13 + x14 + x15
+#else
+#define CHAINS(S) S(0) S(1) S(2) S(3) S(4) S(5) S(6) S(7)
+#define SUMX x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7
+#endif
+#ifndef REP
+#define REP 1
+#endif
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+#if defined(V_COPY)
+	o.v[i] = inb.v[i];
+#elif defined(V_READ)
+	uvec4 s = uvec4(0);
+	uint stride = pc.n;
+	for (uint j = 0u; j < pc.k; j += 4u)
+		s += inb.v[i + j * stride] + inb.v[i + (j + 1u) * stride] + inb.v[i + (j + 2u) * stride] +
+		     inb.v[i + (j + 3u) * stride];
+	if (s.x == 0x12345678u)
+		o.v[i] = s;
+#else
+#if defined(V_F32)
+#define T vec4
+	T m = T(pc.fm), c = T(pc.fc);
+#define INIT(q) T x##q = T(float(i + q) * 1e-3);
+#define STEP(q) x##q = fma(x##q, m, c);
+#elif defined(V_F32MP)
+#define T vec4
+	mediump T m = T(pc.fm), c = T(pc.fc);
+#define INIT(q) mediump T x##q = T(float(i + q) * 1e-3);
+#define STEP(q) x##q = x##q * m + c;
+#elif defined(V_F16) || defined(V_F16MA)
+#define T f16vec4
+	T m = T(float16_t(pc.fm)), c = T(float16_t(pc.fc));
+#define INIT(q) T x##q = T(float16_t(float((i + q) & 255u) * 1e-3));
+#if defined(V_F16)
+#define STEP(q) x##q = fma(x##q, m, c);
+#else
+#define STEP(q) x##q = x##q * m + c;
+#endif
+#elif defined(V_I32)
+#define T uvec4
+	T m = T(pc.um), c = T(pc.uc);
+#define INIT(q) T x##q = T(i + q);
+#define STEP(q) x##q = x##q * m + c;
+#elif defined(V_I16)
+#define T u16vec4
+	T m = T(uint16_t(pc.um)), c = T(uint16_t(pc.uc));
+#define INIT(q) T x##q = T(uint16_t(i + q));
+#define STEP(q) x##q = x##q * m + c;
+#elif defined(V_I8)
+#define T u8vec4
+	T m = T(uint8_t(pc.um)), c = T(uint8_t(pc.uc));
+#define INIT(q) T x##q = T(uint8_t(i + q));
+#define STEP(q) x##q = x##q * m + c;
+#elif defined(V_DOT8) || defined(V_DOT8SAT) || defined(V_EMU8) || defined(V_U8F)
+#define T uvec4
+	uint m = pc.um, c = pc.uc;
+	vec4 mv = unpackUnorm4x8(pc.um);
+#define INIT(q) T x##q = T(i + q, i * 3u + q, i * 5u + q, i * 7u + q);
+#if defined(V_DOT8)
+#define D(v) dotPacked4x8EXT(v, m) + c
+#elif defined(V_DOT8SAT)
+#define D(v) dotPacked4x8AccSatEXT(v, m, c)
+#elif defined(V_U8F)
+#define D(v) floatBitsToUint(dot(unpackUnorm4x8(v), mv)) + c
+#else
+#define D(v) ((v & 0xffu) * (m & 0xffu) + ((v >> 8u) & 0xffu) * ((m >> 8u) & 0xffu) \
+	+ ((v >> 16u) & 0xffu) * ((m >> 16u) & 0xffu) + (v >> 24u) * (m >> 24u) + c)
+#endif
+#define STEP(q) x##q.x = D(x##q.x); x##q.y = D(x##q.y); x##q.z = D(x##q.z); x##q.w = D(x##q.w);
+#endif
+	CHAINS(INIT)
+	for (uint j = 0u; j < pc.k; ++j) {
+		[[unroll]] for (int r = 0; r < REP; ++r) {
+			CHAINS(STEP)
+		}
+	}
+	T s = SUMX;
+#if defined(V_F32) || defined(V_F32MP) || defined(V_F16) || defined(V_F16MA)
+	o.v[i] = floatBitsToUint(vec4(s));
+#else
+	o.v[i] = uvec4(s);
+#endif
+#endif
+}
