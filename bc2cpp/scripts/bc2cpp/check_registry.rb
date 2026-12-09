@@ -1,37 +1,21 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require 'open3'
-require 'rbconfig'
 require 'set'
 require 'yaml'
 
-# Read the actual runner lists; a second execution manifest would drift from them.
+# bc2cpp's check registry: every scripts/bc2cpp/*_check.rb is scheduled (checks.list, which the checks job of nfcxx's
+# .github/workflows/ci.yml runs) or deferred with a reason, and check_policy.yml records each one's prerequisites.
+# Reads the actual runner list; a second execution manifest would drift from it.
+#
+#   ruby bc2cpp/scripts/bc2cpp/check_registry.rb
 module Bc2cppCheckRegistry
   ROOT = File.expand_path('../..', __dir__)
-  PATH_PATTERN = %r{scripts/bc2cpp(?:-rpg)?/[a-zA-Z0-9_]+_check\.rb}
+  PATH_PATTERN = %r{scripts/bc2cpp/[a-zA-Z0-9_]+_check\.rb}
   TIERS = %w[fast runtime mutation review].freeze
   CAPABILITIES = %w[mrbc native_sources core_library full_library cxx git_base closed_build clang].freeze
 
   module_function
-
-  def commands(value)
-    case value
-    when Hash
-      value.flat_map { |key, child| key == 'run' ? [child] : commands(child) }
-    when Array
-      value.flat_map { |child| commands(child) }
-    else
-      []
-    end
-  end
-
-  def workflow_checks(workflow)
-    workflow.fetch('jobs').to_h do |name, job|
-      shell = commands(job).join("\n").lines.reject { |line| line.lstrip.start_with?('#') }.join
-      [name, shell.scan(PATH_PATTERN)]
-    end
-  end
 
   def validate_policy(policy)
     return ['policy must be a mapping'] unless policy.is_a?(Hash)
@@ -124,18 +108,13 @@ module Bc2cppCheckRegistry
     errors
   end
 
+  # The one runner is the checks job; nfcxx has no coverage reporter, so that list stays empty.
   def inventory(root = ROOT)
-    stdout, stderr, status = Open3.capture3(RbConfig.ruby, File.join(root, 'scripts/coverage/report.rb'), '--list')
-    raise "coverage registry listing failed: #{stderr}" unless status.success?
-
-    coverage = stdout.scan(PATH_PATTERN)
-    jobs = workflow_checks(YAML.load_file(File.join(root, '.github/workflows/build.yml')))
-    # The fixture shards run in nfcxx, where bc2cpp lives, from bc2cpp's own command list (scripts/bc2cpp/checks.list).
-    jobs['bc2cpp-checks'] = File.read(File.join(root, 'scripts/bc2cpp/checks.list')).lines
-                                .reject { |line| line.lstrip.start_with?('#') }.join.scan(PATH_PATTERN)
-    discovered = Dir.chdir(root) { Dir['scripts/bc2cpp{,-rpg}/*_check.rb'].to_set }
-    policy = YAML.load_file(File.join(root, 'scripts/ci/bc2cpp_check_policy.yml'))
-    [discovered, coverage, jobs, policy]
+    jobs = { 'checks' => File.read(File.join(root, 'scripts/bc2cpp/checks.list')).lines
+                             .reject { |line| line.lstrip.start_with?('#') }.join.scan(PATH_PATTERN) }
+    discovered = Dir.chdir(root) { Dir['scripts/bc2cpp/*_check.rb'].to_set }
+    policy = YAML.load_file(File.join(root, 'scripts/bc2cpp/check_policy.yml'))
+    [discovered, [], jobs, policy]
   end
 
   def run(root = ROOT)

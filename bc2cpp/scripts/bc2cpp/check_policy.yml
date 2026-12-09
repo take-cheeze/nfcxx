@@ -1,7 +1,7 @@
-# Execution remains in build.yml and coverage/report.rb; this file records prerequisites.
+# Prerequisites of bc2cpp's checks, read by check_registry.rb; execution is checks.list (the checks job).
 version: 1
 runners:
-  bc2cpp-checks:
+  checks:
   - mrbc
   - native_sources
   - core_library
