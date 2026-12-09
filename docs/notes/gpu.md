@@ -154,7 +154,9 @@ placeholders, and each device module is registered with the runtime.
   `sin.approx.ftz.f32` and `cos.approx.ftz.f32` (instead of the double-precision series), and `tanhf` is
   `tanh.approx.f32` (nvcc's `MUFU.TANH`; below sm_75, and on the AMD path, `1 - 2 / (exp(2|x|) + 1)` with the sign of
   x) instead of a double-precision `expm1`: llama.cpp's GELU in the fused mul_mat_vec_q tail was 220 `DFMA`s and seven
-  calls of the f64 division routine per row, which ptxas allocated registers around. The half conversions are
+  calls of the f64 division routine per row, which ptxas allocated registers around; and `powf(x, y)` is nvcc's
+  `__powf`: `ex2.approx.ftz(y * lg2.approx.ftz(x))`, without the special cases of x <= 0 or y == 0, so no branches
+  (`__nfcxx_exp2_approx`; llama.cpp's ALiBi slope, whose branches kept flash_attn_ext_vec's Q loads behind them). The half conversions are
   `cvt.f32.f16` and `cvt.rn.f16.f32` in every mode (they were bit manipulation in software).
 - **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
   checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot
@@ -196,6 +198,14 @@ placeholders, and each device module is registered with the runtime.
   a check of it dominated by a check of the same value against no larger a bound (or a null check by one of the same
   pointer) cannot fail. llama.cpp's mul_mat_vec_q checked `threadIdx.y - 1 < 3` at each of its eight shared stores and
   `threadIdx.x < 32` in each row of its tail (19 traps to 6).
+  - **The assume's trap sinks** (`NFCXX_CUDA_ASSUME_SINK=0`, `pathb-ptx-emit --assume-sink=off` to keep it in place; on
+    by default, with the check merging): `merge_check_traps` holds the activemask / vote / trap lines and puts them at
+    the end of the straight code after the assume, where a merged run's trap goes (before the next store, call, branch,
+    label or barrier; it also passes `griddepcontrol.wait`). The loads in between may then issue before it, as a
+    merged check's loads do; nothing is written before it. ptxas does not move a load above the branch around a trap:
+    flash_attn_ext_vec's assume comes just before its Q loads, which so waited for the whole prologue (its divisions and
+    the ALiBi slope) while nvcc's are among its first instructions. `tests/gpu/device/run_memory.sh` 4b checks the
+    order, and that a block failing the assume still traps.
 - **Hoisted null checks** (`NFCXX_CUDA_CHECKS` governs them; `pathb-ptx-emit --check-hoist=off` keeps each in its loop;
   on by default): a null check in a loop's body of a pointer whose null root (a kernel pointer parameter, or a pointer
   field of a byval parameter read at the function's top level) cannot change, reached on every trip before the body can
@@ -246,6 +256,15 @@ placeholders, and each device module is registered with the runtime.
     unrolled copy gives its counter) and at a set. A fact a
     promoted slot carries is forgotten at a label (a merge of paths), except at an if's else and join, which keep the
     slots neither branch stored (and the parts computed before the if).
+  - **Parts made in an if move up** (`NFCXX_CUDA_HOIST_PARTS=0`, `pathb-ptx-emit --hoist-parts=off` to keep them in the
+    branch): a part wide_memo makes inside an if (`mul.wide.s32`, `add.s64`, `cvt`) moves up before the outermost
+    enclosing if whose code so far writes none of its operands (`FnCtx::hoist_part`; not out of a loop or a switch,
+    and not when a branch defines a label), and the ifs' else and join keep it, as a part made before them. A pointer
+    read from a slot in registers is that register while no store changes it (a store gives the register its next
+    generation), so the part does not depend on the branch's copy. flash_attn_ext_vec reads its mask row
+    `maskh[i_KQ]` behind `if (mask)` in each of its 8 unrolled copies: each copy made `maskh + i_KQ * 2` again (an
+    IMAD.WIDE and a register each); now one base and the loads' offsets `+0x2` ... `+0xe`, as nvcc's. The main loop
+    goes from 450 to 443 SASS instructions (nvcc 444), its IMADs from 25 to 18. `tests/cuda/nsw/masked.cu`.
   - **Not covered.** mul_mat_vec_q indexes with unsigned arithmetic (`kbx_offset + i*stride_row_x + kbx`, `stride_row_x`
     a `uint32_t`), which wraps by definition and has no range: its loop is unchanged (nvcc's pointer induction
     variables, `y += 0x1200`, are still open). `--runtime-unroll` counts a loop's trips from its bound only when the

@@ -228,6 +228,10 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       if (ty.kind == "int" && ty.is_bool) emit("setp.ne.u32 " + dest + ", " + p->ptx + ", 0;");
       else emit(field_mov(ty) + " " + dest + ", " + p->ptx + ";");
       if (const Lin *a = lin_get(p->ptx)) lin_set(dest, *a);
+      // a pointer read from its slot is the slot's register while no store changes it (the store gives the register
+      // its next generation): an address part made from it inside an if is the same in the next if and can move up
+      // before them (hoist_part), where a copy made in the branch could not
+      else if (g_hoist_parts && ty.kind == "ptr") lin_set(dest, Lin{p->ptx, {}, 0});
       return true;
     }
     Operand addr = operand(at(x, 2));
@@ -370,13 +374,13 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
             std::string r = fresh("rd");
             emit("mul.lo.s64 " + r + ", " + li.w + ", " + std::to_string(z) + ";");
             return r;
-          });
+          }, {li.w});
         const std::string w0 = all.w;
         all.w = memo_wide("add64|" + gname(w0) + "|" + gname(t), [&] {
           std::string r = fresh("rd");
           emit("add.s64 " + r + ", " + w0 + ", " + t + ";");
           return r;
-        });
+        }, {w0, t});
       }
       // each term as mul.wide.s32 and add.s64, which ptxas makes one IMAD.WIDE (it splits a mad.wide.s32 by a power of
       // two into a shift, an IMAD.HI and a 64-bit add); the same part of an earlier address is reused (wide_memo). A term
@@ -396,7 +400,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
               std::string q = fresh("rd");
               emit("mul.wide.s32 " + q + ", " + t.s + ", " + std::to_string(d) + ";");
               return q;
-            });
+            }, {t.s});
             r = fresh("rd");
             emit("add.s64 " + r + ", " + rs->second.second + ", " + step + ";");
           } else if (rs != row_steps.end()) {
@@ -417,7 +421,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
           emit("mul.wide.s32 " + p + ", " + t.s + ", " + std::to_string(t.m) + ";");
           emit("add.s64 " + r + ", " + c0 + ", " + p + ";");
           return r;
-        });
+        }, {c0, t.s});
       }
       if (all.k != 0) emit("add.s64 " + dest + ", " + cur + ", " + std::to_string(all.k) + ";");
       else emit("mov.u64 " + dest + ", " + cur + ";");
@@ -537,6 +541,7 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
     }
     if (const RegInfo *p = promoted_slot(at(s, 2))) {
       slot_stores[p->ptx]++;
+      reg_gen[p->ptx]++;  // a new value: the facts and parts made from the old one no longer hold
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
       if (ty.kind == "int" && ty.is_bool) emit("selp.u32 " + p->ptx + ", 1, 0, " + val.text + ";");

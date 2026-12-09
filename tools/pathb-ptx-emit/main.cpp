@@ -111,6 +111,14 @@ int main(int argc, char **argv) {
       g_check_merge = true;
     } else if (a == "--check-merge=off") {
       g_check_merge = false;
+    } else if (a == "--hoist-parts=on") {
+      g_hoist_parts = true;
+    } else if (a == "--hoist-parts=off") {
+      g_hoist_parts = false;
+    } else if (a == "--assume-sink=on") {
+      g_assume_sink = true;
+    } else if (a == "--assume-sink=off") {
+      g_assume_sink = false;
     } else if (a == "--check-prove=on") {
       g_check_prove = true;
     } else if (a == "--check-prove=off") {
@@ -159,13 +167,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--check-prove=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--check-prove=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--check-prove=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--check-prove=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }
