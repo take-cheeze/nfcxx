@@ -2179,6 +2179,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
   if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
+  if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -4956,6 +4957,7 @@ long mrbbc_kw_flag(const MV *h) {
  * Array (fetch, delete, drop and the two-argument []); any other receiver is NoMethodError of the method's name. No program
  * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
  * arguments are the frame's registers already; the slices built below are protected while they grow. */
+static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth);
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
@@ -5006,6 +5008,10 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
     if (count > len - start) count = len - start;
     *dst = new_str_enc(t->enc, t->p + start, count);
+    return;
+  }
+  if (which == MRBBC_A_SLICE && argc == 2 && tag_of(recv) == MRBBC_STR && tag_of(&args[0]) == MRBBC_REGEXP) {
+    str_regex_aref(dst, recv, &args[0], &args[1]);
     return;
   }
   if (which == MRBBC_A_SLICE && argc == 1) {
@@ -6374,6 +6380,34 @@ static MV match_group(const MV *m, long k) {
   return new_str_enc(str_of(&x->str)->enc, str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
 }
 
+/* String#[](regexp) and String#[](regexp, n): group n of the first match (the whole match without n), or nil; it sets the last
+ * match ($~), as CRuby's rb_str_subpat does. A negative n counts from the last group, and one that reaches group 0 or
+ * past it is nil (rb_reg_nth_match). A named group (a String or Symbol n) is not lowered. */
+static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth) {
+  OnigRegion *region;
+  MV m = nil_value(), out = nil_value();
+  long at, k = 0, n;
+  int mark;
+  if (nth) {
+    if (tag_of(nth) != MRBBC_INT)
+      mrbbc_raise("NotImplementedError", "String#[] of a Regexp and a named or non-Integer group is not lowered yet");
+    k = (long)int_of(nth);
+  }
+  mark = gc_protect(&m);
+  region = onig_region_new();
+  at = regex_search(rx_of(rxv), recv, 0, region);
+  if (at >= 0) m = new_match(recv, region);
+  onig_region_free(region, 1);
+  set_last_match(&m);
+  if (at >= 0) {
+    n = match_of(&m)->n;
+    if (k < 0) k = k + n > 0 ? k + n : n;
+    if (k < n) out = match_group(&m, k);
+  }
+  gc_unprotect(mark);
+  *dst = out;
+}
+
 static const char *regex_name(int which) {
   switch (which) {
     case MRBBC_RX_MATCH_OP: return "=~";
@@ -7065,6 +7099,10 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     *dst = int_value(i < 0 ? 0 : i >= 63 ? (v < 0 ? 1 : 0) : (int64_t)((v >> i) & 1));
     return;
   }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_REGEXP) {
+    str_regex_aref(dst, recv, idx, NULL);
+    return;
+  }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_STR) {
     const MStr *s = str_of(recv), *pattern = str_of(idx);
     long i;
@@ -7296,7 +7334,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError"};
+                                                "NoMatchingPatternError", "RegexpError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7311,6 +7349,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_MATH_DOMAIN_ERROR || k == BC_UNCAUGHT_THROW_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
   /* case/in's error (MATCHERR), as mruby's */
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a Regexp that does not compile (Regexp.new of a bad pattern) */
+  if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
@@ -9812,6 +9852,41 @@ static int builtin_name(const char *name) {
                  sizeof mrbbc_builtin_names[0], cmp_builtin_name) != NULL;
 }
 
+#include "mrbbc_object_names.inc"
+
+/* a name of mrbbc_object_names: a method an instance of a plain program class may have without the program defining it */
+static int object_method_name(const char *name) {
+  const char *key = name;
+  return bsearch(&key, mrbbc_object_names, sizeof mrbbc_object_names / sizeof mrbbc_object_names[0],
+                 sizeof mrbbc_object_names[0], cmp_builtin_name) != NULL;
+}
+
+/* a builtin class or module of the runtime (Kernel, which Object includes, is not one here: its methods are Object's) */
+static int builtin_class_p(const MClass *c) {
+  int k;
+  for (k = 0; k < BC_COUNT; k++)
+    if (bcls[k] == c) return 1;
+  return 0;
+}
+
+/* An instance of a plain program class: an object whose class and superclasses up to Object are the program's (no builtin
+ * class, Struct or Data), with only program modules included or prepended, on them or on Object, and nothing extended. Its
+ * builtin methods are Object's, Kernel's and BasicObject's only. */
+static int plain_program_object(const MV *v) {
+  const MClass *c;
+  long k;
+  if (tag_of(v) != MRBBC_OBJ || obj_of(v)->ext != NULL) return 0;
+  for (c = obj_of(v)->cls; c != NULL; c = c->super) {
+    if (c != object_cls() && (c->is_struct || c->is_data || builtin_class_p(c))) return 0;
+    for (k = 0; k < c->ninc; k++)
+      if (builtin_class_p(c->incs[k])) return 0;
+    for (k = 0; k < c->npre; k++)
+      if (builtin_class_p(c->pres[k])) return 0;
+    if (c == object_cls()) return 1;
+  }
+  return 0;
+}
+
 static void not_a_name(const MV *v) {
   /* mruby's TypeError for a method name that is neither a Symbol nor a String */
   Buf b = BUF_INIT;
@@ -10635,6 +10710,8 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       mrbbc_raise("TypeError", msg);
     }
     ans = find_chain(from, key, &where) != NULL;
+    /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
+    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) ans = find_def(obj_of(&roots[0])->sdefs, key) != NULL;
     /* a class or module also answers its singleton methods (its own and its superclasses') */
     if (!ans && tag_of(&roots[0]) == MRBBC_CLS) {
       MClass *c;
@@ -10675,8 +10752,9 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
     else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
       ans = 1;
-    /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
-    else if (builtin_name(key))
+    /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
+     * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
+    else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
     /* any other name the program does not define: false */
   }
@@ -20866,6 +20944,27 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       }
       no_method("deconstruct_keys", recv);
       return;
+    case MRBBC_CX_LAST_MATCH: {
+      /* Regexp.last_match: the last match ($~, mrbbc_match_global's), nil without one; last_match(n): its group n, nil past
+       * the groups, and a negative n counts from the last group, nil when it reaches group 0 or past it (CRuby's
+       * rb_reg_nth_match). A named group (a String or Symbol n) is not lowered. */
+      long n, k;
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_REGEXP)) no_method("last_match", recv);
+      arity_range(nargs, 0, 1);
+      if (nargs == 0 || !last_match_ready || tag_of(&last_match_v) != MRBBC_MATCH) {
+        if (nargs == 1 && tag_of(&args[0]) != MRBBC_INT)
+          mrbbc_raise("NotImplementedError", "Regexp.last_match of a named or non-Integer group is not lowered yet");
+        *dst = nargs == 0 && last_match_ready ? last_match_v : nil_value();
+        return;
+      }
+      if (tag_of(&args[0]) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "Regexp.last_match of a named or non-Integer group is not lowered yet");
+      n = match_of(&last_match_v)->n;
+      k = (long)int_of(&args[0]);
+      if (k < 0) k = k + n > 0 ? k + n : n;
+      *dst = k < n ? match_group(&last_match_v, k) : nil_value();
+      return;
+    }
     case MRBBC_CX_PAT_VALUES:
     case MRBBC_CX_EXCEPT: {
       /* the Hash's values of the keys (an Array), or false when one is missing; or a new Hash without the keys */
