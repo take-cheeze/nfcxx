@@ -204,7 +204,10 @@ In order of the expected gain on the programs above:
    use is a blockless builtin (`min`, `max`, `sum`, `first`, `last`, `size`, `length`, `empty?`) or an index; and a
    method that always returns a literal of n values hands them to a caller that destructures them without an array.
    Not done: arrays passed to a method that only indexes them (`dist([i, 1], [2, i])`; designed there), objects and
-   blocks that do not escape, pooled lambdas, `*args`.
+   blocks that do not escape, pooled lambdas. `*args`: **done** for a rest parameter that the body only indexes, sizes
+   or forwards in a splat call (see "Rest parameters that do not escape" in `mrbbc-pathb.md`): up to eight elements stay
+   in frame registers, with no Array, and a forwarding call passes them on directly. Not done: `*args` that a block
+   builtin such as `each` walks.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

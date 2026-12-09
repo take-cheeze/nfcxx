@@ -357,6 +357,10 @@ struct Ctx {
   // 0 for nothing). Set around the lowering of ADD .. GE and ADDI .. SUBILV only, and read by emit_int_op, emit_word_op,
   // emit_flt_op and emit_binop_fast, which leave out the tag tests (and the runtime's path) that the facts decide.
   int ty_a = 0, ty_b = 0;
+  // Rest parameters that do not escape (vrest_plan): the register of the splat a forwarding call being lowered passes the
+  // count in (0: none), the frame's extra registers of the rest's elements, and whether emit_call_args took it
+  unsigned vrest_x = 0, vrest_ext = 0;
+  bool vrest_used = false;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
 
@@ -3033,6 +3037,15 @@ std::string kw_flag(Ctx &c, unsigned k, unsigned kidx) {
   return f;
 }
 
+// The keyword flag of a splat call (n = 15): vm.c's ENTER takes a packed call off its fast path, where only a hash with keys
+// counts as a positional argument, so an empty `**h` (as `...` passes it) is no keyword argument at all (mrbbc_kw_flag_splat).
+std::string kw_flag_splat(Ctx &c, unsigned k, unsigned kidx) {
+  if (k != 15) return kw_flag(c, k, kidx);
+  const std::string f = c.fresh();
+  c.line("(let " + f + " long (call long &\"mrbbc_kw_flag_splat\" " + c.reg(kidx) + "))");
+  return f;
+}
+
 // The size of a call's argument vector: self and the n arguments, and the keyword hash after them when the call has keyword
 // arguments (k pairs, at R[a+n+1]).
 std::size_t argv_slots(unsigned n, unsigned k) { return static_cast<std::size_t>(n) + 1 + (k != 0 ? 1 : 0); }
@@ -3172,7 +3185,10 @@ struct CallArgs {
   std::string argv, argc, kw;
 };
 
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k);
+
 CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k) {
+  if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k);
   CallArgs r;
   if (n == 15 && k != 0) {
     // a splat with keyword arguments (`f(*a, k: 1)`, a zsuper of a method with keyword parameters): the vector is self, the
@@ -3187,7 +3203,7 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
       }
       kw = "$\"" + h + "\"";
     }
-    r.kw = kw_flag(c, k, a + 2);
+    r.kw = kw_flag_splat(c, k, a + 2);
     r.argv = c.fresh();
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_kw\" " + self + " " +
            c.reg(a + 1) + " " + kw + "))");
@@ -3210,6 +3226,40 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
   r.kw = kw_flag(c, k, a + n + 1);
   r.argv = "$\"" + key + "\"";
   r.argc = "(const long " + num(n) + ")";
+  return r;
+}
+
+// The vector of a forwarding call `f(*a)` of a rest parameter that is not made (vrest_plan): R[a+1] holds the count, the
+// elements are in the frame's extra registers, and mrbbc_vrest_argv makes them the vector (self in the register before them,
+// the keyword hash after them). R[a+1] is read through a name of its own, so the caller can tell that nothing else read it.
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k) {
+  c.vrest_used = true;
+  CallArgs r;
+  const std::string rx = c.fresh(), ext = c.fresh();
+  c.line("(let " + rx + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * (a + 1)) + "))");
+  c.line("(let " + ext + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * c.vrest_ext) + "))");
+  r.argv = c.fresh();
+  if (k != 0) {
+    std::string kw = c.reg(a + 2);
+    if (k != 15) {
+      const std::string h = key + "_kw";
+      c.add_slot(h, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
+      }
+      kw = "$\"" + h + "\"";
+    }
+    r.kw = kw_flag_splat(c, k, a + 2);
+    c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv_kw\" " + self + " " + rx + " " +
+           ext + " " + kw + "))");
+  } else {
+    r.kw = kw_flag(c, 0, 0);
+    c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv\" " + self + " " + rx + " " +
+           ext + "))");
+  }
+  r.argc = c.fresh();
+  c.line("(let " + r.argc + " long (call long &\"mrbbc_vrest_argc\" " + rx + "))");
   return r;
 }
 
@@ -5963,6 +6013,221 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape"; the JIT's varargs
+// in miura1729's survey). A method's `*a` is an Array made at every call (mrbbc_bind). When the body only indexes it, asks
+// its size, or passes it on in a splat call, the Array is not needed: the bind leaves R(rest) as the Integer count, and the
+// elements (up to kVrestMax) are copied into extra registers of the frame (ext + 1 ..; ext and the register after the
+// elements are the scratch of a forwarding call's vector). Any other read of R(rest) makes the Array first
+// (mrbbc_vrest_force), which then stays in R(rest): from the bind on, R(rest) holds the count or the Array, and the uses
+// below read either. The plan is all or nothing per method; nothing about the callers changes, so a redefined method, send,
+// method_missing and define_method see the same calls as before.
+constexpr unsigned kVrestMax = 8;  // the runtime's MRBBC_VREST_MAX
+
+struct VrestPlan {
+  bool on = false;
+  unsigned reg = 0;    // R(rest)
+  unsigned ext = 0;    // the first extra register (set by lower_irep)
+  std::set<std::size_t> force;                   // pcs whose instruction reads R(rest) as an Array: made before it
+  std::set<std::size_t> getidx;                  // GETIDX of a copy of R(rest), or GETIDX0 of R(rest)
+  std::map<std::size_t, long> send0;             // SEND0 of a copy of R(rest): size/length 0, empty? 1, first 2, last 3
+  std::set<std::size_t> arycat;                  // `LOADNIL x; MOVE x+1 R(rest); ARYCAT x` of a forwarding splat
+  std::map<std::size_t, unsigned> splat_send;    // the call of that splat (pc -> x)
+};
+
+// The calls that may see a method's locals by name: such a method keeps its Array.
+bool vrest_reflective(const std::string &name) {
+  static const std::set<std::string> names = {"binding", "eval", "local_variables", "local_variable_get",
+                                              "local_variable_set", "local_variable_defined?", "instance_eval",
+                                              "instance_exec", "class_eval", "module_eval"};
+  return names.count(name) != 0;
+}
+
+bool vrest_send_op(int op) {
+  return op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
+         op == mrb::OP_SSENDB;
+}
+
+// Whether irep, or a block below it (nested), may read or write register r of the method, or names a reflective call.
+bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    // a block's upvar of the register (at any level, to be safe), or a zsuper in a block (ARGARY reads the parameters)
+    if (nested && (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == r) return false;
+    if (nested && in.op == mrb::OP_ARGARY) return false;
+    if (vrest_send_op(in.op) && vrest_reflective(sym_at(irep, in.args.at(1), in.pc))) return false;
+  }
+  for (const mrb::Irep &child : irep.reps) {
+    if (!vrest_tree_clean(child, r, true)) return false;
+  }
+  return true;
+}
+
+// Whether the instruction may write register r (more than reg_use's subset: every opcode with a destination writes its first
+// operand).
+bool vrest_writes(const mrb::Insn &in, unsigned r) {
+  if (in.args.empty() || ext_prefix(in)) return false;
+  const std::vector<std::uint32_t> &x = in.args;
+  switch (in.op) {
+    case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+    case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
+    case mrb::OP_SETMCNST: case mrb::OP_SETUPVAR: case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK:
+    case mrb::OP_ARYPUSH: case mrb::OP_SETIDX: case mrb::OP_ASET:
+      return false;
+    case mrb::OP_APOST: return r >= x[0] && r <= x[0] + x[2];
+    case mrb::OP_ARGARY: return r == x[0] || r == x[0] + 1;
+    default: return x[0] == r;
+  }
+}
+
+// Whether the instruction reads register r (reg_use, with the keyword and block opcodes of a method, which read only the
+// keyword hash and the block).
+bool vrest_reads(const mrb::Insn &in, unsigned r) {
+  if (ext_prefix(in)) return false;
+  switch (in.op) {
+    case mrb::OP_ENTER: case mrb::OP_KEY_P: case mrb::OP_KARG: case mrb::OP_KEYEND: case mrb::OP_BLKPUSH: case mrb::OP_NOP:
+      return false;
+    default: break;
+  }
+  const RegUse u = reg_use(in);
+  return u.all || std::find(u.use.begin(), u.use.end(), r) != u.use.end();
+}
+
+VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const Params &p) {
+  VrestPlan v;
+  if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
+  const unsigned R = static_cast<unsigned>(1 + p.req + p.opt);
+  if (!vrest_tree_clean(irep, R, false)) return v;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  // the pcs a jump lands on (and the entries ENTER picks for the optional parameters): a pattern does not span one
+  std::set<std::size_t> targets;
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) targets.insert(jump_target(in, s16(in.args.at(0))));
+    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)
+      targets.insert(jump_target(in, s16(in.args.at(1))));
+    if (i >= 1 && static_cast<long>(i) <= p.opt + 1) targets.insert(in.pc);
+  }
+  auto builtin = [&](const std::string &name) {
+    return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
+  };
+  auto has = [](const std::vector<unsigned> &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
+  // the instructions between a copy of R(rest) into d and its use: no jump lands on them, and they neither touch d nor read
+  // R(rest)
+  auto quiet = [&](const mrb::Insn &m, unsigned d) {
+    if (targets.count(m.pc) != 0 || ext_prefix(m)) return false;
+    const RegUse u = reg_use(m);
+    return !u.all && !has(u.use, d) && !has(u.def, d) && !has(u.use, R) && !vrest_writes(m, d);
+  };
+  std::set<std::size_t> claimed;  // instruction indices a pattern lowers
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const mrb::Insn &in = insns[idx];
+    if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
+    if (vrest_writes(in, R)) return VrestPlan();
+    if (claimed.count(idx) != 0 || !vrest_reads(in, R)) continue;
+    // `a[0]`: GETIDX0 of R(rest) into a temporary
+    if (in.op == mrb::OP_GETIDX0 && in.args.at(1) == R && in.args.at(0) >= irep.nlocals) {
+      v.getidx.insert(in.pc);
+      continue;
+    }
+    if (in.op == mrb::OP_MOVE && in.args.at(1) == R && in.args.at(0) >= irep.nlocals) {
+      const unsigned d = in.args.at(0);
+      bool done = false;
+      // `a.size`, `a.length`, `a.empty?`, `a.first`, `a.last` of the builtin
+      if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_SEND0 && insns[idx + 1].args.at(0) == d &&
+          targets.count(insns[idx + 1].pc) == 0) {
+        static const std::map<std::string, long> codes = {{"size", 0}, {"length", 0}, {"empty?", 1}, {"first", 2}, {"last", 3}};
+        const std::string name = sym_at(irep, insns[idx + 1].args.at(1), insns[idx + 1].pc);
+        const auto it = codes.find(name);
+        if (it != codes.end() && builtin(name)) {
+          v.send0[insns[idx + 1].pc] = it->second;
+          claimed.insert(idx + 1);
+          done = true;
+        }
+      }
+      // `a[i]`: the index is set after the copy, then GETIDX of the copy
+      for (std::size_t j = idx + 1; !done && j < insns.size() && j <= idx + 9; ++j) {
+        const mrb::Insn &m = insns[j];
+        if (m.op == mrb::OP_GETIDX && m.args.at(0) == d && j > idx + 1 && targets.count(m.pc) == 0) {
+          v.getidx.insert(m.pc);
+          claimed.insert(j);
+          done = true;
+        }
+        if (done || !quiet(m, d)) break;
+      }
+      // `f(*a)`: LOADNIL x; MOVE x+1 R(rest); ARYCAT x; ...; a call of R[x-1] with the splat R[x]
+      if (!done && d >= 2 && idx >= 1 && idx + 1 < insns.size() && insns[idx - 1].op == mrb::OP_LOADNIL &&
+          insns[idx - 1].args.at(0) == d - 1 && insns[idx + 1].op == mrb::OP_ARYCAT && insns[idx + 1].args.at(0) == d - 1 &&
+          targets.count(in.pc) == 0 && targets.count(insns[idx + 1].pc) == 0) {
+        const unsigned x = d - 1;
+        for (std::size_t j = idx + 2; j < insns.size() && j <= idx + 18; ++j) {
+          const mrb::Insn &m = insns[j];
+          if ((m.op == mrb::OP_SEND || m.op == mrb::OP_SENDB || m.op == mrb::OP_SSEND || m.op == mrb::OP_SSENDB) &&
+              m.args.at(0) + 1 == x && (m.args.at(2) & 0x0fu) == 15 && targets.count(m.pc) == 0) {
+            v.arycat.insert(insns[idx + 1].pc);
+            v.splat_send[m.pc] = x;
+            claimed.insert(idx + 1);
+            claimed.insert(j);
+            done = true;
+            break;
+          }
+          if (!quiet(m, x)) break;
+        }
+      }
+      if (done) continue;
+    }
+    v.force.insert(in.pc);
+  }
+  // worth it only when some use keeps the count
+  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty();
+  v.reg = R;
+  return v;
+}
+
+// The lowering of a planned instruction (vrest_plan), before its own: true when this is all of it. A use that reads R(rest)
+// as an Array makes it first; a forwarding call whose lowering read the splat register another way (failed) makes the
+// splat's Array instead.
+bool emit_vrest(Ctx &c, const VrestPlan &v, const mrb::Insn &in, bool failed) {
+  const std::vector<std::uint32_t> &x = in.args;
+  const std::string ext = c.reg(v.ext);
+  if (v.force.count(in.pc) != 0) {
+    c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(v.reg) + " " + ext + "))");
+    return false;
+  }
+  if (v.getidx.count(in.pc) != 0) {
+    if (in.op == mrb::OP_GETIDX0) {
+      c.line("(eval (call void &\"mrbbc_vrest_getidx0\" " + c.reg(x[0]) + " " + c.reg(v.reg) + " " + ext + "))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_vrest_getidx\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " +
+             c.reg(v.reg) + " " + ext + "))");
+    }
+    return true;
+  }
+  if (const auto it = v.send0.find(in.pc); it != v.send0.end()) {
+    c.line("(eval (call void &\"mrbbc_vrest_send0\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + ext + " (const long " +
+           num(it->second) + ")))");
+    return true;
+  }
+  if (v.arycat.count(in.pc) != 0) {
+    c.line("(eval (call void &\"mrbbc_vrest_arycat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+    return true;
+  }
+  if (const auto it = v.splat_send.find(in.pc); it != v.splat_send.end() && failed) {
+    c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(it->second) + " " + ext + "))");
+  }
+  return false;
+}
+
+// Whether the lowering of a forwarding call (body text from its start) took the splat only through vrest_call_args: no other
+// mention of R[x]'s IR name.
+bool vrest_send_ok(const Ctx &c, const std::string &text, unsigned x) {
+  if (!c.vrest_used) return false;
+  const std::string name = c.reg(x);
+  for (std::size_t at = text.find(name); at != std::string::npos; at = text.find(name, at + 1)) {
+    const std::size_t end = at + name.size();
+    if (end >= text.size() || text[end] < '0' || text[end] > '9') return false;
+  }
+  return true;
+}
+
 // The nil stores of an irep (live_clears), by pc: `fall` before the instruction at pc, on the fall-through from the one
 // before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
 struct LiveClears {
@@ -6368,8 +6633,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if ((kind == Kind::Method || kind == Kind::Block) && frame_regs < static_cast<unsigned>(bslot) + 1u) {
     frame_regs = static_cast<unsigned>(bslot) + 1u;
   }
+  // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
+  VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
+  if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
 
   Ctx c(sh, irep, kind, frame_regs);
+  c.vrest_ext = vrest.ext;
   if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
     c.mret = c.fresh();
   }
@@ -6409,7 +6678,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                 (static_cast<unsigned long>(pr.kd & 1) << 19) |
                                 (strict_f << 20) |
                                 (fast_f << 21);
-    if (method && !c.heap && !pr.noblock) {
+    if (vrest.on) {
+      // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
+      c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
+             kwop + " (const long " + std::to_string(shape) + ")))");
+    } else if (method && !c.heap && !pr.noblock) {
       c.enter_given = c.given;
       c.enter_shape = shape;
     } else {
@@ -7588,7 +7861,37 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return ids.empty() ? 0 : nv;
   };
   std::map<std::size_t, unsigned> mret_arefs;  // an AREF of a multi_ret site's value -> its register (R[a+k])
+  // a forwarding call of a rest parameter that is not made (vrest_plan): lowered with the count, then checked
+  // (vrest_send_ok); when its lowering read the splat another way, it is lowered again after making the Array
+  std::size_t vr_site = SIZE_MAX, vr_slots = 0;
+  std::string::size_type vr_pos = 0;
+  std::set<std::size_t> vr_failed;
+  auto vrest_step = [&](std::size_t idx) {
+    if (vr_site != SIZE_MAX) {
+      const std::string text = oc.body.str();
+      const bool ok = vrest_send_ok(oc, text.substr(vr_pos), vrest.splat_send.at(insns[vr_site].pc));
+      oc.vrest_x = 0;
+      const std::size_t site = vr_site;
+      vr_site = SIZE_MAX;
+      if (!ok) {
+        oc.body.str(text.substr(0, vr_pos));
+        oc.body.seekp(0, std::ios_base::end);
+        oc.slots.resize(vr_slots);
+        vr_failed.insert(insns[site].pc);
+        idx = site;
+      }
+    }
+    if (idx < insns.size() && vrest.splat_send.count(insns[idx].pc) != 0 && vr_failed.count(insns[idx].pc) == 0) {
+      vr_site = idx;
+      vr_pos = oc.body.str().size();
+      vr_slots = oc.slots.size();
+      oc.vrest_x = vrest.splat_send.at(insns[idx].pc);
+      oc.vrest_used = false;
+    }
+    return idx;
+  };
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    if (vrest.on) idx = vrest_step(idx);
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
@@ -7720,6 +8023,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       elided_pc = SIZE_MAX;
       continue;
     }
+    if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) continue;
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
       std::string code;
@@ -10012,6 +10316,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (g_report == nullptr) throw;
       refuse_or_record(fname, mname, e.what());
     }
+  }
+  if (vrest.on && vrest_step(insns.size()) != insns.size()) {
+    throw std::runtime_error("malformed: the forwarding call of " + fname + " ends the body");
   }
   // Each region's end: the code past its last instruction falls out with status -1, and each exit is a trampoline that sets its
   // status (the pc + 2, or -1 for the region's end, which the outer function reads as the fall-through).

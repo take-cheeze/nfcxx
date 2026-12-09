@@ -4729,7 +4729,7 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
 
 static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict,
                       long fast) {
-  const long len = m1 + o + r + m2;
+  const long len = m1 + o + (r & 1) + m2;
   const MV *src = argv + 1;
   long n = argc, k, mlen, g;
   if (!strict && len >= 2 && argc == 1 && tag_of(&argv[1]) == MRBBC_ARY) {
@@ -4746,7 +4746,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
     if (n < m1 + m2) mlen = m1 < n ? n - m1 : 0;
     for (k = 0; k < n - mlen; k++) r1[k] = src[k];
     for (k = 0; k < mlen; k++) r1[len - m2 + k] = src[n - mlen + k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(0);
+    } else if (r) {
       MV rest = new_ary_value(0);
       r1[m1 + o] = rest;
     }
@@ -4754,7 +4756,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   } else {
     long rnum = n - m1 - o - m2;
     for (k = 0; k < m1 + o; k++) r1[k] = src[k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(rnum);
+    } else if (r) {
       MV rest = new_ary_value(rnum);
       for (k = 0; k < rnum; k++) mrbbc_ary_push(&rest, &src[m1 + o + k]);
       r1[m1 + o] = rest;
@@ -4772,6 +4776,146 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   keep_alive(argv);  /* src points into argv (or into the array argv[1]), and the rest arrays above may collect */
   return g;
 }
+
+/* ---- Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape") ----
+ * A method whose `*a` the lowering proved local (vrest_plan in mrb_lower.cpp) binds with mrbbc_vrest_bind: R(rest) is then
+ * the Integer count of the rest arguments, not an Array, and vrest_take copies up to
+ * MRBBC_VREST_MAX of them into the frame's extra registers ext[1..n] (ext[0] and ext[n+1] are the scratch of a forwarding
+ * call's vector), or makes the Array at once for more. From then on R(rest) holds the count or the Array, never anything
+ * else: the uses the lowering knows read either, and any other use makes the Array first (mrbbc_vrest_force). */
+#define MRBBC_VREST_MAX 8
+static long index_long(const MV *idx);
+static int vrest_virtual(const MV *v) { return tag_of(v) == MRBBC_INT; }
+
+static MV vrest_array(const MV *ext, long n) {
+  MV a = new_ary_value(n);
+  long k;
+  for (k = 0; k < n; k++) mrbbc_ary_push(&a, &ext[1 + k]);
+  return a;
+}
+
+static void vrest_take(MV *rest, MV *ext, const MV *argv, long start) {
+  long n = (long)int_of(rest), k;
+  if (n <= MRBBC_VREST_MAX) {
+    for (k = 0; k < n; k++) ext[1 + k] = argv[1 + start + k];
+    return;
+  }
+  {
+    MV a = new_ary_value(n);
+    for (k = 0; k < n; k++) mrbbc_ary_push(&a, &argv[1 + start + k]);
+    *rest = a;
+  }
+  keep_alive(argv);
+}
+
+/* mrbbc_bind of a method whose rest parameter is not made, then the copy of its elements (vrest_take): r = 3 tells
+ * bind_full to leave the count in R(rest). A call without keywords to a method without keyword parameters binds here
+ * directly: its count is checked already (at least m1 + m2), and the frame is nil already. */
+long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long shape) {
+  unsigned long us = (unsigned long)shape;
+  long m1 = (long)(us & 0x3fUL), o = (long)((us >> 6) & 0x3fUL), m2 = (long)((us >> 12) & 0x3fUL);
+  long kd = (long)((us >> 19) & 1UL), k, g;
+  if ((kw | kd) == 0 && argc >= m1 + m2) {
+    const MV *src = argv + 1;
+    long rnum = argc - m1 - o - m2;
+    if (rnum < 0) rnum = 0;
+    g = argc - m1 - m2 - rnum;
+    for (k = 0; k < m1 + g; k++) r1[k] = src[k];
+    r1[m1 + o] = int_value(rnum);
+    for (k = 0; k < m2; k++) r1[m1 + o + 1 + k] = src[argc - m2 + k];
+  } else {
+    g = bind_full(r1, argv, argc, kw, m1, o, 3, m2, kd, 1, 0);
+  }
+  vrest_take(&r1[m1 + o], ext, argv, m1 + o);
+  return g;
+}
+
+void mrbbc_vrest_force(MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    MV a = vrest_array(ext, (long)int_of(rest));
+    *rest = a;
+  }
+}
+
+/* R[a] = recv[idx] (GETIDX) where recv is a copy of R(rest): an element, or nil out of range; an index that is not an
+ * Integer makes the Array and indexes it as GETIDX does */
+void mrbbc_vrest_getidx(MV *dst, const MV *recv, const MV *idx, MV *rest, const MV *ext) {
+  if (vrest_virtual(recv)) {
+    long n = (long)int_of(recv), i;
+    if (tag_of(idx) == MRBBC_INT) {
+      i = index_long(idx);
+      if (i < 0) i += n;
+      *dst = i >= 0 && i < n ? ext[1 + i] : nil_value();
+      return;
+    }
+    /* the Array of the elements (not stored into R(rest), which may be dead and cleared here: live_clears), held in dst */
+    {
+      MV arr = vrest_array(ext, n);
+      *dst = arr;
+    }
+    mrbbc_getidx(dst, dst, idx);
+    return;
+  }
+  (void)rest;
+  mrbbc_getidx(dst, recv, idx);
+}
+
+/* R[a] = R(rest)[0] (GETIDX0) */
+void mrbbc_vrest_getidx0(MV *dst, const MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    *dst = int_of(rest) > 0 ? ext[1] : nil_value();
+    return;
+  }
+  mrbbc_getidx0(dst, rest);
+}
+
+/* the builtin size or length (code 0), empty? (1), first (2) and last (3) of a copy of R(rest) */
+void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code) {
+  const MV *items;
+  long n;
+  if (vrest_virtual(recv)) {
+    n = (long)int_of(recv);
+    items = ext + 1;
+  } else {
+    if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+    n = ary_of(recv)->len;
+    items = ary_of(recv)->items;
+  }
+  switch (code) {
+    case 0: *dst = int_value(n); break;
+    case 1: *dst = bool_value(n == 0); break;
+    case 2: *dst = n > 0 ? items[0] : nil_value(); break;
+    default: *dst = n > 0 ? items[n - 1] : nil_value(); break;
+  }
+}
+
+/* ARYCAT of nil and a copy of R(rest) whose only reader is the splat call after it: the count passes on, and the call's
+ * vector is made from the frame (mrbbc_vrest_argv); an Array is concatenated as ARYCAT does. src is not read again. */
+void mrbbc_vrest_arycat(MV *dst, MV *src) {
+  if (vrest_virtual(src) && tag_of(dst) == MRBBC_NIL) {
+    *dst = *src;
+    *src = nil_value();
+    return;
+  }
+  mrbbc_ary_cat(dst, src);
+}
+
+/* The vector of a splat call of the count (self, ext[1..n], then the keyword hash): the frame's own registers, which the
+ * callee copies out at its entry, as it does a slot's. An Array goes the way of mrbbc_splat_argv. */
+MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv(self, rx);
+  ext[0] = *self;
+  return ext;
+}
+
+MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv_kw(self, rx, kw);
+  ext[0] = *self;
+  ext[1 + int_of(rx)] = *kw;
+  return ext;
+}
+
+long mrbbc_vrest_argc(const MV *rx) { return vrest_virtual(rx) ? (long)int_of(rx) : mrbbc_ary_len(rx); }
 
 /* KEY_P, KARG and KEYEND on the kdict, a hash of symbols by their names. */
 RT_SHARED MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
@@ -5136,6 +5280,11 @@ void mrbbc_hash_cat_conv(MV *hash, const MV *src) {
 long mrbbc_kw_flag(const MV *h) {
   hash_check(h);
   return hash_of(h)->len > 0 ? 1 : 2;
+}
+
+long mrbbc_kw_flag_splat(const MV *h) {
+  hash_check(h);
+  return hash_of(h)->len > 0 ? 1 : 0;
 }
 
 /* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an

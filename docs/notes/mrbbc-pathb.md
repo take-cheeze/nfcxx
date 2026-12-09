@@ -1895,6 +1895,80 @@ frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums l
 
 `ary_index_shadow.rb` has a class with its own `[]`, `[]=` and `size`.
 
+#### Rest parameters that do not escape
+
+The JIT's varargs idea (miura1729's survey: "a `*args` that holds one element is kept in a register, and `OP_ENTER` is
+rewritten"), made static. `mrbbc_bind` makes a new Array for a method's `*a` at every call. For a body that only indexes
+the rest, asks its size or passes it on in a splat call, `vrest_plan` (`mrb_lower.cpp`) leaves the Array out:
+
+- `mrbbc_vrest_bind` binds the parameters as `mrbbc_bind` does, but puts the Integer count of the rest arguments into
+  R(rest). It copies the elements into extra registers of the frame, past the irep's registers: `ext + 1 .. ext + n`,
+  for up to 8 elements (`kVrestMax`, the runtime's `MRBBC_VREST_MAX`). For more, it makes the Array at once.
+- From then on R(rest), and any copy of it, holds the count or the Array, and never anything else. The uses the plan
+  knows read either. Any other read of R(rest) first makes the Array from the registers and stores it into R(rest)
+  (`mrbbc_vrest_force`). So the plan holds on every path, whatever ran before.
+
+The uses that keep the count (all in a method body, at pcs no jump lands on):
+
+- `a[i]`: `GETIDX0` of R(rest), or a `MOVE` of R(rest) into a temporary followed, within 8 instructions that do not touch
+  it, by the `GETIDX` of that temporary (`mrbbc_vrest_getidx`). An Integer index reads the register or gives nil, as
+  `OP_GETIDX` does for an Array, which calls no program `[]`. Any other index (a Range) makes the Array and indexes it.
+- `a.size`, `a.length`, `a.empty?`, `a.first` and `a.last`: a `MOVE` into a temporary and the `SEND0` of it
+  (`mrbbc_vrest_send0`). These must be the builtins: neither the program, its gems nor its native methods may define
+  a method of that name, as for the literal arrays of `ary_fuse`.
+- `f(*a)`, `f(*a, &b)`, `f(*a, **k)` and `...`: mrbc compiles them as `LOADNIL x; MOVE x+1 R(rest); ARYCAT x`, then up
+  to 17 instructions that leave `x` alone (the block, the keyword hash), then a `SEND`, `SENDB`, `SSEND` or `SSENDB`
+  of `x - 1` with the splat `x`. The `ARYCAT` copies the count into `x` (`mrbbc_vrest_arycat`). The call's vector is
+  then the extra registers themselves: self goes into `ext`, and the keyword hash after the elements
+  (`vrest_call_args`, `mrbbc_vrest_argv`). The callee copies its arguments out at its entry, as it does from a slot.
+  The call is looked up and checked as any call, so a redefined target, `method_missing` and the arity errors are
+  unchanged. Some send paths read the splat register directly (a builtin such as `push`, `send`), and the lowering
+  cannot tell them apart ahead of time. So the forwarding call is lowered, and its text is then checked: if it names
+  the splat register other than through `vrest_call_args`, it is lowered again after `mrbbc_vrest_force` of the splat.
+
+The plan is all or nothing per method. It is off unless at least one of these uses is found, and it is off for:
+
+- a method that writes R(rest) (`a = [..]`);
+- a block below the method that reads or writes R(rest) (`GETUPVAR`/`SETUPVAR` at any level) or runs `ARGARY`
+  (a zsuper in a block);
+- a method that calls `binding`, `eval`, `local_variables`, `local_variable_get` and the like, or `instance_eval`,
+  `instance_exec`, `class_eval` or `module_eval`, at any depth;
+- a method with a catch table (its regions are functions of their own, without the method's `argv`);
+- a `&nil` parameter, and blocks, lambdas and `define_method` bodies.
+
+A mutation (`a << x`, `a.shift`), `each`, `map`, a return of `a` and passing `a` whole are other reads: they make the
+Array there, and then the Array is the rest from that point on. The callers do not change, so `send`,
+`method_missing`, `Method#call` and every runtime path that calls a method bind the same way.
+
+This also fixed a splat call with an empty `**h`, which `...` passes. vm.c takes a packed call off `ENTER`'s fast
+path, so an empty hash never counts as a positional argument there. mrbbc counted it for a method of required
+parameters only, so `def fw(...) = t(...)` with `def t(x, y)` raised ArgumentError. A splat call's flag now comes from
+`mrbbc_kw_flag_splat`, which gives 0 for an empty hash.
+
+Callgrind instruction counts, layout 8, of micro-benchmarks with 1M calls each (`MRBBC_GC_STATS=2` for the allocations):
+
+| Program | Before | After | Arrays allocated |
+| --- | --- | --- | --- |
+| `def f(*a) = a[0] + a.size`, `def g(x, *a) = a.empty? ? x : x + a[-1]` | 3,014 M | 1,366 M | 3,000,000 to 0 |
+| `def wrap(*a, &b) = target(*a, &b)`, `def wrap2(*a) = target(*a)` | 4,522 M | 1,604 M | 4,000,000 to 0, and 2,000,000 vectors to 0 |
+| `def fw(...) = target(...)` | ArgumentError | 2,243 M | 0 (the `**` hashes remain) |
+| `def log(*args) = args.each { }` (300k calls) | 1,001.7 M | 1,002.9 M | unchanged: the Array is made |
+
+`vrest_noescape.rb` checks each use with 0 to 10 arguments, across the eight registers: indices (negative, out of
+range, a Range), the five builtins, optional and post parameters, keywords with the rest, forwarding with a block, with
+keywords and through `...`, a forwarding call that falls back (`[0].push(*a)`), `__send__`, `new(*a)`, and
+redefinitions of the target at run time. It also checks the methods that make the Array: a mutation, a block that
+captures the rest, a return, an argument, a reassignment, `each` and `dup`. `rterr/vrest_arity*.rb` check the arity
+errors of such methods and of their forwarding calls, and `rterr/vrest_kwarg.rb` a missing keyword.
+
+Not done:
+
+- `each` and the other block builtins on the rest. They would need a loop over the registers, or the Array.
+- Passing the rest to a method that only indexes it (the parameter half of "Arrays that do not escape").
+- Inline code for `a[i]` and `a.size` on the count. They are runtime calls now, and the Array path loses
+  `emit_ary_get`'s inline read.
+- The `**` hash of `...`, which `mrbbc_bind` and `HASH`/`HASHCAT` still make at every call.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
