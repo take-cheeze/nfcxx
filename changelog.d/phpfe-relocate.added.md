@@ -1,0 +1,1 @@
+- phpfe: a built program runs where its project was moved: `PHPFE_ROOT=DIR prog` maps the build's root (the directory the compiled files share) to DIR in every file system call, and maps `realpath`, `getcwd`, `glob` and `readlink` results back, so `__DIR__`, Composer's class maps and the program's own paths keep working. A program whose build tree is gone says which root to give.

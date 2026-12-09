@@ -114,6 +114,12 @@ void phprt_symtab_unset(PV *table, const PV *name);          /* unset($$name) */
 void phprt_globals_copy(PV *dst);                /* $GLOBALS read */
 enum { PHPRT_INCLUDE = 0, PHPRT_INCLUDE_ONCE = 1, PHPRT_REQUIRE = 2, PHPRT_REQUIRE_ONCE = 3 };
 void phprt_reg_file(const char *path, PFn fn);  /* the compiled files (build/.../files.c) */
+/* PHPFE_ROOT: a path of the build's tree as the file system has it where the program runs (a rotating buffer, four
+ * deep), and back (in place); getcwd seen as the build's tree */
+const char *phprt_fs(const char *path);
+void phprt_fs_back(char *buf, size_t size);
+char *phprt_getcwd(char *buf, size_t size);
+void phprt_fs_check(const char *entry); /* a note on stderr when ENTRY is not where the build left it */
 void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PClass *scope);
 void phprt_run_main(const char *path);
 void phprt_run_prelude(PFn fn);
