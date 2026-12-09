@@ -8,7 +8,7 @@
 #            --ocamlc-flag F (passed to ocamlc, repeatable)
 #
 # Pipeline: ocamlc -> bytecode executable -> tools/ocamlbc/ocaml_lower (IR modules + data file) ->
-# scripts/pathb-qbe-emit.rb -> build/qbe/qbe -> cc, linked with tools/ocamlbc/runtime/ocamlrt.c and libcamlrun.a.
+# scripts/pathb-qbe-emit.rb -> build/qbe/qbe -> cc, linked with tools/ocamlbc/runtime/ocamlrt.c (ocamlrt_ox.c for OxCaml) and libcamlrun.a.
 # Exit status: 1 for a compile error of ocamlc (its message on stderr), 3 for a refusal of the front end.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,9 +32,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#inputs[@]} -gt 0 ] || { echo "usage: $0 prog.ml [more.ml ...] -o prog" >&2; exit 2; }
-command -v "$OCAMLC" >/dev/null || { echo "ocaml-build: $OCAMLC not found (OCaml 4.14 is needed)" >&2; exit 2; }
+command -v "$OCAMLC" >/dev/null || { echo "ocaml-build: $OCAMLC not found (OCaml 4.14 or OxCaml is needed)" >&2; exit 2; }
 ver=$("$OCAMLC" -version)
-case $ver in 4.14.*) ;; *) echo "ocaml-build: refused: ocamlc $ver; this front end reads OCaml 4.14 bytecode" >&2; exit 3 ;; esac
+# Two flavors: OCaml 4.14 and OxCaml (5.4.0+ox, Jane Street's branch), each with its own runtime file.
+case $ver in
+  4.14.*) rtsrc=ocamlrt; libs=(-lm -ldl) ;;
+  # OxCaml's libcamlrun.a is not position independent.
+  *+ox*) rtsrc=ocamlrt_ox; read -r -a libs <<< "$("$OCAMLC" -config-var bytecomp_c_libraries) -no-pie" ;;
+  *) echo "ocaml-build: refused: ocamlc $ver; this front end reads OCaml 4.14 or OxCaml bytecode" >&2; exit 3 ;;
+esac
 stdlib=$("$OCAMLC" -where)
 
 build=$root/build/ocamlbc
@@ -44,9 +50,10 @@ if [ ! -x "$lower" ] || [ "$root/tools/ocamlbc/ocaml_lower.cpp" -nt "$lower" ]; 
   c++ -std=c++17 -O2 -o "$lower.tmp" "$root/tools/ocamlbc/ocaml_lower.cpp"
   mv "$lower.tmp" "$lower"
 fi
-rt=$build/ocamlrt.o
-if [ ! -f "$rt" ] || [ "$root/tools/ocamlbc/runtime/ocamlrt.c" -nt "$rt" ]; then
-  cc -O2 -c -I"$stdlib" -o "$rt.tmp.o" "$root/tools/ocamlbc/runtime/ocamlrt.c"
+# The runtime object depends on the compiler's headers: one per flavor and stdlib directory.
+rt=$build/$rtsrc-$(printf %s "$stdlib" | cksum | cut -d' ' -f1).o
+if [ ! -f "$rt" ] || [ "$root/tools/ocamlbc/runtime/$rtsrc.c" -nt "$rt" ]; then
+  cc -O2 -c -I"$stdlib" -DOCRT_STDLIB_DIR="\"$stdlib\"" -o "$rt.tmp.o" "$root/tools/ocamlbc/runtime/$rtsrc.c"
   mv "$rt.tmp.o" "$rt"
 fi
 
@@ -92,7 +99,7 @@ emit() {
 export -f emit
 export root
 ls "$work"/ir/*.ir | xargs -P "$jobs" -I{} bash -c 'emit {}' || { echo "ocaml-build: emitting the IR failed" >&2; exit 1; }
-cc -o "$work/linked" "$work"/ir/*.ir.s "$work/data.c" "$rt" "$stdlib/libcamlrun.a" -lm -ldl
+cc -o "$work/linked" "$work"/ir/*.ir.s "$work/data.c" "$rt" "$stdlib/libcamlrun.a" "${libs[@]}"
 # The debug events go after the ELF image, in a bytecode trailer the runtime reads from its own executable.
 cat "$work/linked" "$work/trailer" > "$out.tmp.$$"
 chmod +x "$out.tmp.$$"

@@ -70,8 +70,8 @@ ninja -C tools/gc7000         # build/gc7000: Vivante GC7000 shaders for yakogl:
 tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_TREE=dir adds yakogl's tables and the compiler check
 ./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
-./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
-tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14)
+./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
+tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

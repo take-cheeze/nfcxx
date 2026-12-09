@@ -1,4 +1,4 @@
-// OCaml 4.14 bytecode -> Path B IR (the producer rule is docs/notes/pathb-stage2.md section 1; the design is
+// OCaml 4.14 and OxCaml bytecode -> Path B IR (the producer rule is docs/notes/pathb-stage2.md section 1; the design is
 // docs/notes/ocaml-pathb.md).
 //
 //   ocaml_lower prog.byte --data prog_data.c > prog.ir
@@ -89,6 +89,9 @@ enum Op : int {
   EVENT, BREAK,
   RERAISE, RAISE_NOTRACE,
   GETSTRINGCHAR,
+  // OxCaml (OCaml 5's effect handlers, then OxCaml's own): the same numbering, these appended.
+  PERFORM, CONTINUE, CONTINUETERM, DISCONTINUE, DISCONTINUETERM, DISCONTINUE_WITH_BACKTRACE,
+  DISCONTINUE_WITH_BACKTRACETERM, REPERFORMTERM, MAKE_FAUX_MIXEDBLOCK, WITH_STACK, WITH_STACK_PREEMPTIBLE,
   FIRST_UNIMPLEMENTED_OP
 };
 
@@ -109,18 +112,38 @@ const char *const kOpNames[] = {
     "ADDINT", "SUBINT", "MULINT", "DIVINT", "MODINT", "ANDINT", "ORINT", "XORINT", "LSLINT", "LSRINT", "ASRINT",
     "EQ", "NEQ", "LTINT", "LEINT", "GTINT", "GEINT", "OFFSETINT", "OFFSETREF", "ISINT", "GETMETHOD", "BEQ", "BNEQ",
     "BLTINT", "BLEINT", "BGTINT", "BGEINT", "ULTINT", "UGEINT", "BULTINT", "BUGEINT", "GETPUBMET", "GETDYNMET",
-    "STOP", "EVENT", "BREAK", "RERAISE", "RAISE_NOTRACE", "GETSTRINGCHAR"};
+    "STOP", "EVENT", "BREAK", "RERAISE", "RAISE_NOTRACE", "GETSTRINGCHAR", "PERFORM", "CONTINUE", "CONTINUETERM",
+    "DISCONTINUE", "DISCONTINUETERM", "DISCONTINUE_WITH_BACKTRACE", "DISCONTINUE_WITH_BACKTRACETERM", "REPERFORMTERM",
+    "MAKE_FAUX_MIXEDBLOCK", "WITH_STACK", "WITH_STACK_PREEMPTIBLE"};
 
 // The status numbers a region returns instead of a code pointer (code pointers are 4-aligned and never this small).
 constexpr int kStatusRaise = 1, kStatusStop = 2, kStatusNoEntry = 3, kStatusReraise = 5, kStatusRaiseNotrace = 6;
+// OxCaml only: the dispatcher runs the instruction at st->pc itself (the effect and stack-switching instructions,
+// MAKE_FAUX_MIXEDBLOCK); a RETURN or GRAB's return at the top of a fiber's stack (st->sp is Stack_high).
+constexpr int kStatusInterp = 7, kStatusFiberReturn = 9;
 
-// caml_domain_state offsets (caml/domain_state.tbl: one 8-byte word each); ocamlrt.c checks them with static_assert.
+// The two runtimes the bytecode can be for: the exec magic numbers of OCaml 4.14 and of OxCaml (OCaml 5.4 based).
+const std::string kMagic414 = "Caml1999X031", kMagicOx = "Caml1999X595";
+
+// caml_domain_state offsets (caml/domain_state.tbl: one 8-byte word each); ocamlrt.c and ocamlrt_ox.c check them with
+// static_assert. 4.14:
 constexpr int kYoungLimit = 0, kYoungPtr = 1, kStackThreshold = 19, kExternSp = 20, kTrapsp = 21;
+// OxCaml (young_limit and young_ptr as above):
+constexpr int kOxCurrentStack = 5, kOxActionPending = 11, kOxTrapSpOff = 71;
+// struct stack_info (OxCaml): sp, exception_ptr, handler.
+constexpr int kOxStackSp = 0, kOxStackHandler = 2;
 
 // caml/mlvalues.h
 constexpr int kMaxYoungWosize = 256;
+constexpr std::size_t kMaxReturnCompares = 4;
+constexpr std::size_t kMaxGuests = 6;       // known callees copied into one region
+constexpr int kMaxGuestWords = 160;         // the largest body copied (bytecode words)
+constexpr int kMaxGuestWordsTotal = 480;
 constexpr int kClosureTag = 247, kInfixTag = 249, kDoubleTag = 253, kDoubleArrayTag = 254;
-constexpr std::int64_t kClosinfo02 = 5;  // Make_closinfo(0, 2)
+// Make_closinfo(0, delta), and OxCaml's Make_closinfo(0, delta, is_last) (64-bit: is_last is bit 55).
+std::int64_t closinfo(bool ox, std::int64_t delta, bool is_last) {
+  return (ox && is_last ? std::int64_t(1) << 55 : 0) + (delta << 1) + 1;
+}
 
 int operand_count(int op) {
   switch (op) {
@@ -134,8 +157,10 @@ int operand_count(int op) {
       return 1;
     case APPTERM: case CLOSURE: case PUSHGETGLOBALFIELD: case GETGLOBALFIELD: case MAKEBLOCK: case C_CALLN:
     case BEQ: case BNEQ: case BLTINT: case BLEINT: case BGTINT: case BGEINT: case BULTINT: case BUGEINT:
-    case GETPUBMET:
+    case GETPUBMET: case MAKE_FAUX_MIXEDBLOCK:
       return 2;
+    case CONTINUETERM: case DISCONTINUETERM: case DISCONTINUE_WITH_BACKTRACETERM: case REPERFORMTERM:
+      return 1;
     default:
       return 0;
   }
@@ -147,6 +172,7 @@ struct Sections {
   std::vector<std::string> prims;
   std::vector<std::string> dlls;
   std::vector<std::uint8_t> dbug;  // the debug events (ocamlc -g), empty without them
+  std::string magic;               // kMagic414 or kMagicOx
 };
 
 std::uint32_t be32(const std::uint8_t *p) {
@@ -156,19 +182,19 @@ std::uint32_t be32(const std::uint8_t *p) {
 // The trailer of a bytecode executable (bytecomp/bytesections.ml): the sections, then one (name, length) pair of 8
 // bytes per section, then the section count and the 12-byte magic number.
 Sections read_sections(const std::vector<std::uint8_t> &f) {
-  const std::string magic = "Caml1999X031";  // 4.14's EXEC_MAGIC
-  if (f.size() < 16 || std::memcmp(f.data() + f.size() - 12, magic.data(), 12) != 0) {
-    std::string got = f.size() >= 12 ? std::string(reinterpret_cast<const char *>(f.data() + f.size() - 12), 12) : "";
+  std::string got = f.size() >= 16 ? std::string(reinterpret_cast<const char *>(f.data() + f.size() - 12), 12) : "";
+  if (got != kMagic414 && got != kMagicOx) {
     if (got.compare(0, 9, "Caml1999X") == 0)
       throw std::runtime_error("refused: bytecode of another OCaml version (" + got + "); this front end reads " +
-                               magic + ", OCaml 4.14");
-    throw std::runtime_error("not an OCaml bytecode executable (no " + magic + " trailer)");
+                               kMagic414 + " (OCaml 4.14) and " + kMagicOx + " (OxCaml)");
+    throw std::runtime_error("not an OCaml bytecode executable (no Caml1999X trailer)");
   }
   std::size_t n = be32(f.data() + f.size() - 16);
   std::size_t table = f.size() - 16 - 8 * n;
   std::size_t pos = table;
   for (std::size_t i = 0; i < n; ++i) pos -= be32(f.data() + table + 8 * i + 4);
   Sections s;
+  s.magic = got;
   bool have_code = false, have_data = false;
   for (std::size_t i = 0; i < n; ++i) {
     std::string name(reinterpret_cast<const char *>(f.data() + table + 8 * i), 4);
@@ -218,7 +244,7 @@ std::vector<std::uint8_t> exec_trailer(const Sections &s) {
     put32(std::uint32_t(s.dbug.size()));
   }
   put32(n);
-  for (char c : std::string("Caml1999X031")) t.push_back(std::uint8_t(c));
+  for (char c : s.magic) t.push_back(std::uint8_t(c));
   return t;
 }
 
@@ -230,14 +256,14 @@ struct Insn {
 
 class Lowerer {
  public:
-  explicit Lowerer(const Sections &s) : s_(s), code_(s.code) {}
+  explicit Lowerer(const Sections &s) : s_(s), code_(s.code), ox_(s.magic == kMagicOx) {}
 
   void decode() {
     int n = int(code_.size());
     insn_at_.assign(n, -1);
     for (int pc = 0; pc < n;) {
       int op = code_[pc];
-      if (op < 0 || op >= FIRST_UNIMPLEMENTED_OP)
+      if (op < 0 || op >= (ox_ ? int(FIRST_UNIMPLEMENTED_OP) : int(PERFORM)))
         throw std::runtime_error("bad opcode " + std::to_string(op) + " at " + std::to_string(pc));
       int len = 1 + operand_count(op);
       if (op == SWITCH) {
@@ -263,7 +289,15 @@ class Lowerer {
         }
         case CLOSUREREC: {
           int nf = arg(pc, 1);
-          for (int k = 0; k < nf; ++k) add_function(pc + 3 + arg(pc, 3 + k));
+          std::vector<int> group;
+          for (int k = 0; k < nf; ++k) {
+            add_function(pc + 3 + arg(pc, 3 + k));
+            group.push_back(pc + 3 + arg(pc, 3 + k));
+          }
+          for (int k = 0; k < nf; ++k) {
+            auto [it, fresh] = rec_group_.insert({group[k], {group, k}});
+            if (!fresh) it->second.first.clear();  // the same code in two groups: not known statically
+          }
           break;
         }
         case PUSH_RETADDR: case PUSHTRAP:
@@ -271,6 +305,11 @@ class Lowerer {
           break;
         case APPLY1: case APPLY2: case APPLY3: case CHECK_SIGNALS:
           entries_.insert(pc + 1);
+          break;
+        // The dispatcher runs these and comes back after them (a resumed continuation returns there too).
+        case PERFORM: case CONTINUE: case DISCONTINUE: case DISCONTINUE_WITH_BACKTRACE: case WITH_STACK:
+        case WITH_STACK_PREEMPTIBLE: case MAKE_FAUX_MIXEDBLOCK:
+          entries_.insert(pc + i.len);
           break;
         case POPTRAP:
           entries_.insert(pc);
@@ -297,6 +336,105 @@ class Lowerer {
       int next = i.pc + i.len;
       if (falls && next < n && region_of_[next] != region_of_[i.pc]) entries_.insert(next);
     }
+    analyze_env();
+  }
+
+  // Which closure an environment field holds. A closure's environment is immutable, so when every CLOSURE (or
+  // CLOSUREREC) that makes closures of code L stores the closure of code M in the same variable, ENVACC of that
+  // field in L's body gives a closure whose code is M: a known callee. The values come from a walk of each straight
+  // run of code (reset at every label) that follows the closures made, pushed and reloaded on the stack.
+  void analyze_env() {
+    std::set<int> labels(entries_.begin(), entries_.end());
+    for (const Insn &i : insns_)
+      for (int t : branch_targets(i)) labels.insert(t);
+    std::map<int, std::map<int, int>> facts;  // code -> env field -> code (-1: differs between sites)
+    std::vector<int> stk;                      // abstract stack, top at the back; -1 unknown
+    int acc = -1;
+    bool valid = false;                        // false: the stack's contents are unknown
+    auto top = [&](std::size_t k) { return valid && k < stk.size() ? stk[stk.size() - 1 - k] : -1; };
+    auto pop = [&](std::int64_t k) {
+      if (!valid || std::int64_t(stk.size()) < k) { stk.clear(); valid = true; return; }  // deeper: unknown
+      stk.resize(stk.size() - std::size_t(k));
+    };
+    auto push = [&](int v) { if (!valid) { stk.clear(); valid = true; } stk.push_back(v); };
+    auto record = [&](int code, int field, int v) {
+      auto &f = facts[code];
+      auto it = f.find(field);
+      if (it == f.end()) f[field] = v;
+      else if (it->second != v) it->second = -1;
+    };
+    for (const Insn &i : insns_) {
+      int pc = i.pc;
+      if (labels.count(pc)) { stk.clear(); valid = false; acc = -1; }
+      switch (i.op) {
+        case ACC0: case ACC1: case ACC2: case ACC3: case ACC4: case ACC5: case ACC6: case ACC7:
+          acc = top(std::size_t(i.op - ACC0)); break;
+        case ACC: acc = top(std::size_t(arg(pc, 1))); break;
+        case PUSH: case PUSHACC0: push(acc); break;
+        case PUSHACC1: case PUSHACC2: case PUSHACC3: case PUSHACC4: case PUSHACC5: case PUSHACC6: case PUSHACC7:
+          push(acc); acc = top(std::size_t(i.op - PUSHACC0)); break;
+        case PUSHACC: push(acc); acc = top(std::size_t(arg(pc, 1))); break;
+        case POP: pop(arg(pc, 1)); break;
+        case ASSIGN:
+          if (valid && std::size_t(arg(pc, 1)) < stk.size()) stk[stk.size() - 1 - std::size_t(arg(pc, 1))] = acc;
+          acc = -1; break;
+        case CLOSURE: {
+          int nvars = arg(pc, 1), target = pc + 2 + arg(pc, 2);
+          if (nvars > 0) push(acc);
+          for (int v = 0; v < nvars; ++v) record(target, 2 + v, top(std::size_t(v)));
+          pop(nvars);
+          acc = target;
+          break;
+        }
+        case CLOSUREREC: {
+          int nfuncs = arg(pc, 1), nvars = arg(pc, 2);
+          int envofs = nfuncs * 3 - 1;
+          if (nvars > 0) push(acc);
+          for (int k = 0; k < nfuncs; ++k) {
+            int target = pc + 3 + arg(pc, 3 + k);
+            for (int v = 0; v < nvars; ++v) record(target, envofs + v - 3 * k, top(std::size_t(v)));
+          }
+          pop(nvars);
+          for (int k = 0; k < nfuncs; ++k) push(pc + 3 + arg(pc, 3 + k));
+          acc = pc + 3 + arg(pc, 3);  // accu is the first closure
+          break;
+        }
+        // Stack effects known, values not.
+        case CONST0: case CONST1: case CONST2: case CONST3: case CONSTINT: case ATOM0: case ATOM: case GETGLOBAL:
+        case GETGLOBALFIELD: case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4: case ENVACC: case GETFIELD0:
+        case GETFIELD1: case GETFIELD2: case GETFIELD3: case GETFIELD: case GETFLOATFIELD: case OFFSETINT:
+        case NEGINT: case BOOLNOT: case ISINT: case VECTLENGTH: case OFFSETREF: case SETGLOBAL: case C_CALL1:
+        case CHECK_SIGNALS: case BRANCHIF: case BRANCHIFNOT:
+          acc = -1; break;
+        case PUSHCONST0: case PUSHCONST1: case PUSHCONST2: case PUSHCONST3: case PUSHCONSTINT: case PUSHATOM0:
+        case PUSHATOM: case PUSHGETGLOBAL: case PUSHGETGLOBALFIELD: case PUSHENVACC1: case PUSHENVACC2:
+        case PUSHENVACC3: case PUSHENVACC4: case PUSHENVACC:
+          push(acc); acc = -1; break;
+        case ADDINT: case SUBINT: case MULINT: case DIVINT: case MODINT: case ANDINT: case ORINT: case XORINT:
+        case LSLINT: case LSRINT: case ASRINT: case EQ: case NEQ: case LTINT: case LEINT: case GTINT: case GEINT:
+        case ULTINT: case UGEINT: case GETVECTITEM: case GETSTRINGCHAR: case GETBYTESCHAR: case SETFIELD0:
+        case SETFIELD1: case SETFIELD2: case SETFIELD3: case SETFIELD: case SETFLOATFIELD: case C_CALL2:
+          pop(1); acc = -1; break;
+        case SETVECTITEM: case SETBYTESCHAR: case C_CALL3: pop(2); acc = -1; break;
+        case C_CALL4: pop(3); acc = -1; break;
+        case C_CALL5: pop(4); acc = -1; break;
+        case C_CALLN: pop(arg(pc, 1) - 1); acc = -1; break;
+        case MAKEBLOCK: pop(arg(pc, 1) - 1); acc = -1; break;
+        case MAKEBLOCK1: acc = -1; break;
+        case MAKEBLOCK2: pop(1); acc = -1; break;
+        case MAKEBLOCK3: pop(2); acc = -1; break;
+        case MAKEFLOATBLOCK: pop(arg(pc, 1) - 1); acc = -1; break;
+        case APPLY1: case APPLY2: case APPLY3: pop(i.op - APPLY1 + 1); acc = -1; break;
+        case APPLY: pop(arg(pc, 1) + 3); acc = -1; break;
+        case PUSH_RETADDR: push(-1); push(-1); push(-1); break;
+        default:
+          stk.clear(); valid = false; acc = -1; break;
+      }
+    }
+    for (auto &[code, f] : facts) {
+      for (auto &[field, v] : f)
+        if (v >= 0) env_known_[code][field] = v;
+    }
   }
 
   // The IR, as modules of about `part_bytes` bytes each (one when part_bytes is 0): the regions do not call each
@@ -321,11 +459,15 @@ class Lowerer {
     out << "(ir-module \"" << source;
     if (part) out << "#" << part;
     out << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))\n";
-    out << "(producer \"ocaml-4.14-bytecode\")\n";
-    out << "(global \"Caml_state\" (ptr long) 8 8 (extern))\n";
+    out << (ox_ ? "(producer \"oxcaml-bytecode\")\n" : "(producer \"ocaml-4.14-bytecode\")\n");
     out << "(global \"caml_global_data\" long 8 8 (extern))\n";
-    out << "(global \"caml_atom_table\" (ptr long) 8 8 (extern))\n";
-    out << "(global \"caml_something_to_do\" int 4 4 (extern))\n";
+    if (ox_) {
+      out << "(global \"ocrt_stack_threshold_off\" long 8 8 (extern))\n";
+    } else {
+      out << "(global \"Caml_state\" (ptr long) 8 8 (extern))\n";
+      out << "(global \"caml_atom_table\" (ptr long) 8 8 (extern))\n";
+      out << "(global \"caml_something_to_do\" int 4 4 (extern))\n";
+    }
     out << "(global \"ocb_code\" (array " << code_.size() << " int) " << code_.size() * 4 << " 8 (extern))\n";
     return out.str();
   }
@@ -365,9 +507,22 @@ class Lowerer {
  private:
   const Sections &s_;
   const std::vector<std::int32_t> &code_;
+  bool ox_;  // OxCaml bytecode and runtime (else OCaml 4.14)
   std::vector<Insn> insns_;
   std::vector<int> insn_at_;
   std::set<int> entries_, starts_;
+  // A function defined by CLOSUREREC: its group's entries and its index there (OFFSETCLOSURE n in its body is the
+  // closure of the function 3 * index + n words away, whose code pointer is then known).
+  std::map<int, std::pair<std::vector<int>, int>> rec_group_;
+  int fn_entry_ = -1;     // the entry of the function this region is the body of
+  int accu_known_ = -1;
+  std::map<int, std::map<int, int>> env_known_;  // function code -> env field -> the code of the closure it holds
+  std::vector<int> guests_;  // regions whose function bodies are copied into the one being lowered
+  std::set<int> guest_set_;
+  bool in_guest_ = false;
+  bool self_refs_ = false;  // the region's code takes the closure of its own group
+  int guest_words_ = 0;
+  std::vector<int> ret_targets_;  // the return points of this region's calls to its own function or group   // when >= 0: accu is a closure of the region's group whose code is this entry
   std::vector<int> region_of_;
   std::vector<std::pair<int, int>> regions_;
 
@@ -375,7 +530,7 @@ class Lowerer {
   std::ostringstream o_;
   int next_reg_ = 0;
   std::set<int> labels_;
-  int region_start_ = 0, region_end_ = 0;
+  int region_start_ = 0, region_end_ = 0, host_region_ = -1;
 
   int arg(int pc, int k) const {
     if (pc + k >= int(code_.size())) throw std::runtime_error("operand past the end of CODE at " + std::to_string(pc));
@@ -402,6 +557,9 @@ class Lowerer {
     switch (op) {
       case APPLY: case APPTERM: case APPTERM1: case APPTERM2: case APPTERM3: case RETURN: case BRANCH: case SWITCH:
       case RAISE: case RERAISE: case RAISE_NOTRACE: case STOP: case APPLY1: case APPLY2: case APPLY3:
+      case PERFORM: case CONTINUE: case CONTINUETERM: case DISCONTINUE: case DISCONTINUETERM:
+      case DISCONTINUE_WITH_BACKTRACE: case DISCONTINUE_WITH_BACKTRACETERM: case REPERFORMTERM:
+      case MAKE_FAUX_MIXEDBLOCK: case WITH_STACK: case WITH_STACK_PREEMPTIBLE:
         return true;
       default:
         return false;
@@ -485,6 +643,7 @@ class Lowerer {
     accu_dbl_ = s.accu_dbl;
   }
   void reset_state() {
+    accu_known_ = -1;
     cache_.clear();
     vofs_ = 0;
     accu_dbl_.clear();
@@ -548,6 +707,7 @@ class Lowerer {
     cache_[vofs_] = {accu_dbl_, true, true};
   }
   void set_accu(const std::string &v) {
+    accu_known_ = -1;
     set(ACCU, v);
     accu_dbl_.clear();
   }
@@ -560,6 +720,7 @@ class Lowerer {
   }
   // ACC k: an unboxed slot stays unboxed in accu.
   void acc_from(int k) {
+    accu_known_ = -1;
     if (!raw_) {
       auto it = cache_.find(vofs_ + k);
       if (it != cache_.end() && it->second.dbl) {
@@ -598,12 +759,12 @@ class Lowerer {
     if (with_accu) line("(store long " + mem_addr(k++) + " " + (accu_dbl_.empty() ? std::string(ACCU) : val_int(0)) + ")");
     line("(store long " + mem_addr(k++) + " " + ENV + ")");
     line("(store long " + mem_addr(k++) + " " + code_ptr(pc) + ")");
-    line("(store long " + cs_addr(kExternSp) + " " + let("long", "(p2i long " + mem_addr(base) + ")") + ")");
+    line("(store long " + extern_sp_addr() + " " + let("long", "(p2i long " + mem_addr(base) + ")") + ")");
   }
   // After the call: the stack may have moved (a callback grew it) and the GC may have moved blocks.
   void reload(bool with_accu) {
     int base = vofs_ - (with_accu ? 3 : 2);
-    std::string e = let("long", "(load long " + cs_addr(kExternSp) + ")");
+    std::string e = let("long", "(load long " + extern_sp_addr() + ")");
     std::string p = let("(ptr long)", "(i2p (ptr long) " + e + ")");
     set(SP, let("(ptr long)", "(index " + p + " " + cl(-base) + " 8)"));
     int k = base;
@@ -664,14 +825,11 @@ class Lowerer {
     std::string rel = let("long", "(wsub long " + off + " " + cl(region_start_) + ")");
     std::string in = let("bool", "(lt.u unsigned_long " + rel + " " + cl(region_end_ - region_start_) + ")");
     line("(if " + in + " (then");
-    std::string thr = let("long", "(load long " + cs_addr(kStackThreshold) + ")");
+    std::string thr = stack_threshold();
     std::string spi = let("long", "(p2i long " + std::string(SP) + ")");
     std::string room = let("bool", "(le.u unsigned_long " + thr + " " + spi + ")");
     line("(if " + room + " (then");
-    // A plain load: every path back here stores to the stack, which QBE cannot tell from this global.
-    std::string f = let("int", "(load int @\"caml_something_to_do\")");
-    std::string quiet = let("bool", "(eq int " + f + " (const int 0))");
-    line("(if " + quiet + " (then");
+    line("(if " + nothing_to_do(false) + " (then");
     set(ENTRY, off);
     line("(goto \"E\")");
     line("))))))");
@@ -693,6 +851,148 @@ class Lowerer {
     } else {
       leave(code_ptr(target));
     }
+  }
+
+  // accu = env + `words` words: in a function of a CLOSUREREC group, the closure of a function of that group.
+  void note_known_closure(std::int64_t words) {
+    auto it = rec_group_.find(fn_entry_);
+    if (it == rec_group_.end() || it->second.first.empty() || words % 3 != 0) return;
+    std::int64_t j = it->second.second + words / 3;
+    if (j < 0 || j >= std::int64_t(it->second.first.size())) return;
+    accu_known_ = it->second.first[j];
+  }
+  // accu = env field n: a known closure when analyze_env says so.
+  void note_env_closure(std::int64_t n) {
+    auto it = env_known_.find(fn_entry_);
+    if (it == env_known_.end()) return;
+    auto f = it->second.find(int(n));
+    if (f != it->second.end()) accu_known_ = f->second;
+  }
+  // The function body of `region` as reached from its entry `entry`: the instructions that fall through or branch
+  // from it within the region, up to its returns and calls. Empty when it is too large to copy.
+  std::vector<int> body_from(int entry, int limit) const {
+    int r = region_of_[entry];
+    auto [start, end] = regions_[std::size_t(r)];
+    std::set<int> seen;
+    std::vector<int> work{entry};
+    int words = 0;
+    while (!work.empty()) {
+      int pc = work.back();
+      work.pop_back();
+      if (pc < start || pc >= end || !seen.insert(pc).second) continue;
+      const Insn &in = insns_[std::size_t(insn_at_[pc])];
+      words += in.len;
+      if (words > limit) return {};
+      if (!ends_flow(in.op)) work.push_back(pc + in.len);
+      for (int t : branch_targets(in)) work.push_back(t);
+    }
+    return std::vector<int>(seen.begin(), seen.end());
+  }
+  // A known callee in another region is copied into this one (as a guest) when it is small: the call and its return
+  // become jumps within the region.
+  bool take_guest(int entry) {
+    int r = region_of_[entry];
+    if (guest_set_.count(r)) return true;
+    if (guests_.size() >= kMaxGuests) return false;
+    std::vector<int> body = body_from(entry, kMaxGuestWords);
+    if (body.empty()) return false;
+    int words = 0;
+    for (int pc : body) words += insns_[std::size_t(insn_at_[pc])].len;
+    if (guest_words_ + words > kMaxGuestWordsTotal) return false;
+    guest_words_ += words;
+    guest_set_.insert(r);
+    guests_.push_back(entry);
+    return true;
+  }
+
+  // The transfer of APPLY*, APPTERM* and RETURN's over-application: to accu's code. When accu's code is known and in
+  // this region (a self or sibling call), the jump goes straight to its label after interp.c's stack and signal
+  // checks; known but elsewhere, the dispatcher gets the code pointer without a load.
+  void call_transfer() {
+    if (accu_known_ < 0) {
+      transfer(field_load(ACCU, 0));
+      return;
+    }
+    int entry = accu_known_;
+    if (region_of_[entry] != region_of_[cur_pc_] && region_of_[entry] != host_region_ && !take_guest(entry)) {
+      leave(code_ptr(entry));
+      return;
+    }
+    CacheState s = save_state();
+    canonicalize();
+    std::string thr = stack_threshold();
+    std::string spi = let("long", "(p2i long " + std::string(SP) + ")");
+    std::string room = let("bool", "(le.u unsigned_long " + thr + " " + spi + ")");
+    line("(if " + room + " (then");
+    line("(if " + nothing_to_do(false) + " (then");
+    labels_.insert(entry);
+    line("(goto " + label(entry) + ")");
+    line("))))");
+    leave(code_ptr(entry));
+    restore_state(s);
+  }
+
+  // RETURN's jump to the return address. interp.c checks neither the stack nor signals here, so a return to one of
+  // this region's own return points (a recursive call's) is a compare with that code pointer and a goto; anything
+  // else is a transfer.
+  void return_transfer(const std::string &rpc) {
+    CacheState s = save_state();
+    canonicalize();
+    // A function returns into its own region only when it called itself: through its group (OFFSETCLOSURE) or as a
+    // callee copied into the region.
+    if (in_guest_ || self_refs_) {
+      for (int t : ret_targets_) {
+        std::string hit = let("bool", "(eq long " + rpc + " " + code_ptr(t) + ")");
+        labels_.insert(t);
+        line("(if " + hit + " (then (goto " + label(t) + ")))");
+      }
+    }
+    transfer(rpc);
+    restore_state(s);
+  }
+
+  // ---- what differs between the two runtimes ----------------------------------------------------------------------
+  // Where a C call finds the stack pointer: Caml_state->extern_sp (4.14), Caml_state->current_stack->sp (OxCaml).
+  std::string extern_sp_addr() {
+    if (!ox_) return cs_addr(kExternSp);
+    std::string stk = let("(ptr long)", "(load (ptr long) " + cs_addr(kOxCurrentStack) + ")");
+    return let("(ptr long)", "(index " + stk + " " + cl(kOxStackSp) + " 8)");
+  }
+  // interp.c's stack threshold (a long): Caml_state->stack_threshold, or the current fiber's Stack_threshold_ptr
+  // (its stack_info address plus a constant the runtime computes at startup).
+  std::string stack_threshold() {
+    if (!ox_) return let("long", "(load long " + cs_addr(kStackThreshold) + ")");
+    std::string stk = let("long", "(load long " + cs_addr(kOxCurrentStack) + ")");
+    std::string off = let("long", "(load long @\"ocrt_stack_threshold_off\")");
+    return let("long", "(wadd long " + stk + " " + off + ")");
+  }
+  // Stack_high of the current fiber (OxCaml): the handler block follows the stack (Stack_padding_word is 0 on
+  // x86-64 and arm64; ocamlrt_ox.c checks it).
+  std::string stack_high() {
+    std::string stk = let("(ptr long)", "(load (ptr long) " + cs_addr(kOxCurrentStack) + ")");
+    return let("long", "(load long " + let("(ptr long)", "(index " + stk + " " + cl(kOxStackHandler) + " 8)") + ")");
+  }
+  // A bool: no pending action (caml_something_to_do is 0; OxCaml: young_ptr >= young_limit, Caml_check_gc_interrupt).
+  // `fresh`: a volatile read, for CHECK_SIGNALS and POPTRAP (a loop with no other memory traffic).
+  std::string nothing_to_do(bool fresh) { return pending_test(fresh, false); }
+  std::string something_to_do(bool fresh) { return pending_test(fresh, true); }
+  std::string pending_test(bool fresh, bool pending) {
+    if (!ox_) {
+      std::string f = let("int", std::string(fresh ? "(load.v" : "(load") + " int @\"caml_something_to_do\")");
+      return let("bool", std::string(pending ? "(ne" : "(eq") + " int " + f + " (const int 0))");
+    }
+    std::string lim = let("long", std::string(fresh ? "(load.v" : "(load") + " long " + cs_addr(kYoungLimit) + ")");
+    std::string yp = let("long", "(load long " + cs_addr(kYoungPtr) + ")");
+    return pending ? let("bool", "(lt.u unsigned_long " + yp + " " + lim + ")")
+                   : let("bool", "(le.u unsigned_long " + lim + " " + yp + ")");
+  }
+  // Restore_after_c_call's caml_update_young_limit_after_c_call (OxCaml): an action set while in C.
+  void after_c_call() {
+    if (!ox_) return;
+    std::string ap = let("long", "(load long " + cs_addr(kOxActionPending) + ")");
+    std::string any = let("bool", "(ne long " + ap + " " + cl(0) + ")");
+    line("(if " + any + " (then (eval (call void &\"caml_update_young_limit_after_c_call\" " + std::string(CS) +
+         "))))");
   }
 
   // Alloc_small: a block of wosize (<= Max_young_wosize) words in the minor heap. Its fields are not initialized.
@@ -917,6 +1217,7 @@ class Lowerer {
     spill(pc + 2, false);
     std::string r = let("long", "(call long &\"" + prim + "\"" + args + ")");
     reload(false);
+    after_c_call();
     set_accu(r);
   }
 
@@ -946,6 +1247,9 @@ class Lowerer {
     switch (in.op) {
       case RESTART: case GRAB: case CLOSUREREC: case PUSHTRAP: case POPTRAP: case RAISE: case RERAISE:
       case RAISE_NOTRACE: case CHECK_SIGNALS: case C_CALLN: case STOP: case GETPUBMET: case GETDYNMET: case SWITCH:
+      case PERFORM: case CONTINUE: case CONTINUETERM: case DISCONTINUE: case DISCONTINUETERM:
+      case DISCONTINUE_WITH_BACKTRACE: case DISCONTINUE_WITH_BACKTRACETERM: case REPERFORMTERM:
+      case MAKE_FAUX_MIXEDBLOCK: case WITH_STACK: case WITH_STACK_PREEMPTIBLE:
         return true;
       case CLOSURE:
         return arg(pc, 1) > kMaxYoungWosize - 2;
@@ -1020,17 +1324,21 @@ class Lowerer {
         break;
       case ENVACC1: case ENVACC2: case ENVACC3: case ENVACC4:
         set_accu(field_load(ENV, op - ENVACC1 + 1));
+        note_env_closure(op - ENVACC1 + 1);
         break;
       case PUSHENVACC1: case PUSHENVACC2: case PUSHENVACC3: case PUSHENVACC4:
         push_accu();
         set_accu(field_load(ENV, op - PUSHENVACC1 + 1));
+        note_env_closure(op - PUSHENVACC1 + 1);
         break;
       case PUSHENVACC:
         push_accu();
         set_accu(field_load(ENV, arg(pc, 1)));
+        note_env_closure(arg(pc, 1));
         break;
       case ENVACC:
         set_accu(field_load(ENV, arg(pc, 1)));
+        note_env_closure(arg(pc, 1));
         break;
       case PUSH_RETADDR: {
         int ret = pc + 1 + arg(pc, 1);
@@ -1043,7 +1351,7 @@ class Lowerer {
       case APPLY: {
         set(EXTRA, cl(arg(pc, 1) - 1));
         set(ENV, ACCU);
-        transfer(field_load(ACCU, 0));
+        call_transfer();
         break;
       }
       case APPLY1: case APPLY2: case APPLY3: {
@@ -1057,7 +1365,7 @@ class Lowerer {
         sp_store(n + 2, val_long(EXTRA));
         set(EXTRA, cl(n - 1));
         set(ENV, ACCU);
-        transfer(field_load(ACCU, 0));
+        call_transfer();
         break;
       }
       case APPTERM: case APPTERM1: case APPTERM2: case APPTERM3: {
@@ -1069,7 +1377,7 @@ class Lowerer {
         for (int k = 0; k < nargs; ++k) sp_store(k, a[k]);
         if (nargs != 1) set(EXTRA, let("long", "(wadd long " + std::string(EXTRA) + " " + cl(nargs - 1) + ")"));
         set(ENV, ACCU);
-        transfer(field_load(ACCU, 0));
+        call_transfer();
         break;
       }
       case RETURN: {
@@ -1078,13 +1386,21 @@ class Lowerer {
         line("(if " + more + " (then");
         set(EXTRA, let("long", "(wsub long " + std::string(EXTRA) + " " + cl(1) + ")"));
         set(ENV, ACCU);
-        transfer(field_load(ACCU, 0));
+        call_transfer();
         line("))");
+        if (ox_) {
+          // do_return at the top of a fiber's stack: the dispatcher returns accu to the parent fiber.
+          std::string spi = let("long", "(p2i long " + mem_addr(vofs_) + ")");
+          std::string top = let("bool", "(eq long " + spi + " " + stack_high() + ")");
+          line("(if " + top + " (then");
+          leave(cl(kStatusFiberReturn));
+          line("))");
+        }
         std::string rpc = sp_load(0);
         set(ENV, sp_load(1));
         set(EXTRA, long_val(sp_load(2)));
         sp_add(3);
-        transfer(rpc);
+        return_transfer(rpc);
         break;
       }
       case RESTART: {
@@ -1113,13 +1429,14 @@ class Lowerer {
           std::string b = alloc_small(2 + nvars, kClosureTag, pc + 3);
           for (int i = 0; i < nvars; ++i) field_store(b, i + 2, sp_load(i));
           field_store(b, 0, code_ptr(target));
-          field_store(b, 1, cl(kClosinfo02));
+          field_store(b, 1, cl(closinfo(ox_, 2, true)));
           set_accu(b);
         } else {
           set_accu(let("long", "(call long &\"ocrt_closure_shr\" " + std::string(SP) + " " + cl(nvars) + " " +
                                     code_ptr(target) + ")"));
         }
         sp_add(nvars);
+        accu_known_ = target;
         break;
       }
       case CLOSUREREC: {
@@ -1140,7 +1457,7 @@ class Lowerer {
         sp_add(nvars);
         push_accu();
         field_store(ACCU, 0, code_ptr(pc + 3 + arg(pc, 3)));
-        field_store(ACCU, 1, cl((envofs << 1) | 1));
+        field_store(ACCU, 1, cl(closinfo(ox_, envofs, nfuncs < 2)));
         std::int64_t eo = envofs;
         for (int i = 1; i < nfuncs; ++i) {
           field_store(ACCU, 3 * i - 1, cl((std::int64_t(i) * 3 << 10) | kInfixTag));
@@ -1148,25 +1465,29 @@ class Lowerer {
           push(infix);
           field_store(ACCU, 3 * i, code_ptr(pc + 3 + arg(pc, 3 + i)));
           eo -= 3;
-          field_store(ACCU, 3 * i + 1, cl((eo << 1) | 1));
+          field_store(ACCU, 3 * i + 1, cl(closinfo(ox_, eo, i == nfuncs - 1)));
         }
         break;
       }
       case PUSHOFFSETCLOSURE: case OFFSETCLOSURE:
         if (op == PUSHOFFSETCLOSURE) push_accu();
         set_accu(let("long", "(wadd long " + std::string(ENV) + " " + cl(8LL * arg(pc, 1)) + ")"));
+        note_known_closure(arg(pc, 1));
         break;
       case PUSHOFFSETCLOSUREM3: case OFFSETCLOSUREM3:
         if (op == PUSHOFFSETCLOSUREM3) push_accu();
         set_accu(let("long", "(wsub long " + std::string(ENV) + " " + cl(24) + ")"));
+        note_known_closure(-3);
         break;
       case PUSHOFFSETCLOSURE0: case OFFSETCLOSURE0:
         if (op == PUSHOFFSETCLOSURE0) push_accu();
         set_accu(ENV);
+        note_known_closure(0);
         break;
       case PUSHOFFSETCLOSURE3: case OFFSETCLOSURE3:
         if (op == PUSHOFFSETCLOSURE3) push_accu();
         set_accu(let("long", "(wadd long " + std::string(ENV) + " " + cl(24) + ")"));
+        note_known_closure(3);
         break;
       case PUSHGETGLOBAL: case GETGLOBAL: {
         if (op == PUSHGETGLOBAL) push_accu();
@@ -1189,6 +1510,10 @@ class Lowerer {
       case PUSHATOM0: case ATOM0: case PUSHATOM: case ATOM: {
         if (op == PUSHATOM0 || op == PUSHATOM) push_accu();
         int tag = (op == ATOM || op == PUSHATOM) ? arg(pc, 1) : 0;
+        if (ox_) {
+          set_accu(let("long", "(call long &\"caml_atom\" " + cl(tag) + ")"));
+          break;
+        }
         std::string t = let("(ptr long)", "(load (ptr long) @\"caml_atom_table\")");
         std::string a = let("(ptr long)", "(index " + t + " " + cl(tag + 1) + " 8)");
         set_accu(let("long", "(p2i long " + a + ")"));
@@ -1332,6 +1657,20 @@ class Lowerer {
         break;
       case PUSHTRAP: {
         int handler = pc + 1 + arg(pc, 1);
+        if (ox_) {
+          // The trap frame's link is Caml_state->trap_sp_off, a word offset from Stack_high; the new offset is sp's.
+          std::string toa = cs_addr(kOxTrapSpOff);
+          std::string old = let("long", "(load long " + toa + ")");
+          sp_add(-4);
+          sp_store(0, code_ptr(handler));
+          sp_store(1, val_long(old));
+          sp_store(2, ENV);
+          sp_store(3, val_long(EXTRA));
+          std::string spi = let("long", "(p2i long " + std::string(SP) + ")");
+          std::string diff = let("long", "(wsub long " + spi + " " + stack_high() + ")");
+          line("(store long " + toa + " " + let("long", "(cshr long " + diff + " " + cl(3) + ")") + ")");
+          break;
+        }
         std::string tpa = cs_addr(kTrapsp);
         std::string tp = let("long", "(load long " + tpa + ")");
         sp_add(-4);
@@ -1347,6 +1686,11 @@ class Lowerer {
       }
       case POPTRAP: {
         signal_check_leave(pc);
+        if (ox_) {
+          line("(store long " + cs_addr(kOxTrapSpOff) + " " + long_val(sp_load(1)) + ")");
+          sp_add(4);
+          break;
+        }
         std::string link = long_val(sp_load(1));
         std::string tp = let("(ptr long)", "(index " + std::string(SP) + " " + link + " 8)");
         line("(store long " + cs_addr(kTrapsp) + " " + let("long", "(p2i long " + tp + ")") + ")");
@@ -1503,16 +1847,20 @@ class Lowerer {
       case STOP:
         leave(cl(kStatusStop));
         break;
+      case PERFORM: case CONTINUE: case CONTINUETERM: case DISCONTINUE: case DISCONTINUETERM:
+      case DISCONTINUE_WITH_BACKTRACE: case DISCONTINUE_WITH_BACKTRACETERM: case REPERFORMTERM:
+      case MAKE_FAUX_MIXEDBLOCK: case WITH_STACK: case WITH_STACK_PREEMPTIBLE:
+        leave_status(kStatusInterp, pc);
+        break;
       default:
         throw std::runtime_error(std::string("refused: opcode ") + kOpNames[op] + " at " + std::to_string(pc) +
                                  " (only the debugger emits it)");
     }
   }
 
-  // caml_something_to_do: leave to the dispatcher at `resume`, which runs the pending actions first.
+  // Pending actions (signals, a GC request): leave to the dispatcher at `resume`, which runs them first.
   void signal_check_leave(int resume) {
-    std::string f = let("int", "(load.v int @\"caml_something_to_do\")");
-    std::string c = let("bool", "(ne int " + f + " (const int 0))");
+    std::string c = something_to_do(true);
     line("(if " + c + " (then");
     leave(code_ptr(resume));
     line("))");
@@ -1541,36 +1889,76 @@ class Lowerer {
     auto [start, end] = regions_[r];
     region_start_ = start;
     region_end_ = end;
-    // Body first (it records the labels that are jumped to), then the head with the entry switch.
-    // The instructions a label can be put at (an entry, a branch target): the stack cache is written back before
-    // them.
-    std::set<int> block_starts;
+    host_region_ = r;
+    guests_.clear();
+    guest_set_.clear();
+    guest_words_ = 0;
+    auto entry_of = [&](int st0, int en0) { return st0 + 1 < en0 && code_[st0] == RESTART ? st0 + 1 : st0; };
+    fn_entry_ = entry_of(start, end);
+    ret_targets_.clear();
+    self_refs_ = false;
     for (int pc = start; pc < end;) {
       const Insn &in = insns_[insn_at_[pc]];
-      if (entries_.count(pc)) block_starts.insert(pc);
-      for (int t : branch_targets(in))
-        if (t >= start && t < end) block_starts.insert(t);
-      pc += in.len;
-    }
-    reset_state();
-    std::vector<std::tuple<int, std::string, std::string>> parts;
-    for (int pc = start; pc < end;) {
-      const Insn &in = insns_[insn_at_[pc]];
-      if (entries_.count(pc)) labels_.insert(pc);
-      o_.str("");
-      o_.clear();
-      if (block_starts.count(pc)) {
-        cur_pc_ = pc;
-        canonicalize();
+      switch (in.op) {
+        case OFFSETCLOSURE: case OFFSETCLOSUREM3: case OFFSETCLOSURE0: case OFFSETCLOSURE3: case PUSHOFFSETCLOSURE:
+        case PUSHOFFSETCLOSUREM3: case PUSHOFFSETCLOSURE0: case PUSHOFFSETCLOSURE3:
+          self_refs_ = true;
+          break;
+        default:
+          break;
       }
-      std::string pre = o_.str();
-      o_.str("");
-      o_.clear();
-      lower(in);
+      int t = in.op == PUSH_RETADDR ? pc + 1 + arg(pc, 1)
+              : (in.op == APPLY1 || in.op == APPLY2 || in.op == APPLY3) ? pc + in.len : -1;
+      if (t >= start && t < end && ret_targets_.size() < kMaxReturnCompares) ret_targets_.push_back(t);
       pc += in.len;
-      if (pc >= end && !ends_flow(in.op)) leave(code_ptr(pc));
-      parts.push_back({in.pc, pre, o_.str()});
     }
+    std::vector<std::tuple<int, std::string, std::string>> parts;
+    // Lowers the instructions `pcs` (ascending) of one region. The instructions a label can be put at (an entry, a
+    // branch target, one not reached by falling through) start a block: the stack cache is written back before them.
+    auto lower_run = [&](const std::vector<int> &pcs, bool guest) {
+      std::set<int> in_run(pcs.begin(), pcs.end());
+      std::set<int> block_starts;
+      int prev_next = -1;
+      for (int pc : pcs) {
+        const Insn &in = insns_[insn_at_[pc]];
+        if (entries_.count(pc) || pc != prev_next) block_starts.insert(pc);
+        for (int t : branch_targets(in))
+          if (in_run.count(t)) block_starts.insert(t);
+        prev_next = ends_flow(in.op) ? -1 : pc + in.len;
+      }
+      reset_state();
+      for (std::size_t k = 0; k < pcs.size(); ++k) {
+        int pc = pcs[k];
+        const Insn &in = insns_[insn_at_[pc]];
+        if (entries_.count(pc) && !guest) labels_.insert(pc);
+        o_.str("");
+        o_.clear();
+        if (block_starts.count(pc)) {
+          cur_pc_ = pc;
+          canonicalize();
+          accu_known_ = -1;  // other paths reach the label
+        }
+        std::string pre = o_.str();
+        o_.str("");
+        o_.clear();
+        lower(in);
+        int next = pc + in.len;
+        if (!ends_flow(in.op) && (k + 1 == pcs.size() || pcs[k + 1] != next)) leave(code_ptr(next));
+        parts.push_back({in.pc, pre, o_.str()});
+      }
+    };
+    std::vector<int> host;
+    for (int pc = start; pc < end; pc += insns_[insn_at_[pc]].len) host.push_back(pc);
+    lower_run(host, false);
+    for (std::size_t g = 0; g < guests_.size(); ++g) {
+      int entry = guests_[g];
+      auto [gs, ge] = regions_[std::size_t(region_of_[entry])];
+      fn_entry_ = entry_of(gs, ge);
+      in_guest_ = true;
+      lower_run(body_from(entry, kMaxGuestWords), true);
+      in_guest_ = false;
+    }
+    host_region_ = -1;
     std::string body;
     for (auto &[ipc, pre, text] : parts) {
       body += pre;
@@ -1591,6 +1979,7 @@ class Lowerer {
     std::string a1 = let("(ptr long)", "(index %0 " + cl(1) + " 8)");
     std::string a2 = let("(ptr long)", "(index %0 " + cl(2) + " 8)");
     std::string a3 = let("(ptr long)", "(index %0 " + cl(3) + " 8)");
+    std::string a5 = ox_ ? let("(ptr long)", "(index %0 " + cl(5) + " 8)") : "";
     std::string head = o_.str();
     std::ostringstream f;
     f << "(function \"ocf_" << r << "\" (ret long) (params (param %0 \"st\" (ptr long)) (param %1 \"entry\" long))\n";
@@ -1601,7 +1990,11 @@ class Lowerer {
     f << "  (let %4 long (load long " << a2 << "))\n";
     f << "  (let %5 long (load long " << a3 << "))\n";
     f << "  (let %6 long (p2i long @\"ocb_code\"))\n";
-    f << "  (let %7 (ptr long) (load (ptr long) @\"Caml_state\"))\n";
+    // Caml_state: a global in 4.14; thread-local in OxCaml, where the dispatcher passes it in st[5].
+    if (ox_)
+      f << "  (let %7 (ptr long) (load (ptr long) " << a5 << "))\n";
+    else
+      f << "  (let %7 (ptr long) (load (ptr long) @\"Caml_state\"))\n";
     f << "  (let %9 long (const long 0))\n";
     f << "  (let %10 long %1)\n";
     f << "  (label \"E\")\n";

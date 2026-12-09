@@ -6581,10 +6581,10 @@ static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth
     k = (long)int_of(nth);
   }
   mark = gc_protect(&m);
-  region = onig_region_new();
+  region = rx_region_new();
   at = regex_search(rx_of(rxv), recv, 0, region);
   if (at >= 0) m = new_match(recv, region);
-  onig_region_free(region, 1);
+  rx_region_free(region);
   set_last_match(&m);
   if (at >= 0) {
     n = match_of(&m)->n;

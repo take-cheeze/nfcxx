@@ -537,8 +537,7 @@ jobs:
 
   # Path B (docs/notes/pathb-stage1.md to pathb-stage3.md). Building the harness compiles the whole EDG front end a second
   # time, so these jobs run only when a change can affect them (the list below), and on demand (workflow_dispatch). A build
-  # job makes the harness and the mruby tool, and the suites run in parallel from their caches. ruby and rake only
-  # bootstrap the mruby build.
+  # job makes the harness, and the suites run in parallel from their caches. ruby runs the scripts (scripts/mrb.rb).
   #   tests/pathb/run.sh       stage 1 IL goldens (tests/pathb/*.il)
   #   tests/pathb-ir/run.sh    stage 2 IR goldens (tests/pathb-ir/*.ir) and node coverage
   #   tests/pathb-qbe/run.sh   stage 3 translation validation: IR -> QBE -> run, against EXPECT and the gcc backend
@@ -559,6 +558,7 @@ jobs:
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       cext2mrbgem_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.cext2mrbgem == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
+      ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
       - uses: actions/checkout@v7
@@ -570,6 +570,24 @@ jobs:
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           filters: |
+            # The OCaml front end and what its suite builds from (the emitter, QBE, the launcher that runs the emitter).
+            ocamlbc:
+            - "tools/ocamlbc/**"
+            - "tests/ocamlbc/**"
+            - "scripts/ocaml-build.sh"
+            - "scripts/nfcxx-ocaml.rb"
+            - "scripts/nfcxx.rb"
+            - "nfcxx"
+            - "scripts/pathb-qbe-emit.rb"
+            - "scripts/mrb.rb"
+            - "3rd/mruby-onig-regexp"
+            - "3rd/mruby-json"
+            - "scripts/setup-qbe.sh"
+            - "scripts/qbe-*.patch"
+            - "3rd/qbe"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
             cext2mrbgem:
             - "tools/cext2mrbgem/**"
             - "tests/cext2mrbgem/**"
@@ -876,7 +894,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
-      cext2mrbgem, mrbbc]
+      cext2mrbgem, mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -932,6 +950,33 @@ jobs:
       - name: cext2mrbgem converter suite
         run: bash tests/cext2mrbgem/run.sh
 
+  # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
+  # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
+  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. It
+  # runs when a path of the ocamlbc filter changes, or on a manual run. The OxCaml flavor is not run here: OxCaml is
+  # built from source (see the note).
+  ocamlbc:
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.ocamlbc_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodules (QBE and the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+
+      - name: Install OCaml 4.14, Ruby and Rake
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends ocaml-nox ruby rake
+
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
+
+      - name: OCaml programs against ocamlrun
+        run: tests/ocamlbc/run.sh
+
   # The mrbbc producer (tools/mrbbc: mruby 4.0 bytecode -> Path B IR, docs/notes/mrbbc-pathb.md) and its runtime
   # (tests/mrbbc/runtime): it runs when a path the suites build from changes, or on a manual run. The filter is the producer,
   # its tests, the tools the suites run (mrbc_rb, the mruby tool and its mrbc, scripts/pathb-qbe-emit.rb, QBE) and their setup.
@@ -972,6 +1017,7 @@ jobs:
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh

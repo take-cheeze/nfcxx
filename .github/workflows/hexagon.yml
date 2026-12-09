@@ -25,8 +25,10 @@ on:
       - "tests/pathb-hvx/**"
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
+      - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -47,8 +49,10 @@ on:
       - "tests/pathb-hvx/**"
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
+      - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
@@ -152,6 +156,11 @@ jobs:
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
 
+      # The tinygrad fork's kernel helpers in Ruby (scripts/uopgen/targets/hvx_helpers.rb): the fork's output over a grid of
+      # inputs, preludes found verbatim in kernels it generated, and the helpers compiled for v68 (docs/notes/uop-hvx-helpers.md)
+      - name: HVX kernel helpers (tests/uop/hvx_helpers)
+        run: CLANG=clang-19 tests/uop/hvx_helpers/run.sh
+
       # The graph program emitter in Ruby (scripts/uopgen/targets/dsp_graph.rb) replaying captures of the tinygrad fork: the same
       # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
       - name: Hexagon graph program emitter (tests/uop/hexagon_graph)
@@ -159,6 +168,9 @@ jobs:
 
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
+
+      - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
+        run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh
 
       # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
       # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)
