@@ -38,6 +38,9 @@ struct LowerOptions {
   std::vector<std::string> without_gems;
   // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) to save static SRAM on MCUs.
   bool no_ic = false;
+  // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
+  // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
+  bool live_roots = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler

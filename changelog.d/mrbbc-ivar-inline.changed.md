@@ -1,0 +1,1 @@
+- mrbbc: an object keeps its first instance variables (as many as its class's instances have needed, up to 8) in slots inside the object instead of one GC allocation each, and `dup`/`clone` keep the order of the instance variables. `docs/notes/mrbbc-pathb.md` ("Instance variables inline"), `tests/mrbbc/lower/ivar_inline_slots.rb`.
