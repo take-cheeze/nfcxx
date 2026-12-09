@@ -12,12 +12,13 @@
 // Matmuls on Intel XMX (OpenCLOptions::xmx). A Float32 ReduceSum over one axis of a product of two operands that are strided
 // views of stored tensors (what ut::matmul, Gemm and the attention products lower to) is a GEMM: one operand varies along
 // an axis M and not N, the other along N and not M, both along the reduced axis K, and the axes along which both vary are
-// a batch. With xmx it becomes a DPAS kernel (cl_intel_subgroup_matrix_multiply_accumulate_tf32): 16-lane sub-groups,
-// each computing a 32 x 32 tile of C with 8 x 16 x 8 tf32 instructions, fp32 accumulation. The renderer stores the base of
+// a batch. With xmx it becomes a DPAS kernel (cl_intel_subgroup_matrix_multiply_accumulate[_tf32]): 16-lane sub-groups,
+// each computing a tile of C with tf32 (8 x 16 x 8), fp16 or bf16 (8 x 16 x 16) instructions (OpenCLOptions::matmul; the
+// operands are converted from Float32 as they are loaded), fp32 accumulation. The renderer stores the base of
 // each operand (the node under its movement ops) so that the kernel loads it at strides, as tinygrad's
 // contiguous() before a matmul does: an RMSNorm feeding a projection is computed once, not once per output tile.
-// tf32 rounds the operands to a 10-bit mantissa, so a matmul on XMX differs from the interpreter by about 1e-3
-// relative; everything else is computed in the same order as the interpreter (with correctly rounded division and
+// The operands lose mantissa bits (tf32 and fp16 keep 10, bf16 7), so a matmul on XMX differs from the interpreter by about
+// 1e-3 relative; everything else is computed in the same order as the interpreter (with correctly rounded division and
 // square root, and contraction off), and Float32 sqrt, +, -, *, / give its bits. The other Float32 functions
 // (exp2, log2, sin, ...) are OpenCL's float versions, within a few ulps; Float64 needs cl_khr_fp64.
 //
@@ -35,8 +36,13 @@
 
 namespace nfcuop {
 
+// The operands' precision of a matmul on DPAS; the accumulation is Float32 in each. TF32 keeps a 10-bit mantissa and Float32's
+// range; BF16 a 7-bit mantissa and the range; FP16 a 10-bit mantissa and a range to 65504 (a larger operand is infinite).
+enum class MatmulPrecision { TF32, BF16, FP16 };
+
 struct OpenCLOptions {
-  bool xmx = true;   // matmuls as DPAS kernels (tf32), when the pattern matches
+  bool xmx = true;   // matmuls as DPAS kernels, when the pattern matches
+  MatmulPrecision matmul = MatmulPrecision::TF32;
 };
 
 // One kernel of the program, in the order they run.
@@ -48,10 +54,12 @@ struct OpenCLKernel {
   int64_t local[3] = {0, 0, 0};   // the local size; 0: chosen by the driver
   bool xmx = false;               // a DPAS GEMM kernel
   double flops = 0;               // 2*M*N*K*batch for a GEMM, 0 otherwise
+  bool grf256 = false;            // built with 256 registers per thread (-cl-intel-256-GRF-per-thread): a GEMM with large tiles
 };
 
 struct OpenCLProgram {
-  std::string source;                 // the OpenCL C program (every kernel)
+  std::string source;                 // the OpenCL C program: every kernel but the grf256 ones
+  std::string source256;              // the grf256 kernels, with the same prelude (empty: none)
   std::vector<CInput> inputs;         // sorted by name; buffer index = position
   std::vector<COutput> outputs;       // buffer index = inputs.size() + position
   int64_t arena_bytes = 0;            // the intermediates' device buffer; buffer index = inputs.size() + outputs.size()
