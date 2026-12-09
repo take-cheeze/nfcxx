@@ -110,6 +110,8 @@
 # words its TypeError differently); refl_inherit, refl_main, refl_respond_to,
 # visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
 # method (the pinned mruby counts it).
+# NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled), and
+# MRBBC_LOWER_FLAGS more for every program (MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no result).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -214,7 +216,10 @@ $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c 
 build() {
   local rb=$1 base=$2
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
+  local flags=${MRBBC_LOWER_FLAGS:-}
+  [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
   if [ "$BACKEND" = c ]; then
     "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
@@ -428,6 +433,23 @@ small=$(dispatch_ir 60) big=$(dispatch_ir 120)
 if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / small)) -gt 25 ]; then
   echo "FAIL dispatch size: the IR of 60 methods is [$small] bytes, of 120 [$big] bytes (more than 2.5 times)"
   fail=1
+fi
+
+# --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
+# blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
+# shellcheck disable=SC2086
+prune_fns() {
+  "$MRBC" -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
+}
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
+  kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
+  strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)
+  if [ -z "$kept" ] || [ -z "$pruned" ] || [ $((kept - pruned)) -ne 10 ] || [ "$strict" != 1 ] ||
+     ! grep -q 'prunes nothing' "$work/prune_strict.err"; then
+    echo "FAIL prune: $kept functions, $pruned with --prune-uncalled (10 fewer expected), $strict with =strict (1 expected)"
+    fail=1
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then
