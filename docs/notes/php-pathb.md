@@ -223,7 +223,11 @@ extension is fine). `--composer` implies `--defer-missing`, since packages call 
 for with `function_exists`; it combines with `--root`, `--skip-refused` and `--php-strict-types` (a package's files
 under `vendor/` give their declarations and are not checked). A project that is not installed (no
 `vendor/autoload.php`) is refused with status 1. `__DIR__` and `__FILE__` keep the build's paths, so the program runs
-against the project where it was built (data files, `installed.php`). Files are compiled in by their real paths, and an
+against the project where it was built (data files, `installed.php`), or, with `PHPFE_ROOT=DIR`, against the project
+moved to DIR: the program still sees the build's paths (`__DIR__`, Composer's class maps, `realpath`, `getcwd`,
+`glob` give them), and the runtime's file system calls take them with the build's root, the directory the compiled
+files have in common, replaced by DIR. A program whose entry is gone from its build path, run without `PHPFE_ROOT`,
+says so on stderr with that root. Files are compiled in by their real paths, and an
 `include` of a path through a symbolic link (a path repository with `symlink`, Composer's default, links the package
 into the vendor directory) finds the file by its real path, as php's `__FILE__` names it. Composer 1's
 `installed.json` (a list, without `install-path`) is read too, and `--apcu-autoloader` changes nothing without apcu.
