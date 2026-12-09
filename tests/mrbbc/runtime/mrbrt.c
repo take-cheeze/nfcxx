@@ -2777,7 +2777,9 @@ void mrbbc_getconst(MV *dst, const char *name) {
     ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
     return;
   }
-  MClass *c = find_class(name);
+  /* a top-level class of the name first: `Enum` is ::Enum even when the program also defines ThemeSettingsManager::Enum
+   * (and `Integer` the core class beside a nested Integer); then, leniently, a nested class of that last name */
+  MClass *c = find_full(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
   if (c == NULL && gem_const_hidden(name)) {
     char msg[256];
@@ -2785,6 +2787,7 @@ void mrbbc_getconst(MV *dst, const char *name) {
     mrbbc_raise("NameError", msg);
   }
   if (c == NULL) c = core_class(name);
+  if (c == NULL) c = find_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
   if (c == NULL && strcmp(name, "URI") == 0) c = uri_module_cls();
   if (c != NULL) {
@@ -4266,6 +4269,12 @@ static int puts_value(Buf *b, const MV *v) {
       return 1;
     }
     case MRBBC_SYM: buf_str(b, sym_of(v)); buf_char(b, '\n'); return 1;
+    case MRBBC_CLS:
+      /* a named class or module: its name (Module#to_s), unless the program gives it a to_s of its own */
+      if (cls_of(v)->anon || find_sdef_chain(cls_of(v), "to_s") != NULL) return 0;
+      buf_str(b, cls_of(v)->name);
+      buf_char(b, '\n');
+      return 1;
     case MRBBC_OBJ:
       /* a Set's to_s (its inspect), when the program gives it no to_s */
       if (!is_set(v) || user_method(v, "to_s", 0) >= 0) return 0;
@@ -6959,6 +6968,22 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   *dst = out;
 }
 
+/* Regexp#to_s (and a Regexp interpolated into a String or a pattern): (?on-off:source), the options in m, i, x order */
+static void regex_to_s(Buf *b, const MV *v) {
+  static const struct { int bit; char c; } opts[] = {{4, 'm'}, {1, 'i'}, {2, 'x'}};
+  const MRegex *rx = rx_of(v);
+  int k;
+  buf_put(b, "(?", 2);
+  for (k = 0; k < 3; k++)
+    if (rx->flags & opts[k].bit) buf_char(b, opts[k].c);
+  if ((rx->flags & 7) != 7) buf_char(b, '-');
+  for (k = 0; k < 3; k++)
+    if (!(rx->flags & opts[k].bit)) buf_char(b, opts[k].c);
+  buf_char(b, ':');
+  buf_put(b, rx->src, (size_t)rx->srclen);
+  buf_char(b, ')');
+}
+
 static void regex_inspect(Buf *b, const MV *v) {
   const MRegex *rx = rx_of(v);
   long k;
@@ -8100,6 +8125,13 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         case MRBBC_SYM: r = new_str_value(sym_of(recv), (long)strlen(sym_of(recv))); break;
         case MRBBC_CLS: r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name)); break;
+        case MRBBC_REGEXP: {
+          Buf b = BUF_INIT;
+          regex_to_s(&b, recv);
+          r = new_str_value(b.p ? b.p : "", (long)b.n);
+          buf_release(&b);
+          break;
+        }
         case MRBBC_OBJ: {
           /* the main object's to_s is "main"; else the program's to_s (the default one prints an address, not lowered) */
           int id;
@@ -8172,10 +8204,13 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       /* the mesg, else the class's name (raise Klass, Klass.new). A program's to_s is not called: CRuby's message calls it,
        * mruby's does not, and the lowering does not choose between them here */
       if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
-      mrbbc_getiv(dst, recv, "mesg");
-      if (tag_of(dst) == MRBBC_NIL && exception_value(recv)) {
+      {
+        /* dst may be recv's own register: the class is read before the mesg replaces it (an initialize that never
+         * calls super leaves no mesg) */
+        const int exc = exception_value(recv);
         const char *cn = obj_of(recv)->cls->name;
-        *dst = new_str_value(cn, (long)strlen(cn));
+        mrbbc_getiv(dst, recv, "mesg");
+        if (tag_of(dst) == MRBBC_NIL && exc) *dst = new_str_value(cn, (long)strlen(cn));
       }
       return;
     case MRBBC_M_SIZE:
@@ -9974,6 +10009,18 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
   int bang = which == MRBBC_S_STRIP_BANG || which == MRBBC_S_LSTRIP_BANG || which == MRBBC_S_RSTRIP_BANG ||
              which == MRBBC_S_DOWNCASE_BANG || which == MRBBC_S_UPCASE_BANG || which == MRBBC_S_CAPITALIZE_BANG ||
              which == MRBBC_S_SWAPCASE_BANG;
+  if (tag_of(recv) == MRBBC_SYM && which >= MRBBC_S_DOWNCASE && which <= MRBBC_S_SWAPCASE) {
+    /* Symbol#downcase, #upcase, #capitalize and #swapcase: the name's mapping, interned */
+    MV roots[2];
+    MrbbcGCFrame frame;
+    const char *name = sym_of(recv);
+    mrbbc_gc_enter(&frame, roots, 2);
+    roots[0] = new_str_value(name, (long)strlen(name));
+    mrbbc_str_mut(&roots[1], &roots[0], which);
+    mrbbc_intern(dst, &roots[1]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(recv) != MRBBC_STR) {
     no_method(which == MRBBC_S_STRIP ? "strip" :
               which == MRBBC_S_LSTRIP ? "lstrip" :
@@ -13232,6 +13279,13 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* new(args) { ... } (mrb_lower.cpp's emit_new with a block): the block goes to a program class's initialize. A builtin
+ * class's new would drop it (Array.new(n) { } and Hash.new { } have their own lowerings), so one is refused here. */
+void mrbbc_new_blk_check(const MV *cls) {
+  if (tag_of(cls) == MRBBC_CLS && !program_class(cls_of(cls)))
+    mrbbc_raise("NotImplementedError", "new with arguments and a block of a builtin class is not lowered yet");
+}
+
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
   MV roots[3];
   MrbbcGCFrame frame;
@@ -15144,6 +15198,22 @@ void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk)
     set_init(&r[0], 1, 0, &r[2]);
     *dst = r[0];
     mrbbc_gc_leave(&sframe);
+    return;
+  }
+  if (program_class(cls_of(cls))) {
+    /* a program class's new(arg) { ... } (the lowering cannot tell it from Array.new(n) { }): its initialize with the
+     * argument and the block. r[1] is the instance and r[2] the argument after it, as initialize's argument vector */
+    MV r[4];
+    MrbbcGCFrame pframe;
+    int id;
+    mrbbc_gc_enter(&pframe, r, 4);
+    r[0] = *blk;
+    r[2] = *count;
+    mrbbc_alloc(&r[1], cls);
+    id = mrbbc_find_init(&r[1], 1, 0);
+    if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], 1);
+    *dst = r[1];
+    mrbbc_gc_leave(&pframe);
     return;
   }
   if (cls_of(cls) != builtin_cls(BC_ARRAY)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
@@ -22148,6 +22218,92 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       if (k < 0) k = k + n > 0 ? k + n : n;
       *dst = k < n ? match_group(&last_match_v, k) : nil_value();
       return;
+    }
+    case MRBBC_CX_REGEXP_UNION:
+    case MRBBC_CX_REGEXP_ESCAPE: {
+      /* Regexp.union: one Regexp alone is itself; otherwise the alternation of each Regexp as its to_s ((?flags-flags:src))
+       * and each String escaped, compiled without options; no pattern is /(?!)/. The patterns are the arguments, or the
+       * elements of one Array argument. Regexp.escape (quote): the String with its metacharacters escaped. */
+#if MRBBC_NO_REGEXP
+      mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
+#else
+      const MV *items = args;
+      long count = nargs, i;
+      Buf b = BUF_INIT;
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_REGEXP))
+        no_method(which == MRBBC_CX_REGEXP_UNION ? "union" : "escape", recv);
+      if (which == MRBBC_CX_REGEXP_ESCAPE) {
+        long n;
+        if (tag_of(&args[0]) != MRBBC_STR) {
+          snprintf(buf, sizeof buf, "no implicit conversion of %s into String", class_name(&args[0]));
+          mrbbc_raise("TypeError", buf);
+        }
+        /* CRuby's rb_reg_quote: the metacharacters, space, - and # take a backslash; \t \f \v \n \r become their escapes */
+        {
+          const MStr *src = str_of(&args[0]);
+          Buf q = BUF_INIT;
+          MV out = nil_value();
+          int mark;
+          for (n = 0; n < src->len; n++) {
+            char ch = src->p[n];
+            switch (ch) {
+              case '[': case ']': case '{': case '}': case '(': case ')': case '|': case '-': case '*': case '.': case '\\':
+              case '?': case '+': case '^': case '$': case '#': case ' ':
+                buf_char(&q, '\\');
+                buf_char(&q, ch);
+                break;
+              case '\t': buf_put(&q, "\\t", 2); break;
+              case '\f': buf_put(&q, "\\f", 2); break;
+              case '\v': buf_put(&q, "\\v", 2); break;
+              case '\n': buf_put(&q, "\\n", 2); break;
+              case '\r': buf_put(&q, "\\r", 2); break;
+              default: buf_char(&q, ch);
+            }
+          }
+          mark = gc_protect(&out);
+          mrbbc_str_new(&out, q.p != NULL ? q.p : "", (long)q.n);
+          buf_release(&q);
+          *dst = out;
+          gc_unprotect(mark);
+        }
+        return;
+      }
+      if (nargs == 1 && tag_of(&args[0]) == MRBBC_ARY) {
+        items = ary_of(&args[0])->items;
+        count = ary_of(&args[0])->len;
+      }
+      if (count == 1 && tag_of(&items[0]) == MRBBC_REGEXP) {
+        *dst = items[0];
+        return;
+      }
+      if (count == 0) buf_put(&b, "(?!)", 4);
+      for (i = 0; i < count; i++) {
+        const MV *p = &items[i];
+        if (i > 0) buf_char(&b, '|');
+        if (tag_of(p) == MRBBC_REGEXP) {
+          regex_to_s(&b, p);
+        } else if (tag_of(p) == MRBBC_STR) {
+          long n;
+          char *esc = escape_literal(str_of(p), &n);
+          buf_put(&b, esc, (size_t)n);
+          free(esc);
+        } else {
+          buf_release(&b);
+          snprintf(buf, sizeof buf, "no implicit conversion of %s into String", class_name(p));
+          mrbbc_raise("TypeError", buf);
+        }
+      }
+      {
+        MV out = nil_value();
+        int mark = gc_protect(&out);
+        set_obj(&out, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+        regex_compile(rx_of(&out), b.p != NULL ? b.p : "", (long)b.n, 0);
+        buf_release(&b);
+        *dst = out;
+        gc_unprotect(mark);
+      }
+      return;
+#endif
     }
     case MRBBC_CX_PAT_VALUES:
     case MRBBC_CX_EXCEPT: {

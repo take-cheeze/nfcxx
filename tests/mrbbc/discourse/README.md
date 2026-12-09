@@ -480,3 +480,80 @@ Ruby). The ActiveSupport methods they call come from `json_api_kit_fixtures.rb`:
 
 Not covered: `version_change.rb` itself (it reads `ApiVersion`, `Timeline` and Rails' `delegate`), `declarations.rb` with the
 default-sort and removed filter and sort changes, and the request, document and adapter layers.
+
+## Whole files with Rails dependencies: Wizard::Field, NavigationDestination, DiscourseEvent and seven more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_app.rb` compiles the pinned `lib/wizard/field.rb`,
+`navigation_destination.rb`, `discourse_event.rb`, `configurable_urls.rb`, `onebox/movie.rb`, `email_backup_token.rb`,
+`i18n/i18n_interpolation_keys_finder.rb`, `route_format.rb`, `second_factor/bad_challenge.rb` and
+`acl/mixed_target_error.rb` whole and unchanged. What they call outside themselves comes from `app_fixtures.rb`:
+
+- `I18n.t` (the key and options, marked) and `I18n.config.interpolation_patterns`, the i18n gem's defaults.
+- `SiteSetting.faq_url`.
+- `Discourse`: `base_url`, `base_path`, `tos_url` and `privacy_policy_url`, a Redis of one Hash (`setex`, `get`, `del`), and
+  `warn_exception` and `deprecate`, which keep what they are given for the entry to print.
+- `SecureRandom.hex` as a counter's tokens, so the two runs agree.
+- `Integer#day` as seconds, and the `SecondFactor` namespace.
+
+`app_entry.rb` runs four groups:
+
+- wizard: `Wizard::Field` and `Choice`, with and without attributes and options.
+- nav: `NavigationDestination`, built with keywords and an availability block. Covers `available?`, `search_text`
+  and `to_h`, the path check on static and invalid paths, and the missing-block error.
+- events: `DiscourseEvent.on` with a lambda and a block, then `trigger` with positional and keyword arguments.
+  Also `off`, including without a block, a failing handler with and without `continue_on_error:`, the two deprecated
+  event names, and `all_off`.
+- misc: `ConfigurableUrls` in an extended object, `Onebox::Movie#to_h` without a duration, and `EmailBackupToken`.
+  Also `I18nInterpolationKeysFinder.find` with each interpolation form, `RouteFormat`'s patterns interpolated into
+  anchored ones, and the two error classes.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime and lowering gained:
+
+- `new` with arguments and a block. The block goes to a program class's `initialize` (`lower/new_args_block.rb`). A builtin
+  class's `new` with arguments and a block is refused at run time, except `Array.new(n) { }` and `Set.new(enum) { }`.
+- `Regexp.union` of Regexps, Strings, an Array of them, or nothing; and `Regexp.escape` (`quote`) as CRuby escapes
+  (`lower/regexp_union_escape.rb`).
+- `Regexp#to_s` as `(?on-off:source)`, also for a Regexp interpolated into a String or a pattern. It used to give the inspect
+  form (`lower/regexp_to_s_interp.rb`).
+- `puts` of a named class or module.
+- `Exception#message` of an exception whose `initialize` does not call `super`: the class's name, not nil
+  (`lower/exception_message_no_super.rb`).
+
+Not covered: `Onebox::Movie#duration` of a value (`Time.parse` of an ISO 8601 duration).
+
+## Whole files with Rails dependencies: ThemeSettingsManager and its setting types
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_theme_settings.rb` compiles the pinned `lib/theme_settings_manager.rb` and
+its `bool`, `enum`, `float`, `integer`, `string`, `icon`, `list` and `upload` subclasses whole and unchanged, with
+`lib/enum.rb` for `ThemeSetting.types`. What they call outside themselves comes from `theme_settings_fixtures.rb`:
+
+- `ThemeSetting` rows (`types`, `save!`, `update!`) kept in a `Theme`'s array instead of the database, and `Theme`'s
+  `theme_fields` with `find_by`.
+- `Upload` rows found by URL or id, `ThemeField` rows with `ThemeField.types`, and `Discourse.store.cdn_url`.
+- `ThemeSettingsValidator.validate_value` for integers, floats, bools, enums and min/max.
+- `Group::AUTO_GROUPS`, `SiteSetting.granular_anonymous_and_logged_in_groups_permissions`, and `Discourse::InvalidParameters`.
+- `JSON.parse` of flat objects of strings, and `String#constantize` and `#demodulize`.
+
+`theme_settings_entry.rb` runs five groups:
+
+- create: `ThemeSettingsManager.create` for each type, its name, type, description and options, and an unknown type.
+- values: integer, float, bool, enum and string settings read, set (creating then updating rows) and refused by the
+  validator, and `cast_row_value` of the rows.
+- list: group lists with `everyone` aliased to `logged_in_users` under the site setting, disallowed groups dropped on set,
+  and `value_for_editing`.
+- upload: upload settings read through the theme's upload fields and the CDN, set by URL, by the default's URL, by an
+  unknown URL and to blank.
+- checks: `has_min?` and `has_max?` (infinite bounds included), `String#json_schema` of valid and invalid JSON, and the
+  `cast`s.
+
+5 groups in three layouts with default/stress GC (30 comparisons). The runtime gained:
+
+- A top-level constant names the top-level class of that name before a nested class of the same last name: `Enum` is
+  `::Enum` beside `ThemeSettingsManager::Enum`, and `Integer` the core class beside `ThemeSettingsManager::Integer`
+  (`lower/const_top_over_nested.rb`).
+- `Symbol#downcase`, `#upcase`, `#capitalize` and `#swapcase` (`lower/sym_case.rb`).
+
+`tests/mrbbc/lower/run.sh` no longer passes `MRBBC_GC_THRESHOLD` to the emitters: `scripts/mrb.rb` runs them as
+mrbbc-compiled programs when they are built, and under GC stress they took tens of minutes per program.
+
+Not covered: `ThemeSettingsManager::Objects` (it needs `SchemaSettingsObjectValidator`, `Tag` and `Category` queries).

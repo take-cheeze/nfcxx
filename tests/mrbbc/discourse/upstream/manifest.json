@@ -90,6 +90,25 @@
     "json_api_kit/version_change/declaration/renamed_name.rb": "d71c4dd810a6caeb168e36ffefc79f2f2267e5c923045c7effec0b82d09c6773",
     "json_api_kit/version_change/declaration/renamed_attribute.rb": "0a3f94c151e9556b882793c646e238a27c4725ee35858f2266f827ab5b2f967b",
     "json_api_kit/version_change/declaration/merged_attributes.rb": "9168079408f6520ff256240ec804a9f848ac6d80a06587bde97e32b3753f0932",
-    "json_api_kit/version_change/declaration/split_attribute.rb": "d17443a2b63d8076291af4ee4449ea3f8679173de80c6fa2ffc3b97b4f112c6d"
+    "json_api_kit/version_change/declaration/split_attribute.rb": "d17443a2b63d8076291af4ee4449ea3f8679173de80c6fa2ffc3b97b4f112c6d",
+    "wizard/field.rb": "2fbf6a308d8c484bccb050173b376180a9d0f7d4725acfeb5db6f727d892e8d7",
+    "navigation_destination.rb": "958273b5fd73a167574a85711587dcfe21daa1f8d8a0f477d7152afd9d489984",
+    "discourse_event.rb": "1e9727abf709180515cd50b97bf4166a0d23282adafaea34b1b695e2401bb3b0",
+    "configurable_urls.rb": "014cddada48eecb228afab8c7e987b1273061b5f469d24b59facaa061cfc1ac6",
+    "onebox/movie.rb": "5e1cdb8ad313e607e5ee3c5b8518b67039b1fd6721a612c9a3dcf87212b79039",
+    "email_backup_token.rb": "b9342af099b0cf965f8147c7317b42791daf8a51cd29c34cf0643f99036ea9aa",
+    "i18n/i18n_interpolation_keys_finder.rb": "088c4b485f41bd7b53abce7512dd02017aa0daa88f15d5e9db62c8d05997dc1b",
+    "route_format.rb": "0a733259ebbc59c3b9877f13b8a2970d29bbd29569ec82ebc4425eb001449c35",
+    "second_factor/bad_challenge.rb": "6afc5a8dcefc0018decab4476a6812f05d515cc314f36e2b3056164a903f5688",
+    "acl/mixed_target_error.rb": "2e12252a0b2dc14fa74737b05b27fec69efe180257b1573a61acc7e1e385e69b",
+    "theme_settings_manager.rb": "facc322040910f16187c8770ed510ea46b9fa237a5ae6fc9b892489442499cec",
+    "theme_settings_manager/bool.rb": "b3f31d9a9baa4b6d00e51dbfea6b05cefa644ee719ce348173b74f5f2f00600f",
+    "theme_settings_manager/enum.rb": "22a0345544f6e22eaf8a9239bb518258e1ebdcd0129afdabf341780829d7d9e8",
+    "theme_settings_manager/float.rb": "fa99da984858902cbdc65933e83e662933dea6c8164e71e89257207b99b2a111",
+    "theme_settings_manager/integer.rb": "2463b58ecc4c74c9b6d161a9c4b40586bc4294107220d752f6894a2356cc40c8",
+    "theme_settings_manager/string.rb": "189db36291e1ac50c1e063224b22b984e9333df4756f463bd6ddb0c97fe2bf15",
+    "theme_settings_manager/icon.rb": "e2ecc5aeea07c7cc8a7406a5d160cc844a6c945bc64ed5f5bab933093b8243cb",
+    "theme_settings_manager/list.rb": "1e4223795fd0c562854be13c36eeb6310d8636b5766885d1fab53c2d70663341",
+    "theme_settings_manager/upload.rb": "45cf61a644ba547ec4cef98388b187dbd0c77a33dfb7f86cdf9fa1d4ac13b300"
   }
 }
