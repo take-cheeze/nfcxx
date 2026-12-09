@@ -130,10 +130,12 @@ class XdnaConvSchedule(_ConvSchedule):
     def from_onnx(cls, model, **options):
         """Schedule an ONNX chain and retain any attached onnxsim model metrics."""
         from conv_onnx import conv_chain, onnxsim_metrics
+        from onnx_workload import describe_workload
 
         shape, layers = conv_chain(model)
         schedule = cls(shape, layers, **options)
         schedule.source_model_onnxsim = onnxsim_metrics(model)
+        schedule.source_model_workload = describe_workload(model)
         return schedule
 
     def run(self, x):

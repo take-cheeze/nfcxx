@@ -67,11 +67,15 @@ class OnnxOperatorScheduleTest(unittest.TestCase):
         args = {"q": self.data(1, 2, 5, 3), "k": self.data(1, 2, 6, 3), "v": self.data(1, 2, 6, 4)}
         model = annotate_metadata(model_for("Attention", args, (1, 2, 5, 4)))
         full, = estimate_onnx_schedules(model, rates=Rates(1e9, 1e9, 1e9))
-        tiled, = estimate_onnx_schedules(model, [(2, 4)])
+        tiled, = estimate_onnx_schedules(model, [(2, 4)], memory_plan=True)
         self.assertEqual(full["totals"]["onnxsim_macs"], 2 * 5 * 6 * (3 + 4))
         self.assertEqual(full["source_model_onnxsim"]["macs"], full["totals"]["onnxsim_macs"])
         self.assertEqual(tiled["totals"]["onnxsim_macs"], full["totals"]["onnxsim_macs"])
         self.assertGreater(tiled["totals"]["input_bytes"], full["totals"]["input_bytes"])
+        workload = tiled["groups"][0]["workload"]
+        self.assertEqual(workload["tensors"]["prob"]["shape"], [1, 2, 2, 6])
+        self.assertEqual(workload["nodes"][workload["tensors"]["prob"]["last_use"]]["operator"], "MatMul")
+        self.assertIn("mem_size", workload["tensors"]["prob"])
         self.assertGreater(full["ideal_pipeline_seconds"], 0)
         self.assertEqual(estimate_onnx_schedules(model, tile_bytes=1), [])
         with self.assertRaisesRegex(ValueError, "full value width"):

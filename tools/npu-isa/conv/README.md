@@ -341,3 +341,30 @@ multiplications but do not account for the cost of Softmax. The operator tile pa
 against the ONNX reference through OpenVINO CPU. Device execution is pending.
 [ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)
 [ONNX Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
+
+### Inspecting workload and liveness metadata
+
+ONNX estimates include `source_model_workload` for the original graph. Each tile group
+estimated with onnxsim includes `workload` for the generated tile graph. These reports
+preserve the model totals and initializer count, per-node work and traffic, and each tensor's
+shape, dtype, byte count, producer and consumers when available. Node indices are zero-based.
+An output's last-use index is the number of nodes, representing the graph boundary.
+
+```python
+reports = estimate_onnx_schedules(model, candidates=[None], memory_plan=True)
+tile = reports[0]["groups"][0]["workload"]
+print(tile["activation_arena"])
+print(tile["split_boundaries"])
+```
+
+`memory_plan=True` invokes onnxsim's optional `annotate_memory_plan` on the tile graphs.
+The report exposes the activation arena size and each planned tensor's logical offset and
+size. Source reports read any annotations already attached to the source model. They do
+not regenerate its arena. The `split_boundaries` entries report bytes of produced tensors
+with consumers on both sides of a cut, excluding graph inputs and initializers. Values with
+unknown or symbolic sizes are counted separately. Symbolic expressions stay as strings.
+Scheduling still requires static dimensions.
+
+These are graph-level liveness and arena measurements. Device memory budgets, actual spill
+traffic, and vendor layout transformations remain backend-specific. XDNA exposes the same
+source workload on schedules constructed with `XdnaConvSchedule.from_onnx`.

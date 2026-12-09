@@ -1,5 +1,6 @@
 """Estimate NPU convolution tile schedules with tinygrad or onnxsim."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite, prod
 from operator import index
@@ -10,6 +11,7 @@ from conv_metis import dma_delay
 from conv_onnx import conv_chain, onnxsim_metrics, tile_model
 from conv_schedule import _ConvSchedule
 from onnx_operator_schedule import OPERATORS, OnnxOperatorPlan
+from onnx_workload import annotate_workload, describe_workload
 
 
 @dataclass(frozen=True)
@@ -70,27 +72,33 @@ def _tinygrad_counts(input_shape, layers, padding, element_bytes):
 
 
 
-def _onnxsim_counts(schedule, tile, element_bytes):
-    from onnxsim.model_info import annotate_metadata
-
-    model = annotate_metadata(tile_model(schedule.layers, schedule.input_shape[0], schedule.output_shape[0], tile))
-    metrics = onnxsim_metrics(model)
-    tensor_bytes = {value.name: int(entry.value)
-                    for value in (*model.graph.input, *model.graph.value_info, *model.graph.output)
-                    for entry in value.metadata_props if entry.key == "onnxsim.bytes"}
-    source, = model.graph.input
-    output, = model.graph.output
-    conv_inputs = [node.input[0] for node in model.graph.node if node.op_type == "Conv"]
-    # Tile graphs are FP32. Convert logical activation sizes to the modeled transport width.
+def _model_counts(workload):
+    metrics = workload["model"]
     return {
         "onnxsim_macs": metrics["macs"],
         "onnxsim_flops": metrics["flops"],
         "onnxsim_memory_access_bytes": metrics["mem_access"],
         "onnxsim_peak_bytes": metrics["memory_footprint"],
-        "input_bytes": tensor_bytes[source.name] // 4 * element_bytes,
-        "output_bytes": tensor_bytes[output.name] // 4 * element_bytes,
-        "intermediate_roundtrip_bytes": 2 * sum(tensor_bytes[name] // 4 for name in conv_inputs[1:]) * element_bytes,
     }
+
+
+def _onnxsim_counts(schedule, tile, element_bytes, memory_plan):
+    model = tile_model(schedule.layers, schedule.input_shape[0], schedule.output_shape[0], tile)
+    workload = annotate_workload(model, memory_plan=memory_plan)
+    tensors = workload["tensors"]
+    source, = model.graph.input
+    output, = model.graph.output
+    conv_inputs = [node.input[0] for node in model.graph.node if node.op_type == "Conv"]
+    # Tile graphs are FP32. Convert logical activation sizes to the modeled transport width.
+    counts = {
+        **_model_counts(workload),
+        "input_bytes": tensors[source.name]["bytes"] // 4 * element_bytes,
+        "output_bytes": tensors[output.name]["bytes"] // 4 * element_bytes,
+        "intermediate_roundtrip_bytes": (
+            2 * sum(tensors[name]["bytes"] // 4 for name in conv_inputs[1:]) * element_bytes
+        ),
+    }
+    return counts, workload
 
 
 def estimate_onnx_schedules(model, candidates=(None,), **options):
@@ -102,10 +110,13 @@ def estimate_onnx_schedules(model, candidates=(None,), **options):
         input_shape, layers = conv_chain(model)
         reports = estimate_schedules(input_shape, layers, candidates, **options)
     source = onnxsim_metrics(model)
-    if source:
-        for report in reports:
+    workload = describe_workload(model)
+    for report in reports:
+        report["source_model_workload"] = deepcopy(workload)
+        if source:
             report["source_model_onnxsim"] = source.copy()
     return reports
+
 
 def _pipeline_seconds(count, slots, read, compute, write):
     # A slot owns its input/output buffers until the write completes.
@@ -118,7 +129,6 @@ def _pipeline_seconds(count, slots, read, compute, write):
         write_end = max(write_end, compute_end) + write
         available[slot] = write_end
     return write_end
-
 
 
 def _tile_timing(counts, tiles, requests, rates, ops_key):
@@ -134,9 +144,8 @@ def _tile_timing(counts, tiles, requests, rates, ops_key):
 
 
 def _estimate_operator_schedules(model, candidates, *, tile_bytes=None, requests=2, element_bytes=1,
-                                 rates=None, cost_source="onnxsim"):
+                                 rates=None, cost_source="onnxsim", memory_plan=False):
     import onnx
-    from onnxsim.model_info import annotate_metadata
 
     if cost_source != "onnxsim":
         raise ValueError("matrix operators require the onnxsim cost source")
@@ -153,22 +162,19 @@ def _estimate_operator_schedules(model, candidates, *, tile_bytes=None, requests
         groups = []
         for key, tiles in tiles_by_graph.items():
             if key not in cache:
-                annotated = annotate_metadata(onnx.load_model_from_string(key))
-                metrics = onnxsim_metrics(annotated)
-                graph = annotated.graph
-                value_bytes = {value.name: int(entry.value) for value in (*graph.input, *graph.output)
-                               for entry in value.metadata_props if entry.key == "onnxsim.bytes"}
-                cache[key] = {
-                    "onnxsim_macs": metrics["macs"],
-                    "onnxsim_flops": metrics["flops"],
-                    "onnxsim_memory_access_bytes": metrics["mem_access"],
-                    "onnxsim_peak_bytes": metrics["memory_footprint"],
-                    "input_bytes": element_bytes * sum(value_bytes[x.name] for x in graph.input) // plan.dtype.itemsize,
-                    "output_bytes": element_bytes * value_bytes[graph.output[0].name] // plan.dtype.itemsize,
-                    "constant_bytes": sum(onnx.numpy_helper.to_array(x).nbytes for x in graph.initializer),
-                }
-            per_tile = cache[key]
-            group = {"tiles": len(tiles), "per_tile": per_tile.copy()}
+                model_tile = onnx.load_model_from_string(key)
+                workload = annotate_workload(model_tile, memory_plan=memory_plan)
+                tensors = workload["tensors"]
+                cache[key] = ({
+                    **_model_counts(workload),
+                    "input_bytes": element_bytes * sum(t["bytes"] for t in tensors.values() if t["input"])
+                    // plan.dtype.itemsize,
+                    "output_bytes": element_bytes * sum(t["bytes"] for t in tensors.values() if t["output"])
+                    // plan.dtype.itemsize,
+                    "constant_bytes": sum(t["bytes"] for t in tensors.values() if t["initializer"]),
+                }, workload)
+            per_tile, workload = cache[key]
+            group = {"tiles": len(tiles), "per_tile": per_tile.copy(), "workload": deepcopy(workload)}
             if rates is not None:
                 group.update(_tile_timing(per_tile, len(tiles), requests, rates, "onnxsim_flops"))
             groups.append(group)
@@ -188,16 +194,20 @@ def _estimate_operator_schedules(model, candidates, *, tile_bytes=None, requests
         reports.append(report)
     return reports if rates is None else sorted(reports, key=lambda report: report["pipeline_seconds"])
 
+
 def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=None, requests=2,
-                       element_bytes=1, rates=None, cost_source="tinygrad"):
+                       element_bytes=1, rates=None, cost_source="tinygrad", memory_plan=False):
     """Return per-candidate and per-signature estimates in ranked order.
 
     None is the full output tile before applying the shared planner's FP16 byte budget.
     element_bytes applies to modeled transport only. Without rates, results remain in input order.
     cost_source selects tinygrad lowering or onnxsim's annotated model metrics.
+    memory_plan generates activation arena metadata for the onnxsim tile graphs.
     """
     if cost_source not in ("tinygrad", "onnxsim"):
         raise ValueError("cost_source must be tinygrad or onnxsim")
+    if memory_plan and cost_source != "onnxsim":
+        raise ValueError("memory_plan requires the onnxsim cost source")
     element_bytes = index(element_bytes)
     if element_bytes < 1:
         raise ValueError("element_bytes must be positive")
@@ -216,11 +226,11 @@ def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=No
         for (spatial, pads), tiles in schedule.groups.items():
             if (spatial, pads) not in cache:
                 if cost_source == "onnxsim":
-                    cache[spatial, pads] = _onnxsim_counts(schedule, tiles[0], element_bytes)
+                    cache[spatial, pads] = _onnxsim_counts(schedule, tiles[0], element_bytes, memory_plan)
                 else:
                     cache[spatial, pads] = _tinygrad_counts(
-                        (schedule.input_shape[0], *spatial), layers, pads, element_bytes)
-            per_tile = cache[spatial, pads]
+                        (schedule.input_shape[0], *spatial), layers, pads, element_bytes), None
+            per_tile, workload = cache[spatial, pads]
             top, left, bottom, right = tiles[0].output
             group = {
                 "input_spatial": spatial,
@@ -230,6 +240,8 @@ def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=No
                 "metis_submissions": len(tiles) + dma_delay(len(tiles), schedule.requests > 1),
                 "per_tile": per_tile.copy(),
             }
+            if workload is not None:
+                group["workload"] = deepcopy(workload)
             if rates is not None:
                 group.update(_tile_timing(per_tile, len(tiles), schedule.requests, rates, ops_key))
             groups.append(group)
