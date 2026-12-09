@@ -201,7 +201,8 @@ placeholders, and each device module is registered with the runtime.
   varies between the copies (`c * n`, the next row) the previous copy's address plus `n` sign-extended (`row_steps`).
   flash_attn_ext_vec (head size 64, f16): its K rows `K + i_KQ*nb11` are one `IADD.64` each off a shared base, as
   nvcc's, the mask and V rows load offsets; the main loop goes from 492 to 450 SASS instructions (nvcc 444), 110 to 92
-  registers.
+  registers, and the kernel from 2.89 to 2.75 us per call in Qwen2.5-0.5B Q4_0 decode (nvcc 2.53 with PDL off; RTX 5050,
+  every ggml-cuda unit rebuilt, 2026-12-10). Decode is unchanged within noise (456-458 tok/s both; nvcc 480 with PDL off).
   - **Soundness.** A sum is exact only for arithmetic the IR marks as not overflowing (`nadd nsub nmul`,
     `docs/notes/pathb-stage2.md` 4e): signed `int`-or-wider `+ - *` of the source, whose overflow C++ leaves undefined and
     nvcc assumes away too; the front end marks them only for the CUDA device pass (`pathb-dump --nsw`, set by
@@ -220,7 +221,8 @@ placeholders, and each device module is registered with the runtime.
   - **Unrolled copies.** The emitter's unrolled copies give an IR register's PTX register a new value in each copy, so a
     fact and a shared part hold only while their registers keep the values they were made from: each PTX register has a
     generation (`reg_gen`), the next one at a let whose value may differ (not the same pure operation on the same
-    operands again, `Fn::value_key`: a load of a promoted slot no store or label came between) and at a set. A fact a
+    operands again, `Fn::value_key`: a load of a promoted slot no store or label came between, with the constant an
+    unrolled copy gives its counter) and at a set. A fact a
     promoted slot carries is forgotten at a label (a merge of paths), except at an if's else and join, which keep the
     slots neither branch stored (and the parts computed before the if).
   - **Not covered.** mul_mat_vec_q indexes with unsigned arithmetic (`kbx_offset + i*stride_row_x + kbx`, `stride_row_x`
