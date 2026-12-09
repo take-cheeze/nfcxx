@@ -7,29 +7,36 @@
 //     slot memory, which the entry gets as `slots` (the interpreter's layout: Builder::slot_off). That is what keeps the
 //     call's GC frames valid: mrbbc_gc_enter linked the frame's address (`$"gcf"`, `$"frame"`) into the precise GC's chain
 //     at the call's start, and the compiled continuation goes on with the same memory, to its mrbbc_gc_leave;
-//   - its registers start with the interpreter's values: each register is declared at the entry, loaded from the
-//     interpreter's register array `regs` (Builder::reg_map, 8 bytes each), and each `let` of it in the body becomes a
-//     `set`. A register the interpreter folded into a slot address (Builder::slot_reg) is that address;
-//   - it then jumps to the loop header `label` (the interpreter's number of it), and runs the rest of the call, returning
-//     its result.
-// The interpreter's frame stays on the C stack below the compiled one (the entry is called from exec_top), so its slot
-// memory lives as long as the compiled continuation. A raise is a longjmp, which crosses both, as it crosses any frames.
+//   - its registers start with the interpreter's values. The entry is made from the function's IR as written, not as the
+//     Builder rewrote it, so each register of the IR is one of:
+//       - one the interpreter keeps in its register array (Builder::reg_map): declared at the entry, loaded from `regs`
+//         at its dense number (8 bytes each), and each `let` of it in the body becomes a `set`;
+//       - one it folded into a slot address (Builder::slot_reg) or a constant expression (Builder::const_reg): declared at
+//         the entry as that address or expression, its `let` dropped;
+//       - one local to a stretch of straight code (osr_locals; the registers the Builder substitutes into their one use
+//         are among them, as it never moves an expression past a label): its `let` stays, and the entry needs no value;
+//   - it then jumps to the loop header `label` (the Builder's number of it), and runs the rest of the call, returning its
+//     result.
+// The interpreter calls the entry from a Goto node, the backward goto of a loop, with its frame; the Goto's label is a
+// label placed before the goto in the text, so the entry's headers (osr_headers) include it. The interpreter's frame stays
+// on the C stack below the compiled one, so its slot memory lives as long as the compiled continuation. A raise is a
+// longjmp, which crosses both, as it crosses any frames.
 
 static const char kOsrSuffix[] = "__nfcast_osr";
 
 // A loop back-edge in the interpreter: count it, let the tier's hook run (it may load the compiled object), and finish the
 // call in compiled code when the function has an entry. True when the compiled continuation finished the call (f.ret is its
 // result).
-static bool osr_back_edge(Fn* fn, Frame& f) {
+static bool osr_back_edge(Fn* fn, int label, Frame& f) {
   Module* m = g_module;
   ++m->stats.back_edges;
   if (!fn->osr && m->hook_every && ++m->hook_count >= m->hook_every) {
     m->hook_count = 0;
     m->hook(m, m->hook_data);
   }
-  if (!fn->osr || !fn->osr_header[static_cast<std::size_t>(f.target)]) return false;
+  if (!fn->osr) return false;
   ++m->stats.osr_entries;
-  const u64 a[3] = {reinterpret_cast<u64>(f.slots), reinterpret_cast<u64>(f.regs), static_cast<u64>(f.target)};
+  const u64 a[3] = {reinterpret_cast<u64>(f.slots), reinterpret_cast<u64>(f.regs), static_cast<u64>(label)};
   f.ret = call_native(fn->osr, a, 3);
   return true;
 }
@@ -78,8 +85,9 @@ static void osr_print(const Sx& x, std::string& o) {
   o += '"';
 }
 
-// The loop headers of the statements X: the labels a goto after them, in the text, goes back to. These are exec_top's
-// back-edges: the builder keeps the order of the text, also where it flattens an `if` with labels into the top level.
+// The loop headers of the statements X: the labels a goto after them, in the text, goes back to. Every Goto node is one of
+// these (Builder::jump makes one for a label already placed); a few may have none (a goto the Builder dropped with a
+// constant branch, or resolved through a label's alias), and the entry can start there all the same.
 static void osr_headers(const Sx& x, const Builder& b, std::unordered_map<std::string, bool>& seen,
                         std::map<int, std::string>& headers) {
   if (x.kind != Sx::List) return;
@@ -89,7 +97,7 @@ static void osr_headers(const Sx& x, const Builder& b, std::unordered_map<std::s
     return;
   }
   if (h == "goto" && x.kids.size() == 2) {
-    if (seen.count(x.kids[1].text)) headers[b.labels.at(x.kids[1].text)] = x.kids[1].text;
+    if (seen.count(x.kids[1].text)) headers[b.label_ids.at(x.kids[1].text)] = x.kids[1].text;
     return;
   }
   for (const Sx& k : x.kids) osr_headers(k, b, seen, headers);
@@ -187,19 +195,18 @@ struct OsrGen {
   }
 };
 
-static std::size_t osr_body_from(const Sx& x) {
-  std::size_t i = 2;
-  while (i < x.kids.size() && (x.kids[i].head() == "ret" || x.kids[i].head() == "params")) ++i;
-  return i;
-}
-
-// Mark the loop headers of the function X, just built by B into F: the labels its entry can start at.
-static void osr_mark(const Builder& b, const Sx& x, Fn* f) {
-  std::unordered_map<std::string, bool> seen;
-  std::map<int, std::string> headers;
-  for (std::size_t i = osr_body_from(x); i < x.kids.size(); ++i) osr_headers(x.kids[i], b, seen, headers);
-  f->osr_header.assign(f->label_pos.size(), false);
-  for (const auto& [l, name] : headers) f->osr_header[static_cast<std::size_t>(l)] = true;
+// the registers folded into constant expressions (Builder::const_reg) that X reads, each after those its expression reads
+static void osr_consts(const Sx& x, const Builder& b, std::unordered_map<std::string, bool>& done,
+                       std::vector<std::string>& order) {
+  if (is_reg(x)) {
+    auto it = b.const_reg.find(x.text);
+    if (it == b.const_reg.end() || done.count(x.text)) return;
+    done[x.text] = true;
+    osr_consts(it->second, b, done, order);
+    order.push_back(x.text);
+    return;
+  }
+  for (const Sx& k : x.kids) osr_consts(k, b, done, order);
 }
 
 // Append to OUT the on-stack replacement entry of the function X, just built by B, when it has a loop.
@@ -251,6 +258,16 @@ static void osr_function(const Builder& b, const Sx& x, std::string& out) {
     g.loaded[name] = false;
   }
   std::sort(folded.begin(), folded.end());
+  std::unordered_map<std::string, bool> done;
+  std::vector<std::string> consts;
+  std::vector<std::string> const_names;
+  for (const auto& [name, e] : b.const_reg) const_names.push_back(name);
+  std::sort(const_names.begin(), const_names.end());
+  for (const std::string& name : const_names) osr_consts(osr_atom(name), b, done, consts);
+  for (const std::string& name : consts) {
+    if (!types.count(name) || g.loaded.count(name)) return;
+    g.loaded[name] = false;
+  }
   Sx ps = g.fresh(), pr = g.fresh(), pl = g.fresh();
   std::string o = "(function ";
   Sx fname;
@@ -277,6 +294,8 @@ static void osr_function(const Builder& b, const Sx& x, std::string& out) {
   }
   for (const auto& [off, name] : folded)
     line(osr_list({osr_atom("let"), osr_atom(name), *types.at(name), osr_list({osr_atom("offset"), ps, num(off)})}));
+  for (const std::string& name : consts)
+    line(osr_list({osr_atom("let"), osr_atom(name), *types.at(name), g.expr(b.const_reg.at(name))}));
   for (const auto& [dense, name] : live) {
     const Sx& t = *types.at(name);
     line(osr_list({osr_atom("let"), osr_atom(name), t,

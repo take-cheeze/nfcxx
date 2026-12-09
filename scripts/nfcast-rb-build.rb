@@ -54,7 +54,9 @@ module NfcastRbBuild
     FileUtils.mkdir_p(File.dirname(out))
     sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp')]
     # the repository's tools (pathb-qbe-emit, QBE) are the compiled tier's defaults
-    cap.call(cxx, '-std=c++17', '-O2', *Shellwords.split(ENV.fetch('NFCAST_RB_CXXFLAGS', '')), "-I#{src}",
+    cap.call(cxx, '-std=c++17', '-O2', *Shellwords.split(ENV.fetch('NFCAST_RB_CXXFLAGS', '')),
+             '-foptimize-sibling-calls', # the interpreter's statements tail-call each other (nfcast_rb.cpp, Stmt)
+             "-I#{src}",
              %(-DNFCAST_RB_ROOT="#{ROOT}"), *sources, *objects, onig_lib, *uv, '-lm', '-ldl', '-rdynamic',
              '-o', "#{out}.tmp")
     File.rename("#{out}.tmp", out)

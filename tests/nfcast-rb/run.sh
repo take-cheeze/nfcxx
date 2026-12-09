@@ -193,8 +193,8 @@ if lower "$work/osr.rb" osr; then
   NFCAST_RB_CACHE=$work/cache_osr NFCAST_RB_TIER=sync "$X" "$work/osr.ir" > /dev/null 2>&1
   so=$(ls "$work/cache_osr"/*.so 2> /dev/null)
   case $want in *'[:top_ensure, 777]') ;; *) echo "FAIL osr: interpreted output [$want]"; fail=1 ;; esac
-  # back-edges: the top-level loop is 1-3000, method_loop's loops 3001-4334, raises_after's 4335-4783, the last loop after
-  for k in 1 2 1500 3000 3001 3002 3700 4334 4335 4600 4783 4784 5200 5560; do
+  # back-edges: the top-level loop is 1-3000, method_loop's loops 3001-4334, raises_after's 4335-4783, the last loop 4784-5559
+  for k in 1 2 1500 3000 3001 3002 3700 4334 4335 4600 4783 4784 5200 5500; do
     got=$(NFCAST_RB_SO=$so NFCAST_RB_OSR_AFTER=$k NFCAST_RB_STATS=1 "$X" "$work/osr.ir" 2> "$work/osr.err")
     if [ "$got" != "$want" ] || ! grep -q ' [1-9][0-9]* on-stack replacements' "$work/osr.err"; then
       echo "FAIL osr: switched at back-edge $k: [$got], stderr [$(cat "$work/osr.err")], interpreted [$want]"; fail=1
