@@ -26,10 +26,10 @@
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
 # as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
 # cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
-# and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=wio is the Wio Terminal's
-# Cortex-M4F (tests/mrbbc/wio): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode property tables, each
-# program linked to the Wio's 512 KiB flash and 192 KiB SRAM (wio.ld) and run on qemu-system-arm's mps2-an386 with
-# semihosting (wio/qemu.sh). QBE is not needed by the C backend.
+# and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=cortex-m4 is a Cortex-M4F
+# (tests/mrbbc/cortex-m4; the Wio Terminal's part): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode
+# property tables, each program linked to 512 KiB of flash and 192 KiB of SRAM (cortex-m4.ld) and run on qemu-system-arm's
+# mps2-an386 with semihosting (cortex-m4/qemu.sh). QBE is not needed by the C backend.
 # MRBBC_BACKEND=nfcast-rb runs each lowered program in nfcast-rb, the IR interpreter (lib/ast/rb, docs/notes/nfcast-rb.md),
 # instead of compiling it: the same IR, the same runtime and the same references (the host executable is built by
 # scripts/nfcast-rb-build.rb with NFCAST_RB_UNHOSTED=1, or taken from NFCAST_RB; QBE is not needed).
@@ -152,21 +152,21 @@ case $TARGET in
       fi
     done
     ;;
-  wio)
+  cortex-m4)
     BACKEND=c
     CC=arm-none-eabi-gcc
     POINTER=4
-    RUN=$root/tests/mrbbc/wio/qemu.sh
+    RUN=$root/tests/mrbbc/cortex-m4/qemu.sh
     ARM_ARCH="-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -Os -ffunction-sections -fdata-sections"
     C_CFLAGS=${MRBBC_C_CFLAGS:--Os}
     for tool in arm-none-eabi-gcc qemu-system-arm; do
       if ! command -v "$tool" > /dev/null; then
-        echo "mrbbc-lower: skipped (MRBBC_TARGET=wio needs $tool)"
+        echo "mrbbc-lower: skipped (MRBBC_TARGET=cortex-m4 needs $tool)"
         exit 77
       fi
     done
     ;;
-  *) echo "mrbbc-lower: MRBBC_TARGET is host, armhf or wio, not $TARGET" >&2; exit 2 ;;
+  *) echo "mrbbc-lower: MRBBC_TARGET is host, armhf or cortex-m4, not $TARGET" >&2; exit 2 ;;
 esac
 case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe, c or nfcast-rb, not $BACKEND" >&2; exit 2 ;; esac
 [ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
@@ -189,13 +189,13 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rit
 # Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
-elif [ "$TARGET" = wio ]; then
-  # the Onigmo of tests/mrbbc/wio/build.sh
+elif [ "$TARGET" = cortex-m4 ]; then
+  # without the Unicode property tables, which do not fit the 512 KiB flash
   onig_out=$(MRBBC_ONIGMO_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" LDFLAGS="--specs=nosys.specs" \
     MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-m4f") || exit 1
   # shellcheck disable=SC2086
-  $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/wio/startup.c" || exit 1
-  LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/wio/wio.ld -Wl,--gc-sections $work/startup.o"
+  $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/cortex-m4/startup.c" || exit 1
+  LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/cortex-m4/cortex-m4.ld -Wl,--gc-sections $work/startup.o"
 else
   onig_out=$("$rt/onigmo.sh") || exit 1
 fi

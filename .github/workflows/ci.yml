@@ -1061,7 +1061,8 @@ jobs:
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
-          # armhf Linux in Thumb-2 under qemu-arm, and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm.
+          # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
+          # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).
           - name: "32-bit Arm (qemu): fibers and lowering through C"
             run: |
               sudo apt-get update -qq
@@ -1069,10 +1070,8 @@ jobs:
                 qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-              bundle exec tests/mrbbc/wio/arduino_test.sh
-              MRBBC_VALUE=8 bundle exec tests/mrbbc/wio/arduino_test.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
