@@ -48,6 +48,8 @@ int main(int argc, char **argv) {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
+    } else if (arg == "--no-flt-inline") {
+      options.no_flt_inline = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -98,7 +100,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n", argv[0], argv[0]);
     return 2;
   }

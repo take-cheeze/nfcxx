@@ -1,0 +1,1 @@
+- `mrbbc_lower --no-flt-inline` sends a Float operand of `+ - * /` and the comparisons to the runtime instead of inlining a fast path at each operator site (about 316 KB off the Wio world).
