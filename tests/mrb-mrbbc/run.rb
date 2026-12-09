@@ -27,10 +27,10 @@ expect("--all leaves mrb.rb's scripts out", (NfcxxMrbbc::HELPERS.keys & NfcxxMrb
 
 # 2. the backend choice
 qbe_emit = File.join(root, "scripts/pathb-qbe-emit.rb")
-expect("mruby mode interprets", NfcxxMrbbc.mrb_exe(qbe_emit, { "NFCXX_MRB_BACKEND" => "mruby" }).nil?)
+expect("ruby mode runs CRuby", NfcxxMrbbc.mrb_exe(qbe_emit, { "NFCXX_MRB_BACKEND" => "ruby" }).nil?)
 expect("auto: an unlisted script is interpreted", NfcxxMrbbc.mrb_exe(File.join(root, "scripts/qbe-prep.rb"), {}).nil?)
 expect("auto: a listed name outside scripts/ is interpreted", NfcxxMrbbc.mrb_exe("/nonexistent/pathb-qbe-emit.rb", {}).nil?)
-[[{ "NFCXX_MRB_BACKEND" => "fast" }, qbe_emit, /must be auto, mruby or mrbbc/],
+[[{ "NFCXX_MRB_BACKEND" => "fast" }, qbe_emit, /must be auto, ruby or mrbbc/],
  [{ "NFCXX_MRB_BACKEND" => "mrbbc" }, File.join(root, "scripts/qbe-prep.rb"), /has no native build/]].each do |env, script, message|
   NfcxxMrbbc.mrb_exe(script, env)
   expect("#{env.values.first} #{File.basename(script)}: refused", false, "no refusal")
@@ -38,8 +38,14 @@ rescue NfcxxMrbbc::Unavailable => e
   expect("#{env.values.first} #{File.basename(script)}: refused", e.message.match?(message), e.message)
 end
 out, err, st = Open3.capture3({ "NFCXX_MRB_BACKEND" => "fast", "MRB" => nil }, RbConfig.ruby, File.join(root, "scripts/mrb.rb"), qbe_emit)
-expect("mrb.rb: a bad NFCXX_MRB_BACKEND exits 1", st.exitstatus == 1 && out.empty? && err.include?("must be auto, mruby or mrbbc"),
+expect("mrb.rb: a bad NFCXX_MRB_BACKEND exits 1", st.exitstatus == 1 && out.empty? && err.include?("must be auto, ruby or mrbbc"),
        "#{st.exitstatus} #{err.inspect}")
+# a script with no native build runs under CRuby
+ssa = File.join(root, "scripts/pathb-ssa.rb")
+want = Open3.capture3(RbConfig.ruby, ssa)
+got = Open3.capture3({ "MRB" => nil, "NFCXX_MRB_BACKEND" => nil }, RbConfig.ruby, File.join(root, "scripts/mrb.rb"), ssa)
+expect("mrb.rb: pathb-ssa.rb runs under CRuby", got[0] == want[0] && got[1] == want[1] && got[2].exitstatus == want[2].exitstatus,
+       "#{got.inspect} vs #{want.inspect}")
 
 # 3. each built script through scripts/mrb.rb against CRuby
 ir = Dir[File.join(root, "tests/pathb-ir/*.ir")].sort

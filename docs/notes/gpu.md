@@ -170,15 +170,65 @@ placeholders, and each device module is registered with the runtime.
   (`Fn::merge_check_traps`). A failing check still stops the kernel before anything is written, but a load it guards
   may run first: a null pointer can report an illegal address (the load's fault) instead of the trap. With the traps
   out of the way ptxas issues the run's loads together; llama.cpp's fused-gate mmvq went from 9.43 to 7.59 us.
+  A vector load (`ld.global.v4.b32 {...}`, a 16-byte row of K or V in flash attention) stays in the run as a scalar
+  load does: flash_attn_ext_vec's eight V rows were each behind their own trap (4.76 to 3.17 us per call).
+- **Proved checks** (`NFCXX_CUDA_CHECK_PROVE=0`, `pathb-ptx-emit --check-prove=off` to turn off; on by default): a check
+  that cannot fail is dropped (`tools/pathb-ptx-emit/check_prove.cpp`). Each 32- and 64-bit register of the function
+  gets an interval holding every value any of its definitions can write (the hull over all definitions, iterated to a
+  fixpoint; a register that keeps growing, or one written by a form the pass does not model, is unknown), and a check
+  `setp.ge.u32 P, I, N; @P trap;` whose `I` stays below `N` loses its trap. The thread indices start bounded by the
+  entry's `.maxntid` (`__launch_bounds__`: a larger block does not launch) or the hardware limits. `__builtin_assume(x)`
+  in device code is `__nfcxx_assume((bool)(x))` (the rewrite's prelude): with checks on it is a check of its own, so the
+  assumption is tested once, not trusted, and the checks its trap dominates may use `x`: a bound on an expression of
+  thread indices (`32*threadIdx.y + threadIdx.x < 128`) bounds each index in it (`threadIdx.y <= 3`). The indices are
+  constant in a thread, so that bound holds for the thread's whole run once it passed the assume, which every thread
+  reaching a dominated check has. Nothing moves: a check is kept or removed, so an access the analysis cannot bound still
+  traps where it did. An assume no dropped check needed is only a hint, and its test goes too (flash_attn_combine_results'
+  `tid < D`). The assume's trap is a warp vote (`vote.sync.any`, sm_70+): one thread's own trap before a loop made
+  ptxas guard every later shuffle with a divergence test (`BRA.DIV` and a `WARPSYNC` copy), the vote's branch is uniform.
+  flash_attn_ext_vec (`__builtin_assume(tid < nthreads)`): its KQ tile indexes are proved below 1024, the main loop has no
+  trap left, 3.17 to 2.89 us per call (nvcc 2.53; 2.78 with every check off).
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
-- **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
-  value plus a constant (`x16[2*i + 1]`, or `iqs + i` in an unrolled copy, also through an inlined callee's parameter
-  slot) is the value's element moved by the constant times the element size, so the load takes it as an immediate
-  offset as in nvcc's code. This assumes the `int` sum does not wrap: signed overflow is undefined behavior in CUDA C++,
-  and nvcc assumes the same. `--index-fold=off` keeps the wrapping sum. A fact a promoted slot carries is forgotten at
-  each label (a merge of paths). mul_mat_vec_q's q4_0 inner loop: 90 to 78 SASS instructions (nvcc: 62; 70 with
-  `--checks=off`).
+- **Element addresses as sums** (`pathb-ptx-emit --index-fold=on`, the default; `NFCXX_CUDA_NSW=0` takes away the
+  marks it needs): an element address whose index the emitter knows as an exact sum is computed in 64 bits from the
+  sum's parts, the constant last, where it is the load's immediate offset, as nvcc's code does. The emitter keeps, for a
+  register, its value as `W + M1*S1 + ... + K` (`Lin` in `tools/pathb-ptx-emit/lower_arith.hpp`, built by
+  `Fn::value_facts`): `x + c` (`x16[2*i + 1]`, `iqs + i` in an unrolled copy), `c * x`, the sum of two registers
+  (`kbx_offset + kbx`), and `(r + c) * n` as the 64-bit `r * n` (`mul.wide`) plus `c * n`. lower_mem's `index` adds the
+  parts as `mul.wide.s32` and `add.s64` (one `IMAD.WIDE` each: ptxas splits a `mad.wide.s32` by a power of two into
+  three instructions), shares the parts the unrolled copies have in common (`wide_memo`), and makes a part that
+  varies between the copies (`c * n`, the next row) the previous copy's address plus `n` sign-extended (`row_steps`).
+  flash_attn_ext_vec (head size 64, f16): its K rows `K + i_KQ*nb11` are one `IADD.64` each off a shared base, as
+  nvcc's, the mask and V rows load offsets; the main loop goes from 492 to 450 SASS instructions (nvcc 444), 110 to 92
+  registers, and the kernel from 2.89 to 2.75 us per call in Qwen2.5-0.5B Q4_0 decode (nvcc 2.53 with PDL off; RTX 5050,
+  every ggml-cuda unit rebuilt, 2026-12-10). Decode is unchanged within noise (456-458 tok/s both; nvcc 480 with PDL off).
+  - **Soundness.** A sum is exact only for arithmetic the IR marks as not overflowing (`nadd nsub nmul`,
+    `docs/notes/pathb-stage2.md` 4e): signed `int`-or-wider `+ - *` of the source, whose overflow C++ leaves undefined and
+    nvcc assumes away too; the front end marks them only for the CUDA device pass (`pathb-dump --nsw`, set by
+    `scripts/nfcxx-cuda-device.rb` unless `NFCXX_CUDA_NSW=0`, which is in the device cache key when set; nvcc has no
+    `-fwrapv` for device code, and host code always wraps). Not marked: unsigned arithmetic, `short` and `char`
+    arithmetic converted back, an operand converted from an unsigned type as wide (`(int)u + 1`), pointer arithmetic,
+    shifts (C++20 defines their overflow). The other sums the emitter takes are unsigned or wrapping ones that a range
+    shows cannot wrap: `threadIdx.y * 32 + (threadIdx.x & ~7) + c` is below 2^31 (a block has at most 1024 threads, a grid
+    2^31 - 1 blocks in x and 65535 in y and z; `ub_regs`), and so is its conversion to `int`. Every 64-bit part is
+    computed modulo 2^64; the exact value fits 32 bits, so the sum is that value sign-extended (the address the source
+    names).
+  - **Checks.** Only addresses change. The `int` register keeps its 32-bit value for every other use, so a bounds check
+    tests the index the source computes; an index that does overflow is the program's undefined behavior, and its check
+    sees the wrapped value (a trap, or a load of an address as wild as the wrapped one would be: no new failure mode).
+    `tests/cuda/nsw` runs an out-of-range `a[(t + 2) * n]` that still traps.
+  - **Unrolled copies.** The emitter's unrolled copies give an IR register's PTX register a new value in each copy, so a
+    fact and a shared part hold only while their registers keep the values they were made from: each PTX register has a
+    generation (`reg_gen`), the next one at a let whose value may differ (not the same pure operation on the same
+    operands again, `Fn::value_key`: a load of a promoted slot no store or label came between, with the constant an
+    unrolled copy gives its counter) and at a set. A fact a
+    promoted slot carries is forgotten at a label (a merge of paths), except at an if's else and join, which keep the
+    slots neither branch stored (and the parts computed before the if).
+  - **Not covered.** mul_mat_vec_q indexes with unsigned arithmetic (`kbx_offset + i*stride_row_x + kbx`, `stride_row_x`
+    a `uint32_t`), which wraps by definition and has no range: its loop is unchanged (nvcc's pointer induction
+    variables, `y += 0x1200`, are still open). `--runtime-unroll` counts a loop's trips from its bound only when the
+    signed counter's step is `nadd`.
 - **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
   of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
 - **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread
@@ -670,30 +720,49 @@ that each one ran the body. The vector add is verified; the small kernel is not.
 
 The interpreter also estimates how many cycles a kernel takes, in the style of the Theoric note on virtual hardware
 (a deterministic model that ranks kernels; it is not a clock-by-clock simulator). Each instruction costs the latency of
-its class: `alu`, `branch`, `local`, `global`, `atomic`, `barrier`, `l1` (defaults 2, 4, 40, 320, 31, 24, 30, the first six measured on an RTX 5050, sm_120, and branch and l1 not measured;
+its class: `alu`, `branch`, `local`, `global`, `atomic`, `barrier`, `l1`, `l2` (defaults 2, 4, 40, 320, 31, 24, 30, 120; the
+first six measured on an RTX 5050, sm_120, and branch, l1 and l2 not measured;
 `--lat CLASS=CYCLES` changes one). A predicated-off instruction costs an ALU issue.
 
 A warp is 32 consecutive threads of a block, and it issues each instruction once for all its lanes. With `--timing`,
-each lane counts its steps through each instruction, the steps where its predicate was true, and the true steps that
-missed the L1. The warp issues the instruction as often as its busiest lane steps through it: the issues where some lane
+each lane counts its steps through each instruction, the steps where its predicate was true, the true global loads that
+missed the L1, and those that also missed the L2. The warp issues the instruction as often as its busiest lane steps through it: the issues where some lane
 ran it cost the class latency (the busiest lane's true-predicate count), and the rest cost an ALU issue. So both sides of
-a divergent branch are paid, each once per issue. A global load waits for its slowest lane: the busiest lane's misses
-cost the `global` latency and the other issues cost `l1`. A `bar.sync` generation completes at the latest arrival among
+a divergent branch are paid, each once per issue. A global load waits for its slowest lane: the busiest lane's L2 misses
+cost the `global` latency, the busiest lane's other L1 misses cost `l2`, and the other issues cost `l1`. A `bar.sync` generation completes at the latest arrival among
 the warps with live threads, and each of those warps leaves at that time. A block takes the largest of three bounds: the
 largest warp time; its issue slots, the sum over its warps of the busiest lane's step count, at `--issue N` warp
 instructions per cycle (default 4); and its global bytes at `--bw BYTES` per cycle (default 16), each warp issue
-counting the 32-byte sectors its active lanes touch (a sector once per issue), except that an L1 hit moves no bytes. The blocks of an SM run in waves of `--resident N` blocks
-(default 1, one block at a time): a wave takes the largest of its blocks' times, or the summed issue slots or bytes of
-its blocks if that is more, since co-resident blocks share the SM. The kernel takes the slowest SM (`--sms N`, default 1). The counts take three 4-byte counters per thread and instruction, so
-`nthreads x ninst x 12` bytes (about 400 MB for 4096 threads and 8192 instructions, a few MB for a typical kernel); they
+counting the 32-byte sectors its active lanes touch (a sector once per issue), except that an L1 or L2 hit moves no bytes. The blocks of an SM run in waves of `--resident N` blocks
+(default 1, one block at a time; `--warps-per-sm N` derives the number from the SM's warp slots instead, N / warps per block): a wave takes the largest of its blocks' times, or the summed issue slots or bytes of
+its blocks if that is more, since co-resident blocks share the SM. The kernel takes the slowest SM (`--sms N`, default 1).
+The per-SM bytes bound stays, since `--bw` is one SM's load/store path. Two options extend the model, both off by default:
+`--gpu-bw BYTES` (default 0) shares one memory system across the GPU: the kernel also takes at least the total bytes of all
+its blocks at that rate, so the kernel takes `max(slowest SM, ceil(total bytes / BYTES))`. The bounds combine by `max`, not
+`sum`, because both are lower bounds on the same bytes. `--blocks-per-sm N` (default 0, no cap) caps the residency: a wave
+has `R = min(W, N)` blocks, where `W` is `--resident N` or, with `--warps-per-sm N`, the warp slots N / (warps per block), at
+least 1. So `--warps-per-sm` replaces `--resident` when both are given, and the cap can only lower `R`; `--resident 8
+--blocks-per-sm 2` is two-block waves. The counts take four 4-byte counters per thread and instruction, so
+`nthreads x ninst x 16` bytes (about 540 MB for 4096 threads and 8192 instructions, a few MB for a typical kernel); they
 are kept only with `--timing`.
 
 Caches: `--l1 BYTES` (a multiple of 128; default 0, no cache) gives each SM a direct-mapped L1 of 128-byte lines,
-empty at the start of each schedule. A global load whose line is present costs `l1`; a miss costs `global` and fills
-the line. Stores and atomics write through without allocating, so they cost what they did and neither hit nor fill.
+empty at the start of each schedule. A global load whose line is present costs `l1`; a miss fills the line and goes to
+the L2. Stores and atomics write through without allocating, so they cost what they did and neither hit nor fill.
 An SM's cache is shared by the blocks that run on it (block index mod `--sms`), in the order the schedule executes
 their loads. Two limits: a fill is immediate, so a load of a line still in flight counts as a hit, and when the hits
 depend on the order of the loads, `--explore` and `--random` report a range. The header of `ptxi.c` has the details.
+
+`--l2 BYTES` (a multiple of 128; default 0, no cache) adds one direct-mapped cache of 128-byte lines for the whole
+device, shared by every SM and empty at the start of each schedule. It is consulted only by a global load that missed
+its SM's L1: a hit costs `l2` (default 120) and moves no DRAM bytes; a miss costs `global`, moves its sectors and fills
+the L2 line (the L1 line was filled on the L1 miss). An L1 hit does not touch the L2, and an L2 line evicted by another line
+is not restored into an L1 that still holds it, so inclusion is not enforced. Stores and atomics write through without
+allocating: they cost `global` and move bytes as before, and neither look up nor fill the L2. Hit or miss is decided
+as the load executes, as for the L1, so a line loaded by one SM is an L2 hit on every other SM. Per lane, the decision
+is simplest and matches the L1, with one consequence: when one lane of a warp fills a cold line, the lanes of that warp
+that read the same line hit it and add no sectors, so a coalesced cold load counts one sector, not four. The L1 has the
+same undercount. The critical-path bound is unaffected, but the bytes of coalesced cold loads are low when a cache is on.
 
 `--timing` prints the estimate to stderr at exit. With `--explore` or `--random` it gives one estimate when every
 schedule agrees, and the range otherwise: the megakernel's atomic version agrees, the version without its atomic does
@@ -705,8 +774,37 @@ issue-width and bandwidth bounds (exact values: 4096 cycles at 1 byte per cycle 
 `--issue` doubles an ALU-bound block), the L1 (`l1line.ptx`: 32 threads reading one 128-byte line; one block gives 656
 cycles, two blocks on one SM 1022 (one miss, then a block of hits) against 1312 without the cache; the per-SM keying is
 exact over every schedule of three blocks on two SMs, 1022; and `evict.ptx`: a one-line cache evicts, 966 against 676
-for two lines), and the ranges above.
+for two lines), and the ranges above. The GPU-wide options (`timing/store_all.ptx`, 8 blocks of 1024 threads, 32768
+bytes in all, 4096 per block): with `--sms 8 --bw 1` the answer is 4096; `--gpu-bw 1` gives 32768, `--gpu-bw 2` 16384,
+`--gpu-bw 3` 10923 (rounded up), and a large `--gpu-bw` leaves 4096. The residency cap uses `exchange.ptx` (1008 cycles a
+block, critical-path bound): 8 blocks on one SM are 8064 cycles with `--blocks-per-sm 1`, and `--resident 8
+--blocks-per-sm 2` gives four waves, 4032.
 
-Still not modelled: caches beyond the optional L1, and blocks that start at different times within a wave. Not measured against hardware yet: this machine has no GPU (`nvidia-smi` is missing), so the latencies are the
+Hopper presets (`--preset hopper-medium` and `--preset hopper-large`, from the Theoric note's Y2-Hopper-Medium and
+Y2-Hopper-Large). They set the SM count (8 or 132), 64 warp slots per SM, a 256 KB L1 per SM, a 50 MB device-wide L2 at 283
+cycles, the global latency at 662 cycles, and the HBM bandwidth: 2048 bytes per cycle for the medium configuration (64
+sectors of 32 bytes), and for the large one 2222 bytes per cycle, from the note's "about 4 TB/s" at an assumed 1.8 GHz
+clock (the note gives no clock). Options after a preset still apply. The note's small configuration has four lanes per
+warp, which this model does not have, so it is not a preset. Checks: one block per SM gives 2034 cycles (exchange.ptx with
+one warp per block), and 132 blocks on one SM with 64 warp slots take three waves, 6102. These are model values; the note's
+runs were not reproduced here, since this machine has no GPU.
+
+Energy (`--epj CLASS=PJ`, `--epj issue=PJ`, `--epj dram=PJ`, `--timing` only). A thread pays the energy of each step it takes
+with its predicate true, by the class the step ends in; a warp issue pays `issue`; each DRAM byte (the sectors of
+`--timing`'s byte count) pays `dram`. The values are the user's: none is calibrated, every one defaults to 0, and the
+output says so. The checks use exchange.ptx: two lanes on one path pay twice one lane's ALU energy, its DRAM bytes are 96,
+and its path has 15 warp issues. Thermal modeling is not included: a heat model needs calibrated power and a thermal
+network, neither of which this model has.
+
+Multi-device (`--devices N`, `--xfer BYTES --link-bw B --link-lat C`). N devices are N sets of `--sms` SMs, and the blocks go
+round all of them. Each device has its own memory system, so `--gpu-bw` bounds each device by its own bytes. A transfer
+between devices is paid after the kernel, at `--link-bw` bytes per cycle plus `--link-lat` cycles. The transfer is serial,
+with no overlap with the kernel, and the link's topology and contention are not modelled. The checks use `store_all.ptx`:
+two devices of one SM equal two SMs (16384); eight devices give 4096 under `--gpu-bw 1`, and one device gives 32768; a 1000-byte
+transfer at 10 bytes per cycle with 50 cycles of latency adds 150 (4246 in all).
+
+Still not modelled: thermal behaviour, link topology and contention, caches beyond the L2, miss merging, DRAM row buffers and banks, blocks that start at different times within a wave, and the queueing of memory traffic: `--gpu-bw` is a lower bound on the kernel's time (the total bytes at the GPU's rate), not a schedule of the bytes, so an imbalanced GPU can take longer than the bound. The L2 counts bytes per lane for loads that reach DRAM, so a coalesced cold load that one lane fills counts one sector, not four: the bandwidth bound is low for such loads when a cache is on.
+
+Not measured against hardware yet: this machine has no GPU (`nvidia-smi` is missing), so the latencies are the defaults above, not calibrated values. Ranking real kernels is the check that matters, and it needs the RTX 2060 run of the same kernels.
 defaults above, not calibrated values. Ranking real kernels is the check that matters, and it needs the RTX 2060 run
 of the same kernels.

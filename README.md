@@ -8,13 +8,13 @@ git submodule update --init --depth 1   # fetch 3rd/edg
 scripts/setup-edg.sh      # build EDG (3rd/edg submodule) into build/edg (~3 min)
 scripts/setup-qbe.sh      # build QBE (3rd/qbe) into build/ (the code generator of Path B)
                           # ... then scripts/setup-mrbbc-scripts.sh: the driver's compiled helpers, when bundler's gems and libuv-dev are there (docs/notes/mrbbc-pathb.md)
-scripts/setup-mruby.sh    # the mruby interpreter that runs the helper scripts (needs ruby + rake once); built on first use otherwise
+                          # the helper scripts run under CRuby (scripts/mrb.rb), or as their native mrbbc builds when fresh
 scripts/setup-cppfront.sh # cppfront v0.8.2 (Cpp2 to C++1) into build/, for .cpp2 inputs (experimental; docs/notes/cpp2.md)
 ./nfcxx hello.cpp2 -o hello  # Cpp2: cppfront translates it, then the C++ pipeline above (experimental)
 tests/cpp2/run.sh         # Cpp2 inputs: build, -c and link, mixed with .cpp, includes, a syntax error (experimental)
-scripts/setup-microhs.sh  # MicroHs v0.17.8.0 (Haskell to C) into build/, for .hs inputs (experimental; docs/notes/haskell.md)
+scripts/setup-microhs.sh  # MicroHs v0.17.8.0 (Haskell to C) and containers/mtl into build/, for .hs inputs (experimental; docs/notes/haskell.md)
 ./nfcc Main.hs -o prog    # Haskell: MicroHs translates the program to C, then nfcc compiles it with MicroHs's runtime (experimental)
-tests/hs/run.sh           # Haskell inputs: modules, the FFI, -c then link, exceptions, .lhs, a type error (both backends)
+tests/hs/run.sh           # Haskell inputs: modules, the FFI, packages, nfcxx with C++, -c then link, .lhs (both backends)
 ./nfcxx hello.cpp -o hello   # default on x86-64 Linux: C++ -> EDG IL -> Path B IR -> QBE -> asm (docs/notes/pathb-default.md)
 ./nfcxx --backend=gcc ...    # C++ -> C -> gcc -O2 -fwrapv -fno-strict-aliasing (the default where Path B is not built)
 ./nfcxx --emit-c hello.cpp   # print the generated C
@@ -70,8 +70,8 @@ ninja -C tools/gc7000         # build/gc7000: Vivante GC7000 shaders for yakogl:
 tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_TREE=dir adds yakogl's tables and the compiler check
 ./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
-./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
-tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14)
+./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
+tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

@@ -85,14 +85,62 @@ struct Bc2cppFiberFrame {
   // Whether the step has rescue/ensure handlers that run when something unwinds
   // through it; an UNWIND then travels as an exception.
   bool (*has_handlers)(Bc2cppFiberFrame* frame);
+  // Zero for frames allocated outside the pool.
+  unsigned char pool_class;
 };
+
+// Keep at most 64 blocks per 16-byte size class, up to 128 bytes. The
+// pool belongs to one mruby state, and its allocator frees the blocks at
+// mrb_close. Other open states allocate and free their frames directly.
+constexpr size_t BC2CPP_FRAME_CLASS_BYTES = 16;
+constexpr size_t BC2CPP_FRAME_CLASSES = 8;
+constexpr unsigned BC2CPP_FRAME_FREE_MAX = 64;
+struct Bc2cppFrameFreeList {
+  Bc2cppFiberFrame* head;
+  unsigned count;
+};
+inline Bc2cppFrameFreeList bc2cpp_frame_free_lists[BC2CPP_FRAME_CLASSES] = {};
+inline mrb_state* bc2cpp_frame_pool_owner = nullptr;
+
+static void bc2cpp_frame_pool_close(mrb_state* M) {
+  bc2cpp_frame_pool_owner = nullptr;
+  for (auto& list : bc2cpp_frame_free_lists) {
+    while (list.head) {
+      Bc2cppFiberFrame* frame = list.head;
+      list.head = frame->parent;
+      mrb_free(M, frame);
+    }
+    list.count = 0;
+  }
+}
 
 // A frame of type T (whose first member `f` is the Bc2cppFiberFrame), zeroed.
 template <class T>
 static T* bc2cpp_frame_alloc(mrb_state* M,
                              Bc2cppStepFn step,
                              Bc2cppMarkFn mark) {
-  T* frame = (T*)mrb_calloc(M, 1, sizeof(T));
+  constexpr size_t cls = (sizeof(T) + BC2CPP_FRAME_CLASS_BYTES - 1) / BC2CPP_FRAME_CLASS_BYTES;
+  T* frame = nullptr;
+  if constexpr (cls <= BC2CPP_FRAME_CLASSES) {
+    if (!bc2cpp_frame_pool_owner) {
+      mrb_state_atexit(M, bc2cpp_frame_pool_close);
+      bc2cpp_frame_pool_owner = M;
+    }
+    if (bc2cpp_frame_pool_owner == M) {
+      auto& list = bc2cpp_frame_free_lists[cls - 1];
+      if (list.head) {
+        frame = (T*)list.head;
+        list.head = list.head->parent;
+        --list.count;
+        memset((void*)frame, 0, sizeof(T));
+      } else {
+        frame = (T*)mrb_calloc(M, 1, cls * BC2CPP_FRAME_CLASS_BYTES);
+      }
+      frame->f.pool_class = cls;
+    }
+  }
+  if (!frame)
+    frame = (T*)mrb_calloc(M, 1, sizeof(T));
   frame->f.step = step;
   frame->f.mark = mark;
   return frame;
@@ -221,6 +269,15 @@ struct Bc2cppTailYieldScope {
 static void bc2cpp_frame_free(mrb_state* M, Bc2cppFiberFrame* frame) {
   if (frame->release)
     frame->release(M, frame);
+  if (bc2cpp_frame_pool_owner == M && frame->pool_class) {
+    auto& list = bc2cpp_frame_free_lists[frame->pool_class - 1];
+    if (list.count < BC2CPP_FRAME_FREE_MAX) {
+      frame->parent = list.head;
+      list.head = frame;
+      ++list.count;
+      return;
+    }
+  }
   mrb_free(M, frame);
 }
 

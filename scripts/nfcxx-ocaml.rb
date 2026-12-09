@@ -1,7 +1,8 @@
 # The .ml input of the driver (docs/notes/ocaml-pathb.md): `nfcxx prog.ml [-o prog]` builds an OCaml program through the
-# OCaml bytecode front end (tools/ocamlbc) and Path B, by scripts/ocaml-build.sh: ocamlc (4.14) compiles the sources to a
-# bytecode executable, and every instruction of it, the standard library included, is lowered to the IR. The route is
-# taken before every other one when an input ends in .ml; it has its own options, and refuses the driver's others:
+# OCaml bytecode front end (tools/ocamlbc) and Path B, by scripts/ocaml-build.sh: ocamlc (4.14, or OxCaml's named
+# by OCAMLC) compiles the sources to a bytecode executable, and every instruction of it, the standard library
+# included, is lowered to the IR. The route is taken before every other one when an input ends in .ml; it has its own
+# options, and refuses the driver's others:
 #   -o FILE                    the executable (default a.out)
 #   --emit-ir                  print the Path B IR on stdout (or into -o FILE) and stop
 #   --keep-intermediates       keep the bytecode, IR, QBE IL and assembly in a directory named on stderr

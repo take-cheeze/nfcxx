@@ -1,6 +1,6 @@
 # bc2cpp's check commands, run from the world's root (rpg-maker-clone, whose scripts/bc2cpp is this directory) by
-# scripts/ci/timed_checks.rb --shard N/3 in nfcxx's .github/workflows/ci.yml (the checks job). The world's
-# scripts/ci/check_registry.rb reads this file as the bc2cpp-checks runner of scripts/ci/bc2cpp_check_policy.yml.
+# scripts/ci/timed_checks.rb --shard N/3 in nfcxx's .github/workflows/ci.yml (the checks job). check_registry.rb reads
+# this file as the checks runner of check_policy.yml: a new check goes here (or into the policy's deferred list).
 # ci:parallel begin 4
 ruby scripts/bc2cpp/probe_root_cache_probe.rb
 ruby scripts/bc2cpp/type_check.rb --no-sends
@@ -219,6 +219,7 @@ ruby scripts/bc2cpp/core_rows_compiled_check.rb
 ruby scripts/bc2cpp/core_operator_rows_check.rb
 ruby scripts/bc2cpp/c_call_rows_check.rb
 ruby scripts/bc2cpp/class_reach_check.rb
+ruby scripts/bc2cpp/world_dump_check.rb
 ruby scripts/bc2cpp/undef_left_out_check.rb
 ruby scripts/bc2cpp/sealed_int16_local_check.rb
 ruby scripts/bc2cpp/freeze_fold_check.rb
@@ -297,4 +298,41 @@ ruby scripts/bc2cpp/rescue_try_lean_check.rb
 ruby scripts/bc2cpp/rescue_shared_handler_check.rb
 ruby scripts/bc2cpp/ensure_body_block_check.rb
 ruby scripts/bc2cpp/ensure_yield_raise_check.rb
+ruby scripts/bc2cpp/base_rbs_check.rb
+ruby scripts/bc2cpp/bitop_results_check.rb
+ruby scripts/bc2cpp/class_arg_types_check.rb
+ruby scripts/bc2cpp/class_hierarchy_check.rb
+ruby scripts/bc2cpp/class_object_args_check.rb
+ruby scripts/bc2cpp/computed_send_check.rb
+ruby scripts/bc2cpp/conversion_returns_check.rb
+ruby scripts/bc2cpp/core_mixins_check.rb
+ruby scripts/bc2cpp/core_ruby_query_check.rb
+ruby scripts/bc2cpp/declared_return_guard_check.rb
+ruby scripts/bc2cpp/dispatch_ir_trace_check.rb
+ruby scripts/bc2cpp/element_type_check.rb
+ruby scripts/bc2cpp/enumerator_result_check.rb
+ruby scripts/bc2cpp/fixpoint_check.rb
+ruby scripts/bc2cpp/foreign_definers_cache_check.rb
+ruby scripts/bc2cpp/ir_facts_check.rb
+ruby scripts/bc2cpp/join_dominance_check.rb
+ruby scripts/bc2cpp/lexical_const_check.rb
+ruby scripts/bc2cpp/loadsym_class_check.rb
+ruby scripts/bc2cpp/native_arity_check.rb
+ruby scripts/bc2cpp/native_ast_returns_check.rb
+ruby scripts/bc2cpp/native_registration_check.rb
+ruby scripts/bc2cpp/native_results_check.rb
+ruby scripts/bc2cpp/native_return_classes_check.rb
+ruby scripts/bc2cpp/native_rom_owners_check.rb
+ruby scripts/bc2cpp/numeric_flow_speed_check.rb
+ruby scripts/bc2cpp/numeric_operand_check.rb
+ruby scripts/bc2cpp/outside_ruby_ivar_scopes_check.rb
+ruby scripts/bc2cpp/param_trace_return_check.rb
+ruby scripts/bc2cpp/predicate_returns_check.rb
+ruby scripts/bc2cpp/rbs_suggestion_trace_check.rb
+ruby scripts/bc2cpp/recv_trace_check.rb
+ruby scripts/bc2cpp/scan_cache_check.rb
+ruby scripts/bc2cpp/symbol_class_check.rb
+ruby scripts/bc2cpp/trace_types_check.rb
+ruby scripts/bc2cpp/type_check_provenance_check.rb
+ruby scripts/bc2cpp/typed_reflection_check.rb
 # ci:parallel end

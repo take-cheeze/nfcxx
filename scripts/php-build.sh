@@ -149,9 +149,14 @@ if [ "$strict_types" -eq 1 ]; then
   "$build/php_check" --files "$list" || exit $?
 fi
 
-# The emitter runs on mruby itself (scripts/mrb.rb starts Ruby first, which costs more than a small file's emission).
-mrb=${MRB:-$root/build/mruby-tool/bin/mruby}
-[ -x "$mrb" ] || "$root/scripts/setup-mruby.sh" >&2
+# The emitter: scripts/mrb.rb's choice (the native build of pathb-qbe-emit.rb when it is fresh, else CRuby), made once here
+# rather than by a launcher per file. A choice mrb.rb refuses (NFCXX_MRB_BACKEND=mrbbc and no build) goes to mrb.rb, which
+# says why.
+# emit_exe and emit_script (none for the native build): two words, as compile_one runs in xargs' shells.
+emit_exe=$root/scripts/mrb.rb emit_script=$root/scripts/pathb-qbe-emit.rb
+if native=$(ruby -r"$root/scripts/nfcxx-mrbbc" -e 'print NfcxxMrbbc.mrb_exe(ARGV[0]).to_s' "$emit_script" 2>/dev/null); then
+  if [ -n "$native" ]; then emit_exe=$native emit_script=; else emit_exe=ruby; fi
+fi
 # The cache of compiled files (PHPFE_CACHE, build/phpfe/cache by default; empty turns it off, as --keep does): an object
 # by the file's path and contents and the tools that compiled it, so a build compiles only the files that changed.
 cache=${PHPFE_CACHE-$build/cache}
@@ -159,7 +164,7 @@ cache=${PHPFE_CACHE-$build/cache}
 toolkey=
 if [ -n "$cache" ]; then
   mkdir -p "$cache"
-  toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
+  toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
     "$root/scripts/php-build.sh"; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
     sha1sum | cut -c1-40)
 fi
@@ -184,7 +189,7 @@ compile_one() {
   local n=$1 id=$2 key=$3 f=$4 st=0
   "$build/php_lower" $lower_flags --id "$id" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
   if [ "$st" -eq 0 ]; then
-    { "$mrb" "$root/scripts/pathb-qbe-emit.rb" --string-data "$work/$n.ir" > "$work/$n.ssa" &&
+    { "$emit_exe" ${emit_script:+"$emit_script"} --string-data "$work/$n.ir" > "$work/$n.ssa" &&
       "$root/build/qbe/qbe" -o "$work/$n.s.tmp" "$work/$n.ssa" &&
       # cvtsi2sd/ss writes only the low part of its register, so it waits for the register's last writer (a false
       # dependency, which QBE's choice of register can put on a loop's critical path): zeroed first, as C compilers do
@@ -199,7 +204,7 @@ compile_one() {
   echo "$st" > "$work/$n.status"
 }
 export -f compile_one
-export build root work lower_flags mrb cache keep
+export build root work lower_flags emit_exe emit_script cache keep
 xargs -P "$jobs" -d '\n' -n 1 bash -c 'IFS=$(printf "\t") read -r n id key f <<< "$1"; compile_one "$n" "$id" "$key" "$f"' _ < "$todo"
 
 # files.c: the compiled files by path (phprt_files_init) and the entry (phprt_entry).

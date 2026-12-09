@@ -113,6 +113,11 @@ TEST = <<~'CPP'
     printf("%s %.*s\n", label, (int)RSTRING_LEN(s), RSTRING_PTR(s));
   }
 
+  // Two frame sizes in one class, so the smaller frame must still reserve
+  // enough space for the larger one that reuses it.
+  struct SmallFrame { Bc2cppFiberFrame f; char bytes[8]; };
+  struct LargeFrame { Bc2cppFiberFrame f; char bytes[16]; };
+
   int main() {
     mrb_state* M = mrb_open();
     {
@@ -189,7 +194,22 @@ TEST = <<~'CPP'
       mrb_gv_set(M, mrb_intern_lit(M, "$boom"), bc2cpp_fiber_new(M, boom));
       show(M, "after exception", mrb_load_string(M, "begin; $boom.resume; rescue => e; end; [e.message, $boom.alive?]"));
     }
+    SmallFrame* small = bc2cpp_frame_alloc<SmallFrame>(M, nullptr, nullptr);
+    unsigned cls = small->f.pool_class;
+    memset(small->bytes, 1, sizeof(small->bytes));
+    bc2cpp_frame_free(M, &small->f);
+    mrb_state* other = mrb_open();
+    SmallFrame* separate = bc2cpp_frame_alloc<SmallFrame>(other, nullptr, nullptr);
+    printf("second state bypasses pool %d\n", separate != small && separate->f.pool_class == 0);
+    bc2cpp_frame_free(other, &separate->f);
+    mrb_close(other);
+    LargeFrame* large = bc2cpp_frame_alloc<LargeFrame>(M, nullptr, nullptr);
+    bool zeroed = true;
+    for (char byte : large->bytes) zeroed &= byte == 0;
+    printf("same class reused and zeroed %d\n", (void*)large == (void*)small && zeroed);
+    bc2cpp_frame_free(M, &large->f);
     mrb_close(M);
+    printf("pool drained at close %d\n", !bc2cpp_frame_pool_owner && !bc2cpp_frame_free_lists[cls - 1].head);
     return 0;
   }
 CPP
@@ -221,6 +241,9 @@ EXPECTED = <<~OUT
   resume args [nil, 4, [5, 6]]
   current [true, false]
   after exception ["boom", false]
+  second state bypasses pool 1
+  same class reused and zeroed 1
+  pool drained at close 1
 OUT
 
 # The runtime builds without RTTI; nfcxx refuses -fno-rtti (RTTI always stays available, which is fine for code that builds without it).

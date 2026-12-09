@@ -153,19 +153,45 @@ fi
 
 
 # An int index that is a value plus a constant (--index-fold, on by default): the element address is the value's, moved by
-# the constant times the element size, so the load can take it as an offset; through a promoted slot too. The kernel reads
-# in[i + 1] + in[i + 2] (i = 3, in[k] = 10 + k): 29 with the fold and without it.
+# the constant times the element size, so the load can take it as an offset; through a promoted slot too. The sums are
+# nadd, signed arithmetic the IR marks as not overflowing (pathb-dump --nsw); the same sums as wrapping wadd (the IR of
+# NFCXX_CUDA_NSW=0) are not folded: their int index is its 32-bit value. The kernel reads in[i + 1] + in[i + 2] (i = 3,
+# in[k] = 10 + k): 29 with the fold and without it.
 emit_ptx --kernel=k index_fold.ir > "$out/index_fold.ptx"
 emit_ptx --index-fold=off --kernel=k index_fold.ir > "$out/index_fold_off.ptx"
+sed 's/(nadd int /(wadd int /' index_fold.ir > "$out/index_fold_wrap.ir"
+emit_ptx --kernel=k "$out/index_fold_wrap.ir" > "$out/index_fold_wrap.ptx"
 folded=$(grep -cE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold.ptx" || true)
-for v in index_fold index_fold_off; do
+for v in index_fold index_fold_off index_fold_wrap; do
   r=$("$out/ptxi" "$out/$v.ptx" k --grid 1 --block 1 ptr:1 ptr:8:iota=10 s32:3 --dump 0)
   [ "$r" = 29 ] || { echo "$v on the interpreter: $r, not 29" >&2; exit 1; }
 done
-if [ "$folded" = 2 ] && ! grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold_off.ptx"; then
+if [ "$folded" = 2 ] && ! grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold_off.ptx" &&
+   ! grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold_wrap.ptx"; then
   echo "index plus a constant as an address offset: ok"
 else
   echo "index plus a constant: FAIL ($folded offsets)" >&2
+  exit 1
+fi
+# An element address through a field's address (offset 8 of the parameter) with an index that is a constant times a value
+# plus a constant (2 * (i + 1), and that plus 1): the parameter's element of 2 * i, then 16 and 20 bytes, the constants
+# last, as load offsets. The null checks of both addresses test the parameter they are computed from. The kernel reads
+# in[2 + 2 * (i + 1)] + in[2 + 2 * (i + 1) + 1] (i = 3, in[k] = 10 + k): 41 with the folds and without them (the
+# interpreter has no trap: the run is without the checks).
+emit_ptx --kernel=k addr_fold.ir > "$out/addr_fold.ptx"
+for o in "" "--index-fold=off"; do
+  # shellcheck disable=SC2086
+  emit_ptx --checks=off $o --kernel=k addr_fold.ir > "$out/addr_fold_run.ptx"
+  r=$("$out/ptxi" "$out/addr_fold_run.ptx" k --grid 1 --block 1 ptr:1 ptr:16:iota=10 s32:3 --dump 0)
+  [ "$r" = 41 ] || { echo "addr_fold $o on the interpreter: $r, not 41" >&2; exit 1; }
+done
+inreg=$(sed -n 's/.*ld\.param\.u64 \(%rd[0-9]*\), \[k_param_1\];.*/\1/p' "$out/addr_fold.ptx")
+if grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, 16;' "$out/addr_fold.ptx" && grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, 20;' "$out/addr_fold.ptx" \
+   && [ "$(grep -c "setp\.eq\.u64 %p[0-9]*, $inreg, 0;" "$out/addr_fold.ptx")" = 2 ] \
+   && [ "$(grep -c 'setp\.eq\.u64' "$out/addr_fold.ptx")" = 2 ]; then
+  echo "field offsets and scaled indices as address offsets, null checks of the parameter: ok"
+else
+  echo "field offsets and scaled indices: FAIL" >&2
   exit 1
 fi
 

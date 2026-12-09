@@ -1634,14 +1634,14 @@ bool object_method(const std::string &name) {
   return false;
 }
 
-// R[a] = a new array of the n registers from src (ARRAY, ARRAY2). The array is built in a temporary, because the first
-// element may be R[a] itself.
+// R[a] = a new array of the n registers from src (ARRAY, ARRAY2). The sources are consecutive registers, so one call
+// copies them into an array of the exact size (mrbbc_ary_lit, which reads them all before it writes R[a]).
 void lower_array(Ctx &c, unsigned dst, unsigned src, unsigned n) {
-  const std::string tmp = "tmp" + std::to_string(c.pc);
-  c.add_slot(tmp, kV());
-  if (n != 0) c.reg(src + n - 1);  // (checks the last register is in the frame)
-  c.line("(eval (call void &\"mrbbc_ary_lit\" " + c.reg(dst) + " $\"" + tmp + "\" " + c.reg(src) + " (const long " + num(n) +
-         ")))");
+  if (n == 0) {
+    c.line("(eval (call void &\"mrbbc_ary_new\" " + c.reg(dst) + " (const long 0)))");
+    return;
+  }
+  c.line("(eval (call void &\"mrbbc_ary_lit\" " + c.reg(dst) + " " + c.reg(src) + " (const long " + num(n) + ")))");
 }
 
 // The number of a method body or a block body (the TDEF or BLOCK that names it has been collected).
@@ -6330,6 +6330,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
+  std::size_t elided_pc = SIZE_MAX;  // a min or max SEND that its ARRAY did already (a literal array that does not escape)
   // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
   // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
   // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
@@ -6499,6 +6500,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // here, otherwise the clause falls through to the instruction. A JMP there and a fall-through into the code after the clause
     // do the same.
     if (pend_check_here && &c == &oc && host == nullptr) pend_leave_check(c);
+    if (elided_pc == in.pc) {
+      elided_pc = SIZE_MAX;
+      continue;
+    }
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
       std::string code;
@@ -6731,8 +6736,31 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_range_new\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
         break;
-      case mrb::OP_ARRAY: lower_array(c, x[0], x[0], x[1]); break;   // R[a] = [R[a] .. R[a+b-1]]
-      case mrb::OP_ARRAY2: lower_array(c, x[0], x[1], x[2]); break;  // R[a] = [R[b] .. R[b+c-1]]
+      case mrb::OP_ARRAY:
+      case mrb::OP_ARRAY2: {
+        // R[a] = [R[a] .. R[a+b-1]] (ARRAY), [R[b] .. R[b+c-1]] (ARRAY2)
+        const unsigned src = in.op == mrb::OP_ARRAY ? x[0] : x[1], n = in.op == mrb::OP_ARRAY ? x[1] : x[2];
+        // A literal array that does not escape: `[x, y].max` is a blockless min or max of R[a] right after, which writes
+        // R[a]; no jump lands on it and the program, its gems and its native methods define no method of that name, so
+        // the call is the builtin's. The array is never seen: the builtin's comparisons run on the registers
+        // (mrbbc_vals_minmax), and the SEND does nothing.
+        if (n > 0 && idx + 1 < insns.size()) {
+          const mrb::Insn &nx = insns[idx + 1];
+          const bool send = (nx.op == mrb::OP_SEND0 || (nx.op == mrb::OP_SEND && nx.args.at(2) == 0)) && nx.args.at(0) == x[0];
+          const std::string mname = send ? method_name(nx.args.at(1)) : std::string();
+          if ((mname == "min" || mname == "max") && plain_pc(in.pc, nx.pc) && nx.pc != pend_leave &&
+              sh.defined.count(mname) == 0 && sh.native_names.count(mname) == 0 &&
+              (!sh.gems || sh.gems->tokens(mname).empty())) {
+            sh.shadow.insert(mname);
+            c.line("(eval (call void &\"mrbbc_vals_minmax\" " + c.reg(x[0]) + " " + c.reg(src) + " (const long " + num(n) +
+                   ") (const int " + num(mname == "max" ? 1 : 0) + ")))");
+            elided_pc = nx.pc;
+            break;
+          }
+        }
+        lower_array(c, x[0], src, n);
+        break;
+      }
       case mrb::OP_ARYPUSH:
         // push R[a+1] .. R[a+b] onto the array in R[a]
         for (std::uint32_t i = 0; i < x[1]; ++i) {

@@ -46,13 +46,58 @@ extern int g_sm_num;
 // --fast-math: nvcc's -use_fast_math for f32: subnormals flushed (.ftz), division and square root approximate
 // (div.approx.ftz, sqrt.approx.ftz), and the exp and log sequences flushed too. f64 is unchanged.
 extern bool g_fast_math;
-extern bool g_index_fold;  // --index-fold: an int index plus a constant is an address offset (emit_fn.cpp)
+// --index-fold (on by default; --index-fold=off turns it off): an int index whose value is known exactly as a sum (Lin
+// below) gives its element address in 64 bits, the constant last as the load's offset (emit_fn.cpp's let, lower_mem's
+// index). The sums come from signed arithmetic the IR marks as not overflowing (nadd, nsub, nmul: pathb-dump --nsw, as
+// C++ leaves signed overflow undefined) or from unsigned arithmetic that a range shows cannot wrap (threadIdx.y * 32 +
+// c); the wrapping forms (wadd, wsub, wmul) are not taken otherwise.
+extern bool g_index_fold;
+// nadd, nsub, nmul (signed arithmetic the program does not overflow, pathb-dump --nsw) => wadd, wsub, wmul: what they
+// compute, for every lowering that does not use the promise; any other head is returned as it is.
+inline std::string wrap_op(const std::string &h) {
+  if (h == "nadd") return "wadd";
+  if (h == "nsub") return "wsub";
+  if (h == "nmul") return "wmul";
+  return h;
+}
+
+// What add_regs knows of a register's value: W + M1 * S1 + M2 * S2 + ... + K. For an integer, W is a 64-bit register ("" for
+// 0), each S a 32-bit register taken sign-extended, the Ms and K constants, and the sum, computed in 64 bits, is the
+// register's value sign-extended: the value is exact (an operation the IR marks as not overflowing, or one a range shows
+// does not wrap), so it is no matter that a part may be computed modulo 2^64. For a pointer, W is a pointer register and
+// the sum is the address (modulo 2^64, as any address). An element address through such a register is W, then each
+// M * S (mad.wide.s32), then K (lower_mem's index): ptxas shares the parts among the unrolled copies that differ only in K
+// (mul_mat_vec_q's kbx and kbx + 64: one address, the second copy's loads at offsets) or in the last M
+// (flash_attn_ext_vec's rows (r + c) * nb11: one 64-bit multiply-add each, as nvcc's one add), and K is the load's
+// immediate offset.
+// A register's generation (FnCtx::reg_gen) is in each part: a fact holds only while its registers keep the values it was
+// made from (the emitter's unrolled copies give an IR register's PTX register a new value in each copy).
+struct LinTerm {
+  std::string s;
+  long long m = 0;
+  bool varies = false;  // M is the constant of an unrolled copy (x * n's K * n): the term goes last
+  unsigned g = 0;       // the generation of s
+};
+struct Lin {
+  std::string w;
+  std::vector<LinTerm> t;
+  long long k = 0;
+  unsigned wg = 0;      // the generation of w
+};
+static constexpr size_t kLinTerms = 4;  // the most terms a sum keeps
 // --checks=off: no traps for the IR's (nonnull P) and (bounds I N) checks in device code (nvcc has none). On by default.
 extern bool g_device_checks;
 // --check-merge=off: each check traps where it is. On by default: within a run of instructions without side effects
 // (loads, arithmetic), the checks' predicates are or-ed and one trap comes before the next store, call, branch, label or
 // barrier (Fn::merge_check_traps in emit_fn.cpp), so ptxas can schedule the run's loads together.
 extern bool g_check_merge;
+// --check-prove=off: every check stays. On by default: a check that a range analysis of the function's registers shows
+// can never fail is dropped (prove_checks in check_prove.cpp); the ranges use the thread index limits (.maxntid) and the
+// facts of the __builtin_assume checks that dominate the check.
+extern bool g_check_prove;
+// Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
+// kernel's .maxntid (0: none, or not a kernel).
+void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
@@ -134,9 +179,59 @@ class FnCtx {
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
   std::map<std::string, std::pair<std::string, long long>> param_addr;
   std::string trace_scope;  // the inlined function whose body is being compiled (LOCAL_TRACE): the owner of a slot name
-  // register => (register, constant): an int that is another plus a constant, for the element addresses (lower_mem's index)
-  std::map<std::string, std::pair<std::string, long long>> add_regs;
+  // register => its value as a sum (Lin), for the element addresses (lower_mem's index): an int that is another plus a
+  // constant (S + K), a multiple of one (M * S + M * K), a sum of two (S1 + S2 + K), a product with a register ((r + c) * n:
+  // the 64-bit r * n, plus c * n); a pointer that is another plus a constant (P + K) or an element address through sums.
+  // Read through lin_get, which drops a fact whose registers have changed since (reg_gen).
+  std::map<std::string, Lin> add_regs;
+  // l plus m * s (a term of s already there takes m into its M)
+  void lin_add(Lin &l, const std::string &s, long long m, bool varies);
+  // the fact of register r, or null (none, or one whose registers have new values since)
+  const Lin *lin_get(const std::string &r);
+  // r's fact is l, its registers as they are now
+  void lin_set(const std::string &r, Lin l);
+  // PTX register => its generation: a new value that may differ from the last one (a let whose value is not the same
+  // operation on the same operands, a set) gives it the next. A sum's parts and wide_memo's keys name it with it.
+  std::map<std::string, unsigned> reg_gen;
+  // PTX register => the key of the value its last let gave it (value_key), when the value is a pure operation
+  std::map<std::string, std::string> reg_vkey;
+  unsigned label_epoch = 0;  // labels so far (a promoted slot's value after a label may be another path's)
+  unsigned gen_of(const std::string &r) const {
+    auto it = reg_gen.find(r);
+    return it == reg_gen.end() ? 0 : it->second;
+  }
+  // r with its generation (a key part of wide_memo and row_steps)
+  std::string gname(const std::string &r) const { return r + "#" + std::to_string(gen_of(r)); }
+  // register => U: the 32-bit integer register's value is in [0, U] (thread and block indices, and what and, shifts,
+  // divisions, remainders and sums by constants make of them), whatever its type's sign: an unsigned sum of such values
+  // that stays below 2^31 is exact, and so is its conversion to int (emit_fn.cpp's let)
+  std::map<std::string, long long> ub_regs;
   std::set<std::string> add_slot_regs;  // the keys of add_regs that are promoted slots (forgotten at control flow)
+  // The 64-bit parts of the sums' addresses already computed (lower_mem's index, value_facts' products): key => register.
+  // Valid where they were computed and after: forgotten at each label (another path may come in), except at an if's
+  // else and join, which keep what was known before the if (Fn::stmt's if).
+  std::map<std::string, std::string> wide_memo;
+  // the address before its varying term (cur|S) => (the term's M, the address with it): the next unrolled copy, M + 1,
+  // is that address plus S sign-extended (lower_mem's index); forgotten and kept as wide_memo
+  std::map<std::string, std::pair<long long, std::string>> row_steps;
+  // the register of key in wide_memo, made by make when it is not there
+  template <class F>
+  std::string memo_wide(const std::string &key, F make) {
+    if (auto it = wide_memo.find(key); it != wide_memo.end()) return it->second;
+    std::string r = make();
+    wide_memo[key] = r;
+    return r;
+  }
+  // the 64-bit sign extension of the 32-bit register s (cvt.s64.s32, once)
+  std::string wide_of(const std::string &s) {
+    return memo_wide("cvt|" + gname(s), [&] {
+      std::string r = fresh("rd");
+      emit("cvt.s64.s32 " + r + ", " + s + ";");
+      return r;
+    });
+  }
+  // promoted slot register => the stores to it so far: an if's join keeps a slot's fact when neither branch stored it
+  std::map<std::string, unsigned> slot_stores;
   std::map<std::string, long long> const_regs;  // register => the constant it was loaded with (a counter in an unrolled copy)
   // Struct slots in registers (--struct-slots): sra_slots are the slots whose fields are registers (sra_fields, keyed
   // "@SCOPE:SLOT|OFF|PTX"); a pointer slot that holds the address of one is a carrier (carrier_slots, its value in

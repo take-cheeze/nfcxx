@@ -67,6 +67,7 @@ compile_one() {
   # shellcheck disable=SC2086
   if timeout 4800 "$root/nfcxx" -c $inc $flags "$f" -o "$o" > "$out/obj/$n.log" 2>&1; then
     echo "ok   $((SECONDS - start))s ${f#"$LLAMA_ROOT"/}"
+    printf '%s\t%s\n' "$((SECONDS - start))" "$f" >> "$times"
   else
     rm -f "$o"; echo "FAIL ${f#"$LLAMA_ROOT"/}: $(grep -m1 -E ' error|refused:|cannot open' "$out/obj/$n.log" | cut -c1-160)"
     return 1
@@ -75,7 +76,28 @@ compile_one() {
 export -f compile_one
 export LLAMA_ROOT=$llama
 fail=0
-tr '\t' '\n' < "$out/sources" | xargs -d '\n' -n 2 -P "${JOBS:-2}" bash -c 'compile_one "$0" "$1"' || fail=1
+# The compiles start longest first, so that the last ones to finish are short (the link keeps the order of the sources): a
+# unit's time from the last build in OUT (OUT/times, written as the units finish), else a guess from its name (the mmq
+# instances and mmvq.cu take minutes, a plain .c file a second).
+guess() {
+  case $1 in
+    */mmvq.cu) echo 600 ;;
+    */mmq-instance-*) echo 400 ;;
+    */fattn.cu|*/mmvf.cu|*/fattn-mma-f16-instance-*) echo 240 ;;
+    */fattn-tile-instance-*) echo 150 ;;
+    */mmf-instance-*) echo 50 ;;
+    */fattn-vec-instance-*) echo 25 ;;
+    *.cu) echo 10 ;;
+    *) echo 1 ;;
+  esac
+}
+touch "$out/times"
+while IFS=$'\t' read -r f kind; do
+  t=$(awk -F '\t' -v f="$f" '$2 == f { t = $1 } END { print t }' "$out/times")
+  printf '%s\t%s\t%s\n' "${t:-$(guess "$f")}" "$f" "$kind"
+done < "$out/sources" | sort -t $'\t' -k1,1nr -s | cut -f2- > "$out/schedule"
+export times=$out/times
+tr '\t' '\n' < "$out/schedule" | xargs -d '\n' -n 2 -P "${JOBS:-2}" bash -c 'compile_one "$0" "$1"' || fail=1
 [ $fail = 0 ] || { echo "compile failures: see $out/obj/*.log"; exit 1; }
 
 objs=(); while IFS=$'\t' read -r f _; do objs+=("$out/obj/$(echo "${f#"$llama"/}" | tr / _).o"); done < "$out/sources"

@@ -582,11 +582,12 @@ void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV *dst, long cap);
+/* ARRAY in one call: dst = a new array of the n values at src, in one allocation; dst may be in src. */
+void mrbbc_ary_lit(MV *dst, const MV *src, long n);
+void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
-/* ARRAY in one call: tmp (a root) = a new array of the n values at src, then dst = tmp; dst may be in src. */
-void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n);
 
 /* Splats (vm.c's mrb_ary_splat, see mrbrt.c): dst = splat(v); ARYCAT appends splat(src) to dst (or takes it when dst is nil).
  * A splat call's arguments are the elements of an array: mrbbc_splat_argv gives a vector of self and those elements (its count
@@ -1000,4 +1001,11 @@ enum mrbbc_random { MRBBC_RND_KERNEL_RAND, MRBBC_RND_RAND, MRBBC_RND_SRAND, MRBB
 void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val, int which);
 /* raise(first[, second], cause: value): the raise with that cause (see mrbbc_raise_call) */
 void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key, const MV *value);
+/* The world dump (docs/notes/mrbbc-world-dump.md): the program's classes, methods and constants as its boot left them, as JSON.
+ * mrbbc_world_dump writes it to path ("-": stdout), 0 when it cannot. mrbbc_world_dump_setup asks for it at the start of
+ * the method at (Owner#name, Owner.name or name; NULL or "exit": at exit), which the host sees through mrbbc_world_enter:
+ * the start of the module function of method number id (nfcast-rb's enter hook), recorded until the entry starts. */
+int mrbbc_world_dump(const char *path);
+void mrbbc_world_dump_setup(const char *path, const char *at);
+void mrbbc_world_enter(int id);
 #endif /* MRBBC_MRBRT_H */

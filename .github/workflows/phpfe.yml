@@ -2,7 +2,7 @@ name: phpfe
 
 # The PHP front end (tools/phpfe, docs/notes/php-pathb.md): PHP programs lowered to Path B IR, emitted through
 # scripts/pathb-qbe-emit.rb and QBE, linked with tools/phpfe/runtime, and compared with the output of the php CLI
-# (tests/phpfe/run.sh). It needs QBE and the mruby tool that runs the emitter, not EDG. The laravel job builds a fresh
+# (tests/phpfe/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. The laravel job builds a fresh
 # Laravel application's artisan with --composer and compares its commands with php's (tests/phpfe/laravel.sh).
 on:
   pull_request:
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
+      - name: Submodules (QBE and the mrbbc gems)
         run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install PHP with ast, pdo_sqlite and mysqli, Ruby, Rake and runtime libraries
@@ -68,10 +68,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 php-mysql php-gd php-curl ruby rake \
             libpcre2-dev libsqlite3-dev libmariadb-dev libmagic-dev libgd-dev libwebp-dev libcurl4-openssl-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl composer
 
-      - name: Build QBE and the mruby tool
-        run: |
-          scripts/setup-qbe.sh
-          scripts/setup-mruby.sh
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
 
       - name: PHP programs against php
         run: tests/phpfe/run.sh
@@ -105,7 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool)
+      - name: Submodules (QBE and the mrbbc gems)
         run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install PHP with ast and Laravel's extensions, Composer, Ruby, Rake and runtime libraries
@@ -115,10 +113,8 @@ jobs:
             composer unzip ruby rake \
             libpcre2-dev libsqlite3-dev libmariadb-dev libmagic-dev libgd-dev libwebp-dev libcurl4-openssl-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev
 
-      - name: Build QBE and the mruby tool
-        run: |
-          scripts/setup-qbe.sh
-          scripts/setup-mruby.sh
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
 
       # The compiled files of the application (build/phpfe/cache: an object by the tools, the path and the contents), so a
       # run whose front end and emitter are the cached ones compiles nothing. The key holds what php-build.sh's tool key
@@ -127,7 +123,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/phpfe/cache
-          key: phpfe-laravel-${{ hashFiles('tools/phpfe/*', 'scripts/pathb-qbe-emit.rb', 'scripts/php-build.sh', 'scripts/setup-qbe.sh', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb') }}
+          key: phpfe-laravel-${{ hashFiles('tools/phpfe/*', 'scripts/pathb-qbe-emit.rb', 'scripts/php-build.sh', 'scripts/setup-qbe.sh', 'scripts/mrb.rb') }}
 
       # The skeleton's scripts write .env (before the install, as create-project runs them) and then an APP_KEY and
       # migrate SQLite (after it: Composer 2.7 runs them even with --no-install, before vendor/ is there). The framework

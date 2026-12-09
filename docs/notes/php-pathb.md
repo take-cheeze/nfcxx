@@ -29,7 +29,7 @@ front end's `refused:` line.
 ```
 prog.php  --php with php-ast, tools/phpfe/php_ast_dump.php-->  PHP's syntax tree, as text
           --tools/phpfe/php_tree.cpp, php_lower.cpp-->  Path B IR, (producer "php")
-          --scripts/pathb-qbe-emit.rb --string-data (on build/mruby-tool/bin/mruby)-->  QBE IL  --build/qbe/qbe-->  assembly
+          --scripts/pathb-qbe-emit.rb --string-data (its native build, or CRuby)-->  QBE IL  --build/qbe/qbe-->  assembly
           --cc -c-->  an object a file (build/phpfe/cache)  --cc -no-pie (lld or gold when installed), with
           tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
 ```

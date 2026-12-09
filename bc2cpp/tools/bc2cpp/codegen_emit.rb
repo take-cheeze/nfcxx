@@ -1085,11 +1085,16 @@ class CodeGen
               else "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}"
               end
       body = writer_impl_body(owner, ivar, type, field)
+      # GUARDED_WRITER_SHARE: the checked writer, which `impl` names unless BC2CPP_TRUST_DECLARED (decl_or_alias).
+      guarded_impl = "#{base}_eq_guarded_impl" if member && shared[:trusted]
       impl_code = if member
                     rep_owner, rep_ivar = shared[:rep]
-                    "// #{owner}##{ivar}= -- SHARED_WRITER: #{shared[:impl]} stores at the same offset.\n" \
-                      "static_assert(offsetof(#{sname}, #{ivar_field_name(ivar)}) == " \
-                      "offsetof(#{struct_name(rep_owner)}, #{ivar_field_name(rep_ivar)}), \"SHARED_WRITER layout\");\n\n"
+                    alias_code = "// #{owner}##{ivar}= -- SHARED_WRITER: #{shared[:impl]} stores at the same offset.\n" \
+                                 "static_assert(offsetof(#{sname}, #{ivar_field_name(ivar)}) == " \
+                                 "offsetof(#{struct_name(rep_owner)}, #{ivar_field_name(rep_ivar)}), \"SHARED_WRITER layout\");\n\n"
+                    guarded_code = guarded_impl ? "mrb_value #{guarded_impl}(mrb_state* M, mrb_value self, mrb_value arg) {\n" \
+                                               "#{writer_impl_body(owner, ivar, type, "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}")}}\n\n" : ''
+                    alias_code + guarded_code
                   else
                     <<~CPP
                       // #{owner}##{ivar}= -- synthesized attr_writer override (@#{ivar} is
@@ -1121,12 +1126,12 @@ class CodeGen
 
       { label: "synth:#{owner}##{ivar}=", owner: owner, name: "#{ivar}=", entry: entry, impl: impl,
         arity: 1, arg_c_types: ['mrb_value'], aspec: 'MRB_ARGS_REQ(1)', code: code, visibility: :public,
-        shared_impl: member ? shared[:impl] : nil }
+        shared_impl: member ? shared[:impl] : nil, guarded_impl: guarded_impl }
     end
   end
 
   # The writer's statements, storing `arg` through +field+ (an lvalue of the field's C type).
-  def writer_impl_body(owner, ivar, type, field)
+  def writer_impl_body(owner, ivar, type, field, declared_guard: true)
     ops = TYPE_OPS.fetch(type)
     outlined = type == :value && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
     # NILABLE_EMBED_SUPPORT: a tagged field stores through its setter helper;
@@ -1155,7 +1160,7 @@ class CodeGen
                 "\"@#{ivar}: expected #{ops[:err]}\");"
             end
     # DECLARED_IVAR_GUARD: the declared kind is checked before the store, as at a SETIV (declared_ivar_writers_guarded?).
-    store = declared_ivar_store_guard(owner, ivar, 'arg') + store
+    store = declared_ivar_store_guard(owner, ivar, 'arg') + store if declared_guard
     # WRITER_FROZEN_FREE: the SETIV store's frozen test (embedded_store_frozen_check), also for an outside caller.
     writer_frozen_check = if ENV['BC2CPP_WRITER_FROZEN_FREE'] == '0' then 'mrb_check_frozen(M, mrb_obj_ptr(self));'
                           else embedded_store_frozen_check('self') || '/* FROZEN_FREE */'
@@ -1171,17 +1176,35 @@ class CodeGen
   def shared_writer_groups(writers)
     return {} if ENV['BC2CPP_SHARED_WRITER'] == '0'
 
+    trusted = ENV['BC2CPP_GUARDED_WRITER_SHARE'] != '0'
     groups = writers.group_by do |owner, ivar|
       type = embed_type(owner, ivar)
       layout = @ivar_layout[embed_storage_owner(owner)].to_a
       prefix = layout.take(layout.index { |name, _| name == ivar } + 1).map { |_, t| t }
-      [prefix, writer_impl_body(owner, ivar, type, 'BC2CPP_SHARED_FIELD')]
+      [prefix, writer_impl_body(owner, ivar, type, 'BC2CPP_SHARED_FIELD', declared_guard: !trusted)]
     end
-    groups.values.select { |members| members.size > 1 }.each_with_object({}) do |members, out|
-      rep = members.first
-      impl = "#{sanitize(rep[0])}_#{sanitize(rep[1])}_eq_impl"
-      members.each { |key| out[key] = { rep: rep, impl: impl } }
+    groups.values.each_with_object({}) do |members, out|
+      next if members.size < 2
+
+      guards = members.to_h { |key| [key, trusted ? declared_guard_shape(*key) : ''] }
+      plain = members.select { |key| guards[key].empty? }
+      subgroups = plain.empty? ? members.group_by { |key| guards[key] }.values : [members]
+      subgroups.each do |group|
+        next if group.size < 2
+
+        rep = plain.first || group.first
+        impl = "#{sanitize(rep[0])}_#{sanitize(rep[1])}_eq_impl"
+        group.each { |key| out[key] = { rep: rep, impl: impl, trusted: !guards[key].empty? } }
+      end
     end
+  end
+
+  # GUARDED_WRITER_SHARE (BC2CPP_GUARDED_WRITER_SHARE=0 turns it off): a writer whose body differs from another's only
+  # by its DECLARED_IVAR_GUARD is that writer under BC2CPP_TRUST_DECLARED, where the guard is an assumption, not a
+  # check: so it shares an unguarded representative, or one whose guard tests the same condition. The guard without its
+  # labels, '' for none.
+  def declared_guard_shape(owner, ivar)
+    declared_ivar_store_guard(owner, ivar, 'arg').gsub(/"(?:[^"\\]|\\.)*"/, '""').sub(%r{/\*.*\*/}, '')
   end
 
   # SHARED_WRITER: the field read and written through its offset, an lvalue of the field's own type, never of the
@@ -1958,7 +1981,12 @@ class CodeGen
   def decl_or_alias(m)
     return "#{decl_line(m)};\n" unless m[:shared_impl]
 
-    "#define #{m[:impl]}(...) #{m[:shared_impl]}(__VA_ARGS__)\n"
+    alias_line = "#define #{m[:impl]}(...) #{m[:shared_impl]}(__VA_ARGS__)\n"
+    return alias_line unless m[:guarded_impl]
+
+    # GUARDED_WRITER_SHARE: the alias holds only where the guard is an assumption; elsewhere the name is the checked one.
+    "#{decl_line(m.merge(impl: m[:guarded_impl]))};\n#ifdef BC2CPP_TRUST_DECLARED\n#{alias_line}#else\n" \
+      "#define #{m[:impl]}(...) #{m[:guarded_impl]}(__VA_ARGS__)\n#endif\n"
   end
 
   # `m[:arg_c_types]`: each mandatory position's C++ type (mrb_value, or

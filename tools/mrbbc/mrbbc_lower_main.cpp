@@ -13,6 +13,10 @@
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
 //
+// --dump-layer=LAYER prints one layer of the world dump (docs/notes/mrbbc-world-dump.md) as JSON: "core" (the classes and
+// methods of mruby's core) or a gem (the classes and methods it adds, and the gems it depends on), from the gem table. The
+// layers under a program's app layer (the dump its run writes) are the core and the gems of its build (--list-gems).
+//
 // Exit status: 0 with the IR written; 3 with "refused: ..." on stderr when the program uses something not lowered yet
 // (nothing is written to stdout); 1 for a file that does not read (the reader's message on stderr); 2 for usage.
 // --report-all writes no IR: it prints every refusal on stdout, one per line (mrb_lower.hpp, report_refusals), and on
@@ -23,6 +27,7 @@
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,10 +35,105 @@
 #include "mrb_lower.hpp"
 #include "mrb_rite.hpp"
 
+namespace {
+
+void json_str(std::string &out, const char *s) {
+  out += '"';
+  for (; *s; ++s) {
+    if (*s == '"' || *s == '\\') out += '\\';
+    out += *s;
+  }
+  out += '"';
+}
+
+// --dump-layer: one layer of the gem table as JSON (the world dump's layers under the app's). Exit 2 for an unknown layer.
+int dump_gem_layer(const std::string &layer) {
+  using namespace mrbbc::gem_table;
+  const int ngems = static_cast<int>(sizeof kGemSpecs / sizeof kGemSpecs[0]);
+  int gem = -2;
+  if (layer == "core") gem = -1;
+  for (int g = 0; g < ngems; ++g) {
+    const std::string name = kGemSpecs[g].name;
+    if (layer == name || "mruby-" + layer == name) gem = g;
+  }
+  if (gem == -2) {
+    std::fprintf(stderr, "unknown layer %s (core or a gem of --list-gems)\n", layer.c_str());
+    return 2;
+  }
+  std::set<std::string> gem_classes, classes;
+  for (const GemClass &c : kGemClasses) {
+    gem_classes.insert(c.name);
+    if (c.gem == gem) classes.insert(c.name);
+  }
+  if (gem < 0) {
+    // the core's classes: those of the ancestor table that no gem defines
+    for (const GemAncestors &a : kGemAncestors) {
+      if (!gem_classes.count(a.owner)) classes.insert(a.owner);
+    }
+  }
+  std::string out = "{\"format\":1,\"kind\":\"mrbbc-world\",\"layer\":";
+  json_str(out, gem < 0 ? "core" : kGemSpecs[gem].name);
+  out += ",\"deps\":[";
+  if (gem >= 0) {
+    std::istringstream deps(kGemSpecs[gem].deps);
+    std::string d;
+    bool first = true;
+    while (deps >> d) {
+      if (!first) out += ',';
+      first = false;
+      json_str(out, d.c_str());
+    }
+  }
+  out += "],\n\"classes\":[";
+  bool first = true;
+  for (const std::string &c : classes) {
+    const GemAncestors *anc = nullptr;
+    for (const GemAncestors &a : kGemAncestors) {
+      if (c == a.owner) anc = &a;
+    }
+    out += first ? "\n " : ",\n ";
+    first = false;
+    out += "{\"name\":";
+    json_str(out, c.c_str());
+    out += ",\"kind\":";
+    json_str(out, anc != nullptr && anc->module ? "module" : "class");
+    out += ",\"ancestors\":[";
+    if (anc != nullptr) {
+      std::istringstream chain(anc->chain);
+      std::string a;
+      bool f = true;
+      while (chain >> a) {
+        if (!f) out += ',';
+        f = false;
+        json_str(out, a.c_str());
+      }
+    }
+    out += "]}";
+  }
+  out += "],\n\"methods\":[";
+  first = true;
+  for (const GemMethod &m : kGemMethods) {
+    if (m.gem != gem) continue;
+    out += first ? "\n " : ",\n ";
+    first = false;
+    out += "{\"owner\":";
+    json_str(out, m.owner);
+    out += ",\"name\":";
+    json_str(out, m.name);
+    out += m.singleton ? ",\"singleton\":true}" : ",\"singleton\":false}";
+  }
+  out += "]}\n";
+  std::fwrite(out.data(), 1, out.size(), stdout);
+  return 0;
+}
+
+}  // namespace
+
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
   bool usage = false, report = false, list_gems = false;
+  std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--value=8" || arg == "--value=4" || arg == "--value=16") {
@@ -66,6 +166,8 @@ int main(int argc, char **argv) {
       }
     } else if (arg == "--list-gems") {
       list_gems = true;
+    } else if (arg.compare(0, 13, "--dump-layer=") == 0) {
+      dump_layer = arg.substr(13);
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
       options.prune_uncalled = true;
       options.prune_strict = arg != "--prune-uncalled";
@@ -99,9 +201,11 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
     std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
-                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n", argv[0], argv[0]);
+                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
+                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);

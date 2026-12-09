@@ -23,6 +23,11 @@ Status, 2026-11-09: in progress.
     exact mechanism is not yet found. The world sets the knob, so it checks the heap-block build; the stack-block build is
     covered by optcarrot only.
 - Next: rpg-maker-clone takes bc2cpp from its `3rd/nfcxx` submodule (rpg-maker-clone#3204, Phase 3).
+- Done: bc2cpp classifies its own checks (`bc2cpp/scripts/bc2cpp/check_registry.rb` and `check_policy.yml`), so a new
+  check needs no rpg-maker-clone policy commit and no `rpg_pin` bump. The checks and reports that read only
+  rpg-maker-clone's closed build or engine (the VM-free guards, `rom_method_tables_check`, the mrbbc census and three
+  reports) are in its `scripts/bc2cpp-rpg/`. The world stays rpg-maker-clone: bc2cpp derives its closed world from the
+  world's `build_config.rb`, `compiled_gems.yml` and engine gems at load time, so a fixture check cannot run without them.
 
 bc2cpp is rpg-maker-clone's mruby-bytecode-to-C++ compiler (`tools/bc2cpp`). It compiles a closed world, the engine
 and the core and gem Ruby of one build, to C++ that runs without the mruby VM. It moves here the way optcarrot's

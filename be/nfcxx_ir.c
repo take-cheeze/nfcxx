@@ -406,6 +406,17 @@ static char *ir_ptext(a_type_ptr t)
    NFCXX_IR_OVERFLOW=trap selects the checked forms. */
 static int ir_trap_overflow;
 
+/* 1 when signed + - * that C++ leaves undefined on overflow are marked (NFCXX_IR_NSW=1, pathb-dump --nsw; the CUDA device
+   pass sets it, scripts/nfcxx-cuda-device.rb, NFCXX_CUDA_NSW=0 turns it off): (nadd T A B), (nsub ...) and (nmul ...) say
+   what wadd, wsub and wmul say, and that the exact result fits T (else the program had undefined behavior), so a
+   consumer may compute it in a wider type (pathb-ptx-emit's 64-bit address chains). A consumer that does not use the
+   promise treats them as the wrapping forms. Marked: an operation whose type, after the usual arithmetic conversions,
+   is a signed integer type of at least int's width (int, long, long long: no integer promotion follows, so the
+   operation itself overflows), and none of whose operands is a conversion from an unsigned type at least as wide (a value
+   the program wrapped on purpose, `(int)(u * k) + 1`, stays wrapping). Never unsigned arithmetic, a narrower type's
+   (a short's ++ is an int add the conversion back wraps), pointer arithmetic or the checked forms of trap mode. */
+static int ir_nsw;
+
 /* 1 when the checks report themselves (-fsanitize=undefined, docs/notes/ubsan.md): NFCXX_IR_SANITIZE is a comma list
    of check names. The lowering then prints a (loc "FILE" LINE) statement whenever the source line changes, so that the
    emitter can name the place of a failing check, and (unreachable missing-return) for a function that is left without a
@@ -3051,15 +3062,35 @@ static ir_val ir_i128_compare(an_expr_operator_kind k, ir_val a, ir_val b)
   return ir_mk_bool(ir_let("bool", ir_fmt("(ne int %s (const int 0))", ir_i128_ret("int", nm, ir_fmt("%s %s", x.s, y.s)))));
 }
 
-/* Arithmetic mnemonic for an operator on type t, or NULL when it is not lowered. */
-static const char *ir_arith_name(an_expr_operator_kind k, a_type_ptr t)
+/* Whether an operand of a signed operation leaves it markable (ir_nsw): not a conversion from an unsigned integer type at
+   least as wide as the operation's type t (implicit or explicit), which can change the value's sign. */
+static int ir_nsw_operand(an_expr_node_ptr e, a_type_ptr t)
+{
+  an_expr_node_ptr o;
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_cast) return 1;
+  o = ir_operand(e, 0);
+  if (o == NULL || o->type == NULL) return 1;
+  return !(ir_is_integer(o->type) && !ir_is_bool(o->type) && !ir_is_signed(o->type) && ir_size_of(o->type) >= ir_size_of(t));
+}
+
+/* Whether a + - * on type t whose operands are a and b (NULL: an operand that is no expression, as ++'s 1) is marked as
+   not overflowing (ir_nsw above). */
+static int ir_nsw_op(a_type_ptr t, an_expr_node_ptr a, an_expr_node_ptr b)
+{
+  return ir_nsw && !ir_trap_overflow && t != NULL && ir_is_integer(t) && !ir_is_bool(t) && ir_is_signed(t) &&
+         !ir_is_i128(t) && ir_size_of(t) >= ir_size_of(integer_type(ik_int)) && ir_nsw_operand(a, t) && ir_nsw_operand(b, t);
+}
+
+/* Arithmetic mnemonic for an operator on type t, or NULL when it is not lowered. nsw: the operation is marked as not
+   overflowing (ir_nsw_op). */
+static const char *ir_arith_name(an_expr_operator_kind k, a_type_ptr t, int nsw)
 {
   int fl = ir_is_float(t);
   int checked = ir_is_signed(t) && ir_trap_overflow;
   switch (k) {
-    case eok_add: return fl ? "fadd" : checked ? "cadd" : "wadd";
-    case eok_subtract: return fl ? "fsub" : checked ? "csub" : "wsub";
-    case eok_multiply: return fl ? "fmul" : checked ? "cmul" : "wmul";
+    case eok_add: return fl ? "fadd" : checked ? "cadd" : nsw ? "nadd" : "wadd";
+    case eok_subtract: return fl ? "fsub" : checked ? "csub" : nsw ? "nsub" : "wsub";
+    case eok_multiply: return fl ? "fmul" : checked ? "cmul" : nsw ? "nmul" : "wmul";
     case eok_divide: return fl ? "fdiv" : "cdiv";
     case eok_remainder: return fl ? NULL : "crem";
     case eok_shiftl: return fl ? NULL : "cshl";
@@ -3098,8 +3129,9 @@ static ir_val ir_x87_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_
   return ir_mk_value(d.s, rt);
 }
 
-/* Arithmetic of kind k on values a and b; the result has type rt. NULL when not lowered. */
-static ir_val ir_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_val b, int *ok)
+/* Arithmetic of kind k on values a and b; the result has type rt. NULL when not lowered. nsw: a + - * is marked as not
+   overflowing (ir_nsw_op decided it). */
+static ir_val ir_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_val b, int nsw, int *ok)
 {
   const char *mn;
   if (ir_is_fobj(rt)) return ir_x87_arith(k, rt, a, b, ok);
@@ -3109,7 +3141,7 @@ static ir_val ir_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_val 
     if (strcmp(ir_valtext(rt), "long") != 0) cnt = ir_let(ir_valtext(rt), ir_fmt("(iconv %s %s)", ir_valtext(rt), cnt));
     b = ir_mk_value(cnt, rt);
   }
-  mn = ir_arith_name(k, rt);
+  mn = ir_arith_name(k, rt, nsw);
   *ok = mn != NULL;
   if (mn == NULL) return ir_mk_void();
   return ir_mk_value(ir_let(ir_valtext(rt), ir_fmt("(%s %s %s %s)", mn, ir_valtext(rt), a.s, b.s)), rt);
@@ -3553,7 +3585,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
     case eok_xor: {
       ir_val a = ir_rval(a0);
       ir_val b = ir_rval(a1);
-      ir_val r = ir_arith(k, e->type, a, b, &ok);
+      ir_val r = ir_arith(k, e->type, a, b, ir_nsw_op(e->type, a0, a1), &ok);
       if (!ok) break;
       ir_note(0, k, 1);
       return r;
@@ -3700,10 +3732,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
            gcc gave the two conversions as arguments, which the expected IR has; see ir_float_builtin) */
         ir_val rc = ir_conv_num(rhs, ct);
         ir_val lc = ir_conv_num(cur, ct);
-        nv = ir_arith(base, ct, lc, rc, &ok);
+        nv = ir_arith(base, ct, lc, rc, ir_nsw_op(ct, a0, a1), &ok);
         if (ok) nv = ir_conv_num(nv, lhs.t);
       } else {
-        nv = ir_arith(base, lhs.t, cur, rhs, &ok);
+        nv = ir_arith(base, lhs.t, cur, rhs, ir_nsw_op(lhs.t, a0, a1), &ok);
       }
       if (!ok) return ir_gap(e->type, "assign-op", 0, (int)k);
     }
@@ -3726,12 +3758,12 @@ static ir_val ir_incr(an_expr_node_ptr e, int pre, int inc)
   } else if (ir_is_i128(lhs.t)) {
     int ok = 1;
     ir_val one = ir_i128_lit(lhs.t, 1, 0);
-    nv = ir_arith(inc ? eok_add : eok_subtract, lhs.t, cur, one, &ok);
+    nv = ir_arith(inc ? eok_add : eok_subtract, lhs.t, cur, one, 0, &ok);
     if (!ok) return ir_gap(e->type, "incr", 0, (int)e->variant.operation.kind);
   } else if (ir_is_integer(lhs.t) && !ir_is_bool(lhs.t)) {
     int ok = 1;
     char *one = ir_fmt("(const %s 1)", ir_valtext(lhs.t));
-    nv = ir_arith(inc ? eok_add : eok_subtract, lhs.t, cur, ir_mk_value(one, lhs.t), &ok);
+    nv = ir_arith(inc ? eok_add : eok_subtract, lhs.t, cur, ir_mk_value(one, lhs.t), ir_nsw_op(lhs.t, a0, NULL), &ok);
     if (!ok) return ir_gap(e->type, "incr", 0, (int)e->variant.operation.kind);
   } else if (ir_is_fobj(lhs.t)) {
     int ok = 1;
@@ -9075,6 +9107,10 @@ void nfcxx_ir_back_end(void)
   const char *ov = getenv("NFCXX_IR_OVERFLOW");
 
   ir_trap_overflow = ov != NULL && strcmp(ov, "trap") == 0;
+  {
+    const char *nw = getenv("NFCXX_IR_NSW");
+    ir_nsw = nw != NULL && strcmp(nw, "1") == 0;
+  }
   {
     /* NFCXX_IR_SANITIZE=undefined | CHECK[,CHECK...]: the driver's -fsanitize= (docs/notes/ubsan.md). Signed overflow is
        the one check that is off by default; the others (divide, shift, bounds, null, unreachable, float cast) are always on
