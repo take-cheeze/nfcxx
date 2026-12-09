@@ -42,6 +42,8 @@ void mrbbc_set_args(int argc, char** argv);
 void mrbbc_run(void (*body)(MV*), MV* ret);
 int mrbbc_top_exited(void);
 void mrbbc_print(const MV* v);
+void mrbbc_world_dump_setup(const char* path, const char* at);
+void mrbbc_world_enter(int id);
 }
 
 namespace {
@@ -235,6 +237,14 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string mode = env_or("NFCAST_RB_TIER", "background");
+  // The world dump (docs/notes/mrbbc-world-dump.md): every method the program starts is seen by the interpreter, so it runs
+  // interpreted (no compiled tier) and reports each start to the runtime, which writes the dump when the entry starts.
+  if (const char* wd = std::getenv("MRBBC_WORLD_DUMP"); wd && *wd) {
+    mrbbc_world_dump_setup(wd, std::getenv("MRBBC_WORLD_DUMP_AT"));
+    nfcast_rb::set_enter_hook(g_m, [](int id, void*) { mrbbc_world_enter(id); }, nullptr);
+    mode = "off";
+    unsetenv("NFCAST_RB_SO");
+  }
   if (const char* so = std::getenv("NFCAST_RB_SO"); so && *so && std::getenv("NFCAST_RB_SO_AFTER")) {
     g_so_after_path = so;
     g_so_after = std::strtoull(std::getenv("NFCAST_RB_SO_AFTER"), nullptr, 10);

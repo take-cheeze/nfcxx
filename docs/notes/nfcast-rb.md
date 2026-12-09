@@ -80,6 +80,11 @@ interpreted calls, at a chosen point; the tests use this. `NFCAST_RB_STATS=1` pr
 counts at exit. `NFCAST_RB_VERBOSE=1` says when the tier compiles and when it switches. `NFCAST_RB_PRINT_VALUE=1` prints
 the program's value the way mruby's `p` does (`tests/mrbbc/runtime/driver.c`).
 
+`MRBBC_WORLD_DUMP=PATH` (with `MRBBC_WORLD_DUMP_AT=Owner#name`) takes the world dump
+([mrbbc-world-dump.md](mrbbc-world-dump.md)). The program runs interpreted, with the tier off. The interpreter reports
+the start of each method body `mrb_mN` to the runtime (`set_enter_hook`), and the runtime writes the dump when the entry
+starts.
+
 ## Speed
 
 One measurement with the host compiler, on a program of `fib(27)` and a 300,000-iteration `while` loop (about 635,000
