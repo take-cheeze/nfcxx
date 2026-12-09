@@ -120,8 +120,8 @@ for the conversion only: our step fails in about 5.5 minutes before it reaches t
 
 ## Native coverage of Discourse's own files
 
-`tests/bc2cpp/mrbbc_discourse_census.rb` lowers every `lib/**/*.rb` of the pin one file at a time. On 2026-12-08: 1,060
-files, all compiled to RITE; 219 lower with no refusal; 13,909 refusals in 4,699 of 15,755 functions (587 are mrbbc's own:
+`tests/bc2cpp/mrbbc_discourse_census.rb` lowers every `lib/**/*.rb` of the pin one file at a time. On 2026-12-09: 1,060
+files, all compiled to RITE; 223 lower with no refusal; 13,840 refusals in 4,671 of 15,755 functions (580 are mrbbc's own:
 mruby core methods it does not lower yet; the rest are calls into other Discourse files, CRuby core and the gems).
 
 A file that lowers with no refusal can still fail when it runs. The files below are compiled whole and unchanged, and their
@@ -138,11 +138,11 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_more.rb` | `mobile_detection.rb`, `http_user_agent_encoder.rb`, `markdown_linker.rb` |
 | `mrbbc_discourse_lookup.rb` | `version.rb`, `timeline_lookup.rb`, `plugin/filter.rb`, `plugin/filter_manager.rb`, `second_factor/auth_manager_result.rb`, `onebox/file_type_finder.rb` |
 | `mrbbc_discourse_segmenter.rb` | `tiny_japanese_segmenter.rb` |
-| `mrbbc_discourse_rails.rb` | `image_sizer.rb`, `slug.rb` (with an ActiveSupport stand-in and SiteSetting/I18n/Emoji/CGI fixtures) |
+| `mrbbc_discourse_rails.rb` | `image_sizer.rb`, `slug.rb`, `enum.rb`, `notification_levels.rb`, `trust_level.rb` (with an ActiveSupport stand-in and SiteSetting/I18n/Emoji/CGI fixtures) |
 | `mrbbc_discourse_validators.rb` | 24 of `validators/*.rb` (with the ActiveSupport stand-in and SiteSetting/I18n fixtures) |
 | `mrbbc_discourse_services.rb` | `top_menu.rb`, `theme_metadata.rb`, `acl/permissions.rb`, `onebox/domain_checker.rb`, `markdown_endpoint/emoji_converter.rb`, `truncate_logs_formatter.rb` (with SiteSetting/UpcomingChanges/Discourse/Emoji/ActiveSupport fixtures) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
-Prism and replace their Rails dependencies with named fixtures. That is 51 whole files; most of them are among the 219 that lower cleanly.
+Prism and replace their Rails dependencies with named fixtures. That is 54 whole files; most of them are among the 223 that lower cleanly.
 Most of the remaining clean files are `json_api_kit`, onebox engines, service steps and the validators that query models,
 which need ActiveRecord or Rails to run. None of this is a Discourse boot.

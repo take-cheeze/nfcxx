@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'entry_glue'
+
 # SHARED_ENTRY: under IMPLICIT_STATE, the registered wrapper of a compiled method that only reads its `o` arguments,
 # calls `X_impl` and returns through bc2cpp_cfunc_result becomes a tail call of one shared entry per argument count,
 # which does those steps with `X_impl` passed by address: `return bc2cpp_shared_entry_oN(M, self, &X_impl);`.
@@ -35,8 +37,16 @@ module SharedEntry
           params = [*(['mrb_state*'] if state), *(['mrb_value'] * (args.size + 1))]
           fmt = "#{'o' * n}#{blk ? '&' : ''}"
           init = blk ? ' = mrb_nil_value()' : ''
-          get = args.empty? ? '' : "  mrb_value #{args.map { |a| a == 'b' ? "b#{init}" : a }.join(', ')};\n" \
-                                   "  mrb_get_args(M, \"#{fmt}\", #{args.map { |a| "&#{a}" }.join(', ')});\n"
+          get = if args.empty?
+                  ''
+                elsif !blk && EntryGlue.on? && n <= EntryGlue::ARGS_O_MAX
+                  # ARGS_O (entry_glue.rb): the same mrb_get_args call, as every all-`o` wrapper makes it.
+                  "  const mrb_value* bc2cpp_argv = bc2cpp_args_o(M, #{n});\n" +
+                    args.each_with_index.map { |a, i| "  mrb_value #{a} = bc2cpp_argv[#{i}];\n" }.join
+                else
+                  "  mrb_value #{args.map { |a| a == 'b' ? "b#{init}" : a }.join(', ')};\n" \
+                    "  mrb_get_args(M, \"#{fmt}\", #{args.map { |a| "&#{a}" }.join(', ')});\n"
+                end
           call = [*('M' if state), 'self', *args].join(', ')
           "[[gnu::noinline, maybe_unused]] inline mrb_value #{entry_name(n, blk, state)}(mrb_state* M, mrb_value self, " \
             "mrb_value (*fn)(#{params.join(', ')})) {\n#{get}  return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(#{call})});\n}\n"

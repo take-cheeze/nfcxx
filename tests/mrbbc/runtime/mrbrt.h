@@ -862,6 +862,7 @@ void mrbbc_child_status(MV *dst);
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
+void mrbbc_hash_update(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);

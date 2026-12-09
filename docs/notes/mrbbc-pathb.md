@@ -818,9 +818,10 @@ layouts with default/stress GC. They needed:
   character raises NotImplementedError rather than being left unmapped (`str_case_options.rb`, `rterr/str_case_option_*`).
   The case mappings without an option stay ASCII-only, as the pinned mruby's are, so TextCleaner's inputs change case only
   in ASCII letters and in U+0130/U+0131.
-Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer` and `Slug` are
-compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb` with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`);
-`Enum`, a subclass of Hash, remains outside.
+Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer`, `Slug`,
+`Enum` (a subclass of Hash), `NotificationLevels` and `TrustLevel` are compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb`
+with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`). An instance of a program's subclass of Hash is a Hash
+value carrying its class (`MHash.cls`), so Hash's builtins apply and the subclass's methods take precedence.
 24 of the site-setting validators (`lib/validators`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
 `TopMenu`, `ThemeMetadata`, `Acl::Permissions`, `Onebox::DomainChecker`, `MarkdownEndpoint::EmojiConverter` and
 `TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`.

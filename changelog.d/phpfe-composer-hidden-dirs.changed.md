@@ -1,0 +1,1 @@
+- phpfe: `--composer` no longer compiles the files of hidden directories, where packages keep their development tools (phpunit's `tools/.php-scoper/vendor`, `tools/.phpstan/vendor`): a fresh Laravel 13 application builds about 3600 fewer files.
