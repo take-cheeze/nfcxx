@@ -38,10 +38,12 @@ module NfcxxMrbbcBuild
   end
 
   # build SOURCES (in load order) into EXE and write its stamp from SETTINGS; INPUTS are further files EXE goes stale against
-  # (KEEP: those to list even outside the repository). Returns EXE. Aborts (SystemExit) when the build fails.
-  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [])
+  # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
+  # Aborts (SystemExit) when the build fails.
+  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil)
     inputs = inputs.dup
-    built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs)
+    built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
+                                        ir_output: ir_output)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built
