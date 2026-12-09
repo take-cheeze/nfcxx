@@ -1,6 +1,7 @@
-"""Tile a linear FP16 Conv/Bias/ReLU chain and run it with OpenVINO."""
+"""Plan and execute tiled linear Conv/Bias/ReLU chains."""
 
 from collections import defaultdict, deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 from operator import index
 
@@ -28,11 +29,8 @@ class Tile:
         return (bottom - top, right - left), self.padding
 
 
-class ConvSchedule:
-    """Compile one graph per tile signature, reusable for inputs of the same CHW shape."""
-
-    def __init__(self, input_shape, layers, *, tile_shape=None, tile_bytes=None,
-                 requests=2, device="NPU", core=None):
+class _ConvSchedule:
+    def __init__(self, input_shape, layers, *, tile_shape, tile_bytes, requests):
         self.input_shape = tuple(map(index, input_shape))
         self.layers = tuple(layers)
         if len(self.input_shape) != 3 or min(self.input_shape) < 1 or not self.layers:
@@ -113,6 +111,66 @@ class ConvSchedule:
                 tile = Tile(output, (top, left, bottom, right), tuple(reversed(pads)))
                 self.groups[tile.signature].append(tile)
 
+    def run(self, x):
+        """Run a CHW FP16 input and return the stitched CHW FP16 output."""
+        if x.shape != self.input_shape or x.dtype != np.float16:
+            raise ValueError("input must match the scheduled CHW shape and FP16 type")
+        output = np.empty(self.output_shape, dtype=np.float16)
+        for signature, tiles in self.groups.items():
+            count = min(self.requests, len(tiles))
+            with self._request_pool(self.models[signature], count) as free:
+                self._run_group(x, output, tiles, free)
+        return output
+
+    def _run_group(self, x, output, tiles, free):
+        pending = deque()
+
+        def finish():
+            request, tile = pending.popleft()
+            result = request.result()
+            top, left, bottom, right = tile.output
+            output[:, top:bottom, left:right] = result[0]
+            free.append(request)
+
+        try:
+            for tile in tiles:
+                top, left, bottom, right = tile.source
+                data = np.ascontiguousarray(x[None, :, top:bottom, left:right])
+                if not free:
+                    finish()
+                request = free.pop()
+                request.start(data)
+                pending.append((request, tile))
+            while pending:
+                finish()
+        finally:
+            # Drain other active requests if packing, submission or inference fails.
+            while pending:
+                request, _ = pending.popleft()
+                try:
+                    request.result()
+                except Exception:
+                    pass
+
+
+class _OpenVINORequest:
+    def __init__(self, model):
+        self.request = model.create_infer_request()
+
+    def start(self, data):
+        self.request.start_async({0: data})
+
+    def result(self):
+        self.request.wait()
+        return self.request.get_output_tensor().data
+
+
+class ConvSchedule(_ConvSchedule):
+    """Compile reusable tile graphs with OpenVINO."""
+
+    def __init__(self, input_shape, layers, *, tile_shape=None, tile_bytes=None,
+                 requests=2, device="NPU", core=None):
+        super().__init__(input_shape, layers, tile_shape=tile_shape, tile_bytes=tile_bytes, requests=requests)
         import openvino as ov
 
         core = ov.Core() if core is None else core
@@ -135,40 +193,5 @@ class ConvSchedule:
                 value = ops.relu(value)
         return ov.Model([value], [source], "conv_tile")
 
-    def run(self, x):
-        """Run a CHW FP16 input and return the stitched CHW FP16 output."""
-        if x.shape != self.input_shape or x.dtype != np.float16:
-            raise ValueError("input must match the scheduled CHW shape and FP16 type")
-        output = np.empty(self.output_shape, dtype=np.float16)
-        for signature, tiles in self.groups.items():
-            model = self.models[signature]
-            free = [model.create_infer_request() for _ in range(min(self.requests, len(tiles)))]
-            pending = deque()
-
-            def finish():
-                request, tile = pending.popleft()
-                request.wait()
-                top, left, bottom, right = tile.output
-                output[:, top:bottom, left:right] = request.get_output_tensor().data[0]
-                free.append(request)
-
-            try:
-                for tile in tiles:
-                    top, left, bottom, right = tile.source
-                    data = np.ascontiguousarray(x[None, :, top:bottom, left:right])
-                    if not free:
-                        finish()
-                    request = free.pop()
-                    request.start_async({0: data})
-                    pending.append((request, tile))
-                while pending:
-                    finish()
-            finally:
-                # Drain other active requests if packing, submission or inference fails.
-                while pending:
-                    request, _ = pending.popleft()
-                    try:
-                        request.wait()
-                    except Exception:
-                        pass
-        return output
+    def _request_pool(self, model, count):
+        return nullcontext([_OpenVINORequest(model) for _ in range(count)])

@@ -137,3 +137,48 @@ runtime request buffers. Both dimensions support partial edge tiles. Omit `tile_
 Run the numerical tests from this directory with `python -m unittest test_conv_schedule`.
 They use the OpenVINO CPU plugin by default. Set `NPU_TEST_DEVICE=NPU` to run them on an Intel NPU.
 The scheduling path needs NumPy and OpenVINO.
+
+### AMD XDNA
+
+```python
+from conv_xdna import XdnaConvSchedule
+
+schedule = XdnaConvSchedule(x.shape, layers, tile_shape=(8, 16), requests=2)
+y = schedule.run(x)
+```
+
+The IRON backend streams tiles of the same shape and padding through one AIE core. It loads weights
+once per tile group and keeps intermediate activations in core-local memory. The input and output
+ObjectFifos each have two slots by default, so DMA can fill or drain one slot while the core uses the
+other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget conservatively
+accounts for FP32 activations, parameters, and FIFO slots. The scalar kernel uses FP32 arithmetic
+throughout the chain and converts the final result to FP16 on the host.
+
+Use MLIR-AIE/IRON 1.4.3 with Peano, XRT, an importable matching `pyxrt`, and an XDNA device. Run
+`XDNA_TEST=1 python -m unittest -v test_conv_xdna` in the configured environment. The test covers
+an XDNA2 streamed chain at both buffer depths and asymmetric padding with tail tiles. The runtime
+needs enough locked memory to map the device. On this Linux host the render group's login limits
+provided that allowance, and the tests ran from a user-systemd session that inherited those limits.
+
+### Qualcomm HTP via ONNX Runtime
+
+The ONNX Runtime backend builds one FP32 ONNX graph per tile signature and submits tiles through a
+bounded pool. The QNN provider selects the HTP execution precision. The scheduler requires the
+whole tile graph to be assigned to the requested provider. The provider controls device placement
+and transfer. [QNN Execution Provider documentation](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)
+
+With a registered QNN plug-in and a selected HTP `OrtEpDevice`:
+
+```python
+from conv_ort import OrtConvSchedule
+
+schedule = OrtConvSchedule(
+    x.shape, layers, tile_shape=(8, 16), ep_device=htp_device,
+    provider_options={"backend_path": qnn.get_qnn_htp_path()},
+)
+y = schedule.run(x)
+```
+
+The ONNX path can be checked on CPU with `python -m unittest -v test_conv_ort`. Set `QNN_TEST=1`
+on a Qualcomm system with `onnxruntime_qnn` installed to exercise the HTP plug-in. HTP hardware
+verification is pending.
