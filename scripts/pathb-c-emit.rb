@@ -562,6 +562,9 @@ class CEmit
     if name == "mrbbc_user_call_kw" && stmts.length >= 2 && (stmts.length - 2).even?
       n_disp = (stmts.length - 2) / 2
       fns = []
+      # A branch that calls a function with the dispatcher's own arguments is a table entry; any other call (a body
+      # --prune-uncalled left out calls mrbbc_no_method) is a case of a switch the empty entries fall to.
+      others = {}
       ok_tbl = n_disp.times.all? do |k|
         l_s = stmts[2 * k]
         i_s = stmts[2 * k + 1]
@@ -570,17 +573,36 @@ class CEmit
            i_s[2][1][0] == "eval" && i_s[2][1][1].is_a?(Array) && i_s[2][1][1][0] == "call"
           callee = i_s[2][1][1][2]
           if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
-            fns << callee.name
+            if i_s[2][1][1][3..] == params[1..].map { |q| q[1] }
+              fns << callee.name
+            else
+              fns << "0"
+              others[k] = i_s[2][1][1]
+            end
             true
           end
         end
       end
-      if ok_tbl && !fns.empty?
+      if ok_tbl && fns.any? { |f| f != "0" }
         out = [prototype(name) + " {"]
         out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
         fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
         out << "  };"
-        out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        if others.empty?
+          out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        else
+          used = others.values.flat_map { |c| c[3..].select { |a| reg?(a) } }.uniq
+          used.each do |r|
+            t = @regs[r]
+            out << (ptr_type?(t) ? "  void *r#{r[1..]} = (void *)p#{r[1..]};" : "  #{reg_ctype(t)} r#{r[1..]} = p#{r[1..]};")
+          end
+          out << "  if ((unsigned int)p0 < #{fns.length}u) {"
+          out << "    if (tbl[p0]) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+          out << "    switch (p0) {"
+          others.each { |k, c| out << "    case #{k}: #{call(c)}; return;" }
+          out << "    }"
+          out << "  }"
+        end
         out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"
         out << "}"
         return out.join("\n")
