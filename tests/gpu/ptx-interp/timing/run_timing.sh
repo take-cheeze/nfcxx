@@ -183,6 +183,18 @@ expect_eq "eight devices: each device's memory is its own, 4096" "$m_gpu8" 4096
 expect_eq "one device: one memory system for all 32768 bytes" "$m_gpu1" 32768
 m_link=$(cycles store_all.ptx store_all --grid 8 --block 1024 ptr:1024 --sms 1 --devices 8 --bw 1 --xfer 1000 --link-bw 10 --link-lat 50)
 expect_eq "transfer over a link after the kernel: 4096 + 100 + 50" "$m_link" 4246
+#     The caches follow the same placement: two devices of one SM have two L1s, as two SMs do, and each device has its own
+#     L2. l1line.ptx, two blocks loading the same line: the DRAM bytes (--epj dram=1, summed over the blocks, where the
+#     time is a max and hides a hit) show whether the second block hit a cache the first one filled.
+lf=l1line.ptx
+d_l1_dev=$(energy_of "$lf" l1line --grid 2 --block 32 ptr:32 ptr:32 --sms 1 --devices 2 --l1 262144 --epj dram=1)
+d_l1_sms=$(energy_of "$lf" l1line --grid 2 --block 32 ptr:32 ptr:32 --sms 2 --l1 262144 --epj dram=1)
+expect_eq "two devices of one SM have two L1s, as two SMs do" "$d_l1_dev" "$d_l1_sms"
+d_l2_dev=$(energy_of "$lf" l1line --grid 2 --block 32 ptr:32 ptr:32 --sms 1 --devices 2 --l1 0 --l2 262144 --epj dram=1)
+d_l2_sms=$(energy_of "$lf" l1line --grid 2 --block 32 ptr:32 ptr:32 --sms 2 --l1 0 --l2 262144 --epj dram=1)
+[ "$d_l2_dev" -gt "$d_l2_sms" ] ||
+  { echo "each device has its own L2: two devices should move more DRAM bytes ($d_l2_dev) than one device of two SMs ($d_l2_sms)" >&2; exit 1; }
+echo "each device has its own L2 ($d_l2_dev > $d_l2_sms DRAM bytes)"
 
 # 9. Bad --lat is refused (exit 2) and an unknown class is not silently ignored.
 status=0; "$out/ptxi" "$ex" "${exargs[@]}" --lat dram=5 > /dev/null 2>&1 || status=$?

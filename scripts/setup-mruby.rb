@@ -45,7 +45,9 @@ rescue SystemCallError
   ['', 127]
 end
 
-Dir.chdir(File.join(File.dirname(File.expand_path($PROGRAM_NAME)), '..'))
+# The script's own path, absolute: the host-interpreter run below starts it again after the chdir.
+self_path = File.expand_path($PROGRAM_NAME)
+Dir.chdir(File.join(File.dirname(self_path), '..'))
 root = Dir.pwd
 work = File.join(root, 'build/mruby-tool')
 pin = '831da26b9021de0369d17b71b5667e2941a1a32d'   # mruby/mruby tag 4.0.0, same pin as tests/realworld/run_mruby.sh
@@ -54,7 +56,7 @@ mruby_cc = ENV['MRUBY_CC']
 
 if !mruby_cc.nil? && !mruby_cc.empty? && mruby_cc != 'cc'
   # the host interpreter first (no-op when present); unset, not empty: the gems' ENV.fetch('MRUBY_CC', 'cc') would take "" as the compiler
-  exit 1 unless run([RbConfig.ruby, $PROGRAM_NAME], env: { 'MRUBY_CC' => nil }) == 0
+  exit 1 unless run([RbConfig.ruby, self_path], env: { 'MRUBY_CC' => nil }) == 0
   cc = mruby_cc
   tag = '-nfcc'
 else

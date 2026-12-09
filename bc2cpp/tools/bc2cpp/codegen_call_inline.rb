@@ -40,6 +40,11 @@ class CodeGen
   # no closed-world proof and binds statically only to core definitions (compile_method), a state the caller's
   # function is not in.
   INLINE_CALL_SEND_OPS = Set[:SEND, :SEND0, :SSEND, :SSEND0].freeze
+  # Sends that answer from the calling frame: an inlined callee pushes no frame of its own, so these would read the
+  # caller's (its block, its name, its binding). A callee that makes one is not inlined; a dynamic send (`send`,
+  # `__send__`, `public_send`) may name one at run time.
+  INLINE_CALL_FRAME_SENDS = %w[block_given? iterator? __method__ __callee__ binding caller caller_locations
+                               local_variables proc lambda send __send__ public_send].to_set.freeze
   INLINE_CALL_LINE = /^(?<ind>[ \t]*)r(?<dest>\d+) = (?<impl>[A-Za-z_][\w$]*_impl)\(M, (?<args>(?:self|r\d+)(?:, r\d+)*)\);[ \t]*$/
 
   def inline_calls_enabled?
@@ -84,6 +89,7 @@ class CodeGen
     return nil if body.empty? || body.size > INLINE_CALL_MAX_INSNS
     allowed = d.core ? INLINE_CALL_OPS : INLINE_CALL_OPS | INLINE_CALL_SEND_OPS
     return nil unless body.all? { |insn, _| allowed.include?(insn.op) }
+    return nil if body.any? { |insn, _| INLINE_CALL_SEND_OPS.include?(insn.op) && INLINE_CALL_FRAME_SENDS.include?(insn.sym) }
     return nil unless body.any? { |insn, _| %i[RETURN RETNIL RETTRUE RETFALSE RETSELF].include?(insn.op) }
 
     body

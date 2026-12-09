@@ -312,6 +312,8 @@ def plan(args, facts, cwd)
   end
   opt[:srcs].each { |s| raise Unported, "no fact for #{s}" unless facts[s] }
   raise Unported, "no source" if opt[:srcs].empty?
+  # objects and archives given with the sources go to the bash's link, which neither plan below prints
+  raise Unported, "objects with a source are not ported" unless opt[:objs].empty?
   lines = if opt[:srcs].any? { |s| facts[s].modsrc }
             module_plan(opt, facts, cwd)
           else

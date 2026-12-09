@@ -21449,14 +21449,26 @@ static long fmt_chars(const MStr *s, long n) {
   return c;
 }
 
-/* Named arguments are symbol keys in the single hash argument. */
-static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer) {
+/* Named arguments are symbol keys in the single hash argument. unnumbered is the count of unnumbered arguments taken
+ * so far and numbered whether a numbered one was: a name after either is refused as mruby's check_name_arg does, with
+ * the name and its brackets in the message. */
+static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer, long unnumbered, int numbered) {
   long start = *pos, end = start, key_id, index;
+  int shown;
   char *name, msg[160];
   const MV *arg;
   while (end < fmt->len && fmt->p[end] != closer) end++;
   if (end == fmt->len) mrbbc_raise("ArgumentError", "malformed name - unmatched parenthesis");
   *pos = end + 1;
+  shown = (int)((end - start + 2) < 100 ? end - start + 2 : 100);   /* the name with its brackets */
+  if (unnumbered > 0) {
+    snprintf(msg, sizeof msg, "named%.*s after unnumbered(%ld)", shown, fmt->p + start - 1, unnumbered);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (numbered) {
+    snprintf(msg, sizeof msg, "named%.*s after numbered", shown, fmt->p + start - 1);
+    mrbbc_raise("ArgumentError", msg);
+  }
   if (ary_of(args)->len != 1 || tag_of(&ary_of(args)->items[0]) != MRBBC_HASH)
     mrbbc_raise("ArgumentError", "one hash required");
   arg = &ary_of(args)->items[0];
@@ -21470,8 +21482,7 @@ static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer)
     index = hash_index(hash_of(arg), &key);
     if (index >= 0) return hash_of(arg)->vals[index];
   }
-  snprintf(msg, sizeof msg, "key%.*s not found", (int)((end - start + 2) < 100 ? end - start + 2 : 100),
-           fmt->p + start - 1);
+  snprintf(msg, sizeof msg, "key%.*s not found", shown, fmt->p + start - 1);
   mrbbc_raise("KeyError", msg);
   return nil_value();
 }
@@ -21509,27 +21520,33 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
     scan = i;
     while (scan < f->len && f->p[scan] >= '0' && f->p[scan] <= '9') scan++;
     if (scan > i && scan < f->len && f->p[scan] == '$') {
+      /* mruby's check_pos_arg, then GETNTHARG: the order and the messages of its refusals */
       index = 0;
       while (i < scan) {
-        if (index >= ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "too few arguments");
-        index = index * 10 + f->p[i++] - '0';
+        if (index < 100000000) index = index * 10 + f->p[i] - '0';
+        i++;
       }
-      if (index == 0 || index > ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "invalid index");
       if (next != 0) {
         snprintf(msg, sizeof msg, "numbered(%ld) after unnumbered(%ld)", index, next);
         mrbbc_raise("ArgumentError", msg);
       }
-      if (style && strcmp(style, "named") == 0) mrbbc_raise("ArgumentError", "numbered after named");
+      if (style && strcmp(style, "named") == 0) {
+        snprintf(msg, sizeof msg, "numbered(%ld) after named", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index < 1) {
+        snprintf(msg, sizeof msg, "invalid index - %ld$", index);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (index > ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "too few arguments");
       style = "numbered";
       arg = ary_of(&roots[1])->items[index - 1];
       has_arg = 1;
       i++;
     } else if (i < f->len && f->p[i] == '<') {
       i++;
-      if (next != 0 || (style && strcmp(style, "numbered") == 0))
-        mrbbc_raise("ArgumentError", "named argument mixed with positional arguments");
+      arg = fmt_named_arg(&roots[1], f, &i, '>', next, style && strcmp(style, "numbered") == 0);
       style = "named";
-      arg = fmt_named_arg(&roots[1], f, &i, '>');
       has_arg = 1;
     }
     for (; i < f->len; i++) {
@@ -21581,10 +21598,8 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
       continue;
     }
     if (!has_arg && (conv == '<' || conv == '{')) {
-      if (next != 0 || (style && strcmp(style, "numbered") == 0))
-        mrbbc_raise("ArgumentError", "named argument mixed with positional arguments");
+      arg = fmt_named_arg(&roots[1], f, &i, conv == '<' ? '>' : '}', next, style && strcmp(style, "numbered") == 0);
       style = "named";
-      arg = fmt_named_arg(&roots[1], f, &i, conv == '<' ? '>' : '}');
       has_arg = 1;
       if (conv == '{') conv = 's';
       else {

@@ -450,6 +450,8 @@ CALL_INL = <<~RUBY5
     def sq2(n); sq(n) + sq(n); end
     def each_sq(a); a.map { |x| x * x }; end
     def label(n); n > 0 ? 'pos' : 'neg'; end
+    def blk?(a); block_given?; end
+    def mname(a); __method__; end
   end
 
   class IcUse
@@ -466,6 +468,8 @@ CALL_INL = <<~RUBY5
     def missing(o); IcPoint.new(0, 0).zork(o); end
     def blocky(a); IcPoint.new(0, 0).each_sq(a); end
     def named(n); pt = IcPoint.new(0, 0); [pt.label(n), pt.label(-n)]; end
+    def given(n, &b); IcPoint.new(0, 0).blk?(n); end
+    def whoami(n); IcPoint.new(0, 0).mname(n); end
   end
 RUBY5
 CALL_INL_EXPECTED = {
@@ -493,7 +497,9 @@ CALL_INL_EXPECTED = {
   'IcUse.new.sends(nil.to_i)' => '[0, 2, false]',
   'begin; IcUse.new.missing(1); rescue NoMethodError => e; e.class; end' => 'NoMethodError',
   'IcUse.new.blocky([1, 2, 3])' => '[1, 4, 9]',
-  'IcUse.new.named(2)' => '["pos", "neg"]'
+  'IcUse.new.named(2)' => '["pos", "neg"]',
+  'IcUse.new.given(1) { }' => 'false',
+  'IcUse.new.whoami(1)' => ':mname'
 }.freeze
 OWNERS_INL = %w[IcPoint IcUse].freeze
 
@@ -735,6 +741,9 @@ Dir.mktmpdir('stack-tuples') do |dir|
   end
   check.call('IcUse#named keeps the call to a callee that builds a String literal (STRING is not inlined)',
              !method_chunk(inl_code, 'IcUse', 'named').include?('CALL_INLINE'))
+  # A callee whose send reads the calling frame (block_given?, __method__) is not inlined: inlined, it would read the caller's.
+  check.call('IcUse#given keeps the call to a callee that asks block_given?', !method_chunk(inl_code, 'IcUse', 'given').include?('CALL_INLINE'))
+  check.call('IcUse#whoami keeps the call to a callee that asks __method__', !method_chunk(inl_code, 'IcUse', 'whoami').include?('CALL_INLINE'))
   check.call('IcUse#blocky keeps the call to a callee with a block', !method_chunk(inl_code, 'IcUse', 'blocky').include?('CALL_INLINE'))
   check.call('IcPoint#twice inlines its self call to IcPoint#sumxy (an SSEND bound to one definition)',
              method_chunk(inl_code, 'IcPoint', 'twice').include?('// CALL_INLINE IcPoint#sumxy ('))

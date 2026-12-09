@@ -73,14 +73,15 @@
  * boundary). A global load (or generic load, which is charged as global) whose line is present costs l1; one whose line
  * is absent fills the line, evicting whatever line had the same index, and then goes to the L2 (below), which decides
  * between l2 and global. Stores and atomics write through without allocating: they cost what they did before, and
- * neither hit nor fill. The SM of a thread is its block index mod --sms, and the blocks of one SM share its cache, so
+ * neither hit nor fill. The SM of a thread is its block index mod (--sms x --devices), as the timing places blocks,
+ * and the blocks of one SM share its cache, so
  * a later block hits on lines an earlier block loaded. Hit or miss is decided when the interpreter executes the load, so it follows the order the schedule runs
  * the loads in, not the clocks. Two limits follow: a fill is immediate, so a second load of a line still in flight
  * counts as a hit (no miss merging), and the estimate of a kernel whose hits depend on the order of its loads can
  * differ between schedules, which --explore and --random report as a range. When each line is loaded by one thread,
  * or by threads that always load in the same order, the hits are the same in every schedule and so is the estimate.
  *
- * L2 (--l2 BYTES, a multiple of 128; default 0 = no cache). One cache for the whole device, shared by every SM: a
+ * L2 (--l2 BYTES, a multiple of 128; default 0 = no cache). One cache for each device (--devices), shared by its SMs: a
  * direct-mapped cache of 128-byte lines, BYTES/128 of them, indexed and tagged by the line address as the L1 is, and
  * empty at the start of every schedule. It is consulted only by a global load that missed its SM's L1, and a load that
  * hits it costs l2 (--lat l2=CYCLES, default 120) and moves no DRAM bytes. A load that misses it costs global, moves its
@@ -1048,10 +1049,12 @@ static int timing_blocks; /* of the last schedule */
 #define LINE_BYTES 128
 #define L1_MAX_BYTES (1ULL << 30)
 static uint64_t l1_bytes, l1_lines;
-static uint64_t *l1_tag; /* sms * l1_lines entries: the line each holds, or UINT64_MAX when empty */
+static uint64_t *l1_tag; /* sms * devices * l1_lines entries (one L1 per SM of the machine): the line each holds, or
+                          * UINT64_MAX when empty */
 /* The L2 (the header comment says how it works). l2_lines is for the whole device; 0 means no cache. */
 static uint64_t l2_bytes, l2_lines;
-static uint64_t *l2_tag; /* l2_lines entries: the line each holds, or UINT64_MAX when empty */
+static uint64_t *l2_tag; /* devices * l2_lines entries (one L2 per device): the line each holds, or UINT64_MAX when
+                          * empty */
 /* Warp costs (--timing only; see the header). Per thread and instruction: [0] steps, [1] steps with the predicate
  * true, [2] those that missed the L1, [3] those that also missed the L2. Per warp and instruction: the maxima of those
  * over the warp's lanes, for the current epoch. Per warp: the cost
@@ -1142,7 +1145,8 @@ static int warp_live(int block, int k) {
 static int l1_load(const Thread *t, uint64_t addr) {
   if (!l1_lines) return 0;
   uint64_t line = addr / LINE_BYTES;
-  uint64_t *slot = &l1_tag[(uint64_t)(t->block % sms) * l1_lines + line % l1_lines];
+  /* The SM of the machine that runs the block, as timing_finish places it: block mod (sms x devices). */
+  uint64_t *slot = &l1_tag[(uint64_t)(t->block % (sms * devices)) * l1_lines + line % l1_lines];
   if (*slot == line) return 1;
   *slot = line;
   return 0;
@@ -1150,10 +1154,12 @@ static int l1_load(const Thread *t, uint64_t addr) {
 
 /* A global load that missed its L1: 1 if the device-wide L2 holds its line. A miss fills the line. Returns 0 with no L2,
  * so the caller charges global. */
-static int l2_load(uint64_t addr) {
+static int l2_load(const Thread *t, uint64_t addr) {
   if (!l2_lines) return 0;
   uint64_t line = addr / LINE_BYTES;
-  uint64_t *slot = &l2_tag[line % l2_lines];
+  /* The device of the block's SM (timing_finish: SM g of the machine is device g / sms); each device has its own L2. */
+  uint64_t dev = (uint64_t)((t->block % (sms * devices)) / sms);
+  uint64_t *slot = &l2_tag[dev * l2_lines + line % l2_lines];
   if (*slot == line) return 1;
   *slot = line;
   return 0;
@@ -1384,11 +1390,11 @@ static void timing_report(void) {
     fprintf(stderr, "energy: %.0f pJ (uncalibrated: the values are the --epj ones, last schedule)\n", energy_last);
   if (timing_min == timing_max)
     fprintf(stderr, "timing: %llu cycles estimated (%d blocks on %d SMs, %llu schedules)\n",
-            (unsigned long long)timing_min, timing_blocks, sms, (unsigned long long)timing_n);
+            (unsigned long long)timing_min, timing_blocks, sms * devices, (unsigned long long)timing_n);
   else
     fprintf(stderr, "timing: %llu to %llu cycles over %llu schedules (%d blocks on %d SMs)\n",
             (unsigned long long)timing_min, (unsigned long long)timing_max, (unsigned long long)timing_n, timing_blocks,
-            sms);
+            sms * devices);
 }
 
 static uint64_t special_value(const Launch *l, const uint64_t *tid, const uint64_t *ctaid, int sp) {
@@ -1561,7 +1567,7 @@ static void step(Thread *t) {
       cls = LAT_L1;
     } else {
       l1miss = 1;
-      if (l2_load(addr))
+      if (l2_load(t, addr))
         cls = LAT_L2;
       else
         gmiss = 1;
@@ -1848,8 +1854,8 @@ static void reset_threads(void) {
   }
   memset(arrived, 0, (size_t)nblocks * BARRIERS * sizeof *arrived);
   for (int b = 0; b < nblocks; b++) live[b] = tpb;
-  if (l1_lines) memset(l1_tag, 0xff, (size_t)sms * l1_lines * sizeof *l1_tag); /* every entry UINT64_MAX: empty */
-  if (l2_lines) memset(l2_tag, 0xff, (size_t)l2_lines * sizeof *l2_tag);
+  if (l1_lines) memset(l1_tag, 0xff, (size_t)sms * devices * l1_lines * sizeof *l1_tag); /* every entry UINT64_MAX: empty */
+  if (l2_lines) memset(l2_tag, 0xff, (size_t)devices * l2_lines * sizeof *l2_tag);
   steps = 0;
 }
 
@@ -2189,12 +2195,12 @@ int main(int argc, char **argv) {
   }
   if (l1_bytes) {
     l1_lines = l1_bytes / LINE_BYTES;
-    l1_tag = malloc((size_t)sms * l1_lines * sizeof *l1_tag);
+    l1_tag = malloc((size_t)sms * devices * l1_lines * sizeof *l1_tag);
     if (!l1_tag) fail(EXIT_FAULT, "out of memory for the L1");
   }
   if (l2_bytes) {
     l2_lines = l2_bytes / LINE_BYTES;
-    l2_tag = malloc(l2_lines * sizeof *l2_tag);
+    l2_tag = malloc((size_t)devices * l2_lines * sizeof *l2_tag);
     if (!l2_tag) fail(EXIT_FAULT, "out of memory for the L2");
   }
   setup_threads(grid, block, frame, local_start);

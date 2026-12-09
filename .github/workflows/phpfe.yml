@@ -127,7 +127,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/phpfe/cache
-          key: phpfe-laravel-${{ hashFiles('tools/phpfe/*', 'scripts/pathb-qbe-emit.rb', 'scripts/php-build.sh', 'scripts/setup-qbe.sh', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb') }}
+          key: phpfe-laravel-${{ hashFiles('tools/phpfe/*', 'scripts/pathb-qbe-emit.rb', 'scripts/php-build.sh', 'scripts/setup-qbe.sh', 'scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb') }}
 
       # The skeleton's scripts write .env (before the install, as create-project runs them) and then an APP_KEY and
       # migrate SQLite (after it: Composer 2.7 runs them even with --no-install, before vendor/ is there). The framework

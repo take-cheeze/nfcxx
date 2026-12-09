@@ -185,7 +185,7 @@ jobs:
             build/sqlite/src
             build/sqlvm/src
             build/sqlvm/${{ matrix.backend }}
-          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
