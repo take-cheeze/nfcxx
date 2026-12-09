@@ -7716,6 +7716,16 @@ static MV vals_sum(const MV *items, long n) {
 }
 
 /* `[src[0], ..., src[n-1]].sum` of a literal array that does not escape. dst may be one of the sources. */
+/* A call asks a multi_ret method (mrb_lower.cpp) for its values in place of the array; the method takes the request on
+ * entry, before anything can raise or call. The request is the runtime's, so both tiers of nfcast-rb see it. */
+static long mrbbc_mret_req;
+void mrbbc_mret_ask(void) { mrbbc_mret_req = 1; }
+long mrbbc_mret_take(void) {
+  const long r = mrbbc_mret_req;
+  mrbbc_mret_req = 0;
+  return r;
+}
+
 void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
   MV r = vals_sum(src, n);
   *dst = r;

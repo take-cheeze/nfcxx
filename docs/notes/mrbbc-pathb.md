@@ -1797,8 +1797,10 @@ A self call of such a method whose value is only destructured right after gets t
 temporaries that the code after the `AREF`s writes before it reads them.
 
 The world stays open. The call looks the method up as any call does (`mrbbc_find_ic`). Only the branch for a method number
-whose body is a `multi_ret` body of the same n asks for the values. It sets the cell `mrbbc_mret` and calls the body's
-function. The function takes the cell and clears it on entry (`root_frame`), before anything can raise or call. At the
+whose body is a `multi_ret` body of the same n asks for the values. It calls `mrbbc_mret_ask` and then the body's
+function. The function takes the request and clears it on entry (`mrbbc_mret_take` in `root_frame`), before anything can
+raise or call. The request is the runtime's, not a cell of the module: nfcast-rb's compiled object has its own copies of
+the module's data, and a caller in one tier may call a function in the other. At the
 `ARRAY` before a return, the function then writes items 1 .. n-1 to the caller's registers after `ret`. It leaves item 0
 in the returned register, so the return writes it to `R[a]`. Without the request, the same function makes the array.
 

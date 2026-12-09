@@ -586,6 +586,8 @@ void mrbbc_ary_new(MV *dst, long cap);
 void mrbbc_ary_lit(MV *dst, const MV *src, long n);
 void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 void mrbbc_vals_sum(MV *dst, const MV *src, long n);
+void mrbbc_mret_ask(void);
+long mrbbc_mret_take(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 

@@ -194,7 +194,6 @@ struct Shared {
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, unsigned> multi_ret;  // multi_ret's answers (0: not such a body)
-  bool mret_cell = false;                        // the data item mrbbc_mret is written (mret_cell)
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -349,7 +348,7 @@ struct Ctx {
   std::string enter_given;
   unsigned long enter_shape = 0;
   // a method whose returns give their values to the caller's registers when it asks (multi_ret): the long that root_frame
-  // takes from mrbbc_mret on entry (nonzero: the caller asked)
+  // takes the request on entry (mrbbc_mret_take; nonzero: the caller asked)
   std::string mret;
   // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
   // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
@@ -1471,12 +1470,6 @@ std::string send_ic(Shared &sh) {
   return "@\"" + item + "\"";
 }
 
-// The cell a call sets to ask a multi_ret method for its values (a zeroed static long), its operand.
-std::string mret_cell(Shared &sh) {
-  if (!sh.mret_cell) sh.data << "(global \"mrbbc_mret\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
-  sh.mret_cell = true;
-  return "@\"mrbbc_mret\"";
-}
 
 std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
@@ -3137,9 +3130,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
         if (mret != nullptr && mret->count(m) != 0) {
-          const std::string cell = c.fresh();
-          c.line("(let " + cell + " (ptr long) (offset " + mret_cell(sh) + " 0))");
-          call = "(store long " + cell + " (const long 1)) " + call + " (set " + spread + " (const bool 1))";
+          call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
@@ -5182,10 +5173,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   std::ostringstream out;
   // a multi_ret method takes the caller's request first, before anything can raise or call (and clears it)
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
-    const std::string p = c.fresh();
-    out << "  (let " << p << " (ptr long) (offset @\"mrbbc_mret\" 0))\n"
-        << "  (let " << c.mret << " long (load long " << p << "))\n"
-        << "  (store long " << p << " (const long 0))\n";
+    out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
   }
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
   const std::string base = c.heap ? c.fresh() : "$\"frame\"";
@@ -5794,7 +5782,7 @@ bool comparison_op(int op) {
 //
 // A self call of the method whose value is only destructured right after (`s, d = pair(i, 3)`: SSEND a, then AREF of R[a]
 // for 0 .. n-1, and R[a] .. R[a+n-1] written before they are read) asks for the values in place of the array: the branch
-// that calls the body's function (emit_method_branches) sets the cell mrbbc_mret first, which the function takes on entry
+// that calls the body's function (emit_method_branches) asks first (mrbbc_mret_ask), and the function takes the request on entry (mrbbc_mret_take)
 // (root_frame). The function's ARRAY before a return then writes items 1 .. n-1 to the caller's registers after ret
 // (R[a+1] ...) and leaves item 0 in R[r], which the return gives (R[a]); without the request it makes the array. Any other
 // method the call finds (one defined later, a method_missing, a native one) gives a value, which mrbbc_aref_spread
@@ -6362,7 +6350,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 
   Ctx c(sh, irep, kind, frame_regs);
   if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
-    mret_cell(sh);
     c.mret = c.fresh();
   }
   // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
