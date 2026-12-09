@@ -158,7 +158,8 @@ with `./` or `../`) and run the compiled file; a file that was not compiled in i
 warning (`include`) or error (`require`), except a file with no PHP code in it (no `<?`), whose text is printed as php
 prints it. `--skip-refused` leaves out the files the front end refuses. A program that writes PHP files and includes
 them (Blade's compiled views) needs them written before the build and compiled in: for Laravel,
-`php artisan view:cache`, then the files of `storage/framework/views` given to the build.
+`php tools/phpfe/laravel_views.php DIR`, then the files of `storage/framework/views` given to the build (`--composer`
+takes them as the project's).
 
 - **Variables.** The top-level code binds its variables by name to the current symbol table (`phprt_global_var`), the
   globals or, for a file included in a function, that function's table: a function that includes files, or uses `$$`,
@@ -241,10 +242,13 @@ syntax), and the program prints what `php artisan` prints for `--version`, `list
 `model:show User` and an unknown command (`inspire` differs in its random quote). Built from `public/index.php`, it
 answers under `prog --serve` as `php -S` does (`APP_DEBUG=false`): the welcome page byte for byte, `/up` but for its
 "rendered in" time, the 404 page, and 405 for a method a route does not take. The Blade views must be compiled before
-the build (see "Whole programs"): `php artisan view:cache` compiles the application's, but not the framework's own
-(`/up`'s `health-up.blade.php`), which php compiles into `storage/framework/views` the first time it serves the page.
-`tests/phpfe/laravel.sh DIR` runs `view:cache`, builds an installed application's `artisan` and compares those
-commands' stdout and status with php's; CI's `laravel` job (`.github/workflows/phpfe.yml`) runs it on a fresh
+the build (see "Whole programs"): `php tools/phpfe/laravel_views.php DIR` runs `artisan view:cache`, which compiles
+the views of the view paths and of the registered namespaces, then the views code names by a path of its own
+(`__DIR__.'/../resources/health-up.blade.php'`, the page of `/up`), each under the path as the code spells it, since
+Laravel names a compiled view by a hash of that string. `view:cache` alone leaves `/up` a 500, its view not compiled
+in. `tests/phpfe/laravel.sh DIR` compiles the views that way, builds an installed application's `artisan` and
+compares those commands' stdout and status with php's, then builds `public/index.php` and compares `/`, `/up` and a
+404 under `--serve` with `php -S`; CI's `laravel` job (`.github/workflows/phpfe.yml`) runs it on a fresh
 application with the framework at 13.45, keeping `build/phpfe/cache` between runs.
 
 ## Runtime (tools/phpfe/runtime)
