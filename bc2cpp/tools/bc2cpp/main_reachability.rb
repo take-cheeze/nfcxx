@@ -12,7 +12,10 @@ module MainReachability
 
   module_function
 
-  def analyze(ireps, definitions, roots, native_paths: [], prunable_keys: Set.new, aliases: {}, seed_named: true, trace: false)
+  # boot_world: a world dump (WorldDump) gives the roots, so a reflective site no method body holds (the top level and the
+  # class bodies, which the boot ran) is a note rather than a refusal.
+  def analyze(ireps, definitions, roots, native_paths: [], prunable_keys: Set.new, aliases: {}, seed_named: true, trace: false,
+              boot_world: false)
     methods = definitions.values.flatten.filter_map do |definition|
       label = definition.irep || definition.copy_irep
       next unless label
@@ -107,7 +110,9 @@ module MainReachability
               cite.call(literal_names, 'lookup', "#{irep.file}:#{insn.lineno}: #{insn.sym}")
             else
               reason = "#{irep.file}:#{insn.lineno}: #{insn.sym} requires named-call roots"
-              if CoreDefs.core_source?(irep.file)
+              if boot_world && body.nil?
+                notes << "#{reason} (boot code: bounded by the world dump)"
+              elsif CoreDefs.core_source?(irep.file)
                 notes << reason
               else
                 refusals << reason

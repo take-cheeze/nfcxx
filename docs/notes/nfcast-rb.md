@@ -112,6 +112,11 @@ on-stack replacements. `nfcast-rb --compiled-ir PROGRAM.ir` prints the module th
 `NFCAST_RB_VERBOSE=1` says when the tier compiles and when it switches. `NFCAST_RB_PRINT_VALUE=1` prints
 the program's value the way mruby's `p` does (`tests/mrbbc/runtime/driver.c`).
 
+`MRBBC_WORLD_DUMP=PATH` (with `MRBBC_WORLD_DUMP_AT=Owner#name`) takes the world dump
+([mrbbc-world-dump.md](mrbbc-world-dump.md)). The program runs interpreted, with the tier off. The interpreter reports
+the start of each method body `mrb_mN` to the runtime (`set_enter_hook`), and the runtime writes the dump when the entry
+starts.
+
 ## On-stack replacement
 
 A call that is running in the interpreter when the compiled object arrives moves to compiled code at its next loop
