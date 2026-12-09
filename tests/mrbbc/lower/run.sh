@@ -455,6 +455,19 @@ else
   fail=1
 fi
 
+# --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
+printf '[1].each { |x| x }\n' | sed 'p;p;p;p;p' > "$work/flat.rb"
+if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --flat-dispatch "$work/flat.rite" > "$work/flat.ir"; then
+  if sed -n '/^(function "mrbbc_user_yield"/,/^  (return))$/p' "$work/flat.ir" | grep -q '(lt\.s'; then
+    echo "FAIL flat dispatch: mrbbc_user_yield still splits its blocks"
+    fail=1
+  fi
+else
+  echo "FAIL flat dispatch: the lowering of --flat-dispatch failed"
+  fail=1
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086
