@@ -20,8 +20,9 @@ does. Existing build integrations can use the path printed by setup as `BC2CPP_M
 The runner-specific compiler setting keeps nfcxx's bootstrap helpers on the host compiler; globally setting
 `CXX=nfcxx` can make those helpers recursively build themselves.
 
-This executable runs baked mruby bytecode. The experimental `bc2cpp-self` build, which translates bc2cpp's own
-Ruby methods to C++, is built by `scripts/setup-bc2cpp-self.sh` and run by `scripts/bc2cpp-self`.
+This executable runs baked mruby bytecode. The `bc2cpp-self` build, which translates bc2cpp's own Ruby methods to
+C++, is built by `scripts/setup-bc2cpp-self.sh` and run by `scripts/bc2cpp-self`; `scripts/bc2cpp` runs it in place
+of this runner while it is fresh (`BC2CPP_RUNNER=auto|bytecode|self`).
 See [the self-AOT build instructions](../../../docs/notes/bc2cpp-self-aot.md).
 
 The equivalent direct rake build, from the selected world's `3rd/mruby`, is:

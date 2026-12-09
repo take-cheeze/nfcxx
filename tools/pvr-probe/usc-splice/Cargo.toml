@@ -1,0 +1,18 @@
+# usc-splice: list, assemble and splice PowerVR Rogue USC instruction groups, with yakogl's encoder and
+# decoder (docs/notes/pvr-probe.md, D8; README.md). A host tool; nothing here runs on the board.
+[package]
+name = "usc-splice"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace, so no Cargo workspace above it picks it up.
+[workspace]
+
+[dependencies]
+# yakogl, checked out by fetch-yakogl.sh into build/yakogl at the repository root, at the base of
+# docs/notes/yakogl-upstream/. Not a git dependency: yakogl's tree records a submodule (`wt`) with no URL,
+# which Cargo's git source refuses to check out. Nothing here needs yakogl-upstream's patch: the tool
+# builds the int8_16 forms itself (src/asm.rs). Built for the host, with the in-process compiler and no
+# offline table.
+yakogl = { path = "../../../build/yakogl", default-features = false, features = ["gpu-powervr", "host-test", "shaderc-online", "no-shader-table"] }

@@ -22,6 +22,7 @@ require "open3"
 require "rbconfig"
 require_relative "nfcxx-setup"
 require_relative "nfcxx-cu-cpp2-args"
+require_relative "nfcxx-mrbbc"
 
 module NfcxxSetupArgs
   module_function
@@ -144,7 +145,7 @@ module NfcxxSetupArgs
   end
 
   def host_sys(ruby, command)
-    Open3.capture2(ruby, File.join(ROOT, "scripts", "host-sys.rb"), command, err: File::NULL).first.to_s.chomp
+    Open3.capture2(*NfcxxMrbbc.script_command("host-sys.rb", ruby), command, err: File::NULL).first.to_s.chomp
   end
 
   # the setup options of the loop's state for ARGV, memoized per process (the refusals and the planned state both read them);
