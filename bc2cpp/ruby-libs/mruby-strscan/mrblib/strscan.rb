@@ -1,4 +1,5 @@
-# StringScanner: the methods bc2cpp uses (scan, check, skip, skip_until, match?, eos?, pos, matched, matched_size, []). Positions are byte offsets,
+# StringScanner: the methods bc2cpp uses (scan, check, skip, skip_until, scan_until, peek, match?, eos?, pos, matched,
+# matched_size, []). Positions are byte offsets,
 # as in CRuby. Each match is anchored at the position by a cached \A(?:...) form of the pattern.
 class StringScanner
   attr_reader :string, :matched
@@ -50,6 +51,19 @@ class StringScanner
     @matched = match[0]
     @pos += skipped
     skipped
+  end
+
+  # Like skip_until, returning the text from the position through the end of the match.
+  def scan_until(pattern)
+    start = @pos
+    return nil unless skip_until(pattern)
+
+    @string.byteslice(start, @pos - start)
+  end
+
+  # The next +length+ bytes, without advancing.
+  def peek(length)
+    @string.byteslice(@pos, length) || ''
   end
 
   # A group of the last match, by index or name.

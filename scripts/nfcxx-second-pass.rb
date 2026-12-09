@@ -20,6 +20,7 @@
 #       the found check. Then sp_run=1 with hsyms and args2 (ARGS without --cache=), or sp_run=0.
 #       Checked by tests/driver-secondpass-plan/run.sh.
 
+require "open3"
 require_relative "trace"
 
 module NfcxxSecondPass
@@ -74,7 +75,8 @@ module NfcxxSecondPass
   # and trace_end around the line keep the span, so none is recorded here. The status is the line's "|| exit $?". A run ended
   # by a signal ends this process by the same signal (the bash's direct child does), so the shell reports it as it does.
   def run(root, hostsyms, args)
-    system(second_pass_env(hostsyms), RbConfig.ruby, File.join(root, "scripts", "nfcxx.rb"), *args)
+    # (the compiled helper has no RbConfig: it runs the ruby on PATH)
+    system(second_pass_env(hostsyms), defined?(RbConfig) ? RbConfig.ruby : "ruby", File.join(root, "scripts", "nfcxx.rb"), *args)
     return $?.exitstatus if $?.exitstatus
 
     sig = $?.termsig
@@ -114,7 +116,7 @@ module NfcxxSecondPass
 
   # the host symbols of OBJ: nm -C with the _INTERNAL_..:: scopes removed (the bash nm | sed); a failing nm gives nothing
   def host_symbols(obj)
-    out = IO.popen(["nm", "-C", obj], err: File::NULL, &:read).to_s
+    out, _err, _status = Open3.capture3("nm", "-C", obj)
     out.gsub(/_INTERNAL_[A-Za-z0-9_]*::/, "")
   rescue SystemCallError
     ""
@@ -122,15 +124,29 @@ module NfcxxSecondPass
 
   def found?(hostsyms, unresolved)
     syms = File.file?(hostsyms) ? File.read(hostsyms) : ""
-    names = File.file?(unresolved) ? File.read(unresolved).each_line.select { |l| l.end_with?("\n") }.map(&:chomp) : []
+    names = File.file?(unresolved) ? File.read(unresolved).lines.select { |l| l.end_with?("\n") }.map { |l| l.chomp } : []
     names.any? do |k|
-      !k.empty? && syms.each_line.any? { |line| line.match?(/(^|[ :])#{Regexp.escape(k)}</) }
+      !k.empty? && syms.lines.any? { |line| kernel_use?(line, k) }
     end
+  end
+
+  # the bash's grep -E "(^|[ :])NAME<" on one line of the host symbols: NAME< at the line's start or after a space or a colon
+  # (a search for the text, so a name with regexp characters means itself, as the bash escaped it)
+  def kernel_use?(line, name)
+    text = "#{name}<"
+    i = line.index(text)
+    while i
+      return true if i.zero? || line[i - 1] == " " || line[i - 1] == ":"
+      i = line.index(text, i + 1)
+    end
+    false
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  cmd, *rest = ARGV
+# the command line (see the usage above); its status. The script runs it, and so does the compiled helper
+# (scripts/nfcxx-second-pass-main.rb, built through mrbbc by scripts/setup-mrbbc-scripts.rb).
+def nfcxx_second_pass_main(argv)
+  cmd, *rest = argv
   case cmd
   when "found"
     hostsyms, unresolved = rest
@@ -139,11 +155,11 @@ if $PROGRAM_NAME == __FILE__
   when "rerun"
     root, hostsyms, pid, *args = rest
     abort "nfcxx-second-pass: rerun ROOT HOSTSYMS PID ARGS..." unless pid
-    exit NfcxxSecondPass.rerun(root, hostsyms, pid.to_i, args)
+    return NfcxxSecondPass.rerun(root, hostsyms, pid.to_i, args)
   when "run"
     root, hostsyms, *args = rest
     abort "nfcxx-second-pass: run ROOT HOSTSYMS ARGS..." unless hostsyms
-    exit NfcxxSecondPass.run(root, hostsyms, args)
+    return NfcxxSecondPass.run(root, hostsyms, args)
   when "host-symbols"
     obj, dest = rest
     abort "nfcxx-second-pass: host-symbols OBJ DEST" unless dest
@@ -155,4 +171,7 @@ if $PROGRAM_NAME == __FILE__
   else
     abort "nfcxx-second-pass: found HOSTSYMS UNRESOLVED, host-symbols OBJ DEST, rerun ROOT HOSTSYMS PID ARGS... or plan (got #{cmd.inspect})"
   end
+  0
 end
+
+exit nfcxx_second_pass_main(ARGV) if $PROGRAM_NAME == __FILE__

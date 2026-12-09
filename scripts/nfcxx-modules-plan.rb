@@ -126,7 +126,11 @@ def main(state_path, reply_path)
   0
 end
 
-if $PROGRAM_NAME == __FILE__
-  abort "usage: nfcxx-modules-plan.rb STATE REPLY" unless ARGV.size == 2
-  exit(main(ARGV[0], ARGV[1]))
+# the command line; its status. The script runs it, and so does the compiled helper (scripts/nfcxx-modules-plan-main.rb, built
+# through mrbbc by scripts/setup-mrbbc-scripts.rb).
+def nfcxx_modules_plan_main(argv)
+  abort "usage: nfcxx-modules-plan.rb STATE REPLY" unless argv.size == 2
+  main(argv[0], argv[1])
 end
+
+exit(nfcxx_modules_plan_main(ARGV)) if $PROGRAM_NAME == __FILE__

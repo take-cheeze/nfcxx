@@ -5,21 +5,13 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 exe=$root/build/mrbbc-scripts/nfcxx-state-records
 backend=${NFCXX_STATE_RECORDS_BACKEND:-auto}
 case $backend in auto|ruby|mrbbc) ;; *) echo 'NFCXX_STATE_RECORDS_BACKEND must be auto, ruby or mrbbc' >&2; exit 2 ;; esac
-fresh=1
-[ -x "$exe" ] || fresh=0
-for source in scripts/nfcxx-state.rb scripts/nfcxx-state-records.rb scripts/nfcxx-state-records-main.rb scripts/setup-mrbbc-scripts.rb \
-              scripts/pathb-qbe-emit.rb tests/mrbbc/runtime/mrbbc_builtin_names.inc \
-              bc2cpp/tools/script_world/mrbbc_build.rb \
-              tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h \
-              tests/mrbbc/runtime/mrbrt_internal.h tests/mrbbc/runtime/mrbrt_crmath.c tests/mrbbc/runtime/mrbrt_gem_complex.c \
-              tests/mrbbc/runtime/mrbrt_gem_enum_lazy.c tests/mrbbc/runtime/mrbrt_gem_random.c tests/mrbbc/runtime/mrbrt_gem_time.c \
-              tests/mrbbc/runtime/mrbrt_uv.c \
-              tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c build/mrbbc/mrbbc_lower; do
-  [ ! "$root/$source" -nt "$exe" ] || fresh=0
-done
+# fresh: built, with a stamp none of whose inputs is newer or gone (the driver's rule, scripts/nfcxx-mrbbc.rb)
+. "$root/scripts/nfcxx-mrbbc-fresh.sh"
+fresh=0
+nfcxx_mrbbc_fresh "$root" "$exe" && fresh=1
 if [ "$backend" != ruby ] && [ "$fresh" = 1 ]; then exec "$exe" "$@"; fi
 if [ "$backend" = mrbbc ]; then
-  echo 'state-records: compiled executable missing or stale; run ruby scripts/setup-mrbbc-scripts.rb' >&2
+  echo 'state-records: compiled executable missing or stale; run scripts/setup-mrbbc-scripts.sh' >&2
   exit 1
 fi
 exec "${RUBY:-ruby}" "$root/scripts/nfcxx-state-records.rb" "$@"
