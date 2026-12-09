@@ -9,3 +9,4 @@
 - CI (Hexagon): the linux_hexagon target and Path B HVX checks run in the `hexagon` job (each was a job of its own, ~1.5 min
   of the same checkout, toolchain, mruby and clang-19 set-up for 10-15 s of tests); `!cancelled()` keeps a failed group from
   hiding the next.
+- CI (Real-world): SDCC runs in the Lua/TinyCC/CoreCLR GC/ASTro shard (about 5 and 17 min; the doctest shard takes about 22).
