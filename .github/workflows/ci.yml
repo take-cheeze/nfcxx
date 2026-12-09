@@ -807,6 +807,8 @@ jobs:
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
                 tests/uop/wgsl/run.sh
+              # The uop OpenCL back end: the runner has no GPU, so this builds it and the bench, and the test prints SKIP.
+              tests/uop/opencl/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"

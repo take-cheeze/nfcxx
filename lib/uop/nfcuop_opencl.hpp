@@ -1,0 +1,110 @@
+// nfcuop OpenCL rendering: UOp graphs to OpenCL C kernels, run on a GPU through the OpenCL ICD loader.
+//
+//   nfcuop::OpenCLProgram p = nfcuop::render_opencl({root});      // the OpenCL C source and the kernels, in order
+//   auto m = nfcuop::OpenCLModule::build(p);                       // dlopen libOpenCL, pick the device, build
+//   std::vector<nfcuop::Array> out = m->run({{"x", arr}});         // inputs by Var name
+//
+// The loop nests are render_c's (nfcuop_cgen.hpp): the same fusion, the same materialization and the same arena plan. Each
+// loop nest is one __kernel with one work-item per element of the node it stores; a reduction loops over its reduced axes
+// inside the work-item, in the interpreter's order. The intermediates live in one device buffer (the arena) at the planner's
+// offsets.
+//
+// Matmuls on Intel XMX (OpenCLOptions::xmx). A Float32 ReduceSum over one axis of a product of two operands that are strided
+// views of stored tensors (what ut::matmul, Gemm and the attention products lower to) is a GEMM: one operand varies along
+// an axis M and not N, the other along N and not M, both along the reduced axis K, and the axes along which both vary are
+// a batch. With xmx it becomes a DPAS kernel (cl_intel_subgroup_matrix_multiply_accumulate_tf32): 16-lane sub-groups,
+// each computing a 32 x 32 tile of C with 8 x 16 x 8 tf32 instructions, fp32 accumulation. The renderer stores the base of
+// each operand (the node under its movement ops) so that the kernel loads it at strides, as tinygrad's
+// contiguous() before a matmul does: an RMSNorm feeding a projection is computed once, not once per output tile.
+// tf32 rounds the operands to a 10-bit mantissa, so a matmul on XMX differs from the interpreter by about 1e-3
+// relative; everything else is computed in the same order as the interpreter (with correctly rounded division and
+// square root, and contraction off), and Float32 sqrt, +, -, *, / give its bits. The other Float32 functions
+// (exp2, log2, sin, ...) are OpenCL's float versions, within a few ulps; Float64 needs cl_khr_fp64.
+//
+// Static shapes only (the integer loops of the graph); symbols are refused.
+// See docs/notes/uop-opencl.md.
+#pragma once
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nfcuop.hpp"
+#include "nfcuop_cgen.hpp"
+
+namespace nfcuop {
+
+struct OpenCLOptions {
+  bool xmx = true;   // matmuls as DPAS kernels (tf32), when the pattern matches
+};
+
+// One kernel of the program, in the order they run.
+struct OpenCLKernel {
+  std::string name;               // the entry point: k<index>
+  std::string label;              // what it computes: "ReduceSum float32[2, 1]", or "matmul[xmx] 32x64x128 (batch 2)"
+  std::vector<int> args;          // buffer indices passed as its arguments, in order (see OpenCLProgram::buffer_count)
+  int64_t global[3] = {1, 1, 1};  // the global size (work-items)
+  int64_t local[3] = {0, 0, 0};   // the local size; 0: chosen by the driver
+  bool xmx = false;               // a DPAS GEMM kernel
+  double flops = 0;               // 2*M*N*K*batch for a GEMM, 0 otherwise
+};
+
+struct OpenCLProgram {
+  std::string source;                 // the OpenCL C program (every kernel)
+  std::vector<CInput> inputs;         // sorted by name; buffer index = position
+  std::vector<COutput> outputs;       // buffer index = inputs.size() + position
+  int64_t arena_bytes = 0;            // the intermediates' device buffer; buffer index = inputs.size() + outputs.size()
+  std::vector<OpenCLKernel> kernels;
+  std::vector<std::pair<int, int>> copies;   // (from output, to output): an output given twice is copied after the kernels
+  int temporaries = 0;
+  int xmx_kernels = 0;
+  int buffer_count() const { return static_cast<int>(inputs.size() + outputs.size()) + 1; }
+};
+
+// Renders the graph of `roots`. Throws Error for a graph with symbols, or for an op the C renderer refuses.
+OpenCLProgram render_opencl(const std::vector<const UOp*>& roots, const OpenCLOptions& options = {});
+
+// The device an OpenCLModule runs on. from_env: $NFCUOP_OPENCL_LIB (default libOpenCL.so.1), $NFCUOP_OPENCL_PLATFORM (a
+// substring of the platform name, default "Intel", then any platform with a GPU), $NFCUOP_OPENCL_DEVICE (the index among
+// that platform's GPUs, default 0).
+struct OpenCLDevice {
+  std::string library = "libOpenCL.so.1";
+  std::string platform = "Intel";
+  int index = 0;
+  static OpenCLDevice from_env();
+};
+
+// Whether an OpenCL GPU can be opened; `why` gets the reason when not. `dpas` (if given) says whether it has 16-lane DPAS
+// with tf32 (what render_opencl's XMX kernels need).
+bool opencl_available(std::string* why = nullptr, bool* dpas = nullptr, const OpenCLDevice& dev = OpenCLDevice::from_env());
+
+// A built OpenCLProgram. The device buffers are allocated once and kept: run() writes the inputs, enqueues every kernel and
+// reads the outputs back. Build errors come back as an Error carrying the compiler's log.
+class OpenCLModule {
+ public:
+  static std::shared_ptr<OpenCLModule> build(const OpenCLProgram& program, const OpenCLDevice& dev = OpenCLDevice::from_env());
+  std::vector<Array> run(const std::map<std::string, Array>& feeds);
+  // The same on raw row-major data: in[k] for program().inputs[k], out[k] for program().outputs[k] (sized by their dtypes).
+  void run_raw(const std::vector<const void*>& in, const std::vector<void*>& out);
+  // The device time of each kernel of the last run, in microseconds (OpenCL event profiling), one per program().kernels.
+  const std::vector<double>& kernel_us() const { return kernel_us_; }
+  // Runs the kernels `iters` times on the inputs of the last run (no transfers) and returns the median wall time in ms.
+  double time_ms(int iters = 5);
+  const OpenCLProgram& program() const { return prog_; }
+  const std::string& device_name() const { return device_name_; }
+  ~OpenCLModule();
+  OpenCLModule(const OpenCLModule&) = delete;
+  OpenCLModule& operator=(const OpenCLModule&) = delete;
+
+ private:
+  OpenCLModule();
+  void enqueue_all(bool profile);
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  OpenCLProgram prog_;
+  std::string device_name_;
+  std::vector<double> kernel_us_;
+};
+
+}  // namespace nfcuop
