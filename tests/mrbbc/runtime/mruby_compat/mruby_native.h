@@ -125,7 +125,9 @@ inline mrb_value nfcx_class_value(RClass *c) {
     mrbbc_getconst(&v, c->name);
     return v;
   }
-  mrbbc_raise("NotImplementedError", "this core class is not available as a value in the mrbbc runtime");
+  static char msg[96];
+  snprintf(msg, sizeof msg, "the core class %s is not available as a value in the mrbbc runtime", c->name);
+  mrbbc_raise("NotImplementedError", msg);
   return v;
 }
 

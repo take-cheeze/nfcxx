@@ -57,6 +57,17 @@ if "$root/build/pathb-ptx-emit" --emit checks_dedupe.ir > "$out/dedupe.ptx" \
 else
   echo "merged checks, repeated tests: FAIL"; fail=1
 fi
+# 1d. a vector load stays in the run: checks_vecload.cpp's two index checks share one trap after both ld.global.v4 rows
+# (a trap before each kept the loads apart); --check-merge=off keeps two traps.
+if "$root/scripts/pathb-dump.rb" --ir --freestanding checks_vecload.cpp > "$out/vecload.ir" \
+   && "$root/build/pathb-ptx-emit" --emit "$out/vecload.ir" > "$out/vecload.ptx" \
+   && "$root/build/pathb-ptx-emit" --emit --check-merge=off "$out/vecload.ir" > "$out/vecload-off.ptx" \
+   && [ "$(grep -c 'trap;' "$out/vecload.ptx")" = 1 ] && [ "$(grep -c 'trap;' "$out/vecload-off.ptx")" = 2 ] \
+   && [ "$(awk '/trap;/{t=NR} /ld\.global\.v4/{l=NR} END{print (t>l) ? "yes" : "no"}' "$out/vecload.ptx")" = yes ]; then
+  echo "merged checks, vector loads: ok"
+else
+  echo "merged checks, vector loads: FAIL"; fail=1
+fi
 
 # 2. shared memory: the .shared declaration and the barrier are in the PTX; the reversal gives 0 mismatches.
 lower shared.cpp "$out/shared"
@@ -75,6 +86,39 @@ if "$out/launch_shared" "$out/mut_index.cubin" $k >/dev/null 2>&1; then
   echo "mutant shared index: FAIL (not caught)"; fail=1
 else
   echo "mutant shared index: caught"
+fi
+
+# 4. proved checks (pathb-ptx-emit --check-prove, on by default): once proved.cpp's __builtin_assume(tid < 128) has held,
+# its two tile indexes are below 128, so their checks go and only the assume's own check traps (a warp vote); with
+# --check-prove=off the index checks stay. The kernel runs for this machine's GPU (ptxas for its SM): a 32 x 4 block
+# gives the reversal, and a 16 x 8 block fails the assume and must trap. Mutant: an index one past the tile keeps its
+# check, and the 32 x 4 block then traps at it.
+sm=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')
+gcc -O2 -Wall -I"$cuda/include" -L"$cuda/lib64" launch_proved.c -o "$out/launch_proved" -lcudart
+lower_sm() { # lower_sm SRC.cpp OUT [EMITTER OPTIONS]: as lower, for the GPU's SM
+  local src=$1 o=$2; shift 2
+  "$root/scripts/pathb-dump.rb" --ir --freestanding "$src" > "$o.ir" \
+    && "$root/build/pathb-ptx-emit" --emit --sm="$sm" "$@" "$o.ir" > "$o.ptx" \
+    && "$cuda/bin/ptxas" -arch=sm_"$sm" "$o.ptx" -o "$o.cubin"
+}
+k=_Z12reverse_tilePKfPf
+lower_sm proved.cpp "$out/proved" && lower_sm proved.cpp "$out/unproved" --check-prove=off || fail=1
+if [ "$(grep -c 'trap;' "$out/proved.ptx")" = 1 ] && grep -q 'vote.sync.any.pred' "$out/proved.ptx" \
+   && ! grep -q 'setp.ge.u32 .*, 128;' "$out/proved.ptx" && [ "$(grep -c 'setp.ge.u32 .*, 128;' "$out/unproved.ptx")" = 2 ]; then
+  echo "proved checks: ok"
+else
+  echo "proved checks: FAIL"; fail=1
+fi
+if "$out/launch_proved" "$out/proved.cubin" $k 32 4; then echo "run proved: ok"; else echo "run proved: FAIL"; fail=1; fi
+st=0; "$out/launch_proved" "$out/proved.cubin" $k 16 8 >/dev/null 2>&1 || st=$?
+if [ $st = 3 ]; then echo "run proved, false assume traps: ok"; else echo "run proved, false assume traps: FAIL ($st)"; fail=1; fi
+sed 's/tile\[32 \* y + (x & 31)\] = in\[tid\];/tile[32 * y + (x \& 31) + 1] = in[tid];/' proved.cpp > "$out/mut_proved.cpp"
+lower_sm "$out/mut_proved.cpp" "$out/mut_proved" || fail=1
+st=0; "$out/launch_proved" "$out/mut_proved.cubin" $k 32 4 >/dev/null 2>&1 || st=$?
+if [ "$(grep -c 'setp.ge.u32 .*, 128;' "$out/mut_proved.ptx")" = 1 ] && [ $st = 3 ]; then
+  echo "mutant proved index: caught"
+else
+  echo "mutant proved index: FAIL (not caught: status $st)"; fail=1
 fi
 
 exit $fail
