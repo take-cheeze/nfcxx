@@ -1,5 +1,5 @@
 String#each_char: NoMethodError: undefined method 'each_char' for String
-Array#dig: 2
+Array#dig: NoMethodError: undefined method 'dig' for Array
 Enumerable#each_slice: [[1, 2], [3, 4]]
 Comparable#clamp: 5
 Kernel#format: NoMethodError: undefined method 'format' for Object
@@ -7,6 +7,16 @@ Kernel#format in a method: NoMethodError: undefined method 'format' for Box
 send(:swapcase): NoMethodError: undefined method 'swapcase' for String
 Math: NameError: uninitialized constant Math
 Time: Time
+String#%: NoMethodError: undefined method '%' for String
+String#tr: NoMethodError: undefined method 'tr' for String
+String#squeeze: NoMethodError: undefined method 'squeeze' for String
+String#codepoints: NoMethodError: undefined method 'codepoints' for String
+Array#pack: NoMethodError: undefined method 'pack' for Array
+String#unpack1: NoMethodError: undefined method 'unpack1' for String
+Array#fill: NoMethodError: undefined method 'fill' for Array
+Hash#invert: NoMethodError: undefined method 'invert' for Hash
+Hash#transform_values: NoMethodError: undefined method 'transform_values' for Hash
+String#encode: NoMethodError: undefined method 'encode' for String
 Array#sort: [1, 3]
 String#upcase: "A"
 own String#swapcase: "own swapcase"

@@ -7,6 +7,16 @@ Kernel#format in a method: "003"
 send(:swapcase): "ABC"
 Math: 4.0
 Time: Time
+String#%: "005"
+String#tr: "hippo"
+String#squeeze: "ab"
+String#codepoints: [97, 98]
+Array#pack: "AB"
+String#unpack1: 65
+Array#fill: [0, 0]
+Hash#invert: {1 => :a}
+Hash#transform_values: {a: 2}
+String#encode: "abc"
 Array#sort: [1, 3]
 String#upcase: "A"
 own String#swapcase: "own swapcase"

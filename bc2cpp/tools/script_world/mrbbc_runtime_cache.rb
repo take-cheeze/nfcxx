@@ -25,11 +25,12 @@ module MrbbcRuntimeCache
   end
 
   # The gem parts of the runtime (mrbrt_gem_*.c), by the mrbgem whose builtins each has (docs/notes/mrbbc-pathb.md, "mrbgem
-  # layers"). The rest of the runtime has weak stand-ins for their functions, so a build may leave one out.
-  GEM_PARTS = {
-    'mruby-complex' => 'mrbrt_gem_complex.c', 'mruby-enum-lazy' => 'mrbrt_gem_enum_lazy.c',
-    'mruby-random' => 'mrbrt_gem_random.c', 'mruby-time' => 'mrbrt_gem_time.c'
-  }.freeze
+  # layers"): the file of mruby-NAME is mrbrt_gem_NAME.c with the dashes as underscores, so a new part needs no entry here.
+  # The rest of the runtime has weak stand-ins for their functions, so a build may leave one out.
+  GEM_PARTS = Dir[File.join(RUNTIME, 'mrbrt_gem_*.c')].sort.to_h do |path|
+    name = File.basename(path, '.c')
+    ["mruby-#{name.delete_prefix('mrbrt_gem_').tr('_', '-')}", File.basename(path)]
+  end.freeze
   SEPARATE = '-DMRBBC_SEPARATE_GEMS=1'
 
   # The objects of mrbrt.c and its gem parts compiled apart (-DMRBBC_SEPARATE_GEMS=1 is added to flags), without the parts
