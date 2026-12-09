@@ -614,6 +614,8 @@ jobs:
             - "scripts/nfcxx-preprocess-main.rb"
             - "tests/driver-emithip/**"
             - "tests/driver-mrbbc/**"
+            - "tests/mrbbc-run/**"
+            - "scripts/mrbbc-run*"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -1182,6 +1184,7 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
+          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
 
       - name: Golden, CLI and integration tests against the fork's mrbc
