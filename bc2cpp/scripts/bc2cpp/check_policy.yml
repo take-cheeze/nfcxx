@@ -46,6 +46,13 @@ deferred:
     - full_library
     - cxx
     reason: Requires a full-core library and compiled-vs-interpreted fixture binaries.
+  scripts/bc2cpp/base_section_check.rb:
+    tier: runtime
+    capabilities:
+    - native_sources
+    - closed_build
+    - clang
+    reason: Needs a closed build; rpg-maker-clone's bc2cpp-build runs it on its own (and writes its base RBS).
 checks:
   scripts/bc2cpp/sort_array_cmp_check.rb:
     tier: runtime
@@ -778,12 +785,6 @@ checks:
     fixture_capabilities:
     - mrbc
     host_phase: false
-  scripts/bc2cpp/base_section_check.rb:
-    tier: runtime
-    capabilities:
-    - native_sources
-    - closed_build
-    - clang
   scripts/bc2cpp/promote_candidates_check.rb:
     tier: fast
     capabilities: []
