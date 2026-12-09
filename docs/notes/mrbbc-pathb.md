@@ -1632,24 +1632,79 @@ no second `malloc`. `ary_inline` tells such an array apart by its items pointer.
 of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
 functions and `new_ary_value` assign or free an array's items.
 
-A literal array whose only use is a blockless `min` or `max` right after it never escapes. Examples are `[a, b].max` and
-`[x, y, z].min`. The pattern applies only when all of these hold:
+A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are three
+patterns:
 
-- the call writes the array's register;
-- no jump lands on the call, and it starts no protected region;
-- neither the program, its gems nor its native methods define a method of that name.
+- **A builtin call.** A blockless call without arguments of `min`, `max`, `sum`, `first`, `last`, `size`, `length` or
+  `empty?` follows the array. Examples are `[a, b].max` and `[x, y, z].sum`. These builtins run no program code and keep
+  no reference to the array. The call must write the array's register, and neither the program, its gems nor its native
+  methods may define a method of that name. The lowering then emits the answer instead of the array and the `SEND`.
+  `first`, `last`, `size`, `length` and `empty?` become a move or a constant. `min` and `max` become `mrbbc_vals_minmax`,
+  and `sum` becomes `mrbbc_vals_sum`. Each runs on the registers the loop that `Array#min`, `#max` and `#sum` share, so
+  the results and errors are the same: `sum` takes only Integers, as the builtin does.
+- **A near index.** A `GETIDX` of the array's register comes after one instruction that sets the index. That instruction
+  is a `LOADI` of a small integer or a `MOVE` from another register (`[a, b][1]`, `[a, b][i]`). A constant index becomes
+  a move of the item (or nil). A register index becomes `mrbbc_vals_aref`, which makes the array only for an index that
+  is not an Integer (a Range, ...), and then calls `mrbbc_getidx`. Both run before the index's instruction, which may
+  overwrite an item.
+- **A far index.** A `GETIDX` comes after up to 16 instructions that neither read nor write the array's register, for
+  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions may be moves, loads,
+  arithmetic, blockless sends, and `GETIDX` or `ARRAY` on registers above it. The items are copied to a slot of the
+  function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
 
-Then the call is the builtin's, and the lowering emits `mrbbc_vals_minmax` on the registers instead of the array and the
-`SEND`. `vals_minmax` is the builtin's comparison loop, which `Array#min` and `Array#max` share, so the results and errors
-are the same.
+The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` the program defines is called. In every
+pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
+exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
+array. The run's own `ARRAY` also makes one allocation now (`mrbbc_ary_lit`), not an empty array followed by a push per
+item. That matters in a loop at the top level.
 
-On a benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, a pair returned from a method), the count
-falls from 194 M to 103 M instructions. Array allocations fall from 200,000 to 150,000. The remaining arrays escape:
-- a pair returned from a method;
-- an argument passed to a method that indexes it.
+mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
+is nothing to fuse there.
 
-Removing them needs an analysis across methods. `ary_literal_noescape.rb` covers inline arrays that grow, shrink and are
-copied, the fused `min` and `max` on mixed values, and a `min` the program does not define.
+**Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
+values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
+
+- each `RETURN` (or `RETURN_BLK`) comes right after the `ARRAY` that writes its register, and no jump lands on it;
+- the body has no other return, no catch table and no block.
+
+A self call of such a method whose value is only destructured right after gets the values with no array (`mret_site`).
+`s, d = pair(i, 3)` is `SSEND a` followed by `AREF`s of `R[a]` for 0 .. n-1. The registers `R[a]` .. `R[a+n-1]` must be
+temporaries that the code after the `AREF`s writes before it reads them.
+
+The world stays open. The call looks the method up as any call does (`mrbbc_find_ic`). Only the branch for a method number
+whose body is a `multi_ret` body of the same n asks for the values. It sets the cell `mrbbc_mret` and calls the body's
+function. The function takes the cell and clears it on entry (`root_frame`), before anything can raise or call. At the
+`ARRAY` before a return, the function then writes items 1 .. n-1 to the caller's registers after `ret`. It leaves item 0
+in the returned register, so the return writes it to `R[a]`. Without the request, the same function makes the array.
+
+When a call finds another method, the redefined one or any other, that method gives an ordinary value. `mrbbc_aref_spread`
+then destructures that value into `R[a]` .. `R[a+n-1]` as the `AREF`s would. After either path, the `AREF`s copy from
+`R[a+k]`. A method defined later with another length or a single value is handled the same way.
+
+Calls through `send`, a call with a receiver, and a value that is kept still get the array. `ary_multi_ret.rb` covers
+these cases:
+
+- returns from several places;
+- other lengths;
+- an exception before the return;
+- a method of a class;
+- redefinitions at run time to a single value and to three values.
+
+On the benchmark of pairs and minimums (`[a, b].min`, `p[0] - q[0]` on `[i, 1]`, `s, d = pair(i, 3)`), measured here
+with callgrind, the count falls from 148.6 M to 108.3 M instructions with the literal run's `mrbbc_ary_lit`. The
+`multi_ret` pair then brings it to 97.5 M. Array allocations fall from 150,000 to 100,000. The two arrays that remain are
+the arguments of `dist([i, 1], [2, i])`, which only indexes them (`p[0]`, `q[1]`).
+
+Removing them is the next step across methods: a parameter that the body only reads with a constant `GETIDX`/`GETIDX0`
+and never stores, passes on or returns. The design would be a second entry of such a body (`mrb_mN_v`) that takes those
+parameters as runs of values in the caller's frame. Calls through the same `find_ic` branches would select it, and with
+the same open-world fallback. The body's `GETIDX` of the parameter becomes a move, or `mrbbc_vals_aref` for an index that
+is not constant. It is not done: each such body would be lowered twice.
+
+`ary_literal_noescape.rb` covers inline arrays that grow, shrink and are copied, the fused `min` and `max` on mixed values,
+and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
+indexes. `ary_literal_noescape3.rb` defines `sum`, `first`, `last` and `empty?` on Array, and `size` and `length` on a
+class of its own, so those calls keep the array.
 
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
