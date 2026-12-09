@@ -1008,6 +1008,7 @@ jobs:
               sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
               bundle exec tests/nfcast-rb/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+              MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
           # parts"); the other legs with the one object
           - name: runtime and lowering (value 4, separate gem parts)
