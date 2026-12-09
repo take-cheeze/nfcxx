@@ -9699,6 +9699,41 @@ static int builtin_name(const char *name) {
                  sizeof mrbbc_builtin_names[0], cmp_builtin_name) != NULL;
 }
 
+#include "mrbbc_object_names.inc"
+
+/* a name of mrbbc_object_names: a method an instance of a plain program class may have without the program defining it */
+static int object_method_name(const char *name) {
+  const char *key = name;
+  return bsearch(&key, mrbbc_object_names, sizeof mrbbc_object_names / sizeof mrbbc_object_names[0],
+                 sizeof mrbbc_object_names[0], cmp_builtin_name) != NULL;
+}
+
+/* a builtin class or module of the runtime (Kernel, which Object includes, is not one here: its methods are Object's) */
+static int builtin_class_p(const MClass *c) {
+  int k;
+  for (k = 0; k < BC_COUNT; k++)
+    if (bcls[k] == c) return 1;
+  return 0;
+}
+
+/* An instance of a plain program class: an object whose class and superclasses up to Object are the program's (no builtin
+ * class, Struct or Data), with only program modules included or prepended, on them or on Object, and nothing extended. Its
+ * builtin methods are Object's, Kernel's and BasicObject's only. */
+static int plain_program_object(const MV *v) {
+  const MClass *c;
+  long k;
+  if (tag_of(v) != MRBBC_OBJ || obj_of(v)->ext != NULL) return 0;
+  for (c = obj_of(v)->cls; c != NULL; c = c->super) {
+    if (c != object_cls() && (c->is_struct || c->is_data || builtin_class_p(c))) return 0;
+    for (k = 0; k < c->ninc; k++)
+      if (builtin_class_p(c->incs[k])) return 0;
+    for (k = 0; k < c->npre; k++)
+      if (builtin_class_p(c->pres[k])) return 0;
+    if (c == object_cls()) return 1;
+  }
+  return 0;
+}
+
 static void not_a_name(const MV *v) {
   /* mruby's TypeError for a method name that is neither a Symbol nor a String */
   Buf b = BUF_INIT;
@@ -10522,6 +10557,8 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       mrbbc_raise("TypeError", msg);
     }
     ans = find_chain(from, key, &where) != NULL;
+    /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
+    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) ans = find_def(obj_of(&roots[0])->sdefs, key) != NULL;
     /* a class or module also answers its singleton methods (its own and its superclasses') */
     if (!ans && tag_of(&roots[0]) == MRBBC_CLS) {
       MClass *c;
@@ -10562,8 +10599,9 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
     else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
       ans = 1;
-    /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
-    else if (builtin_name(key))
+    /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
+     * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
+    else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
     /* any other name the program does not define: false */
   }
@@ -20685,6 +20723,27 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       no_method("deconstruct_keys", recv);
       return;
     case MRBBC_CX_PAT_VALUES:
+    case MRBBC_CX_LAST_MATCH: {
+      /* Regexp.last_match: the last match ($~, mrbbc_match_global's), nil without one; last_match(n): its group n, nil past
+       * the groups, and a negative n counts from the last group, nil when it reaches group 0 or past it (CRuby's
+       * rb_reg_nth_match). A named group (a String or Symbol n) is not lowered. */
+      long n, k;
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_REGEXP)) no_method("last_match", recv);
+      arity_range(nargs, 0, 1);
+      if (nargs == 0 || !last_match_ready || tag_of(&last_match_v) != MRBBC_MATCH) {
+        if (nargs == 1 && tag_of(&args[0]) != MRBBC_INT)
+          mrbbc_raise("NotImplementedError", "Regexp.last_match of a named or non-Integer group is not lowered yet");
+        *dst = nargs == 0 && last_match_ready ? last_match_v : nil_value();
+        return;
+      }
+      if (tag_of(&args[0]) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "Regexp.last_match of a named or non-Integer group is not lowered yet");
+      n = match_of(&last_match_v)->n;
+      k = (long)int_of(&args[0]);
+      if (k < 0) k = k + n > 0 ? k + n : n;
+      *dst = k < n ? match_group(&last_match_v, k) : nil_value();
+      return;
+    }
     case MRBBC_CX_EXCEPT: {
       /* the Hash's values of the keys (an Array), or false when one is missing; or a new Hash without the keys */
       const MV *keys = &args[0];

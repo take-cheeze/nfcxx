@@ -49,6 +49,12 @@
     "validators/search_tokenize_japanese_validator.rb": "877e9180da067c879792ab94feae5f8da4c5cc1d9d5227aea916ea29756a5798",
     "validators/selectable_avatars_mode_validator.rb": "6e63f004680230cd2e5894d06e6587ac96a06607704f06c05f3523adc76c491f",
     "validators/sso_overrides_email_validator.rb": "9bfa4ed31658a4eac6adce8a417e254a58a5a94602000fed58c20728db774a68",
-    "validators/unicode_username_validator.rb": "4ea13abfa6c1160f464e37b3078e7aa2dd6b2e123153587bef0a9d38291f65d5"
+    "validators/unicode_username_validator.rb": "4ea13abfa6c1160f464e37b3078e7aa2dd6b2e123153587bef0a9d38291f65d5",
+    "top_menu.rb": "b2c62178644b0dadbb94dff6dc771455c713382f6e66ec522cb8efe0245169a0",
+    "theme_metadata.rb": "4dbb1dc6eac649085de7459b8e6ba3979a36f5c32b2c6eafdf3283f13a0e6750",
+    "acl/permissions.rb": "3c63f2693d525fb416e9f41c1566a1ae230ddf9e0541b2c8897d6101aef5c0a5",
+    "onebox/domain_checker.rb": "50977edff0fcf691bfdf6b4359808a5ea17d85bf0596eb01b4dcba7efdff8d8a",
+    "markdown_endpoint/emoji_converter.rb": "a774533c60bd64c90cef7bd001beec901f384b51a81a28de36ba47c8630d8439",
+    "truncate_logs_formatter.rb": "8b4e3ac457e832363c0429d382d1715b5e5d19bc2fc09fe0921cfcf585de9497"
   }
 }
