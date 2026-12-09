@@ -233,6 +233,7 @@ struct Fn {
   std::vector<std::unique_ptr<Stmt>> nodes;  // the statements, owned
   Stmt* entry = nullptr;                      // the first statement, or null for an empty body
   void* compiled = nullptr;                   // the compiled body (use_compiled), or null
+  void* osr = nullptr;  // the compiled continuation from a loop header (on-stack replacement, nfcast_rb_osr.inc), or null
   void* tramp = nullptr;                      // the trampoline into this function, once one is handed out
 };
 
@@ -794,11 +795,16 @@ struct LoadBranchT final : Branch {
     return (c.C::eval(f) ? then_ : else_)->exec(f);
   }
 };
+static bool osr_back_edge(Fn* fn, int label, Frame& f);
+
 // A backward goto: the statement through which every loop goes round, back to exec_top. (A forward goto is no statement:
-// Builder::jump links the statements before it to its label.)
+// Builder::jump links the statements before it to its label.) It is the loop's back-edge, where the call can move to
+// compiled code (osr_back_edge): then the call is over here.
 struct Goto final : Stmt {
   Stmt* to = nullptr;
-  Stmt* exec(Frame&) override { return to; }
+  Fn* fn = nullptr;
+  int label = 0;  // Builder's number of the label
+  Stmt* exec(Frame& f) override { return osr_back_edge(fn, label, f) ? nullptr : to; }
 };
 // Where a function's statements run out: it returns. Every link that would lead nowhere leads here.
 struct End final : Stmt {
@@ -1437,6 +1443,8 @@ struct Builder {
     Label& l = labels[static_cast<std::size_t>(k)];
     if (l.bound || std::find(here.begin(), here.end(), k) != here.end()) {
       auto g = std::make_unique<Goto>();
+      g->fn = fn;
+      g->label = k;
       Goto* p = g.get();
       emit(std::move(g));
       p->to = labels[static_cast<std::size_t>(k)].at;
@@ -1704,7 +1712,11 @@ static void fill_init(Module& m, Builder& b, const std::string& name, const Sx& 
   }
 }
 
-Module* load(const std::string& text, std::string* err) {
+// ---- on-stack replacement ----
+#include "nfcast_rb_osr.inc"
+
+// The module of TEXT, its tree built. With osr_out, also the IR of each function's on-stack replacement entry (osr_function).
+static std::unique_ptr<Module> build(const std::string& text, std::string* err, std::string* osr_out) {
   auto m = std::make_unique<Module>();
   try {
     Reader rd(text);
@@ -1757,14 +1769,28 @@ Module* load(const std::string& text, std::string* err) {
     }
     for (const Init& in : inits) fill_init(*m, b, in.name, *in.form, in.size);
     std::size_t k = 0;
-    for (const Sx& x : top)
-      if (x.head() == "function") b.function(x, m->fns[k++].get());
+    for (const Sx& x : top) {
+      if (x.head() != "function") continue;
+      b.function(x, m->fns[k++].get());
+      if (osr_out) osr_function(b, x, *osr_out);
+    }
   } catch (const ParseError& e) {
     if (err) *err = e.msg;
     return nullptr;
   }
+  return m;
+}
+
+Module* load(const std::string& text, std::string* err) {
+  std::unique_ptr<Module> m = build(text, err, nullptr);
+  if (!m) return nullptr;
   g_module = m.get();
   return m.release();
+}
+
+std::string osr_ir(const std::string& text) {
+  std::string out;
+  return build(text, nullptr, &out) ? out : std::string();
 }
 
 void* function_address(Module* m, const char* name) {
@@ -1787,6 +1813,7 @@ bool use_compiled(Module* m, const std::string& path, std::string* err) {
     // the compiled code each call the other only at a module function's boundary (here, and through the trampolines)
     void* p = dlsym(so, f->name.c_str());
     if (p) f->compiled = p;
+    if (p) f->osr = dlsym(so, (f->name + kOsrSuffix).c_str());
   }
   return true;
 }
