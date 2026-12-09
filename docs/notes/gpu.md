@@ -191,6 +191,24 @@ placeholders, and each device module is registered with the runtime.
   ptxas guard every later shuffle with a divergence test (`BRA.DIV` and a `WARPSYNC` copy), the vote's branch is uniform.
   flash_attn_ext_vec (`__builtin_assume(tid < nthreads)`): its KQ tile indexes are proved below 1024, the main loop has no
   trap left, 3.17 to 2.89 us per call (nvcc 2.53; 2.78 with every check off).
+  Repeated checks go too: a value computed from immediates, thread and block indices and kernel parameters alone (the
+  same pure operation of such values at every definition of its register) is the same wherever the thread reads it, so
+  a check of it dominated by a check of the same value against no larger a bound (or a null check by one of the same
+  pointer) cannot fail. llama.cpp's mul_mat_vec_q checked `threadIdx.y - 1 < 3` at each of its eight shared stores and
+  `threadIdx.x < 32` in each row of its tail (19 traps to 6).
+- **Hoisted null checks** (`NFCXX_CUDA_CHECKS` governs them; `pathb-ptx-emit --check-hoist=off` keeps each in its loop;
+  on by default): a null check in a loop's body of a pointer whose null root (a kernel pointer parameter, or a pointer
+  field of a byval parameter read at the function's top level) cannot change, reached on every trip before the body can
+  leave its straight code, is tested once before the loop under the loop's entry test (`Fn::hoist_loop_checks`): the
+  first trip would take the same trap, only later. A body with a label (a goto may enter it) is left alone. A trap
+  anywhere inside llama.cpp's fused-gate mul_mat_vec_q loop cost ptxas 8 to 16 registers. The roots follow a pointer
+  slot that a later store overwrites before any read (`vgate = nullptr; vgate = fusion.gate;`).
+- **Occupancy steps** (`NFCXX_CUDA_OCCUPANCY=0` to turn off; on by default): ptxas runs through
+  `scripts/ptxas-occupancy.rb`, which gives a kernel with `__launch_bounds__` whose register count misses one more block
+  per SM by at most 8 registers a thread, and which keeps at most half the SM's warps resident, a `.maxnreg` of the step
+  and compiles again, keeping the cap only where nothing spills and the stack frame does not grow (a kernel past half
+  the warps hides its latency already: the q4_0 mul_mat_vec_q without the gate went from 9.69 to 9.93 us at 12 blocks). With `.maxntid` ptxas may use up to 255 registers and lands where its schedule
+  takes it: the fused-gate mul_mat_vec_q took 88 (five blocks of 128 threads an SM) and fits in 80 (six).
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses as sums** (`pathb-ptx-emit --index-fold=on`, the default; `NFCXX_CUDA_NSW=0` takes away the
