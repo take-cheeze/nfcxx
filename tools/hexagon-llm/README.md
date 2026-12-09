@@ -11,7 +11,9 @@ are onnxsim's `tools/onnx-remote`. These scripts used to live in onnxsim's `scri
   - `onnx_remote_client.py`: a copy of onnxsim's dependency-free wire-protocol client.
   - `plamo3_onnx.py`, `plamo3_reference.py`, `llm_reference.py`: graph builders and NumPy references.
   - `plamo3_gptq.py`: group-wise int4 GPTQ.
-  - `compile_v69.sh`: the onnx-remote-compiler command.
+  - `compile_v69.sh`: the onnx-remote-compiler command (builds with the tinygrad fork).
+  - `compile_nfcxx.rb`: the same command with nfcxx's own code generator (`docs/notes/uop-onnx-dsp.md`), for models
+    onnxsim has simplified. So far it covers int4 `MatMulNBits` only.
   - `check_outputs.py`: compares a runner's dumped outputs with onnxruntime.
 
 The scripts need numpy and onnx (onnxruntime for the checks). Each one puts `common/` on `sys.path` itself.
