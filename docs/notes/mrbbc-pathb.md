@@ -114,6 +114,10 @@ The C subset covers native ROM methods, arguments, ivars, data and String operat
 `mrb_funcall` accepts up to 16 arguments. Native gems can supply `IO` constants; Ruby host I/O and
 `SystemCallError._sys_fail` remain unsupported.
 
+A gem that names symbols with the fork's macros (`MRB_SYM`, `MRB_IVSYM`, ...) brings the program's presym table:
+`mruby_compat/gen_presym.rb OUT/nfcx_presym.h SOURCE_DIR...` over its native sources, with `OUT` on the include path of
+every unit. Without one every symbol is interned at run time and a macro use does not compile.
+
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
