@@ -410,6 +410,11 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
 }
+/* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
+ * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
+typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
+typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
+void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
  * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).

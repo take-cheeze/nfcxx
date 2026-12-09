@@ -330,6 +330,9 @@ struct Ctx {
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
+  // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
+  // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
+  std::string pend_d, pend_flag;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
 
@@ -598,6 +601,184 @@ void emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
   c.line("))");
 }
 
+// Floats in the lowered code. A Float is a boxed double in the word layouts: an object (an 8-aligned, nonzero word) whose
+// header's kind byte, 4 bytes before the object (offsetof(GCHdr, kind) == sizeof(GCHdr) - 4 for 4- and 8-byte
+// pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
+// whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
+constexpr int kGcFlt = 12;
+bool flt_inline() { return word_layout() && g_value_bytes == g_pointer_bytes; }
+
+// A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
+std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, const std::string &x) {
+  const std::string wt = wty();
+  std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), ok = c.fresh();
+  c.line("(let " + ok + " bool (const bool 0))");
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  std::string pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh(), is = c.fresh(), dp = c.fresh(), d = c.fresh();
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
+  c.line("(if " + is + " (then");
+  c.line("(let " + dp + " (ptr double) (offset " + p + " 0))");
+  c.line("(let " + d + " double (load double " + dp + "))");
+  c.line("(set " + x + " " + d + ") (set " + ok + " " + is + ")))))))");
+  return ok;
+}
+
+// The double of a small integer word w.
+std::string int_to_double(Ctx &c, const std::string &w) {
+  std::string i = c.fresh(), d = c.fresh();
+  c.line("(let " + i + " " + wty() + " (cshr " + wty() + " " + w + " " + wconst(1) + "))");
+  c.line("(let " + d + " double (i2f double " + i + "))");
+  return d;
+}
+
+// The Float result r of an operator into dst: boxed (mrbbc_flt_box), or left unboxed in c.pend_d with c.pend_flag set when
+// the operator's result is unboxed (float_unbox in lower_irep); dst then keeps its old value, which the next reader does
+// not read.
+void flt_store(Ctx &c, const std::string &dst, const std::string &r) {
+  if (!c.pend_d.empty()) {
+    c.line("(set " + c.pend_d + " " + r + ") (set " + c.pend_flag + " (const bool 1))");
+    return;
+  }
+  c.line("(eval (call void &\"mrbbc_flt_box\" " + dst + " " + r + "))");
+}
+
+// An operand of a Float operator into the double x and the bool ok: a Float or a small integer word in addr.
+void flt_operand(Ctx &c, const std::string &addr, const std::string &x, const std::string &ok) {
+  const std::string w = load_word(c, addr);
+  const std::string f = word_flt(c, addr, w, x);
+  const std::string i = word_is_int(c, w);
+  c.line("(if " + f + " (then (set " + ok + " (const bool 1))) (else (if " + i + " (then");
+  const std::string d = int_to_double(c, w);
+  c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))))");
+}
+
+// The Float fast path of + - * / and the four orderings, after the integer one: a Float with a Float or an Integer, or an
+// Integer with a Float (both classes' own operators, as the runtime's mrbbc_binop has them). The result is boxed by
+// mrbbc_flt_box (a comparison stores true or false and sets `cmp`), and the code jumps to `done`. Anything else falls
+// through to the caller's slow path. `rhs_reg` empty: the right operand is the immediate imm.
+void emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs_reg, long long imm,
+                 const std::string &done, const std::string &cmp) {
+  if (!flt_inline()) return;
+  const std::string wt = wty();
+  std::string x = c.fresh(), y = c.fresh(), ok = c.fresh();
+  c.line("(let " + x + " double (i2f double (const " + wt + " 0)))");
+  c.line("(let " + y + " double (i2f double (const " + wt + " 0)))");
+  c.line("(let " + ok + " bool (const bool 0))");
+  const std::string va = load_word(c, lhs);
+  const std::string fa = word_flt(c, lhs, va, x);
+  const std::string ia = rhs_reg.empty() ? std::string() : word_is_int(c, va);
+  c.line("(if " + fa + " (then");
+  if (rhs_reg.empty()) {
+    std::string d = c.fresh();
+    c.line("(let " + d + " double (i2f double (const " + wt + " " + num(imm) + ")))");
+    c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1))");
+  } else {
+    const std::string vb = load_word(c, rhs_reg);
+    c.line("(if " + word_is_int(c, vb) + " (then");
+    const std::string d = int_to_double(c, vb);
+    c.line("(set " + y + " " + d + ") (set " + ok + " (const bool 1))) (else");
+    const std::string fb = word_flt(c, rhs_reg, vb, y);
+    c.line("(set " + ok + " " + fb + ")))");
+  }
+  c.line(")");
+  if (!rhs_reg.empty()) {
+    // an Integer on the left, a Float on the right
+    c.line("(else (if " + ia + " (then");
+    const std::string vb = load_word(c, rhs_reg);
+    const std::string fb = word_flt(c, rhs_reg, vb, y);
+    c.line("(if " + fb + " (then");
+    const std::string d = int_to_double(c, va);
+    c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))))))");
+  } else {
+    c.line(")");
+  }
+  c.line("(if " + ok + " (then");
+  if (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) {
+    const char *fop = op == kOpAdd ? "fadd" : op == kOpSub ? "fsub" : op == kOpMul ? "fmul" : "fdiv";
+    std::string r = c.fresh();
+    c.line("(let " + r + " double (" + fop + " double " + x + " " + y + "))");
+    flt_store(c, dst, r);
+  } else {
+    const bool swap = op == kOpGt || op == kOpGe;
+    const char *cop = (op == kOpLt || op == kOpGt) ? "lt.f" : "le.f";
+    std::string r = c.fresh();
+    c.line("(let " + r + " bool (" + cop + " double " + (swap ? y : x) + " " + (swap ? x : y) + "))");
+    c.line("(if " + r + " (then");
+    store_tag(c, dst, kTagTrue);
+    c.line(") (else");
+    store_tag(c, dst, kTagFalse);
+    c.line("))");
+    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
+  }
+  c.line("(goto " + done + ")))");
+}
+
+// A register whose Float the operator that wrote it left unboxed (float_unbox in lower_irep): the double, and the bool
+// that is set when it is there (otherwise the register holds the value, as always).
+struct Unboxed {
+  std::string d, flag;
+};
+
+// The start of R[a] = R[a] OP R[a+1] when an operand is unboxed (ua for R[a], ub for R[a+1]): when one is there, the
+// other a Float or a small integer, the operator works on the doubles (its result boxed, or unboxed again: flt_store) and
+// jumps to `done`. Otherwise the unboxed operands are boxed into their registers, and the ordinary lowering that follows
+// runs on the registers.
+void emit_unboxed_use(Ctx &c, int op, unsigned a, const Unboxed *ua, const Unboxed *ub, const std::string &cmp,
+                      const std::string &done) {
+  const std::string wt = wty();
+  std::string any = c.fresh();
+  c.line("(let " + any + " bool (const bool 0))");
+  for (const Unboxed *u : {ua, ub}) {
+    if (u != nullptr) c.line("(if " + u->flag + " (then (set " + any + " (const bool 1))))");
+  }
+  c.line("(if " + any + " (then");
+  std::string x = c.fresh(), y = c.fresh(), okx = c.fresh(), oky = c.fresh();
+  c.line("(let " + x + " double (i2f double (const " + wt + " 0)))");
+  c.line("(let " + y + " double (i2f double (const " + wt + " 0)))");
+  c.line("(let " + okx + " bool (const bool 0))");
+  c.line("(let " + oky + " bool (const bool 0))");
+  auto operand = [&](const Unboxed *u, unsigned r, const std::string &v, const std::string &ok) {
+    if (u == nullptr) {
+      flt_operand(c, c.reg(r), v, ok);
+      return;
+    }
+    c.line("(if " + u->flag + " (then (set " + v + " " + u->d + ") (set " + ok + " (const bool 1))) (else");
+    flt_operand(c, c.reg(r), v, ok);
+    c.line("))");
+  };
+  operand(ua, a, x, okx);
+  operand(ub, a + 1, y, oky);
+  c.line("(if " + okx + " (then (if " + oky + " (then");
+  if (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) {
+    const char *fop = op == kOpAdd ? "fadd" : op == kOpSub ? "fsub" : op == kOpMul ? "fmul" : "fdiv";
+    std::string r = c.fresh();
+    c.line("(let " + r + " double (" + fop + " double " + x + " " + y + "))");
+    flt_store(c, c.reg(a), r);
+  } else {
+    const bool swap = op == kOpGt || op == kOpGe;
+    const char *cop = (op == kOpLt || op == kOpGt) ? "lt.f" : "le.f";
+    std::string r = c.fresh();
+    c.line("(let " + r + " bool (" + cop + " double " + (swap ? y : x) + " " + (swap ? x : y) + "))");
+    c.line("(if " + r + " (then");
+    store_tag(c, c.reg(a), kTagTrue);
+    c.line(") (else");
+    store_tag(c, c.reg(a), kTagFalse);
+    c.line("))");
+    if (!cmp.empty()) c.line("(set " + cmp + " " + r + ")");
+  }
+  c.line("(goto " + done + ")))))");
+  if (ua != nullptr) c.line("(if " + ua->flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(a) + " " + ua->d + "))))");
+  if (ub != nullptr) c.line("(if " + ub->flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(a + 1) + " " + ub->d + "))))");
+  c.line("))");
+}
+
 // The slow path of a fused comparison (Fused below): the branch tests the value the runtime stored, as JMPIF would.
 void set_cmp_from(Ctx &c, const std::string &cmp, const std::string &dst) {
   if (!cmp.empty()) c.line("(set " + cmp + " " + truthy(c, dst) + ")");
@@ -627,6 +808,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   if (word_layout()) {
     const std::string done = done_label(c);
     emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
+    emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!imm_slot.empty()) store_int_const(c, imm_slot, imm);  // the slow path needs the immediate as a value
     call_binop(c, op, dst, lhs, rhs_addr);
     set_cmp_from(c, cmp, dst);
@@ -794,6 +976,10 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
     c.line("(goto " + done + ")");
   }
   c.line("))");
+  if (op == kOpDiv) {
+    if (k) emit_flt_op(c, op, dst, lhs, std::string(), *known, done, cmp);
+    else emit_flt_op(c, op, dst, lhs, rhs, 0, done, cmp);
+  }
   call_binop(c, op, dst, lhs, rhs);
   set_cmp_from(c, cmp, dst);
   c.line("(label " + done + ")");
@@ -5731,6 +5917,72 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
+  // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
+  // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
+  // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
+  // it is read again. In between and after it, until that write, come only loads, MOVEs, those operators and ADDI/SUBI,
+  // none of them reading R, with no jump landing there and no protected region starting there. R keeps its old value until
+  // then, so the collector sees a valid value in it.
+  std::map<unsigned, Unboxed> unboxed;
+  auto float_operator = [](int op) {
+    return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
+           op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
+  };
+  auto loads = [](int op) {
+    return op == mrb::OP_LOADL || op == mrb::OP_LOADNIL || op == mrb::OP_LOADTRUE || op == mrb::OP_LOADFALSE ||
+           op == mrb::OP_LOADSELF || op == mrb::OP_LOADSYM || op == mrb::OP_LOADI__1 || op == mrb::OP_LOADI8 ||
+           op == mrb::OP_LOADINEG || op == mrb::OP_LOADI16 || op == mrb::OP_LOADI32 ||
+           (op >= mrb::OP_LOADI_0 && op <= mrb::OP_LOADI_7);
+  };
+  auto plain_pc = [&](std::size_t from, std::size_t pc) {
+    if (landing.count(pc) != 0 || region_at(pc) != region_at(from)) return false;
+    for (const Region *r : regions) {
+      if (r->begin == pc) return false;
+    }
+    return true;
+  };
+  // R is written before it is read, from the instruction at j on
+  auto dead_from = [&](std::size_t from, std::size_t j, unsigned R) {
+    for (; j < insns.size(); ++j) {
+      const mrb::Insn &in = insns[j];
+      if (!plain_pc(from, in.pc) || ext_prefix(in)) return false;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (float_operator(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
+        if (a == R || (float_operator(in.op) && a + 1 == R)) return false;
+      } else if (in.op == mrb::OP_MOVE) {
+        if (in.args.at(1) == R) return false;
+        if (a == R) return true;
+      } else if (loads(in.op)) {
+        if (a == R) return true;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+  auto float_unbox = [&](std::size_t idx) {
+    const mrb::Insn &p = insns[idx];
+    const unsigned R = p.args.at(0);
+    if (!flt_inline() || R < irep.nlocals) return false;
+    for (std::size_t j = idx + 1; j < insns.size(); ++j) {
+      const mrb::Insn &in = insns[j];
+      if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return false;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (float_operator(in.op)) {
+        if (a == R) return true;                       // the reader writes R too
+        if (a + 1 == R) return dead_from(p.pc, j + 1, R);
+      } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
+        if (a == R) return false;
+      } else if (in.op == mrb::OP_MOVE) {
+        if (a == R || in.args.at(1) == R) return false;
+      } else if (loads(in.op)) {
+        if (a == R) return false;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
@@ -5950,7 +6202,29 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             fused_ctx = &c;
           }
         }
+        // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
+        const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx);
+        if (unbox) {
+          c.pend_d = c.fresh();
+          c.pend_flag = c.fresh();
+          c.line("(let " + c.pend_d + " double (i2f double (const " + wty() + " 0)))");
+          c.line("(let " + c.pend_flag + " bool (const bool 0))");
+        }
+        const auto ia = unboxed.find(x[0]), ib = unboxed.find(x[0] + 1);
+        const Unboxed *ua = ia != unboxed.end() ? &ia->second : nullptr;
+        const Unboxed *ub = ib != unboxed.end() ? &ib->second : nullptr;
+        std::string done_u;
+        if (ua != nullptr || ub != nullptr) {
+          done_u = done_label(c);
+          emit_unboxed_use(c, op, x[0], ua, ub, cmp, done_u);
+        }
         emit_binary(c, op, x[0], x[0] + 1, rhs_known, cmp);
+        if (!done_u.empty()) c.line("(label " + done_u + ")");
+        unboxed.erase(x[0]);
+        unboxed.erase(x[0] + 1);
+        if (unbox) unboxed[x[0]] = Unboxed{c.pend_d, c.pend_flag};
+        c.pend_d.clear();
+        c.pend_flag.clear();
         break;
       }
       case mrb::OP_ADDI: emit_immediate(c, kOpAdd, x[0], x[1]); break;

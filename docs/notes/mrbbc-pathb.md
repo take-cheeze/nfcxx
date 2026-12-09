@@ -1409,6 +1409,43 @@ word-boxed Float's identity is its bits. Before, mrbbc said `n == n` was false f
 Valgrind instruction counts, layout 8. `float_fast.rb` checks Float with Float and with Integer, NaN, the infinities, and
 literals in a loop and a block.
 
+##### Floats in the lowered code
+
+Where a value word is as wide as a pointer (layout 8 on a 64-bit host, layout 4 on a 32-bit one such as the Wio Terminal),
+the lowered code also does Float arithmetic itself (`emit_flt_op`, after the integer fast path):
+
+- **The test.** A word is a Float when it is 8-aligned, nonzero, and the header's kind byte is `GC_FLT`. With 4- and
+  8-byte pointers that byte is 4 bytes before the object; `mrbrt.c` checks the place and the value 12 at compile time.
+- **The operation.** A Float with a Float or a small Integer, or a small Integer with a Float, under `+ - * /`, `<`, `<=`,
+  `>` and `>=`, runs on the doubles. A result is boxed by `mrbbc_flt_box`; a comparison stores `true` or `false`.
+  Anything else (a Bignum, an object, `nil`) goes to the runtime as before.
+
+The JIT's unboxed doubles and MMC's `mrb_float2` locals, for the temporaries an expression makes. `float_unbox` in
+`lower_irep` picks an operator `+ - * /` whose result register R:
+
+- is a temporary, not a local, so no block can see it;
+- is read next by a Float operator (`+ - * /` or an ordering) in the same straight-line code;
+- is written again, after that reader, before anything reads it.
+
+In between, and after the reader until that write, there may be only loads, `MOVE`s, those operators and `ADDI`/`SUBI`,
+none of them reading R. No jump may land there and no protected region may start there.
+
+Such an operator's Float result stays in a double, with a flag that says it is there; R keeps its old value, which is still
+a valid value for the collector. The reader (`emit_unboxed_use`) works on the double when the flag is set and its other
+operand is a Float or a small Integer. Otherwise it boxes the doubles into their registers first and takes its ordinary
+path, so a `nil`, a String or an object meets a boxed Float, as before. A reader can leave its own result unboxed for the
+next one, so in `x * x - y * y + c` only the final sum is boxed.
+
+| Program | Runtime Floats (above) | Inline | Inline and unboxed |
+| --- | --- | --- | --- |
+| Mandelbrot | 751 M | 674 M | 261 M |
+| a perceptron | 97 M | 92 M | 92 M |
+| a 2D vector class | 228 M | 222 M | 222 M |
+
+The perceptron's Floats come from Array elements and its results go back to them, so there is no temporary to keep.
+`float_unboxed.rb` checks chains of operators with Floats and Integers mixed, a comparison reading an unboxed sum, `nil`,
+a String and an object of the program meeting an unboxed result, and division by zero.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
@@ -3176,8 +3213,10 @@ operand. Its choices:
   the inline-cache cells) are zeroed static unions of the same kind, and `@"NAME"` is their address.
 - Arithmetic: `wadd`, `wsub`, `wmul` and `wshl` are computed in the unsigned type and converted back (the conversion is
   implementation-defined, modulo 2^n on every compiler in use; no signed overflow); `cadd`, `csub` and `cmul` call
-  `abort()` on overflow (`__builtin_*_overflow`, or portable checks without GCC or Clang); `cshr` is an arithmetic shift
-  that never shifts a negative number; a shift count must be a constant below the width or is checked at run time.
+  `abort()` on overflow (`__builtin_*_overflow`, or portable checks without GCC or Clang), and `cdiv` and `crem` on a
+  zero divisor and on the smallest value divided by -1; `cshr` is an arithmetic shift that never shifts a negative
+  number; a shift count must be a constant below the width or is checked at run time. On `double`: `fadd`, `fsub`,
+  `fmul`, `fdiv`, the ordered comparisons `lt.f` and `le.f`, and `i2f` from an integer register or constant.
 - Registers are locals declared at the top of the function and initialized, so a `goto` skips no initialization. A `let` or
   `set` whose register is never read (transitively) is dropped, but a call is kept for its effect, so the C has no unused
   variables; it compiles with `-std=c99 -Wall -Wextra -Werror` at `-O1`, `-O2` and `-Os` with GCC (host, armhf and

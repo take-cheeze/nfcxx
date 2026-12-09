@@ -12,7 +12,8 @@
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset, load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
-# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr. Anything else is refused, never guessed.
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
+# and i2f (from an integer). Anything else is refused, never guessed.
 #
 # The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
 # The IR's (layout ...) header says how big long and a pointer are, and the C checks that at compile time (a negative
@@ -179,7 +180,8 @@ def scalars(long_bytes)
     "short" => ["short", 2, true, "unsigned short", "s"],
     "int" => ["int", 4, true, "unsigned int", "i"],
     "long" => ["long", long_bytes, true, "unsigned long", "l"],
-    "long_long" => ["long long", 8, true, "unsigned long long", "ll"]
+    "long_long" => ["long long", 8, true, "unsigned long long", "ll"],
+    "double" => ["double", 8, true, "double", "d"]
   }
 end
 
@@ -741,9 +743,20 @@ class CEmit
       ptr_type?(t) ? "(void *)#{c}" : "(#{scalar(t)[0]})#{c}"
     when "const"
       operand(e, t)
-    when "eq", "ne", "lt.s", "le.s", "lt.u", "le.u"
+    when "eq", "ne", "lt.s", "le.s", "lt.u", "le.u", "lt.f", "le.f"
       raise Refused, "#{e[0]} into #{text_of(t)}" unless t == "bool"
       compare(e)
+    when "fadd", "fsub", "fmul", "fdiv"
+      ot = e[1]
+      raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && ot == "double"
+      op = { "fadd" => "+", "fsub" => "-", "fmul" => "*", "fdiv" => "/" }[e[0]]
+      "(#{operand(e[2], ot)} #{op} #{operand(e[3], ot)})"
+    when "i2f"
+      raise Refused, "i2f into #{text_of(t)}" unless e[1] == t && t == "double"
+      x = e[2]
+      xt = reg?(x) ? reg_type(x) : (x.is_a?(Array) && x[0] == "const" ? x[1] : nil)
+      raise Refused, "i2f of #{text_of(x)}" unless %w[int long long_long].include?(xt)
+      "((double)#{operand(x, xt)})"
     when "and", "or", "xor"
       ot = e[1]
       raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && t != "bool"
@@ -800,8 +813,11 @@ class CEmit
     case e[0]
     when "eq" then "(#{a} == #{b})"
     when "ne" then "(#{a} != #{b})"
+    when "lt.f", "le.f"
+      raise Refused, "#{e[0]} of #{ot}" unless ot == "double"
+      "(#{a} #{e[0] == "lt.f" ? "<" : "<="} #{b})"
     when "lt.s", "le.s"
-      raise Refused, "#{e[0]} of unsigned #{ot}" unless s[2]
+      raise Refused, "#{e[0]} of unsigned #{ot}" unless s[2] && ot != "double"
       "(#{a} #{e[0] == "lt.s" ? "<" : "<="} #{b})"
     else
       "((#{s[3]})#{a} #{e[0] == "lt.u" ? "<" : "<="} (#{s[3]})#{b})"
@@ -900,6 +916,7 @@ MRBBC_C_LDST(s, short)
 MRBBC_C_LDST(i, int)
 MRBBC_C_LDST(l, long)
 MRBBC_C_LDST(ll, long long)
+MRBBC_C_LDST(d, double)
 MRBBC_C_LDST(p, void *)
 /* an arithmetic right shift that shifts no negative number (the C leaves that to the implementation) */
 #define MRBBC_C_SAR(sfx, T) \
