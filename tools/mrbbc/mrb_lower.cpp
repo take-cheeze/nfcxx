@@ -3963,8 +3963,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
     const std::string blk = (shared_fc && !has_blk && fc_const_ak) ? "" : (has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc));
-    const auto named = sh.methods_named.find(name);
-    const bool multi = named != sh.methods_named.end() && named->second.size() > 1;
     if (shared_fc) {
       sh.user_call_kw = true;
       sh.find_and_call = true;
