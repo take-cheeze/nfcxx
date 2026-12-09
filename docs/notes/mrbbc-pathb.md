@@ -1593,6 +1593,37 @@ when the same bytes at another address name something else, such as a buffer reu
 The vector class benchmark runs in 4% fewer instructions (222 M to 213 M). `sym_dynamic_names.rb` mixes names built at
 run time with static ones.
 
+#### Instance variables inline
+
+An object's instance variables are a list of `MIvar` nodes at `MObj.ivars`, the last one set first. The first nodes of
+an object are not allocations of their own: `MObj` ends in `nslot` slots (`slot[]`) in the same allocation, and
+`ivar_new_node` hands out the next free slot before it allocates a `GC_IVAR` node. Slots go on the same list as heap
+nodes, so every walk of the list (lookup, the caches, `remove_instance_variable`, `dup` and `clone`, the compatibility
+layer's enumeration) is unchanged. A slot is never handed out twice: a removed instance variable's slot stays unused
+until the object is freed.
+
+The number of slots comes from the class. `MClass.ivar_slots` is the most instance variables any instance of the class
+has had, up to `OBJ_SLOTS_MAX` (8), and `obj_new` gives a new instance that many. So the first instance of a class
+allocates a node per instance variable, and the instances after it allocate none as long as they have no more. A class
+whose instances have no instance variables, such as most exception classes, adds no bytes to them. `mrbbc_alloc`
+(`new`), `dup` and `clone`, rescued exceptions, `Set` and `Enumerator::Lazy` objects use `obj_new`. Objects the runtime
+makes elsewhere have no slots and keep the heap nodes.
+
+A slot is not a GC object: it has no header, and `mark_obj` must never see it. The collector's `GC_OBJ` case therefore
+walks the object's list itself. It marks each node's value, and sets the mark bit of each heap node (`obj_slot` tells
+the two apart by address) without traversing it. A heap node of an object is never reached on its own in the precise
+collector, as only classes and globals hand their lists to `mark_obj`. Under `MRBBC_GC_CONSERVATIVE` a stack word can
+reach one; its traversal may then pass a slot address to `mark_obj`, which `set_has` rejects. The inline caches keep
+node pointers as before. A slot lives as long as its object, and a collection or a removal bumps the ivar epoch.
+
+`dup` and `clone` of a program object now copy the list in the original's order; they used to reverse it.
+
+On the vector benchmark (`class V` with `@x`, `@y`, `@z`, a `V.new` per operation) the ivar allocations fall from
+120,006 to 3, the bytes allocated from 13.4 MB to 11.8 MB, and the instructions from 190.6 M to 182.0 M.
+`ivar_inline_slots.rb` covers objects with more instance variables than the slots, instance variables set after `new`,
+`remove_instance_variable` of a slot, `dup` and `clone` with `initialize_copy`, and values that must survive
+collections (with `MRBBC_GC_THRESHOLD=1`).
+
 #### Arrays that do not escape
 
 An array literal (`ARRAY`, `ARRAY2`) reads consecutive registers, so `mrbbc_ary_lit` makes it in one call. The array has

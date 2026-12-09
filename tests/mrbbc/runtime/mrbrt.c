@@ -2916,17 +2916,38 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (cls_of(cls) == builtin_cls(BC_DATA)) mrbbc_raise("NoMethodError", "undefined method 'new' for class Data");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(cls);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(cls));
   set_obj(dst, MRBBC_OBJ, o);
+}
+
+/* A new object of class c (rooted by the caller) with no ivars, and the inline slots its class's instances have needed (see
+ * MObj): an object whose ivars fit makes no allocation of its own per ivar. */
+RT_SHARED MObj *obj_new(MClass *c) {
+  unsigned n = c != NULL ? (unsigned)c->ivar_slots : 0;
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(MIvar));
+  o->cls = c;
+  o->nslot = (unsigned char)n;
+  return o;
 }
 
 static MIvar **ivars_of(const MV *self) {
   if (tag_of(self) == MRBBC_OBJ) return &obj_of(self)->ivars;
   if (tag_of(self) == MRBBC_CLS) return &cls_of(self)->ivars;
   return NULL;
+}
+
+/* A node for a new ivar of self (an object or a class, rooted by the caller), not yet on its list: an object's next free
+ * inline slot, else a GC_IVAR (which may collect). An object's class learns how many ivars its instances get. */
+static MIvar *ivar_new_node(const MV *self) {
+  if (tag_of(self) == MRBBC_OBJ) {
+    MObj *o = obj_of(self);
+    if (o->nadded < OBJ_SLOTS_MAX) {
+      o->nadded++;
+      if (o->cls != NULL && o->nadded > o->cls->ivar_slots) o->cls->ivar_slots = o->nadded;
+    }
+    if (o->nused < o->nslot) return &o->slot[o->nused++];
+  }
+  return gc_alloc(GC_IVAR, sizeof(MIvar));
 }
 
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
@@ -3134,7 +3155,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
     v->val = *val;
     return;
   }
-  v = gc_alloc(GC_IVAR, sizeof *v);
+  v = ivar_new_node(self);
   v->name = name;
   v->sym = intern(name);
   v->val = *val;
@@ -8280,20 +8301,19 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
-        MObj *o = gc_alloc(GC_OBJ, sizeof *o);
-        MIvar *v;
-        o->cls = obj_of(recv)->cls;
-        o->ivars = NULL;
-        o->sdefs = NULL;
+        MObj *o = obj_new(obj_of(recv)->cls);
+        MIvar *v, **tail = &o->ivars;
         set_obj(&copy, MRBBC_OBJ, o);
         mark = gc_protect(&copy);
+        /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
-          MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
+          MIvar *w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
           w->val = v->val;
-          w->next = obj_of(&copy)->ivars;
-          obj_of(&copy)->ivars = w;
+          w->next = NULL;
+          *tail = w;
+          tail = &w->next;
         }
         gc_unprotect(mark);
       }
@@ -17317,10 +17337,7 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   }
   set_obj(&klass, MRBBC_CLS, c);
   /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls_of(&klass);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls_of(&klass));
   set_obj(dst, MRBBC_OBJ, o);
   error->exception = *dst;
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
@@ -17583,8 +17600,14 @@ static void traverse(const void *p) {
     }
     case GC_OBJ: {
       const MObj *o = p;
+      const MIvar *v;
       mark_obj(o->cls);
-      mark_obj(o->ivars);
+      /* The ivar nodes, here rather than through each other (an inline slot is not an object: see MObj): a GC_IVAR node is
+       * marked without being traversed, as its value and the rest of the list are marked here. */
+      for (v = o->ivars; v != NULL; v = v->next) {
+        if (!obj_slot(o, v)) HDR(v)->marked = 1;
+        mark_value(&v->val);
+      }
       mark_obj(o->sdefs);
       mark_obj(o->ext);
       break;
@@ -24668,10 +24691,7 @@ static void set_new(MV *dst, MClass *cls) {
   MrbbcGCFrame frame;
   MObj *o;
   mrbbc_gc_enter(&frame, r, 2);
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls != NULL ? cls : builtin_cls(BC_SET);
-  o->ivars = NULL;
-  o->sdefs = NULL;
+  o = obj_new(cls != NULL ? cls : builtin_cls(BC_SET));
   set_obj(&r[0], MRBBC_OBJ, o);
   mrbbc_setiv(&r[0], "set", &r[1]);  /* the ivar first: storing into it later does not allocate */
   mrbbc_hash_new(&r[1], 0);
