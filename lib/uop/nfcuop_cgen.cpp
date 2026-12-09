@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -565,6 +566,30 @@ class Renderer {
   std::set<std::string> used_;
   std::unordered_set<const UOp*> force_real_;     // matmul operands' bases, stored so the DPAS kernel loads them at strides
   std::unordered_set<const UOp*> half_;           // Float32 nodes stored in 16 bits (fp16 or bf16): only 16-bit DPAS products read them
+  // A Float32 GEMM operand that other kernels read too (or an input): a 16-bit copy (an identity Reshape stored in half_) that
+  // the products whose 2D block reads can load it read instead. shadow_ maps the operand to its copy; owned_ holds the copies.
+  std::unordered_map<const UOp*, const UOp*> shadow_;
+  std::deque<UOp> owned_;
+  std::unordered_set<const UOp*> dual_;
+  // Row fusion: an elementwise node -> the reductions along its last axis that only it reads (in order). One kernel with
+  // a sub-group per row computes them, then the row. fused_ holds the reductions (no kernel of their own); local_ names
+  // the value of one while its row's kernel is generated.
+  std::unordered_map<const UOp*, std::vector<const UOp*>> rowfuse_;
+  std::unordered_set<const UOp*> fused_;
+  std::unordered_map<const UOp*, std::string> local_;
+  void cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label);   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
+  // The 16-bit copy of n that the kernel being generated writes beside n, or "" (then the copy has a kernel of its own).
+  std::string dual_buf(const UOp* n) {
+    auto sh = shadow_.find(n);
+    if (!cl_ || sh == shadow_.end() || n->op == Op::Var || half_.count(n)) return "";
+    dual_.insert(sh->second);
+    def_[sh->second] = cur_kernel_;
+    used_.insert(buf_.at(sh->second));
+    return buf_.at(sh->second);
+  }
+  bool shadow_ok(const MatMul& mm, bool a) const {
+    return a ? block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) && mm.N >= 256 : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2) && mm.M >= 256;
+  }
   std::map<std::string, DType> buf_dtype_;        // o<k> and tmp<t> -> dtype
   std::ostringstream cl_src_;
   std::ostringstream cl_src256_;   // the kernels built with 256 registers (OpenCLKernel::grf256)
@@ -640,6 +665,10 @@ std::string Renderer::cast(const UOp* n, const std::string& a) {
 }
 
 std::string Renderer::elem(const UOp* n, const Idx& idx, KGen& g) {
+  if (!local_.empty()) {
+    auto lv = local_.find(n);
+    if (lv != local_.end()) return lv->second;
+  }
   if (real_.count(n)) {
     last_read_[n] = cur_kernel_;   // kernels are generated in order, so this is the last one that reads n
     used_.insert(buf_.at(n));
@@ -666,8 +695,40 @@ Idx Renderer::src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_
       for (size_t k = 0; k < r; k++) if (src->shape[k] > 1) b.push_back({k, src->shape[k]});
       same = same && a.size() == b.size();
       for (size_t k = 0; same && k < a.size(); k++) same = a[k].second == b[k].second;
+      // with literal sizes the dimensions match in groups of equal products ([2, 6, 2048, 2048] and [2, 12288, 2048]: 2 | 6
+      // 2048 | 2048): only a group that merges or splits computes an index, from its own indices (dividing the flat index
+      // of the whole shape costs a division per source dimension, by large non-powers of two)
+      bool lit = true;
+      for (const Dim& d : dn) lit = lit && d.lit;
+      for (const Dim& d : ds) lit = lit && d.lit;
       if (same) {  // only size-1 dimensions came or went: indices carry over
         for (size_t k = 0; k < a.size(); k++) s[b[k].first] = idx[a[k].first];
+      } else if (lit) {
+        size_t i = 0, j = 0;
+        while (i < a.size() || j < b.size()) {
+          const size_t i0 = i, j0 = j;
+          int64_t pa = 1, pb = 1;
+          do {
+            if (pa <= pb && i < a.size()) pa *= a[i++].second;
+            else if (j < b.size()) pb *= b[j++].second;
+            else break;
+          } while (pa != pb);
+          std::string f;   // the flat index of the group
+          int64_t st = 1;
+          for (size_t k = i; k-- > i0;) {
+            const std::string t = st == 1 ? idx[a[k].first] : "(" + idx[a[k].first] + ") * " + std::to_string(st);
+            f = f.empty() ? t : t + " + " + f;
+            st *= a[k].second;
+          }
+          if (i - i0 > 1) f = g.bind(f);
+          st = 1;
+          for (size_t k = j; k-- > j0;) {
+            std::string e = st == 1 ? f : "(" + f + " / " + std::to_string(st) + ")";
+            if (k > j0) e = "(" + e + " % " + std::to_string(b[k].second) + ")";
+            s[b[k].first] = j - j0 > 1 ? g.bind(e) : e;
+            st *= b[k].second;
+          }
+        }
       } else {
         std::string f = g.bind(flat(idx, dn));
         std::vector<Dim> st = strides_of(ds);
@@ -931,7 +992,12 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
     KGen g = kgen();
     std::string v = elem_op(n, idx, g);
     for (const std::string& s : g.stmts) o << pad(depth) << s << "\n";
-    o << pad(depth) << store << " = " << put(v) << ";\n";
+    const std::string d = dual_buf(n);
+    if (!d.empty())
+      o << pad(depth) << "{ const float nfc_v = " << v << "; " << store << " = nfc_v; ((__global ushort*)" << d << ")[" << flat(idx, dn)
+        << "] = nfc_st16(nfc_v); }\n";
+    else
+      o << pad(depth) << store << " = " << put(v) << ";\n";
     return;
   }
   const UOp* src = n->src[0];
@@ -949,6 +1015,8 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
   o << pad(d2) << "if (first) { acc = v; first = 0; } else acc = "
     << alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, "acc", "v") << ";\n";
   for (size_t k = 0; k < loops.size(); k++) o << pad(--d2) << "}\n";
+  const std::string d = dual_buf(n);
+  if (!d.empty()) o << pad(depth + 1) << "((__global ushort*)" << d << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
   o << pad(depth) << store << " = " << put("acc") << "; }\n";
 }
 
@@ -1089,6 +1157,16 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   if (!match_matmul(n, &mm, &real_)) return false;
   if (mm.a.base->op != Op::Var && !real_.count(mm.a.base)) return false;
   if (mm.b.base->op != Op::Var && !real_.count(mm.b.base)) return false;
+  {   // the 16-bit copies of the operands, where this product can read them
+    auto sa = shadow_.find(mm.a.base), sb = shadow_.find(mm.b.base);
+    const bool ua = sa != shadow_.end() && shadow_ok(mm, true), ub = sb != shadow_.end() && shadow_ok(mm, false);
+    if (mm.a.base == mm.b.base) {
+      if (ua && ub) mm.a.base = mm.b.base = sa->second;
+    } else {
+      if (ua) mm.a.base = sa->second;
+      if (ub) mm.b.base = sb->second;
+    }
+  }
   const std::string pa = cl_base(mm.a.base), pb = cl_base(mm.b.base);
   used_.insert(out);
   OpenCLKernel k;
@@ -1100,6 +1178,7 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
             std::to_string(mm.M) + "x" + std::to_string(mm.N) + "x" + std::to_string(mm.K) +
             (mm.B > 1 ? " (batch " + std::to_string(mm.B) + ")" : "") + " A[m*" + std::to_string(mm.a.st[mm.m]) + " + k*" +
             std::to_string(mm.a.st[mm.k]) + "] B[k*" + std::to_string(mm.b.st[mm.k]) + " + n*" + std::to_string(mm.b.st[mm.n]) + "]";
+  const std::string dual = dual_buf(n);   // a 16-bit copy of C stored beside it
   std::string decls;
   const std::string params = cl_params(&k, &decls);
   // C's strides: n's row-major strides (its K axis has size 1)
@@ -1139,6 +1218,10 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   // give lane = row, element = column, i.e. lane = k and element = m for A, lane = n and element = k for B (two per tile).
   const bool aT2d = k16 && !a2d && !hA && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K);
   const bool bT2d = k16 && !b2d && !hB && block2d_surface(mm, mm.b, mm.k, mm.n, mm.K, mm.N);
+  // A^T through transposed reads: 2 x 4 tiles in work-groups of 4 x 1 sub-groups ran the 2048 x 128 x 12288 products of the
+  // attention backward (dV and dK, A the [T, T] probabilities) at 19-21 TFLOPS on the B60, against 10-16 with 4 x 4 in 2 x 2
+  if (aT2d && !std::getenv("NFCUOP_OPENCL_GEMM")) TM = 2, TN = 4, WGM = 4, WGN = 1;
+  k.grf256 = TM * TN > 8;
   if (block2d) k.label += " [2d]";
   if (a2d || b2d || aT2d || bT2d)
     k.label += std::string(" [2d") + (a2d ? " A" : aT2d ? " A^T" : "") + (b2d ? " B" : bT2d ? " B^T" : "") + "]";
@@ -1159,6 +1242,7 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   auto ty = [](bool h) { return std::string(h ? "ushort" : "float"); };
   o << "  const __global " << ty(hA) << "* A = (const __global " << ty(hA) << "*)" << pa << " + oa;\n  const __global " << ty(hB) << "* B = (const __global "
     << ty(hB) << "*)" << pb << " + ob;\n  __global " << ty(hC) << "* C = (__global " << ty(hC) << "*)" << out << " + oc;\n";
+  if (!dual.empty()) o << "  __global ushort* D = (__global ushort*)" << dual << " + oc;\n";
   o << "  const " << IX << " kl = (" << IX << ")(l & 7), lr = (" << IX << ")(l >> 3);\n";
   for (int tm = 0; tm < TM; tm++)
     for (int e = 0; e < 4; e++)
@@ -1322,9 +1406,13 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   for (int tn = 0; tn < TN; tn++) {
     o << "  { const " << IX << " cn = n0 + " << 16 * tn << " + (" << IX << ")l;\n    if (cn < " << mm.N << ") {\n";
     for (int tm = 0; tm < TM; tm++)
-      for (int i = 0; i < 8; i++)
-        o << "      if (m0 + " << 8 * tm + i << " < " << mm.M << ") C[(m0 + " << 8 * tm + i << ") * " << cst[mm.m] << " + cn * " << cst[mm.n]
-          << "] = " << (hC ? "nfc_st16(" : "") << "c" << tm << tn << ".s" << i << (hC ? ")" : "") << ";\n";
+      for (int i = 0; i < 8; i++) {
+        const std::string at = "(m0 + " + std::to_string(8 * tm + i) + ") * " + std::to_string(cst[mm.m]) + " + cn * " + std::to_string(cst[mm.n]);
+        const std::string c = "c" + std::to_string(tm) + std::to_string(tn) + ".s" + std::to_string(i);
+        o << "      if (m0 + " << 8 * tm + i << " < " << mm.M << ") { C[" << at << "] = " << (hC ? "nfc_st16(" + c + ")" : c) << ";";
+        if (!dual.empty()) o << " D[" << at << "] = nfc_st16(" << c << ");";
+        o << " }\n";
+      }
     o << "    }\n  }\n";
   }
   o << "}\n\n";
@@ -1337,6 +1425,76 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   cl_prog_.kernels.push_back(k);
   cl_prog_.xmx_kernels++;
   return true;
+}
+
+// A row-fused kernel (rowfuse_): a sub-group per row of n (all its axes but the last). Each reduction of the group runs the
+// loop of a [sg] reduction kernel (lanes 16 apart along the row, then a sub-group reduction), stores its value as that kernel
+// did, and is read from a private variable after it; then the lanes store the row of n, 16 apart.
+void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label) {
+  const std::vector<Dim> dn = dims(n);
+  const size_t R = n->shape.size();
+  const int64_t L = dn[R - 1].val, rows = numel(n->shape) / L;
+  Idx idx(R, "0");
+  std::ostringstream head;
+  int64_t st = 1;
+  for (size_t k = R - 1; k-- > 0;) {
+    if (!dn[k].one()) {
+      idx[k] = "i" + std::to_string(k);
+      head << "  const " << ix_ << " " << idx[k] << " = gid";
+      if (st > 1) head << " / " << st;
+      if (st * dn[k].val < rows) head << " % " << dn[k].val;
+      head << ";\n";
+    }
+    st *= dn[k].val;
+  }
+  std::ostringstream saved;
+  std::swap(body_, saved);
+  const std::vector<const UOp*>& group = rowfuse_.at(n);
+  for (size_t j = 0; j < group.size(); j++) {
+    const UOp* r = group[j];
+    def_[r] = cur_kernel_;
+    used_.insert(buf_.at(r));
+    const std::vector<Dim> ds = dims(r->src[0]);
+    Idx ridx = idx;
+    ridx[R - 1] = "0";
+    std::vector<size_t> loops;
+    const Idx sidx = reduce_index(r, ridx, ds, &loops);
+    const size_t ax = loops.at(0);
+    const bool sum = r->op == Op::ReduceSum;
+    const std::string acc = "acc" + std::to_string(j), rv = "r" + std::to_string(ax);
+    KGen g = kgen();
+    const std::string v = elem(r->src[0], sidx, g);
+    body_ << "  float " << acc << " = " << (sum ? "0.0f" : "NAN") << ";\n";
+    body_ << "  for (" << ix_ << " " << rv << " = (" << ix_ << ")get_sub_group_local_id(); " << rv << " < " << ds[ax].val << "; " << rv << " += 16) {\n";
+    for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+    body_ << "    const float v = " << v << ";\n";
+    body_ << "    " << acc << " = " << (sum ? acc + " + v" : "fmax(" + acc + ", v)") << ";\n  }\n";
+    if (sum) body_ << "  " << acc << " = sub_group_reduce_add(" << acc << ");\n";
+    else
+      body_ << "  { const int any = sub_group_any(" << acc << " == " << acc << "); " << acc << " = sub_group_reduce_max(" << acc << " == " << acc
+            << " ? " << acc << " : -INFINITY); if (!any) " << acc << " = NAN; }\n";
+    body_ << "  if (get_sub_group_local_id() == 0) " << buf_.at(r) << "[" << flat(ridx, dims(r)) << "] = " << acc << ";\n";
+    local_[r] = acc;
+  }
+  idx[R - 1] = "i" + std::to_string(R - 1);
+  body_ << "  for (" << ix_ << " " << idx[R - 1] << " = (" << ix_ << ")get_sub_group_local_id(); " << idx[R - 1] << " < " << L << "; " << idx[R - 1]
+        << " += 16) {\n";
+  point(n, out, idx, dn, 2);
+  body_ << "  }\n";
+  for (const UOp* r : group) local_.erase(r);
+  std::swap(body_, saved);
+  OpenCLKernel k;
+  k.name = kname;
+  k.label = label + " [row " + std::to_string(group.size()) + "]";
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  cl_src_ << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
+          << decls << "  const " << ix_ << " gid = (" << ix_ << ")get_group_id(0);\n" << head.str() << saved.str() << "}\n\n";
+  k.global[0] = rows * 16;
+  k.local[0] = 16;
+  cl_prog_.kernels.push_back(k);
+  prog_.kernel_names.push_back(k.label);
+  prog_.kernels++;
 }
 
 // One loop nest as a __kernel: one work-item per element of n (a reduction loops over its axes inside it), or a DPAS GEMM.
@@ -1355,6 +1513,29 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   }
   used_.clear();
   used_.insert(out);
+  // 32-bit indices when this kernel's node, the nodes it inlines and the buffers it reads all fit (a program with a
+  // matmul has its [M, K, N] product, which does not, but the elementwise kernels around it do): the index math divides by
+  // the sizes, and 64-bit division is emulated on the GPU (on the B60 the [2, 6, 2048, 2048] elementwise kernels of
+  // attention ran at 180-250 GB/s with 64-bit indices)
+  const char* const saved_ix = ix_;
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore_ix{ix_, saved_ix};
+  if (!dyn_) {
+    bool small = numel(n->shape) <= INT32_MAX;
+    std::unordered_set<const UOp*> seen;
+    std::vector<const UOp*> stack(n->src.begin(), n->src.end());
+    while (small && !stack.empty()) {
+      const UOp* x = stack.back();
+      stack.pop_back();
+      if (!seen.insert(x).second) continue;
+      small = numel(x->shape) <= INT32_MAX;
+      if ((!real_.count(x) || fused_.count(x)) && x->op != Op::Var && x->op != Op::Const) stack.insert(stack.end(), x->src.begin(), x->src.end());
+    }
+    ix_ = small ? "int32_t" : "int64_t";
+  }
+  if (rowfuse_.count(n)) {
+    cl_row_kernel(n, out, kname, label);
+    return;
+  }
   const std::vector<Dim> dn = dims(n);
   const size_t R = n->shape.size();
   Idx idx(R, "0");
@@ -1429,8 +1610,59 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   // read adjacent addresses when the axis is the contiguous one), then a sub-group reduction. One work-item walking the whole
   // axis reads 16 rows at once per sub-group and ran at a tenth of the bandwidth. The sum's order differs from the
   // interpreter's (16 partial sums), so short axes keep the serial loop.
-  bool sg = false;
-  if (n->dtype == DType::Float32 && is_reduce(n->op)) {
+  bool sg = false, col = false;
+  int64_t col_groups = 0;
+  // A reduction across rows (the axis is not the last, and the last is at least 16 long: a bias's gradient, [2048, 1536] to
+  // [1536]) with a sub-group per output puts its lanes in 16 rows, 16 lines per load (135 GB/s on the B60). Instead
+  // (`[col]`) the lanes take 16 adjacent outputs along the last axis, 16 sub-groups of a work-group each take every 16th
+  // row, and sub-group 0 adds their 16 partial results in order from local memory.
+  if (n->dtype == DType::Float32 && is_reduce(n->op) && !dyn_) {
+    const std::vector<Dim> ds = dims(n->src[0]);
+    std::vector<size_t> loops;
+    Idx probe = idx;
+    reduce_index(n, probe, ds, &loops);
+    const size_t Rn = n->shape.size();
+    if (loops.size() == 1 && loops[0] + 1 != Rn && ds[loops[0]].lit && ds[loops[0]].val >= 64 && dn[Rn - 1].lit && dn[Rn - 1].val >= 16) {
+      col = true;
+      const size_t ax = loops[0];
+      const int64_t N = dn[Rn - 1].val, T = (N + 15) / 16;
+      head.str("");
+      head << "  const int lane = get_sub_group_local_id(), sgi = get_sub_group_id();\n";
+      head << "  " << ix_ << " t = gid / " << T << ";\n";
+      head << "  const " << ix_ << " colo = gid % " << T << " * 16 + lane;\n";
+      head << "  const " << ix_ << " i" << Rn - 1 << " = min(colo, (" << ix_ << ")" << N - 1 << ");\n";
+      Idx cidx(Rn, "0");
+      cidx[Rn - 1] = "i" + std::to_string(Rn - 1);
+      int64_t others = 1;
+      for (size_t k = Rn - 1; k-- > 0;) {
+        if (dn[k].one()) continue;
+        cidx[k] = "i" + std::to_string(k);
+        head << "  const " << ix_ << " " << cidx[k] << " = t % " << dn[k].val << "; t /= " << dn[k].val << ";\n";
+        others *= dn[k].val;
+      }
+      col_groups = others * T;
+      std::vector<size_t> l2;
+      const Idx sidx = reduce_index(n, cidx, ds, &l2);
+      const bool sum = n->op == Op::ReduceSum;
+      KGen g = kgen();
+      const std::string v = elem(n->src[0], sidx, g);
+      const std::string rv = "r" + std::to_string(ax);
+      body_ << "  float acc = " << (sum ? "0.0f" : "NAN") << ";\n";
+      body_ << "  for (" << ix_ << " " << rv << " = sgi; " << rv << " < " << ds[ax].val << "; " << rv << " += 16) {\n";
+      for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+      body_ << "    const float v = " << v << ";\n";
+      body_ << "    acc = " << (sum ? "acc + v" : "fmax(acc, v)") << ";\n  }\n";
+      body_ << "  __local float part[256];\n  part[sgi * 16 + lane] = acc;\n  barrier(CLK_LOCAL_MEM_FENCE);\n";
+      body_ << "  if (sgi != 0 || colo >= " << N << ") return;\n";
+      body_ << "  for (int s = 1; s < 16; s++) acc = " << (sum ? "acc + part[s * 16 + lane]" : "fmax(acc, part[s * 16 + lane])") << ";\n";
+      const std::string at = flat(cidx, dn);
+      if (half_.count(n)) body_ << "  ((__global ushort*)" << out << ")[" << at << "] = nfc_st16(acc);\n";
+      else body_ << "  " << out << "[" << at << "] = acc;\n";
+      const std::string d = dual_buf(n);
+      if (!d.empty()) body_ << "  ((__global ushort*)" << d << ")[" << at << "] = nfc_st16(acc);\n";
+    }
+  }
+  if (!col && n->dtype == DType::Float32 && is_reduce(n->op)) {
     const std::vector<Dim> ds = dims(n->src[0]);
     std::vector<size_t> loops;
     const Idx sidx = reduce_index(n, idx, ds, &loops);
@@ -1450,21 +1682,24 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
       else body_ << "  { const int any = sub_group_any(acc == acc); acc = sub_group_reduce_max(acc == acc ? acc : -INFINITY); if (!any) acc = NAN; }\n";
       if (half_.count(n)) body_ << "  if (get_sub_group_local_id() == 0) ((__global ushort*)" << out << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
       else body_ << "  if (get_sub_group_local_id() == 0) " << out << "[" << flat(idx, dn) << "] = acc;\n";
+      const std::string d = dual_buf(n);
+      if (!d.empty()) body_ << "  if (get_sub_group_local_id() == 0) ((__global ushort*)" << d << ")[" << flat(idx, dn) << "] = nfc_st16(acc);\n";
     }
   }
   if (tiled >= 0) body_ << tbody.str();
-  else if (!sg) point(n, out, idx, dn, 1);
+  else if (!sg && !col) point(n, out, idx, dn, 1);
   std::swap(body_, saved);   // saved now holds the kernel's body
   OpenCLKernel k;
   k.name = kname;
-  k.label = label + (sg ? " [sg]" : "") + (tiled >= 0 ? " [t16]" : "");
+  k.label = label + (sg ? " [sg]" : "") + (col ? " [col]" : "") + (tiled >= 0 ? " [t16]" : "");
   std::string decls;
   const std::string params = cl_params(&k, &decls);
-  cl_src_ << (sg ? "__attribute__((intel_reqd_sub_group_size(16)))\n" : "") << "__kernel void " << kname << "(" << params << ") {  /* "
-          << k.label << " */\n" << decls << "  const " << ix_ << " gid = (" << ix_ << ")" << (sg ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
+  cl_src_ << (sg || col ? "__attribute__((intel_reqd_sub_group_size(16)))\n" : "") << "__kernel void " << kname << "(" << params << ") {  /* "
+          << k.label << " */\n" << decls << "  const " << ix_ << " gid = (" << ix_ << ")" << (sg || col ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
           << head.str() << saved.str() << "}\n\n";
-  k.global[0] = std::max<int64_t>(1, padded) * (sg ? 16 : 1);
+  k.global[0] = col ? col_groups * 256 : std::max<int64_t>(1, padded) * (sg ? 16 : 1);
   if (sg) k.local[0] = 16;
+  if (col) k.local[0] = 256;
   cl_prog_.kernels.push_back(k);
   prog_.kernel_names.push_back(label);
   prog_.kernels++;
@@ -1628,6 +1863,30 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
         force_real_.insert(cut);
       }
     }
+  // OpenCL: an elementwise node that several kernels read, each at its own elements (an elementwise op or a reduction over
+  // it, not a broadcast), is recomputed in each of them rather than stored when it is a few operations on stored nodes. A
+  // softmax's x - max and exp then cost no kernel and no round trip through memory of their own: the max, the sum and the
+  // division each read the scores, which is what they read from the stored copies before (on the B60 the [2, 6, 2048, 2048]
+  // attention scores' add and exp took 1.1 and 0.9 ms of a 11.5 ms layer).
+  std::unordered_map<const UOp*, std::vector<const UOp*>> users;
+  if (cl_)
+    for (const UOp* u : order_) for (const UOp* s : u->src) users[s].push_back(u);
+  auto recompute = [&](const UOp* u) {
+    if (!is_alu(u->op) || users[u].size() > 3) return false;
+    for (const UOp* v : users[u])
+      if (!(is_alu(v->op) && v->shape == u->shape) && !is_reduce(v->op)) return false;
+    int ops = 0;
+    std::unordered_set<const UOp*> seen;
+    std::vector<const UOp*> stack{u};
+    while (!stack.empty()) {
+      const UOp* x = stack.back();
+      stack.pop_back();
+      if (!seen.insert(x).second || real_.count(x) || x->op == Op::Var || x->op == Op::Const) continue;
+      if (!is_movement(x->op) && ++ops > 8) return false;
+      stack.insert(stack.end(), x->src.begin(), x->src.end());
+    }
+    return true;
+  };
   // what is stored in a buffer
   for (const UOp* u : order_) {
     if (u->op == Op::Const || u->op == Op::Var) {
@@ -1642,7 +1901,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       if (b->op != Op::Var && b->op != Op::Const) real_.insert(b);
       continue;
     }
-    if (is_root.count(u) || is_reduce(u->op) || (uses_[u] > 1 && !cheap(u)) || force_real_.count(u)) real_.insert(u);
+    if (is_root.count(u) || is_reduce(u->op) || force_real_.count(u)) real_.insert(u);
+    else if (uses_[u] > 1 && !cheap(u) && !(cl_ && recompute(u))) real_.insert(u);
   }
   // OpenCL with 16-bit DPAS products: a stored Float32 node that only such products read, each as an operand its 16-bit 2D block
   // read can load, is stored in 16 bits. The products round their operands to 16 bits as they load them, so rounding once
@@ -1678,6 +1938,105 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       if (real_.count(u) && u->dtype == DType::Float32 && !is_root.count(u) && u->op != Op::Var && u->op != Op::Const && reads[u] > 0 &&
           reads[u] == gemm_reads[u])
         half_.insert(u);
+    // the others: a 16-bit copy when a product that reads at least 8 times as many elements as the operand has can use it.
+    // Converting in the product cost the 2048 x 8960 x 1536 projections of a layer's backward 40% of their speed on the B60;
+    // the copy reads the operand once.
+    std::vector<const UOp*> want;
+    for (const UOp* r : order_) {
+      MatMul mm;
+      if (!real_.count(r) || r->op != Op::ReduceSum || dyn_ || !match_matmul(r, &mm, &real_)) continue;
+      if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
+      for (int side = 0; side < 2; side++) {
+        const UOp* x = side == 0 ? mm.a.base : mm.b.base;
+        if (x->dtype != DType::Float32 || half_.count(x) || shadow_.count(x) || !shadow_ok(mm, side == 0)) continue;
+        if (mm.a.base == mm.b.base && !(shadow_ok(mm, true) && shadow_ok(mm, false))) continue;
+        owned_.emplace_back();
+        UOp& c = owned_.back();
+        c.op = Op::Reshape;
+        c.dtype = x->dtype;
+        c.src = {x};
+        c.id = x->id;
+        c.shape = x->shape;
+        c.sym = x->sym;
+        shadow_[x] = &c;
+        real_.insert(&c);
+        half_.insert(&c);
+        want.push_back(x);
+      }
+    }
+    if (!want.empty()) {   // each copy right after its operand (an input's first)
+      std::vector<const UOp*> o2;
+      for (const UOp* x : want) if (x->op == Op::Var) o2.push_back(shadow_.at(x));
+      for (const UOp* u : order_) {
+        o2.push_back(u);
+        auto sh = shadow_.find(u);
+        if (sh != shadow_.end() && u->op != Op::Var) o2.push_back(sh->second);
+      }
+      order_ = std::move(o2);
+    }
+  }
+  // OpenCL row fusion (rowfuse_): a softmax's max and sum and its division are one kernel, a sub-group per row. The
+  // reductions run their loops as their own kernels did (the same bits), and the row is read again from the cache rather
+  // than from memory: the [2, 6, 2048, 2048] scores were read three times.
+  if (cl_ && !dyn_) {
+    auto cone = [&](const UOp* from, std::unordered_set<const UOp*>& seen, std::unordered_set<const UOp*>& reads) {
+      std::vector<const UOp*> stack(from->src.begin(), from->src.end());
+      while (!stack.empty()) {
+        const UOp* x = stack.back();
+        stack.pop_back();
+        if (!seen.insert(x).second) continue;
+        if (real_.count(x) || x->op == Op::Var || x->op == Op::Const) reads.insert(x);
+        else stack.insert(stack.end(), x->src.begin(), x->src.end());
+      }
+    };
+    std::unordered_map<const UOp*, std::unordered_set<const UOp*>> reads_of;   // real node -> the stored nodes its kernel reads
+    std::unordered_map<const UOp*, int> pos;
+    for (const UOp* u : order_) {
+      pos[u] = static_cast<int>(pos.size());
+      if (!real_.count(u) || u->op == Op::Var || u->op == Op::Const) continue;
+      std::unordered_set<const UOp*> seen;
+      cone(u, seen, reads_of[u]);
+    }
+    std::unordered_map<const UOp*, int> readers;   // stored node -> kernels that read it
+    for (const auto& kv : reads_of) for (const UOp* x : kv.second) readers[x]++;
+    auto row_reduce = [&](const UOp* r, const Shape& rows) {
+      if (!real_.count(r) || !is_reduce(r->op) || r->dtype != DType::Float32 || is_root.count(r) || half_.count(r) || shadow_.count(r) || fused_.count(r))
+        return false;
+      const size_t R = rows.size();
+      if (r->arg.size() != 1 || r->arg[0] != static_cast<int64_t>(R - 1) || r->src[0]->shape != rows) return false;
+      Shape rs = rows;
+      rs.back() = 1;
+      return r->shape == rs;
+    };
+    for (const UOp* n : order_) {
+      if (!real_.count(n) || is_reduce(n->op) || is_movement(n->op) || n->op == Op::Var || n->op == Op::Const || n->shape.empty() ||
+          n->shape.back() < 64 || dual_.count(n) || fused_.count(n) || rowfuse_.count(n))
+        continue;
+      // the group: the reductions n reads, and those their sources read, each read by no other kernel
+      std::vector<const UOp*> group, todo{n};
+      std::unordered_set<const UOp*> in_group;
+      bool ok = true;
+      while (ok && !todo.empty()) {
+        const UOp* x = todo.back();
+        todo.pop_back();
+        for (const UOp* r : reads_of[x]) {
+          if (in_group.count(r) || !row_reduce(r, n->shape)) continue;
+          in_group.insert(r);
+          group.push_back(r);
+          todo.push_back(r);
+        }
+      }
+      if (group.empty()) continue;
+      for (const UOp* r : group) {   // every kernel that reads r is in the group (n or another of its reductions)
+        int inside = reads_of[n].count(r) ? 1 : 0;
+        for (const UOp* y : group) inside += reads_of[y].count(r) ? 1 : 0;
+        ok = ok && readers[r] == inside;
+      }
+      if (!ok) continue;
+      std::sort(group.begin(), group.end(), [&](const UOp* a, const UOp* b) { return pos[a] < pos[b]; });
+      for (const UOp* r : group) fused_.insert(r);
+      rowfuse_[n] = group;
+    }
   }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
@@ -1704,7 +2063,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
   for (const UOp* u : order_) {
-    if (!real_.count(u)) continue;
+    if (!real_.count(u) || dual_.count(u) || fused_.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }
