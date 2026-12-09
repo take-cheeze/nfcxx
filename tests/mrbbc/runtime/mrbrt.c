@@ -20722,7 +20722,6 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       }
       no_method("deconstruct_keys", recv);
       return;
-    case MRBBC_CX_PAT_VALUES:
     case MRBBC_CX_LAST_MATCH: {
       /* Regexp.last_match: the last match ($~, mrbbc_match_global's), nil without one; last_match(n): its group n, nil past
        * the groups, and a negative n counts from the last group, nil when it reaches group 0 or past it (CRuby's
@@ -20744,6 +20743,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       *dst = k < n ? match_group(&last_match_v, k) : nil_value();
       return;
     }
+    case MRBBC_CX_PAT_VALUES:
     case MRBBC_CX_EXCEPT: {
       /* the Hash's values of the keys (an Array), or false when one is missing; or a new Hash without the keys */
       const MV *keys = &args[0];
