@@ -220,6 +220,7 @@ struct Shared {
   // the candidates collect finds (site, block, kind, receiver: "::" and a constant's name, or "" for self; the call's name), kept by
   // collect_define_methods when the program defines no method of the call's name and the constant names a program type
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, int, std::string, std::string>> eval_candidates;
+  std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
@@ -2029,6 +2030,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   // the class or module name each register was given by a CLASS or MODULE in this body, for the EXEC that runs its body
   std::map<std::uint32_t, std::string> pending_cls;
   std::map<std::uint32_t, std::string> child_name;  // child index -> the class name its body runs under
+  std::map<std::uint32_t, bool> pending_hash_sub;    // the register of a CLASS whose superclass is Hash
   std::set<std::uint32_t> sclass_child;              // the children that are `class << self` bodies (sclass_self)
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
@@ -2044,6 +2046,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
       pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
+      // `class X < Hash`: the superclass R[a+1] is GETCONST Hash, just before the CLASS
+      const std::size_t sup = before(insns, i);
+      pending_hash_sub[in.args[0]] = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
+                                     insns[sup].args[0] == in.args[0] + 1 && sym_at(irep, insns[sup].args[1], insns[sup].pc) == "Hash";
       // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
       // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
       // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
@@ -2258,6 +2264,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     } else if (in.op == mrb::OP_EXEC) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (pending_cls.count(in.args[0]) != 0) child_name[in.args[1]] = pending_cls[in.args[0]];
+      if (pending_hash_sub.count(in.args[0]) != 0 && pending_hash_sub[in.args[0]])
+        sh.hash_subclass_bodies.insert(&child_at(irep, in.args[1], in.pc));
       if (sh.class_ids.count(body) == 0) {
         sh.class_ids[body] = static_cast<int>(sh.classes.size());
         sh.classes.push_back(body);
@@ -3449,8 +3457,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        name == "tanh");
   const bool eval_string = !has_blk && n == 1 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
-  // Hash#merge!(other): the pairs of other are set into the receiver (existing keys keep their place) (mrbbc_hash_merge_bang)
-  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge") && !dispatch;
+  // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
+  // (mrbbc_hash_merge_bang, mrbbc_hash_update)
+  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update") && !dispatch;
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
@@ -3921,7 +3930,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (between) {
     c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (hash_merge) {
-    c.line("(eval (call void &\"" + std::string(name == "merge" ? "mrbbc_hash_merge" : "mrbbc_hash_merge_bang") + "\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"" + std::string(name == "merge" ? "mrbbc_hash_merge" : name == "update" ? "mrbbc_hash_update" : "mrbbc_hash_merge_bang") + "\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (math1) {
     c.line("(eval (call void &\"mrbbc_math1\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
   } else if (eval_string) {
@@ -4297,6 +4306,11 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
   if (it == sh.lexical.end()) return false;
   for (const char *name : core) {
     if (it->second == name) return true;
+  }
+  // a program's subclass of Hash (`class Enum < Hash`): its instances are Hashes (the runtime's Hash of the class)
+  for (const mrb::Irep *body : sh.hash_subclass_bodies) {
+    auto b = sh.lexical.find(body);
+    if (b != sh.lexical.end() && !b->second.empty() && b->second == it->second) return true;
   }
   return false;
 }
