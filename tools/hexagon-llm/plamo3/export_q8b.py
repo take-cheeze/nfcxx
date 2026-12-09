@@ -7,7 +7,8 @@ quantizes the first's residual), fused into one GEMM where the stacked K fits th
 
 Inputs and outputs are those of plamo3_onnx.build_block(state=True), so run_phone_spec.py's block_inputs drives them.
 
-  export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 248] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
+  export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 256] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
+               [--head 1] [--concat-attn]
 """
 
 import argparse
@@ -35,7 +36,7 @@ KEYS = {
 }
 
 
-def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, qdir, fuse_terms):
+def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, qdir, fuse_terms, kt_cache=False, split_attn=False, past_k_len=0):
     nh, nkv, hd, inter = m.nh, m.nkv, m.hd, m.I
     g = nh // nkv
     p = f"model.layers.layers.{i}."
@@ -89,14 +90,44 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     k = b.node("Transpose", [rope(b.rms(b.node("Reshape", [k, shape_kv]), gain("mixer.k_norm", 1.0), c["eps"]))],
                perm=[1, 0, 2])
     v = b.node("Transpose", [b.node("Reshape", [v, shape_kv])], perm=[1, 0, 2])
-    kall = b.node("Concat", [past_k, k], axis=1)  # [nkv, C + rows, hd]
-    vall = b.node("Concat", [past_v, v], axis=1)
     qg = b.node("Reshape", [q, shape_qg])
-    kt = b.node("Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2])
-    vg = b.node("Unsqueeze", [vall, c["ax1"]])
-    s = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]]), mask])
-    att = b.node("MatMul", [b.node("Softmax", [s], axis=-1), vg])
-    att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
+    if split_attn:
+        # no concat at all: the cache (C slots, K kept as [nkv, hd, C]) and the block's own keys are two score matrices sharing
+        # one softmax -- a max over both, exp, and the two P @ V products summed and divided by both sums. Every axis stays a
+        # multiple of 32 (C = 256): concatenating 248 cached and 8 new keys split a vector and became lane-by-lane code
+        kt_n = b.node("Transpose", [k], perm=[0, 2, 1])  # [nkv, hd, rows]
+        # The block's own keys take a constant causal mask: the host's is causal for the real rows, and padding rows'
+        # outputs are dropped
+        mask_c = b.node("Slice", [mask, b.const(f"l{i}_m0", np.array([0], np.int64)),
+                                  b.const(f"l{i}_mc", np.array([past_k_len], np.int64)), c["axl"]])
+        mask_n = b.const(f"l{i}_causal", np.where(np.tri(rows, dtype=bool), 0.0, -1e9).astype(np.float32))
+        s_c = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, b.node("Unsqueeze", [past_k, c["ax1"]])]), c["scale"]]), mask_c])
+        # the block's own keys (8): products on the vector unit, not the HMX. As MatMuls with N = 8, the kernels consuming
+        # their output read it wrongly on the device (the scores' max over rows 1-4 saw only key 0), though the MatMul's
+        # own output, read back as a graph output, was right
+        ax3, ax12 = b.const(f"l{i}_ax3", np.array([3], np.int64)), b.const(f"l{i}_ax12", np.array([1, 2], np.int64))
+        k5 = b.node("Unsqueeze", [k, ax12])  # [nkv, 1, 1, rows, hd]
+        qk_n = b.node("ReduceSum", [b.node("Mul", [b.node("Unsqueeze", [qg, ax3]), k5]), c["axl"]], keepdims=0)
+        s_n = b.node("Add", [b.node("Mul", [qk_n, c["scale"]]), mask_n])
+        mx = b.node("Max", [b.node("ReduceMax", [s_c], axes=[-1], keepdims=1), b.node("ReduceMax", [s_n], axes=[-1], keepdims=1)])
+        e_c = b.node("Exp", [b.node("Sub", [s_c, mx])])
+        e_n = b.node("Exp", [b.node("Sub", [s_n, mx])])
+        den = b.node("Add", [b.node("ReduceSum", [e_c, c["axl"]], keepdims=1), b.node("ReduceSum", [e_n, c["axl"]], keepdims=1)])
+        pv = b.node("Add", [b.node("MatMul", [e_c, b.node("Unsqueeze", [past_v, c["ax1"]])]),
+                            b.node("ReduceSum", [b.node("Mul", [b.node("Unsqueeze", [e_n, c["axl"]]),
+                                                                b.node("Unsqueeze", [v, ax12])]),
+                                                 b.const(f"l{i}_axm2", np.array([-2], np.int64))], keepdims=0)])
+        att = b.node("Div", [pv, den])
+        att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
+        k = kt_n
+    else:
+        kall = b.node("Concat", [past_k, k], axis=1)  # [nkv, C + rows, hd]
+        kt = b.node("Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2])
+    if not split_attn:
+        vg = b.node("Unsqueeze", [b.node("Concat", [past_v, v], axis=1), c["ax1"]])
+        s = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]]), mask])
+        att = b.node("MatMul", [b.node("Softmax", [s], axis=-1), vg])
+        att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
     o = b.rms(mm(att, "o"), gain("post_mixer_norm", 0.2), c["eps"])
     h1 = b.node("Add", [hidden, o])
     x = b.rms(h1, gain("pre_mlp_norm", 1.0), c["eps"])
@@ -107,7 +138,7 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     return b.node("Add", [h1, mo]), k, v
 
 
-def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0):
+def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False):
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)
@@ -126,18 +157,21 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         h.make_tensor_value_info("wmask", T.FLOAT, [cache_len, 1]),
     ]
     keep_m = b.node("Sub", [b.const("one_c", np.array(1.0, np.float32)), "wmask"])
+    keep_t, wsel_t = (b.node("Transpose", [x], perm=[1, 0]) for x in (keep_m, "wsel")) if kt_cache else (None, None)
     outputs = []
     hidden = "hidden"
     for i in layers:
         pk, pv = f"past_k_{i}", f"past_v_{i}"
-        for n in (pk, pv):
-            inputs.append(h.make_tensor_value_info(n, T.FLOAT, [nkv, cache_len, hd]))
-        hidden, k, v = layer_body(b, m, c, i, hidden, rope_cs, pk, pv, "attn_mask", rows, terms, qdir, fuse_terms)
-        for past, new in ((pk, k), (pv, v)):
-            kept = b.node("Mul", [past, keep_m])
-            written = b.node("MatMul", ["wsel", new])
+        kshape = [nkv, hd, cache_len] if kt_cache else [nkv, cache_len, hd]
+        for n, s in ((pk, kshape), (pv, [nkv, cache_len, hd])):
+            inputs.append(h.make_tensor_value_info(n, T.FLOAT, s))
+        hidden, k, v = layer_body(b, m, c, i, hidden, rope_cs, pk, pv, "attn_mask", rows, terms, qdir, fuse_terms, kt_cache, split_attn,
+                                  cache_len)
+        for past, new, s, t in ((pk, k, kshape, kt_cache), (pv, v, [nkv, cache_len, hd], False)):
+            kept = b.node("Mul", [past, keep_t if t else keep_m])
+            written = b.node("MatMul", [new, wsel_t] if t else ["wsel", new])
             b.nodes.append(h.make_node("Add", [kept, written], [f"next_{past}"]))
-            outputs.append(h.make_tensor_value_info(f"next_{past}", T.FLOAT, [nkv, cache_len, hd]))
+            outputs.append(h.make_tensor_value_info(f"next_{past}", T.FLOAT, s))
     if head_terms:
         # the final norm, the LM head as group-int4 terms and each row's greedy choice: output 0 is the token ids (as float,
         # exact below 2^24) instead of the hidden state, so a pass returns 4 bytes a row and the host runs no head
@@ -178,12 +212,14 @@ def main() -> int:
     ap.add_argument("out")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--rows", type=int, default=32)
-    ap.add_argument("--cache-len", type=int, default=248,
-                    help="KV slots; slots + rows a multiple of 128 keeps the softmax vector code (248 + 8 = 256)")
+    ap.add_argument("--cache-len", type=int, default=256,
+                    help="KV slots, a multiple of 128 (with --concat-attn: slots + rows, e.g. 248 + 8)")
     ap.add_argument("--layers", default=None)
     ap.add_argument("--terms", type=int, default=1)
     ap.add_argument("--qdir")
     ap.add_argument("--fuse-terms", action="store_true")
+    ap.add_argument("--concat-attn", action="store_true",
+                    help="attend over Concat(cache, block) with the K cache as [nkv, C, hd] (the earlier form)")
     ap.add_argument("--head", type=int, default=0, help="int4 terms of an LM head + ArgMax appended to the last program")
     a = ap.parse_args()
     m = R.Plamo3Reference.from_checkpoint(a.checkpoint)
@@ -193,7 +229,7 @@ def main() -> int:
         end = min(start + a.chunk - 1, hi)
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
-                    a.head if end == m.L - 1 else 0)
+                    a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn)
         print("chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True)
         m._cache.clear()
     return 0

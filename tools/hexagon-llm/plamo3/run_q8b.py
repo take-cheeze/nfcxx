@@ -58,8 +58,7 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=39520)
     ap.add_argument("--rows", type=int, default=32)
-    ap.add_argument("--cache-len", type=int, default=248,
-                    help="KV slots; slots + rows a multiple of 128 keeps the softmax vector code (248 + 8 = 256)")
+    ap.add_argument("--cache-len", type=int, default=256, help="KV slots: export_q8b.py's --cache-len")
     ap.add_argument("--text", default="会議は来週の月曜日に変更されました。")
     ap.add_argument("--target", default="English")
     ap.add_argument("--ids", help="prompt token ids, comma separated (instead of --text)")
@@ -124,6 +123,7 @@ def main() -> int:
 
     def block(tokens, p0):
         hidden, pos, mask, wsel, wmask = block_inputs(emb[np.asarray(tokens)], p0, RW, C_)
+        last_events.clear()  # this pass's events, every request's (--no-chain sends one per program)
         for name, lo, hi in groups:
             inputs = [hidden, pos, mask, wsel, wmask]
             for _ in range(lo, hi + 1):
@@ -132,7 +132,7 @@ def main() -> int:
             tr = time.time()
             resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
             tm["rpc"] += time.time() - tr
-            last_events[:] = list(resp.profile)
+            last_events.extend(resp.profile)
             if a.detail and len(tokens) == 1 and not hasattr(block, "shown"):
                 block.shown = 1
                 print("outputs", [o.shape for o in resp.outputs], "in bytes", sum(x.nbytes for x in inputs), flush=True)
