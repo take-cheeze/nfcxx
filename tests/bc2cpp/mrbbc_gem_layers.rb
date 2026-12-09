@@ -6,7 +6,8 @@
 # (BC2CPP_MRBBC_WITHOUT_GEMS: without.txt), and with mruby-print only (BC2CPP_MRBBC_GEMS: print_only.txt), in every value
 # layout, under GC stress; and own_math.rb, whose own Math replaces mruby-math's. Also: with every gem the IR has no
 # guard; --list-gems takes a removed gem's dependents out and adds a kept gem's dependencies; an unknown gem is a usage
-# error; and tools/mrbbc/mrbbc_gem_layers.inc is what gen_gem_layers.rb makes of 3rd/mruby (when it is checked out). The full
+# error; and, when MRBBC_GEM_LAYERS_MRUBY names an mruby tree at the commit the table's header records, that
+# tools/mrbbc/mrbbc_gem_layers.inc is what gen_gem_layers.rb makes of it. The full
 # build links the runtime as one object; the others link mrbrt.c and its gem parts compiled apart (-DMRBBC_SEPARATE_GEMS=1)
 # without the parts of their removed gems (print_only: none of them), as the script-world builder does.
 require 'open3'
@@ -48,11 +49,11 @@ check.call(kept.sort == %w[mruby-enumerator mruby-fiber], "--gems=enumerator kee
 _, err, status = Open3.capture3(lower, '--without-gem=no-such-gem', '--list-gems')
 check.call(status.exitstatus == 2 && err.include?("unknown mrbgem 'no-such-gem'"), "an unknown gem: #{status.inspect} #{err}")
 
-# the generated table matches the pinned mruby
-if File.directory?(File.join(root, '3rd/mruby/mrbgems'))
-  table = run.call(RbConfig.ruby, File.join(root, 'tools/mrbbc/gen_gem_layers.rb'), File.join(root, '3rd/mruby'))
+# the generated table matches the mruby tree it was made from (opt-in: the table is mrbbc's own data, no tree is checked out here)
+unless (tree = ENV.fetch('MRBBC_GEM_LAYERS_MRUBY', '')).empty?
+  table = run.call(RbConfig.ruby, File.join(root, 'tools/mrbbc/gen_gem_layers.rb'), tree)
   check.call(table == File.read(File.join(root, 'tools/mrbbc/mrbbc_gem_layers.inc')),
-             'tools/mrbbc/mrbbc_gem_layers.inc is stale: ruby tools/mrbbc/gen_gem_layers.rb > tools/mrbbc/mrbbc_gem_layers.inc')
+             "tools/mrbbc/mrbbc_gem_layers.inc differs from #{tree}: ruby tools/mrbbc/gen_gem_layers.rb #{tree} > tools/mrbbc/mrbbc_gem_layers.inc")
 end
 
 without = { 'BC2CPP_MRBBC_WITHOUT_GEMS' => 'string-ext,sprintf,mruby-math' }

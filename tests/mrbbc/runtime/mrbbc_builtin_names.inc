@@ -1,8 +1,9 @@
 /* The method names of mruby's builtin classes, sorted (strcmp order, for bsearch in mrbrt.c). A dynamic method name that is
  * one of these is a builtin the lowering may not run, so the runtime refuses it (NotImplementedError) instead of raising
- * NoMethodError. Generated from the sources of the pinned mruby (3rd/mruby, src/ and mrbgems/ and mrblib/): the names in
- * mrb_define_* calls and the def names of the .rb files, sorted with LC_ALL=C and deduplicated. It is a superset of the
- * methods of the tool build, so a name here that the build lacks is refused rather than raised as NoMethodError. */
+ * NoMethodError. Generated from the sources of the mruby fork at 13a9bc9 (src/ and mrbgems/ and mrblib/): the names in
+ * mrb_define_* calls and the def names of the .rb files, sorted with LC_ALL=C and deduplicated. It is mrbbc's own data now: this
+ * repository has no mruby submodule. It is a superset of the methods of the tool build, so a name here that the build lacks is
+ * refused rather than raised as NoMethodError. */
 static const char *const mrbbc_builtin_names[] = {
   "!",
   "!=",

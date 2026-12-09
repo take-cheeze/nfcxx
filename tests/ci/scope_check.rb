@@ -102,7 +102,11 @@ bc2cpp_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').
 listed = bc2cpp_filter.fetch('bc2cpp').grep(%r{\Ascripts/[^*/]+\.rb\z}).map { |path| path.delete_prefix('scripts/') }
 check.call('bc2cpp worlds name scripts') { world_scripts.length > 10 }
 check.call("bc2cpp paths include every script a world compiles (#{(world_scripts - listed).join(' ')})") { (world_scripts - listed).empty? }
-check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts).join(' ')})") { (listed - world_scripts).empty? }
+# scripts/mrb.rb is the launcher that runs the native builds of the world scripts (tests/mrb-mrbbc), not a world script itself
+launchers = %w[mrb.rb]
+check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers).join(' ')})") do
+  (listed - world_scripts - launchers).empty?
+end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
 
