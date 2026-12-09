@@ -6,6 +6,9 @@
 // --value is the layout of a register (mrb_lower.hpp, LowerOptions); the runtime is built with the same MRBBC_VALUE.
 // --pointer=4 lowers for an ILP32 target (LowerOptions::pointer_bytes; the C emitter, scripts/pathb-c-emit.rb).
 //
+// --prune-uncalled[=strict] leaves out the bodies of the methods nothing can call (mrb_lower.hpp, LowerOptions); --keep-name
+// and --keep-names=FILE (one name a line) add names the natives or the runtime call by name.
+//
 // --gems=GEM,... (the build's gems, with their dependencies) and --without-gem=GEM (a gem taken out, with the gems that depend
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
@@ -139,8 +142,12 @@ int main(int argc, char **argv) {
       options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--no-ic") {
       options.no_ic = true;
+    } else if (arg == "--sym-ids") {
+      options.sym_ids = true;
     } else if (arg == "--shared-dispatch") {
       options.shared_dispatch = true;
+    } else if (arg == "--flat-dispatch") {
+      options.flat_dispatch = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -159,6 +166,20 @@ int main(int argc, char **argv) {
       list_gems = true;
     } else if (arg.compare(0, 13, "--dump-layer=") == 0) {
       dump_layer = arg.substr(13);
+    } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
+      options.prune_uncalled = true;
+      options.prune_strict = arg != "--prune-uncalled";
+    } else if (arg.compare(0, 12, "--keep-name=") == 0) {
+      options.keep_names.push_back(arg.substr(12));
+    } else if (arg.compare(0, 13, "--keep-names=") == 0) {
+      // one name per line
+      std::ifstream names(arg.substr(13));
+      if (!names) {
+        std::fprintf(stderr, "%s: cannot open\n", arg.substr(13).c_str());
+        return 1;
+      }
+      for (std::string line; std::getline(names, line);)
+        if (!line.empty()) options.keep_names.push_back(line);
     } else if (arg.compare(0, 16, "--native-method=") == 0) {
       options.native_methods.push_back(arg.substr(16));
     } else if (path == nullptr && arg.compare(0, 2, "--") != 0) {
@@ -180,7 +201,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--export-i64=NAME ...] [--native-method=NAME ...] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--shared-dispatch] [--flat-dispatch] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;
