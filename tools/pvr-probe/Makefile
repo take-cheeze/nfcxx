@@ -3,7 +3,7 @@
 #   make CC=aarch64-linux-gnu-gcc SYSROOT=/path/to/board/rootfs   cross build
 #   make gles / make vk        one of the two
 #   make peak                  vk_peak and gles_peak (vk_peak's SPIR-V is generated: needs glslangValidator)
-#   make cl                    cl_peak and cl_sem (OpenCL, loaded with dlopen; needs the Khronos CL headers: CL_INC=-I/path)
+#   make cl                    cl_peak, cl_sem and cl_gemm (OpenCL, loaded with dlopen; needs the Khronos CL headers: CL_INC=-I/path)
 #   make spv                   regenerate shaders/*.spv.h (needs glslangValidator)
 #   Android: make CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang GLES_LIBS="-lEGL -lGLESv3"
 OUT ?= ../../build/pvr-probe
@@ -16,7 +16,7 @@ endif
 
 all: gles vk
 peak: $(OUT)/vk_peak $(OUT)/gles_peak
-cl: $(OUT)/cl_peak $(OUT)/cl_sem
+cl: $(OUT)/cl_peak $(OUT)/cl_sem $(OUT)/cl_gemm
 gles: $(OUT)/gles_probe
 vk: $(OUT)/vk_probe
 
@@ -40,6 +40,10 @@ $(OUT)/cl_peak: cl_peak.c
 	$(CC) $(SYSFLAGS) $(subst c11,gnu11,$(CFLAGS)) $(CL_INC) -o $@ $< -ldl
 
 $(OUT)/cl_sem: cl_sem.c
+	@mkdir -p $(OUT)
+	$(CC) $(SYSFLAGS) $(subst c11,gnu11,$(CFLAGS)) $(CL_INC) -o $@ $< -ldl
+
+$(OUT)/cl_gemm: cl_gemm.c
 	@mkdir -p $(OUT)
 	$(CC) $(SYSFLAGS) $(subst c11,gnu11,$(CFLAGS)) $(CL_INC) -o $@ $< -ldl
 
