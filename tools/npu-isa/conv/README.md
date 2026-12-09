@@ -103,3 +103,37 @@ These reproduce the earlier h8 measurement (0.156 / 0.205 / 0.070 / 0.166) withi
 - `conv_int8_run.py`: runs one conv of a QDQ model with a chosen kernel and checks it; `qdq_params.py` reads the
   per-conv parameters; `bench_int8.py` times the v2 variants above.
 - `gen/`: `gen_kernel.sh`, `build.sh`, `splice.py`, `mlir2typed.py`, `mkext.py`, `patch_raw.py`.
+
+## Scheduling convolution chains on the DPU
+
+`conv_schedule.ConvSchedule` builds reusable OpenVINO graphs for a linear chain of FP16 convolutions
+with bias and optional ReLU. It accepts CHW input and OIHW weights. Each layer can have its own
+two-dimensional stride and asymmetric padding.
+
+```python
+from conv_schedule import Conv, ConvSchedule
+
+schedule = ConvSchedule(
+    x.shape,
+    [Conv(w1, b1, padding=(1, 1, 1, 1), relu=True), Conv(w2, b2)],
+    tile_shape=(16, 32),
+    requests=2,
+)
+y = schedule.run(x)
+```
+
+The scheduler walks the chain backward from each output tile to derive the input halo and layer-local
+padding. It submits the entire tile graph in one inference, so intermediate activations stay inside
+the graph and OpenVINO can keep them in CMX. OpenVINO controls physical placement, spills, and device
+DMA. The host packs input tiles and stitches final outputs. Two asynchronous requests let host work
+and submitted inference overlap. Actual device concurrency depends on the runtime. Use
+`requests=1` for serial inference.
+
+Pass `tile_bytes` to shrink the tile until the estimated weights, biases, and logical FP16 activation
+footprint fit. The estimate is per tile and excludes compiler workspace, hardware alignment, and
+runtime request buffers. Both dimensions support partial edge tiles. Omit `tile_shape` and
+`tile_bytes` to compile the full output as one tile. Weights and biases are captured at compile time.
+
+Run the numerical tests from this directory with `python -m unittest test_conv_schedule`.
+They use the OpenVINO CPU plugin by default. Set `NPU_TEST_DEVICE=NPU` to run them on an Intel NPU.
+The scheduling path needs NumPy and OpenVINO.
