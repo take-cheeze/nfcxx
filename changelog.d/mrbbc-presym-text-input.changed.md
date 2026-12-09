@@ -1,0 +1,1 @@
+- mrbbc compat: the presym header names `_text_push`, `_wheel_push` and `_text_host`, which rpg-maker-clone's SDL input bridge calls on `RGSS::Input`.
