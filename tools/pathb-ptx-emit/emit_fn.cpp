@@ -815,10 +815,49 @@ void Fn::merge_check_traps() {
   out.reserve(lines.size());
   std::string cond;    // the run's condition: empty when no check is pending
   std::string indent;  // the indentation of the run's first trap
+  // A run's checks repeat: each access of y[...] in an unrolled loop tests the same pointer, through a fresh copy of its
+  // register. A check whose test is one the run already ORed in is dropped, so the condition is a chain of the distinct
+  // tests (ptxas keeps the chain serial: 73 dependent ISETP.OR in llama.cpp's fused-gate mmvq loop, which held back the
+  // loads behind them once .maxntid let ptxas trade occupancy for registers). Values are tracked within the straight
+  // code of a run only: each register written is a new version, a mov of a register is the same value, and a setp's
+  // test is its comparison of the values.
+  std::unordered_map<std::string, unsigned> version;     // register => times written (never reset: a run's tests name
+                                                         // values by it, and a run lies within one straight stretch)
+  std::unordered_map<std::string, std::string> copy_of;  // register => the value it holds, when a mov copied it
+  std::unordered_map<std::string, std::string> test_of;  // predicate => its setp's test of values
+  std::unordered_set<std::string> run_tests;             // the tests in the run's condition
+  auto value = [&](const std::string &t) {
+    if (t.empty() || t[0] != '%') return t;
+    auto c = copy_of.find(t);
+    if (c != copy_of.end()) return c->second;
+    return t + "#" + std::to_string(version[t]);
+  };
+  auto forget = [&]() {
+    copy_of.clear();
+    test_of.clear();
+  };
   auto flush = [&]() {
+    run_tests.clear();
     if (cond.empty()) return;
     out.push_back(indent + "@" + cond + " trap;");
     cond.clear();
+  };
+  // the operands of an instruction (after the opcode, up to ';'), split at commas; empty for braces and vectors
+  auto operands = [](const std::string &l, size_t o) {
+    std::vector<std::string> r;
+    const size_t s = l.find_first_of(" \t", o), e = l.rfind(';');
+    if (s == std::string::npos || e == std::string::npos || e < s) return r;
+    const std::string body = l.substr(s, e - s);
+    if (body.find_first_of("{}|") != std::string::npos) return r;
+    size_t p = 0;
+    while (p <= body.size()) {
+      size_t q = body.find(',', p);
+      if (q == std::string::npos) q = body.size();
+      const size_t a = body.find_first_not_of(" \t", p), b = body.find_last_not_of(" \t", q - 1);
+      r.push_back(a != std::string::npos && a < q ? body.substr(a, b - a + 1) : "");
+      p = q + 1;
+    }
+    return r;
   };
   for (const std::string &l : lines) {
     const size_t i = l.find_first_not_of(" \t");
@@ -831,6 +870,8 @@ void Fn::merge_check_traps() {
       const size_t sp_ = l.find(' ', i);
       if (sp_ != std::string::npos && l.compare(sp_, std::string::npos, " trap;") == 0) {
         const std::string p = l.substr(i + 1, sp_ - i - 1);
+        auto t = test_of.find(p);
+        if (t != test_of.end() && !run_tests.insert(t->second).second) continue;  // the run already tests it
         if (cond.empty()) {
           cond = p;
           indent = l.substr(0, i);
@@ -853,8 +894,31 @@ void Fn::merge_check_traps() {
       const size_t e = l.find_first_of(". \t;", o);
       const std::string op = l.substr(o, e == std::string::npos ? std::string::npos : e - o);
       keeps = pure.count(op) > 0 && l.find_first_of("{}", o) == std::string::npos && op.back() != ':';
+      if (keeps) {
+        // the values: the first operand is the register written (a pure opcode writes one), the rest are read
+        const std::vector<std::string> ops = operands(l, o);
+        const bool guarded = l[i] == '@';
+        if (ops.empty() || ops[0].empty() || ops[0][0] != '%') {
+          forget();  // a form not read here (a vector, a two-predicate setp): nothing known is kept
+        } else {
+          const std::string &d = ops[0];
+          std::string v;  // the value written, when it is known: a copy, or a setp's test
+          const std::string full = l.substr(o, l.find_first_of(" \t", o) - o);
+          if (!guarded && op == "mov" && ops.size() == 2 && !ops[1].empty() && ops[1][0] == '%') v = value(ops[1]);
+          std::string test;
+          if (!guarded && op == "setp" && ops.size() == 3) test = full + " " + value(ops[1]) + " " + value(ops[2]);
+          version[d]++;
+          copy_of.erase(d);
+          test_of.erase(d);
+          if (!v.empty()) copy_of[d] = v;
+          if (!test.empty()) test_of[d] = test;
+        }
+      }
     }
-    if (!keeps) flush();
+    if (!keeps) {
+      flush();
+      forget();
+    }
     out.push_back(l);
   }
   flush();
