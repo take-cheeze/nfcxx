@@ -16,18 +16,27 @@ from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
 class ChainRows:
-    """8-token GEMMs on the chain's xclbin (its rows_<shape> instruction streams), with prefill_design.MultiRow's
-    interface: weight(q) -> BO; stage x into xs ([k/512][256][8][2] bf16 pairs), commit(name), run(name, W) -> raw
-    [n/16, 8, 16].  The decoder then never switches hardware contexts."""
+    """8-token GEMMs on the chain's xclbin (its rows_<shape> instruction streams).  An arena per stream and shape,
+    its config written once: a pass stages x into xs[s][name] ([k/512][256][8][2] bf16 pairs), start(s, name, W)
+    submits, result(s, name, run) waits -> raw [n/16, 8, 16].  With several streams, other passes' launches wait in
+    the device's queue while the host works on one pass's."""
 
-    def __init__(self, rt, bdir):
+    def __init__(self, rt, bdir, streams=8):
         import pyxrt
         self.rt, self.nt, self.dirs = rt, C.NT, pyxrt.xclBOSyncDirection
         for s in C.SHAPES:
             rt.add_insts("rows_" + s, Path(bdir) / ("rows_" + s) / "insts.bin")
-        self.ar = rt.buf(0, C.ARENA * 4, np.float32)
-        self.ar.a[:] = 0
-        self.xs = self.ar.a[C.A_X:C.A_Y].view(np.uint16)
+        self.ar, self.xs = [], []
+        for _ in range(streams):
+            ar = {}
+            for name in C.SHAPES:
+                b = rt.buf(0, C.ARENA * 4, np.float32)
+                b.a[:] = 0
+                b.a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("rows_" + name)
+                b.to_dev()
+                ar[name] = b
+            self.ar.append(ar)
+            self.xs.append({k: b.a[C.A_X:C.A_Y].view(np.uint16) for k, b in ar.items()})
 
     def weight(self, q):
         b = self.rt.buf(1, q.size // 2 // C.CODEB * C.CHUNKB)
@@ -35,24 +44,23 @@ class ChainRows:
         b.to_dev()
         return b
 
-    def _sync(self, off, n, to_dev):
-        d = self.dirs.XCL_BO_SYNC_BO_TO_DEVICE if to_dev else self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE
-        self.ar.bo.sync(d, n * 4, off * 4)
+    def start(self, s, name, W):
+        ar = self.ar[s][name]
+        ar.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, C.SHAPES[name][1] * self.nt * 2, C.A_X * 4)
+        return self.rt.start("rows_" + name, ar, W)
 
-    def commit(self, name):
-        self.ar.a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("rows_" + name)
-        self._sync(C.A_CFG, 8, True)
-        self._sync(C.A_X, C.SHAPES[name][1] * self.nt // 2, True)
-
-    def run(self, name, W):
-        n = C.SHAPES[name][0]
-        self.rt.run("rows_" + name, self.ar, W)
-        self._sync(C.A_Y, n * self.nt, False)
-        return self.ar.a[C.A_Y:C.A_Y + n * self.nt].reshape(n // C.ROWS, self.nt, C.ROWS)
+    def result(self, s, name, run):
+        import pyxrt
+        st = run.wait(60000)
+        if st != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
+            raise RuntimeError(f"rows_{name}: {st}")
+        n, ar = C.SHAPES[name][0], self.ar[s][name]
+        ar.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, n * self.nt * 4, C.A_Y * 4)
+        return ar.a[C.A_Y:C.A_Y + n * self.nt].reshape(n // C.ROWS, self.nt, C.ROWS)
 
 
 class ChainModel:
-    def __init__(self, ckpt, qdir, bdir, max_len=4096, pdir=None):
+    def __init__(self, ckpt, qdir, bdir, max_len=4096, streams=8):
         import plamo3_reference as R
         import pyxrt
         from xdna_rt import Runner
@@ -84,21 +92,16 @@ class ChainModel:
                               C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last])
         self.pre = None
         if (Path(bdir) / "rows_qkv").exists():  # multi-row passes on the chain's own xclbin
-            self.pre = ChainRows(self.rt, bdir)
-        elif pdir is not None:  # a separate prefill_design.py build (a hardware context switch each way)
-            import prefill_design as PD
-            self.pre = PD.MultiRow(pdir)
-        if self.pre is not None:
+            self.pre = ChainRows(self.rt, bdir, streams)
             self.pw = [{m: (self.pre.weight(z[m + "_q"]), z[m + "_s"].reshape(-1).astype(np.float32))
                         for m in ("qkv", "o", "gu", "d")} for z in Z]
             hn = C.SHAPES["head"][0]  # the LM head in C.HEAD_PARTS launches (for verify passes)
             self.phead = [(self.pre.weight(zh["q"][j:j + hn]), zh["s"].reshape(-1)[j:j + hn].astype(np.float32))
                           for j in range(0, C.VOCAB, hn)]
             R = self.pre.nt
-            self.rh = np.zeros((R, C.HID), np.float32)
-            self.rqkv = np.zeros((R, C.QKV), np.float32)
-            self.ratt = np.zeros((R, C.ATTN), np.uint16)
-            self.fold, self.fold2 = np.zeros(R, np.float32), np.zeros(R, np.float32)
+            self.st = [dict(h=np.zeros((R, C.HID), np.float32), qkv=np.zeros((R, C.QKV), np.float32),
+                            att=np.zeros((R, C.ATTN), np.uint16), fold=np.zeros(R, np.float32),
+                            fold2=np.zeros(R, np.float32)) for _ in range(streams)]
         print(f"weights packed in {time.time() - t:.1f} s", flush=True)
         g = lambda name: r.w(name).astype(np.float32)
         p = lambda i, n: g(f"model.layers.layers.{i}.{n}.weight")
@@ -170,52 +173,91 @@ class ChainModel:
                                 self.v[i].ctypes.data, self.k.shape[2], float(self.scale), out)
         assert rc == 0, "hostops.c: unsupported attention shape"
 
-    def _rows_run(self, name, W):
-        """the staged input through one multi-row launch: raw [m/16, R, 16] (a view of the output BO)"""
-        t = time.perf_counter()
-        self.pre.commit(name)
-        raw = self.pre.run(name, W)
-        self.t_npu += time.perf_counter() - t
-        self.launches += 1
-        return raw
-
-    def rows(self, toks, logits=False):
-        """up to R tokens at positions pos.. through all layers in one multi-row pass; KV caches and the position
-        advance by len(toks).  With logits, returns the next-token logits of every row [len(toks), vocab]."""
-        r, R, o = self.R, self.pre.nt, self.ops
+    def _pass(self, s, toks, pos, logits):
+        """one multi-row pass of up to R tokens at positions pos.. on stream s, as a generator: it stages a launch's
+        input, yields (name, W) and is sent the raw output.  Writes the KV caches; returns the logits of every row
+        [len(toks), vocab] with logits, else None."""
+        r, R, o, st, xs = self.R, self.pre.nt, self.ops, self.st[s], self.pre.xs[s]
         n = len(toks)
         assert 0 < n <= R <= 16
         P = lambda x: x.ctypes.data
-        X, fold, fold2, h, qkv, att = P(self.pre.xs), P(self.fold), P(self.fold2), self.rh, self.rqkv, self.ratt
+        fold, fold2, h, qkv, att = P(st["fold"]), P(st["fold2"]), st["h"], P(st["qkv"]), P(st["att"])
+        Xq, Xo, Xg, Xd, Xh = (P(xs[k]) for k in ("qkv", "o", "gu", "d", "head"))
         h[:] = 0
         h[:n] = self.embed[toks]
-        tabs = [self._rope_cs(self.pos + j) for j in range(n)]
+        tabs = [self._rope_cs(pos + j) for j in range(n)]
         cs = [np.stack([t[k] for t in tabs]) for k in (0, 1)]
         for i in range(r.L):
             w = self.pw[i]
             gpm, gpre, gpost, _ = self.gains[i]
             gin = self.g0 if i == 0 else self.gains[i - 1][3]
-            o.stage_rows(P(h), n, R, C.HID, P(gin), X, fold)
-            o.finish_rows(P(self._rows_run("qkv", w["qkv"][0])), C.QKV, R, fold, P(w["qkv"][1]), P(qkv), C.QKV)
-            self._attn(i, P(qkv), self.pos, n, cs, P(att))
-            o.stage_bf16(P(att), n, R, C.ATTN, X, fold)
-            o.finish_res(P(self._rows_run("o", w["o"][0])), C.HID, R, n, fold, P(w["o"][1]), P(gpm), P(h))
-            o.stage_rows(P(h), n, R, C.HID, P(gpre), X, fold)
-            o.finish_swiglu(P(self._rows_run("gu", w["gu"][0])), 2 * C.INTER, R, n, fold, P(w["gu"][1]), X, fold2)
-            o.finish_res(P(self._rows_run("d", w["d"][0])), C.HID, R, n, fold2, P(w["d"][1]), P(gpost), P(h))
-        self.pos += n
-        if logits:
-            o.stage_rows(P(h), n, R, C.HID, P(self.gains[r.L - 1][3]), X, fold)
-            hn = self.phead[0][1].size
-            out = np.empty((R, hn * len(self.phead)), np.float32)
-            for j, (W, sc) in enumerate(self.phead):
-                o.finish_rows(P(self._rows_run("head", W)), hn, R, fold, P(sc), P(out) + j * hn * 4, out.shape[1])
-            return out[:n]
+            o.stage_rows(P(h), n, R, C.HID, P(gin), Xq, fold)
+            raw = yield "qkv", w["qkv"][0]
+            o.finish_rows(P(raw), C.QKV, R, fold, P(w["qkv"][1]), qkv, C.QKV)
+            self._attn(i, qkv, pos, n, cs, att)
+            o.stage_bf16(att, n, R, C.ATTN, Xo, fold)
+            raw = yield "o", w["o"][0]
+            o.finish_res(P(raw), C.HID, R, n, fold, P(w["o"][1]), P(gpm), P(h))
+            o.stage_rows(P(h), n, R, C.HID, P(gpre), Xg, fold)
+            raw = yield "gu", w["gu"][0]
+            o.finish_swiglu(P(raw), 2 * C.INTER, R, n, fold, P(w["gu"][1]), Xd, fold2)
+            raw = yield "d", w["d"][0]
+            o.finish_res(P(raw), C.HID, R, n, fold2, P(w["d"][1]), P(gpost), P(h))
+        if not logits:
+            return None
+        o.stage_rows(P(h), n, R, C.HID, P(self.gains[r.L - 1][3]), Xh, fold)
+        hn = self.phead[0][1].size
+        out = np.empty((R, hn * len(self.phead)), np.float32)
+        for j, (W, sc) in enumerate(self.phead):
+            raw = yield "head", W
+            o.finish_rows(P(raw), hn, R, fold, P(sc), P(out) + j * hn * 4, out.shape[1])
+        return out[:n]
+
+    def passes(self, toks, logits_last=False):
+        """toks through multi-row passes of R tokens, the streams' passes interleaved launch by launch: while the
+        device runs one pass's launch, the host finishes another's and queues its next.  Pass k+1's layer-i
+        attention reads pass k's layer-i keys and values: passes keep their order at every launch.  KV caches and
+        the position advance by len(toks); with logits_last, returns the last pass's logits [rows, vocab]."""
+        R, S = self.pre.nt, len(self.pre.ar)
+        chunks = [toks[a:a + R] for a in range(0, len(toks), R)]
+        live, ret = [], None  # [stream, generator, (name, run)], oldest pass first
+
+        def begin(s):
+            k = begin.next
+            begin.next += 1
+            gen = self._pass(s, chunks[k], self.pos, logits_last and k == len(chunks) - 1)
+            self.pos += len(chunks[k])
+            name, W = next(gen)
+            live.append([s, gen, (name, self.pre.start(s, name, W))])
+        begin.next = 0
+        for s in range(min(S, len(chunks))):
+            begin(s)
+        while live:
+            for e in list(live):  # a newer pass is always behind the older ones: its attention sees their keys
+                s, gen, (name, run) = e
+                t = time.perf_counter()
+                raw = self.pre.result(s, name, run)
+                self.t_npu += time.perf_counter() - t
+                self.launches += 1
+                try:
+                    name, W = gen.send(raw)
+                    e[2] = (name, self.pre.start(s, name, W))
+                except StopIteration as fin:
+                    ret = fin.value
+                    live.remove(e)
+                    if begin.next < len(chunks):
+                        begin(s)
+        return ret
+
+    def rows(self, toks, logits=False):
+        """up to R tokens at positions pos.. through all layers in one multi-row pass; KV caches and the position
+        advance by len(toks).  With logits, returns the next-token logits of every row [len(toks), vocab]."""
+        assert len(toks) <= self.pre.nt
+        return self.passes(toks, logits)
 
     def prefill(self, toks):
         """Prompt tokens through multi-row passes (no logits): KV caches and positions advance."""
-        for a in range(0, len(toks), self.pre.nt):
-            self.rows(toks[a:a + self.pre.nt])
+        self.passes(toks)
 
     def step(self, tok):
         r = self.R
@@ -284,10 +326,7 @@ def start(m, ids):
         return m.step(ids[-1])
     # multi-row passes; the last one also yields the last token's logits (the LM head in 6 launches, ~3 ms) rather
     # than a chain step for it (all 1.32 GB of weights again)
-    nt = m.pre.nt
-    last = (len(ids) - 1) // nt * nt
-    m.prefill(ids[:last])
-    return m.rows(ids[last:], logits=True)[-1]
+    return m.passes(ids, logits_last=True)[-1]
 
 
 def decode(m, ids, lg, max_new, spec=False, on_logits=None):
@@ -322,7 +361,7 @@ def decode(m, ids, lg, max_new, spec=False, on_logits=None):
 
 def cmd_run(a):
     ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
-    m = ChainModel(a.checkpoint, a.qdir, a.bdir, pdir=a.prefill)
+    m = ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams)
     logits = []
     t0 = time.time()
     lg = start(m, ids)
@@ -353,7 +392,7 @@ def main():
     r.add_argument("--target", default="en")
     r.add_argument("--max-new", type=int, default=64)
     r.add_argument("--check", action="store_true")
-    r.add_argument("--prefill", help="prefill_design.py build dir, for a chain build without rows_* streams")
+    r.add_argument("--streams", type=int, default=8, help="multi-row passes in flight (1: one after another)")
     r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes")
     a = ap.parse_args()
     if a.cmd == "build":

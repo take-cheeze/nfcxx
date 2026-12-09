@@ -35,7 +35,7 @@ static int nthr = 0;
 static int nthreads(void) {
   if (!nthr) {
     const char *e = getenv("HOSTOPS_THREADS");
-    nthr = e ? atoi(e) : 4;
+    nthr = e ? atoi(e) : 1;  // more only on an idle host: oversubscribed, the team stalls at its barrier (4x slower)
     if (nthr < 1) nthr = 1;
   }
   return nthr;
@@ -78,7 +78,7 @@ int attn_rows(const float *qkv, int rows, int nh, int nkv, int hd, int pos0, int
       memcpy(vc + ((size_t)h * maxlen + pos0 + j) * HD, x + (nh + nkv + h) * HD, HD * sizeof(float));
     }
   }
-#pragma omp parallel for collapse(2) schedule(static) num_threads(nthreads())
+#pragma omp parallel for collapse(2) schedule(static) num_threads(rows > 1 ? nthreads() : 1)  // one row (a decode step): too little to share
   for (int j = 0; j < rows; j++)
     for (int h = 0; h < nh; h++) {
       int p = pos0 + j, lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
@@ -181,7 +181,7 @@ void finish_swiglu(const float *raw, int m, int nt, int n, const float *fold, co
                    float *fold_out) {
   int inter = m / 2;
   finish_rows(raw, m, nt, fold, scale, ftmp, m);
-#pragma omp parallel for schedule(static) num_threads(nthreads())
+#pragma omp parallel for schedule(static) num_threads(n > 1 ? nthreads() : 1)
   for (int t = 0; t < nt; t++) {
     float *__restrict gu = ftmp + (size_t)t * m;
     uint16_t *__restrict br = btmp + (size_t)t * inter;

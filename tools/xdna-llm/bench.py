@@ -10,15 +10,15 @@ ap = argparse.ArgumentParser()
 ap.add_argument("checkpoint")
 ap.add_argument("qdir")
 ap.add_argument("bdir")
-ap.add_argument("--prefill")
+ap.add_argument("--streams", type=int, default=8, help="multi-row passes in flight")
 ap.add_argument("--text", default="東京の天気は明日から崩れる見込みです。気象庁によると、低気圧の影響で週末にかけて広い範囲で雨が降り、"
                 "山沿いでは雪になるところもあるということです。交通機関への影響にも注意が必要です。")
 ap.add_argument("--target", default="en")
 ap.add_argument("--runs", type=int, default=5)
-ap.add_argument("--spec", action="store_true", help="prompt lookup (multi-row passes: a chain build with rows_* streams, or --prefill)")
+ap.add_argument("--spec", action="store_true", help="prompt lookup")
 a = ap.parse_args()
 ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
-m = P.ChainModel(a.checkpoint, a.qdir, a.bdir, pdir=a.prefill)
+m = P.ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams)
 best_p, best_d = 1e9, 1e9
 for run in range(a.runs):
     t = time.perf_counter()

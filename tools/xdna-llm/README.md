@@ -8,7 +8,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | file | what |
 |---|---|
 | `chain_design.py`, `kernels/chain.cc` | decode: one launch per layer runs o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); in the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
-| `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test; `--prefill` for chain builds without the multi-row mode) |
+| `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); attention and the KV cache stay on the host |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: attention of one position, and the multi-row passes' norms, bf16 staging, scales, residuals and SwiGLU |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
@@ -70,12 +70,23 @@ gains and launch config written once, so a step syncs only the attention output 
 10 KB) instead of rewriting 40 KB of gains and syncing 123 KB a launch. The multi-row passes do their glue the same
 way: rows are normed, rounded and laid out for the kernel in one pass; SwiGLU's exp is a polynomial (max relative
 error 2.3e-7, NumPy's float32 exp 2.0e-7) so that it vectorizes. Attention of a pass's rows (row j sees positions up
-to pos0 + j) and SwiGLU run their (row, head) / row loops on OpenMP threads (`HOSTOPS_THREADS`, default 4; on the
-shared host 8 threads gained little more).
+to pos0 + j) and SwiGLU can run their (row, head) / row loops on OpenMP threads (`HOSTOPS_THREADS`, default 1): at
+load average ~20 four threads gained a few percent, but at ~55-65 they made the prompt 4x slower (2087 vs 528 ms) and
+a decode step 3x (median 170 vs 54 ms), the team stalling at its barrier when a thread is descheduled. A decode
+step's attention (one row, 16 heads) always runs on one thread.
 
 **The prompt's last token** rides in the last multi-row pass, whose LM head (6 launches) gives its logits, instead of
 a chain step that streams all 1.32 GB again: 21 ms off every prompt (45 tokens: 266 -> 246 ms; 21 tokens: 143 ->
 121 ms, minimums of 10 alternated runs; the same argmax, logits within 2e-3).
+
+**Prompt passes overlap.** A pass is a generator that stages a launch's input and yields it; the scheduler keeps
+up to 8 passes in flight (`--streams`; each its own arenas), submitting each pass's next launch as soon as its host
+work is done and waiting on the oldest. While the host works on one pass, the others' launches sit in the device's
+queue, so neither the host glue nor the submit/complete round trip of each launch stalls the device. Pass k+1's
+layer-i attention needs pass k's layer-i keys and values: the passes are served oldest first and a newer pass is
+always behind, so they are written in time. Under load average ~55 (45 tokens, minimums of alternated runs): one
+pass at a time 567 ms, 2 in flight 402, 4 339, 6 (all of this prompt) 263, against 205 ms with every launch queued
+up front (no host work at all, the overlapped ideal at that moment).
 
 **One launch a token does not fit.** Fusing attention into the chain (the bf16 KV cache streamed through the weight
 FIFOs, every core taking every 8th block of 8 positions of its kv head, an online softmax, and the 32 partial results
@@ -189,7 +200,8 @@ With the three-product glue and the merged xclbin, load average ~20-28: prompt 2
 token), decode **26.5 ms/token (NPU 25.6, host 0.9)**, all six runs within 2%. With the last prompt token in the last
 pass and the threaded host glue: prompt 214-236 ms (**4.8-5.2 ms a token**; the NPU clock drifted during those runs).
 An 8-token pass then takes ~40 ms: ~31 ms in its 96 launches (21 ms of weight stream at 56.3 GB/s, the rest launch
-cost) and ~9 ms of host work between them, which the launches wait for. Prompt lookup there (best of 4):
+cost) and ~9 ms of host work between them, which the launches wait for (now overlapped, above). Prompt lookup there
+(best of 4):
 
 | text | plain | `--spec` |
 |---|---|---|
@@ -218,6 +230,21 @@ xclbin; the others under load average ~20-28 with all three.
 | decode, last launch (layer + head, 184 MB) | 3.26 ms | 3.38 ms | 97% |
 | prompt, NPU part (8 tokens a pass) | 2.6 ms a token (layers only) | 7.3 ms a token (2.43 ms a layer pass); lanes-as-rows kernel in isolation, clock up: 3.6 ms (1.21) | 36%; 72% |
 | prompt, end to end, before | 2.6 ms a token | 9.2 ms a token | 28% |
+
+**The overlapped ideal**: the same launches with the host work removed, one after another (submit, wait, sync), and
+all queued up front (the device's own time), in one process at one moment (load average ~55: the host's jobs also
+slow the NPU's DDR stream, so all three columns are above the quiet-host numbers; minimums of 18):
+
+| | real | launches only, one at a time | launches queued |
+|---|---|---|---|
+| decode step (25 launches) | 46.8 ms | 43.8 ms | 34.4 ms |
+| prompt, 45 tokens (6 passes, 582 launches) | 263 ms (6 passes in flight) | 346 ms | 205 ms |
+
+The prompt now runs within 1.3x of its queued time, and faster than its launches one at a time: the host work and
+the round trips hide behind the device. A decode step cannot queue: each launch needs the attention the host computes
+from the previous one, so the round trip of each of its 25 launches (~0.4 ms here, ~0.1 ms on a quiet host) stays.
+What remains between the queued prompt and the 2.6 ms a token of weight stream is the device's own cost per launch:
+205 ms is 4.6 ms a token, 96 launches a pass.
 
 What is left of decode's 3 ms: 25 launches at ~75-90 us each, of which submitting is 15-35 us and the rest
 completion (polling the run state instead of a blocking wait changes nothing: 107 vs 105 us for an empty launch), ~2
