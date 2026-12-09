@@ -248,7 +248,12 @@ print(estimates[0]["tile_shape"], estimates[0]["totals"])
 
 Omit `rates` to get counts without latency estimates. With rates, the estimator ranks candidates
 using a pipeline with independent input DMA, compute, and output DMA, bounded by the number of
-buffer slots. It drains between tile signatures. The model excludes constant transfers, DMAs for
+buffer slots. The report also gives `ideal_pipeline_seconds`, the unlimited-buffer estimate for
+the same three independent stages. For `n` equal tiles it is
+`read + compute + write + (n - 1) * max(read, compute, write)`.
+With a single shared DMA engine, the ideal steady-state period is bounded below by
+`max(compute, read + write)`. The implemented timing model assumes independent DMA directions.
+Both estimates drain between tile signatures. The model excludes constant transfers, DMAs for
 vendor-specific alignment and spills, and Metis dummy submissions from timing. It reports the
 actual number of submits required by the Metis backend separately, including the dummy submissions.
 The intermediate round-trip bytes show what passing every intermediate through the host would

@@ -33,3 +33,9 @@ class EstimateTest(unittest.TestCase):
         self.assertGreater(tiled["totals"]["intermediate_roundtrip_bytes"], 0)
         self.assertGreater(tiled["metis_submissions"], tiled["tiles"])
         self.assertLess(tiled["pipeline_seconds"], tiled["serial_seconds"])
+        self.assertLessEqual(tiled["ideal_pipeline_seconds"], tiled["pipeline_seconds"])
+        self.assertEqual(full["ideal_pipeline_seconds"], full["serial_seconds"])
+        for group in tiled["groups"]:
+            stages = group["stage_seconds_per_tile"].values()
+            self.assertAlmostEqual(group["ideal_pipeline_seconds"],
+                                   sum(stages) + (group["tiles"] - 1) * max(stages))

@@ -119,6 +119,7 @@ def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=No
                 write = rates.dma_start_seconds + per_tile["output_bytes"] / rates.output_bytes_per_second
                 group["stage_seconds_per_tile"] = {"read": read, "compute": compute, "write": write}
                 group["serial_seconds"] = len(tiles) * (read + compute + write)
+                group["ideal_pipeline_seconds"] = read + compute + write + (len(tiles) - 1) * max(read, compute, write)
                 group["pipeline_seconds"] = _pipeline_seconds(len(tiles), schedule.requests, read, compute, write)
             groups.append(group)
 
@@ -132,7 +133,7 @@ def estimate_schedules(input_shape, layers, candidates=(None,), *, tile_bytes=No
                        for key in groups[0]["per_tile"]},
         }
         if rates is not None:
-            for key in ("serial_seconds", "pipeline_seconds"):
+            for key in ("serial_seconds", "ideal_pipeline_seconds", "pipeline_seconds"):
                 report[key] = sum(group[key] for group in groups)
         reports.append(report)
     return reports if rates is None else sorted(reports, key=lambda report: report["pipeline_seconds"])
