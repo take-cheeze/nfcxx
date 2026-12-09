@@ -145,7 +145,7 @@ shadowing case.
 The first part of plan item 1, without unboxing in the lowered code (see "Floats" in `mrbbc-pathb.md`):
 
 - an early Float path in `mrbbc_binop`;
-- a free list of small blocks fed by slabs;
+- small blocks from a free list instead of `malloc` (now the runtime's object pool);
 - one box per Float literal site.
 
 | Program | Before | After |

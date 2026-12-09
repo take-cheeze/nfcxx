@@ -1,0 +1,22 @@
+#version 450
+// The same with four uint8 elements packed in one uint, the dot product as the
+// extract / multiply / add sequence a driver without a packed dot emits.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint k; uint n; } pc;
+layout(std430, binding = 0) buffer Out { uint v[]; } o;
+layout(std430, binding = 1) readonly buffer A { uint a[]; } ia;
+layout(std430, binding = 2) readonly buffer B { uint b[]; } ib;
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= pc.n)
+		return;
+	uint a = ia.a[i], b = ib.b[i];
+	uint acc = 0u;
+	for (uint j = 0u; j < pc.k; ++j) {
+		a += 0x01010101u;
+		acc += (a & 0xffu) * (b & 0xffu) + ((a >> 8u) & 0xffu) * ((b >> 8u) & 0xffu)
+		     + ((a >> 16u) & 0xffu) * ((b >> 16u) & 0xffu) + (a >> 24u) * (b >> 24u);
+	}
+	o.v[i] = acc + a;
+}

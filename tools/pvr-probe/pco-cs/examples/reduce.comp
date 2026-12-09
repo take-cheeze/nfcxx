@@ -1,0 +1,18 @@
+#version 450
+// A workgroup sum through shared memory and barriers.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer S { float s[]; };
+shared float t[64];
+void main() {
+    uint l = gl_LocalInvocationIndex;
+    t[l] = x[gl_GlobalInvocationID.x];
+    barrier();
+    for (uint k = 32; k > 0; k >>= 1) {
+        if (l < k)
+            t[l] += t[l + k];
+        barrier();
+    }
+    if (l == 0)
+        s[gl_WorkGroupID.x] = t[0];
+}
