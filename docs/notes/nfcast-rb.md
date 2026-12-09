@@ -19,8 +19,8 @@ interpreted and a compiled program therefore give the same results by constructi
 (below).
 
 The IR is low-level: functions of statements (`let`, `set`, `store`, `if`, `goto`, `label`, `eval`, `return`) over
-expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators). The
-interpreter (`nfcast_rb.cpp`):
+expressions (constants, registers, slot and global addresses, `offset`, `load`, calls, integer operators, and the double
+operators of the word layouts' inline Floats). The interpreter (`nfcast_rb.cpp`):
 
 - parses the module's S-expressions and builds a node tree for each function. Each node's `eval` returns its value in 64
   bits, normalized by its type (`bool` 0 or 1, `int` sign-extended);
@@ -28,7 +28,10 @@ interpreter (`nfcast_rb.cpp`):
 - keeps a call's registers and slots on the C stack (`alloca`), and nothing that needs a destructor, because a Ruby raise
   is a `longjmp` through the runtime (`runtime_guard`) that crosses interpreter frames;
 - calls the runtime's functions directly, found with `dlsym` in the host executable, which links the runtime with
-  `-rdynamic`. Every argument is of the integer class, so a call passes 6 words, or 16 for a longer one;
+  `-rdynamic`. Every argument is of the integer class, so a call passes 6 words, or 16 for a longer one. A call with a
+  double (`mrbbc_flt_box`) passes 6 words and 8 doubles, which System V puts in separate registers;
+- keeps a double as its 64 bits, and evaluates the inline Float code (`i2f`, `fadd`, `fsub`, `fmul`, `fdiv`, `lt.f`,
+  `le.f`) and the checked integer division (`cdiv`, `crem`) the lowering emits;
 - reaches the module's own functions from C through trampolines: one C function per module function whose address the
   runtime gets. These are `mrbbc_user_call`, `mrbbc_user_yield`, and the bodies `mrbbc_protect` runs;
 - folds the commonest shapes:
@@ -38,13 +41,16 @@ interpreter (`nfcast_rb.cpp`):
     constant);
   - the small-integer test `(eq (and X 1) 1)` is one node.
 
-Labels are only at a function's top level. A `goto` inside an `if` returns to the top-level loop, which resumes at the
-label.
+Labels are at a function's top level. A `goto` inside an `if` returns to the top-level loop, which resumes at the label. The
+lowering puts some labels inside an `if`'s branches. Such an `if` is flattened into the top level: an `if` of two gotos,
+then each branch at a label of its own.
 
 ## The compiled tier
 
-The host (`nfcast_rb_main.cpp`, built by `scripts/nfcast-rb-build.rb` into `build/nfcast-rb/nfcast-rb`) runs
-`nfcast-rb PROGRAM.ir [ARGS...]`. Its compiled tier:
+The host (`nfcast_rb_main.cpp`, built by `scripts/nfcast-rb-build.rb` into `build/nfcast-rb/nfcast-rb`, with a stamp of its
+inputs beside it) runs `nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS...]`. `--progname` makes NAME the program's
+`$0` (and the name its uncaught errors start with) in place of the IR's path. `--check` only loads the IR and says whether the
+interpreter takes it. Its compiled tier:
 
 - **The cache.** An entry is a shared object named by a 128-bit digest of the IR text, the emitter, QBE, the C compiler
   and the host executable. The default directory is `${XDG_CACHE_HOME:-~/.cache}/nfcast-rb` (`NFCAST_RB_CACHE`). It is
@@ -104,7 +110,7 @@ The interpreter's job is to start at once and run while the compile happens. On 
 ## Tests
 
 - `MRBBC_BACKEND=nfcast-rb tests/mrbbc/lower/run.sh` runs the whole lowering suite in the interpreter, against the same
-  references as the compiled programs. That is 668 value programs and 382 runtime errors. The host for this is built
+  references as the compiled programs. That is 683 value programs and 383 runtime errors. The host for this is built
   without libuv (`NFCAST_RB_UNHOSTED=1`), as the suite's programs are.
 - `tests/nfcast-rb/run.sh` runs each value program of the suite five ways and requires the same output and status from
   each: interpreted, compiled by `sync`, compiled from the cache (with no interpreted call), and switched to compiled
@@ -121,8 +127,8 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
 ## Limits
 
 - `MRBBC_VALUE=8` only, and an x86-64 or AArch64 System V host: the calls pass every argument as an integer word.
-- The program comes as IR. `mrbc_rb` and `mrbbc_lower` make it; nfcast-rb does not read Ruby itself yet, and
-  `scripts/mrbbc-run` is not wired to it.
+- The program comes as IR. `mrbc_rb` and `mrbbc_lower` make it; nfcast-rb does not read Ruby itself. `scripts/mrbbc-run`
+  makes the IR of a script and runs it here while the script's native build goes on (`mrbbc-run.md`).
 - No on-stack replacement: a long loop in one call stays interpreted until that call returns. The top-level program
   (`mrb_irep_0`) never switches in the run that compiles.
 - The interpreter does not specialize on values (no rewriting nodes, no inlining). Its nodes specialize on the IR's shapes
