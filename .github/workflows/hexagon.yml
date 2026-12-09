@@ -30,6 +30,7 @@ on:
       - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -53,6 +54,7 @@ on:
       - "tests/uop/validate/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
+      - "tests/uop/hmx/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -110,6 +112,11 @@ jobs:
 
       - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
         run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh
+
+      # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
+      # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)
+      - name: HMX uopgen ports (tests/uop/hmx)
+        run: for t in tests/uop/hmx/run*.sh; do echo "== $t"; CLANG=clang-19 "$t"; done
 
   hexagon-target:
     runs-on: ubuntu-24.04

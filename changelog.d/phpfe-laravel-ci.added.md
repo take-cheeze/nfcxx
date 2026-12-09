@@ -1,0 +1,1 @@
+- phpfe: `tests/phpfe/laravel.sh` builds a Laravel application's `artisan` with `--composer` and compares 14 commands with php; CI runs it on a fresh Laravel 13.45 application, and now installs `composer` so the Composer fixture of `tests/phpfe/run.sh` runs there too. The build cache's key now covers `php_ast_dump.php`.

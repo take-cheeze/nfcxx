@@ -426,11 +426,14 @@ static inline void mrb_define_const(mrb_state *M, RClass *c, const char *name, m
   nfcx_host_table[nfcx_host_count].v = v;
   nfcx_host_count++;
 }
-/* constants and class variables: program constants by name (a class variable of a module is a constant here) */
+/* constants and class variables: program constants by name (a class variable of a module is a constant here). mruby keeps
+ * both in the class's one table, so a gem may read with mrb_cv_get what it defined with mrb_define_const on the same module
+ * (mruby-marshal's Marshal::MAJOR_VERSION): a class or module receiver reads its own constants first. */
 static inline mrb_value mrb_cv_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
-  (void)M; (void)mod;
+  (void)M;
   if (nfcx_host_const_find(nfcx_sym_name(sym), &v)) return v;
+  if (mrbbc_tag(&mod) == MRBBC_CLS) { mrbbc_getmcnst(&v, &mod, nfcx_sym_name(sym)); return v; }
   mrbbc_getconst(&v, nfcx_sym_name(sym));
   return v;
 }

@@ -8,20 +8,36 @@ specific to PLaMo:
 
 - **8 rows a pass** (`--rows 8`). The GEMMs are bound by reading the weights, so device time does not depend on the rows,
   and prompt-lookup drafts accept nothing on translation. Fewer rows cut the host<->board transfer.
+- **Attention without a concat** (the default; `--concat-attn` builds the earlier form). The cache (256 slots, K kept as
+  `[nkv, hd, C]`) and the block's 8 keys are two score matrices sharing one softmax: a max over both, exp, and the two
+  P @ V products summed and divided by both sums. With `Concat(cache, block)`, the K transpose took the whole cache each
+  layer, and wherever the boundary fell inside a 32-row block or a 128-lane vector, the fork built those vectors lane by
+  lane (0.4 ms a layer). At 256 + 8 = 264 positions the softmax also split as 3 x 88, scalar code (0.8 ms a layer); 248
+  slots made that 256 (0.181 s/token). The block's 8-key products run as Mul + ReduceSum on the HVX: as HMX MatMuls with
+  N = 8, the kernels reading their output got wrong values on the device. Keep the cache a multiple of 128.
+- **The fork's row reductions** (onnxsim/tinygrad#20). The softmax's second-stage max and sum (192 groups of 128 floats)
+  had 64 groups as lanes and a scalar load per element, 434 us a call. They now load whole rows and transpose 32 x 32
+  blocks in registers.
+- **The fork's int4 GEMM in chunks, codes by user DMA** (onnxsim/tinygrad#21). The threaded kernel handed its helpers one
+  slice and its HMX thread one ready flag per group of 4 K tiles. Those handoffs took 0.9 of the 2.15 ms of a 2560 x 20480
+  GEMM, so the kernel was bound by neither DDR nor the HMX. It now hands out chunks of up to 8 groups, and the user DMA
+  engine copies the codes into VTCM three column blocks ahead (2.15 -> 1.36 ms). The outputs are bit-identical. The int4
+  GEMMs went from 109 to 65 ms a pass.
 - **The LM head and the token choice on the DSP** (`--head 1`, in the last program). A pass returns one token id per row
   (`token_out`) instead of the hidden state. A plain `ArgMax` over the 107,520 logits compiles to slow reductions (35 ms in
   the model), so the graph takes it in two levels: `ReduceMax` per block of 128 logits, `ArgMax` over the block maxima,
   `GatherElements` of the winning block, `ArgMax` inside it (0.25 ms).
 
 ```sh
-export_q8b.py CHECKPOINT blk --chunk 6 --rows 8 --cache-len 256 --terms 1 --head 1   # 4 programs x 6 layers, int4
+export_q8b.py CHECKPOINT blk --chunk 6 --rows 8 --terms 1 --head 1   # 4 programs x 6 layers, int4, 256 cache slots
 ../qwen3/compile_blocks.sh blk tghx           # TINYGRAD_ROOT, HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN (v68 by default)
 TOKENIZER_PYTHON=... run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --text "会議は明日の午前十時に始まります。" --target English
-run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --eval-ids prompt_and_fp32_output.npy --eval-from PROMPT_LEN   # teacher-forced
+run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --warm --eval-ids prompt_and_fp32_output.npy --eval-from PROMPT_LEN   # teacher-forced
 ```
 
 `TOKENIZER_PYTHON` names a Python with the checkpoint's tokenizer dependencies (numba, transformers). The programs are 314,
-318, 318 and 464 MB, under the worker's 512 MB cap. `--warm` sends empty caches up front (25 MB once per worker lifetime).
+318, 318 and 464 MB, under the worker's 512 MB cap. The first run in a worker sends the empty caches in full (25 MB); later runs
+pass `--warm` to send none (the old slots stay masked).
 
 ### Measured (2026-12-09)
 
@@ -29,13 +45,17 @@ run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --eval-ids prompt_and_fp32_outp
 |---|---|---|---|
 | 3 x 8 layers, 32 rows, LM head on the host | 0.269 | 0.167 s | 0.076 s |
 | 8 rows | 0.229 | 0.168 s | 0.021 s |
-| 4 x 6 layers, head and two-level argmax on the DSP | **0.194** | 0.181 s | 0.012 s |
+| 4 x 6 layers, head and two-level argmax on the DSP | 0.194 | 0.181 s | 0.012 s |
+| the same, 248 cache slots | 0.181 | 0.169 s | 0.012 s |
+| the same, gigabit link | 0.178 | 0.174 s | 0.004 s |
+| 256 slots, attention without a concat, the fork's row reductions | 0.153 | 0.151 s | 0.002 s |
+| the same, int4 GEMM in chunks with the codes by DMA (tinygrad#21) | **0.116** | 0.102 s | 0.002 s |
 
-The prompt takes 1.55 s for 57 tokens. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
-picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps; the int4 head adds no misses. Of the 181 ms
-on the device, about 112 ms is int4 GEMMs at the DDR limit (the head's 12 ms included), about 35 ms is attention and cache
-writes over all 264 slots, and the rest is per-program overhead. The remaining transfer is a 100 Mbit/s link (the board's
-`eth1` partner advertised 10/100 only); at gigabit it would be about 2 ms. GPTQ (`../common/plamo3_gptq.py`, `--qdir`) is
+(The 0.116 row is 8.6 tokens/s.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
+picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps, with the head on the DSP too. On the device,
+about 65 ms of the 102 is int4 GEMMs (the head's 7.5 ms included; 109 ms before tinygrad#21); the rest is attention, norms and per-program overhead (each program's run costs about 2-3 ms beyond its kernels). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
+back at 1000). Device time per pass varied 169-174 ms between sessions. Transfer per pass then varied 4-55 ms between
+runs: the LAN dropped 6-10% of pings to the board, and TCP recovers each loss slowly. GPTQ (`../common/plamo3_gptq.py`, `--qdir`) is
 supported but untried: on the CPU it took 8-14 minutes a layer.
 
 ## Xiaomi 12S (V69)

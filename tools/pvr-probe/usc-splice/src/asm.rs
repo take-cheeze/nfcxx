@@ -12,7 +12,9 @@
 //!                                 (never the 2-byte ext form, which the A733 runs as garbage)
 //! nop                             a control nop group (4 bytes)
 //! .hex 26 02 ea ...               one or more raw groups, decoded to check them
-//! .hex ... map=r0:r12,sh1:r5      the same, with registers renamed (same section forms)
+//! .hex ... map=r0:r12,sh1:r5      the same, with registers renamed: in the same section forms, or in
+//!                                 wider ones (the group grows) when a new register doesn't fit them
+//! .hex ... smap=r0:r12            the same, renaming sources only
 //! .cc if(p0)                      the execution condition of the groups that follow (e1_zx is "always")
 //! ```
 //!
@@ -249,7 +251,8 @@ fn int8_16_region(keys: &[(String, String)], mods: &[Mods; 3]) -> Result<Region,
 }
 
 /// Rename registers in a decoded group, keeping every section's form.
-pub fn remap(g: &mut Group, map: &[(Operand, Operand)]) -> Result<(), String> {
+/// With `srcs_only`, destinations keep their registers.
+pub fn remap(g: &mut Group, map: &[(Operand, Operand)], srcs_only: bool) -> Result<(), String> {
     let look = |o: Operand| map.iter().find(|(f, _)| *f == o).map(|(_, t)| *t);
     const SB: [&str; 6] = ["sb0", "sb1", "sb2", "sb3", "sb4", "sb5"];
     const S: [&str; 6] = ["s0", "s1", "s2", "s3", "s4", "s5"];
@@ -261,7 +264,7 @@ pub fn remap(g: &mut Group, map: &[(Operand, Operand)]) -> Result<(), String> {
             }
         }
     }
-    if let Some(r) = &mut g.dst {
+    if let Some(r) = g.dst.as_mut().filter(|_| !srcs_only) {
         let names = if r.variant().uses.iter().any(|u| u.name == "dN") { [("dbN", "dN"), ("", "")] } else { [("db0", "d0"), ("db1", "d1")] };
         for (slot, o) in dsts(r).iter().enumerate() {
             if let Some(to) = o.and_then(look) {
@@ -272,6 +275,38 @@ pub fn remap(g: &mut Group, map: &[(Operand, Operand)]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `remap` for when a new register doesn't fit the group's source or destination form: rebuild those
+/// sections in the narrowest form that holds the renamed operands (keeping the source mux `is0`), and
+/// close the group again, so it can grow.
+pub fn remap_wide(g: &Group, map: &[(Operand, Operand)], srcs_only: bool) -> Result<Group, String> {
+    let look = |o: Operand| map.iter().find(|(f, _)| *f == o).map(|(_, t)| *t).unwrap_or(o);
+    let mut parts = Parts {
+        alutype: g.alutype,
+        instrs: g.instrs,
+        lower: g.lower,
+        upper: g.upper,
+        iss: g.iss,
+        dst: g.dst,
+        align_pad: g.align_pad,
+    };
+    for r in [&mut parts.lower, &mut parts.upper].into_iter().flatten() {
+        let ops = srcs(r).map(|o| o.map(look));
+        let mux = r.get("is0").unwrap_or(0);
+        let v = choose_src_variant(&ops, mux).map_err(|e| format!("sources {e:?}"))?;
+        let mut n = Region::new(BitSetId::Src, v);
+        fill_srcs(&mut n, &ops, mux).map_err(|e| format!("sources {e:?}"))?;
+        *r = n;
+    }
+    if let Some(r) = parts.dst.as_mut().filter(|_| !srcs_only) {
+        let ops = dsts(r).map(|o| o.map(look));
+        let v = choose_dst_variant(&ops).map_err(|e| format!("destinations {e:?}"))?;
+        let mut n = Region::new(BitSetId::Dst, v);
+        fill_dsts(&mut n, &ops).map_err(|e| format!("destinations {e:?}"))?;
+        *r = n;
+    }
+    close(&parts, g.hdr).map_err(|e| format!("{e:?}"))
 }
 
 /// Encode one group.
@@ -313,11 +348,16 @@ pub fn assemble(src: &str) -> Result<Vec<Asm>, String> {
                 continue;
             }
             ".hex" => {
-                let (hex, map): (Vec<&str>, Vec<&str>) = words[1..].iter().partition(|w| !w.starts_with("map="));
+                let (hex, map): (Vec<&str>, Vec<&str>) =
+                    words[1..].iter().partition(|w| !w.starts_with("map=") && !w.starts_with("smap="));
+                let srcs_only = map.iter().any(|m| m.starts_with("smap="));
+                if srcs_only && map.iter().any(|m| m.starts_with("map=")) {
+                    return Err(err("give map= or smap=, not both".into()));
+                }
                 let bytes = parse_hex(&hex).map_err(err)?;
                 let mut pairs = Vec::new();
                 for m in map {
-                    for p in m["map=".len()..].split(',').filter(|p| !p.is_empty()) {
+                    for p in m[m.find('=').unwrap() + 1..].split(',').filter(|p| !p.is_empty()) {
                         let (a, b) = p.split_once(':').ok_or_else(|| err(format!("{p}: a rename is FROM:TO")))?;
                         pairs.push((parse_reg(a).map_err(err)?, parse_reg(b).map_err(err)?));
                     }
@@ -327,7 +367,12 @@ pub fn assemble(src: &str) -> Result<Vec<Asm>, String> {
                 while off < bytes.len() {
                     let mut g = decode_group(&bytes, off).map_err(|e| err(format!("byte {off}: {e:?}")))?;
                     off += g.total;
-                    remap(&mut g, &pairs).map_err(err)?;
+                    let mut h = g;
+                    if remap(&mut h, &pairs, srcs_only).is_ok() {
+                        g = h;
+                    } else {
+                        g = remap_wide(&g, &pairs, srcs_only).map_err(err)?;
+                    }
                     if let Some(c) = cc {
                         g.hdr.set("cc", c).map_err(|e| err(format!("{e:?}")))?;
                     }

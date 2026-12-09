@@ -89,9 +89,12 @@ module NfcxxEccpPlan
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  abort "nfcxx-eccp-plan: DIR KEEP SHARED (records on standard input)" unless ARGV.length == 3
-  dir, keep, shared = ARGV
+# the command line (see the usage above); its status (a failure exits on its own). The script runs it, and so does the compiled
+# helper (scripts/nfcxx-eccp-plan-main.rb, built through mrbbc by scripts/setup-mrbbc-scripts.rb; its __dir__ is the directory
+# this file had when it was built).
+def nfcxx_eccp_plan_main(argv)
+  abort "nfcxx-eccp-plan: DIR KEEP SHARED (records on standard input)" unless argv.length == 3
+  dir, keep, shared = argv
   $stdin.binmode
   begin
     groups = DriverState.read_groups($stdin.read)
@@ -126,4 +129,7 @@ if $PROGRAM_NAME == __FILE__
   env.each { |e| $stdout.write("e#{e}\0") }
   $stdout.write("d#{cd}\0") if cd
   $stdout.write("z\0")
+  0
 end
+
+exit nfcxx_eccp_plan_main(ARGV) if $PROGRAM_NAME == __FILE__

@@ -291,18 +291,20 @@ The 31 texts in 9 runs cover nil, empty and whitespace-only input, single charac
 repeated kana, mixed Latin text, emoji and other 4-byte characters, accented Latin, punctuation, tabs and newlines, and a long
 paragraph. 54 comparisons over three layouts with default/stress GC.
 
-## Whole files with Rails dependencies: ImageSizer and Slug
+## Whole files with Rails dependencies: ImageSizer, Slug, Enum, NotificationLevels and TrustLevel
 
-`bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb` compiles the pinned `lib/image_sizer.rb` and `lib/slug.rb` whole and
-unchanged. Both call Rails, which mrbbc does not compile. What they call is supplied by three files that both the CRuby
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb` compiles the pinned `lib/image_sizer.rb`, `lib/slug.rb`,
+`lib/enum.rb`, `lib/notification_levels.rb` and `lib/trust_level.rb` whole and unchanged. They call Rails, which mrbbc does not
+compile. What they call is supplied by three files that both the CRuby
 reference and the native build load:
 
 - `active_support_prelude.rb`: a stand-in for the ActiveSupport 8.1 core extensions they use, written to ActiveSupport's
   definitions: `blank?`, `present?` and `presence` on nil, booleans, Integer, Float, Symbol, Array, Hash and String;
   `String#truncate`; `String#parameterize` with `transliterate` (I18n's default approximations table, copied under the MIT
   license, and `?` for any other non-ASCII character); and `Array#extract_options!`.
-- `rails_fixtures.rb`: `SiteSetting` (the slug method, default locale and image limits, set by the entry), `I18n.with_locale`
-  (records the locale and yields), and `Emoji::EMOJI_CODE_REGEXP` as the pinned `app/models/emoji.rb` defines it.
+- `rails_fixtures.rb`: `SiteSetting` (the slug method, default locale, image limits and default trust levels, set by the entry),
+  `I18n.with_locale` (records the locale and yields), `I18n.t` (its `default:` option, else the key marked as `t(key)`), and
+  `Emoji::EMOJI_CODE_REGEXP` as the pinned `app/models/emoji.rb` defines it.
 - `cgi_fixture.rb`: `CGI.escape`.
 
 `--activesupport` also runs the reference with the real `activesupport` and `cgi` gems in place of the stand-in and the CGI
@@ -319,13 +321,25 @@ fixture, and requires the same output for every case. This checks the stand-in i
   falling back to the default; underscores and repeated or edge dashes; and truncation to the default 255 and to a given length.
   `Slug.for(nil)` raises in the `ascii` and `encoded` generators in CRuby too, so nil is passed with `none` only.
 - The stand-in's own methods on their own.
+- `Enum`, a subclass of Hash: built from member names (with and without `start:`), from a Hash, and empty; `[]` by name and by
+  number, missing members and repeated values, `valid?`, `only` and `except` (which keep the class), `merge` and `merge!`,
+  `dup`, `==` with a Hash both ways, and Hash's own methods on an `Enum`. `NotificationLevels.all` and `topic_levels` (an alias
+  value, memoized). `TrustLevel.levels`, `TrustLevel[]` with valid levels and with ones that raise `InvalidTrustLevel`, `valid?`
+  and `compare`, `name` through `I18n.t`, and `calculate` for users with a manual, group or invite level and with the
+  `default_trust_level` and `default_invitee_trust_level` settings changed.
 
-52 cases in three layouts with default/stress GC (312 comparisons, and 52 more with `--activesupport`).
+53 cases in three layouts with default/stress GC (318 comparisons, and 53 more with `--activesupport`).
 
 Not covered: Unicode normalization (the inputs are NFC already), ActiveSupport's `tidy_bytes` (the inputs are valid UTF-8), I18n
 locale rules, and `truncate` of non-ASCII text. The native `String#length` counts bytes, as the pinned mruby's does, and CRuby
 counts characters, so the entry calls `truncate` on ASCII text only. Slug truncates only the ASCII its generators make.
 `String#ascii_only?` was added to the runtime for `transliterate` (`lower/str_ascii_only.rb`).
 
-`lib/enum.rb` is not covered: `Enum` subclasses Hash, and an instance of a program subclass of Hash is a plain object to the
-runtime, without Hash's methods.
+For `Enum`, an instance of a program's subclass of Hash is a Hash value that carries its class. Hash's builtins apply to it.
+The subclass's own methods take precedence, including `[]` and `[]=`. `dup`, `clone` and `merge` keep the class, as in CRuby
+and mruby. Self calls in the subclass's methods (`update`, `fetch`, `key`, `has_key?`) are lowered as calls on self. `super`
+in its `initialize` is Hash's (no argument, or a default value). Also added for it: `Hash[...]`, `Hash#update`, `Array#zip`
+of a Range, Hash or Set, and `[]` of a program class's own `self.[]` (`TrustLevel[level]`) (`lower/hash_subclass.rb`,
+`lower/ary_zip_enum.rb`). Not covered: a block to the subclass's `new` (a default proc), its `ancestors`, and the Hash
+methods where CRuby and mruby disagree on the result's class (`to_h`, `except`, `invert`, `compact`). These return a plain Hash
+natively, as CRuby's `to_h`, `except` and `invert` do.

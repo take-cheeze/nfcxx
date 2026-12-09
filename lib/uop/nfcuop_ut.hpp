@@ -166,6 +166,9 @@ class Session {
   // With NFCUOP_TRACE set in the environment, a C-backend run times its kernels (render_c with profile) and keeps one span
   // for the run and one per kernel here, until clear_kernel_timings().
   const std::vector<KernelTiming>& kernel_timings() const { return kernel_timings_; }
+  // The values of the session's constant tensors (from(), array(), ...): Vars named _buf<n>, which a program rendered from
+  // its graph (render_c, render_opencl) takes as inputs.
+  const std::map<std::string, Array>& buffers() const { return buffers_; }
   void clear_kernel_timings() { kernel_timings_.clear(); }
 
  private:

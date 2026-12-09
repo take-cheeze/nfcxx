@@ -175,7 +175,21 @@ end
 if $PROGRAM_NAME == __FILE__
   $nfcc_setup = ->(config) { front_setup(config) }
   $nfcc_effects = NfccEffects.new
-  rc = front_main(ARGV.dup)
+  argv = ARGV.dup
+  # .hs inputs (docs/notes/haskell.md): MicroHs translates them to C first; the rest of nfcc sees only C
+  require_relative "nfcc-hs"
+  hs_tmp = nil
+  if NfccHs.wanted?(argv)
+    hs_tmp = Dir.mktmpdir("nfcc-hs")
+    at_exit { FileUtils.rm_rf(hs_tmp) }
+    begin
+      argv = NfccHs.rewrite(argv, hs_tmp)
+    rescue NfccHs::Failed => e
+      $stderr.puts e.message unless e.message.empty?
+      exit e.status
+    end
+  end
+  rc = front_main(argv)
   $stdout.flush
   exit(rc) if rc != 0
 end
