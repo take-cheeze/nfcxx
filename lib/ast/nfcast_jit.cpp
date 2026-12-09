@@ -48,8 +48,15 @@
 #include "nfcast_impl.hpp"
 
 #if defined(__x86_64__) && defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #define NFCAST_JIT_X64 1
 #else
 #define NFCAST_JIT_X64 0
@@ -1952,6 +1959,108 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
 }  // namespace
 #endif  // NFCAST_JIT_X64
 
+#if NFCAST_JIT_X64
+// perf support (docs/notes/ast.md, "JIT", "perf"). NFCAST_JIT_PERF names what the JIT tells perf about each loop it maps:
+//  - "map" (or "1"): a line "START SIZE NAME" in /tmp/perf-<pid>.map, the file perf report reads to name addresses outside every
+//    mapped file. Samples in the code are then counted per loop, but perf cannot annotate them: it does not have the bytes.
+//  - "dump": a record in jit-<pid>.dump (in NFCAST_JIT_PERF_DIR, default /tmp), perf's jitdump format with the code bytes, which
+//    `perf inject --jit` turns into one ELF file per loop, so that perf report and perf annotate show the samples per instruction. The
+//    file is mapped once with PROT_EXEC, which is how perf record learns its name (it must run with `-k mono`: the records carry
+//    CLOCK_MONOTONIC times, which perf matches with its samples).
+// Anything else, or unset: nothing is written. A loop's code is never unmapped while its function lives; when it is, the map has no
+// way to say so (a later loop at the same address is listed again, and perf takes the last line), and the dump goes by the times.
+namespace {
+
+std::mutex perf_mu;
+int perf_mode = -1;  // -1 not read yet, 0 off, 1 map, 2 dump
+std::FILE* perf_map = nullptr;
+int perf_dump_fd = -1;
+std::uint64_t perf_index = 0;
+
+std::uint64_t perf_now() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000u + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+bool perf_write(const void* p, std::size_t n) {
+  const char* c = static_cast<const char*>(p);
+  while (n > 0) {
+    ssize_t w = write(perf_dump_fd, c, n);
+    if (w <= 0) return false;
+    c += w;
+    n -= static_cast<std::size_t>(w);
+  }
+  return true;
+}
+
+// Opens the file of the mode on first use. Called with perf_mu held.
+void perf_open() {
+  const char* e = std::getenv("NFCAST_JIT_PERF");
+  perf_mode = 0;
+  if (!e) return;
+  std::string v(e);
+  if (v == "map" || v == "1") {
+    char path[64];
+    std::snprintf(path, sizeof path, "/tmp/perf-%d.map", static_cast<int>(getpid()));
+    perf_map = std::fopen(path, "a");
+    if (perf_map) perf_mode = 1;
+  } else if (v == "dump") {
+    const char* dir = std::getenv("NFCAST_JIT_PERF_DIR");
+    std::string path = std::string(dir && *dir ? dir : "/tmp") + "/jit-" + std::to_string(getpid()) + ".dump";
+    perf_dump_fd = open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+    if (perf_dump_fd < 0) return;
+    // The marker perf record looks for: a mapping of the file with execute permission. It is kept for the life of the process.
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    if (mmap(nullptr, static_cast<std::size_t>(page), PROT_READ | PROT_EXEC, MAP_PRIVATE, perf_dump_fd, 0) == MAP_FAILED) {
+      close(perf_dump_fd);
+      perf_dump_fd = -1;
+      return;
+    }
+    struct {
+      std::uint32_t magic, version, total_size, elf_mach, pad1, pid;
+      std::uint64_t timestamp, flags;
+    } h = {0x4A695444u, 1, 40, 62 /* EM_X86_64 */, 0, static_cast<std::uint32_t>(getpid()), perf_now(), 0};
+    static_assert(sizeof h == 40, "jitdump header");
+    if (!perf_write(&h, sizeof h)) {
+      close(perf_dump_fd);
+      perf_dump_fd = -1;
+      return;
+    }
+    perf_mode = 2;
+  }
+}
+
+}  // namespace
+
+// Tells perf about the code of LOOP, now mapped at CODE.mem (BYTES long), under NAME.
+static void perf_note(const Code& code, std::size_t bytes, const std::string& name) {
+  std::lock_guard<std::mutex> lock(perf_mu);
+  if (perf_mode < 0) perf_open();
+  if (perf_mode == 1) {
+    std::fprintf(perf_map, "%llx %zx %s\n", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(code.mem)), bytes,
+                 name.c_str());
+    std::fflush(perf_map);
+  } else if (perf_mode == 2) {
+    // JIT_CODE_LOAD (id 0): the record header, pid, tid, vma, code_addr, code_size, code_index, the name with its NUL, the bytes.
+    std::uint64_t addr = reinterpret_cast<std::uintptr_t>(code.mem);
+    struct {
+      std::uint32_t id, total_size;
+      std::uint64_t timestamp;
+      std::uint32_t pid, tid;
+      std::uint64_t vma, code_addr, code_size, code_index;
+    } r = {0, 0, perf_now(), static_cast<std::uint32_t>(getpid()), static_cast<std::uint32_t>(syscall(SYS_gettid)), addr, addr,
+           bytes, perf_index++};
+    static_assert(sizeof r == 56, "jitdump code load record");
+    r.total_size = static_cast<std::uint32_t>(sizeof r + name.size() + 1 + bytes);
+    perf_write(&r, sizeof r);
+    perf_write(name.c_str(), name.size() + 1);
+    perf_write(code.mem, bytes);
+  }
+}
+#endif
+
 std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why) {
 #if NFCAST_JIT_X64
   if (!value_layout_ok()) {
@@ -2031,6 +2140,12 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->mem = mem;
   code->size = size;
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
+  {
+    static const char* const kinds[] = {"while", "repeat", "for", "for"};
+    std::string name = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
+                       std::to_string(loop->line) + ":" + (kind >= 0 && kind < 4 ? kinds[kind] : "loop");
+    perf_note(*code, bytes, name);
+  }
   return code;
 #else
   (void)loop;

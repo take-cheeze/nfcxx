@@ -864,6 +864,28 @@ runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
 of the file): the unmodified HEAD fails the same two, with the same output, so they are the environment's, not the JIT's.
 
+**perf.** `NFCAST_JIT_PERF` tells perf about every loop the JIT maps (off when unset; `perf_note` in `nfcast_jit.cpp`). Each loop is
+named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
+
+- `NFCAST_JIT_PERF=map` (or `1`) appends `START SIZE NAME` to `/tmp/perf-<pid>.map`. `perf record` then `perf report` counts samples per
+  loop instead of as unknown addresses, but `perf annotate` cannot show the instructions: the map has no bytes.
+- `NFCAST_JIT_PERF=dump` writes `jit-<pid>.dump` (perf's jitdump format, version 1: the header and one `JIT_CODE_LOAD` record with the
+  code bytes per loop) in `NFCAST_JIT_PERF_DIR`, default `/tmp`, and maps the file once with execute permission, which is how perf
+  record finds it. Use it as:
+
+  ```
+  NFCAST_TIER=sync NFCAST_JIT=1 NFCAST_JIT_PERF=dump perf record -k mono -g ./driver --jit prog.lua
+  perf inject --jit -i perf.data -o perf.jit.data
+  perf annotate -i perf.jit.data nfcast_jit:prog.lua:12:for
+  ```
+
+  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. There is no
+  `JIT_CODE_DEBUG_INFO` record yet, so the annotation shows instructions without Lua lines.
+
+Limits: a loop's code is unmapped only with its function, and neither file says when (the map has no unload; the dump relies on the
+times of later loads at the same address). Checked here: the dump's layout with a parser of the specification and the code bytes with
+`objdump -D -b binary -mi386:x86-64`; perf itself was not available on the machine this was written on.
+
 ## Bytecode
 
 A Lua 5.4 binary chunk (`string.dump`, `luac`) runs on the same stack. `State::load` takes a chunk that starts with `\x1bLua` as a
