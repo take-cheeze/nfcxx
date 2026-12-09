@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # nfcc's Haskell inputs (experimental, docs/notes/haskell.md): a .hs (or literate .lhs) input is the Main module of a program. MicroHs
-# (build/microhs-src/bin/mhs, scripts/setup-microhs.sh) translates the whole program, with every module it imports, to one C
+# (build/microhs/home/.mcabal/bin/mhs, scripts/setup-microhs.sh, with its installed packages) translates the whole program, with every module it imports, to one C
 # file in a temporary directory, and that file takes the .hs input's place on the command line. A link also gets MicroHs's
 # runtime (eval.c and main.c, compiled once per backend by nfcc itself into build/microhs/rts/BACKEND/libmhsrts.a) and -lm.
 #
@@ -35,8 +35,10 @@ module NfccHs
   module_function
 
   def src = ENV["MICROHS_SRC"].to_s.empty? ? File.join(ROOT, "build/microhs-src") : ENV["MICROHS_SRC"]
-  def mhs = File.join(src, "bin/mhs")
-  def cache = File.join(ROOT, "build/microhs/mhscache")
+  def prefix = File.join(ROOT, "build/microhs/home/.mcabal")
+  def mhs = File.join(prefix, "bin/mhs")
+  # the package directory of the install (base and the packages of scripts/setup-microhs.sh, precompiled)
+  def packages = Dir.glob(File.join(prefix, "mhs-*")).select { |d| File.directory?(d) }.max.to_s
   def runtime_dir = File.join(src, "src/runtime")
   def runtime_includes = ["-I#{runtime_dir}", "-I#{runtime_dir}/unix"]
 
@@ -89,8 +91,10 @@ module NfccHs
     unless inputs.empty?
       check_built
       k = inputs[0]
+      src_dir = File.dirname(rest[k])
       rest[k] = translate(rest[k], mhs_opts, tmp)
-      rest.concat(runtime_includes)
+      # the translation is in TMP, so the headers that foreign imports name ("f.h f") are found next to the .hs source
+      rest.concat(["-I#{src_dir}", *runtime_includes])
       runtime ||= linking
     end
     rest.concat([runtime_archive, "-lm"]) if runtime && linking
@@ -98,7 +102,7 @@ module NfccHs
   end
 
   def check_built
-    return if File.executable?(mhs) && File.file?(cache)
+    return if File.executable?(mhs) && !packages.empty?
 
     raise Failed.new("nfcc: MicroHs is not built; run scripts/setup-microhs.sh (docs/notes/haskell.md)", 2)
   end
@@ -111,7 +115,8 @@ module NfccHs
     # mhs unliterates a .lhs file only when it finds it by module name, and then the module must be named after the file, so a
     # literate Main module is unliterated here (lines and columns kept) and given to mhs as a path
     target = hs.end_with?(".lhs") ? unliterate(hs, tmp) : hs
-    argv = [mhs, "-q", "-CR#{cache}", "-i#{File.dirname(hs)}", *mhs_opts, target, "-o#{out}"]
+    # -a clears the package path (no ~/.mcabal of the user), -aDIR names the install's
+    argv = [mhs, "-q", "-a", "-a#{packages}", "-i#{File.dirname(hs)}", *mhs_opts, target, "-o#{out}"]
     $stderr.puts(argv.join(" ")) if ENV["NFCC_HS_VERBOSE"].to_s == "1"
     raise Failed.new("", $?.exitstatus || 1) unless system(*argv)
 

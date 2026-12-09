@@ -5,12 +5,17 @@
 #
 # The source is a shallow clone of the pinned tag (v0.17.8.0) in build/microhs-src; MICROHS_SRC names a checkout to use instead
 # (no clone), MICROHS_REPO another remote. The pin is not a submodule: a fresh checkout and CI do not fetch it unless asked.
-# The compiler itself (bin/mhs) is built by the host C compiler (CC, default cc) from MicroHs's own generated/mhs.c, so no GHC is
-# needed. Results:
-#   build/microhs-src/bin/mhs   the translator (it finds its library next to itself, in build/microhs-src/lib)
-#   build/microhs/mhscache      MicroHs's compilation cache of its whole library (read-only for the driver: 0.7 s per program
-#                               instead of 14 s)
+# The compiler, mcabal and cpphs are built by the host C compiler (CC, default cc) from MicroHs's own generated C, so no GHC is
+# needed, and installed by MicroHs's `make install` into build/microhs/home/.mcabal (HOME points there for the install and for
+# mcabal: nothing is written to the real home). Then the packages of MICROHS_PACKAGES (default: below, pinned) are fetched from
+# Hackage into build/microhs/pkgsrc and installed with mcabal, in order (a package's dependencies first: mcabal's resolver needs
+# Stackage, which is not used). Results:
+#   build/microhs/home/.mcabal/bin/mhs        the translator the driver runs
+#   build/microhs/home/.mcabal/mhs-VERSION    the package directory: base (with bytestring, text, deepseq, directory, stm, ...)
+#                                             and the packages above, precompiled
 # The runtime objects are built by the driver on first use, per backend (build/microhs/rts/BACKEND/libmhsrts.a).
+#   scripts/setup-microhs.sh                   build, install, then the packages
+#   scripts/setup-microhs.sh NAME-VERSION...   install more Hackage packages into the same directory (after a build)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 pin=703ae62a270cbd1fd5925ef10f60feb46038478f # v0.17.8.0
@@ -25,10 +30,25 @@ if [ -z "${MICROHS_SRC:-}" ] && [ ! -f "$src/generated/mhs.c" ]; then
 fi
 [ -f "$src/generated/mhs.c" ] || { echo "setup-microhs: no generated/mhs.c under $src" >&2; exit 1; }
 
-make -C "$src" -s CC="${CC:-cc}" CCWARNS=-w mhs.conf bin/mhs
-mkdir -p "$out"
-rm -f "$out/mhscache.tmp"
-(cd "$src" && bin/mhs -q -CW"$out/mhscache.tmp" AllOfLib)
-mv "$out/mhscache.tmp" "$out/mhscache"
-rm -rf "$out/rts" # runtime objects of an older build
-echo "setup-microhs: built $src/bin/mhs ($("$src/bin/mhs" --numeric-version)) and $out/mhscache"
+export HOME=$out/home # MicroHs's install and mcabal write under $HOME/.mcabal
+prefix=$HOME/.mcabal
+pkgs=${MICROHS_PACKAGES:-ghc-compat-0.5.11.0 array-mhs-0.5.8.1 containers-0.8.1 transformers-0.6.3.0 mtl-2.3.2}
+if [ $# -gt 0 ]; then
+  pkgs="$*"
+  [ -x "$prefix/bin/mhs" ] || { echo "setup-microhs: MicroHs is not installed; run scripts/setup-microhs.sh first" >&2; exit 1; }
+else
+  mkdir -p "$HOME"
+  make -C "$src" -s CC="${CC:-cc}" CCWARNS=-w install >/dev/null
+  rm -rf "$out/rts" # runtime objects of an older build
+fi
+export PATH=$prefix/bin:$PATH
+mkdir -p "$out/pkgsrc"
+for p in $pkgs; do
+  if [ ! -f "$out/pkgsrc/$p/$p.cabal" ] && [ ! -f "$out/pkgsrc/$p/${p%-*}.cabal" ]; then
+    rm -rf "$out/pkgsrc/$p"
+    curl -sSfL "https://hackage.haskell.org/package/$p/$p.tar.gz" | tar xz -C "$out/pkgsrc"
+  fi
+  (cd "$out/pkgsrc/$p" && mcabal -q install) || { echo "setup-microhs: mcabal install $p failed" >&2; exit 1; }
+done
+ver=$("$prefix/bin/mhs" --numeric-version)
+echo "setup-microhs: installed MicroHs $ver in $prefix; packages: $(ls "$prefix/mhs-$ver/packages" | sed -n 's/\.pkg$//p' | tr '\n' ' ')"

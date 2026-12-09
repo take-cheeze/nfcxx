@@ -12,9 +12,9 @@ scripts/setup-mruby.sh    # the mruby interpreter that runs the helper scripts (
 scripts/setup-cppfront.sh # cppfront v0.8.2 (Cpp2 to C++1) into build/, for .cpp2 inputs (experimental; docs/notes/cpp2.md)
 ./nfcxx hello.cpp2 -o hello  # Cpp2: cppfront translates it, then the C++ pipeline above (experimental)
 tests/cpp2/run.sh         # Cpp2 inputs: build, -c and link, mixed with .cpp, includes, a syntax error (experimental)
-scripts/setup-microhs.sh  # MicroHs v0.17.8.0 (Haskell to C) into build/, for .hs inputs (experimental; docs/notes/haskell.md)
+scripts/setup-microhs.sh  # MicroHs v0.17.8.0 (Haskell to C) and containers/mtl into build/, for .hs inputs (experimental; docs/notes/haskell.md)
 ./nfcc Main.hs -o prog    # Haskell: MicroHs translates the program to C, then nfcc compiles it with MicroHs's runtime (experimental)
-tests/hs/run.sh           # Haskell inputs: modules, the FFI, -c then link, exceptions, .lhs, a type error (both backends)
+tests/hs/run.sh           # Haskell inputs: modules, the FFI, packages, nfcxx with C++, -c then link, .lhs (both backends)
 ./nfcxx hello.cpp -o hello   # default on x86-64 Linux: C++ -> EDG IL -> Path B IR -> QBE -> asm (docs/notes/pathb-default.md)
 ./nfcxx --backend=gcc ...    # C++ -> C -> gcc -O2 -fwrapv -fno-strict-aliasing (the default where Path B is not built)
 ./nfcxx --emit-c hello.cpp   # print the generated C
