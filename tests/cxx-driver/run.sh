@@ -89,6 +89,53 @@ if [ "$NFCXX_BACKEND" = gcc ] && [ "$(uname -s)" != Darwin ] && [ -s "$tmp/sec.o
   n=$(objdump -h "$tmp/sec.o" | grep -cE '\.text\._Z7sec_(foo|bar)i')
   [ "$n" -eq 2 ] && ok "-ffunction-sections: one section per function" || bad "-ffunction-sections" "$n sections, want 2"
 fi
+# -m ISA options: gcc's macros for them (__AVX2__, ...) are the front end's, on both backends, and gcc compiles the
+# generated C with them, so an intrinsic of that ISA expands (-mlzcnt with _lzcnt_u32 and no target attribute)
+if [ "$(uname -m)" = x86_64 ]; then
+  printf '#ifndef __AVX2__\n#error no __AVX2__ with -mavx2\n#endif\nint main() { return 0; }\n' > "$tmp/src/isa.cpp"
+  for be in gcc pathb; do
+    check "-mavx2 defines __AVX2__ ($be backend)" "$nfcxx" --backend=$be -mavx2 -c "$tmp/src/isa.cpp" -o "$tmp/isa_$be.o"
+  done
+  check "no -mavx2: no __AVX2__" sh -c "! '$nfcxx' -c '$tmp/src/isa.cpp' -o '$tmp/isa_none.o' 2>/dev/null"
+  printf '#include <immintrin.h>\nunsigned f(unsigned x) { return _lzcnt_u32(x); }\nint main(int c, char**) { return f(c) == 31 ? 0 : 1; }\n' \
+    > "$tmp/src/lzcnt.cpp"
+  check "-mlzcnt: _lzcnt_u32 without a target attribute (gcc backend)" sh -c \
+    "'$nfcxx' --backend=gcc -O2 -mlzcnt '$tmp/src/lzcnt.cpp' -o '$tmp/lzcnt' && '$tmp/lzcnt'"
+  # __attribute__((target)) on the gcc backend: kept in the generated C, so the function's intrinsics expand there, and
+  # not inlined by the front end into main (which has no SSE4.1); GCC's own names of the attribute are accepted
+  cat > "$tmp/src/tgt.cpp" <<'EOT'
+#include <immintrin.h>
+__attribute__((target("sse4.1"))) __m128d ceil_sd(__m128d a, __m128d b) { return _mm_ceil_sd(a, b); }
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) int wide(int x) { return x + 1; }
+__attribute__((target("gfni"), target("no-avx"))) int g(int x) { return x - 1; }
+int main() {
+  double o[2];
+  _mm_storeu_pd(o, ceil_sd(_mm_set1_pd(1.5), _mm_set1_pd(2.25)));
+  return o[0] == 3.0 && o[1] == 1.5 ? wide(0) + g(1) - 1 : 1;
+}
+EOT
+  check "__attribute__((target(...))) with intrinsics (gcc backend)" sh -c \
+    "'$nfcxx' --backend=gcc -O2 '$tmp/src/tgt.cpp' -o '$tmp/tgt' && '$tmp/tgt'"
+  # -fPIC: an atomic add and compare-exchange on an element of a global array with a run-time index (QBE wrote the
+  # address as sym(%rip, %reg, 8) for Path B, which the assembler refuses: 3rd/qbe test/atomic_index.ssa)
+  cat > "$tmp/src/atom.cpp" <<'EOT'
+#include <atomic>
+namespace { std::atomic<unsigned long long> hist[8]; std::atomic<int> flags[8]; }
+__attribute__((noinline)) void bump(unsigned i) { hist[i & 7].fetch_add(1, std::memory_order_relaxed); }
+__attribute__((noinline)) bool claim(unsigned i) { int e = 0; return flags[i & 7].compare_exchange_strong(e, 1); }
+int main(int argc, char**) {
+  bump(argc); bump(argc);
+  bool first = claim(argc), second = claim(argc);
+  return hist[argc & 7].load() == 2 && first && !second ? 0 : 1;
+}
+EOT
+  for be in gcc pathb; do
+    check "-fPIC: atomics on an indexed global array ($be backend)" sh -c \
+      "'$nfcxx' --backend=$be -O2 -fPIC '$tmp/src/atom.cpp' -o '$tmp/atom_$be' && '$tmp/atom_$be'"
+  done
+  printf '__attribute__((target("avx9000"))) int f() { return 1; }\nint main() { return f(); }\n' > "$tmp/src/badtgt.cpp"
+  check "a target name gcc does not know is an error" sh -c "! '$nfcxx' -c '$tmp/src/badtgt.cpp' -o '$tmp/badtgt.o' 2>/dev/null"
+fi
 
 # 3. -MD -MT -MF: a dependency file that names the object and the source
 check "-MD -MT -MF writes a dependency file" \

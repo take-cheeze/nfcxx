@@ -109,6 +109,7 @@ require "pathname"
 require "shellwords"
 require_relative "driver-state"
 require_relative "nfcxx-objname"
+require_relative "nfcxx-isa-macros"
 
 # A construct the port does not cover (exit 3): the bash may do anything with it, so nothing is guessed.
 class NfcxxUnported < StandardError
@@ -268,6 +269,7 @@ class Plan
     @checks = checks  # --checks: each pathb-cc status is a CHECK line for the runner (see check_status)
     @lines = []
     @files = []    # the bash's files: link options, objects, C++ sources, and -c (in order); not C sources
+    @isa = []      # the -m options
     @cflags = []   # -I, -D, -U (joined), for pathb-cc and the -E preprocess
     @preinc = []   # -include FILE
     @srcs = []     # C++ sources (in order)
@@ -467,7 +469,7 @@ class Plan
         # the vectorizer may reassociate float sums (pathb-cc.rb --vectorize-assoc, qbe -F); off by default
         @vec_assoc = x == "-fassociative-math"
       elsif x.start_with?("-m")
-        nil # ISA options: their macros go to the bash's files list and are skipped there, and -fPIC-style picopts are gcc-only
+        @isa << x # ISA options: their macros are the front end's (below); -fPIC-style picopts are gcc-only
       elsif x == "-MD" || x == "-MMD"
         @depmode = x
       elsif x == "-MP"
@@ -511,6 +513,9 @@ class Plan
       end
       i += 1
     end
+    # the macros gcc predefines with the -m options (__AVX2__, __LZCNT__, ...): -D options of the front end, ahead of the
+    # user's own -D and -U (scripts/nfcxx-isa-macros.rb)
+    @cflags = NfcxxIsaMacros.options(@isa) + @cflags unless @isa.empty?
   end
 
   # The backend choice of the bash: default (Path B unless -shared or a depfile is asked for), or pathb. -fsafe-pointers takes

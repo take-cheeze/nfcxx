@@ -1,11 +1,11 @@
-/* the fork's mruby-marshal (3rd/mruby/mrbgems/mruby-marshal/src/marshal.cpp), compiled against the compatibility layer and linked
+/* mruby-marshal (3rd/mruby-marshal/src/marshal.cpp), compiled against the compatibility layer and linked
  * with the mrbbc runtime: mrb_marshal_dump and mrb_marshal_load on the 28 values of marshal_test.c. The dumps must be CRuby's
  * Marshal.dump bytes (marshal_cases.rb), and each dump must load and dump back to the same bytes. */
 #include <stdio.h>
 #include <string.h>
 #include "../mruby.h"
 
-/* the fork's entry points (3rd/mruby/mrbgems/mruby-marshal/include/mruby/marshal.h) */
+/* the gem's entry points (3rd/mruby-marshal/include/mruby/marshal.h) */
 extern "C" mrb_value mrb_marshal_dump(mrb_state *M, mrb_value obj, mrb_value io);
 extern "C" mrb_value mrb_marshal_load(mrb_state *M, mrb_value obj);
 extern "C" void mrb_mruby_marshal_gem_init(mrb_state *M);
