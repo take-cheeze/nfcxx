@@ -4,7 +4,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include "mruby_types.h"
-#include "nfcx_presym.h"
+#include "nfcx_presym_table.h"
 
 #ifndef __cplusplus
 #define MRUBY_RELEASE_NO 40000

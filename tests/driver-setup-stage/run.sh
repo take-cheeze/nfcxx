@@ -43,7 +43,7 @@ run_case() {
   d=$work/run/$n; mkdir -p "$d"; cp "$work"/src/* "$d/"
   # the environment is fixed: the variables the driver reads are the ones named on the case's line
   # shellcheck disable=SC2086
-  (cd "$d" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="$work/tmp" EDG_BUILD="$work/stub" NFCXX_STUB_LOG="$d/eccp.log" \
+  (cd "$d" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="$work/tmp" EDG_BUILD="$work/stub" CUDA_HOME="$work/cuda-without-headers" NFCXX_STUB_LOG="$d/eccp.log" \
       $envs "$repo/nfcxx" $args > "$d/.out" 2> "$d/.err"; echo $? > "$d/.rc")
   {
     echo "== case $n:${envs:+ $envs}${args:+ $args}"
@@ -76,10 +76,15 @@ if [ "$mode" = --record ]; then
   exit 0
 fi
 
+# The discovered GCC include directory contains the host compiler version.
+normalize_gcc_include_version() {
+  sed -E 's@^(  --sys_include=/usr/include/(x86_64-linux-gnu/)?c\+\+/)[0-9]+(\.[0-9]+)*(/backward)?$@\1<GCC>\4@; s@^(  --sys_include=/usr/lib/gcc/x86_64-linux-gnu/)[0-9]+(\.[0-9]+)*/include$@\1<GCC>/include@' "$1"
+}
+
 pass=0; fail=0
 for f in "$work"/out/case-*.txt; do
   g=$here/golden/$(basename "$f")
-  if [ -f "$g" ] && cmp -s "$f" "$g"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $(basename "$f"): $(head -1 "$f")"; [ -f "$g" ] && diff "$g" "$f" | head -20; fi
+  if [ -f "$g" ] && cmp -s <(normalize_gcc_include_version "$f") <(normalize_gcc_include_version "$g"); then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $(basename "$f"): $(head -1 "$f")"; [ -f "$g" ] && diff <(normalize_gcc_include_version "$g") <(normalize_gcc_include_version "$f") | head -20; fi
 done
 # The body's protocol checks (the statements it evals from the driver's environment) were retired with the
 # bash body (driver-setup-rest, -rest2 and -stage: the Ruby driver reads its own planner's values).

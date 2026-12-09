@@ -66,7 +66,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mruby-tool
-          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
+          key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
 
       - name: Build the mruby interpreter
         if: steps.mruby.outputs.cache-hit != 'true'
@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/tinygo
-          key: tinygo-${{ runner.os }}-${{ hashFiles('scripts/setup-tinygo.sh') }}
+          key: tinygo-${{ runner.os }}-${{ hashFiles('scripts/setup-tinygo.sh', 'scripts/setup-tinygo.rb', 'scripts/setup-common.rb') }}
 
       - name: Install TinyGo
         if: steps.tinygo.outputs.cache-hit != 'true'
@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/emsdk
-          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup-emsdk.sh') }}
+          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
 
       - name: Install Emscripten
         if: steps.emsdk.outputs.cache-hit != 'true'
@@ -116,14 +116,14 @@ jobs:
           path: |
             build/pathb-wasm
             build/softfloat
-          key: pathb-wasm-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh', 'scripts/setup-emsdk.sh') }}
+          key: pathb-wasm-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
 
       - name: Restore the in-browser mruby
         id: mrubywasm
         uses: actions/cache@v6
         with:
           path: build/mruby-wasm
-          key: mruby-wasm-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby-wasm.sh', 'scripts/mruby-wasm-config.rb', 'scripts/setup-emsdk.sh') }}
+          key: mruby-wasm-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/setup-mruby.rb', 'scripts/setup-mruby-wasm.sh', 'scripts/setup-mruby-wasm.rb', 'scripts/mruby-wasm-config.rb', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
 
       - name: Build the in-browser compiler
         if: steps.pathbwasm.outputs.cache-hit != 'true' || steps.mrubywasm.outputs.cache-hit != 'true'

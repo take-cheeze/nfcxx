@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 # PRESYM_SPELLING: the presym macro that names a method (3rd/mruby/lib/mruby/presym.rb), or nil for a name it has none
-# for. ROM_METHOD_TABLES (codegen_emit.rb) keys its const tables with it; scripts/bc2cpp/rom_method_tables_check.rb too.
+# for. ROM_METHOD_TABLES (codegen_emit.rb) keys its const tables with it; rpg-maker-clone's
+# scripts/bc2cpp-rpg/rom_method_tables_check.rb too.
 module PresymSpelling
   OPERATORS = {
     '!' => 'not', '%' => 'mod', '&' => 'and', '*' => 'mul', '+' => 'add', '-' => 'sub', '/' => 'div', '<' => 'lt',

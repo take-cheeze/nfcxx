@@ -102,8 +102,11 @@ HARNESS = <<~'CPP'
   }
 CPP
 
+inline_calls = ENV['BC2CPP_INLINE_CALLS']
 Dir.mktmpdir('owner-set-share') do |dir|
   ENV['BC2CPP_OWNER_SET_SHARE'] = '1'
+  # Keep the size helpers as separate call sites in this fixture.
+  ENV['BC2CPP_INLINE_CALLS'] = '0'
   code, err = runtime.generate(SOURCE, dir, only_owners: OWNERS)
   shared = code.scan(/BC2CPP_SHARED\((0x\h+), /).flatten
   check.call("the two size sites and the two pack sites share (#{shared.tally.values.inspect})",
@@ -125,6 +128,7 @@ Dir.mktmpdir('owner-set-share') do |dir|
   end
 ensure
   ENV.delete('BC2CPP_OWNER_SET_SHARE')
+  ENV['BC2CPP_INLINE_CALLS'] = inline_calls
 end
 
 

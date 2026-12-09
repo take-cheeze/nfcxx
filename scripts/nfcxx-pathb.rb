@@ -74,12 +74,10 @@
 #
 # Not covered (exit 3): the gcc backend (the default with -shared, or with -MD or -MMD and no -fsafe-pointers, and the
 # --backend=gcc choice); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
-# CUDA options; C++ modules; SYCL (a -I directory with the oneAPI kernel header); --freestanding, --cosmo, --target, --emit-c,
+# CUDA options; C++ modules; SYCL (a -I directory with the oneAPI kernel header); --cosmo, --emit-c,
 # --emit-hip, --bundle-libs, --cuda-driver, --keep-intermediates, and any other --option (--instantiate=auto|used,
-# --promote-slots, --unroll, --struct-slots and --module-dir are read and planned as no line: see parse); -M and
-# -MM and the other -M options that are not the depfile family (the bash passes -M and -MM on to cc or drops them, while its
-# header comment says -M takes the gcc backend: the two disagree, so the port does not choose); -MD with -c of a file -fsafe-
-# and -MMD with the default backend and no -fsafe-pointers (the default takes gcc for them); -c with no C++ or C source; -x
+# --promote-slots, --unroll, --struct-slots and --module-dir are read and planned as no line: see parse);
+# freestanding builds with address sanitizing or safe pointers; -MD and -MMD with the default backend and no -fsafe-pointers (the default takes gcc for them); -c with no C++ or C source; -x
 # with a language other than c++; --trace and --time-log with C sources, a link of object files only, or -E with --trace (the
 # bash's spans for those are not modelled here). --trace and --time-log on C++ compiles and links are modelled: the plan has
 # TRACE and TIMELOG lines, and START and SPAN (SPANF for a pathb-cc span) around the driver's steps, in the bash's order (the
@@ -292,6 +290,8 @@ class Plan
     @shared = false
     @rdynamic = false
     @preprocess = false
+    @freestanding = false
+    @target = nil
     @asan = false
     @asanopts = []
     @safeptr = false
@@ -350,6 +350,10 @@ class Plan
       nxt = @args[i + 1]
       if x.start_with?("--backend=")
         unported("--backend in the arguments: the backend is the port's --backend")
+      elsif x == "--freestanding"
+        @freestanding = true
+      elsif x.start_with?("--target=")
+        @target = x.delete_prefix("--target=")
       elsif x.start_with?("--ir-opt=")
         @ir_opt = x.delete_prefix("--ir-opt=")
       elsif x == "--eh-unwind" || x == "--no-eh-unwind"
@@ -474,7 +478,7 @@ class Plan
         unported("#{x} with no file") if nxt.nil?
         i += 1
       elsif x.start_with?("-M")
-        unported("#{x} (dependency options the port does not model)")
+        @files << x # not a depfile option (the bash's -* case): it goes to the link's cc, or is dropped with -c
       elsif x == "-include"
         unported("-include with no file") if nxt.nil?
         @preinc << nxt
@@ -517,7 +521,21 @@ class Plan
   # The backend choice of the bash: default (Path B unless -shared or a depfile is asked for), or pathb. -fsafe-pointers takes
   # Path B whatever the choice. A default-selected build may fall back to gcc on a failure; the other Path B builds may not.
   def default_selected?
-    @choice == "default" && !@shared && @depmode.nil?
+    @choice == "default" && !@shared && @depmode.nil? && @target.to_s.empty?
+  end
+
+  # The --target block of the bash (after the backend choice, before the link): --target=linux_k1om needs --freestanding and
+  # an explicit --backend=pathb is refused (the k1om GCC); the other targets need --freestanding and --emit-c, which is not
+  # ported, so they are refused. The k1om toolchain and runtime are files the port does not read: unported.
+  def target_checks
+    return if @target.to_s.empty?
+
+    if @target == "linux_k1om"
+      exit_with("nfcxx: --target=linux_k1om needs --freestanding (the host's C++ headers are GCC 13's, not k1om's)", 2) unless @freestanding
+      exit_with("nfcxx: --target=linux_k1om uses the gcc backend (the k1om GCC)", 2) if @choice == "pathb"
+      unported("--target=linux_k1om (the k1om toolchain and runtime are files the port does not read)")
+    end
+    exit_with("nfcxx: --target needs --freestanding and --emit-c (the generated C is for the target)", 2)
   end
 
   # The checks the bash makes before the Path B section, in its order (only those that can print or end the plan).
@@ -536,6 +554,7 @@ class Plan
       unported("SYCL pre-pass (an -I directory has sycl/detail/kernel_desc.hpp)")
     end
     unported("-c with no C++ or C source (the bash links the objects with -c ignored)") if @compile_only && @ncpp.zero? && @cfiles.empty?
+    target_checks
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
     unported("the gcc backend: the default is gcc for -shared and for -MD or -MMD (scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
@@ -548,6 +567,7 @@ class Plan
       refuse("nfcxx: -fsanitize=#{bad} is not supported (implemented: #{SANITIZE_CHECKS.join(", ")})") if bad
     end
     refuse("nfcxx: -fsafe-pointers and -fsanitize=address both replace malloc; use one") if @asan && @safeptr
+    unported("--freestanding with -fsanitize=address or -fsafe-pointers (runtime links are not planned)") if @freestanding && (@asan || @safeptr)
     unported("host is not x86-64 Linux") unless @facts.value("host") == "linux-x86_64"
     exit_with("nfcxx: QBE not built; run scripts/setup-qbe.sh", 2) unless @facts.flag?("qbe")
   end
@@ -597,7 +617,13 @@ class Plan
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
-    f << "--gnu-version=#{@gnu_user}" if @gnu_user && !@gnu_user.empty?
+    if @freestanding
+      # the bash's freestanding flags (its --gnu-version is the user's, or GCC 13's 130000 when none was given); the host is x86-64 Linux
+      gnu = @gnu_user.to_s.empty? ? "130000" : @gnu_user
+      f.concat(["--freestanding", "--eh-runtime", "--gnu-version=#{gnu}", "-IROOT/lib"])
+    elsif @gnu_user && !@gnu_user.empty?
+      f << "--gnu-version=#{@gnu_user}"
+    end
     f
   end
 
@@ -737,7 +763,7 @@ class Plan
   # The link's cc (the bash's hosted block): the EH shim and the sret objects, and with -fsanitize=address the C++ VLA runtime.
   # Neither is added to a -shared link or a link with no C++ or object input (the block is not entered).
   def hosted_extras
-    return [[], []] if @shared
+    return [[], []] if @shared || @freestanding
 
     shim = []
     eh = @facts.value("ehshim")
@@ -759,7 +785,7 @@ class Plan
     shim, vla = hosted_extras
     rt = profile_runtime_objects
     # the driver's EH shim step, and its ASan VLA step, come before the compiles (not in a -shared link)
-    unless @shared
+    unless @shared || @freestanding
       traced("EH shim", "driver") { nil }
       traced("VLA runtime (asan)", "driver") { nil } if @asan
     end
@@ -780,8 +806,10 @@ class Plan
         pobjs << o
       end
     end
+    host_libs = @freestanding ? [] : ["-lstdc++", "-lgcc_s"]
+    atomic = @freestanding ? [] : ["-latomic"]
     argv = ["cc", *asan_c, *ldopts, "-o", @out, *sprt, *@c_objs, *rt, *pobjs, *plink, ldrt, *shim, *vla,
-            LIBC, "-lstdc++", "-lgcc_s", "-lpthread", "-lm", "-latomic"]
+            LIBC, *host_libs, "-lpthread", "-lm", *atomic]
     traced("link", "pathb") { @lines << ["RUN", *argv] }
   end
 

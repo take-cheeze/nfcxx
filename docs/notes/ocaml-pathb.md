@@ -1,22 +1,25 @@
 # OCaml to Path B IR (tools/ocamlbc)
 
 Status: **first implementation.** OCaml programs compile to native executables through the Path B IR and QBE. The
-input is the bytecode executable `ocamlc` (OCaml 4.14) writes; every instruction of it, the linked standard library
-included, is lowered, and the program runs on OCaml's own runtime (`libcamlrun.a`: the GC, the primitives, the
-startup). `tests/ocamlbc/run.sh` checks 18 programs whose standard output, standard error and exit status equal
-`ocamlrun`'s, and the driver route.
+input is the bytecode executable `ocamlc` writes, of OCaml 4.14 or of OxCaml (see "OxCaml"); every instruction of it,
+the linked standard library included, is lowered, and the program runs on OCaml's own runtime (`libcamlrun.a`: the GC,
+the primitives, the startup). `tests/ocamlbc/run.sh` checks 19 programs (21 with OxCaml) whose standard output,
+standard error and exit status equal `ocamlrun`'s, and the driver route.
 
 ```
 ./nfcxx prog.ml -o prog                     # the driver's .ml route (scripts/nfcxx-ocaml.rb), by scripts/ocaml-build.sh
 ./nfcxx a.ml b.ml main.ml -o prog           # several units, in link order; an a.mli next to a.ml is compiled first
 ./nfcxx --emit-ir prog.ml                   # print the IR (one module)
 scripts/ocaml-build.sh prog.byte -o prog    # from a bytecode executable ocamlc already wrote (ocamlc -g for backtraces)
-tests/ocamlbc/run.sh [NAME ...]             # the suite against ocamlrun (skips, exit 77, without ocamlc 4.14)
+tests/ocamlbc/run.sh [NAME ...]             # the suite against ocamlrun (skips, exit 77, without ocamlc 4.14 or OxCaml)
+OCAMLC=/path/to/oxcaml/bin/ocamlc ./nfcxx prog.ml -o prog   # OxCaml
 ```
 
-`apt install ocaml-nox` gives OCaml 4.14.1 on Ubuntu 24.04 and Debian 12. Another version is refused (status 3): the
-opcode numbers, the trailer magic (`Caml1999X031`) and the runtime's layouts are 4.14's. OCaml 5 has another runtime
-and is not taken.
+`apt install ocaml-nox` gives OCaml 4.14.1 on Ubuntu 24.04 and Debian 12. The other flavor taken is OxCaml (Jane
+Street's branch, `ocamlc -version` 5.4.0+ox), chosen by `OCAMLC` or `PATH`. Any other version is refused (status 3):
+the opcode numbers, the trailer magic (`Caml1999X031`, `Caml1999X595`) and the runtime's layouts are those two's.
+Upstream OCaml 5 is not taken (its magic and its runtime's layouts differ from OxCaml's in small ways nobody has
+checked).
 
 ## The driver
 
@@ -94,6 +97,27 @@ A call or return whose target lands in the same region (a recursive call, the re
 leave: when the stack has room and no action is pending, it jumps to the region's entry switch. `fib` then runs
 without the dispatcher, except at the outermost call.
 
+### Known callees
+
+Some calls name their callee statically, and then the call is a jump to the callee's label, past the entry switch:
+
+- **Recursive groups.** In a function of a `CLOSUREREC` group, `OFFSETCLOSURE n` is the closure of the group's function
+  n/3 places on (`fib`'s self-call, mutual recursion).
+- **Environments.** A walk over the code (each straight run, reset at every label) follows the closures that `CLOSURE`
+  and `CLOSUREREC` make as they are pushed and reloaded on the stack, and records what each one captures. When every
+  site that makes closures of code L stores a closure of code M in the same variable, `ENVACC` of that field in L's
+  body is a closure of M: a closure's environment never changes. A top-level function that calls an earlier one
+  (`spectral`'s `eval_a_times_u` calling `eval_a`) is this case.
+
+A known callee in another region is copied into the caller's region when it is small (its body, as reached from its
+entry within its own region, up to 160 bytecode words; up to 6 callees and 480 words per region): it is lowered a second
+time there, under its own pcs. Its raises, calls and calls into the runtime name those pcs, so the dispatcher and the
+debug events see nothing new.
+
+Returns do not need to know the callee. `RETURN` compares the return address with the region's own return points (up
+to 4: those of its `APPLY1..3` and `PUSH_RETADDR`) and jumps to the one that matches; interp.c checks neither the stack
+nor signals on a return, and neither does this. Anything else goes through the entry switch or the dispatcher.
+
 ### The machine state
 
 The state is the interpreter's, so the runtime sees no difference:
@@ -158,11 +182,50 @@ The executable ends with a bytecode trailer that holds the DBUG section of the i
 `Printexc.print_backtrace` and the uncaught-exception handler under `OCAMLRUNPARAM=b` print the same "Raised at" and
 "Called from" lines as ocamlrun (`progs/backtrace.ml`, compiled with `-g`).
 
+## OxCaml
+
+OxCaml's bytecode is OCaml 4.14's instruction set (the first 149 opcodes are the same) plus 11 instructions for effect
+handlers and mixed blocks, on an OCaml 5 runtime (fibers, domains). `ocaml_lower` reads the flavor from the exec magic
+(`Caml1999X595`) and `scripts/ocaml-build.sh` from `ocamlc -version` (`+ox`); the program is linked with
+`tools/ocamlbc/runtime/ocamlrt_ox.c`, OxCaml's `libcamlrun.a` and `ocamlc -config-var bytecomp_c_libraries`
+(`-lpthread`). What differs in the lowered code:
+
+- **Caml_state** is thread-local (one per domain), so the dispatcher passes it to each region in `st[5]`.
+- **The stack** is the current fiber's: `Caml_state->current_stack`, whose `sp` is where C calls and the GC find it,
+  whose threshold is `Stack_threshold_ptr` (the same offset from every stack, computed once), and whose top
+  (`Stack_high`) is its handler. A `RETURN` that reaches the top of a fiber's stack returns to the parent fiber, into the
+  handler's value case: the region leaves with a status, and the dispatcher does what interp.c's `do_return` does.
+- **Traps** are linked by `trap_sp_off`, an offset from `Stack_high`; `1` means none in this fiber, and a raise then
+  goes to the fiber's exception handler on the parent stack.
+- **Signals and the GC**: interp.c's interrupt check is `young_ptr < young_limit`, and after a C call
+  `caml_update_young_limit_after_c_call` when `action_pending` is set; the lowered code does the same.
+- **Atoms** are `caml_atom(tag)`; closures carry OxCaml's `Make_closinfo` (with the `is_last` bit).
+
+The new instructions (`PERFORM`, `CONTINUE`, `CONTINUETERM`, `DISCONTINUE`, `DISCONTINUETERM`,
+`DISCONTINUE_WITH_BACKTRACE` and its TERM form, `REPERFORMTERM`, `WITH_STACK`, `WITH_STACK_PREEMPTIBLE`,
+`MAKE_FAUX_MIXEDBLOCK`) end their region: the dispatcher runs each one as interp.c does (allocating and switching
+fiber stacks, moving continuations) and goes on at the code pointer it leads to. A resumed continuation returns to the
+instruction after its `PERFORM`, which is an entry of its region. `caml_bytecode_interpreter` is defined in place of
+interp.c's, with interp.c's two exception contexts (synchronous and asynchronous). The runtime is linked in APPENDED
+mode, so `-g` backtraces read the trailer as with 4.14.
+
+Unboxed types and mixed records (`float#`, `int64_u` fields: `MAKE_FAUX_MIXEDBLOCK`) and `local_` values (bytecode
+puts them on the heap) need nothing more. `progs-ox/effects.ml` (deep handlers, nested handlers that forward an effect,
+`discontinue`, an exception leaving a fiber, generators resumed from outside their handler, `Effect.Unhandled`, 20,000
+fibers, 200,000-deep recursion inside a fiber) and `progs-ox/oxfeat.ml` run only with OxCaml; the 19 programs of
+`progs/` run with both.
+
+Building OxCaml needs OCaml 5.4, dune and menhir 20231231 first, then `autoconf && ./configure && make install` in a
+checkout of github.com/oxcaml/oxcaml (a long build). Not checked: domains (`Domain.spawn` fails with
+"failed to allocate domain" under OxCaml's own ocamlrun in the container this was written in) and systhreads (a shared
+stub library, refused like `unix`).
+
 ## Tests
 
 `tests/ocamlbc/run.sh` compiles each `progs/*.ml` with ocamlc (a first line `(* FLAGS: ... *)` gives its options),
-runs the bytecode with ocamlrun and the native executable built from the same bytecode, with arguments and
-`progs/NAME.stdin` when it exists, and compares standard output, standard error and the exit status:
+runs the bytecode with ocamlrun (the one next to that ocamlc) and the native executable built from the same bytecode,
+with arguments and `progs/NAME.stdin` when it exists, and compares standard output, standard error and the exit
+status. With `OCAMLC` naming OxCaml's ocamlc it runs `progs-ox/*.ml` as well (see "OxCaml"):
 
 | Program | What it exercises |
 | --- | --- |
@@ -188,32 +251,35 @@ line under `OCAMLRUNPARAM=b`), `--emit-ir`.
 
 ## Performance
 
-Wall time of one run in a 4-core x86-64 container (Ubuntu 24.04), the same bytecode for ocamlrun and Path B, ocamlopt
+Instructions executed (valgrind's callgrind, the whole process), the same bytecode for each Path B column, ocamlopt
 without flags:
 
-| Program | ocamlrun | Path B | ocamlopt |
+| Program | Path B, stack cache only | Path B, known callees | ocamlopt |
 | --- | --- | --- | --- |
-| `bench_nbody` (200,000 steps) | 0.40 s | 0.020 s | 0.012 s |
-| `bench_spectral` (n = 300) | 0.13 s | 0.053 s | 0.013 s |
-| `bench_trees` (depth 16) | 0.40 s | 0.30 s | 0.11 s |
-| `fib 35` | 0.25 s | 0.13 s | 0.04 s |
+| `bench_nbody` (200,000 steps) | 380 M | 380 M | 162 M |
+| `bench_spectral` (n = 300) | 1,149 M | 559 M | 178 M |
+| `bench_trees` (depth 16) | 5,877 M | 2,441 M | 840 M |
+| `fib 35` | 3,241 M | 1,367 M | 299 M |
 
-(Best of three. Before the stack cache and unboxed floats, Path B took 0.16 s, 0.07 s, 0.49 s and 0.21 s.)
+In wall time (4-core x86-64 container, best of three, ocamlrun / Path B / ocamlopt) that was 0.40 / 0.020 / 0.012 s
+for `nbody`, 0.13 / 0.053 / 0.013 s for `spectral`, 0.40 / 0.30 / 0.11 s for `trees` and 0.25 / 0.13 / 0.04 s for `fib`
+before the known callees. Wall time in the container moved by more than these differences between runs, hence the
+counts.
 
-Float code inside a function is now close to ocamlopt (`nbody`). What remains is the bytecode's calling convention.
-Arguments, return addresses and `extra_args` go through the OCaml stack in memory. Every call and return dispatches on a
-code pointer known only at run time (the region's entry switch, or the dispatcher). A float crosses a call boxed
-(`spectral` boxes the result of `eval_a` and the float reference it assigns on every iteration). `fib` and `trees`
-are almost only calls, so they stay 3 to 4 times behind ocamlopt. Closing that gap needs direct calls between known
-functions with arguments in registers: recovering function boundaries and arities from the bytecode, or starting from
-ocamlc's Lambda instead of its bytecode. Neither is built.
+Float code inside a function is close to ocamlopt (`nbody`). Calls between known functions are jumps (see "Known
+callees"), but they keep the bytecode's calling convention. Arguments, the return address, env and `extra_args` go
+through the OCaml stack in memory, `extra_args` tagged. A `RETURN` checks for over-application and reloads all of it,
+and a float crosses a call boxed. A call to an unknown closure still goes through the entry switch or the dispatcher.
+`fib` and `trees` are almost only calls: about 45 instructions per call against ocamlopt's 10. Closing that needs
+arguments in registers and the callee's arity known at the call. That means recovering function boundaries and
+arities from the bytecode, or starting from ocamlc's Lambda instead of its bytecode. Neither is built.
 
 A build takes longer than ocamlopt's: about 8 s for a program that uses `Printf` (24 IR modules on 4 cores), mostly
 the emitter.
 
 ## Limits
 
-- **OCaml 4.14 only**, as said above. Programs that need shared stub libraries (a DLLS section: `unix`, `str`,
+- **OCaml 4.14 and OxCaml only**, as said above. Programs that need shared stub libraries (a DLLS section: `unix`, `str`,
   `threads` from `ocamlfind`, any library with C stubs loaded dynamically) are refused by name (status 3); only the
   primitives of libcamlrun are linked. Linking other stubs statically is not offered yet.
 - **No debugger events.** `EVENT` and `BREAK` (only ocamldebug's instrumented code has them) are refused.

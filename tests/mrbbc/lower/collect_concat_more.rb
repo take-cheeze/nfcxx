@@ -10,4 +10,11 @@ s.concat(" ", "there")
 s.concat(s, "!")
 c = [1, 2, 3].collect { |x| x * 2 }
 d = { x: 1, y: 2 }.collect { |k, v| [k, v + 10] }
-[a, b, s, c, d]
+unchanged = [1]
+error = begin
+  unchanged.concat([2], 3)
+  false
+rescue TypeError
+  true
+end
+[a, b, s, c, d, unchanged, error]

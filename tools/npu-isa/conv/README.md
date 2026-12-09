@@ -103,3 +103,161 @@ These reproduce the earlier h8 measurement (0.156 / 0.205 / 0.070 / 0.166) withi
 - `conv_int8_run.py`: runs one conv of a QDQ model with a chosen kernel and checks it; `qdq_params.py` reads the
   per-conv parameters; `bench_int8.py` times the v2 variants above.
 - `gen/`: `gen_kernel.sh`, `build.sh`, `splice.py`, `mlir2typed.py`, `mkext.py`, `patch_raw.py`.
+
+## Scheduling convolution chains on the DPU
+
+`conv_schedule.ConvSchedule` builds reusable OpenVINO graphs for a linear chain of FP16 convolutions
+with bias and optional ReLU. It accepts CHW input and OIHW weights. Each layer can have its own
+two-dimensional stride and asymmetric padding.
+
+```python
+from conv_schedule import Conv, ConvSchedule
+
+schedule = ConvSchedule(
+    x.shape,
+    [Conv(w1, b1, padding=(1, 1, 1, 1), relu=True), Conv(w2, b2)],
+    tile_shape=(16, 32),
+    requests=2,
+)
+y = schedule.run(x)
+```
+
+The scheduler walks the chain backward from each output tile to derive the input halo and layer-local
+padding. It submits the entire tile graph in one inference, so intermediate activations stay inside
+the graph and OpenVINO can keep them in CMX. OpenVINO controls physical placement, spills, and device
+DMA. The host packs input tiles and stitches final outputs. Two asynchronous requests let host work
+and submitted inference overlap. Actual device concurrency depends on the runtime. Use
+`requests=1` for serial inference.
+
+Pass `tile_bytes` to shrink the tile until the estimated weights, biases, and logical FP16 activation
+footprint fit. The estimate is per tile and excludes compiler workspace, hardware alignment, and
+runtime request buffers. Both dimensions support partial edge tiles. Omit `tile_shape` and
+`tile_bytes` to compile the full output as one tile. Weights and biases are captured at compile time.
+
+Run the numerical tests from this directory with `python -m unittest test_conv_schedule`.
+They use the OpenVINO CPU plugin by default. Set `NPU_TEST_DEVICE=NPU` to run them on an Intel NPU.
+The scheduling path needs NumPy and OpenVINO.
+
+### AMD XDNA
+
+```python
+from conv_xdna import XdnaConvSchedule
+
+schedule = XdnaConvSchedule(x.shape, layers, tile_shape=(8, 16), requests=2)
+y = schedule.run(x)
+```
+
+The IRON backend streams tiles of the same shape and padding through one AIE core. It loads weights
+once per tile group and keeps intermediate activations in core-local memory. The input and output
+ObjectFifos each have two slots by default, so DMA can fill or drain one slot while the core uses the
+other. Set `requests=1` for single buffering. The default 28 KiB per-core data budget conservatively
+accounts for FP32 activations, parameters, and FIFO slots. The scalar kernel uses FP32 arithmetic
+throughout the chain and converts the final result to FP16 on the host.
+
+Use MLIR-AIE/IRON 1.4.3 with Peano, XRT, an importable matching `pyxrt`, and an XDNA device. Run
+`XDNA_TEST=1 python -m unittest -v test_conv_xdna` in the configured environment. The test covers
+an XDNA2 streamed chain at both buffer depths and asymmetric padding with tail tiles. The runtime
+needs enough locked memory to map the device. On this Linux host the render group's login limits
+provided that allowance, and the tests ran from a user-systemd session that inherited those limits.
+
+### Qualcomm HTP via ONNX Runtime
+
+The ONNX Runtime backend builds one FP32 ONNX graph per tile signature and submits tiles through a
+bounded pool. The QNN provider selects the HTP execution precision. The scheduler requires the
+whole tile graph to be assigned to the requested provider. The provider controls device placement
+and transfer. [QNN Execution Provider documentation](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)
+
+With a registered QNN plug-in and a selected HTP `OrtEpDevice`:
+
+```python
+from conv_ort import OrtConvSchedule
+
+schedule = OrtConvSchedule(
+    x.shape, layers, tile_shape=(8, 16), ep_device=htp_device,
+    provider_options={"backend_path": qnn.get_qnn_htp_path()},
+)
+y = schedule.run(x)
+```
+
+The ONNX path can be checked on CPU with `python -m unittest -v test_conv_ort`. Set `QNN_TEST=1`
+on a Qualcomm system with `onnxruntime_qnn` installed to exercise the HTP plug-in. HTP hardware
+verification is pending.
+
+### Axelera Metis via Voyager
+
+```python
+from conv_metis import MetisConvSchedule
+
+schedule = MetisConvSchedule(
+    x.shape, layers, model_dir="metis-build", tile_shape=(16, 32),
+)
+schedule.compile(lambda: iter(calibration_images))
+y = schedule.run(x)
+```
+
+Use Voyager's Python compiler and low-level runtime. Supply representative FP16 or FP32 CHW
+calibration images of the full scheduled input shape. The scheduler crops them with the same halos
+used at inference and compiles one batch-one model per distinct tile graph. It reuses artifacts for
+identical graphs in the build directory. Use a separate build directory when changing calibration.
+The runtime packs quantized NHWC input and depads and dequantizes output before stitching CHW FP16
+tiles. Internal precision follows Voyager's calibrated INT8 compilation.
+
+Each tile graph contains the whole convolution chain and the scheduler requires a compiled artifact
+without CPU preamble or postamble. Voyager controls physical placement of intermediates and any
+device-memory spills. Each group runs on one Metis core. For groups of three or more tiles the
+runtime enables DMA double buffering, ignores the first two results, and submits two dummy inputs
+to drain the last two real results. Use `double_buffer=False` for serial inference. Smaller groups
+run serially to avoid the fill/drain overhead.
+[Voyager double buffering guide](https://docs.axelera.ai/sdk/tutorials/axruntime-python/double-buffering/)
+
+Run `python -m unittest -v test_conv_metis` to check halo crops, quantized packing, and delayed
+result ordering with a simulated runtime. With Voyager and Metis hardware configured, set
+`METIS_TEST=1` to compare serial and double-buffered inference and check the dequantized result
+against the convolution reference.
+
+### Where tunneling and overlap happen
+
+| Backend | Intermediate activations | Transfer and compute |
+| --- | --- | --- |
+| AMD XDNA | The AIE kernel keeps them in core-local scratch across consecutive layers. | Two input and output FIFO slots let device DMA run while the core computes another tile. |
+| Axelera Metis | A tile runs as a single compiled AIPU graph. Voyager chooses memory placement. | AxRuntime double buffering pipelines host–device DMA with inference across equal-signature tiles. |
+| Intel OpenVINO | A tile runs as a single compiled graph. OpenVINO chooses CMX placement and spills. | The request pool overlaps host work with inference. The plugin controls device DMA. |
+| Qualcomm QNN | A tile runs as a complete provider graph. QNN chooses placement. | The request pool overlaps host work with inference. The provider controls device DMA. |
+
+Each backend transfers the tile's input halo and stitches the final tile output. Adjacent tiles can
+recompute a shared halo. Device-side overlap throughput gains have not been measured.
+
+### Estimating schedules with tinygrad
+
+Install `tinygrad==0.14.0` and pass the same convolution chain and input shape used by the runtime.
+The estimator lowers one FP32 tinygrad graph per distinct tile signature using the Python renderer.
+It reports kernel count, operations, and memory traffic estimates without executing inference.
+Transport bytes use the requested element width, which defaults to one byte for Metis INT8.
+The planner's tile budget is still its logical FP16 working-set estimate.
+
+```python
+from conv_estimate import Rates, estimate_schedules
+
+estimates = estimate_schedules(
+    x.shape, layers, candidates=[None, (12, 24), (12, 16), (8, 8)],
+    requests=2, element_bytes=1,
+    rates=Rates(10e9, 1e9, 1e9, dma_start_seconds=1e-6, dispatch_seconds=2e-6),
+)
+print(estimates[0]["tile_shape"], estimates[0]["totals"])
+```
+
+Omit `rates` to get counts without latency estimates. With rates, the estimator ranks candidates
+using a pipeline with independent input DMA, compute, and output DMA, bounded by the number of
+buffer slots. The report also gives `ideal_pipeline_seconds`, the unlimited-buffer estimate for
+the same three independent stages. For `n` equal tiles it is
+`read + compute + write + (n - 1) * max(read, compute, write)`.
+With a single shared DMA engine, the ideal steady-state period is bounded below by
+`max(compute, read + write)`. The implemented timing model assumes independent DMA directions.
+Both estimates drain between tile signatures. The model excludes constant transfers, DMAs for
+vendor-specific alignment and spills, and Metis dummy submissions from timing. It reports the
+actual number of submits required by the Metis backend separately, including the dummy submissions.
+The intermediate round-trip bytes show what passing every intermediate through the host would
+cost at the selected element width. They do not measure physical on-device traffic or spills.
+
+See the [device handoff](../../../docs/notes/npu-device-handoff.md) for a serial versus buffered
+benchmark and the [layout survey](../../../docs/notes/npu-layout-survey.md) for layout experiments.
