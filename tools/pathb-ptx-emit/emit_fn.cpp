@@ -2620,6 +2620,11 @@ std::string Fn::value_key(const Node &rv) {
       const RegInfo *p = promoted_slot(n.items[2]);
       if (!p) return false;
       out += "load " + p->ptx + " " + std::to_string(slot_stores[p->ptx]) + " " + std::to_string(label_epoch);
+      // the counter of an unrolled copy (Fn::unroll_loop) has its copy's constant with no store: the constant is the value
+      if (n.items[2].kind == Node::Sym) {
+        if (auto c = const_slots.find(n.items[2].text); c != const_slots.end()) out += " c" + std::to_string(c->second);
+        if (auto c = slot_consts.find(n.items[2].text); c != slot_consts.end()) out += " k" + std::to_string(c->second.first);
+      }
     } else if (h == "call" && n.items.size() == 3 && n.items[2].kind == Node::Sym &&
                (n.items[2].text.rfind("__nfcxx_tid_", 0) == 0 || n.items[2].text.rfind("__nfcxx_ntid_", 0) == 0 ||
                 n.items[2].text.rfind("__nfcxx_ctaid_", 0) == 0 || n.items[2].text.rfind("__nfcxx_nctaid_", 0) == 0)) {
