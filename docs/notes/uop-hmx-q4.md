@@ -1,7 +1,8 @@
 # Hexagon HMX group-wise int4 GEMM (`scripts/uopgen/targets/hmx_q4.rb`)
 
 `UopGen::HMXQ4` is the int4 weight GEMM that runs the PLaMo 3 and Qwen3 decoders on the Radxa Dragon Q8B's cDSP
-(`tools/hexagon-llm`), ported from the tinygrad fork (`onnxsim/tinygrad`, branch `q8b-qwen3-hmx-q4-threads`, be988c8ef):
+(`tools/hexagon-llm`), ported from the tinygrad fork (`onnxsim/tinygrad`, branch `q8b-qwen3-hmx-q4-threads`, be988c8ef; the
+kernel from branch `q4-udma`, f052e686f, onnxsim/tinygrad#21):
 
 | Ruby | fork source | what |
 |---|---|---|
@@ -19,9 +20,29 @@ C (M x N, fp16) = A (M x K, fp16) @ W, with M <= 32, K a multiple of 128 up to 1
 int4 codes with one fp16 scale per (group of 128 rows, column). Per 32-column block and per group, four weight tiles are expanded
 from the codes into VTCM by `vlut16`, the HMX multiplies them with A's tiles, and the fp16 partial is scaled and added into a
 qf32 accumulator: the scale is per group, so it cannot wait for the end of the K reduction. Built with `G_SKEL_POOL` (the graph
-program's thread pool), helper threads expand groups into a ring of 8 VTCM slots while the thread that holds the HMX lock
-multiplies them; without it the kernel runs on one thread. `HMX_REF` builds a version with the HMX instructions stubbed out,
-which only has to compile.
+program's thread pool) and given at least 2816 KB of VTCM, it is threaded:
+
+- **Chunks.** Helper threads expand chunks of up to 8 groups into a 256 KB VTCM ring, while the thread that holds the HMX lock
+  multiplies them.
+- **Codes by user DMA.** The user DMA engine copies each 32-column block's codes into VTCM, three blocks ahead. The HMX thread
+  queues the copies and executes `dmpoll` while it waits, since a done bit can stay clear until the issuing thread runs a DMA
+  instruction (`docs/notes/uop-hexagon-measure.md`).
+
+Otherwise the kernel runs on one thread. `HMX_REF` builds a version with the HMX instructions stubbed out, which only has to
+compile.
+
+On the Q8B (V68), 8 rows, per call:
+
+| GEMM | one handoff per group, `l2fetch` | chunks | chunks + DMA |
+|---|---:|---:|---:|
+| 8 x 2560 x 20480 | 2.15 ms | 1.54 | 1.36 |
+| 8 x 10240 x 2560 | 1.11 ms | 0.70 | 0.58 |
+
+The kernel was bound by neither DDR nor the HMX:
+- With no work in the slices, the per-group handoffs alone took 0.90 of the 2.15 ms, about 70 ns each.
+- With the weights never fetched, the kernel still took 1.69 ms.
+
+The outputs of all three versions are bit-identical, including runs that interleave two matrices.
 
 Operand layout (`pack_int4_hmx`):
 - **codes**: `(N/32, K/32, 512)` bytes. Tile `(nb, kb)` is the 32 x 32 block of codes + 8 in HMX halfword order
@@ -38,6 +59,6 @@ Operand layout (`pack_int4_hmx`):
   numpy on 4,009 random values, as did `quant_g128`, `unpack_qconst4` and `pack_int4_hmx` on a 512 x 96 weight.
 - The header compiles for Hexagon: with clang-19 in its `HMX_REF` form (the open assembler has no HMX instructions), and with
   the SDK's `hexagon-clang` (`HEXAGON_TOOLCHAIN` set) in full, threaded and not, holding `mxmem` loads.
-- On the device, the same header runs in every `tools/hexagon-llm` build (PLaMo 3 at 0.153 s/token on the Q8B).
+- On the device, the same header runs in every `tools/hexagon-llm` build (PLaMo 3 at 0.116 s/token on the Q8B).
 
 `hexagon.yml` runs every `tests/uop/hmx/run*.sh`.
