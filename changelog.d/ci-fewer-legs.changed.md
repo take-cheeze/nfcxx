@@ -1,0 +1,5 @@
+- CI: the short suites share legs. In the `test` matrix (`.github/ci-test-matrix.yml`) cases join driver options, `--cosmo`
+  and ASan join multi-TU and EH, real-world joins C++ modules, the CIL/PTX leg runs nfcpoly Go under ASan, and mruby scripts
+  run with lean-pathb (5 legs fewer); `pathb-test` runs Path B stages 1-2 with the C++11/C++14 probes, and arm64 has one leg
+  (7 legs fewer per full PR in all). Each of these ran 1-3 min of tests behind ~1-1.5 min of checkout and cache restores and
+  waited 30-50 min for a runner. The required check, `build-and-test`, reads the leg names from the matrix, so it is unchanged.

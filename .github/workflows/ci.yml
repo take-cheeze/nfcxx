@@ -341,18 +341,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: cases (QBE and gcc backends)
+          # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
+          # build-and-test, so the leg names are free to change.
+          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
             run: |
-              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md). The name is kept
-              # so a required check of this name does not disappear.
+              # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
               # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
-          # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
-            run: |
               tests/lib/run.sh
               tests/target/run.sh
               tests/builtins/run.sh
@@ -777,7 +776,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Path B stages 1-2, wasm and the mruby-ninja file tasks
+          - name: Path B stages 1-2, wasm, the mruby-ninja file tasks, C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
+            # two suites of about 3 and 2.5 min in one leg (a leg costs a runner slot and ~1 min of checkout and restores)
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
@@ -785,6 +785,10 @@ jobs:
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
               tests/mruby-ninja/run.sh
+              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
+              tests/ehshim/run.sh
+              NFCXX_BACKEND=pathb tests/lib/run.sh
+              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
               tests/pathb-qbe/run.sh
@@ -794,12 +798,6 @@ jobs:
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
-          - name: C++11 and C++14 probes (Path B), EH shim, and ASan on Path B
-            run: |
-              FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
-              tests/ehshim/run.sh
-              NFCXX_BACKEND=pathb tests/lib/run.sh
-              ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Safe pointers (-fsafe-pointers, with the sweep of the Path B probes)
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
