@@ -1,6 +1,6 @@
 // Host-side work of plamo3_chain.py (loaded with ctypes, built on first use):
-//   attn_step     one position's attention for one layer: q/k RMS norm and RoPE, the new k/v into the fp32 cache,
-//                 softmax(q K^T * scale) V over positions lo..pos, bf16 (nearest even) output
+//   attn_rows     attention of consecutive positions for one layer: q/k RMS norm and RoPE, the new k/v into the
+//                 fp32 cache, softmax(q K^T * scale) V, bf16 (nearest even) output; (row, head) pairs in parallel
 //   stage_rows    the multi-row passes' input: optional RMS norm * gain, bf16, the kernel's [k/512][256][rows][2]
 //                 layout, and the -136 fold of every row
 //   finish_*      their output: (raw - fold) * row scale, then a residual update or SwiGLU (staged for down)
@@ -8,6 +8,7 @@
 // sums: a different fp32 summation order than NumPy's).
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static inline uint16_t bf16(float f) {
@@ -16,7 +17,7 @@ static inline uint16_t bf16(float f) {
   return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
-#define HD 128  // PLaMo 3's head size (attn_step checks it)
+#define HD 128  // PLaMo 3's head size (attn_rows checks it)
 static inline float vexpf(float x);
 
 // y = rope(x * rms(x)^-1 * gain); cs: cos [HD] then the signed sin [HD] (-sin for the first half)
@@ -30,35 +31,61 @@ static void norm_rope(const float *x, const float *gain, const float *cs, float 
   for (int d = HD / 2; d < HD; d++) y[d] = t[d] * cs[d] + t[d - HD / 2] * cs[HD + d];
 }
 
-// returns -1 (nothing done) for an unsupported shape
-int attn_step(const float *qkv, int nh, int nkv, int hd, int pos, int lo, const float *cs, const float *qn,
-              const float *kn, float *kc, float *vc, int maxlen, float scale, uint16_t *out) {
-  if (hd != HD || nh > 32 || pos + 1 - lo > 8192) return -1;
-  int g = nh / nkv, n = pos + 1 - lo;
-  float q[32 * HD], s[8192], acc[HD];
-  for (int h = 0; h < nh; h++) norm_rope(qkv + h * hd, qn, cs, q + h * hd);
-  for (int h = 0; h < nkv; h++) {
-    norm_rope(qkv + (nh + h) * hd, kn, cs, kc + ((size_t)h * maxlen + pos) * hd);
-    memcpy(vc + ((size_t)h * maxlen + pos) * hd, qkv + (nh + nkv + h) * hd, hd * sizeof(float));
+static int nthr = 0;
+static int nthreads(void) {
+  if (!nthr) {
+    const char *e = getenv("HOSTOPS_THREADS");
+    nthr = e ? atoi(e) : 4;
+    if (nthr < 1) nthr = 1;
   }
-  for (int h = 0; h < nh; h++) {
-    const float *qh = q + h * hd;
-    const float *K = kc + ((size_t)(h / g) * maxlen + lo) * hd, *V = vc + ((size_t)(h / g) * maxlen + lo) * hd;
-    float mx = -INFINITY;
-    for (int t = 0; t < n; t++) {
-      float d = 0.0f;
-      for (int i = 0; i < HD; i++) d += qh[i] * K[(size_t)t * HD + i];
-      s[t] = d * scale;
-      if (s[t] > mx) mx = s[t];
+  return nthr;
+}
+void hostops_threads(int n) { nthr = n < 1 ? 1 : n; }
+
+// softmax(q K^T * scale) V over n cached positions, bf16 out
+static void attend(const float *qh, const float *K, const float *V, int n, float scale, uint16_t *out) {
+  float s[8192], acc[HD];
+  float mx = -INFINITY;
+  for (int t = 0; t < n; t++) {
+    float d = 0.0f;
+    for (int i = 0; i < HD; i++) d += qh[i] * K[(size_t)t * HD + i];
+    s[t] = d * scale;
+    if (s[t] > mx) mx = s[t];
+  }
+  float sum = 0.0f;
+  for (int t = 0; t < n; t++) sum += (s[t] = vexpf(s[t] - mx));
+  for (int i = 0; i < HD; i++) acc[i] = 0.0f;
+  for (int t = 0; t < n; t++)
+    for (int i = 0; i < HD; i++) acc[i] += s[t] * V[(size_t)t * HD + i];
+  float inv = 1.0f / sum;
+  for (int i = 0; i < HD; i++) out[i] = bf16(acc[i] * inv);
+}
+
+// rows consecutive positions pos0.. of one layer: qkv [rows][(nh + 2 nkv) hd], cs [rows][2 hd] (this layer's rope
+// table per row), window 0 for full attention.  Every row's k/v go into the cache first; then the (row, head) pairs
+// run in parallel (HOSTOPS_THREADS, default 4), row j attending to positions lo_j .. pos0 + j.  Returns -1 (nothing
+// done) for an unsupported shape.
+int attn_rows(const float *qkv, int rows, int nh, int nkv, int hd, int pos0, int window, const float *cs,
+              const float *qn, const float *kn, float *kc, float *vc, int maxlen, float scale, uint16_t *out) {
+  if (hd != HD || nh > 32 || rows > 16 || pos0 + rows > maxlen || pos0 + rows > 8192) return -1;
+  int g = nh / nkv, w = (nh + 2 * nkv) * HD;
+  static float q[16 * 32 * HD];
+  for (int j = 0; j < rows; j++) {
+    const float *x = qkv + (size_t)j * w, *c = cs + (size_t)j * 2 * HD;
+    for (int h = 0; h < nh; h++) norm_rope(x + h * HD, qn, c, q + ((size_t)j * nh + h) * HD);
+    for (int h = 0; h < nkv; h++) {
+      norm_rope(x + (nh + h) * HD, kn, c, kc + ((size_t)h * maxlen + pos0 + j) * HD);
+      memcpy(vc + ((size_t)h * maxlen + pos0 + j) * HD, x + (nh + nkv + h) * HD, HD * sizeof(float));
     }
-    float sum = 0.0f;
-    for (int t = 0; t < n; t++) sum += (s[t] = vexpf(s[t] - mx));
-    for (int i = 0; i < HD; i++) acc[i] = 0.0f;
-    for (int t = 0; t < n; t++)
-      for (int i = 0; i < HD; i++) acc[i] += s[t] * V[(size_t)t * HD + i];
-    float inv = 1.0f / sum;
-    for (int i = 0; i < HD; i++) out[h * HD + i] = bf16(acc[i] * inv);
   }
+#pragma omp parallel for collapse(2) schedule(static) num_threads(nthreads())
+  for (int j = 0; j < rows; j++)
+    for (int h = 0; h < nh; h++) {
+      int p = pos0 + j, lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
+      size_t base = ((size_t)(h / g) * maxlen + lo) * HD;
+      attend(q + ((size_t)j * nh + h) * HD, kc + base, vc + base, p + 1 - lo, scale,
+             out + ((size_t)j * nh + h) * HD);
+    }
   return 0;
 }
 
@@ -154,6 +181,7 @@ void finish_swiglu(const float *raw, int m, int nt, int n, const float *fold, co
                    float *fold_out) {
   int inter = m / 2;
   finish_rows(raw, m, nt, fold, scale, ftmp, m);
+#pragma omp parallel for schedule(static) num_threads(nthreads())
   for (int t = 0; t < nt; t++) {
     float *__restrict gu = ftmp + (size_t)t * m;
     uint16_t *__restrict br = btmp + (size_t)t * inter;

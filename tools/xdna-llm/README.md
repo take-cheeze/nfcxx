@@ -69,7 +69,13 @@ softmax over the cache, written as bf16 straight into the next launch's arena. E
 gains and launch config written once, so a step syncs only the attention output and the residual stream (6 KB +
 10 KB) instead of rewriting 40 KB of gains and syncing 123 KB a launch. The multi-row passes do their glue the same
 way: rows are normed, rounded and laid out for the kernel in one pass; SwiGLU's exp is a polynomial (max relative
-error 2.3e-7, NumPy's float32 exp 2.0e-7) so that it vectorizes.
+error 2.3e-7, NumPy's float32 exp 2.0e-7) so that it vectorizes. Attention of a pass's rows (row j sees positions up
+to pos0 + j) and SwiGLU run their (row, head) / row loops on OpenMP threads (`HOSTOPS_THREADS`, default 4; on the
+shared host 8 threads gained little more).
+
+**The prompt's last token** rides in the last multi-row pass, whose LM head (6 launches) gives its logits, instead of
+a chain step that streams all 1.32 GB again: 21 ms off every prompt (45 tokens: 266 -> 246 ms; 21 tokens: 143 ->
+121 ms, minimums of 10 alternated runs; the same argmax, logits within 2e-3).
 
 **One launch a token does not fit.** Fusing attention into the chain (the bf16 KV cache streamed through the weight
 FIFOs, every core taking every 8th block of 8 positions of its kv head, an online softmax, and the 32 partial results
@@ -180,7 +186,10 @@ The bench (`bench.py`, 6 runs): on a quiet host (load average 4) prompt 416 ms f
 30.1 ms/token (NPU 27.6), all six runs within 2%; under load average ~40, 639 ms and 41.1 ms/token (NPU 37.4).
 
 With the three-product glue and the merged xclbin, load average ~20-28: prompt 257 ms for 45 tokens (5.7 ms a
-token), decode **26.5 ms/token (NPU 25.6, host 0.9)**, all six runs within 2%. Prompt lookup there (best of 4):
+token), decode **26.5 ms/token (NPU 25.6, host 0.9)**, all six runs within 2%. With the last prompt token in the last
+pass and the threaded host glue: prompt 214-236 ms (**4.8-5.2 ms a token**; the NPU clock drifted during those runs).
+An 8-token pass then takes ~40 ms: ~31 ms in its 96 launches (21 ms of weight stream at 56.3 GB/s, the rest launch
+cost) and ~9 ms of host work between them, which the launches wait for. Prompt lookup there (best of 4):
 
 | text | plain | `--spec` |
 |---|---|---|
@@ -202,7 +211,7 @@ xclbin; the others under load average ~20-28 with all three.
 |---|---|---|---|
 | decode, NPU part (25 launches), now | 23.5 ms (1.32 GB at 56.3 GB/s) | 25.6 ms | 92% |
 | decode, end to end, now | 23.5 ms | **26.5 ms** | 89% |
-| prompt, end to end, now | 2.6 ms a token | **5.7 ms a token** | 45% |
+| prompt, end to end, now | 2.6 ms a token | **4.8-5.2 ms a token** | 50-54% |
 | decode, NPU part (25 launches), before | 23.5 ms (1.32 GB at 56.3 GB/s) | 27.6 ms | 85% |
 | decode, end to end, before | 23.5 ms | 30.1 ms | 78% |
 | decode, mid launch (49.3 MB) | 0.875 ms | ~1.04 ms in the loop | 84% |

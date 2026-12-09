@@ -159,12 +159,13 @@ class ChainModel:
             out.append(np.concatenate([c, c, -sn, sn]).astype(np.float32))
         return out
 
-    def _attn(self, i, qkv, pos, cs, out):
-        """layer i's attention of one position (hostops.c): qkv (address) -> k/v into the cache, bf16 into out"""
+    def _attn(self, i, qkv, pos0, rows, cs, out):
+        """layer i's attention of positions pos0 .. pos0+rows-1 (hostops.c): qkv [rows][4096] (address) -> k/v into
+        the cache, bf16 [rows][3072] into out; cs: (local, full) rope tables, [rows][256] each"""
         r = self.R
         full = (i + 1) % r.pattern == 0
-        lo = 0 if full or r.window is None else max(0, pos - r.window + 1)
-        rc = self.ops.attn_step(qkv, r.nh, r.nkv, r.hd, pos, lo, cs[1 if full else 0].ctypes.data,
+        window = 0 if full or r.window is None else r.window
+        rc = self.ops.attn_rows(qkv, rows, r.nh, r.nkv, r.hd, pos0, window, cs[1 if full else 0].ctypes.data,
                                 self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, self.k[i].ctypes.data,
                                 self.v[i].ctypes.data, self.k.shape[2], float(self.scale), out)
         assert rc == 0, "hostops.c: unsupported attention shape"
@@ -188,15 +189,15 @@ class ChainModel:
         X, fold, fold2, h, qkv, att = P(self.pre.xs), P(self.fold), P(self.fold2), self.rh, self.rqkv, self.ratt
         h[:] = 0
         h[:n] = self.embed[toks]
-        cs = [self._rope_cs(self.pos + j) for j in range(n)]
+        tabs = [self._rope_cs(self.pos + j) for j in range(n)]
+        cs = [np.stack([t[k] for t in tabs]) for k in (0, 1)]
         for i in range(r.L):
             w = self.pw[i]
             gpm, gpre, gpost, _ = self.gains[i]
             gin = self.g0 if i == 0 else self.gains[i - 1][3]
             o.stage_rows(P(h), n, R, C.HID, P(gin), X, fold)
             o.finish_rows(P(self._rows_run("qkv", w["qkv"][0])), C.QKV, R, fold, P(w["qkv"][1]), P(qkv), C.QKV)
-            for j in range(n):
-                self._attn(i, P(qkv) + j * C.QKV * 4, self.pos + j, cs[j], P(att) + j * C.ATTN * 2)
+            self._attn(i, P(qkv), self.pos, n, cs, P(att))
             o.stage_bf16(P(att), n, R, C.ATTN, X, fold)
             o.finish_res(P(self._rows_run("o", w["o"][0])), C.HID, R, n, fold, P(w["o"][1]), P(gpm), P(h))
             o.stage_rows(P(h), n, R, C.HID, P(gpre), X, fold)
@@ -226,7 +227,7 @@ class ChainModel:
         for i in range(r.L):
             ar = self.arenas[i + 1]
             a = ar.a
-            self._attn(i, prev.a[C.A_LAST:].ctypes.data, self.pos, cs, a[C.A_ATT:].ctypes.data)
+            self._attn(i, prev.a[C.A_LAST:].ctypes.data, self.pos, 1, cs, a[C.A_ATT:].ctypes.data)
             a[C.A_H:C.A_H + C.HID] = prev.a[C.A_H2:C.A_H2 + C.HID]
             self._sync(ar, C.A_ATT, C.ATTN // 2, True)
             self._sync(ar, C.A_H, C.HID, True)
@@ -243,15 +244,16 @@ def _hostops():
     src, so = HERE / "hostops.c", HERE / "hostops.so"
     if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
         subprocess.run(["gcc", "-O3", "-march=native", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math",
-                        "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
+                        "-fopenmp", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
     lib = ctypes.CDLL(str(so))
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-    sig = {"attn_step": ([P, I, I, I, I, I, P, P, P, P, P, I, F, P], I),
+    sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, P, I, F, P], I),
            "stage_rows": ([P, I, I, I, P, P, P], None),
            "stage_bf16": ([P, I, I, I, P, P], None),
            "finish_rows": ([P, I, I, P, P, P, I], None),
            "finish_res": ([P, I, I, I, P, P, P, P], None),
-           "finish_swiglu": ([P, I, I, I, P, P, P, P], None)}
+           "finish_swiglu": ([P, I, I, I, P, P, P, P], None),
+           "hostops_threads": ([I], None)}
     for name, (args, res) in sig.items():
         f = getattr(lib, name)
         f.argtypes, f.restype = args, res
@@ -276,12 +278,16 @@ def lookup(ctx, n_draft, nmax=3, nmin=2):
 def start(m, ids):
     """the prompt from position 0: returns the logits after its last token"""
     m.pos = 0
-    if m.pre is not None:
-        m.prefill(ids[:-1])
-    else:
+    if m.pre is None:
         for tok in ids[:-1]:
             m.step(tok)
-    return m.step(ids[-1])
+        return m.step(ids[-1])
+    # multi-row passes; the last one also yields the last token's logits (the LM head in 6 launches, ~3 ms) rather
+    # than a chain step for it (all 1.32 GB of weights again)
+    nt = m.pre.nt
+    last = (len(ids) - 1) // nt * nt
+    m.prefill(ids[:last])
+    return m.rows(ids[last:], logits=True)[-1]
 
 
 def decode(m, ids, lg, max_new, spec=False, on_logits=None):
