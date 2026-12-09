@@ -58,7 +58,8 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=39520)
     ap.add_argument("--rows", type=int, default=32)
-    ap.add_argument("--cache-len", type=int, default=256)
+    ap.add_argument("--cache-len", type=int, default=248,
+                    help="KV slots; slots + rows a multiple of 128 keeps the softmax vector code (248 + 8 = 256)")
     ap.add_argument("--text", default="会議は来週の月曜日に変更されました。")
     ap.add_argument("--target", default="English")
     ap.add_argument("--ids", help="prompt token ids, comma separated (instead of --text)")
@@ -143,7 +144,8 @@ def main() -> int:
             out0 = resp.outputs[0]
             if out0.size == RW:  # the last program ran the LM head: each row's greedy token
                 toks = out0.reshape(RW).astype(np.int64)[: len(tokens)]
-                lg = [np.eye(1, int(t) + 1, int(t), dtype=np.float32)[0] for t in toks]  # argmax(lg[i]) == toks[i]
+                lg = np.zeros((len(toks), head_T.shape[1]), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
+                lg[np.arange(len(toks)), toks] = 1.0
                 all_logits.append((p0, list(tokens), None))
                 return lg
             hidden = out0.reshape(RW, H).astype(np.float32)
@@ -165,14 +167,15 @@ def main() -> int:
             return float(np.mean(lse - lg[np.arange(len(lg)), ev[1:]]))
 
         agree = float((got.argmax(-1) == want.argmax(-1)).mean())
-        print(f"eval {len(ev)} tokens: top-1 agreement with fp32 {agree:.3f}, perplexity device "
-              f"{np.exp(nll(got)):.3f} vs fp32 {np.exp(nll(want)):.3f}", flush=True)
+        ids_only = all(lg is None for _, _, lg in all_logits)  # the device ran the LM head: one-hot rows, no logits
+        print(f"eval {len(ev)} tokens: top-1 agreement with fp32 {agree:.3f}" + ("" if ids_only else
+              f", perplexity device {np.exp(nll(got)):.3f} vs fp32 {np.exp(nll(want)):.3f}"), flush=True)
         if a.eval_from:
             f = a.eval_from - 1
             ok = got[f:-1].argmax(-1) == want[f:-1].argmax(-1)
             e = np.abs(got[f:-1] - want[f:-1]).max(-1) / np.abs(want[f:-1]).max(-1)
-            print(f"output steps: top-1 {int(ok.sum())} of {len(ok)}, logit error median {np.median(e):.4f} worst {e.max():.4f}",
-                  flush=True)
+            print(f"output steps: top-1 {int(ok.sum())} of {len(ok)}" + ("" if ids_only else
+                  f", logit error median {np.median(e):.4f} worst {e.max():.4f}"), flush=True)
         return 0
 
     ids = ([int(x) for x in a.ids.split(",")] if a.ids

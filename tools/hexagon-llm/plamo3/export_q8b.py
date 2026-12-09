@@ -7,7 +7,7 @@ quantizes the first's residual), fused into one GEMM where the stacked K fits th
 
 Inputs and outputs are those of plamo3_onnx.build_block(state=True), so run_phone_spec.py's block_inputs drives them.
 
-  export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 256] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
+  export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 248] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
 """
 
 import argparse
@@ -178,7 +178,8 @@ def main() -> int:
     ap.add_argument("out")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--rows", type=int, default=32)
-    ap.add_argument("--cache-len", type=int, default=256)
+    ap.add_argument("--cache-len", type=int, default=248,
+                    help="KV slots; slots + rows a multiple of 128 keeps the softmax vector code (248 + 8 = 256)")
     ap.add_argument("--layers", default=None)
     ap.add_argument("--terms", type=int, default=1)
     ap.add_argument("--qdir")
