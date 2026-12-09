@@ -53,6 +53,20 @@ deferred:
     - closed_build
     - clang
     reason: Needs a closed build; rpg-maker-clone's bc2cpp-build runs it on its own (and writes its base RBS).
+  scripts/bc2cpp/native_api_lists_parity_check.rb:
+    tier: fast
+    capabilities: []
+    reason: Compares bc2cpp's lists with the world's scripts/native/binding_facts.py; rpg-maker-clone's ruby-checks runs it at its own pin.
+  scripts/bc2cpp/tuple_return_check.rb:
+    tier: runtime
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - native_sources
+    - full_library
+    - cxx
+    fixture_gate: false
+    reason: Its fixture half fails in a prepared world (MrbcRbDefault.from_env= is gone); rpg-maker-clone's coverage reporter runs the host half.
 checks:
   scripts/bc2cpp/sort_array_cmp_check.rb:
     tier: runtime
@@ -1816,17 +1830,6 @@ checks:
     fixture_gate: false
     reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
       ordinary CI.
-  scripts/bc2cpp/tuple_return_check.rb:
-    tier: runtime
-    capabilities: []
-    fixture_capabilities:
-    - mrbc
-    - native_sources
-    - full_library
-    - cxx
-    fixture_gate: false
-    reason: Coverage runs the host slice; generated/runtime validation remains optional and is not scheduled in
-      ordinary CI.
   scripts/bc2cpp/bitop_results_check.rb:
     tier: fast
     capabilities: []
@@ -1916,9 +1919,6 @@ checks:
     tier: fast
     capabilities: []
   scripts/bc2cpp/foreign_definers_cache_check.rb:
-    tier: fast
-    capabilities: []
-  scripts/bc2cpp/native_api_lists_parity_check.rb:
     tier: fast
     capabilities: []
   scripts/bc2cpp/native_arity_check.rb:
