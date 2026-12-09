@@ -34,6 +34,9 @@
 #   --describe-target=hexagon   instead of a graph: the vector forms of targets/hvx.rb with cases to check them by, and a C program that
 #                           computes them (see describe below)
 #   --c                     write only the C source (to read it)
+#   --validate              check the program against the scalar one before writing it (scripts/uopgen/validate.rb,
+#                           docs/notes/uop-validate.md): exit status 1, with the reasons on stderr, when it fails
+#   --trace=FILE            with --validate: write the instance traces for the Lean checker (lean/NfcxxIR/Poly.lean) to FILE
 #
 # A graph the generator refuses (a libm function on Hexagon, say) or a bad option is exit status 1 with the reason on stderr.
 require "optparse"
@@ -73,10 +76,11 @@ def describe
   $stdout.write(head + "source\n" + src)
 end
 
-opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false, vtcm: nil, auto: false, vtcm_chunk: UopGen::Renderer::STAGE_CHUNK }
+opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false, vtcm: nil, auto: false,
+         vtcm_chunk: UopGen::Renderer::STAGE_CHUNK, validate: false, trace: nil }
 begin
   OptionParser.new do |o|
-    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--c] [--describe-target=hexagon] [graph.json]"
+    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--c] [--validate [--trace=FILE]] [--describe-target=hexagon] [graph.json]"
     o.on("--target=T", %w[host hexagon]) { |v| opts[:target] = v }
     o.on("--tile=N", Integer) { |v| opts[:tile] = v }
     o.on("--no-vector") { opts[:vector] = false }
@@ -88,16 +92,32 @@ begin
     o.on("--vtcm-chunk=BYTES", Integer) { |v| opts[:vtcm_chunk] = v }
     o.on("--describe-target=T", %w[hexagon]) { opts[:describe] = true }
     o.on("--c") { opts[:c] = true }
+    o.on("--validate") { opts[:validate] = true }
+    o.on("--trace=FILE") { |v| opts[:trace] = v }
   end.parse!(ARGV)
   if opts[:describe]
     describe
     exit 0
   end
   graph = ARGV.empty? ? UopGen::Graph.load($stdin) : File.open(ARGV[0]) { |f| UopGen::Graph.load(f) }
-  r = UopGen::Renderer.new(graph, target: opts[:target], tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma],
-                               udma: opts[:udma], vtcm: opts[:vtcm], auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk]).run
+  ropts = { tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma], udma: opts[:udma], vtcm: opts[:vtcm],
+            auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk] }
+  r = UopGen::Renderer.new(graph, target: opts[:target], **ropts).run
+  if opts[:validate]
+    require_relative "validate"
+    rep = UopGen::Validate.check(graph, target: opts[:target], opts: ropts, source: r.source)
+    File.write(opts[:trace], UopGen::Validate.trace(rep)) if opts[:trace]
+    unless rep.ok
+      warn "uopgen: the program fails validation (docs/notes/uop-validate.md):\n#{rep}"
+      exit 1
+    end
+  end
 rescue OptionParser::ParseError, UopGen::RenderError, ArgumentError, KeyError, JSON::ParserError => e
   warn "uopgen: #{e.message}"
+  exit 1
+rescue StandardError => e
+  raise unless defined?(UopGen::Validate::Unsupported) && e.is_a?(UopGen::Validate::Unsupported)
+  warn "uopgen: --validate cannot read the program: #{e.message}"
   exit 1
 end
 out = +""

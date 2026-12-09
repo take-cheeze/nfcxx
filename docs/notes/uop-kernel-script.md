@@ -43,6 +43,8 @@ sizes, places every intermediate in the arena.
 
 Options (experiments; none changes a value):
 
+- `--validate`: check the program against the scalar one before writing it, and fail with the reasons
+  (`docs/notes/uop-validate.md`); `--trace=FILE` also writes its instance traces for the Lean checker.
 - `--tile=N` (Hexagon): register tiling of vector reductions. A vector reduction whose output has a row dimension with at least `N` elements
   above the lane dimension computes `N` rows at once, with one vector accumulator per row in one reduction loop, so the operand shared by
   the rows (the `B` row of a matmul) is loaded once for all of them. Leftover rows and the scalar tail are as before. The kernel name gets
