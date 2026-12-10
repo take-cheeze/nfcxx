@@ -44,6 +44,9 @@ Two differences from render_c:
   `O += p @ V`; O is divided by the sums at the end. This is not the unfused kernels' bits: the division moves to the end
   and the sums run in blocks (`NFCUOP_OPENCL_NO_FLASH=1` keeps the unfused kernels). The forward attention of a layer went
   from 2.4 ms (the scores product, the softmax row and the product with V) to 1.4 ms.
+- A 16-bit A contiguous along M (`a^T @ b`, the weight and attention gradients) is read with the transposed 32-bit
+  block read: each 32-bit element is a pair of rows, so one read gives two A tiles. Before, such an operand stayed in
+  Float32 and was converted per tile.
 - A Float32 operand of a 16-bit product that other kernels read as well, or that is an input, gets a 16-bit copy (an
   identity Reshape stored in 16 bits) that the products whose 2D block reads can load read instead. The kernel that
   stores the operand writes the copy beside it (elementwise, reductions, products); an input is converted by a kernel of
@@ -133,8 +136,8 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 | | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
 |---|---|---|---|
-| nfcuop OpenCL, XMX fp16 | 8.1 ms | 23.0 ms | 4.7e-4 / 1.1e-3 |
-| nfcuop OpenCL, XMX bf16 | 7.8 ms | 23.0 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX fp16 | 8.1 ms | 22.2 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 7.8 ms | 22.2 ms | 3.7e-3 / 8.4e-3 |
 | nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
 | nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
 | OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |

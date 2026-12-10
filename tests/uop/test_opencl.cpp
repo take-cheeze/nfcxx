@@ -259,6 +259,20 @@ int main() {
                {"x", random_array({256, c.n}, 33)}}},
              dpas, false, tf32, 3);
   }
+  {  // 16-bit A contiguous along M (a^T @ b): one operand only products read (stored in 16 bits), one also read by an
+     // elementwise output (a 16-bit copy beside it), M with a tail
+    ut::Session s;
+    auto x = s.placeholder("x", {96, 264});
+    auto x2 = s.placeholder("x2", {96, 264});
+    auto b = s.placeholder("b", {96, 48});
+    auto t = x * 2.0;
+    auto u = x2 * 3.0 - 1.0;
+    auto y1 = ut::matmul(t.transpose({1, 0}), b);
+    auto y2 = ut::matmul(u.transpose({1, 0}), b);
+    run_case({"16-bit A^T", {y1.uop(), y2.uop(), (t + 1.0).uop()},
+              {{"x", random_array({96, 264}, 50)}, {"x2", random_array({96, 264}, 51)}, {"b", random_array({96, 48}, 52)}}},
+             dpas, false, tf32, 2);
+  }
   {  // attention (flash_ with 16-bit products): Q K^T scaled, a mask with -inf, softmax, @ V; two heads, 256 queries and keys
     ut::Session s;
     const int64_t T = 256, D = 32;

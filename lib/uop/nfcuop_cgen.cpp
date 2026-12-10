@@ -597,8 +597,13 @@ class Renderer {
     used_.insert(buf_.at(sh->second));
     return buf_.at(sh->second);
   }
+  // An input's copy is a kernel of its own (it pays when the product reads the operand at least 8 times); any other operand's
+  // is written by its own kernel beside it, 2 bytes an element.
   bool shadow_ok(const MatMul& mm, bool a) const {
-    return a ? block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) && mm.N >= 256 : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2) && mm.M >= 256;
+    const UOp* x = a ? mm.a.base : mm.b.base;
+    const int64_t reuse = x->op == Op::Var ? 256 : 16;
+    return a ? (block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) || block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K, 2)) && mm.N >= reuse
+             : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2) && mm.M >= reuse;
   }
   std::map<std::string, DType> buf_dtype_;        // o<k> and tmp<t> -> dtype
   std::ostringstream cl_src_;
@@ -1223,18 +1228,21 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   // operands and result stored in 16 bits (half_): loaded with the 16-bit block reads, no conversion
   const bool hA = half_.count(mm.a.base) > 0, hB = half_.count(mm.b.base) > 0, hC = half_.count(n) > 0;
   const bool a2d = block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, hA ? 2 : 4), b2d = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, hB ? 2 : 4);
-  if ((hA && !a2d) || (hB && !b2d)) throw Error("render_opencl: a 16-bit operand without a 2D block read");
+  // a 16-bit A contiguous along M: a transposed 32-bit read of its pairs (16 rows of k, 8 pairs of m) is two A tiles, lane = k
+  const bool aT16 = k16 && hA && !a2d && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K, 2);
+  if ((hA && !a2d && !aT16) || (hB && !b2d)) throw Error("render_opencl: a 16-bit operand without a 2D block read");
   // 16-bit operands the other way round (A contiguous along M, B along K): transposed 2D block reads of 16 rows x 8 columns
   // give lane = row, element = column, i.e. lane = k and element = m for A, lane = n and element = k for B (two per tile).
   const bool aT2d = k16 && !a2d && !hA && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K);
   const bool bT2d = k16 && !b2d && !hB && block2d_surface(mm, mm.b, mm.k, mm.n, mm.K, mm.N);
   // A^T through transposed reads: 2 x 4 tiles in work-groups of 4 x 1 sub-groups ran the 2048 x 128 x 12288 products of the
   // attention backward (dV and dK, A the [T, T] probabilities) at 19-21 TFLOPS on the B60, against 10-16 with 4 x 4 in 2 x 2
-  if (aT2d && !std::getenv("NFCUOP_OPENCL_GEMM")) TM = 2, TN = 4, WGM = 4, WGN = 1;
+  if ((aT2d || aT16) && !std::getenv("NFCUOP_OPENCL_GEMM")) TM = 2, TN = 4, WGM = 4, WGN = 1;
+  if (aT16 && TM % 2) throw Error("render_opencl: a 16-bit A^T needs an even number of row tiles");
   k.grf256 = TM * TN > 8;
   if (block2d) k.label += " [2d]";
-  if (a2d || b2d || aT2d || bT2d)
-    k.label += std::string(" [2d") + (a2d ? " A" : aT2d ? " A^T" : "") + (b2d ? " B" : bT2d ? " B^T" : "") + "]";
+  if (a2d || b2d || aT2d || aT16 || bT2d)
+    k.label += std::string(" [2d") + (a2d ? " A" : aT2d || aT16 ? " A^T" : "") + (b2d ? " B" : bT2d ? " B^T" : "") + "]";
   if (hA || hB || hC) k.label += std::string(" [h") + (hA ? " A" : "") + (hB ? " B" : "") + (hC ? " C" : "") + "]";
   o << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n" << decls;
   o << "  const int l = get_sub_group_local_id();\n";
@@ -1289,6 +1297,13 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
           o << in << "const short8 a" << tm << " = as_short8((ushort8)(";
           for (int i = 0; i < 8; i++) o << (i ? ", " : "") << cv << "(as_float(ua" << tm << ".s" << i << "))";
           o << "));\n";
+          continue;
+        }
+        if (aT16) {
+          if (tm % 2 == 0)
+            o << in << "uint8 ua" << tm << ";\n" << in << "intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)A, " << mm.M * 2 << ", "
+              << mm.K << ", " << sAk * 2 << ", (int2)((int)((m0 + " << 8 * tm << ") / 2), (int)k0), (private uint*)&ua" << tm << ");\n";
+          o << in << "const short8 a" << tm << " = as_short8(ua" << tm - tm % 2 << (tm % 2 ? ".hi" : ".lo") << ");\n";
           continue;
         }
         if (aT2d) {
@@ -2115,7 +2130,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       MatMul mm;
       if (r->op != Op::ReduceSum || !match_matmul(r, &mm, &real_)) continue;
       if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
-      const bool ok_a = block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2), ok_b = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2);
+      const bool ok_a = block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) || block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K, 2),
+                 ok_b = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2);
       if (mm.a.base == mm.b.base) {
         if (ok_a && ok_b) gemm_reads[mm.a.base]++;
       } else {
