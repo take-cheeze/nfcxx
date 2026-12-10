@@ -4497,7 +4497,8 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   `emit_find_ic`); it set a flag that was tested again after the nested checks. 30.36 to 28.83 billion.
 - RT_DIRECT: the runtime's state that the commonest steps touch has names the lowered code uses (`mrbbc_rt_*`, mrbrt.h):
   the innermost registered frame (`gc_top` inside the runtime, through mrbrt_internal.h's macros), the alias owner a
-  lookup leaves (`pending_alias_owner`), the pending exit (`unwind_pending`), and the ivar and method epochs.
+  lookup leaves (`pending_alias_owner`), the pending exit (`unwind_pending`), the ivar and method epochs, and the unboxed
+  Float return's request, given flag and double (`mrbbc_fret_*`).
   - ENTER_INLINE writes the frame record (`frame_link_ir`; mrbrt.c checks the record's layout: a pointer-sized word a
     field) and takes the alias owner; every function's exit but an opened frame's unlinks it (`frame_unlink_ir`).
   - The check after a call (`emit_unwind_check`, an inline iterator's) loads the pending-exit flag.
@@ -4506,10 +4507,18 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
     `mrbbc_rt_meth_epoch` and clears `mrbbc_rt_alias_owner` by name.
   - The C emitter takes an `mrbbc_rt_*` data name as the address of mrbrt.h's declaration (its output includes mrbrt.h);
     nfcast-rb finds it with dlsym, as it finds the runtime's functions.
-  - `--no-rt-direct` keeps the calls (`mrbbc_frame_link`, `mrbbc_gc_leave`, `mrbbc_unwinding`) and the cells' pointers.
+  - A call that asks for an unboxed Float, the method's entry that takes the request, and a return or an ivar read that
+    gives the double store and load the `mrbbc_rt_fret_*` data in place of `mrbbc_fret_ask`, `_take`, `_give` and `_got`.
+  - The address is the data name itself, an operand of each load and store. A register made of it (`(offset @name 0)`)
+    QBE computed once at the function's entry and kept live throughout: in the hottest block, `b64`, that spilled
+    enough to cost 0.5 billion instructions.
+  - `--no-rt-direct` keeps the calls (`mrbbc_frame_link`, `mrbbc_gc_leave`, `mrbbc_unwinding`, `mrbbc_fret_*`) and the
+    cells' pointers.
 
-  28.83 to 26.38 billion instructions over 180 frames: `mrbbc_frame_link` was 1.16 billion (72 million calls) and an
-  ivar read's hit goes from 15 instructions to 12. The C++ route's 8.65 billion is 3.0 times less.
+  28.83 to 26.20 billion instructions over 180 frames: `mrbbc_frame_link` was 1.16 billion (72 million calls) and an
+  ivar read's hit goes from 15 instructions to 12. The Float return's state in place saves 0.18 billion net: the
+  methods save 0.72 billion, but in `b64`, with no call left across it, QBE keeps more doubles in registers and shuffles
+  them at the joins (its code grows from 20 to 35 KB, 2.58 to 3.12 billion instructions). The C++ route's 8.65 billion is 3.0 times less.
 
 #### The hot-path figure and the collector
 
