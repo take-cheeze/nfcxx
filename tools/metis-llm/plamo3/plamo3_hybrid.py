@@ -158,8 +158,15 @@ class CardGemm:
         self.cores, self.rows, self.split = self.meta["cores"], self.meta["rows"], self.meta.get("split", False)
         self.ctx = Context()
         self.conn = self.ctx.device_connect(self.ctx.list_devices()[device_id], num_sub_devices=self.cores)
+        # the fused model's I/O through dmabufs (-0.3 ms a call); its graphs need no lock (`_frun`)
+        self.dma = bool(self.meta.get("fused"))
         self.inst = self.conn.load_model_instance(self.ctx.load_model(axm), num_sub_devices=self.cores,
-                                                  aipu_cores=self.cores)
+                                                  aipu_cores=self.cores, input_dmabuf=self.dma,
+                                                  output_dmabuf=self.dma)
+        if self.dma:  # one allocator, made here: two threads making their own at once lost a buffer
+            from axelera.runtime import DmaBufAllocator
+
+            self.alloc = DmaBufAllocator()
         self.local = threading.local()  # each thread its own input/output buffers
         self.lock = threading.Lock()  # one graph on the card at a time; the host work around it overlaps
         self.calls = 0
@@ -252,6 +259,26 @@ class CardGemm:
         return out
 
     # the fused model (`fused_build.py`): a graph a layer, the residual stream on the card, a stream per group
+    def _dbuf(self, shape, dtype):
+        """A dmabuf for a fused graph's input or output: (fd, bytes, the numpy array mapped onto it)."""
+        import mmap
+
+        with self.lock:
+            fd = self.alloc.allocate(shape, dtype)
+        n = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        return fd, n, np.frombuffer(mmap.mmap(fd, n), dtype).reshape(shape)
+
+    def _frun(self, graph, ins, outs):
+        """Run a fused graph on dmabufs. No lock: the groups' graphs touch disjoint card buffers, and with two
+        threads calling at once one's transfers overlap the other's compute (two threads alternating layer calls:
+        7.35 ms a call under a lock, 6.49 without; the outputs identical)."""
+        from axelera.runtime import axruntime as axr
+
+        arg = lambda bs: (axr.Argument * len(bs))(*(axr.Argument(ptr=0, fd=f, offset=0, size=n) for f, n, _ in bs))
+        res = axr.run_graph_model_instance(self.inst._obj, graph.encode(), arg(ins), len(ins), arg(outs), len(outs))
+        assert res.value == axr.Result.SUCCESS, (graph, res)
+        self.calls += 1
+
     def _fused(self):
         b = getattr(self.local, "fu", None)
         if b is None:
@@ -261,25 +288,24 @@ class CardGemm:
             R, C, H = self.rows, self.cores, self.meta["shapes"]["o"][1]
             Nq, Nh = self.meta["shapes"]["qkv"][1], self.meta["shapes"]["head"][1]
             b = self.local.fu = {
-                "g": g, "h": np.zeros((R, H // 64, 64), np.float16),
-                "att": np.zeros((2 * R, self.meta["shapes"]["o"][0] // 64, 64), np.int8),
-                "qkv": np.zeros((C, R, Nq // C // 64, 64), np.float16),
-                "gmax": np.zeros((C, R, Nh // C // 64 // self.meta["head_gmax"], 64), np.float16)}
+                "g": g, "h": self._dbuf((R, H // 64, 64), np.float16),
+                "att": self._dbuf((2 * R, self.meta["shapes"]["o"][0] // 64, 64), np.int8),
+                "qkv": self._dbuf((C, R, Nq // C // 64, 64), np.float16),
+                "gmax": self._dbuf((C, R, Nh // C // 64 // self.meta["head_gmax"], 64), np.float16)}
         return b
 
     def _qkv(self, b, n):
-        return torch.from_numpy(b["qkv"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float()
+        return torch.from_numpy(b["qkv"][2][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float()
 
     def start(self, h):
         """Fused model: the embeddings h [n <= rows, H] into this thread's residual stream on the card, and layer
         0's qkv. Returns qkv [n, Nqkv]: dot products times OUT_SCALE and the row's scale (the card applies it)."""
         b, n = self._fused(), h.shape[0]
         assert n <= self.rows, n
-        b["h"][n:] = 0
-        b["h"][:n] = h.reshape(n, -1, 64).numpy()
-        with self.lock:
-            self.inst._run_graph(graph=f"start_g{b['g']}", inputs=[b["h"]], outputs=[b["qkv"]])
-            self.calls += 1
+        hb = b["h"][2]
+        hb[n:] = 0
+        hb[:n] = h.reshape(n, -1, 64).numpy()
+        self._frun(f"start_g{b['g']}", [b["h"]], [b["qkv"]])
         return self._qkv(b, n)
 
     def layer(self, i, hi, lo):
@@ -287,18 +313,15 @@ class CardGemm:
         the next layer's qkv, as `start` returns it; the last layer's graph returns (the head's gmax [n, C, G, 64]
         as `head_gmax`, the final residual stream h [n, H])."""
         b, n = self._fused(), hi.shape[0]
-        x = b["att"]
+        x = b["att"][2]
         x[0:2 * n:2] = hi.reshape(n, -1, 64).numpy()
         x[1:2 * n:2] = lo.reshape(n, -1, 64).numpy()
         x[2 * n:] = 0
         last = i + 1 == self.meta["layers"]
-        outs = [b["gmax"], b["h"]] if last else [b["qkv"]]
-        with self.lock:
-            self.inst._run_graph(graph=f"l{i}_g{b['g']}", inputs=[x], outputs=outs)
-            self.calls += 1
+        self._frun(f"l{i}_g{b['g']}", [b["att"]], [b["gmax"], b["h"]] if last else [b["qkv"]])
         if last:
-            return (torch.from_numpy(b["gmax"][:, :n]).permute(1, 0, 2, 3).float(),
-                    torch.from_numpy(b["h"][:n]).reshape(n, -1).float())
+            return (torch.from_numpy(b["gmax"][2][:, :n]).permute(1, 0, 2, 3).float(),
+                    torch.from_numpy(b["h"][2][:n]).reshape(n, -1).float())
         return self._qkv(b, n)
 
     def __call__(self, i, m, xq, lo=None):
@@ -747,12 +770,22 @@ class Hybrid:
             return outs
         # groups of sequences served by threads of their own off the one queue: while one group's GEMM is on the
         # card, the others do their host work (the card runs one graph at a time, `CardGemm.lock`)
-        ts = [threading.Thread(target=self._serve, args=(prompts, max_new, slots // groups, rows, waiting, outs))
-              for _ in range(groups)]
+        errs = []
+
+        def run():
+            try:
+                self._serve(prompts, max_new, slots // groups, rows, waiting, outs)
+            except BaseException as e:  # a thread's failure fails the run (not some prompts quietly unserved)
+                errs.append(e)
+                raise
+
+        ts = [threading.Thread(target=run) for _ in range(groups)]
         for t in ts:
             t.start()
         for t in ts:
             t.join()
+        if errs:
+            raise RuntimeError("a serving thread failed") from errs[0]
         return outs
 
     def _serve(self, prompts, max_new, slots, rows, waiting, outs):

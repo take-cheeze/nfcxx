@@ -26,6 +26,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, the MLP kernel's weights prefetched (two L1 slots) | 227/256 | 9076/9876 (92%) | 96.3 tok/s |
 | the same, nq split over the cores' rows, qkv times its row scales on the card | 225/256 | 9055/9876 (92%) | 103.5 tok/s |
 | the same, 2 torch threads a group, a 0.2 ms GIL switch interval | 226/256 | 9074/9876 (92%) | 112.9 tok/s |
+| the same, the layer graphs' I/O in dmabufs, the groups' calls not serialized | 227/256 | 9077/9876 (92%) | 122.7 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -173,6 +174,11 @@ translations at once:
   a busy host thread held it ~2.5 ms on average (a 6.6 ms layer call took 9.2 ms; `sys.setswitchinterval(2e-4)`:
   6.9 ms); and torch's default 5 threads in each group's thread oversubscribe h8's 5 cores (calls 8.7 ms).
   `--threads` defaults to (cores - 1) / groups: 2 on h8 (3: 91 tok/s, 1: 105, 2: 112.9). The card is now ~90% busy.
+  The fused model's graphs then run on dmabufs (`input_dmabuf`/`output_dmabuf`, `axr.run_graph_model_instance`
+  with fds: 6.5 -> 6.2 ms a layer call) and without the host lock: the groups' graphs touch disjoint buffers on the
+  card, and two threads calling at once overlap one's transfers with the other's compute (7.35 -> 6.49 ms a call
+  alternating, outputs identical; 12 runs of the eval clean). Make the `DmaBufAllocator` once: two threads making
+  their own at once lost a buffer, and that thread's prompts went unserved (a thread's exception now fails the run).
 - Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
   model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
   level gave and the traps.
