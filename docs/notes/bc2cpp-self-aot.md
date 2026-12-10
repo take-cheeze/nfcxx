@@ -33,8 +33,12 @@ The executable path is printed on stdout; progress goes to stderr and detailed l
 `BC2CPP_BUILD_JOBS` defaults to 8; `BC2CPP_SELF_CXX` defaults to this repository's `nfcxx`.
 Use separate build directories when changing the C++ compiler, backend or ABI flags.
 The native builds use Rake's multitask mode so independent prerequisites actually run concurrently;
-the job count bounds those workers. Changing `BC2CPP_BUILD_JOBS` reuses the generated C++ instead of
-rerunning the Ruby self-compiler.
+the job count is the number of those workers (Rake gets `-j` one higher, as its `-j N` runs N - 1 pool threads), and
+the bundled Onigmo's `make` gets the same count. Changing `BC2CPP_BUILD_JOBS` reuses the generated C++ instead of
+rerunning the Ruby self-compiler. The generation runs with Ruby's heaps started at about their final size (the
+`RUBY_GC_*` settings in `build.rb`, which the caller's own `RUBY_GC_*` override, recorded under `gc` in
+`generation/host.json`); they change no output, so they are not part of the generation's cache key.
+[Where the step's time goes](bc2cpp-self-performance.md#self-build-step-time) has the phases measured on 4 cores.
 
 Generation is cached by the host Ruby version, the Prism and RBS versions, source and header contents (and every bc2cpp
 tool source), configured runtime defines, the explicit self-build settings, and the interpreter and front-end variables

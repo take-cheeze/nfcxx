@@ -1,0 +1,19 @@
+function $g() {
+@start
+  ret
+}
+export function w $f(w %a) {
+@start
+  jmp @b37
+@b37
+  %vs3 =w phi @start 0, @b38 1
+  %v39 =w cultw %vs3, 1
+  jnz %v39, @b40, @b41
+@b38
+  jmp @b37
+@b40
+  call $g()
+  jmp @b38
+@b41
+  ret %a
+}

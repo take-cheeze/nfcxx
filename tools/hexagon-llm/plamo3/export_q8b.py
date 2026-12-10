@@ -121,11 +121,16 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
         # the block's keys and values written into the cache first (as build_block writes the next cache), then one score
         # set over the C slots with first's slot mask: one max, sum and P @ V over 256 keys, no second score set for the
         # block's own keys (whose 32-partial reductions the fork rendered lane by lane: ~0.3 ms a layer)
-        keep_m, keep_t, wsel_t, mask_s = first
+        keep_m, keep_t, wsel_t, mask_s, scatter = first
         kt_n = b.node("Transpose", [k], perm=[0, 2, 1])  # [nkv, hd, rows]
-        wk, wv = b.node("MatMul", [kt_n, wsel_t]), b.node("MatMul", ["wsel", v])
-        nk = b.node("Add", [b.node("Mul", [past_k, keep_t]), wk])  # [nkv, hd, C]
-        nv = b.node("Add", [b.node("Mul", [past_v, keep_m]), wv])  # [nkv, C, hd]
+        if scatter:  # only the block's rows written, in place (a padding row repeats the last real row's slot and values)
+            idx_k, idx_v = scatter
+            nk = b.node("ScatterElements", [past_k, idx_k, kt_n], axis=2)  # [nkv, hd, C]
+            nv = b.node("ScatterElements", [past_v, idx_v, v], axis=1)  # [nkv, C, hd]
+        else:
+            wk, wv = b.node("MatMul", [kt_n, wsel_t]), b.node("MatMul", ["wsel", v])
+            nk = b.node("Add", [b.node("Mul", [past_k, keep_t]), wk])  # [nkv, hd, C]
+            nv = b.node("Add", [b.node("Mul", [past_v, keep_m]), wv])  # [nkv, C, hd]
         s = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, b.node("Unsqueeze", [nk, c["ax1"]])]), c["scale"]]), mask_s])
         if std:
             att = b.node("MatMul", [b.node("Softmax", [s], axis=-1), b.node("Unsqueeze", [nv, c["ax1"]])])
@@ -241,9 +246,10 @@ def loop_outputs(b, rows):
 
 
 def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False,
-                block_mask=False, write_first=False, std=False, loop=False):
+                block_mask=False, write_first=False, std=False, loop=False, scatter=False):
     assert not std or write_first, "--std: the write-first form"
     assert not loop or (std and head_terms and layers[0] == 0), "--loop: --std, every layer and the head in one program"
+    assert not scatter or (std and not loop), "--scatter: --std, without --loop"
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)
@@ -276,16 +282,24 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         # (write_first: the mask over the C slots after this pass's writes -- run_q8b.py slot_mask -- instead of the cache's
         # slots before them and the block's rows)
         h.make_tensor_value_info("attn_mask", T.FLOAT, [rows, cache_len if write_first else cache_len + rows]),
+    ] + ([h.make_tensor_value_info("wslot", T.INT64, [rows])] if scatter else [
         h.make_tensor_value_info("wsel", T.FLOAT, [cache_len, rows]),
         h.make_tensor_value_info("wmask", T.FLOAT, [cache_len, 1]),
-    ]
+    ])
     if loop:
         inputs = [h.make_tensor_value_info("tokens", T.FLOAT, [rows]), h.make_tensor_value_info("position_ids", T.INT64, [rows])]
-    keep_m = b.node("Sub", [b.const("one_c", np.array(1.0, np.float32)), "wmask"])
-    keep_t, wsel_t = (b.node("Transpose", [x], perm=[1, 0]) for x in (keep_m, "wsel")) if kt_cache else (None, None)
+    if scatter:  # each row's cache slot as ScatterElements indices: [nkv, hd, rows] for K, [nkv, rows, hd] for V
+        keep_m = keep_t = wsel_t = None
+        sc = tuple(b.node("Expand", [b.node("Reshape", ["wslot", b.const(f"wslot_r{n}", np.array(r, np.int64))]),
+                                     b.const(f"wslot_e{n}", np.array(e, np.int64))])
+                   for n, r, e in (("k", [1, 1, rows], [nkv, hd, rows]), ("v", [1, rows, 1], [nkv, rows, hd])))
+    else:
+        sc = None
+        keep_m = b.node("Sub", [b.const("one_c", np.array(1.0, np.float32)), "wmask"])
+        keep_t, wsel_t = (b.node("Transpose", [x], perm=[1, 0]) for x in (keep_m, "wsel")) if kt_cache else (None, None)
     c["inv_hd"] = b.const("inv_hd", np.array(1.0 / hd, np.float32))
     c["eps_hd"] = b.const("eps_hd", np.array(1e-6 / hd, np.float32))  # (_common eps / hd)
-    first = (keep_m, keep_t, wsel_t, "attn_mask") if write_first else None
+    first = (keep_m, keep_t, wsel_t, "attn_mask", sc) if write_first else None
     outputs = []
     hidden = "hidden"
     for i in layers:
@@ -371,6 +385,9 @@ def main() -> int:
     ap.add_argument("--std", action="store_true",
                     help="standard ONNX ops for nfcxx (compile_nfcxx.rb, after onnxsim.fuse_dequantize_matmul_nbits): int4 "
                          "DequantizeLinear, RMSNormalization, RotaryEmbedding, Softmax and one ArgMax (opset 23)")
+    ap.add_argument("--scatter", action="store_true",
+                    help="with --std: wslot (each row's cache slot, int64 [rows]) instead of wsel / wmask, and the rows written "
+                         "with ScatterElements in place of rewriting the whole cache (run_q8b.py --scatter)")
     a = ap.parse_args()
     m = R.Plamo3Reference.from_checkpoint(a.checkpoint)
     os.makedirs(a.out, exist_ok=True)
@@ -380,7 +397,7 @@ def main() -> int:
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
                     a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch,
-                    not a.concat_attn and not a.split_scores, a.std, a.loop)
+                    not a.concat_attn and not a.split_scores, a.std, a.loop, a.scatter)
         print("chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True)
         m._cache.clear()
     return 0

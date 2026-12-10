@@ -1126,6 +1126,33 @@ int main() {
     CHECK(consistent(S));
   }
 
+  // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.pi`, `math.huge` and the bound `math.sqrt` / `math.abs` are
+  // constants, so a kernel that uses them compiles; without the binding it is refused.
+  std::printf("-- library fields bound at load\n");
+  {
+    const char* code =
+        "local function dist(x, y) if x > math.huge then return 0.0 end return math.sqrt(x * x + y * y) * math.pi end\n"
+        "local function l1(a, b) return math.abs(a) + math.abs(b) end\n"
+        "local s, t = 0.0, 0\n"
+        "for i = -300, 300 do s = s + dist(i, i + 1) t = t + l1(i, -i) + l1(math.mininteger, 0) end\n"
+        "return s, t, l1(-2.5, 1), dist(3, 4)";
+    State plain;
+    plain.open_libs();
+    std::string want = eval(plain, code);
+    State S;
+    S.open_libs();
+    S.bind_globals = true;
+    tier_on(S, TierOptions::Sync, 1, cache);
+    CHECK(eval(S, code) == want);
+    CHECK(S.stats.tier_compiled >= 2 && S.stats.tier_failed == 0 && S.stats.tier_bailouts == 0);
+    State U;
+    U.open_libs();
+    tier_on(U, TierOptions::Sync, 1, cache);
+    CHECK(eval(U, code) == want);
+    CHECK(U.stats.tier_compiled == 0);
+    CHECK(consistent(S));
+  }
+
   std::printf("-- environment\n");
   {
     State S;

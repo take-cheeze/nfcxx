@@ -31,9 +31,12 @@ trap 'rm -rf "$work"' EXIT
 src=$root/tools/mrbbc
 rt=$root/tests/mrbbc/runtime
 here=$root/tests/mrbbc/world_image
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" \
-  "$src/mrbbc_lower_main.cpp" || exit 1
-NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$work/nfcast-rb" > /dev/null || exit 1
+# the lowerer (tests/mrbbc/lower/build_lower.sh: the lowering suite's build, kept for the same sources) and the nfcast-rb
+# host (a copy of the build kept in build/nfcast-rb, scripts/nfcast-rb-build.rb --cached), at once
+"$root/tests/mrbbc/lower/build_lower.sh" "$work/lower" &
+lower_pid=$!
+NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" --cached "$work/nfcast-rb" > /dev/null || exit 1
+wait "$lower_pid" || exit 1
 X=$work/nfcast-rb
 export MRBBC_LOWER=$work/lower NFCAST_RB=$X MRBBC_WORLD_CACHE=$work/cache
 unset MRBBC_WORLD_DUMP MRBBC_WORLD_DUMP_AT MRBBC_WORLD_IMAGE MRBBC_WORLD_RESTORE MRBBC_WORLD_RESTORE_PROGRAM \

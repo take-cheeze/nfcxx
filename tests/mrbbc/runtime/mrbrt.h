@@ -1,7 +1,7 @@
 /* mrbrt: the runtime of the mruby bytecode producer (tools/mrbbc). A register is an MV, in one of three layouts that the
  * lowering and this runtime agree on (mrbbc_lower --value=..., MRBBC_VALUE here; docs/notes/mrbbc-pathb.md, "Values"):
  *   MRBBC_VALUE 8 (the default): a 64-bit word. An integer of the small range (63 bits) is (i << 1) | 1, a symbol is
- *     (index << 2) | 2, nil, false and true are the words 0, 4 and 12, and any other value is the address of an object,
+ *     (index << 2) | 2, false, nil and true are the words 0, 4 and 20 (CRuby's), and any other value is the address of an object,
  *     whose header holds its tag. An integer outside the small range is a boxed object of tag MRBBC_INT.
  *   MRBBC_VALUE 4: the same with a 32-bit word (31-bit small integers). On a 64-bit host the objects are in an arena below
  *     2 GB, so their addresses fit.
@@ -78,13 +78,20 @@ typedef struct MV {
   MRBBC_WORD w;
   MRBBC_MV_TRUTH
 } MV;
-#define MRBBC_W_NIL 0u
-#define MRBBC_W_FALSE 4u
-#define MRBBC_W_TRUE 12u
+/* CRuby's words for false, nil and true (special_consts.h): the zero word is false, as a CRuby VALUE's is */
+#define MRBBC_W_FALSE 0u
+#define MRBBC_W_NIL 4u
+#define MRBBC_W_TRUE 20u
 #else
 #error "MRBBC_VALUE is 16, 8 or 4"
 #endif
 typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
+/* A static initializer of nil (a static MV is the zero word otherwise, which is false in the word layouts, as in CRuby) */
+#if MRBBC_VALUE == 16
+#define MRBBC_NIL_INIT {MRBBC_NIL, 0}
+#else
+#define MRBBC_NIL_INIT {MRBBC_W_NIL}
+#endif
 
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */
@@ -137,6 +144,14 @@ int mrbbc_tag(const MV *v);
 #ifndef MRBBC_GC_CONSERVATIVE
 #define MRBBC_GC_CONSERVATIVE 0
 #endif
+/* -DMRBBC_GC_MMTK=1: the objects are MMTk's (tools/mmtk-mrbbc, a non-moving plan; docs/notes/mrbbc-mmtk.md), traced by the
+ * same code with the same precise roots. */
+#ifndef MRBBC_GC_MMTK
+#define MRBBC_GC_MMTK 0
+#endif
+#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
+#error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
+#endif
 typedef struct MrbbcGCFrame {
   struct MrbbcGCFrame *prev;
   MV *base;
@@ -174,6 +189,7 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 /* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
+void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -228,6 +244,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
+/* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
+MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
@@ -317,7 +335,11 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
  * cell of MRBBC_SEND_IC_BYTES the site owns (the class of the last object receiver and the method found on it, while no
  * method table has changed). name is the site's own name string. */
-#define MRBBC_SEND_IC_BYTES 48
+#if MRBBC_VALUE == 16
+#define MRBBC_SEND_IC_BYTES 80
+#else
+#define MRBBC_SEND_IC_BYTES 64
+#endif
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
 /* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
  * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
@@ -597,6 +619,13 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
+/* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
+ * force_encoding) */
+int mrbbc_str_enc(const MV *value);
+void mrbbc_str_set_enc(MV *value, int enc);
+/* dst = the superclass of the class cls (nil for Object, a module, or another value); mrbbc_is_module: 1 for a module */
+void mrbbc_superclass(MV *dst, const MV *cls);
+int mrbbc_is_module(const MV *cls);
 void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));
@@ -718,7 +747,8 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
                        MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS, MRBBC_S1_HASH_DEFAULT_EQ,
                        MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET,
-                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND };
+                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND,
+                       MRBBC_S1_HASH_DEFAULT_PROC_EQ };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
@@ -909,6 +939,8 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
+void mrbbc_new_blk_check(const MV *cls);
 /* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
@@ -1107,7 +1139,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
-                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH };
+                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
+                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

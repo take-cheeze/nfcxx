@@ -119,6 +119,7 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
+  uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
@@ -336,7 +337,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
-       BC_IO_ERROR, BC_EOF_ERROR, BC_COUNT };
+       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in

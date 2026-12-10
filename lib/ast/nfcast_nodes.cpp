@@ -210,7 +210,9 @@ struct ParenNode : Node {
 // arithmetic
 // ================================================================================================================
 inline bool is_int_op(int op) { return op == AR_ADD || op == AR_SUB || op == AR_MUL || op == AR_MOD || op == AR_IDIV; }
-inline bool is_bit_op(int op) { return op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR; }
+inline bool is_bit_op(int op) {
+  return op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR || op == AR_SAR;
+}
 
 // Integer arithmetic of an operator (may raise for // and %).
 template <int OP>
@@ -227,6 +229,7 @@ inline Value ar_ii(State& S, std::int64_t a, std::int64_t b) {
     case AR_BXOR: return Value::integer(a ^ b);
     case AR_SHL: return Value::integer(shift_left(a, b));
     case AR_SHR: return Value::integer(shift_left(a, static_cast<std::int64_t>(0u - y)));
+    case AR_SAR: return Value::integer(shift_arith(a, b));
     default: return Value();
   }
 }
@@ -325,7 +328,7 @@ struct ArithBase : Node {
   virtual Value compute(Frame& f, const Value& a, const Value& b) = 0;
   Value generic(Frame& f, const Value& a, const Value& b) {
     f.line = line;
-    return arith_slow(*f.S, op, a, b, l_, r_);
+    return arith_slow(*f.S, op, a, b, l_, r_, compound);
   }
 };
 
@@ -413,6 +416,7 @@ ArithBase* make_ii(Frame& f, Node* self, int op, Node* l, Node* r) {
     case AR_BXOR: return respec_shape<ArithII, AR_BXOR, ArithBase>(f, self, l, r);
     case AR_SHL: return respec_shape<ArithII, AR_SHL, ArithBase>(f, self, l, r);
     case AR_SHR: return respec_shape<ArithII, AR_SHR, ArithBase>(f, self, l, r);
+    case AR_SAR: return respec_shape<ArithII, AR_SAR, ArithBase>(f, self, l, r);
     default: return respec<ArithGen>(f, self, op, l, r);
   }
 }
@@ -462,6 +466,7 @@ inline Value ar_ii_rt(State& S, int op, std::int64_t a, std::int64_t b) {
     case AR_BXOR: return ar_ii<AR_BXOR>(S, a, b);
     case AR_SHL: return ar_ii<AR_SHL>(S, a, b);
     case AR_SHR: return ar_ii<AR_SHR>(S, a, b);
+    case AR_SAR: return ar_ii<AR_SAR>(S, a, b);
     default: return Value();
   }
 }
@@ -653,7 +658,7 @@ struct ConcatNode : Node {
       S.top = base + i + 1;
     }
     f.line = line;
-    Value r = concat_slow(S, base, n, parts_.data());
+    Value r = concat_slow(S, base, n, parts_.data(), compound);
     S.top = base;
     return r;
   }
@@ -2430,6 +2435,118 @@ struct BreakNode : Node {
   int exec(Frame& f) override { count_node(f); return C_BREAK; }
 };
 
+// ================================================================================================================
+// the LuaJIT 3.0 syntax (docs/notes/luajit.md). None of these classes is in the tier's view (nfcast_tier_view.inc) or the inliner's
+// cloner (nfcast_inline.inc): a function or a loop that has one runs in the interpreter, and a call of it is not inlined. What the
+// parser can write with the classes above instead (compound assignment, `const`, short functions) does not come here.
+// ================================================================================================================
+struct ContinueNode : Node {  // `continue`: the rest of the body of the innermost loop is skipped
+  Value eval(Frame& f) override { count_node(f); return Value(); }
+  int exec(Frame& f) override { count_node(f); return C_CONTINUE; }
+};
+
+// `c ? a : b`, and the value of a safe navigation chain (`t?.x.y`: the condition binds and tests the links, the value is the rest of
+// the chain, the other value nil). MULTI: the chain ends in a call whose results all count (`f(t?.g())`), as LuaJIT keeps them.
+struct CondNode : Node {
+  Node *c_, *a_, *b_;
+  bool multi_;
+  CondNode(Node* c, Node* a, Node* b, bool multi) : c_(c), a_(a), b_(b), multi_(multi) {
+    adopt(c_);
+    adopt(a_);
+    adopt(b_);
+  }
+  Value eval(Frame& f) override {
+    count_node(f);
+    return c_->eval(f).truthy() ? a_->eval(f) : b_->eval(f);
+  }
+  void evalMulti(Frame& f, Rets& out) override {
+    count_node(f);
+    if (c_->eval(f).truthy()) a_->evalMulti(f, out);
+    else out.push(b_->eval(f));
+  }
+  bool is_multi() const override { return multi_; }
+};
+
+// `a ?? b`: a unless it is nil (false is kept), else b, which is evaluated only then.
+struct CoalesceNode : Node {
+  Node *l_, *r_;
+  CoalesceNode(Node* l, Node* r) : l_(l), r_(r) {
+    adopt(l_);
+    adopt(r_);
+  }
+  Value eval(Frame& f) override {
+    count_node(f);
+    Value a = l_->eval(f);
+    return a.is_nil() ? r_->eval(f) : a;
+  }
+};
+
+// Evaluates E once into a hidden slot of the frame (one the parser allocated and never names) and gives whether the value is not nil
+// (CHECK) or true. The link of a safe navigation chain, and the object and key of a compound assignment to a computed target.
+struct BindNode : Node {
+  int slot_;
+  Node* e_;
+  bool check_;
+  BindNode(int slot, Node* e, bool check) : slot_(slot), e_(e), check_(check) { adopt(e_); }
+  Value eval(Frame& f) override {
+    count_node(f);
+    Value v = e_->eval(f);
+    f.base[slot_] = v;
+    return Value::boolean(!check_ || !v.is_nil());
+  }
+};
+
+// Reads what a BindNode stored. Error messages name the expression that was bound, as if it were evaluated here ("field 'x'").
+struct TempNode : Node {
+  int slot_;
+  std::string desc_;
+  TempNode(int slot, std::string d) : slot_(slot), desc_(std::move(d)) {}
+  Value eval(Frame& f) override { count_node(f); return f.base[slot_]; }
+  bool is_simple() const override { return true; }
+  void describe(std::string& out) const override { out = desc_; }
+};
+
+// `function f(a, ...va)`: the table of the extra arguments, with their count in `n` (table.pack's shape). The parser declares the
+// local `va` with this as its value at the top of the body.
+struct VarargPackNode : Node {
+  Value eval(Frame& f) override {
+    count_node(f);
+    State& S = *f.S;
+    Table* t = S.new_table(static_cast<std::uint32_t>(f.nva), 1);
+    Value tv = Value::table(t);
+    for (int i = 0; i < f.nva; ++i) t->set_int(S, i + 1, f.va[i]);
+    t->set_str(S, S.str("n"), Value::integer(f.nva));
+    return tv;
+  }
+};
+
+// `name[k]` and `name.n` of a named vararg `...name` whose table is never built (the function only reads it that way, so the table
+// would hold exactly the extra arguments and n): read from the frame's varargs. LuaJIT 3.0 plans the same ("the VM can avoid the
+// table allocation when it is only read by indexing").
+struct VaIndexNode : Node {
+  Node* key_;
+  String* name_;
+  std::string var_;
+  VaIndexNode(Node* k, String* nm, std::string var) : key_(k), name_(nm), var_(std::move(var)) { adopt(key_); }
+  void describe(std::string& out) const override {
+    if (name_) out = "field '" + std::string(name_->view()) + "'";
+    else if (const ConstNode* c = dynamic_cast<const ConstNode*>(key_); c && c->v.t == T_INT && static_cast<std::uint64_t>(c->v.i) <= 255)
+      out = "field 'integer index'";
+    else out = "field '?'";
+  }
+  Value eval(Frame& f) override {
+    count_node(f);
+    if (name_) return name_->view() == "n" ? Value::integer(f.nva) : Value();
+    Value k = key_->eval(f);
+    std::int64_t i;
+    if (k.t == T_INT) i = k.i;
+    else if (k.t == T_FLT && k.d >= 1 && k.d <= 2147483647.0 && k.d == static_cast<double>(static_cast<std::int64_t>(k.d))) i = static_cast<std::int64_t>(k.d);
+    else if (k.t == T_STR && k.s()->view() == "n") return Value::integer(f.nva);
+    else return Value();  // any other key (nil included) is absent from the table
+    return i >= 1 && i <= f.nva ? f.va[i - 1] : Value();
+  }
+};
+
 }  // namespace
 
 #include "nfcast_tier_view.inc"  // the tier's read-only view of the node classes above
@@ -2543,6 +2660,62 @@ Node* n_forin(Proto& P, int line, std::vector<VarInfo*> vars, std::vector<Node*>
 Node* n_localfunc(Proto& P, int line, VarInfo* var, Node* fn) { return mk<LocalFuncNode>(P, line, P, var, fn); }
 Node* n_return(Proto& P, int line, std::vector<Node*> exprs) { return mk<ReturnNode>(P, line, std::move(exprs)); }
 Node* n_break(Proto& P, int line) { return mk<BreakNode>(P, line); }
+Node* n_continue(Proto& P, int line) { return mk<ContinueNode>(P, line); }
+Node* n_cond(Proto& P, int line, Node* c, Node* a, Node* b, bool multi) { return mk<CondNode>(P, line, c, a, b, multi); }
+Node* n_coalesce(Proto& P, int line, Node* a, Node* b) { return mk<CoalesceNode>(P, line, a, b); }
+Node* n_bind(Proto& P, int line, int slot, Node* e, bool check) { return mk<BindNode>(P, line, slot, e, check); }
+Node* n_temp(Proto& P, int line, int slot, const std::string& desc) { return mk<TempNode>(P, line, slot, desc); }
+Node* n_reread(Proto& P, Node* n, bool vars) {
+  if (ConstNode* c = dynamic_cast<ConstNode*>(n)) return mk<ConstNode>(P, n->line, c->v);
+  if (TempNode* t = dynamic_cast<TempNode*>(n)) return mk<TempNode>(P, n->line, t->slot_, t->desc_);
+  if (LocalNode* l = dynamic_cast<LocalNode*>(n)) {
+    if (!l->vi) return nullptr;  // only at parse time, before patch()
+    return mk<LocalNode>(P, n->line, P, l->vi);
+  }
+  if (!vars) return nullptr;
+  if (UpvalNode* u = dynamic_cast<UpvalNode*>(n)) return mk<UpvalNode>(P, n->line, u->idx, u->name);
+  if (GlobalNode* g = dynamic_cast<GlobalNode*>(n)) return mk<GlobalNode>(P, n->line, g->name);
+  return nullptr;
+}
+void n_split_indexed(Node* n, Node** obj, Node** key, String** name) {
+  *obj = *key = nullptr;
+  *name = nullptr;
+  if (n->node_kind() == 2) {
+    FieldBase* fb = static_cast<FieldBase*>(n);
+    *obj = fb->obj_;
+    *name = fb->name_;
+  } else if (n->node_kind() == 3) {
+    IndexBase* ib = static_cast<IndexBase*>(n);
+    *obj = ib->obj_;
+    *key = ib->key_;
+  }
+}
+Node* n_vararg_pack(Proto& P, int line) { return mk<VarargPackNode>(P, line); }
+String* n_global_name(Node* n) {
+  GlobalNode* g = dynamic_cast<GlobalNode*>(n);
+  return g ? g->name : nullptr;
+}
+String* n_target_root(Node* n) {
+  while (n && (n->node_kind() == 2 || n->node_kind() == 3)) {
+    Node *o, *k;
+    String* nm;
+    n_split_indexed(n, &o, &k, &nm);
+    n = o;
+  }
+  return n ? n_global_name(n) : nullptr;
+}
+void n_bind_const(Proto& P, Node* read, const Value& v) {
+  if (v.is_gc()) P.kvals.push_back(v);
+  read->rewire(mk<ConstNode>(P, read->line, v));
+}
+bool n_va_read(Proto& P, Node* read, const std::string& var) {
+  Node *o, *k;
+  String* nm;
+  n_split_indexed(read, &o, &k, &nm);
+  if (!o || !read->slot) return false;
+  read->rewire(mk<VaIndexNode>(P, read->line, k, nm, var));
+  return true;
+}
 
 // ================================================================================================================
 // inlining of small script functions

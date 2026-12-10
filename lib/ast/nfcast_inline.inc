@@ -115,6 +115,7 @@ struct ParamSub {  // what a parameter is replaced by (None: it stays in its slo
 struct Cloner {
   std::vector<std::unique_ptr<Node>> made;
   std::vector<String*> strs;  // strings the new nodes refer to
+  std::vector<Value> kvs;     // other collectable constants they refer to (State::bind_globals)
   int budget;
   const ParamSub* sub = nullptr;  // per parameter slot, when parameters are substituted
   int nsub = 0;
@@ -138,6 +139,7 @@ struct Cloner {
     T* c = new T(static_cast<A&&>(a)...);
     made.emplace_back(c);
     c->line = orig->line;
+    c->compound = orig->compound;
     return c;
   }
   template <class T>
@@ -159,6 +161,7 @@ struct Cloner {
     P.inline_nodes += made.size();
     for (std::unique_ptr<Node>& n : made) P.arena.push_back(std::move(n));
     for (String* s : strs) P.consts.push_back(s);
+    for (const Value& v : kvs) P.kvals.push_back(v);
     made.clear();
   }
 
@@ -168,6 +171,7 @@ struct Cloner {
     // ---- leaves
     if (auto* x = dynamic_cast<ConstNode*>(n)) {
       if (x->v.t == T_STR) strs.push_back(x->v.s());
+      else if (x->v.is_gc()) kvs.push_back(x->v);
       return make<ConstNode>(n, x->v);
     }
     if (auto* x = dynamic_cast<LocalNode*>(n)) {
@@ -176,6 +180,7 @@ struct Cloner {
         const ParamSub& p = sub[x->slot];
         if (p.k == ParamSub::Local) return make<SubstLocal>(n, p.up + 1, p.slot, x->name);
         if (p.v.t == T_STR) strs.push_back(p.v.s());
+        else if (p.v.is_gc()) kvs.push_back(p.v);
         return make<SubstConst>(n, p.v, x->name);
       }
       return copy(x);
@@ -211,6 +216,24 @@ struct Cloner {
       Node* r = l ? clone(x->r_) : nullptr;
       return r ? make<OrNode>(n, l, r) : nullptr;
     }
+    // ---- the LuaJIT 3.0 syntax (docs/notes/luajit.md): a hidden slot of BindNode / TempNode is one of the callee's, in its frame
+    if (auto* x = dynamic_cast<CondNode*>(n)) {
+      Node* c = clone(x->c_);
+      Node* a = c ? clone(x->a_) : nullptr;
+      Node* b = a ? clone(x->b_) : nullptr;
+      return b ? make<CondNode>(n, c, a, b, x->multi_) : nullptr;
+    }
+    if (auto* x = dynamic_cast<CoalesceNode*>(n)) {
+      Node* l = clone(x->l_);
+      Node* r = l ? clone(x->r_) : nullptr;
+      return r ? make<CoalesceNode>(n, l, r) : nullptr;
+    }
+    if (auto* x = dynamic_cast<BindNode*>(n)) {
+      Node* e = clone(x->e_);
+      return e ? make<BindNode>(n, x->slot_, e, x->check_) : nullptr;
+    }
+    if (auto* x = dynamic_cast<TempNode*>(n)) return make<TempNode>(n, x->slot_, x->desc_);
+    if (dynamic_cast<ContinueNode*>(n)) return make<ContinueNode>(n);
     if (auto* x = dynamic_cast<ConcatNode*>(n)) {
       std::vector<Node*> parts;
       return list(parts, x->parts_) ? make<ConcatNode>(n, std::move(parts)) : nullptr;

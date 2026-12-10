@@ -166,6 +166,9 @@ class Ours:
                     self.seq.copy(self.part(i + 1, "x", S * H, np.float16).view(np.uint8), self.y[i][:S * H].view(np.uint8))
             self.seq.close()
         self.head, self.head_rows = P.load_head(dev, head_dir)
+        self.vocab_order = self.head.vocab_order  # a mixed head's logits are not in token order (plamo3_head_mix.py)
+        if self.vocab_order is not None:
+            self.vocab_inverse = np.argsort(self.vocab_order)
         self.embed = np.load(os.path.join(head_dir, "embed.npy"), mmap_mode="r")
         ref = R.Plamo3Reference(R.load_config(checkpoint), None)
         self.rope = {False: (ref.inv_local, 1.0), True: (ref.inv_full, ref.conc)}
@@ -179,6 +182,8 @@ class Ours:
         """Part `name` of layer i's input, `count` elements of `dtype`."""
         offs = self.kind[self.full(i)][2]
         return self.raw[i][offs[name]:offs[name] + count * np.dtype(dtype).itemsize].view(dtype)
+
+    best, in_token_order = P.Npu.best, P.Npu.in_token_order  # feed_rows()' logits are in the head's order
 
     tree = True  # feed() takes `parents`: the block's rows as a tree of drafts
 
@@ -258,6 +263,7 @@ class Ours:
             logits = P.head_finish(self.head, self.head_rows, logits_rows, head)
         else:
             logits = P.head_logits(self.head, self.head_rows, x.astype(np.float32), logits_rows)
+        logits = [self.in_token_order(lg) for lg in logits]
         m = keep(logits) if keep else n
         if not isinstance(m, int):  # the kept rows: move any off their positions' slots
             path, m = list(m), len(m)
