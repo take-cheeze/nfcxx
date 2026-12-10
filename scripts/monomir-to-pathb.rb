@@ -132,15 +132,18 @@ def rust_type_to_pathb(ty, types)
     end
     if ty.start_with?("[")
       if ty.include?(";")
-        inner, n = ty[1...-1].split(";", 2).map(&:strip)
-        return "(array #{n.to_i} #{rust_type_to_pathb(inner, types)})"
+        # A fixed-size array is an aggregate named by its Rust type, as mrustc's C wraps it in a struct: it is passed
+        # and returned by value with the abi-type of its elements (declared at the end of the module).
+        $array_types[ty] = true if $array_types
+        return "(struct #{ty.inspect})"
       else
         inner = ty[1...-1].strip
         return "(array ? #{rust_type_to_pathb(inner, types)})"
       end
     end
     if ty.include?("fn") && (ty.include?("extern") || ty.include?("unsafe") || ty.strip.start_with?("fn"))
-      return "(fn void ())"
+      # A function pointer is a pointer-sized scalar (a bare function type is not an object type in Path B).
+      return "(ptr (fn void ()))"
     end
     "(struct #{ty.inspect})"
   end
@@ -708,6 +711,15 @@ def abi_form(ty, types)
   $abi_table[key] = form
   form
 end
+# [Path B type, size in bytes] of an atomic intrinsic's element type: an integer, a bool or a (thin) pointer.
+def atomic_scalar(ety, types)
+  pt = rust_type_to_pathb(ety, types)
+  pt = "unsigned_long" if pt.start_with?("(")
+  sz, _ = type_size_align(ety, types)
+  sz = 8 unless [1, 2, 4, 8].include?(sz)
+  [pt, sz]
+end
+
 def note_fat(ty, types)
   return unless ty
   ty = ty.strip
@@ -1705,6 +1717,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
         r = regi; regi += 1
         stmts << "(let %#{r} #{pathb_ret} #{val})"
         $ret_reg = r
+        stmts << "(store #{pathb_ret} $\"retval\" %#{r})"
       end
     end
     return regi
@@ -2256,6 +2269,7 @@ src.scan(/^fn \S+?\([^\n]*?\)\s*:[^\n]+? \{\n(.*?)\n\}/m) do |m|
 end
 
 $abi_table = {}
+$array_types = {}
 
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
@@ -2283,6 +2297,11 @@ types.each do |tname, tinfo|
   al = 1 if al < 1
   form = abi_form(tname, types)
   next if form.nil?
+  # mrustc's C gives a zero-sized struct one char (`struct { char _d; }`), which is passed in a register: the same
+  # here, so that arguments after it line up with the gcc-built crates.
+  if sz == 0
+    sz = 1; al = 1; form = "(leaf 0 b)"
+  end
   lines << "(abi-type #{tname.inspect} #{sz} #{al} #{form})"
 end
 
@@ -2478,6 +2497,11 @@ functions.each do |fn|
     pt = rust_type_to_pathb(t, types)
     if pt == "void"
       param_reg[i] = nil
+      # A unit parameter takes the register of its one-char struct (see the arguments).
+      if t.strip == "()"
+        param_lines << "(param %#{ri} \"arg#{i}\" unsigned_char)"
+        ri += 1
+      end
       next
     end
     param_reg[i] = ri
@@ -2804,8 +2828,10 @@ functions.each do |fn|
             genparams = split_top(gm[2])
           end
         end
+        quoted_callee = false
         if fexpr && fexpr =~ /\"([^\"]+)\"/
           fexpr = $1
+          quoted_callee = true
         end
         if fexpr == "ZRG2cD8std0_0_02rt10lang_start0g"
           fexpr = "ZRG2cD8std0_0_02rt10lang_start1gT0"
@@ -2818,7 +2844,9 @@ functions.each do |fn|
         arg_vals = []
         raw_args.each_with_index do |a, ai|
           at = place_type(a, types, locals, params)
-          if at == "()" || at == "!"
+          if at == "()" || at == "!" || (at.nil? && a.gsub(/\s/, "") == "()")
+            # mrustc's C passes a unit argument as a one-char struct (tUNIT) in a register: a byte here (not to intrinsics).
+            arg_vals << ["(const unsigned_char 0)", "()"] unless quoted_callee
             next
           end
           if at.nil? && (a.match(/^[A-Za-z]/).nil? || const_int_value(a))
@@ -2878,6 +2906,8 @@ functions.each do |fn|
         dest_ty = dest == "RETURN" ? (pathb_ret == "void" && !$agg_ret ? nil : ret) : place_type(dest, types, locals, params)
         dest_pt = dest == "RETURN" ? ($agg_ret ? rust_type_to_pathb(ret, types) : pathb_ret) : (dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long")
         ret_void = dest == "RETURN" ? (pathb_ret == "void" && !$agg_ret) : (dest_pt.nil? || dest_pt == "void")
+        # A zero-sized result is not stored: its one-byte register value would overwrite the field it shares an offset with.
+        ret_void = true if dest != "RETURN" && dest_ty && type_size_align(dest_ty, types)[0] == 0
         dest_agg = !ret_void && dest_pt.start_with?("(") && !dest_pt.start_with?("(ptr") && !dest_pt.start_with?("(fn")
         dest_addr = nil
         if dest_agg
@@ -2900,6 +2930,7 @@ functions.each do |fn|
                   r = regi; regi += 1
                   stmts << "(let %#{r} #{pathb_ret} (load #{pathb_ret} #{baddr}))"
                   $ret_reg = r
+                  stmts << "(store #{pathb_ret} $\"retval\" %#{r})"
                 end
               else
                 r = regi; regi += 1
@@ -2917,6 +2948,7 @@ functions.each do |fn|
               r = regi; regi += 1
               stmts << "(let %#{r} #{pathb_ret} #{val})"
               $ret_reg = r
+              stmts << "(store #{pathb_ret} $\"retval\" %#{r})"
             end
           else
             r = regi; regi += 1
@@ -3114,16 +3146,24 @@ functions.each do |fn|
               r = regi; regi += 1
               stmts << "(let %#{r} #{ty} (#{op} #{ty} #{arg_vals[0][0]} #{arg_vals[1][0]}))"
               addr, regi = place_addr(dest, types, locals, params, param_reg, stmts, regi)
-              stmts << "(store #{ty} #{addr} %#{r})"
-              flag_off = 8
+              # The (T, bool) tuple's fields are where its type record puts them (mrustc may put the bool first).
+              flag_off = 8; val_off = 0
               dty = place_type(dest, types, locals, params)
               if dty && types[dty] && types[dty][:fields]
                 types[dty][:fields].each do |f|
-                  if f[:type] == "bool"
+                  if f[:type] == "bool" && ty != "bool"
                     flag_off = f[:off]
-                    break
+                  else
+                    val_off = f[:off]
                   end
                 end
+              end
+              if val_off == 0
+                stmts << "(store #{ty} #{addr} %#{r})"
+              else
+                rvo = regi; regi += 1
+                stmts << "(let %#{rvo} (ptr #{ty}) (offset #{addr} #{val_off}))"
+                stmts << "(store #{ty} %#{rvo} %#{r})"
               end
               r2 = regi; regi += 1
               stmts << "(let %#{r2} (ptr bool) (offset #{addr} #{flag_off}))"
@@ -3169,51 +3209,54 @@ functions.each do |fn|
                     stmts << "(let %#{r2b} bool (ne long %#{rhi} %#{ra}))"
                     stmts << "(let %#{ro} bool (and bool %#{r1} %#{r2b}))"
                   else
+                    # The product overflowed when dividing it by a (not 0, not -1) does not give b back, or when
+                    # a is -1 and b is the minimum. The divisor is never 0 or -1 (cdiv traps on both).
                     rz = regi; regi += 1
                     stmts << "(let %#{rz} bool (eq long %#{a64} (const long 0)))"
-                    rz2 = regi; regi += 1
-                    stmts << "(let %#{rz2} bool (eq long %#{b64} (const long 0)))"
-                    rz3 = regi; regi += 1
-                    stmts << "(let %#{rz3} bool (or bool %#{rz} %#{rz2}))"
+                    rm1 = regi; regi += 1
+                    stmts << "(let %#{rm1} bool (eq long %#{a64} (const long -1)))"
+                    rsk = regi; regi += 1
+                    stmts << "(let %#{rsk} bool (or bool %#{rz} %#{rm1}))"
+                    rdz = regi; regi += 1
+                    stmts << "(let %#{rdz} long (iconv long %#{rz}))"
+                    rdm = regi; regi += 1
+                    stmts << "(let %#{rdm} long (iconv long %#{rm1}))"
+                    rdm2 = regi; regi += 1
+                    stmts << "(let %#{rdm2} long (wadd long %#{rdm} %#{rdm}))"
+                    rd1 = regi; regi += 1
+                    stmts << "(let %#{rd1} long (wadd long %#{a64} %#{rdz}))"
+                    rd = regi; regi += 1
+                    stmts << "(let %#{rd} long (wadd long %#{rd1} %#{rdm2}))"
                     rq = regi; regi += 1
-                    stmts << "(let %#{rq} long (cdiv long %#{rr} %#{a64}))"
+                    stmts << "(let %#{rq} long (cdiv long %#{rr} %#{rd}))"
                     rq2 = regi; regi += 1
                     stmts << "(let %#{rq2} bool (ne long %#{rq} %#{b64}))"
-                    ra1 = regi; regi += 1
-                    stmts << "(let %#{ra1} bool (ne long %#{a64} (const long -1)))"
+                    rnsk = regi; regi += 1
+                    stmts << "(let %#{rnsk} bool (ne bool %#{rsk} (const bool 1)))"
                     rmn = regi; regi += 1
-                    stmts << "(let %#{rmn} bool (and bool %#{ra1} %#{rq2}))"
-                    ra2 = regi; regi += 1
-                    stmts << "(let %#{ra2} bool (eq long %#{a64} (const long -1)))"
+                    stmts << "(let %#{rmn} bool (and bool %#{rnsk} %#{rq2}))"
                     rb2 = regi; regi += 1
-                    stmts << "(let %#{rb2} bool (ne long %#{b64} (const long -9223372036854775808)))"
+                    stmts << "(let %#{rb2} bool (eq long %#{b64} (const long -9223372036854775808)))"
                     rmn2 = regi; regi += 1
-                    stmts << "(let %#{rmn2} bool (and bool %#{ra2} %#{rb2}))"
-                    rnov = regi; regi += 1
-                    stmts << "(let %#{rnov} bool (or bool %#{rmn} %#{rmn2}))"
-                    rnz = regi; regi += 1
-                    stmts << "(let %#{rnz} bool (ne bool %#{rz3} (const bool 1)))"
-                    rfin = regi; regi += 1
-                    stmts << "(let %#{rfin} bool (and bool %#{rnz} %#{rnov}))"
-                    stmts << "(let %#{ro} bool %#{rfin})"
+                    stmts << "(let %#{rmn2} bool (and bool %#{rm1} %#{rb2}))"
+                    stmts << "(let %#{ro} bool (or bool %#{rmn} %#{rmn2}))"
                   end
                 else
                   if op == "wmul"
+                    # Overflow when a is not 0 and the product divided by a is not b; the divisor is a, or 1 when a is 0.
                     rz = regi; regi += 1
                     stmts << "(let %#{rz} bool (eq unsigned_long %#{a64} (const unsigned_long 0)))"
-                    rz2 = regi; regi += 1
-                    stmts << "(let %#{rz2} bool (eq unsigned_long %#{b64} (const unsigned_long 0)))"
-                    rz3 = regi; regi += 1
-                    stmts << "(let %#{rz3} bool (or bool %#{rz} %#{rz2}))"
+                    rdz = regi; regi += 1
+                    stmts << "(let %#{rdz} unsigned_long (iconv unsigned_long %#{rz}))"
+                    rd = regi; regi += 1
+                    stmts << "(let %#{rd} unsigned_long (wadd unsigned_long %#{a64} %#{rdz}))"
                     rq = regi; regi += 1
-                    stmts << "(let %#{rq} unsigned_long (cdiv unsigned_long %#{rr} %#{a64}))"
+                    stmts << "(let %#{rq} unsigned_long (cdiv unsigned_long %#{rr} %#{rd}))"
                     rq2 = regi; regi += 1
                     stmts << "(let %#{rq2} bool (ne unsigned_long %#{rq} %#{b64}))"
                     rnz = regi; regi += 1
-                    stmts << "(let %#{rnz} bool (ne bool %#{rz3} (const bool 1)))"
-                    rnov = regi; regi += 1
-                    stmts << "(let %#{rnov} bool (and bool %#{rnz} %#{rq2}))"
-                    stmts << "(let %#{ro} bool %#{rnov})"
+                    stmts << "(let %#{rnz} bool (ne bool %#{rz} (const bool 1)))"
+                    stmts << "(let %#{ro} bool (and bool %#{rnz} %#{rq2}))"
                   else
                     if op == "wadd"
                       stmts << "(let %#{ro} bool (lt.u unsigned_long %#{rr} %#{a64}))"
@@ -3402,19 +3445,14 @@ functions.each do |fn|
               end
             end
           when "atomic_cxchg", "atomic_cxchgweak"
+            # Atomics are calls of the __atomic_* functions, as be/nfcxx_ir.c lowers C's atomics: pathb-ssa-qbe makes the
+            # 4- and 8-byte ones locked instructions, the others link libatomic. mrustc drops the orders: sequentially consistent.
             ety = iparams[0] || "u8"
-            ept = rust_type_to_pathb(ety, types)
-            ept = "unsigned_long" if ept.start_with?("(ptr") || ept.start_with?("(fn")
-            ept = "unsigned_long" if ept.start_with?("(")
+            ept, asz = atomic_scalar(ety, types)
             if arg_vals.size >= 3
-              r1 = regi; regi += 1
-              stmts << "(let %#{r1} #{ept} (load #{ept} #{arg_vals[0][0]}))"
-              rok = regi; regi += 1
-              stmts << "(let %#{rok} bool (eq #{ept} %#{r1} #{arg_vals[1][0]}))"
-              stmts << "(if %#{rok} (then (store #{ept} #{arg_vals[0][0]} #{arg_vals[2][0]})))"
               addr, regi = place_addr(dest, types, locals, params, param_reg, stmts, regi)
               dty = place_type(dest, types, locals, params)
-              val_off = 8; flag_off = 0
+              val_off = 0; flag_off = asz
               if dty && types[dty] && types[dty][:fields]
                 types[dty][:fields].each do |f|
                   if f[:type] == "bool"
@@ -3424,51 +3462,80 @@ functions.each do |fn|
                   end
                 end
               end
-              stmts << "(store #{ept} #{addr} %#{r1})" if val_off == 0
-              if val_off != 0
-                rv = regi; regi += 1
-                stmts << "(let %#{rv} (ptr #{ept}) (offset #{addr} #{val_off}))"
-                stmts << "(store #{ept} %#{rv} %#{r1})"
-              end
+              # The expected value goes in the result's value field, which the call updates to the old value on failure
+              # (on success the old value is the expected one).
+              rv = regi; regi += 1
+              stmts << "(let %#{rv} (ptr #{ept}) (offset #{addr} #{val_off}))"
+              stmts << "(store #{ept} %#{rv} #{arg_vals[1][0]})"
+              rok = regi; regi += 1
+              weak = iname == "atomic_cxchgweak" ? 1 : 0
+              stmts << "(let %#{rok} bool (call bool &\"__atomic_compare_exchange_#{asz}\" #{arg_vals[0][0]} %#{rv} #{arg_vals[2][0]} (const bool #{weak}) (const int 5) (const int 5)))"
               r2 = regi; regi += 1
               stmts << "(let %#{r2} (ptr bool) (offset #{addr} #{flag_off}))"
               stmts << "(store bool %#{r2} %#{rok})"
             end
           when "atomic_load"
             ety = iparams[0] || "u8"
-            ept = rust_type_to_pathb(ety, types)
-            ept = "unsigned_long" if ept.start_with?("(")
+            ept, asz = atomic_scalar(ety, types)
             if arg_vals.size >= 1
               r = regi; regi += 1
-              stmts << "(let %#{r} #{ept} (load #{ept} #{arg_vals[0][0]}))"
+              stmts << "(let %#{r} #{ept} (call #{ept} &\"__atomic_load_#{asz}\" #{arg_vals[0][0]} (const int 5)))"
               store_dest.call("%#{r}")
             end
           when "atomic_store"
             ety = iparams[0] || "u8"
-            ept = rust_type_to_pathb(ety, types)
-            ept = "unsigned_long" if ept.start_with?("(")
+            ept, asz = atomic_scalar(ety, types)
             if arg_vals.size >= 2
-              stmts << "(store #{ept} #{arg_vals[0][0]} #{arg_vals[1][0]})"
+              stmts << "(eval (call void &\"__atomic_store_#{asz}\" #{arg_vals[0][0]} #{arg_vals[1][0]} (const int 5)))"
             end
           when "atomic_xchg", "atomic_xadd", "atomic_xsub", "atomic_and", "atomic_or", "atomic_xor", "atomic_nand"
             ety = iparams[0] || "u8"
-            ept = rust_type_to_pathb(ety, types)
-            ept = "unsigned_long" if ept.start_with?("(")
-            op = {"atomic_xchg" => nil, "atomic_xadd" => "wadd", "atomic_xsub" => "wsub", "atomic_and" => "and", "atomic_or" => "or", "atomic_xor" => "xor"}[iname]
+            ept, asz = atomic_scalar(ety, types)
+            fn = {"atomic_xchg" => "exchange", "atomic_xadd" => "fetch_add", "atomic_xsub" => "fetch_sub", "atomic_and" => "fetch_and",
+                  "atomic_or" => "fetch_or", "atomic_xor" => "fetch_xor", "atomic_nand" => "fetch_nand"}[iname]
             if arg_vals.size >= 2
               r1 = regi; regi += 1
-              stmts << "(let %#{r1} #{ept} (load #{ept} #{arg_vals[0][0]}))"
-              if op
-                r2 = regi; regi += 1
-                stmts << "(let %#{r2} #{ept} (#{op} #{ept} %#{r1} #{arg_vals[1][0]}))"
-                stmts << "(store #{ept} #{arg_vals[0][0]} %#{r2})"
-              else
-                stmts << "(store #{ept} #{arg_vals[0][0]} #{arg_vals[1][0]})"
-              end
+              stmts << "(let %#{r1} #{ept} (call #{ept} &\"__atomic_#{fn}_#{asz}\" #{arg_vals[0][0]} #{arg_vals[1][0]} (const int 5)))"
               store_dest.call("%#{r1}")
             end
-          when "atomic_fence"
-            nil
+          when "atomic_max", "atomic_min", "atomic_umax", "atomic_umin"
+            # No __atomic_* function: a compare-exchange loop whose expected value lives in the destination.
+            ety = iparams[0] || "u8"
+            ept, asz = atomic_scalar(ety, types)
+            if arg_vals.size >= 2
+              signed = iname == "atomic_max" || iname == "atomic_min"
+              ipt = {1 => "signed_char", 2 => "short", 4 => "int", 8 => "long"}[asz]
+              ipt = {1 => "unsigned_char", 2 => "unsigned_short", 4 => "unsigned_int", 8 => "unsigned_long"}[asz] unless signed
+              # Into RETURN: the retval slot, which the function's RETURN reads.
+              daddr, regi = dest == "RETURN" ? ["$\"retval\"", regi] : place_addr(dest, types, locals, params, param_reg, stmts, regi)
+              n = regi
+              r0 = regi; regi += 1
+              stmts << "(let %#{r0} #{ept} (call #{ept} &\"__atomic_load_#{asz}\" #{arg_vals[0][0]} (const int 5)))"
+              stmts << "(store #{ept} #{daddr} %#{r0})"
+              stmts << "(goto \"amm#{n}\")"
+              stmts << "(label \"amm#{n}\")"
+              rc = regi; regi += 1
+              stmts << "(let %#{rc} #{ept} (load #{ept} #{daddr}))"
+              ra = regi; regi += 1
+              stmts << "(let %#{ra} #{ipt} (iconv #{ipt} %#{rc}))"
+              rb = regi; regi += 1
+              stmts << "(let %#{rb} #{ipt} (iconv #{ipt} #{arg_vals[1][0]}))"
+              # Keep the current value when it is already the max (val < cur) or the min (cur < val).
+              cmp = signed ? "lt.s" : "lt.u"
+              lhs, rhs = iname.end_with?("max") ? ["%#{rb}", "%#{ra}"] : ["%#{ra}", "%#{rb}"]
+              rk = regi; regi += 1
+              stmts << "(let %#{rk} bool (#{cmp} #{ipt} #{lhs} #{rhs}))"
+              stmts << "(if %#{rk} (then (goto \"ammk#{n}\")) (else (goto \"ammn#{n}\")))"
+              [["ammk", "%#{rc}"], ["ammn", arg_vals[1][0]]].each do |lab, des|
+                stmts << "(label \"#{lab}#{n}\")"
+                rok = regi; regi += 1
+                stmts << "(let %#{rok} bool (call bool &\"__atomic_compare_exchange_#{asz}\" #{arg_vals[0][0]} #{daddr} #{des} (const bool 0) (const int 5) (const int 5)))"
+                stmts << "(if %#{rok} (then (goto \"ammd#{n}\")) (else (goto \"amm#{n}\")))"
+              end
+              stmts << "(label \"ammd#{n}\")"
+            end
+          when "atomic_fence", "atomic_singlethreadfence"
+            stmts << (iname == "atomic_fence" ? "(fence)" : "(barrier)")
           when "size_of_val", "align_of_val"
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
             t = iparams[0] || "u8"
@@ -3673,6 +3740,7 @@ functions.each do |fn|
               r = regi; regi += 1
               stmts << "(let %#{r} #{pathb_ret} (call #{pathb_ret} #{callee_code} #{argstr}))"
               $ret_reg = r
+              stmts << "(store #{pathb_ret} $\"retval\" %#{r})"
             end
             stmts << "(goto #{retblk.inspect})"
           else
@@ -3706,10 +3774,12 @@ functions.each do |fn|
           stmts << "(return)"
         elsif pathb_ret == "void"
           stmts << "(return)"
-        elsif $ret_reg
-          stmts << "(return %#{$ret_reg})"
         else
-          stmts << "(return (const #{pathb_ret} 0))"
+          # A scalar result: every assignment of RETURN also stored it in the retval slot (the blocks that assign it
+          # need not dominate this one, so the register of the last assignment is not the result).
+          stmts << "(let %#{regi} #{pathb_ret} (load #{pathb_ret} $\"retval\"))"
+          stmts << "(return %#{regi})"
+          regi += 1
         end
       elsif ln == "DIVERGE"
         stmts << "(unreachable)"
@@ -3968,6 +4038,37 @@ lines << "  (params)"
 lines << "  (eval (call void &\"ZRG1cD3bin4main0g\"))"
 lines << "  (return (const int 0))"
 lines << ")"
+
+# Every fat pointer type the code names (a struct named "&..." or "*...") needs its abi-type: the scans above only see
+# the ones in `let` statements and parameter lists, not those of call arguments, casts or return types.
+declared = {}
+lines.each { |l| declared[$1] = true if l =~ /^\(abi-type "((?:\\.|[^"\\])*)"/ }
+extra = {}
+lines.each do |l|
+  l.scan(/\(struct "([&*](?:\\.|[^"\\])*)"\)/) do |m|
+    n = m[0]
+    next if declared[n] || extra[n]
+    rest = n.gsub('\\"', '"').sub(/^&mut\s+|^&move\s+|^&\s*|^\*const\s+|^\*mut\s+|^\*move\s+/, "")
+    extra[n] = true if fat_rest?(rest, types)
+  end
+end
+lines.insert(1, *extra.keys.map { |n| "(abi-type \"#{n}\" 16 8 (leaf 0 l) (leaf 8 l))" }) unless extra.empty?
+$array_types.each_key do |at|
+  key = at.inspect[1...-1]
+  next if declared[key]
+  sz, al = type_size_align(at, types)
+  next if sz <= 0
+  form = abi_form(at, types)
+  lines.insert(1, "(abi-type #{at.inspect} #{sz} #{[[al, 8].min, 1].max} #{form})") if form
+end
+# A static of another crate (one the dump does not define, such as alloc's STATIC_INNER_SLICE) is an extern global.
+defined_g = {}
+lines.each { |l| defined_g[$1] = true if l =~ /^\((?:global|data) "((?:\\.|[^"\\])*)"/ }
+ext_g = {}
+lines.each do |l|
+  l.scan(/@"((?:\\.|[^"\\])*)"/) { |m| ext_g[m[0]] = true unless defined_g[m[0]] }
+end
+ext_g.each_key { |n| lines << "(global \"#{n}\" unsigned_char 1 1 (extern))" }
 
 output = lines.join("\n") + "\n"
 if outpath

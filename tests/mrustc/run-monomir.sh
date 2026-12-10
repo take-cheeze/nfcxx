@@ -37,7 +37,8 @@ check time tests/mrustc/time.rs $'slept at least 30ms: true\nunder 5s: true\nmon
 check net tests/mrustc/net.rs $'loopback: true\ntcp reply: pong:ping\npeer loopback: true\nudp: datagram from loopback: true\nrefused: ConnectionRefused'
 check signals tests/mrustc/signals.rs "hits 20"
 check dlopen tests/mrustc/dlopen.rs $'strlen via dlsym: 5\nopened libm: true\ncos(0) = 1\nclosed: true\nmissing is null: true\nerror names the library: true'
-check checked tests/mrustc/checked.rs $'None\nSome(12)\nNone\nNone\nNone\nNone\nNone\nSome(200)\nNone\nNone\nNone\nNone\nNone\nSome(170141183460469231731687303715884105728)\n(127, false)\n(0, true)\n(-2147483648, true)\n-2147483648 246\n-32768 255\nSome(16384)\n3486784401 20'
+check atomics tests/mrustc/atomics.rs $'5 9\nOk(-3) Err(7)\n250 4 3\nfalse true\n18446744073709551614 18446744073709551612\n40000\n[15, 14, 13, 12]'
+check checked tests/mrustc/checked.rs $'None\nSome(12)\nNone\nNone\nNone\nNone\nNone\nSome(200)\nNone\nNone\nNone\nNone\nNone\nSome(170141183460469231731687303715884105728)\nNone\n(127, false)\n(0, true)\n(-2147483648, true)\n-2147483648 246\n-32768 255\nSome(16384)\n3486784401 20'
 
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]
