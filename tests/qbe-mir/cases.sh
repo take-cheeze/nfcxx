@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Path B's C++ through qbemir, in process: each tests/cases/*.cpp and tests/qbe-mir/cases/*.cpp is built by nfcxx (NFCXX_PATH=b, its IR kept with
 # PATHB_KEEP), the IR turned into QBE IL by scripts/pathb-ssa-build --il, and the IL run by qbemir-run with libstdc++,
-# libatomic and Path B's support library loaded; the exit code is compared with `// EXPECT: N`.
+# libatomic and Path B's support library loaded; the exit code is compared with `// EXPECT: N`. tests/c/inline_asm_*.c
+# too (C through Path B): their asm helpers are assembled and loaded by qbemir (docs/notes/qbe-mir.md, "Inline asm").
 #   QBE_MIR_FLAGS   extra qbemir-run flags (e.g. -O0, --eager)
 #   QBE_MIR_KEEP    a directory to keep each case's files in (default: a temporary one)
 # Outcomes: ok; refused (qbemir says the IL uses something it does not support); FAIL (anything else).
@@ -13,8 +14,8 @@ out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
 ok=0 refused=0 failed=0 skipped=0
-for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp; do
-  n=$(basename "$f" .cpp) d=$out/$n
+for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp tests/c/inline_asm_*.c; do
+  n=$(basename "$f") n=${n%.*} d=$out/$n
   rm -rf "$d"; mkdir -p "$d"
   if [ -n "$(sed -n 's,^// PATHB-SKIP: *\(.*\),\1,p' "$f" | head -1)" ]; then skipped=$((skipped+1)); continue; fi
   want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)

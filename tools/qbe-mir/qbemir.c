@@ -30,6 +30,7 @@
 #include "mir-gen.h"
 #include "c2mir.h"
 #include "qbemir.h"
+#include "qbemir-elf.h"
 /* QBE after MIR: QBE's macros (R, die, ...) would change MIR's headers */
 #include "all.h"
 
@@ -131,6 +132,17 @@ struct QbeMir {
 	size_t ncent;
 	int cdirty;
 	size_t cloaded, cmade;
+	/* GDB's JIT interface (qbemir-elf.c): the objects registered, one per function MIR made or per cache load */
+	int gdb;
+	void **gdbobj;
+	size_t ngdbobj;
+	/* Path B's inline asm helpers (`# pathb-text` lines, qbemir-elf.c): the units' assembly text (each piece once),
+	   and the object it was assembled and loaded into at link time */
+	char *asmtext;
+	size_t nasmtext;
+	uint64_t *asmseen;
+	size_t nasmseen;
+	AsmObj *asmobj;
 	char err[1024];
 };
 
@@ -291,6 +303,8 @@ resolve(const char *name)
 	if (strncmp(name, IMPORT_PREFIX, strlen(IMPORT_PREFIX)) == 0)
 		name += strlen(IMPORT_PREFIX);
 	if (linking && (p = findsym(linking, name)))
+		return p;
+	if (linking && linking->asmobj && (p = asmobj_sym(linking->asmobj, name)))
 		return p;
 	for (size_t n = 0; n < sizeof rtsyms / sizeof rtsyms[0]; n++)
 		if (strcmp(rtsyms[n].name, name) == 0)
@@ -883,6 +897,56 @@ patch(uint8_t *buf, uint8_t *at, const Loaded *ld)
 	}
 }
 
+/* ---- GDB's JIT interface (qbemir-elf.c): each function's name for a debugger's backtrace and breakpoints, when
+   q->gdb (QBEMIR_GDB=1, a debugger tracing the process, or qbemir_gdb) ---- */
+static void
+gdbkeep(QbeMir *q, void *obj)
+{
+	if (!obj)
+		return;
+	q->gdbobj = xrealloc(q->gdbobj, (q->ngdbobj + 1) * sizeof *q->gdbobj);
+	q->gdbobj[q->ngdbobj++] = obj;
+}
+
+/* the code address of unwind()'s entries: its FDE's first field after the CIE */
+static uint8_t *
+framepc(const unsigned char *x)
+{
+	uint32_t cie;
+	uint64_t pc;
+	memcpy(&cie, x, 4);
+	memcpy(&pc, x + 4 + cie + 8, 8);
+	return (uint8_t *)(uintptr_t)pc;
+}
+
+/* the functions a cache load put in place: one object for all of them (a debugger reads each object it is told of).
+   Their unwind tables are q->frames from f0 on, in the same order, for the functions that have a frame. */
+static void
+gdbloaded(QbeMir *q, uint8_t *base, const Loaded *ld, size_t n, size_t f0)
+{
+	const char **nm = xrealloc(0, n * sizeof *nm);
+	uint8_t **code = xrealloc(0, n * sizeof *code);
+	size_t *len = xrealloc(0, n * sizeof *len);
+	const unsigned char **fr = xrealloc(0, n * sizeof *fr);
+	for (size_t i = 0; i < n; i++) {
+		nm[i] = MIR_item_name(q->ctx, ld[i].f);
+		code[i] = base + ld[i].at;
+		len[i] = ld[i].len;
+		fr[i] = f0 < q->nframes && framepc(q->frames[f0]) == code[i] ? q->frames[f0++] : 0;
+	}
+	gdbkeep(q, qbemir_gdb_add(n, nm, code, len, fr));
+	free(nm);
+	free(code);
+	free(len);
+	free(fr);
+}
+
+void
+qbemir_gdb(QbeMir *q, int on)
+{
+	q->gdb = on;
+}
+
 /* after MIR_link (lazily): the saved code of every function the file has, in place of MIR's */
 static void
 cacheload(QbeMir *q)
@@ -951,6 +1015,7 @@ cacheload(QbeMir *q)
 			patch(buf + ld[i].at, base + ld[i].at, &ld[i]);
 		}
 		if (base && _MIR_publish_code_by_addr(q->ctx, base, buf, total) == base) {
+			size_t f0 = q->nframes;
 			for (size_t i = 0; i < nld; i++) {
 				MIR_item_t fi = ld[i].f;
 				uint8_t *code = base + ld[i].at;
@@ -958,6 +1023,8 @@ cacheload(QbeMir *q)
 				_MIR_redirect_thunk(q->ctx, fi->addr, code);
 				unwind(q, fi, code, ld[i].len, &ld[i].fr);
 			}
+			if (q->gdb)
+				gdbloaded(q, base, ld, nld, f0);
 			q->cloaded = nld;
 		} else {   /* not in place: forget the file; MIR compiles every function */
 			for (size_t i = 0; i < q->ncent; i++)
@@ -982,7 +1049,13 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 	(void)c;
 	if (q->cachedir)
 		cachesave1(q, f, code, len, fr);
+	size_t f0 = q->nframes;
 	unwind(q, f, code, len, fr);
+	if (q->gdb) {
+		const char *nm = MIR_item_name(c, f);
+		const unsigned char *x = q->nframes > f0 ? q->frames[f0] : 0;
+		gdbkeep(q, qbemir_gdb_add(1, &nm, &code, &len, &x));
+	}
 }
 
 /* ---- the unit being collected (QBE's parser calls back with each definition) ---- */
@@ -2544,6 +2617,7 @@ qbemir_new(int opt)
 	}
 	MIR_set_error_func(q->ctx, mirerr);
 	q->opt = opt;
+	q->gdb = qbemir_gdb_wanted();
 	return q;
 }
 
@@ -2623,6 +2697,71 @@ startups(QbeMir *q, const char *text, size_t len, MIR_item_t *fit)
 	}
 }
 
+/* ---- Path B's inline asm (docs/notes/inline-asm.md): each asm statement is a call of a helper whose assembly text
+   is a `# pathb-text BASE64` comment of the IL (scripts/pathb-ssa-build appends it to the .s). The units' texts are
+   gathered here, each distinct one once (two units with the same asm have the same weak helper), and qbemir_link has
+   them assembled and loaded (qbemir-elf.c) before MIR links: the IL's calls of the helpers resolve to them. ---- */
+static size_t
+unbase64(const char *s, size_t n, char *out)
+{
+	uint32_t acc = 0;
+	int bits = 0;
+	size_t o = 0;
+	for (size_t i = 0; i < n && s[i] != '='; i++) {
+		const char *c = strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", s[i]);
+		if (!c || !s[i])
+			continue;
+		acc = acc << 6 | (uint32_t)(c - "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+		if ((bits += 6) >= 8) {
+			bits -= 8;
+			out[o++] = (char)(acc >> bits);
+		}
+	}
+	return o;
+}
+
+static void
+asmtexts(QbeMir *q, const char *text, size_t len)
+{
+	static const char key[] = "# pathb-text ";
+	const char *p = text, *e = text + len, *nl;
+
+	for (; p < e; p = nl + 1) {
+		nl = memchr(p, '\n', e - p);
+		if (!nl)
+			nl = e;
+		if ((size_t)(nl - p) < sizeof key - 1 || memcmp(p, key, sizeof key - 1) != 0)
+			continue;
+		const char *b = p + sizeof key - 1;
+		char *t = xrealloc(0, (size_t)(nl - b) / 4 * 3 + 4);
+		size_t n = unbase64(b, (size_t)(nl - b), t), seen;
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (size_t i = 0; i < n; i++)
+			h = (h ^ (unsigned char)t[i]) * 0x100000001b3ull;
+		for (seen = 0; seen < q->nasmseen && q->asmseen[seen] != h; seen++)
+			;
+		if (seen == q->nasmseen) {
+			q->asmseen = xrealloc(q->asmseen, (q->nasmseen + 1) * sizeof *q->asmseen);
+			q->asmseen[q->nasmseen++] = h;
+			q->asmtext = xrealloc(q->asmtext, q->nasmtext + n + 1);
+			memcpy(q->asmtext + q->nasmtext, t, n);
+			q->nasmtext += n;
+			if (n && t[n - 1] != '\n')
+				q->asmtext[q->nasmtext++] = '\n';
+		}
+		free(t);
+	}
+}
+
+static void *lookup(QbeMir *, const char *, int);
+
+/* a symbol the asm text names: any unit's definition, a local one too (an asm operand on a static object) */
+static void *
+asmlook(void *q, const char *name)
+{
+	return lookup(q, name, 2);
+}
+
 int
 qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 {
@@ -2698,6 +2837,7 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 			addexport(q, symname(fns[n]->name), it, 0);
 	}
 	startups(q, text, len, fit);
+	asmtexts(q, text, len);
 	free(fit);
 	MIR_finish_module(ctx);
 	MIR_load_module(ctx, m);
@@ -2770,6 +2910,11 @@ qbemir_link(QbeMir *q, int lazy)
 	if (q->cachedir) {
 		MIR_gen_set_relocatable(q->ctx, 1);
 		keyfinish(q);
+	}
+	if (q->nasmtext) {
+		char err[sizeof q->err];
+		if (!(q->asmobj = asmobj_load(q->asmtext, q->nasmtext, q->cachedir, asmlook, q, q->gdb, err, sizeof err)))
+			fail("%s", err);
 	}
 	linking = q;
 	/* with a cache, the code it has is put in place first: link lazily, then compile the rest if asked */
@@ -2869,6 +3014,9 @@ qbemir_free(QbeMir *q)
 {
 	if (!q)
 		return;
+	for (size_t n = 0; n < q->ngdbobj; n++)   /* before the code goes */
+		qbemir_gdb_remove(q->gdbobj[n]);
+	free(q->gdbobj);
 	if (q->c2mir)
 		c2mir_finish(q->ctx);
 	if (q->linked)
@@ -2907,5 +3055,8 @@ qbemir_free(QbeMir *q)
 		free(q->mem[n]);
 	free(q->mem);
 	free(q->pat);
+	asmobj_free(q->asmobj);
+	free(q->asmtext);
+	free(q->asmseen);
 	free(q);
 }
