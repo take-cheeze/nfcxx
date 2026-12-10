@@ -290,3 +290,58 @@ Decode (every ggml-cuda unit rebuilt, the three builds interleaved, six runs eac
 this 453.9, nvcc 502.0 tok/s. GPU kernel time per 128-token run 246.7 -> 240.5 ms (rms_norm and
 flash_attn_combine_results, whose loops are runtime-unrolled too, 2.18 -> 1.95 and 1.06 -> 0.90 us). test-backend-ops
 MUL_MAT 1187/1187, MUL_MAT_ID 869/869, FLASH_ATTN_EXT 2924/2924; the generated text is unchanged.
+
+### The fused small-K kernel (2026-12-10)
+
+`mul_mat_vec_q<Q4_0, 1, true, true>` (the FFN gate and up with the GLU fused, and the projections with a bias; K = 896,
+4 rows a block, 128 threads, each thread's `kbx` loop runs once) against nvcc's code for the same instance, with the
+driver-API harness (best of 8 graphs of 1000 launches, weights rotated through 256 MB; RTX 5050):
+
+| us per call | 32 blocks (k, v) | 224 blocks (q) | 1216 blocks (gate, up) | registers |
+| --- | --- | --- | --- | --- |
+| main | 1.39 | 3.58 | 22.45 | 96 (5 blocks/SM) |
+| checks off (main) | 1.33 | 3.05 | 19.01 | 80 (6) |
+| this | 1.36 | 3.13 | 19.25 | 80 (6) |
+| nvcc | 1.29 | 3.45 | 21.20 | 96 (5) |
+
+With nvcc's register count the kernel runs five blocks per SM at a time, and with K = 896 a block is the latency of its
+one round of loads; at the same occupancy nfcxx's blocks took longer (clock stamps, 224 blocks: about 3000 cycles from
+the start to the barrier against 2450), but the gap that counted was the registers:
+
+- A trap inside the loop cost ptxas 16 registers (96 -> 80 with the loop's trap edited out of the PTX, wherever in the
+  body it stood). The loop's checks are now one test before the loop (`pathb-ptx-emit --check-hoist`, docs/notes/gpu.md
+  "Hoisted null checks"): x's, y's and the gate's roots are kernel parameters (the gate's after `vgate = nullptr` became
+  a dead store to the analysis). 96 -> 88 registers.
+- At 88 the kernel still ran five blocks an SM; ptxas fits the same code in 80 without spilling when asked
+  (`scripts/ptxas-occupancy.rb`, "Occupancy steps"): six blocks, 22.45 -> 19.3 us for the 1216-block launch, faster than
+  nvcc's (whose code needs its 96). The cap applies only to a kernel with at most half the SM's warps resident: the q4_0
+  kernel without the gate (10 blocks of 4 warps, 48 registers) capped to 40 for 12 blocks took 9.93 instead of 9.69 us
+  in decode.
+- GELU's `tanhf` was a double-precision `expm1` under fast math (220 `DFMA`s and seven f64 division calls a row in the
+  tail, cold for SWIGLU but 1100 of the kernel's 2575 instructions): now `tanh.approx.f32` as nvcc's. The registers did
+  not change.
+- The tail's and the shared stores' bounds checks repeated one test of a thread index (19 traps): a repeat of a passed
+  check goes (check_prove.cpp). 1216 blocks 19.34 -> 19.30 us.
+
+Decode (`llama-simple -n 128`, every ggml-cuda unit rebuilt; nvcc, main (f54552a1c's codegen) and this interleaved, three
+rounds of three runs, the machine shared with other builds: the last round at load 15-20):
+
+| build | eval (last round) | GPU kernel time per run |
+| --- | --- | --- |
+| nvcc | 485-501 tok/s (487 with `GGML_CUDA_PDL=0`) | 222.6 ms (PDL off) |
+| main | 458-463 tok/s | 235.7 ms |
+| this | 483-485 tok/s | 223.7 ms |
+
+Per call in decode (nsys; nvcc with PDL off): fused q4_0 by launch 32 / 224 / 1216 blocks main 1.39 / 3.66 / 22.63 us,
+this 1.36 / 3.25 / 19.58, nvcc 1.14 / 3.27 / 21.14; the q4_0 kernel without the gate 9.70 / 9.68 / 9.48 (main / this /
+nvcc); the q8_0 output projection 480.7 / 480.4 us both. The kernels now sum to nvcc's within 0.5%; what is left of the
+tok/s gap is nvcc's programmatic dependent launch (its kernels start early and overlap the previous one's tail; with
+it off nvcc's decode is 487 tok/s). The generated text is unchanged; test-backend-ops MUL_MAT 1187/1187, MUL_MAT_ID
+869/869, FLASH_ATTN_EXT 2924/2924.
+
+What is left in the kernel: the 32-block launch (one wave, latency alone) is 5-20% slower than nvcc's (harness / decode);
+clock stamps put about 80 cycles of it before the loop (the prologue's branches for `ids`, the bias prefetch's address
+chain, the signed `tid / 2` of a thread index nvcc divides unsigned) and about 40 in the barrier, where warp 1 waits on
+its shared stores (an `if (use_gate)` per store, each recomputing the shared address, where nvcc unswitches the stores).
+The tail's first `threadIdx.x < 32` check is a thread's own trap, so ptxas keeps a `BRA.DIV` before each row's
+shuffles. The q4_0 kernel without the gate is 2% slower in decode (9.68 against 9.48 us) and at parity in the harness.

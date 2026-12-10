@@ -95,6 +95,11 @@ extern bool g_check_merge;
 // can never fail is dropped (prove_checks in check_prove.cpp); the ranges use the thread index limits (.maxntid) and the
 // facts of the __builtin_assume checks that dominate the check.
 extern bool g_check_prove;
+// --check-hoist=off: each null check stays in its loop. On by default: a check in a loop's body of a pointer whose root
+// (Fn::null_root: a kernel pointer parameter, or a pointer field of a byval one) cannot change, reached on every trip
+// before the body can leave its straight code, is tested once before the loop when the loop's entry test holds
+// (Fn::hoist_loop_checks): a trap inside the loop cost llama.cpp's fused mul_mat_vec_q 16 registers.
+extern bool g_check_hoist;
 // Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
 // kernel's .maxntid (0: none, or not a kernel).
 void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
