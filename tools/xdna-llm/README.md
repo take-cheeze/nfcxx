@@ -321,7 +321,22 @@ groups) buffer up to 12 chunks a core instead of 4, ~28 us of the whole stream, 
 launches 931.6 vs 930.4 us each, the step 24.88 vs 24.79 ms, `--check` the same. So the weight stream is not held
 up behind attention and the gathers in a way a buffer absorbs; what the ~66 us are (the cores' own pace on the
 2-GEMV-core columns after a stall, the instruction stream's processing, the head and tail of a launch) would take a
-trace of the cores to tell.
+trace to tell.
+
+**What an AIE trace shows.** IRON's `Program.enable_trace` works on this design only for memtiles and shims: a core
+tile's trace has no way down, as the 4 south links of every column's core row carry its 4 cores' outputs (circuit
+flows), so even one traced core gives "Unable to find a legal routing". Tracing column 0's memtile (weights-in port
+running / stalled, the port to core (0,2)) and shim (DMA tasks, memory starvation, stream backpressure) over a whole
+queued step, ~1.75 GHz timer: in a mid launch the shim's weight DMA waits on DDR ~49% of the time and the stream runs
+~47% (column 6, 2 GEMV cores and the attention cores: 46%, the same), so the columns share the NPU's ~57 GB/s and no
+column is starved by its cores. The rest, ~4.8% (78 k cycles, ~45 us), is backpressure in four long episodes, one at
+each gather of the layer: after attention 28 k cycles, after o 18 k, after gate_up 13 k, after down 18 k (a launch
+boundary only ~3.4 k). In each, core (0,2) has finished its rows and its small buffer fills; the next group starts only
+when every column's drain is done (`g.finish()`), then the fills, the vector's DDR round trip and the norms. With the
+5-chunk memtile objects the trace says why they gave nothing: the attention stall drops to 7 k, but the others stay
+(18, 14, 18 k), as column 0 now finishes its rows earlier, fills its bigger buffer earlier and waits just as long for
+the slowest column and the round trip, while a launch's first 83 KB object adds 8 k cycles at its start. What is left
+at short contexts is these four synchronisations a layer, not the stream or the cores' pace.
 
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
