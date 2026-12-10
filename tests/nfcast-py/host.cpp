@@ -370,6 +370,70 @@ static void test_sinks_and_limits() {
   CHECK(r.ok() && repr_global(S, "deep") == "True", "deep recursion on heap frames: %s", err_of(r).c_str());
 }
 
+// State::heap_limit: past it, Python gets a MemoryError (caught or not), and the heap is usable again once the values go.
+static void test_memory_limit() {
+  State S;
+  Host h;
+  setup(S, h);
+  S.collect();
+  std::size_t base = static_cast<std::size_t>(S.stats.heap_bytes);
+  CHECK(base > 0, "the heap estimate counts the built-ins");
+  // a step may pass the limit by what it makes (a dict doubling its table); the next safe point raises
+  // under GC stress every safe point is a full collection: a smaller margin keeps it quick
+  std::size_t room = S.gc_stress ? 256 * 1024 : 2 * 1024 * 1024;
+  S.heap_limit = base + room;
+  const char* growers[] = {
+      "x = []\nwhile True:\n    x.append(len(x))\n",
+      "x = {}\nwhile True:\n    x[len(x)] = 1\n",
+      "x = ''\nwhile True:\n    x += 'ab' * 100\n",
+      "x = []\nwhile True:\n    x.append(str(len(x)) * 3)\n",
+      "x = [[i] for i in range(10**9)]\n",
+  };
+  for (const char* src : growers) {
+    Result r = S.exec(src, "<grow>");
+    CHECK(r.status == Result::Error && r.exc_type == "MemoryError", "%s-> %s", src, err_of(r).c_str());
+    CHECK(S.stats.heap_bytes <= base + 2 * room + 512 * 1024, "%s stopped near the limit: %llu", src,
+          static_cast<unsigned long long>(S.stats.heap_bytes - base));
+    r = S.exec("x = None\n");
+    S.collect();
+    CHECK(r.ok() && S.stats.heap_bytes < base + room / 2, "%s: memory back after dropping it: %llu", src,
+          static_cast<unsigned long long>(S.stats.heap_bytes - base));
+  }
+  // one request past the limit is refused before anything is allocated
+  const char* big[] = {"'a' * 10**8", "[0] * 10**8", "list(range(10**8))", "'{:200000000}'.format(1)", "'x'.ljust(10**8)",
+                       "'%*d' % (10**8, 1)", "','.join(['a' * 1000] * 100000)"};
+  for (const char* src : big) {
+    Result r = S.eval(src);
+    CHECK(r.status == Result::Error && r.exc_type == "MemoryError", "%s -> %s", src, err_of(r).c_str());
+  }
+  // caught in Python: the handler runs and the program goes on
+  Result r = S.exec(R"PY(
+def fill():
+    keep = []
+    while True:
+        keep.append([0] * 50)
+try:
+    fill()
+except MemoryError as e:
+    caught = type(e).__name__
+after = sum(range(100))
+)PY", "<caught>");
+  CHECK(r.ok() && repr_global(S, "caught") == "'MemoryError'" && repr_global(S, "after") == "4950", "caught: %s %s",
+        err_of(r).c_str(), repr_global(S, "caught").c_str());
+  // garbage under the limit is collected, never an error
+  S.set_global("n", Value::integer(S.gc_stress ? 300 : 100000));
+  r = S.exec("for i in range(n):\n    t = [i] * 200\n    u = str(i) * 50\nok = True\n", "<churn>");
+  CHECK(r.ok() && repr_global(S, "ok") == "True", "garbage under the limit: %s", err_of(r).c_str());
+  CHECK(S.stats.memory_errors >= 5, "memory errors counted: %llu", static_cast<unsigned long long>(S.stats.memory_errors));
+  // a suspended task holding the memory: abandoning it frees it
+  S.heap_limit = 0;
+  r = S.exec("def hold():\n    big = [0] * 100000\n    pause(len(big))\nhold()\n", "<hold>");
+  CHECK(r.status == Result::Suspended, "hold suspends: %s", err_of(r).c_str());
+  S.abandon(r.task);
+  S.collect();
+  CHECK(S.stats.heap_bytes < base + 100000, "abandoned task's memory freed: %llu", static_cast<unsigned long long>(S.stats.heap_bytes - base));
+}
+
 int main() {
   test_resume();
   test_throw_and_abandon();
@@ -377,6 +441,7 @@ int main() {
   test_host_objects();
   test_roots();
   test_sinks_and_limits();
+  test_memory_limit();
   if (failures) {
     fprintf(stderr, "%d of %d host checks failed\n", failures, checks);
     return 1;

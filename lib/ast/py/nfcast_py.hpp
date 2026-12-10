@@ -225,9 +225,13 @@ struct State {
   std::function<void(std::string_view)> err;   // warnings ("Exception ignored in ..."); default stderr
   int max_depth = 1000;                        // Python frames per task (RecursionError)
   bool gc_stress = false;                      // collect at every safe point
+  // Heap limit in bytes (0: none). The heap is estimated (objects and their payloads); past the limit after a collection,
+  // the running Python gets a MemoryError, and so does an operation asking for more than is left (a repetition, a join...).
+  std::size_t heap_limit = 0;
 
   struct Stats {
     std::uint64_t collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
+    std::uint64_t heap_bytes = 0, memory_errors = 0;  // heap_bytes: the estimate as of the last safe point
   } stats;
 
   StateImpl* I;

@@ -358,6 +358,15 @@ struct StateImpl {
   State* S;
   Obj* heap = nullptr;
   std::size_t nobj = 0, threshold = 4096;
+  // Heap bytes, an estimate (obj_size): exact after a collection, plus the objects made since (counted at the next safe
+  // point: those from `heap` down to `measured`) and what older containers grew by (charge).
+  std::size_t bytes = 0, gc_bytes = kGcMinBytes;
+  std::size_t live_bytes = 0;  // what the last collection kept
+  Obj* measured = nullptr;
+  // After a MemoryError with the heap past the limit: the bytes allowed until a collection gets back under it, so a handler
+  // can run.
+  std::size_t mem_grace = 0;
+  static const std::size_t kGcMinBytes = 256 * 1024;
   std::unordered_map<std::string_view, Str*> interned;
   std::vector<Value> pins;
   std::vector<int> free_pins;
@@ -397,7 +406,7 @@ struct StateImpl {
       *t_staticmethod, *t_classmethod, *t_property, *t_super, *t_module;
   Type *e_base, *e_exc, *e_type, *e_value, *e_key, *e_index, *e_lookup, *e_stop, *e_genexit, *e_zero, *e_arith, *e_overflow,
       *e_name, *e_unbound, *e_attr, *e_runtime, *e_recursion, *e_notimpl, *e_assert, *e_import, *e_syntax, *e_abort,
-      *e_keyboard, *e_systemexit;
+      *e_keyboard, *e_systemexit, *e_memory;
   std::vector<Type*> all_types;
 
   // Interned names the evaluator looks up.
@@ -419,9 +428,31 @@ struct StateImpl {
     o->marked = 0;
     o->gcnext = heap;
     heap = o;
-    if (++nobj > threshold) interrupt = gc_wanted = true;
+    if (++nobj > threshold) gc_wanted = true;
+    interrupt = true;  // the safe point measures it
     return o;
   }
+  void charge(std::size_t n) {
+    bytes += n;
+    if (bytes > gc_bytes) interrupt = gc_wanted = true;
+  }
+  // After a container of an existing object grew from OLD_CAP elements.
+  template <class V>
+  void charge_growth(const V& v, std::size_t old_cap) {
+    if (v.capacity() > old_cap) charge((v.capacity() - old_cap) * sizeof(typename V::value_type));
+  }
+  void list_push(List* l, Value v) {
+    std::size_t c = l->v.capacity();
+    l->v.push_back(v);
+    charge_growth(l->v, c);
+  }
+  std::size_t obj_size(Obj* o);
+  void measure_young();
+  std::size_t mem_ceiling() const { return S->heap_limit > mem_grace ? S->heap_limit : mem_grace; }
+  // Before allocating N bytes on behalf of Python: false (a MemoryError raised) when they would pass the limit even after
+  // collecting what was made since the last collection.
+  bool reserve(std::uint64_t n);
+  void out_of_memory();  // raises MemoryError
   Str* new_str(std::string_view s);
   Str* intern(std::string_view s);
   List* new_list();

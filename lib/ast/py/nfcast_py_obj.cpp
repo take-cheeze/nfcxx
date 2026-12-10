@@ -429,6 +429,92 @@ void StateImpl::free_obj(Obj* o) {
   }
 }
 
+// A width or precision digit, saturating far below INT_MAX (the padding it asks for is then refused by reserve).
+static int add_digit(int x, char c) { return x >= 100000000 ? x : x * 10 + (c - '0'); }
+
+// ---- heap size and the limit ----------------------------------------------------------------------------------------------
+template <class V>
+static std::size_t cap_bytes(const V& v) {
+  return v.capacity() * sizeof(typename V::value_type);
+}
+// A string's buffer outside the object only past the small-string capacity; counted whole, an estimate either way.
+static std::size_t str_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
+
+std::size_t StateImpl::obj_size(Obj* o) {
+  switch (o->kind) {
+    case K_STR: return sizeof(Str) + str_bytes(static_cast<Str*>(o)->s);
+    case K_LIST: return sizeof(List) + cap_bytes(static_cast<List*>(o)->v);
+    case K_TUPLE: return sizeof(Tuple) + cap_bytes(static_cast<Tuple*>(o)->v);
+    case K_DICT:
+    case K_SET: {
+      Dict* d = static_cast<Dict*>(o);
+      return sizeof(Dict) + cap_bytes(d->e) + cap_bytes(d->idx);
+    }
+    case K_FUNC: {
+      Func* fn = static_cast<Func*>(o);
+      return sizeof(Func) + cap_bytes(fn->defaults) + cap_bytes(fn->closure);
+    }
+    case K_NATIVE: return sizeof(Native);
+    case K_BOUND: return sizeof(Bound);
+    case K_GEN: return sizeof(Gen);
+    case K_FRAME: {
+      Frame* fr = static_cast<Frame*>(o);
+      return sizeof(Frame) + cap_bytes(fr->r) + cap_bytes(fr->cells);
+    }
+    case K_CODE: {
+      Code* c = static_cast<Code*>(o);
+      return sizeof(Code) + cap_bytes(c->code) + cap_bytes(c->lines) + cap_bytes(c->consts) + cap_bytes(c->names) +
+             cap_bytes(c->varnames) + cap_bytes(c->cellvars) + cap_bytes(c->freevars) + cap_bytes(c->cell2arg) + cap_bytes(c->excs);
+    }
+    case K_CELL: return sizeof(Cell);
+    case K_TYPE: return sizeof(Type);
+    case K_INST: return sizeof(Inst) + cap_bytes(static_cast<Inst*>(o)->tb);
+    case K_RANGE: return sizeof(Range);
+    case K_ITER: return sizeof(Iter) + cap_bytes(static_cast<Iter*>(o)->subs);
+    case K_SLICE: return sizeof(Slice);
+    case K_HOST: return sizeof(Host);
+    case K_TASK: return sizeof(Task);
+    case K_VIEW: return sizeof(View);
+    case K_WRAP: return sizeof(Wrap);
+    case K_SUPER: return sizeof(Super);
+  }
+  return sizeof(Obj);
+}
+
+void StateImpl::measure_young() {
+  for (Obj* o = heap; o != measured; o = o->gcnext) bytes += obj_size(o);
+  measured = heap;
+  S->stats.heap_bytes = bytes;
+  if (bytes > gc_bytes) gc_wanted = true;
+}
+
+bool StateImpl::reserve(std::uint64_t n) {
+  // Far past any heap: refused even without a limit, so a size computation cannot wrap a 32-bit size_t.
+  const std::uint64_t kMax = static_cast<std::uint64_t>(SIZE_MAX / 4);
+  std::size_t lim = S->heap_limit ? mem_ceiling() : 0;
+  std::size_t floor = live_bytes < bytes ? live_bytes : bytes;
+  if (n > kMax || (lim && (floor > lim || n > lim - floor))) {
+    out_of_memory();
+    return false;
+  }
+  // It fits once the garbage is gone: the next safe point collects, and raises if it still does not fit.
+  if (lim && n > lim - (bytes < lim ? bytes : lim)) interrupt = gc_wanted = true;
+  return true;
+}
+
+void StateImpl::out_of_memory() {
+  S->stats.memory_errors++;
+  // The handler needs room: the exception's traceback keeps the frames that hold the memory alive while it runs.
+  std::size_t lim = S->heap_limit;
+  if (lim) {
+    std::size_t room = lim / 8 > 64 * 1024 ? lim / 8 : 64 * 1024;
+    mem_grace = (bytes > lim ? bytes : lim) + room;
+  }
+  // The garbage the failed work left is collected at the next safe point; the grace ends there if it was enough.
+  interrupt = gc_wanted = true;
+  raise(e_memory, "");
+}
+
 void StateImpl::collect(bool finalize) {
   S->stats.collections++;
   auto drain = [this]() {
@@ -493,12 +579,14 @@ void StateImpl::collect(bool finalize) {
   fin_gens.swap(keep);
   Obj** pp = &heap;
   std::size_t live = 0;
+  live_bytes = 0;
   while (*pp) {
     Obj* o = *pp;
     if (o->marked) {
       o->marked = 0;
       pp = &o->gcnext;
       live++;
+      live_bytes += obj_size(o);
     } else {
       *pp = o->gcnext;
       free_obj(o);
@@ -507,6 +595,12 @@ void StateImpl::collect(bool finalize) {
   }
   nobj = live;
   threshold = live * 2 > 4096 ? live * 2 : 4096;
+  bytes = live_bytes;
+  measured = heap;
+  S->stats.heap_bytes = bytes;
+  if (bytes <= S->heap_limit) mem_grace = 0;
+  gc_bytes = bytes * 2 > kGcMinBytes ? bytes * 2 : kGcMinBytes;
+  if (S->heap_limit && gc_bytes > mem_ceiling()) gc_bytes = mem_ceiling();
   gc_wanted = false;
   interrupt = !close_queue.empty() || drop_wanted;
 }
@@ -839,7 +933,9 @@ void StateImpl::dict_rebuild(Dict* d, std::size_t cap) {
   for (DEntry& e : d->e)
     if (!e.k.is_null()) ne.push_back(e);
   d->e.swap(ne);
+  std::size_t icap = d->idx.capacity();
   d->idx.assign(cap, -1);
+  charge_growth(d->idx, icap);
   std::size_t mask = cap - 1;
   for (std::size_t k = 0; k < d->e.size(); k++) {
     std::size_t p = d->e[k].h & mask;
@@ -913,7 +1009,9 @@ bool StateImpl::dict_set(Dict* d, Value k, Value v) {
   std::size_t p = h & mask;
   while (d->idx[p] >= 0) p = (p + 1) & mask;
   d->idx[p] = static_cast<std::int32_t>(d->e.size());
+  std::size_t cap = d->e.capacity();
   d->e.push_back(DEntry{k, v, h});
+  charge_growth(d->e, cap);
   d->used++;
   return true;
 }
@@ -1414,7 +1512,7 @@ bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out)
     zero = true;
     p++;
   }
-  while (p < spec.size() && isdigit(static_cast<unsigned char>(spec[p]))) width = (width < 0 ? 0 : width) * 10 + (spec[p++] - '0');
+  while (p < spec.size() && isdigit(static_cast<unsigned char>(spec[p]))) width = add_digit(width < 0 ? 0 : width, spec[p++]);
   if (p < spec.size() && (spec[p] == ',' || spec[p] == '_')) grouping = spec[p++];
   if (p < spec.size() && spec[p] == '.') {
     p++;
@@ -1423,7 +1521,7 @@ bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out)
       I->raise(I->e_value, "Format specifier missing precision");
       return false;
     }
-    while (p < spec.size() && isdigit(static_cast<unsigned char>(spec[p]))) prec = prec * 10 + (spec[p++] - '0');
+    while (p < spec.size() && isdigit(static_cast<unsigned char>(spec[p]))) prec = add_digit(prec, spec[p++]);
   }
   if (p < spec.size()) type = spec[p++];
   if (p != spec.size()) {
@@ -1513,6 +1611,7 @@ bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out)
   if (!align) align = numeric ? '>' : '<';
   std::int64_t len = utf8_len(prefix) + utf8_len(body);
   std::int64_t pad = width > len ? width - len : 0;
+  if (!I->reserve(static_cast<std::uint64_t>(pad) * fills.size() + prefix.size() + body.size())) return false;
   auto rep = [&](std::int64_t n) {
     std::string r;
     for (std::int64_t k = 0; k < n; k++) r += fills;
@@ -1605,10 +1704,10 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
     if (p < fmt.size() && fmt[p] == '*') {
       Value w;
       if (!next_arg(w)) return false;
-      width = static_cast<int>(w.i);
+      width = static_cast<int>(w.i > 100000000 ? 100000000 : w.i < -100000000 ? -100000000 : w.i);
       p++;
     }
-    while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) width = (width < 0 ? 0 : width) * 10 + (fmt[p++] - '0');
+    while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) width = add_digit(width < 0 ? 0 : width, fmt[p++]);
     if (p < fmt.size() && fmt[p] == '.') {
       p++;
       prec = 0;
@@ -1618,7 +1717,7 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
         prec = static_cast<int>(w.i);
         p++;
       }
-      while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) prec = prec * 10 + (fmt[p++] - '0');
+      while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) prec = add_digit(prec, fmt[p++]);
     }
     while (p < fmt.size() && strchr("hlL", fmt[p])) p++;
     if (p >= fmt.size()) {
@@ -1715,6 +1814,7 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
     }
     std::int64_t len = utf8_len(body) + static_cast<std::int64_t>(sign.size());
     std::int64_t pad = width > len ? width - len : 0;
+    if (!I->reserve(static_cast<std::uint64_t>(pad) + body.size())) return false;
     if (left)
       out += sign + body + std::string(pad, ' ');
     else if (zero)
@@ -1805,7 +1905,7 @@ Value State::set(const std::vector<Value>& items) {
   return vobj(d);
 }
 void State::list_append(Value l, Value v) {
-  if (is_kind(l, K_LIST)) static_cast<List*>(l.o)->v.push_back(v);
+  if (is_kind(l, K_LIST)) I->list_push(static_cast<List*>(l.o), v);
 }
 bool State::dict_set(Value d, Value k, Value v) {
   if (!is_kind(d, K_DICT) && !is_kind(d, K_SET)) return false;
