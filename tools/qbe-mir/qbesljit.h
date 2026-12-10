@@ -42,6 +42,9 @@ const char *qbesljit_forced(QbeSljit *);
 void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry), void *arg);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
+/* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,
+   with their unwind tables and their tier-up stubs ("NAME [entry]"), as one object; qbesljit_free removes them. */
+void qbesljit_gdb(QbeSljit *, int on);
 
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
 /* the System V class of aggregate type ty (QBE's amd64/sysv.c): in memory, or ncls eightbytes of class Kl or Kd */

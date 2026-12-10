@@ -119,14 +119,20 @@ JIT in the process shares the one pair), and per batch of code an ELF object in 
 `lj_gdbjit.c` makes one: `ET_REL`, a `.text` section of type `SHT_NOBITS` at the code's address (the code is not
 copied), a global `STT_FUNC` symbol per function, and an `.eh_frame`.
 - **When.** The code hook (`codehook`) registers each function MIR makes; a cache load (`cacheload`) registers all the
-  functions it puts in place as one object; the inline asm object registers its helpers. `qbemir_free` unregisters
-  them all, before the code goes.
+  functions it puts in place as one object; the inline asm object registers its helpers. With the sljit tier, each
+  `qbesljit_link` (once the code is final) registers the functions it linked as one object (`qbesljit_gdb`): each by
+  its name and code range, with the FDE registered for it, and its tier-up stub as `NAME [entry]` (a `jmp`, described
+  as a leaf). A function tiered up to MIR is registered by the code hook under the same name, so `break NAME` gets a
+  location in each version (gdb's `1.1`, `1.2`) and keeps stopping after the tier-up; a frame's address tells which
+  version it is in. `qbemir_free` (and `qbesljit_free`) unregisters them all, before the code goes.
 - **Unwinding.** gdb cannot analyse MIR's prologue (`mov %rbp,-8(%rsp); lea -8(%rsp),%rbp`, not `push %rbp`), so
   without CFI a backtrace stopped at the first MIR frame. The object carries the function's entries of qbemir's unwind
   tables (see "Exceptions"), with the frame pointer's rules moved after the prologue (the C++ unwinder never sees a
   function in its prologue, gdb does when it stops at a breakpoint on the function), and for a leaf without a frame an
   FDE that says CFA = rsp + 8 throughout. The inline asm helpers have none: they begin with `push %rbp; mov %rsp,%rbp`,
-  which gdb knows.
+  which gdb knows. sljit's FDE already starts its rules after the prologue (pushes and `sub rsp`), with the CIE's
+  CFA = rsp + 8 before it, so it is copied as it is; for a function with exception tables it also names the
+  personality and the LSDA, which gdb ignores.
 - **On or off.** Only when asked, so a normal run pays nothing but one read of `/proc/self/status`: `QBEMIR_GDB=1` in
   the environment (or `0` to keep it off), `qbemir_gdb(q, on)` before `qbemir_link`, and by default when a debugger
   traces the process as `qbemir_new` runs (`TracerPid` in `/proc/self/status`), which is the case of `gdb --args
@@ -150,7 +156,10 @@ $ gdb -batch -ex 'catch throw' -ex run -ex bt --args build/qbe-mir/qbemir-run -l
 
 `tests/qbe-mir/gdb-jit.sh` checks such backtraces (a crash in a lazily compiled, an eagerly compiled and a cached
 function; a breakpoint by name on a function not compiled yet; an inline asm helper; `QBEMIR_GDB=0`; a C++ throw), and
-skips when gdb is not installed.
+skips when gdb is not installed. With `--sljit` it checks a crash in sljit code called from MIR's code and the reverse,
+a breakpoint by name on an sljit function and one on a stub (`break 'slmid [entry]'`), a function before and after its
+tier-up (`QBEMIR_TIERUP=1`: a breakpoint with a location in each version, stopped in both, then a crash in MIR's),
+`QBEMIR_GDB=0`, and the C++ throw through sljit frames (`catch throw`, `bt`): 14 checks.
 
 **Line numbers (not done).** With `pathb-ssa-build --debug-lines` the IL has a `dbgloc` line per source location (QBE's
 `dbgfile`/`dbgloc`), which qbemir reads and drops. A `.debug_line` in the same object would be cheap to write (LuaJIT
@@ -496,7 +505,9 @@ and registers a CIE and FDE with `__register_frame`: the CFA is rsp + 8 + 8*push
 its slot. An exception thrown in native or MIR code passes through sljit frames, and lands in one that has a pad for
 it (above). `tests/qbe-mir/sljit/eh.ssa` with `eh-host.cpp` throws from a g++ function through two sljit frames, 1000
 times; Path B's exception cases catch in sljit code. This is x86-64 SysV only. On another target the prologue does
-not decode, no FDE is made, and exceptions must not pass through sljit code.
+not decode, no FDE is made, and exceptions must not pass through sljit code. When the context registers its code
+with gdb (`QBEMIR_GDB=1`, a tracing debugger, `qbemir_gdb`), the sljit functions, their FDEs and their stubs are
+registered too (see "Debuggers").
 
 **Tests.** `tests/qbe-mir/sljit.sh` runs QBE's tests with `--sljit` and `--sljit --eager` (94 pass, the same as MIR),
 and with `QBEMIR_SLJIT_FORCE=1` (every function sljit's), the exception test, and the kernels in
@@ -643,7 +654,7 @@ Also:
   `tls_threads`, with 392 tier-ups and none failed (499 of their 501 functions are sljit's: their exception tables,
   aggregates and thread-local data tier too). 5 fail in the front end (`nfcxx` itself fails, before qbemir runs: the EDG build
   linked in from the main checkout does not match this tree's tests).
-- The default route is unchanged: `run.sh` (94), `cache.sh` (93), `eh-host.sh`, `gdb-jit.sh` (7 ok).
+- The default route is unchanged: `run.sh` (94), `cache.sh` (93), `eh-host.sh`, `gdb-jit.sh`.
 
 **Numbers** (the same VM, busy with other work, so about ±10%; `tierup.sh --bench`).
 
@@ -687,7 +698,7 @@ Only code that is not yet tiered pays this, and frames that were already running
   thread's own flag for functions with many such calls; sljit's always uses the count.
 - Code is not in the code cache. A cached run still compiles sljit functions, which is cheap, and tiers hot
   functions again (see "Tiering").
-- GDB's JIT interface (`qbemir_gdb`) lists MIR's functions only.
+- In GDB's JIT interface (see "Debuggers") an sljit function and its MIR version have the same name.
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
 - Tiering: no on-stack replacement. One count for calls and loop iterations. A tier-up compiles in the calling thread,

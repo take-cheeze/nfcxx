@@ -4,6 +4,9 @@
 # through them -- compiled lazily, eagerly, and loaded from the code cache; a breakpoint by name on a function not yet
 # compiled must stop in it; an inline asm helper (`# pathb-text`, assembled and loaded in process) is named too;
 # QBEMIR_GDB=0 must turn it off. With a Path B nfcxx, also a C++ throw (catch throw): its frames by their C++ names.
+# The same for the sljit tier (--sljit): crashes in sljit code called from MIR's code and the reverse, a breakpoint by
+# name on an sljit function and one on its tier-up stub ("NAME [entry]"), a function before and after its tier-up
+# (QBEMIR_TIERUP=1: one breakpoint with a location in each version), and the C++ throw through sljit frames.
 # Skips (exit 0) when gdb is not installed. Needs scripts/setup-qbe-mir.sh.
 set -u
 cd "$(dirname "$0")/../.."
@@ -51,6 +54,67 @@ export function w \$main() {
 # pathb-text $helper
 EOF
 
+# the sljit tier: mirmid and mirleaf are MIR's (an alloc of a size not constant), the others sljit's
+cat > "$d/slmir.ssa" <<'EOF'
+export function w $slleaf(l %p) {
+@s
+	%v =w loadw %p
+	ret %v
+}
+export function w $mirmid(l %p, l %n) {
+@s
+	%b =l alloc8 %n
+	storel %p, %b
+	%q =l loadl %b
+	%y =w call $slleaf(l %q)
+	%z =w add %y, 1
+	ret %z
+}
+export function w $main() {
+@s
+	%r =w call $mirmid(l 0, l 8)
+	ret %r
+}
+EOF
+cat > "$d/mirsl.ssa" <<'EOF'
+export function w $mirleaf(l %p, l %n) {
+@s
+	%b =l alloc8 %n
+	storel %p, %b
+	%q =l loadl %b
+	%v =w loadw %q
+	ret %v
+}
+export function w $slmid(l %p) {
+@s
+	%y =w call $mirleaf(l %p, l 8)
+	%z =w add %y, 1
+	ret %z
+}
+export function w $main() {
+@s
+	%r =w call $slmid(l 0)
+	ret %r
+}
+EOF
+# tleaf is called twice: at QBEMIR_TIERUP=1 the first call (sljit's code) tiers it, the second runs MIR's and crashes
+cat > "$d/tier.ssa" <<'EOF'
+export function w $tleaf(l %p) {
+@s
+	%v =w loadw %p
+	ret %v
+}
+export function w $main() {
+@s
+	%a =l alloc4 4
+	storew 41, %a
+	%x =w call $tleaf(l %a)
+	%y =w call $tleaf(l 0)
+	%r =w add %x, %y
+	ret %r
+}
+EOF
+
 gdbrun() {   # gdbrun OUT GDB-COMMANDS... -- QBEMIR-RUN-ARGS...
   local out=$1; shift
   local cmds=()
@@ -86,13 +150,46 @@ QBEMIR_GDB=0 gdbrun "$d/off" run bt -- leaf.ssa middle.ssa main.ssa
 if grep -q 'in leaf ()' "$d/off"; then echo "FAIL QBEMIR_GDB=0 still registers"; fail=$((fail+1))
 else echo "ok   QBEMIR_GDB=0"; pass=$((pass+1)); fi
 
+# the sljit tier (QBEMIR_SLJIT_DEBUG says which functions are sljit's)
+sl() {   # sl NAME OUT FUNCTION...: each FUNCTION was sljit's in the run
+  local name=$1 out=$2 f; shift 2
+  for f in "$@"; do
+    grep -q "qbemir sljit: \\\$$f: [0-9]* bytes" "$out" || { echo "FAIL $name: \$$f is not sljit's"; fail=$((fail+1)); return 1; }
+  done
+}
+QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl1" run bt -- --sljit slmir.ssa
+sl "sljit called from MIR" "$d/sl1" slleaf main && \
+  check "crash in sljit code called from MIR's" "$d/sl1" "#0 .* in slleaf \(\)" "#1 .* in mirmid \(\)" "#2 .* in main \(\)" \
+    "main \(.*qbemir-run\.c"
+QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl2" run bt -- --sljit --eager mirsl.ssa
+sl "MIR called from sljit" "$d/sl2" slmid main && \
+  check "crash in MIR's code called from sljit's" "$d/sl2" "#0 .* in mirleaf \(\)" "#1 .* in slmid \(\)" "#2 .* in main \(\)" \
+    "main \(.*qbemir-run\.c"
+QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl3" "break middle" run bt -- --sljit leaf.ssa middle.ssa main.ssa
+sl "sljit breakpoint" "$d/sl3" leaf middle main && \
+  check "breakpoint by name, sljit" "$d/sl3" "#0 .* in middle \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
+gdbrun "$d/sl4" "break 'slmid [entry]'" run bt -- --sljit mirsl.ssa
+check "breakpoint on a tier-up stub" "$d/sl4" "#0 .* in slmid \[entry\] \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
+QBEMIR_TIERUP=1 gdbrun "$d/sl5" "break tleaf" run bt continue bt continue bt "info breakpoints" -- --sljit tier.ssa
+if grep -Eq '^1\.2 ' "$d/sl5"; then
+  check "before and after tier-up" "$d/sl5" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" \
+    "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
+else echo "FAIL before and after tier-up: no location of the breakpoint in each version"; sed 's,^,     ,' "$d/sl5"; fail=$((fail+1)); fi
+QBEMIR_GDB=0 gdbrun "$d/sloff" run bt -- --sljit leaf.ssa middle.ssa main.ssa
+if grep -q 'in leaf ()' "$d/sloff"; then echo "FAIL QBEMIR_GDB=0 still registers sljit's code"; fail=$((fail+1))
+else echo "ok   QBEMIR_GDB=0, sljit"; pass=$((pass+1)); fi
+
 # C++ through Path B: a throw from IL code, stopped at __cxa_throw
 if PATHB_KEEP=$d NFCXX_PATH=b ./nfcxx tests/qbe-mir/cases/eh_frames.cpp -o "$d/native" >"$d/err" 2>&1 \
    && scripts/pathb-ssa-build --il="$d/eh_frames.ssa" -o /dev/null "$d/eh_frames.ir" >>"$d/err" 2>&1; then
-  gdbrun "$d/throw" "catch throw" run bt -- -l libstdc++.so.6 -l libatomic.so.1 -l "$root/build/qbe-mir/libnfcxxld.so" \
-    eh_frames.ssa
-  check "C++ throw" "$d/throw" "__cxa_throw" "in thrower\(int\) \(\)" "in mid\(int, long" "in outer\(int, int\*\) \(\)" \
-    "in main \(\)" "main \(.*qbemir-run\.c"
+  throw=("__cxa_throw" "in thrower\(int\) \(\)" "in mid\(int, long" "in outer\(int, int\*\) \(\)" "in main \(\)"
+    "main \(.*qbemir-run\.c")
+  libs=(-l libstdc++.so.6 -l libatomic.so.1 -l "$root/build/qbe-mir/libnfcxxld.so")
+  gdbrun "$d/throw" "catch throw" run bt -- "${libs[@]}" eh_frames.ssa
+  check "C++ throw" "$d/throw" "${throw[@]}"
+  QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/slthrow" "catch throw" run bt -- --sljit "${libs[@]}" eh_frames.ssa
+  sl "C++ throw, sljit" "$d/slthrow" _Z7throweri _Z3midillllll _Z5outeriPi main && \
+    check "C++ throw through sljit frames" "$d/slthrow" "${throw[@]}"
 else
   echo "skip C++ throw (no Path B nfcxx: $(head -1 "$d/err"))"
 fi

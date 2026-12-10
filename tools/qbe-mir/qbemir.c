@@ -4001,8 +4001,10 @@ link1(QbeMir *q, int lazy)
 	MIR_link(q->ctx, lazy || q->cachedir ? tiered ? lazyiface : MIR_set_lazy_gen_interface : MIR_set_gen_interface,
 	         resolve);
 	linking = 0;
-	if (q->sl)   /* the sljit tier's references to symbols, now that MIR_link has their addresses */
+	if (q->sl) {   /* the sljit tier's references to symbols, now that MIR_link has their addresses */
+		qbesljit_gdb(q->sl, q->gdb);
 		qbesljit_link(q->sl);
+	}
 	if (q->cachedir) {
 		numberitems(q);   /* after MIR_link, which makes items of its own (.lc constants), before any code */
 		cacheload(q);

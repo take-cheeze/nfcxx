@@ -53,6 +53,7 @@
 #include "sljitLir.h"
 #include "mir.h"
 #include "qbesljit.h"
+#include "qbemir-elf.h"
 /* QBE after sljit and MIR (its macros) */
 #include "all.h"
 
@@ -128,6 +129,10 @@ struct QbeSljit {
 	size_t nstubs;
 	void **chunks;
 	size_t nchunks;
+	/* GDB's JIT interface (qbesljit_gdb): whether to register, and the objects registered (qbemir_gdb_add) */
+	int gdb;
+	void **gdbobj;
+	size_t ngdbobj;
 };
 
 QbeSljit *
@@ -169,6 +174,9 @@ qbesljit_free(QbeSljit *s)
 {
 	if (!s)
 		return;
+	for (size_t n = 0; n < s->ngdbobj; n++)   /* (before the code goes) */
+		qbemir_gdb_remove(s->gdbobj[n]);
+	free(s->gdbobj);
 	for (size_t n = 0; n < s->nfn; n++)
 		fnfree(&s->fn[n]);
 	free(s->fn);
@@ -2400,9 +2408,71 @@ ehlink(SFn *f)
 }
 
 void
+qbesljit_gdb(QbeSljit *s, int on)
+{
+	s->gdb = on;
+}
+
+/* GDB's JIT interface: the functions linked since the last call, in one object (see qbemir-elf.h), each with the FDE
+   registered for it (its rules start after the prologue, so a stop at the entry finds the caller), and its tier-up stub,
+   if any, as "NAME [entry]" (a jmp: the return address at rsp) */
+static void
+gdbreg(QbeSljit *s, size_t from)
+{
+	size_t k = 0, cap = 2 * (s->nfn - from);
+	const char **nm;
+	uint8_t **code;
+	size_t *len;
+	const unsigned char **fr;
+	char **own;
+
+	if (!cap)
+		return;
+	nm = xalloc(cap * sizeof *nm);
+	code = xalloc(cap * sizeof *code);
+	len = xalloc(cap * sizeof *len);
+	fr = xalloc(cap * sizeof *fr);
+	own = xalloc(cap * sizeof *own);
+	for (size_t n = from; n < s->nfn; n++) {
+		SFn *f = &s->fn[n];
+		if (!f->linked)
+			continue;
+		nm[k] = f->name;
+		code[k] = f->code;
+		len[k] = f->len;
+		fr[k++] = f->frame;
+		if (f->hot) {
+			own[k] = xalloc(strlen(f->name) + 9);
+			strcat(strcpy(own[k], f->name), " [entry]");
+			nm[k] = own[k];
+			code[k] = f->hot->stub;
+			len[k] = 16;
+			fr[k++] = 0;
+		}
+	}
+	void *o = k ? qbemir_gdb_add(k, nm, code, len, fr) : 0;
+	if (o) {
+		s->gdbobj = realloc(s->gdbobj, (s->ngdbobj + 1) * sizeof *s->gdbobj);
+		if (!s->gdbobj)
+			abort();
+		s->gdbobj[s->ngdbobj++] = o;
+	}
+	for (size_t i = 0; i < k; i++)
+		free(own[i]);
+	free(own);
+	free(nm);
+	free(code);
+	free(len);
+	free(fr);
+}
+
+void
 qbesljit_link(QbeSljit *s)
 {
+	size_t from = s->nfn;
 	for (size_t n = 0; n < s->nfn; n++) {
+		if (s->fn[n].bound && !s->fn[n].linked && n < from)
+			from = n;
 		SFn *f = &s->fn[n];
 		if (!f->bound || f->linked)
 			continue;
@@ -2420,6 +2490,8 @@ qbesljit_link(QbeSljit *s)
 			ehlink(f);
 		f->linked = 1;
 	}
+	if (s->gdb)
+		gdbreg(s, from);
 }
 
 void *
