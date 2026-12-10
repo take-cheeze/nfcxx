@@ -1271,6 +1271,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_string_builders.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_errors.rb
           bundle exec ruby tests/bc2cpp/mrbbc_symbol_encoding.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_symbol_methods.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue_gaps.rb
           bundle exec ruby tests/bc2cpp/mrbbc_nested_rescue.rb
