@@ -1,0 +1,1 @@
+- mrbbc: a File that `File.open` read whole answers `getbyte`, `readbyte`, `seek`, `pos`/`pos=`/`tell`, `eof?`/`eof`, `size`, `read(length, outbuf)` and `each_line` when they are called like a native gem's methods (StringIO's), and `IOError`/`EOFError` are classes a program can rescue.

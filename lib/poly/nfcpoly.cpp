@@ -32,6 +32,25 @@ std::vector<std::pair<std::string, std::string>>& aliases() {  // alias -> canon
   static std::vector<std::pair<std::string, std::string>> a;
   return a;
 }
+std::vector<std::pair<std::string, std::string>>& fallbacks() {  // name -> canonical, when nothing registers name
+  static std::vector<std::pair<std::string, std::string>> f;
+  return f;
+}
+bool registered(const std::string& canonical) {
+  for (auto& r : registry())
+    if (r.name == canonical) return true;
+  return false;
+}
+// The canonical name LANGUAGE resolves to, or "" when nothing serves it.
+std::string resolve(std::string_view language) {
+  std::string canonical;
+  for (auto& a : aliases())
+    if (language == a.first) canonical = a.second;
+  if (!canonical.empty()) return canonical;
+  for (auto& f : fallbacks())
+    if (language == f.first && registered(f.second)) return f.second;
+  return std::string();
+}
 std::set<Lang*>& live_langs() {
   static std::set<Lang*> s;
   return s;
@@ -132,6 +151,10 @@ LangRegistrar::LangRegistrar(const char* name, const char* alias1, const char* a
   if (alias2) aliases().push_back(std::make_pair(std::string(alias2), std::string(name)));
 }
 
+LangFallback::LangFallback(const char* name, const char* canonical) {
+  fallbacks().push_back(std::make_pair(std::string(name), std::string(canonical)));
+}
+
 Impl* impl_of(Lang* l) { return l->impl; }
 
 bool valid_global_name(const std::string& name) {
@@ -147,9 +170,7 @@ static void check_global_name(const std::string& name) {
 }
 
 Lang* get_lang(Impl* impl, std::string_view language) {
-  std::string canonical;
-  for (auto& a : aliases())
-    if (language == a.first) canonical = a.second;
+  std::string canonical = resolve(language);
   if (canonical.empty()) {
     std::string have;
     std::vector<std::string> names = nfcpoly::Context::languages();
@@ -383,6 +404,9 @@ Context::~Context() {}
 std::vector<std::string> Context::languages() {
   std::vector<std::string> names;
   for (auto& r : detail::registry()) names.push_back(r.name);
+  for (auto& f : detail::fallbacks())  // a name another backend serves, when nothing registers it itself
+    if (detail::resolve(f.first) == f.second && std::find(names.begin(), names.end(), f.first) == names.end())
+      names.push_back(f.first);
   std::sort(names.begin(), names.end());
   return names;
 }

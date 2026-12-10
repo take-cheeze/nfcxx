@@ -618,6 +618,8 @@ void err_tostring(nfcast::State& S, Args a, Rets& r, nfcast::Native&) {
 
 std::unique_ptr<Lang> make_ast(Impl* impl) { return std::unique_ptr<Lang>(new AstLang(impl)); }
 LangRegistrar registrar("ast", "nfcast", nullptr, &make_ast);
+// "lua" is nfcast too when PUC Lua's backend (nfcpoly_lua.cpp) is not linked in (poly.md, "Lua on nfcast").
+LangFallback lua_fallback("lua", "ast");
 
 }  // namespace
 }  // namespace detail
