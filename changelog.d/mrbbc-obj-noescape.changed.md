@@ -1,0 +1,1 @@
+- mrbbc: an instance of a program class that a method makes and drops is reused by the next `new` of its class, and a `new` whose `initialize` only sets instance variables from its parameters skips the call, with run-time guards on method numbers and an escape epoch (vec: 179.8 M to 116.2 M instructions; `docs/notes/mrbbc-pathb.md`, "Objects that do not escape").

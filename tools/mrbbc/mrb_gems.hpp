@@ -1,8 +1,8 @@
 // mrbgem layers of mrbbc_lower (docs/notes/mrbbc-pathb.md, "mrbgem layers"): which builtin methods and classes a program
 // loses when a gem of mruby's is left out of its build (--without-gem, --gems). The runtime implements the builtins of every
 // gem; a removed gem's methods are hidden by a guard at each send site of their names (mrbbc_gem_guard: NoMethodError
-// unless the program defines the method), and its classes by mrbbc_gem_hide_const (NameError unless the program defines
-// the constant). The table (mrbbc_gem_layers.inc) is generated from the pinned mruby by gen_gem_layers.rb.
+// unless the program defines the method), and its classes by the static tables of mrbbc_gem_tables (NameError unless the
+// program defines the constant). The table (mrbbc_gem_layers.inc) is generated from the pinned mruby by gen_gem_layers.rb.
 #ifndef NFCXX_MRBBC_GEMS_HPP
 #define NFCXX_MRBBC_GEMS_HPP
 

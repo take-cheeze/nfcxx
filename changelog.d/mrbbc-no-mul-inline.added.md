@@ -1,0 +1,1 @@
+- `mrbbc_lower --no-mul-inline` sends an Integer `*` to the runtime instead of its inline path (about 22 KB off the Wio world).

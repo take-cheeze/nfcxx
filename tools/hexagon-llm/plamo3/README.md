@@ -53,10 +53,39 @@ pass `--warm` to send none (the old slots stay masked).
 
 (The 0.116 row is 8.6 tokens/s.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
 picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps, with the head on the DSP too. On the device,
-about 65 ms of the 102 is int4 GEMMs (the head's 7.5 ms included; 109 ms before tinygrad#21); the rest is attention, norms and per-program overhead (each program's run costs about 2-3 ms beyond its kernels). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
+about 65 ms of the 102 is int4 GEMMs (the head's 7.5 ms included; 109 ms before tinygrad#21); the rest is attention, norms and per-program overhead (each program's run costs about 2-3 ms beyond its kernels, most of it the Arm CPU waking up: see below). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
 back at 1000). Device time per pass varied 169-174 ms between sessions. Transfer per pass then varied 4-55 ms between
 runs: the LAN dropped 6-10% of pings to the board, and TCP recovers each loss slowly. GPTQ (`../common/plamo3_gptq.py`, `--qdir`) is
 supported but untried: on the CPU it took 8-14 minutes a layer.
+
+### The per-program overhead was the Arm CPU waking up (`../common/board_low_latency.sh`)
+
+Each FastRPC call cost about 2.5 ms more than the DSP's own time (`dsp_us`). A probe of the skel's phases on a one-layer
+program put only 0.6 ms of that inside `tg_graph_run`: VTCM/HMX acquire and release, the graph thread, the I/O copies. The
+remaining 2.5 ms was outside the DSP code, and it was the board's CPUs leaving deep idle (`cpu-sleep-0-0`, 1.26 ms exit
+latency). While a 20 ms program runs, the worker sleeps in the FastRPC ioctl and its CPU goes to deep idle. The cDSP's reply
+arrives on the IPCC interrupt (CPU 4), which wakes CPU 4 first and then the worker's CPU. A tiny program (10 us on the DSP)
+returns before any CPU sleeps, and its call cost 0.3 ms.
+
+`board_low_latency.sh` (run as root on the board after the worker starts) moves the IPCC interrupt, the NIC's interrupts and
+the worker onto one CPU (7), and turns off deep idle on that CPU only. With deep idle off on all eight CPUs the DSP's own time
+rose by about 3 ms a pass, so the script keeps it to one. Per pass, from the host (median of 30 passes, 4 programs):
+
+| setup | host per pass | FastRPC beyond `dsp_us` | network and worker |
+|---|---|---|---|
+| default | 103.4-104.3 ms | 10.9-11.6 ms | 2.2-4.3 ms |
+| deep idle off on all CPUs | 99.4-100.0 ms | 3.5-3.7 ms | 2.6-3.7 ms |
+| `board_low_latency.sh` (CPU 7) | 98.7-98.8 ms | 3.5-3.6 ms | 2.1-2.2 ms |
+
+The DSP's own time moved between 88 and 93 ms across these runs. It was 90-93 ms with any CPU kept awake and 88-90 ms with
+none, so the net gain is about 5 ms a pass, not the full 7.5.
+
+Decoding the same sentence (11 tokens, `--warm --no-spec`), in one session, alternating: 0.098-0.099 s/token with the
+script (10.1 tokens/s) against 0.104-0.109 s/token without (9.2-9.6). The 32 sentences of the `--batch` comparison below,
+one at a time, went from 7.0 to 8.4 tokens/s (0.117 -> 0.098 s a pass; the 0.117 was an earlier session). Their outputs are
+the same tokens, and teacher-forced agreement is unchanged at 45/46 and 28/30. The setting is lost on reboot: run the script
+again after each worker start. With the 4 programs under the worker's 512 MB cap, the remaining per-call cost (about 0.9 ms,
+3.5 ms a pass) would only shrink with fewer programs.
 
 ### Several sentences at once (`--batch`)
 
