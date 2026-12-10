@@ -9,11 +9,13 @@
 #     walking the globals, pinned values; plain and with forced collection
 #   NFCAST_PY_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_PY_FLAGS="..."  extra compiler flags, e.g. -m32 (32-bit pointers and size_t; Python ints stay 64-bit)
+#   NFCAST_PY_RUN=node NFCAST_PY_EXE=.js   run the programs through a runner (run_wasm.sh sets these for emscripten)
 cd "$(dirname "$0")/../.."
 CXX=${CXX:-c++}
 flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/py)
 read -ra extra <<< "${NFCAST_PY_FLAGS:-}"; flags+=("${extra[@]}")
 [ "${NFCAST_PY_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
+read -ra runner <<< "${NFCAST_PY_RUN:-}"; exe=${NFCAST_PY_EXE:-}
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 objs=(); pids=()
 jobs=$(nproc 2>/dev/null || echo 4); [ "$jobs" -gt 4 ] && jobs=4
@@ -25,13 +27,13 @@ done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 if [ $fail = 1 ]; then echo "FAIL nfcast-py (build)"; cat "$tmp"/*.log | head -40; exit 1; fi
 engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;; *) engine+=("$o") ;; esac; done
-"$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host" ||
+"$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver$exe" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host$exe" ||
   { echo "FAIL nfcast-py (link)"; exit 1; }
 n=0
 for py in tests/nfcast-py/cases/*.py; do
   name=$(basename "$py" .py)
   for stress in 0 1; do
-    if ! (cd tests/nfcast-py/cases && NFCAST_PY_GC_STRESS=$stress "$tmp/driver" "$name.py" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
+    if ! (cd tests/nfcast-py/cases && NFCAST_PY_GC_STRESS=$stress "${runner[@]}" "$tmp/driver$exe" "$name.py" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
        ! cmp -s "$tmp/$name.$stress.out" "tests/nfcast-py/cases/$name.out"; then
       echo "FAIL nfcast-py case $name (gc stress $stress)"; diff "tests/nfcast-py/cases/$name.out" "$tmp/$name.$stress.out" | head -10
       head -5 "$tmp/$name.$stress.err"; fail=1
@@ -41,7 +43,7 @@ for py in tests/nfcast-py/cases/*.py; do
 done
 [ $fail = 0 ] && echo "ok   nfcast-py: $n programs equal to CPython 3.14 (plain and with a collection at every safe point)"
 for stress in 0 1; do
-  if NFCAST_PY_GC_STRESS=$stress "$tmp/host" > "$tmp/host.$stress.out" 2>&1; then
+  if NFCAST_PY_GC_STRESS=$stress "${runner[@]}" "$tmp/host$exe" > "$tmp/host.$stress.out" 2>&1; then
     echo "ok   nfcast-py host (gc stress $stress): $(tail -1 "$tmp/host.$stress.out")"
   else
     echo "FAIL nfcast-py host (gc stress $stress)"; head -30 "$tmp/host.$stress.out"; fail=1

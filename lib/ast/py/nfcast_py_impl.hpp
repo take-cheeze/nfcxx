@@ -1,5 +1,6 @@
 // nfcast-py internals shared by its files (docs/notes/nfcast-py.md): heap objects, code objects, frames, the opcodes.
 #pragma once
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -8,6 +9,15 @@
 #include <vector>
 
 #include "nfcast_py.hpp"
+
+// Ubuntu's arm-none-eabi newlib tests a misspelt macro and leaves the 64-bit PRI macros out; int64_t is long long there.
+#if !defined(PRId64) && defined(__NEWLIB__) && __SIZEOF_LONG__ == 4
+#define PRId64 "lld"
+#define PRIu64 "llu"
+#define PRIo64 "llo"
+#define PRIx64 "llx"
+#define PRIX64 "llX"
+#endif
 
 namespace nfcast {
 namespace py {
