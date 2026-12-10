@@ -6394,6 +6394,10 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
       // inject(0) { }: an Integer literal starts the accumulator (an Integer loop, unless the block has a Float literal)
       for (std::size_t q = 1; q < ci.size(); ++q) {
         if (ci[q].pc == e.second.block_pc && ik == kItInjectInit && int_load(ci[q - 1].op)) int_start = true;
+        // (1..n).map { }: a Range made right before the block gives Integers (a Float Range cannot be walked), so its
+        // block's value is a Float only through a Float literal (below)
+        if (ci[q].pc == e.second.block_pc && (ci[q - 1].op == mrb::OP_RANGE_INC || ci[q - 1].op == mrb::OP_RANGE_EXC))
+          int_start = true;
       }
     }
   }

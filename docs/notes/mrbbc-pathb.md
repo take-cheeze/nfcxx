@@ -3330,8 +3330,10 @@ the lowered code reads Floats (`flt_inline`). `float_blk_results.rb` covers them
 
 The protocols are the runtime's state (`mrbbc_fret_req`, `mrbbc_fpin_d`), so both tiers of nfcast-rb see them. The block
 heuristic: a block with no Float literal whose value operator reads an Integer literal (`x * 2`), or whose inject starts
-from an Integer literal (`inject(0)`), is left alone, as its loop is likely one of Integers and the block's take would cost
-it. `float_blk_results.rb` covers sum, inject and map of Floats, Integers, Strings, `nil` and mixes, Hash and Range
+from an Integer literal (`inject(0)`), or whose receiver is a Range made right before it (`(1..n).map`: a Range walks
+Integers only), is left alone, as its loop is likely one of Integers and the block's take would cost it. Any other loop
+of Integers pays one request per run of the loop before it goes on in the site's own loop: a 2-item `*args` map called
+200,000 times costs 1% more instructions. `float_blk_results.rb` covers sum, inject and map of Floats, Integers, Strings, `nil` and mixes, Hash and Range
 receivers, `next` and `break` with values, a raise in the block, a Bignum total, an accumulator read by a nested block, by
 `<<` and copied into a local and compared with `equal?`, map's results read by index, by the runtime's readers and
 mutated, `Array.new` of Floats and of Integers, frozen, readers of Floats, Integers and Strings, a reader redefined at run
