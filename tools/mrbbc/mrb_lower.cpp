@@ -4559,8 +4559,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block, partition, sort_by!, max_by and min_by with a block, and Hash#each_pair (mrbbc_blk_misc)
-  const bool zip_fallback = name == "zip";
-  const int blk_misc = (has_blk && k == 0 && (!dispatch || zip_fallback))
+  // With a program method of the name (dispatch: mruby's Enumerable in Ruby has these), the builtin still answers a receiver
+  // that has none, as an Array. Each raises NoMethodError for a receiver it does not handle (enum_elements, or
+  // mrbbc_blk_misc's Array, String and Integer checks), as the program's lookup would.
+  const bool zip_fallback = name == "zip" || name == "inject" || name == "reduce";
+  const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
+                            name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
+                            name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan";
+  const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
          n <= 1 && name == "reduce" ? kBReduce :
