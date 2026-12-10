@@ -95,7 +95,11 @@
 # The driver starts about 30 Ruby helpers per compile, and each one loads RubyGems first: about 30 ms of its 40 ms startup.
 # The helpers use the standard library only, so the driver's children run with --disable=gems (the same outputs; a hello-world
 # compile drops from about 2.1 s to 1.0 s). Set before the first child starts; the driver itself is already running.
-ENV["RUBYOPT"] = [ENV["RUBYOPT"], "--disable=gems"].compact.reject(&:empty?).join(" ")
+# Under `bundle exec` RUBYOPT also holds Bundler's -r.../bundler/setup, which loads RubyGems and resolves the Gemfile in every
+# helper all the same (a hello-world compile took 5.6 s under `bundle exec` against 0.6 s without it), so it is dropped for the
+# children too. A helper that needs the bundle's gems requires bundler/setup itself (scripts/mrbbc-run.rb).
+ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) },
+                  "--disable=gems"].join(" ")
 
 require "tempfile"
 require "tmpdir"
