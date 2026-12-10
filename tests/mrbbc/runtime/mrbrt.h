@@ -1061,4 +1061,8 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
+ * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
+ * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat);
 #endif /* MRBBC_MRBRT_H */

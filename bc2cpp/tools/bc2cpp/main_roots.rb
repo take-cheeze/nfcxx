@@ -40,11 +40,18 @@ module MainRoots
   def selected
     @selected ||= begin
       roots = env_path('BC2CPP_MAIN_AST')&.then { |path| read(path) }
-      if (world = env_path('BC2CPP_WORLD_DUMP'))
-        require_relative 'world_dump'
-        roots = WorldDump.roots(WorldDump.read(world), roots)
-      end
+      roots = WorldDump.roots(world, roots) if world
       roots
+    end
+  end
+
+  # BC2CPP_WORLD_DUMP's world (WorldDump::World), nil without one: MainReachability's boot_world. Read once per process.
+  def world
+    return @world if defined?(@world)
+
+    @world = env_path('BC2CPP_WORLD_DUMP')&.then do |path|
+      require_relative 'world_dump'
+      WorldDump.read(path)
     end
   end
 
