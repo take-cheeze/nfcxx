@@ -200,6 +200,7 @@ class Hybrid:
     def __init__(self, packed, gemm, ctx=512, split=True):
         self.p, self.gemm, self.ctx, self.split = packed, gemm, ctx, split
         self.gemm_time = 0.0
+        self.prof = {}  # host time by section of forward
         c = packed.c
         self.H, self.I, self.nh, self.nkv, self.hd = (c["hidden_size"], c["intermediate_size"],
                                                      c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
@@ -225,6 +226,11 @@ class Hybrid:
                                torch.from_numpy((np.sin(emb) * conc).astype(np.float32)))
         self.full = [(i + 1) % c["sliding_window_pattern"] == 0 for i in range(packed.L)]
 
+    def _t(self, name, t0):
+        t = time.perf_counter()
+        self.prof[name] = self.prof.get(name, 0.0) + t - t0
+        return t
+
     def linear(self, i, m, x):
         """x [M, K] float -> [M, N] float through the int8 card GEMM."""
         t = time.perf_counter()
@@ -234,17 +240,25 @@ class Hybrid:
             self.gemm_time += time.perf_counter() - t
 
     def _linear(self, i, m, x):
+        t0 = time.perf_counter()
         if isinstance(self.gemm, FloatGemm):
             return x @ self.gemm.weight(i, m)
         sx = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
-        hi = torch.clamp(torch.round(x / sx), -127, 127)
+        y = x / sx  # |y| <= 127, so the rounded parts need no clamping
+        hi = torch.round(y)
         if not self.split:
             y = self.gemm(i, m, hi.to(torch.int8)).float()
             return y * (sx / OUT_SCALE) * self.s[i, m]
         # two int8 rows a row (x = sx * (hi + lo / LO)): ~15-bit activations, the weights are streamed once
-        lo = torch.clamp(torch.round((x / sx - hi) * LO), -127, 127)
+        lo = y.sub_(hi).mul_(LO).round_()  # |residual| <= 1/2: |lo| <= 127
         if getattr(self.gemm, "split", False):  # the card combines hi and lo (half the output to send back)
-            y = self.gemm(i, m, hi.to(torch.int8), lo.to(torch.int8))
+            hi, lo = hi.to(torch.int8), lo.to(torch.int8)
+            t0 = self._t("quantize", t0)
+            y = self.gemm(i, m, hi, lo)
+            t0 = time.perf_counter()
+            y.mul_(sx / OUT_SCALE).mul_(self.s[i, m])
+            self._t("dequantize", t0)
+            return y
         else:
             y = self.gemm(i, m, torch.cat([hi, lo]).to(torch.int8)).float()
             n = x.shape[0]
@@ -259,8 +273,11 @@ class Hybrid:
         qd, kd = self.nh * self.hd, self.nkv * self.hd
         g = self.nh // self.nkv
         for i in range(self.p.L):
+            t0 = time.perf_counter()
             x = rms(h, self.n[i, "n_attn"])
+            t0 = self._t("norm", t0)
             qkv = self.linear(i, "qkv", x)
+            t0 = time.perf_counter()
             q = qkv[:, :qd].reshape(B, T, self.nh, self.hd)
             k = qkv[:, qd:qd + kd].reshape(B, T, self.nkv, self.hd)
             v = qkv[:, qd + kd:].reshape(B, T, self.nkv, self.hd)
@@ -268,10 +285,16 @@ class Hybrid:
             cos, sin = self.rope[self.full[i]]
             cs, sn = cos[pos][:, :, None], sin[pos][:, :, None]
             q, k = q * cs + rot(q) * sn, k * cs + rot(k) * sn
+            t0 = self._t("qk norm+rope", t0)
             K, V = kv[i]
-            for b in range(B):
-                K[b, :, lens[b]:lens[b] + T] = k[b].transpose(0, 1)
-                V[b, :, lens[b]:lens[b] + T] = v[b].transpose(0, 1)
+            if T == 1:  # decode: one indexed write for all sequences
+                K[torch.arange(B), :, lens] = k[:, 0]
+                V[torch.arange(B), :, lens] = v[:, 0]
+            else:
+                for b in range(B):
+                    K[b, :, lens[b]:lens[b] + T] = k[b].transpose(0, 1)
+                    V[b, :, lens[b]:lens[b] + T] = v[b].transpose(0, 1)
+            t0 = self._t("cache write", t0)
             S = int(lens.max()) + T
             kp = torch.arange(S)[None, None, :]
             qp = (lens[:, None] + torch.arange(T)[None])[:, :, None]
@@ -280,10 +303,20 @@ class Hybrid:
             s = qq @ K[:, :, None, :S].transpose(-1, -2) / math.sqrt(self.hd) + mask[:, None, None]
             att = torch.softmax(s, -1) @ V[:, :, None, :S]  # [B, nkv, g, T, hd]
             att = att.permute(0, 3, 1, 2, 4).reshape(B * T, qd)
-            h = h + rms(self.linear(i, "o", att), self.n[i, "n_post_attn"])
-            gu = self.linear(i, "gu", rms(h, self.n[i, "n_mlp"]))
+            t0 = self._t("attention", t0)
+            o = self.linear(i, "o", att)
+            t0 = time.perf_counter()
+            h = h + rms(o, self.n[i, "n_post_attn"])
+            x = rms(h, self.n[i, "n_mlp"])
+            t0 = self._t("norm", t0)
+            gu = self.linear(i, "gu", x)
+            t0 = time.perf_counter()
             act = torch.nn.functional.silu(gu[:, :self.I]) * gu[:, self.I:]
-            h = h + rms(self.linear(i, "down", act), self.n[i, "n_post_mlp"])
+            t0 = self._t("silu", t0)
+            d = self.linear(i, "down", act)
+            t0 = time.perf_counter()
+            h = h + rms(d, self.n[i, "n_post_mlp"])
+            self._t("norm", t0)
         last = rms(h.reshape(B, T, self.H)[:, -1], self.norm)
         return self.linear(None, "head", last)
 
@@ -370,6 +403,7 @@ def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_b
             agree += k
             total += len(ref)
         dt = time.time() - t
+        print("host:", {k: round(v, 1) for k, v in sorted(model.prof.items(), key=lambda kv: -kv[1])}, flush=True)
         print(f"{a + len(chunk)} rows: {same} identical, {agree}/{total} tokens before the first difference; "
               f"{ntok} tokens in {dt:.1f}s ({ntok / dt:.1f} tok/s, GEMMs {model.gemm_time:.1f}s)", flush=True)
 
