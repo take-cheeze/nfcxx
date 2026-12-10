@@ -323,6 +323,10 @@ a fresh local per loop iteration, varargs, multiple results, metatables (`__inde
 lower reverse rep byte char find match gmatch gsub format`), table (`insert remove concat unpack pack move sort`) and math
 (`random` is Lua's xoshiro256**, so a seeded sequence equals Lua's).
 
+On top of 5.4, the parser takes the LuaJIT 3.0 syntax (`c ? a : b`, `a?.b`, `a ?? b`, `! && || !=`, `~>>`, compound assignment,
+`continue`, `const`, short functions `|a| -> e`, `...name`, underscores in numbers, `# line` directives), and `bit`, `table.new`
+and `table.clear` are there as in LuaJIT. `NFCAST_EXT=0` (or `State::ext_syntax = false`) turns both off. See [luajit.md](luajit.md).
+
 Not there: coroutines, `goto` and labels, to-be-closed variables (`<close>`), `__gc`, `__close` and weak tables (`__mode` is
 ignored), `utf8`, `string.pack` / `unpack`, `io`, `os`, `package`, `debug`, `dofile`, `loadfile`, a custom environment for
 `load`, a function as the argument of `load`. Differences that a program can see: `table.sort` is a merge sort (stable, never reads out of bounds whatever the comparison does);

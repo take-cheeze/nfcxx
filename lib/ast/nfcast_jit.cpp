@@ -187,11 +187,14 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   jit_set_replay(call, &rp);
   bool stop = false;
   try {
-    for (Node* n : s.chain)
-      if (jit_current(n)->exec(f) == C_BREAK) {
+    for (Node* n : s.chain) {
+      int rc = jit_current(n)->exec(f);
+      if (rc == C_BREAK) {
         stop = true;
         break;
       }
+      if (rc == C_CONTINUE) break;  // the rest of the iteration is skipped; a repeat still tests its condition
+    }
     if (!stop && c.kind == TierLoopState::REPEAT && c.until && jit_current(c.until)->eval(f).truthy()) stop = true;
   } catch (...) {
     jit_set_replay(call, nullptr);
@@ -521,6 +524,32 @@ class Asm {
     bytes({0x31, 0xC0});              // xor eax, eax
     bind(done);
   }
+  // `x ~>> y` (nfcr_sar): a count of 63 or more fills with the sign (sar by 63), a negative one shifts left (0 from 64 on).
+  void sar_rax_rcx() {
+    int neg = label(), zero = label(), big = label(), done = label();
+    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx
+    jcc(CC_S, neg);
+    bytes({0x48, 0x83, 0xF9, 0x3F});  // cmp rcx, 63
+    jcc(CC_G, big);
+    bind(done);                       // (the sar below is shared: rcx in 0..63)
+    bytes({0x48, 0xD3, 0xF8});        // sar rax, cl
+    int out = label();
+    jmp(out);
+    bind(big);
+    bytes({0xB9, 0x3F, 0x00, 0x00, 0x00});  // mov ecx, 63
+    jmp(done);
+    bind(neg);
+    neg_rcx();
+    bytes({0x48, 0x83, 0xF9, 0x40});  // cmp rcx, 64
+    jcc(CC_GE, zero);
+    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx (-INT64_MIN is itself)
+    jcc(CC_S, zero);
+    bytes({0x48, 0xD3, 0xE0});        // shl rax, cl
+    jmp(out);
+    bind(zero);
+    bytes({0x31, 0xC0});              // xor eax, eax
+    bind(out);
+  }
   void neg_rcx() { bytes({0x48, 0xF7, 0xD9}); }  // neg rcx
   void xor_edx_edx() { bytes({0x31, 0xD2}); }
   void div_rcx() { bytes({0x48, 0xF7, 0xF1}); }  // unsigned rdx:rax / rcx, quotient in rax
@@ -704,6 +733,7 @@ struct Gen {
   std::vector<int> in_slots, in_regs;  // the live-ins, in the order they were first used
   std::set<int> written;        // the live-ins the loop assigns
   std::vector<int> breaks;      // the exits of the enclosing loops
+  std::vector<int> conts;       // where a `continue` goes in each (the end of its body: the condition, or the increment of a for)
   std::vector<char> tab;        // per register: 1 when it holds a live-in table (see Code::reg_tab)
   // The units being generated, innermost last: a statement, a condition or an expression that the interpreter runs when its operation
   // leaves the code (see Code::Site). A statement unit continues at CONT, the label after it; a condition unit at ENTRY_T or ENTRY_F
@@ -900,6 +930,22 @@ struct Gen {
       case TierView::K_AND:
       case TierView::K_OR:
         return failt("a comparison or a logical operator used as a value (only conditions are compiled)");
+      case TierView::K_COND: {  // `c ? x : y` (LuaJIT 3.0): two numbers of one kind
+        // A deopt in the condition (a table element) goes on at a label inside this expression, which is sound only when nothing of
+        // an enclosing expression waits on the machine stack or in an argument area.
+        if (a.pushes() > 0 || args_depth > 0) return failt("a conditional expression inside another expression's operands");
+        int els = a.label(), end = a.label();
+        if (!branch(v.kids[0], false, els)) return TY_NONE;
+        int t1 = expr(v.kids[1], expect);
+        if (t1 == TY_NONE) return TY_NONE;
+        a.jmp(end);
+        a.bind(els);
+        int t2 = expr(v.kids[2], expect);
+        if (t2 == TY_NONE) return TY_NONE;
+        if (t1 != t2) return failt("a conditional expression whose two values are of different kinds (an integer and a float)");
+        a.bind(end);
+        return t1;
+      }
       case TierView::K_CALL:
         if (expect == TY_NONE) return failt("a call whose result kind is not known here (it is not an operand or a value of a local)");
         return call_expr(n, expect);
@@ -1040,7 +1086,7 @@ struct Gen {
   int arith(const TierView& v) {
     switch (v.op) {
       case AR_ADD: case AR_SUB: case AR_MUL: case AR_DIV: case AR_POW: case AR_IDIV: case AR_MOD:
-      case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR:
+      case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR: case AR_SAR:
         break;
       default:
         return failt("an operator outside the subset");
@@ -1082,6 +1128,7 @@ struct Gen {
         if (v.op == AR_BAND) a.and_rax_rcx();
         else if (v.op == AR_BOR) a.or_rax_rcx();
         else if (v.op == AR_BXOR) a.xor_rax_rcx();
+        else if (v.op == AR_SAR) a.sar_rax_rcx();
         else a.shift_rax_rcx(v.op == AR_SHR);
         return TY_INT;
     }
@@ -1611,6 +1658,10 @@ struct Gen {
         --inner_loops;
         return r;
       }
+      case TierView::K_CONTINUE:
+        if (conts.empty()) return fail("a continue outside a loop");
+        a.jmp(conts.back());
+        return true;
       case TierView::K_BREAK:
         if (breaks.empty()) return fail("a break outside a loop");
         a.jmp(breaks.back());
@@ -1714,7 +1765,9 @@ struct Gen {
     a.bind(top);
     if (!branch(v.cond, false, exit)) return false;
     breaks.push_back(exit);
+    conts.push_back(top);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
     a.jmp(top);
     a.bind(exit);
@@ -1727,8 +1780,12 @@ struct Gen {
     a.enter_loop();
     a.bind(top);
     breaks.push_back(exit);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     if (!branch(v.cond, true, exit)) return false;
     a.jmp(top);
     a.bind(exit);
@@ -1824,8 +1881,12 @@ struct Gen {
     a.load(RAX, hi);
     a.store(var, RAX);
     breaks.push_back(done);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     loop_tail(hi, hc, -1, step, top, done);
     a.bind(done);
     a.leave_loop();
@@ -1854,8 +1915,12 @@ struct Gen {
     a.load(RAX, hi);
     a.store(var, RAX);
     breaks.push_back(done);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     fincrement(hi, hs);
     next_continue(hi, hl, hs, top);
     a.bind(done);
@@ -1952,8 +2017,12 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
+    int cont = g.a.label();
+    g.conts.push_back(cont);
     if (!g.stmt(v.blocks[0])) return false;
+    g.conts.pop_back();
     g.breaks.pop_back();
+    g.a.bind(cont);
     g.loop_tail(hi, hc, hs, 0, top, done);
     g.a.bind(done);
     g.a.leave_loop();
@@ -1977,8 +2046,12 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
+    int cont = g.a.label();
+    g.conts.push_back(cont);
     if (!g.stmt(v.blocks[0])) return false;
+    g.conts.pop_back();
     g.breaks.pop_back();
+    g.a.bind(cont);
     g.fincrement(hi, hs);
     g.a.bind(check);
     g.next_continue(hi, hl, hs, top);

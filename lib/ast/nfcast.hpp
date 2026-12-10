@@ -352,6 +352,12 @@ struct State {
   std::size_t gc_threshold = 1 << 20;
   bool gc_stress = false;  // collect at every safe point (a function entry, a loop iteration), for tests; NFCAST_GC_STRESS=1
 
+  // ---- syntax ----
+  // The syntax extensions of LuaJIT 3.0 (docs/notes/luajit.md): `?:`, `?.`, `??`, `!` `&&` `||` `!=`, `~>>`, compound assignment,
+  // `continue`, `const`, short functions, `...name`, `1_000`, `# line "file"`. A program that is valid Lua 5.4 means the same with
+  // them; false reads Lua 5.4's syntax only. Read by `load`; NFCAST_EXT=0 switches them off.
+  bool ext_syntax = true;
+
   // ---- inlining ----
   // A call site that has called the same script function INLINE_WARM times is rewritten into a node that runs a private copy of
   // the callee's body when the callee is small (docs/notes/ast.md). Set before running scripts; NFCAST_INLINE=0 switches it off,

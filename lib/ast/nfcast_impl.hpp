@@ -40,12 +40,16 @@ enum TM {
   TM_NAME,
   TM_METATABLE,
   TM_PAIRS,
+  TM_SAR,  // `a ~>> b`, the arithmetic shift of the LuaJIT 3.0 syntax (docs/notes/luajit.md); not in the arithmetic group
   TM_N
 };
 
-enum Arith { AR_ADD, AR_SUB, AR_MUL, AR_MOD, AR_POW, AR_DIV, AR_IDIV, AR_BAND, AR_BOR, AR_BXOR, AR_SHL, AR_SHR, AR_UNM, AR_BNOT };
+// AR_SAR (`a ~>> b`, LuaJIT 3.0's arithmetic shift right, docs/notes/luajit.md) comes last: its event is TM_SAR, outside the group.
+enum Arith { AR_ADD, AR_SUB, AR_MUL, AR_MOD, AR_POW, AR_DIV, AR_IDIV, AR_BAND, AR_BOR, AR_BXOR, AR_SHL, AR_SHR, AR_UNM, AR_BNOT, AR_SAR };
 
-enum Ctl { C_NORMAL = 0, C_BREAK = 1, C_RETURN = 2 };
+// C_CONTINUE (the `continue` statement, docs/notes/luajit.md) ends the body of the innermost loop: a loop treats it as the end
+// of an iteration, which is what every loop does with a code that is neither C_BREAK nor C_RETURN.
+enum Ctl { C_NORMAL = 0, C_BREAK = 1, C_RETURN = 2, C_CONTINUE = 3 };
 
 // Unary operators besides AR_UNM and AR_BNOT, and the comparison operators.
 enum { OPX_NOT = 100, OPX_LEN = 101 };
@@ -193,6 +197,7 @@ struct VarInfo {
   int slot = 0;
   bool captured = false;
   bool is_const = false;
+  bool kw_const = false;  // declared by LuaJIT 3.0's `const x = ...`: no local of the same name may be declared while it is visible
 };
 
 // ---- helpers shared by the translation units --------------------------------------------------------------------------
@@ -252,6 +257,8 @@ inline std::int64_t int_mod(State& S, std::int64_t a, std::int64_t b) {
 inline double flt_mod(double a, double b) { return nfcr_fmod(a, b); }
 inline double flt_pow(double a, double b) { return nfcr_fpow(a, b); }
 inline std::int64_t shift_left(std::int64_t x, std::int64_t y) { return nfcr_shl(x, y); }
+// `x ~>> y`: the arithmetic shift right. A count of 64 or more fills with the sign; a negative count shifts left, as `>>` does.
+inline std::int64_t shift_arith(std::int64_t x, std::int64_t y) { return nfcr_sar(x, y); }
 
 // ---- the parser and the standard library --------------------------------------------------------------------------------
 void open_base(State& S);
@@ -295,6 +302,17 @@ Node* n_forin(Proto& P, int line, std::vector<VarInfo*> vars, std::vector<Node*>
 Node* n_localfunc(Proto& P, int line, VarInfo* var, Node* fn);
 Node* n_return(Proto& P, int line, std::vector<Node*> exprs);
 Node* n_break(Proto& P, int line);
+// The LuaJIT 3.0 syntax (docs/notes/luajit.md).
+Node* n_continue(Proto& P, int line);
+Node* n_cond(Proto& P, int line, Node* c, Node* a, Node* b, bool multi);  // c ? a : b
+Node* n_coalesce(Proto& P, int line, Node* a, Node* b);                   // a ?? b
+Node* n_bind(Proto& P, int line, int slot, Node* e, bool check);          // base[slot] = e; true, or whether it is not nil
+Node* n_temp(Proto& P, int line, int slot, const std::string& desc);      // base[slot], named DESC in errors ("field 'x'")
+// For the parser's compound assignment: a fresh node reading what N reads when N is a constant, a temp or a local (and, with VARS,
+// an upvalue or a global), else null; and the object and the key (or the field name) of an indexed node.
+Node* n_reread(Proto& P, Node* n, bool vars);
+void n_split_indexed(Node* n, Node** obj, Node** key, String** name);
+Node* n_vararg_pack(Proto& P, int line);                                  // {n = select('#', ...), ...}
 
 // Runs a native function. WHERE is the node that called it (null: another native called it).
 inline void invoke_native(State& S, Native* nat, Value* args, int n, Rets& out, Node* where) {

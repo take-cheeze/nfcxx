@@ -201,7 +201,7 @@ bool fold_arith(int op, const Value& a, const Value& b, Value* out) {
   if (!a.is_number() || !b.is_number()) return false;
   std::int64_t x, y;
   switch (op) {
-    case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR: case AR_BNOT:
+    case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR: case AR_BNOT: case AR_SAR:
       if (!num_to_int(a, &x) || !num_to_int(b, &y)) return false;
       switch (op) {
         case AR_BAND: *out = Value::integer(x & y); break;
@@ -209,6 +209,7 @@ bool fold_arith(int op, const Value& a, const Value& b, Value* out) {
         case AR_BXOR: *out = Value::integer(x ^ y); break;
         case AR_SHL: *out = Value::integer(shift_left(x, y)); break;
         case AR_SHR: *out = Value::integer(shift_left(x, static_cast<std::int64_t>(0u - static_cast<std::uint64_t>(y)))); break;
+        case AR_SAR: *out = Value::integer(shift_arith(x, y)); break;
         default: *out = Value::integer(~x); break;
       }
       return true;
@@ -260,11 +261,11 @@ bool fold_arith(int op, const Value& a, const Value& b, Value* out) {
   return true;
 }
 
-static const char* const kOpVerb[] = {"add", "sub", "mul", "mod", "pow", "div", "idiv", "band", "bor", "bxor", "shl", "shr", "unm", "bnot"};
+static const char* const kOpVerb[] = {"add", "sub", "mul", "mod", "pow", "div", "idiv", "band", "bor", "bxor", "shl", "shr", "unm", "bnot", "sar"};
 
 Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb) {
   ++S.stats.generic_ops;
-  bool bitwise = op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR || op == AR_BNOT;
+  bool bitwise = op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR || op == AR_BNOT || op == AR_SAR;
   if (!bitwise && a.is_number() && b.is_number()) return arith_numbers(S, op, a, b);
   if (bitwise) {
     std::int64_t x, y;
@@ -276,11 +277,12 @@ Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Nod
         case AR_SHL: return Value::integer(shift_left(x, y));
         case AR_SHR: return Value::integer(shift_left(x, static_cast<std::int64_t>(0u - static_cast<std::uint64_t>(y))));
         case AR_BNOT: return Value::integer(~x);
+        case AR_SAR: return Value::integer(shift_arith(x, y));
         default: break;
       }
     }
   }
-  TM ev = static_cast<TM>(op == AR_BNOT ? TM_BNOT : op == AR_UNM ? TM_UNM : TM_ADD + (op - AR_ADD));
+  TM ev = static_cast<TM>(op == AR_BNOT ? TM_BNOT : op == AR_UNM ? TM_UNM : op == AR_SAR ? TM_SAR : TM_ADD + (op - AR_ADD));
   // A metamethod of a non-string operand first (a string's own "metamethods" are the numeric coercion below).
   Value tm;
   if (a.t != T_STR) tm = tm_value(S, a, ev);

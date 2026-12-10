@@ -111,7 +111,7 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call } k = Const;
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, Cond } k = Const;  // Cond: kids = {c, a, b}
   int id = 0;
   int line = 0;
   int op = 0;
@@ -126,7 +126,7 @@ struct IExpr {
 };
 
 struct IStmt {
-  enum K { Block, Decl, Assign, If, While, Repeat, For, Return, Break, CallStat } k = Block;
+  enum K { Block, Decl, Assign, If, While, Repeat, For, Return, Break, CallStat, Continue } k = Block;
   int line = 0;
   std::vector<int> vars;
   std::vector<IExpr*> exprs;    // Decl, Assign: values; If: conditions; While, Repeat: the condition; For: start, limit, step; Return: 0 or 1; CallStat: the call
@@ -683,6 +683,15 @@ struct Builder {
         return e;
       }
       case TV::K_CALL: return call(v);
+      case TV::K_COND: {
+        IExpr* e = mk_expr(IExpr::Cond, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
       default: fail.set("an expression the tier does not lower"); return nullptr;
     }
   }
@@ -807,6 +816,7 @@ struct Builder {
         return s;
       }
       case TV::K_BREAK: return mk_stmt(IStmt::Break, v.line);
+      case TV::K_CONTINUE: return mk_stmt(IStmt::Continue, v.line);
       case TV::K_CALL: {
         IStmt* s = mk_stmt(IStmt::CallStat, v.line);
         IExpr* e = call(v);
@@ -971,7 +981,8 @@ bool can_complete(const IStmt* s) {
         if (!can_complete(b)) return false;
       return true;
     case IStmt::Return:
-    case IStmt::Break: return false;
+    case IStmt::Break:
+    case IStmt::Continue: return false;
     case IStmt::If:
       if (!s->has_else) return true;
       for (const IStmt* b : s->blocks)
@@ -1075,7 +1086,7 @@ struct Infer {
             if (a == Y_F || b == Y_F) return Y_F;  // a float and anything is a float
             return a == Y_I && b == Y_I ? Y_I : Y_N;
           case AR_DIV: case AR_POW: return Y_F;
-          case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR:
+          case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR: case AR_SAR:
             if (a != Y_F && b != Y_F) return Y_I;  // an N is converted when it runs, and abandons the run if it has no integer value
             bad(I, "a bitwise operation on a float");
             return Y_UNK;
@@ -1129,6 +1140,15 @@ struct Infer {
         if (is_num(a)) return is_and ? b : a;  // a number is always true
         if (a == Y_B && b == Y_B) return Y_B;
         return Y_Q;
+      }
+      case IExpr::Cond: {  // `c ? a : b`: two numbers (an integer and a float make an N), or two booleans
+        cond(I, e->kids[0]);
+        Ty a = ex(I, e->kids[1]), b = ex(I, e->kids[2]);
+        if (a == Y_UNK || b == Y_UNK) return Y_UNK;
+        if (a == b && is_val(a)) return a;
+        if (is_num(a) && is_num(b)) return Y_N;
+        bad(I, "the two values of a conditional expression have different types");
+        return Y_UNK;
       }
       case IExpr::Call: {
         bool known = true;
@@ -1213,6 +1233,7 @@ struct Infer {
         break;
       }
       case IStmt::Break: break;
+      case IStmt::Continue: break;
       case IStmt::CallStat: ex(I, s->exprs[0]); break;
     }
   }
@@ -1417,7 +1438,9 @@ struct Gen {
   }
 
   // Does evaluating E run a call, or an operation that can abandon the run? Such expressions keep their order.
-  static bool is_bit(int op) { return op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR; }
+  static bool is_bit(int op) {
+    return op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR || op == AR_SAR;
+  }
 
   bool impure(const IExpr* e) {
     if (e->k == IExpr::Call) return true;
@@ -1542,6 +1565,7 @@ struct Gen {
           case AR_BOR: return "(" + toi(a, ta) + " | " + toi(b, tb) + ")";
           case AR_BXOR: return "(" + toi(a, ta) + " ^ " + toi(b, tb) + ")";
           case AR_SHL: return "nfcr_shl(" + toi(a, ta) + ", " + toi(b, tb) + ")";
+          case AR_SAR: return "nfcr_sar(" + toi(a, ta) + ", " + toi(b, tb) + ")";
           default: return "nfcr_shr(" + toi(a, ta) + ", " + toi(b, tb) + ")";
         }
       }
@@ -1598,6 +1622,19 @@ struct Gen {
         if (impure(e->kids[0])) cur += "(void)(" + a + ");\n";
         return ex(e->kids[1]);
       }
+      case IExpr::Cond: {  // each value is evaluated only when it is chosen (statements a value needs stay in its branch)
+        Ty t = ty(e), ta = ty(e->kids[1]), tb = ty(e->kids[2]);
+        std::string c = cond(e->kids[0]);
+        if (!impure(e->kids[1]) && !impure(e->kids[2]))
+          return "(" + c + " ? " + conv(ex(e->kids[1]), ta, t) + " : " + conv(ex(e->kids[2]), tb, t) + ")";
+        std::string r = tmp();
+        cur += std::string(ty_c(t)) + " " + r + ";\nif (" + c + ") {\n";
+        std::string va = ex(e->kids[1]);
+        cur += r + " = " + conv(va, ta, t) + ";\n} else {\n";
+        std::string vb = ex(e->kids[2]);
+        cur += r + " = " + conv(vb, tb, t) + ";\n}\n";
+        return r;
+      }
       case IExpr::Call: {
         const Dep& d = proto().deps[static_cast<std::size_t>(e->dep)];
         (void)d;
@@ -1608,6 +1645,17 @@ struct Gen {
       }
     }
     return "0";
+  }
+
+  // The body of a loop: its own block (a `continue` jumps out of it, past no declaration), then the label a `continue` goes to, at
+  // the end of the iteration (before the increment of a `for`, the condition of a `repeat`).
+  std::vector<std::string> conts_;
+  void loop_body(const IStmt* s) {
+    conts_.push_back("nfct_k" + num(ntmp++));
+    cur += "{\n";
+    emit_block(s);
+    cur += "}\n" + conts_.back() + ":;\n";
+    conts_.pop_back();
   }
 
   void emit_block(const IStmt* s) {
@@ -1692,13 +1740,13 @@ struct Gen {
         } else {
           cur += "for (;;) {\n" + pre + "if (!" + c + ") break;\n";
         }
-        emit_block(s->blocks[0]);
+        loop_body(s->blocks[0]);
         cur += "}\n";
         break;
       }
       case IStmt::Repeat: {
         cur += "for (;;) {\n";
-        emit_block(s->blocks[0]);
+        loop_body(s->blocks[0]);
         std::string c = cond(s->exprs[0]);
         cur += "if (" + c + ") break;\n}\n";
         break;
@@ -1738,6 +1786,7 @@ struct Gen {
         break;
       }
       case IStmt::Break: cur += "break;\n"; break;
+      case IStmt::Continue: cur += "goto " + conts_.back() + ";\n"; break;
       case IStmt::CallStat: {
         std::string v = ex(s->exprs[0]);
         cur += v + ";\n";
@@ -1881,7 +1930,7 @@ struct Gen {
       cur += "if (go" + id + " && (" + st + " > 0 ? " + i0 + " > " + lim + " : " + i0 + " < " + lim + ")) go" + id + " = 0;\n";
       cur += "if (go" + id + ") {\nnfcr_u64 " + cnt + " = nfcr_forcount(" + i0 + ", " + lim + ", " + st + ");\nnfcr_i64 " + ix + " = " + i0 + ";\nfor (;;) {\n";
       cur += var + " = " + conv(ix, Y_I, vt) + ";\n";
-      emit_block(s->blocks[0]);
+      loop_body(s->blocks[0]);
       cur += "if (" + cnt + "-- == 0) break;\n" + ix + " = nfcr_add(" + ix + ", " + st + ");\n}\n}\n";
     } else {  // a float loop
       cur += "double " + ix + " = " + D(o[0], ts) + ";\ndouble " + lim + " = " + D(o[1], tl) + ";\ndouble " + st + " = " +
@@ -1891,7 +1940,7 @@ struct Gen {
       cur += "for (int f" + id + " = 1; f" + id + " ? !(0 < " + st + " ? " + lim + " < " + ix + " : " + ix + " < " + lim + ") : (0 < " + st + " ? " + ix + " <= " + lim +
              " : " + lim + " <= " + ix + "); " + ix + " += " + st + ", f" + id + " = 0) {\n";
       cur += var + " = " + conv(ix, Y_F, vt) + ";\n";
-      emit_block(s->blocks[0]);
+      loop_body(s->blocks[0]);
       cur += "}\n";
     }
     cur += "}\n";
@@ -1905,11 +1954,11 @@ struct Gen {
     std::string var = vname(s->vars[0]);
     if (s->osr == 2) {
       cur += "{\nnfcr_i64 ox = e0;\nnfcr_u64 oc = e1;\nnfcr_i64 os = e2;\nfor (;;) {\n" + var + " = " + conv("ox", Y_I, vt) + ";\n";
-      emit_block(s->blocks[0]);
+      loop_body(s->blocks[0]);
       cur += "if (oc-- == 0) break;\nox = nfcr_add(ox, os);\n}\n}\n";
     } else {
       cur += "{\ndouble ox = e0;\ndouble ol = e1;\ndouble os = e2;\nfor (; os > 0 ? ox <= ol : ol <= ox; ox += os) {\n" + var + " = " + conv("ox", Y_F, vt) + ";\n";
-      emit_block(s->blocks[0]);
+      loop_body(s->blocks[0]);
       cur += "}\n}\n";
     }
   }

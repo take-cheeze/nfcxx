@@ -9,6 +9,9 @@
 #                            without early inlining; and with the tier compiling in the background (NFCAST_TIER=async), where
 #                            which calls run as native code depends on timing and the output must not. The collector runs at its
 #                            default; its forced-collection stress (NFCAST_GC_STRESS=1) is covered by engine.cpp and tier.cpp, not here
+#   - tests/ast/luajit/*.lua  the LuaJIT 2.1/3.0 syntax and libraries (docs/notes/luajit.md), in the same seven configurations; their
+#                            .out files are nfcast's, checked by hand against LuaJIT v2.1 where the two languages agree (5.4
+#                            integers, error messages and 64-bit operators are not LuaJIT's). NFCAST_EXT=0 must refuse syntax.lua
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
@@ -62,8 +65,8 @@ for be in $backends; do
   jres=$(cat "$out/jit.log")
   n=0
   case_pids=()
-  for lua in tests/ast/cases/*.lua; do
-    name=$(basename "$lua" .lua)
+  for lua in tests/ast/cases/*.lua tests/ast/luajit/*.lua; do
+    name=$(basename "$lua" .lua); dir=$(dirname "$lua")
     for cfg in "0 NFCAST_INLINE=1 plain" "0 NFCAST_INLINE_WARM=1 inline-early" "0 NFCAST_INLINE=0 no-inline" \
                "sync NFCAST_INLINE=1 tier" "sync NFCAST_INLINE_WARM=1 tier+inline-early" \
                "async NFCAST_INLINE=1 tier-async" "sync NFCAST_INLINE=1 tier+jit --jit"; do
@@ -72,9 +75,9 @@ for be in $backends; do
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
       (
         mkdir -p "$out/tcache/$tag"
-        if ! (cd tests/ast/cases && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
-           ! cmp -s "$out/$tag.out" "tests/ast/cases/$name.out"; then
-          echo "$be|$name|$label|$tag" > "$out/$tag.fail"
+        if ! (cd "$dir" && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
+           ! cmp -s "$out/$tag.out" "$dir/$name.out"; then
+          echo "$be|$dir|$name|$label|$tag" > "$out/$tag.fail"
         fi
       ) &
       case_pids+=($!)
@@ -84,10 +87,15 @@ for be in $backends; do
   for p in "${case_pids[@]}"; do wait "$p" 2>/dev/null || true; done
   for ffail in "$out"/*.fail; do
     [ -e "$ffail" ] || continue
-    IFS='|' read -r fbe fname flabel ftag < "$ffail"
-    echo "FAIL $fbe ast case $fname ($flabel)"; diff "tests/ast/cases/$fname.out" "$out/$ftag.out" | head -10; head -5 "$out/$ftag.err"; fail=1
+    IFS='|' read -r fbe fdir fname flabel ftag < "$ffail"
+    echo "FAIL $fbe ast case $fdir/$fname ($flabel)"; diff "$fdir/$fname.out" "$out/$ftag.out" | head -10; head -5 "$out/$ftag.err"; fail=1
   done
-  echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
+  # The LuaJIT syntax extensions (docs/notes/luajit.md) are on by default; NFCAST_EXT=0 is the strict Lua 5.4 parser, which refuses them.
+  if (cd tests/ast/luajit && NFCAST_EXT=0 NFCXX_BACKEND=$be "$out/driver" syntax.lua > "$out/strict.out" 2>&1) ||
+     ! grep -q "^lua: syntax.lua:3: " "$out/strict.out"; then
+    echo "FAIL $be ast strict: NFCAST_EXT=0 did not refuse tests/ast/luajit/syntax.lua"; head -3 "$out/strict.out"; fail=1
+  fi
+  echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 or to the LuaJIT-syntax .out files of tests/ast/luajit (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
   echo "ok   $be ast tier: $(tail -1 <<<"$tres")"
   echo "ok   $be ast jit: $(tail -1 <<<"$jres")"
   # The profile of the tier (docs/notes/profiler.md, "Next steps", item 4): with NFCAST_TIER_PROFILE=1 the compiled functions call the

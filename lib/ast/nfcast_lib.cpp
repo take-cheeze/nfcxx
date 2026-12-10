@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 #include "nfcast_impl.hpp"
@@ -1595,6 +1596,114 @@ void open_table(State& S) {
   register_function(S, t, "table.", "sort", t_sort);
 }
 
+namespace {
+
+// ---- LuaJIT's extension libraries (State::ext_syntax, docs/notes/luajit.md) ---------------------------------------------------
+// `bit` as LuaJIT 2.1 has it for numbers: every operation is on 32-bit integers and gives a signed 32-bit result, a shift count is
+// taken modulo 32. An argument is converted as LuaJIT's lj_num2bit does: a float is rounded to the nearest integer (ties to even) and
+// taken modulo 2^32 (the 2^52 + 2^51 trick, done the same way here), an integer is taken modulo 2^32.
+std::int32_t check_bit(State& S, Args a, int i, const char* fname) {
+  Value n;
+  if (i > a.n || !to_number(a.v[i - 1], &n)) type_err(S, a, i, fname, "number");
+  if (n.t == T_INT) return static_cast<std::int32_t>(static_cast<std::uint32_t>(n.i));
+  volatile double t = n.d + 6755399441055744.0;  // volatile: keep the rounding of the addition
+  double td = t;
+  std::uint64_t bits;
+  std::memcpy(&bits, &td, sizeof bits);
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
+}
+inline Value bitv(std::uint32_t x) { return Value::integer(static_cast<std::int32_t>(x)); }
+
+void b_tobit(State& S, Args a, Rets& r, Native&) { r.push(Value::integer(check_bit(S, a, 1, "tobit"))); }
+void b_bnot(State& S, Args a, Rets& r, Native&) { r.push(bitv(~static_cast<std::uint32_t>(check_bit(S, a, 1, "bnot")))); }
+void b_bswap(State& S, Args a, Rets& r, Native&) {
+  std::uint32_t x = static_cast<std::uint32_t>(check_bit(S, a, 1, "bswap"));
+  r.push(bitv((x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24)));
+}
+template <int OP>  // 0 and, 1 or, 2 xor: of all the arguments (at least one)
+void b_nary(State& S, Args a, Rets& r, Native&) {
+  const char* name = OP == 0 ? "band" : OP == 1 ? "bor" : "bxor";
+  std::uint32_t y = static_cast<std::uint32_t>(check_bit(S, a, 1, name));
+  for (int i = 2; i <= a.n; ++i) {
+    std::uint32_t x = static_cast<std::uint32_t>(check_bit(S, a, i, name));
+    y = OP == 0 ? (y & x) : OP == 1 ? (y | x) : (y ^ x);
+  }
+  r.push(bitv(y));
+}
+template <int OP>  // 0 lshift, 1 rshift, 2 arshift, 3 rol, 4 ror
+void b_shift(State& S, Args a, Rets& r, Native&) {
+  static const char* const names[] = {"lshift", "rshift", "arshift", "rol", "ror"};
+  std::uint32_t x = static_cast<std::uint32_t>(check_bit(S, a, 1, names[OP]));
+  unsigned c = static_cast<std::uint32_t>(check_bit(S, a, 2, names[OP])) & 31u;
+  std::uint32_t v;
+  switch (OP) {
+    case 0: v = x << c; break;
+    case 1: v = x >> c; break;
+    case 2: v = static_cast<std::uint32_t>(static_cast<std::int32_t>(x) >> c); break;
+    case 3: v = c ? (x << c) | (x >> (32 - c)) : x; break;
+    default: v = c ? (x >> c) | (x << (32 - c)) : x; break;
+  }
+  r.push(bitv(v));
+}
+// bit.tohex(x [, n]): |n| hex digits (8 by default) of the 32 bits of x, upper case for a negative n.
+void b_tohex(State& S, Args a, Rets& r, Native&) {
+  std::uint32_t b = static_cast<std::uint32_t>(check_bit(S, a, 1, "tohex"));
+  std::int32_t n = a.n >= 2 ? check_bit(S, a, 2, "tohex") : 8;
+  const char* digits = "0123456789abcdef";
+  std::uint32_t un = static_cast<std::uint32_t>(n);
+  if (n < 0) {
+    un = ~un + 1u;
+    digits = "0123456789ABCDEF";
+  }
+  if (un > 254) un = 254;
+  if (un < 8) b &= (1u << (4 * un)) - 1u;
+  std::string out;
+  for (std::uint32_t k = 0; k < un || b; ++k) {  // (b is below 2^(4*un) when un < 8, so this is un digits, zero padded)
+    out.insert(out.begin(), digits[b & 15u]);
+    b >>= 4;
+  }
+  r.push(Value::str(S.str(out)));
+}
+
+// table.new(narr, nhash): an empty table with room for NARR array items and NHASH other keys (LuaJIT's `require("table.new")`).
+void t_new(State& S, Args a, Rets& r, Native&) {
+  std::int64_t na = check_int(S, a, 1, "new"), nh = check_int(S, a, 2, "new");
+  auto clip = [](std::int64_t v) { return static_cast<std::uint32_t>(v < 0 ? 0 : v > (1 << 26) ? (1 << 26) : v); };
+  r.push(Value::table(S.new_table(clip(na), clip(nh))));
+}
+// table.clear(t): removes every key and keeps the room the table has (LuaJIT's `require("table.clear")`). The metatable stays.
+void t_clear(State& S, Args a, Rets& r, Native&) {
+  (void)r;
+  Table* t = check_table(S, a, 1, "clear");
+  for (std::uint32_t i = 0; i < t->asize; ++i) t->arr[i] = Value();
+  for (std::uint32_t i = 0; i < t->hcap; ++i) t->nodes[i].val = Value();  // dead keys, as a removal leaves them
+  t->absent = 0;
+}
+
+}  // namespace
+
+void open_luajit(State& S) {
+  Table* b = S.new_table();
+  S.globals->set_str(S, S.str("bit"), Value::table(b));
+  register_function(S, b, "bit.", "tobit", b_tobit);
+  register_function(S, b, "bit.", "tohex", b_tohex);
+  register_function(S, b, "bit.", "bnot", b_bnot);
+  register_function(S, b, "bit.", "band", b_nary<0>);
+  register_function(S, b, "bit.", "bor", b_nary<1>);
+  register_function(S, b, "bit.", "bxor", b_nary<2>);
+  register_function(S, b, "bit.", "lshift", b_shift<0>);
+  register_function(S, b, "bit.", "rshift", b_shift<1>);
+  register_function(S, b, "bit.", "arshift", b_shift<2>);
+  register_function(S, b, "bit.", "rol", b_shift<3>);
+  register_function(S, b, "bit.", "ror", b_shift<4>);
+  register_function(S, b, "bit.", "bswap", b_bswap);
+  Value tv = S.globals->get_str(S.str("table"));
+  if (tv.t == T_TAB) {
+    register_function(S, tv.tab(), "table.", "new", t_new);
+    register_function(S, tv.tab(), "table.", "clear", t_clear);
+  }
+}
+
 void open_math(State& S) {
   Table* t = S.new_table();
   S.globals->set_str(S, S.str("math"), Value::table(t));
@@ -1630,6 +1739,7 @@ void State::open_libs() {
   open_string(*this);
   open_table(*this);
   open_math(*this);
+  if (ext_syntax) open_luajit(*this);  // bit, table.new, table.clear (docs/notes/luajit.md)
 }
 
 }  // namespace nfcast

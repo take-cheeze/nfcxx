@@ -574,6 +574,55 @@ static const Case cases[] = {
      "end\n"
      "return s",
      ANY},
+    // The LuaJIT 3.0 syntax (docs/notes/luajit.md): `continue` is a jump to the end of the body (the condition of a repeat, the
+    // increment of a for), `c ? a : b` with two numbers of one kind is a branch that leaves its value in RAX, `~>>` is sar, and a
+    // compound assignment is the assignment the parser writes out (`a[k] += 1` reads and stores the array part).
+    {"continue in numeric for, while and repeat loops, nested",
+     "local c, w, r, j, i = 0, 0, 0, 0, 0\n"
+     "for k = 1, 3000 do\n"
+     "  if k % 3 == 0 then continue end\n"
+     "  for m = 1, 5 do if m == k % 5 then continue end c += m end\n"
+     "end\n"
+     "while i < 1000 do i += 1 if i % 4 == 1 then continue end w += 1 end\n"
+     "repeat j += 1 if j % 2 == 0 then continue end r += j until j >= 999\n"
+     "for x = 1.0, 100.0 do if x % 2 == 0 then continue end r -= 1 end\n"
+     "return c, w, r",
+     COMPILED},
+    {"a conditional expression as a value, integers and floats",
+     "local s, f, m = 0, 0.0, 0\n"
+     "for i = -1000, 3000 do\n"
+     "  local x = i % 1000\n"
+     "  s += x < 100 ? 100 : x > 900 ? 900 : x\n"
+     "  f += i % 3 == 0 ? 0.5 : 1.5\n"
+     "  m = (i * 7919) % 10007 > m ? (i * 7919) % 10007 : m\n"
+     "end\n"
+     "return s, f, m",
+     COMPILED},
+    {"a conditional expression whose values are an integer and a float on the first iteration, a float local after it",
+     "local s = 0\n"
+     "for i = 1, 10 do s = i % 2 == 0 ? s + 1 : s + 0.5 end\n"
+     "return s",
+     ANY},
+    {"a conditional expression as the right operand of an operator",
+     "local s = 0\n"
+     "for i = 1, 10 do s = s + (i % 2 == 0 ? 1 : 2) end\n"
+     "return s",
+     COMPILED},
+    {"a conditional expression whose values differ in kind on every iteration: refused",
+     "local s, t = 0, 0\n"
+     "for i = 1, 10 do t = i % 2 == 0 ? i : 0.5 s = s + t end\n"
+     "return s, t",
+     REFUSED},
+    {"the arithmetic shift ~>> with counts beyond 63 and negative ones",
+     "local acc = 0\n"
+     "for i = -2000, 2000 do acc = acc ~ (i * 1234567 ~>> (i % 140 - 70)) end\n"
+     "return acc, -8 ~>> 1, 8 ~>> -1, (-1) ~>> 200, math.mininteger ~>> 63",
+     COMPILED},
+    {"compound assignment to locals",
+     "local s, b, f = 0, 1, 1.0\n"
+     "for i = 1, 20000 do s += i % 7 b ~= i b <<= 1 b &= 0xffff f *= 1.0001 s -= 1 end\n"
+     "return s, b, f",
+     COMPILED},
 };
 
 // The generated loops: integer statements and expressions over three locals and the loop variable, with wraparound, nested ifs and
@@ -1063,6 +1112,16 @@ static const TabCase tab_cases[] = {
      "for i = -1, 3 do if a[i] then c = c + 1 end end\n"
      "return c",
      TDEOPT},
+    {"compound assignment to array elements whose key is a local or a constant (`a[k] += 1` reads and stores the element)",
+     "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
+     "for i = 1, 20000 do local k = i % 10 + 1 a[k] += 1 a[1] -= 1 end\n"
+     "return a[1], a[2], a[10]",
+     TOK},
+    {"compound assignment to an element whose key is computed: the key is bound to a hidden local, which the code does not read",
+     "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
+     "for i = 1, 2000 do a[i % 10 + 1] += 1 end\n"
+     "return a[1], a[10]",
+     TREF},
 };
 
 // The table cases: each agrees with the interpreter, and its counters say what the JIT did (see TabExpect).

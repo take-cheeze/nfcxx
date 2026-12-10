@@ -54,6 +54,13 @@ static inline nfcr_i64 nfcr_shl(nfcr_i64 x, nfcr_i64 y) {
   return (nfcr_i64)((nfcr_u64)x >> (-y));
 }
 static inline nfcr_i64 nfcr_shr(nfcr_i64 x, nfcr_i64 y) { return nfcr_shl(x, (nfcr_i64)(0u - (nfcr_u64)y)); }
+// `x ~>> y` (LuaJIT 3.0): the arithmetic shift right; a count of 63 or more fills with the sign, a negative count shifts left (the
+// interpreter's shift_arith).
+static inline nfcr_i64 nfcr_sar(nfcr_i64 x, nfcr_i64 y) {
+  if (y < 0) return y <= -64 ? 0 : (nfcr_i64)((nfcr_u64)x << (-y));
+  if (y >= 63) return x < 0 ? -1 : 0;
+  return x >> y;
+}
 
 // ---- floats ------------------------------------------------------------------------------------------------------------------
 // `a % b`: C's fmod, moved to the sign of the divisor.

@@ -211,6 +211,24 @@ struct Cloner {
       Node* r = l ? clone(x->r_) : nullptr;
       return r ? make<OrNode>(n, l, r) : nullptr;
     }
+    // ---- the LuaJIT 3.0 syntax (docs/notes/luajit.md): a hidden slot of BindNode / TempNode is one of the callee's, in its frame
+    if (auto* x = dynamic_cast<CondNode*>(n)) {
+      Node* c = clone(x->c_);
+      Node* a = c ? clone(x->a_) : nullptr;
+      Node* b = a ? clone(x->b_) : nullptr;
+      return b ? make<CondNode>(n, c, a, b, x->multi_) : nullptr;
+    }
+    if (auto* x = dynamic_cast<CoalesceNode*>(n)) {
+      Node* l = clone(x->l_);
+      Node* r = l ? clone(x->r_) : nullptr;
+      return r ? make<CoalesceNode>(n, l, r) : nullptr;
+    }
+    if (auto* x = dynamic_cast<BindNode*>(n)) {
+      Node* e = clone(x->e_);
+      return e ? make<BindNode>(n, x->slot_, e, x->check_) : nullptr;
+    }
+    if (auto* x = dynamic_cast<TempNode*>(n)) return make<TempNode>(n, x->slot_, x->desc_);
+    if (dynamic_cast<ContinueNode*>(n)) return make<ContinueNode>(n);
     if (auto* x = dynamic_cast<ConcatNode*>(n)) {
       std::vector<Node*> parts;
       return list(parts, x->parts_) ? make<ConcatNode>(n, std::move(parts)) : nullptr;

@@ -427,6 +427,7 @@ State::State() : impl(new Impl) {
   impl->strtab.assign(256, nullptr);
   if (const char* e = std::getenv("NFCAST_GC_STRESS")) gc_stress = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_INLINE")) inlining = e[0] != '0';
+  if (const char* e = std::getenv("NFCAST_EXT")) ext_syntax = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_INLINE_WARM")) inline_warm = static_cast<unsigned>(std::atoi(e));
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = nullptr;
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = str(tm_name(static_cast<TM>(i)));
@@ -453,7 +454,7 @@ const char* tm_name(TM ev) {
   static const char* const names[TM_N] = {"__index", "__newindex", "__eq", "__len", "__call", "__lt", "__le", "__concat",
                                           "__unm", "__bnot", "__add", "__sub", "__mul", "__mod", "__pow", "__div",
                                           "__idiv", "__band", "__bor", "__bxor", "__shl", "__shr", "__tostring", "__name",
-                                          "__metatable", "__pairs"};
+                                          "__metatable", "__pairs", "__sar"};
   return names[ev];
 }
 
