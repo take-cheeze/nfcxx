@@ -9,6 +9,7 @@
 #     under GC stress (MRBBC_GC_THRESHOLD=1, the restore and the entry collecting at every allocation), and with the image
 #     linked into the program (--embed; MRBBC_WORLD_RESTORE=0 runs the boot instead);
 #   - the restored run's ARGV is its own command line's;
+#   - gems.rb, built without mruby-time and mruby-string-ext, sees the same removed class and methods restored as booted;
 #   - an image is refused by a program of another layout, a damaged or truncated image, and one of another program
 #     (MRBBC_WORLD_RESTORE_PROGRAM, the IR's digest the image records): each is an error (status 1), nothing runs;
 #   - a world an image cannot hold is refused when it is taken (status 3, the reason on stderr, no image): refuse/*.rb, each
@@ -128,6 +129,21 @@ err "$work/short.img" "cannot be restored"
 err "$work/app.img" "another program" MRBBC_WORLD_RESTORE_PROGRAM=0000
 got=$(MRBBC_WORLD_RESTORE_PROGRAM=$digest MRBBC_WORLD_RESTORE=$work/app.img "$work/app8" one)
 [ "$got" = "$entry_on" ] || bad "the restore with the program's own digest: [$got]"
+
+# --- gems.rb: a build without mruby-time and mruby-string-ext; restored, the gem tables (mrbbc_gem_tables) are the boot's
+gems=$here/gems.rb
+boot=$(ruby "$image" "$gems" -o "$work/gems.img" --entry 'Probe#main_loop' --ir "$work/gems.ir" --without-gem=time \
+  --without-gem=string-ext 2>&1) || bad "the image of gems.rb: $boot"
+gwant=$(NFCAST_RB_TIER=off "$X" "$work/gems.ir")
+[ "$gwant" = $'booting\nNameError uninitialized constant Time\nfalse\nNoMethodError swapcase' ] ||
+  bad "gems.rb booted: [$gwant]"
+got=$(MRBBC_WORLD_RESTORE=$work/gems.img NFCAST_RB_TIER=off "$X" "$work/gems.ir")
+[ "booting"$'\n'"$got" = "$gwant" ] || bad "gems.rb restored in nfcast-rb: [$got]"
+program "$work/gems.ir" 8 "$work/gems8" || exit 1
+gb8=$("$work/gems8")  # (the compiled program also prints its value)
+[ "${gb8%$'\n'*}" = "$gwant" ] || bad "gems.rb booted compiled (8): [$gb8]"
+got=$(MRBBC_GC_THRESHOLD=1 MRBBC_WORLD_RESTORE=$work/gems.img "$work/gems8")
+[ "booting"$'\n'"$got" = "$gb8" ] || bad "gems.rb restored compiled (8, GC stress): [$got]"
 
 # worlds an image cannot hold: refused when the image is taken
 for rb in "$here"/refuse/*.rb; do

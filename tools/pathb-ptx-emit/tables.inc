@@ -101,8 +101,9 @@ static const KvFloatOp FLOAT_BUILTINS[] = {
   {"__nfcxx_log2f", "lg2.approx.f32", false, 1},
   {"__nfcxx_sin_approx", "sin.approx.ftz.f32", false, 1},
   {"__nfcxx_cos_approx", "cos.approx.ftz.f32", false, 1},
+  {"__nfcxx_tanh_approx", "tanh.approx.f32", false, 1},
 };
-static const size_t FLOAT_BUILTINS_N = 16;
+static const size_t FLOAT_BUILTINS_N = 17;
 static const KvAtomic ATOMICS[] = {
   {"__nfcxx_atomic_add_i", "add", "s32"},
   {"__nfcxx_atomic_add_f", "add", "f32"},

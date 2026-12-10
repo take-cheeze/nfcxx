@@ -4,7 +4,7 @@
 // dir/in/<input>.bin are the inputs (raw row-major, the input's dtype; random normal * 0.1 for a missing one) and dir/ref/<output>.bin
 // the reference outputs (compared by relative L2 error). The device is the one of NFCUOP_OPENCL_* (nfcuop_opencl.hpp).
 // BENCH_C=1 also runs the C back end on the same inputs, BENCH_DUMP=<prefix> writes the sources (<prefix>.cl, <prefix>.xmx.cl),
-// BENCH_TOP=<n> lists n kernels instead of 10.
+// BENCH_TOP=<n> lists n kernels instead of 10, BENCH_MATMUL=bf16|fp16 sets OpenCLOptions::matmul.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -76,11 +76,15 @@ int main(int argc, char** argv) {
   for (bool xmx : {false, true}) {
     OpenCLOptions opt;
     opt.xmx = xmx;
+    if (const char* mp = std::getenv("BENCH_MATMUL")) {   // tf32 (default), bf16 or fp16
+      const std::string v = mp;
+      opt.matmul = v == "bf16" ? MatmulPrecision::BF16 : v == "fp16" ? MatmulPrecision::FP16 : MatmulPrecision::TF32;
+    }
     t = now_s();
     OpenCLProgram p = render_opencl(roots, opt);
     const double render = now_s() - t;
     if (std::getenv("BENCH_DUMP")) {
-      std::ofstream(std::string(std::getenv("BENCH_DUMP")) + (xmx ? ".xmx.cl" : ".cl")) << p.source;
+      std::ofstream(std::string(std::getenv("BENCH_DUMP")) + (xmx ? ".xmx.cl" : ".cl")) << p.source << p.source256;
       for (const CInput& ci : p.inputs) std::printf("  input %s %s\n", ci.name.c_str(), to_string(ci.shape).c_str());
       std::printf("  arena %lld bytes, %zu kernels\n", static_cast<long long>(p.arena_bytes), p.kernels.size());
     }

@@ -322,6 +322,7 @@ bool g_nc = true;
 bool g_device_checks = true;
 bool g_check_merge = true;
 bool g_check_prove = true;
+bool g_check_hoist = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;

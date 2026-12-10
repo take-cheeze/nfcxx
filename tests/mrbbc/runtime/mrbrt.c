@@ -708,8 +708,20 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  v = new_str_value(p, n);
-  HDR(ptr_of(&v))->frozen = 1;
+  /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
+   * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
+   * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
+  v = nil_value();
+  for (k = 0; k < frozen_lits_cap; k++) {
+    if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
+      v = frozen_lits[k].v;
+      break;
+    }
+  }
+  if (tag_of(&v) == MRBBC_NIL) {
+    v = new_str_value(p, n);
+    HDR(ptr_of(&v))->frozen = 1;
+  }
   if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
     size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
     FrozenLit *table = calloc(cap, sizeof *table);
@@ -2712,26 +2724,40 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   mrbbc_getconst(dst, name);
 }
 
-/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): the classes of the gems the program's build leaves out. The lowering registers
- * them at the start of the program (mrbbc_gem_hide_const); a constant of one the program does not define is a NameError. */
-static const char **gem_hidden_consts;
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): what the gems the program's build leaves out took away, as the lowering's static
+ * tables (mrbbc_gem_tables), each sorted by strcmp:
+ * - gem_hidden_consts: the classes of those gems. A constant of one the program does not define is a NameError.
+ * - gem_layer_names / gem_layer_tokens: the program's symbols that those gems define as methods, with the receivers that
+ *   find them only there (" C D. "). A dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site
+ *   does (gem_removed_dyn, below).
+ * The tables are the program's constant data: the runtime keeps the pointers, and nothing is copied or built at start. */
+static const char *const *gem_hidden_consts;
 static long gem_nhidden;
-void mrbbc_gem_hide_const(const char *name) {
-  const char **v = realloc(gem_hidden_consts, (size_t)(gem_nhidden + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_hidden_consts = v;
-  gem_hidden_consts[gem_nhidden++] = name;
+static const char *const *gem_layer_names, *const *gem_layer_tokens;
+static long gem_nlayers;
+void mrbbc_gem_tables(const char *const *hidden, long nhidden, const char *const *names, const char *const *tokens,
+                      long nlayers) {
+  gem_hidden_consts = hidden;
+  gem_nhidden = nhidden;
+  gem_layer_names = names;
+  gem_layer_tokens = tokens;
+  gem_nlayers = nlayers;
   meth_epoch++;
 }
-static long gem_nlayers;  /* the names of mrbbc_gem_layer ("mrbgem layers" below) */
-static int gem_removed_dyn(const MV *recv, const char *name);
-static int gem_const_hidden(const char *name) {
-  long i;
-  for (i = 0; i < gem_nhidden; i++) {
-    if (strcmp(gem_hidden_consts[i], name) == 0) return 1;
+/* the index of name in a table of n names sorted by strcmp, or -1 */
+static long gem_find(const char *const *v, long n, const char *name) {
+  long lo = 0, hi = n;
+  while (lo < hi) {
+    long mid = lo + (hi - lo) / 2;
+    int c = strcmp(v[mid], name);
+    if (c == 0) return mid;
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
   }
-  return 0;
+  return -1;
 }
+static int gem_removed_dyn(const MV *recv, const char *name);
+static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
@@ -4712,6 +4738,13 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
  * needs one argument and two parameters), no keywords */
 long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   unsigned long us = (unsigned long)shape;
+  /* the common case first, before the shape's fields are decoded: only required parameters (no optional, post, rest or
+   * keyword field, bits 6..19), as many as the call gave (the block a loop of iter_inline calls, a method's plain call) */
+  if (((us >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(us & 0x3fUL)) {
+    long k;
+    for (k = 0; k < argc; k++) r1[k] = argv[1 + k];
+    return 0;
+  }
   long m1 = (long)(us & 0x3fUL);
   long o = (long)((us >> 6) & 0x3fUL);
   long m2 = (long)((us >> 12) & 0x3fUL);
@@ -4729,7 +4762,7 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
 
 static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict,
                       long fast) {
-  const long len = m1 + o + r + m2;
+  const long len = m1 + o + (r & 1) + m2;
   const MV *src = argv + 1;
   long n = argc, k, mlen, g;
   if (!strict && len >= 2 && argc == 1 && tag_of(&argv[1]) == MRBBC_ARY) {
@@ -4746,7 +4779,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
     if (n < m1 + m2) mlen = m1 < n ? n - m1 : 0;
     for (k = 0; k < n - mlen; k++) r1[k] = src[k];
     for (k = 0; k < mlen; k++) r1[len - m2 + k] = src[n - mlen + k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(0);
+    } else if (r) {
       MV rest = new_ary_value(0);
       r1[m1 + o] = rest;
     }
@@ -4754,7 +4789,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   } else {
     long rnum = n - m1 - o - m2;
     for (k = 0; k < m1 + o; k++) r1[k] = src[k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(rnum);
+    } else if (r) {
       MV rest = new_ary_value(rnum);
       for (k = 0; k < rnum; k++) mrbbc_ary_push(&rest, &src[m1 + o + k]);
       r1[m1 + o] = rest;
@@ -4772,6 +4809,146 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   keep_alive(argv);  /* src points into argv (or into the array argv[1]), and the rest arrays above may collect */
   return g;
 }
+
+/* ---- Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape") ----
+ * A method whose `*a` the lowering proved local (vrest_plan in mrb_lower.cpp) binds with mrbbc_vrest_bind: R(rest) is then
+ * the Integer count of the rest arguments, not an Array, and vrest_take copies up to
+ * MRBBC_VREST_MAX of them into the frame's extra registers ext[1..n] (ext[0] and ext[n+1] are the scratch of a forwarding
+ * call's vector), or makes the Array at once for more. From then on R(rest) holds the count or the Array, never anything
+ * else: the uses the lowering knows read either, and any other use makes the Array first (mrbbc_vrest_force). */
+#define MRBBC_VREST_MAX 8
+static long index_long(const MV *idx);
+static int vrest_virtual(const MV *v) { return tag_of(v) == MRBBC_INT; }
+
+static MV vrest_array(const MV *ext, long n) {
+  MV a = new_ary_value(n);
+  long k;
+  for (k = 0; k < n; k++) mrbbc_ary_push(&a, &ext[1 + k]);
+  return a;
+}
+
+static void vrest_take(MV *rest, MV *ext, const MV *argv, long start) {
+  long n = (long)int_of(rest), k;
+  if (n <= MRBBC_VREST_MAX) {
+    for (k = 0; k < n; k++) ext[1 + k] = argv[1 + start + k];
+    return;
+  }
+  {
+    MV a = new_ary_value(n);
+    for (k = 0; k < n; k++) mrbbc_ary_push(&a, &argv[1 + start + k]);
+    *rest = a;
+  }
+  keep_alive(argv);
+}
+
+/* mrbbc_bind of a method whose rest parameter is not made, then the copy of its elements (vrest_take): r = 3 tells
+ * bind_full to leave the count in R(rest). A call without keywords to a method without keyword parameters binds here
+ * directly: its count is checked already (at least m1 + m2), and the frame is nil already. */
+long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long shape) {
+  unsigned long us = (unsigned long)shape;
+  long m1 = (long)(us & 0x3fUL), o = (long)((us >> 6) & 0x3fUL), m2 = (long)((us >> 12) & 0x3fUL);
+  long kd = (long)((us >> 19) & 1UL), k, g;
+  if ((kw | kd) == 0 && argc >= m1 + m2) {
+    const MV *src = argv + 1;
+    long rnum = argc - m1 - o - m2;
+    if (rnum < 0) rnum = 0;
+    g = argc - m1 - m2 - rnum;
+    for (k = 0; k < m1 + g; k++) r1[k] = src[k];
+    r1[m1 + o] = int_value(rnum);
+    for (k = 0; k < m2; k++) r1[m1 + o + 1 + k] = src[argc - m2 + k];
+  } else {
+    g = bind_full(r1, argv, argc, kw, m1, o, 3, m2, kd, 1, 0);
+  }
+  vrest_take(&r1[m1 + o], ext, argv, m1 + o);
+  return g;
+}
+
+void mrbbc_vrest_force(MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    MV a = vrest_array(ext, (long)int_of(rest));
+    *rest = a;
+  }
+}
+
+/* R[a] = recv[idx] (GETIDX) where recv is a copy of R(rest): an element, or nil out of range; an index that is not an
+ * Integer makes the Array and indexes it as GETIDX does */
+void mrbbc_vrest_getidx(MV *dst, const MV *recv, const MV *idx, MV *rest, const MV *ext) {
+  if (vrest_virtual(recv)) {
+    long n = (long)int_of(recv), i;
+    if (tag_of(idx) == MRBBC_INT) {
+      i = index_long(idx);
+      if (i < 0) i += n;
+      *dst = i >= 0 && i < n ? ext[1 + i] : nil_value();
+      return;
+    }
+    /* the Array of the elements (not stored into R(rest), which may be dead and cleared here: live_clears), held in dst */
+    {
+      MV arr = vrest_array(ext, n);
+      *dst = arr;
+    }
+    mrbbc_getidx(dst, dst, idx);
+    return;
+  }
+  (void)rest;
+  mrbbc_getidx(dst, recv, idx);
+}
+
+/* R[a] = R(rest)[0] (GETIDX0) */
+void mrbbc_vrest_getidx0(MV *dst, const MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    *dst = int_of(rest) > 0 ? ext[1] : nil_value();
+    return;
+  }
+  mrbbc_getidx0(dst, rest);
+}
+
+/* the builtin size or length (code 0), empty? (1), first (2) and last (3) of a copy of R(rest) */
+void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code) {
+  const MV *items;
+  long n;
+  if (vrest_virtual(recv)) {
+    n = (long)int_of(recv);
+    items = ext + 1;
+  } else {
+    if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+    n = ary_of(recv)->len;
+    items = ary_of(recv)->items;
+  }
+  switch (code) {
+    case 0: *dst = int_value(n); break;
+    case 1: *dst = bool_value(n == 0); break;
+    case 2: *dst = n > 0 ? items[0] : nil_value(); break;
+    default: *dst = n > 0 ? items[n - 1] : nil_value(); break;
+  }
+}
+
+/* ARYCAT of nil and a copy of R(rest) whose only reader is the splat call after it: the count passes on, and the call's
+ * vector is made from the frame (mrbbc_vrest_argv); an Array is concatenated as ARYCAT does. src is not read again. */
+void mrbbc_vrest_arycat(MV *dst, MV *src) {
+  if (vrest_virtual(src) && tag_of(dst) == MRBBC_NIL) {
+    *dst = *src;
+    *src = nil_value();
+    return;
+  }
+  mrbbc_ary_cat(dst, src);
+}
+
+/* The vector of a splat call of the count (self, ext[1..n], then the keyword hash): the frame's own registers, which the
+ * callee copies out at its entry, as it does a slot's. An Array goes the way of mrbbc_splat_argv. */
+MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv(self, rx);
+  ext[0] = *self;
+  return ext;
+}
+
+MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv_kw(self, rx, kw);
+  ext[0] = *self;
+  ext[1 + int_of(rx)] = *kw;
+  return ext;
+}
+
+long mrbbc_vrest_argc(const MV *rx) { return vrest_virtual(rx) ? (long)int_of(rx) : mrbbc_ary_len(rx); }
 
 /* KEY_P, KARG and KEYEND on the kdict, a hash of symbols by their names. */
 RT_SHARED MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
@@ -5136,6 +5313,11 @@ void mrbbc_hash_cat_conv(MV *hash, const MV *src) {
 long mrbbc_kw_flag(const MV *h) {
   hash_check(h);
   return hash_of(h)->len > 0 ? 1 : 2;
+}
+
+long mrbbc_kw_flag_splat(const MV *h) {
+  hash_check(h);
+  return hash_of(h)->len > 0 ? 1 : 0;
 }
 
 /* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an
@@ -7753,6 +7935,37 @@ long mrbbc_mret_take(void) {
   const long r = mrbbc_mret_req;
   mrbbc_mret_req = 0;
   return r;
+}
+
+/* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
+ * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
+ * outlives the call), the method takes the mask of the positions on entry, before anything can raise or call, and copies
+ * each fused parameter's length and items to a slot of its own frame (mrbbc_vargs_fill). Like mrbbc_mret_req, the
+ * request is the runtime's, so both tiers of nfcast-rb see it. */
+#define MRBBC_VARGS_POS 15
+static long mrbbc_vargs_req;
+static const MV *mrbbc_vargs_items[MRBBC_VARGS_POS];
+static long mrbbc_vargs_len[MRBBC_VARGS_POS];
+void mrbbc_vargs_ask(long pos, const MV *items, long n) {
+  mrbbc_vargs_req |= 1L << pos;
+  mrbbc_vargs_items[pos] = items;
+  mrbbc_vargs_len[pos] = n;
+}
+long mrbbc_vargs_take(void) {
+  const long r = mrbbc_vargs_req;
+  mrbbc_vargs_req = 0;
+  return r;
+}
+/* dst[0] = the length (an Integer), dst[1 .. cap] = the first items (the frame's nil past the length) */
+void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
+  const long n = mrbbc_vargs_len[pos];
+  long i;
+  dst[0] = int_value(n);
+  for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+}
+/* `param[idx]` of a fused parameter's slot (mrbbc_vargs_fill): mrbbc_vals_aref of its items */
+void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx) {
+  mrbbc_vals_aref(dst, slot + 1, (long)int_of(&slot[0]), idx);
 }
 
 void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
@@ -10430,24 +10643,11 @@ void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens) {
   if (gem_removed(recv, name, tokens)) no_method(name, recv);
 }
 
-/* The names of the program's symbols that removed gems define, with their tokens, registered at the start of the program:
- * a dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site does. */
-typedef struct GemLayer { const char *name, *tokens; } GemLayer;
-static GemLayer *gem_layers;
-static long gem_nlayers;
-void mrbbc_gem_layer(const char *name, const char *tokens) {
-  GemLayer *v = realloc(gem_layers, (size_t)(gem_nlayers + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_layers = v;
-  gem_layers[gem_nlayers].name = name;
-  gem_layers[gem_nlayers++].tokens = tokens;
-}
+/* A dynamic send (mrbbc_find_dyn) and respond_to? of a program symbol that a removed gem defines (gem_layer_names, the
+ * "mrbgem layers" tables above) check it as a send site does. */
 static int gem_removed_dyn(const MV *recv, const char *name) {
-  long i;
-  for (i = 0; i < gem_nlayers; i++) {
-    if (strcmp(gem_layers[i].name, name) == 0) return gem_removed(recv, name, gem_layers[i].tokens);
-  }
-  return 0;
+  long i = gem_find(gem_layer_names, gem_nlayers, name);
+  return i >= 0 && gem_removed(recv, name, gem_layer_tokens[i]);
 }
 
 /* ---- the world dump (docs/notes/mrbbc-world-dump.md) ----
@@ -10672,9 +10872,9 @@ int mrbbc_world_dump(const char *path) {
   for (i = 0; i < gem_nlayers; i++) {
     if (i) fputc(',', f);
     fputs("{\"name\":", f);
-    world_str(f, gem_layers[i].name);
+    world_str(f, gem_layer_names[i]);
     fputs(",\"tokens\":", f);
-    world_str(f, gem_layers[i].tokens);
+    world_str(f, gem_layer_tokens[i]);
     fputc('}', f);
   }
   fputs("]},\n\"classes\":[", f);
@@ -11345,8 +11545,8 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
   for (i = 0; i < gem_nhidden; i++) wb_str(&roots, gem_hidden_consts[i]);
   wb_uv(&roots, (uint64_t)gem_nlayers);
   for (i = 0; i < gem_nlayers; i++) {
-    wb_str(&roots, gem_layers[i].name);
-    wb_str(&roots, gem_layers[i].tokens);
+    wb_str(&roots, gem_layer_names[i]);
+    wb_str(&roots, gem_layer_tokens[i]);
   }
   /* the entry's call */
   wb_sv(&roots, id);
@@ -12094,16 +12294,29 @@ static void world_restore_main(MV *ret) {
     }
     set_owner((int)mid, c, kind);
   }
-  /* the gem layers */
-  n = ri_len(&r, 1u << 20);
-  for (i = 0; i < n && r.error == NULL; i++) {
-    const char *s = ri_name(&r);
-    if (s != NULL) mrbbc_gem_hide_const(s);
-  }
-  n = ri_len(&r, 1u << 20);
-  for (i = 0; i < n && r.error == NULL; i++) {
-    const char *s = ri_name(&r), *t = ri_name(&r);
-    if (s != NULL && t != NULL) mrbbc_gem_layer(s, t);
+  /* the gem layers: the tables the program's prologue (which the restore skips) hands over (mrbbc_gem_tables), as the
+   * image wrote them, in their sorted order */
+  {
+    const char **hidden = NULL, **names = NULL, **tokens = NULL;
+    long nh = 0, nl = 0;
+    n = ri_len(&r, 1u << 20);
+    if (r.error == NULL && n > 0 && (hidden = calloc((size_t)n, sizeof *hidden)) == NULL) ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      const char *s = ri_name(&r);
+      if (s != NULL) hidden[nh++] = s;
+    }
+    n = ri_len(&r, 1u << 20);
+    if (r.error == NULL && n > 0 && ((names = calloc((size_t)n, sizeof *names)) == NULL ||
+                                     (tokens = calloc((size_t)n, sizeof *tokens)) == NULL))
+      ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      const char *s = ri_name(&r), *t = ri_name(&r);
+      if (s != NULL && t != NULL) {
+        names[nl] = s;
+        tokens[nl++] = t;
+      }
+    }
+    if (r.error == NULL && (nh != 0 || nl != 0)) mrbbc_gem_tables(hidden, nh, names, tokens, nl);
   }
   /* the entry's call: self, the arguments and the block in a frame of their own */
   id = (long)ri_sv(&r);
@@ -14595,6 +14808,73 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   }
   *dst = roots[0];
   mrbbc_gc_leave(&frame);
+}
+
+/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
+ * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
+ * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an
+ * Integer), st[3] and st[4] the block's argv (self, then the item), st[5] the block's value, st[6] map's result.
+ * mrbbc_it_begin answers 0, and changes nothing, when the receiver is not the builtin's (another class, an Array of an
+ * Enumerator's several values, a limit that is not an Integer): the caller then makes the closure and calls the builtin, as
+ * before. The steps are those of mrbbc_iter, mrbbc_int_times and mrbbc_int_step: an Array's length is read at each step,
+ * times and upto read their bounds once. */
+int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind) {
+  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) {
+    if (tag_of(recv) != MRBBC_ARY || HDR(ptr_of(recv))->multi) return 0;
+  } else if (tag_of(recv) != MRBBC_INT) {
+    return 0;
+  } else if ((kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO) && tag_of(limit) != MRBBC_INT) {
+    return 0;
+  }
+  st[0] = *recv;
+  st[1] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *limit : nil_value();
+  st[2] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *recv : int_value(0);
+  st[3] = *self;
+  st[4] = st[5] = st[6] = nil_value();
+  if (kind == MRBBC_IT_MAP) st[6] = new_ary_value(ary_of(&st[0])->len);
+  return 1;
+}
+
+/* The next item into st[4]: 0 when the loop is done. mrbbc_it_ary steps each and map (the index is below the Array's length,
+ * a small Integer), mrbbc_it_next the Integer loops. */
+int mrbbc_it_ary(MV *st) {
+  const MAry *a = ary_of(&st[0]);
+  long i = (long)int_of(&st[2]);
+  if (i >= a->len) return 0;
+  st[4] = a->items[i];
+  st[2] = int_value(i + 1);
+  return 1;
+}
+
+int mrbbc_it_next(MV *st, int kind) {
+  int64_t i = int_of(&st[2]);
+  switch (kind) {
+    case MRBBC_IT_EACH:
+    case MRBBC_IT_MAP:
+      return mrbbc_it_ary(st);
+    case MRBBC_IT_TIMES:
+      if (i >= int_of(&st[0])) return 0;
+      break;
+    case MRBBC_IT_UPTO:
+      if (i > int_of(&st[1])) return 0;
+      break;
+    default:
+      if (i < int_of(&st[1])) return 0;
+      break;
+  }
+  st[4] = st[2];
+  st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
+  return 1;
+}
+
+/* map's step: the block's value joins the result. */
+void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[6], &st[5]); }
+
+/* The loop's value into dst (the receiver, map's result), and the slot let go. */
+void mrbbc_it_end(MV *dst, MV *st, int kind) {
+  long k;
+  *dst = kind == MRBBC_IT_MAP ? st[6] : st[0];
+  for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
 }
 
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
@@ -19738,6 +20018,156 @@ void mrbbc_gc_set_threshold(long bytes) {
   gc_threshold = gc_forced ? (size_t)bytes : auto_threshold();
 }
 
+/* ---- Objects that do not escape (mrb_lower.cpp's esc_*; "Objects that do not escape" in mrbbc-pathb.md) ----
+ * The lowered code of a method keeps a flag per register that may hold an instance it owns: one it made (a new below) or
+ * one a method it called made and handed back (mrbbc_esc_ret, mrbbc_esc_take), that nothing else has seen. Where such an
+ * instance dies (its last register is written or dead after a call of a method that does not keep it), mrbbc_obj_dead
+ * puts it in its class's pool; the next new of the class takes it back. Every check the lowering cannot make ahead of time
+ * is the escape epoch: a method that was passed an instance it may not keep bumps it when it calls something that may
+ * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
+ * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
+ * every pool (esc_gen), so the pools need no marking. */
+static long esc_epoch = 1;
+static int esc_off;            /* the epoch ran out: nothing is reused any more */
+static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
+static MV esc_cell;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static int esc_cell_set;
+
+long mrbbc_esc_epoch(void) { return esc_epoch; }
+
+void mrbbc_esc_bump(void) {
+  if (esc_epoch == LONG_MAX) esc_off = 1;
+  else esc_epoch++;
+}
+
+/* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
+ * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
+void mrbbc_obj_dead(const MV *v, long e0) {
+  MObj *o;
+  MClass *c;
+  int i;
+  if (esc_off || e0 != esc_epoch || tag_of(v) != MRBBC_OBJ || is_main_object(v)) return;
+  o = obj_of(v);
+  c = o->cls;
+  if (HDR(o)->kind != GC_OBJ || c == NULL || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen) return;
+  if (c->esc_gen != gc_runs) {
+    c->esc_gen = gc_runs;
+    c->esc_n = 0;
+  }
+  for (i = 0; i < c->esc_n; i++) {
+    if (c->esc_pool[i] == o) return;
+  }
+  if (c->esc_n < (int)(sizeof c->esc_pool / sizeof c->esc_pool[0])) c->esc_pool[c->esc_n++] = o;
+}
+
+/* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
+ * method whose callers take sets the cell, so a caller never reads one that another method set. */
+void mrbbc_esc_ret(const MV *v, long own, long e0) {
+  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ;
+  if (esc_cell_set) esc_cell = *v;
+}
+
+int mrbbc_esc_take(const MV *v) {
+  const int r = esc_cell_set && same_value(&esc_cell, v);
+  esc_cell_set = 0;
+  return r;
+}
+
+/* A new site's cell (mrbbc_new_simple): the class it last saw and the method epoch then, and what that class's initialize
+ * does: count instance variables (-1: the fast path does not apply), names[i] set to args[idx[i]], in order. */
+#define SINIT_MAX 8
+typedef struct SInitCell {
+  MClass *cls;
+  unsigned long epoch;
+  const char *const *names;
+  long count;
+  long sym[SINIT_MAX];
+  unsigned char idx[SINIT_MAX];
+} SInitCell;
+typedef char sinit_cell_fits[sizeof(SInitCell) <= 128 ? 1 : -1];
+
+/* whether mrbbc_alloc makes an instance of c with obj_new, and mrbbc_find_init then only looks up a program initialize */
+static int new_plain(MClass *c) {
+  if (c == NULL || c->is_module || c->is_struct || c->is_data || c->name == NULL) return 0;
+  if (c == builtin_cls(BC_ARRAY) || c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRING) ||
+      c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
+      c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
+    return 0;
+  if (hash_subclass(c) || exception_class(c)) return 0;
+  return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
+}
+
+/* table: the program's simple initializers, each a descriptor "id count i0 i1 ..." then its count names, ending in an empty descriptor */
+static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *table) {
+  MDef *d;
+  cell->cls = c;
+  cell->epoch = meth_epoch;
+  cell->count = -1;
+  if (!new_plain(c)) return;
+  d = find_chain(c, "initialize", NULL);
+  if (d == NULL || d->has_proc || d->ivar != NULL || d->kd || d->min != n || d->max != n) return;
+  while (*table != NULL && **table != '\0') {
+    char *end;
+    const long id = strtol(table[0], &end, 10), count = strtol(end, &end, 10);
+    long i;
+    if (id == d->id) {
+      if (count > SINIT_MAX) return;
+      for (i = 0; i < count; i++) {
+        cell->idx[i] = (unsigned char)strtol(end, &end, 10);
+        cell->sym[i] = intern(table[1 + i]);
+      }
+      cell->names = table + 1;
+      cell->count = count;
+      return;
+    }
+    table += 1 + count;
+  }
+}
+
+/* an instance of c in the pool whose instance variables are exactly the cell's names, in order (it then becomes, with the
+ * values set in place, what a new instance with the initialize run is; the caches that name its nodes stay right) */
+static MObj *esc_pop(MClass *c, const SInitCell *cell) {
+  while (c->esc_gen == gc_runs && c->esc_n > 0) {
+    MObj *o = c->esc_pool[--c->esc_n];
+    MIvar *v = o->ivars;
+    long i = cell->count;
+    if (o->cls != c || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen || HDR(o)->kind != GC_OBJ) continue;
+    while (i > 0 && v != NULL && v->sym == cell->sym[i - 1]) {
+      v = v->next;
+      i--;
+    }
+    if (i == 0 && v == NULL) return o;
+  }
+  return NULL;
+}
+
+/* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
+ * variables set from its parameters) and cls is a plain class: the instance is a pooled one or a new one, with the instance
+ * variables set as that initialize sets them, without calling it. 0 when this does not apply (the caller's new runs). */
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+  SInitCell *cell = cellp;
+  MClass *c;
+  MObj *o;
+  long i;
+  /* a world dump records the methods the boot enters (mrbbc_world_enter): initialize is called, as the program says */
+  if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
+  c = cls_of(cls);
+  if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
+  if (cell->count < 0) return 0;
+  o = esc_pop(c, cell);
+  if (o != NULL) {
+    MIvar *v = o->ivars;
+    for (i = cell->count; i-- > 0; v = v->next) v->val = args[cell->idx[i]];
+    set_obj(dst, MRBBC_OBJ, o);
+    esc_reused++;
+    return 1;
+  }
+  o = obj_new(c);
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < cell->count; i++) mrbbc_setiv(dst, cell->names[i], &args[cell->idx[i]]);
+  return 1;
+}
+
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
  * while the entry runs; the collector is off once it returns. */
 /* MRBBC_GC_STATS=1: at exit, the heap's numbers on stderr (tests/mrbbc/lower/measure.sh reads them):
@@ -19755,6 +20185,7 @@ static void gc_report(void) {
   for (k = 1; k < GC_KIND_LIMIT; k++) {
     if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
   }
+  if (esc_reused != 0) fprintf(stderr, " reused %lu", esc_reused);
   fprintf(stderr, "\n");
 }
 
@@ -20421,6 +20852,11 @@ static void fiber_ctx_init(Fiber *f) {
   size_t usable = (MRBBC_FIBER_STACK + 15) / 16 * 16;
   char *m = malloc(canary + usable);
   int i;
+  if (m == NULL && stack_base != NULL && !gc_busy) {
+    /* out of memory in a small heap: the stacks of fibers no longer reachable go back with a collection, as in gc_alloc */
+    gc_collect();
+    m = malloc(canary + usable);
+  }
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
   gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
@@ -27366,7 +27802,7 @@ static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_
  * With MRBBC_SEPARATE_GEMS, a build without a gem leaves its object (mrbrt_gem_*.c) out of the link: these weak definitions
  * take the place of the functions the rest of the runtime calls in it. A predicate answers no (nothing is a Time class or a
  * Lazy); the others are reached only with a value of the gem's (a Complex, a Time), which nothing makes without the gem, or
- * through a class the lowering hides (mrbbc_gem_hide_const), so each raises NotImplementedError naming the gem. */
+ * through a class the lowering hides (mrbbc_gem_tables), so each raises NotImplementedError naming the gem. */
 static void gem_absent(const char *gem) __attribute__((noreturn));
 static void gem_absent(const char *gem) {
   char msg[120];

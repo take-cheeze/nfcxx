@@ -201,10 +201,16 @@ receivers that lose the name become a token list (`" String Array Hash. "`: inst
 SEND and SSEND of such a name, and each literal `send`, calls `mrbbc_gem_guard(recv, name, tokens)` first. The guard
 returns when the program defines the method for the receiver (its singleton, its class chain, a reopened builtin);
 otherwise it walks the receiver's program classes up to the first builtin class (checking builtin modules they include) and
-raises NoMethodError when that class is a token. The top-level prologue registers the removed gems' classes
-(`mrbbc_gem_hide_const`, checked by `mrbbc_getconst` after the program's own classes) and, for the program's symbols that
-have tokens, those tokens (`mrbbc_gem_layer`, read by `mrbbc_find_dyn` and `respond_to?`). Sites of names no removed gem
-defines get no guard.
+raises NoMethodError when that class is a token. Sites of names no removed gem defines get no guard.
+
+The rest of the layering is static data. The lowering writes two tables into the program's constant data, each a sorted
+array of string addresses:
+- the removed gems' classes, which `mrbbc_getconst` checks after the program's own classes;
+- the program's symbols that have tokens, beside an array of those tokens, which `mrbbc_find_dyn` and `respond_to?` read.
+
+The top-level prologue hands both tables to the runtime in one call, `mrbbc_gem_tables`. The runtime keeps the pointers
+and searches the tables by binary search. Nothing is copied, allocated or registered name by name at start. A build that
+removes nothing makes no call.
 
 Limits: only builtins listed in the table are layered (a runtime builtin of a name no gem registers stays), the per-gem
 membership is the fork's (send is mruby-metaprog's there), and a blockless Enumerator chain that the lowering fuses
@@ -226,7 +232,7 @@ prototypes of the functions one part calls in another) is `mrbrt_internal.h`. Th
   is `RT_SHARED` (static in one unit; external with hidden visibility when they are apart) and a shared variable
   `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, so a build may leave out the part of a gem
   it removes. A predicate answers no (nothing is a Time class or a Lazy); the others raise NotImplementedError naming the
-  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_hide_const`),
+  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_tables`),
   and the guard of each send site of its methods raises NoMethodError first. eql?, Process.clock_gettime and
   File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and work without mruby-time.
 
@@ -1828,11 +1834,8 @@ with callgrind, the count falls from 148.6 M to 108.3 M instructions with the li
 `multi_ret` pair then brings it to 97.5 M. Array allocations fall from 150,000 to 100,000. The two arrays that remain are
 the arguments of `dist([i, 1], [2, i])`, which only indexes them (`p[0]`, `q[1]`).
 
-Removing them is the next step across methods: a parameter that the body only reads with a constant `GETIDX`/`GETIDX0`
-and never stores, passes on or returns. The design would be a second entry of such a body (`mrb_mN_v`) that takes those
-parameters as runs of values in the caller's frame. Calls through the same `find_ic` branches would select it, and with
-the same open-world fallback. The body's `GETIDX` of the parameter becomes a move, or `mrbbc_vals_aref` for an index that
-is not constant. It is not done: each such body would be lowered twice.
+The method that only indexes them now takes them as values ("Array arguments read by index" below), so the benchmark
+makes no array at all.
 
 `ary_literal_noescape.rb` covers inline arrays that grow, shrink and are copied, the fused `min` and `max` on mixed values,
 and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
@@ -1843,6 +1846,174 @@ class of its own, so those calls keep the array.
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes. For
 block code it shows that closures and heap frames are few. In a loop of `each` and `map` blocks they cost about 5% of
 the instructions. The yield path costs the rest: `mrbbc_yield`, binding the arguments and the block's frame setup.
+
+#### Array arguments read by index
+
+`dist([i, 1], [2, i])` made two arrays per call that `dist` only reads as `p[0]` and `q[1]`. The first design was a
+second entry of such a body (`mrb_mN_v`) that takes the parameters as runs of values, which lowers each body twice. The
+one built reuses `multi_ret`'s pattern instead: one body, and a request from the caller that the runtime holds.
+
+**The callee** (`vargs_body`). A required parameter j (at most the 14th) qualifies when the body reads it only as the
+receiver of an index:
+
+- `GETIDX0 d j`, where d and d+1 are not j;
+- `MOVE t j` for a temporary t, then `GETIDX t` (or `GETIDX0 t t`), in straight-line code that no jump lands in. The
+  instructions in between are loads, moves, operators, sends and indexes that neither read nor write t. mrbc writes
+  `p[1]` as `MOVE t p; LOADI_1 t+1; GETIDX t`.
+
+No instruction may write j (a reassignment), and none may read it in another way: a store, a send, a return, zsuper's
+`ARGARY`, or an opcode that `reg_use` does not model. The body has no catch table, no block (a block could see j as an
+upvar), and no keyword or post parameters. It calls no method whose name reads locals (`binding`, `eval`,
+`instance_eval`, ...; mrbbc has no Binding, but the check is cheap). Optional parameters, `*rest` and `&blk` may come with
+it: a required parameter is `argv[j]` whatever the count. A default value may index j too. A `GETIDX`'s index is a
+constant k when the instruction right before it is a `LOADI` of t+1.
+
+Such a method takes the mask of fused positions on entry, before anything can raise or call (`mrbbc_vargs_take` in
+`root_frame`, next to `mrbbc_mret_take`). A slot `vargs<j>` of its frame holds the parameter's length (an Integer) and its
+first items. For each fused j, the body's first lines copy them from the caller (`mrbbc_vargs_fill`). The frame is nil
+on entry, so an item past the length reads as nil. The slot keeps max(k) + 1 items when every index is a constant k >= 0.
+Otherwise it keeps `kVargsCap` (8), the most items a fused argument has.
+
+Each `GETIDX` of j tests j's bit (`emit_vargs_getidx`). When the bit is set, a constant index k >= 0 copies the slot's
+item, or stores nil past the slot. A register index or a negative constant calls `mrbbc_vargs_aref`. That is
+`mrbbc_vals_aref` of the slot's items: an Integer index gives the item or nil, and any other index (a Range, ...) makes
+the array and calls `mrbbc_getidx`. As in mruby, Array's `GETIDX` with an Integer index calls no `[]` that the program
+defines. With the bit clear, the `GETIDX` runs its own code (`emit_ary_get` and the runtime). The parameter's register
+holds nil, which the body never reads otherwise.
+
+**The caller** (`vargs_sites`). A candidate is a blockless `SSEND` with 1 to 14 positional arguments and no keywords. An
+argument `R[a+pos]` qualifies when it is a temporary that an `ARRAY` or `ARRAY2` of 1 to 8 items wrote. The code from
+the `ARRAY` to the `SSEND` must be straight-line: no jump lands in it (`plain_pc`, and not the ensure exit), no
+protected region starts there, and no instruction jumps. No instruction in it may read or write `R[a+pos]`. The fused
+positions are the largest set that some method of the name takes (`vargs_method` leaves out accessors, `define_method`
+and run-time accessor bodies, and pruned bodies). The site asks only the methods that take all of the fused positions.
+The `ARRAY` copies its items to a slot of the caller (`vitems<pc>`) and stores nil in `R[a+pos]` (`emit_vargs_array`). The
+slots are frame roots, so the collector keeps the items until the callee copies them, and after that too.
+
+Nothing that mrbc emits reads an argument register after the call: in the VM, the callee's frame starts at `R[a]`, so
+its registers overwrite `R[a+1]` and up. A literal run of the main program or a class body (`mrbbc_lit_run`) stops at a
+fused `ARRAY` and at its `SSEND`.
+
+**The open world.** The call looks the method up as before (`mrbbc_find_ic`). `emit_method_branches` gets the site
+(`va`). It first jumps past the fallback when the id is one of the asked methods. Otherwise it makes each array in the
+argument vector from the slot (`mrbbc_ary_lit`): this covers a method defined later, another method of the name, a
+`method_missing`, and an id that has no branch (`emit_vargs_prelude`). The branch of an asked method calls
+`mrbbc_vargs_ask(pos, items, n)` for each argument and then the body's function, which takes the request at once.
+With `--shared-dispatch` and more than one method, the dispatcher runs the call, so the arrays are always made. When
+another path of `SSEND` lowers the call (a builtin of the name, `--no-ic --shared-dispatch`'s `mrbbc_find_and_call`,
+...), `emit_vargs_fallback` puts the `mrbbc_ary_lit` of each array into its register at the start of the call's code.
+Calls with a receiver, `send` and `public_send`, `super` and blocks pass arrays and never ask, so the method reads its
+parameter as usual. The request lives in the runtime, as `multi_ret`'s does, so both tiers of nfcast-rb see it.
+
+On the benchmark of pairs and minimums, measured with callgrind (layout 8, QBE), the count falls from 91.5 M to 80.4 M
+instructions (12%). `MRBBC_GC_STATS=2` shows array allocations falling from 100,000 to 0. The output is the same. The
+blocks, strings, vec, nn and mandel benchmarks do not change.
+
+`ary_arg_index.rb` covers these cases:
+
+- constant indexes in range, past the end and negative;
+- register indexes in range, past the end, negative, and a Range;
+- an Integer, a Float and a String item;
+- parameters that escape: stored, returned, passed on, reassigned, read by `size`, or read through a local;
+- a default value, a default that indexes the parameter, `*rest`, `&blk`, `yield` and a keyword parameter;
+- a loop and a branch;
+- a method of a class called with and without a receiver;
+- `__send__` and a splat;
+- a wrong argument count;
+- run-time redefinitions to a method that keeps the arrays and to one that indexes them again.
+
+`ary_arg_index_send.rb` covers `send`, `public_send`, a receiver's method of the same name, a `method_missing`, and a call
+from a block. `rterr/ary_arg_index_item.rb` covers an error that a fused item raises.
+
+Not done:
+
+- a call with a receiver: its lookup is not a self call's, and it needs the same branch;
+- a parameter that the body passes on to another method that only indexes it;
+- a non-literal array argument, which already exists anyway;
+- arrays of more than 8 items.
+
+#### Objects that do not escape
+
+MMC allocates an object that does not leave its frame on the stack. mrbbc cannot do that, because the open world may
+still see the object: `object_id`, `dup`, `freeze`, `instance_variable_get`, a redefined method, `method_missing`.
+Instead it **reuses** an instance once the lowering has proved it dead, and it checks at run time everything the
+lowering cannot prove. The code is in `mrb_lower.cpp` (`simple_init`, `esc_flow`, `esc_prepare`, `esc_plan`,
+`esc_send_hook`, `esc_new_fast`, `esc_sinit_data`) and in `mrbrt.c` (`mrbbc_new_simple`, `mrbbc_obj_dead`,
+`mrbbc_esc_ret`, `mrbbc_esc_take`, `mrbbc_esc_epoch`, `mrbbc_esc_bump`).
+
+**A simple new.** A *simple initializer* is an `initialize` whose body is only `ENTER` (required parameters),
+`MOVE` and `SETIV` of parameters (each name once, at most 8), and a final `RETURN`. An example is
+`def initialize(x, y) = (@x = x; @y = y)`. A `C.new(args)` site (no keywords, no splat, no block) calls
+`mrbbc_new_simple` first when the program has a simple initializer of that arity. The site's cell holds the class it
+last saw and `meth_epoch`. When the class is plain (what `mrbbc_alloc` makes with `obj_new`) and its `initialize`, found
+as `find_chain` finds it, is one of those bodies by method number, the call makes the instance and sets its instance
+variables in the order the initializer sets them. It does not call `initialize`. Otherwise it returns 0, and the
+site's usual code runs (`mrbbc_alloc`, `mrbbc_find_init`, the call). A redefined `initialize` or `new` changes the
+method number or the epoch, so the cell is filled again. When the program defines a `new`, the site's lookup finds it
+before this code runs.
+
+**Ownership.** In the lowered code of a method, a bool per register says "this register holds an instance this frame
+owns": nothing but this frame's registers has seen it. Two things give ownership:
+
+- a simple new that took the fast path;
+- a call of a *producer*: a method whose return may give an instance it owns. The method calls `mrbbc_esc_ret` at every
+  return, and the caller calls `mrbbc_esc_take` in the branch of that method's number, which compares the value.
+
+`esc_flow` computes, per register and instruction, which sources the register may hold: the parameters (self is 0)
+and the owning sites. A use that may let a value out clears the flags of every register that may hold the same
+instance, before the use runs. Such uses are a store (`SETIV`, `SETGV`, ...), an operator, an index, a call with a block,
+`super`, the operands of a new, or a call that is not guarded. A write clears the register's own flag. A call may write
+every register from `a` up (a multi-value spread). A `MOVE` hands the flag over when the source dies there. An array
+literal clears every flag, because it may do a later `SEND`'s or `GETIDX`'s work (`ary_fuse`).
+
+**Calls.** A blockless send without keywords or splat dispatches on the number of the method the lookup found
+(`emit_method_branches`). `esc_prepare` gives each method body of the program a summary, iterated to a fixpoint: the
+parameters it never lets out (`keeps`) and whether it is a producer. At a send whose operands may be tracked, the
+site's hook (`esc_send_hook`) sets a bool when the number is an accessor (only the receiver tracked) or a body whose
+summary keeps every tracked position. Any other method counts as unsafe: a redefinition, `define_method`,
+`method_missing`, `send`, a builtin such as `dup`, `object_id` or `freeze`, or a native method. After an unsafe call,
+the code clears the flags of what the call was passed. If the frame passed one of its own parameters, it also calls
+`mrbbc_esc_bump`: the frame's caller owns that instance, and the bump means no frame that started before it reuses
+anything. Each frame reads the epoch (`e0`) when it starts. `mrbbc_obj_dead` and `mrbbc_esc_ret` do nothing once it
+has moved.
+
+**Death.** An owned operand of a guarded call dies there when the call writes its register or it is dead after the call
+(`reg_use` liveness) and no register live after the call may hold it. Before the call, its value and flag are saved.
+After the call, when the call was safe, `mrbbc_obj_dead` puts the instance in its class's pool. A return does the same
+for the owned registers it does not return. `mrbbc_obj_dead` takes only an instance that is a plain object of its class:
+not frozen, with no singleton methods and no extension. The pool holds 4 per class and drops duplicates.
+`mrbbc_new_simple` takes an instance from the pool only when its instance variables are exactly the initializer's names
+in its order. One that gained `@z` through `instance_variable_set` stays out. It then stores the values in the existing
+nodes, so the ivar inline caches stay right. A pooled instance is still on the collector's list and stays valid. A
+collection (`gc_runs`) empties every pool, so pools need no marking, and the precise collector marks the instance
+variables as before.
+
+Only method bodies with no block, no catch table, no heap frame and only the opcodes `esc_modeled` lists are analyzed.
+The main program and class bodies are not. A body the analysis refuses keeps today's code. When the fast new applies,
+the site still runs the rest of its usual code.
+
+`obj_noescape.rb` covers reuse in loops and an alias, a global, an array, an ivar, `self`, `dup`, `freeze`,
+`object_id`, a subclass, an exception, a method redefined with `def`, `define_method`, a redefined `initialize` with
+another layout, and `method_missing`. `obj_noescape_meta.rb` (CRuby's value) covers `send`, `public_send` and
+`instance_variable_get` and `instance_variable_set`. On `bench2/vec.rb` (40003 `Vec.new`), `MRBBC_GC_STATS=2` shows
+`obj 5 ... reused 39998`, and the instruction count falls from 179.8 M to 116.2 M. The setivs that miss their cache,
+`mrbbc_find_init` and `gc_alloc` go away. nn makes no program objects, so it does not change.
+
+What escapes and why, in vec:
+
+- `Vec#add` and `Vec#scale` return their new instance. They are producers, and `run` takes ownership of the result.
+- The arguments of `new` are stored in the instance, so a Float an operator boxed into it escapes. Float boxing (`flt`
+  220001) is now the largest remaining allocation.
+- `run`'s last `acc` escapes as the return value.
+
+Not done:
+
+- an `initialize` with defaults, computed values or calls; an instance whose instance variables a method other than
+  `initialize` adds;
+- blocks and bodies with a catch table;
+- reuse across a collection;
+- stack allocation proper, and scalar replacement (the instance variables in registers). Both need the object never to
+  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined.
 
 #### Array indexing inline
 
@@ -1894,6 +2065,155 @@ frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums l
 - a frozen Array.
 
 `ary_index_shadow.rb` has a class with its own `[]`, `[]=` and `size`.
+
+#### Rest parameters that do not escape
+
+The JIT's varargs idea (miura1729's survey: "a `*args` that holds one element is kept in a register, and `OP_ENTER` is
+rewritten"), made static. `mrbbc_bind` makes a new Array for a method's `*a` at every call. For a body that only indexes
+the rest, asks its size or passes it on in a splat call, `vrest_plan` (`mrb_lower.cpp`) leaves the Array out:
+
+- `mrbbc_vrest_bind` binds the parameters as `mrbbc_bind` does, but puts the Integer count of the rest arguments into
+  R(rest). It copies the elements into extra registers of the frame, past the irep's registers: `ext + 1 .. ext + n`,
+  for up to 8 elements (`kVrestMax`, the runtime's `MRBBC_VREST_MAX`). For more, it makes the Array at once.
+- From then on R(rest), and any copy of it, holds the count or the Array, and never anything else. The uses the plan
+  knows read either. Any other read of R(rest) first makes the Array from the registers and stores it into R(rest)
+  (`mrbbc_vrest_force`). So the plan holds on every path, whatever ran before.
+
+The uses that keep the count (all in a method body, at pcs no jump lands on):
+
+- `a[i]`: `GETIDX0` of R(rest), or a `MOVE` of R(rest) into a temporary followed, within 8 instructions that do not touch
+  it, by the `GETIDX` of that temporary (`mrbbc_vrest_getidx`). An Integer index reads the register or gives nil, as
+  `OP_GETIDX` does for an Array, which calls no program `[]`. Any other index (a Range) makes the Array and indexes it.
+- `a.size`, `a.length`, `a.empty?`, `a.first` and `a.last`: a `MOVE` into a temporary and the `SEND0` of it
+  (`mrbbc_vrest_send0`). These must be the builtins: neither the program, its gems nor its native methods may define
+  a method of that name, as for the literal arrays of `ary_fuse`.
+- `f(*a)`, `f(*a, &b)`, `f(*a, **k)` and `...`: mrbc compiles them as `LOADNIL x; MOVE x+1 R(rest); ARYCAT x`, then up
+  to 17 instructions that leave `x` alone (the block, the keyword hash), then a `SEND`, `SENDB`, `SSEND` or `SSENDB`
+  of `x - 1` with the splat `x`. The `ARYCAT` copies the count into `x` (`mrbbc_vrest_arycat`). The call's vector is
+  then the extra registers themselves: self goes into `ext`, and the keyword hash after the elements
+  (`vrest_call_args`, `mrbbc_vrest_argv`). The callee copies its arguments out at its entry, as it does from a slot.
+  The call is looked up and checked as any call, so a redefined target, `method_missing` and the arity errors are
+  unchanged. Some send paths read the splat register directly (a builtin such as `push`, `send`), and the lowering
+  cannot tell them apart ahead of time. So the forwarding call is lowered, and its text is then checked: if it names
+  the splat register other than through `vrest_call_args`, it is lowered again after `mrbbc_vrest_force` of the splat.
+
+The plan is all or nothing per method. It is off unless at least one of these uses is found, and it is off for:
+
+- a method that writes R(rest) (`a = [..]`);
+- a block below the method that reads or writes R(rest) (`GETUPVAR`/`SETUPVAR` at any level) or runs `ARGARY`
+  (a zsuper in a block);
+- a method that calls `binding`, `eval`, `local_variables`, `local_variable_get` and the like, or `instance_eval`,
+  `instance_exec`, `class_eval` or `module_eval`, at any depth;
+- a method with a catch table (its regions are functions of their own, without the method's `argv`);
+- a `&nil` parameter, and blocks, lambdas and `define_method` bodies.
+
+A mutation (`a << x`, `a.shift`), `each`, `map`, a return of `a` and passing `a` whole are other reads: they make the
+Array there, and then the Array is the rest from that point on. The callers do not change, so `send`,
+`method_missing`, `Method#call` and every runtime path that calls a method bind the same way.
+
+This also fixed a splat call with an empty `**h`, which `...` passes. vm.c takes a packed call off `ENTER`'s fast
+path, so an empty hash never counts as a positional argument there. mrbbc counted it for a method of required
+parameters only, so `def fw(...) = t(...)` with `def t(x, y)` raised ArgumentError. A splat call's flag now comes from
+`mrbbc_kw_flag_splat`, which gives 0 for an empty hash.
+
+Callgrind instruction counts, layout 8, of micro-benchmarks with 1M calls each (`MRBBC_GC_STATS=2` for the allocations):
+
+| Program | Before | After | Arrays allocated |
+| --- | --- | --- | --- |
+| `def f(*a) = a[0] + a.size`, `def g(x, *a) = a.empty? ? x : x + a[-1]` | 3,014 M | 1,366 M | 3,000,000 to 0 |
+| `def wrap(*a, &b) = target(*a, &b)`, `def wrap2(*a) = target(*a)` | 4,522 M | 1,604 M | 4,000,000 to 0, and 2,000,000 vectors to 0 |
+| `def fw(...) = target(...)` | ArgumentError | 2,243 M | 0 (the `**` hashes remain) |
+| `def log(*args) = args.each { }` (300k calls) | 1,001.7 M | 1,002.9 M | unchanged: the Array is made |
+
+`vrest_noescape.rb` checks each use with 0 to 10 arguments, across the eight registers: indices (negative, out of
+range, a Range), the five builtins, optional and post parameters, keywords with the rest, forwarding with a block, with
+keywords and through `...`, a forwarding call that falls back (`[0].push(*a)`), `__send__`, `new(*a)`, and
+redefinitions of the target at run time. It also checks the methods that make the Array: a mutation, a block that
+captures the rest, a return, an argument, a reassignment, `each` and `dup`. `rterr/vrest_arity*.rb` check the arity
+errors of such methods and of their forwarding calls, and `rterr/vrest_kwarg.rb` a missing keyword.
+
+Not done:
+
+- `each` and the other block builtins on the rest. They would need a loop over the registers, or the Array.
+- Passing the rest to a method that only indexes it (the parameter half of "Arrays that do not escape").
+- Inline code for `a[i]` and `a.size` on the count. They are runtime calls now, and the Array path loses
+  `emit_ary_get`'s inline read.
+- The `**` hash of `...`, which `mrbbc_bind` and `HASH`/`HASHCAT` still make at every call.
+
+#### Blocks that do not escape
+
+A literal block given to a builtin iterator made a closure (a `Clo` of the collector, about 250 bytes) at each `BLOCK`, put
+the frame of its maker on the heap (`c.heap`), and ran through the yield path at each step: the runtime's iterator,
+`mrbbc_yield`, the `mrbbc_user_yield` dispatcher and its `mrbbc_blk_id`, `_frame`, `_home`, `_disp` and `_args` calls.
+The survey's "pooled non-escaping LAMBDAs" (Plan item 3) is done for the case that dominates block code, a block that only a
+builtin iterator yields (`iter_inline` in `mrb_lower.cpp`):
+
+- **A site** (`iter_inline_sites`) is a `SENDB` of `each`, `map` or `collect` with no argument, `times`, or `upto` or
+  `downto` with one, with no keywords, whose block register (a temporary) the instruction just before writes with a
+  `BLOCK`. The name must be one that neither the program nor its native methods define: lower_send would take the call
+  as the runtime's builtin anyway (`mrbbc_iter`, `mrbbc_int_times`, `mrbbc_int_step`), and the program cannot redefine it
+  later. No jump and no catch-table edge lands on the `SENDB`, and it is not the `each` of a `to_enum` (`enum_each_site`).
+  The maker is a method or the main program, so the block's depth is 1 and its `disp` is empty. The block
+  (`iter_block_ok`) has no `&b` (`mrbbc_blk_param` reads the block a yield was handed), no keyword parameters, makes no
+  closure of its own (a heap block takes its closure from `mrbbc_blk_enter`), and is not a lambda's or a define_method's
+  body. A block with no `ENTER` (no parameters) is one.
+- **The loop** (`emit_iter_inline`). `mrbbc_it_begin` checks the receiver: a plain Array (not one of an Enumerator's
+  several values, `multi`) for each and map, an Integer for times, an Integer receiver and limit for upto and downto. It
+  fills a slot of 7 values of the frame (a root: receiver, limit, index, the argv `self, item`, the block's value, map's
+  result) and answers 1. Then each step takes the next item (`mrbbc_it_ary` reads the Array's length at each step, as
+  `mrbbc_iter` does; `mrbbc_it_next` steps the Integers, whose bounds are read once), calls the block's function
+  `mrb_bN(ret, argv, 1, frame, frame, frame)` directly (the frame and home a closure of this frame would give; the disp is
+  not read at depth 1), and for map pushes the value (`mrbbc_it_push`). `mrbbc_it_end` gives the value (the receiver, or
+  map's Array) and clears the slot.
+- **Exits.** A pending exit after the call (`mrbbc_unwinding`) ends the loop and goes to the call's `emit_block_site`, as
+  the runtime's iterator returns at once: a `break` is taken there (its home is this frame), a `return` from the block
+  passes on to the function's unwind exit, and `next` is the block's own return. An exception unwinds through the loop as
+  through the runtime's. `block_given?` and `yield` in the block read the method's block slot in the frame, as before.
+- **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
+  that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
+  and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
+- **The frame** (`iter_stack_frame`). A function whose every closure is the block of a site of each, times, upto or downto
+  keeps its frame on the stack. The builtins of the other path (`mrbbc_iter`'s each of an Array, a Hash, a Range, a Set or
+  a Lazy, `mrbbc_int_times`, `mrbbc_int_step`) yield the block during the call and keep no reference to it, so no closure
+  outlives the frame. map is not one: a Lazy's map keeps its block in the Enumerator. `live_clears` still keeps the
+  registers the blocks read (it is told the function has closures).
+- **The bind.** The block's prologue still binds its parameters (`mrbbc_bind`); its common case (only required
+  parameters, as many as given) is now tested before the shape is decoded, which spared the decoding's register saves on
+  every call of a block and of a method that is bound that way.
+
+- **Tiers.** In nfcast-rb a block function called directly in a loop can switch from its interpreted copy to its
+  compiled one in the middle of the loop, and each copy has its own data items. A frozen string literal
+  (`mrbbc_str_new_frozen`) was one String per address of its bytes, so the two copies of a site made two Strings
+  (`fstring_literal_site` under `tests/nfcast-rb/run.sh`). An address it has not seen now takes the String of a literal of
+  the same bytes, as CRuby's frozen literals of equal content are one object.
+
+The direct call does what `mrbbc_yield` did for such a block: `argv[0]` is self (R(0), which the closure copied), there is
+no handed block, no lambda arity, no `returns_here`, and the home is live. A program method that defines one of the names
+(`class Integer; def times`) turns the sites of that name off for the whole program, and the call dispatches as before.
+
+On the blocks benchmark (`sum_sq` and `count_if` with `a.each { }` over 20 values, and `3.times { }` in the main loop,
+20,000 rounds; valgrind, layout 8) the count falls from 466.4 M to 197.7 M instructions, and the allocations from 60,000
+closures and 40,001 heap frames to none. The bind's fast case brings arrays from 91.5 M to 85.5 M, vec from 179.8 M to
+175.8 M and nn from 81.4 M to 73.3 M (its 5,000 closures were the `data.each` block; the method keeps its heap frame for its `map`). `blocks_iter_inline.rb` covers each, map,
+collect, times, upto and downto with break, next, a return from the block, a raise and an ensure across it, `block_given?`
+and `yield` in the block, an Array that shrinks and grows under each, blocks without parameters and with an optional one,
+destructuring pairs, the fallback receivers (a Hash, a Range, an each_with_index's pairs), a frame that also makes a
+lambda (it stays on the heap), a `Fiber.yield` from the block, and Strings made in the block (run it with
+`MRBBC_GC_THRESHOLD=1` too). `blocks_iter_inline_redef.rb` defines `Integer#times` and a class's `each`.
+
+Not done:
+
+- A block made by a block (depth 2 and more): the direct call would need the creator's `disp` in the frame. Nested loops
+  run their inner loop through the yield path, and the outer block, which makes a closure, is not a site.
+- A block given to a program method that only `yield`s it or calls `blk.call` without storing it: the method's body
+  would need a second entry that takes the frame instead of a closure (MMC's blocks as direct calls), selected by the
+  same `find_ic` branches.
+- The other block builtins (`each_with_index`, `select`, `inject`, `each_with_object`, Hash#each ...), and a map site's
+  frame on the stack (map's other path would have to keep a Lazy's block).
+- A `LAMBDA` made in a loop is still a new closure each time; reusing a dead one needs the liveness of the value, which
+  `live_clears` does not export.
+- The block's own frame setup (`mrbbc_gc_enter`, which clears the frame with `memset`) and its bind are a third of what
+  remains per step; an entry of the block function that takes the item in a register would remove the bind.
 
 ### Opcodes
 

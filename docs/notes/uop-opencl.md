@@ -20,6 +20,33 @@ Two differences from render_c:
   them (`[sg]` in the kernel's label). The sum is then 16 partial sums, not the interpreter's order. The max skips NaN like
   `nfc_max_f32`. On the B60, the softmax max and sum over [2, 6, 2048, 2048] took 1.95 ms each as a serial walk per row
 (about 50 GB/s) and take 0.45 ms and 0.38 ms this way (about 220-265 GB/s).
+- A Float32 Permute that moves the source's contiguous axis away from the last (a transpose, `[t16]`) gives each work-item 16
+  consecutive elements of the last axis, stored with one `vstore16`, and lets adjacent lanes take adjacent elements of the
+  source's contiguous axis, so each load of a sub-group reads one line. The axis with fewer 16-wide tiles is walked
+  innermost. The stored [1536, 8960] weight transposes went from 0.72 to 0.38 ms (about 290 GB/s).
+- An elementwise node that up to 3 kernels read element for element (an elementwise op of its shape, or a reduction over
+  it, never through a movement op) is recomputed in each of them instead of stored, when it is at most 8 operations on
+  stored nodes. A softmax's `x + mask` and `exp(x - max)` then have no kernel of their own: the max, the sum and the
+  division each read the scores. The operations are the same, so the bits are too.
+- A Float32 reduction across rows (the axis is not the last, the last is at least 16 long: a bias's gradient) puts its
+  lanes on 16 adjacent outputs along the last axis instead (`[col]`); 16 sub-groups of a work-group each take every 16th
+  row, and the first adds their partial results in order from local memory. A sub-group per output read 16 lines per load
+  (135 GB/s); the [2048, 1536] -> [1536] sums of a layer's backward went from 0.37 to 0.17 ms.
+- An elementwise node whose kernel reads reductions along its last axis (of its own rows, at least 64 long) that no other
+  kernel reads is one kernel with them (`[row k]`): a sub-group per row runs each reduction's `[sg]` loop, stores its value
+  as its own kernel did and keeps it in a register, then the lanes store the row. The row is read again from the cache:
+  a softmax read its [2, 6, 2048, 2048] scores from memory three times, now once.
+- A Float32 operand of a 16-bit product that other kernels read as well, or that is an input, gets a 16-bit copy (an
+  identity Reshape stored in 16 bits) that the products whose 2D block reads can load read instead. The kernel that
+  stores the operand writes the copy beside it (elementwise, reductions, products); an input is converted by a kernel of
+  its own. Rounding where the copy is stored is the rounding the product did as it loaded, so the bits do not change. The
+  backward pass's products went from 25-35 to 40-51 TFLOPS.
+
+Each kernel picks its index type: 32-bit when its node, the nodes it inlines and the buffers it reads have fewer than 2^31
+elements. The index math divides by the sizes, and 64-bit division is emulated: with 64-bit indices (which a program's
+[M, K, N] matmul products forced on every kernel) the [2, 6, 2048, 2048] elementwise kernels ran at 180-250 GB/s. A
+reshape with literal sizes maps its indices group by group (dimensions with equal products, e.g. [6, 2048] and [12288]),
+so a merge is `i2 * 2048 + i3`, not a division per source dimension of the flat index.
 
 ## Matrix products on DPAS
 
@@ -29,9 +56,32 @@ first operand varies along (M), and one that only the second varies along (N). O
 strides; a stride of 0 covers a key head shared by a group of query heads. When an operand has several M-only (or N-only)
 axes, the longest one is M and the rest are batch. The product needs M >= 8, N >= 16 and K >= 8.
 
-The kernel (`matmul[xmx]` in the labels) runs tf32 DPAS: `intel_sub_group_tf32_tf32_matrix_mad_k8`, an 8 x 16 x 8 tile per
-sub-group of 16. A work-group is 4 sub-groups along N. Each sub-group holds 32 x 32 of C as 4 x 2 `float8` accumulators and
-steps K by 8. The lanes' layouts, as probed on the B60:
+`OpenCLOptions::matmul` picks the operands' precision; the accumulation is Float32 in each:
+
+- `TF32` (the default, `matmul[xmx]`): `intel_sub_group_tf32_tf32_matrix_mad_k8`, 8 x 16 x 8 per instruction. The hardware
+  appears to truncate the fp32 mantissa rather than round it: its error is 4x fp16's.
+- `FP16` (`matmul[xmx fp16]`): `intel_sub_group_f16_f16_matrix_mad_k16`, 8 x 16 x 16; the operands are rounded to nearest even
+  as they are loaded. The most accurate of the three here and the fastest, but an operand above 65504 becomes infinite.
+- `BF16` (`matmul[xmx bf16]`): `intel_sub_group_bf16_bf16_matrix_mad_k16`, Float32's range with a 7-bit mantissa; the
+  conversion is `intel_convert_bfloat16_as_ushort` where `cl_intel_bfloat16_conversions` is (in software it halved the speed).
+
+The graph stays Float32: the operands are converted in registers. A sub-group computes TM x TN tiles of C, a work-group
+WGM x WGN sub-groups: 4 x 2 and 1 x 4 for tf32 (32 x 128 of C per work-group, 128 registers), 4 x 4 and 2 x 2 for the 16-bit
+precisions (64 x 128). Those need 256 registers per thread, which is an option of the whole program, and the other kernels
+were 3-4 ms slower in that mode, so the large-tile kernels are a second program (`OpenCLProgram::source256`,
+`OpenCLKernel::grf256`). `NFCUOP_OPENCL_GEMM=TM,TN,WGM,WGN` overrides the tiles. On the layer's 2048 x 8960 x 1536 products,
+tf32 stays at about 22.5 TFLOPS with any tile; 16-bit goes from 15.5 (4 x 2) to 25.7 TFLOPS. Converting at load time without
+the larger tiles was no faster than tf32: the kernel is bound by its loads, not by DPAS.
+
+The loads are 2D block reads (`cl_intel_subgroup_2d_block_io`, `[2d A B]` in the label) when A is contiguous along K and B
+along N, which is the usual case after the stored transposes below. One message reads a whole tile into the DPAS layout, and
+reads past the matrix's edges give zero, so the K tail needs no mask. As probed, with the coordinate (column, row):
+`32b_8r8x1c` gives element i = [2i + l/8][l%8] (the tf32 A tile), `32b_8r16x1c` gives element i = [i][l] (the 16-bit A tile
+and the tf32 B tile) and `32b_16r16x1c` gives element j = [j][l] (the 16-bit B tile). A read needs a 64-byte aligned base (the
+view's offset and batch strides in multiples of 16 floats) and a pitch that is a multiple of 16 bytes, at least 64. Other
+operands are gathered lane by lane, with the row and column indices clamped. With 16-bit operands, A contiguous along M
+(`[2d A^T]`) is read with `intel_sub_group_2d_block_read_transpose_32b_16r8x1c`, which gives lane = row and element = column
+of a 16 x 8 block: lane = k and element = m, the k16 A layout. The lanes' layouts, as probed on the B60:
 
 | operand | type | element | holds |
 |---|---|---|---|
@@ -51,8 +101,21 @@ B contiguous along K (x @ w^T) runs at about half the speed of B contiguous alon
 when M >= 256, the program stores the permuted weight once and reads that. The copy reads and writes the operand once, while
 the product reads it M / 32 times. The same rule stores a^T when A is contiguous along M and N >= 256. Below 256 the copy costs
 more than it saves: for the [T, T] attention probabilities against a 128-wide head, it costs 3 ms against a 1.5 ms gain.
+With 16-bit operands A^T is read by the transposed block read above instead, at least as fast as the copy, and the
+attention gradients `P^T @ dO` (N = 128, never copied) went from 7.5 to 10-13 TFLOPS. The same read for B^T (two per tile)
+ran the 2048 x 8960 x 1536 projections at 13 TFLOPS against 26 with the copy, so B is still copied.
 
-Tried and dropped: unrolling K by two steps, with both steps' loads issued first, spilled registers at 128 GRF and halved the
+With 16-bit precisions, a stored Float32 node that only those products read, each as an operand that a 16-bit 2D block read
+can load, is stored in 16 bits (`[h]` on its kernel; `[h A B C]` on a product for its 16-bit operands and result). Its
+producer rounds it as it stores it (an elementwise kernel, a reduction, a `[t16]` transpose or a product), and the product
+loads it with `intel_sub_group_2d_block_read_16b_8r16x1c` (A) and `intel_sub_group_2d_block_read_transform_16b_16r16x1c`
+(B, whose VNNI transform packs rows 2j and 2j + 1 of a column into element j), with no conversion. The products rounded
+their operands the same way as they loaded them, so the outputs are the same bits. The conversion, not the memory, was what
+held the kernel back: the 2048 x 8960 x 1536 projections went from 26 to 40 TFLOPS and the 2048 x 1536 x 8960 one from 34
+to 50. Outputs, inputs and nodes that another kernel reads stay Float32. `NFCUOP_OPENCL_NO_HALF=1` turns it off.
+
+Tried and dropped: prefetching the next tiles (`intel_sub_group_2d_block_prefetch_*`, 1 to 8 steps ahead, every sub-group
+its own tiles) made the products 1.5-2x slower, with and without the 16-bit storage. Unrolling K by two steps, with both steps' loads issued first, spilled registers at 128 GRF and halved the
 throughput. With `-cl-intel-256-GRF-per-thread` (set through `NFCUOP_OPENCL_FLAGS`) it was still slower than one step.
 
 ## Results (Arc Pro B60, one Qwen2.5-1.5B layer, B1 x T2048, fp32 graph)
@@ -60,16 +123,20 @@ throughput. With `-cl-intel-256-GRF-per-thread` (set through `NFCUOP_OPENCL_FLAG
 `tests/uop/opencl/bench_onnx.cpp` runs an ONNX model with and without XMX, lists the slowest kernels, and compares the outputs
 with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH_C=1` adds the C back end on the same inputs.
 
-| | forward | backward |
-|---|---|---|
-| nfcuop OpenCL, XMX (tf32) | 21.2 ms | 49.7 ms |
-| nfcuop OpenCL, no XMX | 1284 ms | 4387 ms |
-| OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms |
-| tinygrad CL + XMX (tf32, onnxsim) | 24.3 ms | 51.3 ms |
+| | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
+|---|---|---|---|
+| nfcuop OpenCL, XMX fp16 | 9.1 ms | 23.0 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 9.1 ms | 23.0 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
+| nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
+| OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |
+| tinygrad CL + XMX (tf32, onnxsim) | 24.3 ms | 51.3 ms | |
 
-The relative L2 error against OpenVINO is 1.95e-3 forward and at most 6e-3 backward with XMX (tf32 operands, a 10-bit
-mantissa), and at most 4e-6 without XMX. The large products run at 19-20 TFLOPS. The ones left at 5-7 TFLOPS are a^T @ b with
-A contiguous along M and N = 128: the attention gradients `P^T @ dO`, about 2 ms each.
+The program build (with the driver's cache cold) takes about 2 s forward and 9 s backward for the 16-bit precisions. The
+slowest products left are the attention gradients `P^T @ dO` (19-21 TFLOPS with 16 bits, with 2 x 4 tiles in 4 x 1
+sub-groups for an A read transposed). The rest of the forward is mostly the softmax, one 1.65 ms row kernel over
+[2, 6, 2048, 2048] (the correctly rounded division and the exp of every element). A Gather of constant indices in steps
+(RoPE's rotate-half) is a strided slice, not a one-hot sum.
 
 ## Device selection
 
@@ -80,6 +147,8 @@ with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. 
 
 ## Not yet
 
-- fp16/bf16 products: the DPAS layouts above are verified, but nfcuop has no Float16 dtype.
-- A contiguous along M without a copy: a shuffle after a block read, or staging in local memory.
+- The weights' 16-bit copies are made on every run (about 0.8 ms of the backward); a training step could keep them.
+- B contiguous along K (and tf32's A contiguous along M) without a copy: a shuffle after a block read, or staging in local
+  memory.
+- Fusing the attention scores' scale, mask, exp and division into the products around them (flash attention).
 - A root that is a reshape of a stored node still copies it in its own kernel.
