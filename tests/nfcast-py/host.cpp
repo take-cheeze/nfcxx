@@ -434,6 +434,106 @@ after = sum(range(100))
   CHECK(S.stats.heap_bytes < base + 100000, "abandoned task's memory freed: %llu", static_cast<unsigned long long>(S.stats.heap_bytes - base));
 }
 
+// The FNV-1a 64 checksum of an image's payload, to forge one after a mutation (nfcast_py_bytes.cpp: header of 20 bytes,
+// the checksum at 12).
+static void reseal(std::vector<std::uint8_t>& img) {
+  std::uint64_t h = 0xcbf29ce484222325ull;
+  for (std::size_t k = 20; k < img.size(); k++) {
+    h ^= img[k];
+    h *= 0x100000001b3ull;
+  }
+  for (int k = 0; k < 8; k++) img[12 + k] = static_cast<std::uint8_t>(h >> (8 * k));
+}
+
+// Bytecode images: compiled by one State, run (and suspended) in another; damaged or forged ones are refused, never run.
+static void test_bytes() {
+  const char* src = R"PY(
+def gen(n):
+    for i in range(n):
+        try:
+            yield pause(i) * 2
+        finally:
+            log.append(("fin", i))
+log = []
+class P:
+    def __init__(self, x, *, scale=1.5):
+        self.v = x * scale
+    def __repr__(self):
+        return f"P({self.v!r})"
+total = sum(gen(3))
+items = [P(k, scale=2) for k in (1, 2)] + [P(-0.0)]
+s = {'a': 1, **{'b': 2}}
+)PY";
+  std::vector<std::uint8_t> img;
+  {
+    State C;
+    Result err;
+    img = C.compile_to_bytes(src, "<image>", &err);
+    CHECK(!img.empty() && err.ok(), "compile_to_bytes: %s", err_of(err).c_str());
+    std::vector<std::uint8_t> bad = C.compile_to_bytes("def f(:\n", "<bad>", &err);
+    CHECK(bad.empty() && err.status == Result::Error && err.exc_type == "SyntaxError", "syntax error: %s", err_of(err).c_str());
+  }
+  {
+    State S;
+    Host h;
+    setup(S, h);
+    Result r = S.exec_bytes(img.data(), img.size());
+    while (r.status == Result::Suspended) r = S.resume(r.task, Value::integer(10));
+    CHECK(r.ok() && repr_global(S, "total") == "60" && repr_global(S, "items") == "[P(2), P(4), P(-0.0)]" &&
+              repr_global(S, "s") == "{'a': 1, 'b': 2}" && repr_global(S, "log") == "[('fin', 0), ('fin', 1), ('fin', 2)]",
+          "image ran: %s %s %s", err_of(r).c_str(), repr_global(S, "items").c_str(), repr_global(S, "log").c_str());
+    CHECK(h.paused.size() == 3, "image suspended 3 times: %zu", h.paused.size());
+    // the same image again in the same State
+    r = S.exec_bytes(img.data(), img.size());
+    while (r.status == Result::Suspended) r = S.resume(r.task, Value::integer(1));
+    CHECK(r.ok() && repr_global(S, "total") == "6", "image ran twice: %s", err_of(r).c_str());
+  }
+  State S;
+  Host h;
+  setup(S, h);
+  S.set_global("ran", Value::integer(0));
+  auto refused = [&](const std::vector<std::uint8_t>& b) {
+    Result r = S.exec_bytes(b.data(), b.size());
+    return r.status == Result::Error && r.exc_type == "ValueError" && r.message.rfind("bad bytecode image: ", 0) == 0;
+  };
+  CHECK(refused({}), "empty image refused");
+  std::vector<std::uint8_t> b = img;
+  b[4]++;
+  CHECK(refused(b), "another version refused");
+  int flips = 0, cuts = 0;
+  for (std::size_t k = 0; k < img.size(); k += (S.gc_stress ? 7 : 1)) {
+    b = img;
+    b[k] ^= static_cast<std::uint8_t>(1u << (k % 8));
+    flips += refused(b);
+    b.assign(img.begin(), img.begin() + k);
+    cuts += refused(b);
+  }
+  std::size_t tried = (img.size() + (S.gc_stress ? 6 : 0)) / (S.gc_stress ? 7 : 1);
+  CHECK(flips == static_cast<int>(tried) && cuts == static_cast<int>(tried), "every flipped bit and cut refused: %d %d of %zu", flips,
+        cuts, tried);
+  CHECK(repr_global(S, "total") == "<unset>", "nothing of a refused image ran");
+  // forged: mutated, then resealed. The structural checks must hold without crashing (not run: an image is trusted once
+  // well-formed); most mutations are refused.
+  std::uint32_t seed = 12345;
+  int forged = 0, refused_forged = 0;
+  for (int k = 0; k < (S.gc_stress ? 200 : 20000); k++) {
+    b = img;
+    for (int m = 0; m < 1 + k % 3; m++) {
+      seed = seed * 1103515245u + 12345u;
+      std::size_t at = 20 + (seed >> 8) % (img.size() - 20);
+      seed = seed * 1103515245u + 12345u;
+      b[at] = static_cast<std::uint8_t>(seed >> 16);
+    }
+    reseal(b);
+    forged++;
+    Result r = S.check_bytes(b.data(), b.size());
+    refused_forged += r.status == Result::Error;
+  }
+  CHECK(refused_forged > forged / 2, "forged images mostly refused: %d of %d", refused_forged, forged);
+  S.collect();
+  CHECK(S.check_bytes(img.data(), img.size()).ok(), "the intact image checks");
+}
+
 int main() {
   test_resume();
   test_throw_and_abandon();
@@ -442,6 +542,7 @@ int main() {
   test_roots();
   test_sinks_and_limits();
   test_memory_limit();
+  test_bytes();
   if (failures) {
     fprintf(stderr, "%d of %d host checks failed\n", failures, checks);
     return 1;

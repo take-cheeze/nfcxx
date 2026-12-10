@@ -157,6 +157,14 @@ struct State {
   Result eval(std::string_view src, std::string_view filename = "<string>");
   // Calls a callable.
   Result call(Value fn, const std::vector<Value>& args);
+  // Compiles a block of statements to a bytecode image: the same bytes on every target, loadable by any State of this
+  // version. Empty, with ERROR (when given) set to the SyntaxError, when SRC does not compile.
+  std::vector<std::uint8_t> compile_to_bytes(std::string_view src, std::string_view filename = "<string>", Result* error = nullptr);
+  // Runs an image like exec. One from another version, damaged (its checksum) or malformed is an Error (ValueError) and
+  // nothing runs. The checks are for damage: an image is trusted as much as source, like a .pyc.
+  Result exec_bytes(const std::uint8_t* data, std::size_t size);
+  // The checks of exec_bytes without running: Done or that Error.
+  Result check_bytes(const std::uint8_t* data, std::size_t size);
   // Continues a suspended task: the suspended native call returns V.
   Result resume(Task* t, Value v);
   // Continues a suspended task by raising an exception of the built-in class EXC_TYPE (or a class in globals) at the call.

@@ -3,7 +3,8 @@
 # default c++; the engine is plain C++17):
 #   - driver.cpp runs every tests/nfcast-py/cases/*.py; its stdout must equal the .out next to it, which CPython 3.14 wrote
 #     (tests/nfcast-py/regen.sh). Each program runs twice: as is, and collecting at every safe point (NFCAST_PY_GC_STRESS=1),
-#     which must not change the output (finalization order included)
+#     which must not change the output (finalization order included); and a third time from a bytecode image
+#     (State::compile_to_bytes, then exec_bytes in another State)
 #   - host.cpp checks the host API: a native that suspends the running Python (in a loop, a nested call, a generator, a
 #     try/finally, a key function), resume / throw_into / abandon, suspension refused in a nested call, host objects,
 #     walking the globals, pinned values; plain and with forced collection
@@ -32,16 +33,17 @@ engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;
 n=0
 for py in tests/nfcast-py/cases/*.py; do
   name=$(basename "$py" .py)
-  for stress in 0 1; do
-    if ! (cd tests/nfcast-py/cases && NFCAST_PY_GC_STRESS=$stress "${runner[@]}" "$tmp/driver$exe" "$name.py" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
+  for stress in 0 1 bytes; do
+    opt=(); [ $stress = bytes ] && opt=(--bytes)
+    if ! (cd tests/nfcast-py/cases && NFCAST_PY_GC_STRESS=${stress/bytes/0} "${runner[@]}" "$tmp/driver$exe" "${opt[@]}" "$name.py" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
        ! cmp -s "$tmp/$name.$stress.out" "tests/nfcast-py/cases/$name.out"; then
-      echo "FAIL nfcast-py case $name (gc stress $stress)"; diff "tests/nfcast-py/cases/$name.out" "$tmp/$name.$stress.out" | head -10
+      echo "FAIL nfcast-py case $name ($stress)"; diff "tests/nfcast-py/cases/$name.out" "$tmp/$name.$stress.out" | head -10
       head -5 "$tmp/$name.$stress.err"; fail=1
     fi
   done
   n=$((n + 1))
 done
-[ $fail = 0 ] && echo "ok   nfcast-py: $n programs equal to CPython 3.14 (plain and with a collection at every safe point)"
+[ $fail = 0 ] && echo "ok   nfcast-py: $n programs equal to CPython 3.14 (plain, with a collection at every safe point, and from bytecode images)"
 for stress in 0 1; do
   if NFCAST_PY_GC_STRESS=$stress "${runner[@]}" "$tmp/host$exe" > "$tmp/host.$stress.out" 2>&1; then
     echo "ok   nfcast-py host (gc stress $stress): $(tail -1 "$tmp/host.$stress.out")"
