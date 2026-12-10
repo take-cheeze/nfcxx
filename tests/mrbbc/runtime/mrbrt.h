@@ -1,7 +1,7 @@
 /* mrbrt: the runtime of the mruby bytecode producer (tools/mrbbc). A register is an MV, in one of three layouts that the
  * lowering and this runtime agree on (mrbbc_lower --value=..., MRBBC_VALUE here; docs/notes/mrbbc-pathb.md, "Values"):
  *   MRBBC_VALUE 8 (the default): a 64-bit word. An integer of the small range (63 bits) is (i << 1) | 1, a symbol is
- *     (index << 2) | 2, nil, false and true are the words 0, 4 and 12, and any other value is the address of an object,
+ *     (index << 2) | 2, false, nil and true are the words 0, 4 and 20 (CRuby's), and any other value is the address of an object,
  *     whose header holds its tag. An integer outside the small range is a boxed object of tag MRBBC_INT.
  *   MRBBC_VALUE 4: the same with a 32-bit word (31-bit small integers). On a 64-bit host the objects are in an arena below
  *     2 GB, so their addresses fit.
@@ -78,13 +78,20 @@ typedef struct MV {
   MRBBC_WORD w;
   MRBBC_MV_TRUTH
 } MV;
-#define MRBBC_W_NIL 0u
-#define MRBBC_W_FALSE 4u
-#define MRBBC_W_TRUE 12u
+/* CRuby's words for false, nil and true (special_consts.h): the zero word is false, as a CRuby VALUE's is */
+#define MRBBC_W_FALSE 0u
+#define MRBBC_W_NIL 4u
+#define MRBBC_W_TRUE 20u
 #else
 #error "MRBBC_VALUE is 16, 8 or 4"
 #endif
 typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
+/* A static initializer of nil (a static MV is the zero word otherwise, which is false in the word layouts, as in CRuby) */
+#if MRBBC_VALUE == 16
+#define MRBBC_NIL_INIT {MRBBC_NIL, 0}
+#else
+#define MRBBC_NIL_INIT {MRBBC_W_NIL}
+#endif
 
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */
@@ -236,6 +243,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
+/* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
+MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
@@ -605,6 +614,13 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
+/* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
+ * force_encoding) */
+int mrbbc_str_enc(const MV *value);
+void mrbbc_str_set_enc(MV *value, int enc);
+/* dst = the superclass of the class cls (nil for Object, a module, or another value); mrbbc_is_module: 1 for a module */
+void mrbbc_superclass(MV *dst, const MV *cls);
+int mrbbc_is_module(const MV *cls);
 void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));

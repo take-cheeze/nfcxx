@@ -172,6 +172,24 @@ with the runtime (28 dump/load cases); `run_msgpack_fallback.sh` builds the same
 `mrb_cv_get` on a class or module reads that module's constants first, as mruby (one table for both) does: mruby-marshal
 reads `Marshal::MAJOR_VERSION`, which it defines with `mrb_define_const`, through it.
 
+### CRuby C extensions (cruby_compat)
+
+A CRuby C extension compiles unmodified against `tests/mrbbc/runtime/cruby_compat` (`ruby.h`, `ruby/encoding.h`,
+`ruby/thread.h`) and runs in a lowered program. Its README has the details; in short:
+
+- A `VALUE` is the runtime's word, so extensions need the 8-byte layout and the conservative collector.
+- The runtime's special words are CRuby's: false 0, nil 4, true 0x14. A zero-filled VALUE is false, as an extension
+  expects.
+- `gen_names.rb` lists the extension's method names for `--native-method`.
+- `gen_send.rb` writes the dispatcher through which `rb_funcall` reaches builtins by name. It probes the argument counts
+  the lowerer takes, using `--report-all`.
+- A `break` out of a block that a C function yields to ends that C function, as under CRuby.
+
+`tests/mrbbc/runtime/cruby_compat/test/run.sh` builds each test extension with CRuby's mkmf and against the layer, and
+compares the two programs' output: a test extension of the API, and erb's `escape.c` (erb 6.0.2, unmodified).
+The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
+will replace it once it covers the extensions the converter converts.
+
 ### mrbgem layers
 
 The runtime implements the builtins of every mrbgem of mruby it covers, but a real mruby build has only the gems of its
@@ -1535,7 +1553,7 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 
 | Layout | Register | Encoding |
 | --- | --- | --- |
-| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; nil, false, true are 0, 4, 12; any other word is the address of an object whose header gives its tag |
+| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; false, nil, true are 0, 4, 20 (CRuby's words); any other word is the address of an object whose header gives its tag |
 | `4` | a 32-bit word | the same, with small integers in -2^30..2^30-1; on a 64-bit host the objects come from an arena mapped below 2 GB (`MAP_32BIT`, x86-64 Linux) |
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 

@@ -559,7 +559,7 @@ void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<
 std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::string call);
 
 // The value layout (LowerOptions::value_bytes, the runtime's MRBBC_VALUE; see mrbrt.h). 16: the tag byte at offset 0 and
-// an int64 at offset 8. 8 or 4: a word, with small integers as (i << 1) | 1, nil, false and true as 0, 4 and 12, and the
+// an int64 at offset 8. 8 or 4: a word, with small integers as (i << 1) | 1, false, nil and true as 0, 4 and 20 (CRuby's), and the
 // other values (a symbol, an address) left to the runtime. Every access to a value's bits in the lowering goes through
 // the helpers below.
 int g_value_bytes = 8;
@@ -589,7 +589,7 @@ std::string wty() { return g_value_bytes == 4 ? "int" : i64ty(); }
 long long small_max() { return (1LL << (g_value_bytes * 8 - 2)) - 1; }
 long long small_min() { return -(1LL << (g_value_bytes * 8 - 2)); }
 // The word of nil, false and true.
-long long word_of_tag(int tag) { return tag == kTagNil ? 0 : tag == kTagFalse ? 4 : 12; }
+long long word_of_tag(int tag) { return tag == kTagFalse ? 0 : tag == kTagNil ? 4 : 20; }
 std::string wconst(long long v) { return "(const " + wty() + " " + num(v) + ")"; }
 
 // The word of a value, loaded into a fresh register (word layouts).
@@ -665,11 +665,11 @@ Cond cond_and(Ctx &c, const Cond &a, const Cond &b) {
 std::string is_nil(Ctx &c, const std::string &addr) {
   if (!word_layout()) return tag_is(c, load_tag(c, addr), kTagNil);
   std::string w = load_word(c, addr), b = c.fresh();
-  c.line("(let " + b + " bool (eq " + wty() + " " + w + " " + wconst(0) + "))");
+  c.line("(let " + b + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(kTagNil)) + "))");
   return b;
 }
 
-// A bool register that is true when the value is falsy (nil or false: tags 0 and 1, the words 0 and 4).
+// A bool register that is true when the value is falsy (nil or false: tags 0 and 1, the words 4 and 0).
 std::string falsy(Ctx &c, const std::string &addr) {
   std::string f = c.fresh();
   if (word_layout()) {
@@ -14976,7 +14976,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"sym\" (ptr (const char))))\n"
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
-       << "  (store long $\"nilb\" (const long 0))\n"
+       // nil: the word of nil in the word layouts (of the layout's width), the tag byte kTagNil in the 16-byte one
+       << (word_layout() ? "  (store " + wty() + " $\"nilb\" " + wconst(word_of_tag(kTagNil)) + ")\n"
+                         : "  (store unsigned_char $\"nilb\" (const unsigned_char " + num(kTagNil) + "))\n")
        << "  (let %5 long (and long %0 (const long 15)))\n"
        << "  (let %6 long (cshr long %0 (const int 6)))\n"
        << "  (let %7 long (and long %6 (const long 15)))\n"
