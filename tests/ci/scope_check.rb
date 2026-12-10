@@ -6,6 +6,7 @@ require 'fileutils'
 require 'rbconfig'
 require 'yaml'
 require_relative '../../scripts/ci-scope'
+require_relative '../../scripts/nfcxx-mrbbc'
 
 SCRIPT = File.expand_path('../../scripts/ci-scope.rb', __dir__)
 checks = 0
@@ -105,8 +106,12 @@ check.call('bc2cpp worlds name scripts') { world_scripts.length > 10 }
 check.call("bc2cpp paths include every script a world compiles (#{(world_scripts - listed).join(' ')})") { (world_scripts - listed).empty? }
 # scripts/mrb.rb is the launcher that runs the native builds of the world scripts (tests/mrb-mrbbc), not a world script itself
 launchers = %w[mrb.rb]
-check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers).join(' ')})") do
-  (listed - world_scripts - launchers).empty?
+# the entries that mrb.rb's native builds compile after their world's script (scripts/nfcxx-mrbbc.rb, MRB_SCRIPT_LIST: a script
+# that is also a library, such as pathb-ssa.rb), which the mrbc-rb job builds and checks
+native_entries = NfcxxMrbbc::MRB_SCRIPT_LIST.flat_map { |h| h.build.drop(1) }.map { |path| path.delete_prefix('scripts/') }
+check.call("bc2cpp paths include the native builds' entries (#{(native_entries - listed).join(' ')})") { (native_entries - listed).empty? }
+check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers - native_entries).join(' ')})") do
+  (listed - world_scripts - launchers - native_entries).empty?
 end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
