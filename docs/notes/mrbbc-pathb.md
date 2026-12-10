@@ -2275,7 +2275,9 @@ mruby-metaprog).
 | mandel | 5 | 0 | 135.0 M | 137.5 M |
 
 Valgrind instruction counts, layout 8, QBE. Mandelbrot allocates nothing now, but QBE allocates its registers a little
-worse once the locals no longer need boxing at the return. Not done: Float items of an Array (nn's remaining 60,000 are
+worse once the locals no longer need boxing at the return. Of the other benchmarks, arrays goes from 74.4 M to 72.3 M and
+strings from 118.4 M to 118.0 M; blocks from 197.7 M to 202.5 M: `s += x * x` in a block now keeps the product unboxed
+across its SETUPVAR, and on Integers that costs the unboxed operator's flag tests. Not done: Float items of an Array (nn's remaining 60,000 are
 `w[j] += ...` stores), a Float returned by a method with a catch table or through a block, a double given out of an
 instance variable to a local (that would need the variable's box to be made later, or its identity to be its bits), a
 free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where

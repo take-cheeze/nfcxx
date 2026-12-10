@@ -18838,6 +18838,8 @@ static void sinit_set(MIvar *v, const MV *args, unsigned idx, long fmask) {
     v->val.w = MRBBC_W_FLTIV;
     return;
   }
+#else
+  (void)fmask;
 #endif
   v->val = args[idx];
 }
