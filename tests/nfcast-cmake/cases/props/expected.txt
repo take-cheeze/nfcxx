@@ -1,0 +1,28 @@
+project props 1.2.3 2 top=ON desc=property layers
+global=global docs=a layered property defined=1 undef=0 set=1
+directory inherits global: global
+lib LAYER=global FROM_VAR=initialized std=20 type=STATIC_LIBRARY app=app missing=missing-NOTFOUND alias=lib iface=INTERFACE_LIBRARY
+target now inherits the directory: top-dir
+own: own;more+str
+set_target_properties: two;three
+removed: set=1 value=top-dir
+unset_prop is not defined
+lib INCLUDE_DIRECTORIES=<src>/inc;<src>/src;<src>/dirinc
+lib INTERFACE_INCLUDE_DIRECTORIES=<src>/inc;$<BUILD_INTERFACE:gen>
+lib COMPILE_DEFINITIONS=FOO=1;BAR
+lib INTERFACE_COMPILE_DEFINITIONS=FOO=1
+LINK_LIBRARIES: lib=m;dl app=lib;iface
+INTERFACE_LINK_LIBRARIES: lib=$<LINK_ONLY:m>;dl app=y-NOTFOUND
+later: <src>/dirinc -Wall lib: z-NOTFOUND
+source: -O3 top-dir NOTFOUND
+sub: LAYER via directory chain
+  sub dir LAYER=top-dir
+  inherited include dirs: <top>/dirinc
+  current dirs: /home/user/nfcxx/tests/nfcast-cmake/cases/props/sub parent=props
+  deeper: deeper UTILITY parent=<top>/sub SUBVAR=subval
+from top: sub LAYER=top-dir SUBVAR=subval top sees SUBVAR='' PS=parent scope from sub
+targets: lib;app;iface;later subdirs: <src>/sub
+subt LAYER=top-dir
+cache prop: a;b BOOL a cache var
+get_cmake_property: global NOTFOUND
+variable scope: 1

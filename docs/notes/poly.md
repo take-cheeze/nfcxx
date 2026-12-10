@@ -2,7 +2,8 @@
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
 **JavaScript** (QuickJS-NG), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
-`ast.md`) and **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
+`ast.md`), **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) and **CMake** (nfcast-cmake, "CMake"
+below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
 `nfceval` (`eval.md`) no compiler runs per snippet.
 
@@ -38,17 +39,19 @@ linked in), plus that language's library:
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
+| CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the four `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
 A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
 `nfcpoly_lua.cpp`, `"lua"` runs on the ast backend ("Lua on nfcast").
 
-`tests/poly/run.sh` builds all eight for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
+`tests/poly/run.sh` builds all nine for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
 with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>= 1.24, from `$GO`, `PATH` or
 `/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, astro when `ruby` or GitHub is missing, and PHP when the php CLI or its php-ast extension is missing.
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
 registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`. PHP is not either
-(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`.
+(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`. Nor is CMake (every value
+is a string, and its code is commands): its checks are the program `tests/poly/cmake.cpp`.
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
@@ -1054,6 +1057,28 @@ context ends, not when the script drops it. Each `eval` keeps its interpreted mo
 holds its functions) and takes one of the interpreter's 2048 C trampolines, so a process can run about 2000 evaluations.
 
 `tests/poly/host.cpp`'s `php_tests()` (78 checks) and `capi.c`'s PHP snippets cover the above.
+
+## CMake
+
+`nfcpoly_cmake.cpp` runs CMake code on nfcast-cmake (`nfcast-cmake.md`), one `nfcast::cmake::State` per context
+(`cmake_state(ctx)` in `nfcpoly_cmake.hpp` gives it, for its tasks, properties and host commands). Every CMake value is a
+string, so the binding follows CMake's conventions:
+
+| C++ | CMake |
+| --- | --- |
+| `eval("cmake", code)` | the commands run in the top directory scope (what they set stays for the next eval); the value is what `return(PROPAGATE ...)` sends: nil for nothing, the value for one variable, a map for several. Code that is not commands is one argument list, evaluated: `"${A}-${B}"` |
+| values to CMake | text: `TRUE`/`FALSE`, decimal numbers, arrays as lists (a `;` in an element as `\;`); maps are refused (`ConversionError`) |
+| values from CMake | strings; a list is its `;`-joined text, and `as<std::vector<T>>` splits it |
+| `bind_fn("f", ...)` | the command `f(<out-var> args...)`: the first argument names the variable that gets the result (none for a `void` function). Arguments convert to the parameter types; a trailing `std::vector` parameter takes the rest of the arguments |
+| `set("x", v)`, `bind("n", var)` | the variable `${x}`; a bound variable is live (`def_live`), read-only when the binding is |
+| `def_class<T>("T")` | `T(<out-var> args...)` constructs; the object is a handle string `nfcpoly:T:N`. `nfcpoly(CALL out obj method args...)`, `nfcpoly(GET out obj prop)`, `nfcpoly(SET obj prop value)`, `nfcpoly(CLASS out obj)`, `nfcpoly(RELEASE obj...)` |
+| another language | `nfcpoly(EVAL out language code)` |
+| `Value::call(name)` | on a string: the command `name`; on an object handle: its method |
+
+The script's tasks work as in nfcast-cmake: a bound function can be called with `async(h f out ...)` and its result taken at
+`await(${h})`. A script error is a `ScriptError` of class `CMakeError` (a parse error a `SyntaxError`). A C++ exception thrown
+by a bound function comes back unchanged, also through `await`, unless `await(... ERROR_VARIABLE)` caught the failure.
+`tests/poly/cmake.cpp` checks all of this (30 checks; 33 with `TEST_AST`, which adds CMake and ast in one context).
 
 ## Lifetime
 

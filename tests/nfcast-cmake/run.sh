@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# nfcast-cmake, the CMake-language interpreter in lib/ast/cmake (docs/notes/nfcast-cmake.md), built with the host C++
+# compiler ($CXX, default c++; the engine is plain C++17):
+#   - driver.cpp configures every tests/nfcast-cmake/cases/*/CMakeLists.txt; what it prints on stderr must equal the
+#     expected.txt next to it, which CMake wrote (tests/nfcast-cmake/regen.sh)
+#   - host.cpp checks the tasks and the host API: async/await, what an async task sees of the layered variables,
+#     execute_process running while other tasks go on, host commands that suspend, live variables, call(), properties and
+#     the cache shared between tasks, deep recursion
+#   NFCAST_CMAKE_SANITIZE=1   builds with -fsanitize=address,undefined
+#   NFCAST_CMAKE_FLAGS="..."  extra compiler flags, e.g. -m32
+cd "$(dirname "$0")/../.."
+CXX=${CXX:-c++}
+flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/cmake)
+read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
+[ "${NFCAST_CMAKE_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
+fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+objs=(); pids=()
+for f in lib/ast/cmake/*.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp; do
+  o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
+  ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1 || touch "$o.failed") & pids+=($!)
+done
+wait
+if ls "$tmp"/*.failed > /dev/null 2>&1; then echo "FAIL nfcast-cmake (build)"; cat "$tmp"/*.log | head -40; exit 1; fi
+engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;; *) engine+=("$o") ;; esac; done
+"$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host" ||
+  { echo "FAIL nfcast-cmake (link)"; exit 1; }
+n=0
+for d in tests/nfcast-cmake/cases/*/; do
+  name=$(basename "$d")
+  "$tmp/driver" "${d%/}" "$tmp/bin-$name" > /dev/null 2> "$tmp/$name.err"
+  if ! cmp -s "$tmp/$name.err" "$d/expected.txt"; then
+    echo "FAIL nfcast-cmake case $name"; diff "$d/expected.txt" "$tmp/$name.err" | head -20; fail=1
+  fi
+  n=$((n + 1))
+done
+[ $fail = 0 ] && echo "ok   nfcast-cmake: $n projects print what CMake printed"
+if (cd "$tmp" && ./host > host.out 2>&1); then
+  echo "ok   nfcast-cmake host: $(tail -1 "$tmp/host.out")"
+else
+  echo "FAIL nfcast-cmake host"; head -40 "$tmp/host.out"; fail=1
+fi
+exit $fail

@@ -158,12 +158,15 @@
   pathb: true   # NFCXX_BACKEND=pathb needs the Path B harness
   emsdk: true   # tests/nfcast-py/run_wasm.sh
   # nfcast-py (lib/ast/py) shares this leg: plain C++17 built with the host compiler, then 32-bit (-m32), wasm under node,
-  # and a compile for the Wio Terminal's Cortex-M4 (the PSP's psp-g++ is not on the runner: rpg-maker-clone's psp shell)
+  # and a compile for the Wio Terminal's Cortex-M4 (the PSP's psp-g++ is not on the runner: rpg-maker-clone's psp shell).
+  # nfcast-cmake (lib/ast/cmake) too: the host compiler, then -m32 (nfcxx builds it in the nfcpoly legs)
   run: |
     NFCXX_BACKEND=pathb tests/ast/run.sh
     tests/nfcast-py/run.sh
+    tests/nfcast-cmake/run.sh
     sudo apt-get install -y -q g++-multilib gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
     NFCAST_PY_FLAGS=-m32 tests/nfcast-py/run.sh
+    NFCAST_CMAKE_FLAGS=-m32 tests/nfcast-cmake/run.sh
     NFCAST_PY_CROSS_REQUIRE=wio tests/nfcast-py/cross_check.sh
     (source build/emsdk/emsdk_env.sh && tests/nfcast-py/run_wasm.sh)
 - name: nfcast engine and tier (gcc backend)
