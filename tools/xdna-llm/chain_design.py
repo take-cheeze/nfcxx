@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Fused PLaMo 3 decode chain on XDNA2: one launch runs a layer's o -> norm/residual -> gate_up -> SwiGLU -> down
--> norm/residual -> the next layer's input norm -> its qkv (or the final norm and the LM head).  The host only does
-attention between launches.
+"""Fused PLaMo 3 decode chain on XDNA2: one launch runs a layer's attention -> o -> norm/residual -> gate_up -> SwiGLU
+-> down -> norm/residual -> the next layer's input norm -> its qkv (or the final norm and the LM head).  A token's
+25 launches queue up front: each reads its block of one buffer and writes the next launch's inputs into the next.
 
-32 cores (8 columns x 4) split every matrix by rows: core c owns rows [c*G*16, (c+1)*G*16).  Each column streams its
-cores' weight chunks (16 rows x 512 int4 + 16 fp32 row scales = 4160 B) shim -> memtile -> split.  Vectors go through
-an fp32 arena in DDR: cores emit their row slices (16 floats an object, joined per column), the runtime sequence
-drains them, then broadcasts whole vectors back (512-float pieces), and every core does the norms redundantly.
+Columns 0-5 run 4 GEMV cores, columns 6-7 run 2 GEMV cores and 2 attention cores (one per KV head; a program of their
+own, kernels/attn.cc).  Every matrix splits evenly by column, then by the column's GEMV cores (core-major rows).  Each
+column streams its cores' weight chunks (16 rows x 512 int4 + 16 fp32 row scales = 4160 B) shim -> memtile -> split.
+Vectors go through an fp32 arena in DDR: cores emit their row slices (16 floats an object, joined per column), the
+runtime sequence drains them, then broadcasts whole vectors back (512-float pieces), and every GEMV core does the
+norms redundantly.
 
-Launch kinds (one xclbin; the core program reads cfg = [doA, !doA, G_last, rows, G, NK, chain] from the first piece):
-  first: h (embedding) -> pre_mixer norm -> qkv          (doA = 0, G_last = 8)
-  mid:   attention output -> o ... -> next layer's qkv  (doA = 1, G_last = 8)
-  last:  attention output -> o ... -> final norm -> head (doA = 1, G_last = 210)
+Launch kinds (one xclbin; core programs read their loop counts from the first piece, the kind's config):
+  first: h (embedding) -> pre_mixer norm -> qkv
+  mid / midf: attention (local / full window) -> o ... -> next layer's qkv
+  last: attention -> o ... -> final norm -> head
+  midh / lasth: mid / last with the attention output from the host (--host-attn)
   rows_<shape>: one matrix for 8 tokens (prompt and verify passes; see kernels/chain.cc), so that the decoder never
          switches between hardware contexts (~4 ms each way)
 """
@@ -44,11 +47,26 @@ A_H1, A_GPOST = A_D + HID, A_D + 2 * HID
 A_GNEXT = A_D + 3 * HID
 A_H2 = A_GNEXT + HID
 A_LAST = A_H2 + HID
+# the next layer's q/k/v, regrouped per KV head j at A_QKV + j*BJ: q of its 6 heads [768], k [128], v [128], then the
+# layer's q and k norm gains [128] each (written once): an attention core's record (two 4096 B objects; the second
+# runs on past the gains)
+BJ = 1280
+A_QKV = A_LAST + 107520
 # multi-row mode: x slices (up to 20 K slices of 2048 floats) and the outputs [n/16][8 tokens][16 rows]
 NT = 8
-A_X = A_LAST + 107520
+A_X = A_QKV + 4 * BJ + 1024
 A_Y = A_X + (INTER // KC) * KC * NT // 2
 ARENA = A_Y + 2 * INTER * NT
+# Decode launches use one buffer of blocks (one each per launch, 64 KiB aligned) and get a view of two: their own
+# (config-free: gains, inputs, scratch) and the next one, where they write the next launch's inputs (h, q/k/v) or the
+# logits.  25 launches then queue up front with no host work in between.
+BLOCK = (ARENA * 4 + 0xFFFF) // 0x10000 * 0x10000
+BLOCKW = BLOCK // 4
+# KV cache, per layer: [KV head][block of 8 positions][k [8][128], v [8][128]] fp32 (MAXLEN positions + one block)
+NKV, HD, MAXLEN = 4, 128, 4096
+NB = MAXLEN // 8 + 1
+KVB = 2 * 8 * HD
+CACHE = NKV * NB * KVB
 # multi-row shapes (rows, k): the LM head in 6 launches
 VOCAB, HEAD_PARTS = 107520, 6
 SHAPES = {"qkv": (QKV, HID), "o": (HID, ATTN), "gu": (2 * INTER, HID), "d": (HID, INTER),
@@ -59,6 +77,7 @@ SHAPES = {"qkv": (QKV, HID), "o": (HID, ATTN), "gu": (2 * INTER, HID), "d": (HID
 # own).  A matrix splits evenly by column (n/8 rows each), then by the column's GEMV cores; the multi-row mode keeps
 # all 32 cores (the attention cores fed through channels of their own: that kernel has no headroom).
 GC = [4, 4, 4, 4, 4, 4, 2, 2]
+NQH = 6  # query heads a KV head
 ATT = [(6, 2), (6, 3), (7, 2), (7, 3)]
 NATT = len(ATT)
 
@@ -87,11 +106,25 @@ def rows_core(col, i):
     return col * CORES + i
 
 
+# launch kinds of a decode step: (doA, G_last, attention on the NPU); the per-token buffer holds each one's config
+# piece (CFGN words, the attention header at 32, its rope table at 64)
+KINDS = {"first": (0, 8, 0), "mid": (1, 8, 1), "midf": (1, 8, 1), "last": (1, 210, 1), "midh": (1, 8, 0),
+         "lasth": (1, 210, 0)}
+TOKK = {k: i for i, k in enumerate(KINDS)}
+TOKW = len(KINDS) * PIECE
+PATCHED = ("mid", "midf", "last")  # instruction streams patched per token (the cache fill and the k/v write)
+KVP0 = (1, 2, 8 * KVB + 3 * HD)    # (first block, blocks, k/v word offset) they are built with
+
+
 @iron.jit
-def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int], rows: CompileTime[str] = ""):
+def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_last: CompileTime[int],
+          rows: CompileTime[str] = "", att: CompileTime[int] = 0, tokk: CompileTime[int] = 0,
+          kv_lo8: CompileTime[int] = KVP0[0], kv_nobj: CompileTime[int] = KVP0[1],
+          kv_poff: CompileTime[int] = KVP0[2]):
     f32 = np.float32
     piece_ty = np.ndarray[(PIECE,), np.dtype[f32]]
     c_ty = np.ndarray[(CHUNKB,), np.dtype[np.uint8]]
+    c4_ty = np.ndarray[(CODEB,), np.dtype[np.uint8]]
     o_ty = np.ndarray[(ROWS,), np.dtype[f32]]
     xin_ty = np.ndarray[(XMAX,), np.dtype[np.uint16]]
     h_ty = np.ndarray[(HID,), np.dtype[f32]]
@@ -116,6 +149,19 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
     k_ldx = K("LDX", [piece_ty, h_ty, i32])
     k_emitr = K("EMITR", [xin_ty, o_ty, i32, i32])
     kerns = [k_gemv, k_silu, k_cfg, k_ldbf, k_ldf, k_ss, k_res, k_nx, k_emit, k_gemmr, k_ldx, k_emitr]
+    asrc_f = str(HERE / "kernels/attn.cc")
+
+    def KA(name, args):
+        return ExternalFunction(f"{name.lower()}_c", source_file=asrc_f, arg_types=args,
+                                compile_flags=[f"-DK_{name}"])
+
+    k_gemmr4 = ExternalFunction("gemmr4_c", source_file=src, arg_types=[c4_ty, h_ty, xin_ty, i32, i32],
+                                compile_flags=["-DK_GEMMR", "-DGEMMR_NAME=gemmr4_c"])
+    k_acp = KA("ACP", [piece_ty, h_ty])
+    k_ain = KA("AIN", [c4_ty, c4_ty, h_ty])
+    k_ablk = KA("ABLK", [c4_ty, c4_ty, h_ty, xin_ty, i32, i32])
+    k_aout = KA("AOUT", [h_ty, o_ty, i32])
+    akerns = [k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr]
 
     def rows_mode(vin, wf, of, cfg, xin, h1, k_gemmr, k_ldx, k_emitr):
         def pieces(n, fn):
@@ -204,7 +250,7 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
     VIN_A = ATTN // 2 // PIECE + 2 * (HID // PIECE + 3 * HID // PIECE) + HID // PIECE + INTER // PIECE
     VIN_B, VIN_C = HID // PIECE, HID // PIECE
 
-    def att_fn(vin, af, aof, cfg, xin, h1, k_cfg, k_gemmr, k_ldx, k_emitr):
+    def att_fn(vin, af, aof, cfg, xin, h1, k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr):
         def skip(n):
             for _ in range_(n):
                 vin.acquire(1)
@@ -212,9 +258,22 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
 
         p = vin.acquire(1)
         k_cfg(p, cfg)
+        k_acp(p, h1)
         vin.release(1)
-        rows_mode(vin, af, aof, cfg, xin, h1, k_gemmr, k_ldx, k_emitr)
+        rows_mode(vin, af, aof, cfg, xin, h1, k_gemmr4, k_ldx, k_emitr)
         for _ in range_(cfg[0]):
+            for _ in range_(cfg[CFG_ATT]):  # attention: the record, then the cached blocks, then 40 output pieces
+                r = af.acquire(2)
+                k_ain(r[0], r[1], h1)
+                af.release(2)
+                for b in range_(cfg[CFG_NOBJ]):
+                    kv = af.acquire(2)
+                    k_ablk(kv[0], kv[1], h1, xin, b, cfg[CFG_NOBJ])
+                    af.release(2)
+                for i in range_(4 * NQH + 2 * HD // ROWS):
+                    o = aof.acquire(1)
+                    k_aout(h1, o, i)
+                    aof.release(1)
             skip(VIN_A)
         for _ in range_(cfg[1]):
             skip(VIN_B)
@@ -245,11 +304,11 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
         osink.append(sink)
     for j, (col, i) in enumerate(ATT):
         c = col * CORES + i
-        af = ObjectFifo(c_ty, depth=2, name=f"a{j}")
+        af = ObjectFifo(c4_ty, depth=2, name=f"a{j}")
         aof = ObjectFifo(o_ty, depth=2, name=f"ao{j}")
         bufs = [Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"), Buffer(h_ty, name=f"h{c}")]
-        workers.append(Worker(att_fn, fn_args=[vin.cons(), af.cons(), aof.prod(), *bufs, k_cfg, k_gemmr, k_ldx,
-                                               k_emitr], tile=Tile(col, 2 + i), stack_size=0x600))
+        workers.append(Worker(att_fn, fn_args=[vin.cons(), af.cons(), aof.prod(), *bufs, *akerns],
+                              tile=Tile(col, 2 + i), stack_size=0x1000))
         asrc.append(af)
         asink.append(aof)
 
@@ -257,16 +316,18 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
         n, k = SHAPES[rows]
         G, NK = n // (NCORE * ROWS), k // KC
         col_bytes = [G * NK * GC[col] * CHUNKB for col in range(COLS)]
-        att_bytes = G * NK * CHUNKB
+        att_bytes = G * NK * CODEB
     else:
         col_bytes = [chunks_per_col(do_a, g_last) * CHUNKB] * COLS
         att_bytes = 0
     col_off = [sum(col_bytes[:c]) for c in range(COLS)]
     w_total = sum(col_bytes) + NATT * att_bytes
-    arena_ty = np.ndarray[(ARENA,), np.dtype[f32]]
+    arena_ty = np.ndarray[(2 * BLOCKW,), np.dtype[f32]]
     w_ty = np.ndarray[(w_total,), np.dtype[np.uint8]]
+    cache_ty = np.ndarray[(CACHE,), np.dtype[f32]]
+    tok_ty = np.ndarray[(TOKW,), np.dtype[f32]]
 
-    def seq(ar, wb, vp, *h):
+    def seq(ar, wb, kvc, tk, vp, *h):
         wp, oc = h[:COLS], h[COLS:2 * COLS]
         ap, ao = h[2 * COLS:2 * COLS + NATT], h[2 * COLS + NATT:]
 
@@ -278,11 +339,13 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
                 vp.fill(ar, group=group, offset=off, sizes=[1, 1, 1, n * PIECE], strides=[0, 0, 0, 1],
                         transfer_len=n * PIECE)
 
-        def drain(group, off, n):
-            """a vector of n rows from the GEMV cores: column c holds rows [c n/8, (c+1) n/8), split by its cores"""
+        def drain(group, off, n, col_off=None):
+            """a vector of n rows from the GEMV cores: column c holds rows [c n/8, (c+1) n/8), split by its cores
+            (written at off + col_off[c], by default contiguous)"""
             for col in range(COLS):
                 rpc = n // COLS // GC[col]
-                oc[col].drain(ar, wait=True, group=group, offset=off + col * (n // COLS),
+                oc[col].drain(ar, wait=True, group=group,
+                              offset=off + (col * (n // COLS) if col_off is None else col_off[col]),
                               sizes=[1, rpc // ROWS, GC[col], ROWS], strides=[0, ROWS, rpc, 1],
                               transfer_len=n // COLS)
 
@@ -291,7 +354,11 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
             wp[col].fill(wb, group=gw, offset=col_off[col], sizes=[1, 1, 1, col_bytes[col]], strides=[0, 0, 0, 1],
                          transfer_len=col_bytes[col])
         g = TaskGroup()
-        fill(g, A_CFG, 1)
+        if rows:
+            fill(g, A_CFG, 1)
+        else:  # the kind's config piece from the per-token buffer
+            vp.fill(tk, group=g, offset=tokk * PIECE, sizes=[1, 1, 1, PIECE], strides=[0, 0, 0, 1],
+                    transfer_len=PIECE)
         if rows:  # outputs [core][g][token][16 rows] for the 32-way split
             base = sum(col_bytes)
             for j in range(NATT):
@@ -309,6 +376,18 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
             g.finish()
             gw.finish()
             return
+        if do_a and att:  # attention cores: record and cache blocks in; attention output and this k/v out
+            for j in range(NATT):
+                ap[j].fill(ar, group=g, offset=A_QKV + j * BJ, sizes=[1, 1, 1, 2 * CODEB // 4], strides=[0, 0, 0, 1],
+                           transfer_len=2 * CODEB // 4)
+                ap[j].fill(kvc, group=g, offset=(j * NB + kv_lo8) * KVB, sizes=[1, 1, 1, kv_nobj * KVB],
+                           strides=[0, 0, 0, 1], transfer_len=kv_nobj * KVB)
+                ao[j].drain(ar, wait=True, group=g, offset=A_ATT + j * NQH * HD // 2, sizes=[1, 1, 1, NQH * HD // 2],
+                            strides=[0, 0, 0, 1], transfer_len=NQH * HD // 2)
+                ao[j].drain(kvc, wait=True, group=g, offset=j * NB * KVB + kv_poff, sizes=[1, 1, 2, HD],
+                            strides=[0, 0, KVB // 2, 1], transfer_len=2 * HD)
+            g.finish()
+            g = TaskGroup()
         if do_a:
             fill(g, A_ATT, ATTN // 2 // PIECE)
             drain(g, A_O, HID)
@@ -330,41 +409,103 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
         else:
             fill(g, A_H, HID // PIECE)
         fill(g, A_GNEXT, HID // PIECE)
-        drain(g, A_H2, HID)
-        drain(g, A_LAST, g_last * NCORE * ROWS)
+        drain(g, BLOCKW + A_H, HID)  # the next launch's inputs, into the next block
+        if g_last * NCORE * ROWS == QKV:  # q/k/v regrouped per KV head (qkv_order: two columns a head)
+            drain(g, BLOCKW + A_QKV, QKV, [(c // 2) * BJ + (c % 2) * (QKV // COLS) for c in range(COLS)])
+        else:
+            drain(g, BLOCKW + A_LAST, g_last * NCORE * ROWS)
         g.finish()
         gw.finish()
 
-    rt = Runtime(seq, [arena_ty, w_ty, vin.prod(), *[f.prod() for f in wsrc], *[f.cons() for f in osink],
-                       *[f.prod() for f in asrc], *[f.cons() for f in asink]])
+    rt = Runtime(seq, [arena_ty, w_ty, cache_ty, tok_ty, vin.prod(), *[f.prod() for f in wsrc],
+                       *[f.cons() for f in osink], *[f.prod() for f in asrc], *[f.cons() for f in asink]])
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 
-KINDS = {"first": (0, 8), "mid": (1, 8), "last": (1, 210)}
-
-
-CFG_M, CFGN = 8, 18
+CFG_M, CFG_NOBJ, CFG_ATT, CFGN = 8, 18, 19, 20
 
 
 def cfg_words(kind):
     """the config piece's first CFGN words for a launch kind (the core program's dynamic loop counts):
-    [doA, !doA, -, rows, G, NK, chain, -] then per GEMV-core multiplier (1, 2): [G_O, G_GU/2, G_D, emit, G_last]"""
+    [doA, !doA, -, rows, G, NK, chain, -], per GEMV-core multiplier (1, 2) [G_O, G_GU/2, G_D, emit, G_last], then
+    [cache blocks (set per token), attention on the NPU]"""
     if kind.startswith("rows_"):
         n, k = SHAPES[kind[5:]]
-        return (0, 0, 0, 1, n // (NCORE * ROWS), k // KC, 0, 0) + (0,) * 10
-    do_a, g_last = KINDS[kind]
+        return (0, 0, 0, 1, n // (NCORE * ROWS), k // KC, 0, 0) + (0,) * 12
+    do_a, g_last, att = KINDS[kind]
     per = lambda m: (G_O * m, G_GU // 2 * m, G_D * m, SLICE // ROWS * m, g_last * m)
-    return (do_a, 1 - do_a, g_last, 0, 0, 0, 1, 0) + per(1) + per(2)
+    return (do_a, 1 - do_a, g_last, 0, 0, 0, 1, 0) + per(1) + per(2) + (KVP0[1], att)
 
 
-def build(bdir):
-    """one xclbin (mid's; every kind has the same core program) and an instruction stream per kind"""
-    specs = {k: dict(do_a=d, g_last=g) for k, (d, g) in KINDS.items()}
-    specs.update({f"rows_{s}": dict(do_a=0, g_last=0, rows=s) for s in SHAPES})
-    for kind, kw in specs.items():
+def _spec(kind):
+    if kind.startswith("rows_"):
+        return dict(do_a=0, g_last=0, rows=kind[5:])
+    d, g, att = KINDS[kind]
+    return dict(do_a=d, g_last=g, att=att, tokk=TOKK[kind])
+
+
+def build(bdir, kinds=None):
+    """one xclbin (every kind has the same core programs) and an instruction stream per kind; for the PATCHED kinds,
+    patch.npz: the instruction words that encode (first cache block, blocks, k/v offset), linear in each"""
+    for kind in kinds or list(KINDS) + [f"rows_{s}" for s in SHAPES]:
         out = Path(bdir) / kind
         out.mkdir(parents=True, exist_ok=True)
-        chain.specialize(**kw).compile(xclbin_path=out / "final.xclbin", inst_path=out / "insts.bin")
+        chain.specialize(**_spec(kind)).compile(xclbin_path=out / "final.xclbin", inst_path=out / "insts.bin")
+        if kind in PATCHED:
+            derive_patch(out, kind)
+
+
+def derive_patch(out, kind):
+    base = np.fromfile(out / "insts.bin", np.uint32).astype(np.int64)
+
+    def variant(kvp, name):
+        d = out / name
+        d.mkdir(exist_ok=True)
+        kw = dict(_spec(kind), kv_lo8=kvp[0], kv_nobj=kvp[1], kv_poff=kvp[2])
+        chain.specialize(**kw).compile(xclbin_path=d / "final.xclbin", inst_path=d / "insts.bin")
+        w = np.fromfile(d / "insts.bin", np.uint32).astype(np.int64)
+        assert w.size == base.size, f"{kind}: instruction stream length changes with {kvp}"
+        return w
+
+    steps = [(1, 0, 0), (0, 1, 0), (0, 0, HD)]
+    coef = []
+    for k, st in enumerate(steps):
+        kvp = tuple(a + b for a, b in zip(KVP0, st))
+        dw = variant(kvp, f"v{k}") - base
+        assert np.all(dw % st[k] == 0), f"{kind}: non-integral coefficient"
+        coef.append(dw // st[k])
+    coef = np.stack(coef)
+    idx = np.nonzero(coef.any(axis=0))[0]
+    test = (KVP0[0] + 37, KVP0[1] + 11, KVP0[2] + 5 * KVB + 2 * HD)  # a combined change must be predicted exactly
+    w = variant(test, "vt")
+    pred = base[idx] + (np.array(test) - np.array(KVP0)) @ coef[:, idx]
+    assert np.array_equal(w[idx], pred) and np.array_equal(np.delete(w, idx), np.delete(base, idx)), \
+        f"{kind}: instruction words not linear in the cache parameters"
+    np.savez(out / "patch.npz", idx=idx, base=base[idx], coef=coef[:, idx], kvp0=np.array(KVP0))
+
+
+def patch_insts(words, p, kvp):
+    """the instruction stream words (uint32 array, in place) for cache parameters kvp; p: patch.npz contents"""
+    words[p["idx"]] = (p["base"] + (np.array(kvp) - p["kvp0"]) @ p["coef"]).astype(np.uint32)
+
+
+def kv_params(pos, window=None):
+    """(first cache block, blocks, k/v word offset) and the header (t0, t1) of a decode step at pos: the cached
+    positions lo .. pos-1 stream in as whole blocks from lo // 8; slots t0 .. t1-1 of those are valid"""
+    lo = 0 if window is None else max(0, pos - window + 1)
+    lo8 = lo // 8
+    nobj = (pos - 1) // 8 - lo8 + 1
+    return (lo8, nobj, (pos // 8) * KVB + (pos % 8) * HD), (lo - lo8 * 8, pos - lo8 * 8)
+
+
+def qkv_order():
+    """q/k/v rows regrouped per KV head j: the 6 query heads 6j..6j+5, k head j, v head j"""
+    rows = []
+    for j in range(NKV):
+        rows += list(range(j * NQH * HD, (j + 1) * NQH * HD))
+        rows += list(range(ATTN + j * HD, ATTN + (j + 1) * HD))
+        rows += list(range(ATTN + NKV * HD + j * HD, ATTN + NKV * HD + (j + 1) * HD))
+    return np.array(rows)
 
 
 # ---- host-side packing ----
@@ -411,14 +552,13 @@ def pack_launch(mats):
 
 
 def pack_rows(q):
-    """int4 codes [n, k] -> the multi-row kernel's chunks ([k2 256][16 rows][2 k] nibbles, each padded to CHUNKB, the
-    FIFO's object size) for the 32-way split: per column [kc][g][GEMV core], then per attention core [kc][g]"""
+    """int4 codes [n, k] -> the multi-row kernel's chunks ([k2 256][16 rows][2 k] nibbles) for the 32-way split: per
+    column [kc][g][GEMV core] (each padded to CHUNKB, the GEMV FIFOs' object size), then per attention core [kc][g]"""
     n, k = q.shape
     G, NK = n // (NCORE * ROWS), k // KC
     u = (q.astype(np.int16) + 8).astype(np.uint8)
     u = u.reshape(COLS, CORES, G, ROWS, NK, KC // 2, 2).transpose(0, 1, 4, 2, 5, 3, 6)  # [col][core][kc][g][k2][r][2]
     nib = lambda x: (x.reshape(-1)[0::2] | (x.reshape(-1)[1::2] << 4)).astype(np.uint8).reshape(-1, CODEB)
-    parts = [np.ascontiguousarray(u[col, :GC[col]].transpose(1, 2, 0, 3, 4, 5)) for col in range(COLS)]
-    parts += [u[col, i] for col, i in ATT]
-    b = np.concatenate([nib(x) for x in parts])
-    return np.concatenate([b, np.zeros((b.shape[0], CHUNKB - CODEB), np.uint8)], axis=1).reshape(-1)
+    pad = lambda b: np.concatenate([b, np.zeros((b.shape[0], CHUNKB - CODEB), np.uint8)], axis=1).reshape(-1)
+    link = [pad(nib(u[col, :GC[col]].transpose(1, 2, 0, 3, 4, 5))) for col in range(COLS)]
+    return np.concatenate(link + [nib(u[col, i]).reshape(-1) for col, i in ATT])  # the attention cores': unpadded

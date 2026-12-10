@@ -7,10 +7,10 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 
 | file | what |
 |---|---|
-| `chain_design.py`, `kernels/chain.cc` | decode: one launch per layer runs o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); in the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
+| `chain_design.py`, `kernels/chain.cc`, `kernels/attn.cc` | decode: one launch per layer runs attention (on 4 attention cores) -> o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); the 25 launches of a token queue up front. In the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
-| `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); attention and the KV cache stay on the host |
-| `hostops.c` | the host's share, built with gcc on first use and called through ctypes: attention of one position, and the multi-row passes' norms, bf16 staging, scales, residuals and SwiGLU |
+| `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
+| `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
 | `probe_stream.py`, `kernels/probe*.cc` | DDR -> core streaming bandwidth probe |
 | `xdna_rt.py` | direct pyxrt runner: one xclbin/hardware context, several instruction streams |
@@ -20,8 +20,9 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 
 ```sh
 . ./env.sh
-$PY plamo3_chain.py build BUILD/chain   # ~3 min: one xclbin, 8 instruction streams (first, mid, last; rows_qkv, _o,
-                                        # _gu, _d and rows_head, a sixth of the LM head)
+$PY plamo3_chain.py build BUILD/chain   # ~25 min: one xclbin, 11 instruction streams (first, mid, midf, last,
+                                        # midh, lasth; rows_qkv, _o, _gu, _d and rows_head, a sixth of the LM head);
+                                        # mid, midf and last also get patch.npz (4 extra compiles each)
 TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain [--spec] --text "..." --target en --check
 ```
 
@@ -61,14 +62,11 @@ first version (`plamo3_xdna.py`) made 97 a token: 4 GEMVs a layer and the head.
 **The chain** moves the per-layer glue onto the cores: RMS norms, residual adds and SwiGLU are computed redundantly on
 all 32 cores from vectors that go through an fp32 arena in DDR (cores emit 16-float row slices, joined per column;
 the runtime sequence drains them and then broadcasts whole vectors back in 512-float pieces, so the cross-core
-gathers cost a DDR round trip each, inside the launch). Only attention runs on the host, so a token is 25 launches.
+gathers cost a DDR round trip each, inside the launch). A token is 25 launches.
 gate_up rows are packed so that each core gets matching gate and up groups and applies SwiGLU before emitting.
 
-**The host side** between launches is one C call a layer (`hostops.c`): q/k norm, RoPE, the cache write and the
-softmax over the cache, written as bf16 straight into the next launch's arena. Every layer has its own arena with its
-gains and launch config written once, so a step syncs only the attention output and the residual stream (6 KB +
-10 KB) instead of rewriting 40 KB of gains and syncing 123 KB a launch. The multi-row passes do their glue the same
-way: rows are normed, rounded and laid out for the kernel in one pass; SwiGLU's exp is a polynomial (max relative
+**The host side** (`hostops.c`) is the multi-row passes' glue (decode attention moved onto the NPU, below; with
+`--host-attn` it is one C call a layer between launches): rows are normed, rounded and laid out for the kernel in one pass; SwiGLU's exp is a polynomial (max relative
 error 2.3e-7, NumPy's float32 exp 2.0e-7) so that it vectorizes. Attention of a pass's rows (row j sees positions up
 to pos0 + j) and SwiGLU can run their (row, head) / row loops on OpenMP threads (`HOSTOPS_THREADS`, default 1): at
 load average ~20 four threads gained a few percent, but at ~55-65 they made the prompt 4x slower (2087 vs 528 ms) and
@@ -88,13 +86,46 @@ always behind, so they are written in time. Under load average ~55 (45 tokens, m
 pass at a time 567 ms, 2 in flight 402, 4 339, 6 (all of this prompt) 263, against 205 ms with every launch queued
 up front (no host work at all, the overlapped ideal at that moment).
 
-**One launch a token does not fit.** Fusing attention into the chain (the bf16 KV cache streamed through the weight
-FIFOs, every core taking every 8th block of 8 positions of its kv head, an online softmax, and the 32 partial results
-combined by all cores) needs about 14 KB of kernels on top of the chain's control code, which alone is 6.2 KB; the
-core program memory is 16 KB and the chain used 15.8 KB (14.7 KB with the faster glue below, and 16.0 KB again with the
-multi-row mode merged in). fp32 multiplies are emulated with bf16 products and
-cost ~200 B of code each, out-of-line helpers included. Doing it would mean giving up fp32 where the chain needs it,
-or cores with different roles, which costs a quarter of the weight stream or ~3% padded rows.
+**Attention on the NPU.** A decode step's attention runs on cores of their own, so the 25 launches of a token queue up
+front with no host work between them. Fusing it into every core's program does not fit: the chain's control code is
+8 KB, its kernels the rest of the 16 KB program memory, and attention adds ~8 KB. So columns 6 and 7 run 2 GEMV cores
+(twice the rows each: the GEMV inner loop is ~4x faster than a core's share of the stream) and 2 attention cores,
+one per KV head (6 query heads each). 3 GEMV cores a column would not divide a column's 320 rows into 16-row groups
+(the column's output join needs equal counts), so every matrix splits evenly by column and then by the column's GEMV
+cores: nothing is padded, and 3 cores a column still reach the full 56.3 GB/s (`probe_stream.py --cores 3`). The
+GEMV cores read their loop counts from the config piece, so all of them compile to the same 16,288 bytes. In
+multi-row passes the attention cores run the multi-row GEMM too, fed through DMA channels of their own (that kernel
+has no headroom to give up a core).
+
+- Launch k (0 = the first, k = layer k-1) gets a view of two 64 KiB-aligned blocks of one buffer: its own (gains,
+  inputs, scratch) and the next, where it writes the next launch's residual and q/k/v, regrouped per KV head (the
+  qkv rows are permuted at packing) next to the layer's q/k norm gains: each attention core's input is one 8 KB read.
+- The KV cache is fp32 `[KV head][block of 8 positions][k [8][128], v [8][128]]` per layer, one buffer the host's
+  prompt passes write too: a step streams blocks lo/8 .. (p-1)/8 as one linear read (a strided k/v pattern would
+  need a 1024-long dimension; the shim's are 10 bits), and the attention core writes this position's k and v back.
+- The cache read's offset and length and the k/v write's offset change every token. They are plain words of the
+  instruction stream: the build compiles each patched kind (mid, midf, last) 4 more times with one parameter
+  changed, keeps the words that differ (20 a kind: 5 per attention core) and their coefficients, and checks that a
+  combined change is predicted exactly; a step rewrites them (3 instruction buffers of ~3 KB). The kind's config
+  piece (block count, valid slots, the rope table) comes from a per-token buffer.
+- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies), q.k with q split into bf16 hi + lo (k
+  rounded to bf16), an online softmax over 8-position blocks, p split hi + lo against v rounded to bf16. Its first
+  version took 14.2 us a block (1.8 us a position): scalar fp32 is emulated in software and its softmax bookkeeping
+  was scalar. Kept in vector registers (each head's max and sum in 8 lanes), with a degree-6 exp after rounding
+  (|t| <= 0.35) and each p split once, a block takes 3.5 us (one core, the NPU clock up).
+
+Against the host's attention (the same build with `--host-attn`, alternated in one process, load average ~70):
+
+| position | NPU attention | host attention |
+|---|---|---|
+| 45 | **25.5 ms** | 27.3 ms |
+| 200 | **27.6 ms** | 30.3 ms |
+| 1000 | **39.3 ms** | 47.1 ms |
+| 3000 | **55.9 ms** | 71.2 ms |
+
+The attention outputs agree with the host's within 9e-3 (bf16 rounding of the output and the cache), this
+position's k/v exactly, the logits within 2e-3; `--check` is unchanged (11/11 at 0.140, 43/44 at 0.187, 28/28
+with `--spec`).
 
 **Glue math.** The norms, residual updates and SwiGLU run on every core between the GEMVs, and the weight stream
 waits for them. A mid-layer launch with that math removed but the same data movement was 78 us faster (0.948 vs
@@ -221,9 +252,11 @@ xclbin; the others under load average ~20-28 with all three.
 
 | | ideal | measured | of ideal |
 |---|---|---|---|
-| decode, NPU part (25 launches), now | 23.5 ms (1.32 GB at 56.3 GB/s) | 25.6 ms | 92% |
-| decode, end to end, now | 23.5 ms | **26.5 ms** | 89% |
-| prompt, end to end, now | 2.6 ms a token | **4.8-5.2 ms a token** | 50-54% |
+| decode, end to end, attention on the NPU (load ~10-30, 45-token paragraph) | 23.5 ms | **25.8 ms** (host attention 27.7-28.2) | 91% |
+| prompt, end to end, passes overlapped (same runs) | 2.6 ms a token | **3.3 ms a token** (150 ms) | 79% |
+| decode, NPU part (25 launches), host attention | 23.5 ms (1.32 GB at 56.3 GB/s) | 25.6 ms | 92% |
+| decode, end to end, host attention | 23.5 ms | 26.5 ms | 89% |
+| prompt, end to end, one pass at a time | 2.6 ms a token | 4.8-5.2 ms a token | 50-54% |
 | decode, NPU part (25 launches), before | 23.5 ms (1.32 GB at 56.3 GB/s) | 27.6 ms | 85% |
 | decode, end to end, before | 23.5 ms | 30.1 ms | 78% |
 | decode, mid launch (49.3 MB) | 0.875 ms | ~1.04 ms in the loop | 84% |
@@ -248,15 +281,15 @@ from the previous one, so the round trip of each of its 25 launches (~0.4 ms her
 What remains between the queued prompt and the 2.6 ms a token of weight stream is the device's own cost per launch:
 205 ms is 4.6 ms a token, 96 launches a pass.
 
-What is left of decode's 3 ms: 25 launches at ~75-90 us each, of which submitting is 15-35 us and the rest
-completion (polling the run state instead of a blocking wait changes nothing: 107 vs 105 us for an empty launch), ~2
-ms; the host's attention and syncs ~0.9 ms. Fewer launches would need attention on the cores, which does not fit
-(Design).
+Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
+submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
+107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips
+are gone; attention now costs the device ~14 us a cached position a token (the attention cores' kernel ~10, the
+cache stream the rest).
 
 Where the 6.6 ms of decode went before (quiet host, before `hostops.c`): 25 launches x ~75 us of submit/complete is 1.9 ms;
 the in-launch DDR round trips of the cross-core gathers (3 a layer) and pipeline fill ~2.2 ms; host attention, the KV
-cache and launch setup ~2.5 ms, which `hostops.c` cuts by about 60% (above; not yet measured on a quiet host). One
-launch a token would also remove the first; it does not fit the cores' program memory (Design). Submitting costs
+cache and launch setup ~2.5 ms, which `hostops.c` cuts by about 60% (above; not yet measured on a quiet host). Submitting costs
 15-35 us whatever the size of the weight BO (5 to 184 MB); the rest of the ~75 us is completion. The whole SoC's
 LPDDR5X-8000 x 256-bit (256 GB/s) would allow 5.2 ms a token, but the NPU's DMA reaches about a fifth of that, and
 that is the bound we measure against.

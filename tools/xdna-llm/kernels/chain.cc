@@ -131,7 +131,7 @@ void silu_c(const float *__restrict gate, float *__restrict up) {
 #ifdef K_CFG
 void cfg_c(const float *__restrict p, int32_t *__restrict cfg) {
   const int32_t *q = (const int32_t *)p;
-  for (int i = 0; i < 18; i++) cfg[i] = q[i];  // CFGN
+  for (int i = 0; i < 20; i++) cfg[i] = q[i];  // CFGN
 }
 #endif
 
@@ -254,8 +254,12 @@ static inline aie::vector<float, 16> fold2(aie::accum<accfloat, 32> a) {  // lan
   return aie::add(p, q);
 }
 
-// acc[g*GSZ + t*16 + row] (+)= w_row . x_t over this slice
-void gemmr_c(const uint8_t *__restrict w, const float *__restrict xs, uint16_t *__restrict acc_, int32_t kc,
+// acc[g*GSZ + t*16 + row] (+)= w_row . x_t over this slice (also built as gemmr4_c, for the attention cores' 4096 B
+// chunks)
+#ifndef GEMMR_NAME
+#define GEMMR_NAME gemmr_c
+#endif
+void GEMMR_NAME(const uint8_t *__restrict w, const float *__restrict xs, uint16_t *__restrict acc_, int32_t kc,
              int32_t g) {
   const uint32_t *__restrict x = (const uint32_t *)xs;
   float *__restrict o = (float *)acc_ + g * GSZ;

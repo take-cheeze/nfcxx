@@ -21,9 +21,9 @@ class ChainRows:
     submits, result(s, name, run) waits -> raw [n/16, 8, 16].  With several streams, other passes' launches wait in
     the device's queue while the host works on one pass's."""
 
-    def __init__(self, rt, bdir, streams=8):
+    def __init__(self, rt, bdir, streams=8, extra=()):
         import pyxrt
-        self.rt, self.nt, self.dirs = rt, C.NT, pyxrt.xclBOSyncDirection
+        self.rt, self.nt, self.dirs, self.extra = rt, C.NT, pyxrt.xclBOSyncDirection, tuple(extra)
         for s in C.SHAPES:
             rt.add_insts("rows_" + s, Path(bdir) / ("rows_" + s) / "insts.bin")
         self.ar, self.xs = [], []
@@ -39,15 +39,16 @@ class ChainRows:
             self.xs.append({k: b.a[C.A_X:C.A_Y].view(np.uint16) for k, b in ar.items()})
 
     def weight(self, q):
-        b = self.rt.buf(1, q.size // 2 // C.CODEB * C.CHUNKB)
-        b.a[:] = C.pack_rows(q)
+        w = C.pack_rows(q)
+        b = self.rt.buf(1, w.size)
+        b.a[:] = w
         b.to_dev()
         return b
 
     def start(self, s, name, W):
         ar = self.ar[s][name]
         ar.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, C.SHAPES[name][1] * self.nt * 2, C.A_X * 4)
-        return self.rt.start("rows_" + name, ar, W)
+        return self.rt.start("rows_" + name, ar, W, *self.extra)
 
     def result(self, s, name, run):
         import pyxrt
@@ -60,39 +61,52 @@ class ChainRows:
 
 
 class ChainModel:
-    def __init__(self, ckpt, qdir, bdir, max_len=4096, streams=8):
+    def __init__(self, ckpt, qdir, bdir, streams=8, npu_attn=True):
         import plamo3_reference as R
         import pyxrt
         from xdna_rt import Runner
         self.pyxrt = pyxrt
         self.R = r = R.Plamo3Reference.from_checkpoint(ckpt)
-        self.rt = Runner(Path(bdir) / "mid" / "final.xclbin")
+        self.rt = rt = Runner(Path(bdir) / "mid" / "final.xclbin")
+        self.patch = {}
         for k in C.KINDS:
-            self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
+            rt.add_insts(k, Path(bdir) / k / "insts.bin")
+            if k in C.PATCHED:
+                self.patch[k] = (dict(np.load(Path(bdir) / k / "patch.npz")),
+                                 np.fromfile(Path(bdir) / k / "insts.bin", np.uint32))
+        self.npu_attn = npu_attn
         t = time.time()
         Z = [np.load(Path(qdir) / f"{i:02d}.npz") for i in range(r.L)]
         zh = np.load(Path(qdir) / "head.npz")
-        qkv = [C.pack_matrix(z["qkv_q"], z["qkv_s"].reshape(-1)) for z in Z]
+        qo = C.qkv_order()  # the chain's q/k/v come out regrouped per KV head (the attention cores' records)
+        qkv = [C.pack_matrix(z["qkv_q"], z["qkv_s"].reshape(-1), qo) for z in Z]
         order = C.gu_order()
-        self.wts = {}
 
         def bo(mats):
             flat = C.pack_launch(mats)
-            b = self.rt.buf(1, flat.size)
+            b = rt.buf(1, flat.size)
             b.a[:] = flat
             b.to_dev()
             return b
 
-        self.wts["first"] = bo([qkv[0]])
+        self.wts = [bo([qkv[0]])]  # launch k's weights: the first, then layer k-1's
         for i in range(r.L):
             z = Z[i]
             last = qkv[i + 1] if i + 1 < r.L else C.pack_matrix(zh["q"], zh["s"].reshape(-1))
-            self.wts[i] = bo([C.pack_matrix(z["o_q"], z["o_s"].reshape(-1)),
-                              C.pack_matrix(z["gu_q"], z["gu_s"].reshape(-1), order),
-                              C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last])
+            self.wts.append(bo([C.pack_matrix(z["o_q"], z["o_s"].reshape(-1)),
+                                C.pack_matrix(z["gu_q"], z["gu_s"].reshape(-1), order),
+                                C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last]))
+        # the KV cache of every layer (the NPU's blocked layout; prompt passes write it on the host) and the
+        # per-token buffer (each decode kind's config piece, attention header and rope table)
+        self.cache = [rt.buf(2, C.CACHE * 4, np.float32) for _ in range(r.L)]
+        self.tok = rt.buf(3, C.TOKW * 4, np.float32)
+        self.tok.a[:] = 0
+        for k in C.KINDS:
+            self.tok.a[C.TOKK[k] * C.PIECE:][:C.CFGN].view(np.int32)[:] = C.cfg_words(k)
+        self.tok.to_dev()
         self.pre = None
         if (Path(bdir) / "rows_qkv").exists():  # multi-row passes on the chain's own xclbin
-            self.pre = ChainRows(self.rt, bdir, streams)
+            self.pre = ChainRows(rt, bdir, streams, extra=(self.cache[0], self.tok))
             self.pw = [{m: (self.pre.weight(z[m + "_q"]), z[m + "_s"].reshape(-1).astype(np.float32))
                         for m in ("qkv", "o", "gu", "d")} for z in Z]
             hn = C.SHAPES["head"][0]  # the LM head in C.HEAD_PARTS launches (for verify passes)
@@ -111,31 +125,38 @@ class ChainModel:
             self.gains[i] = (0.2 + p(i, "post_mixer_norm"), 1.0 + p(i, "pre_mlp_norm"),
                              1.0 / 5 ** 1.5 + p(i, "post_mlp_norm"), nxt)
         self.g0 = 1.0 + p(0, "pre_mixer_norm")
-        # an arena per launch kind and layer, its gains and config written once: a step only writes the attention
-        # output and the residual stream
-        self.arenas = []
-        for i in range(-1, r.L):
-            b = self.rt.buf(0, C.ARENA * 4, np.float32)
-            a = b.a
-            a[:] = 0
-            if i < 0:
-                a[C.A_CFG:C.A_CFG + C.CFGN].view(np.int32)[:] = C.cfg_words("first")
-                a[C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
-            else:
-                a[C.A_CFG:C.A_CFG + C.CFGN].view(np.int32)[:] = C.cfg_words("last" if i == r.L - 1 else "mid")
-                for off, gain in zip((C.A_GPM, C.A_GPRE, C.A_GPOST, C.A_GNEXT), self.gains[i]):
-                    a[off:off + C.HID] = gain
-            b.to_dev()
-            self.arenas.append(b)
         self.qn1 = [1.0 + p(i, "mixer.q_norm") for i in range(r.L)]
         self.kn1 = [1.0 + p(i, "mixer.k_norm") for i in range(r.L)]
+        # the decode blocks: launch k (0 = first, k = layer k-1) reads block k and writes block k+1; gains and the
+        # attention records' q/k norm gains are written once
+        nblk = r.L + 2
+        self.big = pyxrt.bo(rt.device, nblk * C.BLOCK, pyxrt.bo.host_only, rt.kernel.group_id(3))
+        self.blk = np.frombuffer(self.big.map(), np.float32).reshape(nblk, C.BLOCKW)
+        self.blk[:] = 0
+        self.blk[0, C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
+        for i in range(r.L):
+            b = self.blk[i + 1]
+            for off, gain in zip((C.A_GPM, C.A_GPRE, C.A_GPOST, C.A_GNEXT), self.gains[i]):
+                b[off:off + C.HID] = gain
+            for j in range(C.NKV):
+                rec = C.A_QKV + j * C.BJ + (C.NQH + 2) * C.HD  # after q, k, v
+                b[rec:rec + C.HD] = self.qn1[i]
+                b[rec + C.HD:rec + 2 * C.HD] = self.kn1[i]
+        self.big.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
+
+        class View:
+            def __init__(self, bo):
+                self.bo = bo
+        self.views = [View(pyxrt.bo(self.big, 2 * C.BLOCK, k * C.BLOCK)) for k in range(r.L + 1)]
+        self.full = [(i + 1) % r.pattern == 0 for i in range(r.L)]
+        self.kinds = ["first"] + ["last" if i == r.L - 1 else "midf" if self.full[i] else "mid" for i in range(r.L)]
         self.ops = _hostops()
         self.scale = np.float32(1.0 / math.sqrt(r.hd))
         self.embed = r.src.f32("model.embed_tokens.weight")
         r._cache.clear()
-        self.k = np.zeros((r.L, r.nkv, max_len, r.hd), np.float32)
-        self.v = np.zeros((r.L, r.nkv, max_len, r.hd), np.float32)
         self.pos = 0
+        self.host_dirty = None  # cache positions [lo, hi) the host wrote since the device last saw them
+        self.dev_dirty = None   # ... and the device wrote since the host last read them
         self.t_npu = 0.0
         self.launches = 0
 
@@ -143,13 +164,16 @@ class ChainModel:
         d = self.pyxrt.xclBOSyncDirection
         buf.bo.sync(d.XCL_BO_SYNC_BO_TO_DEVICE if to_dev else d.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, off * 4)
 
-    def _launch(self, kind, arena, wts, g_last):
-        t = time.perf_counter()
-        self.rt.run(kind, arena, wts)
-        self.t_npu += time.perf_counter() - t
-        self.launches += 1
-        self._sync(arena, C.A_H2, C.HID + g_last * C.NCORE * C.ROWS, False)
-        return arena.a[C.A_LAST:C.A_LAST + g_last * C.NCORE * C.ROWS]
+    def _cache_sync(self, rng, to_dev):
+        """the cache blocks of positions [lo, hi) of every layer and KV head, to or from the device"""
+        lo, hi = rng[0] // 8, (rng[1] - 1) // 8 + 1
+        for c in self.cache:
+            for h in range(C.NKV):
+                self._sync(c, (h * C.NB + lo) * C.KVB, (hi - lo) * C.KVB, to_dev)
+
+    @staticmethod
+    def _grow(rng, lo, hi):
+        return (lo, hi) if rng is None else (min(rng[0], lo), max(rng[1], hi))
 
     def _rope_cs(self, pos):
         """[local, full]: cos then the signed sin, so that x*cos + roll(x, 64)*sin == the reference's rotate_half"""
@@ -168,10 +192,14 @@ class ChainModel:
         r = self.R
         full = (i + 1) % r.pattern == 0
         window = 0 if full or r.window is None else r.window
+        if self.dev_dirty is not None:  # the device's k/v writes, before the host reads the cache
+            self._cache_sync(self.dev_dirty, False)
+            self.dev_dirty = None
         rc = self.ops.attn_rows(qkv, rows, r.nh, r.nkv, r.hd, pos0, window, cs[1 if full else 0].ctypes.data,
-                                self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, self.k[i].ctypes.data,
-                                self.v[i].ctypes.data, self.k.shape[2], float(self.scale), out)
+                                self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, self.cache[i].a.ctypes.data,
+                                C.NB, float(self.scale), out)
         assert rc == 0, "hostops.c: unsupported attention shape"
+        self.host_dirty = self._grow(self.host_dirty, pos0, pos0 + rows)
 
     def _pass(self, s, toks, pos, logits):
         """one multi-row pass of up to R tokens at positions pos.. on stream s, as a generator: it stages a launch's
@@ -260,24 +288,79 @@ class ChainModel:
         self.passes(toks)
 
     def step(self, tok):
-        r = self.R
-        prev = self.arenas[0]
-        prev.a[C.A_H:C.A_H + C.HID] = self.embed[tok]
-        self._sync(prev, C.A_H, C.HID, True)
-        self._launch("first", prev, self.wts["first"], 8)
-        cs = self._rope_cs(self.pos)
-        for i in range(r.L):
-            ar = self.arenas[i + 1]
-            a = ar.a
-            self._attn(i, prev.a[C.A_LAST:].ctypes.data, self.pos, 1, cs, a[C.A_ATT:].ctypes.data)
-            a[C.A_H:C.A_H + C.HID] = prev.a[C.A_H2:C.A_H2 + C.HID]
-            self._sync(ar, C.A_ATT, C.ATTN // 2, True)
-            self._sync(ar, C.A_H, C.HID, True)
-            last = i == r.L - 1
-            qkv = self._launch("last" if last else "mid", ar, self.wts[i], 210 if last else 8)
-            prev = ar
+        """one token through the decode chain: the next-token logits.  With attention on the NPU, all 25 launches
+        queue up front (the instruction streams patched for this position); else the host's attention between them."""
+        if self.npu_attn and 1 <= self.pos < C.MAXLEN:
+            return self._step_npu(tok)
+        return self._step_host(tok)
+
+    def _step_npu(self, tok):
+        r, p, D = self.R, self.pos, self.pyxrt.xclBOSyncDirection
+        if self.host_dirty is not None:  # prompt passes' k/v, before the device reads them
+            self._cache_sync(self.host_dirty, True)
+            self.host_dirty = None
+        cs = self._rope_cs(p)
+        tw = self.tok.a
+        for k, window, full in (("mid", r.window, False), ("midf", None, True), ("last", None, True)):
+            kvp, (t0, t1) = C.kv_params(p, window)
+            base = C.TOKK[k] * C.PIECE
+            tw[base + C.CFG_NOBJ:base + C.CFG_NOBJ + 1].view(np.int32)[0] = kvp[1]
+            tw[base + 32:base + 34].view(np.int32)[:] = (t0, t1)
+            tw[base + 64:base + 64 + 2 * C.HD] = cs[1 if full else 0]
+            pt, words = self.patch[k]
+            C.patch_insts(words, pt, kvp)
+            bo, n = self.rt.insts[k]
+            bo.write(words.tobytes(), 0)
+            bo.sync(D.XCL_BO_SYNC_BO_TO_DEVICE)
+        self.tok.to_dev()
+        self.blk[0, C.A_H:C.A_H + C.HID] = self.embed[tok]
+        self.big.sync(D.XCL_BO_SYNC_BO_TO_DEVICE, C.HID * 4, C.A_H * 4)
+        t = time.perf_counter()
+        runs = [self.rt.start(self.kinds[k], self.views[k], self.wts[k], self.cache[max(k - 1, 0)], self.tok)
+                for k in range(r.L + 1)]
+        for k, run in enumerate(runs):
+            st = run.wait(60000)
+            if st != self.pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
+                raise RuntimeError(f"launch {k} ({self.kinds[k]}): {st}")
+        self.t_npu += time.perf_counter() - t
+        self.launches += len(runs)
+        self.dev_dirty = self._grow(self.dev_dirty, p, p + 1)
         self.pos += 1
-        return qkv.copy()
+        last = r.L + 1
+        self.big.sync(D.XCL_BO_SYNC_BO_FROM_DEVICE, C.VOCAB * 4, last * C.BLOCK + C.A_LAST * 4)
+        return self.blk[last, C.A_LAST:C.A_LAST + C.VOCAB].copy()
+
+    def _qkv(self, k):
+        """block k's q/k/v (written by launch k-1, regrouped per KV head) in the reference's order"""
+        D = self.pyxrt.xclBOSyncDirection
+        self.big.sync(D.XCL_BO_SYNC_BO_FROM_DEVICE, C.NKV * C.BJ * 4, k * C.BLOCK + C.A_QKV * 4)
+        rec = self.blk[k, C.A_QKV:C.A_QKV + C.NKV * C.BJ].reshape(C.NKV, C.BJ)
+        q = rec[:, :C.NQH * C.HD].reshape(-1)
+        kk = rec[:, C.NQH * C.HD:(C.NQH + 1) * C.HD].reshape(-1)
+        v = rec[:, (C.NQH + 1) * C.HD:(C.NQH + 2) * C.HD].reshape(-1)
+        return np.concatenate([q, kk, v])
+
+    def _step_host(self, tok):
+        """the decode chain with the host's attention between launches (kinds midh, lasth)"""
+        r, D = self.R, self.pyxrt.xclBOSyncDirection
+        self.blk[0, C.A_H:C.A_H + C.HID] = self.embed[tok]
+        self.big.sync(D.XCL_BO_SYNC_BO_TO_DEVICE, C.HID * 4, C.A_H * 4)
+        cs = [c[None] for c in self._rope_cs(self.pos)]
+        t = time.perf_counter()
+        self.rt.run("first", self.views[0], self.wts[0], self.cache[0], self.tok)
+        for i in range(r.L):
+            k = i + 1
+            qkv = self._qkv(k)
+            att = self.blk[k, C.A_ATT:C.A_ATT + C.ATTN // 2].view(np.uint16)
+            self._attn(i, qkv.ctypes.data, self.pos, 1, cs, att.ctypes.data)
+            self.big.sync(D.XCL_BO_SYNC_BO_TO_DEVICE, C.ATTN * 2, k * C.BLOCK + C.A_ATT * 4)
+            self.rt.run("lasth" if i == r.L - 1 else "midh", self.views[k], self.wts[k], self.cache[i], self.tok)
+        self.t_npu += time.perf_counter() - t
+        self.launches += r.L + 1
+        self.pos += 1
+        last = r.L + 1
+        self.big.sync(D.XCL_BO_SYNC_BO_FROM_DEVICE, C.VOCAB * 4, last * C.BLOCK + C.A_LAST * 4)
+        return self.blk[last, C.A_LAST:C.A_LAST + C.VOCAB].copy()
 
 
 def _hostops():
@@ -289,7 +372,7 @@ def _hostops():
                         "-fopenmp", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
     lib = ctypes.CDLL(str(so))
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-    sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, P, I, F, P], I),
+    sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, I, F, P], I),
            "stage_rows": ([P, I, I, I, P, P, P], None),
            "stage_bf16": ([P, I, I, I, P, P], None),
            "finish_rows": ([P, I, I, P, P, P, I], None),
@@ -361,7 +444,7 @@ def decode(m, ids, lg, max_new, spec=False, on_logits=None):
 
 def cmd_run(a):
     ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
-    m = ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams)
+    m = ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams, npu_attn=not a.host_attn)
     logits = []
     t0 = time.time()
     lg = start(m, ids)
@@ -394,6 +477,7 @@ def main():
     r.add_argument("--check", action="store_true")
     r.add_argument("--streams", type=int, default=8, help="multi-row passes in flight (1: one after another)")
     r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes")
+    r.add_argument("--host-attn", action="store_true", help="decode attention on the host between launches")
     a = ap.parse_args()
     if a.cmd == "build":
         import aie.iron as iron

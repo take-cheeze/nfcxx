@@ -16,9 +16,10 @@ ap.add_argument("--text", default="東京の天気は明日から崩れる見込
 ap.add_argument("--target", default="en")
 ap.add_argument("--runs", type=int, default=5)
 ap.add_argument("--spec", action="store_true", help="prompt lookup")
+ap.add_argument("--host-attn", action="store_true", help="decode attention on the host between launches")
 a = ap.parse_args()
 ids = tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
-m = P.ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams)
+m = P.ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams, npu_attn=not a.host_attn)
 best_p, best_d = 1e9, 1e9
 for run in range(a.runs):
     t = time.perf_counter()
