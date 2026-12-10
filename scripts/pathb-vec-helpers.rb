@@ -130,3 +130,15 @@ module PathbVecHelpers
     [nil, "vector helpers: too many rounds of immediates"]
   end
 end
+
+# Command line, for the test scripts that run the pipeline by hand (tests/pathb-eh-tables/run.sh):
+#   ruby scripts/pathb-vec-helpers.rb LIST TMPDIR
+# prints the helpers' object, prints nothing when LIST names no helper, or exits 3 with the reason.
+if __FILE__ == $PROGRAM_NAME
+  obj, why = PathbVecHelpers.build(ARGV.fetch(0), ARGV.fetch(1))
+  if why
+    warn why
+    exit 3
+  end
+  puts obj if obj
+end
