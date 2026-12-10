@@ -1838,7 +1838,8 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
     return;
   }
   const long P = 8, W = g_value_bytes;
-  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 8 + 2 * P, recv_off = (epoch_off + P + W - 1) / W * W;
+  // SendIC's fields (mrbrt.c, which checks these offsets): eptr, aptr, fast and fid, argc1 and kw, cls, def, epoch, recv
+  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 16 + 2 * P, recv_off = (epoch_off + 8 + W - 1) / W * W;
   const std::string w = wty();
   const std::string hit = c.fresh(), fp = c.fresh(), f = c.fresh(), nz = c.fresh();
   c.line("(let " + id + " int (const int -1))");
