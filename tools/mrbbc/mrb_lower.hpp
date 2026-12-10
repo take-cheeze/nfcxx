@@ -46,6 +46,11 @@ struct LowerOptions {
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
+  // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
+  // inlined at each operator site, which a flash-bound target cannot afford.
+  bool no_flt_inline = false;
+  // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
+  bool no_mul_inline = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = false;
@@ -55,6 +60,10 @@ struct LowerOptions {
   bool prune_uncalled = false;
   bool prune_strict = false;
   std::vector<std::string> keep_names;
+  // --trace-reflection: each reflective call site of a method body (a send, __send__, public_send, method, ... with a name
+  // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
+  // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
+  bool trace_reflection = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

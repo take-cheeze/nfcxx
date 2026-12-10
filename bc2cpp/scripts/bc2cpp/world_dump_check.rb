@@ -11,7 +11,12 @@
 #     bodies nothing reaches from the entry; without it the same send keeps every body;
 #   - the pass leaves out only the unregistered bodies (a registered name stays callable), and any body nothing reaches in a
 #     build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1, the script world: MainReachability.prunable_keys);
-#   - a reflective send in a method body still keeps every body.
+#   - a reflective send in a method body still keeps every body;
+#   - the dump's trace of the reflective sites in method bodies (reflective_sites): a traced site, found in this compile's
+#     bytecode by its body, the path to its irep and its address, is bounded by its traced names under
+#     BC2CPP_WORLD_TRUST_TRACE=1 (the pass prunes what those names do not reach), and keeps every body without it, which
+#     the result's would_prune reports; a trace that stopped at the entry, an incomplete one, a traced name that is itself
+#     reflective and a site that is not this bytecode's are not trusted even with it.
 #
 # Usage: ruby scripts/bc2cpp/world_dump_check.rb
 
@@ -25,11 +30,11 @@ require_relative '../../tools/bc2cpp/world_dump'
 
 suite = FixtureCheck.new('world_dump_check')
 
-def world(entry:, entered: [], classes: [], reached: true, layer: 'world')
+def world(entry:, entered: [], classes: [], reached: true, layer: 'world', trace: nil, sites: nil)
   { 'format' => 1, 'kind' => 'mrbbc-world', 'layer' => layer, 'at' => entry && "Game##{entry}",
     'entry' => entry && { 'id' => 0, 'owner' => 'Game', 'name' => entry, 'singleton' => false },
     'entry_reached' => reached, 'entered' => entered.map { |n| { 'id' => 1, 'owner' => 'Game', 'name' => n, 'singleton' => false } },
-    'classes' => classes }
+    'classes' => classes, 'trace' => trace, 'reflective_sites' => sites }.compact
 end
 
 Dir.mktmpdir('world_dump_check') do |dir|
@@ -58,7 +63,10 @@ Dir.mktmpdir('world_dump_check') do |dir|
               joined.names.include?('host_call') && joined.names.include?('main_loop') && joined.functions == Set['main'] &&
               joined.refusals == ['r'] && joined.native_paths == Set['/n.c'])
   app = WorldDump.read(write.call('app.json', world(entry: 'main_loop', layer: 'app')))
-  suite.check('the runtime\'s app layer reads as a dump', app.entry == 'main_loop')
+  suite.check('the runtime\'s app layer reads as a dump', app.entry == 'main_loop' && app.sites == [] && app.trace.nil?)
+  site = { 'owner' => 'Game', 'method' => 'tick', 'path' => '', 'pc' => 4, 'sym' => 'send', 'names' => ['a'], 'complete' => true }
+  read_sites = WorldDump.read(write.call('sites.json', world(entry: 'main_loop', trace: 'exit', sites: [site])))
+  suite.check('a dump\'s trace and reflective sites are read', read_sites.trace == 'exit' && read_sites.sites == [site])
   refused = lambda do |data|
     WorldDump.read(write.call('bad.json', data))
     false
@@ -122,6 +130,67 @@ Dir.mktmpdir('world_dump_check') do |dir|
   RUBY
   late_reach = analyze.call(late, WorldDump.roots(WorldDump.read(write.call('late.json', world(entry: 'main_loop')))), true)
   suite.check('a send in a method body still keeps every body', !late_reach.refusals.empty? && late_reach.dead_keys.empty?)
+
+  puts '-- a traced reflective send in a method body'
+  traced = <<~RUBY
+    class Game
+      def main_loop; handle(ARGV.fetch(0, 'up')); each_key; end
+      def handle(key); send("on_\#{key}"); end
+      def each_key; %w[up down].each { |k| __send__(:"on_\#{k}") }; end
+      def on_up; 1; end
+      def on_down; 2; end
+      def on_left; 3; end
+    end
+  RUBY
+  # The sites as the dump's run writes them (tests/mrbbc/world_dump/run.sh checks the runtime's side): the body, the path from
+  # its irep and the send's address, read off this compile's bytecode.
+  site_of = lambda do |ireps, registry, method, path, sym|
+    body = registry.values.flatten.find { |d| d.owner.to_s == 'Game' && d.name.to_s == method && d.irep }
+    irep = ireps.fetch(body.irep)
+    path.split('.').each { |i| irep = ireps.fetch(irep.reps[i.to_i]) }
+    insn = irep.instructions.find { |i| BytecodeIR::Ops::SEND.include?(i.op) && i.sym.to_s == sym }
+    { 'id' => 1, 'owner' => 'Game', 'method' => method, 'singleton' => false, 'path' => path, 'pc' => insn.addr, 'sym' => sym,
+      'calls' => 3, 'complete' => true }
+  end
+  run = lambda do |trust, trace: 'exit', handle: {}, each_key: {}|
+    suite.compile(traced) do |ireps, root|
+      registry = build_registry(ireps, root).first
+      sites = [site_of.call(ireps, registry, 'handle', '', 'send').merge('names' => %w[on_up on_down]).merge(handle),
+               site_of.call(ireps, registry, 'each_key', '0', '__send__').merge('names' => %w[on_up on_down]).merge(each_key)]
+      w = WorldDump.read(write.call('traced.json', world(entry: 'main_loop', trace: trace, sites: sites)))
+      keys = registry.values.flatten.select(&:irep).to_set { |d| "#{d.owner}##{d.name}" }
+      MainReachability.analyze(ireps, registry, WorldDump.roots(w), prunable_keys: keys, seed_named: false, boot_world: w,
+                                                                    trust_trace: trust)
+    end
+  end
+  trusted = run.call(true)
+  suite.check("trusted, the traced sites are notes (#{trusted.refusals.join('; ')})",
+              trusted.refusals.empty? && trusted.notes.count { |n| n.include?('trusted under BC2CPP_WORLD_TRUST_TRACE=1') } == 2)
+  suite.check("trusted, what the traced names do not reach is pruned (#{trusted.dead_keys.to_a.sort.join(' ')})",
+              trusted.dead_keys == Set['Game#on_left'])
+  untrusted = run.call(false)
+  suite.check('without the opt-in the traced send keeps every body',
+              !untrusted.refusals.empty? && untrusted.dead_keys.empty? &&
+              untrusted.refusals.all? { |r| r.include?('BC2CPP_WORLD_TRUST_TRACE=1 would take them') })
+  suite.check("without it the result reports what trusting would prune (#{untrusted.would_prune.to_a.sort.join(' ')})",
+              untrusted.would_prune == Set['Game#on_left'])
+  ENV['BC2CPP_WORLD_TRUST_TRACE'] = '1'
+  suite.check('the opt-in is BC2CPP_WORLD_TRUST_TRACE=1', run.call(nil).dead_keys == Set['Game#on_left'])
+  ENV.delete('BC2CPP_WORLD_TRUST_TRACE')
+  suite.check('and off by default', run.call(nil).dead_keys.empty?)
+  untraced = run.call(true, each_key: { 'pc' => -1 })
+  suite.check('a site not in this bytecode (another address) is not bounded',
+              untraced.dead_keys.empty? && untraced.refusals.any? { |r| !r.include?('traced') })
+  suite.check('nor one of another name', run.call(true, handle: { 'sym' => 'public_send' }).dead_keys.empty?)
+  boot_only = run.call(true, trace: 'entry')
+  suite.check('a trace that stopped at the entry is not trusted',
+              boot_only.dead_keys.empty? && boot_only.would_prune.empty? &&
+              boot_only.refusals.any? { |r| r.include?('--until exit') })
+  suite.check('nor an incomplete one', run.call(true, handle: { 'complete' => false }).dead_keys.empty?)
+  suite.check('nor one that called a reflective name',
+              run.call(true, handle: { 'names' => %w[on_up send] }).refusals.any? { |r| r.include?('reflective send') })
+  more = run.call(true, handle: { 'names' => %w[on_up on_left] })
+  suite.check("a traced name is a root (#{more.dead_keys.to_a.sort.join(' ')})", more.dead_keys.empty? && more.refusals.empty?)
 end
 
 suite.finish!

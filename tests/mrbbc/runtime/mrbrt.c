@@ -44,7 +44,7 @@ static int value_frozen(const MV *v);
 static void str_reserve(MStr *s, size_t need);
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
  * "BINARY (ASCII-8BIT)". */
-static const char *enc_conv_name(unsigned char enc) {
+RT_SHARED const char *enc_conv_name(unsigned char enc) {
   return enc == MRBBC_ENC_BINARY ? "ASCII-8BIT" : enc == MRBBC_ENC_USASCII ? "US-ASCII" : "UTF-8";
 }
 static const char *enc_compat_name(unsigned char enc) {
@@ -72,7 +72,7 @@ RT_SHARED void buf_release(Buf *b) {
 RT_SHARED void inspect_value(Buf *b, const MV *v);
 static int is_encoding_object(const MV *v);
 RT_SHARED MV to_s_string(const MV *v);
-static void str_format(MV *dst, const MV *fmt, const MV *arg);
+RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
@@ -100,9 +100,7 @@ RT_SHARED int time_responds(const char *name);
 RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode);
 /* grep, fill, uniq with a block, uniq! and Hash#invert (the section at the end) */
 static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int invert);
-static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
-static void hash_invert(MV *dst, const MV *recv);
 static MV enum_elements(const MV *recv, const char *name);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
@@ -136,10 +134,10 @@ RT_SHARED int lazy_value(const MV *v);
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 RT_SHARED void lazy_of(MV *dst, const MV *recv);
-static void count_set(unsigned char table[256], const MStr *set);
-static long utf8_span(const char *p, long len);
-static int64_t utf8_decode(const unsigned char *p, long n, long *pos);
-static long str_char_span(const MStr *s, long i);
+RT_SHARED void count_set(unsigned char table[256], const MStr *set);
+RT_SHARED long utf8_span(const char *p, long len);
+RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
+RT_SHARED long str_char_span(const MStr *s, long i);
 
 
 static void hash_dirty(MHash *h);
@@ -163,7 +161,7 @@ static MV child_status_v; /* $?: the Process::Status of the last child waited fo
 static int status_obj(const MV *v);
 static void status_text(Buf *b, const MV *v, int inspect);
 static int64_t status_raw(const MV *v);
-static int sys_is(const MV *recv, const char *name);
+RT_SHARED int sys_is(const MV *recv, const char *name);
 static int sys_name(const char *name);
 static MClass *sys_class(const char *name);
 static int sys_const(MV *dst, const MClass *c, const char *name);
@@ -284,7 +282,7 @@ void mrbbc_raise(const char *cls, const char *message) {
 
 /* A raw malloc'd buffer: the items of an array, the keys and values of a hash, a class's full name, or a temporary of one
  * call. It is owned by its object (freed when the object is swept) or by the call; it is never a collected object. */
-static void *alloc(size_t n) {
+RT_SHARED void *alloc(size_t n) {
   void *p = malloc(n);
   if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   return p;
@@ -579,7 +577,7 @@ static long intern(const char *name) {
   return sym_count++;
 }
 
-static long intern_lookup(const char *name) {
+RT_SHARED long intern_lookup(const char *name) {
   unsigned long i;
   SymCache *e = sym_cache_slot(name);
   if (e->name == name) return e->sym;
@@ -708,8 +706,20 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
       }
     }
   }
-  v = new_str_value(p, n);
-  HDR(ptr_of(&v))->frozen = 1;
+  /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
+   * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
+   * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
+  v = nil_value();
+  for (k = 0; k < frozen_lits_cap; k++) {
+    if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
+      v = frozen_lits[k].v;
+      break;
+    }
+  }
+  if (tag_of(&v) == MRBBC_NIL) {
+    v = new_str_value(p, n);
+    HDR(ptr_of(&v))->frozen = 1;
+  }
   if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
     size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
     FrozenLit *table = calloc(cap, sizeof *table);
@@ -2712,26 +2722,40 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   mrbbc_getconst(dst, name);
 }
 
-/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): the classes of the gems the program's build leaves out. The lowering registers
- * them at the start of the program (mrbbc_gem_hide_const); a constant of one the program does not define is a NameError. */
-static const char **gem_hidden_consts;
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): what the gems the program's build leaves out took away, as the lowering's static
+ * tables (mrbbc_gem_tables), each sorted by strcmp:
+ * - gem_hidden_consts: the classes of those gems. A constant of one the program does not define is a NameError.
+ * - gem_layer_names / gem_layer_tokens: the program's symbols that those gems define as methods, with the receivers that
+ *   find them only there (" C D. "). A dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site
+ *   does (gem_removed_dyn, below).
+ * The tables are the program's constant data: the runtime keeps the pointers, and nothing is copied or built at start. */
+static const char *const *gem_hidden_consts;
 static long gem_nhidden;
-void mrbbc_gem_hide_const(const char *name) {
-  const char **v = realloc(gem_hidden_consts, (size_t)(gem_nhidden + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_hidden_consts = v;
-  gem_hidden_consts[gem_nhidden++] = name;
+static const char *const *gem_layer_names, *const *gem_layer_tokens;
+static long gem_nlayers;
+void mrbbc_gem_tables(const char *const *hidden, long nhidden, const char *const *names, const char *const *tokens,
+                      long nlayers) {
+  gem_hidden_consts = hidden;
+  gem_nhidden = nhidden;
+  gem_layer_names = names;
+  gem_layer_tokens = tokens;
+  gem_nlayers = nlayers;
   meth_epoch++;
 }
-static long gem_nlayers;  /* the names of mrbbc_gem_layer ("mrbgem layers" below) */
-static int gem_removed_dyn(const MV *recv, const char *name);
-static int gem_const_hidden(const char *name) {
-  long i;
-  for (i = 0; i < gem_nhidden; i++) {
-    if (strcmp(gem_hidden_consts[i], name) == 0) return 1;
+/* the index of name in a table of n names sorted by strcmp, or -1 */
+static long gem_find(const char *const *v, long n, const char *name) {
+  long lo = 0, hi = n;
+  while (lo < hi) {
+    long mid = lo + (hi - lo) / 2;
+    int c = strcmp(v[mid], name);
+    if (c == 0) return mid;
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
   }
-  return 0;
+  return -1;
 }
+static int gem_removed_dyn(const MV *recv, const char *name);
+static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
@@ -4355,7 +4379,7 @@ static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 
 /* a == b (mruby's ==, for these values). Arrays compare element by element. An instance is equal to itself (rb_equal checks
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
-static long hash_index(const MHash *h, const MV *key);
+RT_SHARED long hash_index(const MHash *h, const MV *key);
 /* Method#== and eql? (two block values): Methods of the same receiver (identity) and the same body, as Ruby's are; a Hash
  * key Method finds the one made by another method(name) call of the same receiver and name. */
 static int method_eq(const MV *a, const MV *b) {
@@ -4502,7 +4526,7 @@ RT_SHARED int compare_result(int op, int c) {
 #define ARY_INLINE_MAX 8
 static int ary_inline(const MAry *a) { return a->items == (const MV *)(const void *)(a + 1); }
 
-static void ary_reserve(MAry *a, long need) {
+RT_SHARED void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   long cap = a->cap ? a->cap : 4;
   MV *items;
@@ -4712,6 +4736,13 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
  * needs one argument and two parameters), no keywords */
 long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   unsigned long us = (unsigned long)shape;
+  /* the common case first, before the shape's fields are decoded: only required parameters (no optional, post, rest or
+   * keyword field, bits 6..19), as many as the call gave (the block a loop of iter_inline calls, a method's plain call) */
+  if (((us >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(us & 0x3fUL)) {
+    long k;
+    for (k = 0; k < argc; k++) r1[k] = argv[1 + k];
+    return 0;
+  }
   long m1 = (long)(us & 0x3fUL);
   long o = (long)((us >> 6) & 0x3fUL);
   long m2 = (long)((us >> 12) & 0x3fUL);
@@ -4729,7 +4760,7 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
 
 static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict,
                       long fast) {
-  const long len = m1 + o + r + m2;
+  const long len = m1 + o + (r & 1) + m2;
   const MV *src = argv + 1;
   long n = argc, k, mlen, g;
   if (!strict && len >= 2 && argc == 1 && tag_of(&argv[1]) == MRBBC_ARY) {
@@ -4746,7 +4777,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
     if (n < m1 + m2) mlen = m1 < n ? n - m1 : 0;
     for (k = 0; k < n - mlen; k++) r1[k] = src[k];
     for (k = 0; k < mlen; k++) r1[len - m2 + k] = src[n - mlen + k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(0);
+    } else if (r) {
       MV rest = new_ary_value(0);
       r1[m1 + o] = rest;
     }
@@ -4754,7 +4787,9 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   } else {
     long rnum = n - m1 - o - m2;
     for (k = 0; k < m1 + o; k++) r1[k] = src[k];
-    if (r) {
+    if (r == 3) {
+      r1[m1 + o] = int_value(rnum);
+    } else if (r) {
       MV rest = new_ary_value(rnum);
       for (k = 0; k < rnum; k++) mrbbc_ary_push(&rest, &src[m1 + o + k]);
       r1[m1 + o] = rest;
@@ -4772,6 +4807,146 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
   keep_alive(argv);  /* src points into argv (or into the array argv[1]), and the rest arrays above may collect */
   return g;
 }
+
+/* ---- Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape") ----
+ * A method whose `*a` the lowering proved local (vrest_plan in mrb_lower.cpp) binds with mrbbc_vrest_bind: R(rest) is then
+ * the Integer count of the rest arguments, not an Array, and vrest_take copies up to
+ * MRBBC_VREST_MAX of them into the frame's extra registers ext[1..n] (ext[0] and ext[n+1] are the scratch of a forwarding
+ * call's vector), or makes the Array at once for more. From then on R(rest) holds the count or the Array, never anything
+ * else: the uses the lowering knows read either, and any other use makes the Array first (mrbbc_vrest_force). */
+#define MRBBC_VREST_MAX 8
+static long index_long(const MV *idx);
+static int vrest_virtual(const MV *v) { return tag_of(v) == MRBBC_INT; }
+
+static MV vrest_array(const MV *ext, long n) {
+  MV a = new_ary_value(n);
+  long k;
+  for (k = 0; k < n; k++) mrbbc_ary_push(&a, &ext[1 + k]);
+  return a;
+}
+
+static void vrest_take(MV *rest, MV *ext, const MV *argv, long start) {
+  long n = (long)int_of(rest), k;
+  if (n <= MRBBC_VREST_MAX) {
+    for (k = 0; k < n; k++) ext[1 + k] = argv[1 + start + k];
+    return;
+  }
+  {
+    MV a = new_ary_value(n);
+    for (k = 0; k < n; k++) mrbbc_ary_push(&a, &argv[1 + start + k]);
+    *rest = a;
+  }
+  keep_alive(argv);
+}
+
+/* mrbbc_bind of a method whose rest parameter is not made, then the copy of its elements (vrest_take): r = 3 tells
+ * bind_full to leave the count in R(rest). A call without keywords to a method without keyword parameters binds here
+ * directly: its count is checked already (at least m1 + m2), and the frame is nil already. */
+long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long shape) {
+  unsigned long us = (unsigned long)shape;
+  long m1 = (long)(us & 0x3fUL), o = (long)((us >> 6) & 0x3fUL), m2 = (long)((us >> 12) & 0x3fUL);
+  long kd = (long)((us >> 19) & 1UL), k, g;
+  if ((kw | kd) == 0 && argc >= m1 + m2) {
+    const MV *src = argv + 1;
+    long rnum = argc - m1 - o - m2;
+    if (rnum < 0) rnum = 0;
+    g = argc - m1 - m2 - rnum;
+    for (k = 0; k < m1 + g; k++) r1[k] = src[k];
+    r1[m1 + o] = int_value(rnum);
+    for (k = 0; k < m2; k++) r1[m1 + o + 1 + k] = src[argc - m2 + k];
+  } else {
+    g = bind_full(r1, argv, argc, kw, m1, o, 3, m2, kd, 1, 0);
+  }
+  vrest_take(&r1[m1 + o], ext, argv, m1 + o);
+  return g;
+}
+
+void mrbbc_vrest_force(MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    MV a = vrest_array(ext, (long)int_of(rest));
+    *rest = a;
+  }
+}
+
+/* R[a] = recv[idx] (GETIDX) where recv is a copy of R(rest): an element, or nil out of range; an index that is not an
+ * Integer makes the Array and indexes it as GETIDX does */
+void mrbbc_vrest_getidx(MV *dst, const MV *recv, const MV *idx, MV *rest, const MV *ext) {
+  if (vrest_virtual(recv)) {
+    long n = (long)int_of(recv), i;
+    if (tag_of(idx) == MRBBC_INT) {
+      i = index_long(idx);
+      if (i < 0) i += n;
+      *dst = i >= 0 && i < n ? ext[1 + i] : nil_value();
+      return;
+    }
+    /* the Array of the elements (not stored into R(rest), which may be dead and cleared here: live_clears), held in dst */
+    {
+      MV arr = vrest_array(ext, n);
+      *dst = arr;
+    }
+    mrbbc_getidx(dst, dst, idx);
+    return;
+  }
+  (void)rest;
+  mrbbc_getidx(dst, recv, idx);
+}
+
+/* R[a] = R(rest)[0] (GETIDX0) */
+void mrbbc_vrest_getidx0(MV *dst, const MV *rest, const MV *ext) {
+  if (vrest_virtual(rest)) {
+    *dst = int_of(rest) > 0 ? ext[1] : nil_value();
+    return;
+  }
+  mrbbc_getidx0(dst, rest);
+}
+
+/* the builtin size or length (code 0), empty? (1), first (2) and last (3) of a copy of R(rest) */
+void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code) {
+  const MV *items;
+  long n;
+  if (vrest_virtual(recv)) {
+    n = (long)int_of(recv);
+    items = ext + 1;
+  } else {
+    if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+    n = ary_of(recv)->len;
+    items = ary_of(recv)->items;
+  }
+  switch (code) {
+    case 0: *dst = int_value(n); break;
+    case 1: *dst = bool_value(n == 0); break;
+    case 2: *dst = n > 0 ? items[0] : nil_value(); break;
+    default: *dst = n > 0 ? items[n - 1] : nil_value(); break;
+  }
+}
+
+/* ARYCAT of nil and a copy of R(rest) whose only reader is the splat call after it: the count passes on, and the call's
+ * vector is made from the frame (mrbbc_vrest_argv); an Array is concatenated as ARYCAT does. src is not read again. */
+void mrbbc_vrest_arycat(MV *dst, MV *src) {
+  if (vrest_virtual(src) && tag_of(dst) == MRBBC_NIL) {
+    *dst = *src;
+    *src = nil_value();
+    return;
+  }
+  mrbbc_ary_cat(dst, src);
+}
+
+/* The vector of a splat call of the count (self, ext[1..n], then the keyword hash): the frame's own registers, which the
+ * callee copies out at its entry, as it does a slot's. An Array goes the way of mrbbc_splat_argv. */
+MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv(self, rx);
+  ext[0] = *self;
+  return ext;
+}
+
+MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw) {
+  if (!vrest_virtual(rx)) return mrbbc_splat_argv_kw(self, rx, kw);
+  ext[0] = *self;
+  ext[1 + int_of(rx)] = *kw;
+  return ext;
+}
+
+long mrbbc_vrest_argc(const MV *rx) { return vrest_virtual(rx) ? (long)int_of(rx) : mrbbc_ary_len(rx); }
 
 /* KEY_P, KARG and KEYEND on the kdict, a hash of symbols by their names. */
 RT_SHARED MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
@@ -4912,7 +5087,7 @@ static int hash_index_sync(MHash *h) {
 }
 
 static long hash_index_linear(const MHash *h, const MV *key);
-static long hash_index(const MHash *ch, const MV *key) {
+RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
   if (!h->ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
     uint64_t c;
@@ -5136,6 +5311,11 @@ void mrbbc_hash_cat_conv(MV *hash, const MV *src) {
 long mrbbc_kw_flag(const MV *h) {
   hash_check(h);
   return hash_of(h)->len > 0 ? 1 : 2;
+}
+
+long mrbbc_kw_flag_splat(const MV *h) {
+  hash_check(h);
+  return hash_of(h)->len > 0 ? 1 : 0;
 }
 
 /* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an
@@ -6827,7 +7007,7 @@ static long utf8_step(const char *p, const char *e) {
 
 /* Strict UTF-8: positive length for a character, negative length for a maximal invalid prefix. Restrict the second
  * byte to reject overlong forms, surrogates and codepoints above U+10FFFF; a truncated valid prefix is one error. */
-static long utf8_span(const char *p, long len) {
+RT_SHARED long utf8_span(const char *p, long len) {
   unsigned char lead = (unsigned char)p[0];
   long need, i;
   if (lead < 0x80) return 1;
@@ -6900,7 +7080,7 @@ void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
 
 /* One character of s at byte i under the receiver's tag: a UTF-8 character is its span; a broken UTF-8 byte and every
  * BINARY or US-ASCII byte is one character (as CRuby's character walk counts them). */
-static long str_char_span(const MStr *s, long i) {
+RT_SHARED long str_char_span(const MStr *s, long i) {
   long span;
   if (s->enc != MRBBC_ENC_UTF8) return 1;
   span = utf8_span(s->p + i, s->len - i);
@@ -7755,6 +7935,37 @@ long mrbbc_mret_take(void) {
   return r;
 }
 
+/* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
+ * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
+ * outlives the call), the method takes the mask of the positions on entry, before anything can raise or call, and copies
+ * each fused parameter's length and items to a slot of its own frame (mrbbc_vargs_fill). Like mrbbc_mret_req, the
+ * request is the runtime's, so both tiers of nfcast-rb see it. */
+#define MRBBC_VARGS_POS 15
+static long mrbbc_vargs_req;
+static const MV *mrbbc_vargs_items[MRBBC_VARGS_POS];
+static long mrbbc_vargs_len[MRBBC_VARGS_POS];
+void mrbbc_vargs_ask(long pos, const MV *items, long n) {
+  mrbbc_vargs_req |= 1L << pos;
+  mrbbc_vargs_items[pos] = items;
+  mrbbc_vargs_len[pos] = n;
+}
+long mrbbc_vargs_take(void) {
+  const long r = mrbbc_vargs_req;
+  mrbbc_vargs_req = 0;
+  return r;
+}
+/* dst[0] = the length (an Integer), dst[1 .. cap] = the first items (the frame's nil past the length) */
+void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
+  const long n = mrbbc_vargs_len[pos];
+  long i;
+  dst[0] = int_value(n);
+  for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+}
+/* `param[idx]` of a fused parameter's slot (mrbbc_vargs_fill): mrbbc_vals_aref of its items */
+void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx) {
+  mrbbc_vals_aref(dst, slot + 1, (long)int_of(&slot[0]), idx);
+}
+
 void mrbbc_vals_sum(MV *dst, const MV *src, long n) {
   MV r = vals_sum(src, n);
   *dst = r;
@@ -8604,7 +8815,7 @@ static long str_search(const char *haystack, long hlen, const char *needle, long
  * a program == only for an instance, as the operator does). */
 /* The encoding named by an argument: a String (one of the three encodings, in any letter case, with the aliases BINARY and
  * ASCII) or an Encoding object. Any other name raises ArgumentError. */
-static unsigned char encoding_arg(const MV *arg) {
+RT_SHARED unsigned char encoding_arg(const MV *arg) {
   char name[32];
   long k, len;
   const char *text;
@@ -8633,70 +8844,9 @@ static unsigned char encoding_arg(const MV *arg) {
   return MRBBC_ENC_UTF8;
 }
 
-/* The keyword option name (a Symbol key of the options hash), or nil when it is absent. */
-static MV enc_option(const MV *opts, const char *name) {
-  long i;
-  if (opts == NULL || tag_of(opts) != MRBBC_HASH) return nil_value();
-  for (i = 0; i < hash_of(opts)->len; i++) {
-    const MV *key = &hash_of(opts)->keys[i];
-    if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), name) == 0) return hash_of(opts)->vals[i];
-  }
-  return nil_value();
-}
-
-/* invalid: and undef: take nil (the default: the bytes raise) or :replace. Any other value is an ArgumentError. */
-static int enc_replace_option(const MV *opts, const char *name) {
-  MV v = enc_option(opts, name);
-  if (tag_of(&v) == MRBBC_NIL) return 0;
-  if (tag_of(&v) == MRBBC_SYM && strcmp(sym_of(&v), "replace") == 0) return 1;
-  {
-    char msg[96];
-    snprintf(msg, sizeof msg, "unknown value for %s", name);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  return 0;
-}
-
-/* The bytes of recv converted to `to`, into out. Converted without a transcoding table, so only these pairs are lowered:
- * the same encoding; UTF-8, BINARY and US-ASCII bytes into the ASCII range (a non-ASCII character is undefined in the
- * target); and BINARY or US-ASCII high bytes into UTF-8 (undefined in BINARY, invalid in US-ASCII). inv (invalid: :replace)
- * replaces each invalid UTF-8 sequence, and each invalid US-ASCII byte, with the target's replacement: U+FFFD into UTF-8, "?"
- * otherwise. undef (undef: :replace) replaces each undefined character or byte the same way. Without a replacement those
- * raise, as CRuby's do (with its own messages, which are not reproduced). */
-/* The length of the maximal invalid subpart that starts at p (a lead byte or a byte that cannot start a sequence, and the
- * continuation bytes that a valid prefix of a sequence takes): the unit one replacement stands for. At least 1. */
-static long utf8_subpart(const char *p, long n) {
-  unsigned char lead = (unsigned char)p[0];
-  long need = 1, k, len = 1;
-  unsigned char lo = 0x80, hi = 0xBF;
-  if (lead >= 0xC2 && lead <= 0xDF) need = 2;
-  else if (lead >= 0xE0 && lead <= 0xEF) need = 3;
-  else if (lead >= 0xF0 && lead <= 0xF4) need = 4;
-  else return 1;
-  /* the second byte's range rules out overlong forms, surrogates and code points past U+10FFFF */
-  if (lead == 0xE0) lo = 0xA0;
-  else if (lead == 0xED) hi = 0x9F;
-  else if (lead == 0xF0) lo = 0x90;
-  else if (lead == 0xF4) hi = 0x8F;
-  for (k = 1; k < need && k < n; k++) {
-    unsigned char c = (unsigned char)p[k];
-    if (c < (k == 1 ? lo : 0x80) || c > (k == 1 ? hi : 0xBF)) break;
-    len++;
-  }
-  return len;
-}
-
-/* The length of the UTF-8 sequence a lead byte starts (1 for a byte no sequence starts with). */
-static long utf8_need(unsigned char lead) {
-  if (lead >= 0xC2 && lead <= 0xDF) return 2;
-  if (lead >= 0xE0 && lead <= 0xEF) return 3;
-  if (lead >= 0xF0 && lead <= 0xF4) return 4;
-  return 1;
-}
-
 /* The len bytes at s as String#dump shows them in a message (the escapes of \" \\ \n \r \t \f \v \b \a \e, \xHH for the other
  * bytes that are not printable ASCII), into dst. Each byte takes at most four characters, so dst holds up to 4 * len. */
-static void bytes_dump(char *dst, size_t cap, const char *s, long len) {
+RT_SHARED void bytes_dump(char *dst, size_t cap, const char *s, long len) {
   size_t o = 0;
   long k;
   for (k = 0; k < len; k++) {
@@ -8724,7 +8874,7 @@ static void bytes_dump(char *dst, size_t cap, const char *s, long len) {
 }
 
 /* The code point of a well-formed UTF-8 sequence of len bytes (utf8_span checked it). */
-static unsigned long utf8_codepoint(const char *p, long len) {
+RT_SHARED unsigned long utf8_codepoint(const char *p, long len) {
   const unsigned char *u = (const unsigned char *)p;
   if (len == 2) return ((unsigned long)(u[0] & 0x1F) << 6) | (u[1] & 0x3F);
   if (len == 3) return ((unsigned long)(u[0] & 0x0F) << 12) | ((unsigned long)(u[1] & 0x3F) << 6) | (u[2] & 0x3F);
@@ -8733,131 +8883,17 @@ static unsigned long utf8_codepoint(const char *p, long len) {
   return u[0];
 }
 
-static void str_encode_buf(Buf *out, const MV *recv, unsigned char from, unsigned char to, int inv, int undef) {
-  const char *p = str_of(recv)->p;
-  long n = str_of(recv)->len, i = 0;
-  MV scrubbed = nil_value(), nilv = nil_value();
-  if (from == to) {
-    if (from == MRBBC_ENC_UTF8 && inv) {
-      /* the same encoding: its invalid sequences are replaced, one U+FFFD per maximal subpart */
-      MV view = *recv;
-      /* gc_protect's mark is 0 when nothing else is protected: whether view is protected is its own flag */
-      int mark = 0, protect = str_of(recv)->enc != MRBBC_ENC_UTF8;
-      if (protect) {
-        view = new_str_enc(MRBBC_ENC_UTF8, p, n);
-        mark = gc_protect(&view);
-      }
-      mrbbc_str_scrub(&scrubbed, &view, &nilv, 0);
-      if (protect) gc_unprotect(mark);
-      p = str_of(&scrubbed)->p;
-      n = str_of(&scrubbed)->len;
-    }
-    if (n > 0) buf_put(out, p, (size_t)n);
-    return;
-  }
-  while (i < n) {
-    unsigned char c = (unsigned char)p[i];
-    if (c < 0x80) {
-      buf_put(out, p + i, 1);
-      i++;
-      continue;
-    }
-    if (from == MRBBC_ENC_UTF8) {
-      long span = utf8_span(p + i, n - i);
-      if (span < 0) {
-        /* an invalid subpart: replaced by the target's replacement (the one "?" per subpart, as U+FFFD cannot be stored) */
-        if (!inv) {
-          /* CRuby's texts: a lone byte that no sequence starts with ("\xFF" on UTF-8); a lead byte whose sequence the string
-           * ends inside (incomplete "\xE3\x81" on UTF-8); and a lead byte whose sequence the next byte breaks (the subpart
-           * followed by that byte, dumped as String#dump would: "\xE3\x81" followed by "A" on UTF-8) */
-          unsigned char b = (unsigned char)p[i];
-          long len = utf8_subpart(p + i, n - i);
-          char msg[96], bytes[40], next[16];
-          if (b < 0xC2 || b > 0xF4) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
-          else if (i + len == n && len < utf8_need(b)) {
-            bytes_dump(bytes, sizeof bytes, p + i, len);
-            snprintf(msg, sizeof msg, "incomplete \"%s\" on UTF-8", bytes);
-          } else {
-            bytes_dump(bytes, sizeof bytes, p + i, len);
-            bytes_dump(next, sizeof next, p + i + len, 1);
-            snprintf(msg, sizeof msg, "\"%s\" followed by \"%s\" on UTF-8", bytes, next);
-          }
-          mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
-        }
-        buf_put(out, "?", 1);
-        i += utf8_subpart(p + i, n - i);
-        continue;
-      }
-      if (!undef) {
-        /* CRuby's message: the code point, as U+XXXX (at least four hex digits), and the target's name */
-        char msg[96];
-        unsigned long cp = utf8_codepoint(p + i, span);
-        snprintf(msg, sizeof msg, "U+%04lX from UTF-8 to %s", cp, enc_conv_name(to));
-        mrbbc_raise("Encoding::UndefinedConversionError", msg);
-      }
-      buf_put(out, "?", 1);
-      i += span;
-      continue;
-    }
-    if (from == MRBBC_ENC_BINARY) {
-      if (!undef) {
-        /* the first byte, which has no conversion: to UTF-8 directly, or in the two steps CRuby takes to US-ASCII */
-        char msg[160];
-        if (to == MRBBC_ENC_UTF8) snprintf(msg, sizeof msg, "\"\\x%02X\" from ASCII-8BIT to UTF-8", (unsigned char)p[i]);
-        else snprintf(msg, sizeof msg, "\"\\x%02X\" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to %s",
-                      (unsigned char)p[i], enc_conv_name(to));
-        mrbbc_raise("Encoding::UndefinedConversionError", msg);
-      }
-      if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
-      else buf_put(out, "?", 1);
-      i++;
-      continue;
-    }
-    /* US-ASCII high byte: invalid, not undefined (CRuby reports the first one, "\xC3" on US-ASCII) */
-    if (!inv) {
-      char msg[64];
-      snprintf(msg, sizeof msg, "\"\\x%02X\" on US-ASCII", c);
-      mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
-    }
-    if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
-    else buf_put(out, "?", 1);
-    i++;
-  }
-}
-
 /* Store the converted bytes in recv (the receiver is mutable, checked by the caller), with the encoding enc. */
-static void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc) {
+RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc) {
   mrbbc_str_resize(recv, (long)b->n);
   if (b->n > 0) memcpy(str_of(recv)->p, b->p, b->n);
   str_of(recv)->enc = enc;
   *dst = *recv;
 }
 
-/* encode(to, **opts) and encode!(to, **opts): the converted copy, or the receiver rewritten in place (encode!). opts may be
- * NULL (no options). */
-void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang) {
-  Buf out = BUF_INIT;
-  unsigned char from, to;
-  int inv, undef;
-  if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
-  if (bang) check_mutable(recv);
-  to = (to_arg == NULL || tag_of(to_arg) == MRBBC_NIL) ? MRBBC_ENC_UTF8 : encoding_arg(to_arg);
-  from = (from_arg == NULL || tag_of(from_arg) == MRBBC_NIL) ? str_of(recv)->enc : encoding_arg(from_arg);
-  inv = enc_replace_option(opts, "invalid");
-  undef = enc_replace_option(opts, "undef");
-  str_encode_buf(&out, recv, from, to, inv, undef);
-  if (bang) {
-    str_store(dst, (MV *)recv, &out, to);
-  } else {
-    *dst = new_str_value(out.p ? out.p : "", (long)out.n);
-    str_of(dst)->enc = to;
-  }
-  buf_release(&out);
-}
-
-void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang) {
-  mrbbc_str_encode2(dst, recv, arg, NULL, opts, bang);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_encoding.c"
+#endif
 
 /* scrub! (the replacement as scrub takes it): the receiver's invalid UTF-8 replaced in place; it gives the receiver */
 void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n) {
@@ -9109,88 +9145,6 @@ void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which) {
 void mrbbc_str_any_splat(MV *dst, const MV *recv, const MV *ary, int which) {
   MV *argv = mrbbc_splat_argv(recv, ary);
   mrbbc_str_any(dst, argv, ary_of(ary)->len + 1, which);
-}
-
-/* String#squeeze(*sets) and squeeze!(*sets) (argv[0] is the receiver, argc counts it): a run of one character that is in
- * every set (any character without one) becomes one; the sets are count's (ASCII, ^ and ranges; a multi-byte character is
- * in a negated set only). squeeze! changes the receiver (FrozenError first, as CRuby's) and gives nil when nothing changed. */
-void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang) {
-  const MV *recv = &argv[0];
-  unsigned char in[256], table[256];
-  const MStr *s;
-  Buf b = BUF_INIT;
-  long i, k, prev = -1, prev_span = 0;
-  int changed = 0;
-  if (tag_of(recv) != MRBBC_STR) no_method(bang ? "squeeze!" : "squeeze", recv);
-  memset(in, 1, sizeof in);
-  for (k = 1; k < argc; k++) {
-    int c;
-    if (tag_of(&argv[k]) != MRBBC_STR) {
-      char msg[160];
-      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(&argv[k]));
-      mrbbc_raise("TypeError", msg);
-    }
-    count_set(table, str_of(&argv[k]));
-    for (c = 0; c < 256; c++) in[c] = in[c] && table[c];
-  }
-  if (bang) check_mutable(recv);
-  s = str_of(recv);
-  for (i = 0; i < s->len;) {
-    long span = str_char_span(s, i);
-    int member = span == 1 ? in[(unsigned char)s->p[i]] : in[0x80];
-    if (member && prev >= 0 && prev_span == span && memcmp(s->p + prev, s->p + i, (size_t)span) == 0) {
-      changed = 1;
-    } else {
-      buf_put(&b, s->p + i, (size_t)span);
-    }
-    prev = i;
-    prev_span = span;
-    i += span;
-  }
-  if (bang) {
-    if (!changed) {
-      buf_release(&b);
-      *dst = nil_value();
-      return;
-    }
-    mrbbc_str_resize((MV *)recv, 0);
-    mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
-    buf_release(&b);
-    *dst = *recv;
-    return;
-  }
-  {
-    MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
-    buf_release(&b);
-    *dst = out;
-  }
-}
-
-/* String#codepoints: the Integer of each character (a UTF-8 String's code points, CRuby's ArgumentError "invalid byte
- * sequence in UTF-8" for a broken one; the bytes of a BINARY or US-ASCII String) */
-void mrbbc_str_codepoints(MV *dst, const MV *recv) {
-  MV roots[2];
-  MrbbcGCFrame frame;
-  long i = 0;
-  if (tag_of(recv) != MRBBC_STR) no_method("codepoints", recv);
-  mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = *recv;
-  roots[1] = new_ary_value(0);
-  while (i < str_of(&roots[0])->len) {
-    const MStr *s = str_of(&roots[0]);
-    MV cp;
-    if (s->enc == MRBBC_ENC_UTF8) {
-      long span = utf8_span(s->p + i, s->len - i);
-      if (span <= 0) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
-      cp = int_value(utf8_decode((const unsigned char *)s->p, s->len, &i));
-    } else {
-      cp = int_value((unsigned char)s->p[i]);
-      i++;
-    }
-    mrbbc_ary_push(&roots[1], &cp);
-  }
-  *dst = roots[1];
-  mrbbc_gc_leave(&frame);
 }
 
 /* String#grapheme_clusters: UAX #29 extended grapheme clusters (\X in UTF-8 via Onigmo, single bytes on invalid UTF-8
@@ -10430,24 +10384,11 @@ void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens) {
   if (gem_removed(recv, name, tokens)) no_method(name, recv);
 }
 
-/* The names of the program's symbols that removed gems define, with their tokens, registered at the start of the program:
- * a dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site does. */
-typedef struct GemLayer { const char *name, *tokens; } GemLayer;
-static GemLayer *gem_layers;
-static long gem_nlayers;
-void mrbbc_gem_layer(const char *name, const char *tokens) {
-  GemLayer *v = realloc(gem_layers, (size_t)(gem_nlayers + 1) * sizeof *v);
-  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gem_layers = v;
-  gem_layers[gem_nlayers].name = name;
-  gem_layers[gem_nlayers++].tokens = tokens;
-}
+/* A dynamic send (mrbbc_find_dyn) and respond_to? of a program symbol that a removed gem defines (gem_layer_names, the
+ * "mrbgem layers" tables above) check it as a send site does. */
 static int gem_removed_dyn(const MV *recv, const char *name) {
-  long i;
-  for (i = 0; i < gem_nlayers; i++) {
-    if (strcmp(gem_layers[i].name, name) == 0) return gem_removed(recv, name, gem_layers[i].tokens);
-  }
-  return 0;
+  long i = gem_find(gem_layer_names, gem_nlayers, name);
+  return i >= 0 && gem_removed(recv, name, gem_layer_tokens[i]);
 }
 
 /* ---- the world dump (docs/notes/mrbbc-world-dump.md) ----
@@ -10466,6 +10407,27 @@ static unsigned char *world_entered;  /* by method number: entered before the en
 static long world_nentered;
 static long *world_order;  /* the method numbers in the order of their first entry */
 static long world_norder, world_caporder;
+/* MRBBC_WORLD_DUMP_UNTIL=exit: the world is written when the entry starts, as without it, but the program runs on to its end
+ * and the reflective sites are traced (and written, world_file) until then */
+static int world_until_exit;
+static FILE *world_file;
+
+/* The reflective sites (mrbbc_world_site; the lowering's --trace-reflection): each call site of send, public_send, method,
+ * respond_to? and the others with a name argument, in a method body, and the names it was called with while the dump traced
+ * (the boot, and after the entry under MRBBC_WORLD_DUMP_UNTIL=exit). A site is its body's method number, the path from the
+ * body's irep to the call's and the call's pc. A site keeps at most WORLD_SITE_NAMES names: one with more, or called with a
+ * name that is no Symbol or String (or one too long to keep), is incomplete. */
+#define WORLD_SITE_NAMES 64
+typedef struct WorldSite {
+  int id;
+  const char *path, *sym;
+  long pc, calls;
+  char **names;
+  long nnames;
+  int incomplete;
+} WorldSite;
+static WorldSite *world_sites;
+static long world_nsites, world_capsites;
 
 static void world_str(FILE *f, const char *s) {
   const unsigned char *p = (const unsigned char *)s;
@@ -10634,7 +10596,109 @@ static void world_method(FILE *f, WorldSet *s, int id) {
   fprintf(f, ",\"singleton\":%s}", kind == OWNER_INSTANCE ? "false" : "true");
 }
 
-/* Write the dump to path (stdout for "-"). 0 when it could not be written. */
+/* The report of a reflective site before its call (the lowering's --trace-reflection): the name it calls (name; splat: the
+ * Array of its arguments, whose first element is the name), recorded while the dump traces. */
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat) {
+  WorldSite *site = NULL;
+  const char *key = NULL;
+  MV first;
+  long i, n = 0;
+  if (world_path == NULL || (world_done && world_file == NULL)) return;
+  for (i = 0; i < world_nsites; i++) {
+    if (world_sites[i].id == id && world_sites[i].pc == pc && strcmp(world_sites[i].path, path) == 0) {
+      site = &world_sites[i];
+      break;
+    }
+  }
+  if (site == NULL) {
+    if (world_nsites == world_capsites) {
+      long cap = world_capsites ? 2 * world_capsites : 16;
+      WorldSite *v = realloc(world_sites, (size_t)cap * sizeof *v);
+      if (v == NULL) return;
+      world_sites = v;
+      world_capsites = cap;
+    }
+    site = &world_sites[world_nsites++];
+    memset(site, 0, sizeof *site);
+    site->id = id;
+    site->path = path;
+    site->pc = pc;
+    site->sym = sym;
+  }
+  site->calls++;
+  if (splat) {
+    if (tag_of(name) != MRBBC_ARY || ary_of(name)->len == 0) {
+      site->incomplete = 1;
+      return;
+    }
+    first = ary_of(name)->items[0];
+    name = &first;
+  }
+  if (tag_of(name) == MRBBC_SYM) {
+    key = sym_of(name);
+    n = (long)strlen(key);
+  } else if (tag_of(name) == MRBBC_STR && str_of(name)->len < 256 &&
+             (str_of(name)->len == 0 || memchr(str_of(name)->p, '\0', (size_t)str_of(name)->len) == NULL)) {
+    key = str_of(name)->p;
+    n = str_of(name)->len;
+  } else {
+    site->incomplete = 1; /* a name that is no Symbol or String: the call raises, or calls what the trace cannot name */
+    return;
+  }
+  for (i = 0; i < site->nnames; i++) {
+    if ((long)strlen(site->names[i]) == n && (n == 0 || memcmp(site->names[i], key, (size_t)n) == 0)) return;
+  }
+  if (site->nnames == WORLD_SITE_NAMES) {
+    site->incomplete = 1;
+    return;
+  }
+  if (site->names == NULL) site->names = calloc(WORLD_SITE_NAMES, sizeof *site->names);
+  if (site->names == NULL || (site->names[site->nnames] = malloc((size_t)n + 1)) == NULL) {
+    site->incomplete = 1;
+    return;
+  }
+  if (n > 0) memcpy(site->names[site->nnames], key, (size_t)n);
+  site->names[site->nnames++][n] = '\0';
+}
+
+/* how far the reflective sites were traced ("entry": the boot; "exit": the whole run) and the sites, closing the dump */
+static void world_sites_out(FILE *f, const char *until) {
+  long i, j;
+  fputs(",\n\"trace\":", f);
+  world_str(f, until);
+  fputs(",\n\"reflective_sites\":[", f);
+  for (i = 0; i < world_nsites; i++) {
+    const WorldSite *site = &world_sites[i];
+    MClass *owner;
+    int kind;
+    const char *name = world_def_name(site->id, &owner, &kind);
+    if (i) fputs(",\n  ", f);
+    fprintf(f, "{\"id\":%d,\"owner\":", site->id);
+    /* (an anonymous class's site: no compiler names its body, null) */
+    world_str(f, owner != NULL && !owner->anon ? owner->name : NULL);
+    fputs(",\"method\":", f);
+    world_str(f, name);
+    fprintf(f, ",\"singleton\":%s,\"path\":", kind == OWNER_INSTANCE ? "false" : "true");
+    world_str(f, site->path);
+    fprintf(f, ",\"pc\":%ld,\"sym\":", site->pc);
+    world_str(f, site->sym);
+    fprintf(f, ",\"calls\":%ld,\"complete\":%s,\"names\":[", site->calls, site->incomplete ? "false" : "true");
+    for (j = 0; j < site->nnames; j++) {
+      if (j) fputc(',', f);
+      world_str(f, site->names[j]);
+    }
+    fputs("]}", f);
+  }
+  fputs("]}\n", f);
+}
+
+static void world_close(FILE *f) {
+  if (f == stdout) fflush(f);
+  else fclose(f);
+}
+
+/* Write the dump to path (stdout for "-"). 0 when it could not be written. At the entry under MRBBC_WORLD_DUMP_UNTIL=exit, the
+ * reflective sites are left for the program's end (world_file, world_at_exit). */
 int mrbbc_world_dump(const char *path) {
   FILE *f = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
   WorldSet s = {NULL, 0, 0};
@@ -10670,9 +10734,9 @@ int mrbbc_world_dump(const char *path) {
   for (i = 0; i < gem_nlayers; i++) {
     if (i) fputc(',', f);
     fputs("{\"name\":", f);
-    world_str(f, gem_layers[i].name);
+    world_str(f, gem_layer_names[i]);
     fputs(",\"tokens\":", f);
-    world_str(f, gem_layers[i].tokens);
+    world_str(f, gem_layer_tokens[i]);
     fputc('}', f);
   }
   fputs("]},\n\"classes\":[", f);
@@ -10716,14 +10780,26 @@ int mrbbc_world_dump(const char *path) {
     world_consts(f, &s, m->sconsts);
     fputc('}', f);
   }
-  fputs("]}\n", f);
+  fputc(']', f);
   free(s.v);
-  if (f == stdout) fflush(f);
-  else fclose(f);
+  if (world_until_exit && world_at != NULL && world_done) {
+    fflush(f);
+    world_file = f;
+    return 1;
+  }
+  world_sites_out(f, world_at != NULL && world_done ? "entry" : "exit");
+  world_close(f);
   return 1;
 }
 
 static void world_at_exit(void) {
+  if (world_file != NULL) {
+    FILE *f = world_file;
+    world_file = NULL;
+    world_sites_out(f, "exit");
+    world_close(f);
+    return;
+  }
   if (world_done || world_path == NULL) return;
   world_done = world_at == NULL;
   if (!mrbbc_world_dump(world_path)) fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
@@ -10733,6 +10809,8 @@ static void world_at_exit(void) {
 /* Dump the world to path when the method at (Owner#name, Owner.name, or name: a method of Object) starts, or when the program
  * exits (at NULL or "exit"). The host reports each method's start with mrbbc_world_enter. */
 void mrbbc_world_dump_setup(const char *path, const char *at) {
+  const char *until = getenv("MRBBC_WORLD_DUMP_UNTIL");
+  world_until_exit = until != NULL && strcmp(until, "exit") == 0;
   world_path = path;
   world_at = at != NULL && *at != '\0' && strcmp(at, "exit") != 0 ? at : NULL;
   world_entry_id = world_at != NULL ? -2 : -1;
@@ -10775,7 +10853,8 @@ void mrbbc_world_enter(int id) {
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
-      exit(0);
+      if (world_file == NULL) exit(0);
+      return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
   }
   if (id >= world_nentered) {
@@ -12127,64 +12206,6 @@ static void ary_group_by(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
-/* Hash#transform_values { |v| ... }: a new Hash with the same keys and the block's value for each. */
-static void hash_transform_values(MV *dst, const MV *recv, const MV *blk) {
-  MV roots[8];
-  MrbbcGCFrame frame;
-  long i;
-  mrbbc_gc_enter(&frame, roots, 8);
-  roots[0] = *recv;
-  roots[1] = *blk;
-  mrbbc_hash_new(&roots[2], 0);
-  for (i = 0; i < hash_of(&roots[0])->len; i++) {
-    roots[6] = hash_of(&roots[0])->keys[i];
-    roots[5] = hash_of(&roots[0])->vals[i];
-    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
-    if (mrbbc_unwinding()) break;
-    mrbbc_hash_set(&roots[2], &roots[6], &roots[3]);
-  }
-  *dst = roots[2];
-  mrbbc_gc_leave(&frame);
-}
-
-/* Hash#transform_keys { |k| ... }: a new Hash of the block's keys with the same values, in order (a later pair whose new key
- * is an earlier one's replaces its value) */
-static void hash_transform_keys(MV *dst, const MV *recv, const MV *blk) {
-  MV roots[8];
-  MrbbcGCFrame frame;
-  long i;
-  mrbbc_gc_enter(&frame, roots, 8);
-  roots[0] = *recv;
-  roots[1] = *blk;
-  mrbbc_hash_new(&roots[2], 0);
-  for (i = 0; i < hash_of(&roots[0])->len; i++) {
-    roots[6] = hash_of(&roots[0])->vals[i];
-    roots[5] = hash_of(&roots[0])->keys[i];
-    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
-    if (mrbbc_unwinding()) break;
-    mrbbc_hash_set(&roots[2], &roots[3], &roots[6]);
-  }
-  *dst = roots[2];
-  mrbbc_gc_leave(&frame);
-}
-
-/* String#each_char without a block: the one-byte Strings of the receiver, in order (as mrbbc_iter's each_char yields them) */
-void mrbbc_str_chars(MV *dst, const MV *recv) {
-  MV roots[3];
-  MrbbcGCFrame frame;
-  long i;
-  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "each_char");
-  mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *recv;
-  roots[1] = new_ary_value(0);
-  for (i = 0; i < str_of(&roots[0])->len; i++) {
-    roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1);
-    mrbbc_ary_push(&roots[1], &roots[2]);
-  }
-  *dst = roots[1];
-  mrbbc_gc_leave(&frame);
-}
-
 /* String#each_line without a block: the newline-delimited Strings of the receiver, in order. */
 void mrbbc_str_lines(MV *dst, const MV *recv) {
   MV roots[3];
@@ -13044,8 +13065,24 @@ static void bn_muladd(MBig *x, uint32_t m, uint32_t a) {
   *x = t;
 }
 
+/* An Integer of an unsigned 64-bit word (a Bignum above INT64_MAX; String#unpack's Q and J) */
+RT_SHARED void int_of_u64(MV *dst, uint64_t w) {
+  MBig big;
+  if (w <= (uint64_t)INT64_MAX) {
+    *dst = int_value((int64_t)w);
+    return;
+  }
+  bn_zero(&big, 0);
+  bn_muladd(&big, 1, (uint32_t)(w >> 32));
+  bn_muladd(&big, 0x10000u, 0);
+  bn_muladd(&big, 0x10000u, (uint32_t)(w & 0xffffffffu));
+  bn_trim(&big);
+  bn_to_mv(dst, &big);
+  bn_free(&big);
+}
+
 /* exc 0 (Integer(s, exception: false)): an invalid String is nil, not an ArgumentError; a bad radix still raises */
-static void kernel_integer_str(MV *dst, const MV *str, long base, int exc) {
+RT_SHARED void kernel_integer_str(MV *dst, const MV *str, long base, int exc) {
   const MStr *s = str_of(str);
   long i = 0, end = s->len, digits = 0;
   int neg = 0;
@@ -13212,6 +13249,73 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
+ * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
+ * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an
+ * Integer), st[3] and st[4] the block's argv (self, then the item), st[5] the block's value, st[6] map's result.
+ * mrbbc_it_begin answers 0, and changes nothing, when the receiver is not the builtin's (another class, an Array of an
+ * Enumerator's several values, a limit that is not an Integer): the caller then makes the closure and calls the builtin, as
+ * before. The steps are those of mrbbc_iter, mrbbc_int_times and mrbbc_int_step: an Array's length is read at each step,
+ * times and upto read their bounds once. */
+int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind) {
+  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) {
+    if (tag_of(recv) != MRBBC_ARY || HDR(ptr_of(recv))->multi) return 0;
+  } else if (tag_of(recv) != MRBBC_INT) {
+    return 0;
+  } else if ((kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO) && tag_of(limit) != MRBBC_INT) {
+    return 0;
+  }
+  st[0] = *recv;
+  st[1] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *limit : nil_value();
+  st[2] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *recv : int_value(0);
+  st[3] = *self;
+  st[4] = st[5] = st[6] = nil_value();
+  if (kind == MRBBC_IT_MAP) st[6] = new_ary_value(ary_of(&st[0])->len);
+  return 1;
+}
+
+/* The next item into st[4]: 0 when the loop is done. mrbbc_it_ary steps each and map (the index is below the Array's length,
+ * a small Integer), mrbbc_it_next the Integer loops. */
+int mrbbc_it_ary(MV *st) {
+  const MAry *a = ary_of(&st[0]);
+  long i = (long)int_of(&st[2]);
+  if (i >= a->len) return 0;
+  st[4] = a->items[i];
+  st[2] = int_value(i + 1);
+  return 1;
+}
+
+int mrbbc_it_next(MV *st, int kind) {
+  int64_t i = int_of(&st[2]);
+  switch (kind) {
+    case MRBBC_IT_EACH:
+    case MRBBC_IT_MAP:
+      return mrbbc_it_ary(st);
+    case MRBBC_IT_TIMES:
+      if (i >= int_of(&st[0])) return 0;
+      break;
+    case MRBBC_IT_UPTO:
+      if (i > int_of(&st[1])) return 0;
+      break;
+    default:
+      if (i < int_of(&st[1])) return 0;
+      break;
+  }
+  st[4] = st[2];
+  st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
+  return 1;
+}
+
+/* map's step: the block's value joins the result. */
+void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[6], &st[5]); }
+
+/* The loop's value into dst (the receiver, map's result), and the slot let go. */
+void mrbbc_it_end(MV *dst, MV *st, int kind) {
+  long k;
+  *dst = kind == MRBBC_IT_MAP ? st[6] : st[0];
+  for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
+}
+
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
   MV roots[6];
@@ -13230,7 +13334,7 @@ void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk)
   mrbbc_gc_leave(&frame);
 }
 
-static int utf8_encode(unsigned char *out, int64_t cp) {
+RT_SHARED int utf8_encode(unsigned char *out, int64_t cp) {
   if (cp < 0x80) { out[0] = (unsigned char)cp; return 1; }
   if (cp < 0x800) { out[0] = (unsigned char)(0xc0 | (cp >> 6)); out[1] = (unsigned char)(0x80 | (cp & 0x3f)); return 2; }
   if (cp < 0x10000) {
@@ -13244,7 +13348,7 @@ static int utf8_encode(unsigned char *out, int64_t cp) {
 }
 
 /* Decodes one UTF-8 character at p[*pos]; raises ArgumentError when it is malformed (as unpack("U*") does). */
-static int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
+RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
   unsigned char c = p[*pos];
   int len, i;
   int64_t cp;
@@ -13262,346 +13366,9 @@ static int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
   return cp;
 }
 
-/* Array#pack and String#unpack: a directive interpreter, as CRuby's for these directives. Integers: C c (8 bits), S s v n (16),
- * L l V N I i (32), Q q J j (64); S s L l I i Q q J j take _ or ! (native size: L and l are then 64 bits) and < or >
- * (little- or big-endian; the default, as for v and V, is the host's little-endian order; n and N are big-endian).
- * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
- * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
- * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
- * H and h (pack only): a String of hex digits; m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
- * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
- * Other directives (B b M u w, @ X, P p) are not lowered. */
-typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
-
-/* The next directive of fmt at *pos (0 at the end). */
-static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
-  long i = *pos;
-  char msg[96];
-  while (i < fmt->len && (fmt->p[i] == ' ' || fmt->p[i] == '\t' || fmt->p[i] == '\n')) i++;
-  if (i >= fmt->len) { *pos = i; return 0; }
-  memset(d, 0, sizeof *d);
-  d->ch = fmt->p[i++];
-  switch (d->ch) {
-    case 'C': d->size = 1; break;
-    case 'c': d->size = 1; d->sign = 1; break;
-    case 'S': case 'v': d->size = 2; break;
-    case 's': d->size = 2; d->sign = 1; break;
-    case 'n': d->size = 2; d->big = 1; break;
-    case 'L': case 'V': case 'I': d->size = 4; break;
-    case 'l': case 'i': d->size = 4; d->sign = 1; break;
-    case 'N': d->size = 4; d->big = 1; break;
-    case 'Q': case 'J': d->size = 8; break;
-    case 'q': case 'j': d->size = 8; d->sign = 1; break;
-    case 'U': d->size = 0; break;
-    case 'e': case 'f': case 'F': d->size = 4; d->flt = 1; break;
-    case 'g': d->size = 4; d->flt = 1; d->big = 1; break;
-    case 'E': case 'd': case 'D': d->size = 8; d->flt = 1; break;
-    case 'G': d->size = 8; d->flt = 1; d->big = 1; break;
-    case 'x': d->size = 1; break;
-    case 'H': case 'h': d->size = 0; break; /* a hex String (pack only): its count is of nibbles */
-    case 'm': d->size = 0; break; /* base64 of a String (pack only): its count is the bytes of a line */
-    case 'a': case 'A': case 'Z': d->size = 1; d->str = 1; break;
-    default:
-      snprintf(msg, sizeof msg, "pack/unpack directive '%c' is not lowered yet", d->ch);
-      mrbbc_raise("NotImplementedError", msg);
-  }
-  while (i < fmt->len && strchr("_!<>", fmt->p[i])) {
-    char m = fmt->p[i++];
-    if (!strchr("SsLlIiQqJj", d->ch)) {
-      snprintf(msg, sizeof msg, "'%c' allowed only after types sSiIlLqQjJ", m);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    if (m == '<') d->big = 0;
-    else if (m == '>') d->big = 1;
-    else if (d->ch == 'L' || d->ch == 'l') d->size = 8;
-  }
-  d->count = 1;
-  if (i < fmt->len && fmt->p[i] == '*') {
-    d->star = 1;
-    i++;
-  } else if (i < fmt->len && fmt->p[i] >= '0' && fmt->p[i] <= '9') {
-    d->count = 0;
-    while (i < fmt->len && fmt->p[i] >= '0' && fmt->p[i] <= '9') {
-      if (d->count > (1L << 24)) mrbbc_raise("RangeError", "pack length too big");
-      d->count = d->count * 10 + (fmt->p[i++] - '0');
-    }
-  }
-  *pos = i;
-  return 1;
-}
-
-static const MStr *pack_fmt(const MV *fmt) {
-  char msg[160];
-  if (tag_of(fmt) != MRBBC_STR) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(fmt));
-    mrbbc_raise("TypeError", msg);
-  }
-  return str_of(fmt);
-}
-
-void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
-  MV out;
-  const MStr *fmt;
-  PackDir d;
-  long pos = 0, item = 0, k, first = 1;
-  unsigned char enc = MRBBC_ENC_BINARY;
-  int mark;
-  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "pack");
-  fmt = pack_fmt(fmt_v);
-  out = new_str_enc(MRBBC_ENC_BINARY, "", 0);
-  mark = gc_protect(&out);
-  while (pack_next(fmt, &pos, &d)) {
-    long count = d.star ? (d.ch == 'x' ? 0 : ary_of(recv)->len - item) : d.count;
-    if (first && d.ch == 'U') enc = MRBBC_ENC_UTF8;
-    first = 0;
-    if (d.str) {
-      /* a, A, Z: one String element, its bytes cut or padded to the width */
-      const MV *v;
-      long have, width, pad;
-      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
-      v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
-      have = str_of(v)->len;
-      width = d.star ? have + (d.ch == 'Z' ? 1 : 0) : d.count;
-      if (have > width) have = width;
-      mrbbc_str_append(&out, str_of(v)->p, have);
-      for (pad = have; pad < width; pad++) mrbbc_str_append(&out, d.ch == 'A' ? " " : "", 1);
-      continue;
-    }
-    if (d.ch == 'm') {
-      /* one String in base64 (RFC 2045): lines of count / 3 * 3 bytes (45 for a count under 3 or none), each ended by a
-       * newline; m0 is one unbroken line */
-      static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-      const MV *v;
-      long len, line, i, at = 0;
-      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
-      v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
-      len = str_of(v)->len;
-      line = !d.star && d.count == 0 ? 0 : (d.star || d.count < 3 ? 45 : d.count / 3 * 3);
-      while (at < len) {
-        long end = line == 0 || len - at < line ? len : at + line;
-        for (i = at; i < end; i += 3) {
-          const unsigned char *p = (const unsigned char *)str_of(v)->p + i;
-          long left = end - i;
-          char q[4];
-          q[0] = b64[p[0] >> 2];
-          q[1] = b64[((p[0] & 3) << 4) | (left > 1 ? p[1] >> 4 : 0)];
-          q[2] = left > 1 ? b64[((p[1] & 15) << 2) | (left > 2 ? p[2] >> 6 : 0)] : '=';
-          q[3] = left > 2 ? b64[p[2] & 63] : '=';
-          mrbbc_str_append(&out, q, 4);
-        }
-        if (line != 0) mrbbc_str_append(&out, "\n", 1);
-        at = end;
-      }
-      continue;
-    }
-    if (d.ch == 'H' || d.ch == 'h') {
-      /* one String of hex digits, high nibble first (H) or low first (h); count nibbles (* all), missing ones are 0, as
-       * CRuby's (a letter is its low four bits plus 9) */
-      const MV *v;
-      const MStr *t;
-      long nib, i;
-      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
-      v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
-      t = str_of(v);
-      nib = d.star ? t->len : count;
-      for (i = 0; i < nib; i += 2) {
-        unsigned char hi = 0, lo = 0, ch;
-        int j;
-        for (j = 0; j < 2 && i + j < nib; j++) {
-          unsigned char c = i + j < t->len ? (unsigned char)t->p[i + j] : 0;
-          unsigned char x = (unsigned char)(((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? ((c & 15) + 9) & 15 : c & 15);
-          if (j == 0) hi = x; else lo = x;
-        }
-        ch = d.ch == 'H' ? (unsigned char)(hi << 4 | lo) : (unsigned char)(lo << 4 | hi);
-        mrbbc_str_append(&out, (const char *)&ch, 1);
-      }
-      continue;
-    }
-    for (k = 0; k < count; k++) {
-      unsigned char buf[8];
-      const MV *v;
-      int b;
-      if (d.ch == 'x') {
-        mrbbc_str_append(&out, "", 1);
-        continue;
-      }
-      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
-      v = &ary_of(recv)->items[item++];
-      if (d.ch == 'U') {
-        unsigned char u[4];
-        int64_t cp;
-        if (tag_of(v) == MRBBC_FLT) cp = (int64_t)flt_of(v);
-        else if (tag_of(v) == MRBBC_INT) cp = int_of(v);
-        else {
-          char msg[160];
-          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-          mrbbc_raise("TypeError", msg);
-        }
-        if (cp < 0 || cp > 0x10ffff) mrbbc_raise("RangeError", "pack(U): value out of range");
-        mrbbc_str_append(&out, (const char *)u, utf8_encode(u, cp));
-        continue;
-      }
-      if (d.flt) {
-        double x = 0;
-        if (tag_of(v) == MRBBC_FLT) x = flt_of(v);
-        else if (tag_of(v) == MRBBC_INT) x = (double)int_of(v);
-        else if (tag_of(v) == MRBBC_BIG) x = big_double_mv(v);
-        else {
-          char msg[160];
-          snprintf(msg, sizeof msg, "can't convert %s into Float", type_text(v));
-          mrbbc_raise("TypeError", msg);
-        }
-        if (d.size == 4) {
-          float f = (float)x;
-          uint32_t w;
-          memcpy(&w, &f, 4);
-          for (b = 0; b < 4; b++) buf[d.big ? 3 - b : b] = (unsigned char)(w >> (8 * b));
-        } else {
-          uint64_t w;
-          memcpy(&w, &x, 8);
-          for (b = 0; b < 8; b++) buf[d.big ? 7 - b : b] = (unsigned char)(w >> (8 * b));
-        }
-      } else {
-        uint64_t w = 0;
-        if (tag_of(v) == MRBBC_INT) w = (uint64_t)int_of(v);
-        else if (tag_of(v) == MRBBC_FLT) w = (uint64_t)(int64_t)flt_of(v);
-        else if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "Array#pack of a Bignum is not lowered yet");
-        else {
-          char msg[160];
-          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-          mrbbc_raise("TypeError", msg);
-        }
-        for (b = 0; b < d.size; b++) buf[d.big ? d.size - 1 - b : b] = (unsigned char)(w >> (8 * b));
-      }
-      mrbbc_str_append(&out, (const char *)buf, d.size);
-    }
-  }
-  str_of(&out)->enc = enc;
-  gc_unprotect(mark);
-  *dst = out;
-}
-
-/* The values of unpack pushed onto out, or (one) only the first one, into *first. A short string gives nil for each missing
- * value of a counted directive; a * stops at the end. */
-static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *first) {
-  PackDir d;
-  long pos = 0, at = 0, k;
-  while (pack_next(fmt, &pos, &d)) {
-    if (d.ch == 'H' || d.ch == 'h' || d.ch == 'm') {
-      char msg[96];
-      snprintf(msg, sizeof msg, "unpack directive '%c' is not lowered yet", d.ch);
-      mrbbc_raise("NotImplementedError", msg);
-    }
-    if (d.str) {
-      /* a, A, Z: one ASCII-8BIT String of the next count bytes (* the rest) */
-      long n = d.star ? s->len - at : d.count, keep;
-      MV v;
-      if (n > s->len - at) n = s->len - at;
-      keep = n;
-      if (d.ch == 'Z') {
-        long z;
-        for (z = 0; z < n && s->p[at + z] != '\0'; z++) {}
-        keep = z;
-        if (d.star && z < n) n = z + 1;
-      } else if (d.ch == 'A') {
-        while (keep > 0 && (s->p[at + keep - 1] == ' ' || s->p[at + keep - 1] == '\0')) keep--;
-      }
-      v = new_str_enc(MRBBC_ENC_BINARY, s->p + at, keep);
-      at += n;
-      if (one) { *first = v; return; }
-      mrbbc_ary_push(out, &v);
-      continue;
-    }
-    if (d.ch == 'x') {
-      long count = d.star ? 0 : d.count;
-      if (at + count > s->len) mrbbc_raise("ArgumentError", "x outside of string");
-      at += count;
-      continue;
-    }
-    for (k = 0; d.star || k < d.count; k++) {
-      MV v = nil_value();
-      if (d.ch == 'U') {
-        if (at >= s->len) {
-          if (d.star) break;
-        } else {
-          v = int_value(utf8_decode((const unsigned char *)s->p, s->len, &at));
-        }
-      } else if (at + d.size > s->len) {
-        if (d.star) break;  /* the bytes left stay for the next directive (CRuby and mruby read them there) */
-      } else {
-        uint64_t w = 0;
-        int b;
-        for (b = 0; b < d.size; b++) w |= (uint64_t)(unsigned char)s->p[at + (d.big ? d.size - 1 - b : b)] << (8 * b);
-        at += d.size;
-        if (d.flt) {
-          if (d.size == 4) {
-            uint32_t w32 = (uint32_t)w;
-            float f;
-            memcpy(&f, &w32, 4);
-            v = flt_value((double)f);
-          } else {
-            double x;
-            memcpy(&x, &w, 8);
-            v = flt_value(x);
-          }
-        } else if (d.sign) {
-          int64_t x = d.size == 8 ? (int64_t)w
-                                  : (int64_t)(w ^ (1ULL << (8 * d.size - 1))) - (int64_t)(1ULL << (8 * d.size - 1));
-          v = int_value(x);
-        } else if (d.size == 8 && w > (uint64_t)INT64_MAX) {
-          MBig big;
-          bn_zero(&big, 0);
-          bn_muladd(&big, 1, (uint32_t)(w >> 32));
-          bn_muladd(&big, 0x10000u, 0);
-          bn_muladd(&big, 0x10000u, (uint32_t)(w & 0xffffffffu));
-          bn_trim(&big);
-          bn_to_mv(&v, &big);
-          bn_free(&big);
-        } else {
-          v = int_value((int64_t)w);
-        }
-      }
-      if (one) { *first = v; return; }
-      mrbbc_ary_push(out, &v);
-    }
-  }
-}
-
-void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) {
-  MV roots[3];
-  MrbbcGCFrame frame;
-  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack");
-  mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *recv;
-  roots[2] = *fmt;
-  pack_fmt(&roots[2]);
-  roots[1] = new_ary_value(0);
-  unpack_into(&roots[1], str_of(&roots[0]), str_of(&roots[2]), 0, NULL);
-  *dst = roots[1];
-  mrbbc_gc_leave(&frame);
-}
-
-void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
-  MV first = nil_value();
-  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
-  unpack_into(NULL, str_of(recv), pack_fmt(fmt), 1, &first);
-  *dst = first;
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_pack.c"
+#endif
 
 void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
   MV roots[4];
@@ -14671,7 +14438,7 @@ void mrbbc_kernel_array(MV *dst, MV *argv, long argc) {
  * ArgumentError otherwise), nil and the other kinds CRuby's TypeError; exc 0 (exception: false) gives nil for those. A String
  * with underscores, a hexadecimal one or NaN and Infinity spellings, a program object with to_f and the runtime's other
  * values raise NotImplementedError. */
-static void kernel_float(MV *dst, const MV *v, int exc) {
+RT_SHARED void kernel_float(MV *dst, const MV *v, int exc) {
   if (tag_of(v) == MRBBC_FLT) { *dst = *v; return; }
   if (tag_of(v) == MRBBC_INT) { *dst = flt_value((double)int_of(v)); return; }
   if (tag_of(v) == MRBBC_STR) {
@@ -18350,6 +18117,156 @@ void mrbbc_gc_set_threshold(long bytes) {
   gc_threshold = gc_forced ? (size_t)bytes : auto_threshold();
 }
 
+/* ---- Objects that do not escape (mrb_lower.cpp's esc_*; "Objects that do not escape" in mrbbc-pathb.md) ----
+ * The lowered code of a method keeps a flag per register that may hold an instance it owns: one it made (a new below) or
+ * one a method it called made and handed back (mrbbc_esc_ret, mrbbc_esc_take), that nothing else has seen. Where such an
+ * instance dies (its last register is written or dead after a call of a method that does not keep it), mrbbc_obj_dead
+ * puts it in its class's pool; the next new of the class takes it back. Every check the lowering cannot make ahead of time
+ * is the escape epoch: a method that was passed an instance it may not keep bumps it when it calls something that may
+ * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
+ * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
+ * every pool (esc_gen), so the pools need no marking. */
+static long esc_epoch = 1;
+static int esc_off;            /* the epoch ran out: nothing is reused any more */
+static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
+static MV esc_cell;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static int esc_cell_set;
+
+long mrbbc_esc_epoch(void) { return esc_epoch; }
+
+void mrbbc_esc_bump(void) {
+  if (esc_epoch == LONG_MAX) esc_off = 1;
+  else esc_epoch++;
+}
+
+/* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
+ * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
+void mrbbc_obj_dead(const MV *v, long e0) {
+  MObj *o;
+  MClass *c;
+  int i;
+  if (esc_off || e0 != esc_epoch || tag_of(v) != MRBBC_OBJ || is_main_object(v)) return;
+  o = obj_of(v);
+  c = o->cls;
+  if (HDR(o)->kind != GC_OBJ || c == NULL || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen) return;
+  if (c->esc_gen != gc_runs) {
+    c->esc_gen = gc_runs;
+    c->esc_n = 0;
+  }
+  for (i = 0; i < c->esc_n; i++) {
+    if (c->esc_pool[i] == o) return;
+  }
+  if (c->esc_n < (int)(sizeof c->esc_pool / sizeof c->esc_pool[0])) c->esc_pool[c->esc_n++] = o;
+}
+
+/* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
+ * method whose callers take sets the cell, so a caller never reads one that another method set. */
+void mrbbc_esc_ret(const MV *v, long own, long e0) {
+  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ;
+  if (esc_cell_set) esc_cell = *v;
+}
+
+int mrbbc_esc_take(const MV *v) {
+  const int r = esc_cell_set && same_value(&esc_cell, v);
+  esc_cell_set = 0;
+  return r;
+}
+
+/* A new site's cell (mrbbc_new_simple): the class it last saw and the method epoch then, and what that class's initialize
+ * does: count instance variables (-1: the fast path does not apply), names[i] set to args[idx[i]], in order. */
+#define SINIT_MAX 8
+typedef struct SInitCell {
+  MClass *cls;
+  unsigned long epoch;
+  const char *const *names;
+  long count;
+  long sym[SINIT_MAX];
+  unsigned char idx[SINIT_MAX];
+} SInitCell;
+typedef char sinit_cell_fits[sizeof(SInitCell) <= 128 ? 1 : -1];
+
+/* whether mrbbc_alloc makes an instance of c with obj_new, and mrbbc_find_init then only looks up a program initialize */
+static int new_plain(MClass *c) {
+  if (c == NULL || c->is_module || c->is_struct || c->is_data || c->name == NULL) return 0;
+  if (c == builtin_cls(BC_ARRAY) || c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRING) ||
+      c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
+      c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
+    return 0;
+  if (hash_subclass(c) || exception_class(c)) return 0;
+  return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
+}
+
+/* table: the program's simple initializers, each a descriptor "id count i0 i1 ..." then its count names, ending in an empty descriptor */
+static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *table) {
+  MDef *d;
+  cell->cls = c;
+  cell->epoch = meth_epoch;
+  cell->count = -1;
+  if (!new_plain(c)) return;
+  d = find_chain(c, "initialize", NULL);
+  if (d == NULL || d->has_proc || d->ivar != NULL || d->kd || d->min != n || d->max != n) return;
+  while (*table != NULL && **table != '\0') {
+    char *end;
+    const long id = strtol(table[0], &end, 10), count = strtol(end, &end, 10);
+    long i;
+    if (id == d->id) {
+      if (count > SINIT_MAX) return;
+      for (i = 0; i < count; i++) {
+        cell->idx[i] = (unsigned char)strtol(end, &end, 10);
+        cell->sym[i] = intern(table[1 + i]);
+      }
+      cell->names = table + 1;
+      cell->count = count;
+      return;
+    }
+    table += 1 + count;
+  }
+}
+
+/* an instance of c in the pool whose instance variables are exactly the cell's names, in order (it then becomes, with the
+ * values set in place, what a new instance with the initialize run is; the caches that name its nodes stay right) */
+static MObj *esc_pop(MClass *c, const SInitCell *cell) {
+  while (c->esc_gen == gc_runs && c->esc_n > 0) {
+    MObj *o = c->esc_pool[--c->esc_n];
+    MIvar *v = o->ivars;
+    long i = cell->count;
+    if (o->cls != c || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen || HDR(o)->kind != GC_OBJ) continue;
+    while (i > 0 && v != NULL && v->sym == cell->sym[i - 1]) {
+      v = v->next;
+      i--;
+    }
+    if (i == 0 && v == NULL) return o;
+  }
+  return NULL;
+}
+
+/* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
+ * variables set from its parameters) and cls is a plain class: the instance is a pooled one or a new one, with the instance
+ * variables set as that initialize sets them, without calling it. 0 when this does not apply (the caller's new runs). */
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+  SInitCell *cell = cellp;
+  MClass *c;
+  MObj *o;
+  long i;
+  /* a world dump records the methods the boot enters (mrbbc_world_enter): initialize is called, as the program says */
+  if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
+  c = cls_of(cls);
+  if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
+  if (cell->count < 0) return 0;
+  o = esc_pop(c, cell);
+  if (o != NULL) {
+    MIvar *v = o->ivars;
+    for (i = cell->count; i-- > 0; v = v->next) v->val = args[cell->idx[i]];
+    set_obj(dst, MRBBC_OBJ, o);
+    esc_reused++;
+    return 1;
+  }
+  o = obj_new(c);
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < cell->count; i++) mrbbc_setiv(dst, cell->names[i], &args[cell->idx[i]]);
+  return 1;
+}
+
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
  * while the entry runs; the collector is off once it returns. */
 /* MRBBC_GC_STATS=1: at exit, the heap's numbers on stderr (tests/mrbbc/lower/measure.sh reads them):
@@ -18367,6 +18284,7 @@ static void gc_report(void) {
   for (k = 1; k < GC_KIND_LIMIT; k++) {
     if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
   }
+  if (esc_reused != 0) fprintf(stderr, " reused %lu", esc_reused);
   fprintf(stderr, "\n");
 }
 
@@ -19031,6 +18949,11 @@ static void fiber_ctx_init(Fiber *f) {
   size_t usable = (MRBBC_FIBER_STACK + 15) / 16 * 16;
   char *m = malloc(canary + usable);
   int i;
+  if (m == NULL && stack_base != NULL && !gc_busy) {
+    /* out of memory in a small heap: the stacks of fibers no longer reachable go back with a collection, as in gc_alloc */
+    gc_collect();
+    m = malloc(canary + usable);
+  }
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
   gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
@@ -19558,7 +19481,7 @@ static void str_to_i_base(MV *dst, const MStr *s, int64_t base) {
 
 /* String#count's character set: a table of the bytes it names (ranges a-z, a leading ^ negates when more follows). An
  * ASCII set only. */
-static void count_set(unsigned char table[256], const MStr *set) {
+RT_SHARED void count_set(unsigned char table[256], const MStr *set) {
   long i = 0;
   int neg = 0, b;
   memset(table, 0, 256);
@@ -20171,104 +20094,9 @@ static void ary_reverse_range(MV *items, long lo, long hi) {
   }
 }
 
-/* tr's character list of a set: its bytes in order with the ranges (a-z) expanded and a backslash taking the next byte as
- * it is; *neg when it starts with ^ and has more (a negated set, from only). An ASCII set only. The list is out (cap bytes). */
-static long tr_list(const MStr *set, unsigned char *out, long cap, int *neg, int from) {
-  long i = 0, n = 0;
-  *neg = 0;
-  for (i = 0; i < set->len; i++)
-    if ((unsigned char)set->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#tr with a non-ASCII set is not lowered yet");
-  i = 0;
-  if (from && set->len > 1 && set->p[0] == '^') { *neg = 1; i = 1; }
-  while (i < set->len) {
-    unsigned char lo = (unsigned char)set->p[i], hi;
-    int c;
-    if (lo == '\\' && i + 1 < set->len) lo = (unsigned char)set->p[++i];
-    hi = lo;
-    if (i + 2 < set->len && set->p[i + 1] == '-') {
-      hi = (unsigned char)set->p[i + 2];
-      if (lo > hi) {
-        char msg[96];
-        snprintf(msg, sizeof msg, "invalid range \"%c-%c\" in string transliteration", lo, hi);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      i += 3;
-    } else {
-      i++;
-    }
-    for (c = lo; c <= hi; c++) {
-      if (n == cap) mrbbc_raise("NotImplementedError", "String#tr with a set this long is not lowered yet");
-      out[n++] = (unsigned char)c;
-    }
-  }
-  return n;
-}
-
-/* tr (squeeze 0) and tr_s (squeeze 1) of the String recv from the set from to the list to (the last of to stands for the
- * positions past its end; an empty to deletes). A multi-byte character is in a negated set only. The bang forms change recv
- * and give nil when nothing changed. */
-static void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang) {
-  enum { TR_KEEP = -1, TR_DELETE = -2 };
-  unsigned char fl[4096], tl[4096];
-  int map[256], neg, tneg, prev = -3;
-  long nf, nt, i;
-  const MStr *s;
-  Buf b = BUF_INIT;
-  char msg[160];
-  int changed = 0, multi;
-  const MV *bad = tag_of(from) != MRBBC_STR ? from : tag_of(to) != MRBBC_STR ? to : NULL;
-  if (tag_of(recv) != MRBBC_STR) no_method(squeeze ? (bang ? "tr_s!" : "tr_s") : (bang ? "tr!" : "tr"), recv);
-  if (bad) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(bad));
-    mrbbc_raise("TypeError", msg);
-  }
-  nf = tr_list(str_of(from), fl, (long)sizeof fl, &neg, 1);
-  nt = tr_list(str_of(to), tl, (long)sizeof tl, &tneg, 0);
-  for (i = 0; i < 256; i++) map[i] = TR_KEEP;
-  if (neg) {
-    int in[256] = {0};
-    for (i = 0; i < nf; i++) in[fl[i]] = 1;
-    for (i = 0; i < 256; i++)
-      if (!in[i]) map[i] = nt ? tl[nt - 1] : TR_DELETE;
-  } else {
-    for (i = 0; i < nf; i++)
-      if (map[fl[i]] == TR_KEEP) map[fl[i]] = nt ? tl[i < nt ? i : nt - 1] : TR_DELETE;
-  }
-  /* a multi-byte character (UTF-8): what a byte outside the ASCII set maps to, which only a negated set changes */
-  multi = neg ? (nt ? tl[nt - 1] : TR_DELETE) : TR_KEEP;
-  s = str_of(recv);
-  for (i = 0; i < s->len;) {
-    long span = str_char_span(s, i);
-    int m = span == 1 ? map[(unsigned char)s->p[i]] : multi;
-    if (m == TR_KEEP) {
-      buf_put(&b, s->p + i, (size_t)span);
-      prev = -3;
-    } else {
-      changed = 1;
-      if (m != TR_DELETE && !(squeeze && prev == m)) buf_char(&b, (char)m);
-      prev = m == TR_DELETE ? prev : m;
-    }
-    i += span;
-  }
-  if (bang) {
-    if (!changed) {
-      buf_release(&b);
-      *dst = nil_value();
-      return;
-    }
-    check_mutable(recv);
-    mrbbc_str_resize((MV *)recv, 0);
-    mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
-    buf_release(&b);
-    *dst = *recv;
-    return;
-  }
-  {
-    MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
-    buf_release(&b);
-    *dst = out;
-  }
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_string_ext.c"
+#endif
 
 /* File.extname and File.basename of a path (Strings; / separates). */
 static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext) {
@@ -22168,395 +21996,9 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
   mrbbc_gc_leave(&frame);
 }
 
-/* sprintf, as CRuby's Kernel#format and String#%: the literal text of fmt, %% as %, and each conversion
- * %[flags][width][.precision]type of the next argument. Flags: - (left), + and space (a sign), 0 (zero padding), # (the
- * alternate form: 0x, 0b, 0 and a kept point). The width and precision are digits or * (the next argument). Types: d i u
- * (an Integer; a Float is truncated), x X o b B (an Integer's digits; a negative one only with a sign flag), f e E g G a A
- * (a Float), s (to_s) p (inspect) and c (an Integer's character or a String's first). A String's width counts characters
- * of a UTF-8 String. A Bignum and the two's complement digits of a negative number
- * without a sign flag are not lowered. */
-static int64_t fmt_int_arg(const MV *v) {
-  char msg[160];
-  if (tag_of(v) == MRBBC_INT) return int_of(v);
-  if (tag_of(v) == MRBBC_FLT) {
-    double d = flt_of(v);
-    if (d != d || d >= 9.2233720368547758e18 || d < -9.2233720368547758e18)
-      mrbbc_raise("NotImplementedError", "format of a Float outside the Integer range is not lowered yet");
-    return (int64_t)d;
-  }
-  if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
-  if (tag_of(v) == MRBBC_STR) {
-    MV parsed;
-    kernel_integer_str(&parsed, v, 0, 1);
-    if (tag_of(&parsed) == MRBBC_INT) return int_of(&parsed);
-    mrbbc_raise("NotImplementedError", "format of a Bignum is not lowered yet");
-  }
-  snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(v));
-  mrbbc_raise("TypeError", msg);
-  return 0;
-}
-
-static double fmt_flt_arg(const MV *v) {
-  char msg[160];
-  if (tag_of(v) == MRBBC_FLT) return flt_of(v);
-  if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
-  if (tag_of(v) == MRBBC_BIG) return big_double_mv(v);
-  if (tag_of(v) == MRBBC_STR) {
-    MV parsed;
-    kernel_float(&parsed, v, 1);
-    return flt_of(&parsed);
-  }
-  snprintf(msg, sizeof msg, "can't convert %s into Float", type_text(v));
-  mrbbc_raise("TypeError", msg);
-  return 0;
-}
-
-/* text (n bytes, chars characters) padded to width: left, or right with spaces or (zero) zeros after the sign/prefix of
- * length pre. */
-static void fmt_pad(Buf *b, const char *text, long n, long chars, long width, int left, int zero, long pre) {
-  long pad = width > chars ? width - chars : 0, i;
-  if (left) {
-    buf_put(b, text, (size_t)n);
-    for (i = 0; i < pad; i++) buf_char(b, ' ');
-  } else if (zero) {
-    buf_put(b, text, (size_t)pre);
-    for (i = 0; i < pad; i++) buf_char(b, '0');
-    buf_put(b, text + pre, (size_t)(n - pre));
-  } else {
-    for (i = 0; i < pad; i++) buf_char(b, ' ');
-    buf_put(b, text, (size_t)n);
-  }
-}
-
-static long fmt_chars(const MStr *s, long n) {
-  long i, c = 0;
-  if (s->enc != MRBBC_ENC_UTF8) return n;
-  for (i = 0; i < n; i++) if (((unsigned char)s->p[i] & 0xc0) != 0x80) c++;
-  return c;
-}
-
-/* Named arguments are symbol keys in the single hash argument. unnumbered is the count of unnumbered arguments taken
- * so far and numbered whether a numbered one was: a name after either is refused as mruby's check_name_arg does, with
- * the name and its brackets in the message. */
-static MV fmt_named_arg(const MV *args, const MStr *fmt, long *pos, char closer, long unnumbered, int numbered) {
-  long start = *pos, end = start, key_id, index;
-  int shown;
-  char *name, msg[160];
-  const MV *arg;
-  while (end < fmt->len && fmt->p[end] != closer) end++;
-  if (end == fmt->len) mrbbc_raise("ArgumentError", "malformed name - unmatched parenthesis");
-  *pos = end + 1;
-  shown = (int)((end - start + 2) < 100 ? end - start + 2 : 100);   /* the name with its brackets */
-  if (unnumbered > 0) {
-    snprintf(msg, sizeof msg, "named%.*s after unnumbered(%ld)", shown, fmt->p + start - 1, unnumbered);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (numbered) {
-    snprintf(msg, sizeof msg, "named%.*s after numbered", shown, fmt->p + start - 1);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (ary_of(args)->len != 1 || tag_of(&ary_of(args)->items[0]) != MRBBC_HASH)
-    mrbbc_raise("ArgumentError", "one hash required");
-  arg = &ary_of(args)->items[0];
-  name = alloc((size_t)(end - start + 1));
-  memcpy(name, fmt->p + start, (size_t)(end - start));
-  name[end - start] = '\0';
-  key_id = intern_lookup(name);
-  free(name);
-  if (key_id >= 0) {
-    MV key = sym_value(key_id);
-    index = hash_index(hash_of(arg), &key);
-    if (index >= 0) return hash_of(arg)->vals[index];
-  }
-  snprintf(msg, sizeof msg, "key%.*s not found", shown, fmt->p + start - 1);
-  mrbbc_raise("KeyError", msg);
-  return nil_value();
-}
-
-/* argv[0 .. argc-1] are the arguments (argv is an Array value's items, read again after each call that may allocate). */
-static void format_into(MV *dst, const MV *fmt, const MV *args) {
-  MV roots[2];
-  MrbbcGCFrame frame;
-  Buf b = BUF_INIT;
-  long i = 0, next = 0;
-  const char *style = NULL;
-  unsigned char enc;
-  char msg[128];
-  if (tag_of(fmt) != MRBBC_STR) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(fmt));
-    mrbbc_raise("TypeError", msg);
-  }
-  enc = str_of(fmt)->enc;
-  mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = *fmt;
-  roots[1] = *args;
-#define FMT_NEXT() (style ? (snprintf(msg, sizeof msg, "unnumbered(%ld) mixed with %s", next + 1, style), \
-                             mrbbc_raise("ArgumentError", msg), nil_value()) : \
-                    next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] : \
-                    (mrbbc_raise("ArgumentError", "too few arguments"), nil_value()))
-  while (i < str_of(&roots[0])->len) {
-    const MStr *f = str_of(&roots[0]);
-    char c = f->p[i++];
-    int left = 0, plus = 0, space = 0, zero = 0, alt = 0, has_prec = 0;
-    long width = 0, prec = 0, index = -1, scan;
-    int has_arg = 0;
-    char conv;
-    MV arg;
-    if (c != '%') { buf_char(&b, c); continue; }
-    scan = i;
-    while (scan < f->len && f->p[scan] >= '0' && f->p[scan] <= '9') scan++;
-    if (scan > i && scan < f->len && f->p[scan] == '$') {
-      /* mruby's check_pos_arg, then GETNTHARG: the order and the messages of its refusals */
-      index = 0;
-      while (i < scan) {
-        if (index < 100000000) index = index * 10 + f->p[i] - '0';
-        i++;
-      }
-      if (next != 0) {
-        snprintf(msg, sizeof msg, "numbered(%ld) after unnumbered(%ld)", index, next);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      if (style && strcmp(style, "named") == 0) {
-        snprintf(msg, sizeof msg, "numbered(%ld) after named", index);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      if (index < 1) {
-        snprintf(msg, sizeof msg, "invalid index - %ld$", index);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      if (index > ary_of(&roots[1])->len) mrbbc_raise("ArgumentError", "too few arguments");
-      style = "numbered";
-      arg = ary_of(&roots[1])->items[index - 1];
-      has_arg = 1;
-      i++;
-    } else if (i < f->len && f->p[i] == '<') {
-      i++;
-      arg = fmt_named_arg(&roots[1], f, &i, '>', next, style && strcmp(style, "numbered") == 0);
-      style = "named";
-      has_arg = 1;
-    }
-    for (; i < f->len; i++) {
-      char fl = f->p[i];
-      if (fl == '-') left = 1;
-      else if (fl == '+') plus = 1;
-      else if (fl == ' ') space = 1;
-      else if (fl == '0') zero = 1;
-      else if (fl == '#') alt = 1;
-      else break;
-    }
-    if (i < f->len && f->p[i] == '*') {
-      MV w = FMT_NEXT();
-      width = (long)fmt_int_arg(&w);
-      if (width < 0) { left = 1; width = -width; }
-      i++;
-    } else {
-      while (i < f->len && f->p[i] >= '0' && f->p[i] <= '9') {
-        if (width > (1L << 24)) mrbbc_raise("ArgumentError", "width too big");
-        width = width * 10 + (f->p[i++] - '0');
-      }
-    }
-    if (i < f->len && f->p[i] == '.') {
-      has_prec = 1;
-      i++;
-      if (i < f->len && f->p[i] == '*') {
-        MV p = FMT_NEXT();
-        prec = (long)fmt_int_arg(&p);
-        if (prec < 0) has_prec = 0;
-        i++;
-      } else {
-        while (i < f->len && f->p[i] >= '0' && f->p[i] <= '9') {
-          if (prec > (1L << 24)) mrbbc_raise("ArgumentError", "precision too big");
-          prec = prec * 10 + (f->p[i++] - '0');
-        }
-      }
-    }
-    f = str_of(&roots[0]);
-    if (i >= f->len) {
-      if (width == 0 && !has_prec && !left && !plus && !space && !zero && !alt) {
-        buf_char(&b, '%');
-        break;
-      }
-      mrbbc_raise("ArgumentError", "malformed format string - %*[0-9]");
-    }
-    conv = f->p[i++];
-    if (conv == '%') {
-      buf_char(&b, '%');
-      continue;
-    }
-    if (!has_arg && (conv == '<' || conv == '{')) {
-      arg = fmt_named_arg(&roots[1], f, &i, conv == '<' ? '>' : '}', next, style && strcmp(style, "numbered") == 0);
-      style = "named";
-      has_arg = 1;
-      if (conv == '{') conv = 's';
-      else {
-        if (i >= f->len) mrbbc_raise("ArgumentError", "malformed format string");
-        conv = f->p[i++];
-      }
-    }
-    if (conv == '\n' || conv == '\0') {
-      buf_char(&b, '%');
-      buf_char(&b, conv);
-      continue;
-    }
-    if (!has_arg) arg = FMT_NEXT();
-    switch (conv) {
-      case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'b': case 'B': {
-        int64_t v = fmt_int_arg(&arg);
-        int base = conv == 'x' || conv == 'X' ? 16 : conv == 'o' ? 8 : conv == 'b' || conv == 'B' ? 2 : 10;
-        const char *digits = conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
-        char num[80], text[200];
-        long nd = 0, n = 0, pre, k;
-        uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
-        if (v < 0 && base != 10 && !plus && !space)
-          mrbbc_raise("NotImplementedError", "format of a negative number's two's complement digits is not lowered yet");
-        do { num[nd++] = digits[u % (uint64_t)base]; u /= (uint64_t)base; } while (u != 0);
-        if (has_prec && prec == 0 && v == 0) nd = 0;
-        if (v < 0) text[n++] = '-';
-        else if (plus) text[n++] = '+';
-        else if (space) text[n++] = ' ';
-        if (alt && v != 0) {
-          if (base == 16) { text[n++] = '0'; text[n++] = conv; }
-          else if (base == 2) { text[n++] = '0'; text[n++] = conv; }
-          else if (base == 8) text[n++] = '0';
-        }
-        pre = n;
-        if (has_prec) {
-          if (prec > 100) mrbbc_raise("NotImplementedError", "format of a precision this large is not lowered yet");
-          for (k = nd; k < prec; k++) text[n++] = '0';
-        }
-        while (nd > 0) text[n++] = num[--nd];
-        fmt_pad(&b, text, n, n, width, left, zero && !has_prec, pre);
-        break;
-      }
-      case 'f': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-        double d = fmt_flt_arg(&arg);
-        char spec[32], text[512], *big = NULL;
-        const char *out;
-        long n, pre = 0;
-        if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
-          const char *word = d != d ? "NaN" : "Inf";
-          n = 0;
-          if (d == -HUGE_VAL) text[n++] = '-';
-          else if (plus) text[n++] = '+';
-          else if (space) text[n++] = ' ';
-          memcpy(text + n, word, 3);
-          n += 3;
-          fmt_pad(&b, text, n, n, width, left, 0, 0);
-          break;
-        }
-        snprintf(spec, sizeof spec, "%%%s%s%s%s.%ld%c", plus ? "+" : "", space ? " " : "", alt ? "#" : "",
-                 "", has_prec ? prec : (conv == 'a' || conv == 'A' ? -1L : 6L), conv);
-        if (!has_prec && (conv == 'a' || conv == 'A')) snprintf(spec, sizeof spec, "%%%s%s%s%c", plus ? "+" : "", space ? " " : "", alt ? "#" : "", conv);
-        n = snprintf(text, sizeof text, spec, d);
-        out = text;
-        if (n >= (long)sizeof text) {
-          big = alloc((size_t)n + 1);
-          snprintf(big, (size_t)n + 1, spec, d);
-          out = big;
-        }
-        if (out[0] == '-' || out[0] == '+' || out[0] == ' ') pre = 1;
-        if ((conv == 'a' || conv == 'A') && out[pre] == '0' && (out[pre + 1] == 'x' || out[pre + 1] == 'X')) pre += 2;
-        fmt_pad(&b, out, n, n, width, left, zero, pre);
-        free(big);
-        break;
-      }
-      case 's': case 'p': {
-        Buf t = BUF_INIT;
-        MV s;
-        long n, chars;
-        if (conv == 's') {
-          s = to_s_string(&arg);
-        } else {
-          inspect_value(&t, &arg);
-          s = new_str_value(t.p ? t.p : "", (long)t.n);
-          buf_release(&t);
-        }
-        n = str_of(&s)->len;
-        if (has_prec && prec < n) {
-          /* the first prec characters */
-          const MStr *ss = str_of(&s);
-          long k = 0, cnt = 0;
-          if (ss->enc == MRBBC_ENC_UTF8) {
-            while (k < ss->len && cnt < prec) {
-              k++;
-              while (k < ss->len && ((unsigned char)ss->p[k] & 0xc0) == 0x80) k++;
-              cnt++;
-            }
-            n = k;
-          } else {
-            n = prec;
-          }
-        }
-        chars = fmt_chars(str_of(&s), n);
-        if (str_of(&s)->enc == MRBBC_ENC_UTF8 && enc == MRBBC_ENC_USASCII) enc = MRBBC_ENC_UTF8;
-        fmt_pad(&b, str_of(&s)->p, n, chars, width, left, 0, 0);
-        break;
-      }
-      case 'c': {
-        unsigned char u[4];
-        long n;
-        if (tag_of(&arg) == MRBBC_STR) {
-          const MStr *ss = str_of(&arg);
-          n = ss->len == 0 ? 0 : 1;
-          if (ss->enc == MRBBC_ENC_UTF8) while (n < ss->len && ((unsigned char)ss->p[n] & 0xc0) == 0x80) n++;
-          fmt_pad(&b, ss->p, n, n ? 1 : 0, width, left, 0, 0);
-        } else {
-          int64_t cp = fmt_int_arg(&arg);
-          if (cp < 0 || cp > 0x10ffff) mrbbc_raise("RangeError", "invalid character");
-          if (cp < 0x80 || enc != MRBBC_ENC_UTF8) {
-            if (cp > 0xff) mrbbc_raise("RangeError", "invalid character");
-            u[0] = (unsigned char)cp;
-            n = 1;
-          } else {
-            n = utf8_encode(u, cp);
-          }
-          fmt_pad(&b, (const char *)u, n, 1, width, left, 0, 0);
-        }
-        break;
-      }
-      default:
-        snprintf(msg, sizeof msg, "malformed format string - %%%c", conv);
-        mrbbc_raise("ArgumentError", msg);
-    }
-  }
-#undef FMT_NEXT
-  *dst = new_str_enc(enc, b.p ? b.p : "", b.p ? (long)b.n : 0);
-  buf_release(&b);
-  mrbbc_gc_leave(&frame);
-}
-
-/* Kernel#format(fmt, arg) of one argument (the lowering's earlier entry). */
-void mrbbc_format(MV *dst, const MV *fmt, const MV *arg) {
-  MV args = new_ary_value(1);
-  int mark = gc_protect(&args);
-  mrbbc_ary_push(&args, arg);
-  format_into(dst, fmt, &args);
-  gc_unprotect(mark);
-}
-
-/* Kernel#format(fmt, *args): argv[1] is the format and argv[2 .. argc] the arguments (argv[0], the receiver, is unused). */
-void mrbbc_format_argv(MV *dst, const MV *argv, long argc) {
-  MV roots[2];
-  MrbbcGCFrame frame;
-  long i;
-  if (argc < 1) mrbbc_raise("ArgumentError", "too few arguments");
-  mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = argv[1];
-  roots[1] = new_ary_value(argc);
-  for (i = 2; i <= argc; i++) mrbbc_ary_push(&roots[1], &argv[i]);
-  format_into(dst, &roots[0], &roots[1]);
-  mrbbc_gc_leave(&frame);
-}
-
-/* String#%(arg): an Array's elements are the arguments, any other value is the one argument. */
-static void str_format(MV *dst, const MV *fmt, const MV *arg) {
-  if (tag_of(arg) == MRBBC_ARY) {
-    MV copy = *arg;
-    format_into(dst, fmt, &copy);
-  } else {
-    mrbbc_format(dst, fmt, arg);
-  }
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_sprintf.c"
+#endif
 
 /* Kernel#require and require_relative: a closed program has every source it runs compiled in, so a load does nothing and
  * gives false (the feature is loaded already). The name must be a String, as CRuby's (TypeError). */
@@ -22662,7 +22104,7 @@ static int sys_const(MV *dst, const MClass *c, const char *name) {
   return 0;
 }
 
-static int sys_is(const MV *recv, const char *name) {
+RT_SHARED int sys_is(const MV *recv, const char *name) {
   return tag_of(recv) == MRBBC_CLS && strcmp(cls_of(recv)->name, name) == 0 && cls_of(recv)->super == object_cls();
 }
 
@@ -22702,47 +22144,9 @@ static void thread_aset(const MV *key, const MV *v) {
   gc_unprotect(mark);
 }
 
-/* Math's one-argument functions (Math.sqrt(x), log2, ...), by name: x is an Integer or a Float, as CRuby's Float(); a
- * value outside the function's domain is Math::DomainError. */
-void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
-  static const struct { const char *name; double (*fn)(double); double lo, hi; } fns[] = {
-      {"sqrt", sqrt, 0, INFINITY},   {"cbrt", cbrt, -INFINITY, INFINITY}, {"exp", exp, -INFINITY, INFINITY},
-      {"log", log, 0, INFINITY},     {"log2", log2, 0, INFINITY},         {"log10", log10, 0, INFINITY},
-      {"sin", rt_sin, -INFINITY, INFINITY}, {"cos", rt_cos, -INFINITY, INFINITY}, {"tan", tan, -INFINITY, INFINITY},
-      {"asin", asin, -1, 1},         {"acos", acos, -1, 1},               {"atan", atan, -INFINITY, INFINITY},
-      {"sinh", sinh, -INFINITY, INFINITY}, {"cosh", cosh, -INFINITY, INFINITY}, {"tanh", tanh, -INFINITY, INFINITY}};
-  size_t i;
-  double x;
-  char msg[160];
-  if (!sys_is(recv, "Math")) {
-    if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
-    snprintf(msg, sizeof msg, "%s of this receiver is not lowered yet", name);
-    mrbbc_raise("NotImplementedError", msg);
-  }
-  if (tag_of(arg) == MRBBC_FLT) x = flt_of(arg);
-  else if (tag_of(arg) == MRBBC_INT) x = (double)int_of(arg);
-  else if (tag_of(arg) == MRBBC_BIG) x = big_double_mv(arg);
-  else {
-    snprintf(msg, sizeof msg, "can't convert %s into Float", tag_of(arg) == MRBBC_NIL ? "nil" : type_text(arg));
-    mrbbc_raise("TypeError", msg);
-  }
-  for (i = 0; i < sizeof fns / sizeof fns[0]; i++) {
-    if (strcmp(fns[i].name, name) != 0) continue;
-    if (x < fns[i].lo || x > fns[i].hi) {
-      snprintf(msg, sizeof msg, "Numerical argument is out of domain - %s", name);
-      mrbbc_raise("Math::DomainError", msg);
-    }
-    {
-      double r = fns[i].fn(x);
-      /* glibc's cbrt is not correctly rounded: CRuby refines it with a Newton step there (math.c), as this does */
-      if (fns[i].fn == cbrt && isfinite(r) && r != 0.0) r = (2.0 * r + (x / r / r)) / 3.0;
-      *dst = flt_value(r);
-    }
-    return;
-  }
-  snprintf(msg, sizeof msg, "Math.%s is not lowered yet", name);
-  mrbbc_raise("NotImplementedError", msg);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_math.c"
+#endif
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
   if (m == MRBBC_M_CURRENT) {
@@ -23038,85 +22442,9 @@ static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int
   mrbbc_gc_leave(&frame);
 }
 
-/* Array#fill(obj[, start[, length]]), fill(obj, range) and the block forms fill { |i| }, fill(start[, length]) { |i| } and
- * fill(range) { |i| } (blk not NULL), as CRuby's rb_ary_fill: a negative start counts from the end (before the first
- * element is 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil first), a
- * negative length fills nothing. The block gets each index and its value is stored. The receiver. */
-static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk) {
-  MV r[6];
-  MrbbcGCFrame frame;
-  const MV *rest = blk != NULL ? args : args + 1;
-  long nrest = blk != NULL ? nargs : nargs - 1, len, i;
-  int64_t beg, n, end;
-  char msg[200];
-  if (tag_of(recv) != MRBBC_ARY) no_method("fill", recv);
-  if (blk != NULL ? nargs > 2 : (nargs < 1 || nargs > 3)) {
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %s)", nargs, blk != NULL ? "0..2" : "1..3");
-    mrbbc_raise("ArgumentError", msg);
-  }
-  len = ary_of(recv)->len;
-  if (nrest == 0) {
-    beg = 0;
-    n = len;
-  } else if (nrest == 1 && tag_of(&rest[0]) == MRBBC_RANGE) {
-    /* rb_range_beg_len with err 1: a start before the first element is RangeError; the end is not clamped */
-    const MRange *range = (const MRange *)ptr_of(&rest[0]);
-    int64_t e;
-    beg = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
-    e = tag_of(&range->last) == MRBBC_NIL ? -1 : int_of(&range->last);
-    if (beg < 0) {
-      beg += len;
-      if (beg < 0) {
-        Buf b = BUF_INIT;
-        inspect_value(&b, &rest[0]);
-        snprintf(msg, sizeof msg, "%.*s out of range", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "");
-        buf_release(&b);
-        mrbbc_raise("RangeError", msg);
-      }
-    }
-    if (e < 0) e += len;
-    if (!range->exclude || tag_of(&range->last) == MRBBC_NIL) e++;
-    n = e - beg;
-    if (n < 0) n = 0;
-  } else {
-    beg = tag_of(&rest[0]) == MRBBC_NIL ? 0 : int_arg(&rest[0]);
-    if (beg < 0) {
-      beg += len;
-      if (beg < 0) beg = 0;
-    }
-    n = (nrest == 2 && tag_of(&rest[1]) != MRBBC_NIL) ? int_arg(&rest[1]) : len - beg;
-  }
-  check_mutable(recv);
-  if (n < 0) {
-    *dst = *recv;
-    return;
-  }
-  if (beg >= (1LL << 28) || n > (1LL << 28) - beg) mrbbc_raise("ArgumentError", "argument too big");
-  end = beg + n;
-  mrbbc_gc_enter(&frame, r, 6);
-  r[0] = *recv;
-  r[1] = blk != NULL ? *blk : args[0];
-  if (ary_of(&r[0])->len < end) {
-    MAry *a = ary_of(&r[0]);
-    ary_reserve(a, (long)end);
-    for (i = a->len; i < end; i++) a->items[i] = nil_value();
-    a->len = (long)end;
-  }
-  if (blk == NULL) {
-    for (i = (long)beg; i < end; i++) ary_of(&r[0])->items[i] = r[1];
-  } else {
-    r[2] = nil_value(); /* argv[0] of a yield; the index is r[3] */
-    for (i = (long)beg; i < end; i++) {
-      r[3] = int_value(i);
-      mrbbc_yield(&r[4], &r[1], &r[2], 1);
-      if (mrbbc_unwinding()) break;
-      if (i >= ary_of(&r[0])->len) break;
-      ary_of(&r[0])->items[i] = r[4];
-    }
-  }
-  *dst = r[0];
-  mrbbc_gc_leave(&frame);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_array_ext.c"
+#endif
 
 /* Array#uniq { |x| }, uniq! and uniq! { |x| }: the elements whose key (the block's value, or the element) is the first eql?
  * one (a Hash's key comparison, as CRuby's); uniq! keeps them in the receiver and is nil when nothing was removed */
@@ -23162,22 +22490,9 @@ static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
   mrbbc_gc_leave(&frame);
 }
 
-/* Hash#invert: a new Hash of each value to its key (a later pair's key wins for a repeated value) */
-static void hash_invert(MV *dst, const MV *recv) {
-  MV r[2];
-  MrbbcGCFrame frame;
-  long i;
-  if (tag_of(recv) != MRBBC_HASH) no_method("invert", recv);
-  mrbbc_gc_enter(&frame, r, 2);
-  r[0] = *recv;
-  mrbbc_hash_new(&r[1], hash_of(&r[0])->len);
-  for (i = 0; i < hash_of(&r[0])->len; i++) {
-    MV k = hash_of(&r[0])->vals[i], v = hash_of(&r[0])->keys[i];
-    mrbbc_hash_set(&r[1], &k, &v);
-  }
-  *dst = r[1];
-  mrbbc_gc_leave(&frame);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_hash_ext.c"
+#endif
 
 void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind) {
   static const char *const names[] = {"map", "each", "select", "reject", "filter_map", "flat_map"};
@@ -25974,9 +25289,12 @@ static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_
 #if MRBBC_SEPARATE_GEMS
 /* ---- the gem parts' stand-ins ----
  * With MRBBC_SEPARATE_GEMS, a build without a gem leaves its object (mrbrt_gem_*.c) out of the link: these weak definitions
- * take the place of the functions the rest of the runtime calls in it. A predicate answers no (nothing is a Time class or a
- * Lazy); the others are reached only with a value of the gem's (a Complex, a Time), which nothing makes without the gem, or
- * through a class the lowering hides (mrbbc_gem_hide_const), so each raises NotImplementedError naming the gem. */
+ * take the place of the functions the rest of the runtime, or the lowered code, calls in it. A predicate answers no (nothing
+ * is a Time class or a Lazy). A builtin that checks its receiver first (tr, pack, Array#fill, ...) is reached without the gem
+ * only with a receiver that check refuses (the send site's guard, mrbbc_gem_guard, raises NoMethodError first for the gem's
+ * own classes), so its stand-in raises that check's NoMethodError. The others are reached only with a value of the gem's (a
+ * Complex, a Time), which nothing makes without the gem, or through a class the lowering hides (mrbbc_gem_tables), so each
+ * raises NotImplementedError naming the gem. */
 static void gem_absent(const char *gem) __attribute__((noreturn));
 static void gem_absent(const char *gem) {
   char msg[120];
@@ -26030,4 +25348,46 @@ RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
 }
 RT_ABSENT void lazy_add(MV *dst, const MV *lz, int op, const MV *val) { (void)dst, (void)lz, (void)op, (void)val; gem_absent("mruby-enum-lazy"); }
 RT_ABSENT void lazy_of(MV *dst, const MV *recv) { (void)dst, (void)recv; gem_absent("mruby-enum-lazy"); }
+#define SPRINTF_ABSENT gem_absent("mruby-sprintf")
+RT_ABSENT void str_format(MV *dst, const MV *fmt, const MV *arg) { (void)dst, (void)arg; no_method("%", fmt); }
+__attribute__((weak)) void mrbbc_format(MV *dst, const MV *fmt, const MV *arg) { (void)dst, (void)fmt, (void)arg; SPRINTF_ABSENT; }
+__attribute__((weak)) void mrbbc_format_argv(MV *dst, const MV *argv, long argc) { (void)dst, (void)argv, (void)argc; SPRINTF_ABSENT; }
+__attribute__((weak)) void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
+  char msg[160];
+  (void)dst, (void)arg;
+  if (!sys_is(recv, "Math") && tag_of(recv) != MRBBC_OBJ) {
+    snprintf(msg, sizeof msg, "%s of this receiver is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  no_method(name, recv); /* a program's own Math (the gem's is hidden) without the function, as mruby without the gem */
+}
+RT_ABSENT void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang) {
+  (void)dst, (void)from, (void)to;
+  no_method(squeeze ? (bang ? "tr_s!" : "tr_s") : (bang ? "tr!" : "tr"), recv);
+}
+__attribute__((weak)) void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang) {
+  (void)dst, (void)argc;
+  no_method(bang ? "squeeze!" : "squeeze", &argv[0]);
+}
+__attribute__((weak)) void mrbbc_str_codepoints(MV *dst, const MV *recv) { (void)dst; no_method("codepoints", recv); }
+__attribute__((weak)) void mrbbc_str_chars(MV *dst, const MV *recv) { (void)dst; mrbbc_no_method(recv, "each_char"); }
+__attribute__((weak)) void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts,
+                                             int bang) {
+  (void)dst, (void)to_arg, (void)from_arg, (void)opts;
+  no_method(bang ? "encode!" : "encode", recv);
+}
+__attribute__((weak)) void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang) {
+  (void)dst, (void)arg, (void)opts;
+  no_method(bang ? "encode!" : "encode", recv);
+}
+RT_ABSENT void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk) {
+  (void)dst, (void)args, (void)nargs, (void)blk;
+  no_method("fill", recv);
+}
+RT_ABSENT void hash_invert(MV *dst, const MV *recv) { (void)dst; no_method("invert", recv); }
+RT_ABSENT void hash_transform_keys(MV *dst, const MV *recv, const MV *blk) { (void)dst, (void)blk; no_method("transform_keys", recv); }
+RT_ABSENT void hash_transform_values(MV *dst, const MV *recv, const MV *blk) { (void)dst, (void)blk; no_method("transform_values", recv); }
+__attribute__((weak)) void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "pack"); }
+__attribute__((weak)) void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "unpack"); }
+__attribute__((weak)) void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "unpack1"); }
 #endif

@@ -1,0 +1,338 @@
+/* mrbrt_gem_pack.c: the builtins of mruby-pack (Array#pack, String#unpack and unpack1), a part of the runtime
+ * (mrbrt_internal.h). mrbrt.c #includes it; with -DMRBBC_SEPARATE_GEMS=1 it is an object of its own, which a build
+ * without the gem leaves out. */
+#include "mrbrt_internal.h"
+
+/* Array#pack and String#unpack: a directive interpreter, as CRuby's for these directives. Integers: C c (8 bits), S s v n (16),
+ * L l V N I i (32), Q q J j (64); S s L l I i Q q J j take _ or ! (native size: L and l are then 64 bits) and < or >
+ * (little- or big-endian; the default, as for v and V, is the host's little-endian order; n and N are big-endian).
+ * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
+ * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
+ * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
+ * H and h (pack only): a String of hex digits; m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
+ * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
+ * Other directives (B b M u w, @ X, P p) are not lowered. */
+typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
+
+/* The next directive of fmt at *pos (0 at the end). */
+static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
+  long i = *pos;
+  char msg[96];
+  while (i < fmt->len && (fmt->p[i] == ' ' || fmt->p[i] == '\t' || fmt->p[i] == '\n')) i++;
+  if (i >= fmt->len) { *pos = i; return 0; }
+  memset(d, 0, sizeof *d);
+  d->ch = fmt->p[i++];
+  switch (d->ch) {
+    case 'C': d->size = 1; break;
+    case 'c': d->size = 1; d->sign = 1; break;
+    case 'S': case 'v': d->size = 2; break;
+    case 's': d->size = 2; d->sign = 1; break;
+    case 'n': d->size = 2; d->big = 1; break;
+    case 'L': case 'V': case 'I': d->size = 4; break;
+    case 'l': case 'i': d->size = 4; d->sign = 1; break;
+    case 'N': d->size = 4; d->big = 1; break;
+    case 'Q': case 'J': d->size = 8; break;
+    case 'q': case 'j': d->size = 8; d->sign = 1; break;
+    case 'U': d->size = 0; break;
+    case 'e': case 'f': case 'F': d->size = 4; d->flt = 1; break;
+    case 'g': d->size = 4; d->flt = 1; d->big = 1; break;
+    case 'E': case 'd': case 'D': d->size = 8; d->flt = 1; break;
+    case 'G': d->size = 8; d->flt = 1; d->big = 1; break;
+    case 'x': d->size = 1; break;
+    case 'H': case 'h': d->size = 0; break; /* a hex String (pack only): its count is of nibbles */
+    case 'm': d->size = 0; break; /* base64 of a String (pack only): its count is the bytes of a line */
+    case 'a': case 'A': case 'Z': d->size = 1; d->str = 1; break;
+    default:
+      snprintf(msg, sizeof msg, "pack/unpack directive '%c' is not lowered yet", d->ch);
+      mrbbc_raise("NotImplementedError", msg);
+  }
+  while (i < fmt->len && strchr("_!<>", fmt->p[i])) {
+    char m = fmt->p[i++];
+    if (!strchr("SsLlIiQqJj", d->ch)) {
+      snprintf(msg, sizeof msg, "'%c' allowed only after types sSiIlLqQjJ", m);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (m == '<') d->big = 0;
+    else if (m == '>') d->big = 1;
+    else if (d->ch == 'L' || d->ch == 'l') d->size = 8;
+  }
+  d->count = 1;
+  if (i < fmt->len && fmt->p[i] == '*') {
+    d->star = 1;
+    i++;
+  } else if (i < fmt->len && fmt->p[i] >= '0' && fmt->p[i] <= '9') {
+    d->count = 0;
+    while (i < fmt->len && fmt->p[i] >= '0' && fmt->p[i] <= '9') {
+      if (d->count > (1L << 24)) mrbbc_raise("RangeError", "pack length too big");
+      d->count = d->count * 10 + (fmt->p[i++] - '0');
+    }
+  }
+  *pos = i;
+  return 1;
+}
+
+static const MStr *pack_fmt(const MV *fmt) {
+  char msg[160];
+  if (tag_of(fmt) != MRBBC_STR) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(fmt));
+    mrbbc_raise("TypeError", msg);
+  }
+  return str_of(fmt);
+}
+
+void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
+  MV out;
+  const MStr *fmt;
+  PackDir d;
+  long pos = 0, item = 0, k, first = 1;
+  unsigned char enc = MRBBC_ENC_BINARY;
+  int mark;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "pack");
+  fmt = pack_fmt(fmt_v);
+  out = new_str_enc(MRBBC_ENC_BINARY, "", 0);
+  mark = gc_protect(&out);
+  while (pack_next(fmt, &pos, &d)) {
+    long count = d.star ? (d.ch == 'x' ? 0 : ary_of(recv)->len - item) : d.count;
+    if (first && d.ch == 'U') enc = MRBBC_ENC_UTF8;
+    first = 0;
+    if (d.str) {
+      /* a, A, Z: one String element, its bytes cut or padded to the width */
+      const MV *v;
+      long have, width, pad;
+      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &ary_of(recv)->items[item++];
+      if (tag_of(v) != MRBBC_STR) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+        mrbbc_raise("TypeError", msg);
+      }
+      have = str_of(v)->len;
+      width = d.star ? have + (d.ch == 'Z' ? 1 : 0) : d.count;
+      if (have > width) have = width;
+      mrbbc_str_append(&out, str_of(v)->p, have);
+      for (pad = have; pad < width; pad++) mrbbc_str_append(&out, d.ch == 'A' ? " " : "", 1);
+      continue;
+    }
+    if (d.ch == 'm') {
+      /* one String in base64 (RFC 2045): lines of count / 3 * 3 bytes (45 for a count under 3 or none), each ended by a
+       * newline; m0 is one unbroken line */
+      static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const MV *v;
+      long len, line, i, at = 0;
+      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &ary_of(recv)->items[item++];
+      if (tag_of(v) != MRBBC_STR) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+        mrbbc_raise("TypeError", msg);
+      }
+      len = str_of(v)->len;
+      line = !d.star && d.count == 0 ? 0 : (d.star || d.count < 3 ? 45 : d.count / 3 * 3);
+      while (at < len) {
+        long end = line == 0 || len - at < line ? len : at + line;
+        for (i = at; i < end; i += 3) {
+          const unsigned char *p = (const unsigned char *)str_of(v)->p + i;
+          long left = end - i;
+          char q[4];
+          q[0] = b64[p[0] >> 2];
+          q[1] = b64[((p[0] & 3) << 4) | (left > 1 ? p[1] >> 4 : 0)];
+          q[2] = left > 1 ? b64[((p[1] & 15) << 2) | (left > 2 ? p[2] >> 6 : 0)] : '=';
+          q[3] = left > 2 ? b64[p[2] & 63] : '=';
+          mrbbc_str_append(&out, q, 4);
+        }
+        if (line != 0) mrbbc_str_append(&out, "\n", 1);
+        at = end;
+      }
+      continue;
+    }
+    if (d.ch == 'H' || d.ch == 'h') {
+      /* one String of hex digits, high nibble first (H) or low first (h); count nibbles (* all), missing ones are 0, as
+       * CRuby's (a letter is its low four bits plus 9) */
+      const MV *v;
+      const MStr *t;
+      long nib, i;
+      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &ary_of(recv)->items[item++];
+      if (tag_of(v) != MRBBC_STR) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+        mrbbc_raise("TypeError", msg);
+      }
+      t = str_of(v);
+      nib = d.star ? t->len : count;
+      for (i = 0; i < nib; i += 2) {
+        unsigned char hi = 0, lo = 0, ch;
+        int j;
+        for (j = 0; j < 2 && i + j < nib; j++) {
+          unsigned char c = i + j < t->len ? (unsigned char)t->p[i + j] : 0;
+          unsigned char x = (unsigned char)(((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? ((c & 15) + 9) & 15 : c & 15);
+          if (j == 0) hi = x; else lo = x;
+        }
+        ch = d.ch == 'H' ? (unsigned char)(hi << 4 | lo) : (unsigned char)(lo << 4 | hi);
+        mrbbc_str_append(&out, (const char *)&ch, 1);
+      }
+      continue;
+    }
+    for (k = 0; k < count; k++) {
+      unsigned char buf[8];
+      const MV *v;
+      int b;
+      if (d.ch == 'x') {
+        mrbbc_str_append(&out, "", 1);
+        continue;
+      }
+      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &ary_of(recv)->items[item++];
+      if (d.ch == 'U') {
+        unsigned char u[4];
+        int64_t cp;
+        if (tag_of(v) == MRBBC_FLT) cp = (int64_t)flt_of(v);
+        else if (tag_of(v) == MRBBC_INT) cp = int_of(v);
+        else {
+          char msg[160];
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
+          mrbbc_raise("TypeError", msg);
+        }
+        if (cp < 0 || cp > 0x10ffff) mrbbc_raise("RangeError", "pack(U): value out of range");
+        mrbbc_str_append(&out, (const char *)u, utf8_encode(u, cp));
+        continue;
+      }
+      if (d.flt) {
+        double x = 0;
+        if (tag_of(v) == MRBBC_FLT) x = flt_of(v);
+        else if (tag_of(v) == MRBBC_INT) x = (double)int_of(v);
+        else if (tag_of(v) == MRBBC_BIG) x = big_double_mv(v);
+        else {
+          char msg[160];
+          snprintf(msg, sizeof msg, "can't convert %s into Float", type_text(v));
+          mrbbc_raise("TypeError", msg);
+        }
+        if (d.size == 4) {
+          float f = (float)x;
+          uint32_t w;
+          memcpy(&w, &f, 4);
+          for (b = 0; b < 4; b++) buf[d.big ? 3 - b : b] = (unsigned char)(w >> (8 * b));
+        } else {
+          uint64_t w;
+          memcpy(&w, &x, 8);
+          for (b = 0; b < 8; b++) buf[d.big ? 7 - b : b] = (unsigned char)(w >> (8 * b));
+        }
+      } else {
+        uint64_t w = 0;
+        if (tag_of(v) == MRBBC_INT) w = (uint64_t)int_of(v);
+        else if (tag_of(v) == MRBBC_FLT) w = (uint64_t)(int64_t)flt_of(v);
+        else if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "Array#pack of a Bignum is not lowered yet");
+        else {
+          char msg[160];
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
+          mrbbc_raise("TypeError", msg);
+        }
+        for (b = 0; b < d.size; b++) buf[d.big ? d.size - 1 - b : b] = (unsigned char)(w >> (8 * b));
+      }
+      mrbbc_str_append(&out, (const char *)buf, d.size);
+    }
+  }
+  str_of(&out)->enc = enc;
+  gc_unprotect(mark);
+  *dst = out;
+}
+
+/* The values of unpack pushed onto out, or (one) only the first one, into *first. A short string gives nil for each missing
+ * value of a counted directive; a * stops at the end. */
+static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *first) {
+  PackDir d;
+  long pos = 0, at = 0, k;
+  while (pack_next(fmt, &pos, &d)) {
+    if (d.ch == 'H' || d.ch == 'h' || d.ch == 'm') {
+      char msg[96];
+      snprintf(msg, sizeof msg, "unpack directive '%c' is not lowered yet", d.ch);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    if (d.str) {
+      /* a, A, Z: one ASCII-8BIT String of the next count bytes (* the rest) */
+      long n = d.star ? s->len - at : d.count, keep;
+      MV v;
+      if (n > s->len - at) n = s->len - at;
+      keep = n;
+      if (d.ch == 'Z') {
+        long z;
+        for (z = 0; z < n && s->p[at + z] != '\0'; z++) {}
+        keep = z;
+        if (d.star && z < n) n = z + 1;
+      } else if (d.ch == 'A') {
+        while (keep > 0 && (s->p[at + keep - 1] == ' ' || s->p[at + keep - 1] == '\0')) keep--;
+      }
+      v = new_str_enc(MRBBC_ENC_BINARY, s->p + at, keep);
+      at += n;
+      if (one) { *first = v; return; }
+      mrbbc_ary_push(out, &v);
+      continue;
+    }
+    if (d.ch == 'x') {
+      long count = d.star ? 0 : d.count;
+      if (at + count > s->len) mrbbc_raise("ArgumentError", "x outside of string");
+      at += count;
+      continue;
+    }
+    for (k = 0; d.star || k < d.count; k++) {
+      MV v = nil_value();
+      if (d.ch == 'U') {
+        if (at >= s->len) {
+          if (d.star) break;
+        } else {
+          v = int_value(utf8_decode((const unsigned char *)s->p, s->len, &at));
+        }
+      } else if (at + d.size > s->len) {
+        if (d.star) break;  /* the bytes left stay for the next directive (CRuby and mruby read them there) */
+      } else {
+        uint64_t w = 0;
+        int b;
+        for (b = 0; b < d.size; b++) w |= (uint64_t)(unsigned char)s->p[at + (d.big ? d.size - 1 - b : b)] << (8 * b);
+        at += d.size;
+        if (d.flt) {
+          if (d.size == 4) {
+            uint32_t w32 = (uint32_t)w;
+            float f;
+            memcpy(&f, &w32, 4);
+            v = flt_value((double)f);
+          } else {
+            double x;
+            memcpy(&x, &w, 8);
+            v = flt_value(x);
+          }
+        } else if (d.sign) {
+          int64_t x = d.size == 8 ? (int64_t)w
+                                  : (int64_t)(w ^ (1ULL << (8 * d.size - 1))) - (int64_t)(1ULL << (8 * d.size - 1));
+          v = int_value(x);
+        } else if (d.size == 8 && w > (uint64_t)INT64_MAX) {
+          int_of_u64(&v, w);
+        } else {
+          v = int_value((int64_t)w);
+        }
+      }
+      if (one) { *first = v; return; }
+      mrbbc_ary_push(out, &v);
+    }
+  }
+}
+
+void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[2] = *fmt;
+  pack_fmt(&roots[2]);
+  roots[1] = new_ary_value(0);
+  unpack_into(&roots[1], str_of(&roots[0]), str_of(&roots[2]), 0, NULL);
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
+  MV first = nil_value();
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
+  unpack_into(NULL, str_of(recv), pack_fmt(fmt), 1, &first);
+  *dst = first;
+}
