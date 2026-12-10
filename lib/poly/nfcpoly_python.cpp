@@ -216,6 +216,10 @@ struct PyLang : Lang {
     Py_XDECREF(last_exc);
     Py_XDECREF(globals);  // the objects the script made live on while something still references them
     Py_XDECREF(helpers);
+    // An error that went through a host function and back (a script error re-raised by a trampoline) leaves a cycle:
+    // exception, traceback, frame, the globals. Only the cycle collector frees it, and so the host objects in those
+    // globals: run it now, so that closing the context finalizes them (tests/poly/capi.c, the nested error).
+    PyGC_Collect();
   }
   const char* name() const override { return "python"; }
 
