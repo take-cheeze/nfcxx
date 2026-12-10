@@ -35,7 +35,7 @@ check = lambda do |what, condition|
 end
 
 # A checked core receiver cannot borrow engine inference; its argument proof must stand alone.
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 core_probe = CodeGen.allocate
 core_probe.define_singleton_method(:core_body_exact_class) { |*_args, **_kwargs| 'String' }
 literal_value = BytecodeIR::Types::Exact.new(:Integer, 10)

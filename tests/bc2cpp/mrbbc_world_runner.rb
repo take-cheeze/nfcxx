@@ -27,7 +27,7 @@ Dir.mktmpdir('mrbbc-world-runner') do |dir|
   File.binwrite(File.join(dir, 'input'), "stdin\0\xff\n".b)
   cases = File.join(dir, 'cases')
   File.write(cases, "<input good\n<input bad\n")
-  args = [ruby, runner, '--backend', 'mrbbc', '--script', source, '--tail', 'exit main(ARGV)\n',
+  args = [ruby, runner, '--script', source, '--tail', 'exit main(ARGV)\n',
           '--entry', 'main(ARGV)', '--cases', cases, '--chdir', dir]
   out, err, status = Open3.capture3(*args)
   check.call("binary stdin/status parity: #{out}#{err}", status.success? && out.include?('cases: 2/2'))
@@ -55,7 +55,7 @@ Dir.mktmpdir('mrbbc-world-runner') do |dir|
     list = File.join(dir, 'worlds.list')
     File.write(list, "#{world} 1\n")
     out, err, status = Open3.capture3(ruby, File.join(root, 'tests/bc2cpp/run_worlds.rb'),
-                                    '--backend', 'mrbbc', '--list', list)
+                                    '--list', list)
     check.call("a skipped native world must fail: #{out}#{err}", !status.success? && out.include?('0/1 passed'))
   ensure
     FileUtils.rm_f(fixture)

@@ -71,7 +71,7 @@ wasm32, which every browser runs. SoftFloat is needed either way: wasm64's `long
 ## The scripts in the browser
 
 The page runs `scripts/llvm-to-pathb.rb` and `scripts/pathb-wasm-emit.rb` as programs of their own, not through an
-interpreter: `bundle exec ruby scripts/setup-mrbbc-wasm.rb` lowers each with mrbbc for wasm32 (`bc2cpp --backend=mrbbc
+interpreter: `bundle exec ruby scripts/setup-mrbbc-wasm.rb` lowers each with mrbbc for wasm32 (`bc2cpp
 --mrbbc-pointer=4`, a 64-bit `VALUE`, as the scripts compute LEB128 encodings and masks of 64-bit values), writes it as C
 (`scripts/pathb-c-emit.rb`) and compiles it with emcc together with the mrbbc runtime and Onigmo built with emcc. The
 runtime's host I/O is `tests/mrbbc/runtime/mrbrt_posix.c` there (the `mrbrt_uv.h` interface on POSIX calls, without

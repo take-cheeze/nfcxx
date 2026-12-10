@@ -98,7 +98,7 @@ Dir.mktmpdir('mrbbc-scrub') do |dir|
       File.write(test, body + "\n")
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                      '--backend=mrbbc', "--mrbbc-value=#{value}", test)
+                                      "--mrbbc-value=#{value}", test)
       raise "scrub #{name} must refuse: #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
       errors += 1
     end

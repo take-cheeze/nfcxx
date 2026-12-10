@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the mruby RITE -> Path B IR producer used by bc2cpp --backend=mrbbc.
+# Build the mruby RITE -> Path B IR producer used by bc2cpp.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$root/build/mrbbc

@@ -11,7 +11,7 @@
 
 require 'set'
 require_relative 'check_support'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative '../../tools/bc2cpp/bytecode_ir_constants'
 
 suite = FixtureCheck.new('bytecode_ir_constants_check')

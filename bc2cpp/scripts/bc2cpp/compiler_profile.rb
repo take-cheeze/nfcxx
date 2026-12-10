@@ -19,7 +19,7 @@ abort parser.to_s unless options[:out] && (options[:optcarrot] ? ARGV.empty? : !
 require 'stackprof' unless options[:mode] == 'none'
 
 root = BC2CPP_WORLD_ROOT
-compiler = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+compiler = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 FileUtils.mkdir_p(File.dirname(options[:out]))
 run = lambda do
   $0 = compiler

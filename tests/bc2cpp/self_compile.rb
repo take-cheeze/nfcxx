@@ -38,10 +38,10 @@ raise 'worker count invalidates Ruby generation' unless fingerprint.call({}) ==
 raise 'shard count must invalidate Ruby generation' if fingerprint.call({}) ==
   fingerprint.call('BC2CPP_SELF_SHARDS' => '8')
 
-# Every module bc2cpp.rb loads only under an environment variable stays out of the self-compiled graph: its source is a
+# Every module legacy_cpp.rb loads only under an environment variable stays out of the self-compiled graph: its source is a
 # DEBUG_SOURCE, its constant a DEBUG_MODULE, and its variable a SELF_DYNAMIC_OPTION the self runner refuses. A module left
 # off is compiled and registered, and runs in every self run (OwnerCallProofNote's notes changed the C++ it generates).
-entry = File.read(File.expand_path('../../bc2cpp/tools/bc2cpp/bc2cpp.rb', __dir__))
+entry = File.read(File.expand_path('../../bc2cpp/tools/bc2cpp/legacy_cpp.rb', __dir__))
 entry.scan(/^require_relative '([a-z_]+)' if ENV\['([A-Z0-9_]+)'\]/) do |name, var|
   abort "self_compile: #{name} is required under #{var} but is no DEBUG_SOURCE" unless
     BC2CPPRunner::DEBUG_SOURCES.include?("tools/bc2cpp/#{name}")

@@ -47,13 +47,13 @@ BC2CPP_CANONICAL_CORE_GEMS = (BC2CPP_CORE_MRBLIB_GEMS + BC2CPP_EXTERNAL_MRBLIB_G
 # emits, except Object (mruby-rpg2k/mrblib/main.rb defines engine methods on it
 # that no compiled gem emits, so an Object owner would claim them). A class
 # also owned by an engine gem (Array, StringIO) is split per definition by
-# source file: see emit_unit in bc2cpp.rb.
+# source file: see emit_unit in legacy_cpp.rb.
 # The classes core sources define methods on, read from the sources: the Ruby defs of the core and
 # external mrblib files (the owners mruby-core-compiled emits), and the C definitions of mruby's src/
 # and the core mrbgems' C, literal registrations and ROM tables alike. Object is left out:
 # mruby-rpg2k/mrblib/main.rb defines engine methods on it that no compiled gem emits, so an Object owner
 # would claim them. A class also owned by an engine gem (Array, StringIO) is split per definition by
-# source file: see emit_unit in bc2cpp.rb.
+# source file: see emit_unit in legacy_cpp.rb.
 require_relative 'world_root'
 require_relative 'lists_world'
 require_relative 'ruby_parse_cache'
@@ -201,7 +201,7 @@ end.freeze
 # mruby 4.0 registers most core methods through the ROM method-table macro
 # (`MRB_MT_ENTRY(fn, MRB_SYM(name), flags)`, e.g. symbol.c's
 # symbol_rom_entries -- Symbol#name vs. Game::Shop#name), a different idiom
-# from literal `mrb_define_method(M, klass, "name", ...)`; see bc2cpp.rb's
+# from literal `mrb_define_method(M, klass, "name", ...)`; see legacy_cpp.rb's
 # extract_native_method_names for both.
 #
 # The list must cover every core mrbgem the running mrb_state loads -- direct
@@ -295,7 +295,7 @@ def bc2cpp_main_prerequisites
 end
 
 # The whole-program mrblib source set every *-compiled mrbgem.rake feeds into
-# bc2cpp.rb as `closed_world_srcs`, so build_registry's MONO/POLY resolution
+# legacy_cpp.rb as `closed_world_srcs`, so build_registry's MONO/POLY resolution
 # sees every gem that could define a colliding name (e.g.
 # `LCF::Database#rpg2003?` is MONO in isolation but not with Game::Actor/
 # Party/Battle#rpg2003?). Shared here so the gems cannot drift apart: a
@@ -375,7 +375,7 @@ end
 # INTEGER_CONSTANT_PROOF: every Ruby source compiled into the same VM as the
 # closed world but not part of it -- mruby core mrblib, every core mrbgem's
 # mrblib, and the three external gems (see `external_gem_native_srcs`).
-# `IntegerConstants` (bc2cpp.rb) proves "every definition of bare constant N
+# `IntegerConstants` (legacy_cpp.rb) proves "every definition of bare constant N
 # assigns an integer literal", and a definition here is still one a compiled
 # `GETCONST N` can resolve to (lexical scope, then ancestors -- e.g. an
 # included Enumerable). Scanned for constant-assignment names only, never
@@ -803,14 +803,14 @@ def bc2cpp_closed_world_env(spec, repo_root)
     'BC2CPP_BUILD_GEMS' => Shellwords.join(gems.map { |name, dir| "#{name}=#{dir}" }) }
 end
 
-# SHARED_GENERATION: the bc2cpp.rb run of compiled gem `spec` -- [environment, sources, generated file],
+# SHARED_GENERATION: the legacy_cpp.rb run of compiled gem `spec` -- [environment, sources, generated file],
 # exactly what each *-compiled/mrbgem.rake used to build inline. Called from a codegen task, once the gem list is
 # complete.
 #
 # The mrbc binary is optional (see run_mrbc in irep.rb): the Ruby emitter compiles the sources, and the run needs no mrbc and
 # no mrbc build. The build's own mrbc (spec.build.mrbcfile) is handed over as the fallback for an input the emitter does not
 # cover only when BC2CPP_USE_BUILD_MRBC=1 (the caller then also makes the generated-file task depend on it); an MRBC in the
-# caller's environment reaches bc2cpp.rb as it is.
+# caller's environment reaches legacy_cpp.rb as it is.
 def bc2cpp_optional_mrbc(spec)
   return nil unless ENV['BC2CPP_USE_BUILD_MRBC'].to_s == '1'
 
@@ -841,7 +841,7 @@ def bc2cpp_compiled_gem_job(spec, gems_root)
     # libmruby already has), so `#include <bc2cpp_entry.hxx>` finds it with `__has_include`.
     'BC2CPP_ENTRY_INCLUDE_DIR' => "#{spec.build.build_dir}/include",
     # STATIC_DISPATCH_LISTS: the proof's output for this tree (scripts/bc2cpp/static_dispatch_lists.bash). Passed on
-    # whatever it is, so an unset one reaches bc2cpp.rb as unset and stops the generation there.
+    # whatever it is, so an unset one reaches legacy_cpp.rb as unset and stops the generation there.
     'BC2CPP_STATIC_DISPATCH_LISTS' => ENV['BC2CPP_STATIC_DISPATCH_LISTS'],
     # ROM_METHOD_TABLES (codegen_emit.rb): this build's presym scan reads the generated sources, so their method
     # names can be compile-time symbols in const tables.
@@ -932,7 +932,7 @@ def bc2cpp_compiled_gem_shards(spec, generated, prereqs)
 end
 
 # Generates `spec`'s file together with every other compiled gem of the same build whose file is out of date, in one
-# bc2cpp.rb process per group of gems that analyse the same program (same sources, same environment but for
+# legacy_cpp.rb process per group of gems that analyse the same program (same sources, same environment but for
 # SharedGeneration::UNIT_KEYS). Rake -m runs the gems' codegen tasks concurrently: the first to arrive generates the
 # group, the others find their file done.
 module Bc2cppCompiledGemGeneration
@@ -985,9 +985,9 @@ module Bc2cppCompiledGemGeneration
   end
 
   def run_group(common, srcs, group, gems_root)
-    bc2cpp = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+    bc2cpp = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
     # BC2CPP_MRUBY_RUNNER (opt-in): the bc2cpp executable (host-libs/mruby-bc2cpp-runner) generates the code instead of
-    # CRuby running bc2cpp.rb. Its subprocesses go through BC2CPP_RUBY, which the caller sets to tools/bc2cpp/mruby-ruby.
+    # CRuby running legacy_cpp.rb. Its subprocesses go through BC2CPP_RUBY, which the caller sets to tools/bc2cpp/mruby-ruby.
     runner = ENV['BC2CPP_MRUBY_RUNNER']
     launcher = if runner && !runner.empty?
                  "#{runner.shellescape} #{File.join(BC2CPP_TREE_ROOT, 'host-libs/mruby-bc2cpp-runner/bc2cpp_main.rb').shellescape}"
@@ -1017,7 +1017,7 @@ module Bc2cppCompiledGemGeneration
 
   # BC2CPP_STUB_GENERATION (scripts/bc2cpp/closed_build.bash, phase 1): that phase builds only the presym list, which
   # needs every source to preprocess, not the generated code; the native-kind analysis that follows reads its own
-  # presym overlay (analysis_headers.rb). Each output bc2cpp.rb would write is an empty stub instead, marked so a stub
+  # presym overlay (analysis_headers.rb). Each output legacy_cpp.rb would write is an empty stub instead, marked so a stub
   # left behind is recognisable; phase 2 deletes the stub `_gen.cpp` files and generates for real.
   STUB = "// BC2CPP_STUB_GENERATION: placeholder for closed_build.bash phase 1\n"
 

@@ -36,7 +36,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
   build = lambda do |value, name, sources, hosted = true, natives: []|
     lower_env = natives.empty? ? env : env.merge('BC2CPP_MRBBC_NATIVE' => natives.join(','))
     ir, err, result = Open3.capture3(lower_env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                  '--backend=mrbbc', "--mrbbc-value=#{value}", *sources)
+                                  "--mrbbc-value=#{value}", *sources)
     check.call("lower #{name}: #{err}", result.success?)
     ir_path = File.join(dir, "#{name}.ir")
     File.binwrite(ir_path, ir)

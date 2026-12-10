@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 # mrbgem layers of mrbbc (docs/notes/mrbbc-pathb.md, "mrbgem layers"): tests/mrbbc/gem_layers/app.rb lowered by bc2cpp
-# --backend=mrbbc with every gem (full.txt), without mruby-string-ext, mruby-sprintf, mruby-math, mruby-pack,
+# with every gem (full.txt), without mruby-string-ext, mruby-sprintf, mruby-math, mruby-pack,
 # mruby-encoding and mruby-array-ext (and so mruby-hash-ext) (BC2CPP_MRBBC_WITHOUT_GEMS: without.txt), and with
 # mruby-print only (BC2CPP_MRBBC_GEMS: print_only.txt), in every value layout, under GC stress; and own_math.rb, whose own
 # Math replaces mruby-math's. Also: with every gem the IR has no guard; --list-gems takes a removed gem's dependents out
@@ -136,7 +136,7 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
     run.call(cc, '-std=c99', '-w', "-DMRBBC_VALUE=#{value}", *extra, '-c', File.join(rt, 'driver.c'), '-o', driver)
     builds.each do |name, (program, gems, expected)|
       base = File.join(work, "#{name}#{value}")
-      ir = run.call(env.merge(gems), RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--backend=mrbbc',
+      ir = run.call(env.merge(gems), RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                     "--mrbbc-value=#{value}", File.join(dir, program))
       check.call(!ir.include?('mrbbc_gem_'), 'the IR of a build with every gem has a gem guard') if name == 'full'
       if name == 'unused'

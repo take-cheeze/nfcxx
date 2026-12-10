@@ -47,7 +47,7 @@ cases = [
 ]
 File.write('cases', cases.reject(&:empty?).join("\n") + "\n")
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-second-pass-main.rb --reference-script scripts/nfcxx-second-pass.rb \
   --source scripts/host-sys.rb --source scripts/trace.rb --source scripts/nfcxx-second-pass.rb \
   --tail 'nfcxx_second_pass_main(ARGV)\n' --entry 'nfcxx_second_pass_main(ARGV)' \

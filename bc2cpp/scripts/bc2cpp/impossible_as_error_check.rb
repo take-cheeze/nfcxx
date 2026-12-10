@@ -15,7 +15,7 @@
 
 require_relative '../../tools/bc2cpp/world_root'
 require 'tmpdir'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative 'cxx'
 
 root = BC2CPP_WORLD_ROOT

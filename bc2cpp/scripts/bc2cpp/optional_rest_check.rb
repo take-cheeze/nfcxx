@@ -12,7 +12,7 @@ require_relative '../../tools/bc2cpp/world_root'
 require 'open3'
 require 'set'
 require_relative 'check_support'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 ROOT = BC2CPP_WORLD_ROOT
 suite = FixtureCheck.new('optional_rest_check')

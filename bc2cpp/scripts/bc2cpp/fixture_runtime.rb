@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Shared by bc2cpp registry fixtures and checks that compile with bc2cpp.rb
+# Shared by bc2cpp registry fixtures and checks that compile with legacy_cpp.rb
 # and run against a real mruby: generation, the C++ driver that
 # registers the compiled methods over the interpreted ones, and the run.
 #
@@ -27,8 +27,8 @@ require_relative 'cxx'
 
 module Bc2cppFixtureRuntime
   ROOT = BC2CPP_WORLD_ROOT
-  # BC2CPP_TOOL names another bc2cpp.rb (a mutant copy, scripts/bc2cpp/class_pools_mutation_check.rb).
-  BC2CPP = ENV.fetch('BC2CPP_TOOL') { File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb') }
+  # BC2CPP_TOOL names another legacy_cpp.rb (a mutant copy, scripts/bc2cpp/class_pools_mutation_check.rb).
+  BC2CPP = ENV.fetch('BC2CPP_TOOL') { File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb') }
 
   # The `- & | <<` helpers call exported gem bodies, which a core-only libmruby lacks: fixtures link one by
   # default, so generation leaves those helpers by name unless a check that runs against the full-core build opts in.
@@ -188,7 +188,7 @@ module Bc2cppFixtureRuntime
     generate(source, dir, owner_variants: owners)
   end
 
-  # Runs bc2cpp.rb over `source` in the closed world with the real core
+  # Runs legacy_cpp.rb over `source` in the closed world with the real core
   # sources; `only_owners` limits what
   # is compiled. Returns [code, stderr].
   # `path` places the fixture below `dir`: a path under 3rd/mruby/mrblib/ makes bc2cpp treat
@@ -268,14 +268,14 @@ module Bc2cppFixtureRuntime
                                        unit_envs: unit_envs, extra_args: ['--annotated'])
                 end
       return results.zip(unit_envs).map do |(code, err, status), unit|
-        raise "bc2cpp.rb failed:\n#{(err[-3000..] || err)}" unless status.success?
+        raise "legacy_cpp.rb failed:\n#{(err[-3000..] || err)}" unless status.success?
 
         GeneratedFixture.new(code, err, File.binread(File.join(unit.fetch('OUT_DIR'), 'fixture.mrb')))
       end
     end
 
     code, err, status = generator_run(env, [*core_srcs, src, *extra_srcs])
-    raise "bc2cpp.rb failed:\n#{(err[-3000..] || err)}" unless status.success?
+    raise "legacy_cpp.rb failed:\n#{(err[-3000..] || err)}" unless status.success?
 
     File.write(File.join(dir, 'fixture_gen.cpp'), code)
     [code, err]
@@ -283,7 +283,7 @@ module Bc2cppFixtureRuntime
 
   # Keep each installer/refusal world separate; callers supply their own settle policy.
   def registry_snapshot(source)
-    require_relative '../../tools/bc2cpp/bc2cpp'
+    require_relative '../../tools/bc2cpp/legacy_cpp'
 
     Dir.mktmpdir('bc2cpp-registry') do |dir|
       path = File.join(dir, 'fixture.rb')
@@ -301,7 +301,7 @@ module Bc2cppFixtureRuntime
     core_native_srcs("#{ROOT}/3rd/mruby") + Dir["#{ROOT}/mruby-rgss/src/*.cxx"] + external_gem_native_srcs(ROOT)
   end
 
-  # One bc2cpp.rb run over `argv` with `env`, as a subprocess: [stdout, stderr, status].
+  # One legacy_cpp.rb run over `argv` with `env`, as a subprocess: [stdout, stderr, status].
   # Fixture checks read the generated C++'s proof comments, so every run asks for them.
   def generator_run(env, argv)
     Open3.capture3(env, RbConfig.ruby, BC2CPP, '--annotated', *argv)

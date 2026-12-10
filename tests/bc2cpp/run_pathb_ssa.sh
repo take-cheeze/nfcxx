@@ -36,16 +36,16 @@ world_cases() {
   echo "--check"                                       # no file: the usage line, status 1
   echo "!tests/pathb-ir/no_such_file.ir"               # an uncaught exception: the report without its backtrace
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_ssa: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_ssa.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-ssa.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-ssa.rb \
     --tail 'if $0 == __FILE__\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--check tests/pathb-ir/vla_bounds.ir" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ssa: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_ssa"

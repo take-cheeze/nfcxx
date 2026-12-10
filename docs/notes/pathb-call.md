@@ -85,7 +85,7 @@ scripts/setup-mrbbc.sh
 scripts/setup-qbe.sh
 mkdir -p build/call-library
 OUT_DIR=build/call-library OUT_SYMBOL=library \
-  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc \
+  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \
   --mrbbc-export-i64=sum --mrbbc-export-i64=answer tests/mrbbc/call/library.rb > build/call-library/library.ir
 ```
 

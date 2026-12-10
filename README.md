@@ -84,4 +84,7 @@ tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a seco
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".
 
+`scripts/bc2cpp` lowers Ruby source and slot-based bytecode to Path B IR. See the supported input formats, setup
+commands, and runtime examples in the [bc2cpp guide](docs/notes/mrbbc-pathb.md#compiling-ruby-with-bc2cpp).
+
 License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite bundle keeps its own license.

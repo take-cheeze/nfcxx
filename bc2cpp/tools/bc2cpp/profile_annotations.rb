@@ -2,14 +2,14 @@
 # encoding: UTF-8
 # frozen_string_literal: true
 #
-# A dynamic companion to bc2cpp.rb's `report_annotation_candidates`: that
+# A dynamic companion to legacy_cpp.rb's `report_annotation_candidates`: that
 # diagnostic lists SETIV sites fed by a bare incoming argument (almost always
 # #initialize, since `X.new(args)` is `SEND :new` and ArgTypes never sees the
 # arguments), which a `# bc2cpp: (T1, ...) -> T3` comment could unlock, but not
 # whether the argument is actually Fixnum. A wrong annotation raises TypeError
 # at runtime (every embedded write is guarded by mrb_integer_p).
 #
-# This runs bc2cpp.rb the way the *-compiled mrbgem.rake files do to get the
+# This runs legacy_cpp.rb the way the *-compiled mrbgem.rake files do to get the
 # live candidates, then runs the CRuby game-logic harnesses (DEFAULT_HARNESSES)
 # under a TracePoint(:call) probe and records the argument classes actually
 # passed. Only a candidate every observed call passed an Integer (or one other
@@ -39,7 +39,7 @@ require 'open3'
 require_relative 'closed_world_env'
 
 ROOT = BC2CPP_WORLD_ROOT
-BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 
 # [path relative to ROOT, note on what it can add evidence for], run in order;
 # the note is printed in the report.
@@ -80,7 +80,7 @@ def live_candidates
     _stdout, stderr, status = Open3.capture3(bc2cpp_closed_world_probe_env(env), RbConfig.ruby, BC2CPP, '--annotated', *closed_world)
     unless status.success?
       warn stderr
-      raise "bc2cpp.rb exited #{status.exitstatus} -- is MRBC (#{mrbc.inspect}) a real, working mrbc?"
+      raise "legacy_cpp.rb exited #{status.exitstatus} -- is MRBC (#{mrbc.inspect}) a real, working mrbc?"
     end
   ensure
     FileUtils.remove_entry(out_dir)
@@ -96,8 +96,8 @@ def live_candidates
     candidates << { owner: m[:owner], name: m[:name], pos: m[:pos].to_i, mand: m[:mand].to_i,
                      ivar: m[:ivar], via: m[:via] }
   end
-  raise 'bc2cpp.rb ran but reported no "== annotation candidates ==" section at all -- ' \
-        'did tools/bc2cpp/bc2cpp.rb change shape?' if candidates.empty? && !stderr.include?('annotation candidates')
+  raise 'legacy_cpp.rb ran but reported no "== annotation candidates ==" section at all -- ' \
+        'did tools/bc2cpp/legacy_cpp.rb change shape?' if candidates.empty? && !stderr.include?('annotation candidates')
 
   candidates
 end
@@ -130,7 +130,7 @@ PROBE_TEMPLATE = <<~'RUBY'
     # Only the *leading* run of required (:req) parameters corresponds to
     # bc2cpp's own `pos` -- it comes from ENTER's `mandatory1` field, mruby's
     # count of mandatory args *before* any optional/rest/post-mandatory ones
-    # (see bc2cpp.rb's own pure_mandatory_arity? and report_annotation_candidates
+    # (see legacy_cpp.rb's own pure_mandatory_arity? and report_annotation_candidates
     # comments) -- so this must stop at the first non-:req parameter rather
     # than collecting every :req entry in the signature (Ruby's own
     # TracePoint#parameters reports a post-optional mandatory arg as :req too).
@@ -288,7 +288,7 @@ if $PROGRAM_NAME == __FILE__
   require 'set' # pulled in by the generated probe too; harmless to require twice here.
 
   candidates = live_candidates
-  warn "#{candidates.size} live annotation candidate(s) from bc2cpp.rb"
+  warn "#{candidates.size} live annotation candidate(s) from legacy_cpp.rb"
 
   harnesses = if ENV['HARNESSES']
                 ENV['HARNESSES'].split(',').map { |p| [p, '(explicit HARNESSES override)'] }
