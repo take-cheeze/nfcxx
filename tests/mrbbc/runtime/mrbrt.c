@@ -3756,6 +3756,19 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
   /* not reached: mrbbc_raise_call reads explicit_cause through raise_new */
 }
 
+/* A raise of class c with the String message msg: the exception object is made here, its message the String itself, so the
+ * message keeps its encoding and all its bytes (the error record's copy is a NUL-terminated C string of at most 255). */
+static void raise_with_message(MClass *c, const MV *msg) __attribute__((noreturn));
+static void raise_with_message(MClass *c, const MV *msg) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[1] = *msg;
+  set_obj(&roots[0], MRBBC_OBJ, obj_new(c));
+  mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+  raise_new(c->name, str_of(&roots[1])->p, &roots[0]);
+}
+
 /* Class raises use the default exception protocol; custom construction and formatting hooks must not be skipped. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) {
@@ -3770,7 +3783,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   }
   if (tag_of(first) == MRBBC_STR) {
     if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
-    mrbbc_raise("RuntimeError", str_of(first)->p);
+    raise_with_message(core_class("RuntimeError"), first);
   }
   /* raise of a rescued exception object (rescue => e; raise e): raised again with its class and its message */
   if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
@@ -3789,7 +3802,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
-    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : c->name);
+    if (n == 2 && tag_of(second) == MRBBC_STR) raise_with_message(c, second);
+    mrbbc_raise(c->name, c->name);
   }
   MV tmp;
   mrbbc_alloc(&tmp, first);
