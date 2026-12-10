@@ -8,6 +8,7 @@
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
+#   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
 set -euo pipefail
 start=$PWD
@@ -39,7 +40,10 @@ MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L 
   -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
   { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
 [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
-ruby "$root/scripts/monomir-to-pathb.rb" "$tmp/prog.mir" "$tmp/prog.ir" ||
+# MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
+# so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
+own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
+ruby "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
   { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
 # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
 # the QBE text was before.
