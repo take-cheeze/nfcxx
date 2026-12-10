@@ -2280,9 +2280,9 @@ void (*g_prof_chunk)(std::uint32_t, const void*, std::uint32_t) = nullptr;
 void export_jit_samples();
 
 // TierOptions::profile with the JIT (docs/notes/profiler.md, "nfcast JIT"): a loop's machine code has no C to call the runtime, so
-// the host calls it around each run of the code (jit_enter), with the loop as the site. The host does not link lib/prof: it loads the
-// same shared object the compiled units depend on (build_prof_lib). The loader knows it by its soname afterwards, so a unit loaded
-// later binds to this copy, and one loaded earlier made this dlopen return that one: one runtime, one file, either way. The handle is
+// the host calls it around each run of the code (jit_enter), with the loop as the site. The host does not link lib/prof: it uses the
+// runtime a compiled unit has loaded already (found by soname), else loads the shared object the units depend on (build_prof_lib).
+// The loader knows it by its soname afterwards, so a unit loaded later binds to this copy: one runtime, one file, either way. The handle is
 // never closed (the runtime writes the file at exit). False, with a note, when the runtime cannot be built or loaded: the loops then
 // run unprofiled.
 bool prof_bind(TierState* T) {
@@ -2296,8 +2296,17 @@ bool prof_bind(TierState* T) {
     // ERR says why
   } else {
     void* enter = nullptr;
-    void* h = bld::open_so(T->prof_lib, "__nfcxx_prof_enter", &enter, &err);
+    // A runtime already loaded (by a compiled unit, through its DT_NEEDED) is the one to use, found by its soname: a unit from the
+    // cache may have been linked against an older build of the runtime in another directory, and a dlopen of T->prof_lib by its path
+    // would then load a second copy, whose constructor truncates the file and whose writes interleave with the first's.
+    void* h = ::dlopen("libnfcxx_prof.so", RTLD_NOW | RTLD_NOLOAD);
     if (h) {
+      enter = ::dlsym(h, "__nfcxx_prof_enter");
+      if (!enter) err = "the loaded libnfcxx_prof.so has no __nfcxx_prof_enter";
+    } else {
+      h = bld::open_so(T->prof_lib, "__nfcxx_prof_enter", &enter, &err);
+    }
+    if (h && enter) {
       void* exit = ::dlsym(h, "__nfcxx_prof_exit");
       void* name = ::dlsym(h, "__nfcxx_prof_name");
       if (exit) {
@@ -2387,7 +2396,9 @@ void start_build(State& S, Version* v, const std::string& src) {
   k += "\n//driver:" + T->driver;
   const char* be = std::getenv("NFCXX_BACKEND");
   k += std::string("\n//backend:") + (be ? be : "");
-  if (T->opt.profile) k += "\n//profile:gcc+prof-so";  // instrumented code (and its link) never shares an entry with plain code
+  // Instrumented code (and its link) never shares an entry with plain code; and the runtime it links against is part of the key (its
+  // path names a hash of its sources, build_prof_lib), so a unit is not taken from the cache with a RUNPATH to an older runtime.
+  if (T->opt.profile) k += "\n//profile:gcc+prof-so:" + T->prof_lib;
   std::string key = bld::hash_hex(k);
   std::string base = T->cache + "/nfcast-tier-" + key;
   v->so = base + ".so";
