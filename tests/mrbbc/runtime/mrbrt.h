@@ -649,6 +649,17 @@ void mrbbc_esc_bump(void);
 void mrbbc_obj_dead(const MV *v, long e0);
 void mrbbc_esc_ret(const MV *v, long own, long e0);
 int mrbbc_esc_take(const MV *v);
+/* Objects kept on the stack (mrb_lower.cpp's stk_*, "Objects kept on the stack" in mrbbc-pathb.md): the simple new of a
+ * site whose instance is made in a slot of the caller's C frame (rec, MRBBC_OBJ_REC_BYTES); a stack object that a call
+ * may keep moves to the heap (mrbbc_stk_escape: its slot keeps the copy, and the count of moves grows), and a register
+ * that held one that moved takes the copy (mrbbc_stk_fix). Any other value is left as it is. */
+#define MRBBC_OBJ_REC_BYTES 512
+int mrbbc_new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, void *rec);
+int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask,
+                        void *rec);
+void mrbbc_stk_escape(MV *v);
+void mrbbc_stk_fix(MV *v);
+long *mrbbc_stk_counter(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);

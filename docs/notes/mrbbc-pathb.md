@@ -2149,7 +2149,125 @@ Not done:
 - blocks and bodies with a catch table;
 - reuse across a collection;
 - stack allocation proper, and scalar replacement (the instance variables in registers). Both need the object never to
-  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined.
+  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined. Stack allocation: done,
+  with a move to the heap where a call might keep it; see "Objects kept on the stack" below.
+
+#### Objects kept on the stack
+
+The pools of "Objects that do not escape" reuse a dead instance, but each `C.new` still goes through the runtime's
+`new_simple` and gives an instance at a new address each time, so the inline caches of the instance variables and of the
+sends (keyed by the object's address) miss at nearly every read. A `new` whose instance does not leave the method is now
+made in a slot of the method's C frame (MMC's stack allocation), and it moves to the heap at the first use that might keep
+it. The code is in `mrb_lower.cpp` (`stk_sealed_of`, `stk_safe`, `stk_prepare`, `stk_plan`, `stk_pre`, `stk_send_hook`,
+`stk_post`, `stk_new_rec`) and in `mrbrt.c` (`mrbbc_new_stack`, `mrbbc_new_stack_flt`, `mrbbc_stk_escape`,
+`mrbbc_stk_fix`, `mrbbc_stk_counter`).
+
+**The object.** A slot of `MRBBC_OBJ_REC_BYTES` (512) that the collector does not read (`Ctx::raw_slots`, as the block
+records of "Blocks given to program methods") holds a forward pointer, a collector header with the new `stack` bit, and an
+`MObj` with its inline ivar slots (as many as the class's `ivar_slots`, at most 8). `mrbbc_new_stack` does what the simple
+new does (the site's cell, a plain class, an `initialize` of the program's simple ones) and fills the slot instead of taking
+a pooled or new instance; it answers 0 otherwise, and the site's usual code runs. The object is on no list of the
+collector, so no sweep frees it. `mark_obj` leaves its mark bit clear, so each reach traverses it: its instance variables,
+the heap nodes of the ones added past the slots, and its forward. The reaches are only the frames' registers and slots,
+because nothing of the heap ever refers to one (below), so the traversal ends. The pools never take one (`mrbbc_obj_dead`),
+and a producer never hands one back (`mrbbc_esc_ret`). Under `MRBBC_GC_CONSERVATIVE` (nfcast-rb) the slot is on the C stack
+(QBE's `alloc`, the C backend's locals, the interpreter's `alloca`), whose scan finds the same values.
+
+**Who may see it** (`stk_sealed_of`, `stk_safe`). The instance may go only to:
+
+- an accessor of the program (`attr_reader`, `attr_writer`, `attr_accessor`) whose receiver it is (not a writer's argument);
+- a method body whose parameter at that position is *sealed*: the body is one `esc_flow` analyzes, and the registers that may
+  hold the parameter are read only by a `MOVE`, a conditional jump, `GETIV`/`SETIV` of self (the parameter is self), and as
+  the receiver (self, for a self send) of a send whose name some accessor of the program has. A store, a return (`RETSELF`
+  included), an operator, an index, an array literal, an argument of any call and a `super` make it not sealed.
+
+At each send of such a body that has a sealed parameter as its receiver, the body tests the number the lookup found against
+the accessors of the name. Any other method (the accessor redefined by `def`, `define_method`, `method_missing`) gets every
+register of the body that may hold one of its sealed parameters escaped first, since two parameters may be the same object.
+
+**The sites** (`stk_prepare`, before the lowering). A `new` that `esc_flow` gives a source bit (a simple initializer of its
+arity exists) in a method body `esc_flow` analyzes is a site when:
+
+- no register live after it, other than the one it writes, may hold the instance it made the time before (the slot is filled
+  again, and a register that still held the old one would see the new one);
+- some send that may be passed the instance has a method that keeps it (an accessor or a body sealed at those positions);
+- no such send is in a loop the site is not in (a site before the loop would save one allocation and pay the checks below at
+  every step: vec's `acc` and `d` are not sites);
+- the program names nothing that can reach a frame's registers or every object: `eval`, `binding`, `instance_eval`,
+  `local_variables` and the like, `ObjectSpace`, `each_object`, `count_objects`.
+
+A 4-byte value of a 64-bit target cannot hold a stack address, so that layout has no sites, as for the block records.
+
+**The plan of a body** (`stk_plan`). The stack objects of a body are the instances of its sites and, when some site may pass
+an object to the body, its sealed parameters. From `esc_flow`'s sources and liveness:
+
+- before an instruction that may let a value out (`esc_leaks`, a `RETURN`, an array literal, which may do a later call's
+  work), every register that may hold one of the objects it reads is escaped (`stk_pre`, `mrbbc_stk_escape`);
+- at a send that may be passed one, the hook after the lookup (`stk_send_hook`, next to `esc_send_hook`) jumps past the
+  escapes when the number is a method that keeps it (the accessors when it is only the receiver, and, for the site's own
+  objects, the bodies sealed at those positions); any other number (a method defined later, a builtin, `send`, a native
+  method, the negative number of lower_send's builtin path) escapes every register that may hold them, and copies them
+  again into the argument vector, which was made before the lookup;
+- a send that another path lowers (a builtin such as `dup`, `freeze`, `instance_variable_get`, the shared dispatcher)
+  never runs the hook: its escapes go at the start of the instruction's code (`stk_post`, as `pblk_fallback`);
+- after a send that called a body, the count of moves (`mrbbc_stk_counter`, a runtime word whose address the prologue reads
+  once) is compared with its value before the call; when a callee moved something, every register of the frame that may
+  hold one of the site objects takes the copy (`mrbbc_stk_fix`).
+
+**Escaping.** `mrbbc_stk_escape` leaves any value that is not a stack object. The first escape of an object copies it to a
+heap object with the same class and instance variables (in the same order, Floats kept unboxed), stores the copy in the
+slot's forward and counts a move; every later escape or fix of the same object gives that copy. The forward is marked through
+the slot, so the copy lives while any register still holds the old address. A body escapes only its own registers, so its
+caller replaces its own after the call. The objects reach a body only from a site's frame (every other path escapes them
+first), so one level of callees is all there is to fix.
+
+**The caches.** An ivar cache and a send cache name an object by its address. The pool's reuse keeps that right because a
+reused instance keeps its nodes; a slot is filled again with a new object, possibly of another class, possibly by another
+method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries) keeps the class and the
+initializer's names of what was made there last. Any difference (another class, another `initialize`, an entry another
+address took, an object that gained an instance variable since, which `ivar_new_node` records) bumps the ivar and method
+epochs before the object is made. In a loop the address and the layout stay the same, so the caches hit from the second step
+on: that is most of the gain.
+
+**The open world.** A redefinition of an accessor or of a sealed body is a new method number, so the next call escapes.
+`initialize` redefined changes the cell (the simple new no longer applies, and the site makes a heap object, which every
+escape and fix leaves alone). `object_id`, `dup`, `freeze`, `equal?`, `==`, `inspect`, `send`, `instance_variable_get`
+and `method_missing` are calls the hook does not keep or builtins it never sees, so they get the heap copy, and so does
+everything after them in the frame. An object can be the receiver of an inlined accessor writer that adds an instance
+variable, or of a sealed body that sets one, so the layout entry is dropped then.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| Vec2 (`a.dot(b) + a.len2 + b.x` of two new instances, and `acc = acc.add(Vec2.new(...))`, 200,000 steps each) | 1,328.5 M | 999.1 M | obj 400,001 (and 400,001 reused) to 200,001, with 600,000 on the stack |
+| vec | 95.32 M | 95.40 M | unchanged (its instances come from producers) |
+| nn, arrays, blocks, strings, mandel, iters | | within 0.001% | unchanged (no program objects) |
+
+Valgrind instruction counts, layout 8, QBE. Of the Vec2 gain, the instance variable reads that hit their cache are most of
+it (`mrbbc_getiv_ic_give`, `mrbbc_getiv_ic` and `ivar_node` fall from 320.6 M to 60.4 M); `mrbbc_new_stack` itself costs about what the pool's
+reuse did. vec gains nothing: its loop's instances are made by `add` and `scale` and returned, and its two own `new`s are
+before the loop.
+
+`obj_stack.rb` covers instances read by accessors and by sealed bodies (with both operands the same object), an accessor
+writer, a body that writes self's instance variables and one that adds an instance variable on odd steps (read back as nil
+on the even ones), a global, an array, a return and an ivar that keep one, `dup`, `freeze`, `object_id`, `equal?` and
+`to_s`, two classes with their instance variables in opposite orders made at one site, two methods whose slots share an
+address called in turn, Strings and Arrays held only by the object (run it with `MRBBC_GC_THRESHOLD=1` too), Float
+instance variables (`mrbbc_new_stack_flt`), recursion, an accessor redefined at run time to keep self (a sealed callee moves
+the object, and its caller then holds the copy: `equal?` and a later write agree), sealed bodies redefined to keep their
+arguments, `method_missing`, and a Fiber.
+
+Not done:
+
+- An instance a callee makes and returns (vec's `add`, `scale`): it would need a slot of the caller passed down, a return
+  into it, and a caller that knows which slot its result is in.
+- Scalar replacement (the instance variables in registers): every read of them is a send whose method the lookup decides,
+  so the object would have to be made at any send that does not find the accessor, and the inlined accessor would read the
+  register; with the sealed bodies the object is passed whole anyway.
+- Callees two levels down: a sealed body may pass a parameter only to an accessor. Passing it on to another sealed body would
+  need that body's caller to fix its registers too.
+- Blocks, the main program, bodies with a catch table or a heap frame, and any opcode `esc_flow` does not model (as for the
+  pools), and `new` with keywords, a splat, a block or an `initialize` that is not a simple one.
+- The 4-byte value of a 64-bit target.
 
 #### Array indexing inline
 

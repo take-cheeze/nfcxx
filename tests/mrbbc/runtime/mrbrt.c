@@ -2973,9 +2973,12 @@ static MIvar **ivars_of(const MV *self) {
 
 /* A node for a new ivar of self (an object or a class, rooted by the caller), not yet on its list: an object's next free
  * inline slot, else a GC_IVAR (which may collect). An object's class learns how many ivars its instances get. */
+static void stk_forget(const MObj *o);
+static MObj **stk_fwd(const MObj *o);
 static MIvar *ivar_new_node(const MV *self) {
   if (tag_of(self) == MRBBC_OBJ) {
     MObj *o = obj_of(self);
+    if (HDR(o)->stack) stk_forget(o);
     if (o->nadded < OBJ_SLOTS_MAX) {
       o->nadded++;
       if (o->cls != NULL && o->nadded > o->cls->ivar_slots) o->cls->ivar_slots = o->nadded;
@@ -18611,7 +18614,9 @@ static void mark_obj(const void *p) {
 #else
   if (p == NULL || HDR(p)->marked) return;
 #endif
-  HDR(p)->marked = 1;
+  /* an object of a C frame's slot (mrbbc_new_stack) is on no list and never swept: its mark bit stays clear, so each reach
+   * traverses it (nothing of the heap refers to one, so the reaches are the frames' registers and slots) */
+  if (!HDR(p)->stack) HDR(p)->marked = 1;
   if (gray_n == gray_cap) {
     gray_cap = gray_cap == 0 ? 256 : gray_cap * 2;
     gray = realloc(gray, gray_cap * sizeof(void *));
@@ -18694,6 +18699,7 @@ static void traverse(const void *p) {
       }
       mark_obj(o->sdefs);
       mark_obj(o->ext);
+      if (HDR(o)->stack) mark_obj(*stk_fwd(o)); /* the heap copy it moved to, which its frame's registers take later */
       break;
     }
     case GC_IVAR: {
@@ -19017,7 +19023,7 @@ void mrbbc_obj_dead(const MV *v, long e0) {
   if (esc_off || e0 != esc_epoch || tag_of(v) != MRBBC_OBJ || is_main_object(v)) return;
   o = obj_of(v);
   c = o->cls;
-  if (HDR(o)->kind != GC_OBJ || c == NULL || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen) return;
+  if (HDR(o)->kind != GC_OBJ || c == NULL || o->sdefs != NULL || o->ext != NULL || HDR(o)->frozen || HDR(o)->stack) return;
   if (c->esc_gen != gc_runs) {
     c->esc_gen = gc_runs;
     c->esc_n = 0;
@@ -19031,7 +19037,7 @@ void mrbbc_obj_dead(const MV *v, long e0) {
 /* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
  * method whose callers take sets the cell, so a caller never reads one that another method set. */
 void mrbbc_esc_ret(const MV *v, long own, long e0) {
-  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ;
+  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ && !HDR(obj_of(v))->stack;
   if (esc_cell_set) esc_cell = *v;
 }
 
@@ -19174,6 +19180,131 @@ int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *c
   return new_simple(dst, cls, args, n, cellp, table, fmask);
 }
 
+/* ---- Objects kept on the stack (mrb_lower.cpp's stk_*; "Objects kept on the stack" in mrbbc-pathb.md) ----
+ * A new site whose instance only goes to methods that keep nothing of it makes it in a slot of its C frame (rec): the
+ * forward (the heap copy, once it moved), a collector header with the stack bit, and the object with its inline ivar slots.
+ * The object is on no list of the collector: no sweep frees it, mark_obj traverses it at every reach (its ivars, and its
+ * forward), and the pools never take it (mrbbc_obj_dead). The lowered code moves it to the heap before anything that may
+ * keep it sees it (mrbbc_stk_escape), so nothing of the heap refers to it.
+ * The inline caches name objects by address (an ivar cache's node, a send cache's receiver): the next object made at the
+ * same address takes the nodes at the same places only when it has the same class and the same instance variables in the
+ * same order. A table by address keeps what was made there last; anything else (another class, another initialize, an
+ * address the table forgot, an object that gained an instance variable since) bumps the ivar and method epochs first. */
+#define STK_OBJ_OFF ((sizeof(void *) + sizeof(GCHdr) + 15) / 16 * 16)
+typedef char stk_rec_fits[(STK_OBJ_OFF + sizeof(MObj) + OBJ_SLOTS_MAX * sizeof(MIvar) <= MRBBC_OBJ_REC_BYTES) ? 1 : -1];
+static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr_t)o - STK_OBJ_OFF); }
+static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
+static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
+typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
+#define STK_LAYOUTS 64
+static StkLayout stk_layouts[STK_LAYOUTS];
+static StkLayout *stk_layout(const MObj *o) {
+  return &stk_layouts[(size_t)(((uint64_t)(uintptr_t)o * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (STK_LAYOUTS - 1)];
+}
+static void stk_forget(const MObj *o) {
+  StkLayout *e = stk_layout(o);
+  if (e->obj == o) e->obj = NULL;
+}
+
+static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask,
+                     void *rec) {
+  SInitCell *cell = cellp;
+  MClass *c;
+  MObj *o = (MObj *)(void *)((char *)rec + STK_OBJ_OFF);
+  GCHdr *h = HDR(o);
+  StkLayout *e;
+  long i, slots;
+  if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
+  c = cls_of(cls);
+  if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
+  if (cell->count < 0) return 0;
+  e = stk_layout(o);
+  if (e->obj != o || e->cls != c || e->names != cell->names) {
+    ivar_epoch++;
+    meth_epoch++;
+    e->obj = o;
+    e->cls = c;
+    e->names = cell->names;
+  }
+  slots = c->ivar_slots > cell->count ? c->ivar_slots : cell->count;
+  if (slots > OBJ_SLOTS_MAX) slots = OBJ_SLOTS_MAX;
+  *stk_fwd(o) = NULL;
+  memset(h, 0, sizeof(GCHdr));
+  h->kind = GC_OBJ;
+  h->stack = 1;
+  h->size = (uint32_t)(sizeof(MObj) + (size_t)slots * sizeof(MIvar));
+  o->cls = c;
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  o->ext = NULL;
+  o->nslot = (unsigned char)slots;
+  o->nused = o->nadded = (unsigned char)cell->count;
+  if (c->ivar_slots < cell->count) c->ivar_slots = (int)cell->count;
+  for (i = 0; i < cell->count; i++) {
+    MIvar *v = &o->slot[i];
+    v->name = cell->names[i];
+    v->sym = cell->sym[i];
+    sinit_set(v, args, cell->idx[i], fmask);
+    v->next = o->ivars;
+    o->ivars = v;
+  }
+  set_obj(dst, MRBBC_OBJ, o);
+  stk_made++;
+  return 1;
+}
+int mrbbc_new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, void *rec) {
+  return new_stack(dst, cls, args, n, cellp, table, 0, rec);
+}
+int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask,
+                        void *rec) {
+  return new_stack(dst, cls, args, n, cellp, table, fmask, rec);
+}
+
+/* *v moves to the heap when it is a stack object (once: the slot keeps the copy, which every later escape and fix gives) */
+void mrbbc_stk_escape(MV *v) {
+  MObj *o, *hp, **fwd;
+  const MIvar *s;
+  MIvar *tail = NULL;
+  long k = 0, i;
+  if (tag_of(v) != MRBBC_OBJ) return;
+  o = obj_of(v);
+  if (!HDR(o)->stack) return;
+  fwd = stk_fwd(o);
+  if (*fwd == NULL) {
+    for (s = o->ivars; s != NULL; s = s->next) k++;
+    if (k > 255) k = 255;
+    /* (a collection here marks o through *v, a register of its frame) */
+    hp = gc_alloc(GC_OBJ, sizeof(MObj) + (size_t)k * sizeof(MIvar));
+    hp->cls = o->cls;
+    hp->sdefs = o->sdefs;
+    hp->ext = o->ext;
+    hp->nslot = hp->nused = (unsigned char)k;
+    hp->nadded = o->nadded;
+    HDR(hp)->frozen = HDR(o)->frozen;
+    *fwd = hp; /* (traversing o marks it from here on) */
+    stk_moves++;
+    for (i = 0, s = o->ivars; s != NULL; s = s->next, i++) {
+      MIvar *d = i < k ? &hp->slot[i] : gc_alloc(GC_IVAR, sizeof(MIvar));
+      *d = *s;
+      d->next = NULL;
+      if (tail == NULL) hp->ivars = d;
+      else tail->next = d;
+      tail = d;
+    }
+  }
+  set_obj(v, MRBBC_OBJ, *fwd);
+}
+
+/* *v takes the heap copy when it is a stack object that moved */
+void mrbbc_stk_fix(MV *v) {
+  MObj *o;
+  if (tag_of(v) != MRBBC_OBJ) return;
+  o = obj_of(v);
+  if (HDR(o)->stack && *stk_fwd(o) != NULL) set_obj(v, MRBBC_OBJ, *stk_fwd(o));
+}
+
+long *mrbbc_stk_counter(void) { return &stk_moves; }
+
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
  * while the entry runs; the collector is off once it returns. */
 /* MRBBC_GC_STATS=1: at exit, the heap's numbers on stderr (tests/mrbbc/lower/measure.sh reads them):
@@ -19192,6 +19323,8 @@ static void gc_report(void) {
     if (kind_allocs[k] != 0) fprintf(stderr, " %s %lu", kinds[k], (unsigned long)kind_allocs[k]);
   }
   if (esc_reused != 0) fprintf(stderr, " reused %lu", esc_reused);
+  if (stk_made != 0) fprintf(stderr, " stack %lu", stk_made);
+  if (stk_moves != 0) fprintf(stderr, " moved %ld", stk_moves);
   fprintf(stderr, "\n");
 }
 

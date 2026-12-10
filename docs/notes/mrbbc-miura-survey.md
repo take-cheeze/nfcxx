@@ -236,8 +236,13 @@ In order of the expected gain on the programs above:
    `select` or `reject` site on the stack, and the loops of Hash and Range receivers (`map`, `select`, `reject`, `sum`,
    `inject`, `each_with_index`, `each_with_object`, `any?`, `all?`, and Range#count): **done** (see "Map frames on the
    stack, Hash and Range loops" in `mrbbc-pathb.md`; a Hash and Range micro-benchmark: 424 M to 236 M instructions, no
-   closures or heap frames). Not done: Float items of an Array, stack allocation and scalar replacement of objects, the
-   frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values reused, `*args` that a block builtin such as `each` walks or that is passed whole to a method that only
+   closures or heap frames). Stack allocation of objects: **done** for an instance a method makes and passes only to
+   accessors and to bodies that only read it (see "Objects kept on the stack" in `mrbbc-pathb.md`): it is made in a slot
+   of the C frame and moves to the heap before any call the lookup resolves to another method, and before any store or
+   return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M instructions). Not done: Float items of an Array,
+   an instance a callee returns into the caller's slot, scalar replacement of objects, the frame of a block with a
+   `map`, `select` or `reject` site on the stack, `BLOCK` values reused, `*args` that a block builtin such as `each`
+   walks or that is passed whole to a method that only
    indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
