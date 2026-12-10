@@ -930,6 +930,7 @@ int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRING, its String kept in the site's cell */
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);

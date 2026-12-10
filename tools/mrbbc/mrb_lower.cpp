@@ -1838,7 +1838,8 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
     return;
   }
   const long P = 8, W = g_value_bytes;
-  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 8 + 2 * P, recv_off = (epoch_off + P + W - 1) / W * W;
+  // the cell's layout (SendIC: eptr, aptr, fast, fid, argc1, kw, cls, def, epoch, recv; mrbrt.c checks these offsets)
+  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 16 + 2 * P, recv_off = (epoch_off + P + W - 1) / W * W;
   const std::string w = wty();
   const std::string hit = c.fresh(), fp = c.fresh(), f = c.fresh(), nz = c.fresh();
   c.line("(let " + id + " int (const int -1))");
@@ -12524,6 +12525,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (cmp_arg) {
           c.line("(eval (call void &\"mrbbc_str_new_cmp\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                  num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
+          break;
+        }
+        if (in.op == mrb::OP_FSTRING && word_layout()) {
+          // FSTRING_IC: the site's frozen String, made once (mrbbc_str_new_frozen), is kept in a cell of the site's (a zeroed
+          // word: no String is the word 0), so every later evaluation is a load. The runtime's table of frozen literals
+          // roots the String, and the collector does not move it.
+          const std::string cell = "mrbbc_fstric" + std::to_string(sh.ivar_ics++);
+          const std::string bytes = std::to_string(g_value_bytes), w = wty();
+          sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
+                  << " (static) (init (zero 0 " << bytes << ")))\n";
+          const std::string cp = c.fresh(), cv = c.fresh(), nz = c.fresh(), rp = c.fresh();
+          c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
+          c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
+          c.line("(let " + nz + " bool (ne " + w + " " + cv + " " + wconst(0) + "))");
+          c.line("(if " + nz + " (then (let " + rp + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0)) (store " + w + " " + rp +
+                 " " + cv + ")) (else (eval (call void &\"mrbbc_str_new_frozen_ic\" " + c.reg(x[0]) + " @\"" + item +
+                 "\" (const long " + num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))))");
           break;
         }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";

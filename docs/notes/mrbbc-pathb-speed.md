@@ -208,6 +208,83 @@ What is left in pathb-qbe-emit's profile is the method call path (`mrbbc_method_
 `check_arity`, the inline cache lookup, and the nil fill of each frame), Array growth through `realloc`, and `is_a?`.
 Each is a few percent.
 
+## Interpolation, operator lookups and send caches
+
+A later pass profiled five native helpers with callgrind: pathb-qbe-emit, pathb-ssa, pathb-c-emit, pathb-ir-opt and
+pathb-ssa-structurize. The inputs were real ones:
+
+- `tests/pathb-ir/eh_libstdcxx_throw.ir` (2.4 MB) and `thread_local_init.ir` (2.4 MB);
+- `eval_order_calls.ir` (ir-opt `--inline`);
+- the mrbbc-lowered IR of `scripts/pathb-qbe-emit.rb` (11.6 MB) and of `scripts/pathb-ir-opt.rb` (8.2 MB);
+- the SSA text pathb-ssa writes for `eh_libstdcxx_throw.ir` (1.5 MB).
+
+The large inputs were where the native helpers lost to CRuby. Four causes made most of that gap:
+
+- **The inline send cache never hit.** `emit_find_ic` read the cell at offsets from before `SendIC` gained `argc1` and
+  `kw`. It compared the method epoch with the cell's `def` pointer, so every send with a constant count called
+  `mrbbc_find_ic`, about 40 instructions per send. The offsets are now right, and the runtime checks them at compile
+  time with a negative-size array, as it does for the ivar cell.
+- **Interpolation copied the whole String at every part.** `STRCAT` made a new String of the base and the part through
+  a malloc'd `Buf`. For an Integer part it also called `send0` and `snprintf`. In pathb-qbe-emit's own IR, that was 16%
+  of the instructions: 7.2 million `STRCAT`s at about 700 instructions each. The base register of an interpolation is
+  always a fresh literal String: mrbc_rb's `dstr_at` and mruby's codegen both start it with a `STRING`, and no other
+  register holds it. So `STRCAT` now appends in place, as mruby's own `OP_STRCAT` does. A String, an Integer, a Symbol
+  or nil is appended without making an object; any other part goes through its `to_s`. A frozen base, which no lowered
+  program makes, still gets a new String.
+- **A top-level operator was looked up on every comparison.** In `binop_rest`, a `==` whose left operand is nil, a
+  Symbol or true searched Object's method list for a top-level `def ==`. The search interned the name and walked every
+  top-level method of the program. In pathb-ir-opt that was 14% of the instructions (5.3 million searches at about
+  1,700 instructions each). The answer is now kept per operator and checked against the method epoch, which every def,
+  removal, include and collection bumps.
+- **Frozen literals went through a hash table.** Under `# frozen_string_literal: true`, every `FSTRING` probed the table
+  of frozen literals: 33 million probes in pathb-ir-opt on the 2.4 MB input. In a word layout, each site now keeps its
+  String in a zeroed cell (`FSTRING_IC`, `mrbbc_str_new_frozen_ic`). After the first evaluation, the site is a load and
+  a test. The table still roots the String, and the collector does not move it.
+
+Smaller fast paths, each in a small frame without roots or message buffers:
+
+- `String#<<` of a String in the same encoding onto a mutable String;
+- `Array#<<` (a header test, with growth out of line);
+- `is_a?` of a String or an Array, whose only ancestor classes are its class, Object and BasicObject;
+- `Array#[]` of a small Integer index, `x[0]`, and `Hash#[]` of a Hash without a program subclass, in `mrbbc_getidx`;
+- `===` of a `case`/`when` with a class, String, Symbol, Integer or nil, ahead of the Set, Array, Range and Regexp tests;
+- `Array#include?` ahead of `is_set`, and `value_eq` of two Strings first.
+
+Instructions (callgrind, process start included) and CPU time (user and system, the best of 5). "Before" is the parent
+commit (9081d413c) and "after" is this change. CRuby is 4.0.6 with `--yjit`. The machine was shared with other builds,
+with a load average of 3 to 9 on 4 cores, so the times vary by 10 to 20% between runs. The instruction counts do not.
+Every output was byte-identical to CRuby's, and so was every exit status.
+
+| Helper | Input | CRuby + YJIT | Before | After | Instructions before / after |
+| --- | --- | --- | --- | --- | --- |
+| pathb-qbe-emit | pathb-qbe-emit's IR (11.6 MB) | 3.50 s | 4.02 s | 2.87 s | 31.4 G / 24.2 G (\*) |
+| pathb-qbe-emit | `eh_libstdcxx_throw.ir` | 0.60 s | 0.34 s | 0.28 s | 3.13 G / 2.73 G |
+| pathb-c-emit | pathb-ir-opt's IR (8.2 MB) | 2.50 s | 2.16 s | 1.93 s | - |
+| pathb-ssa | `eh_libstdcxx_throw.ir` | 1.39 s | 0.99 to 1.20 s | 1.03 to 1.32 s | 7.90 G / 6.90 G |
+| pathb-ssa | `thread_local_init.ir` | 1.26 s | 0.87 to 1.10 s | 0.87 to 1.10 s | - |
+| pathb-ir-opt `--inline --sroa --forward` | `eh_libstdcxx_throw.ir` | 3.95 s | 8.54 s | 4.77 s | 67.1 G (\*) / - |
+| pathb-ir-opt `--inline` | `eval_order_calls.ir` | 0.68 s | 0.86 s | 0.63 s | 8.34 G / 6.72 G |
+| pathb-ssa-structurize | `eh_libstdcxx_throw.ssa` (1.5 MB) | 1.09 s | 0.45 s | 0.39 s | 3.17 G / 2.93 G |
+
+(\*) "Before" here is measured at 764d25537, two commits earlier, which differs from 9081d413c only in its lowering of
+typed methods and its fill of nil words.
+
+The pathb-ssa times went up and down with the load. Its instruction count fell by 12%.
+
+pathb-ir-opt on the 2.4 MB input is still slower than CRuby. What is left in its profile, and in pathb-qbe-emit's, is
+mostly the method call path:
+
+- the frame's nil fill, `mrbbc_frame_link` and `mrbbc_method_enter_bind`;
+- the `mrbbc_unwinding` check after each call;
+- `mrbbc_gc_enter` in the runtime's functions that keep roots;
+- `is_a?` against program classes (a walk of the superclass chain);
+- the lowered code's loads and stores of the frame's registers, which QBE cannot keep in registers because the
+  collector scans the frame;
+- the collector itself, at 2 to 6%.
+
+Tests: `tests/mrbbc/lower/runtime_hot_paths.rb` checks interpolation of every kind of part, `<<` onto itself, `is_a?`,
+`case`/`when`, `include?`, `[]`, and a top-level `def ==` defined after comparisons that found none.
+
 ## Reproducing
 
 1. Build the helpers: `ruby scripts/setup-mrbbc-scripts.rb --all`. The binaries go to `build/mrbbc-scripts/`.

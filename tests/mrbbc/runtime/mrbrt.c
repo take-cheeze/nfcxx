@@ -797,6 +797,13 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
   frozen_lit_add(dst, p, n);
 }
 
+/* FSTRING_IC (mrb_lower.cpp): a site's first evaluation, which keeps the String in the site's cell (a zeroed word until then);
+ * the table of frozen literals roots it, and later evaluations load the cell */
+void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell) {
+  mrbbc_str_new_frozen(dst, p, n);
+  *cell = *dst;
+}
+
 /* the first use of the literal at p: its String (another address's with the same bytes, or a new one) in the table */
 static void frozen_lit_add(MV *dst, const char *p, long n) {
   size_t k, mask;
@@ -4832,6 +4839,11 @@ static int eq_push(const void *x, const void *y, int kind) {
   return 1;
 }
 RT_SHARED int value_eq(const MV *a, const MV *b) {
+  if (is_str(a) && is_str(b)) {
+    /* two Strings (the MRBBC_STR case below, ahead of the other tests): an include? of a list of words */
+    const MStr *x = str_of(a), *y = str_of(b);
+    return x->len == y->len && (x->len == 0 || (x->p[0] == y->p[0] && memcmp(x->p, y->p, (size_t)x->len) == 0));
+  }
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
   if (tag_of(a) == MRBBC_TIME) return time_eq_values(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
@@ -5087,19 +5099,33 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
   *dst = out;
 }
 
-void mrbbc_ary_push(MV *ary, const MV *v) {
+static __attribute__((noinline)) void ary_push_slow(MV *ary, MV item) {
   MAry *a;
-  MV item = *v;
   if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
   a = ary_of(ary);
-  /* the common case: a mutable Array with room (check_mutable's answer for an Array is its frozen bit) */
-  if (!HDR(ptr_of(ary))->frozen && a->len < a->cap) {
-    a->items[a->len++] = item;
-    return;
-  }
   check_mutable(ary);
   ary_reserve(a, a->len + 1);
   a->items[a->len++] = item;
+}
+
+void mrbbc_ary_push(MV *ary, const MV *v) {
+  MV item = *v;
+  /* the common case, in a frame of its own: a mutable Array of boxed items (ary_of's) with room (check_mutable's answer
+   * for an Array is its frozen bit), tested on the header (tag_of(ary) == MRBBC_ARY) */
+#if MRBBC_VALUE == 16
+  if (ary->tag == MRBBC_ARY) {
+#else
+  MRBBC_WORD w = ary->w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY) {
+#endif
+    MAry *a = (MAry *)ptr_of(ary);
+    const GCHdr *h = HDR(a);
+    if (!h->frozen && !h->fitems && a->len < a->cap) {
+      a->items[a->len++] = item;
+      return;
+    }
+  }
+  ary_push_slow(ary, item);
 }
 
 
@@ -7048,6 +7074,20 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   binop_rest(op, dst, a, b);
 }
 
+/* Object's own def of the operator op (a top-level `def ==(o)`), or NULL: kept per operator for the method epoch, which every
+ * def, removal, include and collection bumps. Without it, a nil, Symbol or true operand of == searched Object's list of every
+ * top-level method of the program at each comparison. */
+static MDef *object_op_def(int op) {
+  static unsigned long epochs[32];
+  static MDef *defs[32];
+  if (op < 0 || op >= 32) return find_def(object_cls()->defs, op_method(op));
+  if (epochs[op] != meth_epoch) {
+    defs[op] = find_def(object_cls()->defs, op_method(op));
+    epochs[op] = meth_epoch;
+  }
+  return defs[op];
+}
+
 __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
     int_shift(dst, a, b, 0);
@@ -7138,7 +7178,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
   if (!builtin_op(a, op)) {
     /* a top-level def of the operator is an Object method, which nil, true, false and the other builtin values reach (mruby
      * calls it for those operands, the operators of a program's class are found by obj_op) */
-    MDef *d = find_def(object_cls()->defs, op_method(op));
+    MDef *d = object_op_def(op);
     if (d != NULL) {
       call_user(dst, check_arity(d, 1, 0), a, b);
       return;
@@ -7399,6 +7439,18 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   OnigRegion *region;
   long at;
   int mark;
+  if (which == MRBBC_RX_EQQ) {
+    /* a case/when's ===, its common receivers first (the Object#=== branch below, without the tests of the others): a
+     * class tests its instances, and a String, Symbol, Integer or nil is == */
+    if (tag_of(recv) == MRBBC_CLS) {
+      mrbbc_reflect(dst, arg, recv, MRBBC_R_IS_A);
+      return;
+    }
+    if (is_str(recv) || tag_of(recv) == MRBBC_SYM || tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_NIL) {
+      mrbbc_binop(MRBBC_OP_EQ, dst, recv, arg);
+      return;
+    }
+  }
   if (which == MRBBC_RX_EQQ && is_set(recv) && user_method(recv, "===", 1) < 0) {
     /* Set#=== is include? */
     *dst = bool_value(set_member(recv, arg));
@@ -8056,7 +8108,30 @@ static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 
+/* recv's Array when it is one whose items are boxed (ary_of's test), tested on the header; NULL otherwise */
+static inline const MAry *plain_ary(const MV *recv) {
+#if MRBBC_VALUE == 16
+  return recv->tag == MRBBC_ARY && !HDR(ptr_of(recv))->fitems ? (const MAry *)ptr_of(recv) : NULL;
+#else
+  MRBBC_WORD w = recv->w;
+  const GCHdr *h = (const GCHdr *)(uintptr_t)w - 1;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && h->kind == GC_ARY && !h->fitems ? (const MAry *)(uintptr_t)w : NULL;
+#endif
+}
+
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+#if MRBBC_VALUE != 16
+  if (idx->w & 1) {
+    /* Array#[] of a small Integer (the case below), with the tests on the words */
+    const MAry *a = plain_ary(recv);
+    if (a != NULL) {
+      long i = (long)((SWord)idx->w >> 1);
+      if (i < 0) i += a->len;
+      *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
+      return;
+    }
+  }
+#endif
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i = index_long(idx);
@@ -8074,6 +8149,19 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
     return;
+  }
+  if (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls == NULL) {
+    /* getidx_full's Hash#[] of a Hash (no program subclass, so no program [] of its own: user_method's -1) */
+    const MHash *h = hash_of(recv);
+    long k = hash_index(h, idx);
+    if (k >= 0) {
+      *dst = h->vals[k];
+      return;
+    }
+    if (!h->has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+      *dst = nil_value();
+      return;
+    }
   }
   if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   if (tag_of(recv) == MRBBC_CLS && hash_class_aref(dst, recv, idx, 1)) return;  /* Hash[x] */
@@ -8209,7 +8297,14 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
 }
 
 void mrbbc_getidx0(MV *dst, const MV *recv) {
-  MV zero = int_value(0);
+  MV zero;
+  const MAry *a = plain_ary(recv);
+  if (a != NULL) {
+    /* x[0] of an Array */
+    *dst = a->len > 0 ? a->items[0] : nil_value();
+    return;
+  }
+  zero = int_value(0);
   mrbbc_getidx(dst, recv, &zero);
 }
 
@@ -8276,30 +8371,96 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   a->items[i] = item;
 }
 
+/* STRCAT's append of the bytes p[0, n) in encoding penc (ascii: they are all ASCII; -1: not known) onto the String s, which
+ * nothing else can reach (the base register of an interpolation, a fresh String: see mrbbc_strcat): the result's encoding as
+ * CRuby's interpolation (rb_str_buf_append) picks it, the receiver's unless the operand has non-ASCII bytes in another
+ * encoding, which an ASCII-only receiver takes and one with non-ASCII bytes of its own refuses */
+static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int ascii) {
+  if (penc != s->enc && !ascii) {
+    long k;
+    for (k = 0; k < n; k++)
+      if ((unsigned char)p[k] >= 0x80) break;
+    if (k < n) {
+      if (!str_ascii_only(s)) raise_incompatible(s->enc, penc);
+      s->enc = penc;
+    }
+  }
+  s->ascii_len = 0; /* the String changes (str_ascii_only) */
+  if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
+  str_reserve(s, (size_t)(s->len + n) + 1);
+  if (n) memcpy(s->p + s->len, p, (size_t)n);
+  s->len += n;
+  s->p[s->len] = '\0';
+}
+
+/* the decimal digits of i (Integer#to_s) at the end of buf[0, 24): their start */
+static char *int_digits(char *end, int64_t i) {
+  uint64_t u = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+  char *p = end;
+  do {
+    *--p = (char)('0' + u % 10);
+    u /= 10;
+  } while (u != 0);
+  if (i < 0) *--p = '-';
+  return p;
+}
+
+/* STRCAT (mrb_str_concat): the operand's to_s (mrb_obj_as_string) appended to the String in dst. The String is the base
+ * register of an interpolation, which starts with a fresh literal String (mrbc_rb's dstr_at, mruby's codegen of a dstr) that
+ * no other register or object holds until the interpolation is done, so it grows in place, as mruby's STRCAT does: a String,
+ * an Integer, a Symbol and nil append their bytes without a new object, anything else its to_s. A frozen or shared base (none
+ * of the lowered programs makes one) would get a new String instead. */
 void mrbbc_strcat(MV *dst, const MV *src) {
-  Buf b = BUF_INIT;
   unsigned char enc;
   MV roots[3];
   MrbbcGCFrame frame;
-  if (tag_of(dst) != MRBBC_STR) mrbbc_raise("TypeError", "expected String");
+  if (!is_str(dst)) mrbbc_raise("TypeError", "expected String");
+  if (!HDR(ptr_of(dst))->frozen) {
+    MStr *s = str_of(dst);
+    if (is_str(src)) {
+      const MStr *o = str_of(src);
+      strcat_bytes(s, o->p, o->len, o->enc, o->enc == s->enc || (o->len > 0 && o->ascii_len == o->len));
+      return;
+    }
+    switch (tag_of(src)) {
+      case MRBBC_INT: {
+        char buf[24], *p = int_digits(buf + sizeof buf, int_of(src));
+        strcat_bytes(s, p, (long)(buf + sizeof buf - p), s->enc, 1);
+        return;
+      }
+      case MRBBC_NIL: return;
+      case MRBBC_SYM: {
+        const char *n = sym_of(src);
+        strcat_bytes(s, n, (long)strlen(n), sym_encs[sym_index(src)], 0);
+        return;
+      }
+      default: break;
+    }
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *dst;
   roots[1] = *src;
   /* the operand as a string: itself, or its to_s (mrb_obj_as_string) */
   roots[2] = to_s_string(&roots[1]);
   if (mrbbc_unwinding()) { mrbbc_gc_leave(&frame); return; }
-  /* the result's encoding, as CRuby's interpolation (rb_str_buf_append) picks it: the receiver's, unless the operand has
-   * non-ASCII bytes in another encoding, which an ASCII-only receiver takes and one with non-ASCII bytes of its own refuses */
-  enc = str_of(&roots[0])->enc;
-  if (str_of(&roots[2])->enc != enc && !str_ascii_only(str_of(&roots[2]))) {
-    if (!str_ascii_only(str_of(&roots[0]))) raise_incompatible(enc, str_of(&roots[2])->enc);
-    enc = str_of(&roots[2])->enc;
+  if (!HDR(ptr_of(&roots[0]))->frozen) {
+    strcat_bytes(str_of(&roots[0]), str_of(&roots[2])->p, str_of(&roots[2])->len, str_of(&roots[2])->enc, 0);
+    *dst = roots[0];
+    mrbbc_gc_leave(&frame);
+    return;
   }
-  if (mrbbc_unwinding()) { mrbbc_gc_leave(&frame); return; }
-  buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
-  buf_put(&b, str_of(&roots[2])->p, (size_t)str_of(&roots[2])->len);
-  *dst = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
-  buf_release(&b);
+  {
+    Buf b = BUF_INIT;
+    enc = str_of(&roots[0])->enc;
+    if (str_of(&roots[2])->enc != enc && !str_ascii_only(str_of(&roots[2]))) {
+      if (!str_ascii_only(str_of(&roots[0]))) raise_incompatible(enc, str_of(&roots[2])->enc);
+      enc = str_of(&roots[2])->enc;
+    }
+    buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
+    buf_put(&b, str_of(&roots[2])->p, (size_t)str_of(&roots[2])->len);
+    *dst = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+  }
   mrbbc_gc_leave(&frame);
 }
 
@@ -9633,6 +9794,18 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
     *dst = bool_value(same_value(recv, arg));
     return;
   }
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
+    /* Array#include? (ahead of is_set's test: an Array is no Set) */
+    long k;
+    for (k = 0; k < ary_of(recv)->len; k++) {
+      if (value_eq(&ary_of(recv)->items[k], arg)) {
+        *dst = bool_value(1);
+        return;
+      }
+    }
+    *dst = bool_value(0);
+    return;
+  }
   if (which == MRBBC_S_INCLUDE && is_set(recv)) {
     /* Set#include? (member?, ===): an element eql? to the argument */
     *dst = bool_value(set_member(recv, arg));
@@ -9651,17 +9824,6 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_HASH) {
     /* Hash#include?: key? (a key eql? to the argument) */
     *dst = bool_value(hash_index(hash_of(recv), arg) >= 0);
-    return;
-  }
-  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
-    long k;
-    for (k = 0; k < ary_of(recv)->len; k++) {
-      if (value_eq(&ary_of(recv)->items[k], arg)) {
-        *dst = bool_value(1);
-        return;
-      }
-    }
-    *dst = bool_value(0);
     return;
   }
   if (which >= MRBBC_S_ANYBITS) {
@@ -11059,6 +11221,11 @@ static void ic_fast(SendIC *ic, int finder) {
   ic->fid = ic->def != NULL ? ic->def->id : 0;
 }
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
+/* the offsets a lowered site reads in place (mrb_lower.cpp emit_find_ic, 8-byte pointers in a word layout) */
+#if MRBBC_VALUE != 16
+typedef char send_ic_layout[sizeof(void *) != 8 || (offsetof(SendIC, fast) == 16 && offsetof(SendIC, fid) == 20 &&
+                                                    offsetof(SendIC, epoch) == 48 && offsetof(SendIC, recv) == 56) ? 1 : -1];
+#endif
 
 /* a hit of the cell's method: the visibility for finder 1, the count unless the cell has checked it already */
 static inline int ic_hit(SendIC *ic, int finder, const MV *caller, const MV *recv, const char *name, long argc, long kw) {
@@ -13630,9 +13797,18 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_R_IS_A && tag_of(arg) == MRBBC_CLS && !cls_of(arg)->is_module) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
-    MClass *c = class_of_value(recv);
+    MClass *t = cls_of(arg), *c, *object;
+    /* a String or an Array (once builtin_cls has made its class): its ancestor classes are its class, Object and BasicObject */
+    c = is_str(recv) ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY ? bcls[BC_ARRAY] : NULL;
     if (c != NULL) {
-      while (c != NULL && c != cls_of(arg)) c = super_cls(c);
+      *dst = bool_value(t == c || t == object_cls() || t == basic_cls);
+      return;
+    }
+    c = class_of_value(recv);
+    if (c != NULL) {
+      /* super_cls's walk (Object's superclass is BasicObject), Object looked up once */
+      object = object_cls();
+      while (c != NULL && c != t) c = c == object ? basic_object_cls() : c->super;
       *dst = bool_value(c != NULL);
       return;
     }
@@ -17595,13 +17771,9 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
 }
 
 static int stream_append(MV *dst, const MV *recv, const MV *value);
+static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const MV *value);
+/* <<: its common cases here, in a small frame (no roots, no message buffers), and every other one in append_full */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
-  MV roots[3];
-  MrbbcGCFrame frame;
-  MStr *s;
-  long n;
-  char byte = 0;
-  int integer;
   if (tag_of(recv) == MRBBC_ARY) {
     /* Array#<<, the common case: a push allocates no object, so it needs no frame */
     MV ary = *recv;
@@ -17609,6 +17781,33 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
     *dst = ary;
     return;
   }
+  if (is_str(recv) && is_str(value) && !HDR(ptr_of(recv))->frozen && str_of(value)->enc == str_of(recv)->enc) {
+    /* String#<< of a String in the same encoding onto a mutable String (append_full's, without its frame) */
+    MV str = *recv;
+    MStr *s = str_of(&str);
+    long n = str_of(value)->len;
+    if (n > 0) {
+      s->ascii_len = 0; /* the String changes (str_ascii_only) */
+      if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
+      str_reserve(s, (size_t)(s->len + n) + 1);
+      /* the source's buffer read after the reserve: a self-append may have moved it */
+      memmove(s->p + s->len, str_of(value)->p, (size_t)n);
+      s->len += n;
+      s->p[s->len] = '\0';
+    }
+    *dst = str;
+    return;
+  }
+  append_full(dst, recv, value);
+}
+
+static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const MV *value) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MStr *s;
+  long n;
+  char byte = 0;
+  int integer;
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *value;
