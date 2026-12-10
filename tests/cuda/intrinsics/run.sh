@@ -4,7 +4,8 @@
 #   pass:    int.cu builds, links, runs on the GPU and checks every intrinsic against the CUDA definitions (0 mismatches).
 #   pass:    half.cu and half_arith.cu: the 16-bit half type (conversions, __hadd, __hmul, __hfma) against CUDA host results.
 #   pass:    half2.cu (the packed __half2 and its pair functions) and int8.cu (8-bit integers), against host results.
-#   pass:    prelude_gaps.cu (make_half2, powf within 1e-5 relative, memcpy and memset exact).
+#   pass:    prelude_gaps.cu (make_half2, powf within 1e-5 relative, memcpy and memset exact), also with
+#            NFCXX_CUDA_FAST_MATH=1, where powf is nvcc's __powf (lg2.approx, a multiply, ex2.approx; no branches).
 #   pass:    block.cu (__syncthreads_or, __reduce_add_sync, __threadfence_system, __nanosleep, __isnanf, __shfl_up_sync),
 #            hmax.cu (__hmax) and math.cu (the float math and __dp4a, __ldg, __saturatef, __fdividef, within tolerances).
 #   pass:    shared_bf16.cu (a static __shared__ array named like a dynamic one in another kernel; nv_bfloat162 as two lanes).
@@ -68,6 +69,7 @@ pass half2_member.cu "half2 member: no error, 0 mismatches"
 pass scalars.cu "scalars: no error, 0 mismatches"
 pass shared_bf16.cu "shared bf16: no error, 0 mismatches"
 pass prelude_gaps.cu "prelude gaps: no error, 0 mismatches"
+NFCXX_CUDA_FAST_MATH=1 pass prelude_gaps.cu "prelude gaps: no error, 0 mismatches"
 pass fma_round.cu "half fma: no error, 0 mismatches"
 pass float2int_round.cu "float2int_rn: no error, 0 mismatches"
 pass bf16_forms.cu "bf16 forms: no error, 0 mismatches"

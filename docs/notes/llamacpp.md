@@ -345,3 +345,34 @@ chain, the signed `tid / 2` of a thread index nvcc divides unsigned) and about 4
 its shared stores (an `if (use_gate)` per store, each recomputing the shared address, where nvcc unswitches the stores).
 The tail's first `threadIdx.x < 32` check is a thread's own trap, so ptxas keeps a `BRA.DIV` before each row's
 shuffles. The q4_0 kernel without the gate is 2% slower in decode (9.68 against 9.48 us) and at parity in the harness.
+
+
+### flash_attn_ext_vec: prologue, frame and epilogue (2026-12-10)
+
+In decode (n_ctx 256, grid 1 x 4 x 14) each block runs the main loop once or not at all, so the kernel is its
+prologue, one iteration and its epilogue, a latency chain. A driver-API harness (`cuLaunchKernel` of the cubin with the
+decode shapes, CUDA graphs of back-to-back launches, nsys kernel durations; a 32 MB memset between launches for an L2 as
+cold as decode's) and `%clock64` stamps at the loop head, the loop exit, the dst store and the end (thread 0 of each
+block) located the gap:
+
+- The Q loads waited for the whole prologue: two branches came before them, the ALiBi slope's `powf` (special-cased,
+  branchy) and the `__builtin_assume` warp trap, and ptxas does not move a load above a branch. nvcc's `__powf` is
+  branch-free and ptxas hoists its Q loads among the first 65 instructions. Now: fast-math `powf` as nvcc's, and the
+  assume trap sinks to the end of its straight run (docs/notes/gpu.md). Q loads at instruction 58 (nvcc 65).
+- 48 bytes of dead stack (`STACK:48`, nvcc 0): the frame of the inlined helpers' slots, all in registers. Dropped
+  (`--dead-frame`), about 25 ns a call.
+- The epilogue's remaining device checks (`threadIdx.x < 32` for `KQ_max_shared[j][threadIdx.x]`, which the source does
+  not bound: the block could be wider than 32; the sinks block's `j < ncols`, guarded by a branch the range analysis
+  does not use; the KQ index chain) cost 110-150 cycles a block in the stamps (removing their traps by hand: 2.46 ->
+  2.42 us in the harness). Their vote form did not help. With every check off the kernel matches nvcc's in the harness.
+- The mask rows' shared base (`--hoist-parts`, now opt-in) made the main loop 443 SASS instructions (nvcc 444) but the
+  kernel slower in both the harness and decode (the prologue's division order changed); `ld.global.nc` for Q (nvcc's
+  `.CONSTANT`) made no difference.
+
+Per call (nsys), main (#2390) / this / nvcc: harness with a warm L2 2.26 / 2.16 / 2.18 us, with the 32 MB flush 5.12 /
+4.95 / 4.81 us; decode 2.75 / 2.66 / 2.53 us (PDL off for all). To EXIT: 904 / 890 / 827 SASS instructions (main loop
+450 / 450 / 444; WARPSYNC on the executed path 2 / 2 / 0, all others in ptxas's BRA.DIV copies). Decode (every
+ggml-cuda unit rebuilt, three rounds interleaved, idle GPU): 464.3 / 467.3 / 486.6 tok/s; flash_attn_ext_vec 2.75 /
+2.66 / 2.53 us; total kernel time 235.3 / 233.8 / 222.4 ms. test-backend-ops FLASH_ATTN_EXT 2924/2924, MUL_MAT 1187/1187,
+MUL_MAT_ID 869/869. The generated text changes after its 20th word and is now the same as nvcc's build: rope's
+`powf(theta_scale, ...)` is `__powf` as nvcc's (with only the flash-attention unit rebuilt it was unchanged).
