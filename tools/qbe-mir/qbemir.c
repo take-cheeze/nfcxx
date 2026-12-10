@@ -14,14 +14,16 @@
      case (MIR_T_BLK + 1..4, or MIR_T_BLK in memory); an aggregate returned in registers is MIR's multiple results;
    - xadd and cmpxchg are calls of small helpers here (__atomic builtins);
    - QBE's blit is inline loads then stores up to 64 bytes, a call of memmove above.
-   Refused with a message: exception tables (ehpad, ehunwind, eh.lp, ehptr, ehsel; unless qbemir_eh_terminate, which
-   drops them), env parameters, thread-local symbols, 4-byte data references. */
+   - exceptions: every function's code gets an .eh_frame entry, and a function with exception tables an LSDA, both
+     registered with the unwinder when MIR makes the code (see "exceptions" below);
+   Refused with a message: env parameters, thread-local symbols, 4-byte data references. */
 
 #include <ctype.h>
 #include <dlfcn.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <unwind.h>
 
 #include "mir.h"
 #include "mir-gen.h"
@@ -99,7 +101,6 @@ struct QbeMir {
 	int linked;
 	int broken;   /* a MIR error left a module or function open: the context cannot be used again */
 	int c2mir;
-	int ehterm;   /* qbemir_eh_terminate */
 	/* the IL units' exported definitions. They are not MIR exports: other units reach them through the resolver, by
 	   address, as native code would (MIR links an export to its importers directly and may inline it there, which
 	   breaks a caller whose prototype differs, as in QBE's tests' C drivers) */
@@ -115,6 +116,10 @@ struct QbeMir {
 	size_t nmem;
 	struct Patch { unsigned char *at; MIR_item_t ref; } *pat;
 	size_t npat;
+	/* exceptions: the functions with exception tables (by item, hashed), and the unwind tables registered */
+	struct EhInfo *eh[256];
+	void **frames, **lsdas;
+	size_t nframes, nlsdas;
 	char err[1024];
 };
 
@@ -146,12 +151,95 @@ static void pb_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void pb_check(int cond, int code) { (void)code; if (cond) abort(); }
 static uint64_t pb_rdtsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (uint64_t)hi << 32 | lo; }
 
+/* ---- exceptions ----
+   MIR writes no unwind information, so qbemir does, when MIR's generator has made a function (MIR_gen_set_code_hook,
+   tools/qbe-mir/mir-codehook.patch): an .eh_frame CIE and FDE for the function, registered with __register_frame. The
+   patch makes every function with a frame keep the frame pointer, so one rule holds at all its calls: CFA = rbp + 16,
+   rbp at CFA - 16, and each callee-saved register where the prologue put it.
+
+   A function with exception tables also gets an LSDA in the Itanium C++ ABI's format, as QBE's emitter writes it
+   (3rd/qbe emit.c ehtabend): its call sites, action chains, typeinfos and exception specifications, so libstdc++'s
+   own __gxx_personality_v0 decides where an exception goes. A call site's range is the code of its call insn, which
+   the hook reports by the insn's prototype (each call has its own). Such calls are made through a register, so MIR's
+   link does not inline their callee out of the LSDA's reach, nor a callee with exception tables (its pads with it).
+   The landing is not a block of MIR's code: MIR knows
+   nothing of an edge from a call to a pad, and its register allocation would not hold there. The personality is
+   wrapped (pers_gxx, pers_gcc); when it installs a landing pad, the wrapper keeps the exception pointer and the
+   selector for this thread and resumes the frame at the call's own return address instead, as if the call returned.
+   After each call with a landing pad the translated code tests eh_pending (any exception landed and not yet taken),
+   and on that rare path takes this thread's exception and branches to the pad, whose ehptr and ehsel read it: a real
+   edge that MIR's allocator sees. Callee-saved registers and the stack are what the unwinder restored, as at a
+   return. */
+extern void __register_frame(void *);
+extern void __deregister_frame(void *);
+
+static long eh_pending;              /* landed exceptions not yet taken, in all threads */
+static __thread void *eh_ptr;
+static __thread uintptr_t eh_sel;
+static __thread int eh_has;
+
+static void *
+rt_eh_take(void)
+{
+	if (!eh_has)
+		return 0;
+	eh_has = 0;
+	__atomic_sub_fetch(&eh_pending, 1, __ATOMIC_RELAXED);
+	return eh_ptr;
+}
+
+static int64_t rt_eh_sel(void) { return (int64_t)eh_sel; }
+
+typedef _Unwind_Reason_Code (*Pers)(int, _Unwind_Action, _Unwind_Exception_Class, struct _Unwind_Exception *,
+                                    struct _Unwind_Context *);
+static Pers gxxpers, gccpers;   /* libstdc++'s __gxx_personality_v0, libgcc's __gcc_personality_v0 (eh.lp) */
+
+static _Unwind_Reason_Code
+landat(Pers real, int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exception *ue,
+       struct _Unwind_Context *uc)
+{
+	_Unwind_Ptr ip = _Unwind_GetIP(uc);
+	static int dbg = -1;
+	if (dbg < 0)
+		dbg = getenv("QBEMIR_EHDEBUG") != 0;
+	if (dbg)
+		fprintf(stderr, "qbemir eh: personality at %#jx, actions %d, region %#jx\n", (uintmax_t)ip, (int)a,
+		        (uintmax_t)_Unwind_GetRegionStart(uc));
+	_Unwind_Reason_Code r = real(v, a, c, ue, uc);
+	if (dbg)
+		fprintf(stderr, "qbemir eh: -> %d\n", (int)r);
+
+	if (r == _URC_INSTALL_CONTEXT) {
+		eh_ptr = (void *)_Unwind_GetGR(uc, __builtin_eh_return_data_regno(0));
+		eh_sel = _Unwind_GetGR(uc, __builtin_eh_return_data_regno(1));
+		eh_has = 1;
+		__atomic_add_fetch(&eh_pending, 1, __ATOMIC_RELAXED);
+		_Unwind_SetIP(uc, ip);
+	}
+	return r;
+}
+
+static _Unwind_Reason_Code
+pers_gxx(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exception *ue, struct _Unwind_Context *uc)
+{
+	return landat(gxxpers, v, a, c, ue, uc);
+}
+
+static _Unwind_Reason_Code
+pers_gcc(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exception *ue, struct _Unwind_Context *uc)
+{
+	return landat(gccpers, v, a, c, ue, uc);
+}
+
 /* the linker's __dso_handle (a module's identity for __cxa_atexit, which C++ static destructors register with): one for
    all the code MIR makes */
 static char dso_handle;
 
 static struct { const char *name; void *addr; } rtsyms[] = {
 	{"__dso_handle", (void *)&dso_handle},
+	{"qbemir.eh.pending", (void *)&eh_pending},
+	{"qbemir.eh.take", (void *)rt_eh_take},
+	{"qbemir.eh.sel", (void *)rt_eh_sel},
 	{"__pathb_barrier", (void *)pb_nop},
 	{"__pathb_escape", (void *)pb_nop},
 	{"__pathb_vasink_w", (void *)pb_nop},
@@ -191,6 +279,234 @@ resolve(const char *name)
 	fail("undefined symbol %s", name);
 }
 
+
+/* a function's exception tables, kept until MIR makes its code (codehook) */
+typedef struct EhInfo {
+	MIR_item_t func;
+	int kind;                      /* ehkind */
+	struct ESite { MIR_item_t proto; int pad; } *site;   /* each call site: its call's prototype, its pad */
+	size_t nsite;
+	int *padact;                   /* by pad: 1 + the offset of its action chain, 0 for none (a cleanup) */
+	unsigned char *act, *spec;     /* the action table; the specification lists after the types */
+	size_t nact, nspec;
+	MIR_item_t *ty;                /* type id t (1..nty-1): a ref data item holding the typeinfo's address; 0 catch (...) */
+	int nty, types;                /* types: the LSDA has a types table */
+	struct EhInfo *next;
+} EhInfo;
+
+typedef struct { unsigned char *b; size_t n, cap; } Bytes;
+
+static void
+bput(Bytes *x, const void *p, size_t n)
+{
+	if (x->n + n > x->cap) {
+		x->cap = (x->n + n) * 2 + 64;
+		x->b = realloc(x->b, x->cap);
+		if (!x->b)
+			abort();
+	}
+	memcpy(x->b + x->n, p, n);
+	x->n += n;
+}
+
+static void bbyte(Bytes *x, unsigned v) { unsigned char c = (unsigned char)v; bput(x, &c, 1); }
+static void bu32(Bytes *x, uint32_t v) { bput(x, &v, 4); }
+static void bu64(Bytes *x, uint64_t v) { bput(x, &v, 8); }
+
+static void
+buleb(Bytes *x, uint64_t v)
+{
+	do {
+		unsigned c = v & 0x7f;
+		v >>= 7;
+		bbyte(x, c | (v ? 0x80 : 0));
+	} while (v);
+}
+
+static void
+bsleb(Bytes *x, int64_t v)
+{
+	for (;;) {
+		unsigned c = v & 0x7f;
+		v >>= 7;   /* arithmetic */
+		if ((v == 0 && !(c & 0x40)) || (v == -1 && (c & 0x40))) {
+			bbyte(x, c);
+			return;
+		}
+		bbyte(x, c | 0x80);
+	}
+}
+
+static size_t
+ulebsize(uint64_t v)
+{
+	size_t n = 1;
+	while (v >>= 7)
+		n++;
+	return n;
+}
+
+static EhInfo **
+ehslot(QbeMir *q, MIR_item_t f)
+{
+	EhInfo **e = &q->eh[((uintptr_t)f >> 4) & 255];
+	while (*e && (*e)->func != f)
+		e = &(*e)->next;
+	return e;
+}
+
+typedef struct { uint64_t start, len, lp, act; } CallSite;
+
+static int
+cscmp(const void *a, const void *b)
+{
+	const CallSite *x = a, *y = b;
+	return x->start < y->start ? -1 : x->start > y->start;
+}
+
+static int
+escmp(const void *a, const void *b)
+{
+	const struct ESite *x = a, *y = b;
+	return x->proto < y->proto ? -1 : x->proto > y->proto;
+}
+
+/* the LSDA of a function whose code MIR has made: each call insn of a call site, by its prototype, is one entry (MIR
+   may have dropped a call as dead, or made two of one) */
+static unsigned char *
+mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_frame_t *fr)
+{
+	Bytes cs = {0}, l = {0};
+	CallSite *v = calloc(fr->ncalls + 1, sizeof *v);
+	size_t nv = 0;
+
+	(void)len;
+	qsort(e->site, e->nsite, sizeof *e->site, escmp);
+	for (size_t n = 0; n < fr->ncalls; n++) {
+		struct ESite key = {fr->calls[n].proto, 0}, *st;
+		st = bsearch(&key, e->site, e->nsite, sizeof *e->site, escmp);
+		if (!st)
+			continue;   /* a call the LSDA does not list: an exception leaving it calls std::terminate */
+		v[nv].start = fr->calls[n].start;
+		v[nv].len = fr->calls[n].end - fr->calls[n].start;
+		v[nv].lp = st->pad >= 0 ? fr->calls[n].end : 0;   /* any address but 0: landat resumes at the return */
+		v[nv].act = st->pad >= 0 ? (uint64_t)e->padact[st->pad] : 0;
+		nv++;
+	}
+	qsort(v, nv, sizeof *v, cscmp);
+	for (size_t n = 0; n < nv; n++) {
+		buleb(&cs, v[n].start);
+		buleb(&cs, v[n].len);
+		buleb(&cs, v[n].lp);
+		buleb(&cs, v[n].act);
+	}
+	if (getenv("QBEMIR_EHDEBUG")) {
+		fprintf(stderr, "qbemir eh: %s at %p+%zu, %zu sites, %zu calls listed\n", MIR_item_name(c, e->func),
+		        (void *)code, len, e->nsite, nv);
+		for (int t = 1; t < e->nty; t++) {
+			Dl_info di = {0};
+			void *a = e->ty[t] ? *(void **)e->ty[t]->addr : 0;
+			dladdr(a, &di);
+			fprintf(stderr, "  type %d %p %s\n", t, a, di.dli_sname ? di.dli_sname : "?");
+		}
+	}
+	free(v);
+	bbyte(&l, 0xff);   /* no LPStart: the pads are offsets from the function */
+	if (e->types) {
+		bbyte(&l, 0x00);   /* types: absolute pointers */
+		buleb(&l, 1 + ulebsize(cs.n) + cs.n + e->nact + 8 * (size_t)(e->nty - 1));
+	} else
+		bbyte(&l, 0xff);
+	bbyte(&l, 0x01);   /* call sites: uleb128 */
+	buleb(&l, cs.n);
+	bput(&l, cs.b, cs.n);
+	bput(&l, e->act, e->nact);
+	if (e->types) {
+		for (int t = e->nty - 1; t >= 1; t--)   /* type id t is the t-th entry before the types' base */
+			bu64(&l, e->ty[t] ? *(uint64_t *)e->ty[t]->addr : 0);
+		bput(&l, e->spec, e->nspec);
+	}
+	free(cs.b);
+	return l.b;
+}
+
+/* DWARF register numbers of MIR's x86-64 hard registers (rax rcx rdx rbx rsp rbp rsi rdi r8..r15) */
+static const unsigned char dwreg[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
+
+/* MIR has made a function's code: its unwind tables, registered before the code can run */
+static void
+codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t *fr, void *data)
+{
+	QbeMir *q = data;
+	EhInfo *e = *ehslot(q, f);
+	unsigned char *lsda = 0;
+	Bytes x = {0};
+	size_t cie, fde, at;
+	uint32_t n32;
+
+	if (!fr->fp_p && !e)
+		return;   /* no frame: a leaf, never in a stack the unwinder walks */
+	if (e)
+		lsda = mklsda(c, e, code, len, fr);
+	/* the CIE */
+	cie = x.n;
+	bu32(&x, 0);
+	bu32(&x, 0);   /* a CIE */
+	bbyte(&x, 1);
+	bput(&x, lsda ? "zPLR" : "zR", lsda ? 5 : 3);
+	buleb(&x, 1);   /* code alignment */
+	bsleb(&x, -8);  /* data alignment */
+	bbyte(&x, 16);  /* the return address column */
+	if (lsda) {
+		void *p = e->kind == 1 ? (void *)pers_gxx : (void *)pers_gcc;
+		buleb(&x, 11);
+		bbyte(&x, 0x00);   /* the personality: an absolute pointer */
+		bu64(&x, (uint64_t)(uintptr_t)p);
+		bbyte(&x, 0x00);   /* the LSDA pointers: absolute */
+		bbyte(&x, 0x00);   /* the FDE's addresses: absolute */
+	} else {
+		buleb(&x, 1);
+		bbyte(&x, 0x00);
+	}
+	bbyte(&x, 0x0c); bbyte(&x, 7); buleb(&x, 8);   /* CFA = rsp + 8 */
+	bbyte(&x, 0x80 | 16); buleb(&x, 1);           /* the return address at CFA - 8 */
+	while ((x.n - cie) % 8)
+		bbyte(&x, 0);
+	n32 = (uint32_t)(x.n - cie - 4);
+	memcpy(x.b + cie, &n32, 4);
+	/* the FDE */
+	fde = x.n;
+	bu32(&x, 0);
+	bu32(&x, (uint32_t)(x.n - cie));   /* the CIE, back from this field */
+	bu64(&x, (uint64_t)(uintptr_t)code);
+	bu64(&x, len);
+	if (lsda) {
+		buleb(&x, 8);
+		bu64(&x, (uint64_t)(uintptr_t)lsda);
+	} else
+		buleb(&x, 0);
+	if (fr->fp_p) {   /* after the prologue (no call comes before it): CFA = rbp + 16, rbp at CFA - 16, the saves */
+		bbyte(&x, 0x0c); bbyte(&x, 6); buleb(&x, 16);
+		bbyte(&x, 0x80 | 6); buleb(&x, 2);
+		for (int r = 0; r < fr->nsaved; r++) {
+			at = (size_t)((16 - fr->saved_off[r]) / 8);
+			bbyte(&x, 0x80 | dwreg[fr->saved_reg[r] & 15]);
+			buleb(&x, at);
+		}
+	}
+	while ((x.n - fde) % 8)
+		bbyte(&x, 0);
+	n32 = (uint32_t)(x.n - fde - 4);
+	memcpy(x.b + fde, &n32, 4);
+	bu32(&x, 0);   /* the end of the list */
+	__register_frame(x.b);
+	q->frames = realloc(q->frames, (q->nframes + 1) * sizeof *q->frames);
+	q->frames[q->nframes++] = x.b;
+	if (lsda) {
+		q->lsdas = realloc(q->lsdas, (q->nlsdas + 1) * sizeof *q->lsdas);
+		q->lsdas[q->nlsdas++] = lsda;
+	}
+}
 
 /* ---- the unit being collected (QBE's parser calls back with each definition) ---- */
 typedef struct { size_t off; char *sym; int64_t add; } Rel;
@@ -553,6 +869,19 @@ static MIR_reg_t scratch;
 static int nreg;
 static Ref *cxaddr, *cxexp;   /* cmpxchg0's address and expected value, by the pair's temporary */
 
+/* the function's exception tables (see "exceptions"): ehkind 1 for the C++ tables (ehtype, ehpad, ehunwind, ...), 2 for
+   a cleanup landing pad (eh.lp); the pads by index (padof: by block id, -1), each with its dispatch label; the call
+   sites; ehp and ehs, the exception and the selector the pads read */
+static int ehkind;
+static Blk *curblk;
+static Blk **pads;
+static int npads, *padof;
+static MIR_insn_t *padin;
+typedef struct { MIR_item_t proto; MIR_insn_t chk, cont; int pad; } Site;
+static Site *sites;
+static size_t nsites;
+static MIR_reg_t ehp, ehs;
+
 static MIR_type_t
 kty(int k)
 {
@@ -827,6 +1156,54 @@ calleefn(Ref r)
 	return s ? s->fn : 0;
 }
 
+/* a function with exception tables (ehsetup's kinds) */
+static int
+fnhaseh(Fn *f)
+{
+	return (f->ehtab && (f->nehpad || f->ehnoexc || f->nehspec)) || f->eh_lp;
+}
+
+/* a direct call of a callee the function lists with ehnothrow (QBE's emit.c ehnothrowcall) */
+static int
+nothrowcall(Ins *i)
+{
+	Con *c;
+
+	if (!fn->nehnothrow || rtype(i->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[i->arg[0].val];
+	if (c->type != CAddr || c->bits.i != 0)
+		return 0;
+	for (uint k = 0; k < fn->nehnothrow; k++)
+		if (fn->ehnothrow[k] == c->sym.id)
+			return 1;
+	return 0;
+}
+
+/* the call site of a call of curblk, as QBE's emitter makes it (emit.c ehcsbegin): *entry when the LSDA lists it (a
+   call it does not list makes the personality call std::terminate); the landing pad's index, or -1 for none */
+static int
+callsite(Ins *i, int *entry)
+{
+	*entry = 0;
+	if (ehkind == 2) {
+		*entry = curblk != fn->eh_lp;
+		return *entry ? 0 : -1;
+	}
+	if (ehkind != 1 || nothrowcall(i))
+		return -1;
+	switch (curblk->ehmode) {
+	case EhPad:
+		*entry = 1;
+		return padof[curblk->ehlp->id];
+	case EhTerm:
+		return -1;
+	default:
+		*entry = !fn->ehnoexc;
+		return -1;
+	}
+}
+
 static void
 call(Ins *i, Ins *a0, Ins *a1)
 {
@@ -840,6 +1217,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 	char nm[32];
 	Fn *cf;
 
+	cf = calleefn(i->arg[0]);
 	vars = xrealloc(0, (a1 - a0 + 2) * sizeof vars[0]);
 	ops = xrealloc(0, (a1 - a0 + 6) * sizeof ops[0]);
 	nop = 2;   /* the proto and the callee go first */
@@ -859,7 +1237,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 				ops[nop++] = RG(res[nres]);
 				nres++;
 			}
-	} else if ((cf = calleefn(i->arg[0])) && (cn = fnres(cf, rt)) >= 0) {
+	} else if (cf && (cn = fnres(cf, rt)) >= 0) {
 		if (cn && !req(i->to, R) && kty(i->cls) == (rt[0] == MIR_T_F ? MIR_T_F : rt[0] == MIR_T_D ? MIR_T_D : MIR_T_I64)) {
 			ops[nop++] = RG(tmpreg(i->to.val));
 			filled = 1;
@@ -908,7 +1286,34 @@ call(Ins *i, Ins *a0, Ins *a1)
 		free(s);
 	} else
 		ops[1] = opnd(i->arg[0], Kl);
+	int entry, pad = callsite(i, &entry);
+	Site *st = 0;
+	if (entry) {
+		sites = xrealloc(sites, (nsites + 1) * sizeof *sites);
+		st = &sites[nsites++];
+		memset(st, 0, sizeof *st);
+		st->pad = pad;
+		st->proto = ops[0].u.ref;
+	}
+	/* not inlined by MIR's link (a direct call of a small function may be): a call site's callee would leave its LSDA,
+	   and a callee with exception tables its own pads */
+	if ((entry || (cf && fnhaseh(cf))) && ops[1].mode == MIR_OP_REF) {
+		MIR_reg_t fr = newreg(MIR_T_I64);
+		EMIT(MIR_MOV, RG(fr), ops[1]);
+		ops[1] = RG(fr);
+	}
 	emit_(MIR_CALL, nop, ops);
+	if (st) {
+		if (pad >= 0) {   /* an exception landed here (rare): to the pad, out of line */
+			MIR_reg_t pr = newreg(MIR_T_I64);
+			st->chk = MIR_new_label(ctx);
+			st->cont = MIR_new_label(ctx);
+			EMIT(MIR_MOV, RG(pr), MIR_new_ref_op(ctx, itemof("qbemir.eh.pending")));
+			EMIT(MIR_MOV, RG(pr), MM(MIR_T_I64, 0, pr));
+			EMIT(MIR_BT, MIR_new_label_op(ctx, st->chk), RG(pr));
+			MIR_append_insn(ctx, fitem, st->cont);
+		}
+	}
 	if (!aggr && !filled && !req(i->to, R))   /* a value the callee does not return: undefined in QBE, 0 here */
 		EMIT(movk(i->cls), RG(tmpreg(i->to.val)), i->cls == Ks ? MIR_new_float_op(ctx, 0) : i->cls == Kd ? MIR_new_double_op(ctx, 0) : IM(0));
 	if (aggr) {
@@ -1078,10 +1483,10 @@ instr(Ins *i)
 		return;
 	case Oehptr:
 	case Oehsel:
-		/* (only in a landing pad, which nothing enters once its tables are dropped) */
-		if (!adding->ehterm)
-			fail("@%s: exception tables are not supported", fn->name);
-		EMIT(MIR_MOV, RG(to), MIR_new_int_op(ctx, 0));
+		/* (a landing pad's: what its dispatch took, see "exceptions") */
+		if (!ehkind)
+			fail("@%s: ehptr or ehsel without exception tables", fn->name);
+		EMIT(MIR_MOV, RG(to), RG(i->op == Oehptr ? ehp : ehs));
 		return;
 	}
 	if (i->op >= Ocmpw && i->op <= Ocmpl1) {
@@ -1197,6 +1602,192 @@ jump(Blk *b)
 	}
 }
 
+/* the function's exception tables (see "exceptions"): which kind, its pads */
+static void
+ehsetup(Fn *f)
+{
+	ehkind = 0;
+	npads = 0;
+	nsites = 0;
+	padof = xrealloc(padof, f->nblk * sizeof *padof);
+	for (uint n = 0; n < f->nblk; n++)
+		padof[n] = -1;
+	if (f->ehtab && (f->nehpad || f->ehnoexc || f->nehspec)) {
+		ehkind = 1;
+		if (!gxxpers && !(gxxpers = (Pers)dlsym(RTLD_DEFAULT, "__gxx_personality_v0")))
+			fail("@%s: exception tables need libstdc++'s __gxx_personality_v0 in the process", fn->name);
+		pads = xrealloc(pads, (f->nehpad + 1) * sizeof *pads);
+		for (uint k = 0; k < f->nehpad; k++) {
+			pads[npads] = f->ehpads[k];
+			padof[f->ehpads[k]->id] = npads++;
+		}
+	} else if (f->eh_lp) {
+		ehkind = 2;
+		if (!gccpers && !(gccpers = (Pers)dlsym(RTLD_DEFAULT, "__gcc_personality_v0")))
+			fail("@%s: a landing pad needs libgcc's __gcc_personality_v0 in the process", fn->name);
+		pads = xrealloc(pads, sizeof *pads);
+		pads[0] = f->eh_lp;
+		padof[f->eh_lp->id] = 0;
+		npads = 1;
+	}
+	if (!ehkind)
+		return;
+	ehp = newreg(MIR_T_I64);
+	ehs = newreg(MIR_T_I64);
+	padin = xrealloc(padin, (npads + 1) * sizeof *padin);
+	for (int k = 0; k < npads; k++)
+		padin[k] = 0;
+}
+
+/* after the blocks: each landing call's test target (take this thread's exception, if it is one, then to the pad's
+   dispatch), and each pad's dispatch (the selector, then the pad) */
+static void
+ehdispatch(void)
+{
+	MIR_type_t rt = MIR_T_I64;
+
+	for (size_t n = 0; n < nsites; n++) {
+		Site *st = &sites[n];
+		if (!st->chk)
+			continue;
+		if (!padin[st->pad])
+			padin[st->pad] = MIR_new_label(ctx);
+		MIR_append_insn(ctx, fitem, st->chk);
+		EMIT(MIR_CALL, MIR_new_ref_op(ctx, proto(0, 1, &rt, 0, 0)), MIR_new_ref_op(ctx, itemof("qbemir.eh.take")), RG(ehp));
+		EMIT(MIR_BF, MIR_new_label_op(ctx, st->cont), RG(ehp));
+		EMIT(MIR_JMP, MIR_new_label_op(ctx, padin[st->pad]));
+	}
+	for (int k = 0; k < npads; k++) {
+		if (!padin[k])
+			continue;
+		MIR_append_insn(ctx, fitem, padin[k]);
+		EMIT(MIR_CALL, MIR_new_ref_op(ctx, proto(0, 1, &rt, 0, 0)), MIR_new_ref_op(ctx, itemof("qbemir.eh.sel")), RG(ehs));
+		EMIT(MIR_JMP, MIR_new_label_op(ctx, blbl[pads[k]->id]));
+	}
+}
+
+/* the function's EhInfo, for codehook: the call sites' labels as lref data, and the LSDA's static parts (QBE's emit.c
+   ehtabend: the action chains, the typeinfos, the specification lists) */
+static void
+ehrecord(Fn *f)
+{
+	EhInfo *e;
+	Bytes act = {0}, spec = {0};
+	size_t **specoff;
+
+	if (!ehkind)
+		return;
+	e = calloc(1, sizeof *e);
+	if (!e)
+		fail("out of memory");
+	e->func = fitem;
+	e->kind = ehkind;
+	e->site = xrealloc(0, (nsites + 1) * sizeof *e->site);
+	for (size_t n = 0; n < nsites; n++) {
+		e->site[n].proto = sites[n].proto;
+		e->site[n].pad = sites[n].pad;
+	}
+	e->nsite = nsites;
+	e->padact = calloc(npads + 1, sizeof *e->padact);
+	if (ehkind == 1) {
+		int anyspec = f->nehspec != 0;
+		/* the specification lists after the types' base: the function's at 0, then each pad's own */
+		specoff = calloc(npads + 1, sizeof *specoff);
+		if (f->nehspec) {
+			for (uint t = 0; t < f->nehspec; t++)
+				buleb(&spec, (uint64_t)f->ehspec[t]);
+			buleb(&spec, 0);
+		}
+		for (int k = 0; k < npads; k++) {
+			Blk *lp = pads[k];
+			anyspec |= lp->nehspecs != 0;
+			specoff[k] = calloc(lp->nehspecs + 1, sizeof **specoff);
+			for (uint j = 0; j < lp->nehspecs; j++) {
+				specoff[k][j] = spec.n;
+				for (uint t = 0; t < lp->ehspecs[j].n; t++)
+					buleb(&spec, (uint64_t)lp->ehspecs[j].ids[t]);
+				buleb(&spec, 0);
+			}
+		}
+		/* the action chains: the clauses (type ids, or a filter: the negative of its list's offset, less 1), the
+		   function's filter when the pad has no list of its own, then the cleanup; each record's next is 1 when
+		   another follows */
+		for (int k = 0; k < npads; k++) {
+			Blk *lp = pads[k];
+			int nrec, rec = 0;
+			if (!lp->nehact && !(lp->nehspecs || f->nehspec))
+				continue;
+			e->padact[k] = (int)act.n + 1;
+			nrec = (int)lp->nehact + (lp->nehspecs == 0 && f->nehspec ? 1 : 0) + (lp->ehclean ? 1 : 0);
+			for (uint t = 0; t < lp->nehact; t++) {
+				if (lp->ehact[t] < 0)
+					bsleb(&act, -(int64_t)specoff[k][-lp->ehact[t] - 1] - 1);
+				else
+					bsleb(&act, lp->ehact[t]);
+				bsleb(&act, ++rec < nrec ? 1 : 0);
+			}
+			if (lp->nehspecs == 0 && f->nehspec) {
+				bsleb(&act, -1);
+				bsleb(&act, ++rec < nrec ? 1 : 0);
+			}
+			if (lp->ehclean) {
+				bsleb(&act, 0);
+				bsleb(&act, 0);
+			}
+		}
+		for (int k = 0; k < npads; k++)
+			free(specoff[k]);
+		free(specoff);
+		e->types = f->nehty > 1 || anyspec;
+		e->nty = f->nehty > 1 ? (int)f->nehty : 1;
+		e->ty = calloc((size_t)e->nty + 1, sizeof *e->ty);
+		for (int t = 1; t < e->nty; t++)
+			if (f->ehty[t]) {
+				char *s = symname(f->ehty[t]);
+				e->ty[t] = MIR_new_ref_data(ctx, NULL, itemof(s), 0);
+				free(s);
+			}
+	}
+	e->act = act.b;
+	e->nact = act.n;
+	e->spec = spec.b;
+	e->nspec = spec.n;
+	EhInfo **slot = ehslot(adding, fitem);
+	e->next = *slot;
+	*slot = e;
+}
+
+/* the blocks to translate: those reached from the start, through jumps and the landing pads of call sites. A block
+   nothing reaches (a pad no call unwinds to) is left out: MIR's SSA construction fails on a block with no
+   predecessor that uses a variable */
+static char *
+reachable(Fn *f)
+{
+	char *r = calloc(f->nblk + 1, 1);
+	Blk **st = xrealloc(0, (f->nblk + 1) * sizeof *st), *b;
+	int n = 0, entry, pad;
+
+	if (!r)
+		fail("out of memory");
+	st[n++] = f->start;
+	r[f->start->id] = 1;
+#define PUSH(x) do { Blk *x_ = (x); if (x_ && !r[x_->id]) { r[x_->id] = 1; st[n++] = x_; } } while (0)
+	while (n) {
+		b = st[--n];
+		PUSH(b->s1);
+		PUSH(b->s2);
+		for (uint t = 0; t < b->ntab; t++)
+			PUSH(b->tab[t]);
+		curblk = b;
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			if (i->op == Ocall && (pad = callsite(i, &entry)) >= 0 && entry)
+				PUSH(pads[pad]);
+	}
+#undef PUSH
+	free(st);
+	return r;
+}
+
 static MIR_item_t
 function(Fn *f)
 {
@@ -1211,8 +1802,6 @@ function(Fn *f)
 
 	fn = f;
 	name = symname(f->name);
-	if ((f->ehtab || f->eh_lp) && !adding->ehterm)
-		fail("@%s: exception tables are not supported", name);
 	/* results: the first return found (the IL's returns of a function agree) */
 	if (f->retty >= 0) {
 		typclass(&ac, f->retty);
@@ -1259,6 +1848,8 @@ function(Fn *f)
 	nreg = 0;
 	scratch = 0;
 	blbl = xrealloc(0, f->nblk * sizeof blbl[0]);
+	ehsetup(f);
+	char *reach = reachable(f);
 	for (b = f->start; b; b = b->link) {
 		blbl[b->id] = MIR_new_label(ctx);
 		for (Phi *p = b->phi; p; p = p->link)
@@ -1274,6 +1865,9 @@ function(Fn *f)
 	anchor = MIR_new_label(ctx);
 	MIR_append_insn(ctx, fitem, anchor);
 	for (b = f->start; b; b = b->link) {
+		if (!reach[b->id])
+			continue;
+		curblk = b;
 		MIR_append_insn(ctx, fitem, blbl[b->id]);
 		for (Phi *p = b->phi; p; p = p->link)
 			EMIT(movk(p->cls), RG(tmpreg(p->to.val)), RG((MIR_reg_t)p->visit));
@@ -1305,7 +1899,10 @@ function(Fn *f)
 		}
 		jump(b);
 	}
+	ehdispatch();
 	MIR_finish_func(ctx);
+	ehrecord(f);
+	free(reach);
 	(void)nm;
 	free(vars);
 	free(pname);
@@ -1375,6 +1972,10 @@ datum(DatRec *d)
 		if (z == d->n)
 			return MIR_new_bss(ctx, d->name, d->n ? d->n : 1);
 	}
+	/* every symbol the datum refers to is named first: an import item made between its pieces would end the section
+	   MIR lays them out in (anonymous data items continue the named one before them only while nothing comes between) */
+	for (size_t r = 0; r < d->nrel; r++)
+		itemof(d->rel[r].sym);
 	for (size_t r = 0; r <= d->nrel; r++) {
 		size_t end = r < d->nrel ? d->rel[r].off : d->n;
 		if (end > at) {
@@ -1637,6 +2238,7 @@ qbemir_link(QbeMir *q, int lazy)
 	}
 	MIR_gen_init(q->ctx);
 	MIR_gen_set_optimize_level(q->ctx, q->opt);
+	MIR_gen_set_code_hook(q->ctx, codehook, q);
 	linking = q;
 	MIR_link(q->ctx, lazy ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, resolve);
 	linking = 0;
@@ -1698,12 +2300,6 @@ stcmp(const void *a, const void *b)
 }
 
 void
-qbemir_eh_terminate(QbeMir *q, int on)
-{
-	q->ehterm = on;
-}
-
-void
 qbemir_init(QbeMir *q)
 {
 	/* ascending priority, then unit order, as the native .init_array; destructors run in the reverse of that order,
@@ -1738,6 +2334,24 @@ qbemir_free(QbeMir *q)
 		free(q->exp[e].name);
 	free(q->exp);
 	free(q->st);
+	for (size_t n = 0; n < q->nframes; n++) {
+		__deregister_frame(q->frames[n]);
+		free(q->frames[n]);
+	}
+	free(q->frames);
+	for (size_t n = 0; n < q->nlsdas; n++)
+		free(q->lsdas[n]);
+	free(q->lsdas);
+	for (int h = 0; h < 256; h++)
+		for (EhInfo *e = q->eh[h], *nx; e; e = nx) {
+			nx = e->next;
+			free(e->site);
+			free(e->padact);
+			free(e->act);
+			free(e->spec);
+			free(e->ty);
+			free(e);
+		}
 	for (size_t n = 0; n < q->nmem; n++)
 		free(q->mem[n]);
 	free(q->mem);

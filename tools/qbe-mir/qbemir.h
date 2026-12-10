@@ -18,10 +18,6 @@ typedef struct QbeMir QbeMir;
 
 /* opt: MIR's optimization level (0..3; 2 is MIR's default). Null when MIR cannot be set up. */
 QbeMir *qbemir_new(int opt);
-/* on: functions with exception tables (C++ landing pads) are translated without them, as with -fno-exceptions where
-   nothing throws. MIR's code has no unwind information, so an exception that reaches a frame of it ends the program
-   (std::terminate). Off by default: such functions are refused. Applies to the units added after it. */
-void qbemir_eh_terminate(QbeMir *, int on);
 /* A unit of QBE IL text. 0 on success; otherwise -1 and qbemir_error says why (nothing of the unit is kept). */
 int qbemir_add_il(QbeMir *, const char *name, const char *text, size_t len);
 /* A unit of C, compiled by c2mir into the same context (MIR's own C front end; for test drivers). */

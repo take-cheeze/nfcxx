@@ -7,7 +7,7 @@ the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `d
 
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, qbemir-run and libnfcxxld.so (fetches MIR at a pinned commit)
-build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [--eh-terminate] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
+build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
 tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test) through qbemir
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
 ```
@@ -16,7 +16,6 @@ The library API is in `tools/qbe-mir/qbemir.h`:
 - `qbemir_new(opt)`
 - `qbemir_add_il(q, name, text, len)`
 - `qbemir_add_c` (C through MIR's c2mir, for test drivers)
-- `qbemir_eh_terminate(q, on)` (see "C++ through Path B")
 - `qbemir_link(q, lazy)`
 - `qbemir_init(q)` (static constructors and destructors)
 - `qbemir_sym(q, name)`
@@ -64,17 +63,40 @@ after `MIR_link`, from an anonymous MIR ref data item holding the same reference
 
 ## Not supported (refused with a message)
 
-- exception tables: `ehpad`, `ehunwind`, `eh.lp`, `ehptr`, `ehsel` (unless `qbemir_eh_terminate`);
 - `env` parameters and arguments;
 - thread-local symbols;
 - 4-byte data references.
 
-**C++ through Path B.** Code that throws through JIT code needs unwind tables, which MIR does not write. By default a
-function with exception tables (any C++ function with a cleanup or a catch) is refused. With `qbemir_eh_terminate`
-(`--eh-terminate`) it is translated without them, as with `-fno-exceptions`: right while nothing throws, and an
-exception that reaches a MIR frame ends the program in `std::terminate` (the unwinder finds no FDE). Real support needs
-`.eh_frame` for MIR's code (`__register_frame`), which MIR's generator does not describe; until then code that throws
-stays on the native route.
+## Exceptions
+
+C++ exceptions work through MIR's code: thrown in it or in native code, caught in it or in native code, with
+destructors, rethrow, exception specifications and `noexcept` as Path B's IL describes them (QBE's `ehtype`, `ehpad`,
+`ehunwind`, `ehspec`, `ehspecpad`, `ehnoexcept`, `ehnothrow` directives, and the older `eh.lp` cleanup pad).
+
+**Unwind tables.** MIR writes none, so qbemir does, when MIR has made a function's code. `tools/qbe-mir/mir-codehook.patch`
+(applied by `scripts/setup-qbe-mir.sh` to the pinned MIR) adds `MIR_gen_set_code_hook`, which reports each function's code,
+its frame and the code range of each call insn. With a hook set, every function that has a frame keeps the frame pointer, so
+one CFI rule holds at every call: CFA = rbp + 16, rbp saved at CFA - 16, each callee-saved register where the prologue
+stored it. qbemir writes a CIE and an FDE per function into memory and registers them with `__register_frame`
+(`qbemir_free` deregisters them). A leaf with no frame gets none: it is never in a stack the unwinder walks.
+
+**LSDA.** A function with exception tables also gets an LSDA in the Itanium ABI format, built the way QBE's emitter
+builds `.gcc_except_table` (`3rd/qbe/emit.c`): call sites, action chains, typeinfo pointers (absolute) and specification
+lists. libstdc++'s `__gxx_personality_v0` reads it and does all the matching. A call site is the code of its call insn,
+which the hook reports by the insn's prototype (each call has its own). Such calls go through a register, so MIR's link
+does not inline their callee out of the table's reach, nor a callee that has tables of its own.
+
+**Landing.** MIR has no notion of an edge from a call to a landing pad, and its register allocator would not hold at
+one. So the personality is wrapped: when libstdc++'s installs a landing pad, the wrapper keeps the exception and the
+selector for this thread and resumes the frame at the call's own return address instead, as if the call had returned.
+After every call that has a landing pad, the code tests a global count of landed exceptions. On that rare path it takes
+this thread's exception and branches to the pad, whose `ehptr` and `ehsel` read it. That branch is an ordinary MIR edge,
+so register allocation sees it. The stack and the callee-saved registers are what the unwinder restored, exactly as at
+a return. The normal path pays a load and a branch per such call.
+
+**Cost.** The frame pointer is kept in every function with a frame (one register less for allocation, two instructions
+of prologue): the C benchmark below runs in about 178 ms instead of 165 ms. Unwind tables are made when a function is
+compiled, so a lazily compiled function gets its tables on its first call; compile time did not change measurably.
 
 ## Status
 
@@ -85,15 +107,16 @@ All of QBE's tests pass at MIR's levels 0 to 3, both lazily and eagerly compiled
 
 The fib example from the design discussion translates in about 0.3 ms and links in 0.2 ms.
 
-**Path B's C++ (`tests/qbe-mir/cases.sh`, 66 cases of `tests/cases` plus 1 PATHB-SKIP):**
+**Path B's C++ (`tests/qbe-mir/cases.sh`):** `tests/cases/*.cpp` (66, plus 1 PATHB-SKIP) and `tests/qbe-mir/cases/*.cpp`
+(`eh_frames.cpp`: throws through frames with values in callee-saved registers, from IL code and from libstdc++). All give
+the expected exit code at MIR levels 0 to 3, lazily and eagerly compiled, except 2 refused for thread-local data
+(`qbe_gnu_forms`, `thread_local_init`). That includes the exception tests (`exceptions`, `eh_libstdcxx_throw`,
+`eh_exception_ptr`, `frame_share`, `throw_only_class_return`). An exception thrown in MIR's code is also caught by a
+native (g++) caller through `qbemir_sym`.
 
-| qbemir-run flags | ok | refused | throws (terminates) | failed |
-|---|---|---|---|---|
-| (none) | 48 | 18 (17 exception tables, 1 thread-local) | 0 | 0 |
-| `--eh-terminate` | 59 | 2 (thread-local) | 5 | 0 |
-
-`--eh-terminate -O0` and `--eh-terminate --eager -O3` give the same counts. The 5 that throw are the cases that test exceptions (`exceptions`, `eh_libstdcxx_throw`, `eh_exception_ptr`,
-`frame_share`, `throw_only_class_return`).
+**Bug found on the way:** `datum()` made an import item, for a symbol a datum refers to, in the middle of the datum's
+items. MIR lays a named data item out with the anonymous ones after it only up to the next item, so the rest of the
+datum went to other memory: a typeinfo's base class pointer pointed at a vtable. Imports are now made first.
 
 **Cost.** A C test (qsort, a struct by value, snprintf, a 10^8-iteration loop) from Path B's IL: qbemir translates it in
 about 0.45 ms and links and compiles all of it (eager) in about 1.2 ms, against about 2.8 ms of `qbe` and 21 ms of
@@ -107,5 +130,4 @@ about 0.45 ms and links and compiles all of it (eager) in about 1.2 ms, against 
 ## Next
 
 - Thread-local data (`thread` symbols): MIR has no TLS; a per-thread block found through a helper call would do.
-- Unwind information for MIR's code, so C++ that throws can run in process.
 - An sljit baseline tier, built from the same parsed IL, for code that runs once.

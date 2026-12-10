@@ -1,0 +1,164 @@
+diff --git a/mir-gen-x86_64.c b/mir-gen-x86_64.c
+index 082deb2..53679d3 100644
+--- a/mir-gen-x86_64.c
++++ b/mir-gen-x86_64.c
+@@ -706,7 +706,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
+   func = curr_func_item->u.func;
+   block_arg_func_p = FALSE;
+   start_sp_from_bp_offset = 8;
+-  keep_fp_p = func->vararg_p;
++  keep_fp_p = func->vararg_p || gen_ctx->code_hook != NULL;
+   for (i = 0; i < func->nargs; i++) {
+     /* Argument extensions is already done in simplify */
+     /* Prologue: generate arg_var = hard_reg|stack mem|stack addr ... */
+@@ -1171,6 +1171,8 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
+ 
+   assert (curr_func_item->item_type == MIR_func_item);
+   func = curr_func_item->u.func;
++  gen_ctx->code_frame.fp_p = FALSE;
++  gen_ctx->code_frame.nsaved = 0;
+   for (i = saved_hard_regs_size = 0; i <= R15_HARD_REG; i++)
+     if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+         && bitmap_bit_p (used_hard_regs, i))
+@@ -1186,6 +1188,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
+     return;
+   anchor = DLIST_HEAD (MIR_insn_t, func->insns);
+   sp_reg_op = _MIR_new_var_op (ctx, SP_HARD_REG);
++  gen_ctx->code_frame.fp_p = keep_fp_p;
+   if (keep_fp_p) {
+     fp_reg_op = _MIR_new_var_op (ctx, FP_HARD_REG);
+ #ifdef MIR_NO_RED_ZONE_ABI
+@@ -1279,6 +1282,10 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
+                         _MIR_new_var_mem_op (ctx, MIR_T_I64, offset, base_reg, MIR_NON_VAR, 1),
+                         _MIR_new_var_op (ctx, (MIR_reg_t) i));
+       gen_add_insn_before (gen_ctx, anchor, new_insn); /* disp(bp|sp) = saved hard reg */
++      if (gen_ctx->code_frame.nsaved < 16) {
++        gen_ctx->code_frame.saved_reg[gen_ctx->code_frame.nsaved] = (int) i;
++        gen_ctx->code_frame.saved_off[gen_ctx->code_frame.nsaved++] = offset;
++      }
+       offset += 8;
+     }
+   /* Epilogue: */
+@@ -2931,6 +2938,7 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
+   gen_assert (curr_func_item->item_type == MIR_func_item);
+   translate_init (gen_ctx);
+   curr_size = 0;
++  gen_ctx->code_frame.ncalls = 0;
+   VARR_TRUNC (int, insn_pattern_indexes, 0);
+   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
+        insn = DLIST_NEXT (MIR_insn_t, insn)) {
+@@ -2964,10 +2972,22 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
+       if (MIR_branch_code_p (insn->code)) /* possible replacement change */
+         ind = find_insn_pattern (gen_ctx, insn, NULL);
+       gen_assert (ind >= 0);
++      size_t call_start = VARR_LENGTH (uint8_t, result_code);
+ #ifndef NDEBUG
+       size_t len_before = VARR_LENGTH (uint8_t, result_code);
+ #endif
+       out_insn (gen_ctx, insn, patterns[ind].replacement, NULL);
++      if (gen_ctx->code_hook != NULL && MIR_call_code_p (insn->code) && insn->ops[0].mode == MIR_OP_REF) {
++        MIR_gen_frame_t *fr = &gen_ctx->code_frame;
++        if (fr->ncalls == fr->calls_cap) {
++          fr->calls_cap = fr->calls_cap * 2 + 16;
++          fr->calls = realloc (fr->calls, fr->calls_cap * sizeof (MIR_gen_call_t));
++          if (fr->calls == NULL) util_error (gen_ctx, "no memory");
++        }
++        fr->calls[fr->ncalls].proto = insn->ops[0].u.ref;
++        fr->calls[fr->ncalls].start = call_start;
++        fr->calls[fr->ncalls++].end = VARR_LENGTH (uint8_t, result_code);
++      }
+ #ifndef NDEBUG
+       size_t insn_len = VARR_LENGTH (uint8_t, result_code) - len_before;
+       if (insn_len > (size_t) patterns[ind].max_insn_size && insn->code != MIR_SWITCH) {
+diff --git a/mir-gen.c b/mir-gen.c
+index aa3e494..5065e6e 100644
+--- a/mir-gen.c
++++ b/mir-gen.c
+@@ -245,6 +245,9 @@ struct gen_ctx {
+   size_t func_stack_slots_num;
+   VARR (target_bb_version_t) * target_succ_bb_versions;
+   VARR (void_ptr_t) * succ_bb_addrs;
++  MIR_gen_code_hook_t code_hook; /* MIR_gen_set_code_hook */
++  void *code_hook_data;
++  MIR_gen_frame_t code_frame;
+   void *bb_wrapper;                /* to jump to lazy basic block generation */
+   VARR (spot_attr_t) * spot2attr;  /* map: spot number -> spot_attr */
+   VARR (spot_attr_t) * spot_attrs; /* spot attrs wit only non-zero properies */
+@@ -9562,6 +9565,9 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
+     code = target_translate (gen_ctx, &code_len);
+     machine_code = func_item->u.func->call_addr = _MIR_publish_code (ctx, code, code_len);
+     target_rebase (gen_ctx, func_item->u.func->call_addr);
++    if (gen_ctx->code_hook != NULL)
++      gen_ctx->code_hook (ctx, func_item, machine_code, code_len, &gen_ctx->code_frame,
++                          gen_ctx->code_hook_data);
+ #if MIR_GEN_CALL_TRACE
+     func_item->u.func->call_addr = _MIR_get_wrapper (ctx, func_item, print_and_execute_wrapper);
+ #endif
+@@ -9615,6 +9621,16 @@ void MIR_gen_set_debug_level (MIR_context_t ctx, int level) {
+ #endif
+ }
+ 
++void MIR_gen_set_code_hook (MIR_context_t ctx, MIR_gen_code_hook_t hook, void *data) {
++  gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
++  if (gen_ctx == NULL) {
++    fprintf (stderr, "Calling MIR_gen_set_code_hook before MIR_gen_init -- good bye\n");
++    exit (1);
++  }
++  gen_ctx->code_hook = hook;
++  gen_ctx->code_hook_data = data;
++}
++
+ void MIR_gen_set_optimize_level (MIR_context_t ctx, unsigned int level) {
+   gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
+   if (gen_ctx == NULL) {
+@@ -9734,6 +9750,10 @@ void MIR_gen_init (MIR_context_t ctx) {
+   if (gen_ctx == NULL) util_error (gen_ctx, "no memory");
+ 
+   gen_ctx->ctx = ctx;
++  gen_ctx->code_hook = NULL;
++  gen_ctx->code_hook_data = NULL;
++  gen_ctx->code_frame.calls = NULL;
++  gen_ctx->code_frame.ncalls = gen_ctx->code_frame.calls_cap = 0;
+   optimize_level = 2;
+   gen_ctx->target_ctx = NULL;
+   gen_ctx->data_flow_ctx = NULL;
+@@ -9799,6 +9819,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
+     fprintf (stderr, "Calling MIR_gen_finish before MIR_gen_init -- good bye\n");
+     exit (1);
+   }
++  free (gen_ctx->code_frame.calls);
+   finish_data_flow (gen_ctx);
+   finish_ssa (gen_ctx);
+   finish_gvn (gen_ctx);
+diff --git a/mir-gen.h b/mir-gen.h
+index 5ec0868..aafa79d 100644
+--- a/mir-gen.h
++++ b/mir-gen.h
+@@ -26,6 +26,27 @@ extern void MIR_set_lazy_gen_interface (MIR_context_t ctx, MIR_item_t func_item)
+ extern void MIR_set_lazy_bb_gen_interface (MIR_context_t ctx, MIR_item_t func_item);
+ extern void MIR_gen_finish (MIR_context_t ctx);
+ 
++/* A hook called when the machine code of a function is made, before it can run: its address and length, and its frame
++   (x86-64: fp_p when the function has the frame pointer frame, so CFA = bp + 16 and bp is saved at CFA - 16; the
++   callee-saved hard regs it saves, at those offsets from bp), and the code of each call insn in it, with the insn's
++   prototype (a call is known by its prototype item). Setting a hook makes every function with a frame keep the frame
++   pointer. Used to describe the code to an unwinder (unwind tables). */
++typedef struct MIR_gen_call {
++  MIR_item_t proto;
++  size_t start, end; /* offsets in the code */
++} MIR_gen_call_t;
++typedef struct MIR_gen_frame {
++  int fp_p;
++  int nsaved;
++  int saved_reg[16];       /* MIR hard reg numbers */
++  long long saved_off[16]; /* from the frame pointer */
++  MIR_gen_call_t *calls;
++  size_t ncalls, calls_cap;
++} MIR_gen_frame_t;
++typedef void (*MIR_gen_code_hook_t) (MIR_context_t ctx, MIR_item_t func_item, uint8_t *code,
++                                     size_t code_len, const MIR_gen_frame_t *frame, void *data);
++extern void MIR_gen_set_code_hook (MIR_context_t ctx, MIR_gen_code_hook_t hook, void *data);
++
+ #ifdef __cplusplus
+ }
+ #endif
