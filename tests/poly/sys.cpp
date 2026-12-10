@@ -12,7 +12,12 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/epoll.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <cstddef>
 #endif
 
 #include "nfcpoly.hpp"
@@ -60,6 +65,15 @@ struct Lg {
   std::string m(const std::string& obj, std::string name, const std::string& args) const {
     if (style == Go) name[0] = static_cast<char>(name[0] - 'a' + 'A');
     return obj + (style == Lua ? ":" : ".") + name + "(" + args + ")";
+  }
+  std::string decl(const std::string& var, const std::string& expr) const {  // one statement that defines VAR
+    switch (style) {
+      case Ruby: case Python: return var + " = " + expr;
+      case Lua: return "local " + var + " = " + expr;
+      case Js: return "var " + var + " = " + expr;
+      case Go: return var + " := " + expr;
+    }
+    return "";
   }
   // Statements that define VAR as EXPR, then run BODY (statements), then give RESULT.
   std::string prog(const std::string& var, const std::string& expr, const std::string& body, const std::string& result) const {
@@ -126,6 +140,33 @@ static void run(const Lg& lg) {
   close(fds[0]);
   close(fds[1]);
 
+  // ---- the generated tables: constants and layouts of this target's headers ----
+  CHECK(num("sys_const(\"O_CREAT\")") == O_CREAT);
+  CHECK(num("sys_const(\"O_DIRECTORY\")") == O_DIRECTORY);  // differs between x86-64 and AArch64
+  CHECK(num("sys_const(\"AT_FDCWD\")") == AT_FDCWD);
+  CHECK(num("sys_const(\"EPOLLIN\")") == EPOLLIN);
+  CHECK(num("sys_const(\"EBADF\")") == EBADF);
+  CHECK(num("sys_sizeof(\"stat\")") == static_cast<long long>(sizeof(struct stat)));
+  CHECK(num("sys_offsetof(\"stat\", \"st_size\")") == static_cast<long long>(offsetof(struct stat, st_size)));
+  CHECK(num("sys_sizeof(\"stat\", \"st_size\")") == static_cast<long long>(sizeof(((struct stat*)nullptr)->st_size)));
+  CHECK(num("sys_sizeof(\"epoll_event\")") == static_cast<long long>(sizeof(struct epoll_event)));  // packed on x86-64
+  CHECK(raises(ctx, lg, "sys_const(\"NO_SUCH_CONSTANT\")", "unknown constant 'NO_SUCH_CONSTANT'"));
+  CHECK(raises(ctx, lg, "sys_sizeof(\"no_such_struct\")", "unknown struct 'no_such_struct'"));
+  CHECK(raises(ctx, lg, "sys_offsetof(\"stat\", \"no_field\")", "unknown field 'stat.no_field'"));
+  if (lg.classes) {  // openat + fstat + close, with the flags and the layout from the tables
+    char path[] = "/tmp/nfcpoly-sys-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && write(fd, std::string(1234, 'x').data(), 1234) == 1234);
+    close(fd);
+    std::string v = var();
+    std::string open = "syscall(syscall_nr(\"openat\"), sys_const(\"AT_FDCWD\"), \"" + std::string(path) +
+                       "\", sys_const(\"O_RDONLY\") + sys_const(\"O_CLOEXEC\"))";
+    CHECK(num(lg.prog(v, lg.mem("sys_sizeof(\"stat\")"),
+                      lg.decl(v + "fd", open) + "; syscall(syscall_nr(\"fstat\"), " + v + "fd, " + v + "); syscall(syscall_nr(\"close\"), " + v + "fd)",
+                      lg.m(v, "get", "sys_offsetof(\"stat\", \"st_size\"), \"i64\""))) == 1234);
+    unlink(path);
+  }
+
   // ---- native calls ----
   CHECK(num("native_call(" + libc + ", \"strlen\", \"u64\", \"hello\")") == 5);
   CHECK(num("native_call(" + lg.nil() + ", \"strlen\", \"i32\", \"hi\")") == 2);  // nil: the program's own symbols
@@ -181,6 +222,31 @@ static void run(const Lg& lg) {
     CHECK(num(lg.prog(v, lg.mem("16"), "win32_call(\"kernel32\", \"GetSystemTime\", \"void\", " + v + ")", lg.m(v, "get", "0, \"u16\""))) >= 2024);
   }
   CHECK(str("win32_call(\"kernel32\", \"GetCommandLineW\", \"wstr\")").size() > 0);
+#if defined(NFCPOLY_SYS_WIN32_META)
+  // ---- the Win32 API from Microsoft's metadata: the DLL, the types and the calling convention come from the table ----
+  CHECK(num("win32_const(\"MB_OK\")") == MB_OK);
+  CHECK(num("win32_const(\"MB_ICONERROR\")") == MB_ICONERROR);
+  CHECK(num("win32_const(\"ERROR_INVALID_HANDLE\")") == ERROR_INVALID_HANDLE);
+  CHECK(num("win32_const(\"WM_CLOSE\")") == WM_CLOSE);
+  CHECK((num("win32_const(\"GENERIC_READ\")") & 0xFFFFFFFFLL) == 0x80000000LL);
+  CHECK(raises(ctx, lg, "win32_const(\"NO_SUCH_CONSTANT_XYZ\")", "unknown constant 'NO_SUCH_CONSTANT_XYZ'"));
+  CHECK(num("win32(\"GetCurrentProcessId\")") == static_cast<long long>(GetCurrentProcessId()));
+  CHECK(num("win32(\"lstrlenA\", \"hello\")") == 5);
+  CHECK(num("win32(\"lstrlenW\", \"h\xC3\xA9llo\")") == 5);  // a string for a PCWSTR parameter is converted to UTF-16
+  CHECK(num("win32(\"CloseHandle\", 0)") == 0);
+  CHECK(num("win32_last_error()") == ERROR_INVALID_HANDLE);
+  CHECK(str("win32_fn(\"MessageBoxW\")").find("MessageBoxW(ptr, pwstr, pwstr, u32) -> i32") != std::string::npos);
+  CHECK(str("win32_fn(\"GetLastError\")").find("() -> u32") != std::string::npos);
+  CHECK(raises(ctx, lg, "win32(\"GetCurrentProcessId\", 1)", "takes 0 arguments"));
+  CHECK(raises(ctx, lg, "win32(\"NoSuchFunctionXyz\")", "unknown function 'NoSuchFunctionXyz'"));
+  if (lg.classes) {
+    std::string v = var();
+    CHECK(str(lg.prog(v, lg.mem("128"), "win32(\"GetEnvironmentVariableW\", \"NFCPOLY_SYS_TEST\", " + v + ", 64)",
+                      lg.m(v, "wstr", "0"))) == "yes");
+    v = var();  // a struct through a pointer: GetSystemTimeAsFileTime fills a FILETIME
+    CHECK(num(lg.prog(v, lg.mem("8"), "win32(\"GetSystemTimeAsFileTime\", " + v + ")", lg.m(v, "get", "0, \"i64\""))) > 0);
+  }
+#endif
 #endif
 
   // ---- Mem ----

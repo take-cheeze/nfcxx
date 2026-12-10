@@ -600,7 +600,9 @@ Python). With it there is no sandbox at all: the script can do anything the proc
 | | |
 | --- | --- |
 | `syscall(nr [, a1 .. a6])` | Linux: the raw system call `nr`; the result is the kernel's, `-errno` on failure |
-| `syscall_nr(name)` | Linux: the number of a system call on this architecture (`"write"`, `"pipe2"`, ...), 164 names in `nfcpoly_sys_linux.inc` (all 164 on x86-64; fewer where the architecture lacks a call, such as `open` on AArch64); an error for an unknown name |
+| `syscall_nr(name)` | Linux: the number of a system call on this architecture (`"write"`, `"pipe2"`, ...): every `__NR_` of the headers (373 on x86-64, 317 on AArch64, 318 on RISC-V 64); an error for an unknown name |
+| `sys_const(name)` | Linux: an integer constant of the headers (`O_CREAT`, `AT_FDCWD`, `EPOLLIN`, `EBADF`, `TIOCGWINSZ`, `MAP_FAILED`, ...; about 2300) |
+| `sys_sizeof(struct [, field])`, `sys_offsetof(struct, field)` | Linux: the layout of 28 structures of system calls (`stat`, `statx`, `epoll_event`, `sockaddr_in`, `msghdr`, `open_how`, ...)
 | `native_call(lib, sym, ret [, a1 .. a12])` | calls the function `sym` of the library `lib` (`dlopen` / `LoadLibraryA`, kept open; nil: the program itself). `ret` is the C return type: `"void"`, `"i8"` .. `"u64"`, `"ptr"`, `"bool"` (an `int`, Win32's `BOOL`), `"str"` (a `char*` read as a string, nil for NULL), `"wstr"` (a UTF-16 `wchar_t*` of Windows, returned as UTF-8) |
 | `native_error()` | `errno` (POSIX) or `GetLastError()` (Windows) captured right after the last `native_call` or `syscall`: the interpreter's own work in between would change them |
 | `strerror(code)` | `strerror` (POSIX) or `FormatMessageA` (Windows) |
@@ -631,6 +633,24 @@ win32_call("kernel32", "GetEnvironmentVariableW", "u32", mem_wstr("PATH"), buf, 
 buf.wstr(0)
 ```
 
+**Where the names come from.** The Linux tables are not typed in: `scripts/gen-poly-linux-sys.rb` generates
+`lib/poly/nfcpoly_sys_linux_{x86_64,aarch64,riscv64}.inc` from the target's own headers, the kernel's UAPI headers (`<asm/unistd.h>`, the
+`__NR_` numbers glibc's `syscall` uses) and glibc's, as the target's C compiler sees them (a cross compiler for the other two). The only
+hand-written input is the list of headers and of structures and fields. A macro becomes a constant when the compiler accepts it as an
+integer constant expression (a file-scope array bound, `(M) ? 1 : 1`, has to be one): strings, floats, types and calls such as
+`SIGRTMIN` and `SIGSTKSZ` (they call into glibc) are left out, 14 macros in all; GCC folds a pointer constant in that test, so
+`MAP_FAILED` (-1), `SIG_IGN` (1) and `NULL` are in, as their address values, which is what a raw system call wants. Values are not
+computed by the generator, and nothing is run: every value is an initializer of one array in a section of its own, compiled by the
+target's compiler and read back from the object with `objcopy`. So a value is what that compiler makes of the expression, and the
+tables differ where the architectures do (`O_DIRECTORY` is 65536 on x86-64 and 16384 on AArch64; `struct epoll_event` is 12 bytes, packed,
+on x86-64 only). The files in the tree come from GCC 13.3, glibc 2.39 and the UAPI headers of Linux 6.8 (Ubuntu 24.04 and its cross
+packages); each file says so in its first lines. On another architecture the tables are empty (`syscall` still works with numbers).
+`tests/poly/linux-sys-check.sh` runs the generator again into a scratch directory for each architecture whose compiler is installed
+(a changed value fails; names only one side has are listed), and compares the x86-64 numbers with the kernel's own table,
+`arch/x86/entry/syscalls/syscall_64.tbl` of the version the headers name (v6.8, fetched from GitHub): all 373 rows of ABI `common`
+and `64` agree, and the table has nothing else. Changing `getpid` to 40 and `O_CREAT` to 65 in the tree was caught by both parts. The
+generator is deterministic (two runs, the same bytes) and takes about 1.5 s for the three architectures.
+
 How a call is made: the function pointer is called as a function of twelve machine words. On x86-64 (System V and Windows x64) and
 AArch64 the caller removes the arguments and a callee reads only those it takes, so this is right for any non-variadic function of
 up to twelve integer or pointer parameters. On 32-bit x86 Windows, WINAPI is `__stdcall` (the callee pops its arguments), so the call
@@ -643,7 +663,10 @@ astro gets the functions only (no classes, so no `Mem`). On Linux it checks the 
 `write` to a pipe the host reads, a `read` into a `Mem`, `pipe2` filling a `Mem` and the script's own pipe, `-EBADF` and
 `native_error()` for a bad descriptor), `native_call` into `libc.so.6` and the program itself (`strlen`, `getenv` as `"str"` and as a
 pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bit `labs`), the errors (a float argument, an unknown
-return type, function or library), and `Mem` (every type, bounds, UTF-16 with a surrogate pair). 352 checks over the seven languages, on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
+(`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
+opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
 half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
 and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
 `ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a

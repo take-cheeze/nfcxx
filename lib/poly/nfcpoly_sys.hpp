@@ -10,6 +10,10 @@
 // Linux only
 //   syscall(nr [, a1 .. a6])          the raw system call NR; returns what the kernel returns, -errno on failure
 //   syscall_nr(name)                  the number of a system call on this architecture ("write", "getpid", ...); an error when unknown
+//   sys_const(name)                   an integer constant of the headers (O_CREAT, AT_FDCWD, EPOLLIN, EBADF, TIOCGWINSZ, ...)
+//   sys_sizeof(struct [, field]), sys_offsetof(struct, field)   the layout of a structure ("stat", "st_size")
+//   syscall_nr and these three come from tables generated from the target's own headers (scripts/gen-poly-linux-sys.rb:
+//   lib/poly/nfcpoly_sys_linux_<arch>.inc, x86_64, aarch64 and riscv64); on another architecture they know no names.
 // Every platform
 //   native_call(lib, sym, ret [, a1 .. a12])   calls the function SYM of the library LIB (dlopen / LoadLibrary; nil or "" is the
 //                                     program itself). RET is the C return type: "void" (nil), "i8" "u8" "i16" "u16" "i32" "u32"

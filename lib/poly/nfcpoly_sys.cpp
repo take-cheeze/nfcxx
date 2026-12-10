@@ -17,6 +17,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(NFCPOLY_SYS_WIN32_META)
+#include "nfcpoly_win32_meta.h"
+#endif
 #else
 #include <dlfcn.h>
 #if defined(__linux__)
@@ -263,6 +266,16 @@ void* find_symbol(void* lib, const std::string& lib_name, const std::string& sym
   return f;
 }
 
+// A call through a pointer of twelve machine words, the caller removing them: right for any non-variadic function of up to
+// twelve integer or pointer parameters on x86-64 (System V and Windows x64) and AArch64, and for __cdecl on 32-bit x86.
+Word call_words12(void* f, const Word* a) {
+  using F = Word (*)(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+  static_assert(kMaxNativeArgs == 12, "call_words12 passes twelve words");
+  F fn;
+  std::memcpy(&fn, &f, sizeof fn);
+  return fn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+}
+
 #if defined(_WIN32) && defined(__i386__)
 // 32-bit x86: WINAPI is __stdcall, where the callee pops its arguments, so the call must pass exactly as many as it takes.
 template <std::size_t... I>
@@ -282,15 +295,8 @@ Word call_words(void* f, const Word* a, int n) {
   return call_n(f, a, n, std::make_index_sequence<kMaxNativeArgs + 1>{});
 }
 #else
-// Every other ABI nfcpoly runs on (x86-64 System V and Windows x64, AArch64) passes integer arguments in registers and then on
-// the stack, and the caller removes them: passing twelve to a function that reads fewer is harmless.
-Word call_words(void* f, const Word* a, int) {
-  using F = Word (*)(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
-  static_assert(kMaxNativeArgs == 12, "call_words passes twelve words");
-  F fn;
-  std::memcpy(&fn, &f, sizeof fn);
-  return fn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-}
+// Every other ABI: the caller removes the arguments, so passing twelve to a function that reads fewer is harmless.
+Word call_words(void* f, const Word* a, int) { return call_words12(f, a); }
 #endif
 
 Value convert_result(Word r, const std::string& ret) {
@@ -353,20 +359,64 @@ std::string error_text(long long code) {
 }
 
 #if defined(__linux__)
-// A plain array, not a std::map built from a braced list: EDG (eccp) crashes on a std::map<std::string, long> initializer
-// list of about 60 pairs or more (20 compile).
-struct SyscallName {
+// The tables scripts/gen-poly-linux-sys.rb generates from the target's own headers (one file per architecture). Plain sorted
+// arrays, not a std::map built from a braced list: EDG (eccp) crashes on a std::map<std::string, long> initializer list of about
+// 60 pairs or more (20 compile).
+struct SysName {
   const char* name;
-  long nr;
+  long long value;
 };
-const SyscallName kSyscalls[] = {
-#include "nfcpoly_sys_linux.inc"
+struct SysField {
+  const char* type;   // struct TYPE
+  const char* field;  // "" for the whole struct
+  long long offset;   // 0 for the whole struct
+  long long size;     // 0 for a flexible array member
 };
+#if defined(__x86_64__)
+#include "nfcpoly_sys_linux_x86_64.inc"
+#define NFCPOLY_SYS_HAVE_TABLES 1
+#elif defined(__aarch64__)
+#include "nfcpoly_sys_linux_aarch64.inc"
+#define NFCPOLY_SYS_HAVE_TABLES 1
+#elif defined(__riscv) && __riscv_xlen == 64
+#include "nfcpoly_sys_linux_riscv64.inc"
+#define NFCPOLY_SYS_HAVE_TABLES 1
+#endif
+
+template <std::size_t N>
+const SysName* find_name(const SysName (&table)[N], const std::string& name) {
+  std::size_t lo = 0, hi = N;  // sorted by strcmp
+  while (lo < hi) {
+    std::size_t mid = (lo + hi) / 2;
+    int c = std::strcmp(table[mid].name, name.c_str());
+    if (c == 0) return &table[mid];
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return nullptr;
+}
 
 long long syscall_number(const std::string& name) {
-  for (const SyscallName& s : kSyscalls)
-    if (name == s.name) return s.nr;
+#ifdef NFCPOLY_SYS_HAVE_TABLES
+  if (const SysName* s = find_name(kSysCalls, name)) return s->value;
+#endif
   throw std::invalid_argument("syscall_nr: unknown system call '" + name + "'");
+}
+
+long long sys_const(const std::string& name) {
+#ifdef NFCPOLY_SYS_HAVE_TABLES
+  if (const SysName* s = find_name(kSysConsts, name)) return s->value;
+#endif
+  throw std::invalid_argument("sys_const: unknown constant '" + name + "'");
+}
+
+const SysField& sys_field(const std::string& type, const std::string& field, const char* who) {
+#ifdef NFCPOLY_SYS_HAVE_TABLES
+  for (const SysField& f : kSysFields)
+    if (type == f.type && field == f.field) return f;
+#endif
+  throw std::invalid_argument(std::string(who) + ": unknown " +
+                              (field.empty() ? "struct '" + type + "'" : "field '" + type + "." + field + "'"));
 }
 
 long long do_syscall(long long nr, const Value& a1, const Value& a2, const Value& a3, const Value& a4, const Value& a5,
@@ -383,6 +433,119 @@ long long do_syscall(long long nr, const Value& a1, const Value& a2, const Value
   }
   g_last_error = 0;
   return r;
+}
+#endif
+
+#if defined(_WIN32) && defined(NFCPOLY_SYS_WIN32_META)
+// ---- the Win32 API from Microsoft's metadata (nfcpoly_win32_meta.h; the table scripts/setup-poly-win32meta.sh generates) ----
+unsigned arch_flag() {
+#if defined(__i386__) || defined(_M_IX86)
+  return NFCPOLY_W32_ARCH_X86;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return NFCPOLY_W32_ARCH_ARM64;
+#else
+  return NFCPOLY_W32_ARCH_X64;
+#endif
+}
+
+template <class T>
+std::size_t lower_bound_name(const T* table, unsigned n, const std::string& name) {
+  std::size_t lo = 0, hi = n;
+  while (lo < hi) {
+    std::size_t mid = (lo + hi) / 2;
+    if (std::strcmp(table[mid].name, name.c_str()) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+long long win32_const(const std::string& name) {
+  std::size_t i = lower_bound_name(nfcpoly_w32_consts, nfcpoly_w32_nconsts, name);
+  if (i < nfcpoly_w32_nconsts && name == nfcpoly_w32_consts[i].name) return nfcpoly_w32_consts[i].value;
+  throw std::invalid_argument("win32_const: unknown constant '" + name + "'");
+}
+
+const nfcpoly_w32_fn& win32_find(const std::string& name, const char* who) {
+  std::size_t i = lower_bound_name(nfcpoly_w32_fns, nfcpoly_w32_nfns, name);
+  bool seen = false;
+  for (; i < nfcpoly_w32_nfns && name == nfcpoly_w32_fns[i].name; ++i) {
+    if (nfcpoly_w32_fns[i].flags & arch_flag()) return nfcpoly_w32_fns[i];
+    seen = true;
+  }
+  throw std::invalid_argument(std::string(who) + ": " + (seen ? "'" + name + "' does not exist on this architecture"
+                                                             : "unknown function '" + name + "'"));
+}
+
+const char* w32_type_name(unsigned t) {
+  static const char* const names[] = {"void", "i8",   "u8",   "i16",  "u16",  "i32",     "u32", "i64",   "u64", "isize",
+                                      "usize", "ptr", "pstr", "pwstr", "BOOL", "BOOLEAN", "f32", "f64", "struct", "other"};
+  return t < sizeof names / sizeof *names ? names[t] : "?";
+}
+
+std::string win32_fn_desc(const std::string& name) {
+  const nfcpoly_w32_fn& f = win32_find(name, "win32_fn");
+  std::string s = std::string(f.dll) + " " + f.name + "(";
+  for (unsigned k = 0; k < f.nparams; ++k) s += std::string(k ? ", " : "") + w32_type_name(nfcpoly_w32_params[f.params + k]);
+  s += std::string(") -> ") + w32_type_name(f.ret);
+  if (f.flags & NFCPOLY_W32_SETLASTERROR) s += ", SetLastError";
+  if (f.flags & NFCPOLY_W32_CDECL) s += ", cdecl";
+  return s;
+}
+
+// What convert_result calls the result type; null when the call cannot return it through the integer register.
+const char* w32_ret_conv(unsigned t) {
+  switch (t) {
+    case NFCPOLY_W32_VOID: return "void";
+    case NFCPOLY_W32_I8: return "i8";
+    case NFCPOLY_W32_U8: case NFCPOLY_W32_BOOLEAN: return "u8";
+    case NFCPOLY_W32_I16: return "i16";
+    case NFCPOLY_W32_U16: return "u16";
+    case NFCPOLY_W32_I32: case NFCPOLY_W32_BOOL: return "i32";  // BOOL stays an integer: GetMessage returns -1 on failure
+    case NFCPOLY_W32_U32: return "u32";
+    case NFCPOLY_W32_I64: return "i64";
+    case NFCPOLY_W32_U64: return "u64";
+    case NFCPOLY_W32_ISIZE: return sizeof(Word) == 8 ? "i64" : "i32";
+    case NFCPOLY_W32_USIZE: return sizeof(Word) == 8 ? "u64" : "u32";
+    case NFCPOLY_W32_PTR: return "ptr";
+    case NFCPOLY_W32_PSTR: return "str";
+    case NFCPOLY_W32_PWSTR: return "wstr";
+    default: return nullptr;  // f32, f64, a struct by value
+  }
+}
+
+// win32(name, args...): the DLL, the parameter types, the result type and the calling convention come from the metadata. A string
+// argument for a UTF-16 parameter (PWSTR, PCWSTR) is converted to UTF-16; missing trailing arguments are 0 (NULL).
+Value win32_meta_call(const std::string& name, const Value* args) {
+  const nfcpoly_w32_fn& f = win32_find(name, "win32");
+  const char* ret = w32_ret_conv(f.ret);
+  if (!ret) throw std::invalid_argument("win32: " + name + " returns " + w32_type_name(f.ret) + ", which cannot be returned here");
+  for (int k = f.nparams; k < kMaxNativeArgs; ++k)
+    if (!args[k].is_nil())
+      throw std::invalid_argument("win32: " + name + " takes " + std::to_string(f.nparams) + " arguments, more were given");
+  if (f.nparams > kMaxNativeArgs)
+    throw std::invalid_argument("win32: " + name + " takes " + std::to_string(f.nparams) + " arguments, more than " +
+                                std::to_string(kMaxNativeArgs));
+  Word w[kMaxNativeArgs] = {};
+  std::string temps[kMaxNativeArgs];
+  std::u16string wtemps[kMaxNativeArgs];
+  for (int k = 0; k < f.nparams; ++k) {
+    unsigned t = nfcpoly_w32_params[f.params + k];
+    const Value& a = args[k];
+    if (t == NFCPOLY_W32_F32 || t == NFCPOLY_W32_F64 || t == NFCPOLY_W32_STRUCT || t == NFCPOLY_W32_OTHER)
+      throw std::invalid_argument("win32: parameter " + std::to_string(k + 1) + " of " + name + " is " + w32_type_name(t) +
+                                  ", which cannot be passed here");
+    if (t == NFCPOLY_W32_PWSTR && a.is_string()) {
+      wtemps[k] = utf8_to_utf16(a.as<std::string>());
+      w[k] = reinterpret_cast<Word>(wtemps[k].c_str());
+    } else {
+      w[k] = arg_word(a, k + 1, temps[k]);
+    }
+  }
+  void* fp = find_symbol(open_library(Value(Var::string(f.dll))), f.dll, f.name);
+  SetLastError(0);
+  Word r = (f.flags & NFCPOLY_W32_CDECL) ? call_words12(fp, w) : call_words(fp, w, f.nparams);
+  g_last_error = static_cast<long long>(GetLastError());
+  return convert_result(r, ret);
 }
 #endif
 
@@ -450,10 +613,27 @@ void bind_sys(Context& ctx) {
 #if defined(_WIN32)
   ctx.bind_fn("win32_call", call, 3);
   ctx.bind_fn("win32_last_error", last_error);
+#if defined(NFCPOLY_SYS_WIN32_META)
+  ctx.bind_fn("win32_const", win32_const);
+  ctx.bind_fn("win32_fn", win32_fn_desc);
+  ctx.bind_fn("win32", [](const std::string& name, const Value& a1, const Value& a2, const Value& a3, const Value& a4,
+                          const Value& a5, const Value& a6, const Value& a7, const Value& a8, const Value& a9, const Value& a10,
+                          const Value& a11, const Value& a12) {
+    const Value args[kMaxNativeArgs] = {a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12};
+    return win32_meta_call(name, args);
+  }, 1);
+#endif
 #endif
 #if defined(__linux__)
   ctx.bind_fn("syscall", do_syscall, 1);
   ctx.bind_fn("syscall_nr", syscall_number);
+  ctx.bind_fn("sys_const", sys_const);
+  ctx.bind_fn("sys_sizeof", [](const std::string& type, const Value& field) {  // the struct, or one of its fields
+    return sys_field(type, field.is_nil() ? std::string() : field.as<std::string>(), "sys_sizeof").size;
+  }, 1);
+  ctx.bind_fn("sys_offsetof", [](const std::string& type, const std::string& field) {
+    return sys_field(type, field, "sys_offsetof").offset;
+  });
 #endif
 }
 
