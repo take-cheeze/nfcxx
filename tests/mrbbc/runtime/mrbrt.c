@@ -2983,6 +2983,23 @@ static MIvar *ivar_new_node(const MV *self) {
   return gc_alloc(GC_IVAR, sizeof(MIvar));
 }
 
+/* Instance variables that hold an unboxed Float (mrb_lower.cpp's "Floats across calls"): the value of node v, boxing a Float
+ * the lowered code left in v->d into v->val first. The box stays there, so every later read gives the same object. Boxing
+ * allocates; the caller roots the object of v. */
+static const MV *ivar_val(MIvar *v) {
+#if MRBBC_VALUE != 16
+  if (v->val.w == MRBBC_W_FLTIV) {
+    MV b = flt_value(v->d);
+    v->val = b;
+  }
+#endif
+  return &v->val;
+}
+#if MRBBC_VALUE != 16
+/* the offset the lowering reads the double at (emit_getiv), where a value word is a pointer */
+typedef char ivar_d_layout[sizeof(MV) != sizeof(void *) || offsetof(MIvar, d) == 4 * sizeof(void *) ? 1 : -1];
+#endif
+
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
 static MIvar *ivar_node(MIvar **head, const char *name) {
   IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
@@ -3011,7 +3028,7 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   MIvar **head = ivars_of(self), *v;
   MV out;
   out = nil_value();
-  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = v->val;
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = *ivar_val(v);
   *dst = out;
 }
 
@@ -3049,16 +3066,35 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MIvar **head, *v;
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
-    *dst = ic->node->val;
+    *dst = *ivar_val(ic->node);
     return;
   }
   head = ivars_of(self);
   if (head != NULL && (v = ivar_node(head, name)) != NULL) {
     ivar_ic_fill(ic, self, v);
-    *dst = v->val;
+    *dst = *ivar_val(v);
     return;
   }
   *dst = nil_value();
+}
+
+/* mrbbc_getiv_ic for a Float operator (mrb_lower.cpp's emit_getiv with give): an instance variable that holds an unboxed
+ * Float gives its double (mrbbc_fret_give) and leaves dst; any other value is read into dst. */
+void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) {
+#if MRBBC_VALUE != 16
+  IvarIC *ic = cell;
+  MIvar **head, *v = NULL;
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+    v = ic->node;
+  } else if ((head = ivars_of(self)) != NULL && (v = ivar_node(head, name)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+  }
+  if (v != NULL && v->val.w == MRBBC_W_FLTIV) {
+    mrbbc_fret_give(v->d);
+    return;
+  }
+#endif
+  mrbbc_getiv_ic(dst, self, name, cell);
 }
 
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
@@ -3073,6 +3109,30 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
   mrbbc_setiv(self, name, val);
   head = ivars_of(self);
   if (head != NULL && (v = ivar_node(head, name)) != NULL) ivar_ic_fill(ic, self, v);
+}
+
+/* self.@name = the Float d, kept unboxed in the node (the lowering's SETIV of a Float an operator left in a double): the
+ * instance variable is set as mrbbc_setiv_ic sets it (a frozen self raises), then holds d. */
+void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
+#if MRBBC_VALUE != 16
+  IvarIC *ic = cell;
+  MIvar **head, *v;
+  MV nil = nil_value();
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
+    v = ic->node;
+  } else {
+    mrbbc_setiv_ic(self, name, &nil, cell);
+    head = ivars_of(self);
+    v = head != NULL ? ivar_node(head, name) : NULL;
+    if (v == NULL) return;
+  }
+  v->d = d;
+  v->val.w = MRBBC_W_FLTIV;
+#else
+  MV b;
+  mrbbc_flt_box(&b, d);
+  mrbbc_setiv_ic(self, name, &b, cell);
+#endif
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
@@ -7937,6 +7997,32 @@ long mrbbc_mret_take(void) {
   return r;
 }
 
+/* Floats returned unboxed (mrb_lower.cpp's flt_ret): a call whose value a Float operator reads asks right before it calls
+ * the method's function, which takes the request on entry, before anything can raise or call. Asked, a return of a Float
+ * the method holds in a double gives the double here and not a box; the caller takes it right after the call. Like
+ * mrbbc_mret_req, the state is the runtime's, so both tiers of nfcast-rb see it. */
+static long mrbbc_fret_req, mrbbc_fret_given;
+static double mrbbc_fret_d;
+void mrbbc_fret_ask(void) {
+  mrbbc_fret_req = 1;
+  mrbbc_fret_given = 0;
+}
+long mrbbc_fret_take(void) {
+  const long r = mrbbc_fret_req;
+  mrbbc_fret_req = 0;
+  return r;
+}
+void mrbbc_fret_give(double d) {
+  mrbbc_fret_d = d;
+  mrbbc_fret_given = 1;
+}
+long mrbbc_fret_got(void) {
+  const long g = mrbbc_fret_given;
+  mrbbc_fret_given = 0;
+  return g;
+}
+double *mrbbc_fret_slot(void) { return &mrbbc_fret_d; }
+
 /* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
  * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
  * outlives the call), the method takes the mask of the positions on entry, before anything can raise or call, and copies
@@ -8616,7 +8702,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           MIvar *w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
-          w->val = v->val;
+          w->val = *ivar_val(v);  /* a Float kept unboxed gets its box, which the copy shares */
           w->next = NULL;
           *tail = w;
           tail = &w->next;
@@ -18743,7 +18829,19 @@ static MObj *esc_pop(MClass *c, const SInitCell *cell) {
 /* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
  * variables set from its parameters) and cls is a plain class: the instance is a pooled one or a new one, with the instance
  * variables set as that initialize sets them, without calling it. 0 when this does not apply (the caller's new runs). */
-int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+/* (the arguments whose bit is set in fmask are the Floats staged by mrbbc_flt_stage, kept unboxed in their nodes) */
+static double flt_staged[16];
+static void sinit_set(MIvar *v, const MV *args, unsigned idx, long fmask) {
+#if MRBBC_VALUE != 16
+  if ((fmask >> idx) & 1) {
+    v->d = flt_staged[idx];
+    v->val.w = MRBBC_W_FLTIV;
+    return;
+  }
+#endif
+  v->val = args[idx];
+}
+static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask) {
   SInitCell *cell = cellp;
   MClass *c;
   MObj *o;
@@ -18755,15 +18853,39 @@ int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   o = esc_pop(c, cell);
   if (o != NULL) {
     MIvar *v = o->ivars;
-    for (i = cell->count; i-- > 0; v = v->next) v->val = args[cell->idx[i]];
+    for (i = cell->count; i-- > 0; v = v->next) sinit_set(v, args, cell->idx[i], fmask);
     set_obj(dst, MRBBC_OBJ, o);
     esc_reused++;
     return 1;
   }
   o = obj_new(c);
   set_obj(dst, MRBBC_OBJ, o);
-  for (i = 0; i < cell->count; i++) mrbbc_setiv(dst, cell->names[i], &args[cell->idx[i]]);
+  for (i = 0; i < cell->count; i++) {
+    const unsigned idx = cell->idx[i];
+    if ((fmask >> idx) & 1) {
+      MV nil = nil_value();
+      MIvar **head;
+      MIvar *v;
+      mrbbc_setiv(dst, cell->names[i], &nil);
+      head = ivars_of(dst);
+      if (head != NULL && (v = ivar_node(head, cell->names[i])) != NULL) sinit_set(v, args, idx, fmask);
+    } else {
+      mrbbc_setiv(dst, cell->names[i], &args[idx]);
+    }
+  }
   return 1;
+}
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+  return new_simple(dst, cls, args, n, cellp, table, 0);
+}
+/* Floats across calls (mrb_lower.cpp's fnew_site): the new of a simple initializer whose arguments include Floats an
+ * operator left in doubles: argument i (bit i of fmask) is the double staged for it, which its instance variable keeps
+ * unboxed. 0 when the simple new does not apply; the caller then boxes those arguments and runs its new. */
+void mrbbc_flt_stage(long i, double d) {
+  if (i >= 0 && i < 16) flt_staged[i] = d;
+}
+int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask) {
+  return new_simple(dst, cls, args, n, cellp, table, fmask);
 }
 
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
@@ -19660,7 +19782,7 @@ const char *mrbbc_ivar_name(const MV *self, long i) {
 }
 void mrbbc_ivar_value(MV *dst, const MV *self, long i) {
   MIvar *v = ivar_at(self, i);
-  *dst = v ? v->val : nil_value();
+  *dst = v ? *ivar_val(v) : nil_value();
 }
 /* whether a program object's class (or an ancestor) defines name; no raise (the dispatch checks the arity when it calls) */
 int mrbbc_responds(const MV *recv, const char *name) {
@@ -22010,7 +22132,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       for (pp = head; pp != NULL && *pp != NULL; pp = &(*pp)->next) {
         if (strcmp((*pp)->name, key) == 0) {
           check_mutable(recv);
-          *dst = (*pp)->val;
+          *dst = *ivar_val(*pp);
           *pp = (*pp)->next;
           ivar_epoch++; /* the instance variable caches may hold the node */
           return;
