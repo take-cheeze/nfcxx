@@ -17937,6 +17937,12 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
   c->smembers[c->nsmembers++] = ivar;
 }
 
+/* FILE_SKIP (see file_skip): rewind resets it in every build */
+static void file_set_skip(const MV *io, long n) {
+  MV v = int_value(n);
+  mrbbc_setiv(io, "file_skip", &v);
+}
+
 #if MRBBC_LIBUV
 /* ---- a File open on its descriptor: File.open with a writing mode ("w", "a", "r+", ... with "b" or "t"), open(2)'s flags
  * (File::CREAT | File::RDWR) or a third argument (the permission bits of a created file). Its ivars: file_fd (the
@@ -18221,14 +18227,33 @@ static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   return 1;
 }
 
+/* FILE_SKIP: the bytes at the front of file_data already read. The byte reads and seek move it instead of copying the rest
+ * into a new file_data, which made reading a file byte by byte quadratic; file_rest is the rest for a reader that wants it. */
+static long file_skip(const MV *io) {
+  MV v;
+  if (!ivar_defined(io, "file_skip")) return 0;
+  mrbbc_getiv(&v, io, "file_skip");
+  return tag_of(&v) == MRBBC_INT ? (long)int_of(&v) : 0;
+}
+static void file_rest(MV *dst, const MV *io) {
+  long skip = file_skip(io);
+  mrbbc_getiv(dst, io, "file_data");
+  if (skip == 0 || tag_of(dst) != MRBBC_STR) return;
+  *dst = new_str_enc(str_of(dst)->enc, str_of(dst)->p + skip, str_of(dst)->len - skip);
+  mrbbc_setiv(io, "file_data", dst);
+  file_set_skip(io, 0);
+}
+
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
 static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
+  long skip;
   mrbbc_getiv(&closed, io, "file_closed");
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
   /* a File read whole is open for reading only */
   if ((strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0)) mrbbc_raise("IOError", "not opened for writing");
   mrbbc_getiv(&data, io, "file_data");
+  skip = file_skip(io);
   if ((strcmp(name, "stat") == 0 || strcmp(name, "lstat") == 0) && argc == 0) {
     MV p;
     mrbbc_getiv(&p, io, "@path");
@@ -18236,22 +18261,21 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
     return;
   }
-  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data, the rest, leaves
-   * of file_whole */
+  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data past FILE_SKIP, the
+   * rest, leaves of file_whole */
   if ((strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) && argc == 0) {
     const MStr *s = str_of(&data);
-    if (s->len == 0) {
+    if (s->len - skip <= 0) {
       if (name[0] == 'r') mrbbc_raise("EOFError", "end of file reached");
       *dst = nil_value();
       return;
     }
-    *dst = int_value((unsigned char)s->p[0]);
-    empty = new_str_enc(s->enc, s->p + 1, s->len - 1);
-    mrbbc_setiv(io, "file_data", &empty);
+    *dst = int_value((unsigned char)s->p[skip]);
+    file_set_skip(io, skip + 1);
     return;
   }
   if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
-    *dst = bool_value(str_of(&data)->len == 0);
+    *dst = bool_value(str_of(&data)->len - skip <= 0);
     return;
   }
   if ((strcmp(name, "pos") == 0 || strcmp(name, "tell") == 0 || strcmp(name, "size") == 0 || strcmp(name, "seek") == 0 ||
@@ -18265,7 +18289,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       return;
     }
     if (argc == 0 && (name[0] == 'p' || name[0] == 't')) {
-      *dst = int_value(len - str_of(&data)->len);
+      *dst = int_value(len - (str_of(&data)->len - skip));
       return;
     }
     if (argc == 1 && (name[0] == 'p' || strcmp(name, "seek") == 0)) {
@@ -18274,8 +18298,8 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       at = (long)int_of(arg);
       if (at < 0) mrbbc_raise("Errno::EINVAL", "Invalid argument");
       if (at > len) at = len;
-      empty = new_str_enc(str_of(&whole)->enc, str_of(&whole)->p + at, len - at);
-      mrbbc_setiv(io, "file_data", &empty);
+      mrbbc_setiv(io, "file_data", &whole);
+      file_set_skip(io, at);
       *dst = name[0] == 's' ? int_value(0) : *arg;
       return;
     }
@@ -18283,18 +18307,12 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
   if (strcmp(name, "readline") == 0 && argc == 0) {
     /* the next line (with its "\n"), the rest left to read; EOFError at the end */
     const MStr *s = str_of(&data);
-    const char *nl = memchr(s->p, '\n', (size_t)s->len);
-    long len = nl != NULL ? (long)(nl - s->p) + 1 : s->len;
-    MV line;
-    if (s->len == 0) mrbbc_raise("EOFError", "end of file reached");
-    line = new_str_enc(s->enc, s->p, len);
-    {
-      int mark = gc_protect(&line);
-      empty = new_str_enc(str_of(&data)->enc, str_of(&data)->p + len, str_of(&data)->len - len);
-      gc_unprotect(mark);
-    }
-    mrbbc_setiv(io, "file_data", &empty);
-    *dst = line;
+    long rest = s->len - skip;
+    const char *nl = rest > 0 ? memchr(s->p + skip, '\n', (size_t)rest) : NULL;
+    long len = nl != NULL ? (long)(nl - (s->p + skip)) + 1 : rest;
+    if (rest <= 0) mrbbc_raise("EOFError", "end of file reached");
+    *dst = new_str_enc(str_of(&data)->enc, str_of(&data)->p + skip, len);
+    file_set_skip(io, skip + len);
     return;
   }
   if (strcmp(name, "read") == 0 && argc == 2 && tag_of(&arg[1]) == MRBBC_STR) {
@@ -18320,7 +18338,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     /* io.read(length): at most length bytes (a binary String), "" for 0, and nil at the end of the content for a positive
      * length, as CRuby's and mruby-io's; the rest stays to read */
     int64_t want;
-    long len = str_of(&data)->len;
+    long len = str_of(&data)->len - skip;
     if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
     want = int_of(arg);
     if (want < 0) {
@@ -18333,16 +18351,15 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       return;
     }
     if (want > len) want = len;
-    *dst = new_str_value(str_of(&data)->p, (long)want);
+    *dst = new_str_value(str_of(&data)->p + skip, (long)want);
     str_of(dst)->enc = MRBBC_ENC_BINARY;
-    empty = new_str_value(str_of(&data)->p + want, len - (long)want);
-    str_of(&empty)->enc = str_of(&data)->enc;
-    mrbbc_setiv(io, "file_data", &empty);
+    file_set_skip(io, skip + (long)want);
     return;
   }
-  *dst = new_str_value(str_of(&data)->p, str_of(&data)->len);
+  *dst = new_str_value(str_of(&data)->p + skip, str_of(&data)->len - skip);
   empty = new_str_value("", 0);
   mrbbc_setiv(io, "file_data", &empty);
+  file_set_skip(io, 0);
 }
 #else
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
@@ -19767,6 +19784,7 @@ static void host_close(MV *dst, const MV *io, const char *name) {
     if (!ivar_defined(io, "file_whole")) mrbbc_raise("NotImplementedError", "rewind of a writing File is not lowered yet");
     mrbbc_getiv(&state, io, "file_whole");
     mrbbc_setiv(io, "file_data", &state);
+    file_set_skip(io, 0);
     *dst = int_value(0);
   } else if (closing) {
     MV closed = bool_value(1);
@@ -26585,7 +26603,7 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     MV closed, empty;
     mrbbc_getiv(&closed, &r[0], "file_closed");
     if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
-    mrbbc_getiv(&r[2], &r[0], "file_data");
+    file_rest(&r[2], &r[0]);
     if (tag_of(&r[2]) != MRBBC_STR) mrbbc_raise("IOError", "not opened for reading");
     empty = new_str_value("", 0);
     mrbbc_setiv(&r[0], "file_data", &empty);
