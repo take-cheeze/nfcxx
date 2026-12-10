@@ -626,6 +626,7 @@ jobs:
             - "tools/mrbbc/**"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
+            - "tools/mmtk-mrbbc/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
             - "Gemfile"
@@ -1082,6 +1083,11 @@ jobs:
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+          # The runtime on MMTk (tools/mmtk-mrbbc, built with the runner's cargo; docs/notes/mrbbc-mmtk.md): the collector
+          # tests, then the lowered programs linked with the binding.
+          - name: MMTk (runtime and lowering, value 8)
+            run: |
+              bundle exec tests/mrbbc/mmtk/run.sh
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
           # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
           # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).

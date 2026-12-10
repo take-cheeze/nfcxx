@@ -119,6 +119,7 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
+  uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
