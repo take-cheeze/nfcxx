@@ -10,7 +10,7 @@
 #   OPTCARROT_MIN_VS_YJIT=X   also fail when the compiled build's hot-path fps is under X times CRuby + YJIT's (off by default)
 #   OPTCARROT_MIN_SPEEDUP=X   also fail when the compiled build's hot-path fps is under X times the interpreter's
 #   BC2CPP_RPG_DIR=dir        an existing rpg-maker-clone checkout instead of the pinned one (tests/bc2cpp/fetch.sh)
-#   SCRIPT_WORLD_BACKEND=mrbbc the native route instead (mrbbc; see below): the same checksum, compared with CRuby
+#   SCRIPT_WORLD_BACKEND=cpp   run the legacy C++ comparison
 # Needs Ruby 4.0 (bc2cpp reads Prism 1.x and RBS 4.x; Ruby 4.0 ships both), rake, a C/C++ compiler, bison, and make
 # with a shell for Onigmo's ./configure. Without Ruby 4.0 it prints a skip.
 cd "$(dirname "$0")/../.."
@@ -32,12 +32,12 @@ tree=$root/bc2cpp
 export BC2CPP_TREE_ROOT=$tree BC2CPP_WORLD_ROOT=$bc2cpp_root
 
 mkdir -p "$root/build/bc2cpp" # the logs live here also when BC2CPP_RPG_DIR keeps the world elsewhere
-# The native route (SCRIPT_WORLD_BACKEND=mrbbc): the native bundle (build_bundle.rb with OPTCARROT_NATIVE=1: no VM shims, the
+# The default native route: the native bundle (build_bundle.rb with OPTCARROT_NATIVE=1: no VM shims, the
 # mappers inlined) is the program, compiled by mrbbc (bytecode -> QBE -> native, with the libuv runtime for the ROM's file
 # I/O), run headless for the frames and compared with CRuby running the same bundle (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb).
 # Needs QBE (scripts/setup-qbe.sh), the mrbbc lowerer (scripts/setup-mrbbc.sh) and libuv's development files.
 #   OPTCARROT_MRBBC_EXE=path  run this executable instead of compiling the bundle
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   command -v pkg-config >/dev/null && pkg-config --exists libuv ||
     { echo "FAIL mrbbc optcarrot: needs libuv's development files (pkg-config libuv)"; exit 1; }
   bundle=$root/build/bc2cpp/optcarrot.native.rb

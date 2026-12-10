@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Run by skipped_direct_call_check.rb, which supplies the registered fixture entry point.
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative 'check_support'
 
 suite = FixtureCheck.new('poly_candidate_probe_cases')

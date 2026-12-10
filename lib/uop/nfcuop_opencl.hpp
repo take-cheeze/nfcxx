@@ -87,11 +87,46 @@ struct OpenCLDevice {
 // with tf32 (what render_opencl's XMX kernels need).
 bool opencl_available(std::string* why = nullptr, bool* dpas = nullptr, const OpenCLDevice& dev = OpenCLDevice::from_env());
 
+// One device, context and in-order queue shared by several modules (OpenCLModule::build on it) and the caller's buffers, for
+// a loop that keeps its tensors on the device (a training step: weights, activations and accumulators stay, the graphs run on
+// them). The buffers are cl_mem handles (void*). The modules built on a context share one arena, `scratch`, grown to the
+// largest: they run one at a time on the queue. Not thread safe.
+class OpenCLContext {
+ public:
+  static std::shared_ptr<OpenCLContext> open(const OpenCLDevice& dev = OpenCLDevice::from_env());
+  void* alloc(size_t bytes);
+  void free(void* buf);
+  void write(void* buf, const void* src, size_t bytes, size_t offset = 0);   // blocking
+  void read(void* buf, void* dst, size_t bytes, size_t offset = 0);          // blocking
+  void copy(void* src, void* dst, size_t bytes, size_t src_offset = 0, size_t dst_offset = 0);
+  void zero(void* buf, size_t bytes);
+  void finish();
+  void* scratch(size_t bytes);   // the shared arena, at least `bytes` long
+  size_t scratch_bytes() const;
+  void release_scratch();
+  const std::string& device_name() const;
+  ~OpenCLContext();
+  OpenCLContext(const OpenCLContext&) = delete;
+  OpenCLContext& operator=(const OpenCLContext&) = delete;
+
+ private:
+  friend class OpenCLModule;
+  OpenCLContext();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // A built OpenCLProgram. The device buffers are allocated once and kept: run() writes the inputs, enqueues every kernel and
 // reads the outputs back. Build errors come back as an Error carrying the compiler's log.
 class OpenCLModule {
  public:
   static std::shared_ptr<OpenCLModule> build(const OpenCLProgram& program, const OpenCLDevice& dev = OpenCLDevice::from_env());
+  // Built on a shared context: no buffers of its own; run_buffers binds the caller's (an output may be an input's buffer when
+  // each element of the output is computed from the same element of the input only, e.g. an accumulator `acc + g`).
+  static std::shared_ptr<OpenCLModule> build(const OpenCLProgram& program, const std::shared_ptr<OpenCLContext>& ctx);
+  // in[k]: a buffer for program().inputs[k], out[k] for program().outputs[k]; the arena is the context's scratch. Enqueues
+  // the kernels; `wait` waits for them.
+  void run_buffers(const std::vector<void*>& in, const std::vector<void*>& out, bool wait = false);
   std::vector<Array> run(const std::map<std::string, Array>& feeds);
   // The same on raw row-major data: in[k] for program().inputs[k], out[k] for program().outputs[k] (sized by their dtypes).
   void run_raw(const std::vector<const void*>& in, const std::vector<void*>& out);
@@ -107,7 +142,9 @@ class OpenCLModule {
 
  private:
   OpenCLModule();
+  static std::shared_ptr<OpenCLModule> build_on(const OpenCLProgram& program, const std::shared_ptr<OpenCLContext>& ctx, bool own);
   void enqueue_all(bool profile);
+  void enqueue_on(const std::vector<void*>& buffers, bool profile, bool wait);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   OpenCLProgram prog_;

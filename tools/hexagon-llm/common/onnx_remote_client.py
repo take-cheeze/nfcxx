@@ -112,7 +112,7 @@ _ONNX_OF_NUMPY = {
 MAX_OP_BYTES = 128
 MAX_ARTIFACT_ID_BYTES = 256
 MAX_MANIFEST_BYTES = 64 * 1024
-MAX_TENSORS = 32
+MAX_TENSORS = 256
 MAX_RANK = 8
 MAX_TENSOR_BYTES = 256 * 1024 * 1024
 # 2 GB, as onnx-remote's remote_transport.h (onnxsim/onnxsim tools/onnx-remote): a whole decoder (PLaMo 3: 24 layers and the

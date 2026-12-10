@@ -669,6 +669,20 @@ Value infer(const Graph& g, const Node& n) {
     if (!product) fail("A and B must be 2-D");
     return make_value("", a.dtype, from_shape(*product));
   }
+  if (op == "OneHot") {   // a constant depth (what an exported loss's target ids take)
+    want_inputs(3, 3);
+    const Value &ix = V(0), &vals = V(2);
+    if (!is_int(ix.dtype)) fail("integer indices needed, got " + std::string(name(ix.dtype)));
+    const std::vector<int64_t> depth = consts(1);
+    if (depth.size() != 1 || depth[0] < 1) fail("depth must be a constant of one element, at least 1");
+    int64_t nv = 1;
+    for (const Dim& d : D(2)) nv *= d.size();
+    if (nv != 2) fail("values must have two elements (off, on)");
+    Dims d = D(0);
+    const int64_t ax = norm(op, n.attr_int("axis", -1), static_cast<int64_t>(d.size()) + 1);
+    d.insert(d.begin() + ax, Dim(depth[0]));
+    return make_value("", vals.dtype, d);
+  }
   if (op == "Gather") {
     want_inputs(2, 2);
     const Value &dv = V(0), &ix = V(1);

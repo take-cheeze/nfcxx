@@ -1,8 +1,8 @@
 # nfcpoly: scripts in other languages, embedded in a C++ program
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
-**JavaScript** (QuickJS-NG), **Go** (yaegi) and **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
-`ast.md`) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
+**JavaScript** (QuickJS-NG), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
+`ast.md`) and **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
 `nfceval` (`eval.md`) no compiler runs per snippet.
 
@@ -37,13 +37,18 @@ linked in), plus that language's library:
 | JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | `build/poly-js/<backend>/lib/libquickjs.a` | `scripts/setup-poly-js.sh` |
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
+| PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
-`tests/poly/run.sh` builds all seven for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
+A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
+`nfcpoly_lua.cpp`, `"lua"` runs on the ast backend ("Lua on nfcast").
+
+`tests/poly/run.sh` builds all eight for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
 with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>= 1.24, from `$GO`, `PATH` or
-`/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, and astro when `ruby` or GitHub is missing.
+`/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, astro when `ruby` or GitHub is missing, and PHP when the php CLI or its php-ast extension is missing.
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
-registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`.
+registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`. PHP is not either
+(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`.
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
@@ -604,6 +609,211 @@ Each database has its own nfcast `State`, separate from the `ast` language's. A 
 - It runs the ledger example, `tests/poly/sql/ledger.{rb,lua,py,js,go}`, in every language; Lua's file serves for `lua` and `ast`. The example covers a trigger, an SQL function in the language, parameters, statements run twice, counters, a NULL, an SQL error and a closed database. Its output must equal `tests/poly/sql/ledger.out`, one text for all languages.
 - Then one database shared by all the languages of one context. Each language registers an SQL function and runs a statement that calls every function so far, each in its own language. An error raised by the first language's function is the error of a statement the last one runs.
 
+## System calls and the Win32 API
+
+A script has no files, processes or system calls of its own (no `io`/`os` in Lua, no `syscall` package in Go, ...).
+`lib/poly/nfcpoly_sys.cpp` gives them back on request: `nfcpoly::bind_sys(ctx)` binds raw Linux system calls, calls into native
+libraries (the Win32 API on Windows, any shared object on POSIX) and native memory, in every language of the `Context`. It is built
+only on `bind_fn` and `def_class`, so no backend knows about it. Without the call a script has none of it (checked for Lua and
+Python). With it there is no sandbox at all: the script can do anything the process can, and a wrong pointer crashes the process.
+
+| | |
+| --- | --- |
+| `syscall(nr [, a1 .. a6])` | Linux: the raw system call `nr`; the result is the kernel's, `-errno` on failure |
+| `syscall_nr(name)` | Linux: the number of a system call on this architecture (`"write"`, `"pipe2"`, ...): every `__NR_` of the headers (373 on x86-64, 317 on AArch64, 318 on RISC-V 64); an error for an unknown name |
+| `sys_const(name)` | Linux: an integer constant of the headers (`O_CREAT`, `AT_FDCWD`, `EPOLLIN`, `EBADF`, `TIOCGWINSZ`, `MAP_FAILED`, ...; about 2300) |
+| `sys_sizeof(struct [, field])`, `sys_offsetof(struct, field)` | Linux: the layout of 28 structures of system calls (`stat`, `statx`, `epoll_event`, `sockaddr_in`, `msghdr`, `open_how`, ...)
+| `native_call(lib, sym, ret [, a1 .. a12])` | calls the function `sym` of the library `lib` (`dlopen` / `LoadLibraryA`, kept open; nil: the program itself). `ret` is the C return type: `"void"`, `"i8"` .. `"u64"`, `"ptr"`, `"bool"` (an `int`, Win32's `BOOL`), `"str"` (a `char*` read as a string, nil for NULL), `"wstr"` (a UTF-16 `wchar_t*` of Windows, returned as UTF-8) |
+| `native_error()` | `errno` (POSIX) or `GetLastError()` (Windows) captured right after the last `native_call` or `syscall`: the interpreter's own work in between would change them |
+| `strerror(code)` | `strerror` (POSIX) or `FormatMessageA` (Windows) |
+| `win32_call(dll, sym, ret, ...)`, `win32_last_error()` | Windows: the same two under their Win32 names |
+| `win32(name [, a1 .. a12])` | Windows, with the Win32 metadata table: calls the API function `name` (`"MessageBoxW"`) with the DLL, parameter count, return type and calling convention of Microsoft's metadata; a string given to a `PWSTR` parameter is passed as UTF-16. More arguments than parameters, a float or a structure passed by value is an error |
+| `win32_const(name)`, `win32_fn(name)` | Windows, with the table: an integer constant of the Win32 API (`MB_OK`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`; about 147,000), and the signature `win32` uses, as text (`"USER32.dll MessageBoxW(ptr, pwstr, pwstr, u32) -> i32"`) |
+| `Mem.new(size)` | zero-filled native memory the script owns (Go: `NewMem`), freed with its wrapper |
+| `m.addr()`, `m.size()` | its address, to store in a structure or pass as an integer, and its size |
+| `m.read(off, len)`, `m.write(off, s)` | bytes as a string |
+| `m.get(off, type)`, `m.set(off, type, v)` | one value: `"i8"` .. `"u64"`, `"ptr"`, `"f32"`, `"f64"`, native byte order |
+| `m.cstr(off)`, `m.wstr(off)` | the NUL-terminated string at `off` (`wstr`: UTF-16, returned as UTF-8) |
+| `mem_str(s)`, `mem_wstr(s)` | a `Mem` holding `s` and a NUL: bytes, or UTF-16 for the `W` functions of Win32 |
+| `mem_read(addr, len)`, `mem_cstr(addr)`, `mem_wcstr(addr)` | reads at a raw address (a returned pointer): not checked. The address may be any integer-class value, so in Go a `native_call` result (an `any`) goes in without `.(int)`; arithmetic on it needs the assertion |
+
+The arguments of the three call functions are integer-class: nil is 0 (NULL), `false`/`true` 0/1, an integer is passed as it is,
+a `Mem` (or any registered object) is its address, and a string is the address of a NUL-terminated copy that lives for the call; a
+callee that writes there writes into the copy, so an output buffer is a `Mem`. A float argument is an error (`argument 1 is a float`),
+since the call passes only integer registers; so are variadic functions (`printf`), which must not be called this way. Every access
+of a `Mem` is bounds checked (`outside the 8 bytes`); the raw readers are not. A `Mem` must stay referenced while its address is in
+use: `mem_wcstr(mem_wstr("ab").addr())` reads freed memory in Python, which frees the temporary at once.
+
+```ruby
+m = Mem.new(8)                                               # Ruby: a pipe of the script's own
+syscall(syscall_nr("pipe2"), m, 0)
+syscall(syscall_nr("write"), m.get(4, "i32"), "xyz", 3)
+```
+```python
+buf = Mem(64)                                                # Python on Windows
+win32_call("kernel32", "GetEnvironmentVariableW", "u32", mem_wstr("PATH"), buf, 32)
+buf.wstr(0)
+```
+
+**Where the names come from.** The Linux tables are not typed in: `scripts/gen-poly-linux-sys.rb` generates
+`lib/poly/nfcpoly_sys_linux_{x86_64,aarch64,riscv64}.inc` from the target's own headers, the kernel's UAPI headers (`<asm/unistd.h>`, the
+`__NR_` numbers glibc's `syscall` uses) and glibc's, as the target's C compiler sees them (a cross compiler for the other two). The only
+hand-written input is the list of headers and of structures and fields. A macro becomes a constant when the compiler accepts it as an
+integer constant expression (a file-scope array bound, `(M) ? 1 : 1`, has to be one): strings, floats, types and calls such as
+`SIGRTMIN` and `SIGSTKSZ` (they call into glibc) are left out, 14 macros in all; GCC folds a pointer constant in that test, so
+`MAP_FAILED` (-1), `SIG_IGN` (1) and `NULL` are in, as their address values, which is what a raw system call wants. Values are not
+computed by the generator, and nothing is run: every value is an initializer of one array in a section of its own, compiled by the
+target's compiler and read back from the object with `objcopy`. So a value is what that compiler makes of the expression, and the
+tables differ where the architectures do (`O_DIRECTORY` is 65536 on x86-64 and 16384 on AArch64; `struct epoll_event` is 12 bytes, packed,
+on x86-64 only). The files in the tree come from GCC 13.3, glibc 2.39 and the UAPI headers of Linux 6.8 (Ubuntu 24.04 and its cross
+packages); each file says so in its first lines. On another architecture the tables are empty (`syscall` still works with numbers).
+`tests/poly/linux-sys-check.sh` runs the generator again into a scratch directory for each architecture whose compiler is installed
+(a changed value fails; names only one side has are listed), and compares the x86-64 numbers with the kernel's own table,
+`arch/x86/entry/syscalls/syscall_64.tbl` of the version the headers name (v6.8, fetched from GitHub): all 373 rows of ABI `common`
+and `64` agree, and the table has nothing else. Changing `getpid` to 40 and `O_CREAT` to 65 in the tree was caught by both parts. The
+generator is deterministic (two runs, the same bytes) and takes about 1.5 s for the three architectures.
+
+**The Win32 metadata table.** On Windows the names come from Microsoft's own description of the API, the
+`Windows.Win32.winmd` of the NuGet package `Microsoft.Windows.SDK.Win32Metadata` (what the Rust `windows` crate and CsWin32 are
+generated from). `scripts/setup-poly-win32meta.sh` downloads version 71.0.45-preview, checks its sha256 and runs
+`scripts/gen-poly-win32meta.rb` (Ruby's standard library and its own ECMA-335 metadata reader) to write
+`build/poly-win32meta/nfcpoly_win32_meta.c` (about 6 MB, in the format of `lib/poly/nfcpoly_win32_meta.h`: 147,195 integer constants, 18,335
+functions with their DLL, parameter and return types, `SetLastError` and calling convention, and the architectures they exist on). The
+table is not in the tree because of its size; a host built with `-DNFCPOLY_SYS_WIN32_META` and that file gets `win32`, `win32_const`
+and `win32_fn`. Left out: string, float and GUID constants, members of C++ `enum class` enums, and inline functions; 39 constants with a
+different value per architecture keep the x64 one. Variadic functions (56) are listed with their fixed parameters only, so `win32`
+refuses their extra arguments. On 32-bit x86 a call uses the exact parameter count of the metadata, so a trailing NULL can be nil.
+`tests/poly/win32meta-check.sh` compares the table with MinGW-w64's headers and import libraries (x64 and i686), compiling them
+together: of 88,150 constants MinGW declares, 442 differ, every one with a known cause (a newer SDK, MinGW choosing another variant,
+renumbered `DISPID`s, ...); of 10,477 functions, parameter counts agree but one, and 17 parameter types really differ (MinGW header
+errors, `LARGE_INTEGER` by value); the i686 import names agree with the stdcall byte counts but for 83 explained entries (41 are wrong
+in MinGW's `.def` files); and 4,429 functions of 11 DLLs link. Not checked: the ARM64 entries, and what MinGW does not declare (58,808
+constants, 7,596 functions).
+
+How a call is made: the function pointer is called as a function of twelve machine words. On x86-64 (System V and Windows x64) and
+AArch64 the caller removes the arguments and a callee reads only those it takes, so this is right for any non-variadic function of
+up to twelve integer or pointer parameters. On 32-bit x86 Windows, WINAPI is `__stdcall` (the callee pops its arguments), so the call
+is made through a `__stdcall` pointer of exactly as many words as were given (trailing nils do not count: pass 0 for a trailing NULL);
+a `__cdecl` function of the C library is then called wrongly. The result is the integer register, narrowed by `ret` (a `BOOL` or
+`DWORD` leaves garbage in the upper half of `rax`, which is why `ret` is required).
+
+**Tests.** `tests/poly/sys.cpp` is part of `tests/poly/run.sh` (`POLY_PROGRAMS` default `host ops sys`) and runs in every language;
+astro gets the functions only (no classes, so no `Mem`). On Linux it checks the system calls against the kernel (`getpid`, a
+`write` to a pipe the host reads, a `read` into a `Mem`, `pipe2` filling a `Mem` and the script's own pipe, `-EBADF` and
+`native_error()` for a bad descriptor), `native_call` into `libc.so.6` and the program itself (`strlen`, `getenv` as `"str"` and as a
+pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bit `labs`), the errors (a float argument, an unknown
+return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
+(`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
+opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
+and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
+`ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
+`SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
+9.0 aborted in `__wine_main` (`free(): invalid pointer`) with the environment of this session's shell, so the script runs Wine with a
+minimal one. Not detected by the tests: calling a `__stdcall` function on i686 through the twelve-word `__cdecl` path instead
+(tried: all 38 checks still pass, because the caller restores its stack pointer from its frame after the call). When
+`scripts/setup-poly-win32meta.sh` can download the package, `win32.sh` links the table too and adds checks of `win32_const`
+(`MB_OK`, `MB_ICONERROR`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`, `GENERIC_READ`), `win32` (`GetCurrentProcessId`, `lstrlenA`, `lstrlenW`
+with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariableW` into a `Mem`, `GetSystemTimeAsFileTime`), `win32_fn`
+(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
+the download.
+
+## The C API
+
+`nfcpoly.h` is the whole library for C: `lib/poly/nfcpoly_c.cpp` implements it over the C++ API, so a program links it with
+`nfcpoly.cpp` and the backends as before (the link is a C++ one). Every function returns an `nfcpoly_status` (`NFCPOLY_OK`, or
+the kind of the failure: `ERR_UNSUPPORTED`, `ERR_SYNTAX`, `ERR_SCRIPT`, `ERR_CONVERSION`, `ERR_HOST`, `ERR_ARGUMENT`,
+`ERR_OTHER`), and the details of the last failure are the thread's (`nfcpoly_error_class`, `nfcpoly_error_message`,
+`nfcpoly_error_backtrace_len/at`).
+
+```c
+nfcpoly_context* ctx = nfcpoly_context_new();
+nfcpoly_bind_fn(ctx, "twice", 1, 1, twice, NULL, NULL);      /* min and max arity, the callback, its data and its free */
+nfcpoly_value* v;
+if (nfcpoly_eval(ctx, "ruby", "twice(20) + 2", -1, &v) == NFCPOLY_OK) {
+  int64_t n;
+  nfcpoly_value_as_int(v, &n);                               /* 42 */
+  nfcpoly_value_free(v);
+}
+nfcpoly_context_free(ctx);
+```
+
+- Values are `nfcpoly_value*`, owned by the caller (`nfcpoly_value_free`): plain ones (`nfcpoly_value_int`, `_string`, `_array`,
+  ...), and script values (a handle, as a `Value`). `nfcpoly_value_call` / `_execute` call into the script; a string or
+  `inspect` result stays valid while the value lives.
+- A bound function is `nfcpoly_status (*)(void* ud, const nfcpoly_value* const* args, size_t n, nfcpoly_value** out)`. It
+  fails with `nfcpoly_raise(class, message)` (the script sees a `HostError` and the host, where the script did not rescue it,
+  `ERR_HOST` with that class), or by returning the status of a call that failed: a conversion failure is a `TypeError` in
+  the script, and a script error of a nested call is raised again as itself.
+- Classes: `nfcpoly_def_class(ctx, name, destroy, &cls)`, then `nfcpoly_class_ctor`, `_method`, `_property` (a getter and an
+  optional setter); `nfcpoly_value_object(cls, ptr, owned)` hands a C object to scripts (owned: `destroy` runs when the last
+  reference is gone) and `nfcpoly_value_as_object` takes it back. `nfcpoly_set` and `nfcpoly_bind_variable` are `set` and a
+  live variable.
+
+`tests/poly/capi.c` (compiled by nfcc, `POLY_PROGRAMS=capi`) runs the same checks in every language through per-language
+snippets: bound functions, strings, arrays, function values, a class with a constructor, methods and a property, the four kinds
+of errors (rescued in the script, a script error, a host error through, a syntax error), a script error through a nested call,
+variables, and the release of owned objects and of the callbacks' data.
+
+**Rust.** `lib/poly/rust` is a crate (`nfcpoly`) over `nfcpoly.h`: `Context::eval`, `bind_fn` with a closure,
+`def_class::<T>()` with closures for the constructor, methods and properties, `Value` (`Drop`, `Clone`, `From` the plain types),
+and `Result<_, Error>` where `Error` carries the kind, the class, the message and the backtrace. A panic in a closure is caught
+at the boundary and becomes a host error. `tests/poly/rust/run.sh` builds the crate with `rustc` as a static library and links
+it with the C++ side built by nfcxx (`NFCXX_BACKEND=pathb|gcc`).
+
+## Lua on nfcast
+
+`nfcpoly_ast.cpp` declares `LangFallback("lua", "ast")`: a program that links the ast backend and not `nfcpoly_lua.cpp` runs
+`"lua"` on nfcast (no PUC Lua is built or linked). The language reports itself as `ast` (`Lang::name()`, `Value::class_name`
+of its values), is listed by `Context::languages()`, and shares one interpreter with `"ast"` in a context. A program that
+links `nfcpoly_lua.cpp` gets PUC Lua for `"lua"` as before. `tests/poly/host.cpp`'s `lua_on_nfcast_tests()` (ast without
+`TEST_LUA`) runs the shared checks as `"lua"` and checks the sharing.
+
+## PHP
+
+`nfcpoly_php.cpp` runs PHP without php.net's interpreter: each `eval` writes the source to a temporary file (adding `<?php`
+when it has no open tag), runs tools/phpfe's lowering on it (`build/phpfe/php_lower`, or `$NFCPOLY_PHP_LOWER`; it parses
+with the php CLI's php-ast extension, `$PHPFE_AST_DUMP` naming `php_ast_dump.php`), loads the Path B IR into nfcast's IR
+interpreter (`lib/ast/rb/nfcast_rb.cpp`, `nfcast-rb.md`, "PHP on nfcast") and runs it against phpfe's runtime
+(`build/phpfe/phprt.o`) in the global scope: the value is that of the file's top-level `return` (1 without one, as
+`include` gives). So the PHP is phpfe's, with its coverage (`php-pathb.md`), and the same runtime as a compiled PHP program;
+the lowering costs a process and the php CLI's start per `eval` (about 25 ms for a short source here), and the code is
+interpreted.
+
+PHP idioms:
+
+| C++ | PHP |
+| --- | --- |
+| `bind_fn("f", ...)` | the function `f(...)` (too few or too many arguments: `ArgumentCountError`; a conversion: `TypeError`) |
+| `set("x", v)`, `bind("o", obj)` of a class object | the global `$x` (`$GLOBALS['x']`, `global $x`) |
+| `bind("n", var)` of a plain variable | the function `n()` reads it, `n($v)` writes it: PHP's globals cannot be hooked |
+| `def_class<T>("T")` | the class `T`: `new T(...)`, `$o->method(...)`, `$o->field` through `__get` / `__set` |
+| `Value::call(name)` | `$v->name(...)` on an object; on another value, the function `name($v, ...)` (`"abc"` `call("strtoupper")`) |
+| arrays | a list (keys 0..n-1 in order) converts to and from `std::vector`; a map stays a script value |
+
+A name that PHP already has (`strlen`, `is_null`, `pos`, ...) cannot be bound: the language does not start (`Error`, "the name
+is taken").
+
+**Exceptions.** A PHP exception is a `longjmp` (`phprt_throw`) to the innermost handler of `phprt_try_push`. So the C shim,
+`nfcpoly_php_shim.c`, makes every call into PHP code under a handler of its own (`protect`), and the host functions are its
+1000 C trampolines: each calls the backend, which catches whatever the C++ code throws and returns the exception to throw, and
+the trampoline throws it once the C++ frame has returned. The interpreter's frames hold nothing that needs a destructor, so
+the `longjmp`s that cross them are safe under EDG's exceptions too. A C++ exception inside a script is a
+`NfcPoly\HostError` (a `RuntimeException`, so `catch (Exception $e)` rescues it), the original C++ exception again where the
+script did not; a `ScriptError` from a nested `Value::call` is thrown again as that very PHP exception. `class_name()` of a
+`ScriptError` is the PHP class, its backtrace `getTraceAsString()`'s lines, and a source that does not parse is a
+`SyntaxError`.
+
+**One runtime per process.** phpfe's runtime keeps its state in globals: one `Context` at a time can use `"php"` (a second
+is refused with `Error` while the first lives). What a context declares, its scripts' functions, classes, constants and global
+variables and the host's bindings, is forgotten when it ends (`phprt_world_reset`), so the next context starts afresh and may
+declare the same names. The runtime frees no object (`phprt.h`): a registered C++ object that entered PHP is released when the
+context ends, not when the script drops it. Each `eval` keeps its interpreted module for the life of the process (the runtime
+holds its functions) and takes one of the interpreter's 2048 C trampolines, so a process can run about 2000 evaluations.
+
+`tests/poly/host.cpp`'s `php_tests()` (78 checks) and `capi.c`'s PHP snippets cover the above.
+
 ## Lifetime
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
@@ -711,6 +921,10 @@ None of these is covered by a test unless stated.
 - `setup-poly-lua.sh` and `setup-poly-js.sh` fetch Lua and QuickJS-NG from GitHub at their pins, like `run_lua.sh`;
   `setup-poly-rb.sh` downloads nothing (Onigmo is the runtime's, `tests/mrbbc/runtime/onigmo.sh`), and Ruby needs `ruby` with Prism
   1.9.0 whenever a script is compiled; `setup-poly-astro.sh` fetches ko1/astro and needs `ruby` for ASTroGen on every build.
+- PHP: one `Context` at a time; objects are released when the context ends; about 2000 evaluations a process; a host class
+  cannot be subclassed in PHP (untested); the runtime's PHP preludes (SPL's `ArrayIterator`, Reflection, DateTime, ...) are
+  not loaded, so only what phprt has in C is there; an uncaught `exit()` or a fatal error of the runtime (a class declared
+  twice in a script) ends the process, as in a compiled PHP program; output (`echo`) goes to the process's stdout.
 - astro: no registered classes, 63-bit integers, no `...` expansion, one `Context` at a time, no bound-function arity count; see
   "astro: ASTro's luastro". luastro is a young sample: besides the `pcall` crash above, `f(x) ~= nil` on a multiple-result call
   returned the call's count instead of a boolean until the shim stopped reading `ret_info` after a call (the shim now takes the

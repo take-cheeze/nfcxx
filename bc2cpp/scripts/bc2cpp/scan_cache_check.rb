@@ -210,7 +210,7 @@ Dir.mktmpdir do |tmp|
   # so a file it loads can never change without changing the key.
   closure_code = <<~RUBY
     require "#{File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bake_sources')}"
-    puts bake("tools/bc2cpp/bc2cpp.rb").keys
+    puts bake("tools/bc2cpp/legacy_cpp.rb").keys
   RUBY
   closure = IO.popen([RbConfig.ruby, '-e', closure_code], err: File::NULL, &:read).split("\n")
   loaded = closure.select { |name| name.start_with?('tools/') }.map { |name| File.join(BC2CPP_TREE_ROOT, "#{name}.rb") }
@@ -292,7 +292,7 @@ Dir.mktmpdir do |tmp|
 
   puts '-- the real scanners'
   # The scanners need the whole compiler (its world-level sig and registry loads); the key checks above do not.
-  require_relative '../../tools/bc2cpp/bc2cpp'
+  require_relative '../../tools/bc2cpp/legacy_cpp'
   root = BC2CPP_WORLD_ROOT
   natives = Dir[File.join(root, '3rd/mruby/src/*.c')] + Dir[File.join(root, '3rd/mruby/mrbgems/*/src/*.c')]
   if natives.empty?

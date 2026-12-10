@@ -46,7 +46,7 @@ require_relative 'check_support'
 require_relative 'cxx'
 require_relative '../../tools/bc2cpp/runtime_header'
 require_relative '../../tools/bc2cpp/cross_gem_share'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 suite = FixtureCheck.new('runtime_header_check')
 

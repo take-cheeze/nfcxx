@@ -34,9 +34,9 @@ world_cases() {
   done
   echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_ssa_qbe: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
@@ -46,7 +46,7 @@ if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
   cases=build/bc2cpp/pathb_ssa_qbe.mrbbc.cases
   accepted=build/bc2cpp/pathb_ssa_qbe.mrbbc.accepted
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-ssa-qbe.bundle.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script build/bc2cpp/pathb-ssa-qbe.bundle.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "$(ls -S $(cat "$accepted") | head -1)" --bench-status 0 --repeat 1 --chdir "$root" ||
     { echo "FAIL mrbbc pathb_ssa_qbe: the cases differ"; exit 1; }

@@ -8,7 +8,7 @@ require 'fileutils'
 require_relative 'compiled_gems'
 require_relative 'nomethod_reviewed_probe'
 
-# TYPE_CHECK: runs bc2cpp.rb's analysis for scripts/bc2cpp/type_check.rb and the checks, and returns the
+# TYPE_CHECK: runs legacy_cpp.rb's analysis for scripts/bc2cpp/type_check.rb and the checks, and returns the
 # facts file (type_facts.rb) and the receiver-proof rows it wrote. The generated C++ is discarded; nothing is compiled.
 module TypeCheckRun
   Result = Struct.new(:facts_path, :rows_path, :stderr_path, :status, keyword_init: true)
@@ -48,9 +48,9 @@ module TypeCheckRun
     e.merge!(extra_env)
     srcs = sources ? sources.map { |s| File.expand_path(s) } : closed_world_mrblib_srcs(root)
     err_path = File.join(workdir, 'bc2cpp.stderr')
-    bc2cpp = File.join(tools_dir, 'bc2cpp.rb')
+    bc2cpp = File.join(tools_dir, 'legacy_cpp.rb')
     ok = system(e, RbConfig.ruby, bc2cpp, '--annotated', *srcs, out: File::NULL, err: err_path)
-    raise "bc2cpp.rb failed (analysis for the type check):\n#{NomethodReviewedProbe.failure_tail(File.read(err_path))}" unless ok
+    raise "legacy_cpp.rb failed (analysis for the type check):\n#{NomethodReviewedProbe.failure_tail(File.read(err_path))}" unless ok
 
     Result.new(facts_path: e['BC2CPP_TYPE_FACTS'], rows_path: e['BC2CPP_RECEIVER_PROOF_REPORT'], stderr_path: err_path,
                status: 0)

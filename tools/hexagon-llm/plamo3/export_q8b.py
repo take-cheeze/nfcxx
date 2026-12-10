@@ -206,9 +206,44 @@ def std_q4(b, name, q, s):
     return b.node("DequantizeLinear", [name + "_q", sc], axis=0, block_size=128)
 
 
+def loop_inputs(b, m, rows, cache_len):
+    """--loop: the pass's inputs made on the device from token ids and positions, so a program can run several decode steps
+    per call (its next_tokens / next_position_ids outputs feed tokens / position_ids as recurrent state). One sequence: slot =
+    position (span = the whole cache); a padding row has position -1 (writes nothing, attends to nothing). The embedding table
+    is int8 with a scale per row (standard DequantizeLinear, axis 0), gathered by the token ids."""
+    pos_f = b.loop_pos_f
+    slots = b.const("loop_slots", np.arange(cache_len, dtype=np.float32))
+    ax0, ax1 = b.const("loop_ax0", np.array([0], np.int64)), b.const("loop_ax1", np.array([1], np.int64))
+    eq = b.node("Equal", [b.node("Unsqueeze", [slots, ax1]), b.node("Unsqueeze", [pos_f, ax0])])  # [C, rows]
+    b.nodes.append(h.make_node("Cast", [eq], ["wsel"], to=T.FLOAT))
+    b.nodes.append(h.make_node("ReduceMax", ["wsel", ax1], ["wmask"], keepdims=1))  # [C, 1]
+    seen = b.node("LessOrEqual", [b.node("Unsqueeze", [slots, ax0]), b.node("Unsqueeze", [pos_f, ax1])])  # [rows, C]
+    b.nodes.append(h.make_node("Where", [seen, b.const("loop_zero", np.array(0.0, np.float32)),
+                                         b.const("loop_neg", np.array(-1e9, np.float32))], ["attn_mask"]))
+    E = m.w("model.embed_tokens.weight").astype(np.float32)
+    sc = np.abs(E).max(axis=1) / 127.0
+    sc[sc == 0] = 1.0
+    q = np.clip(np.round(E / sc[:, None]), -127, 127).astype(np.int8)
+    emb = b.node("DequantizeLinear", [b.const("embed_q", q), b.const("embed_s", sc.astype(np.float32))], axis=0)
+    b.nodes.append(h.make_node("Gather", [emb, b.node("Cast", ["tokens"], to=T.INT64)], ["hidden"], axis=0))
+
+
+def loop_outputs(b, rows):
+    """--loop: row 0's next token and position (the other rows keep theirs: padding)"""
+    row0 = b.const("loop_row0", (np.arange(rows) == 0).astype(np.float32))
+    nt = b.node("Add", ["tokens", b.node("Mul", [row0, b.node("Sub", ["token_out", "tokens"])])])
+    valid = b.node("Cast", [b.node("GreaterOrEqual", [b.loop_pos_f, b.const("loop_zero_p", np.array(0.0, np.float32))])], to=T.FLOAT)
+    npos = b.node("Add", [b.loop_pos_f, b.node("Mul", [row0, valid])])
+    b.nodes.append(h.make_node("Identity", [nt], ["next_tokens"]))
+    b.nodes.append(h.make_node("Cast", [npos], ["next_position_ids"], to=T.INT64))
+    return [h.make_tensor_value_info("next_tokens", T.FLOAT, [rows]),
+            h.make_tensor_value_info("next_position_ids", T.INT64, [rows])]
+
+
 def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False,
-                block_mask=False, write_first=False, std=False):
+                block_mask=False, write_first=False, std=False, loop=False):
     assert not std or write_first, "--std: the write-first form"
+    assert not loop or (std and head_terms and layers[0] == 0), "--loop: --std, every layer and the head in one program"
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)
@@ -217,7 +252,11 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         c["rope_half"] = {full: tuple(b.const(f"{n}_half_{int(full)}", t[:, : m.hd // 2])
                                       for n, t in zip(("cos", "sin"), P._rope_tables(m, full, MAX_POS)))
                           for full in (False, True)}
-        c["pos2"] = b.node("Unsqueeze", ["position_ids", b.const("ax0", np.array([0], np.int64))])
+        rope_pos = "position_ids"
+        if loop:  # a padding row's position -1 (no write, no keys) is clamped to 0 for the rotation, whose output it ignores
+            b.loop_pos_f = b.node("Cast", ["position_ids"], to=T.FLOAT)
+            rope_pos = b.node("Cast", [b.node("Max", [b.loop_pos_f, b.const("loop_zero_r", np.array(0.0, np.float32))])], to=T.INT64)
+        c["pos2"] = b.node("Unsqueeze", [rope_pos, b.const("ax0", np.array([0], np.int64))])
         c["nh_of"] = {}
         for n in {m.nh, m.nkv}:
             c[f"r4_{n}"] = b.const(f"r4_{n}", np.array([1, n, rows, m.hd], np.int64))
@@ -229,7 +268,9 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
             b.node("Unsqueeze", [b.node("Gather", [b.const(f"{n}_tab_{int(full)}", t), "position_ids"], axis=0), c["ax1"]])
             for n, t in (("cos", cos), ("sin", sin)))  # [rows, 1, hd]
     nkv, hd, H = m.nkv, m.hd, m.H
-    inputs = [
+    if loop:
+        loop_inputs(b, m, rows, cache_len)
+    inputs = [] if loop else [
         h.make_tensor_value_info("hidden", T.FLOAT, [rows, H]),
         h.make_tensor_value_info("position_ids", T.INT64, [rows]),
         # (write_first: the mask over the C slots after this pass's writes -- run_q8b.py slot_mask -- instead of the cache's
@@ -238,6 +279,8 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         h.make_tensor_value_info("wsel", T.FLOAT, [cache_len, rows]),
         h.make_tensor_value_info("wmask", T.FLOAT, [cache_len, 1]),
     ]
+    if loop:
+        inputs = [h.make_tensor_value_info("tokens", T.FLOAT, [rows]), h.make_tensor_value_info("position_ids", T.INT64, [rows])]
     keep_m = b.node("Sub", [b.const("one_c", np.array(1.0, np.float32)), "wmask"])
     keep_t, wsel_t = (b.node("Transpose", [x], perm=[1, 0]) for x in (keep_m, "wsel")) if kt_cache else (None, None)
     c["inv_hd"] = b.const("inv_hd", np.array(1.0 / hd, np.float32))
@@ -290,6 +333,8 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
             ids = b.node("Reshape", [ids, b.const("am_s1", np.array([rows], np.int64))])
         b.nodes.append(h.make_node("Cast", [ids], ["token_out"], to=T.FLOAT))
         outputs.insert(0, h.make_tensor_value_info("token_out", T.FLOAT, [rows]))
+        if loop:
+            outputs += loop_outputs(b, rows)
     else:
         b.nodes.append(h.make_node("Identity", [hidden], ["hidden_out"]))
         outputs.insert(0, h.make_tensor_value_info("hidden_out", T.FLOAT, [rows, H]))
@@ -320,6 +365,9 @@ def main() -> int:
                     help="with --split-scores: the block's own keys take the host's mask columns (run_q8b.py --batch: rows of "
                          "several sequences). The default form needs no flag: its mask is the host's")
     ap.add_argument("--head", type=int, default=0, help="int4 terms of an LM head + ArgMax appended to the last program")
+    ap.add_argument("--loop", action="store_true",
+                    help="with --std and one chunk of every layer and --head: token ids and positions in, the embedding, masks and "
+                         "cache selectors made on the device, next token and position out (several decode steps per call)")
     ap.add_argument("--std", action="store_true",
                     help="standard ONNX ops for nfcxx (compile_nfcxx.rb, after onnxsim.fuse_dequantize_matmul_nbits): int4 "
                          "DequantizeLinear, RMSNormalization, RotaryEmbedding, Softmax and one ArgMax (opset 23)")
@@ -332,7 +380,7 @@ def main() -> int:
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
                     a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch,
-                    not a.concat_attn and not a.split_scores, a.std)
+                    not a.concat_attn and not a.split_scores, a.std, a.loop)
         print("chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True)
         m._cache.clear()
     return 0

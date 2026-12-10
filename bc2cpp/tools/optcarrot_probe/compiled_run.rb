@@ -57,7 +57,7 @@ def run_bc2cpp(sources, env, extra = [])
   launcher = if runner && !runner.empty?
                [runner, File.join(BC2CPP_TREE_ROOT, 'host-libs/mruby-bc2cpp-runner/bc2cpp_main.rb')]
              else
-               [RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')]
+               [RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')]
              end
   command = [*launcher, '--annotated', *extra, *sources]
   stdout, stderr, status = Open3.capture3(env, *command)
@@ -158,7 +158,7 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
     # subset.
     'SKIP_UNSUPPORTED' => '1',
     # BC2CPP_SELF_REGISTERING: this file's own `emit_register` below installs every compiled method of any
-    # owner its `embeds` diagnostic names (the same diagnostic bc2cpp.rb prints), so "embeddable" and
+    # owner its `embeds` diagnostic names (the same diagnostic legacy_cpp.rb prints), so "embeddable" and
     # "installed" cannot drift apart. It also lets embed families fold (CodeGen.engine_registrations stays nil).
     'BC2CPP_SELF_REGISTERING' => '1',
     # sig/bc2cpp describes RPG engine classes that the optcarrot program does not define (RBS_SIGNATURES would abort).

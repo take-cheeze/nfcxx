@@ -4,7 +4,8 @@
 # an ONNX model onnxsim has simplified (int4 weights as com.microsoft::MatMulNBits: onnxsim.fuse_dequantize_matmul_nbits) ->
 # a standalone DSP program, packed as a `tghx-<arch>` artifact for onnx-remote-hexagon-worker.
 #
-#   compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR]
+#   compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx]
+#   (--keep-hmx: VTCM and the HMX context stay acquired between runs; only for a program the worker runs alone)
 #
 # scripts/uopgen/targets/onnx_dsp.rb builds the kernel calls, dsp_graph.rb emits them and builds the FastRPC skel. Needs
 # HEXAGON_SDK_ROOT and HEXAGON_TOOLCHAIN (its hexagon-clang compiles the kernels). Only the ops onnx_dsp.rb lists are supported;
@@ -15,6 +16,7 @@ require_relative "../../../scripts/uopgen/targets/onnx_dsp"
 
 arch = "v68"
 keep = nil
+keep_hmx = false
 args = []
 it = ARGV.each
 loop do
@@ -22,16 +24,17 @@ loop do
   case a
   when "--arch" then arch = it.next
   when "--keep" then keep = it.next
+  when "--keep-hmx" then keep_hmx = true
   else args << a
   end
 end
-abort "usage: compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR]" unless [2, 3].include?(args.size)
+abort "usage: compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx]" unless [2, 3].include?(args.size)
 input, output, manifest = args
 
 work = keep || Dir.mktmpdir("nfcxx-dsp-", ENV.fetch("TMPDIR", "/tmp"))
 begin
   FileUtils.mkdir_p(work)
-  info = UopGen::OnnxDSP.compile(input, output, work, arch: arch)
+  info = UopGen::OnnxDSP.compile(input, output, work, arch: arch, keep_hmx: keep_hmx)
   warn "emitted #{info[:calls]} calls (#{info[:threaded_calls]} threaded), #{info[:kernels]} kernels, hmx=#{info[:hmx]}, " \
        "#{(info[:blob] / 1e6).round(1)} MB weights -> #{output} (#{(File.size(output) / 1e6).round(1)} MB)"
   if manifest

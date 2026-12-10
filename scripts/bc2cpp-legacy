@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Run the bc2cpp command. BC2CPP_RUNNER picks the executable (docs/notes/bc2cpp-self-aot.md, "Default route"):
+#   auto (default)  the self-AOT image (scripts/setup-bc2cpp-self.sh) when it is built and fresh for this tree and world,
+#                   else the bytecode runner
+#   bytecode        the bytecode runner; setup rebuilds changed baked sources first
+#   self            the self-AOT image, and an error when it is missing, stale or cannot honor the caller's settings
+# The image is never rebuilt here (that needs CRuby 4); a stale image only means the bytecode runner runs.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+route=bytecode
+if [ "${BC2CPP_RUNNER:-auto}" != bytecode ]; then
+  if command -v ruby >/dev/null; then
+    # Plain interpreter: the check needs only json and digest, and a bundler RUBYOPT would cost more than the check.
+    # Status 2 is a refusal (a bad BC2CPP_RUNNER, or a forced self route that cannot run); auto survives anything else.
+    status=0
+    route=$(env -u RUBYOPT ruby --disable-gems "$root/bc2cpp/tools/self_compile/image.rb" route) || status=$?
+    if [ "$status" = 2 ] || { [ "$status" != 0 ] && [ "${BC2CPP_RUNNER:-auto}" = self ]; }; then exit "$status"; fi
+    [ "$status" = 0 ] || { echo "bc2cpp: the self-AOT image check failed; using the bytecode runner" >&2; route=bytecode; }
+  elif [ "${BC2CPP_RUNNER:-auto}" = self ]; then
+    echo "bc2cpp: BC2CPP_RUNNER=self needs ruby on PATH to check the self-AOT image" >&2
+    exit 2
+  fi
+fi
+if [ "${route%%$'\n'*}" = self ]; then
+  { read -r _; read -r runner; read -r mrbc; } <<< "$route"
+else
+  # Before the default world below: setup-bc2cpp.sh fetches the pinned world when BC2CPP_WORLD_ROOT is unset.
+  runner=$("$root/scripts/setup-bc2cpp.sh")
+  mrbc=$(dirname "$runner")/mrbc
+fi
+export BC2CPP_WORLD_ROOT=${BC2CPP_WORLD_ROOT:-${BC2CPP_RPG_DIR:-$root/build/bc2cpp/rpg-maker-clone}}
+export BC2CPP_TREE_ROOT=$root/bc2cpp
+export BC2CPP_RUBY=$root/bc2cpp/tools/bc2cpp/mruby-ruby BC2CPP_MRUBY=$runner
+export MRBC=${MRBC:-$mrbc}
+exec "$runner" "$@"

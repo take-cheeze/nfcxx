@@ -10,7 +10,7 @@
 #   registers the reader itself.
 
 require 'tmpdir'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 SRC = <<~'RUBY'
   class Elem

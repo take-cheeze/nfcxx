@@ -156,6 +156,29 @@ module UopGen
       b[15] == 1 ? -v : v
     end
 
+    # pack_matmul_nbits, cached on disk by the bytes' digest (NFCXX_Q4_PACK_CACHE, default ~/.cache/nfcxx/q4pack; "0" for none):
+    # the repack is ~20 s for a 2560 x 20480 weight in Ruby, and a model's rebuilds repack the same weights
+    def self.pack_cached(codes, scales, k, n, scale_f16)
+      dir = ENV.fetch("NFCXX_Q4_PACK_CACHE", File.join(Dir.home, ".cache/nfcxx/q4pack"))
+      return pack_matmul_nbits(codes, scales, k, n, scale_f16: scale_f16) if dir == "0"
+
+      require "digest"
+      key = Digest::SHA256.hexdigest([codes, scales, k, n, scale_f16, PACK_VERSION].join("\0"))
+      path = File.join(dir, "#{key}.bin")
+      if File.exist?(path)
+        b = File.binread(path)
+        nc = (n / 32) * (k / 32) * 512
+        return [b.byteslice(0, nc), b.byteslice(nc..)] if b.bytesize == nc + (n / 32) * (k / 128) * 128
+      end
+      out = pack_matmul_nbits(codes, scales, k, n, scale_f16: scale_f16)
+      FileUtils.mkdir_p(dir)
+      tmp = "#{path}.#{Process.pid}.tmp"
+      File.binwrite(tmp, out[0] + out[1])
+      File.rename(tmp, path)
+      out
+    end
+    PACK_VERSION = 1
+
     # HMX halfword of byte j's low nibble (hmx_q4.h: 128 (j / 128) + (b odd ? 64 : 0) + b / 2, b = j % 128)
     def self.lo_h(j)
       b = j % 128
@@ -173,11 +196,14 @@ module UopGen
     # over a MatMul's accumulator (mm: [a, b]): spliced into its one elementwise reader, or computed when anything else reads it
     Pend = Struct.new(:expr, :leaves, :mm, :dims, :ni)
     OPS = OnnxDSPOps
-    EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div }.freeze
+    EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
+           "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
 
     # model (OnnxModel::Model) -> [DSPGraph::Capture, program lines]
-    def self.capture(model, arch: "v68")
+    # keep_hmx: the program holds VTCM and the HMX context from its first run to close (it must be the only HMX program the
+    # worker runs: one HMX context per PD)
+    def self.capture(model, arch: "v68", keep_hmx: false)
       g = model.graph
       regions = []
       calls = []
@@ -216,29 +242,32 @@ module UopGen
       # the output region: every graph output back to back, float32; made on first use (after the calls in a graph whose
       # outputs come last, as the fork orders its regions)
       out_off = {}
+      out_esz = {}
       total = 0
       g.outputs.each do |y|
-        raise Error, "output #{y.name}: only float32 outputs" unless y.dtype == OM::FLOAT
+        raise Error, "output #{y.name}: only float32 and int64 outputs" unless [OM::FLOAT, OM::INT64].include?(y.dtype)
         raise Error, "output #{y.name}: dynamic shape" unless y.dims.all? { |d| d.is_a?(Integer) && d.positive? }
 
         out_off[y.name] = total
-        total += y.dims.reduce(1, :*) * 4
+        out_esz[y.name] = OM::ELEM_BYTES.fetch(y.dtype)
+        total += y.dims.reduce(1, :*) * out_esz[y.name]
       end
       out_reg = nil
       out_region = -> { out_reg ||= add_region.call(total) }
       inplace = {}
       # where a node's f32 output goes: its graph output's slice; for a state output, the state input's region when every
       # reader of the input comes before node i (the program then loops nothing back); else a new region
-      dest = lambda do |name, dims, i|
-        nbytes = dims.reduce(1, :*) * 4
+      dest = lambda do |name, dims, i, dt = :f32|
+        nbytes = dims.reduce(1, :*) * (dt == :i64 ? 8 : 4)
         o = alias_of[name]
-        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i } && in_by_name[sin].dims.reduce(1, :*) * 4 == nbytes
+        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i } &&
+           in_by_name[sin].dims.reduce(1, :*) * OM::ELEM_BYTES.fetch(in_by_name[sin].dtype) == nbytes
           inplace[o] = true
-          next Val.new(input_regions[sin] ||= add_region.call(nbytes), 0, :f32, dims)
+          next Val.new(input_regions[sin] ||= add_region.call(nbytes), 0, dt, dims)
         end
-        next Val.new(out_region.call, out_off[o], :f32, dims) if o && !state_in[o]
+        next Val.new(out_region.call, out_off[o], dt, dims) if o && !state_in[o] && out_esz[o] == (dt == :i64 ? 8 : 4)
 
-        Val.new(add_region.call(nbytes), 0, :f32, dims)
+        Val.new(add_region.call(nbytes), 0, dt, dims)
       end
       graph_input = lambda do |name|
         x = in_by_name[name] or return nil
@@ -347,7 +376,7 @@ module UopGen
           s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
           raise Error, "#{node.name}: scales of data type #{s.dtype}" unless [OM::FLOAT, OM::FLOAT16].include?(s.dtype)
 
-          codes, sc = pack_matmul_nbits(w.data, s.data, k, n, scale_f16: s.dtype == OM::FLOAT16)
+          codes, sc = pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
           out = add_region.call(m * n * 2)
           cr = add_region.call(codes.bytesize, codes)
           sr = add_region.call(sc.bytesize, sc)
@@ -387,7 +416,8 @@ module UopGen
           raise Error, "#{node.name}: #{op} #{d.inspect} -> #{nd.inspect}" unless nd.reduce(1, :*) == x.n
 
           vals[oname] = Val.new(x.reg, x.off, x.dtype, nd)
-        when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"]
+        when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"], ["", "Max"], ["", "Min"], ["", "Equal"],
+             ["", "Less"], ["", "LessOrEqual"], ["", "Greater"], ["", "GreaterOrEqual"], ["", "Where"]
           leaves = []
           mm = nil
           shapes = node.inputs.map { |x| scalar.call(x) ? [] : dims_of.call(x) }
@@ -409,6 +439,7 @@ module UopGen
           expr = case op
                  when "Neg" then [:neg, terms[0]]
                  when "Sigmoid" then [:sigmoid, terms[0]]
+                 when "Where" then [:where, *terms]
                  else [EW.fetch(op), terms[0], terms[1]]
                  end
           raise Error, "#{node.name}: no tensor operand" if leaves.empty? && mm.nil?
@@ -503,18 +534,67 @@ module UopGen
           call.call(nm, src, [[out, 0, rows * 8], x.arg], nt)
           vals[oname] = Val.new(out, 0, :i64, od)
         when ["", "Cast"]
-          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
-          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
-          raise Error, "#{node.name}: Cast to #{node["to"]}: only to float" unless node["to"] == OM::FLOAT
+          xin = node.inputs[0]
+          raise Error, "#{node.name}: Cast to #{node["to"]}: only to float or int64" unless [OM::FLOAT, OM::INT64].include?(node["to"])
 
-          if x.dtype == :i64
+          if node["to"] == OM::FLOAT && vals[xin].is_a?(Pend)
+            vals[oname] = vals[xin] # a comparison's 0 / 1 (booleans are float 0 / 1 here), or a float already
+            readers[oname].size == 1 && readers[xin].size == 1 ? nil : materialize.call(xin)
+            vals[oname] = vals[xin]
+            next
+          end
+          materialize.call(xin) if vals[xin].is_a?(Pend)
+          x = vals[xin] || graph_input.call(xin) || f32.call(xin)
+          if node["to"] == OM::FLOAT && x.dtype == :i64
             y = dest.call(oname, x.dims, ni)
             nm, src, nt = OPS.cast_i64_f32(x.n)
             call.call(nm, src, [y.arg, x.arg], nt)
             vals[oname] = y
+          elsif node["to"] == OM::INT64 && x.dtype != :i64
+            x = f32.call(xin)
+            y = dest.call(oname, x.dims, ni, :i64)
+            nm, src, nt = OPS.cast_f32_i64(x.n)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            vals[oname] = y
           else
-            vals[oname] = f32.call(node.inputs[0])
+            vals[oname] = x.dtype == :f16 ? f32.call(xin) : x
           end
+        when ["", "ReduceMax"], ["", "ReduceSum"], ["", "ReduceMean"]
+          x = f32.call(node.inputs[0])
+          axes = node.inputs[1] && !node.inputs[1].empty? ? ints.call(node.inputs[1]) : node["axes"]
+          axes = axes.map { |a| a.negative? ? a + x.dims.size : a }
+          raise Error, "#{node.name}: #{op} over axes #{axes.inspect}: only the last" unless axes == [x.dims.size - 1]
+
+          od = node["keepdims"] == 0 ? x.dims[0..-2] : x.dims[0..-2] + [1]
+          y = dest.call(oname, od, ni)
+          nm, src, nt = OPS.reduce_last(x.n / x.dims.last, x.dims.last, { "ReduceMax" => :max, "ReduceSum" => :sum, "ReduceMean" => :mean }[op])
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
+        when ["", "DequantizeLinear"]
+          # an int8 table with a scale per row (axis 0), read only by Gather: dequantized row by row as they are gathered
+          q, sc = inits[node.inputs[0]], inits[node.inputs[1]]
+          raise Error, "#{node.name}: DequantizeLinear of a computed value" unless q && sc
+          raise Error, "#{node.name}: DequantizeLinear of data type #{q.dtype}: only int8 (int4 matmul weights: MatMulNBits)" unless q.dtype == OM::INT8
+          raise Error, "#{node.name}: zero points" if node.inputs[2] && !node.inputs[2].empty?
+          raise Error, "#{node.name}: only a 2-d table with a scale per row" unless q.dims.size == 2 && (node["axis"] || 1).zero? && sc.dims == [q.dims[0]]
+          raise Error, "#{node.name}: read by #{readers[oname].map { |r| g.nodes[r].op_type }.uniq} (only Gather)" unless readers[oname].all? { |r| g.nodes[r].op_type == "Gather" }
+
+          vals[oname] = [:dq_rows, q, sc]
+        when ["", "Gather"]
+          tab = vals[node.inputs[0]]
+          idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
+          raise Error, "#{node.name}: Gather indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
+          raise Error, "#{node.name}: Gather over axis #{node["axis"]}: only 0" unless (node["axis"] || 0).zero?
+          raise Error, "#{node.name}: Gather of a table not from an int8 DequantizeLinear" unless tab.is_a?(Array) && tab[0] == :dq_rows
+
+          _, q, sc = tab
+          nrow, rowlen = q.dims
+          y = dest.call(oname, idx.dims + [rowlen], ni)
+          qr = add_region.call(q.data.bytesize, q.data)
+          sr = add_region.call(sc.data.bytesize, sc.data)
+          nm, src, nt = OPS.gather_rows_i8(idx.n, nrow, rowlen)
+          call.call(nm, src, [y.arg, [qr, 0, q.data.bytesize], [sr, 0, sc.data.bytesize], idx.arg], nt)
+          vals[oname] = y
         else
           raise Error, "op #{node.domain.empty? ? "" : "#{node.domain}::"}#{op} (#{node.name}) is not supported yet"
         end
@@ -525,12 +605,13 @@ module UopGen
       vals.keys.each { |k| materialize.call(k) if vals[k].is_a?(Pend) && alias_of[k] }
       g.outputs.each_with_index do |y, oi|
         n = y.dims.reduce(1, :*)
+        nb = n * out_esz[y.name]
         if inplace[y.name]
-          state << [in_index[state_in[y.name]], out_off[y.name], n * 4, 1]
+          state << [in_index[state_in[y.name]], out_off[y.name], nb, 1]
           next
         end
         v = vals[y.name] or raise Error, "output #{y.name}: not computed"
-        state << [in_index[state_in[y.name]], out_off[y.name], n * 4, 0] if state_in[y.name]
+        state << [in_index[state_in[y.name]], out_off[y.name], nb, 0] if state_in[y.name]
         next if v.reg == out_reg && !out_reg.nil? && v.off == out_off[y.name]
 
         o = out_region.call
@@ -538,16 +619,18 @@ module UopGen
           nm, code, t = convert_kernel(n, false)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[o, out_off[y.name], n * 4], v.arg], [0], t)
         else
-          raise Error, "output #{y.name}: #{v.dtype}" unless v.dtype == :f32
+          raise Error, "output #{y.name}: #{v.dtype} for #{out_esz[y.name]}-byte elements" unless v.bytes == nb
 
-          nm, src, nt = OPS.copy([n], [1], 0, n, "nx_out")
-          call.call(nm, src, [[o, out_off[y.name], n * 4], v.arg], nt)
+          w = nb / 4 # (a byte copy: int64 as twice the floats)
+          nm, src, nt = OPS.copy([w], [1], 0, w, "nx_out")
+          call.call(nm, src, [[o, out_off[y.name], nb], v.arg], nt)
         end
         _ = oi
       end
       state.sort_by! { |s| s[1] }
 
       env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - HMX_VTCM_KB - 72).to_s, "HMX_VTCM_KB" => HMX_VTCM_KB.to_s }
+      env["DSP_GRAPH_KEEP_HMX"] = "1" if keep_hmx
       inputs = g.inputs.map { |x| input_regions.fetch(x.name) { raise Error, "input #{x.name} is not used" } }
       cap = DG::Capture.new(regions, calls, inputs, [out_region.call, 0, total], state, env, (0...calls.size).to_a, arch)
       lines = ["ncalls #{calls.size}", "threads #{POOL}", "output_bytes #{total}"]
@@ -557,15 +640,15 @@ module UopGen
       calls.each_with_index { |c, i| lines << "name #{i} #{c.name}" }
       g.outputs.each do |y|
         dims = y.dims.map { |d| d.is_a?(Integer) && d.positive? ? d : 1 }
-        lines << "output 1 #{dims.reduce(1, :*)} #{dims.join(" ")}"
+        lines << "output #{y.dtype} #{dims.reduce(1, :*)} #{dims.join(" ")}"
       end
       state.each { |s| lines << "state #{out_names.index { |o| out_off[o] == s[1] }} #{s[0]}" }
       [cap, lines]
     end
 
     # model path -> the tghx artifact (emit, build with HEXAGON_SDK_ROOT / HEXAGON_TOOLCHAIN, pack); returns emit's info
-    def self.compile(onnx_path, artifact_path, workdir, arch: "v68")
-      cap, lines = capture(OM.load(onnx_path), arch: arch)
+    def self.compile(onnx_path, artifact_path, workdir, arch: "v68", keep_hmx: false)
+      cap, lines = capture(OM.load(onnx_path), arch: arch, keep_hmx: keep_hmx)
       info = DG.emit_capture(workdir, cap, cap.env)
       # the profile names calls in the order the program runs them (emit_capture's schedule), as the fork's program lines do
       order = DG.schedule(cap.calls, cap.env)

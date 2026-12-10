@@ -17,7 +17,7 @@
 #   generated code, flag off: the first case keeps its owner call, so the output is the one the name-level gate made.
 #
 # Usage: MRBC=path/to/mrbc ruby scripts/bc2cpp/owner_native_chain_check.rb
-#   BC2CPP_TOOL=path/to/other/bc2cpp.rb names another bc2cpp.rb (the one before this change, to see the checks fail).
+#   BC2CPP_TOOL=path/to/other/legacy_cpp.rb names another legacy_cpp.rb (the one before this change, to see the checks fail).
 ENV['BC2CPP_SIG_DIRS'] = ''
 
 require 'tmpdir'

@@ -114,9 +114,9 @@ def run_bc2cpp(mrbc, dir, src, extra = {})
   env = bc2cpp_closed_world_probe_env({ 'MRBC' => mrbc, 'OUT_SYMBOL' => 'bc2cpp_fx', 'OUT_DIR' => dir,
                                         'SKIP_UNSUPPORTED' => '1', 'BC2CPP_SELF_REGISTERING' => '1',
                                         'BC2CPP_TRACE_TYPES' => '1' }.merge(extra))
-  out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb'), '--annotated', src,
+  out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb'), '--annotated', src,
                                     chdir: ROOT)
-  abort "bc2cpp.rb failed:\n#{err[-3000..] || err}" unless status.success?
+  abort "legacy_cpp.rb failed:\n#{err[-3000..] || err}" unless status.success?
   out
 end
 
