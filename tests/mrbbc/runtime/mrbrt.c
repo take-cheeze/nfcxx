@@ -11791,6 +11791,10 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       for (m = 0; nil_methods[m] != NULL && (nil || m < 6); m++)
         if (strcmp(key, nil_methods[m]) == 0) ans = 1;
     }
+    /* call: of the builtin values, a Proc and a Method answer it (both are blocks here); a program class's own call was
+     * found above */
+    else if (strcmp(key, "call") == 0)
+      ans = tag_of(&roots[0]) == MRBBC_BLK;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))

@@ -1,0 +1,1 @@
+- mrbbc: `respond_to?(:call)` of a builtin value answers (true for a Proc or a Method, false otherwise) instead of raising NotImplementedError.
