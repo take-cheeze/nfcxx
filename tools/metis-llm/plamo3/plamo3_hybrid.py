@@ -296,13 +296,21 @@ class Hybrid:
                     V[b, :, lens[b]:lens[b] + T] = v[b].transpose(0, 1)
             t0 = self._t("cache write", t0)
             S = int(lens.max()) + T
-            kp = torch.arange(S)[None, None, :]
-            qp = (lens[:, None] + torch.arange(T)[None])[:, :, None]
-            mask = torch.where(kp <= qp, 0.0, -math.inf)  # [B, T, S]
-            qq = q.reshape(B, T, self.nkv, g, self.hd).permute(0, 2, 3, 1, 4)  # [B, nkv, g, T, hd]
-            s = qq @ K[:, :, None, :S].transpose(-1, -2) / math.sqrt(self.hd) + mask[:, None, None]
-            att = torch.softmax(s, -1) @ V[:, :, None, :S]  # [B, nkv, g, T, hd]
-            att = att.permute(0, 3, 1, 2, 4).reshape(B * T, qd)
+            if T == 1:
+                # decode: the g query heads of a KV head are the rows of one product with the cache as it lies
+                # ([B, nkv, S, hd] slices, contiguous a head): no broadcast copy of the cache
+                mask = torch.where(torch.arange(S)[None] <= lens[:, None], 0.0, -math.inf)[:, None, None]
+                qq = q.reshape(B, self.nkv, g, self.hd) * (1.0 / math.sqrt(self.hd))
+                s = torch.matmul(qq, K[:, :, :S].transpose(-1, -2)) + mask  # [B, nkv, g, S]
+                att = torch.matmul(torch.softmax(s, -1), V[:, :, :S]).reshape(B, qd)
+            else:
+                kp = torch.arange(S)[None, None, :]
+                qp = (lens[:, None] + torch.arange(T)[None])[:, :, None]
+                mask = torch.where(kp <= qp, 0.0, -math.inf)  # [B, T, S]
+                qq = q.reshape(B, T, self.nkv, g, self.hd).permute(0, 2, 3, 1, 4)  # [B, nkv, g, T, hd]
+                s = qq @ K[:, :, None, :S].transpose(-1, -2) / math.sqrt(self.hd) + mask[:, None, None]
+                att = torch.softmax(s, -1) @ V[:, :, None, :S]  # [B, nkv, g, T, hd]
+                att = att.permute(0, 3, 1, 2, 4).reshape(B * T, qd)
             t0 = self._t("attention", t0)
             o = self.linear(i, "o", att)
             t0 = time.perf_counter()

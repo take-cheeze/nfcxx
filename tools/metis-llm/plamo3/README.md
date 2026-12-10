@@ -7,7 +7,8 @@ programs on the card with the rest of the model on the host (`plamo3_hybrid.py`,
 | path | rows identical | reference tokens before the first difference | throughput |
 |---|---|---|---|
 | SDK, batch 1 | 9/24 | 413/938 (44%) | 3.4 tok/s |
-| ours, batch 24 | 18/24 | 831/938 (89%) | 10.7 tok/s |
+| ours, batch 24 | 18/24 | 815/938 (87%) | 15.2 tok/s |
+| ours, batch 64 (64 prompts) | 57/64 | 2259/2469 (91%) | 31.0 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -79,7 +80,11 @@ translations at once:
   simulation. The LM head is a card GEMM too: a host int8 Linear quantizes all rows with one scale, which made a
   row's logits depend on the rest of the batch.
 - **Host** (`Hybrid`): norms, RoPE, attention over a per-sequence KV cache, SiLU, residuals, embedding. All prompts
-  are prefilled together (their tokens are the rows of one pass), then all sequences decode together.
+  are prefilled together (their tokens are the rows of one pass), then all sequences decode together. The card
+  combines a row's hi and lo parts in one datapath (`split`), so it returns one fp16 row a row. Decode attention
+  multiplies a KV head's query heads with the cache slice as it lies: broadcasting the cache over the query
+  heads made torch copy it every layer (60 of 140 s at batch 64 on h8's 5-thread Core 3).
+- h8 is shared: another session's NPU jobs take `~/cache/npu.lock`; run under `flock ~/cache/npu.lock` to time.
 
 ```sh
 plamo3_hybrid.py pack CHECKPOINT PACKED                      # int8 per channel (RTN) + float tensors
