@@ -54,6 +54,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
     PARTS int8 rows in L1 and multiplied by the core's I rows of down (Nd columns): the output is the core's
     partial down product, fp16 [M, Nd] times OUT_SCALE (the host sums the cores' partials)."""
     KB, NB, NBd = K // 64, I // 64, Nd // 64
+    GU = "float32x64"  # g, u in L1 (fp16 here came out inf, with or without the slot axis last)
     assert not Nd or I <= 64 * 64, I  # down's K part (the core's I) in one IMC load
     assert KB <= 64, K  # one IMC load a column block
     L = []
@@ -63,11 +64,13 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
       f'sx: A.Buffer(({M},), "float32x64", scope=A.DDR)):')
     i = "        "
     if dbg in ("a", "qa"):
-        w(f'{i}o = A.alloc_buffer(({M * NB},), "float32x64", scope=A.DDR)')
+        w(f'{i}o = A.alloc_buffer(({M * NB},), "float16x64", scope=A.DDR)')
     elif dbg == "q":
         w(f'{i}o = A.alloc_buffer(({M * NB * PARTS},), "int8x64", scope=A.DDR)')
+    elif Nd:  # the two weight slots' blocks side by side (a trailing axis of 2), same bytes as [M, Nd]
+        w(f'{i}o = A.alloc_buffer(({M}, {NBd // 2}, 2), "float16x64", scope=A.DDR)')
     else:
-        w(f'{i}o = A.alloc_buffer(({M}, {NBd or NB}), "float16x64", scope=A.DDR)')
+        w(f'{i}o = A.alloc_buffer(({M}, {NB}), "float16x64", scope=A.DDR)')
     w(f'{i}wt = A.alloc_constant(WVAL, dtype="int8x64", scope=A.DDR)')
     w(f'{i}sc = A.alloc_constant(SCVAL, dtype="float32x64", scope=A.DDR)')
     w(f'{i}s = A.alloc_buffer(({2 * M}, {KB}), "int8x64", scope=A.L1)')
@@ -78,28 +81,42 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
     C0 = n_luts + len(KC)
     w(f'{i}scl = A.alloc_buffer(({C0 + 2 * NB},), "float32x64", scope=A.L1)')
     w(f"{i}axol.atomic.copy(sc, output=scl)")
-    w(f'{i}gu_l1 = A.alloc_buffer(({M}, {NB}, 2), "float32x64", scope=A.L1)')  # g, u of (m, j) adjacent
-    w(f'{i}o_l1 = A.alloc_buffer(({M}, {NBd or NB}), "float16x64", scope=A.L1)')
+    # g, u of (m, j) adjacent; j = 2 j2 + slot (the weight slot that computed it: a trailing axis of 2)
+    w(f'{i}gu_l1 = A.alloc_buffer(({M}, 2, {NB // 2}, 2), "{GU}", scope=A.L1)')  # [m, gate / up, j2, slot]
+    w(f'{i}o_l1 = A.alloc_buffer(({M}, {NBd // 2}, 2), "float16x64", scope=A.L1)' if Nd else
+      f'{i}o_l1 = A.alloc_buffer(({M}, {NB}), "float16x64", scope=A.L1)')
     if Nd:
-        w(f'{i}a_l1 = A.alloc_buffer(({M * NB},), "float32x64", scope=A.L1)')
+        w(f'{i}a_l1 = A.alloc_buffer(({M * NB},), "float16x64", scope=A.L1)')
         # the parts flat, in the order the DPU pushes them (row, column block, part): a strided ODR pattern
         # ([PARTS m + p, j]) came out wrong in some lanes
         w(f'{i}q_l1 = A.alloc_buffer(({M * NB * PARTS},), "int8x64", scope=A.L1)')
-        w(f'{i}wd_l1 = A.alloc_buffer(({I}, 1), "int8x64", scope=A.L1)')
-    w(f'{i}w_l1 = A.alloc_buffer(({K}, 1), "int8x64", scope=A.L1)')
-    # phases 0 / 1: the gate / up dot products (hi + lo / SPLIT_LO) of each column block -> g_l1 / u_l1
-    for ph in range(2):
-        w(f"{i}for j in A.serial({NB}):")
+    assert NB % 2 == 0 and NBd % 2 == 0, (NB, NBd)
+    # the weights through two L1 slots: the next block's copy (channel 1) runs while this block computes (the
+    # SDK's weight pipeline; Omega: the copy goes out after this block's IMC load)
+    w(f'{i}w_l1a = A.alloc_buffer(({K}, 1), "int8x64", scope=A.L1)')
+    w(f'{i}w_l1b = A.alloc_buffer(({K}, 1), "int8x64", scope=A.L1)')
+    w(f"{i}w_imc = A.alloc_imc(({KB}, 1))")
+    if Nd:  # down's own slots: two loop nests writing one buffer fail alto's tiling ("Variable mismatch")
+        w(f'{i}wd_l1a = A.alloc_buffer(({I}, 1), "int8x64", scope=A.L1)')
+        w(f'{i}wd_l1b = A.alloc_buffer(({I}, 1), "int8x64", scope=A.L1)')
+        w(f"{i}wd_imc = A.alloc_imc(({NB}, 1))")
+    w(f'{i}axol.atomic.copy(wt[0:{K}, 0:1], output=w_l1a, id="wl_first", channel=1)')
+    w(f'{i}A.waits("wl_first")')
+    # phases 0 / 1: the gate / up dot products (hi + lo / SPLIT_LO) of each column block -> gu_l1
+    w(f"{i}for ph, j2 in A.grid(2, {NB // 2}):")
+    for slot in range(2):
         j = i + "    "
-        w(f"{j}axol.atomic.copy(wt[({ph * NB} + j) * {K}:({ph * NB} + j) * {K} + {K}, 0:1], output=w_l1)")
-        w(f"{j}w_imc = axol.atomic.load_imc(w_l1)")
+        nxt = f"A.min(ph * {NB} + 2 * j2 + {slot + 1}, {2 * NB - 1})"
+        w(f"{j}axol.atomic.load_imc(w_l1{'ab'[slot]}, imc=w_imc)")
+        w(f"{j}axol.atomic.copy(wt[{nxt} * {K}:{nxt} * {K} + {K}, 0:1], output=w_l1{'ba'[slot]}, "
+          f'id="wl{slot}", channel=1)')
         w(f"{j}for m in A.serial({M}):")
         d = j + "    "
         w(f"{d}with A.Datapath(kind=A.DP_MVMEXE):")
         e = d + "    "
         w(f'{e}ifd_stream = A.decl_stream("int8x64")')
         w(f'{e}mvm_stream = A.decl_stream("int32x64")')
-        w(f'{e}dpu_stream = A.decl_stream("float32x64")')
+        w(f'{e}dpu_stream = A.decl_stream("{GU}")')
         w(f'{e}sxs = A.decl_stream("float32x64")')
         w(f"{e}for h in A.serial(2):")
         w(f"{e}    for kb in A.serial({KB}):")
@@ -124,25 +141,26 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
         w(f"{f}a = a + b")
         w(f'{f}b = A.cast(sxs.pop(), "float18x64")')
         w(f"{f}a = a * b")
-        w(f'{f}dpu_stream.push(A.cast(a, "float32x64"))')
+        w(f'{f}dpu_stream.push(A.cast(a, "{GU}"))')
         w(f"{e}with A.ODR():")
-        w(f"{e}    gu_l1[m, j, {ph}] = dpu_stream.pop()")
+        w(f"{e}    gu_l1[m, ph, j2, {slot}] = dpu_stream.pop()")
+        w(f'{j}A.waits("wl{slot}")')
     # phase 2: one elementwise datapath: (g, u) pairs through IFD 0, the pairs of column scales through IFD 1 (one
     # buffer a port), silu by the SDK's chained LUT
     w(f"{i}with A.Datapath():")
     e = i + "    "
-    w(f'{e}vs = A.decl_stream("float32x64")')
+    w(f'{e}vs = A.decl_stream("{GU}")')
     w(f'{e}ss = A.decl_stream("float32x64")')
-    w(f'{e}os = A.decl_stream("{"float32x64" if Nd else "float16x64"}")')
-    w(f"{e}for m, j, t in A.grid({M}, {NB}, 2):")
+    w(f'{e}os = A.decl_stream("float16x64")')
+    w(f"{e}for m, j2, sl, t in A.grid({M}, {NB // 2}, 2, 2):")
     w(f"{e}    with A.IFD(num=0):")
-    w(f"{e}        vs.push(gu_l1[m, j, t])")
+    w(f"{e}        vs.push(gu_l1[m, t, j2, sl])")
     w(f"{e}for k in A.serial({n_luts}):")
     w(f"{e}    with A.IFD(num=1):")
     w(f"{e}        ss.push(scl[k])")
     w(f"{e}for m, j, t in A.grid({M}, {NB}, 2):")
     w(f"{e}    with A.IFD(num=1):")
-    w(f"{e}        ss.push(scl[{C0} + 2 * j + t])")
+    w(f"{e}        ss.push(scl[{C0} + 2 * j + t])")  # (m, j = 2 j2 + sl, t): the order gu_l1 is read in
     w(f"{e}with A.DPU():")
     f = e + "    "
     for r in ("g", "u", "t", "r"):
@@ -174,9 +192,9 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
         w(f"{i}axol.atomic.copy(o_l1, output=o)")
         w(f"{i}A.output(o)")
         return "\n".join(L) + "\n"
-    # act (f32) to L1, then a datapath of its own quantizes it (computed in the SwiGLU datapath, the parts came out
+    # act (fp16: L1 room; the DPU's float18 has the same 10-bit mantissa) to L1, then a datapath of its own quantizes it (computed in the SwiGLU datapath, the parts came out
     # saturated in some lanes, though each step alone was right)
-    w(f'{h}os.push(A.cast(r, "float32x64"))')
+    w(f'{h}os.push(A.cast(r, "float16x64"))')
     w(f"{e}for m, j in A.grid({M}, {NB}):")
     w(f"{e}    with A.ODR():")
     w(f"{e}        a_l1[m * {NB} + j] = os.pop()")
@@ -187,7 +205,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
     # quantize: PARTS int8 rows, each the rounded remainder of the last times SPLIT_LO (the int8 cast saturates)
     w(f"{i}with A.Datapath():")
     e = i + "    "
-    w(f'{e}xs = A.decl_stream("float32x64")')
+    w(f'{e}xs = A.decl_stream("float16x64")')
     w(f'{e}qs = A.decl_stream("int8x64")')
     w(f'{e}ks = A.decl_stream("float32x64")')
     w(f"{e}for n in A.serial({M * NB}):")
@@ -229,48 +247,55 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
         w(f"{i}A.output(o)")
         return "\n".join(L) + "\n"
     # down: per 64-column block of the output, the core's I rows of down in the IMC, the PARTS rows of each act row
-    w(f"{i}for j in A.serial({NBd}):")
-    j = i + "    "
-    w(f"{j}axol.atomic.copy(wt[({2 * NB} + j) * {I}:({2 * NB} + j) * {I} + {I}, 0:1], output=wd_l1)")
-    w(f"{j}wd_imc = axol.atomic.load_imc(wd_l1)")
-    w(f"{j}for m in A.serial({M}):")
-    d = j + "    "
-    w(f"{d}with A.Datapath(kind=A.DP_MVMEXE):")
-    e = d + "    "
-    w(f'{e}ifd_stream = A.decl_stream("int8x64")')
-    w(f'{e}mvm_stream = A.decl_stream("int32x64")')
-    w(f'{e}dpu_stream = A.decl_stream("float16x64")')
-    w(f"{e}for p in A.serial({PARTS}):")
-    w(f"{e}    for kb in A.serial({NB}):")
-    w(f"{e}        with A.IFD(num=0):")
-    w(f"{e}            ifd_stream.push(q_l1[(m * {NB} + kb) * {PARTS} + p])")
-    w(f"{e}for p in A.serial({PARTS}):")
-    w(f"{e}    with A.pseudo.MatMul():")
-    w(f"{e}        acc = A.mvm_accumulator()")
-    w(f"{e}        A.reset_accumulator(acc)")
-    w(f"{e}        for kb in A.serial({NB}):")
-    w(f"{e}            acc += A.mvm_1x1(ifd_stream.pop(), wd_imc[kb, 0])")
-    w(f"{e}        mvm_stream.push(acc)")
-    w(f'{e}ks = A.decl_stream("float32x64")')
-    w(f"{e}for k in A.serial(3):")  # 1 / SPLIT_LO, 1 / SPLIT_LO^2, OUT_SCALE
-    w(f"{e}    with A.IFD(num=1):")
-    w(f"{e}        ks.push(scl[{n_luts + 2} + k])")
-    w(f"{e}with A.DPU():")
-    f = e + "    "
-    w(f'{f}a = A.var("float18x64")')
-    w(f'{f}b = A.var("float18x64")')
-    w(f'{f}c = A.var("float18x64")')
-    w(f'{f}a = A.cast(mvm_stream.pop(), "float18x64")')
-    for k in range(1, PARTS):
-        w(f'{f}b = A.cast(mvm_stream.pop(), "float18x64")')
+    # (issued before the SwiGLU datapath to overlap it, this copy's wait found no pending start)
+    w(f'{i}axol.atomic.copy(wt[{2 * NB * K}:{2 * NB * K + I}, 0:1], output=wd_l1a, id="wd_first", channel=1)')
+    w(f'{i}A.waits("wd_first")')
+    w(f"{i}for j2 in A.serial({NBd // 2}):")
+    for slot in range(2):
+        j = i + "    "
+        nxt = f"({2 * NB} + A.min(2 * j2 + {slot + 1}, {NBd - 1}))"
+        w(f"{j}axol.atomic.load_imc(wd_l1{'ab'[slot]}, imc=wd_imc)")
+        w(f"{j}axol.atomic.copy(wt[{nxt} * {I}:{nxt} * {I} + {I}, 0:1], output=wd_l1{'ba'[slot]}, "
+          f'id="wd{slot}", channel=1)')
+        w(f"{j}for m in A.serial({M}):")
+        d = j + "    "
+        w(f"{d}with A.Datapath(kind=A.DP_MVMEXE):")
+        e = d + "    "
+        w(f'{e}ifd_stream = A.decl_stream("int8x64")')
+        w(f'{e}mvm_stream = A.decl_stream("int32x64")')
+        w(f'{e}dpu_stream = A.decl_stream("float16x64")')
+        w(f"{e}for p in A.serial({PARTS}):")
+        w(f"{e}    for kb in A.serial({NB}):")
+        w(f"{e}        with A.IFD(num=0):")
+        w(f"{e}            ifd_stream.push(q_l1[(m * {NB} + kb) * {PARTS} + p])")
+        w(f"{e}for p in A.serial({PARTS}):")
+        w(f"{e}    with A.pseudo.MatMul():")
+        w(f"{e}        acc = A.mvm_accumulator()")
+        w(f"{e}        A.reset_accumulator(acc)")
+        w(f"{e}        for kb in A.serial({NB}):")
+        w(f"{e}            acc += A.mvm_1x1(ifd_stream.pop(), wd_imc[kb, 0])")
+        w(f"{e}        mvm_stream.push(acc)")
+        w(f'{e}ks = A.decl_stream("float32x64")')
+        w(f"{e}for k in A.serial(3):")  # 1 / SPLIT_LO, 1 / SPLIT_LO^2, OUT_SCALE
+        w(f"{e}    with A.IFD(num=1):")
+        w(f"{e}        ks.push(scl[{n_luts + 2} + k])")
+        w(f"{e}with A.DPU():")
+        f = e + "    "
+        w(f'{f}a = A.var("float18x64")')
+        w(f'{f}b = A.var("float18x64")')
+        w(f'{f}c = A.var("float18x64")')
+        w(f'{f}a = A.cast(mvm_stream.pop(), "float18x64")')
+        for k in range(1, PARTS):
+            w(f'{f}b = A.cast(mvm_stream.pop(), "float18x64")')
+            w(f'{f}c = A.cast(ks.pop(), "float18x64")')
+            w(f"{f}b = b * c")
+            w(f"{f}a = a + b")
         w(f'{f}c = A.cast(ks.pop(), "float18x64")')
-        w(f"{f}b = b * c")
-        w(f"{f}a = a + b")
-    w(f'{f}c = A.cast(ks.pop(), "float18x64")')
-    w(f"{f}a = a * c")
-    w(f'{f}dpu_stream.push(A.cast(a, "float16x64"))')
-    w(f"{e}with A.ODR():")
-    w(f"{e}    o_l1[m, j] = dpu_stream.pop()")
+        w(f"{f}a = a * c")
+        w(f'{f}dpu_stream.push(A.cast(a, "float16x64"))')
+        w(f"{e}with A.ODR():")
+        w(f"{e}    o_l1[m, j2, {slot}] = dpu_stream.pop()")
+        w(f'{j}A.waits("wd{slot}")')
     w(f"{i}axol.atomic.copy(o_l1, output=o)")
     w(f"{i}A.output(o)")
     return "\n".join(L) + "\n"
@@ -389,7 +414,7 @@ def main():
     x = np.empty((2 * M, K // 64, 64), np.int8)
     x[0::2], x[1::2] = xh.reshape(M, -1, 64), xl.reshape(M, -1, 64)
     sxb = np.repeat(sx[:, None], 64, 1).astype(np.float32)
-    o = (np.zeros((3 * M * I // 64, 64), np.int8) if a.dbg == "q" else np.zeros((M * I // 64, 64), np.float32)
+    o = (np.zeros((3 * M * I // 64, 64), np.int8) if a.dbg == "q" else np.zeros((M * I // 64, 64), np.float16)
          if a.dbg in ("a", "qa") else
          np.zeros((M, (a.Nd or I) // 64, 64), np.float16))
     ctx = Context()
