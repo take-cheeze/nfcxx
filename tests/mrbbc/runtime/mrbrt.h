@@ -663,6 +663,10 @@ int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *ce
 void mrbbc_stk_escape(MV *v);
 void mrbbc_stk_fix(MV *v);
 long *mrbbc_stk_counter(void);
+/* a caller's slot that the method it calls next makes its returned instance in (NULL: none; mrbbc_new_stack then makes a
+ * heap one) */
+void mrbbc_sret_ask(void *rec);
+void *mrbbc_sret_take(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);

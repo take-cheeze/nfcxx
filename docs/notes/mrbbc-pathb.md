@@ -2384,16 +2384,102 @@ arguments, `method_missing`, and a Fiber.
 
 Not done:
 
-- An instance a callee makes and returns (vec's `add`, `scale`): it would need a slot of the caller passed down, a return
-  into it, and a caller that knows which slot its result is in.
+- An instance a callee makes and returns (vec's `add`, `scale`): done, see "Objects a callee makes in its caller's slot"
+  below.
 - Scalar replacement (the instance variables in registers): every read of them is a send whose method the lookup decides,
   so the object would have to be made at any send that does not find the accessor, and the inlined accessor would read the
   register; with the sealed bodies the object is passed whole anyway.
-- Callees two levels down: a sealed body may pass a parameter only to an accessor. Passing it on to another sealed body would
-  need that body's caller to fix its registers too.
+- Callees two levels down: done, see "Sealed bodies that pass their parameters on" below.
 - Blocks, the main program, bodies with a catch table or a heap frame, and any opcode `esc_flow` does not model (as for the
   pools), and `new` with keywords, a splat, a block or an `initialize` that is not a simple one.
 - The 4-byte value of a 64-bit target.
+
+#### Objects a callee makes in its caller's slot
+
+`def add(o) = V.new(@x + o.x, @y + o.y)` is the most common shape of vec: the instance is made by the callee and returned,
+so "Objects kept on the stack" could not keep it (its sites are news of the frame itself), and the pools reused it at a new
+address each time, so the inline caches missed. MMC bump-allocates such objects in the frame of the caller one or two levels
+up. mrbbc now lets the caller hand its slot down: the callee's last new fills the caller's slot. The code is in
+`mrb_lower.cpp` (`sret_body_news`, `sret_prepare`, `sret_target`, `sret_site`, `sret_setup`, `sret_ask`, and three lines in
+`stk_prepare`, `stk_plan` and `stk_new_rec`) and in `mrbrt.c` (`mrbbc_sret_ask`, `mrbbc_sret_take`, and
+`mrbbc_new_stack` with a NULL slot).
+
+**The callee** (`sret_body_news`). A body `esc_flow` analyzes (as for the pools: no block, no catch table, only modeled
+opcodes) whose new of a simple initializer's arity (not a self send) is followed only by `MOVE`s of its value and the
+`RETURN` of it. The new is the body's last act, so nothing of the callee reads its parameters after the slot was filled
+again, even when its receiver was the object the slot held before (`acc = acc.add(d)`). Such a body takes the request on
+entry (root_frame, before anything can raise or call, as `mrbbc_fret_take`): a pointer, NULL when its caller did not ask.
+Its new calls `mrbbc_new_stack` with that pointer (`stk_new_rec`), which makes the instance in the slot as for a stack site,
+or does the simple new on the heap when the pointer is NULL. So a call from `send`, a block, the main program, a body that
+did not ask, or a caller that raised before the call makes a heap object as before.
+
+**The caller** (`sret_site`, in `stk_prepare`). A guarded call some method of whose name is such a body, and to which
+`esc_flow` gives a source bit (a producer), is a stack site under the same tests as a new: no register live after it, other
+than the one it writes, may hold the instance it made the time before; some send passes the result to a method that keeps
+nothing of it; no such send is in a loop the site is not in; and the program names nothing that sees frames. `stk_plan`
+then treats the result like a site's instance (escapes before stores, returns, operators and calls that do not keep it,
+the fix after a body moved it). In `emit_method_branches`, the branch of each such method asks with the slot
+(`mrbbc_sret_ask`, `sret_ask`) right before it calls the method's function; any other method of the name (an accessor,
+a body whose new is not its last act, a redefinition) is not asked and returns a heap object, which every escape and fix
+leaves alone. The request is the runtime's, so both tiers of nfcast-rb see it.
+
+**What the callee returns.** The callee is a producer, so its `RETURN` reports the instance to `mrbbc_esc_ret`, and the
+caller takes ownership (`mrbbc_esc_take`). `mrbbc_esc_ret` no longer tests the stack bit: a body's own stack objects are
+moved to the heap before any `RETURN` (`stk_plan`), and one made in the caller's slot is the caller's, which
+`mrbbc_obj_dead` never pools (it tests the bit). That test cost vec about 80 k instructions.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| vec | 95.40 M | 87.75 M | obj 5 (and 39,998 reused) to 3, with 40,000 on the stack |
+| vret (`b = a.add(d); c = b.scale(3)` and `acc = acc.add(d.scale(0.001))`, 200,000 steps each) | 1,557.1 M | 1,268.6 M | obj 400,002 (and 400,002 reused) to 3, with 1,000,000 on the stack |
+| Vec2 (`acc = acc.add(Vec2.new(...))`) | 999.1 M | 861.4 M | obj 200,001 to 2, with 800,000 on the stack |
+
+Valgrind instruction counts, layout 8, QBE (the Vec2 row includes "Sealed bodies that pass their parameters on" below,
+which does not change it). In vec, `mrbbc_getiv_ic_give` and `ivar_node` (10 M) fall out: the instance is at the same
+address at each step, so the caches hit; `new_stack` costs about what `new_simple`'s reuse did.
+
+`obj_sret.rb` covers a callee's instance read by accessors and sealed bodies, a callee with two returns of a new, the slot's
+previous object as the receiver and another site's object as the argument, the previous result passed back in, a global,
+an array, an ivar and a return that keep one, a variable that keeps the previous result (the site makes heap objects), a
+recursive producer, `dup`, `freeze`, `object_id`, `equal?`, Strings and Arrays held only by the object (run it with
+`MRBBC_GC_THRESHOLD=1` too), callers that do not ask (the main program, a block), an exception in the callee after it took
+the request, `method_missing`, an accessor redefined to keep self, the callee redefined to keep its operands in the instance
+it makes and to keep what it made, a redefined `initialize` with another layout, and a Fiber.
+
+Not done:
+
+- `def +(o) = V.new(...)` called as an operator (`a + b`): `ADD` of objects is the runtime's path, which `esc_flow` counts
+  as a use that lets both operands out, so its result and operands stay on the heap.
+- A callee whose new is not its last act (`r = V.new(...); r.normalize!; r`), and a caller two levels up (a producer that
+  returns another producer's result moves it to the heap at its `RETURN`).
+- Scalar replacement, blocks and bodies with a catch table, as for "Objects kept on the stack".
+
+#### Sealed bodies that pass their parameters on
+
+A *sealed* body ("Objects kept on the stack") could pass a parameter only to an accessor; `def near?(o, r) = dist2(o) < r *
+r` with `def dist2(o) = dx(o) * dx(o) + ...` let it out, and its caller made heap objects. A sealed body may now pass a
+parameter on to a guarded call, at any position (self and the arguments), when some method of the call's name keeps it: an
+accessor when it is only the receiver, or a body sealed at every position the call passes one at. The code is in
+`mrb_lower.cpp` (`stk_deep_bad`, `stk_deep_sealed`, `stk_deep_callees`, and two lines of `stk_plan`).
+
+- The sealed positions are a greatest fixpoint (`stk_deep_sealed`): every analyzed body starts sealed at all its parameters,
+  and `stk_sealed_of` drops a position when a call passes it to a name no method of which keeps it (`stk_deep_bad`), until
+  nothing changes. Recursion keeps its positions.
+- The bodies a callee may pass them to are callees too (`stk_deep_callees`, to a fixpoint), so each has a plan.
+- In a callee's plan, a call that passes its parameters on checks the number the lookup found against the accessors and the
+  sealed bodies, and escapes every register that may hold one of them for any other method, as a site does. After a call of
+  a body it compares the count of moves and replaces its registers that may hold a moved object (`mrbbc_stk_fix`), its
+  parameters included; its own caller then does the same after it returns, so each level fixes its own registers.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| deep (`a.near?(b, 5)` of two new instances, near? to dist2 to dx and dy, 200,000 steps) | 922.7 M | 812.5 M | obj 200,002 (and 199,999 reused) to 1, with 400,000 on the stack |
+
+`obj_stack_deep.rb` covers parameters passed on two and three levels down at self and argument positions, the same object at
+two positions, mutual recursion, a body that writes its own and its parameter's instance variables, Strings held only by the
+objects (with `MRBBC_GC_THRESHOLD=1`), the deepest body redefined to keep its parameter (every level above then holds the
+copy: `equal?` and a later write agree), `method_missing` two levels down, an instance variable added two levels down, and
+a Fiber.
 
 #### Array indexing inline
 

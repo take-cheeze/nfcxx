@@ -433,6 +433,10 @@ struct Shared {
   std::map<const mrb::Irep *, std::set<unsigned>> stk_sealed;
   std::set<const mrb::Irep *> stk_callees;
   std::map<const mrb::Irep *, std::set<std::size_t>> stk_news;
+  // Objects a callee makes in its caller's slot (sret_prepare): the news of each body that are its last act before a return
+  // (they fill the slot the caller asked for), and the call sites, by body, whose returned instance is made in their slot
+  std::map<const mrb::Irep *, std::set<std::size_t>> sret_news;
+  std::map<const mrb::Irep *, std::set<std::size_t>> stk_srets;
 };
 
 // An open-world module (LowerOptions::module_mode; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"): its
@@ -516,6 +520,10 @@ struct Ctx {
   bool vrest_used = false;
   EscPlan *esc = nullptr;  // objects that do not escape: the plan of a method's body (esc_plan), read by the call sites' hooks
   StkPlan *stk = nullptr;  // objects kept on the stack: the plan of a method's body (stk_plan)
+  // a method whose last new may fill its caller's slot (sret_news): the pointer root_frame takes the request in
+  // (mrbbc_sret_take; NULL: not asked), and the pcs of those news
+  std::string sret;
+  std::set<std::size_t> sret_pcs;
   // Blocks given to program methods (pblk_*): the site of the call being lowered (taken by emit_method_branches) and whether
   // it was; in a second entry, the caller's frame and the block's number read from the record at entry; and the slots of
   // the function that are not roots (the records)
@@ -563,6 +571,9 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 // Objects kept on the stack: the hook of a call site (stk_send_hook, after the lookup) and the slot of a new (stk_new_rec).
 void stk_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, const std::string &argv);
 std::string stk_new_rec(Ctx &c, unsigned a, unsigned n);
+// Objects a callee makes in its caller's slot: the request of a branch that calls method m (sret_ask)
+std::string sret_ask(Ctx &c, int m, const std::string &name);
+void sret_setup(Ctx &c, const mrb::Irep &irep);
 // Blocks given to program methods: the site emit_method_branches takes (pblk_take), the promotion before its branches
 // (pblk_prelude), and the call of an asked method's second entry (pblk_call).
 const PblkSite *pblk_take(Ctx &c, const std::string &name);
@@ -3563,6 +3574,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         }
         if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va, c.vmask) + call;
         if (c.fret_meth && c.fret_name == name && fret_target(sh, m)) call = "(eval (call void &\"mrbbc_fret_ask\")) " + call;
+        call = sret_ask(c, m, name) + call;  // (objects a callee makes in its caller's slot)
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
@@ -5695,6 +5707,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   }
   if (c.kind == Kind::Method && !c.fret.empty() && region_data.empty()) {
     out << "  (let " << c.fret << " long (call long &\"mrbbc_fret_take\"))\n";
+  }
+  if (c.kind == Kind::Method && !c.sret.empty() && region_data.empty()) {
+    out << "  (let " << c.sret << " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_sret_take\"))\n";
   }
   // so does a method whose array parameters a caller may pass as values (vargs_body); the body copies them (emit_vargs_fill)
   if (c.kind == Kind::Method && !c.vmask.empty() && region_data.empty()) {
@@ -9091,14 +9106,7 @@ std::vector<unsigned> stk_leaks(const mrb::Insn &in, const EscCall &cl) {
   return esc_leaks(in, cl);
 }
 
-bool stk_accessor_named(const Shared &sh, const std::string &name) {
-  const auto named = sh.methods_named.find(name);
-  if (named == sh.methods_named.end()) return false;
-  for (int m : named->second) {
-    if (sh.accessors.count(m) != 0) return true;
-  }
-  return false;
-}
+std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, std::uint64_t params);
 
 // The parameter positions of a body (0 is self) that a stack object may be passed at: no use lets the value out (a store,
 // an operator, an index, a return, an argument of any call), and every call it is passed to has it as the receiver and a
@@ -9122,13 +9130,7 @@ std::set<unsigned> stk_sealed_of(const Shared &sh, const mrb::Irep &body) {
     if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
       for (unsigned r = 0; r < f.N; ++r) bad |= f.in[i][r];  // (it may do a later call's work: ary_fuse)
     }
-    if (cl.guarded) {
-      const std::vector<unsigned> ops = stk_operands(cl);
-      for (unsigned p = 1; p < ops.size(); ++p) {
-        if (ops[p] < f.N) bad |= f.in[i][ops[p]];
-      }
-      if (ops[0] < f.N && !stk_accessor_named(sh, cl.name)) bad |= f.in[i][ops[0]];
-    }
+    if (cl.guarded) bad |= stk_deep_bad(sh, f, i, params);  // (calls that pass them on: stk_deep_bad)
   }
   for (unsigned p = 0; p < 16; ++p) {
     if (((params & ~bad) >> p) & 1) out.insert(p);
@@ -9161,6 +9163,144 @@ void stk_safe(const Shared &sh, const std::string &name, const std::set<unsigned
   }
 }
 
+// Objects a callee makes in its caller's slot (docs/notes/mrbbc-pathb.md, "Objects a callee makes in its caller's slot";
+// MMC's objects bump-allocated in the frame of the caller one level up). `def add(o) = Vec.new(@x + o.x, @y + o.y)`
+// returns an instance it made; its caller's site (a guarded call whose method is a producer) is one of the stack sites
+// when the caller passes the result only to methods that keep nothing of it (stk_prepare's tests, as for a new). The
+// branch that calls such a method then asks for its slot (mrbbc_sret_ask, sret_ask), the method's function takes the
+// request on entry (mrbbc_sret_take, root_frame), and its last new fills the slot (mrbbc_new_stack, stk_new_rec) instead of
+// a heap object; any other method, or a body the caller did not ask, makes a heap object as before. The new must be the
+// body's last act (only MOVEs of its value and the RETURN follow it), so nothing of the callee reads its parameters after
+// the slot was filled again, even when the receiver was the slot's previous object (`acc = acc.add(d)`).
+
+// The news of a body that are its last act: a new of a simple initializer's arity (esc_flow's source) followed only by
+// MOVEs of its value and the RETURN of it.
+std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body) {
+  std::set<std::size_t> out;
+  const auto e = sh.esc.find(&body);
+  if (e == sh.esc.end() || !e->second.ok || sh.pruned.count(&body) != 0 || sh.dm_bodies.count(&body) != 0 ||
+      !body.reps.empty())
+    return out;
+  const EscFlow f = esc_flow(sh, body, esc_param_bits(body));
+  if (!f.ok) return out;
+  for (std::size_t i = 0; i < f.insns.size(); ++i) {
+    const EscCall &cl = f.call[i];
+    if (!cl.fresh || cl.self || f.bit[i] < 0) continue;
+    unsigned r = cl.a;
+    std::size_t j = i + 1;
+    for (; j < f.insns.size() && f.insns[j].op == mrb::OP_MOVE && f.insns[j].args.at(1) == r; ++j) r = f.insns[j].args.at(0);
+    if (j < f.insns.size() && f.insns[j].op == mrb::OP_RETURN && f.insns[j].args.at(0) == r) out.insert(f.insns[i].pc);
+  }
+  return out;
+}
+
+void sret_prepare(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+  for (const mrb::Irep *b : bodies) {
+    std::set<std::size_t> n = sret_body_news(sh, *b);
+    if (!n.empty()) sh.sret_news[b] = std::move(n);
+  }
+}
+
+// Whether the method numbered m is a body whose last new may fill its caller's slot.
+bool sret_target(const Shared &sh, int m) {
+  return m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() && sh.methods[m] != nullptr && m != sh.dm_id &&
+         sh.accessors.count(m) == 0 && sh.pruned.count(sh.methods[m]) == 0 && sh.sret_news.count(sh.methods[m]) != 0;
+}
+
+// Whether a guarded call may be given an instance made in its slot: some method of its name is such a body.
+bool sret_site(const Shared &sh, const EscCall &cl) {
+  if (!cl.guarded) return false;
+  const auto named = sh.methods_named.find(cl.name);
+  if (named == sh.methods_named.end()) return false;
+  for (int m : named->second) {
+    if (sret_target(sh, m)) return true;
+  }
+  return false;
+}
+
+// Sealed callees more than one level deep (docs/notes/mrbbc-pathb.md, "Sealed bodies that pass their parameters on"). A
+// sealed body may pass a parameter on to a guarded call, at any position, when some method of the call's name keeps it:
+// an accessor when it is only the receiver, or a body sealed at every position the call passes one at (the greatest
+// fixpoint: every body starts sealed at all its parameters). As at a site, the call checks the number the lookup found
+// (stk_send_hook) and escapes the parameters for any other method, and after a call of a body it compares the count of
+// moves and replaces its registers that may hold one that moved (mrbbc_stk_fix); its own caller then does the same, so
+// each level fixes its own registers.
+
+// The parameters (bits of params) that the guarded call at i may let out: those it passes when no method of its name keeps
+// them all.
+std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, std::uint64_t params) {
+  const std::vector<unsigned> ops = stk_operands(f.call[i]);
+  std::set<unsigned> P;
+  std::uint64_t bits = 0;
+  for (unsigned p = 0; p < ops.size(); ++p) {
+    if (ops[p] < f.N && (f.in[i][ops[p]] & params) != 0) {
+      P.insert(p);
+      bits |= f.in[i][ops[p]];
+    }
+  }
+  if (P.empty()) return 0;
+  std::vector<int> safe;
+  stk_safe(sh, f.call[i].name, P, true, safe, nullptr);
+  return safe.empty() ? bits : 0;
+}
+
+void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+  for (const mrb::Irep *b : bodies) {
+    const auto e = sh.esc.find(b);
+    if (e == sh.esc.end() || !e->second.ok) continue;
+    const std::uint64_t params = esc_param_bits(*b);
+    for (unsigned p = 0; p < 16; ++p) {
+      if ((params >> p) & 1) sh.stk_sealed[b].insert(p);
+    }
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const mrb::Irep *b : bodies) {
+      const auto it = sh.stk_sealed.find(b);
+      if (it == sh.stk_sealed.end()) continue;
+      std::set<unsigned> s = stk_sealed_of(sh, *b);
+      if (s != it->second) {
+        it->second = std::move(s);
+        changed = true;
+      }
+    }
+  }
+  for (auto it = sh.stk_sealed.begin(); it != sh.stk_sealed.end();) {
+    if (it->second.empty()) it = sh.stk_sealed.erase(it);
+    else ++it;
+  }
+}
+
+// The callees' own callees: the bodies a callee may pass its sealed parameters to, to a fixpoint.
+void stk_deep_callees(Shared &sh) {
+  std::vector<const mrb::Irep *> work(sh.stk_callees.begin(), sh.stk_callees.end());
+  while (!work.empty()) {
+    const mrb::Irep *b = work.back();
+    work.pop_back();
+    const auto sl = sh.stk_sealed.find(b);
+    if (sl == sh.stk_sealed.end()) continue;
+    std::uint64_t cb = 0;
+    for (unsigned p : sl->second) cb |= std::uint64_t{1} << p;
+    const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    if (!f.ok) continue;
+    for (std::size_t i = 0; i < f.insns.size(); ++i) {
+      if (!f.call[i].guarded) continue;
+      const std::vector<unsigned> ops = stk_operands(f.call[i]);
+      std::set<unsigned> P;
+      for (unsigned p = 0; p < ops.size(); ++p) {
+        if (ops[p] < f.N && (f.in[i][ops[p]] & cb) != 0) P.insert(p);
+      }
+      if (P.empty()) continue;
+      std::vector<int> safe;
+      std::set<const mrb::Irep *> callees;
+      stk_safe(sh, f.call[i].name, P, true, safe, &callees);
+      for (const mrb::Irep *k : callees) {
+        if (sh.stk_callees.insert(k).second) work.push_back(k);
+      }
+    }
+  }
+}
+
 // Before the lowering: the sealed positions of every body, then the new sites of each body that keep their instance on the
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
@@ -9180,10 +9320,8 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   for (const mrb::Irep *b : sh.methods) {
     if (b != nullptr && sh.pruned.count(b) == 0) bodies.insert(b);
   }
-  for (const mrb::Irep *b : bodies) {
-    std::set<unsigned> s = stk_sealed_of(sh, *b);
-    if (!s.empty()) sh.stk_sealed[b] = std::move(s);
-  }
+  sret_prepare(sh, bodies);
+  stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok) continue;
@@ -9196,7 +9334,8 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
       }
     }
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
-      if (!f.call[i].fresh || f.bit[i] < 0) continue;
+      const bool sret = sret_site(sh, f.call[i]);  // (a call whose method may make its instance in the slot)
+      if ((!f.call[i].fresh && !sret) || f.bit[i] < 0) continue;
       const std::uint64_t bit = std::uint64_t{1} << f.bit[i];
       const std::vector<bool> out = f.live_out(i);
       bool again = false;
@@ -9219,10 +9358,11 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
         kept = kept || !safe.empty();
       }
       if (!kept || colder) continue;
-      sh.stk_news[b].insert(f.insns[i].pc);
+      (sret ? sh.stk_srets : sh.stk_news)[b].insert(f.insns[i].pc);
       sh.stk_callees.insert(callees.begin(), callees.end());
     }
   }
+  stk_deep_callees(sh);  // (the bodies the callees pass them on to)
 }
 
 // A call site of a body's plan: the methods that keep what it passes, the registers escaped for any other method and the
@@ -9242,6 +9382,7 @@ struct StkPlan {
   std::map<std::size_t, std::vector<unsigned>> pre;  // by instruction index
   std::map<std::size_t, StkSite> sites;              // by pc
   std::set<std::size_t> news;                         // by pc
+  std::map<std::size_t, std::string> srets;           // the calls whose method may make its instance in the slot, by pc
 };
 
 // The plan of a method body (empty when it has no new site and is no callee). The stack objects are the instances of its
@@ -9250,7 +9391,8 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   StkPlan plan;
   const auto nw = sh.stk_news.find(&irep);
   const bool callee = sh.stk_callees.count(&irep) != 0;
-  if (nw == sh.stk_news.end() && !callee) return plan;
+  const auto sr = sh.stk_srets.find(&irep);
+  if (nw == sh.stk_news.end() && !callee && sr == sh.stk_srets.end()) return plan;
   if (oc.heap || oc.kind != Kind::Method) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
   const EscFlow f = esc_flow(sh, irep, esc_param_bits(irep));
   if (!f.ok) throw std::runtime_error("internal: a body of objects kept on the stack is not analyzed");
@@ -9259,6 +9401,10 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
     if (nw != sh.stk_news.end() && f.call[i].fresh && f.bit[i] >= 0 && nw->second.count(f.insns[i].pc) != 0) {
       sb |= std::uint64_t{1} << f.bit[i];
       plan.news.insert(f.insns[i].pc);
+    }
+    if (sr != sh.stk_srets.end() && f.call[i].guarded && f.bit[i] >= 0 && sr->second.count(f.insns[i].pc) != 0) {
+      sb |= std::uint64_t{1} << f.bit[i];
+      plan.srets[f.insns[i].pc] = f.call[i].name;
     }
   }
   if (callee) {
@@ -9305,12 +9451,12 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
     s.a = cl.a;
     s.n = cl.n;
     s.self = cl.self;
-    stk_safe(sh, cl.name, P, (bits & cb) == 0, s.safe, nullptr);
+    stk_safe(sh, cl.name, P, true, s.safe, nullptr);  // (a callee passes its parameters on to sealed bodies: stk_deep_bad)
     s.escape = holding(i, bits);
     s.pos.assign(P.begin(), P.end());
     for (int m : s.safe) {
       if (sh.methods[m] != nullptr && s.before.empty()) {
-        s.fix = holding(i, sb);
+        s.fix = holding(i, sb | cb);  // (a callee's own callee may move its parameters too)
         s.before = oc.fresh();
         decl += "  (let " + s.before + " long (const long 0))\n";
       }
@@ -9396,11 +9542,33 @@ void stk_post(Ctx &c, std::size_t pc, std::streamoff mark) {
 std::string stk_new_rec(Ctx &c, unsigned a, unsigned n) {
   (void)a;
   (void)n;
+  if (!c.sret.empty() && c.sret_pcs.count(c.pc) != 0) return c.sret;  // (the caller's slot, or NULL: sret_news)
   if (c.stk == nullptr || c.stk->news.count(c.pc) == 0) return "";
   const std::string rec = "stkobj" + std::to_string(c.pc);
   if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
     c.raw_slots.emplace_back(rec, kObjRecBytes);
   return "$\"" + rec + "\"";
+}
+
+// A method whose last news may fill its caller's slot (sret_news), when some caller asks: the pointer its function takes the
+// request in (root_frame), and the pcs of those news (stk_new_rec).
+void sret_setup(Ctx &c, const mrb::Irep &irep) {
+  const auto it = c.sh.sret_news.find(&irep);
+  if (it == c.sh.sret_news.end() || c.sh.stk_srets.empty()) return;
+  c.sret = c.fresh();
+  c.sret_pcs = it->second;
+}
+
+// The request of a branch that calls method m at the call being lowered, when it is a site of the body's plan whose
+// instance is made in its slot and m a body that may make it there: the slot, asked right before the call.
+std::string sret_ask(Ctx &c, int m, const std::string &name) {
+  if (c.stk == nullptr || !sret_target(c.sh, m) || c.sh.stk_srets.empty()) return "";
+  const auto it = c.stk->srets.find(c.pc);
+  if (it == c.stk->srets.end() || it->second != name) return "";
+  const std::string rec = "stkobj" + std::to_string(c.pc);
+  if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
+    c.raw_slots.emplace_back(rec, kObjRecBytes);
+  return "(eval (call void &\"mrbbc_sret_ask\" $\"" + rec + "\")) ";
 }
 
 // Blocks given to program methods that do not let them escape (docs/notes/mrbbc-pathb.md, "Blocks given to program
@@ -10085,6 +10253,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.mret = c.fresh();
   }
   if (kind == Kind::Method && flt_ret(sh, irep)) c.fret = c.fresh();
+  if (kind == Kind::Method) sret_setup(c, irep);  // (objects a callee makes in its caller's slot)
   emit_vargs_fill(c, sh, irep);
   // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
   // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
@@ -11336,7 +11505,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.esc = &esc;
   }
   StkPlan stk = stk_plan(sh, irep, oc);  // Objects kept on the stack (stk_plan)
-  if (!stk.prologue.empty() || !stk.news.empty() || !stk.sites.empty() || !stk.pre.empty()) {
+  if (!stk.prologue.empty() || !stk.news.empty() || !stk.sites.empty() || !stk.pre.empty() || !stk.srets.empty()) {
     const std::string prologue = oc.body.str();
     oc.body.str(std::string());
     oc.body << stk.prologue << prologue;
