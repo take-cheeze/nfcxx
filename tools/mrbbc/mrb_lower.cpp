@@ -457,6 +457,7 @@ struct Shared {
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_late;
   // Stack objects in blocks (stk_blocks): the block bodies whose news may be stack sites
   std::set<const mrb::Irep *> stk_blocks;
+  const mrb::Irep *stk_main = nullptr;  // the main program, whose reps are the bodies it defines (esc_flow)
   std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
   // Operator methods (opsend_prepare): the names of + - * / that a method body of the program defines with one parameter;
   // ADD .. DIV of those count as guarded calls of the name in esc_flow, and the lowered operator's slow path dispatches
@@ -9006,6 +9007,8 @@ bool esc_modeled(int op) {
     case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_AREF: case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_STRCAT:
     case mrb::OP_HASH: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC: case mrb::OP_FSTRING:
     case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:  // (a block's: stk_blocks)
+    case mrb::OP_TCLASS: case mrb::OP_OCLASS: case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_EXEC:  // (the main
+    case mrb::OP_SCLASS: case mrb::OP_TDEF: case mrb::OP_ALIAS: case mrb::OP_UNDEF: case mrb::OP_STOP:     // program's)
       return true;
     default:
       return false;
@@ -9060,7 +9063,7 @@ std::uint64_t esc_param_bits(const mrb::Irep &irep) {
 
 EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) {
   EscFlow f;
-  if (!irep.catches.empty() || !irep.reps.empty() || sh.pruned.count(&irep) != 0) return f;
+  if (!irep.catches.empty() || (!irep.reps.empty() && &irep != sh.stk_main) || sh.pruned.count(&irep) != 0) return f;
   f.insns = mrb::decode_iseq(irep);
   const std::vector<mrb::Insn> &insns = f.insns;
   const std::size_t n = insns.size();
@@ -9775,7 +9778,7 @@ void stk_deep_callees(Shared &sh) {
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
 void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies);
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
 
 void stk_prepare(Shared &sh, const mrb::Irep &root) {
   if (g_module_mode || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;  // (a 4-byte value holds no stack address)
@@ -9796,7 +9799,7 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   sret_prepare(sh, bodies);
   stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
   sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
-  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies);  // (and the blocks' news: stk_blocks)
+  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root);  // (and the blocks' news: stk_blocks)
   for (const mrb::Irep *b : all) {
     const auto e = sh.esc.find(b);
     if ((e == sh.esc.end() || !e->second.ok) && sh.stk_blocks.count(b) == 0) continue;
@@ -9869,8 +9872,8 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   const auto sr = sh.stk_srets.find(&irep);
   const auto lt = sh.sret_late.find(&irep);  // (news in the caller's slot used before their return: sret_more)
   if (nw == sh.stk_news.end() && !callee && sr == sh.stk_srets.end() && lt == sh.sret_late.end()) return plan;
-  if (oc.kind == Kind::Block && (oc.heap || sh.stk_blocks.count(&irep) == 0)) return plan;  // (stk_blocks)
-  if (oc.heap || (oc.kind != Kind::Method && oc.kind != Kind::Block)) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
+  if ((oc.kind == Kind::Block || oc.kind == Kind::Main) && (oc.heap || sh.stk_blocks.count(&irep) == 0)) return plan;
+  if (oc.heap || (oc.kind != Kind::Method && oc.kind != Kind::Block && oc.kind != Kind::Main)) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
   const EscFlow f = esc_flow(sh, irep, esc_param_bits(irep));
   if (!f.ok) throw std::runtime_error("internal: a body of objects kept on the stack is not analyzed");
   std::uint64_t sb = 0, cb = 0, late = 0;
@@ -10163,8 +10166,17 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
 // closure), and its plan escapes the objects before any use that might keep them, a store into an upvar (SETUPVAR), a
 // return to its yielder (`next`) and a call that does not keep them included. A block is analyzed when it has no nested
 // block and no catch table (esc_flow), and is not a class body's, a define_method's body or a Class.new block.
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
   std::set<const mrb::Irep *> all = bodies;
+  // the main program: its reps are the methods and classes it defines, which do not see its registers; it makes no closure
+  // (BLOCK, LAMBDA and METHOD are not modeled), and its class bodies (EXEC) are passed only the class
+  sh.stk_main = &root;
+  if (root.catches.empty() && esc_flow(sh, root, 1).ok) {
+    sh.stk_blocks.insert(&root);
+    all.insert(&root);
+  } else {
+    sh.stk_main = nullptr;
+  }
   for (const auto &bl : sh.block_ids) {
     const mrb::Irep *b = bl.first;
     if (b == nullptr || !b->reps.empty() || !b->catches.empty() || sh.class_blocks.count(b) != 0 ||
@@ -10182,7 +10194,7 @@ std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Ire
 void opsend_begin(Ctx &c, const mrb::Insn &in) {
   c.op_send = 0;
   const char *name = opsend_name(in.op);
-  if (name == nullptr || c.sh.op_sends.count(name) == 0 || (c.kind != Kind::Method && c.kind != Kind::Block)) return;
+  if (name == nullptr || c.sh.op_sends.count(name) == 0 || (c.kind != Kind::Method && c.kind != Kind::Block && c.kind != Kind::Main)) return;
   bool site = false;
   if (c.esc != nullptr) {
     const auto it = c.esc->sites.find(c.pc);
