@@ -535,7 +535,15 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
    build. Adding the same units again finds the file; qbemir_link then puts the saved code in place of MIR's code
    generation (the units are still translated and linked: the code refers to their data and to other functions by
    their MIR items). Items are known by their number in the context's modules once MIR_link has made its own (the same
-   units make the same); an import MIR makes while generating code (its helpers, mir.*) by name. */
+   units make the same); an import MIR makes while generating code (its helpers, mir.*) by name.
+   The directory is kept within a bound (cachetrim): each save deletes the least recently used files beyond it. */
+
+/* for the directory's housekeeping (cachetrim), kept with the code that uses them */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
 
 static void *xrealloc(void *, size_t);
 
@@ -694,6 +702,131 @@ fnv(uint64_t h, const void *p, size_t n)
 	return h;
 }
 
+/* ---- the cache directory's bound ----
+   Nothing else deletes a cache file, and every distinct input, every optimization level and every qbemir build (the
+   key holds a hash of the build) adds one: another build's files are never read again. So the directory is kept
+   within QBEMIR_CACHE_MAX bytes (default 256 MiB), least recently used first: a file's mtime is when it was written or
+   last loaded (cacheload refreshes it, at most once an hour so that a hit is not a write every run). The bound is
+   checked after each save, which is rare (only when something was compiled), by one readdir and a stat per file. */
+
+#define CACHE_MAX_DEFAULT (256ull << 20)
+#define CACHE_TOUCH_AGE 3600      /* seconds: a hit older than this refreshes the file's mtime */
+#define CACHE_TMP_AGE (24*3600)   /* seconds: a temporary file this old is a writer that died */
+
+static const char hexdig[] = "0123456789abcdef";
+
+/* QBEMIR_CACHE_MAX: bytes, with an optional K, M or G (binary); 0 for no bound. Anything else: the default */
+static uint64_t
+cachemax(void)
+{
+	const char *s = getenv("QBEMIR_CACHE_MAX");
+	char *e;
+	unsigned long long v;
+
+	if (!s || !*s)
+		return CACHE_MAX_DEFAULT;
+	errno = 0;
+	v = strtoull(s, &e, 10);
+	if (errno || e == s)
+		return CACHE_MAX_DEFAULT;
+	switch (*e) {
+	case 'k': case 'K': v <<= 10; e++; break;
+	case 'm': case 'M': v <<= 20; e++; break;
+	case 'g': case 'G': v <<= 30; e++; break;
+	}
+	if (*e)
+		return CACHE_MAX_DEFAULT;
+	return v ? v : UINT64_MAX;
+}
+
+typedef struct { char name[40]; uint64_t size; struct timespec mt; } CFile;
+
+static int
+cfileolder(const void *a, const void *b)
+{
+	const CFile *x = a, *y = b;
+	if (x->mt.tv_sec != y->mt.tv_sec)
+		return x->mt.tv_sec < y->mt.tv_sec ? -1 : 1;
+	if (x->mt.tv_nsec != y->mt.tv_nsec)
+		return x->mt.tv_nsec < y->mt.tv_nsec ? -1 : 1;
+	return strcmp(x->name, y->name);
+}
+
+/* Keep dir's cache files within max bytes: past it, delete the least recently used down to 3/4 of max, so that the
+   next few saves do not each delete again. keep (a file name, or 0) is never deleted: the file this process has just
+   written. Only the cache's own names are touched (32 hex digits and .qmc, and qbemir_cache_save's temporary
+   .qmc.PID.tmp); any other file is left alone and not counted. Other processes may load, write or delete the same files
+   at the same time: a file gone meanwhile is not an error, and a temporary file is deleted only once it is a day old
+   (younger, it is being written, and counts). 0, or -1 when dir cannot be read. */
+static int
+cachetrim(const char *dir, uint64_t max, const char *keep)
+{
+	DIR *d;
+	struct dirent *de;
+	CFile *fl = 0;
+	size_t nf = 0, cap = 0;
+	uint64_t total = 0;
+	time_t now = time(0);
+	int fd;
+
+	if (!(d = opendir(dir)))
+		return -1;
+	fd = dirfd(d);
+	while ((de = readdir(d))) {
+		const char *nm = de->d_name, *p;
+		struct stat st;
+		size_t k;
+
+		if (strspn(nm, hexdig) != 32 || strncmp(nm + 32, ".qmc", 4) != 0)
+			continue;
+		if (nm[36] == '.') {   /* a temporary file? */
+			p = nm + 37;
+			k = strspn(p, "0123456789");
+			if (k == 0 || strcmp(p + k, ".tmp") != 0)
+				continue;
+		} else if (nm[36])
+			continue;
+		if (fstatat(fd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode))
+			continue;
+		if (nm[36]) {
+			if (now - st.st_mtime > CACHE_TMP_AGE)
+				unlinkat(fd, nm, 0);
+			else
+				total += (uint64_t)st.st_size;
+			continue;
+		}
+		if (nf == cap) {
+			cap = cap ? 2 * cap : 64;
+			fl = xrealloc(fl, cap * sizeof *fl);
+		}
+		memcpy(fl[nf].name, nm, 37);
+		fl[nf].size = (uint64_t)st.st_size;
+		fl[nf].mt = st.st_mtim;
+		total += fl[nf].size;
+		nf++;
+	}
+	if (total > max) {
+		qsort(fl, nf, sizeof *fl, cfileolder);
+		for (size_t i = 0; i < nf && total > max / 4 * 3; i++) {
+			if (keep && strcmp(fl[i].name, keep) == 0)
+				continue;
+			if (unlinkat(fd, fl[i].name, 0) == 0 || errno == ENOENT)
+				total -= fl[i].size;
+		}
+		if (getenv("QBEMIR_CACHEDEBUG"))
+			fprintf(stderr, "qbemir cache: %s trimmed to %llu bytes\n", dir, (unsigned long long)total);
+	}
+	closedir(d);
+	free(fl);
+	return 0;
+}
+
+int
+qbemir_cache_trim(const char *dir, unsigned long long max)
+{
+	return cachetrim(dir, max ? (uint64_t)max : cachemax(), 0);
+}
+
 int
 qbemir_cache_save(QbeMir *q)
 {
@@ -724,6 +857,7 @@ qbemir_cache_save(QbeMir *q)
 		return -1;
 	}
 	q->cdirty = 0;
+	cachetrim(q->cachedir, cachemax(), strrchr(path, '/') + 1);   /* the directory has grown: keep it bounded */
 	return 0;
 }
 
@@ -893,11 +1027,12 @@ cacheload(QbeMir *q)
 	unsigned char *file;
 	Loaded *ld = 0;
 	size_t nld = 0, total = 0;
+	struct stat st;
 
 	cachepath(q, path, sizeof path);
 	if (!(f = fopen(path, "rb")))
 		return;
-	if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+	if (fstat(fileno(f), &st) != 0 || fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
 		fclose(f);
 		return;
 	}
@@ -959,6 +1094,9 @@ cacheload(QbeMir *q)
 				unwind(q, fi, code, ld[i].len, &ld[i].fr);
 			}
 			q->cloaded = nld;
+			/* a hit: the file is recently used, for the directory's bound (cachetrim); refreshed at most hourly */
+			if (time(0) - st.st_mtime > CACHE_TOUCH_AGE)
+				utimensat(AT_FDCWD, path, 0, 0);
 		} else {   /* not in place: forget the file; MIR compiles every function */
 			for (size_t i = 0; i < q->ncent; i++)
 				free(q->cent[i].b);

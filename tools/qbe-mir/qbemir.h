@@ -36,10 +36,17 @@ void qbemir_init(QbeMir *);
    saved there for the same units (same text, order, optimization level and qbemir build) in place of compiling it, and
    saves the code it compiles. The code is made relocatable, which costs a little speed (no address in an immediate).
    With lazy linking the functions compiled later are saved by qbemir_cache_save (call it before the process exits);
-   eager linking saves at once. 0 on success. */
+   eager linking saves at once. 0 on success.
+   The directory is kept within a bound, QBEMIR_CACHE_MAX bytes (K, M or G suffix; 0 for none; default 256 MiB): each
+   write deletes the least recently used cache files (by mtime; a hit refreshes it hourly) past it, down to 3/4 of it.
+   Only the cache's own files are deleted; other files in dir are not touched. */
 int qbemir_cache(QbeMir *, const char *dir);
-/* Write the cache file if this process compiled code it did not have. 0 on success or nothing to write. */
+/* Write the cache file if this process compiled code it did not have, then keep dir within its bound. 0 on success or
+   nothing to write. */
 int qbemir_cache_save(QbeMir *);
+/* Trim the cache directory dir as a write does: to max bytes, or (max 0) QBEMIR_CACHE_MAX's bound. 0, or -1 when dir
+   cannot be read. */
+int qbemir_cache_trim(const char *dir, unsigned long long max);
 /* How many functions qbemir_link took from the cache, and how many MIR compiled into it. */
 void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
 /* The MIR text of every module (before qbemir_link). */

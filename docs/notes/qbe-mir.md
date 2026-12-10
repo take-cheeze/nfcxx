@@ -161,10 +161,22 @@ does not compile them again. The file is named by a hash of everything the code 
   eagerly), and saved: lazily compiled ones when the process ends (`qbemir_cache_save`; qbemir-run does it at exit).
 - **Safety.** The file has a checksum; a file that does not read, or a function whose items cannot all be found, is not
   used, and MIR compiles instead. Files are written to a temporary name and renamed.
+- **The bound.** Each distinct input, optimization level and qbemir build adds a file, so the directory is kept within
+  `QBEMIR_CACHE_MAX` bytes (a `K`, `M` or `G` suffix; `0` for no bound; 256 MiB by default). After each write
+  (`qbemir_cache_save`) the cache's files past the bound are deleted least recently used first, down to 3/4 of it so
+  that the next writes do not each delete again. "Used" is the file's mtime: when it was written, or when a run last
+  loaded it (refreshed with `utimensat` at most once an hour, so a hit is not a write every run). Only the cache's own
+  names are touched (32 hex digits and `.qmc`, and its `.qmc.PID.tmp`); other files in the directory are neither counted
+  nor deleted. Processes may share the directory: a file another one deleted meanwhile is not an error, a process that
+  has opened a file reads it whole even if it is deleted, and a temporary file is deleted only once it is a day old (a
+  writer that died; younger, it counts). Files of another qbemir build are never read again, so never refreshed: dead
+  weight at once, they age and go first as new files come. `qbemir-run --cache-trim DIR` (`qbemir_cache_trim`) trims without running anything.
 
 `eh_libstdcxx_throw`: compiled lazily, 262 ms of compiling during its run; from the cache, 63 functions loaded in the
 link step (7 ms), and its run takes 20 ms. All of Path B's cases and QBE's tests pass from a filled cache with nothing
-compiled again (`tests/qbe-mir/cache.sh` checks that, the same output, and a corrupted file). Relocatable code costs
+compiled again (`tests/qbe-mir/cache.sh` checks that, the same output, and a corrupted file). `tests/qbe-mir/cache-trim.sh`
+fills a directory with 20 programs past a bound of about five: the files stay within it after every run, a program
+used in between survives and keeps loading from the cache, and other files stay untouched. Relocatable code costs
 little: an address is a 10-byte `movabs` where it could have been a 32-bit immediate.
 
 ## Status

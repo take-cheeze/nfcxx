@@ -1,6 +1,7 @@
 /* qbemir-run: run QBE IL in this process through qbemir (docs/notes/qbe-mir.md).
 
      qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
+     qbemir-run --cache-trim DIR
 
    Each FILE.ssa is a unit of QBE IL; each --driver FILE.c a unit of C, compiled by MIR's c2mir into the same context
    (QBE's tests keep their C drivers this way). After linking, main(argc, argv) of any unit runs and its value is the
@@ -8,7 +9,8 @@
    prints the MIR of every unit on standard error; --time prints the time of each step on standard error (with --cache
    also, at exit, how many functions came from the cache and how many were compiled); --cache DIR keeps the machine
    code in DIR for the next run of the same units (qbemir_cache); -l loads a shared library (-lstdc++, or a path) whose
-   symbols the units then find through dlsym. */
+   symbols the units then find through dlsym. --cache-trim DIR only trims the cache in DIR to its bound
+   (QBEMIR_CACHE_MAX), as every write to it does (qbemir_cache_trim). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +92,12 @@ main(int argc, char **argv)
 			tm = 1;
 		else if (strcmp(argv[a], "--cache") == 0 && a+1 < argc)
 			cache = argv[++a];
+		else if (strcmp(argv[a], "--cache-trim") == 0 && a == 1 && argc == 3) {
+			if (qbemir_cache_trim(argv[2], 0) == 0)
+				return 0;
+			fprintf(stderr, "qbemir-run: cannot read the cache %s\n", argv[2]);
+			return 2;
+		}
 		else if (strncmp(argv[a], "-l", 2) == 0 && (argv[a][2] || a+1 < argc)) {
 			/* a shared library whose symbols the units may use (libstdc++ for C++ from Path B): -lNAME or a path */
 			const char *l = argv[a][2] ? argv[a] + 2 : argv[++a];
@@ -105,7 +113,8 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[a], "--driver") == 0 && a+1 < argc && nc < 256)
 			c[nc++] = argv[++a];
 		else if (argv[a][0] == '-') {
-			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
+			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n"
+			                "       qbemir-run --cache-trim DIR\n");
 			return 2;
 		} else if (nil < 256)
 			il[nil++] = argv[a];
