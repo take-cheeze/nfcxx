@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build qbemir (tools/qbe-mir; docs/notes/qbe-mir.md): QBE IL compiled to machine code in memory by MIR, in process.
 #   build/qbe-mir/libqbemir.a   the library (qbemir.h): QBE's parser, the translator, MIR and c2mir
+#   build/qbe-mir/libqbemir.so  the same, exporting only qbemir_* (lib/eval dlopens it: NFCEVAL_JIT=qbemir)
 #   build/qbe-mir/qbemir-run    runs IL (and C drivers through c2mir) in its own process
 # MIR is the submodule 3rd/mir: the fork take-cheeze/mir, where each change to MIR is a branch on upstream
 # (vnmakarov/mir):
@@ -44,5 +45,10 @@ build=$(cat "$t/qbemir.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-
 "$cc" -O2 -fno-strict-aliasing -fPIC -shared -o "$out/libnfcxxld.so" "$root/be/nfcxx_ldrt.c" -lm & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
+# The same as a shared object that exports only qbemir_* (everything else is local, so a host's symbols cannot interpose on
+# QBE's or MIR's): lib/eval dlopens it for its qbemir route (docs/notes/eval.md), so that hosts need not link MIR.
+printf '{ global: qbemir_*; local: *; };\n' > "$out/o/libqbemir.map"
+"$cc" -shared -o "$out/libqbemir.so" -Wl,--version-script="$out/o/libqbemir.map" \
+  "$out"/o/{qbemir,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o -ldl -lm -lpthread
 "$cc" -rdynamic -o "$out/qbemir-run" "$out/o/qbemir-run.o" "$out/libqbemir.a" -ldl -lm -lpthread
-echo "built: $out/qbemir-run, $out/libqbemir.a, $out/libnfcxxld.so"
+echo "built: $out/qbemir-run, $out/libqbemir.a, $out/libqbemir.so, $out/libnfcxxld.so"

@@ -31,7 +31,7 @@ tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit co
 tests/lib/run.sh          # freestanding library tests (both backends)
 tests/builtins/run.sh     # compiler builtin probes (docs/notes/builtins.md)
 ./nfcxx -shared x.cpp -o x.so # shared object; lib/eval/ evaluates C++ snippets at run time (docs/notes/eval.md)
-tests/eval/run.sh         # nfceval library and -shared (both backends)
+tests/eval/run.sh         # nfceval library and -shared (both backends; Path B also in process through qbemir, NFCEVAL_JIT=qbemir)
 tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called through C++ function types (docs/notes/ffi.md)
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)

@@ -90,7 +90,7 @@ EXIT_PARTIAL = 3
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -102,6 +102,7 @@ end
 $qbe_path = nil
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
 $il_path = nil
+$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's qbemir route, docs/notes/eval.md)
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
 
 def qbe_binary
@@ -496,11 +497,13 @@ while args.first&.start_with?("-") && args.first != "-"
   when /\A--target=(i386|i386_regparm3)\z/ then $target32 = $1
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
+  when "--il-only" then $il_only = true
   when /\A--qbe=(.+)\z/ then $qbe_path = $1
   else usage_exit
   end
 end
 usage_exit unless args.size == 1
+usage_exit if $il_only && $il_path.nil?
 usage_exit if safe && output.nil?
 usage_exit if asan && safe   # both replace malloc and check accesses: one at a time
 Qbe.safe = safe
@@ -662,6 +665,10 @@ unless x86_asm.empty? || x87_target_x86_64?
   exit EXIT_PARTIAL
 end
 File.write($il_path, il) if $il_path
+if $il_only
+  skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
+  exit(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
+end
 # NFCXX_SSA_CHUNK_MB=N: QBE runs on chunks of about N MB of functions (pathb-ssa-split.rb), not on the whole module at once.
 def assemble_split(il, file)
   mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s

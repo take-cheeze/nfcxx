@@ -1,6 +1,8 @@
 // nfceval host test: exit status 0 when every check passes. Run by tests/eval/run.sh, which sets
 // NFCEVAL_CACHE, NFCXX, NFCXX_BACKEND and passes the include directory of vec3.hpp as argv[1].
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 
 // The library is a separate translation unit (lib/eval/nfceval.cpp, linked by tests/eval/run.sh), or, in
@@ -40,6 +42,7 @@ static int run_tests(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string inc = argc > 1 ? argv[1] : ".";
   nfceval::Engine eng;
+  std::printf("-- route: %s\n", eng.route() == nfceval::Engine::Route::qbemir ? "qbemir (in process)" : "shared object");
   eng.add_flag("-I" + inc);
   eng.include("<vector>");
   eng.include("<stdexcept>");
@@ -140,6 +143,11 @@ static int run_tests(int argc, char** argv) {
     eng2.bind_method("Counter_bump", &Counter::bump);
     CHECK(eng2.eval<int>("counter * 2") == 42);
     CHECK(eng2.compiles() == 0 && eng2.loads() == 1);
+    // qbemir: the machine code too comes from the cache (the first engine's call saved it), nothing compiled by MIR
+    if (eng2.route() == nfceval::Engine::Route::qbemir) {
+      CHECK(eng2.jit_cached() > 0 && eng2.jit_compiled() == 0);
+      if (eng2.jit_compiled() != 0) std::printf("qbemir: %lu cached, %lu compiled\n", eng2.jit_cached(), eng2.jit_compiled());
+    }
   }
 
   std::printf("-- compile error: exception with the compiler's output, snippet line numbers\n");
@@ -195,6 +203,27 @@ static int run_tests(int argc, char** argv) {
     got = std::string(e.what()).find("vector::_M_range_check") != std::string::npos;
   }
   CHECK(got);
+
+  // A bound host function throws through the snippet's frames: Path B's code (a shared object, or qbemir's in process, with its
+  // unwind tables registered) unwinds with the host's own runtime. The gcc backend's snippets use EDG's runtime (docs/notes/eval.md).
+  const char* be = std::getenv("NFCXX_BACKEND");
+  if (!(be && std::string(be) == "gcc")) {
+    std::printf("-- exception thrown by a bound host function, caught in the snippet or passed on as RuntimeError\n");
+    eng.bind_fn("host_throw", [](int v) -> int {
+      if (v > 0) throw std::runtime_error("thrown by the host");
+      return v;
+    });
+    CHECK(eng.eval<int>("struct D { int& c; ~D() { ++c; } }; int n = 0; try { D d{n}; return host_throw(1); }"
+                        " catch (const std::runtime_error& e) { return std::string(e.what()) == \"thrown by the host\" ? 10 + n : 0; }") == 11);
+    got = false;
+    try {
+      eng.eval<int>("host_throw(2)");
+    } catch (const nfceval::RuntimeError& e) {
+      got = std::string(e.what()) == "thrown by the host";
+    }
+    CHECK(got);
+    eng.unbind("host_throw");
+  }
 
   std::printf("-- rebinding: same name, new object (same type: no recompile), then a different type\n");
   int other = 1000;

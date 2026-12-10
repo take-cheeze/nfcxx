@@ -336,7 +336,18 @@ die("pathb-cc: --asan needs the SSA emitter (--emitter=ssa)") unless asan.empty?
 rc = 0
 emit_err = File.join(tmp, "#{n}.emit")
 s_path = File.join(tmp, "#{n}.s")
-ssa_cmd = [File.join(ROOT, "scripts", "pathb-ssa-build"), "--qbe=#{qbe}", "-o", s_path, *i386opt, *pic, *nopie, *ldopt,
+# NFCXX_PATHB_IL=1: the output (-o) is the unit's QBE IL, not an object: no QBE, no assembler (lib/eval's qbemir route, which
+# compiles the IL in process; docs/notes/eval.md). The SSA emitter only; a unit that needs native helpers is refused.
+il_only = ENV["NFCXX_PATHB_IL"] == "1"
+if il_only
+  die("pathb-cc: NFCXX_PATHB_IL needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
+  die("pathb-cc: #{src}: NFCXX_PATHB_IL: the unit needs GNU vector helpers (a native object)", 3) if vec_obj
+  ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
+  ldopt.delete("--vectorize-assoc")
+  ldopt.delete("--avx2")
+end
+il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
+ssa_cmd = [File.join(ROOT, "scripts", "pathb-ssa-build"), "--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt,
            *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # The SSA route's budget grows with the IR it is given: QBE with the default loop vectorizer takes about 23 s per MB of IL (a
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
@@ -361,6 +372,13 @@ if emitter == "ssa"
       FileUtils.cp(ir, keep)
     end
     exit rc
+  end
+  if il_only
+    unless keep.empty?
+      FileUtils.mkdir_p(keep)
+      FileUtils.cp(ir, keep)
+    end
+    exit 0
   end
 end
 
