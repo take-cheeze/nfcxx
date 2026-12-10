@@ -2509,11 +2509,47 @@ static void private_const_error(const MClass *owner, const char *name) {
   mrbbc_raise("NameError", msg);
 }
 
+/* The constant cache (see "lookup caches"): keyed by the site's scope, which is a scope string (mrbbc_getconst_lex), NULL
+ * (mrbbc_getconst) or the class of an A::B read (mrbbc_getmcnst), and its name string (the lowered code's static strings).
+ * Valid while meth_epoch holds (a constant set, a class made or named, an include, a superclass, and every collection bump
+ * it). Only a found constant is cached; a NameError is raised each time. */
+typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define CONST_CACHE_SIZE 4096
+#else
+#define CONST_CACHE_SIZE 32
+#endif
+static ConstCache const_cache[CONST_CACHE_SIZE];
+
+static void getmcnst_walk(MV *dst, const MV *cbase, const char *name);
+/* name keys the cache by its address: a string that lives as long as the program (mrbbc_getmcnst_dyn for any other) */
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
+  ConstCache *e;
+  MV v;
+  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  e = &const_cache[lookup_slot(cls_of(cbase), name, CONST_CACHE_SIZE)];
+  if (e->scope == cls_of(cbase) && e->name == name && e->epoch == meth_epoch) {
+    *dst = e->val;
+    return;
+  }
+  /* a private constant raises in the walk, so it is never cached */
+  getmcnst_walk(&v, cbase, name);
+  e->scope = cls_of(cbase);
+  e->name = name;
+  e->val = v;
+  e->epoch = meth_epoch;
+  *dst = v;
+}
+
+void mrbbc_getmcnst_dyn(MV *dst, const MV *cbase, const char *name) {
+  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  getmcnst_walk(dst, cbase, name);
+}
+
+static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
   MClass *c, *core;
   MConst *e;
   char full[512];
-  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
   c = cls_of(cbase);
   e = const_find(c, name);
   if (e != NULL) {
@@ -2678,16 +2714,6 @@ void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
  * the top level (mrbbc_getconst). A scope that names no class is skipped. */
 static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
 
-/* A constant read in a lexical scope, through the constant cache (see "lookup caches"): keyed by the scope and name strings
- * of the site (the lowered code's static strings), valid while meth_epoch holds (a constant set, a class made or named, an
- * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
-typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define CONST_CACHE_SIZE 4096
-#else
-#define CONST_CACHE_SIZE 32
-#endif
-static ConstCache const_cache[CONST_CACHE_SIZE];
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
   MV v;
