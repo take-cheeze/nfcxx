@@ -50,10 +50,10 @@ def kept(n)
   i = 0
   while i < 3
     q = -> { i }
-    ids << q.object_id
+    ids << [q.object_id, q]  # (the Proc kept, so its id is not a dead one's again)
     i += 1
   end
-  [out.map { |f| f.(10) }, same, ids.uniq.size]
+  [out.map { |f| f.(10) }, same, ids.map { |e| e[0] }.uniq.size]
 end
 def apply(f, x) = f.(x)
 def passed(n)
