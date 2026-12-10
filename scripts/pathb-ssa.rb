@@ -581,7 +581,10 @@ def pure_rv?(rv) = rv.is_a?(String) || (rv.is_a?(Array) && PURE_OPS.include?(hea
 # they are equal or all registers.
 def one_operand?(ops)
   first = ops[0]
-  ops.each do |v|
+  i = 1
+  while i < ops.size
+    v = ops[i]
+    i += 1
     next if v.eql?(first)
     # Printed differently for sure: two strings that differ, or a string and a form (a string that does not start with a
     # parenthesis does not print as a form).
