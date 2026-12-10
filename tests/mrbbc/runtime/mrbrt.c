@@ -5054,7 +5054,8 @@ void mrbbc_vrest_getidx0(MV *dst, const MV *rest, const MV *ext) {
   mrbbc_getidx0(dst, rest);
 }
 
-/* the builtin size or length (code 0), empty? (1), first (2) and last (3) of a copy of R(rest) */
+static MV vals_sum(const MV *items, long n);
+/* the builtin size or length (code 0), empty? (1), first (2), last (3) and sum (4) of a copy of R(rest) */
 void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code) {
   const MV *items;
   long n;
@@ -5070,6 +5071,7 @@ void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code) {
     case 0: *dst = int_value(n); break;
     case 1: *dst = bool_value(n == 0); break;
     case 2: *dst = n > 0 ? items[0] : nil_value(); break;
+    case 4: *dst = vals_sum(items, n); break;  /* sum (Array#sum of no block, MRBBC_M_SUM) */
     default: *dst = n > 0 ? items[n - 1] : nil_value(); break;
   }
 }
@@ -13828,6 +13830,75 @@ void mrbbc_it_end(MV *dst, MV *st) {
       break;
   }
   for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
+}
+
+/* A rest parameter that is not made (vrest_plan) walked by a builtin iterator's loop (docs/notes/mrbbc-pathb.md, "Rest
+ * parameters walked by a block builtin"): recv, a copy of R(rest), is the Integer count of the elements in ext[1..n], or the
+ * Array once something made it. For the count, the loop's slot is an Array's (mrbbc_it_begin), with st[0] the count and
+ * st[8] the mark (1) that the items are ext's: nothing else can reach them, so the count does not change under the loop. */
+long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, const MV *ext) {
+  long argc = 1;
+  (void)ext;
+  if (!vrest_virtual(recv)) return mrbbc_it_begin(st, recv, args, self, kind);
+  kind &= MRBBC_IT_PAIRS2 - 1;
+  if (!it_ary_kind(kind)) return 0;
+  st[0] = *recv;
+  st[2] = int_value(0);
+  st[3] = *self;
+  st[8] = int_value(1);
+  st[9] = int_value(kind);
+  switch (kind) {
+    case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT:
+      st[7] = new_ary_value((long)int_of(recv));
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX: argc = 2; break;
+    case MRBBC_IT_EACH_WITH_OBJECT: st[1] = args[0]; argc = 2; break;
+    case MRBBC_IT_INJECT_INIT: st[7] = args[0]; argc = 2; break;
+    case MRBBC_IT_INJECT:
+      st[7] = nil_value();
+      if (int_of(recv) > 0) {
+        st[7] = ext[1];
+        st[2] = int_value(1);
+      }
+      argc = 2;
+      break;
+    case MRBBC_IT_SUM: case MRBBC_IT_COUNT: st[7] = int_value(0); break;
+    case MRBBC_IT_ANY: st[7] = bool_value(0); break;
+    case MRBBC_IT_ALL: st[7] = bool_value(1); break;
+    default: break;
+  }
+  return argc;
+}
+
+/* The step of such a loop: the next element of ext (st[8] set), else the Array's step (mrbbc_it_next takes every kind) */
+int mrbbc_it_vstep(MV *st, const MV *ext) {
+  long i, n;
+  if (tag_of(&st[8]) != MRBBC_INT) return mrbbc_it_next(st);
+  n = (long)int_of(&st[0]);
+  i = (long)int_of(&st[2]);
+  if (i >= n) return 0;
+  switch (it_kind(st)) {
+    case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
+      st[4] = st[7];
+      st[5] = ext[1 + i];
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX: st[4] = ext[1 + i]; st[5] = int_value(i); break;
+    case MRBBC_IT_EACH_WITH_OBJECT: st[4] = ext[1 + i]; st[5] = st[1]; break;
+    default: st[4] = ext[1 + i]; break;
+  }
+  st[2] = int_value(i + 1);
+  return 1;
+}
+
+/* dst, a copy of R(rest) that a reader takes as an Array (each's value, the call of a loop's other path): the Array of the
+ * elements, which R(rest) holds from then on when it still holds the count (it may be dead and cleared: live_clears) */
+void mrbbc_vrest_make(MV *dst, MV *rest, const MV *ext) {
+  if (!vrest_virtual(dst)) return;
+  {
+    MV arr = vrest_array(ext, (long)int_of(dst));
+    if (vrest_virtual(rest)) *rest = arr;
+    *dst = arr;
+  }
 }
 
 /* The disp of a block a block runs directly (iter_inline at depth 2 and more): the frame the running block was made in
