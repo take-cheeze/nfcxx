@@ -6239,6 +6239,17 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
 
 static ir_tab ir_abi_tab;
 
+/* Whether a leaf sits at an offset its size does not divide (a packed struct's member). */
+static int ir_leaves_unaligned(const ir_leaf *lv, int n)
+{
+  int i;
+  for (i = 0; i < n; i++) {
+    unsigned long long w = lv[i].kind == 'b' ? 1 : lv[i].kind == 'h' ? 2 : (lv[i].kind == 'w' || lv[i].kind == 's') ? 4 : 8;
+    if (lv[i].off % w != 0) return 1;
+  }
+  return 0;
+}
+
 /* Print the (abi-type ...) form of aggregate type t once. */
 /* AArch64 (ir_a64_letter): an aggregate of at most 16 bytes, alignment at most 8, whose scalars are all integers (no
    floating member: an HFA is passed in the SIMD&FP registers, and is not described). */
@@ -6397,6 +6408,10 @@ static void ir_abi_note(a_type_ptr t)
     fputs(" (memory))\n", nf_out);
   } else if (!ir_abi_collect(s, 0, lv, &n, &why)) {
     fprintf(nf_out, " (unsupported \"%s\"))\n", why);
+  } else if (ir_leaves_unaligned(lv, n)) {
+    /* a packed struct with a member off its alignment (libc's epoll_event: a u64 at 4) is MEMORY (System V psABI
+       3.2.3: an object with unaligned fields has class MEMORY), as gcc passes it */
+    fputs(" (memory))\n", nf_out);
   } else if (ir_leaves_have_m(lv, n)) { /* a bare long double or _Float128 (X87 or SSE class): not described */
     fprintf(nf_out, " (unsupported \"%s\"))\n", "long double or _Float128 member");
   } else if (n == 0) {
