@@ -26,7 +26,7 @@ both names, so moving compiler code into a documentation tree cannot hide it.
 Paths are NUL-delimited, preserving spaces and newlines. A failed git comparison
 fails the selector instead of authorizing reduced coverage.
 
-The general `build`, `arm-build` and `macos-suites` jobs now wait for this
+The general `test`, `arm-test` and `macos-suites` jobs now wait for this
 selection. Their dependent matrices retain normal dependency behavior. On an
 isolated PR, only the selector and the required aggregation job execute in the
 general CI workflow; the dedicated bc2cpp workflow keeps its existing triggers

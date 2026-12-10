@@ -259,6 +259,10 @@ def run_loop(args, state, ld_available)
         state.files << a
       end
     elsif a == "--obfuscate-kernels" then state.obfuscate = 1
+    elsif a == "--profile-ir" || starts_with?(a, "--profile-ir=")
+      # docs/notes/profile-ir.md: the counters are written into Path B's assembly (scripts/nfcxx-pathb.rb plans them); the
+      # gcc backend, or a Path B build that fell back to it, has none to offer
+      raise NfcxxExit.new("nfcxx: --profile-ir needs the Path B backend (docs/notes/profile-ir.md)", 2)
     elsif a == "--profile"
       # docs/notes/profiler.md: the Path B route instruments the program (scripts/nfcxx-pathb.rb plans the hooks, the runtime
       # and the link); the gcc backend gets -finstrument-functions on the C compiles, with the profiler runtime linked in.

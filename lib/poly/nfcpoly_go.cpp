@@ -38,8 +38,8 @@ namespace detail {
 namespace {
 
 // ---- the wire format (go/codec.go) -----------------------------------------------------------------------------------
-enum : unsigned char { tNil, tFalse, tTrue, tInt, tFloat, tStr, tArr, tObj, tHandle };
-enum { opEval = 1, opDecl, opCall, opArray, opInspect, opType, opIsArray };
+enum : unsigned char { tNil, tFalse, tTrue, tInt, tFloat, tStr, tArr, tObj, tHandle, tMap };
+enum { opEval = 1, opDecl, opCall, opArray, opInspect, opType, opIsArray, opMap };
 enum { stOK = 0, stScript, stSyntax, stHost, stInternal };  // what nfcgo_do returns
 enum { hostOK = 0, hostException, hostType, hostRepanic, hostPlain, hostThread };  // what host_cb returns
 const unsigned long long kExcBit = 1ULL << 63;  // an id with this bit is an exception, else an object
@@ -367,6 +367,14 @@ struct GoLang : Lang {
         w.u32(static_cast<unsigned>(v.a().size()));
         for (const Var& e : v.a()) encode(w, e);
         break;
+      case Var::Map:  // a map[string]any
+        w.u8(tMap);
+        w.u32(static_cast<unsigned>(v.a().size()));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          w.str(v.keys()[k]);
+          encode(w, v.a()[k]);
+        }
+        break;
       case Var::Obj: {
         auto it = class_ids.find(v.ci());
         if (it == class_ids.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in go");
@@ -410,6 +418,17 @@ struct GoLang : Lang {
         r = Var::array(std::move(out));
         break;
       }
+      case tMap: {
+        unsigned n = rd.u32();
+        std::vector<std::string> keys;
+        std::vector<Var> vals;
+        for (unsigned k = 0; k < n && !rd.bad; ++k) {
+          keys.push_back(rd.str());
+          vals.push_back(decode(rd));
+        }
+        r = Var::map(std::move(keys), std::move(vals));
+        break;
+      }
       case tObj: {
         unsigned long long id = rd.u64();
         rd.u32();
@@ -440,7 +459,28 @@ struct GoLang : Lang {
 
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
-    if (!is_array(v)) return v;
+    int shape = shape_of(v);
+    if (shape == 2) {
+      if (depth > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
+      start();
+      Enter e(this);
+      Wr w;
+      encode(w, v);
+      Reply r = go(opMap, w.b);
+      Rd rd = read_meta(r);
+      if (r.status != stOK) finish_with(r, rd);
+      unsigned n = rd.u32();
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      for (unsigned k = 0; k < n && !rd.bad; ++k) {
+        keys.push_back(rd.str());
+        vals.push_back(deep_var(decode(rd), depth + 1));
+      }
+      Var res = Var::map(std::move(keys), std::move(vals));
+      res.set_src(this);
+      return res;
+    }
+    if (shape != 1) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
     start();
     Enter e(this);
@@ -472,16 +512,19 @@ struct GoLang : Lang {
     return text_op(opInspect, v);
   }
   std::string type_name(const Var& v) override { return text_op(opType, v); }
-  bool is_array(const Var& v) override {
-    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+  // 1 for a slice or an array, 2 for a map with string keys, else 0.
+  int shape_of(const Var& v) {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return 0;
     start();
     Enter e(this);
     Wr w;
     encode(w, v);
     Reply r = go(opIsArray, w.b);
     Rd rd = read_meta(r);
-    return r.status == stOK && rd.u8() == 1;
+    return r.status == stOK ? rd.u8() : 0;
   }
+  bool is_array(const Var& v) override { return shape_of(v) == 1; }
+  bool is_map(const Var& v) override { return shape_of(v) == 2; }
 
   Var call(const Var& target, const std::string& method, const std::vector<Var>& args) override {
     if (target.kind() == Var::Obj) return call_object(target, method, args);
@@ -738,6 +781,16 @@ struct GoLang : Lang {
         std::string body;
         for (std::size_t k = 0; k < ex.size(); ++k) body += (k ? ", " : "") + ex[k];
         type = "[]" + et;
+        return type + "{" + body + "}";
+      }
+      case Var::Map: {
+        std::string body;
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          std::string t;
+          std::string ex = literal(v.a()[k], t);
+          body += (k ? ", " : "") + quote(v.keys()[k]) + ": " + (t == "any" ? ex : "any(" + ex + ")");
+        }
+        type = "map[string]any";
         return type + "{" + body + "}";
       }
       case Var::Obj: {

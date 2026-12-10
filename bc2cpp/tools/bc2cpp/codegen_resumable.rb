@@ -1914,7 +1914,18 @@ class CodeGen
         frame->state = -1;
         for (mrb_int i = 0; i < frame->nregs + 2; ++i) frame->regs[i] = mrb_nil_value();
         mrb_value pool = bc2cpp_frame_pool(M);
-        if (RARRAY_LEN(pool) < BC2CPP_FRAME_POOL_MAX) mrb_ary_push(M, pool, self);
+        // The pool is this runtime's own (never frozen or shared) and made at its full capacity, so a push below it
+        // is a store; libmruby's push is a call.
+        struct RArray* a = mrb_ary_ptr(pool);
+        const mrb_int n = ARY_LEN(a);
+        if (n >= BC2CPP_FRAME_POOL_MAX) return;
+        if (!ARY_EMBED_P(a) && !ARY_SHARED_P(a) && n < a->as.heap.aux.capa) {
+          a->as.heap.ptr[n] = self;
+          a->as.heap.len = n + 1;
+          mrb_field_write_barrier_value(M, (struct RBasic*)a, self);
+        } else {
+          mrb_ary_push(M, pool, self);
+        }
       }
       Bc2cppStepGuard(const Bc2cppStepGuard&) = delete;
       Bc2cppStepGuard& operator=(const Bc2cppStepGuard&) = delete;

@@ -172,6 +172,24 @@ with the runtime (28 dump/load cases); `run_msgpack_fallback.sh` builds the same
 `mrb_cv_get` on a class or module reads that module's constants first, as mruby (one table for both) does: mruby-marshal
 reads `Marshal::MAJOR_VERSION`, which it defines with `mrb_define_const`, through it.
 
+### CRuby C extensions (cruby_compat)
+
+A CRuby C extension compiles unmodified against `tests/mrbbc/runtime/cruby_compat` (`ruby.h`, `ruby/encoding.h`,
+`ruby/thread.h`) and runs in a lowered program. Its README has the details; in short:
+
+- A `VALUE` is the runtime's word, so extensions need the 8-byte layout and the conservative collector.
+- The runtime's special words are CRuby's: false 0, nil 4, true 0x14. A zero-filled VALUE is false, as an extension
+  expects.
+- `gen_names.rb` lists the extension's method names for `--native-method`.
+- `gen_send.rb` writes the dispatcher through which `rb_funcall` reaches builtins by name. It probes the argument counts
+  the lowerer takes, using `--report-all`.
+- A `break` out of a block that a C function yields to ends that C function, as under CRuby.
+
+`tests/mrbbc/runtime/cruby_compat/test/run.sh` builds each test extension with CRuby's mkmf and against the layer, and
+compares the two programs' output: a test extension of the API, and erb's `escape.c` (erb 6.0.2, unmodified).
+The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
+will replace it once it covers the extensions the converter converts.
+
 ### mrbgem layers
 
 The runtime implements the builtins of every mrbgem of mruby it covers, but a real mruby build has only the gems of its
@@ -949,9 +967,18 @@ Unicode case mapping in general and Enumerators remain outside. Of the Rails-dep
 `Enum` (a subclass of Hash), `NotificationLevels` and `TrustLevel` are compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb`
 with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`). An instance of a program's subclass of Hash is a Hash
 value carrying its class (`MHash.cls`), so Hash's builtins apply and the subclass's methods take precedence.
-24 of the site-setting validators (`lib/validators`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
+30 of the site-setting validators (`lib/validators`), two of them with `it` blocks, are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
 `TopMenu`, `ThemeMetadata`, `Acl::Permissions`, `Onebox::DomainChecker`, `MarkdownEndpoint::EmojiConverter` and
-`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`.
+`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`, and 26 files of `JsonApiKit`
+(the `Name` kinds and the `VersionChange` declarations and converters) by `tests/bc2cpp/mrbbc_discourse_json_api_kit.rb`.
+`Wizard::Field`, `NavigationDestination`, `DiscourseEvent` and seven more small files are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_app.rb`, and `ThemeSettingsManager` with eight of its setting types by
+`tests/bc2cpp/mrbbc_discourse_theme_settings.rb`. 20 more `JsonApiKit` files (the error classes, request parameter names and
+fieldsets, anchoring and URLs) are compiled whole by `tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb`, and twelve more small files (`DiskSpace`, two
+middlewares, `EnsureMagic` and others) by `tests/bc2cpp/mrbbc_discourse_app_more.rb`. 26 more (the `JsonApiKit` request
+contracts and inputs, `VaryMiddleware`, `DiscourseLograge` and other small files) are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_site_more.rb`; for them a Symbol block (`reject(&:blank?)`) finds the program's methods on
+core values.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
@@ -1300,12 +1327,12 @@ compile does not, and parallel compiles (make -j) would race to build the same f
 every compile. Falling back to the Ruby costs nothing but the helper's speed, so a stale or missing helper is not worth
 stopping a compile for: it is the setup's job, done once.
 
-In CI the `build` job builds them (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
+In CI the `test` entries that need them build them on a cache miss (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
 built from, plus the QBE revision, keys `build/mrbbc-scripts` with the lowerer and Onigmo it names in the Actions cache), and
 the `test` entries with `mrbbc: true` in `.github/ci-test-matrix.yml` (the cases and the driver-options entries, which run
-`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them, check every stamp with `--check` and run
+`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them (building and saving them on a miss), check every stamp with `--check` and run
 `tests/driver-mrbbc/run.sh`, so those jobs exercise the compiled path. A cache hit costs seconds; a miss about two minutes of
-the build job. The `mrbc-rb` job builds them from scratch as before.
+each such leg. The `mrbc-rb` job builds them from scratch as before.
 
 #### Staleness: the stamp
 
@@ -1526,7 +1553,7 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 
 | Layout | Register | Encoding |
 | --- | --- | --- |
-| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; nil, false, true are 0, 4, 12; any other word is the address of an object whose header gives its tag |
+| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; false, nil, true are 0, 4, 20 (CRuby's words); any other word is the address of an object whose header gives its tag |
 | `4` | a 32-bit word | the same, with small integers in -2^30..2^30-1; on a 64-bit host the objects come from an arena mapped below 2 GB (`MAP_32BIT`, x86-64 Linux) |
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 
@@ -4447,6 +4474,22 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   Together they take a 40-frame run (callgrind) from 10.58 to 8.94 billion instructions (15%): the cell's hit from about 90
   instructions to 40, a method's entry from about 86 to 74, an ivar write from a call of 29 to a few inline. `send_ic_counts.rb`
   checks one site's splats of other counts, a `define_method` body, an alias and an accessor called from cached sites.
+- SEND_IC_INLINE: in the word layouts (8-byte pointers) a site whose count is constant and that passes no keywords takes
+  its cell's hit in the lowered code (`emit_find_ic`). The cell (`SendIC`, 64 bytes, 80 in the 16-byte layout) also
+  holds the method epoch's address, `pending_alias_owner`'s, and a flag and the method's number, set by a fill or a
+  checked hit when the method needs nothing of `def_pending` but a cleared alias owner (`def_plain`: no alias, not a
+  run-time accessor or a `define_method` body, no keyword parameters; their pending values are read only by those
+  bodies, whose own lookups set them). The hit is the flag, the epoch unchanged and the same receiver word; it clears
+  the alias owner. Blocks' self sends (finder 0) take it too: the PPU's main loop block makes 46 million of them in 180
+  frames, each a call of about 39 instructions before. `--no-send-ic-inline` calls `mrbbc_find_ic` at every site.
+- ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
+  common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
+  every other register made nil with one store of the zero word, the frame size being known; `mrbbc_frame_link`
+  registers the frame. Any other call takes `mrbbc_method_enter_bind`. `--no-enter-inline` calls it always.
+
+  Over 180 frames these take mrbbc from 34.33 to 30.13 billion instructions (12%); the C++ route (bc2cpp) runs the same
+  180 frames in 8.65 billion. `send_ic_inline.rb` covers a cached site through a redefinition, a receiver change, a
+  singleton method on the cached receiver, and a plain method called after an alias of an accessor.
 
 #### The hot-path figure and the collector
 

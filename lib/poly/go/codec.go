@@ -11,6 +11,7 @@ package main
 //	tArr     u32 count, values
 //	tObj     u64 id (key in the host's object table), u32 class
 //	tHandle  u64 id (key in handles: a Go value that stays in the interpreter)
+//	tMap     u32 count, then count times: string key (u32 length, bytes), value
 
 import (
 	"encoding/binary"
@@ -27,6 +28,7 @@ const (
 	tArr
 	tObj
 	tHandle
+	tMap
 )
 
 type writer struct{ b []byte }

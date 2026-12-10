@@ -4,7 +4,7 @@ the split LM head, U16 activations, int8 weights, calibrated on 48 random positi
     python build.py [0 1 ... 23 head]      # WORK/builds/out_<name>/compiled.axmodel; ~1 h for all on 32 cores
 
 EXTRA_LAYER_CONFIGS (JSON) appends Pulsar2 quant layer_configs; IMAGE picks the pulsar2 docker image, BUILD_MEMORY caps
-each build's container (default 24g). Targets
+each build's container (default 8g). Targets
 already built are skipped unless REBUILD=1."""
 
 import json
@@ -23,7 +23,7 @@ OPS = ["FullyConnected", "Mul", "Add", "Div", "Sqrt", "ReduceMean", "Sigmoid", "
 EXTRA = json.loads(os.environ.get("EXTRA_LAYER_CONFIGS", "[]"))
 IMAGE = os.environ.get("IMAGE", "pulsar2:7.0-lite")
 KV_SPLIT = os.environ.get("KV_SPLIT") == "1"  # one cache input / new-slot output per KV head (out_layer<L>_kvs)
-MEMORY = os.environ.get("BUILD_MEMORY", "24g")  # docker --memory per build; four uncapped builds at once took the host down
+MEMORY = os.environ.get("BUILD_MEMORY", "8g")  # docker --memory per build (a layer peaks at ~3.7 GB in the container)
 m = K.model()
 srcs = [np.load(K.traj_path(n)) for n in K.CALIB]
 rng = np.random.RandomState(0)
@@ -90,5 +90,6 @@ for tgt in targets:
         ds[k] = f"./calib_{name}/{k}.tar"
     json.dump(config(ds, len(S["hidden_m"])), open(os.path.join(B, f"config/{name}.json"), "w"), indent=1)
     r = PD.build(B, onnx_rel, f"out_{name}", config_path=f"config/{name}.json", timeout=5400, image=IMAGE, memory=MEMORY)
+    m._cache.clear()  # the reference keeps every weight it reads as float32: ~440 MB a layer otherwise kept for the run
     print(name, "success", r.success, "secs", round(time.time() - t0), (r.error or "")[-500:], flush=True)
 print("ALL_DONE", flush=True)

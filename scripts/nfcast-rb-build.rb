@@ -3,6 +3,8 @@
 # the same runtime objects a compiled program links (MrbbcRuntimeCache), exported (-rdynamic) so the interpreter finds the
 # runtime's functions by name.
 #   ruby scripts/nfcast-rb-build.rb [OUTPUT]     default build/nfcast-rb/nfcast-rb
+#   ruby scripts/nfcast-rb-build.rb --cached OUTPUT   a copy of a build kept in build/nfcast-rb (rebuilt when its stamp is not
+#                                                   up to date; for the suites that build the host each run)
 # NFCAST_RB_UNHOSTED=1 builds it with the runtime without libuv (no host I/O, as tests/mrbbc/lower/run.sh builds programs).
 # The build writes OUTPUT.stamp beside it (scripts/nfcxx-mrbbc.rb's stamp: the files the build read and a digest of their
 # contents and of the build's settings); scripts/mrbbc-run.rb runs the default host only when NfcastRbBuild.up_to_date?.
@@ -69,6 +71,37 @@ module NfcastRbBuild
     NfcxxMrbbc.write_stamp(out, settings, inputs.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq)
     out
   end
+
+  # The build of OUT through a kept build (--cached): build/nfcast-rb/cached-(hosted|unhosted)/nfcast-rb, rebuilt only when
+  # its stamp is not up to date (the same check as up_to_date?), then copied to OUT with its stamp. The suites build the host
+  # into their own work directories several times a CI job (each build ~25 s); the copy is the same executable.
+  def cached(out)
+    kept = File.join(ROOT, 'build/nfcast-rb', hosted? ? 'cached-hosted' : 'cached-unhosted', 'nfcast-rb')
+    unless up_to_date?(kept)
+      FileUtils.mkdir_p(File.dirname(kept))
+      tmp = "#{kept}.#{Process.pid}"
+      begin
+        build(tmp)
+        # the executable first: a stamp read in between belongs to the old one, whose digest no longer matches
+        File.rename(tmp, kept)
+        File.rename(NfcxxMrbbc.stamp_path(tmp), NfcxxMrbbc.stamp_path(kept))
+      ensure
+        FileUtils.rm_f([tmp, NfcxxMrbbc.stamp_path(tmp)])
+      end
+    end
+    out = File.expand_path(out)
+    FileUtils.mkdir_p(File.dirname(out))
+    FileUtils.cp(kept, out)
+    FileUtils.cp(NfcxxMrbbc.stamp_path(kept), NfcxxMrbbc.stamp_path(out))
+    out
+  end
 end
 
-puts NfcastRbBuild.build(ARGV[0] || NfcastRbBuild::DEFAULT) if $PROGRAM_NAME == __FILE__
+if $PROGRAM_NAME == __FILE__
+  if ARGV.first == '--cached'
+    abort 'usage: nfcast-rb-build.rb [--cached] [OUTPUT]' unless ARGV.size == 2
+    puts NfcastRbBuild.cached(ARGV[1])
+  else
+    puts NfcastRbBuild.build(ARGV[0] || NfcastRbBuild::DEFAULT)
+  end
+end

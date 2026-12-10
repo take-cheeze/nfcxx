@@ -159,7 +159,7 @@ static void body(MV *ret) {
 }
 
 int main(void) {
-  MV ret = {0}; /* nil in every layout */
+  MV ret = MRBBC_NIL_INIT;
   mrbbc_progname = "gc_test";
   mrbbc_run(body, &ret);
   if (failures != 0) return 1;

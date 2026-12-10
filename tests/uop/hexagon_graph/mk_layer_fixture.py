@@ -2,9 +2,11 @@
 """Make test_onnx_dsp_layer.rb's fixture: a tiny PLaMo 3 decoder layer (and the LM head) in the form nfcxx compiles --
 tools/hexagon-llm/plamo3/export_q8b.py --std (standard int4 DequantizeLinear, RMSNormalization, RotaryEmbedding, Softmax,
 ArgMax) with onnxsim.fuse_dequantize_matmul_nbits applied -- over a made-up model: hidden 256, 4 query and 2 key/value heads
-of 64, MLP 512, vocabulary 512, 8 rows, 128 cache slots, positions up to 256. The weights are random (seed 0).
+of 64, MLP 512, vocabulary 512, 8 rows, 128 cache slots, positions up to 256. The weights are random (seed 0). Also the same
+layer exported with --scatter (the cache rows written by ScatterElements at wslot).
 
-  PYTHONPATH=<onnxsim checkout> mk_layer_fixture.py OUTDIR      (writes OUTDIR/plamo_layer_tiny.onnx)
+  PYTHONPATH=<onnxsim checkout> mk_layer_fixture.py OUTDIR [--scatter]
+      (writes OUTDIR/plamo_layer_tiny.onnx, or with --scatter OUTDIR/plamo_layer_tiny_scatter.onnx)
 """
 import os, pathlib, sys
 
@@ -46,11 +48,13 @@ class TinyModel:
 
 def main():
     out = pathlib.Path(sys.argv[1])
+    scatter = "--scatter" in sys.argv[2:]
     out.mkdir(parents=True, exist_ok=True)
     raw = out / "plamo_layer_tiny.raw.onnx"
-    E.build_block(TinyModel(), [0], str(raw), 128, 8, head_terms=1, kt_cache=True, split_attn=True, write_first=True, std=True)
+    E.build_block(TinyModel(), [0], str(raw), 128, 8, head_terms=1, kt_cache=True, split_attn=True, write_first=True, std=True,
+                  scatter=scatter)
     m = onnxsim.fuse_dequantize_matmul_nbits(onnx.load(str(raw)))
-    onnx.save(m, str(out / "plamo_layer_tiny.onnx"))
+    onnx.save(m, str(out / ("plamo_layer_tiny_scatter.onnx" if scatter else "plamo_layer_tiny.onnx")))
     os.remove(raw)
 
 

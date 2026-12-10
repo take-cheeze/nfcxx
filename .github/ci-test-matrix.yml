@@ -3,7 +3,8 @@
 # `gcc_only: true` exists only for the gcc backend, which runs on pushes to main only (GCC_BACKEND, top of ci.yml). Every
 # other key is read by the job's steps as matrix.<key> (go, interp, sqlvm, onnx, suite, group, backend, pathb, dotnet, mrbbc, emsdk,
 # run, name).
-# mrbbc: true restores the driver's compiled helpers (built by the build job) so the entry's driver runs them, not its Ruby.
+# mrbbc: true restores the driver's compiled helpers (built and saved by the leg itself on a miss) so the entry's driver runs
+# them, not its Ruby.
 # Mixed entries (qbe and gcc in one `run`) guard their gcc lines with `[ "$GCC_BACKEND" = 1 ]`.
 # The short suites share a leg in groups (a leg costs a runner slot and ~1-1.5 min of checkout and cache restores, more than
 # some of these suites run): each group has the setup flags of all its parts.
@@ -15,6 +16,9 @@
     if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
     tests/cpp-features/self-test.sh
     tests/upstream/self-test.sh
+    for f in tests/upstream/*.sh; do bash -n "$f"; done
+    python3 -m py_compile tests/upstream/*.py
+    python3 tests/upstream/nightly-self-test.py
     FEATURE_ROUTES="pathb$([ "$GCC_BACKEND" = 1 ] && echo " gcc")" FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
     tests/cxx-driver/run.sh
     tests/nfcc/run.sh
@@ -211,7 +215,7 @@
   group: poly
   backend: gcc
   run: NFCXX_BACKEND=gcc tests/uop/run_poly.sh
-# The Path B harness comes from the cache that the pathb-build job saves (same key), and is built here on a miss.
+# The Path B harness comes from the cache that the pathb-test job saves (same key), and is built here on a miss.
 - name: Path B e-graph (goldens, cases, CLI; scripts/pathb-egraph.rb)
   pathb: true
   run: tests/pathb-egraph/run.sh

@@ -17,8 +17,12 @@ layers and the head.
 `v_new_j` output per head, so the new slot is written straight into the cache buffer by binding the output at offset
 `p*HD*4`. Without it every layer needs 8 device-to-device copies per token (~0.24 ms each, ~46 ms/token in all).
 
-`build.py` skips targets that already have `compiled.axmodel` (`REBUILD=1` to force). Each Pulsar2 build peaks at
-several GB; run them as memory-capped `systemd-run --user` units, at most two at a time.
+`build.py` skips targets that already have `compiled.axmodel` (`REBUILD=1` to force). Measured per layer: the host
+process stays at ~1.5 GB anonymous memory however many layers it builds (it drops the float32 weights it read after
+each target; before that they piled up at ~440 MB a layer, 6.3 GB after 7 layers), and the Pulsar2 container peaks at
+~3.7 GB (capped by `BUILD_MEMORY`, default 8g). Each layer also writes ~1.8 GB of files (calibration tars, float ONNX,
+Pulsar2 intermediates). Run builds as memory-capped `systemd-run --user` units; systemd-oomd acts on the pressure of the
+whole user session, not on a unit's own cap, so keep other large jobs off the machine while they run.
 
 ## Measured (Tokyo prompt, 33 prompt tokens, AXCL 3.6.5)
 
