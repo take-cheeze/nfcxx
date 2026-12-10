@@ -144,7 +144,9 @@ QBE IL is compiled to machine code in the host process by qbemir (`tools/qbe-mir
    "nfceval_entry")` (the entry is `extern "C"`, so its name is plain; nothing else is looked up), then `qbemir_init`.
    Its code cache (`qbemir_cache`) is `<cache dir>/qbemir` (same ownership check); qbemir keys it by the IL, MIR's level
    and its own build. Linking is lazy, so a function is compiled (or taken from the cache) on its first call, and after
-   each call nfceval calls `qbemir_cache_save`, so the code a call compiled is in the cache for the next process.
+   each call nfceval calls `qbemir_cache_save`, so the code a call compiled is in the cache for the next process. The
+   first save also compiles the functions not called yet and writes the whole image, so the next process loads the
+   unit without parsing or translating its IL (`qbe-mir.md`, "Code cache").
    `jit_cached()` / `jit_compiled()` count the functions taken from the cache and compiled by MIR.
 
 What a shared object gave for free, and what the route does instead:
@@ -185,14 +187,15 @@ three runs each). "Cold" is an empty cache directory; "warm" a new process with 
 | shared object, cold | 2.5-3.2 s | 3.6-4.3 s | 6-11 us |
 | qbemir, cold | 2.4-3.1 s | 3.5-4.4 s | 6-10 us |
 | shared object, warm | 0.1-0.2 ms | 0.1-0.2 ms | |
-| qbemir, warm | 1.2 ms | 5.8 ms | |
+| qbemir, warm (the cache's image: nothing parsed or compiled) | 0.7-0.9 ms | 0.5-0.7 ms | |
+| qbemir, warm before the image (IL translated again, code from the cache) | 1.1-1.2 ms | 3.5-5.8 ms | |
 | qbemir, IL cached, code not (MIR compiles 26 functions) | 2.3 ms | 14 ms | |
 
 Cold, the front end dominates both routes: the driver alone takes about 3.6-3.9 s for `-shared` on the second snippet and
 3.1-3.6 s for its IL, so the qbemir route saves the back end's tail (QBE, the assembler and the link, about 0.5 s) and
-no more. Warm, `dlopen` of a small shared object is cheaper than qbemir, which reads and translates the IL again (4.9 KB
-and 57 KB of IL here) before it takes the code from its cache; the first use in a process also loads `libqbemir.so` and
-the runtime libraries (about 0.5 ms). What the route gives today is no assembler, linker or shared-object files (only
+no more. Warm, `dlopen` of a small shared object is still cheaper than qbemir, which reads and hashes the IL (4.9 KB
+and 57 KB here) and loads the image from its cache; the first use in a process also loads `libqbemir.so` and the
+runtime libraries (about 0.5 ms, most of the first snippet's time). What the route gives today is no assembler, linker or shared-object files (only
 text and qbemir's cache), and code in the process's own memory; the cold time it would win needs the front end in
 process, or a cheaper one.
 

@@ -41,7 +41,7 @@ slflags=(-DSLJIT_CONFIG_AUTO=1 -DSLJIT_DEBUG=0 -DSLJIT_VERBOSE=0 -I"$sljit")
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter "${slflags[@]}" -I"$out/o" -I"$q" -I"$mir" \
   -c "$t/qbesljit.c" -o "$out/o/qbesljit.o" & pids+=($!)
 # the code cache's files are for this build only: its key holds a hash of qbemir's and MIR's code generator sources
-build=$(cat "$t/qbemir.c" "$t/qbemir-elf.c" "$t/qbesljit.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
+build=$(cat "$t/qbemir.c" "$t/qbemir-cache.c" "$t/qbemir-elf.c" "$t/qbesljit.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
   "$mir"/mir-x86_64.c | sha1sum | cut -c1-16)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -DQBEMIR_BUILD="\"$build\"" -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)

@@ -18,7 +18,9 @@ typedef struct QbeMir QbeMir;
 
 /* opt: MIR's optimization level (0..3; 2 is MIR's default). Null when MIR cannot be set up. */
 QbeMir *qbemir_new(int opt);
-/* A unit of QBE IL text. 0 on success; otherwise -1 and qbemir_error says why (nothing of the unit is kept). */
+/* A unit of QBE IL text. 0 on success; otherwise -1 and qbemir_error says why (nothing of the unit is kept). With a
+   code cache (qbemir_cache) the unit is only kept and hashed: it is parsed at qbemir_link, and only when the cache has
+   no image for the context, so an error in it is qbemir_link's. */
 int qbemir_add_il(QbeMir *, const char *name, const char *text, size_t len);
 /* A unit of C, compiled by c2mir into the same context (MIR's own C front end; for test drivers). */
 int qbemir_add_c(QbeMir *, const char *name, const char *text, size_t len);
@@ -36,8 +38,9 @@ void qbemir_init(QbeMir *);
 /* A code cache in directory dir (which must exist), set before any unit is added: qbemir_link puts the machine code
    saved there for the same units (same text, order, optimization level and qbemir build) in place of compiling it, and
    saves the code it compiles. The code is made relocatable, which costs a little speed (no address in an immediate).
-   With lazy linking the functions compiled later are saved by qbemir_cache_save (call it before the process exits);
-   eager linking saves at once. 0 on success.
+   With lazy linking the functions compiled later are saved by qbemir_cache_save (call it before the process exits),
+   which also has MIR compile the functions not called yet so that the file holds the whole image; eager linking saves
+   at once. The code tiering made for hot sljit functions is saved too. 0 on success.
    The directory is kept within a bound, QBEMIR_CACHE_MAX bytes (K, M or G suffix; 0 for none; default 256 MiB): each
    write deletes the least recently used cache files (by mtime; a hit refreshes it hourly) past it, down to 3/4 of it.
    Only the cache's own files are deleted; other files in dir are not touched. */
@@ -48,8 +51,12 @@ int qbemir_cache_save(QbeMir *);
 /* Trim the cache directory dir as a write does: to max bytes, or (max 0) QBEMIR_CACHE_MAX's bound. 0, or -1 when dir
    cannot be read. */
 int qbemir_cache_trim(const char *dir, unsigned long long max);
-/* How many functions qbemir_link took from the cache, and how many MIR compiled into it. */
+/* How many functions qbemir_link took from the cache (MIR's and sljit's), and how many MIR compiled into it. */
 void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
+/* After qbemir_link with a cache: 1 when the whole context came from the cache file's image (no unit parsed or
+   translated, no MIR module, nothing compiled), else 0; *parsed, the units parsed and translated; *tiered, the
+   functions whose tiered code (MIR's, made for a hot sljit function by an earlier run) came from the cache. */
+int qbemir_cache_whole(QbeMir *, size_t *parsed, size_t *tiered);
 /* Describe each function's code to a debugger through GDB's JIT interface (__jit_debug_register_code), so that a
    backtrace names the functions and a breakpoint by name finds them; set before qbemir_link. On by default when
    QBEMIR_GDB=1 is in the environment or a debugger traces the process (QBEMIR_GDB=0: off); otherwise nothing is done. */

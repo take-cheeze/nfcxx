@@ -15,6 +15,7 @@
 typedef struct QbeSljit QbeSljit;
 typedef struct Fn Fn;
 typedef struct Blk Blk;
+typedef struct { uint64_t start, len, lp, act; } QmslSite;
 
 QbeSljit *qbesljit_new(void);
 void qbesljit_free(QbeSljit *);
@@ -46,6 +47,47 @@ void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
    with their unwind tables and their tier-up stubs ("NAME [entry]"), as one object; qbesljit_free removes them. */
 void qbesljit_gdb(QbeSljit *, int on);
 
+/* ---- the code cache (qbemir-cache.c): a function's code saved, and loaded in another process ----
+   A function's code and the places in it that hold an address: a symbol's (a patched constant or call, the symbol's
+   MIR item plus off; a thread-local one's offset in the block, item 0 or the import resolved to another unit's
+   offset), an LSDA typeinfo's (tyid: only bound), or tiering's own (QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN: the count, its
+   SHot and the out-of-line helper, which qbesljit_put makes anew). The exception tables' static parts are those
+   qbesljit_link made the LSDA of. */
+enum { QSL_SYM, QSL_CALL, QSL_TYPE, QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN };
+typedef struct {
+	size_t at;          /* offset in the code of the place sljit_set_const / sljit_set_jump_addr patch */
+	int kind, tyid;
+	int64_t off;
+	void *item;         /* (a MIR_item_t; 0 for none) */
+} QslRef;
+typedef struct {
+	const char *name;
+	const unsigned char *code;
+	size_t len;
+	int hot;            /* the code counts for tiering (and its entry is a stub) */
+	QslRef *ref;
+	size_t nref;
+	int ehkind;         /* 0: no exception tables */
+	QmslSite *site;     /* (offsets in the code) */
+	size_t nsite;
+	const unsigned char *act, *spec;
+	size_t nact, nspec;
+	int types, nty;
+} QslFn;
+/* the number of functions, and function n (its ref is allocated: free it); 0 when it is not linked */
+size_t qbesljit_count(QbeSljit *);
+int qbesljit_get(QbeSljit *, size_t n, QslFn *);
+void *qbesljit_entry(QbeSljit *, size_t n);
+/* Load a function saved by qbesljit_get: its code copied into executable memory and, when f->hot, a stub and a count
+   made (with qbesljit_tier's count and hot()). Returns its index; qbesljit_entry gives its entry (the stub) at once.
+   Then qbesljit_putlink patches its references with val[r] (each ref's value: a symbol's address plus off, a
+   typeinfo's address for QSL_TYPE; ignored for tiering's own) and registers its unwind tables; qbesljit_putdone
+   ends the load (GDB's JIT interface: the functions in one object), or qbesljit_drop forgets them all. -1 on
+   failure. */
+long qbesljit_put(QbeSljit *, const QslFn *f);
+void qbesljit_putlink(QbeSljit *, size_t n, const uint64_t *val);
+void qbesljit_putdone(QbeSljit *);
+
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
 /* the System V class of aggregate type ty (QBE's amd64/sysv.c): in memory, or ncls eightbytes of class Kl or Kd */
 void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_t *align);
@@ -53,7 +95,6 @@ void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, ui
    at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
 void *qmsl_personality(int kind);
 /* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
-typedef struct { uint64_t start, len, lp, act; } QmslSite;
 void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,
                  size_t *nspec, int *types, int *nty);
 unsigned char *qmsl_lsda(QmslSite *v, size_t nv, const unsigned char *act, size_t nact, int types, const uint64_t *ty,
