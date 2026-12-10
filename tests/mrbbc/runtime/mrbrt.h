@@ -171,6 +171,11 @@ void mrbbc_blk_enter(const MV *blk);
  * the running block's home and frame, and its disp owners (nd of them). */
 void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
+/* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless
+ * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
+ * lists take a heap copy of the frame. */
+void mrbbc_clo_open(const MV *blk, const MV *recv);
+void mrbbc_gc_leave_open(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
@@ -477,7 +482,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
-                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY };
+                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -644,6 +649,9 @@ double *mrbbc_fret_slot(void);
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
 void mrbbc_flt_stage(long i, double d);
+/* Float items of Arrays kept unboxed (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt) */
+double *mrbbc_ary_fd(void *p);
+void mrbbc_ary_fbox(void *p, void *e);
 int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask);
 /* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
  * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
@@ -654,6 +662,17 @@ void mrbbc_esc_bump(void);
 void mrbbc_obj_dead(const MV *v, long e0);
 void mrbbc_esc_ret(const MV *v, long own, long e0);
 int mrbbc_esc_take(const MV *v);
+/* Objects kept on the stack (mrb_lower.cpp's stk_*, "Objects kept on the stack" in mrbbc-pathb.md): the simple new of a
+ * site whose instance is made in a slot of the caller's C frame (rec, MRBBC_OBJ_REC_BYTES); a stack object that a call
+ * may keep moves to the heap (mrbbc_stk_escape: its slot keeps the copy, and the count of moves grows), and a register
+ * that held one that moved takes the copy (mrbbc_stk_fix). Any other value is left as it is. */
+#define MRBBC_OBJ_REC_BYTES 512
+int mrbbc_new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, void *rec);
+int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask,
+                        void *rec);
+void mrbbc_stk_escape(MV *v);
+void mrbbc_stk_fix(MV *v);
+long *mrbbc_stk_counter(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
@@ -971,6 +990,9 @@ void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);
 void mrbbc_it_end(MV *dst, MV *st);
 void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd);
+long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, const MV *ext);
+int mrbbc_it_vstep(MV *st, const MV *ext);
+void mrbbc_vrest_make(MV *dst, MV *rest, const MV *ext);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
