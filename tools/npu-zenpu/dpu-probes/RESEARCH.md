@@ -1974,3 +1974,42 @@ runs of 200, medians, ms):
 1 %: inside its layer the compiler's attention costs about what ours does (1.87 - 0.35 - 1.16), the standalone
 blob's extra time being its launch and the caches' Concat. Not worth the cache layout ours needs (v^T, the table the
 host writes each pass). Neither the matmuls nor attention leave room for programs of ours at 32 rows.
+
+### Better draft heads, bigger trees (`medusa_train.py train --blocks --init --qat`, `medusa_head.py`)
+
+**Heads.** Held-out tokens a pass (4 rows, the tree; 5.8 K rows of a third translation set, never trained on), with
+the heads' weights as trained and as the NPU head holds them (int4 per column):
+
+| heads | float | int4 |
+|---|---|---|
+| one block, 3 epochs of set b (the heads above) | 1.579 | 1.557 |
+| two blocks a head, 6 epochs of set b | 1.622 | 1.602 |
+| two blocks, 4 epochs of sets a + b (1.96 M rows) | 1.635 | 1.599 |
+| the same, then 1 epoch through the int4 rounding (`--qat`) | | 1.609 |
+
+The second block (`medusa_head.py` takes W [K, N, H, H]: block 1 as before, the others a MatMul per head) costs
+nothing visible in the head's run. Int4 takes back most of what float gains; training through the rounding recovers a
+little of it.
+
+**Device** (`c-i4w`, `--medusa`, the trained-through-int4 heads against the heads above, three alternated rounds; the
+same translations; passes are the same every round, ms per generated token):
+
+| text | passes, before / after | ms per token, before | after |
+|---|---|---|---|
+| the Japanese paragraph -> en, 50 tokens | 35 / 36 | 32.4, 28.4, 28.4 | 29.7, 29.4, 29.2 |
+| the news paragraph -> ja, 36 tokens | 22 / 21 | 27.4, 24.7, 25.0 | 24.3, 24.2, 24.6 |
+| the GPL's first 3000 characters -> ja, 400 tokens | 275 / 266 | 28.1, 27.5, 27.5 | 27.1, 26.8, 27.5 |
+
+3 % fewer passes over the three texts, 0-2 % in time: within what a short text's few drafts move either way. Kept in
+the tools (the options), not as the default heads.
+
+**Bigger trees need more rows than our programs hold.** Offline (the heads above, trees chosen greedily from the
+heads' ranks of the true tokens on half the held-out set, scored on the other half): 3 nodes 1.580 tokens a pass
+(the tree in use), 7 nodes 1.715, 11 nodes 1.788, 15 nodes 1.825. An attention half of ours costs little more at more
+rows (1040 keys, interleaved medians: 4 rows 0.623-0.633 ms, 8 rows 0.647-0.655, 16 rows 0.710-0.717), but at the
+window's 2064 keys 8 rows need on-chip memory to 0x205000 (past 0x1fc000): the mask repeated for the 6 query heads
+of a group and one head's scores and Softmax output take 198 KB each, the cache head's v^T rows 528 KB a weight
+buffer. One [S, L] mask added 6 times instead (6 DPU adds a head) fails to launch (0x70000001) at 4 and 8 rows, and
+gate|up would still need its own 327 KB. The compiler's blobs take 16 rows but cost about a third more a pass than our
+4-row programs: more than the 15-node tree's 15 % more tokens. With the head's 8 x 4 rows on top, an 8-row pass of ours
+would gain a few percent at most.
