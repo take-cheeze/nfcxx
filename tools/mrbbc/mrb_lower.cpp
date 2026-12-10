@@ -453,6 +453,10 @@ struct Shared {
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_news;
   std::map<const mrb::Irep *, std::set<std::size_t>> stk_srets;
   std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
+  // Operator methods (opsend_prepare): the names of + - * / that a method body of the program defines with one parameter;
+  // ADD .. DIV of those count as guarded calls of the name in esc_flow, and the lowered operator's slow path dispatches
+  // them as one (opsend_call)
+  std::set<std::string> op_sends;
 };
 
 // An open-world module (LowerOptions::module_mode; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"): its
@@ -540,6 +544,10 @@ struct Ctx {
   // (mrbbc_sret_take; NULL: not asked), and the pcs of those news
   std::string sret;
   std::set<std::size_t> sret_pcs;
+  // Operator methods (opsend_begin): R[a] + 1 of the ADD .. DIV being lowered whose slow path dispatches the operator as a
+  // call (0: none), and the operator's name
+  unsigned op_send = 0;
+  std::string op_name;
   // Blocks given to program methods (pblk_*): the site of the call being lowered (taken by emit_method_branches) and whether
   // it was; in a second entry, the caller's frame and the block's number read from the record at entry; and the slots of
   // the function that are not roots (the records)
@@ -590,6 +598,8 @@ std::string stk_new_rec(Ctx &c, unsigned a, unsigned n);
 // Objects a callee makes in its caller's slot: the request of a branch that calls method m (sret_ask)
 std::string sret_ask(Ctx &c, int m, const std::string &name);
 void sret_setup(Ctx &c, const mrb::Irep &irep);
+// Operator methods: the slow path of an operator as a call (opsend_call, from call_binop)
+bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs);
 // Blocks given to program methods: the site emit_method_branches takes (pblk_take), the promotion before its branches
 // (pblk_prelude), and the call of an asked method's second entry (pblk_call).
 const PblkSite *pblk_take(Ctx &c, const std::string &name);
@@ -814,6 +824,7 @@ void store_int_const(Ctx &c, const std::string &dst, long long v) {
 
 // The slow path: the runtime does the whole operation.
 void call_binop(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
+  if (c.op_send != 0 && opsend_call(c, op, dst, lhs, rhs)) return;  // (an operator method: opsend_call)
   // R[a] = R[a] OP R[a+1], the form of the VM's operators: one register (mrbbc_binop_at)
   const int ri = c.reg_index(lhs);
   if (ri >= 0 && dst == lhs && c.reg_index(rhs) == ri + 1) {
@@ -8878,6 +8889,44 @@ EscCall esc_call(const mrb::Irep &irep, const mrb::Insn &in) {
   return e;
 }
 
+// Operator methods (docs/notes/mrbbc-pathb.md, "Operator methods called through the guarded branches"). `def +(o) =
+// V.new(...)` called as `a + b` is ADD, whose slow path was the runtime's (mrbbc_binop finds the method and calls it), so
+// the analyses counted it as a use that lets both operands out. In a program that defines the operator as a method body of
+// one parameter, ADD .. DIV are guarded calls of the name with one argument (opsend_esc_call), and the lowered operator's
+// slow path, where its integer and Float paths do not apply, asks the runtime for the program method an object operand's
+// class answers (mrbbc_find_op) and dispatches by its number through the call's branches (opsend_call), with the hooks of
+// a named send: the pools, the stack objects and the caller's slot apply. Any other operand (a String, an Array, a Float
+// the inline path did not take, an object without the method) gives -1, and mrbbc_binop runs as before.
+const char *opsend_name(int op) {
+  return op == mrb::OP_ADD ? "+" : op == mrb::OP_SUB ? "-" : op == mrb::OP_MUL ? "*" : op == mrb::OP_DIV ? "/" : nullptr;
+}
+
+// The operators the program defines as method bodies of one required parameter (before the summaries).
+void opsend_prepare(Shared &sh) {
+  for (const char *op : {"+", "-", "*", "/"}) {
+    const auto named = sh.methods_named.find(op);
+    if (named == sh.methods_named.end()) continue;
+    for (int m : named->second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || sh.pruned.count(sh.methods[m]) != 0)
+        continue;
+      Params p;
+      if (body_params(*sh.methods[m], p) && p.req == 1 && p.opt == 0 && p.rest == 0 && p.post == 0 && p.kd == 0) sh.op_sends.insert(op);
+    }
+  }
+}
+
+// ADD .. DIV of such an operator: a guarded call of R[a] with the argument R[a+1].
+void opsend_esc_call(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, EscCall &e) {
+  (void)irep;
+  const char *name = opsend_name(in.op);
+  if (name == nullptr || sh.op_sends.count(name) == 0) return;
+  e = EscCall{};
+  e.guarded = true;
+  e.a = in.args.at(0);
+  e.n = 1;
+  e.name = name;
+}
+
 // The dataflow of a body (esc_flow): before each instruction, the sources each register may hold (the parameters it was
 // passed, kEscBorrowed, and the instances of the sites that make or hand back one, bit[i]), and the registers live there.
 struct EscFlow {
@@ -9019,14 +9068,17 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
   f.bit.assign(n, -1);
   f.call.assign(n, EscCall{});
   unsigned next_bit = kEscFirstOwned;
+  std::uint64_t opbits = 0;  // the sources of operators: a body that returns one is no producer (flt_ret's bodies stay)
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
     if (!esc_modeled(in.op) || (in.op == mrb::OP_ENTER && in.pc != 0)) return f;
     f.call[i] = esc_call(irep, in);
+    opsend_esc_call(sh, irep, in, f.call[i]);  // (ADD .. DIV of an operator the program defines)
     const EscCall &cl = f.call[i];
     // the sources: a new of a simple initializer's arity, a guarded call of a name with a producer
     const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && !esc_producers(sh, cl.name).empty());
     if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
+    if (f.bit[i] >= 0 && opsend_name(in.op) != nullptr) opbits |= std::uint64_t{1} << f.bit[i];  // (an operator's: opsend_*)
     auto edge = [&](std::size_t pc) {
       const auto it = at.find(pc);
       if (it == at.end()) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
@@ -9118,7 +9170,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     }
     if (in.op == mrb::OP_RETURN) {
       f.leaked |= f.in[i][in.args[0]] & kEscBorrowed;
-      if ((f.in[i][in.args[0]] & ~kEscBorrowed) != 0) f.producer = true;
+      if ((f.in[i][in.args[0]] & ~kEscBorrowed & ~opbits) != 0) f.producer = true;
     }
     if (in.op == mrb::OP_RETSELF) f.leaked |= f.in[i][0] & kEscBorrowed;
     // a call's operands at the positions a guarded call passes (self, then the arguments) are handled at run time; a
@@ -9135,6 +9187,7 @@ void esc_prepare(Shared &sh) {
   // a module (g_module_mode) sees neither the other modules' methods nor the overrides defined after it, and its method
   // numbers start at g_method_base: no summaries, so every object escapes
   if (g_module_mode) return;
+  opsend_prepare(sh);  // (the operators a method body defines: opsend_esc_call)
   auto named = sh.methods_named.find("initialize");
   if (named != sh.methods_named.end()) {
     for (int m : named->second) {
@@ -9980,6 +10033,69 @@ std::string sret_ask(Ctx &c, int m, const std::string &name) {
   if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
     c.raw_slots.emplace_back(rec, kObjRecBytes);
   return "(eval (call void &\"mrbbc_sret_ask\" $\"" + rec + "\")) ";
+}
+
+// Before the operator at the instruction being lowered (opsend_esc_call's): when the plans have a site there, its slow path
+// becomes the call (opsend_call); its other paths pass nothing, so the pools' site is safe and the count of moves is read.
+void opsend_begin(Ctx &c, const mrb::Insn &in) {
+  c.op_send = 0;
+  const char *name = opsend_name(in.op);
+  if (name == nullptr || c.sh.op_sends.count(name) == 0 || c.kind != Kind::Method) return;
+  bool site = false;
+  if (c.esc != nullptr) {
+    const auto it = c.esc->sites.find(c.pc);
+    if (it != c.esc->sites.end() && it->second.call.guarded && it->second.call.name == name) {
+      site = true;
+      if (it->second.tracked) c.line(esc_set(it->second.safe_var, true));
+    }
+  }
+  if (c.stk != nullptr) {
+    const auto it = c.stk->sites.find(c.pc);
+    if (it != c.stk->sites.end() && it->second.name == name) {
+      site = true;
+      if (!it->second.before.empty()) {
+        const std::string t = c.fresh();
+        c.line("(let " + t + " long (load long " + c.stk->ctr + "))");
+        c.line("(set " + it->second.before + " " + t + ")");
+      }
+    }
+  }
+  if (c.stk != nullptr && c.stk->srets.count(c.pc) != 0) site = true;
+  if (!site) return;
+  c.op_send = in.args.at(0) + 1;
+  c.op_name = name;
+}
+
+// The slow path of that operator (call_binop's): the program method an object operand's class answers, by number, through
+// the branches of a send of the name with the hooks of the plans; mrbbc_binop for -1.
+bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
+  const unsigned a = c.op_send - 1;
+  if (dst != c.reg(a) || lhs != c.reg(a) || rhs != c.reg(a + 1)) return false;
+  Shared &sh = c.sh;
+  const std::string name = c.op_name;
+  c.op_send = 0;
+  if (c.esc != nullptr) {
+    const auto it = c.esc->sites.find(c.pc);
+    if (it != c.esc->sites.end() && it->second.tracked) c.line(esc_set(it->second.safe_var, false));
+  }
+  const std::string key = "oargv" + std::to_string(c.pc) + "_" + c.fresh().substr(1);
+  const CallArgs ca = emit_call_args(c, key, c.reg(a), a, 1, 0);
+  const std::string blk = nil_block(c, "onil" + std::to_string(c.pc) + "_" + c.fresh().substr(1));
+  const std::string cell = "mrbbc_opic" + std::to_string(sh.ivar_ics++);
+  sh.data << "(global \"" << cell << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  const std::string id = c.fresh(), neg = c.fresh();
+  c.line("(let " + id + " int (call int &\"mrbbc_find_op\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" @\"" + cell +
+         "\"))");
+  esc_send_hook(c, id, name, a, 1);
+  stk_send_hook(c, id, name, a, 1, ca.argv);
+  emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+  emit_unwind_check(c);
+  c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+  c.line("(if " + neg + " (then");
+  call_binop(c, op, dst, lhs, rhs);
+  c.line("))");
+  c.op_send = a + 1;
+  return true;
 }
 
 // Blocks given to program methods that do not let them escape (docs/notes/mrbbc-pathb.md, "Blocks given to program
@@ -12570,6 +12686,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           set_cmp_from(c, cmp, c.reg(x[0]));
           break;
         }
+        opsend_begin(c, in);  // (an operator method's call on the slow path: opsend_call)
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
         const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx);
         if (unbox) {
@@ -12592,6 +12709,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           emit_binary(c, op, x[0], x[0] + 1, rhs_known, cmp);
           c.ver_exit.clear();
         }
+        c.op_send = 0;
         if (!done_u.empty()) c.line("(label " + done_u + ")");
         unboxed.erase(x[0]);
         unboxed.erase(x[0] + 1);

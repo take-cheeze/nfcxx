@@ -21825,6 +21825,34 @@ void *mrbbc_sret_take(void) {
   return r;
 }
 
+/* Operator methods (mrb_lower.cpp's opsend_*; "Operator methods called through the guarded branches" in mrbbc-pathb.md):
+ * the slow path of `a + b` (ADD .. DIV) of a program that defines the operator asks here for the number of the program
+ * method that obj_op would call for an object a (user_method), and calls it through the site's branches, as a named send's;
+ * -1 for any other operand, or no such method (mrbbc_binop's path then). The cell keeps the class and the method epoch of
+ * the last answer, for an object with no singleton method and no extension. */
+typedef struct {
+  const MClass *cls;
+  unsigned long epoch;
+  long id;
+} OpIC;
+typedef char mrbbc_opic_size[sizeof(OpIC) <= 32 ? 1 : -1];
+int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
+  OpIC *ic = cell;
+  const MObj *o;
+  int id;
+  if (tag_of(recv) != MRBBC_OBJ) return -1;
+  o = obj_of(recv);
+  if (o->ext == NULL && o->sdefs == NULL && ic->cls == o->cls && ic->epoch == meth_epoch) return (int)ic->id;
+  id = user_method(recv, name, 1);
+  if (id < 0) id = -1;
+  if (o->ext == NULL && o->sdefs == NULL) {
+    ic->cls = o->cls;
+    ic->epoch = meth_epoch;
+    ic->id = id;
+  }
+  return id;
+}
+
 /* *v moves to the heap when it is a stack object (once: the slot keeps the copy, which every later escape and fix gives) */
 void mrbbc_stk_escape(MV *v) {
   MObj *o, *hp, **fwd;

@@ -704,6 +704,8 @@ long *mrbbc_stk_counter(void);
  * heap one) */
 void mrbbc_sret_ask(void *rec);
 void *mrbbc_sret_take(void);
+/* the program method an operator of an object calls (-1: mrbbc_binop's path), with a 32-byte cell of the site */
+int mrbbc_find_op(const MV *recv, const char *name, void *cell);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
