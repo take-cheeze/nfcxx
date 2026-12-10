@@ -5,7 +5,7 @@
 # program lines the fork captures for the same models in its own ONNX form. Between two GEMMs the fork copies the fp16 product
 # (its fp32 round trip, fused); nfcxx passes the product on, so that copy is taken out of the fork's calls before comparing.
 # Then the weight repack against hmx_q4.rb's packer, the ONNX reader and the refusals.
-require "base64"
+# Base64 through unpack1("m"): the base64 gem is not a default gem from Ruby 3.4
 require "digest"
 require "json"
 require "zlib"
@@ -49,7 +49,7 @@ fix = JSON.parse(Zlib::GzipReader.open(File.join(__dir__, "fixtures/onnx_dsp.jso
 # 1. the fork's captures
 fix.each do |name, f0|
   f = without_copies(f0)
-  model = OM.parse(Base64.decode64(f0["model"]))
+  model = OM.parse(f0["model"].unpack1("m"))
   cap, lines = OD.capture(model)
   check(cap.calls.size == f["calls"].size, "#{name}: #{cap.calls.size} calls, the fork #{f["calls"].size}")
   cap.calls.zip(f["calls"]).each_with_index do |(a, b), i|
@@ -90,7 +90,7 @@ rescue OD::Error => e
 end
 
 # 3. the reader: attributes, initializers, shapes and opsets of a fixture model
-m = OM.parse(Base64.decode64(fix["q4_1x4x256x96"]["model"]))
+m = OM.parse(fix["q4_1x4x256x96"]["model"].unpack1("m"))
 node = m.graph.nodes.find { |x| x.op_type == "MatMulNBits" }
 check(node.domain == "com.microsoft" && node["K"] == 256 && node["N"] == 96 && node["bits"] == 4 && node["block_size"] == 128, "MatMulNBits attributes")
 w = m.graph.initializers.fetch(node.inputs[1])
@@ -106,7 +106,7 @@ def refused(model, what)
 rescue OD::Error => e
   check(e.message.include?(what), "#{what}: #{e.message}")
 end
-fresh = -> { OM.parse(Base64.decode64(fix["q4_8x256x512"]["model"])) }
+fresh = -> { OM.parse(fix["q4_8x256x512"]["model"].unpack1("m")) }
 x = fresh.call
 x.graph.nodes[0].op_type = "Relu"
 x.graph.nodes[0].domain = ""

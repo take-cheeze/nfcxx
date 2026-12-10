@@ -25,7 +25,6 @@ sandbox() {   # sandbox DIR: the bin and real directories
   printf 'echo 1\n' > "$sb/stubs/nproc"
   for n in $real; do p=$(command -v "$n") && ln -s "$p" "$sb/real/$n"; done
   ln -s "$here/stub.sh" "$sb/root/nfcc"; ln -s "$here/stub.sh" "$sb/root/nfcxx"; ln -s "$here/stub.sh" "$sb/root/build/edg/bin/eccp"
-  cp "$repo/scripts/mruby-rt-config.rb" "$sb/root/scripts/"
 }
 envrun() {    # envrun SB ENVWORDS...: the environment of a command in the sandbox (bash's env -i, then the variables)
   local sb=$1; shift

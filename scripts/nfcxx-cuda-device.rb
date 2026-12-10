@@ -507,6 +507,9 @@ class CudaDevicePlan
     inl << "--hoist-parts=on" if hoist_parts == "1"
     inl << "--dead-frame=off" if dead_frame == "0"
     inl << "--check-prove=off" if check_prove == "0"
+    inl << "--check-branch-facts=off" if check_branch_facts == "0"
+    inl << "--check-vote=off" if check_vote == "0"
+    inl << "--range-fold=off" if range_fold == "0"
     inl << "--nc=off" if read_only_cache == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
@@ -583,6 +586,17 @@ class CudaDevicePlan
   # shows can never fail is dropped, the ranges bounded by .maxntid and by the __builtin_assume checks (pathb-ptx-emit
   # --check-prove, tools/pathb-ptx-emit/check_prove.cpp)
   def check_prove = env("NFCXX_CUDA_CHECK_PROVE", "1")
+  # NFCXX_CUDA_CHECK_BRANCH_FACTS=0: the check prover uses no branch conditions. On by default: a check in a block entered
+  # from one branch uses what the branch's test says of its registers (`if (tid < D) ... KQ[... + tid]`) where no write of
+  # them lies between (pathb-ptx-emit --check-branch-facts)
+  def check_branch_facts = env("NFCXX_CUDA_CHECK_BRANCH_FACTS", "1")
+  # NFCXX_CUDA_CHECK_VOTE=0: every check that stays traps in its own thread. On by default: one after a barrier (or the
+  # kernel's entry) in straight code outside loops, with a shuffle after it, traps the warp when any thread fails
+  # (activemask, vote.sync.any), so ptxas does not guard the later shuffles with divergence tests (pathb-ptx-emit --check-vote)
+  def check_vote = env("NFCXX_CUDA_CHECK_VOTE", "1")
+  # NFCXX_CUDA_RANGE_FOLD=0: no folding by value ranges. On by default: an integer instruction the range analysis shows
+  # always gives one value becomes a mov of it (the sign fixup of a signed tid / 2; pathb-ptx-emit --range-fold)
+  def range_fold = env("NFCXX_CUDA_RANGE_FOLD", "1")
   # NFCXX_CUDA_NC=0: loads through a kernel's `const T *__restrict__` parameters are plain ld.global, not ld.global.nc (the
   # read-only data cache, as nvcc's); on by default
   def read_only_cache = env("NFCXX_CUDA_NC", "1")
@@ -716,6 +730,9 @@ class CudaDevicePlan
     text << "hoist-parts #{hoist_parts}\n" unless hoist_parts == "0"
     text << "dead-frame #{dead_frame}\n" unless dead_frame == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
+    text << "check-branch-facts #{check_branch_facts}\n" unless check_branch_facts == "1"
+    text << "check-vote #{check_vote}\n" unless check_vote == "1"
+    text << "range-fold #{range_fold}\n" unless range_fold == "1"
     text << "nsw #{nsw}\n" unless nsw == "1"
     text << (occupancy == "1" ? sha_line(File.join(@root, "scripts", "ptxas-occupancy.rb")) : "occupancy #{occupancy}\n")
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")

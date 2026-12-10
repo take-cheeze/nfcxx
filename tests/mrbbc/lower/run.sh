@@ -125,11 +125,30 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 src=$root/tools/mrbbc
 rt=$root/tests/mrbbc/runtime
 dir=$root/tests/mrbbc/lower
-MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
+# mrbc_rb starts once per program: when MRBC is not given, it runs under the fast Ruby start (--disable-gems and the
+# bundle's load path when this suite runs under bundle exec; bc2cpp/tools/script_world/reference_ruby.rb): ~80 ms, not ~190.
+mrbc_cmd=()
+if [ -z "${MRBC:-}" ]; then
+  MRBC=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb
+  eval "mrbc_cmd=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
+fi
+mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
 QBE=${QBE:-$root/build/qbe/qbe}
+# The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
+# --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
+# scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the
+# programs under test (MRBBC_GC_THRESHOLD=1 collects before every allocation, MRBBC_GC_STATS prints to stderr) are not its.
+qbe_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-qbe-emit.rb") || exit 1
+qbe_emit() {
+  if [ -n "$qbe_emit_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
+  else
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
+  fi
+}
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
 TARGET=${MRBBC_TARGET:-host}
@@ -232,7 +251,7 @@ fi
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
-  "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
+  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
   # shellcheck disable=SC2086
@@ -255,7 +274,7 @@ build() {
       || { echo "link"; return 1; }
     return 0
   fi
-  "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
+  qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
@@ -374,7 +393,7 @@ run_rterr() {
 run_err() {
   local rb=$1 res=$2 base status first
   base=err_$(basename "$rb" .rb)
-  "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
+  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
   "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
   if [ "$status" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.out" ]; then
     printf 'FAIL %s: status %s, stderr [%s]\n' "$base" "$status" "$(head -n 1 "$work/$base.err")" > "$res"
@@ -450,7 +469,7 @@ dispatch_ir() {
   { echo "class C"; for i in $(seq 1 "$n"); do echo "  def m$i(x) = x + $i"; done
     echo "  def all(x)"; for i in $(seq 1 "$n"); do echo "    x = m$i(x)"; done; echo "    x"; echo "  end"; echo "end"
     echo "C.new.all(0)"; } > "$rb"
-  "$MRBC" -o "$work/dispatch$n.rite" "$rb" > /dev/null 2>&1 && "$work/lower" --value="$VALUE" "$work/dispatch$n.rite" | wc -c
+  mrbc -o "$work/dispatch$n.rite" "$rb" > /dev/null 2>&1 && "$work/lower" --value="$VALUE" "$work/dispatch$n.rite" | wc -c
 }
 small=$(dispatch_ir 60) big=$(dispatch_ir 120)
 if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / small)) -gt 25 ]; then
@@ -492,7 +511,7 @@ fi
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086
 prune_fns() {
-  "$MRBC" -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
+  mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
 }
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
