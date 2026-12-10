@@ -2996,6 +2996,13 @@ Result State::call(Value fn, const std::vector<Value>& args) {
   return r;
 }
 
+// A token is a listed task: a finished one may have been freed already, so it is looked up, not dereferenced.
+static bool suspended_task(StateImpl* I, Task* t) {
+  for (Task* x : I->tasks)
+    if (x == t) return t->st == TS_SUSPENDED;
+  return false;
+}
+
 static Result not_suspended() {
   Result r;
   r.status = Result::Error;
@@ -3005,14 +3012,14 @@ static Result not_suspended() {
 }
 
 Result State::resume(Task* t, Value v) {
-  if (!t || t->st != TS_SUSPENDED) return not_suspended();
+  if (!suspended_task(I, t)) return not_suspended();
   Result r = I->resume_task(t, v, false);
   if (r.status == Result::Error) I->exc = Value::null();
   return r;
 }
 
 Result State::throw_into(Task* t, std::string_view type, std::string_view message) {
-  if (!t || t->st != TS_SUSPENDED) return not_suspended();
+  if (!suspended_task(I, t)) return not_suspended();
   Type* ty = I->exc_type_named(type);
   if (!ty) ty = I->e_runtime;
   Value e = I->new_exc(ty, message);
@@ -3022,7 +3029,7 @@ Result State::throw_into(Task* t, std::string_view type, std::string_view messag
 }
 
 void State::abandon(Task* t) {
-  if (!t || t->st != TS_SUSPENDED) return;
+  if (!suspended_task(I, t)) return;
   t->aborting = true;
   Value e = I->new_exc(I->e_abort, "task abandoned");
   Result r = I->resume_task(t, e, true);

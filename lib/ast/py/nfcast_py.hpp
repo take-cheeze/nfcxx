@@ -118,7 +118,7 @@ struct HostClass {
 struct Result {
   enum Status { Done, Suspended, Error } status = Done;
   Value value;            // Done: the value (an expression's, a call's; None for a block)
-  Task* task = nullptr;   // Suspended: the token for resume / throw_into / abandon
+  Task* task = nullptr;   // Suspended: the token for resume / throw_into / abandon (a stale token is refused)
   std::string exc_type;   // Error: the exception class name
   std::string message;    // Error: str(exception)
   std::vector<std::string> traceback;  // Error: "File "NAME", line N, in FUNC", outermost first
