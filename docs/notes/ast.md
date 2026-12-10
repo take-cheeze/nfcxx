@@ -864,6 +864,13 @@ runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
 of the file): the unmodified HEAD fails the same two, with the same output, so they are the environment's, not the JIT's.
 
+**A store and the load after it.** `Asm::load` leaves out the load of a word into the register the instruction just before stored
+it from, when no label was bound in between (no jump can land between them): `s = s + i` followed by a read of `s` no longer moves
+`s` back into RAX. A store at the end of a statement followed by a load at the start of the next one keeps both, since a label is
+bound at the statement boundary (a deopt's re-entry). On `s = s + i * 3; if s > 1000000 then s = s - 999999 end` over 100M
+iterations (`tests/ast/profile/jit_hot.lua`'s loop) this took the run from about 141 ms to about 133 ms (medians of 5 runs, a shared
+machine); `s = s + i * i` is unchanged at about 97 ms (it has no such pair).
+
 **perf.** `NFCAST_JIT_PERF` tells perf about every loop the JIT maps (off when unset; `perf_note` in `nfcast_jit.cpp`). Each loop is
 named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
 
@@ -879,8 +886,10 @@ named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
   perf annotate -i perf.jit.data nfcast_jit:prog.lua:12:for
   ```
 
-  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. There is no
-  `JIT_CODE_DEBUG_INFO` record yet, so the annotation shows instructions without Lua lines.
+  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. Before each load the dump
+  has a `JIT_CODE_DEBUG_INFO` record (id 2): one entry per run of bytes with one Lua line (`Code::pc_lines`, the table the sampler
+  names lines by), with the chunk as the file name, so `perf inject --jit` gives each loop's ELF a line table and `perf annotate`
+  shows the Lua line of each instruction. `tests/ast/jitdump_check.c` checks the layout and the lines of a loop in `tests/ast/run.sh`.
 
 Limits: a loop's code is unmapped only with its function, and neither file says when (the map has no unload; the dump relies on the
 times of later loads at the same address). Checked here: the dump's layout with a parser of the specification and the code bytes with
