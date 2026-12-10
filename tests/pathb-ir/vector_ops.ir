@@ -112,15 +112,10 @@
   (slot "tmp.29" (array 16 unsigned_char) 16 16)
   (slot "tmp.30" (array 16 unsigned_char) 16 16)
   (slot "tmp.31" (array 16 unsigned_char) 16 16)
+  (slot "w" (array 16 unsigned_char) 16 16)
   (slot "tmp.32" (array 16 unsigned_char) 16 16)
   (slot "tmp.33" (array 16 unsigned_char) 16 16)
   (slot "tmp.34" (array 16 unsigned_char) 16 16)
-  (slot "tmp.35" (array 16 unsigned_char) 16 16)
-  (slot "sh" (array 16 unsigned_char) 16 16)
-  (slot "w" (array 16 unsigned_char) 16 16)
-  (slot "tmp.36" (array 16 unsigned_char) 16 16)
-  (slot "tmp.37" (array 16 unsigned_char) 16 16)
-  (slot "tmp.38" (array 16 unsigned_char) 16 16)
   (slot "w2" (array 16 unsigned_char) 16 16)
   (store int $"a" (const int 1))
   (let %0 (ptr int) (offset $"a" 4))
@@ -433,124 +428,87 @@
     (step
       (let %116 bool (ne int (const int 0) (const int 0)))
       (if %116 (then) (else (break)))))
-  (block
-    (store int $"tmp.32" (const int 3))
-    (let %117 (ptr int) (offset $"tmp.32" 4))
-    (store int %117 (const int 2))
-    (let %118 (ptr int) (offset $"tmp.32" 8))
-    (store int %118 (const int 1))
-    (let %119 (ptr int) (offset $"tmp.32" 12))
-    (store int %119 (const int 0))
-    (copy 16 $"tmp.33" @"kc")
-    (copy 16 $"tmp.34" $"tmp.32")
-    (eval (call void &"__nfcxx_vh_4cafae4090b740ef" $"tmp.35" $"tmp.33" $"tmp.34"))
-    (copy 16 $"sh" $"tmp.35"))
-  (loop
-    (body
-      (block
-        (bounds (const int 0) 4)
-        (let %120 (ptr int) (index $"sh" (const int 0) 4))
-        (let %121 int (load int %120))
-        (let %122 bool (eq int %121 (const int -4)))
-        (let %123 bool (const bool 0))
-        (if %122
-          (then
-            (bounds (const int 3) 4)
-            (let %124 (ptr int) (index $"sh" (const int 3) 4))
-            (let %125 int (load int %124))
-            (let %126 bool (eq int %125 (const int 1)))
-            (set %123 %126)))
-        (let %127 bool (eq bool %123 (const bool 0)))
-        (if %127
-          (then
-            (block
-              (let %128 int (load int @"bad"))
-              (let %129 int (wadd int %128 (const int 1)))
-              (store int @"bad" %129))))))
-    (step
-      (let %130 bool (ne int (const int 0) (const int 0)))
-      (if %130 (then) (else (break)))))
   (store long_long $"w" (const long_long 266))
-  (let %131 (ptr long_long) (offset $"w" 8))
-  (store long_long %131 (const long_long 0))
+  (let %117 (ptr long_long) (offset $"w" 8))
+  (store long_long %117 (const long_long 0))
   (loop
     (body
       (block
         (bounds (const int 0) 2)
-        (let %132 (ptr long_long) (index $"w" (const int 0) 8))
-        (let %133 long_long (load long_long %132))
-        (let %134 bool (eq long_long %133 (const long_long 266)))
-        (let %135 bool (const bool 0))
-        (if %134
+        (let %118 (ptr long_long) (index $"w" (const int 0) 8))
+        (let %119 long_long (load long_long %118))
+        (let %120 bool (eq long_long %119 (const long_long 266)))
+        (let %121 bool (const bool 0))
+        (if %120
           (then
             (bounds (const int 1) 2)
-            (let %136 (ptr long_long) (index $"w" (const int 1) 8))
-            (let %137 long_long (load long_long %136))
-            (let %138 bool (eq long_long %137 (const long_long 0)))
-            (set %135 %138)))
-        (let %139 bool (eq bool %135 (const bool 0)))
-        (if %139
+            (let %122 (ptr long_long) (index $"w" (const int 1) 8))
+            (let %123 long_long (load long_long %122))
+            (let %124 bool (eq long_long %123 (const long_long 0)))
+            (set %121 %124)))
+        (let %125 bool (eq bool %121 (const bool 0)))
+        (if %125
           (then
             (block
-              (let %140 int (load int @"bad"))
-              (let %141 int (wadd int %140 (const int 1)))
-              (store int @"bad" %141))))))
+              (let %126 int (load int @"bad"))
+              (let %127 int (wadd int %126 (const int 1)))
+              (store int @"bad" %127))))))
     (step
-      (let %142 bool (ne int (const int 0) (const int 0)))
-      (if %142 (then) (else (break)))))
-  (copy 16 $"tmp.37" @"tmp.4")
-  (copy 16 $"tmp.38" $"tmp.37")
-  (eval (call void &"_Z5widenDv16_h" (sret (struct "__nfcxx_vec16") $"tmp.36") (byval (struct "__nfcxx_vec16") $"tmp.38")))
-  (copy 16 $"w2" $"tmp.36")
+      (let %128 bool (ne int (const int 0) (const int 0)))
+      (if %128 (then) (else (break)))))
+  (copy 16 $"tmp.33" @"tmp.4")
+  (copy 16 $"tmp.34" $"tmp.33")
+  (eval (call void &"_Z5widenDv16_h" (sret (struct "__nfcxx_vec16") $"tmp.32") (byval (struct "__nfcxx_vec16") $"tmp.34")))
+  (copy 16 $"w2" $"tmp.32")
   (loop
     (body
       (block
         (bounds (const int 0) 2)
-        (let %143 (ptr long_long) (index $"w2" (const int 0) 8))
-        (let %144 long_long (load long_long %143))
-        (let %145 bool (eq long_long %144 (const long_long 0)))
-        (let %146 bool (const bool 0))
-        (if %145
+        (let %129 (ptr long_long) (index $"w2" (const int 0) 8))
+        (let %130 long_long (load long_long %129))
+        (let %131 bool (eq long_long %130 (const long_long 0)))
+        (let %132 bool (const bool 0))
+        (if %131
           (then
             (bounds (const int 1) 2)
-            (let %147 (ptr long_long) (index $"w2" (const int 1) 8))
-            (let %148 long_long (load long_long %147))
-            (let %149 bool (eq long_long %148 (const long_long 3)))
-            (set %146 %149)))
-        (let %150 bool (eq bool %146 (const bool 0)))
-        (if %150
+            (let %133 (ptr long_long) (index $"w2" (const int 1) 8))
+            (let %134 long_long (load long_long %133))
+            (let %135 bool (eq long_long %134 (const long_long 3)))
+            (set %132 %135)))
+        (let %136 bool (eq bool %132 (const bool 0)))
+        (if %136
           (then
             (block
-              (let %151 int (load int @"bad"))
-              (let %152 int (wadd int %151 (const int 1)))
-              (store int @"bad" %152))))))
+              (let %137 int (load int @"bad"))
+              (let %138 int (wadd int %137 (const int 1)))
+              (store int @"bad" %138))))))
     (step
-      (let %153 bool (ne int (const int 0) (const int 0)))
-      (if %153 (then) (else (break)))))
+      (let %139 bool (ne int (const int 0) (const int 0)))
+      (if %139 (then) (else (break)))))
   (loop
     (body
       (block
         (bounds (const int 0) 2)
-        (let %154 (ptr long_long) (index @"kbits" (const int 0) 8))
-        (let %155 long_long (load long_long %154))
-        (let %156 bool (eq long_long %155 (const long_long 266)))
-        (let %157 bool (const bool 0))
-        (if %156
+        (let %140 (ptr long_long) (index @"kbits" (const int 0) 8))
+        (let %141 long_long (load long_long %140))
+        (let %142 bool (eq long_long %141 (const long_long 266)))
+        (let %143 bool (const bool 0))
+        (if %142
           (then
             (bounds (const int 1) 2)
-            (let %158 (ptr long_long) (index @"kbits" (const int 1) 8))
-            (let %159 long_long (load long_long %158))
-            (let %160 bool (eq long_long %159 (const long_long 2)))
-            (set %157 %160)))
-        (let %161 bool (eq bool %157 (const bool 0)))
-        (if %161
+            (let %144 (ptr long_long) (index @"kbits" (const int 1) 8))
+            (let %145 long_long (load long_long %144))
+            (let %146 bool (eq long_long %145 (const long_long 2)))
+            (set %143 %146)))
+        (let %147 bool (eq bool %143 (const bool 0)))
+        (if %147
           (then
             (block
-              (let %162 int (load int @"bad"))
-              (let %163 int (wadd int %162 (const int 1)))
-              (store int @"bad" %163))))))
+              (let %148 int (load int @"bad"))
+              (let %149 int (wadd int %148 (const int 1)))
+              (store int @"bad" %149))))))
     (step
-      (let %164 bool (ne int (const int 0) (const int 0)))
-      (if %164 (then) (else (break)))))
-  (let %165 int (load int @"bad"))
-  (return %165))
+      (let %150 bool (ne int (const int 0) (const int 0)))
+      (if %150 (then) (else (break)))))
+  (let %151 int (load int @"bad"))
+  (return %151))

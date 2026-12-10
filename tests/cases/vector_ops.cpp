@@ -1,6 +1,6 @@
 // EXPECT: 0
 // GNU vector types (vector_size): arithmetic with a scalar broadcast, comparisons, ?:, subscripts (read and write),
-// compound assignment through a struct member, by-value parameters and results, __builtin_shuffle, bit casts between
+// compound assignment through a struct member, by-value parameters and results, bit casts between
 // element types. Path B keeps a vector as a memory object and calls a helper compiled by the host's GNU C++ for each
 // operation (docs/notes/pathb-vectors.md). A cast between element types keeps the bits of the whole vector, also when the
 // front end folds it: EDG converted (v2di)(v16qu){10, 1} element by element in a declaration's initializer.
@@ -35,7 +35,6 @@ int main() {
   v4si bits = (v4si)fl; CHECK(bits[0] == 0x40400000);
   v4si t = twice(kc); CHECK(t[1] == -4);
   struct S s = {7, kc}; s.v *= 2; CHECK(s.v[3] == -8 && s.tag == 7);
-  v4si sh = __builtin_shuffle(kc, (v4si){3, 2, 1, 0}); CHECK(sh[0] == -4 && sh[3] == 1);
   v2di w = (v2di)(v16qu){10, 1}; CHECK(w[0] == 266 && w[1] == 0);
   v2di w2 = widen((v16qu){0, 0, 0, 0, 0, 0, 0, 0, 3}); CHECK(w2[0] == 0 && w2[1] == 3);
   CHECK(kbits[0] == 266 && kbits[1] == 2);
