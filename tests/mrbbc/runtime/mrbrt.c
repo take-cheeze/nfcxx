@@ -1347,6 +1347,23 @@ RT_SHARED MClass *kernel_module(void) {
   return kernel_mod;
 }
 
+/* Enumerable, when the program does not define the module itself (`module Enumerable` reopens this one): a module of no
+ * methods of its own, for is_a?(Enumerable) and `when Enumerable` of the builtin collections (enumerable_value) */
+static MClass *enumerable_mod;
+
+static MClass *enumerable_module(void) {
+  if (enumerable_mod == NULL) {
+    MClass *m = gc_alloc(GC_CLS, sizeof *m);
+    m->key = m->name = "Enumerable";
+    m->is_module = 1;
+    m->next = class_registry;
+    class_registry = m;
+    enumerable_mod = m;
+    meth_epoch++;
+  }
+  return enumerable_mod;
+}
+
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
  * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
  * included from the last to the first, so the first is the nearest after recv (Ruby's order). include puts a module in the
@@ -2265,6 +2282,7 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
   if (strcmp(name, "Kernel") == 0) return kernel_module();
+  if (strcmp(name, "Enumerable") == 0) return enumerable_module();
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
   if (strcmp(name, "Data") == 0) return builtin_cls(BC_DATA);
   if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
@@ -3771,9 +3789,26 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (exception_class(cls_of(first))) {
     MClass *c = cls_of(first);
     if (find_sdef_chain(c, "exception") != NULL || find_sdef_chain(c, "new") != NULL ||
-        find_chain(c, "initialize", NULL) != NULL || find_chain(c, "exception", NULL) != NULL ||
-        find_chain(c, "to_s", NULL) != NULL || find_chain(c, "message", NULL) != NULL)
+        find_chain(c, "exception", NULL) != NULL || find_chain(c, "to_s", NULL) != NULL ||
+        find_chain(c, "message", NULL) != NULL)
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
+    if (find_chain(c, "initialize", NULL) != NULL) {
+      /* raise Klass[, message] of a class with its own initialize (`def initialize(detail = "...") = super`): the instance
+       * made by Klass.new([message]) through that initialize, raised with its message (the class's name without one).
+       * r[1] is the instance and r[2] the message after it, as initialize's argument vector. */
+      MV r[4], message;
+      MrbbcGCFrame frame;
+      int id;
+      const long argc = n == 2 ? 1 : 0;
+      mrbbc_gc_enter(&frame, r, 4);
+      r[0] = nil_value();
+      r[2] = argc != 0 ? *second : nil_value();
+      mrbbc_alloc(&r[1], first);
+      id = mrbbc_find_init(&r[1], argc, 0);
+      if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], argc);
+      mrbbc_getiv(&message, &r[1], "mesg");
+      raise_new(c->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : c->name, &r[1]);
+    }
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
@@ -11605,6 +11640,12 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   reflect_full(dst, recv, arg, which);
 }
 
+/* An Array, a Hash, a Range, a Set or a Struct instance: the builtin collections that include Enumerable */
+static int enumerable_value(const MV *v) {
+  if (tag_of(v) == MRBBC_ARY || tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE || is_set(v)) return 1;
+  return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls->is_struct;
+}
+
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -11632,7 +11673,8 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       for (c = from; c != NULL && ans == 0; c = super_cls(c)) ans = c == cls_of(&roots[1]);
     } else {
       /* a module: one that the class or a superclass includes (or that the object's singleton extends) */
-      ans = has_ancestor(from, cls_of(&roots[1])) || extends_module(&roots[0], cls_of(&roots[1]));
+      ans = has_ancestor(from, cls_of(&roots[1])) || extends_module(&roots[0], cls_of(&roots[1])) ||
+            (strcmp(cls_of(&roots[1])->name, "Enumerable") == 0 && enumerable_value(&roots[0]));
     }
   } else {
     char name[256];
@@ -15126,6 +15168,7 @@ void mrbbc_ary_to_h(MV *dst, const MV *recv) {
   MrbbcGCFrame frame;
   long i;
   if (tag_of(recv) == MRBBC_HASH) { *dst = *recv; return; }
+  if (tag_of(recv) == MRBBC_NIL) { mrbbc_hash_new(dst, 0); return; } /* NilClass#to_h: a new empty Hash */
   if (tag_of(recv) == MRBBC_OBJ && member_class(recv) != NULL) {
     data_to_h(dst, recv);
     return;
@@ -19974,6 +20017,19 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     case MRBBC_M_COMPACT: {
       /* Array#flatten (every level) and Array#compact (the elements other than nil): new, unfrozen Arrays */
       const MAry *stack[64];
+      if (m == MRBBC_M_COMPACT && tag_of(recv) == MRBBC_HASH) {
+        /* Hash#compact: a new Hash of the pairs whose value is not nil, in order */
+        mrbbc_gc_enter(&frame, roots, 3);
+        roots[0] = *recv;
+        mrbbc_hash_new(&roots[1], hash_of(&roots[0])->len);
+        for (i = 0; i < hash_of(&roots[0])->len; i++) {
+          MV k = hash_of(&roots[0])->keys[i], v = hash_of(&roots[0])->vals[i];
+          if (tag_of(&v) != MRBBC_NIL) mrbbc_hash_set(&roots[1], &k, &v);
+        }
+        *dst = roots[1];
+        mrbbc_gc_leave(&frame);
+        return;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method(m == MRBBC_M_FLATTEN ? "flatten" : "compact", recv);
       mrbbc_gc_enter(&frame, roots, 3);
       roots[0] = *recv;

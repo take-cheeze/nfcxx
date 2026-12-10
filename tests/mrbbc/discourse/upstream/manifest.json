@@ -109,6 +109,26 @@
     "theme_settings_manager/string.rb": "189db36291e1ac50c1e063224b22b984e9333df4756f463bd6ddb0c97fe2bf15",
     "theme_settings_manager/icon.rb": "e2ecc5aeea07c7cc8a7406a5d160cc844a6c945bc64ed5f5bab933093b8243cb",
     "theme_settings_manager/list.rb": "1e4223795fd0c562854be13c36eeb6310d8636b5766885d1fab53c2d70663341",
-    "theme_settings_manager/upload.rb": "45cf61a644ba547ec4cef98388b187dbd0c77a33dfb7f86cdf9fa1d4ac13b300"
+    "theme_settings_manager/upload.rb": "45cf61a644ba547ec4cef98388b187dbd0c77a33dfb7f86cdf9fa1d4ac13b300",
+    "json_api_kit/error.rb": "9f1bdd216963d92c32e5eb7240e33d27eba2e0b479a4054631c9cb5215975bf7",
+    "json_api_kit/bad_request.rb": "e5f8c78e6944cae737c4e2f1aba72694ebb693d372255f1130a59c7fb9214b7d",
+    "json_api_kit/not_acceptable.rb": "1210a185daad91d5dad5bfa39c046bca90b95f20c0b0b455fa614c9989e79861",
+    "json_api_kit/unsupported_media_type.rb": "fbf26aa273ade7f0a466537c9e4306a4c11f3afe3f6a38fce53084b88147592b",
+    "json_api_kit/forbidden.rb": "d1e7bd8d1c9d5e44d81dec9ec9e95bf4360cc163ae9aeec164d60aa9998112fa",
+    "json_api_kit/internal_server_error.rb": "592601ade3ffd339e909bd643eaeeaedc6b45d99850cfd191bf0b7d6997aaebd",
+    "json_api_kit/not_found.rb": "06327339df8ac6390bab396b9adc552d131293187cb90fbc4820dd4484e2dd3f",
+    "json_api_kit/request/invalid.rb": "d588a644bf5e9a7fd81ca411d6a243918cc144f673ddd175bd633c8e711570f9",
+    "json_api_kit/request/parameter_name.rb": "b01f600dbcea7d43fce5517bb8cb7da9d0ba558f6ba3fce9f460f296ce1b1307",
+    "json_api_kit/request/fieldsets.rb": "77605319bb3d59d9dad40cb1f49b268c74a44ee038a26cb7c361c2d05162e6ba",
+    "json_api_kit/request/fieldsets/fieldset.rb": "ba4a060d4981f8a61419bf024bfde53824585bf2cf04e16a159790a135c83219",
+    "json_api_kit/anchoring.rb": "0b3c7c3a7d6e840979c174b1ef5c9ed3dea0dcf99f777ceb5b86053fa5cc5994",
+    "json_api_kit/linkage.rb": "c00c0def9a40c79c9838a595478f13d0592a904da955f77dba07906828068e42",
+    "json_api_kit/relationship_paths/step.rb": "2d2126853d9e0f515cff103a482b181d65f4cfba63711845b058ef7270af5d14",
+    "json_api_kit/pagination/profile.rb": "c41e1ea6d3d86657b4c4bf61c9c8be46b7a928b8311b0321bfe01a9c0d41ba07",
+    "json_api_kit/version_change/removed_filters.rb": "532266588afa9f17b9319fb4ee29046a61cb385e9a24bbfbd44396cf63ae2c61",
+    "json_api_kit/version_change/removed_sorts.rb": "e7b131f37922f40da575fa760ccc59156f1fd473a58744b7f867050fb6cd3d4a",
+    "json_api_kit/declarations/readable.rb": "60a461b6d487bda5a4c3ccd8c3587d7276af5d5819b8bd7a0714e2df1b389fb6",
+    "json_api_kit/record_url.rb": "4a5788d816cb9797a56dd2f8be4970f29715c261702a418c8d4bf873da98bd1b",
+    "json_api_kit/urls.rb": "4f6dca5c0413285ef3a2d0c355fcef477d82c02442cc65d4180f458af0fdc8cf"
   }
 }

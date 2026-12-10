@@ -557,3 +557,42 @@ its `bool`, `enum`, `float`, `integer`, `string`, `icon`, `list` and `upload` su
 mrbbc-compiled programs when they are built, and under GC stress they took tens of minutes per program.
 
 Not covered: `ThemeSettingsManager::Objects` (it needs `SchemaSettingsObjectValidator`, `Tag` and `Category` queries).
+
+## Whole files with Rails dependencies: JsonApiKit errors, request pieces, anchoring and URLs
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb` compiles 20 more pinned `lib/json_api_kit` files whole
+and unchanged, with a Ruby 3.4 reference (`parameter_name.rb` and `fieldsets.rb` use `it`):
+
+- the error classes `Error`, `BadRequest`, `NotAcceptable`, `UnsupportedMediaType`, `Forbidden`, `InternalServerError` and
+  `NotFound`, and `Request::Invalid`;
+- `Request::ParameterName`, `Request::Fieldsets` and `Request::Fieldsets::Fieldset`;
+- `Anchoring`, `Linkage`, `RelationshipPaths::Step` (a `Data`) and `Pagination::Profile`;
+- `VersionChange::RemovedFilters` and `RemovedSorts`, `Declarations::Readable`, `RecordUrl` and `Urls`.
+
+What they call outside themselves comes from `json_api_kit_more_fixtures.rb`: `Request::LIST` (from `request.rb`),
+`MediaType::JSON_API`, `Readable`'s `PerRecord` and `PerUser`, a `Url` of an address and its parameters (without Rack's
+nested query), and `String#dasherize`.
+
+`json_api_kit_more_entry.rb` runs four groups:
+
+- errors: each error's status, title, detail, source, type, meta and message, with and without a detail; `raise` of the
+  classes with and without a message; `Request::Invalid`'s message and refusals.
+- request: parameter names and their families and members, fieldsets parsed from Strings, Arrays, blanks and other values,
+  and `keep`.
+- paging: `Pagination::Profile`'s URLs and media type, `Anchoring.for` of Hashes, pairs, nil and empty anchors, and
+  `Linkage`.
+- misc: `RelationshipPaths::Step`, removed filters and sorts by type, `Readable.for` of one- and two-argument rules, and the
+  current and record URLs.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime gained:
+
+- `raise Klass` and `raise Klass, message` of an exception class with its own `initialize` (`def initialize(detail = "...")
+  = super`): the instance is made through that `initialize`. Classes with their own `exception`, `new`, `to_s` or
+  `message` are still refused (`lower/raise_class_own_init.rb`).
+- `Hash#compact` (`lower/hash_compact.rb`) and `nil.to_h`.
+- An `Enumerable` module when the program does not define one, and `is_a?(Enumerable)` of Arrays, Hashes, Ranges, Sets
+  and Struct instances (`lower/enumerable_is_a.rb`).
+
+Not covered: `page/limits.rb`. Its keyword default `default: [DEFAULT, max].min` reads the keyword `max`, which mruby's
+parser (and `mrbc_rb`, which matches it) compiles as a call of the method `max`, not as a read of the keyword. `Url`,
+`Document::Errors` and `ErrorObject` need the `Glossary`, Rack's nested query and Rails' `delegate`.
