@@ -206,13 +206,34 @@ module UopGen
         if a.size == b.size && a.zip(b).all? { |x, y| x[0] == y[0] }
           a.zip(b) { |x, y| s[y[1]] = idx[x[1]] }
         else
-          f = g.bind(UopGen.flat(idx, n.shape))
-          st = UopGen.strides(src.shape)
-          r.times do |k|
-            next if src.shape[k] == 1
-            e = "(#{f} / #{st[k]})"
-            e = "(#{e} % #{src.shape[k]})" if k.positive?
-            s[k] = g.bind(e)
+          # the dimensions match in groups of equal products ([2, 6, 2048, 2048] and [2, 12288, 2048]: 2 | 6 2048 | 2048): only
+          # a group that merges or splits computes an index, from its own indices (render_c's Reshape, nfcuop_cgen.cpp)
+          i = j = 0
+          while i < a.size || j < b.size
+            i0, j0 = i, j
+            pa = pb = 1
+            loop do
+              if pa <= pb && i < a.size then pa *= a[i][0]; i += 1
+              elsif j < b.size then pb *= b[j][0]; j += 1
+              else break
+              end
+              break if pa == pb
+            end
+            f = ""
+            st = 1
+            (i - 1).downto(i0) do |k|
+              t = st == 1 ? idx[a[k][1]] : "(#{idx[a[k][1]]}) * #{st}"
+              f = f.empty? ? t : "#{t} + #{f}"
+              st *= a[k][0]
+            end
+            f = g.bind(f) if i - i0 > 1
+            st = 1
+            (j - 1).downto(j0) do |k|
+              e = st == 1 ? f : "(#{f} / #{st})"
+              e = "(#{e} % #{b[k][0]})" if k > j0
+              s[b[k][1]] = j - j0 > 1 ? g.bind(e) : e
+              st *= b[k][0]
+            end
           end
         end
       when "PERMUTE"
