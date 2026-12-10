@@ -347,7 +347,24 @@ ut::Tensor Lowerer::lower_one(int id) {
       int64_t ax = n.attr_int("axis", 0);
       ut::Tensor data = arg(0);
       if (ax < 0) ax += data.ndim();
-      out = gather(s_, data, arg(1), ax);
+      // constant indices in steps (RoPE's rotate-half takes 0..63 and 64..127): a strided slice, reshaped to the indices'
+      // shape. The one-hot sum selects one element per output, so the values are the same.
+      bool range = false;
+      if (const Array* c = g_.initializer(n.inputs[1]); c && !c->data.empty()) {
+        const int64_t S = data.shape()[static_cast<size_t>(ax)], cnt = static_cast<int64_t>(c->data.size());
+        auto at = [&](size_t k) { const int64_t i = c->data[k].i; return i < 0 ? i + S : i; };
+        const int64_t start = at(0), step = cnt > 1 ? at(1) - start : 1;
+        range = step >= 1 && start >= 0 && start + (cnt - 1) * step < S;
+        for (size_t k = 0; range && k < c->data.size(); k++) range = at(k) == start + static_cast<int64_t>(k) * step;
+        if (range) {
+          ut::Tensor sl = data.slice(ax, true, start, true, start + (cnt - 1) * step + 1, step);
+          Shape os(data.shape().begin(), data.shape().begin() + ax);
+          os.insert(os.end(), c->shape.begin(), c->shape.end());
+          os.insert(os.end(), data.shape().begin() + ax + 1, data.shape().end());
+          out = sl.reshape(os);
+        }
+      }
+      if (!range) out = gather(s_, data, arg(1), ax);
     }
     else if (op == "Gemm") {
       ut::Tensor a = arg(0), b = arg(1);

@@ -177,6 +177,54 @@ std::string num(long long v) { return std::to_string(v); }
 // A label of an instruction, by its byte offset in the iseq.
 std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 
+// Array arguments that do not escape (vargs_body, vargs_sites; docs/notes/mrbbc-pathb.md, "Array arguments read by
+// index"). The most items a fused literal array argument has: a callee's slot of a parameter that it indexes with a
+// register or a negative constant keeps this many.
+constexpr unsigned kVargsCap = 8;
+// A method body's parameters that a self call may pass as runs of values instead of arrays: a required parameter, at
+// most the 14th, that the body only reads as the receiver of a GETIDX or GETIDX0 and never writes.
+struct VargsBody {
+  bool done = false;
+  std::map<unsigned, unsigned> caps;  // a parameter (its register, its argv position) -> the items its slot keeps
+  struct Use {
+    unsigned param = 0;
+    bool konst = false;  // the index is the constant k (a LOADI right before the GETIDX, or GETIDX0's 0)
+    long long k = 0;
+  };
+  std::map<std::size_t, Use> uses;  // a GETIDX or GETIDX0 that reads an item of such a parameter, by pc
+};
+// A self call that passes literal arrays as runs of values (vargs_sites): each fused argument's position, register,
+// item count and the caller's slot of its items; ids are the methods of the name whose bodies take every one of them.
+struct VargsArg {
+  unsigned pos = 0, reg = 0, n = 0;
+  std::size_t array_idx = 0;
+  std::string slot;
+};
+struct VargsCall {
+  std::vector<VargsArg> args;
+  std::set<int> ids;
+};
+struct VargsSites {
+  std::map<std::size_t, VargsCall> calls;  // by the SSEND's index
+  std::map<std::size_t, std::size_t> arrays;  // a fused ARRAY's index -> its SSEND's index
+};
+// Objects that do not escape (esc_prepare, esc_plan): what a method body does with what it is passed and what it returns.
+// keeps holds the parameter positions (0 is self, then the positional parameters) that no use of the body lets escape
+// statically (a use that may, through a call the lookup decides, bumps the escape epoch at run time); producer is set when
+// a return may give an instance the body owns, which every return of the body then reports (mrbbc_esc_ret).
+struct EscSummary {
+  bool ok = false;  // the body is analyzed: no block, no catch table, only the opcodes esc_flow models
+  std::set<unsigned> keeps;
+  bool producer = false;
+};
+// An initialize that only sets instance variables from its required parameters (simple_init): names[i] = args[idx[i]].
+struct SimpleInit {
+  unsigned nparams = 0;
+  std::vector<std::string> names;
+  std::vector<unsigned> idx;
+};
+struct EscPlan;
+
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
@@ -194,6 +242,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, unsigned> multi_ret;  // multi_ret's answers (0: not such a body)
+  std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -315,6 +364,11 @@ struct Shared {
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
+  // Objects that do not escape (esc_prepare): the bodies' summaries, the simple initializers by method number, and whether a
+  // new site reads their table (mrbbc_sinits, esc_sinit_data)
+  std::map<const mrb::Irep *, EscSummary> esc;
+  std::map<int, SimpleInit> sinits;
+  bool sinit_used = false;
 };
 
 // The state of one function's lowering: the fresh IR register numbers, the body, and the MV slots beyond the frame (their
@@ -350,6 +404,9 @@ struct Ctx {
   // a method whose returns give their values to the caller's registers when it asks (multi_ret): the long that root_frame
   // takes the request on entry (mrbbc_mret_take; nonzero: the caller asked)
   std::string mret;
+  // a method whose parameters a caller may pass as runs of values (vargs_body): the long mask of the argv positions the
+  // caller fused, that root_frame takes on entry (mrbbc_vargs_take)
+  std::string vmask;
   // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
   // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
   std::string pend_d, pend_flag;
@@ -357,6 +414,11 @@ struct Ctx {
   // 0 for nothing). Set around the lowering of ADD .. GE and ADDI .. SUBILV only, and read by emit_int_op, emit_word_op,
   // emit_flt_op and emit_binop_fast, which leave out the tag tests (and the runtime's path) that the facts decide.
   int ty_a = 0, ty_b = 0;
+  // Rest parameters that do not escape (vrest_plan): the register of the splat a forwarding call being lowered passes the
+  // count in (0: none), the frame's extra registers of the rest's elements, and whether emit_call_args took it
+  unsigned vrest_x = 0, vrest_ext = 0;
+  bool vrest_used = false;
+  EscPlan *esc = nullptr;  // objects that do not escape: the plan of a method's body (esc_plan), read by the call sites' hooks
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
 
@@ -386,6 +448,10 @@ struct Ctx {
     return -1;
   }
 };
+
+// Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n);
+bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 
 // The value layout (LowerOptions::value_bytes, the runtime's MRBBC_VALUE; see mrbrt.h). 16: the tag byte at offset 0 and
 // an int64 at offset 8. 8 or 4: a word, with small integers as (i << 1) | 1, nil, false and true as 0, 4 and 12, and the
@@ -3051,6 +3117,15 @@ std::string kw_flag(Ctx &c, unsigned k, unsigned kidx) {
   return f;
 }
 
+// The keyword flag of a splat call (n = 15): vm.c's ENTER takes a packed call off its fast path, where only a hash with keys
+// counts as a positional argument, so an empty `**h` (as `...` passes it) is no keyword argument at all (mrbbc_kw_flag_splat).
+std::string kw_flag_splat(Ctx &c, unsigned k, unsigned kidx) {
+  if (k != 15) return kw_flag(c, k, kidx);
+  const std::string f = c.fresh();
+  c.line("(let " + f + " long (call long &\"mrbbc_kw_flag_splat\" " + c.reg(kidx) + "))");
+  return f;
+}
+
 // The size of a call's argument vector: self and the n arguments, and the keyword hash after them when the call has keyword
 // arguments (k pairs, at R[a+n+1]).
 std::size_t argv_slots(unsigned n, unsigned k) { return static_cast<std::size_t>(n) + 1 + (k != 0 ? 1 : 0); }
@@ -3112,10 +3187,44 @@ std::string method_call(Shared &sh, int m, const std::string &argv, const std::s
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + args + "))";
 }
 
+// Array arguments that do not escape (vargs_sites): before the branches of a call whose literal arrays were not made, the
+// arrays are made in the argument vector (mrbbc_ary_lit of the items' slot) unless the id is one of the methods that take
+// them as values (asked: the ids the branches ask; none when the shared dispatcher runs the call).
+void emit_vargs_prelude(Ctx &c, const VargsCall &va, const std::string &id, const std::string &argv, const std::vector<int> &ids,
+                        bool asked) {
+  const std::string skip = "\"vs" + c.fresh().substr(1) + "\"";
+  if (asked) {
+    for (int m : ids) {
+      if (va.ids.count(m) == 0) continue;
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then (goto " + skip + ")))");
+    }
+  }
+  for (const VargsArg &a : va.args) {
+    const std::string p = c.fresh();
+    c.line("(let " + p + " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * a.pos)) + "))");
+    c.line("(eval (call void &\"mrbbc_ary_lit\" " + p + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
+  }
+  c.line("(label " + skip + ")");
+}
+
+// The requests of a branch that asks method m for its array arguments as values (mrbbc_vargs_ask: a position, the items).
+std::string vargs_asks(const VargsCall &va) {
+  std::string out;
+  for (const VargsArg &a : va.args) {
+    out += "(eval (call void &\"mrbbc_vargs_ask\" (const long " + num(a.pos) + ") $\"" + a.slot + "\" (const long " +
+           num(a.n) + "))) ";
+  }
+  return out;
+}
+
 // mret: the methods asked for their values (multi_ret), whose branch sets the cell first and the bool spread after.
+// va: a call whose literal array arguments were not made (vargs_sites); the branches of va's ids ask for them as values.
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
-                          const std::set<int> *mret = nullptr, const std::string &spread = "") {
+                          const std::set<int> *mret = nullptr, const std::string &spread = "",
+                          const VargsCall *va = nullptr) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
   if (named != sh.methods_named.end()) ids = named->second;
@@ -3128,6 +3237,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
+  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -3150,6 +3260,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
+        if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va) + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv);
@@ -3190,7 +3301,10 @@ struct CallArgs {
   std::string argv, argc, kw;
 };
 
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k);
+
 CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k) {
+  if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k);
   CallArgs r;
   if (n == 15 && k != 0) {
     // a splat with keyword arguments (`f(*a, k: 1)`, a zsuper of a method with keyword parameters): the vector is self, the
@@ -3205,7 +3319,7 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
       }
       kw = "$\"" + h + "\"";
     }
-    r.kw = kw_flag(c, k, a + 2);
+    r.kw = kw_flag_splat(c, k, a + 2);
     r.argv = c.fresh();
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_kw\" " + self + " " +
            c.reg(a + 1) + " " + kw + "))");
@@ -3228,6 +3342,40 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
   r.kw = kw_flag(c, k, a + n + 1);
   r.argv = "$\"" + key + "\"";
   r.argc = "(const long " + num(n) + ")";
+  return r;
+}
+
+// The vector of a forwarding call `f(*a)` of a rest parameter that is not made (vrest_plan): R[a+1] holds the count, the
+// elements are in the frame's extra registers, and mrbbc_vrest_argv makes them the vector (self in the register before them,
+// the keyword hash after them). R[a+1] is read through a name of its own, so the caller can tell that nothing else read it.
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k) {
+  c.vrest_used = true;
+  CallArgs r;
+  const std::string rx = c.fresh(), ext = c.fresh();
+  c.line("(let " + rx + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * (a + 1)) + "))");
+  c.line("(let " + ext + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * c.vrest_ext) + "))");
+  r.argv = c.fresh();
+  if (k != 0) {
+    std::string kw = c.reg(a + 2);
+    if (k != 15) {
+      const std::string h = key + "_kw";
+      c.add_slot(h, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
+      }
+      kw = "$\"" + h + "\"";
+    }
+    r.kw = kw_flag_splat(c, k, a + 2);
+    c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv_kw\" " + self + " " + rx + " " +
+           ext + " " + kw + "))");
+  } else {
+    r.kw = kw_flag(c, 0, 0);
+    c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv\" " + self + " " + rx + " " +
+           ext + "))");
+  }
+  r.argc = c.fresh();
+  c.line("(let " + r.argc + " long (call long &\"mrbbc_vrest_argc\" " + rx + "))");
   return r;
 }
 
@@ -3265,7 +3413,15 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
 // R[a] = R[a].new(R[a+1] .. R[a+n]) for a class: the instance is made (mrbbc_alloc, which raises for another receiver), its
 // initialize runs with the arguments (mrbbc_find_init: none when the class has no initialize, and then no argument is
 // allowed), and the instance is the value.
+void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag);
 void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
+  // the new of a class whose initialize is a simple one (esc_new_fast) runs without the call, and otherwise as below
+  const bool fast = esc_new_fast(c, a, n, k);
+  emit_new_alloc(c, sh, a, n, k, tag);
+  if (fast) c.line("))");
+}
+
+void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
   if (n == 15) {
     // new with a splat (`Klass.new(x, *args)`: the arguments are the Array in R[a+1]): the instance is in a slot of its own,
     // and the argument vector is the instance then the elements (mrbbc_splat_argv), passed to initialize as a call's. The
@@ -4326,6 +4482,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                  symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         }
       }
+      esc_send_hook(c, id, name, a, n);
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
@@ -5214,6 +5371,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
   }
+  // so does a method whose array parameters a caller may pass as values (vargs_body); the body copies them (emit_vargs_fill)
+  if (c.kind == Kind::Method && !c.vmask.empty() && region_data.empty()) {
+    out << "  (let " << c.vmask << " long (call long &\"mrbbc_vargs_take\"))\n";
+  }
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
   const std::string base = c.heap ? c.fresh() : "$\"frame\"";
   if (c.heap) {
@@ -5508,6 +5669,154 @@ bool lambda_is_strict(const mrb::Irep &body) {
     if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; })) return false;
   }
   return true;
+}
+
+// Builtin iterators as loops in the caller (iter_inline). `recv.each { |x| }`, `map`/`collect`, `n.times`, `upto(m)` and
+// `downto(m)` of a name the program does not define (the closed world of the builtins lower_send already takes) run the block
+// with no closure and no yield: a loop in the caller steps the receiver (mrbbc_it_begin, mrbbc_it_next, in a slot of the frame)
+// and calls the block's function mrb_bN directly with the caller's frame as its frame and home, as the closure would give
+// them. The BLOCK right before the call is emitted only on the other path: when the receiver is not the builtin's (a Hash, a
+// Range, a String ...; mrbbc_it_begin says so at run time) the closure is made and lower_send's call runs, as before.
+//
+// A site: the SENDB's BLOCK is the instruction before it and writes its block register (a temporary), no jump lands on the
+// SENDB, the creator is a method or the main program (the block's depth is 1: its disp is empty), and the block is one the
+// direct call runs as mrbbc_yield would (iter_block_ok).
+enum IterKind : int { kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4 };
+constexpr std::size_t kItSlots = 7;  // the runtime's MRBBC_IT_SLOTS
+struct IterSite {
+  std::size_t block_pc = 0;
+  int kind = kItEach;
+  const mrb::Irep *body = nullptr;
+};
+
+// mrbbc_yield does no more for the block than the direct call: it has no &b (mrbbc_blk_param reads the yield's handed block)
+// and no keyword parameters (mrbbc_dm_kw), makes no closure (a heap block takes its closure from mrbbc_blk_enter), and is
+// not a lambda's or a define_method's body.
+bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
+  if (makes_frame_closure(body)) return false;
+  if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
+  const auto d = sh.depth.find(&body);
+  if (d == sh.depth.end() || d->second != 1) return false;
+  const std::vector<mrb::Insn> b = mrb::decode_iseq(body);
+  if (!b.empty() && b[0].op == mrb::OP_ENTER) {
+    Params lp;
+    if (!body_params(body, lp) || lp.blk || lp.noblock || lp.kd != 0 || lp.kdict) return false;
+  }
+  return true;
+}
+
+// The iter_inline sites of a function, by the pc of their SENDB.
+std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                                                  Kind kind) {
+  std::map<std::size_t, IterSite> out;
+  if (kind != Kind::Method && kind != Kind::Main) return out;
+  std::set<std::size_t> landing, enum_sites;
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &q = insns[i];
+    if (is_jump_op(q.op)) {
+      const std::uint32_t off = (q.op == mrb::OP_JMP || q.op == mrb::OP_JMPUW) ? q.args.at(0) : q.args.at(1);
+      landing.insert(jump_target(q, s16(off)));
+    }
+    if (const std::size_t e = enum_each_site(insns, irep, i)) enum_sites.insert(insns[e].pc);
+  }
+  for (const mrb::Catch &h : irep.catches) {
+    landing.insert(h.begin);
+    landing.insert(h.end);
+    landing.insert(h.target);
+  }
+  for (std::size_t j = 1; j < insns.size(); ++j) {
+    const mrb::Insn &in = insns[j], &prev = insns[j - 1];
+    if (in.op != mrb::OP_SENDB || prev.op != mrb::OP_BLOCK || in.ext != 0 || prev.ext != 0) continue;
+    const unsigned a = in.args[0], n = in.args[2] & 0x0f, k = in.args[2] >> 4;
+    if (k != 0) continue;
+    const std::string &name = sym_at(irep, in.args[1], in.pc);
+    int ik = -1;
+    if (n == 0 && name == "each") ik = kItEach;
+    else if (n == 0 && (name == "map" || name == "collect")) ik = kItMap;
+    else if (n == 0 && name == "times") ik = kItTimes;
+    else if (n == 1 && name == "upto") ik = kItUpto;
+    else if (n == 1 && name == "downto") ik = kItDownto;
+    if (ik < 0 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
+    if (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) continue;
+    if (landing.count(in.pc) != 0 || enum_sites.count(in.pc) != 0) continue;
+    const mrb::Irep &body = child_at(irep, prev.args[1], prev.pc);
+    if (!iter_block_ok(sh, body)) continue;
+    out[in.pc] = IterSite{prev.pc, ik, &body};
+  }
+  return out;
+}
+
+// The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
+// the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
+// runtime's iterator.
+void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::size_t next_pc,
+                      const std::function<void()> &slow) {
+  const std::string slot = "it" + std::to_string(s.block_pc), st = "$\"" + slot + "\"";
+  c.add_slot(slot, kV() * kItSlots);
+  const std::string kind = "(const int " + num(s.kind) + ")";
+  const std::string limit = (s.kind == kItUpto || s.kind == kItDownto) ? c.reg(a + 1) : c.reg(a);
+  const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
+                    l_after = done_label(c);
+  const std::string ok = c.fresh(), no = c.fresh();
+  c.line("(let " + ok + " int (call int &\"mrbbc_it_begin\" " + st + " " + c.reg(a) + " " + limit + " " + c.reg(0) + " " + kind +
+         "))");
+  c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+  c.line("(if " + no + " (then (goto " + l_slow + ")))");
+  c.line("(label " + l_loop + ")");
+  const std::string more = c.fresh(), done = c.fresh();
+  if (s.kind == kItEach || s.kind == kItMap) c.line("(let " + more + " int (call int &\"mrbbc_it_ary\" " + st + "))");
+  else c.line("(let " + more + " int (call int &\"mrbbc_it_next\" " + st + " " + kind + "))");
+  c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");
+  c.line("(if " + done + " (then (goto " + l_end + ")))");
+  const std::string argv = c.fresh(), ret = c.fresh();
+  c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
+  c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 5) + "))");
+  c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv +
+         " (const long 1) $\"frame\" $\"frame\" $\"frame\"))");
+  const std::string pend = c.fresh(), go = c.fresh();
+  c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
+  c.line("(let " + go + " bool (eq int " + pend + " (const int 0)))");
+  c.line("(if " + go + " (then) (else (goto " + l_end + ")))");
+  if (s.kind == kItMap) c.line("(eval (call void &\"mrbbc_it_push\" " + st + "))");
+  c.line("(goto " + l_loop + ")");
+  c.line("(label " + l_end + ")");
+  c.line("(eval (call void &\"mrbbc_it_end\" " + c.reg(a) + " " + st + " " + kind + "))");
+  c.line("(goto " + l_site + ")");
+  c.line("(label " + l_slow + ")");
+  slow();
+  c.line("(goto " + l_after + ")");
+  c.line("(label " + l_site + ")");
+  emit_block_site(c, c.reg(a), next_pc);
+  c.line("(label " + l_after + ")");
+}
+
+// Whether every closure a function makes is the block of an iter_inline site whose other path keeps it no longer than the call:
+// the builtins each, times, upto and downto (mrbbc_iter, mrbbc_int_times, mrbbc_int_step and the Hash, Range, Set and Lazy
+// paths of each) yield the block during the call and keep no reference to it. map is not one: a Lazy's map keeps its block.
+// Such a frame stays on the stack: no closure outlives the call, and the loop's direct calls get the frame as the closure
+// would.
+bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSite> &sites) {
+  std::map<std::size_t, int> kind_at;
+  for (const auto &e : sites) kind_at[e.second.block_pc] = e.second.kind;
+  bool any = false;
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
+    if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
+    const auto k = kind_at.find(in.pc);
+    if (in.op != mrb::OP_BLOCK || k == kind_at.end() || k->second == kItMap) return false;
+    any = true;
+  }
+  return any;
+}
+
+// The slow path's closure: the BLOCK the site left out (the OP_BLOCK case of lower_irep, for a block a method or the main
+// program makes).
+void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
+  const std::string clo = "clo" + std::to_string(s.block_pc);
+  c.add_slot(clo, kV());
+  c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " +
+         num(number_of(sh.block_ids, *s.body, "block")) + ") " + c.reg(0) + " $\"frame\" $\"frame\"))");
+  if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
 }
 
 // Lowers one irep to the function `fname` and appends it to sh.functions.
@@ -5981,6 +6290,485 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape"; the JIT's varargs
+// in miura1729's survey). A method's `*a` is an Array made at every call (mrbbc_bind). When the body only indexes it, asks
+// its size, or passes it on in a splat call, the Array is not needed: the bind leaves R(rest) as the Integer count, and the
+// elements (up to kVrestMax) are copied into extra registers of the frame (ext + 1 ..; ext and the register after the
+// elements are the scratch of a forwarding call's vector). Any other read of R(rest) makes the Array first
+// (mrbbc_vrest_force), which then stays in R(rest): from the bind on, R(rest) holds the count or the Array, and the uses
+// below read either. The plan is all or nothing per method; nothing about the callers changes, so a redefined method, send,
+// method_missing and define_method see the same calls as before.
+constexpr unsigned kVrestMax = 8;  // the runtime's MRBBC_VREST_MAX
+
+struct VrestPlan {
+  bool on = false;
+  unsigned reg = 0;    // R(rest)
+  unsigned ext = 0;    // the first extra register (set by lower_irep)
+  std::set<std::size_t> force;                   // pcs whose instruction reads R(rest) as an Array: made before it
+  std::set<std::size_t> getidx;                  // GETIDX of a copy of R(rest), or GETIDX0 of R(rest)
+  std::map<std::size_t, long> send0;             // SEND0 of a copy of R(rest): size/length 0, empty? 1, first 2, last 3
+  std::set<std::size_t> arycat;                  // `LOADNIL x; MOVE x+1 R(rest); ARYCAT x` of a forwarding splat
+  std::map<std::size_t, unsigned> splat_send;    // the call of that splat (pc -> x)
+};
+
+// The calls that may see a method's locals by name: such a method keeps its Array.
+bool vrest_reflective(const std::string &name) {
+  static const std::set<std::string> names = {"binding", "eval", "local_variables", "local_variable_get",
+                                              "local_variable_set", "local_variable_defined?", "instance_eval",
+                                              "instance_exec", "class_eval", "module_eval"};
+  return names.count(name) != 0;
+}
+
+bool vrest_send_op(int op) {
+  return op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
+         op == mrb::OP_SSENDB;
+}
+
+// Whether irep, or a block below it (nested), may read or write register r of the method, or names a reflective call.
+bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    // a block's upvar of the register (at any level, to be safe), or a zsuper in a block (ARGARY reads the parameters)
+    if (nested && (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == r) return false;
+    if (nested && in.op == mrb::OP_ARGARY) return false;
+    if (vrest_send_op(in.op) && vrest_reflective(sym_at(irep, in.args.at(1), in.pc))) return false;
+  }
+  for (const mrb::Irep &child : irep.reps) {
+    if (!vrest_tree_clean(child, r, true)) return false;
+  }
+  return true;
+}
+
+// Whether the instruction may write register r (more than reg_use's subset: every opcode with a destination writes its first
+// operand).
+bool vrest_writes(const mrb::Insn &in, unsigned r) {
+  if (in.args.empty() || ext_prefix(in)) return false;
+  const std::vector<std::uint32_t> &x = in.args;
+  switch (in.op) {
+    case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+    case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
+    case mrb::OP_SETMCNST: case mrb::OP_SETUPVAR: case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK:
+    case mrb::OP_ARYPUSH: case mrb::OP_SETIDX: case mrb::OP_ASET:
+      return false;
+    case mrb::OP_APOST: return r >= x[0] && r <= x[0] + x[2];
+    case mrb::OP_ARGARY: return r == x[0] || r == x[0] + 1;
+    default: return x[0] == r;
+  }
+}
+
+// Whether the instruction reads register r (reg_use, with the keyword and block opcodes of a method, which read only the
+// keyword hash and the block).
+bool vrest_reads(const mrb::Insn &in, unsigned r) {
+  if (ext_prefix(in)) return false;
+  switch (in.op) {
+    case mrb::OP_ENTER: case mrb::OP_KEY_P: case mrb::OP_KARG: case mrb::OP_KEYEND: case mrb::OP_BLKPUSH: case mrb::OP_NOP:
+      return false;
+    default: break;
+  }
+  const RegUse u = reg_use(in);
+  return u.all || std::find(u.use.begin(), u.use.end(), r) != u.use.end();
+}
+
+VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const Params &p) {
+  VrestPlan v;
+  if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
+  const unsigned R = static_cast<unsigned>(1 + p.req + p.opt);
+  if (!vrest_tree_clean(irep, R, false)) return v;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  // the pcs a jump lands on (and the entries ENTER picks for the optional parameters): a pattern does not span one
+  std::set<std::size_t> targets;
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) targets.insert(jump_target(in, s16(in.args.at(0))));
+    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)
+      targets.insert(jump_target(in, s16(in.args.at(1))));
+    if (i >= 1 && static_cast<long>(i) <= p.opt + 1) targets.insert(in.pc);
+  }
+  auto builtin = [&](const std::string &name) {
+    return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
+  };
+  auto has = [](const std::vector<unsigned> &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
+  // the instructions between a copy of R(rest) into d and its use: no jump lands on them, and they neither touch d nor read
+  // R(rest)
+  auto quiet = [&](const mrb::Insn &m, unsigned d) {
+    if (targets.count(m.pc) != 0 || ext_prefix(m)) return false;
+    const RegUse u = reg_use(m);
+    return !u.all && !has(u.use, d) && !has(u.def, d) && !has(u.use, R) && !vrest_writes(m, d);
+  };
+  std::set<std::size_t> claimed;  // instruction indices a pattern lowers
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const mrb::Insn &in = insns[idx];
+    if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
+    if (vrest_writes(in, R)) return VrestPlan();
+    if (claimed.count(idx) != 0 || !vrest_reads(in, R)) continue;
+    // `a[0]`: GETIDX0 of R(rest) into a temporary
+    if (in.op == mrb::OP_GETIDX0 && in.args.at(1) == R && in.args.at(0) >= irep.nlocals) {
+      v.getidx.insert(in.pc);
+      continue;
+    }
+    if (in.op == mrb::OP_MOVE && in.args.at(1) == R && in.args.at(0) >= irep.nlocals) {
+      const unsigned d = in.args.at(0);
+      bool done = false;
+      // `a.size`, `a.length`, `a.empty?`, `a.first`, `a.last` of the builtin
+      if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_SEND0 && insns[idx + 1].args.at(0) == d &&
+          targets.count(insns[idx + 1].pc) == 0) {
+        static const std::map<std::string, long> codes = {{"size", 0}, {"length", 0}, {"empty?", 1}, {"first", 2}, {"last", 3}};
+        const std::string name = sym_at(irep, insns[idx + 1].args.at(1), insns[idx + 1].pc);
+        const auto it = codes.find(name);
+        if (it != codes.end() && builtin(name)) {
+          v.send0[insns[idx + 1].pc] = it->second;
+          claimed.insert(idx + 1);
+          done = true;
+        }
+      }
+      // `a[i]`: the index is set after the copy, then GETIDX of the copy
+      for (std::size_t j = idx + 1; !done && j < insns.size() && j <= idx + 9; ++j) {
+        const mrb::Insn &m = insns[j];
+        if (m.op == mrb::OP_GETIDX && m.args.at(0) == d && j > idx + 1 && targets.count(m.pc) == 0) {
+          v.getidx.insert(m.pc);
+          claimed.insert(j);
+          done = true;
+        }
+        if (done || !quiet(m, d)) break;
+      }
+      // `f(*a)`: LOADNIL x; MOVE x+1 R(rest); ARYCAT x; ...; a call of R[x-1] with the splat R[x]
+      if (!done && d >= 2 && idx >= 1 && idx + 1 < insns.size() && insns[idx - 1].op == mrb::OP_LOADNIL &&
+          insns[idx - 1].args.at(0) == d - 1 && insns[idx + 1].op == mrb::OP_ARYCAT && insns[idx + 1].args.at(0) == d - 1 &&
+          targets.count(in.pc) == 0 && targets.count(insns[idx + 1].pc) == 0) {
+        const unsigned x = d - 1;
+        for (std::size_t j = idx + 2; j < insns.size() && j <= idx + 18; ++j) {
+          const mrb::Insn &m = insns[j];
+          if ((m.op == mrb::OP_SEND || m.op == mrb::OP_SENDB || m.op == mrb::OP_SSEND || m.op == mrb::OP_SSENDB) &&
+              m.args.at(0) + 1 == x && (m.args.at(2) & 0x0fu) == 15 && targets.count(m.pc) == 0) {
+            v.arycat.insert(insns[idx + 1].pc);
+            v.splat_send[m.pc] = x;
+            claimed.insert(idx + 1);
+            claimed.insert(j);
+            done = true;
+            break;
+          }
+          if (!quiet(m, x)) break;
+        }
+      }
+      if (done) continue;
+    }
+    v.force.insert(in.pc);
+  }
+  // worth it only when some use keeps the count
+  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty();
+  v.reg = R;
+  return v;
+}
+
+// The lowering of a planned instruction (vrest_plan), before its own: true when this is all of it. A use that reads R(rest)
+// as an Array makes it first; a forwarding call whose lowering read the splat register another way (failed) makes the
+// splat's Array instead.
+bool emit_vrest(Ctx &c, const VrestPlan &v, const mrb::Insn &in, bool failed) {
+  const std::vector<std::uint32_t> &x = in.args;
+  const std::string ext = c.reg(v.ext);
+  if (v.force.count(in.pc) != 0) {
+    c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(v.reg) + " " + ext + "))");
+    return false;
+  }
+  if (v.getidx.count(in.pc) != 0) {
+    if (in.op == mrb::OP_GETIDX0) {
+      c.line("(eval (call void &\"mrbbc_vrest_getidx0\" " + c.reg(x[0]) + " " + c.reg(v.reg) + " " + ext + "))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_vrest_getidx\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " +
+             c.reg(v.reg) + " " + ext + "))");
+    }
+    return true;
+  }
+  if (const auto it = v.send0.find(in.pc); it != v.send0.end()) {
+    c.line("(eval (call void &\"mrbbc_vrest_send0\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + ext + " (const long " +
+           num(it->second) + ")))");
+    return true;
+  }
+  if (v.arycat.count(in.pc) != 0) {
+    c.line("(eval (call void &\"mrbbc_vrest_arycat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+    return true;
+  }
+  if (const auto it = v.splat_send.find(in.pc); it != v.splat_send.end() && failed) {
+    c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(it->second) + " " + ext + "))");
+  }
+  return false;
+}
+
+// Whether the lowering of a forwarding call (body text from its start) took the splat only through vrest_call_args: no other
+// mention of R[x]'s IR name.
+bool vrest_send_ok(const Ctx &c, const std::string &text, unsigned x) {
+  if (!c.vrest_used) return false;
+  const std::string name = c.reg(x);
+  for (std::size_t at = text.find(name); at != std::string::npos; at = text.find(name, at + 1)) {
+    const std::size_t end = at + name.size();
+    if (end >= text.size() || text[end] < '0' || text[end] > '9') return false;
+  }
+  return true;
+}
+
+// Array arguments that do not escape (docs/notes/mrbbc-pathb.md, "Array arguments read by index"). A required parameter
+// j (at most the 14th) of a method body qualifies when the body reads it only as the receiver of an index:
+//   - GETIDX0 d j, with d and d+1 not j;
+//   - MOVE t j for a temporary t, then, in straight-line code that no jump lands in, GETIDX t (or GETIDX0 t t). The
+//     instructions in between are loads, moves, operators and sends that neither read nor write t;
+// and no instruction writes j (a reassignment), reads it otherwise (a store, a send, a return, zsuper's ARGARY, an opcode
+// reg_use does not model) or a block sees it. The body has no catch table, no block, no keyword or post parameters, and
+// no call of a name that reads locals (binding, eval, ...). A GETIDX's index is a constant when the instruction before it
+// is a LOADI of t+1. The caps: a parameter's slot keeps max(k) + 1 items when every index is a constant k >= 0, else
+// kVargsCap (mrbbc_vargs_aref reads them with the length).
+const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
+  VargsBody &vb = sh.vargs[&body];
+  if (vb.done) return vb;
+  vb.done = true;
+  if (!body.catches.empty() || !body.reps.empty() || sh.pruned.count(&body) != 0) return vb;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  if (insns.empty() || insns[0].op != mrb::OP_ENTER) return vb;
+  const std::uint32_t aspec = insns[0].args.at(0);
+  const unsigned req = (aspec >> 18) & 0x1f, post = (aspec >> 7) & 0x1f, key = (aspec >> 2) & 0x1f, kd = (aspec >> 1) & 1;
+  if (post != 0 || key != 0 || kd != 0) return vb;
+  static const std::set<std::string> reads_locals = {"binding", "local_variables", "eval", "instance_eval", "instance_exec",
+                                                     "class_eval", "class_exec", "module_eval", "module_exec"};
+  const std::set<std::size_t> landing = landing_pcs(body, insns);
+  std::set<unsigned> ok;
+  for (unsigned j = 1; j <= req && j <= 14 && j < body.nlocals; ++j) ok.insert(j);
+  std::map<std::size_t, VargsBody::Use> uses;
+  // between a MOVE t j and its GETIDX: an instruction that leaves t alone and does not jump
+  auto passes = [&](const mrb::Insn &m, unsigned t) {
+    switch (m.op) {
+      case mrb::OP_MOVE: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2:
+      case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
+      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
+      case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_LOADSELF: case mrb::OP_LOADL:
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
+      case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_GETIDX:
+      case mrb::OP_GETIDX0: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSEND0:
+      case mrb::OP_ARRAY: case mrb::OP_ARRAY2:
+        break;
+      default:
+        return false;
+    }
+    const RegUse u = reg_use(m);
+    if (u.all || m.args.empty() || m.args[0] == t) return false;
+    return std::find(u.use.begin(), u.use.end(), t) == u.use.end() && std::find(u.def.begin(), u.def.end(), t) == u.def.end();
+  };
+  for (std::size_t i = 1; i < insns.size() && !ok.empty(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (ext_prefix(in)) continue;
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
+         in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+        reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
+      return vb;
+    const RegUse u = reg_use(in);
+    if (u.all) return vb;
+    // a write of j (the operand A of any instruction but a jump's offset)
+    if (!in.args.empty() && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW) ok.erase(in.args[0]);
+    for (unsigned r : u.def) ok.erase(r);
+    for (unsigned r : u.use) {
+      if (ok.count(r) == 0) continue;
+      if (in.op == mrb::OP_GETIDX0 && in.args.at(1) == r && in.args[0] != r && in.args[0] + 1 != r) {
+        uses[in.pc] = {r, true, 0};
+        continue;
+      }
+      bool found = false;
+      const unsigned t = in.args[0];
+      if (in.op == mrb::OP_MOVE && in.args.at(1) == r && t >= body.nlocals) {
+        for (std::size_t k = i + 1; k < insns.size() && k <= i + 17; ++k) {
+          const mrb::Insn &m = insns[k];
+          if (landing.count(m.pc) != 0) break;
+          if (ext_prefix(m)) continue;
+          if ((m.op == mrb::OP_GETIDX && m.args[0] == t) ||
+              (m.op == mrb::OP_GETIDX0 && m.args[0] == t && m.args.at(1) == t)) {
+            VargsBody::Use use{r, m.op == mrb::OP_GETIDX0, 0};
+            const mrb::Insn *ld = k > i + 1 ? &insns[k - 1] : nullptr;
+            long long kv = 0;
+            if (!use.konst && ld != nullptr && ld->args.size() >= 1 && ld->args[0] == t + 1 && loadi_value(*ld, kv)) {
+              use.konst = true;
+              use.k = kv;
+            }
+            uses[m.pc] = use;
+            found = true;
+            break;
+          }
+          if (!passes(m, t)) break;
+        }
+      }
+      if (!found) ok.erase(r);
+    }
+  }
+  for (unsigned j : ok) vb.caps[j] = 0;
+  for (const auto &e : uses) {
+    auto cap = vb.caps.find(e.second.param);
+    if (cap == vb.caps.end()) continue;
+    vb.uses[e.first] = e.second;
+    const long long want = e.second.konst && e.second.k >= 0 ? e.second.k + 1 : static_cast<long long>(kVargsCap);
+    cap->second = static_cast<unsigned>(std::min<long long>(std::max<long long>(cap->second, want), kVargsCap));
+  }
+  return vb;
+}
+
+// A method number whose function honors a request for array arguments as values: a body lowered as a method (not an
+// accessor, a define_method or a run-time accessor body, or a pruned one) with qualifying parameters.
+const VargsBody *vargs_method(Shared &sh, int m) {
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr) return nullptr;
+  if (m == sh.dm_id || m == sh.dyn_reader || m == sh.dyn_writer || sh.accessors.count(m) != 0) return nullptr;
+  if (sh.pruned.count(sh.methods[m]) != 0) return nullptr;
+  const VargsBody &vb = vargs_body(sh, *sh.methods[m]);
+  return vb.caps.empty() ? nullptr : &vb;
+}
+
+// The self calls of irep that pass literal arrays as runs of values. A blockless SSEND of n positional arguments (1 to 14,
+// no keywords) whose argument R[a+pos] is a temporary that an ARRAY or ARRAY2 of 1 to kVargsCap items wrote, in
+// straight-line code before it (plain: no jump lands after the ARRAY, no protected region starts there) whose
+// instructions neither read nor write R[a+pos] and do not jump. The positions fused are the largest set some method of
+// the name takes (vargs_body); the site asks the methods that take all of them. The ARRAY copies its items to a slot of
+// the caller ("vitems" and its pc) instead of making the array; R[a+pos] is nil. A callee's registers start at R[a] (the
+// VM's frame of the call overlaps the caller's), so mrbc never reads an argument register after the call.
+VargsSites vargs_sites(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                       const std::function<bool(std::size_t, std::size_t)> &plain) {
+  VargsSites out;
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_SSEND) continue;
+    const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+    if (k != 0 || n == 0 || n == 15) continue;
+    auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
+    if (named == sh.methods_named.end()) continue;
+    std::vector<std::pair<int, const VargsBody *>> cands;
+    for (int m : named->second) {
+      if (const VargsBody *vb = vargs_method(sh, m)) cands.emplace_back(m, vb);
+    }
+    if (cands.empty()) continue;
+    std::vector<VargsArg> found;
+    for (unsigned pos = 1; pos <= n; ++pos) {
+      const unsigned r = a + pos;
+      if (r < irep.nlocals) continue;
+      for (std::size_t j = idx; j-- > 0 && j + 24 >= idx;) {
+        const mrb::Insn &m = insns[j];
+        if (ext_prefix(m)) continue;
+        const unsigned items = m.op == mrb::OP_ARRAY ? m.args.at(1) : m.op == mrb::OP_ARRAY2 ? m.args.at(2) : 0;
+        if ((m.op == mrb::OP_ARRAY || m.op == mrb::OP_ARRAY2) && m.args[0] == r) {
+          bool straight = items >= 1 && items <= kVargsCap;
+          for (std::size_t q = j + 1; straight && q <= idx; ++q) straight = plain(m.pc, insns[q].pc);
+          if (straight) found.push_back({pos, r, items, j, "vitems" + std::to_string(m.pc)});
+          break;
+        }
+        const RegUse u = reg_use(m);
+        const bool jumps = m.op == mrb::OP_JMP || m.op == mrb::OP_JMPIF || m.op == mrb::OP_JMPNOT ||
+                           m.op == mrb::OP_JMPNIL || m.op == mrb::OP_JMPUW;
+        if (u.all || jumps || m.args.empty() || m.args[0] == r ||
+            std::find(u.use.begin(), u.use.end(), r) != u.use.end() ||
+            std::find(u.def.begin(), u.def.end(), r) != u.def.end())
+          break;
+      }
+    }
+    if (found.empty()) continue;
+    std::vector<VargsArg> best;
+    for (const auto &cand : cands) {
+      std::vector<VargsArg> take;
+      for (const VargsArg &f : found) {
+        if (cand.second->caps.count(f.pos) != 0) take.push_back(f);
+      }
+      if (take.size() > best.size()) best = take;
+    }
+    if (best.empty()) continue;
+    VargsCall call;
+    call.args = best;
+    for (const auto &cand : cands) {
+      bool all = true;
+      for (const VargsArg &f : best) all = all && cand.second->caps.count(f.pos) != 0;
+      if (all) call.ids.insert(cand.first);
+    }
+    for (const VargsArg &f : best) out.arrays[f.array_idx] = idx;
+    out.calls[idx] = call;
+  }
+  return out;
+}
+
+// A fused ARRAY (vargs_sites) of R[src] .. R[src+n-1] into R[dst]: the items to the caller's slot, nil in R[dst].
+bool emit_vargs_array(Ctx &c, const VargsSites &vs, std::size_t idx, unsigned dst, unsigned src) {
+  const auto at = vs.arrays.find(idx);
+  if (at == vs.arrays.end()) return false;
+  for (const VargsArg &a : vs.calls.at(at->second).args) {
+    if (a.array_idx != idx) continue;
+    c.add_slot(a.slot, kV() * a.n);
+    for (unsigned i = 0; i < a.n; ++i) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + a.slot + "\" " + num(static_cast<long long>(kV() * i)) + "))");
+      c.line("(copy " + vsize() + " " + p + " " + c.reg(src + i) + ")");
+    }
+    store_tag(c, c.reg(dst), kTagNil);
+    return true;
+  }
+  return false;
+}
+
+// A fused call that the lowering did not pass to emit_method_branches (another path of SSEND: a builtin, the shared
+// dispatcher's find_and_call, ...): the arrays are made in their registers at mark, the start of the call's code.
+void emit_vargs_fallback(Ctx &c, const VargsSites &vs, std::size_t idx, std::streamoff mark, bool taken) {
+  const auto it = vs.calls.find(idx);
+  if (it == vs.calls.end() || taken) return;
+  std::string add;
+  for (const VargsArg &a : it->second.args) {
+    add += "  (eval (call void &\"mrbbc_ary_lit\" " + c.reg(a.reg) + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))\n";
+  }
+  std::string s = c.body.str();
+  s.insert(static_cast<std::size_t>(mark), add);
+  c.body.str("");
+  c.body << s;
+}
+
+// The callee's side (vargs_body): the mask of the positions its caller fused (root_frame's mrbbc_vargs_take), and for each
+// qualifying parameter j a slot "vargs" j of its length (an Integer) and its first caps[j] items, nil past the length,
+// which mrbbc_vargs_fill copies from the caller's slot when j was fused.
+void emit_vargs_fill(Ctx &c, Shared &sh, const mrb::Irep &irep) {
+  // (any body lowered as a method honors a request; vargs_method says which ones a call asks)
+  if (c.kind != Kind::Method) return;
+  const VargsBody &vb = vargs_body(sh, irep);
+  if (vb.caps.empty()) return;
+  c.vmask = c.fresh();
+  for (const auto &e : vb.caps) {
+    const std::string slot = "vargs" + std::to_string(e.first);
+    c.add_slot(slot, kV() * (1 + e.second));
+    const std::string t = c.fresh(), h = c.fresh();
+    c.line("(let " + t + " long (and long " + c.vmask + " (const long " + num(1LL << e.first) + ")))");
+    c.line("(let " + h + " bool (ne long " + t + " (const long 0)))");
+    c.line("(if " + h + " (then (eval (call void &\"mrbbc_vargs_fill\" $\"" + slot + "\" (const long " + num(e.first) +
+           ") (const long " + num(e.second) + ")))))");
+  }
+}
+
+// A GETIDX or GETIDX0 of a qualifying parameter's item (vargs_body's uses): when the caller fused the parameter, its
+// slot's item (a constant index in the slot) or mrbbc_vargs_aref, then a jump past the GETIDX's own code. Returns the
+// label the GETIDX's code ends with ("" for any other GETIDX).
+std::string emit_vargs_getidx(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (c.vmask.empty()) return "";
+  const VargsBody &vb = vargs_body(sh, irep);
+  const auto it = vb.uses.find(in.pc);
+  if (it == vb.uses.end()) return "";
+  const VargsBody::Use &use = it->second;
+  const unsigned cap = vb.caps.at(use.param);
+  const std::string slot = "$\"vargs" + std::to_string(use.param) + "\"";
+  const std::string own = "\"vn" + c.fresh().substr(1) + "\"", done = "\"vd" + c.fresh().substr(1) + "\"";
+  const std::string t = c.fresh(), z = c.fresh();
+  c.line("(let " + t + " long (and long " + c.vmask + " (const long " + num(1LL << use.param) + ")))");
+  c.line("(let " + z + " bool (eq long " + t + " (const long 0)))");
+  c.line("(if " + z + " (then (goto " + own + ")))");
+  const std::string dst = c.reg(in.args.at(0));
+  if (use.konst && use.k >= 0) {
+    if (use.k < static_cast<long long>(cap)) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset " + slot + " " + num(static_cast<long long>(kV()) * (1 + use.k)) + "))");
+      c.line("(copy " + vsize() + " " + dst + " " + p + ")");
+    } else {
+      store_tag(c, dst, kTagNil);
+    }
+  } else {
+    c.line("(eval (call void &\"mrbbc_vargs_aref\" " + dst + " " + slot + " " + c.reg(in.args.at(0) + 1) + "))");
+  }
+  c.line("(goto " + done + ")");
+  c.line("(label " + own + ")");
+  return done;
+}
+
 // The nil stores of an irep (live_clears), by pc: `fall` before the instruction at pc, on the fall-through from the one
 // before it; `taken` on the jump edge of the JMP, JMPIF, JMPNOT or JMPNIL at pc. Empty when the irep is not handled.
 struct LiveClears {
@@ -6202,6 +6990,651 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
   return out;
 }
 
+// Objects that do not escape (docs/notes/mrbbc-pathb.md, "Objects that do not escape"; MMC's escape analysis, plan item 3 of
+// mrbbc-miura-survey.md). A method body keeps, per register, a flag that says the register holds an instance the body owns:
+// one a new site made (esc_new_fast) or one a method it called made and handed back (mrbbc_esc_ret, mrbbc_esc_take), that
+// no other code has seen. Where such an instance dies after a call (its register is written by the call or dead after it,
+// and no live register may hold it), mrbbc_obj_dead puts it in its class's pool, and the next simple new of the class takes
+// it back (mrbbc_new_simple). The world stays open:
+//   - a call that is passed an owned instance (or a parameter the body was passed) knows the method only at run time: the
+//     site's hook (esc_send_hook) tests the number the lookup found against the methods whose bodies keep nothing of what
+//     they are passed (EscSummary::keeps) and the accessors; any other method (a redefinition, a method_missing, a builtin,
+//     a native one) clears the flags of what it was given, and bumps the escape epoch for a parameter (the body's caller
+//     owns it);
+//   - every other use that may let a value out (a store, a return of a parameter, an operator, a block call, ...) clears
+//     the flags before it runs, and makes a parameter one the body may keep;
+//   - an owner reads the epoch when it starts (e0) and reuses nothing once it moved (mrbbc_obj_dead compares).
+// Only method bodies with no block, no catch table, no heap frame and no opcode outside esc_flow's list are analyzed.
+
+constexpr std::uint64_t kEscBorrowed = 0xFFFFu;  // bits 0..15: the parameters a body was passed (0 is self)
+constexpr unsigned kEscFirstOwned = 16;          // bits 16..63: the instances a body made or was handed, by site
+
+// An initialize that only sets instance variables from its required parameters: ENTER, then MOVEs and SETIVs of parameters
+// (each name once, at most 8), and a RETURN at the end. The fast new (mrbbc_new_simple) sets them itself.
+bool simple_init(const mrb::Irep &body, SimpleInit &si) {
+  Params p;
+  if (!body.catches.empty() || !body.reps.empty() || !body_params(body, p)) return false;
+  if (p.opt != 0 || p.rest != 0 || p.post != 0 || p.kd != 0 || p.blk || p.noblock || p.req > 15) return false;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  std::map<std::uint32_t, unsigned> holds;  // a register -> the parameter it holds (0-based)
+  for (long r = 1; r <= p.req; ++r) holds[static_cast<std::uint32_t>(r)] = static_cast<unsigned>(r - 1);
+  si = SimpleInit{};
+  si.nparams = static_cast<unsigned>(p.req);
+  std::set<std::string> seen;
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (ext_prefix(in) || in.op == mrb::OP_NOP) continue;
+    if (in.op == mrb::OP_MOVE) {
+      const auto it = holds.find(in.args.at(1));
+      if (it == holds.end()) holds.erase(in.args.at(0));
+      else holds[in.args.at(0)] = it->second;
+    } else if (in.op == mrb::OP_SETIV) {
+      const auto it = holds.find(in.args.at(0));
+      const std::string &name = sym_at(body, in.args.at(1), in.pc);
+      if (it == holds.end() || !seen.insert(name).second) return false;
+      si.names.push_back(name);
+      si.idx.push_back(it->second);
+    } else if (in.op == mrb::OP_RETURN) {
+      return i + 1 == insns.size() && si.names.size() <= 8;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool esc_has_sinit(const Shared &sh, unsigned n) {
+  for (const auto &e : sh.sinits) {
+    if (e.second.nparams == n) return true;
+  }
+  return false;
+}
+
+// A call site's shape: a send of R[a] (R0 for a self send) with n positional arguments, no keywords, no splat and no block,
+// that the lowering dispatches by the lookup's method number (guarded), or a new of a class (fresh).
+struct EscCall {
+  bool guarded = false, fresh = false, self = false;
+  unsigned a = 0, n = 0;
+  std::string name;
+};
+
+EscCall esc_call(const mrb::Irep &irep, const mrb::Insn &in) {
+  EscCall e;
+  const bool self = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+  if (!self && in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0) return e;
+  const bool has_c = in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND;
+  const unsigned n = has_c ? (in.args.at(2) & 0x0f) : 0, k = has_c ? (in.args.at(2) >> 4) : 0;
+  if (k != 0 || n == 15) return e;
+  e.self = self;
+  e.a = in.args.at(0);
+  e.n = n;
+  e.name = sym_at(irep, in.args.at(1), in.pc);
+  if (e.name == "new") e.fresh = true;
+  else e.guarded = true;
+  return e;
+}
+
+// The dataflow of a body (esc_flow): before each instruction, the sources each register may hold (the parameters it was
+// passed, kEscBorrowed, and the instances of the sites that make or hand back one, bit[i]), and the registers live there.
+struct EscFlow {
+  bool ok = false;
+  unsigned N = 0;
+  std::vector<mrb::Insn> insns;
+  std::vector<std::vector<std::uint64_t>> in;
+  std::vector<std::vector<bool>> live;  // live before instruction i; index n (the end) is empty
+  std::vector<std::vector<std::size_t>> succ;
+  std::vector<int> bit;                 // the source bit of instruction i (its R[a]), or -1
+  std::vector<EscCall> call;
+  std::uint64_t leaked = 0;             // the parameters some use lets out
+  bool producer = false;
+  std::vector<bool> live_out(std::size_t i) const {
+    std::vector<bool> s(N, false);
+    for (std::size_t j : succ[i]) {
+      for (unsigned r = 0; r < N; ++r) s[r] = s[r] || live[j][r];
+    }
+    return s;
+  }
+};
+
+// The registers whose value a use may let out (a store, an operator that may call the program, a call that is not a
+// guarded one): every register it reads for the opcodes esc_flow models, R0 only where it is passed (SSEND*, SUPER). The
+// guarded calls, the moves and the reads of self's ivars or of a truth value let nothing out.
+std::vector<unsigned> esc_leaks(const mrb::Insn &in, const EscCall &call) {
+  std::vector<unsigned> out;
+  const std::vector<std::uint32_t> &x = in.args;
+  switch (in.op) {
+    case mrb::OP_MOVE: case mrb::OP_LOADSELF: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+    case mrb::OP_RETURN: case mrb::OP_RETSELF:
+      return out;
+    case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
+      out.push_back(x[0]);
+      return out;
+    case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: {
+      if (call.guarded) return out;
+      const RegUse u = reg_use(in);
+      for (unsigned r : u.use) {
+        if (r != 0 || x[0] == 0) out.push_back(r);
+      }
+      return out;
+    }
+    default: {
+      if (call.guarded) return out;
+      const RegUse u = reg_use(in);
+      const bool self_passed = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB ||
+                               in.op == mrb::OP_SUPER;
+      for (unsigned r : u.use) {
+        if (r != 0 || self_passed) out.push_back(r);
+      }
+      return out;
+    }
+  }
+}
+
+// Whether esc_flow models the opcode (its reads and writes, esc_leaks's uses); a body with any other is not analyzed.
+bool esc_modeled(int op) {
+  switch (op) {
+    case mrb::OP_NOP: case mrb::OP_ENTER: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3: case mrb::OP_MOVE:
+    case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0:
+    case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5:
+    case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
+    case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_GETGV:
+    case mrb::OP_SETGV: case mrb::OP_GETSV: case mrb::OP_SETSV: case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_GETCV:
+    case mrb::OP_SETCV: case mrb::OP_GETCONST: case mrb::OP_SETCONST: case mrb::OP_GETIDX: case mrb::OP_GETIDX0:
+    case mrb::OP_SETIDX: case mrb::OP_JMP: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL: case mrb::OP_SSEND:
+    case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_SUPER:
+    case mrb::OP_RETURN: case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE:
+    case mrb::OP_ADD: case mrb::OP_ADDI: case mrb::OP_SUB: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+    case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+    case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_AREF: case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_STRCAT:
+    case mrb::OP_HASH: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC: case mrb::OP_FSTRING:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The registers an instruction may write, for the flags (a register a flag is kept for must be cleared by any write): a
+// call writes R[a] and may write any register after it (a multi_ret spread, the working space), ADDILV and SUBILV their
+// working space too; the others their one destination (reg_use's).
+std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
+  std::vector<unsigned> out;
+  const std::vector<std::uint32_t> &x = in.args;
+  switch (in.op) {
+    case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB:
+    case mrb::OP_SUPER:
+      for (unsigned r = x[0]; r < N; ++r) out.push_back(r);
+      return out;
+    case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+      out.push_back(x[0]);
+      out.push_back(x[1]);
+      out.push_back(x[1] + 1);
+      return out;
+    default:
+      return reg_use(in).def;
+  }
+}
+
+// Whether a guarded call of name may give an instance its method owns (a producer body among the methods of the name).
+std::vector<int> esc_producers(const Shared &sh, const std::string &name) {
+  std::vector<int> out;
+  auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return out;
+  for (int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || sh.accessors.count(m) != 0 ||
+        sh.pruned.count(sh.methods[m]) != 0)
+      continue;
+    auto e = sh.esc.find(sh.methods[m]);
+    if (e != sh.esc.end() && e->second.ok && e->second.producer) out.push_back(m);
+  }
+  return out;
+}
+
+// The parameter positions a body may be given without letting them out: self, and its positional parameters when it has
+// only required and optional ones.
+std::uint64_t esc_param_bits(const mrb::Irep &irep) {
+  Params p;
+  std::uint64_t bits = 1;
+  if (!body_params(irep, p) || p.rest != 0 || p.post != 0 || p.kd != 0) return bits;
+  for (long r = 1; r <= p.req + p.opt && r < 16; ++r) bits |= std::uint64_t{1} << r;
+  return bits;
+}
+
+EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) {
+  EscFlow f;
+  if (!irep.catches.empty() || !irep.reps.empty() || sh.pruned.count(&irep) != 0) return f;
+  f.insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> &insns = f.insns;
+  const std::size_t n = insns.size();
+  const unsigned N = irep.nregs;
+  f.N = N;
+  if (n == 0 || N == 0) return f;
+  std::map<std::size_t, std::size_t> at;
+  for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
+  at[irep.iseq.size()] = n;
+  f.succ.assign(n, {});
+  f.bit.assign(n, -1);
+  f.call.assign(n, EscCall{});
+  unsigned next_bit = kEscFirstOwned;
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    if (!esc_modeled(in.op) || (in.op == mrb::OP_ENTER && in.pc != 0)) return f;
+    f.call[i] = esc_call(irep, in);
+    const EscCall &cl = f.call[i];
+    // the sources: a new of a simple initializer's arity, a guarded call of a name with a producer
+    const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && !esc_producers(sh, cl.name).empty());
+    if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
+    auto edge = [&](std::size_t pc) {
+      const auto it = at.find(pc);
+      if (it == at.end()) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
+      f.succ[i].push_back(it->second);
+    };
+    const std::size_t next = i + 1 < n ? insns[i + 1].pc : irep.iseq.size();
+    switch (in.op) {
+      case mrb::OP_JMP: edge(jump_target(in, s16(in.args.at(0)))); break;
+      case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+        edge(next);
+        edge(jump_target(in, s16(in.args.at(1))));
+        break;
+      case mrb::OP_RETURN: case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE:
+        break;
+      case mrb::OP_ENTER:
+        for (std::size_t j = i + 1; j < n; ++j) {
+          edge(insns[j].pc);
+          if (insns[j].op != mrb::OP_JMP) break;
+        }
+        break;
+      default: edge(next); break;
+    }
+    for (std::uint32_t r : reg_use(in).use) {
+      if (r >= N) return f;
+    }
+  }
+  // the sources, forward to a fixpoint (a join is the union)
+  f.in.assign(n + 1, std::vector<std::uint64_t>(N, 0));
+  for (unsigned r = 0; r < N && r < 16; ++r) {
+    if ((params >> r) & 1) f.in[0][r] = std::uint64_t{1} << r;
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      const mrb::Insn &in = insns[i];
+      std::vector<std::uint64_t> s = f.in[i];
+      const std::vector<std::uint32_t> &x = in.args;
+      if (in.op == mrb::OP_MOVE) {
+        if (x[0] < N && x[1] < N) s[x[0]] = f.in[i][x[1]];
+      } else if (in.op == mrb::OP_LOADSELF) {
+        s[x[0]] = f.in[i][0];
+      } else if (f.call[i].guarded || f.call[i].fresh) {
+        s[x[0]] = f.bit[i] >= 0 ? std::uint64_t{1} << f.bit[i] : 0;  // the registers after it keep what they may hold
+      } else if (in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER || in.op == mrb::OP_SEND ||
+                 in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0) {
+        s[x[0]] = 0;
+      } else if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+        s[x[0]] = 0;
+      } else {
+        for (unsigned r : reg_use(in).def) {
+          if (r < N) s[r] = 0;
+        }
+      }
+      for (std::size_t j : f.succ[i]) {
+        for (unsigned r = 0; r < N; ++r) {
+          const std::uint64_t u = f.in[j][r] | s[r];
+          if (u != f.in[j][r]) {
+            f.in[j][r] = u;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  // liveness, backward (reg_use's reads; a call reads its block register too, to be safe)
+  f.live.assign(n + 1, std::vector<bool>(N, false));
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t i = n; i-- > 0;) {
+      std::vector<bool> s = f.live_out(i);
+      const RegUse u = reg_use(insns[i]);
+      for (unsigned r : u.def) {
+        if (r < N) s[r] = false;
+      }
+      for (unsigned r : u.use) s[r] = true;
+      for (unsigned r = 0; r < N; ++r) {
+        if (s[r] && !f.live[i][r]) {
+          f.live[i][r] = true;
+          changed = true;
+        }
+      }
+    }
+  }
+  // what the uses let out, and what the returns give
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    for (unsigned r : esc_leaks(in, f.call[i])) {
+      if (r < N) f.leaked |= f.in[i][r] & kEscBorrowed;
+    }
+    if (in.op == mrb::OP_RETURN) {
+      f.leaked |= f.in[i][in.args[0]] & kEscBorrowed;
+      if ((f.in[i][in.args[0]] & ~kEscBorrowed) != 0) f.producer = true;
+    }
+    if (in.op == mrb::OP_RETSELF) f.leaked |= f.in[i][0] & kEscBorrowed;
+    // a call's operands at the positions a guarded call passes (self, then the arguments) are handled at run time; a
+    // guarded call's R0 is not passed unless it is a self send
+    (void)in;
+  }
+  f.ok = true;
+  return f;
+}
+
+// The summaries of the program's method bodies (before any is lowered): the parameters each keeps, and the producers (a
+// least fixpoint: a body is one when a return may give an instance it made or a producer it called handed it).
+void esc_prepare(Shared &sh) {
+  auto named = sh.methods_named.find("initialize");
+  if (named != sh.methods_named.end()) {
+    for (int m : named->second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || sh.accessors.count(m) != 0 ||
+          sh.pruned.count(sh.methods[m]) != 0)
+        continue;
+      SimpleInit si;
+      if (simple_init(*sh.methods[m], si)) sh.sinits[m] = si;
+    }
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const mrb::Irep *body : sh.methods) {
+      if (body == nullptr) continue;
+      const std::uint64_t params = esc_param_bits(*body);
+      const EscFlow f = esc_flow(sh, *body, params);
+      EscSummary s;
+      s.ok = f.ok;
+      if (f.ok) {
+        for (unsigned p = 0; p < 16; ++p) {
+          if (((params & ~f.leaked) >> p) & 1) s.keeps.insert(p);
+        }
+        s.producer = f.producer;
+      }
+      EscSummary &old = sh.esc[body];
+      if (old.ok != s.ok || old.producer != s.producer || old.keeps != s.keeps) changed = true;
+      old = s;
+    }
+  }
+}
+
+// The table of the simple initializers (mrbbc_sinits) that new sites read: per initialize a descriptor "id count i0 i1 ..."
+// and its count names (the SETIVs' symbols), then an empty descriptor.
+void esc_sinit_data(Shared &sh) {
+  std::vector<std::string> items;
+  for (const auto &e : sh.sinits) {
+    std::string d = std::to_string(e.first) + " " + std::to_string(e.second.names.size());
+    for (unsigned i : e.second.idx) d += " " + std::to_string(i);
+    const std::string item = "mrbbc_sinitd" + std::to_string(e.first);
+    add_data(sh, item, d);
+    items.push_back(item);
+    for (const std::string &name : e.second.names) items.push_back(symbol_data(sh, name));
+  }
+  add_data(sh, "mrbbc_sinitend", "");
+  items.push_back("mrbbc_sinitend");
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  sh.data << "(global \"mrbbc_sinits\" (const (array " << items.size() << " (ptr char))) " << items.size() * pb << " " << pb
+          << " (static) (init";
+  for (std::size_t i = 0; i < items.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << items[i] << "\" 0)";
+  sh.data << "))\n";
+}
+
+// A call site of the plan (esc_plan): its shape, the methods that keep what it passes (safe) and those that hand back an
+// instance they own (prod), the code that runs when the lookup found another (unsafe), and the IR bools the hooks set.
+struct EscSite {
+  EscCall call;
+  std::vector<int> safe, prod;
+  bool tracked = false;     // an operand may hold a tracked value: the hook tests safe
+  std::string unsafe;       // flags cleared and the epoch bumped (IR lines)
+  std::string safe_var, prod_var, new_var;
+};
+
+// A body's plan: the flags (own, by register), the epoch at its start (e0), and the code before and after each instruction.
+struct EscPlan {
+  std::map<unsigned, std::string> own;
+  std::string e0, prologue;
+  std::map<std::size_t, std::string> pre, post;  // by instruction index
+  std::map<std::size_t, EscSite> sites;           // by pc
+};
+
+std::string esc_set(const std::string &var, bool v) { return "(set " + var + " (const bool " + (v ? "1" : "0") + "))"; }
+
+// The plan of a method body (empty when it is not analyzed or there is nothing to do). Slots and IR names come from oc.
+EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
+  EscPlan plan;
+  auto sum = sh.esc.find(&irep);
+  if (sum == sh.esc.end() || !sum->second.ok || oc.heap || oc.kind != Kind::Method) return plan;
+  std::uint64_t params = 0;
+  for (unsigned p : sum->second.keeps) params |= std::uint64_t{1} << p;
+  const EscFlow f = esc_flow(sh, irep, params);
+  if (!f.ok) return plan;
+  const unsigned N = f.N;
+  const std::size_t n = f.insns.size();
+  const bool producer = sum->second.producer;
+  // the registers that may hold an owned instance get a flag
+  for (std::size_t i = 0; i <= n; ++i) {
+    for (unsigned r = 0; r < N; ++r) {
+      if ((f.in[i][r] & ~kEscBorrowed) != 0 && plan.own.count(r) == 0) plan.own[r] = oc.fresh();
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (f.bit[i] >= 0 && plan.own.count(f.call[i].a) == 0) plan.own[f.call[i].a] = oc.fresh();
+  }
+  std::string decl;
+  auto declare = [&](const std::string &v) { decl += "  (let " + v + " bool (const bool 0))\n"; };
+  for (const auto &o : plan.own) declare(o.second);
+  const bool owns = !plan.own.empty();
+  if (owns || producer) {
+    plan.e0 = oc.fresh();
+    decl += "  (let " + plan.e0 + " long (call long &\"mrbbc_esc_epoch\"))\n";
+  }
+  // clears the flags of every register that may hold one of the owned sources in bits (before instruction i)
+  auto clear_aliases = [&](std::size_t i, std::uint64_t bits, std::string &out) {
+    bits &= ~kEscBorrowed;
+    if (bits == 0) return;
+    for (const auto &o : plan.own) {
+      if ((f.in[i][o.first] & bits) != 0) out += "  " + esc_set(o.second, false) + "\n";
+    }
+  };
+  bool any = false;
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = f.insns[i];
+    const std::vector<std::uint32_t> &x = in.args;
+    const EscCall &cl = f.call[i];
+    std::string pre, post;
+    // a use that may let a value out: its flags go first
+    for (unsigned r : esc_leaks(in, cl)) {
+      if (r < N) clear_aliases(i, f.in[i][r], pre);
+    }
+    // a literal array may do a later SEND or GETIDX's work here (the lowering's elided_pc): no flag survives it
+    if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
+      for (const auto &o : plan.own) pre += "  " + esc_set(o.second, false) + "\n";
+    }
+    const std::vector<bool> out = f.live_out(i);
+    std::vector<std::pair<std::string, std::string>> deaths;  // (the saved flag, the slot of the value)
+    if (cl.guarded || cl.fresh) {
+      EscSite site;
+      site.call = cl;
+      // the operands by position: self (R0 for a self send), then the arguments
+      std::vector<unsigned> ops;
+      ops.push_back(cl.self ? 0u : cl.a);
+      for (unsigned k = 1; k <= cl.n; ++k) ops.push_back(cl.a + k);
+      std::set<unsigned> positions;
+      std::uint64_t borrowed = 0, owned = 0;
+      for (unsigned p = 0; p < ops.size(); ++p) {
+        const std::uint64_t b = ops[p] < N ? f.in[i][ops[p]] : 0;
+        if (b != 0) positions.insert(p);
+        borrowed |= b & kEscBorrowed;
+        owned |= b & ~kEscBorrowed;
+      }
+      site.tracked = cl.guarded && !positions.empty();
+      if (cl.guarded) {
+        auto named = sh.methods_named.find(cl.name);
+        if (named != sh.methods_named.end()) {
+          for (int m : named->second) {
+            if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.pruned.count(sh.methods[m]) != 0) continue;
+            if (sh.methods[m] == nullptr) {
+              // an accessor reads or writes an instance variable of its receiver; a writer's argument is stored
+              auto acc = sh.accessors.find(m);
+              if (acc != sh.accessors.end() && positions.size() <= 1 && (positions.empty() || *positions.begin() == 0))
+                site.safe.push_back(m);
+              continue;
+            }
+            auto e = sh.esc.find(sh.methods[m]);
+            if (e == sh.esc.end() || !e->second.ok) continue;
+            bool keeps = true;
+            for (unsigned p : positions) keeps = keeps && e->second.keeps.count(p) != 0;
+            if (keeps) site.safe.push_back(m);
+          }
+        }
+        if (f.bit[i] >= 0) site.prod = esc_producers(sh, cl.name);
+        // the values that die at the call: an owned operand that the call writes (R[a]) or that is dead after it, when no
+        // register live after it may hold the same instance
+        for (unsigned p = 0; p < ops.size(); ++p) {
+          const unsigned r = ops[p];
+          if (r >= N || plan.own.count(r) == 0) continue;
+          const std::uint64_t mine = f.in[i][r] & ~kEscBorrowed;
+          if (mine == 0 || (r != cl.a && out[r])) continue;
+          bool alone = true;
+          for (unsigned q = 0; q < N && alone; ++q) {
+            if (q == r || !out[q]) continue;
+            const std::uint64_t held = q == cl.a ? (f.bit[i] >= 0 ? std::uint64_t{1} << f.bit[i] : 0) : f.in[i][q];
+            if ((held & mine) != 0) alone = false;
+          }
+          bool twice = false;
+          for (unsigned pq = 0; pq < p; ++pq) twice = twice || ops[pq] == r;
+          if (!alone || twice) continue;
+          const std::string flag = oc.fresh(), slot = "escv" + std::to_string(in.pc) + "_" + std::to_string(r);
+          declare(flag);
+          oc.add_slot(slot, kV());
+          pre += "  (copy " + vsize() + " $\"" + slot + "\" " + oc.reg(r) + ")\n";
+          pre += "  (set " + flag + " " + plan.own.at(r) + ")\n";
+          deaths.emplace_back(flag, slot);
+        }
+        // what a call of another method does: the owned operands' flags (and the saved ones) cleared, the epoch bumped for
+        // a parameter
+        if (site.tracked) {
+          std::string u;
+          for (unsigned r : ops) {
+            if (r < N) clear_aliases(i, f.in[i][r], u);
+          }
+          for (const auto &d : deaths) u += "  " + esc_set(d.first, false) + "\n";
+          if (borrowed != 0) u += "  (eval (call void &\"mrbbc_esc_bump\"))\n";
+          site.unsafe = u;
+          site.safe_var = oc.fresh();
+          declare(site.safe_var);
+          pre += "  " + esc_set(site.safe_var, false) + "\n";
+        }
+        if (!site.prod.empty()) {
+          site.prod_var = oc.fresh();
+          declare(site.prod_var);
+          pre += "  " + esc_set(site.prod_var, false) + "\n";
+        }
+        (void)owned;
+      } else if (f.bit[i] >= 0) {
+        site.new_var = oc.fresh();
+        declare(site.new_var);
+        pre += "  " + esc_set(site.new_var, false) + "\n";
+      }
+      if (site.tracked || !site.prod.empty() || !site.new_var.empty()) plan.sites[in.pc] = site;
+      const EscSite *s = plan.sites.count(in.pc) != 0 ? &plan.sites.at(in.pc) : nullptr;
+      if (s != nullptr && s->tracked) {
+        post += "  (if " + s->safe_var + " (then) (else\n" + s->unsafe + "  ))\n";
+      }
+      for (const auto &d : deaths) {
+        post += "  (if " + d.first + " (then (eval (call void &\"mrbbc_obj_dead\" $\"" + d.second + "\" " + plan.e0 + "))))\n";
+      }
+      if (s != nullptr && !s->new_var.empty()) post += "  (set " + plan.own.at(cl.a) + " " + s->new_var + ")\n";
+      if (s != nullptr && !s->prod_var.empty()) {
+        const std::string t = oc.fresh(), tb = oc.fresh();
+        post += "  (if " + s->prod_var + " (then (let " + t + " int (call int &\"mrbbc_esc_take\" " + oc.reg(cl.a) + "))\n";
+        post += "    (let " + tb + " bool (ne int " + t + " (const int 0))) (set " + plan.own.at(cl.a) + " " + tb + ")))\n";
+      }
+    }
+    // the writes: the flags of what an instruction may write are cleared before it (after the deaths saved theirs)
+    for (unsigned r : esc_writes(in, N)) {
+      const auto o = plan.own.find(r);
+      if (o != plan.own.end() && !(in.op == mrb::OP_MOVE && x[0] == x[1])) pre += "  " + esc_set(o->second, false) + "\n";
+    }
+    // a MOVE of an owned value: the flag moves with it when the source is dead after it
+    if (in.op == mrb::OP_MOVE && x[0] != x[1] && x[1] < N && plan.own.count(x[1]) != 0 &&
+        (f.in[i][x[1]] & ~kEscBorrowed) != 0 && !out[x[1]] && plan.own.count(x[0]) != 0) {
+      post += "  (set " + plan.own.at(x[0]) + " " + plan.own.at(x[1]) + ") " + esc_set(plan.own.at(x[1]), false) + "\n";
+    }
+    // a return: the owned values not returned die, and a producer reports whether it owns the one it returns
+    const bool ret = in.op == mrb::OP_RETURN || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+                     in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE;
+    if (ret) {
+      const unsigned rr = in.op == mrb::OP_RETURN ? x[0] : 0;
+      const std::uint64_t given = in.op == mrb::OP_RETURN ? f.in[i][rr] & ~kEscBorrowed : 0;
+      for (const auto &o : plan.own) {
+        if (in.op == mrb::OP_RETURN && (o.first == rr || (f.in[i][o.first] & given) != 0)) continue;
+        if ((f.in[i][o.first] & ~kEscBorrowed) == 0) continue;
+        pre += "  (if " + o.second + " (then (eval (call void &\"mrbbc_obj_dead\" " + oc.reg(o.first) + " " + plan.e0 + "))))\n";
+      }
+      if (producer) {
+        const std::string call = "(eval (call void &\"mrbbc_esc_ret\" " + oc.reg(rr) + " (const long ";
+        if (given != 0 && plan.own.count(rr) != 0) {
+          pre += "  (if " + plan.own.at(rr) + " (then " + call + "1) " + plan.e0 + "))) (else " + call + "0) " + plan.e0 + "))))\n";
+        } else {
+          pre += "  " + call + "0) " + plan.e0 + "))\n";
+        }
+      }
+    }
+    if (!pre.empty()) plan.pre[i] = pre;
+    if (!post.empty()) plan.post[i] = post;
+    any = any || !pre.empty() || !post.empty();
+  }
+  if (!any) return EscPlan{};
+  plan.prologue = decl;
+  return plan;
+}
+
+// The hook of a guarded call site (lower_send's dispatch, a self send's), after the lookup gave the method number id: the
+// site's safe bool says whether it is a method that keeps nothing it is passed, prod whether it hands back what it owns.
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n) {
+  if (c.esc == nullptr) return;
+  const auto it = c.esc->sites.find(c.pc);
+  if (it == c.esc->sites.end() || !it->second.call.guarded || it->second.call.name != name || it->second.call.a != a ||
+      it->second.call.n != n)
+    return;
+  const EscSite &s = it->second;
+  auto test = [&](const std::vector<int> &ids, const std::string &var) {
+    for (int m : ids) {
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then " + esc_set(var, true) + "))");
+    }
+  };
+  if (s.tracked) test(s.safe, s.safe_var);
+  if (!s.prod_var.empty()) test(s.prod, s.prod_var);
+}
+
+// The new of R[a] with n arguments (no keywords, no splat) when the program has a simple initializer of that arity: the
+// runtime makes (or reuses) the instance and sets its instance variables when the class's initialize is one of them, and
+// the code goes on in an else branch that the caller closes otherwise. A site of the body's plan records that the instance
+// is the body's.
+bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k) {
+  Shared &sh = c.sh;
+  if (k != 0 || n >= 15 || !esc_has_sinit(sh, n)) return false;
+  sh.sinit_used = true;
+  const std::string cell = "mrbbc_sinitc" + std::to_string(sh.ivar_ics++);
+  sh.data << "(global \"" << cell << "\" (array 128 char) 128 8 (static) (init (zero 0 128)))\n";
+  const std::string ok = c.fresh(), okb = c.fresh();
+  c.line("(let " + ok + " int (call int &\"mrbbc_new_simple\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n != 0 ? a + 1 : a) +
+         " (const long " + num(n) + ") @\"" + cell + "\" @\"mrbbc_sinits\"))");
+  c.line("(let " + okb + " bool (ne int " + ok + " (const int 0)))");
+  if (c.esc != nullptr) {
+    const auto it = c.esc->sites.find(c.pc);
+    if (it != c.esc->sites.end() && it->second.call.fresh && it->second.call.a == a && it->second.call.n == n &&
+        !it->second.new_var.empty())
+      c.line("(set " + it->second.new_var + " " + okb + ")");
+  }
+  c.line("(if " + okb + " (then) (else");
+  return true;
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -6386,15 +7819,25 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if ((kind == Kind::Method || kind == Kind::Block) && frame_regs < static_cast<unsigned>(bslot) + 1u) {
     frame_regs = static_cast<unsigned>(bslot) + 1u;
   }
+  // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
+  VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
+  if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
 
   Ctx c(sh, irep, kind, frame_regs);
+  c.vrest_ext = vrest.ext;
   if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
     c.mret = c.fresh();
   }
+  emit_vargs_fill(c, sh, irep);
   // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
   // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
   // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
-  c.heap = makes_frame_closure(irep);
+  // builtin iterators run as loops here (iter_inline): their BLOCK is made only on the call's other path, and a frame whose
+  // every closure is such a block stays on the stack (iter_stack_frame)
+  const std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
+  std::set<std::size_t> iter_blocks;
+  for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
+  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, iter_sites);
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
@@ -6427,7 +7870,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                 (static_cast<unsigned long>(pr.kd & 1) << 19) |
                                 (strict_f << 20) |
                                 (fast_f << 21);
-    if (method && !c.heap && !pr.noblock) {
+    if (vrest.on) {
+      // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
+      c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
+             kwop + " (const long " + std::to_string(shape) + ")))");
+    } else if (method && !c.heap && !pr.noblock) {
       c.enter_given = c.given;
       c.enter_shape = shape;
     } else {
@@ -7272,7 +8719,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
   };
-  const LiveClears live_nil = live_clears(irep, insns, c.heap);
+  const LiveClears live_nil = live_clears(irep, insns, c.heap || !iter_blocks.empty());
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -7301,6 +8748,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return true;
   };
+  // self calls that pass literal arrays as runs of values (vargs_sites)
+  const VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
+    return plain_pc(from, pc) && pc != pend_leave;
+  });
   // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
   // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
   // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
@@ -7482,6 +8933,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.body.str(std::string());
     oc.body << pairs << prologue;
   }
+  // Objects that do not escape (esc_plan): the flags and the epoch, at the very start too
+  EscPlan esc = esc_plan(sh, irep, oc);
+  if (!esc.prologue.empty()) {
+    const std::string prologue = oc.body.str();
+    oc.body.str(std::string());
+    oc.body << esc.prologue << prologue;
+    oc.esc = &esc;
+  }
   // a MOVE of an unboxed local into a temporary that a Float operator reads (unboxed_reader)
   auto move_unbox = [&](std::size_t idx) {
     const mrb::Insn &in = insns[idx];
@@ -7625,7 +9084,37 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return ids.empty() ? 0 : nv;
   };
   std::map<std::size_t, unsigned> mret_arefs;  // an AREF of a multi_ret site's value -> its register (R[a+k])
+  // a forwarding call of a rest parameter that is not made (vrest_plan): lowered with the count, then checked
+  // (vrest_send_ok); when its lowering read the splat another way, it is lowered again after making the Array
+  std::size_t vr_site = SIZE_MAX, vr_slots = 0;
+  std::string::size_type vr_pos = 0;
+  std::set<std::size_t> vr_failed;
+  auto vrest_step = [&](std::size_t idx) {
+    if (vr_site != SIZE_MAX) {
+      const std::string text = oc.body.str();
+      const bool ok = vrest_send_ok(oc, text.substr(vr_pos), vrest.splat_send.at(insns[vr_site].pc));
+      oc.vrest_x = 0;
+      const std::size_t site = vr_site;
+      vr_site = SIZE_MAX;
+      if (!ok) {
+        oc.body.str(text.substr(0, vr_pos));
+        oc.body.seekp(0, std::ios_base::end);
+        oc.slots.resize(vr_slots);
+        vr_failed.insert(insns[site].pc);
+        idx = site;
+      }
+    }
+    if (idx < insns.size() && vrest.splat_send.count(insns[idx].pc) != 0 && vr_failed.count(insns[idx].pc) == 0) {
+      vr_site = idx;
+      vr_pos = oc.body.str().size();
+      vr_slots = oc.slots.size();
+      oc.vrest_x = vrest.splat_send.at(insns[idx].pc);
+      oc.vrest_used = false;
+    }
+    return idx;
+  };
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    if (vrest.on) idx = vrest_step(idx);
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
@@ -7658,6 +9147,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     c.body << "  (label " << lbl(in.pc) << ")\n";
     try {
+    if (oc.esc != nullptr && esc.pre.count(idx) != 0) c.body << esc.pre.at(idx);
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
@@ -7757,6 +9247,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       elided_pc = SIZE_MAX;
       continue;
     }
+    if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) continue;
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
       std::string code;
@@ -7772,7 +9263,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
              lit_plain(insns[j])) {
         const std::size_t before_len = code.size();
-        if (ary_fuse(j).kind != AryFuse::kNone || !lit_code(insns[j], code)) {
+        if (ary_fuse(j).kind != AryFuse::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
+            !lit_code(insns[j], code)) {
           code.resize(before_len);
           break;
         }
@@ -7795,6 +9287,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         sh.lit_names.resize(names_before);
       }
     }
+    const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
+    bool vtaken = false;
     if (!lit_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -8051,6 +9545,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("))");
           break;
         }
+        // an argument of a self call that takes it as values (vargs_sites): the items to a slot, no array
+        if (emit_vargs_array(c, vsites, idx, x[0], src)) break;
         const AryFuse fuse = ary_fuse(idx);
         if (fuse.kind == AryFuse::kSend) {
           const std::string &mname = fuse.name;
@@ -8160,6 +9656,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
         // only keeps the inline path to the plain programs).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
+        // an item of a parameter its caller passed as values (vargs_body): the slot's, then past this code
+        const std::string vdone = emit_vargs_getidx(c, sh, irep, in);
         // a far GETIDX of a literal array that is not made (ary_fuse) reads its items' slot
         if (!zero_idx) {
           const auto far = far_getidx.find(in.pc);
@@ -8177,6 +9675,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
         if (!done.empty()) c.line("(label " + done + ")");
+        if (!vdone.empty()) c.line("(label " + vdone + ")");
         break;
       }
       case mrb::OP_SETIDX: {
@@ -8296,6 +9795,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
+        if (iter_blocks.count(in.pc) != 0) break;  // made by its iter_inline site (emit_iter_closure)
         // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
@@ -9420,8 +10920,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const unsigned nv = mret_site(idx, name, mret_ids);
           const std::string spread = nv != 0 ? c.fresh() : std::string();
           if (nv != 0) c.line("(let " + spread + " bool (const bool 0))");
+          // literal array arguments not made (vargs_sites): the branches ask for them as values or make them
+          const auto vcall = vsites.calls.find(idx);
+          vtaken = vcall != vsites.calls.end();
+          esc_send_hook(c, id, name, x[0], n);
           emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
-                               spread);
+                               spread, vtaken ? &vcall->second : nullptr);
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +
@@ -9585,6 +11089,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             break;
           }
           if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
+        }
+        if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
+          emit_iter_inline(c, sh, it->second, x[0], in.pc + in.len, [&] {
+            emit_iter_closure(c, sh, it->second, block_reg(x[0], n, k));
+            lower_send(c, sh, in, name, x[0], n, k, true, self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect);
+          });
+          break;
         }
         SendMode mode = SendMode::kDirect;
         if (in.op == mrb::OP_SENDB && kind == Kind::Method && pr.blk && blk_holds.count(block_reg(x[0], n, k)) != 0) {
@@ -10038,6 +11549,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
     }
+    emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
+    if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
     if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK &&
         in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE && in.op != mrb::OP_RETTRUE &&
@@ -10049,6 +11562,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (g_report == nullptr) throw;
       refuse_or_record(fname, mname, e.what());
     }
+  }
+  if (vrest.on && vrest_step(insns.size()) != insns.size()) {
+    throw std::runtime_error("malformed: the forwarding call of " + fname + " ends the body");
   }
   // Each region's end: the code past its last instruction falls out with status -1, and each exit is a trampoline that sets its
   // status (the pc + 2, or -1 for the region's end, which the outer function reads as the fall-through).
@@ -11011,6 +12527,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       }
     }
   } while (changed);
+  esc_prepare(sh);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (static_cast<int>(m) == sh.dm_id) {
@@ -11239,6 +12756,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     add_data(sh, "mrbbc_dyn_shadow", names);
   }
   if (sh.param_shapes) param_shapes_data(sh);
+  if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!sh.lit_names.empty()) {
     const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);

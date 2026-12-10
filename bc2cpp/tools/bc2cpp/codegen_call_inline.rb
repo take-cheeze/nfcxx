@@ -95,6 +95,13 @@ class CodeGen
     body
   end
 
+  # The struct names emit_structs defines for the unit being compiled (--units compiles several in one process).
+  def inline_struct_names
+    @inline_struct_names ||= {}
+    @inline_struct_names[@only_owners] ||= @ivar_layout.keys.reject { |owner| @only_owners && !@only_owners.include?(owner) }
+                                                       .map { |owner| struct_name(owner) }.to_set
+  end
+
   # The text that stands for `rD = impl(M, recv, args);`, or nil when the call is not inlinable.
   def inline_call_text(dest, impl, arg_regs, indent)
     d = inline_impl_defs[impl]
@@ -125,6 +132,9 @@ class CodeGen
     end
     out << "#{indent}  #{done}:;\n#{indent}}\n"
     return nil if out.include?('#error')
+    # A gem's run defines the ivar structs of the classes it emits only (emit_structs' only_owners): a callee of another
+    # gem's class reads a struct the caller's unit does not have.
+    return nil unless out.scan(/\b(\w+_ivars)\b(?!_)/).flatten.all? { |name| inline_struct_names.include?(name) }
 
     inline_call_report("#{d.owner}##{d.name}")
     out

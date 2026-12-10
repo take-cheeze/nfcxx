@@ -1,0 +1,1 @@
+- mrbbc: a literal block given to the builtin `each`, `map`/`collect`, `times`, `upto` or `downto` runs in a loop in the caller with a direct call of the block's function: no closure, no yield, and the caller's frame stays on the stack when every closure it makes is such a block (the blocks benchmark: 466 M to 198 M instructions).

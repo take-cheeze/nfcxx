@@ -268,6 +268,35 @@ static void gather_check() {
   Array hgot = run(h, hy, hfeeds);
   CHECK(hgot.dtype == i32 && hgot.shape == (Shape{2, 2}) && vals(hgot) == (V{5, 6, 1, 2}));
   round_trip(h, {hy}, hfeeds, {hgot});
+  // constant indices in steps are lowered as a strided slice: a range, a stride of 2 shaped [2, 1], negative indices, one index
+  hir::Graph r;
+  int rd = r.add_input("rd", f32, {2, 6, 3});
+  int r1 = r.add_node("Gather", {rd, r.add_initializer("r1i", arr(i64, {3}, {3, 4, 5}))}, {Attribute::Int("axis", 1)}, "r1");
+  int r2 = r.add_node("Gather", {rd, r.add_initializer("r2i", arr(i64, {2, 1}, {0, 2}))}, {Attribute::Int("axis", 1)}, "r2");
+  int r3 = r.add_node("Gather", {rd, r.add_initializer("r3i", arr(i32, {2}, {-3, -2}))}, {Attribute::Int("axis", -1)}, "r3");
+  int r4 = r.add_node("Gather", {rd, r.add_initializer("r4i", arr(i64, {1}, {5}))}, {Attribute::Int("axis", 1)}, "r4");
+  V rv = rand_vec(36, 13);
+  rv[9] = -0.0;
+  std::map<std::string, Array> rfeeds{{"rd", arr(f32, {2, 6, 3}, rv)}};
+  const V rdv = vals(rfeeds.at("rd"));
+  auto pick = [&](const std::vector<int64_t>& rows, int axis) {
+    V w;
+    for (int64_t a = 0; a < 2; a++)
+      if (axis == 1) {
+        for (int64_t q : rows) for (int64_t c = 0; c < 3; c++) w.push_back(rdv[static_cast<size_t>((a * 6 + q) * 3 + c)]);
+      } else {
+        for (int64_t b = 0; b < 6; b++) for (int64_t q : rows) w.push_back(rdv[static_cast<size_t>((a * 6 + b) * 3 + q)]);
+      }
+    return w;
+  };
+  std::vector<Array> rgot;
+  for (int y : {r1, r2, r3, r4}) rgot.push_back(run(r, y, rfeeds));
+  CHECK(rgot[0].shape == (Shape{2, 3, 3}) && vals(rgot[0]) == pick({3, 4, 5}, 1));
+  CHECK(rgot[1].shape == (Shape{2, 2, 1, 3}) && vals(rgot[1]) == pick({0, 2}, 1));
+  CHECK(rgot[2].shape == (Shape{2, 6, 2}) && vals(rgot[2]) == pick({0, 1}, 2));
+  CHECK(rgot[3].shape == (Shape{2, 1, 3}) && vals(rgot[3]) == pick({5}, 1));
+  CHECK(std::signbit(rgot[0].data[0].f) == std::signbit(rdv[9]));   // rd[0, 3, 0] is -0.0
+  round_trip(r, {r1, r2, r3, r4}, rfeeds, rgot);
 }
 
 // The float32 correctly rounded erf (float of std::erf) is the reference for float32; the lowering is one rounding of a float64 series.

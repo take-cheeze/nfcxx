@@ -196,6 +196,9 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // atomic, a call, a branch, a label, a barrier, a scope brace, or any instruction not known to be free of effects).
   // A failing check still traps before anything is written; only loads and arithmetic may run first.
   void merge_check_traps();
+  // the frame when nothing reads it: its pointer only feeds dead address computations (the slots of an inlined helper
+  // whose accesses all became registers): those lines and the depot go (ptxas drops the dead adds but keeps the frame)
+  void drop_dead_frame();
   void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
   std::unordered_map<std::string, char> addr_nonnull_;
   // pointer register or slot => the kernel pointer parameter ("%K"), or the let of a pointer field of a byval parameter,
@@ -203,6 +206,14 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // tests that root (Fn::null_root)
   std::unordered_map<std::string, std::string> null_root_;
   std::string null_root(const std::string &atom);
+  // --check-hoist: the null checks of a loop's body that test a root (null_root) and run on every trip before anything
+  // leaves the body's straight code are tested once before the loop, guarded by the loop's entry test (hoist_loop_checks
+  // emits that test and the trap, and returns the checks, which stmt then leaves out of the body while it compiles it)
+  std::unordered_multiset<const Node *> hoisted_checks_;
+  std::vector<const Node *> hoist_loop_checks(const Node &body);
+  // the lets of the function's top level before its first label: their registers hold their values wherever later code
+  // runs (a root's register that a loop's preheader may test)
+  std::optional<std::unordered_set<std::string>> top_lets_;
   std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
   std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
   // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
