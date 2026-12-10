@@ -9,7 +9,7 @@ result.
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
-tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test) through qbemir
+tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test), and tests/qbe-mir/il, through qbemir
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
 ```
 
@@ -79,11 +79,56 @@ in process:
 qbemir (`aligned_alloc`) and reached through an import whose name holds its address; each pointer inside it is copied,
 after `MIR_link`, from an anonymous MIR ref data item holding the same reference.
 
-## Not supported (refused with a message)
+## Thread-local data, `env`, narrow data references
 
-- `env` parameters and arguments;
-- thread-local symbols;
-- 4-byte data references.
+**Thread-local data.** MIR's code cannot address thread-local storage (it has no `%fs`). So all the `thread` data of a
+context's IL units is laid out in one template: a 16-byte header, then each datum at its alignment, in the order of the
+units, with its initial bytes; the pointers in it (`thread data $p = { l $x }`) are copied in after `MIR_link`, as for
+over-aligned data. Each thread gets its own copy of the template, a block, on its first use (`aligned_alloc` at the
+largest alignment). A function whose constants include a thread-local symbol asks for this thread's block once on entry,
+with a call of the helper `qbemir.tls.base` (given the context's descriptor, an import resolved to it at link time);
+`thread $x` is then the block plus `$x`'s offset: a constant for the unit's own data, so a load or store of it is one
+instruction with a displacement from the block, and an import resolved to the offset (`qbemir.tlsoff.X`, never 0 as the
+header comes first) for an exported datum of another unit of the context. `extern thread` (initial-exec) is the same
+here. The helper reads a vector of blocks by context id in qbemir's own `initial-exec` TLS: a load, a compare and a
+return when the block exists.
+- Blocks are freed when their thread exits, by a pthread key's destructor, which glibc runs after the C++
+  `thread_local` destructors (`__cxa_thread_atexit`), so those still see their objects. The main thread's blocks live
+  until the process exits; `qbemir_free` frees the calling thread's block of the context and the others are freed as
+  their threads exit. Context ids are never reused, so a thread's vector is as long as the largest id it used.
+- Dynamic initialization (`thread_local std::string s = "hi";`) is Path B's own guard code on thread-local data, and
+  its destructors are registered with `__cxa_thread_atexit`: nothing more is needed.
+- `qbemir_sym` on a thread-local symbol gives its address in the calling thread, as `dlsym` does (exported data first,
+  then a unit's local one).
+- The code cache: the helper and the descriptor are imports made before linking, known by their item numbers, and the
+  template's layout is the same for the same units, so offsets in the code are the same.
+- Refused: a thread-local symbol no IL unit of the context defines (native code's TLS, which only `__tls_get_addr`
+  with its module would reach), at link time; a symbol used both as thread-local and not.
+
+**Cost.** A call on entry of each function that refers to thread-local data, about 2.5 ns: a 3-instruction function
+incrementing a thread-local counter, called 10^8 times from another unit, takes 0.40 s against 0.16 s for the same
+function on a global (QBE's native code: 0.16 s, its `%fs:` access costs nothing). The call is on entry rather than at
+the first use, so a function that touches thread-local data only on a cold path pays it too; placing it in the nearest
+common dominator of the uses (out of loops) would avoid that. `tests/qbe-mir/cases/tls_threads.cpp` runs six threads
+at once on thread-local counters, an array, a pointer initialized to a global, 64-byte-aligned data, a GNU `__thread`
+and a `thread_local` object with a constructor and a destructor.
+
+**`env`.** QBE passes a function's environment (`env %e` parameter, `env` argument) in `rax`, which MIR's calls cannot
+set nor its functions read. So it goes through a cell of the calling thread instead: the block's header points at it
+(one cell per thread, for all contexts), a call with an `env` argument stores the value there just before the call, and
+a function with an `env` parameter reads it on entry, before it can call any other IL code (only the entry's
+`qbemir.tls.base` and `qbemir.eh.flag` helper calls come first, and they are not IL code). Like QBE's, a function
+called with an `env` argument that it does not take ignores it, and a call through a pointer works the same as a
+direct one. What it cannot do: take an environment from native code that puts it in `rax` (only QBE-compiled code
+could, and that is not what qbemir runs with), or keep it across a signal handler that makes `env` calls between the
+store and the callee's entry.
+
+**Narrow data references.** `w $x` (and `h $x`, `b $x`) in a datum is `$x`'s address truncated, which a native link
+writes as an `R_X86_64_32` (`_16`, `_8`) relocation and refuses when the address does not fit (unsigned for 32 bits,
+either way for 16 and 8). qbemir writes it after `MIR_link` and fails the link in the same case, with the datum's and
+the symbol's names. MIR's data and code are allocated anywhere in the address space, so a datum of the same unit that a
+narrow reference names is placed in the low 2 GiB instead (`mmap` with `MAP_32BIT`, reached like over-aligned data),
+where the reference fits; one to a function or to another unit's datum fits only by chance.
 
 ## Exceptions
 
@@ -182,8 +227,9 @@ little: an address is a 10-byte `movabs` where it could have been a 32-bit immed
 
 ## Status
 
-All of QBE's tests pass at MIR's levels 0 to 3, both lazily and eagerly compiled: 91 run, plus 2 refused on purpose
-(`tests/qbe-mir/expected`).
+All of QBE's tests pass at MIR's levels 0 to 3, both lazily and eagerly compiled: 93 run, `tls` and `env` among them,
+none refused (`tests/qbe-mir/expected`); and qbemir's own in the same form, `tests/qbe-mir/il/tls_env_narrow.ssa`
+(a template with pointers, 64-byte-aligned thread-local data, `env` through a function pointer, narrow references).
 - **`abi10`:** its C driver is wrong when c2mir compiles it, because c2mir passes 128-byte-aligned structs differently
   from gcc. That IL runs against a gcc-built host instead (`tests/qbe-mir/abi10-host.c`).
 
@@ -191,9 +237,9 @@ The fib example from the design discussion translates in about 0.3 ms and links 
 
 **Path B's C++ (`tests/qbe-mir/cases.sh`):** `tests/cases/*.cpp` (66, plus 1 PATHB-SKIP) and `tests/qbe-mir/cases/*.cpp`
 (`eh_frames.cpp`: throws through frames with values in callee-saved registers, from IL code and from libstdc++;
-`eh_threads.cpp`: throws in four threads at once). All give
-the expected exit code at MIR levels 0 to 3, lazily and eagerly compiled, except 2 refused for thread-local data
-(`qbe_gnu_forms`, `thread_local_init`). That includes the exception tests (`exceptions`, `eh_libstdcxx_throw`,
+`eh_threads.cpp`: throws in four threads at once; `tls_threads.cpp`: thread-local data in six threads at once). All give
+the expected exit code at MIR levels 0 to 3, lazily and eagerly compiled, and from the code cache; none is refused
+(`qbe_gnu_forms` and `thread_local_init` were, for thread-local data). That includes the exception tests (`exceptions`, `eh_libstdcxx_throw`,
 `eh_exception_ptr`, `frame_share`, `throw_only_class_return`). An exception thrown in MIR's code is also caught by a
 native (g++) caller through `qbemir_sym`.
 
@@ -226,6 +272,7 @@ snippet (the IL is translated again before the cached code is used) against 0.1-
 
 ## Next
 
-- Thread-local data (`thread` symbols): MIR has no TLS; a per-thread block found through a helper call would do.
+- The thread-local block's helper call at the nearest common dominator of the uses (out of loops) rather than on
+  entry.
 - An sljit baseline tier, built from the same parsed IL, for code that runs once.
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.

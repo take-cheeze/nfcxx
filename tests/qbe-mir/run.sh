@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# qbemir (docs/notes/qbe-mir.md) on QBE's own tests (3rd/qbe/test/*.ssa): each test's IL and its C driver are
+# qbemir (docs/notes/qbe-mir.md) on QBE's own tests (3rd/qbe/test/*.ssa) and qbemir's own in the same form
+# (tests/qbe-mir/il/*.ssa): each test's IL and its C driver are
 # compiled in one process (the IL by qbemir, the driver by MIR's c2mir), run with the arguments a b c, and checked
 # as QBE's tools/test.sh checks them (the expected output, or exit status 0). tests/qbe-mir/expected lists the tests
 # the translator refuses on purpose (a refusal elsewhere is a failure) and those whose c2mir-built driver is wrong,
@@ -19,7 +20,7 @@ extract() {   # QBE's tools/test.sh extract: the "# >>> WHAT" section without it
 
 refused=$(awk '!/^#/ && $2 == "refused" {print $1}' "$root/tests/qbe-mir/expected")
 driver=$(awk '!/^#/ && $2 == "driver" {print $1}' "$root/tests/qbe-mir/expected")
-if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa); fi
+if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa); fi
 pass=0 fail=0 ref=0
 for t in "${tests[@]}"; do
   n=$(basename "$t")

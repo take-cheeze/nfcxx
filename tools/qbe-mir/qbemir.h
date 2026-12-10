@@ -25,7 +25,8 @@ int qbemir_add_c(QbeMir *, const char *name, const char *text, size_t len);
 /* Load and link every unit added. lazy: each function is compiled on its first call (otherwise all now).
    Undefined symbols are looked up with dlsym in this process. */
 int qbemir_link(QbeMir *, int lazy);
-/* The address of a function or data object after qbemir_link: an exported one, or a local one of any unit. */
+/* The address of a function or data object after qbemir_link: an exported one, or a local one of any unit. A
+   thread-local object's is its address in the calling thread (as dlsym gives it). */
 void *qbemir_sym(QbeMir *, const char *name);
 /* Run the IL units' constructors (Path B's `# pathb-startup .init_array` functions) and register their destructors
    (`.fini_array`) with atexit, after qbemir_link and before the program's main. */
