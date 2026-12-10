@@ -10993,7 +10993,32 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
  * the count (and the visibility for mrbbc_find_send) as the lookup does; anything else takes the finder. */
 /* argc1 and kw: the count (+ 1; 0 for none) and the keyword flag of the call the cell's method was last checked for, under its
  * epoch: a hit of the same count needs no arity check (a site's count is constant except with a splat). */
-typedef struct SendIC { MClass *cls; MDef *def; unsigned long epoch; MV recv; int argc1, kw; } SendIC;
+/* SEND_IC_INLINE (mrb_lower.cpp emit_send_ic_hit): eptr (the method epoch's address), aptr (pending_alias_owner's) and fast
+ * and fid (1 and the method's number, else 0) let a site with a constant count and no keywords take a hit in place: fast is set only
+ * for a method whose call sets none of the pending values (def_plain), checked for the site's count, and the site compares
+ * *eptr with epoch and its receiver's word with recv's, then clears *aptr as def_pending would. */
+typedef struct SendIC {
+  const unsigned long *eptr;
+  MClass **aptr;
+  int fast, fid;
+  int argc1, kw;
+  MClass *cls;
+  MDef *def;
+  unsigned long epoch;
+  MV recv;
+} SendIC;
+/* a method whose call needs nothing of def_pending but a cleared alias owner: no alias, and not a run-time accessor or a
+ * define_method body (the only readers of the other pending values, each of which its own lookup sets) */
+static int def_plain(const MDef *d) {
+  return d->alias_owner == NULL && d->ivar == NULL && !d->has_proc && !d->kd;
+}
+/* the fast fields once a fill or a hit has checked the cell's method for a count (argc1, kw) */
+static void ic_fast(SendIC *ic, int finder) {
+  ic->eptr = &meth_epoch;
+  ic->aptr = &pending_alias_owner;
+  ic->fast = finder != 1 && ic->def != NULL && ic->argc1 != 0 && ic->kw == 0 && def_plain(ic->def);
+  ic->fid = ic->def != NULL ? ic->def->id : 0;
+}
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
 
 /* a hit of the cell's method: the visibility for finder 1, the count unless the cell has checked it already */
@@ -11004,6 +11029,7 @@ static inline int ic_hit(SendIC *ic, int finder, const MV *caller, const MV *rec
   id = check_arity(ic->def, argc, kw);
   ic->argc1 = (int)argc + 1;
   ic->kw = (int)kw;
+  ic_fast(ic, finder);
   return id;
 }
 
@@ -11037,6 +11063,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       /* the finder checked the count (and the visibility) of the method it found, which is d */
       ic->argc1 = d->id == id ? (int)argc + 1 : 0;
       ic->kw = (int)kw;
+      ic_fast(ic, finder);
     }
   }
   if (prim && id < 0) {
@@ -11049,6 +11076,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->def = NULL;
       ic->epoch = meth_epoch;
       ic->recv = nil_value();
+      ic->fast = 0;
     }
   }
   return id;
@@ -20523,6 +20551,21 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     return 0;
   }
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
+}
+
+/* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
+ * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
+void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
+  f->prev = gc_top;
+  f->base = frame;
+  f->n = n;
+  f->pin = NULL;
+  f->alias_owner = pending_alias_owner;
+  pending_alias_owner = NULL;
+  f->own = NULL;
+  f->clo = NULL;
+  f->error = f->saved_error = NULL;
+  gc_top = f;
 }
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {

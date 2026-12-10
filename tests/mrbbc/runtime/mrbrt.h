@@ -189,6 +189,7 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 /* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
+void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -334,7 +335,11 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
  * cell of MRBBC_SEND_IC_BYTES the site owns (the class of the last object receiver and the method found on it, while no
  * method table has changed). name is the site's own name string. */
-#define MRBBC_SEND_IC_BYTES 48
+#if MRBBC_VALUE == 16
+#define MRBBC_SEND_IC_BYTES 80
+#else
+#define MRBBC_SEND_IC_BYTES 64
+#endif
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
 /* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
  * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */

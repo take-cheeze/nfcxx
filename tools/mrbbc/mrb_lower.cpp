@@ -570,6 +570,12 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
 bool g_no_flt_inline = false;
+// ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
+bool g_enter_inline = true;
+// SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
+bool g_send_ic_inline = true;
+// the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
+constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
 bool g_sym_ids = false;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
@@ -1769,11 +1775,60 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
 
 // A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
 // MRBBC_IVAR_IC_BYTES (48) bytes, its operand returned.
-// A new inline-cache cell for a send site (mrbbc_find_ic): a zeroed static global of MRBBC_SEND_IC_BYTES (48) bytes.
+// A new inline-cache cell for a send site (mrbbc_find_ic): a zeroed static global of MRBBC_SEND_IC_BYTES (64, 80 in the 16-byte layout) bytes.
 std::string send_ic(Shared &sh) {
   std::string item = "mrbbc_sendic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << item << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  const std::string bytes = g_value_bytes == 16 ? "80" : "64";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
+}
+
+// SEND_IC_INLINE: `id` (a new int) is mrbbc_find_ic's answer (finder 2, or 0) for recv at a site whose count is constant and that
+// passes no keywords, its hit taken in place in a word layout with 8-byte pointers: the cell (SendIC, mrbrt.c) holds the
+// method epoch's address, pending_alias_owner's, a flag that the cell's method sets no other pending value and was checked
+// for this count, and its number. A hit is that flag, the epoch unchanged and the same receiver word; it clears the alias
+// owner, as def_pending does. Anything else calls mrbbc_find_ic. --no-send-ic-inline calls it always.
+void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const std::string &name, const std::string &argc,
+                  const std::string &kw, const std::string &ic, int finder = 2) {
+  const std::string call = "(call int &\"mrbbc_find_ic\" (const int " + std::to_string(finder) + ") " + recv + " " + name + " " + argc + " " + kw + " " + ic + ")";
+  if (!g_send_ic_inline || !word_layout() || g_pointer_bytes != 8 || argc.rfind("(const ", 0) != 0 || kw != "(const long 0)") {
+    c.line("(let " + id + " int " + call + ")");
+    return;
+  }
+  const long P = 8, W = g_value_bytes;
+  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 8 + 2 * P, recv_off = (epoch_off + P + W - 1) / W * W;
+  const std::string w = wty();
+  const std::string hit = c.fresh(), fp = c.fresh(), f = c.fresh(), nz = c.fresh();
+  c.line("(let " + id + " int (const int -1))");
+  c.line("(let " + hit + " bool (const bool 0))");
+  c.line("(let " + fp + " (ptr int) (offset " + ic + " " + std::to_string(fast_off) + "))");
+  c.line("(let " + f + " int (load int " + fp + "))");
+  c.line("(let " + nz + " bool (ne int " + f + " (const int 0)))");
+  c.line("(if " + nz + " (then");
+  const std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), sp = c.fresh(), snap = c.fresh(), now = c.fresh();
+  c.line("  (let " + epp + " (ptr (ptr long)) (offset " + ic + " 0))");
+  c.line("  (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  c.line("  (let " + cur + " long (load long " + ep + "))");
+  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
+  c.line("  (let " + snap + " long (load long " + sp + "))");
+  c.line("  (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  c.line("  (if " + now + " (then");
+  const std::string rp = c.fresh(), rw = c.fresh(), same = c.fresh();
+  c.line("    (let " + rp + " (ptr " + w + ") (offset " + ic + " " + std::to_string(recv_off) + "))");
+  c.line("    (let " + rw + " " + w + " (load " + w + " " + rp + "))");
+  const std::string vw = load_word(c, recv);
+  c.line("    (let " + same + " bool (eq " + w + " " + rw + " " + vw + "))");
+  c.line("    (if " + same + " (then");
+  const std::string app = c.fresh(), ap = c.fresh(), ip = c.fresh(), iv = c.fresh();
+  c.line("      (let " + app + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(P) + "))");
+  c.line("      (let " + ap + " (ptr long) (load (ptr long) " + app + "))");
+  c.line("      (store long " + ap + " (const long 0))");
+  c.line("      (let " + ip + " (ptr int) (offset " + ic + " " + std::to_string(fid_off) + "))");
+  c.line("      (let " + iv + " int (load int " + ip + "))");
+  c.line("      (set " + id + " " + iv + ")");
+  c.line("      (set " + hit + " (const bool 1))))))))");
+  const std::string r = c.fresh();
+  c.line("(if " + hit + " (then) (else (let " + r + " int " + call + ") (set " + id + " " + r + ")))");
 }
 
 
@@ -4870,8 +4925,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
         // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(a) + " @\"" + symbol_data(sh, name) +
-                 "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+          emit_find_ic(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", ca.argc, ca.kw, send_ic(sh));
         } else {
           c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
                  symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
@@ -5795,7 +5849,38 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     const std::size_t n = frame_regs + slot_values(c);
     // the frame's size and the bind's shape in one word (mrbbc_method_enter_bind): 22 bits of shape, 9 of size, so the word
     // is a positive 32-bit long
-    if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22)) {
+    const unsigned long req = c.enter_shape & 0x3fUL;
+    if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22) && word_layout() && g_enter_inline &&
+        ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req < n && n <= kEnterInlineMax) {
+      // ENTER_INLINE: mrbbc_method_enter_bind's common case in place, the frame's size known here. In a word layout nil
+      // is the zero word, so after self and the arguments each register is one store; mrbbc_frame_link registers the
+      // frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
+      const std::string w = wty();
+      const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
+      out << "  (let " << c.enter_given << " long (const long 0))\n";
+      out << "  (let " << ok << " bool (const bool 0))\n";
+      out << "  (let " << kz << " bool (eq long %4 (const long 0)))\n";
+      out << "  (if " << kz << " (then (let " << same << " bool (eq long %3 (const long " << req << "))) (set " << ok << " " << same << ")))\n";
+      out << "  (if " << ok << " (then\n";
+      for (unsigned long i = 0; i < n; ++i) {
+        const std::string dp = c.fresh();
+        out << "    (let " << dp << " (ptr " << w << ") (offset $\"frame\" " << i * g_value_bytes << "))\n";
+        if (i <= req) {
+          const std::string sp = c.fresh(), v = c.fresh();
+          out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n";
+          out << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n";
+          out << "    (store " << w << " " << dp << " " << v << ")\n";
+        } else {
+          out << "    (store " << w << " " << dp << " (const " << w << " 0))\n";
+        }
+      }
+      out << "    (eval (call void &\"mrbbc_frame_link\" $\"gcf\" $\"frame\" (const long " << n << ")))\n";
+      const std::string full = c.fresh();
+      out << "  ) (else\n";
+      out << "    (let " << full << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
+          << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
+      out << "    (set " << c.enter_given << " " << full << ")))\n";
+    } else if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22)) {
       out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
           << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
     } else {
@@ -12901,8 +12986,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
                    "\" " + ca.argc + " " + ca.kw + "))");
           } else {
-            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 0) " + c.reg(0) + " @\"" + symbol_data(sh, name) +
-                   "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            emit_find_ic(c, id, c.reg(0), "@\"" + symbol_data(sh, name) + "\"", ca.argc, ca.kw, send_ic(sh), 0);
           }
           // the values of a multi_ret method destructured right after (mret_site): spread tells whether the method gave
           // them in R[a] .. R[a+n-1]; any other value is destructured there by mrbbc_aref_spread
@@ -14592,6 +14676,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
+  g_enter_inline = !options.no_enter_inline;
+  g_send_ic_inline = !options.no_send_ic_inline;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);
@@ -14750,6 +14836,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_live_roots = options.live_roots;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
+  g_enter_inline = !options.no_enter_inline;
+  g_send_ic_inline = !options.no_send_ic_inline;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);
