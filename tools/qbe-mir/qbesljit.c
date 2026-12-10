@@ -129,6 +129,7 @@ struct QbeSljit {
 	size_t made, refused;
 	double ms;
 	int debug, force, lastref;   /* QBEMIR_SLJIT_DEBUG, QBEMIR_SLJIT_FORCE; the last function refused */
+	const char *mir;   /* QBEMIR_SLJIT_MIR: names of functions left to MIR, separated by commas (for tests) */
 	int ehtls;   /* the test after a call with a landing pad reads this thread's flag at fs:off (see ehtest) */
 	/* tiering: each function's count to start with (0: no tiering), what is called when it runs out, and the stubs'
 	   executable memory (chunks of sljit's allocator, kept until qbesljit_free) */
@@ -157,6 +158,7 @@ qbesljit_new(void)
 		s->debug = getenv("QBEMIR_SLJIT_DEBUG") ? atoi(getenv("QBEMIR_SLJIT_DEBUG")) : 0;
 		s->force = getenv("QBEMIR_SLJIT_FORCE") && *getenv("QBEMIR_SLJIT_FORCE");
 		s->ehtls = !(e && strcmp(e, "0") == 0) && tlsflagoff();   /* (=0: MIR's choice of test, for tests) */
+		s->mir = getenv("QBEMIR_SLJIT_MIR");
 	}
 	return s;
 }
@@ -409,15 +411,25 @@ refuse(const char *fmt, const char *a)
    the aggregate buffers (xbase: aggregate parameters passed in registers, aggregate results of calls), the exception
    and the selector a landing pad reads, the hidden result pointer, this thread's block of thread-local data, a
    variadic function's CFA, the head of the dynamic allocs' area (dynslot, see dynalloc), the address of this thread's
-   flag of a landed exception (flagslot, see ehtest), a variadic function's register save area (va_list's: 6 integer
-   registers, then 8 SSE ones of 16 bytes), a blit buffer. */
+   flag of a landed exception (flagslot, see ehtest), the frame record (frecslot, see pbframe), a variadic function's
+   register save area (va_list's: 6 integer registers, then 8 SSE ones of 16 bytes), a blit buffer. */
 static sljit_sw outstk, argarea, tbase, phibase, allocbase, xbase, ehslot, retslot, tlsslot, cfaslot, dynslot, flagslot,
-                rsa, blitbuf, framesize;
+                frecslot, rsa, blitbuf, framesize;
 static sljit_sw *allocs, xat;   /* each alloc's place, in the order of the code; the aggregate buffers' next */
 static size_t nalloc, atalloc;
 static int abipar;   /* the parameters (or the result) are beyond sljit's entry: read from the argument registers */
 static int needtls;  /* thread-local symbols or env: this thread's block (qbemir.tls.base) on entry */
 static int ndyn;     /* the dynamic allocs (dynamic()) */
+/* (x86-64 SysV) the function calls __pathb_retaddr or __pathb_frameaddr (__builtin_return_address,
+   __builtin_frame_address), qbemir's helpers that read the caller's rbp as a frame pointer: the record at 0(%rbp) the
+   caller's rbp, at 8(%rbp) the return address, as MIR's and QBE's code keep it. Such a function keeps one: the
+   frame's 16 bytes at frecslot get rbp as it was on entry and the return address (from the CFA, a constant patched
+   as the stack arguments' is), and rbp points to them for the whole body. sljit's rbp is SLJIT_S4, so the register
+   allocator uses S0-S3 only, and the entry declares 5 saved registers: sljit's prologue pushes rbp and its returns
+   pop it, and the FDE (read from the prologue) tells the unwinder where it is, so a landing pad gets it back too.
+   A callee that walks the chain (__builtin_frame_address(1)) gets this function's record, then its caller's. */
+static int pbframe;
+#define PBFRAME_S 4   /* the saved registers the allocator may use in such a function */
 
 /* exception tables: their kind (qbemir.c's ehkind: 1 C++, 2 eh.lp), the pads by index (padof: by block id, -1) */
 static int ehkind, npads, *padof;
@@ -635,6 +647,7 @@ eligible(Fn *f)
 	needtls = 0;
 	nalloc = 0;
 	ndyn = 0;
+	pbframe = 0;
 	if (f->vararg) {
 		if (!SYSV)
 			return refuse("variadic%s", "");
@@ -715,12 +728,15 @@ eligible(Fn *f)
 				}
 				if (a == &b->ins[b->nins])
 					return refuse("arguments without a call%s", "");
-				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's rbp,
-				   which is not a frame pointer in sljit's code (MIR's keeps one) */
+				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's rbp
+				   as a frame pointer, which such a function keeps (pbframe) */
 				if (rtype(a->arg[0]) == RCon && f->con[a->arg[0].val].type == CAddr) {
 					const char *nm = str(f->con[a->arg[0].val].sym.id);
-					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0)
-						return refuse("a call of %s (it reads the frame pointer)", nm);
+					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0) {
+						if (!SYSV)
+							return refuse("a call of %s (it reads the frame pointer)", nm);
+						pbframe = 1;
+					}
 				}
 				if (rtype(a->arg[1]) == RType)
 					cplx = 1;
@@ -816,7 +832,8 @@ eligible(Fn *f)
 	cfaslot = tlsslot + 8;
 	dynslot = cfaslot + 8;
 	flagslot = dynslot + 8;
-	rsa = (flagslot + 8 + 15) & -16;
+	frecslot = flagslot + 8;
+	rsa = (frecslot + 16 + 15) & -16;
 	blitbuf = rsa + (f->vararg ? 176 : 0);
 	framesize = blitbuf + 64;
 	if (framesize > SLJIT_MAX_LOCAL_SIZE)
@@ -925,6 +942,7 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 	}
 #undef USE
 	int64_t lcw = 0;   /* tiering's count at the loop ends (hotcheck): a load and a store each, so twice the weight */
+	int nsmax = pbframe ? PBFRAME_S : 6;   /* (S4 is rbp, the frame pointer of pbframe) */
 	for (int n = 0; loopend && n < nb; n++)
 		if (loopend[blk[n]->id])
 			lcw += 2 * bw[n];
@@ -933,10 +951,10 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 		for (int t = Tmp0; t < f->ntmp; t++)
 			if (wt[t] > 1 && !treg[t] && (best == 0 || wt[t] > wt[best])) {
 				isf = f->tmp[t].cls == Ks || f->tmp[t].cls == Kd;
-				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < 6)
+				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < nsmax)
 					best = t;
 			}
-		if (lcw > 1 && !lcreg && nint + ni < 6
+		if (lcw > 1 && !lcreg && nint + ni < nsmax
 		&& (!best || f->tmp[best].cls == Ks || f->tmp[best].cls == Kd || lcw >= wt[best])) {
 			lcreg = SLJIT_S(nint + ni++);
 			continue;
@@ -2438,8 +2456,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	sljit_s32 types;
 	SFn sf;
 	Prologue g;
-	struct sljit_const *cfa = 0;
-	sljit_uw cfaat = 0;
+	struct sljit_const *cfa = 0, *frcfa = 0;
+	sljit_uw cfaat = 0, frcfaat = 0;
 
 	fn = f;
 	s->lastref = 0;
@@ -2450,6 +2468,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	loops(f);
 	ehsetup(f);
 	ok = eligible(f);
+	if (ok && s->mir) {   /* named in QBEMIR_SLJIT_MIR */
+		size_t n = strlen(f->name);
+		for (const char *m = s->mir; (m = strstr(m, f->name)); m += n)
+			if ((m == s->mir || m[-1] == ',') && (m[n] == ',' || !m[n])) {
+				ok = refuse("QBEMIR_SLJIT_MIR%s", "");
+				break;
+			}
+	}
 	if (!ok) {
 		free(allocs);
 		allocs = 0;
@@ -2522,7 +2548,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	}
 	if (!getenv("QBEMIR_SLJIT_NOREG"))
 		regalloc(f, nint, &nsaved, &nfloat);
-	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
+	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), pbframe ? PBFRAME_S + 1 : nint + nsaved,
+	                 (sljit_s32)framesize);
 	if (abipar)
 		cfa = abiparams(f, npar);
 	else {   /* the parameters into their slots */
@@ -2538,6 +2565,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		}
 		if (needtls)   /* (after the parameters: the call keeps no float register) */
 			tlsbase();
+	}
+	if (pbframe) {   /* the frame record: rbp on entry, the return address at CFA - 8; rbp points to it */
+		frcfa = sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, 0);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_SP, 0);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), -8);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), frecslot + 8, SLJIT_R0, 0);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), frecslot, SLJIT_S(PBFRAME_S), 0);
+		sljit_get_local_base(C, SLJIT_S(PBFRAME_S), 0, frecslot);
 	}
 	if (ehmode == 1) {   /* this thread's flag of a landed exception */
 		fsave(0);
@@ -2643,6 +2678,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
 		if (cfa)
 			cfaat = sljit_get_const_addr(cfa);
+		if (frcfa)
+			frcfaat = sljit_get_const_addr(frcfa);
 		if (ndlab && (sf.lines = malloc(ndlab * sizeof *sf.lines))) {
 			for (size_t n = 0; n < ndlab; n++)   /* (the file: its number in gdbreg's object) */
 				sf.lines[sf.nline++] = (QbemirGdbLine){sljit_get_label_addr(dlab[n].l), 0, dlab[n].line};
@@ -2696,6 +2733,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	}
 	if (cfaat)   /* where the stack arguments are */
 		sljit_set_const(cfaat, SLJIT_MOV, (sljit_sw)cfaoff(&g), sf.xoff);
+	if (frcfaat)   /* (and the return address, for the frame record) */
+		sljit_set_const(frcfaat, SLJIT_MOV, (sljit_sw)cfaoff(&g), sf.xoff);
 	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
 		sf.frame = frame(sf.code, sf.len, &g, dynreg(&sf, 0), 0);
 		__register_frame(sf.frame);

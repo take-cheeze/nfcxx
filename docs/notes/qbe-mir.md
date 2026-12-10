@@ -93,8 +93,14 @@ call a real one, as for functions with exception tables. Two things differ from 
 them under `NFCXX_QBEMIR` (`tests/c/builtin_frame*.c`, `builtin_extract_return_addr.c`): a function's address is
 MIR's thunk, not its code, so a return address is not within `[caller, caller + N)`; and MIR may inline the caller
 itself (the IL has no `noinline`), so the tests check that one call site in a loop gives one address. The sljit tier
-refuses functions that call `__pathb_retaddr` or `__pathb_frameaddr` (its `rbp` is not a frame pointer); they go to
-MIR. Other targets than x86-64 leave the helpers undefined.
+keeps a frame record in a function that calls `__pathb_retaddr` or `__pathb_frameaddr` (see "sljit tier", "Frame
+records"), so the same helpers read it there; a function that calls neither keeps none in sljit's code (as with
+`-fomit-frame-pointer`), and MIR's keeps one when it has a frame, so `__builtin_frame_address(1)` and above walk a
+chain that is whole where each function on it calls one. `tests/qbe-mir/il/frame_chain.ssa` walks it two levels up,
+through functions of both tiers (`sljit.sh` sends some of them to MIR). With tiering, a function called before and
+after its tier-up gives two return addresses for one call site (two versions of its code), as `dark.ssa` sees: the
+`builtin_frame*` cases' "one call site, one address" fails at `QBEMIR_TIERUP=2` (it passes at 1 and at the default).
+Other targets than x86-64 leave the helpers undefined.
 
 **Over-aligned data.** MIR places data at its own alignment (16 at most). A datum aligned above that is allocated by
 qbemir (`aligned_alloc`) and reached through an import whose name holds its address; each pointer inside it is copied,
@@ -466,7 +472,17 @@ Hot sljit functions are compiled again by MIR as the program runs (see "Tiering"
 
 **Eligible.** A function is refused, and goes to MIR, when any of these hold:
 - a landing pad has phis, or the process has no personality for its exception tables (libstdc++ not loaded);
-- any op the translator does not handle, or a frame over 1 MB.
+- any op the translator does not handle, or a frame over 1 MB;
+- it is named in `QBEMIR_SLJIT_MIR` (names separated by commas: for tests of mixed sljit and MIR code).
+
+**Frame records** (x86-64 SysV). A function that calls `__pathb_retaddr` or `__pathb_frameaddr` (Path B's
+`__builtin_return_address(0)`, `__builtin_frame_address(0)`; see "Frame and return addresses") keeps a frame record
+as QBE's and MIR's code do, which the helpers read through the caller's rbp: 16 bytes of the frame hold rbp as it was
+on entry and the return address (read at CFA - 8, the CFA a constant patched once the prologue is read, as for the
+stack arguments), and rbp points to them for the whole body. rbp is sljit's `S4`: the register allocator uses
+`S0`-`S3` only in such a function, and its entry declares 5 saved registers, so sljit's prologue pushes rbp and its
+returns pop it, and the FDE read from the prologue tells the unwinder where it is (a landing pad gets the record
+back). A callee walking the chain (`__builtin_frame_address(1)`, `(2)`) reads this record, then the caller's.
 
 **Allocs.** An `alloc` in the start block, or in a block on no loop with a constant size of at most 256 KB, is a slot of
 the frame (a block on a loop: between a jump back, in the IL's order of blocks, and its target; every cycle is
@@ -492,14 +508,14 @@ check that every function was sljit's.
 | | functions sljit takes, before | after |
 |---|---|---|
 | QBE's tests (`3rd/qbe/test`, `tests/qbe-mir/il`) | 160 of 233 | 233 of 233 |
-| Path B's cases (`cases.sh`: 83 programs) | 143 of 501 | 501 of 501 |
+| Path B's cases (`cases.sh`: 83 programs; 88 with the frame address cases) | 143 of 501 | all |
 | `eh_libstdcxx_throw` | 1 of 83 | 83 of 83 |
 
 Path B's refusals were exception tables 317 (eh tables are on most C++ functions with a call), allocs outside the start
 block 14 (the inline asm operand blocks), aggregates by value 19, more than 4 parameters or arguments 3 (24 once eh is
 not counted first), thread-local data 3, atomics 2. The last two were `main` of `inline_asm_goto` and
 `inline_asm_kernel_alt`, with an alloc on a loop, now dynamic (above): `QBE_MIR_FLAGS=--sljit QBEMIR_SLJIT_FORCE=1
-tests/qbe-mir/cases.sh` passes (83 ok).
+tests/qbe-mir/cases.sh` passes (88 ok now, with the frame address cases), and so it does at `QBEMIR_TIERUP=1`.
 
 **Calls and parameters beyond sljit's** (x86-64 SysV). sljit's call and entry take at most 4 scalar arguments. A call
 with more, or with an aggregate by value, an `env` or variadic argument, or an aggregate result, is classified as QBE's
