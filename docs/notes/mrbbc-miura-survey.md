@@ -90,7 +90,7 @@ not overflow. Its main ideas:
 | --- | --- | --- |
 | SSA from RITE | `saa.rb`, `irep.rb` | mrbbc lowers instruction by instruction to Path B IR; QBE or the C compiler builds SSA from the memory slots it can prove local |
 | polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **later**: mrbbc compiles one body per method; specialization would need a guarded dispatch, since mrbbc keeps an open world |
-| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | **later**: a natural extension of KnownInts from constants to "small integer" and "Float" facts |
+| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | partly: small loops of arithmetic are versioned on their operands' types, with one guard per loop entry (`ver_loops`) |
 | unboxed numbers | `mrb_int` and `mrb_float2` locals in the C code | **next** for Float temporaries (below) |
 | escape analysis ("place" sets) | objects, Arrays and Procs that do not escape are `alloca`ed; objects returned one or two levels up are bump-allocated in the caller's area | **later**: the largest win on allocation-bound programs (vec, nn below), and the base for the `LAMBDA` and varargs ideas |
 | instance variables as C structs | a class's ivars become a fixed struct | no: mrbbc keeps mruby's open ivar tables; the accessor inline cache covers much of the cost |
@@ -194,10 +194,14 @@ In order of the expected gain on the programs above:
    table (its protected regions are functions of their own) or that a block reads, and Floats in Array elements and
    instance variables (nn, vec).
 2. **Type facts beyond constants**: **done** for "this register holds a small integer, an Integer or a Float" from
-   constants and arithmetic results, merged at joins (the catalog's guard removal). Not done: facts from a guard that
-   passed (MMC's branch refinement), which needs the code after the guard twice (one copy per outcome) or a loop
-   versioned on its operands' types; and, with Complex in the build, `Float op x` of an unproved `x` (it may be a
-   Complex).
+   constants and arithmetic results, merged at joins (the catalog's guard removal). A loop versioned on its operands'
+   types: **done** for small innermost loops of arithmetic (see "Loops versioned on their operands' types" in
+   `mrbbc-pathb.md`): one guard at the loop's entry (small integers, or Floats where the values meet Floats) enters a
+   fast copy whose `+ - *` leave for a slow copy on overflow, so the counters and sums stay proved there (mandel 137.5 M
+   to 109.4 M instructions, a `sum_to(n, step)` loop 210 M to 144 M). Not done: branch refinement on `is_a?`, `nil?` and
+   the like (in an open world it needs a lookup at run time, and the taken branch twice), facts from an operator's own
+   test outside such a loop, loops with sends, indexes or blocks; and, with Complex in the build, `Float op x` of an
+   unproved `x` (it may be a Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT). **Done** for literal arrays (see "Arrays
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only

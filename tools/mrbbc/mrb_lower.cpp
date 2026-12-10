@@ -494,6 +494,9 @@ struct Ctx {
   // 0 for nothing). Set around the lowering of ADD .. GE and ADDI .. SUBILV only, and read by emit_int_op, emit_word_op,
   // emit_flt_op and emit_binop_fast, which leave out the tag tests (and the runtime's path) that the facts decide.
   int ty_a = 0, ty_b = 0;
+  // Loops versioned on their operands' types (ver_loops): the label the slow path of the + - * being lowered leaves to
+  // (empty: none), set around a copy's operator whose result the facts take to be a small integer
+  std::string ver_exit;
   // Rest parameters that do not escape (vrest_plan): the register of the splat a forwarding call being lowered passes the
   // count in (0: none), the frame's extra registers of the rest's elements, and whether emit_call_args took it
   unsigned vrest_x = 0, vrest_ext = 0;
@@ -1387,6 +1390,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
       always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!always) slow();
+    if (!always && !c.ver_exit.empty()) c.line(c.ver_exit);
     c.line("(label " + done + ")");
     return;
   }
@@ -6405,7 +6409,17 @@ KnownInts known_ints(const std::vector<mrb::Insn> &insns, const std::set<std::si
 //   picks, a JMPUW target (the ensure clause runs on the way), and a jump into or out of a protected range (an ensure
 //   clause may run on the way, see pend_targets). These start with nothing proved, as does the function's entry.
 using TypeFacts = std::vector<std::map<std::uint32_t, int>>;
-TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex) {
+// Loops versioned on their operands' types (ver_loops, below): what type_facts takes of them. seeds: the first instruction
+// of a loop's copy, entered only from the guard before the loop, with the facts the guard tested (and those before the
+// loop); exits: the + - * of a copy (ADD, SUB, MUL, ADDI, SUBI, ADDILV, SUBILV) whose slow path leaves the copy for the
+// original loop (lower_irep emits the jump when both operands are proved small integers), so that on the path that stays
+// their result is a small integer.
+struct VerFacts {
+  std::map<std::size_t, std::map<std::uint32_t, int>> seeds;
+  std::set<std::size_t> exits;
+};
+TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
+                     const VerFacts *ver = nullptr) {
   using Facts = std::map<std::uint32_t, int>;
   const std::size_t n = insns.size();
   TypeFacts out(n);
@@ -6478,6 +6492,18 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       work.push_back(i);
     }
   }
+  if (ver != nullptr) {
+    for (const auto &e : ver->seeds) {
+      if (e.first >= n || reached[e.first]) continue;
+      reached[e.first] = true;
+      in_facts[e.first] = e.second;
+      work.push_back(e.first);
+    }
+  }
+  // a + - * of a versioned loop's copy whose slow path leaves the copy: two small integers give one where it stays
+  auto stays_small = [&](std::size_t i, int A, int B) {
+    return ver != nullptr && A == kTySmall && B == kTySmall && ver->exits.count(i) != 0;
+  };
   auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
     const auto it = index.find(to_pc);
     if (it == index.end()) return;
@@ -6547,14 +6573,14 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int A = kind_of(f, a), B = kind_of(f, a + 1);
       if (!ty_num(A) || !ty_num(B)) forget_captured();
       const bool math = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
-      const int r = math ? arith(A, B) : kTyNone;
+      const int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
       const int A = kind_of(f, a);
       if (!ty_num(A)) forget_captured();
       if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) f.erase(in.args.at(1));
-      const int r = arith(A, kTySmall);
+      const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
     } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
@@ -6757,6 +6783,400 @@ RegUse reg_use(const mrb::Insn &in) {
       break;
   }
   return u;
+}
+
+// Loops versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Loops versioned on their operands' types"; MMC's
+// branch refinement, the JIT's guards made once per loop entry). The type facts of a loop whose operands are parameters
+// (`while i < n; s += i * step; i += 1; end`) prove nothing of them, and a counter is an Integer, not a small integer,
+// since its + may overflow: every operator tests its operands on every iteration. ver_loops gives such a loop two more
+// copies, appended to the function's instructions past the end of the iseq (pcs from iseq.size() + 1 on): a fast one and
+// a slow one. lower_irep:
+// - emits a guard on the fall-through into the loop's header: when the registers of `guard` all hold small integers, it
+//   jumps to the fast copy's header (a back edge or another jump to the header takes the original loop);
+// - lowers the fast copy with the type facts the guard proved (type_facts' seeds), joined around the copy's back edge as
+//   in any loop;
+// - in the fast copy, a + - * of two proved small integers (exits) leaves the copy when its result is not one (its slow
+//   path, an overflow), for the slow copy's next instruction, after boxing the Floats the fast copy's operators left
+//   unboxed. On the path that stays its result is a small integer, so the counters and sums stay proved.
+// - the slow copy starts with nothing proved at those entries (landing pcs: no straight-line state of the fast copy is
+//   assumed there) and its back edge goes to the original header, so the original code keeps its own straight-line state
+//   (its unboxed temporaries, KnownInts, Fused) untouched.
+// All copies are the same bytecode: a jump of a copy to a pc outside the loop (its exit, a break) goes to the original
+// code, and the facts the original code has at a pc hold of any execution of the bytecode, through a copy or not.
+// A copy has the same liveness as the original, pc for pc, so the analyses that do not see the guard's edge or the
+// exits' (live_clears, the liveness of the temporaries) stay right.
+//
+// A loop qualifies when: the layout is a word layout; the function has no catch table and ends in a return; the loop is a
+// back JMP to an earlier header H (the shape of `while`; a `next` or `break` is a JMPUW, a plain jump without a catch
+// table, and a JMP in the copies), innermost (no jump inside goes backward to a pc after H), of at most 48 instructions,
+// all of them loads of constants, MOVE, NOP, the operators + - * / == < <= > >=, their immediate forms and the jumps
+// (nothing that runs program code, so no block of the frame runs in it); the instruction before H is not a jump or a
+// return. The guard's registers are those read in the loop before they are written (live at H) whose fact at H is not a
+// small integer or a Float. Each is asked to be what it is when the loop is entered (the facts after the instruction
+// before H: `zr = 0.0; i = 0`), and an unknown one (a parameter, a value computed from one) a small integer, or a Float
+// when its value meets a Float in an operator of the body (`t = zr * zr + cr`); Float guards only where flt_inline() holds.
+// They must be proved at the copy's header (the facts must survive its back edge), and each must take out a test of an
+// operator; there must be two such tests at least. The guesses cost only the guard when they are wrong: the original
+// loop runs.
+bool g_ver_loops = true;
+
+struct VerLoop {
+  std::size_t head = 0;              // the index of the original loop's header
+  std::size_t copy = 0;              // the index of the copy's header
+  std::vector<std::pair<std::uint32_t, int>> guard;  // the registers tested before the loop, and for what (kTySmall, kTyFlt)
+};
+struct VerLoops {
+  std::vector<VerLoop> loops;
+  VerFacts facts;
+  std::map<std::size_t, std::size_t> exit_to;  // a + - * of a copy (its index) -> the pc of the original's next instruction
+  std::set<std::size_t> exit_pcs;              // those pcs: landing pcs of the original code
+  const VerLoop *at_head(std::size_t idx) const {
+    for (const VerLoop &l : loops) {
+      if (l.head == idx) return &l;
+    }
+    return nullptr;
+  }
+};
+
+// The opcodes a versioned loop may have (none runs program code).
+bool ver_op(int op) {
+  switch (op) {
+    case mrb::OP_NOP: case mrb::OP_MOVE: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
+    case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
+    case mrb::OP_LOADI_7: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32:
+    case mrb::OP_LOADL: case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+    case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
+    case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV:
+    case mrb::OP_SUBILV: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The + - * whose fast path in a word layout stores a small integer and jumps past the slow path (emit_word_op).
+bool ver_math(int op) {
+  return op == mrb::OP_ADD || op == mrb::OP_SUB || (op == mrb::OP_MUL && !g_no_mul_inline) || op == mrb::OP_ADDI ||
+         op == mrb::OP_SUBI || op == mrb::OP_ADDILV || op == mrb::OP_SUBILV;
+}
+
+// The registers an operator of a versioned loop tests (its operands; an immediate is a constant).
+std::vector<std::uint32_t> ver_operands(const mrb::Insn &in) {
+  switch (in.op) {
+    case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
+    case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+      return {in.args.at(0), in.args.at(0) + 1};
+    case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+      return {in.args.at(0)};
+    default:
+      return {};
+  }
+}
+
+// Whether the build has no Complex (mruby-complex taken out), as lower_irep's type facts ask.
+bool ver_no_complex(const Shared &sh) {
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+  return no_complex;
+}
+
+// Plans the versioned loops of a function and appends their copies to insns (see above).
+VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
+  VerLoops out;
+  if (!g_ver_loops || !word_layout() || !irep.catches.empty() || insns.empty()) return out;
+  auto ends_op = [](int op) {
+    return op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
+           op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP;
+  };
+  if (!ends_op(insns.back().op)) return out;
+  const bool no_complex = ver_no_complex(sh);
+  const std::size_t n0 = insns.size();
+  std::map<std::size_t, std::size_t> index;
+  for (std::size_t i = 0; i < n0; ++i) index[insns[i].pc] = i;
+  const TypeFacts gen = type_facts(irep, insns, no_complex);
+  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  auto target_of = [](const mrb::Insn &in) {
+    return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
+  };
+  std::size_t base = irep.iseq.size() + 1;
+  for (std::size_t b = 0; b < n0; ++b) {
+    const mrb::Insn &bk = insns[b];
+    if (bk.op != mrb::OP_JMP) continue;
+    const std::size_t hpc = target_of(bk);
+    const auto hit = index.find(hpc);
+    if (hpc >= bk.pc || hit == index.end()) continue;
+    const std::size_t h = hit->second;
+    if (h == 0 || b - h + 1 > 48) continue;
+    // the loop's last back edge (a `next` jumps to the header too)
+    bool last = true;
+    for (std::size_t k = b + 1; k < n0; ++k) {
+      if ((insns[k].op == mrb::OP_JMP || insns[k].op == mrb::OP_JMPUW) && target_of(insns[k]) == hpc) last = false;
+    }
+    if (!last) continue;
+    const mrb::Insn &prev = insns[h - 1];
+    if (is_jump_op(prev.op) || ends_op(prev.op) || prev.op == mrb::OP_ENTER || ext_prefix(prev) || prev.op == mrb::OP_ERR) continue;
+    const std::size_t last_pc = bk.pc;
+    bool ok = true;
+    for (std::size_t k = h; ok && k <= b; ++k) {
+      const mrb::Insn &in = insns[k];
+      if (!ver_op(in.op) || in.ext != 0) ok = false;
+      // innermost: no other loop inside
+      if (ok && is_jump_op(in.op) && target_of(in) > hpc && target_of(in) <= in.pc) ok = false;
+    }
+    if (!ok) continue;
+    // the copy, its jumps out of the loop retargeted to the original code
+    const std::size_t delta = base - hpc;
+    std::vector<mrb::Insn> copy;
+    for (std::size_t k = h; ok && k <= b; ++k) {
+      mrb::Insn d = insns[k];
+      if (d.op == mrb::OP_JMPUW) d.op = mrb::OP_JMP;  // (no catch table: the same jump)
+      d.pc += delta;
+      if (is_jump_op(d.op)) {
+        const std::size_t t = target_of(insns[k]);
+        if (t < hpc || t > last_pc) {
+          const long long off = static_cast<long long>(t) - static_cast<long long>(d.pc + d.len);
+          if (off < -32768 || off > 32767) ok = false;
+          d.args.at(d.op == mrb::OP_JMP ? 0 : 1) = static_cast<std::uint16_t>(static_cast<std::int16_t>(off));
+        }
+      }
+      copy.push_back(d);
+    }
+    if (!ok) continue;
+    const std::size_t c0 = insns.size();  // the copy's header, once appended
+    auto cidx = [&](std::size_t k) { return c0 + (k - h); };
+    // the registers read in the loop before they are written, on some path from the header (paths that leave the loop
+    // end there)
+    std::vector<std::set<std::uint32_t>> live(b - h + 1);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (std::size_t k = b + 1; k-- > h;) {
+        const mrb::Insn &in = insns[k];
+        std::set<std::uint32_t> o;
+        auto from = [&](std::size_t pc) {
+          if (pc < hpc || pc > last_pc) return;
+          const std::set<std::uint32_t> &s = live[index.at(pc) - h];
+          o.insert(s.begin(), s.end());
+        };
+        if (in.op != mrb::OP_JMP && k < b) from(insns[k + 1].pc);
+        if (is_jump_op(in.op)) from(target_of(in));
+        const RegUse u = reg_use(in);
+        for (unsigned r : u.def) o.erase(r);
+        o.insert(u.use.begin(), u.use.end());
+        if (o != live[k - h]) {
+          live[k - h] = std::move(o);
+          changed = true;
+        }
+      }
+    }
+    std::vector<mrb::Insn> trial = insns;
+    trial.insert(trial.end(), copy.begin(), copy.end());
+    VerFacts vf = out.facts;
+    for (std::size_t k = h; k <= b; ++k) {
+      if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
+    }
+    // the operator tests the facts at the copy take out (an operand proved a small integer or a Float there, not in the
+    // original), with `cand` guarded (register -> kTySmall or kTyFlt)
+    TypeFacts tf;
+    auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
+      std::map<std::uint32_t, int> seed = gen[h];
+      for (const auto &e : cand) seed[e.first] = e.second;
+      vf.seeds[c0] = seed;
+      tf = type_facts(irep, trial, no_complex, &vf);
+      int gain = 0;
+      for (std::size_t k = h; k <= b; ++k) {
+        for (std::uint32_t r : ver_operands(insns[k])) {
+          const int g = fact(gen[k], r), v = fact(tf[cidx(k)], r);
+          if ((v == kTySmall || v == kTyFlt) && v != g) ++gain;
+        }
+      }
+      return gain;
+    };
+    // what the loop is entered with, a guess for the guard's kinds (the guard tests them, so a wrong guess costs only the
+    // copy): the facts before the instruction ahead of the header, with what it writes
+    std::map<std::uint32_t, int> entry = gen[h - 1];
+    {
+      long long v = 0;
+      const std::uint32_t a = prev.args.empty() ? 0 : prev.args[0];
+      if (loadi_value(prev, v)) {
+        entry[a] = kTySmall;
+      } else if (prev.op == mrb::OP_LOADL && prev.args.at(1) < irep.pool.size() &&
+                 irep.pool[prev.args.at(1)].kind == mrb::Pool::Kind::Float) {
+        entry[a] = kTyFlt;
+      } else if (prev.op == mrb::OP_MOVE) {
+        const int k = fact(entry, prev.args.at(1));
+        if (k != kTyNone) entry[a] = k;
+        else entry.erase(a);
+      } else if (!prev.args.empty()) {
+        entry.erase(a);
+      }
+    }
+    std::map<std::uint32_t, int> cand;
+    std::set<std::uint32_t> unknown;  // no kind on entry: a small integer unless it meets Floats (below)
+    for (std::uint32_t r : live[0]) {
+      const int g = fact(gen[h], r), e = fact(entry, r);
+      if (r == 0 || r >= irep.nregs || g == kTySmall || g == kTyFlt) continue;
+      if (e == kTyFlt && !flt_inline()) continue;
+      cand[r] = e == kTyFlt ? kTyFlt : kTySmall;
+      if (e == kTyNone) unknown.insert(r);
+    }
+    // an unknown register whose value meets a Float in an operator (through MOVEs and the results of operators, along the
+    // body in order) is guessed a Float
+    for (bool changed = flt_inline(); changed && !unknown.empty();) {
+      changed = false;
+      gain_of(cand);
+      std::map<std::uint32_t, std::set<std::uint32_t>> from;  // a register -> the unknown registers its value comes from
+      for (std::uint32_t r : unknown) from[r].insert(r);
+      for (std::size_t k = h; k <= b; ++k) {
+        const mrb::Insn &in = insns[k];
+        const std::vector<std::uint32_t> ops = ver_operands(in);
+        if (ops.size() == 2) {
+          for (int s = 0; s < 2; ++s) {
+            if (fact(tf[cidx(k)], ops[s]) != kTyFlt) continue;
+            for (std::uint32_t r : from[ops[1 - s]]) {
+              if (cand[r] != kTyFlt) changed = true;
+              cand[r] = kTyFlt;
+            }
+          }
+        }
+        std::set<std::uint32_t> got;
+        for (std::uint32_t r : ops) got.insert(from[r].begin(), from[r].end());
+        if (in.op == mrb::OP_MOVE) got = from[in.args.at(1)];
+        const RegUse u = reg_use(in);
+        for (unsigned r : u.def) from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
+      }
+    }
+    auto stable = [&](const std::map<std::uint32_t, int> &m) {
+      for (const auto &e : m) {
+        if (fact(tf[c0], e.first) != e.second) return false;
+      }
+      return true;
+    };
+    // the facts at the copy's header must survive its back edge
+    for (bool changed = true; changed && !cand.empty();) {
+      changed = false;
+      gain_of(cand);
+      for (auto it = cand.begin(); it != cand.end();) {
+        if (fact(tf[c0], it->first) != it->second) {
+          it = cand.erase(it);
+          changed = true;
+        } else {
+          ++it;
+        }
+      }
+    }
+    if (cand.empty()) continue;
+    // each guarded register must take out a test
+    int gain = gain_of(cand);
+    for (auto it = cand.begin(); it != cand.end();) {
+      std::map<std::uint32_t, int> less = cand;
+      less.erase(it->first);
+      const int g = less.empty() ? 0 : gain_of(less);
+      if (!less.empty() && stable(less) && g >= gain) {
+        cand = std::move(less);
+        it = cand.begin();
+        gain = g;
+      } else {
+        ++it;
+      }
+    }
+    gain = gain_of(cand);
+    if (gain < 2) continue;
+    // the slow copy, where the fast one's exits go: nothing is proved at its entries, and its back edge (or a `next`)
+    // goes to the original header
+    const std::size_t delta2 = copy.back().pc + copy.back().len + 1 - hpc;
+    std::vector<mrb::Insn> slow;
+    for (std::size_t k = h; ok && k <= b; ++k) {
+      mrb::Insn d = insns[k];
+      if (d.op == mrb::OP_JMPUW) d.op = mrb::OP_JMP;
+      d.pc += delta2;
+      if (is_jump_op(d.op)) {
+        const std::size_t t = target_of(insns[k]);
+        if (t <= hpc || t > last_pc) {
+          const long long off = static_cast<long long>(t) - static_cast<long long>(d.pc + d.len);
+          if (off < -32768 || off > 32767) ok = false;
+          d.args.at(d.op == mrb::OP_JMP ? 0 : 1) = static_cast<std::uint16_t>(static_cast<std::int16_t>(off));
+        }
+      }
+      slow.push_back(d);
+    }
+    if (!ok) continue;
+    const std::size_t s0 = c0 + copy.size();  // the slow copy's first instruction
+    // the exits that the facts keep: both operands proved small integers
+    for (std::size_t k = h; k <= b; ++k) {
+      if (!ver_math(insns[k].op)) continue;
+      bool both = true;
+      for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[cidx(k)], r) == kTySmall;
+      if (both) {
+        out.exit_to[cidx(k)] = slow[k + 1 - h].pc;
+        out.exit_pcs.insert(slow[k + 1 - h].pc);
+        // what holds there: the fast copy's facts before the operator, and an Integer in its result (the runtime's
+        // result of two Integers)
+        std::map<std::uint32_t, int> at = tf[cidx(k)];
+        at[insns[k].args.at(0)] = kTyInt;
+        if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) at.erase(insns[k].args.at(1));
+        vf.seeds[s0 + (k + 1 - h)] = std::move(at);
+      } else {
+        vf.exits.erase(cidx(k));
+      }
+    }
+    out.facts = vf;
+    out.loops.push_back(VerLoop{h, c0, std::vector<std::pair<std::uint32_t, int>>(cand.begin(), cand.end())});
+    insns = std::move(trial);
+    insns.insert(insns.end(), slow.begin(), slow.end());
+    base = slow.back().pc + slow.back().len + 1;
+  }
+  return out;
+}
+
+// The guard before a versioned loop (ver_loops): to the fast copy's header when each register holds what the guard asks
+// (a small integer: the low bit of its word; a Float: word_flt's test). flags: the registers that are unboxed Float locals
+// (lower_irep's flt_local), whose flag says their Float is in a double, the slot keeping an older value.
+void emit_ver_guard(Ctx &c, const VerLoop &l, std::size_t copy_pc, const std::map<std::uint32_t, std::string> &flags) {
+  const std::string ok = c.fresh();
+  c.line("(let " + ok + " bool (const bool 1))");
+  for (const auto &g : l.guard) {
+    const auto f = flags.find(g.first);
+    const std::string addr = c.reg(g.first);
+    if (g.second == kTySmall) {
+      if (f != flags.end()) c.line("(if " + f->second + " (then (set " + ok + " (const bool 0))))");
+      c.line("(if " + word_is_int(c, load_word(c, addr)) + " (then) (else (set " + ok + " (const bool 0))))");
+      continue;
+    }
+    if (f != flags.end()) c.line("(if " + f->second + " (then) (else");
+    const std::string x = c.fresh();
+    c.line("(let " + x + " double (i2f double (const " + wty() + " 0)))");
+    const std::string is = word_flt(c, addr, load_word(c, addr), x);
+    c.line("(if " + is + " (then) (else (set " + ok + " (const bool 0))))");
+    if (f != flags.end()) c.line("))");
+  }
+  c.line("(if " + ok + " (then (goto " + lbl(copy_pc) + ")))");
+}
+
+// The landing pcs of a function with versioned loops: the instructions of the slow copies the exits go to.
+std::set<std::size_t> ver_landing(std::set<std::size_t> landing, const VerLoops &ver) {
+  landing.insert(ver.exit_pcs.begin(), ver.exit_pcs.end());
+  return landing;
+}
+
+// The code a + - * of a versioned loop's fast copy runs after its slow path, when its result is not a small integer
+// (empty: none): the Floats that operators of the copy left unboxed for a later reader (unboxed, but the operands
+// a .. last, which this operator reads) are boxed into their registers, since the slow copy reads the registers, and the
+// code jumps to the slow copy's next instruction.
+std::string ver_exit(Ctx &c, const VerLoops &ver, std::size_t idx, int ty_a, int ty_b,
+                     const std::map<unsigned, Unboxed> &unboxed, unsigned a, unsigned last) {
+  const auto it = ver.exit_to.find(idx);
+  if (it == ver.exit_to.end() || ty_a != kTySmall || ty_b != kTySmall) return std::string();
+  std::string code;
+  for (const auto &u : unboxed) {
+    if (u.first >= a && u.first <= last) continue;
+    code += "(if " + u.second.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(u.first) + " " + u.second.d + "))))\n  ";
+  }
+  return code + "(goto " + lbl(it->second) + ")";
 }
 
 // Floats kept in doubles across calls (docs/notes/mrbbc-pathb.md, "Floats across calls"): the instructions whose reads and
@@ -9302,6 +9722,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long len = pr.len();      // the registers 1..len take the parameters
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const VerLoops ver = ver_loops(sh, irep, insns);  // loops versioned on their operands' types (copies appended)
 
   // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
   // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
@@ -10364,14 +10785,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   };
   // register facts (KnownInts and Fused, above lower_irep)
-  const std::set<std::size_t> landing = landing_pcs(irep, insns);
+  const std::set<std::size_t> landing = ver_landing(landing_pcs(irep, insns), ver);
   const KnownInts known = known_ints(insns, landing);
   // type facts (type_facts, above lower_irep); a build without mruby-complex has no Complex value
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
-  const TypeFacts tyf = type_facts(irep, insns, no_complex);
+  const TypeFacts tyf = type_facts(irep, insns, no_complex, &ver.facts);
   auto ty_of = [&](std::size_t idx, std::uint32_t r) {
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
@@ -10932,6 +11353,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                              idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
       c.body << nil_stores(c, lv->second) << "\n";
     }
+    if (const VerLoop *vl = ver.at_head(idx); vl != nullptr && here == nullptr && idx >= lit_run_end && idx >= def_run_end) {
+      std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
+      for (const auto &g : vl->guard) {
+        if (const auto f = flt_local.find(g.first); f != flt_local.end()) flags[g.first] = f->second.flag;
+      }
+      emit_ver_guard(c, *vl, insns[vl->copy].pc, flags);
+    }
     c.body << "  (label " << lbl(in.pc) << ")\n";
     try {
     if (oc.esc != nullptr && esc.pre.count(idx) != 0) c.body << esc.pre.at(idx);
@@ -11270,7 +11698,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         {
           const TyScope facts(c, ty_of(idx, x[0]), ty_of(idx, x[0] + 1));
+          c.ver_exit = ver_exit(c, ver, idx, c.ty_a, c.ty_b, unboxed, x[0], x[0] + 1);
           emit_binary(c, op, x[0], x[0] + 1, rhs_known, cmp);
+          c.ver_exit.clear();
         }
         if (!done_u.empty()) c.line("(label " + done_u + ")");
         unboxed.erase(x[0]);
@@ -11284,8 +11714,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // ADDILV a b c: a is a local, b is working space, c the immediate (vm.c's OP_MATHILV)
       {
         const TyScope facts(c, ty_of(idx, x[0]), kTyNone);
+        c.ver_exit = ver_exit(c, ver, idx, c.ty_a, kTySmall, unboxed, x[0], x[0]);
         emit_immediate(c, in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV ? kOpAdd : kOpSub, x[0],
                        in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI ? x[1] : x[2]);
+        c.ver_exit.clear();
         break;
       }
       case mrb::OP_LOADL: {
@@ -14394,6 +14826,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
+  g_ver_loops = options.ver_loops;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
   g_no_mul_inline = options.no_mul_inline;
@@ -14522,6 +14955,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
+  g_ver_loops = options.ver_loops;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
   g_no_mul_inline = options.no_mul_inline;

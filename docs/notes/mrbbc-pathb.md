@@ -1628,7 +1628,8 @@ The sources, each sound on its own:
 Not a source: a guard that passed. After `x + y` the fast path knows `x` was a small integer, but the runtime's path
 joins it at the same place, so on that join nothing is known of `x`. Keeping the fact would need the code after the
 operator twice (the JIT has its side exit instead). Loop counters (`i += 1`) are therefore Integers, not small integers:
-their `+` may overflow.
+their `+` may overflow. A small loop of arithmetic does get that code twice ("Loops versioned on their operands' types",
+below).
 
 What drops facts:
 
@@ -3004,6 +3005,80 @@ remaining Floats are the boxed arguments (`f`, `f - 0.5`) and `safe_div`'s quoti
 remaining Arrays are map's results. On the other
 benchmarks: arrays 72.3 M (72.3 M before), blocks 202.9 M (202.7 M), strings 118.4 M (118.4 M), vec 95.3 M (95.3 M), nn
 38.3 M (38.3 M), mandel 137.5 M (137.5 M) and iters 476.0 M (475.4 M), with the same allocations.
+
+#### Loops versioned on their operands' types
+
+The type facts (above) take nothing from a guard that passed: the runtime's path of an operator joins its fast path right
+after it, so nothing more is known of its operands there. A loop whose operands are parameters, or locals computed from
+them, therefore tests them on every iteration, and its counter is an Integer, not a small integer, since its `+` may
+overflow. MMC narrows a variable's type on each branch of a test (branch refinement) and the JIT compiles a trace from the
+types it saw, with a side exit when a guard fails. mrbbc now does both for one shape of loop, once per loop entry
+(`ver_loops` in `mrb_lower.cpp`):
+
+- **The copies.** A qualifying loop gets two more copies of its instructions, appended to the function's past the end of
+  the iseq (new pcs, labels of their own). A jump of a copy out of the loop (its exit, a `break`) goes to the original code.
+  `next` and `break` are `JMPUW`s, plain jumps in a function with no catch table, and `JMP`s in the copies.
+- **The guard.** On the fall-through into the loop's header (not its back edge), the lowered code tests the guard's
+  registers, and jumps to the fast copy's header when each holds what the guard asks: a small integer (the low bit of its
+  word) or a Float (the header test of the Float fast paths). An unboxed Float local (see "Float locals across a loop's back
+  edge") is read through its flag: set, it is a Float and not a small integer, and it is not boxed for the test.
+- **The fast copy.** `type_facts` takes the guarded kinds as the facts at the fast copy's header (with what holds before the
+  loop), and joins them with its back edge as in any loop. In the fast copy, a `+ - *` (and `ADDI`, `SUBI`, `ADDILV`,
+  `SUBILV`) of two proved small integers leaves the copy when its fast path fails (an overflow; for `*`, also factors past
+  half the word): after the runtime's path it boxes the Floats that operators of the copy left unboxed for a later reader
+  (the slow copy reads registers), and jumps to the slow copy's next instruction. On the path that stays, its result is a
+  small integer, so the counter and a sum stay proved: `i < n` compares words, `i * step` and `s + ...` have no tag
+  tests, and with Floats no header tests.
+- **The slow copy.** It starts at those exits with the facts that hold there (the fast copy's before the operator, and an
+  Integer in its result); they are landing pcs, so no straight-line state of the fast copy (KnownInts, Fused, unboxed
+  temporaries) is assumed there. Its back edge and a `next` go to the original header. The original loop is untouched: its
+  own straight-line state, and its facts, are the same as without the copies (the copies' facts at a pc are at least the
+  original's, so their exits do not weaken a join).
+
+All three run the same bytecode, so a fact the original code has at a pc holds of any execution that reaches it through a
+copy. A copy has the same liveness as the original, pc for pc, so the analyses that do not see the guard's edge or the
+exits' (live roots, the liveness of the unboxed temporaries) stay right. Integer's and Float's operators are the runtime's
+own whatever the program defines (see "Type facts"), so the guard needs no method lookup.
+
+A loop qualifies when the layout is a word layout (8 or 4), the function has no catch table and ends in a return, and the
+loop is a `while` or `until` shape: a back `JMP` to an earlier header, innermost (no other jump inside goes back past the
+header), of at most 48 instructions, all of them loads of constants, `MOVE`, `NOP`, `+ - * / == < <= > >=`, their
+immediate forms and the jumps. Nothing in it runs program code, so no block of the frame runs in it. The guard's
+registers are those the loop reads before it writes them, whose fact at the header is not a small integer or a Float.
+What each is asked to be is a guess, which costs only the guard when it is wrong: what it is when the loop is entered
+(`zr = 0.0; i = 0` before the loop), else a small integer, or a Float when its value meets a Float in an operator of the
+body (`t = zr * zr - zi * zi + cr`). A guarded kind must survive the back edge of the fast copy (`s = s / 2.0 if ...`
+drops `s`), each guarded register must take out an operator's test, and there must be two such tests at least.
+`--no-ver-loops` turns it off.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel | 137.5 M | 109.4 M |
+| `sum_to(100_000, 3)` 20 times | 210.4 M | 144.4 M |
+| `sum_to(100_000, 0.5)` 20 times | 182.4 M | 182.4 M |
+| both | 392.4 M | 326.4 M |
+| `fsum` (Float and Integer steps) and a triangular double loop | 282.9 M | 209.6 M |
+
+Valgrind instruction counts, layout 8, QBE. `sum_to(n, step)` is `s = 0; i = 0; while i < n; s += i * step; i += 1;
+end`; with a Float step its sum starts as the Integer 0 and turns into a Float, so the guess (a small integer `step`) fails
+and the original loop runs, as before. Mandelbrot's inner loop is versioned on `cr` and `ci` (Floats: they meet `zr * zr`)
+and its counter: its Float operators lose their header tests and its counter its overflow paths. nn, vec, arrays, iters,
+blocks and strings have no qualifying loop (their loops call methods, index Arrays or run blocks) and keep their counts
+(nn 33.5 M, vec 95.4 M, arrays 72.3 M, iters 479.5 M, blocks 203.6 M, strings 118.8 M). `ver_loops.rb` checks the
+guard's failures (Floats, Bignums and `nil` as operands), overflow in the middle of an iteration in layouts 4 and 8 (the
+exits), `break`, `next`, `until`, nested loops, a local that turns into a Float, unboxed Float locals at the entry, and
+loops of the main program and of a block.
+
+Not done:
+
+- Branch refinement on `is_a?`, `kind_of?`, `instance_of?`, `nil?` and `== nil`. In an open world the test's result says
+  nothing unless `is_a?` and the constant are the builtins, which only a run-time lookup tells; a fact on the taken branch
+  would then need that branch twice (one copy per outcome of the lookup), as the loops here have. The type facts know
+  only small integers, Integers and Floats, so `nil?` and truthiness would give nothing to the operators yet.
+- Facts from an operator's own test outside such a loop (the next `a * b` after `a + b` tests again): it needs the code
+  after the operator twice, which the copies give only inside a versioned loop.
+- Loops with a send, an index (`GETIDX`, nn's `w[j] * row[j]`) or a block, outer loops, and a second fast copy for the other
+  guess (`sum_to(n, 0.5)`, whose sum is an Integer when the loop is entered).
 
 ### Opcodes
 
