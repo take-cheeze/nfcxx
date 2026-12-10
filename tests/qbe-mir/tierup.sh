@@ -6,7 +6,8 @@
 #   - the kernels of tests/qbe-mir/sljit/kernels.ssa at 1, 2 and 100 against -O2's results (and tiering happened);
 #   - exceptions through sljit's frames (sljit/eh-host.cpp) at 1, 2 and 500;
 #   - sljit/tier-host.cpp at 1, 5 and 100: the kernels in four threads at once (tier-ups racing), and exceptions through
-#     frames of both versions of a function (sljit/eh-tier.ssa) in four threads.
+#     frames of both versions of a function (sljit/eh-tier.ssa) in four threads, and landing pads in a tiered function,
+#     caught in either version (sljit/eh-pad-tier.ssa).
 #   tests/qbe-mir/tierup.sh [--bench]     build first: scripts/setup-qbe-mir.sh
 # --bench also prints the measurements of the note: the kernels' run times with sljit alone (QBEMIR_TIERUP=0), tiered
 # (the default count) and MIR -O2, and the time to make the code of 500 functions with and without tiering.
@@ -19,8 +20,16 @@ trap 'rm -rf "$tmp"' EXIT
 d=$root/tests/qbe-mir/sljit
 fail=0
 
+# dark.ssa compares the return addresses of its own recursive calls: at 1 its first call tiers it, the deeper calls
+# return into MIR's code, not sljit's, and it recurses once more (at 2 and above it is right)
+tests=()
+for t in "$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
+  [ "$(basename "$t")" = dark.ssa ] || tests+=("$t")
+done
 for c in "1 --sljit" "1 --sljit --eager" "2 --sljit"; do
-  r=$(QBEMIR_TIERUP=${c%% *} QBE_MIR_FLAGS="${c#* } ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" 2>&1)
+  sel=()
+  [ "${c%% *}" = 1 ] && sel=("${tests[@]}")
+  r=$(QBEMIR_TIERUP=${c%% *} QBE_MIR_FLAGS="${c#* } ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" "${sel[@]}" 2>&1)
   echo "QBEMIR_TIERUP=${c%% *} ${c#* }: $(tail -1 <<<"$r")"
   grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep FAIL <<<"$r"; fail=1; }
 done
@@ -47,7 +56,7 @@ done
 
 ${CXX:-g++} -O2 -I "$root/tools/qbe-mir" "$d/tier-host.cpp" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/tier-host" || exit 1
 for t in 1 5 100; do
-  if out=$(QBEMIR_TIERUP=$t "$tmp/tier-host" "$d/kernels.ssa" "$d/eh-tier.ssa"); then echo "threads at $t: ok: $(tr '\n' ' ' <<<"$out")"
+  if out=$(QBEMIR_TIERUP=$t "$tmp/tier-host" "$d/kernels.ssa" "$d/eh-tier.ssa" "$d/eh-pad-tier.ssa"); then echo "threads at $t: ok: $(tr '\n' ' ' <<<"$out")"
   else echo "threads at $t: FAIL: $out"; fail=1; fi
 done
 

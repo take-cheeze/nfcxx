@@ -3,8 +3,10 @@
 //   - the kernels of KERNELS.ssa in four threads at once, sljit's and MIR's code (tier-ups racing), against a context
 //     of MIR's code alone;
 //   - exceptions thrown by native code below frames of a tiered function, sljit's and MIR's (EH.ssa's $rec), in four
-//     threads at once, caught by the host.
-//   tier-host KERNELS.ssa EH.ssa
+//     threads at once, caught by the host;
+//   - with PADS.ssa, landing pads in a tiered function ($catchrec), the exception caught in either version and passing
+//     through both, in four threads at once.
+//   tier-host KERNELS.ssa EH.ssa [PADS.ssa]
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -108,5 +110,36 @@ int main(int argc, char **argv)
 	size_t etiered;
 	qbemir_tier_stats(e, &etiered, &tms);
 	printf("exceptions: caught %d of %d, %d wrong results; %zu tiered to MIR\n", caught, tries, wrong, etiered);
-	return !(bad == 0 && made == 5 && caught == tries && wrong == 0);
+	if (!(bad == 0 && made == 5 && caught == tries && wrong == 0))
+		return 1;
+	if (argc < 4)
+		return 0;
+
+	// landing pads in the tiered function (PADS.ssa's $catchrec), caught at each level k in turn: the first call's
+	// frames are sljit's above the tier-up, MIR's below; later calls MIR's
+	QbeMir *pc = context(slurp(argv[3]), true);
+	auto crec = (long (*)(long, long, long))qbemir_sym(pc, "catchrec");
+	auto want3 = [](long n, long x, long k) { return x + n + 1000 * k + (n - k); };
+	std::atomic<int> pok{0}, pruns{0};
+	for (long k = 1; k <= 12; k++) {
+		pruns++;
+		pok += crec(12, 90, k) == want3(12, 90, k);
+	}
+	th.clear();
+	for (int t = 0; t < 4; t++)
+		th.emplace_back([&, t] {
+			for (int n = 0; n < 100; n++) {
+				long d = 8 + t, k = 1 + (n + t) % d;
+				pruns++;
+				pok += crec(d, 95, k) == want3(d, 95, k);
+			}
+		});
+	for (auto &x : th)
+		x.join();
+	size_t pmade, ptiered;
+	qbemir_sljit_stats(pc, &pmade, &refused, &ms);
+	qbemir_tier_stats(pc, &ptiered, &tms);
+	printf("landing pads: %d of %d caught where they should; %zu sljit, %zu tiered to MIR\n", (int)pok, (int)pruns,
+	       pmade, ptiered);
+	return !(pok == pruns && pmade == 1);
 }
