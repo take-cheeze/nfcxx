@@ -1,0 +1,31 @@
+cat makes a sound rex makes a sound (woof) animal dog 2 ['sit']
+Animal('cat') Dog rex [Animal('cat')] True False Dog Dog
+True default True True
+3 ['age', 'name', 'tricks']
+Vec(4, 6) Vec(8, 12) True True 2 6 [4, 6] True 40 False [Vec(1, 5), Vec(2, 0)]
+4 6 Vec(3, 0) [4, 6]
+[1, 2, 3] [1, 2] 10
+50 2 3 Prop
+leaf+base hello from mid base hello from mid
+[1, 2]
+enter a
+inside a
+exit a None None
+enter suppress
+exit suppress ValueError hidden
+enter outer
+enter inner
+exit inner KeyError 'k'
+exit outer KeyError 'k'
+propagated 'k'
+enter ret
+exit ret None None
+returned
+enter loop0
+exit loop0 None None
+enter loop1
+exit loop1 None None
+1 Empty
+Empty() takes no arguments
+'Empty' object has no attribute 'nope'
+Square with 4 sides Shape with 0 sides

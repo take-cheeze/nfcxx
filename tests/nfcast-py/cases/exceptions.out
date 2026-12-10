@@ -1,0 +1,50 @@
+0 MyError zero MyError('zero')
+0 finally
+1 Sub code 7 7 ('code 7',) True
+1 finally
+2 IndexError list index out of range
+2 finally
+3 KeyError 'k'
+3 finally
+4 NameError name 'undefined_name' is not defined ("name 'undefined_name' is not defined",)
+4 finally
+5 AttributeError 'NoneType' object has no attribute 'attr' ("'NoneType' object has no attribute 'attr'",)
+5 finally
+6 TypeError unsupported operand type(s) for +: 'int' and 'str' ("unsupported operand type(s) for +: 'int' and 'str'",)
+6 finally
+7 ValueError  ()
+7 finally
+8 ok
+8 no error
+8 finally
+inner finally
+outer caught inner
+context: ValueError('inner')
+done
+finally runs before return
+try
+2
+loop finally 0
+body 0
+loop finally 1
+loop finally 2
+body 2
+break finally
+after break
+re-raised a
+wrapped KeyError('cause') True
+from None: None
+saved ('saved',)
+e is cleared after except
+[1, 2, 3]
+('a', 1) ('a', 1) ('a', 1)
+LookupError catches KeyError 'k'
+True True False
+exceptions must derive from BaseException
+handler
+finally after handler raised
+got KeyError('y') context ValueError('x')
+invalid literal for int() with base 10: 'nope'
+list index out of range
+too many values to unpack (expected 2, got 3)
+object of type 'int' has no len()

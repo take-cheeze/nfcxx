@@ -12,6 +12,21 @@ require_relative 'tool-ensure'
 require_relative 'nfcxx-mrbbc'
 
 mrb_env = ENV['MRB'].to_s
+# --which SCRIPT: print the native build this launcher would run for SCRIPT (nothing when it would run CRuby or $MRB),
+# so a test that runs the script once per case resolves it once and calls the executable itself, without starting
+# Ruby for this launcher each time.
+if ARGV.first == '--which'
+  abort 'usage: scripts/mrb.rb --which SCRIPT' unless ARGV.size == 2
+  exit 0 unless mrb_env.empty?
+  begin
+    native = NfcxxMrbbc.mrb_exe(ARGV[1])
+  rescue NfcxxMrbbc::Unavailable => e
+    $stderr.puts e.message
+    exit 1
+  end
+  puts native if native
+  exit 0
+end
 unless mrb_env.empty?
   unless File.executable?(mrb_env)
     $stderr.puts "mrb: #{mrb_env} is not executable"

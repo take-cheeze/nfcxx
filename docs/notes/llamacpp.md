@@ -376,3 +376,61 @@ ggml-cuda unit rebuilt, three rounds interleaved, idle GPU): 464.3 / 467.3 / 486
 2.66 / 2.53 us; total kernel time 235.3 / 233.8 / 222.4 ms. test-backend-ops FLASH_ATTN_EXT 2924/2924, MUL_MAT 1187/1187,
 MUL_MAT_ID 869/869. The generated text changes after its 20th word and is now the same as nvcc's build: rope's
 `powf(theta_scale, ...)` is `__powf` as nvcc's (with only the flash-attention unit rebuilt it was unchanged).
+
+### Branch facts and warp traps for the remaining checks (2026-12-10)
+
+The device checks that were still in flash_attn_ext_vec's epilogue and in the fused-gate mul_mat_vec_q's tail
+(docs/notes/gpu.md, "Branch facts" and "Warp traps for checks"):
+
+- flash_attn_ext_vec: the check prover now uses branch conditions. That removes the three `KQ[... + tid]` checks under
+  `if (tid < D)`, the sinks' `KQ_max[j]` after `if (j >= ncols) break;`, and dst_meta's `KQ_max[tid]` under
+  `gridDim.y != 1 && tid < ncols`, leaving 3 of 6 traps.
+  - `KQ_max_shared[j][threadIdx.x]` after the barrier stays, since no bound on blockDim.x is in the source. It is now
+    the warp's trap (a vote), and ptxas drops the shuffles' `BRA.DIV`/`WARPSYNC` copies: 1096 -> 992 SASS instructions.
+  - Two traps are left:
+    - the store's `threadIdx.x < 32` inside `if (threadIdx.y == 0)`, which is divergent to ptxas, so it keeps the
+      thread's trap;
+    - the `__builtin_assume(tid < nthreads)` vote, about 20 ns a call (its fact proves the main loop's KQ checks).
+- mul_mat_vec_q (fused gate): the tail's `threadIdx.x < 32` after `__syncthreads(); if (threadIdx.y > 0) return;` and
+  `if (use_gate)` is now the warp's trap. `BRA.DIV` goes from 5 to 0, SASS from 1456 to 992, and ptxas takes 80
+  registers instead of 88.
+  - `scripts/ptxas-occupancy.rb` then capped it to 72 (7 blocks), which made the 1216-block launch slower (18.8 -> 20.5
+    us). A kernel at half the SM's warps (6 x 4 of 48) is no longer capped.
+  - The signed `tid / 2` and `tid % 2` lose their sign fixup (`--range-fold`).
+
+Harness, us per call (RTX 5050; mmvq: best of 8 graphs, weights rotated; fa: nsys over graphs). "base" is cdfa4ef08
+(#2405's branch) with the same IR.
+
+| kernel | base | this | checks off | nvcc |
+| --- | --- | --- | --- | --- |
+| flash_attn_ext_vec, warm L2 | 2.167 | 2.122 | 2.149 | 2.18 |
+| flash_attn_ext_vec, 32 MB flush | 4.96 | 4.91 | 4.95 | 4.83 |
+| mmvq fused, 32 blocks | 1.387 | 1.360 | | 1.292 |
+| mmvq fused, 224 blocks | 3.170 | 3.108 | | 3.470 |
+| mmvq fused, 1216 blocks | 19.36 | 18.77 | | 21.26 |
+| mmvq q4_0 without the gate | 9.650 | 9.641 | | 9.649 |
+
+With the warp traps the kernel is faster than with every check off (2.122 against 2.149 us), because the vote form
+also changes ptxas's schedule. Checks off is therefore no longer the floor.
+
+Decode (`llama-simple -n 128`, PDL off for all, three interleaved rounds). The base build is this tree's objects with
+mmvq.cu, fattn.cu and the f16-f16 vector instance rebuilt by cdfa4ef08. The load average was 20 at the start; round 2
+was disturbed for every build, so the table gives rounds 1 and 3.
+
+| build | tok/s | kernel time per run | fa_vec | mmvq 32 / 224 / 1216 |
+| --- | --- | --- | --- | --- |
+| base | 460-488 | 221.8 ms | 2.66 us | 1.35 / 3.25 / 19.54 us |
+| this | 493-495 | 219.4 ms | 2.64 us | 1.34 / 3.20 / 18.93 us |
+| nvcc | 487-488 | 222.4 ms | 2.53 us | 1.14 / 3.27 / 21.15 us |
+
+The generated text is the same for all three builds. test-backend-ops (full rebuild): FLASH_ATTN_EXT 2924/2924,
+MUL_MAT 1187/1187, MUL_MAT_ID 869/869.
+
+Still to do:
+- flash_attn_ext_vec is still 4% behind nvcc in decode (2.64 against 2.53 us), though it matches or beats nvcc in the
+  warm harness. Two causes are known:
+  - the assume's warp trap before the loop-entry branch, about 20 ns;
+  - the thread trap inside `if (threadIdx.y == 0)`, about 6 ns.
+- The 32-block mmvq launch is still 1.34 against 1.14 us in decode (1.36 against 1.29 in the harness). Its loop has 46
+  IMADs to nvcc's 17, which is the row address chain of uint32 indices (loop strength reduction and nonnegativity).
+  The per-store `if (use_gate)` before the barrier is also still there.
