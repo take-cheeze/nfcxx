@@ -518,6 +518,10 @@ int mrbbc_truthy_ptr(const void *v) {
 
 /* Symbols are interned by name: a value holds the index, and the names are the module's static strings. */
 static const char **sym_names;
+/* Each symbol's encoding, as CRuby keeps it: US-ASCII for an ASCII-only name, else the encoding of the String it was made
+ * from (UTF-8, or BINARY for String#to_sym of binary bytes). A non-ASCII name is two symbols in the two encodings
+ * (the BINARY symbol of the bytes of a UTF-8 name is not that name's symbol); the program's own names (method names, literal symbols) are UTF-8. */
+static unsigned char *sym_encs;
 static long sym_count, sym_cap;
 static long *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
 static long sym_table_cap;
@@ -550,54 +554,87 @@ typedef struct SymCache { const char *name; long sym; } SymCache;
 static SymCache sym_cache[256];
 static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
 
-static long intern(const char *name) {
+static int name_ascii_only(const char *s) {
+  for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0;
+  return 1;
+}
+
+/* The symbol of name: a BINARY one (binary) or the UTF-8/US-ASCII one. The pointer cache holds only the latter, which is
+ * what every interning of a program name asks for. */
+static long intern_enc(const char *name, int binary) {
   unsigned long i;
   SymCache *e = sym_cache_slot(name);
-  if (e->name == name) return e->sym;
+  if (!binary && e->name == name) return e->sym;
   if (2 * (sym_count + 1) > sym_table_cap) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
-    const char *n = sym_names[sym_table[i] - 1];
+    long k = sym_table[i] - 1;
+    const char *n = sym_names[k];
+    if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      e->name = name;
-      e->sym = sym_table[i] - 1;
-      return e->sym;
+      if (!binary) {
+        e->name = name;
+        e->sym = k;
+      }
+      return k;
     }
-    if (strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (strcmp(n, name) == 0) return k;
   }
   if (sym_count == sym_cap) {
     long cap = sym_cap ? sym_cap * 2 : 32;
     const char **p = realloc(sym_names, (size_t)cap * sizeof *p);
+    unsigned char *q;
     if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     sym_names = p;
+    q = realloc(sym_encs, (size_t)cap);
+    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    sym_encs = q;
     sym_cap = cap;
   }
   sym_names[sym_count] = name;
+  sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
   sym_table[i] = sym_count + 1;
-  e->name = name;
-  e->sym = sym_count;
+  if (!binary) {
+    e->name = name;
+    e->sym = sym_count;
+  }
   return sym_count++;
 }
 
-RT_SHARED long intern_lookup(const char *name) {
+static long intern(const char *name) { return intern_enc(name, 0); }
+
+static long intern_lookup_enc(const char *name, int binary) {
   unsigned long i;
   SymCache *e = sym_cache_slot(name);
-  if (e->name == name) return e->sym;
+  if (!binary && e->name == name) return e->sym;
   if (sym_table_cap == 0) return -1;
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
-    const char *n = sym_names[sym_table[i] - 1];
+    long k = sym_table[i] - 1;
+    const char *n = sym_names[k];
+    if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      e->name = name;
-      e->sym = sym_table[i] - 1;
-      return e->sym;
+      if (!binary) {
+        e->name = name;
+        e->sym = k;
+      }
+      return k;
     }
-    if (strcmp(n, name) == 0) return sym_table[i] - 1;
+    if (strcmp(n, name) == 0) return k;
   }
   return -1;
 }
 
+RT_SHARED long intern_lookup(const char *name) { return intern_lookup_enc(name, 0); }
+
 RT_SHARED const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
+/* Symbol#to_s, #name and every String made of a symbol: the name in the symbol's encoding */
+static MV sym_string(const MV *v) {
+/* a binary symbol is a different key from the UTF-8 symbol of the same bytes: its hash differs too, as in CRuby */
+#define sym_code(v) (bytes_code(sym_of(v), strlen(sym_of(v))) ^ (sym_encs[sym_index(v)] == MRBBC_ENC_BINARY ? 0x9e3779b97f4a7c15ULL : 0))
+  const char *n = sym_of(v);
+  return new_str_enc(sym_encs[sym_index(v)], n, (long)strlen(n));
+}
 
 
 /* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible); a yes is cached in the
@@ -4653,7 +4690,7 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
     }
     case MRBBC_INT: return int_of(a) == int_of(b);
     case MRBBC_STR: return str_of(a)->len == str_of(b)->len && memcmp(str_of(a)->p, str_of(b)->p, (size_t)str_of(a)->len) == 0;
-    case MRBBC_SYM: return strcmp(sym_of(a), sym_of(b)) == 0;
+    case MRBBC_SYM: return sym_index(a) == sym_index(b);
     case MRBBC_CLS:
     case MRBBC_MATCH:
     case MRBBC_FOREIGN: return same_value(a, b);  /* identity */
@@ -5145,7 +5182,7 @@ static int key_eql(const MV *x, const MV *y) {
       if (pushed) eq_depth--;
       return eq;
     }
-    case MRBBC_SYM: return strcmp(sym_of(x), sym_of(y)) == 0;
+    case MRBBC_SYM: return sym_index(x) == sym_index(y);
     case MRBBC_INT: return int_of(x) == int_of(y);
     case MRBBC_FLT: return flt_of(x) == flt_of(y);
     case MRBBC_BIG: return big_cmp_mv(x, y) == 0;
@@ -5202,7 +5239,7 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
   switch (t) {
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: c = 0; break;
     case MRBBC_INT: c = (uint64_t)int_of(x); break;
-    case MRBBC_SYM: c = bytes_code(sym_of(x), strlen(sym_of(x))); break;
+    case MRBBC_SYM: c = sym_code(x); break;
     case MRBBC_STR: c = bytes_code(str_of(x)->p, (size_t)str_of(x)->len); break;
     case MRBBC_FLT: {
       double d = flt_of(x);
@@ -5299,7 +5336,7 @@ static long hash_index_linear(const MHash *h, const MV *key) {
     }
     switch (tag_of(key)) {
       case MRBBC_SYM:
-        if (strcmp(sym_of(x), sym_of(key)) == 0) return k;
+        if (sym_index(x) == sym_index(key)) return k;
         break;
       case MRBBC_INT:
         if (int_of(x) == int_of(key)) return k;
@@ -7122,7 +7159,7 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   if (tag_of(subject) == MRBBC_STR) {
     text = *subject;
   } else {
-    text = new_str_value(sym_of(subject), (long)strlen(sym_of(subject)));
+    text = sym_string(subject);
   }
   mark = gc_protect(&text);
   region = rx_region_new();
@@ -8323,7 +8360,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           r = new_str_value(h, (long)strlen(h));
           break;
         }
-        case MRBBC_SYM: r = new_str_value(sym_of(recv), (long)strlen(sym_of(recv))); break;
+        case MRBBC_SYM: r = sym_string(recv); break;
         case MRBBC_CLS: r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name)); break;
         case MRBBC_OBJ: {
           /* the main object's to_s is "main"; else the program's to_s (the default one prints an address, not lowered) */
@@ -10479,8 +10516,37 @@ void mrbbc_intern(MV *dst, const MV *string) {
   str = str_of(string);
   if (memchr(str->p, '\0', (size_t)str->len) != NULL)
     mrbbc_raise("NotImplementedError", "symbols with a NUL byte are not lowered yet");
-  name = persist_name(str->p);
-  *dst = sym_value(intern(name));
+  /* CRuby's String#to_sym: a symbol in the String's encoding (a BINARY one for non-ASCII binary bytes), and EncodingError
+   * for bytes that are not valid in it */
+  if (str->enc != MRBBC_ENC_BINARY) {
+    long i = 0, span;
+    for (; i < str->len; i += span) {
+      span = str->enc == MRBBC_ENC_UTF8 ? utf8_span(str->p + i, str->len - i) : (unsigned char)str->p[i] < 0x80 ? 1 : 0;
+      if (span <= 0) {
+        Buf b = BUF_INIT;
+        char *msg;
+        buf_str(&b, str->enc == MRBBC_ENC_UTF8 ? "invalid symbol in encoding UTF-8 :" : "invalid symbol in encoding US-ASCII :");
+        inspect_bytes_hex(&b, str->p, str->len, 1);
+        buf_char(&b, '\0');
+        msg = malloc(b.n);
+        if (msg != NULL) memcpy(msg, b.p, b.n);
+        buf_release(&b);
+        mrbbc_raise("EncodingError", msg != NULL ? msg : "invalid symbol");
+      }
+    }
+  }
+  {
+    int binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(str->p);
+    long id = intern_lookup_enc(str->p, binary);
+    if (id < 0) {
+      char *copy = malloc((size_t)str->len + 1);
+      if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      memcpy(copy, str->p, (size_t)str->len + 1);
+      name = copy;
+      id = intern_enc(name, binary);
+    }
+    *dst = sym_value(id);
+  }
 }
 
 /* The dispatch of the lowering tests the name value against each name it lowers: true when it is the name s. */
@@ -15318,7 +15384,7 @@ typedef struct JoinFrame {
 } JoinFrame;
 
 /* The encoding of a join's result, as CRuby's rb_ary_join builds it: the first element's when that is a String (else
- * UTF-8, this runtime's default), then each piece appended (separators too) as String#<< takes it: an ASCII-only piece
+ * US-ASCII, as for [1, :a].join or [].join), then each piece appended (separators too) as String#<< takes it: an ASCII-only piece
  * keeps the encoding, a piece onto ASCII-only bytes gives its own, and two encodings with non-ASCII bytes are
  * incompatible. hi: the bytes so far have a non-ASCII one. */
 typedef struct JoinEnc {
@@ -15341,6 +15407,11 @@ static void join_enc_piece(JoinEnc *je, const MStr *piece) {
     je->enc = piece->enc;
   }
   je->hi = 1;
+}
+
+/* A first element that is not a String (a nested Array included) leaves the US-ASCII start in place. */
+static void join_enc_start(JoinEnc *je, const MV *recv) {
+  if (ary_of(recv)->len == 0 || tag_of(&ary_of(recv)->items[0]) != MRBBC_STR) je->started = 1;
 }
 
 static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const MStr *sep, JoinEnc *je) {
@@ -15381,8 +15452,9 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const
 
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
-  JoinEnc je = {MRBBC_ENC_UTF8, 0, 0};
+  JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
+  join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, NULL, &je);
   if (!mrbbc_unwinding()) *dst = new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
@@ -15392,7 +15464,7 @@ static void join_value(MV *dst, const MV *recv) {
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
   Buf buffer = BUF_INIT;
   const MStr *s = NULL;
-  JoinEnc je = {MRBBC_ENC_UTF8, 0, 0};
+  JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
   if (tag_of(recv) != MRBBC_ARY && uri_hook(dst, recv, sep, "join")) return;  /* URI.join(str) */
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
@@ -15407,6 +15479,7 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
     }
     s = str_of(sep);
   }
+  join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, s, &je);
   if (!mrbbc_unwinding()) *dst = new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
@@ -25565,7 +25638,7 @@ static uint64_t value_hash(const MV *v, int depth) {
       break;
     }
     case MRBBC_STR: c = str_hash32(str_of(v)); break;
-    case MRBBC_SYM: c = bytes_code(sym_of(v), strlen(sym_of(v))); break;
+    case MRBBC_SYM: c = sym_code(v); break;
     case MRBBC_BIG: {
       char *t = big_text_of(v);
       c = bytes_code(t, strlen(t));
