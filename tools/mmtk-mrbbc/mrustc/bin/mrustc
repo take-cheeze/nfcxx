@@ -13,4 +13,17 @@ for a in "$@"; do
       exit 0 ;;
   esac
 done
+# MRBBC_MMTK_ARGS=<dir> (tools/mmtk-mrbbc/monomir.sh): a library crate's arguments and the environment minicargo gives
+# it (CARGO_*, OUT_DIR) are kept, NUL-separated, in <dir>/<output name>.args and .env, for its second (monomir) compilation.
+if [ -n "${MRBBC_MMTK_ARGS:-}" ]; then
+  case " $* " in
+    *" --crate-type rlib "*)
+      o=""; prev=""
+      for a in "$@"; do [ "$prev" = "-o" ] && o=$a; prev=$a; done
+      if [ -n "$o" ]; then
+        printf '%s\0' "$@" > "$MRBBC_MMTK_ARGS/$(basename "$o").args"
+        env -0 | grep -zE '^(CARGO|OUT_DIR)' > "$MRBBC_MMTK_ARGS/$(basename "$o").env" || true
+      fi ;;
+  esac
+fi
 exec "${MRUSTC:-$(dirname "$0")/../../../../build/mrustc/src/bin/mrustc}" "$@"
