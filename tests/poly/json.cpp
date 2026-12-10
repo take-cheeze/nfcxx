@@ -278,6 +278,33 @@ static void cross() {
 }
 #endif
 
+#ifdef TEST_PHP
+// PHP: statements over $variables (`return` gives the value), so its checks are written here, not through Lg.
+static void php_checks() {
+  g_lang = "php";
+  Context ctx;
+  ctx.enable_json();
+  // an associative array is a map, both ways
+  Value mv = ctx.eval_value("php", "return ['a' => 1, 'b' => [1, 2], 'c' => ['d' => 'e']];");
+  CHECK(mv.is_map() && !mv.is_array());
+  auto mm = mv.as<std::map<std::string, Value>>();
+  CHECK(mm["a"].as<int>() == 1 && mm["b"].as<std::vector<int>>()[1] == 2 && mm["c"].as<std::map<std::string, std::string>>()["d"] == "e");
+  CHECK(ctx.eval_value("php", "return [];").is_array());  // an empty array is a list
+  CHECK(ctx.eval_value("php", "return [5 => 'x'];").as<std::map<std::string, std::string>>()["5"] == "x");  // an int key as text
+  ctx.set("cfg", std::map<std::string, int>{{"a", 1}, {"b", 2}});
+  CHECK(ctx.eval<int>("php", "return $cfg['b'];") == 2);
+  // json
+  CHECK(ctx.eval<std::string>("php", "return $json->encode(['a' => 1, 'b' => [1, 2.5], 'c' => ['d' => null]]);") ==
+        "{\"a\":1,\"b\":[1,2.5],\"c\":{\"d\":null}}");
+  CHECK(ctx.eval<int>("php", "$d = $json->decode('{\"y\": {\"z\": 3}}'); return $d['y']['z'];") == 3);
+  CHECK(ctx.eval<std::string>("php", "$doc = $json->parse('{\"items\": [{\"id\": 1}, {\"id\": 2}], \"name\": \"x\"}'); return $doc->get('name');") == "x");
+  CHECK(ctx.eval<int>("php", "return $doc->get('items')->get(1)->get('id');") == 2);
+  CHECK(ctx.eval<int>("php", "return $doc->pointer('/items/0/id');") == 1);
+  CHECK(&ctx.eval_value("php", "return $doc;").as<Json&>() == &ctx.eval_value("php", "return $doc;").as<Json&>());  // the same object
+  CHECK(throws([&] { ctx.eval_void("php", "$json->decode('[1,');"); }, "JSON: unexpected end of input"));
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   host_checks();
@@ -308,6 +335,14 @@ int main() {
     cross();
   } catch (const std::exception& e) {
     std::printf("FAIL [cross] exception: %s\n", e.what());
+    ++failures;
+  }
+#endif
+#ifdef TEST_PHP
+  try {
+    php_checks();
+  } catch (const std::exception& e) {
+    std::printf("FAIL [php] exception: %s\n", e.what());
     ++failures;
   }
 #endif

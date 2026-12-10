@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nfcast.hpp"
@@ -1245,6 +1246,20 @@ static int prof_foreign_hits = 0;
 static void prof_foreign_handler(int) { ++prof_foreign_hits; }
 #endif
 
+// The register moves of a region's code, as (destination, source) per instruction ((-1, -1) for any other instruction): mov r64, r64
+// is REX.W 89 /r with mod 11 (Asm::mov_rr).
+static std::vector<std::pair<int, int>> reg_moves(const nfcast::jit::prof::RegionProfile& p) {
+  std::vector<std::pair<int, int>> mv;
+  for (const nfcast::jit::prof::Insn& in : p.insns) {
+    const std::uint8_t* c = p.bytes.data() + in.offset;
+    if (in.length == 3 && (c[0] & 0xF8) == 0x48 && c[1] == 0x89 && (c[2] & 0xC0) == 0xC0)
+      mv.emplace_back(((c[0] & 1) << 3) | (c[2] & 7), ((c[0] >> 2 & 1) << 3) | (c[2] >> 3 & 7));
+    else
+      mv.emplace_back(-1, -1);
+  }
+  return mv;
+}
+
 // The sampling profiler of the machine code (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"). A hot loop runs with the profiler
 // on until its code has samples (the timer counts the CPU time of this thread, so a busy machine slows the test, not the count);
 // then the State is gone, its code unmapped, and the report must still name the loop, its line, and the line of its body. The
@@ -1302,11 +1317,18 @@ static void profile_section() {
   prof::Totals t = prof::totals();
   CHECK(got > 0);
   CHECK(t.in_jit >= got && t.total == t.in_jit + t.outside);
-  // The profile as data (for_each_profile): the hot loop's instructions cover its bytes, and their samples sum to its own.
+  // The profile as data (for_each_profile): the hot loop's instructions cover its bytes, and their samples sum to its own. Its code
+  // has no move undone by the next (`s = s + i * 3` stores s from RAX and the `if` reads it back into RAX across the label of the
+  // statement's end, which no jump lands on: Asm::load).
   int regions = 0;
-  bool covered = true;
+  bool covered = true, no_undone = true;
   std::uint64_t listed = 0;
   prof::for_each_profile([&](const prof::RegionProfile& p) {
+    if (p.name == name) {
+      std::vector<std::pair<int, int>> mv = reg_moves(p);
+      for (std::size_t i = 1; i < mv.size(); ++i)
+        if (mv[i].first >= 0 && mv[i].first == mv[i - 1].second && mv[i].second == mv[i - 1].first) no_undone = false;
+    }
     ++regions;
     std::uint32_t at = 0;
     std::uint64_t sum = 0;
@@ -1319,6 +1341,7 @@ static void profile_section() {
     if (p.name == name) listed += p.samples;
   });
   CHECK(regions >= 1 && covered && listed >= got && listed > 0);
+  CHECK(no_undone);
   prof::ReportOptions o;
   std::string rep = prof::report(o);
   CHECK(rep.find(name) != std::string::npos);
@@ -1363,6 +1386,15 @@ static void profile_section() {
     all.disasm = true;
     all.context = -1;
     std::string full = prof::report(all);
+    // No jump goes to the next instruction (Asm::bind takes those out).
+    int to_next = 0;
+    prof::for_each_profile([&to_next](const prof::RegionProfile& p) {
+      for (const prof::Insn& in : p.insns) {
+        const std::uint8_t* c = p.bytes.data() + in.offset;
+        if (in.length == 5 && c[0] == 0xE9 && c[1] == 0 && c[2] == 0 && c[3] == 0 && c[4] == 0) ++to_next;
+      }
+    });
+    CHECK(to_next == 0);
     bool agree = full.find("disagrees") == std::string::npos && full.find("no disassembly") == std::string::npos;
     CHECK(agree);
     CHECK(loops >= 100);

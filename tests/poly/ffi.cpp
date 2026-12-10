@@ -134,6 +134,22 @@ static void run(const Lg& lg) {
   }
 }
 
+#ifdef TEST_PHP
+// PHP: statements over $variables (`return` gives the value), so its checks are written here, not through Lg.
+static void php_checks() {
+  g_lang = "php";
+  Context ctx;
+  ctx.enable_ffi();
+  ctx.eval_void("php", "$ffi->cdef('size_t strlen(const char *s); int abs(int); double ldexp(double, int); int snprintf(char *, size_t, const char *, ...);');");
+  CHECK(ctx.eval<long long>("php", "return $ffi->call('strlen', ['hello']);") == 5);
+  CHECK(ctx.eval<int>("php", "return $ffi->call('abs', [-7]);") == 7);
+  CHECK(ctx.eval<double>("php", "return $ffi->call('ldexp', [1.5, 3]);") == 12.0);
+  CHECK(ctx.eval<std::string>("php", "$b = $ffi->buffer(16); $ffi->call('snprintf', [$b, 16, '%d-%s', 42, 'x']); return $b->string();") == "42-x");
+  CHECK(ctx.eval<double>("php", "$m = $ffi->load('m'); $ffi->cdef('double fabs(double);'); return $m->call('fabs', [-2.5]);") == 2.5);
+  CHECK(throws([&] { ctx.eval_void("php", "$ffi->call('nope', []);"); }, "nope"));
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef TEST_RUBY
@@ -156,6 +172,14 @@ int main() {
 #endif
 #ifdef TEST_ASTRO
   run({"astro", "{", "}", "%1 = %2", false, true, false});
+#endif
+#ifdef TEST_PHP
+  try {
+    php_checks();
+  } catch (const std::exception& e) {
+    std::printf("FAIL [php] exception: %s\n", e.what());
+    ++failures;
+  }
 #endif
   if (failures) {
     std::printf("%d of %d checks failed\n", failures, checks);

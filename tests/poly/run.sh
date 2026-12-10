@@ -6,28 +6,31 @@
 # system CPython (python3-config), and is skipped with a SKIP line when its development files are missing. Go is yaegi in a cgo
 # shared library built by scripts/setup-poly-go.sh (one library for both back ends), skipped with a SKIP line when Go or the
 # module proxy is missing. ASTro's luastro is built by scripts/setup-poly-astro.sh (ASTroGen is Ruby, the source comes from GitHub:
-# a SKIP line when either is missing). See docs/notes/poly.md. Path B needs its harness (scripts/setup-pathb.sh).
+# a SKIP line when either is missing). PHP is tools/phpfe's lowering run by nfcast's IR interpreter, set up by
+# scripts/setup-poly-php.sh (a SKIP line without the php CLI and its php-ast extension). See docs/notes/poly.md. Path B needs its harness (scripts/setup-pathb.sh).
 #   NFCXX_BACKEND=pathb|gcc        (default: both)
-#   POLY_LANGS="ruby lua python ast js go astro"   (default: all seven; ast is the nfcast engine, lib/ast, which needs nothing built)
+#   POLY_LANGS="ruby lua python ast js go astro php"   (default: all eight; ast is the nfcast engine, lib/ast, which needs nothing built)
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend> and DIR/ops-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
-#   POLY_PROGRAMS="host ops json ffi sql"   the test programs (default: host ops json ffi protobuf; json is tests/poly/json.cpp, maps and JSON;
-#                                  ffi is tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#   POLY_PROGRAMS="host ops capi sql" the test programs (default: host ops capi json ffi protobuf). capi is tests/poly/capi.c: the C API
+#                                  (lib/poly/nfcpoly.h) from C, compiled by nfcc; json is tests/poly/json.cpp, maps and JSON; ffi is
+#                                  tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp. sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
-langs=${POLY_LANGS:-"ruby lua python ast js go astro"}
-programs=${POLY_PROGRAMS:-"host ops json ffi protobuf"}
+langs=${POLY_LANGS:-"ruby lua python ast js go astro php"}
+programs=${POLY_PROGRAMS:-"host ops capi json ffi protobuf"}
 # Ruby: the mruby C API layer over the runtime (tests/mrbbc/runtime/mruby_compat) and the engine library (scripts/setup-poly-rb.sh)
 rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb)
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
-  defs=(); incs=(-I lib/poly); srcs=(); libs=(); built=(); bad=0
+  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)
@@ -53,6 +56,13 @@ for be in $backends; do
         if [ $rc = 3 ]; then echo "SKIP $be poly astro: $(tail -1 <<<"$out" | sed 's/^setup-poly-astro: //')"; continue
         elif [ $rc != 0 ]; then echo "FAIL $be poly astro (luastro build)"; tail -20 <<<"$out"; bad=1; continue; fi
         defs+=(-DTEST_ASTRO); incs+=(-I build/poly-astro/$be/include); srcs+=(lib/poly/nfcpoly_astro.cpp); libs+=(build/poly-astro/$be/lib/libluastro.a -ldl -lm -lpthread); built+=(astro) ;;
+      php)
+        out=$(scripts/setup-poly-php.sh 2>&1); rc=$?
+        if [ $rc = 3 ]; then echo "SKIP $be poly php: $(tail -1 <<<"$out" | sed 's/^setup-poly-php: //')"; continue
+        elif [ $rc != 0 ]; then echo "FAIL $be poly php (phpfe build)"; tail -20 <<<"$out"; bad=1; continue; fi
+        defs+=(-DTEST_PHP); incs+=(-I lib/ast/rb -I tools/phpfe/runtime)
+        srcs+=(lib/poly/nfcpoly_php.cpp lib/poly/nfcpoly_php_shim.c lib/ast/rb/nfcast_rb.cpp)
+        libs+=(build/phpfe/phprt.o -rdynamic -lpcre2-8 -lsqlite3 -lmariadb -lmagic -lgd -lwebp -lcurl -lcrypto -lcrypt -largon2 -lm -ldl); built+=(php) ;;
       go)
         out=$(scripts/setup-poly-go.sh 2>&1); rc=$?
         if [ $rc = 3 ]; then echo "SKIP $be poly go: $(tail -1 <<<"$out" | sed 's/^setup-poly-go: //')"; continue
@@ -73,7 +83,7 @@ for be in $backends; do
   jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   need_build=0
   for t in $programs; do
-    args=("${defs[@]}" "${incs[@]}" tests/poly/$t.cpp lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}" "${sqlobjs[@]}")
+    args=("${defs[@]}" "${incs[@]}" $(tsrc $t) lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}" "${sqlobjs[@]}")
     cached=$(bin_cache_file "$t-$be" "NFCXX_BACKEND=$be" ./nfcxx "${args[@]}")
     eval "cached_$t=\$cached"
     if [ -n "$cached" ] && [ -x "$cached" ]; then
@@ -85,13 +95,16 @@ for be in $backends; do
   if [ "$need_build" = 1 ]; then
     objdir="$tmp/objs-$be"; mkdir -p "$objdir"
     all_srcs=(lib/poly/nfcpoly.cpp "${srcs[@]}")
-    for t in $programs; do [ -x "$tmp/$t-$be" ] || all_srcs+=(tests/poly/$t.cpp); done
+    for t in $programs; do [ -x "$tmp/$t-$be" ] || all_srcs+=($(tsrc $t)); done
     pids=()
     for f in "${all_srcs[@]}"; do
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
       # A failure leaves a marker: `wait PID` cannot be trusted for the status, because `jobs` above may already have reaped the job.
-      (NFCXX_BACKEND=$be ./nfcxx -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || touch "$obj.failed") &
+      drv=./nfcxx std=(); case $f in *.c) drv=./nfcc ;; esac
+      # nfcast's IR interpreter (php): EDG's default C++ mode crashes on it, C++17 builds it
+      case $f in lib/ast/rb/*) std=(-std=c++17) ;; esac
+      (NFCXX_BACKEND=$be $drv -c "${std[@]}" "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || touch "$obj.failed") &
       pids+=($!)
     done
     wait
@@ -104,7 +117,7 @@ for be in $backends; do
     for f in "${srcs[@]}"; do shared_objs+=("$objdir/$(printf '%s' "$f" | tr '/' '_').o"); done
     for t in $programs; do
       [ -x "$tmp/$t-$be" ] && continue
-      tobj="$objdir/$(printf '%s' "tests/poly/$t.cpp" | tr '/' '_').o"
+      tobj="$objdir/$(printf '%s' "$(tsrc $t)" | tr '/' '_').o"
       if ! out=$(NFCXX_BACKEND=$be ./nfcxx "$tobj" "${shared_objs[@]}" "${libs[@]}" "${sqlobjs[@]}" -o "$tmp/$t-$be" 2>&1); then
         echo "FAIL $be poly/$t (link)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; continue 2
       fi

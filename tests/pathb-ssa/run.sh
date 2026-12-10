@@ -4,20 +4,33 @@
 #     phi arguments per predecessor. A function the converter cannot model is reported as unconverted, not a failure.
 #  2. Each tests/pathb-ssa/cases/NAME.ir runs `main` on the arguments of NAME.args ("ARGS => EXPECTED"): the SSA form
 #     must return EXPECTED, and so must the structured form unless the interpreter does not model it (goto).
-# No EDG build is needed: the goldens are the input.
+# No EDG build is needed: the goldens are the input. The verify pass runs each file once and sums its summaries.
 cd "$(dirname "$0")/../.."
+# The converter: its native mrbbc build when one is built and fresh (bundle exec ruby scripts/setup-mrbbc-scripts.rb
+# --script=pathb-ssa), resolved once here instead of through scripts/mrb.rb's Ruby start for every case; else CRuby. The
+# native build is itself an mrbbc program: the runtime settings meant for the programs under test are not its.
+pathb_ssa_exe=$(ruby scripts/mrb.rb --which scripts/pathb-ssa.rb) || exit 1
+pathb_ssa() {
+  if [ -n "$pathb_ssa_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$pathb_ssa_exe" "$@"
+  else
+    ruby scripts/pathb-ssa.rb "$@"
+  fi
+}
 fail=0
+summary=
 for f in tests/pathb-ir/*.ir tests/pathb-ssa/cases/*.ir; do
-  if ! out=$(ruby scripts/pathb-ssa.rb --check "$f" 2>&1); then echo "FAIL verify $f"; echo "$out"; fail=1; fi
+  if ! out=$(pathb_ssa --check "$f" 2>&1); then echo "FAIL verify $f"; echo "$out"; fail=1; fi
+  summary+="$out"$'\n'
 done
-echo "ok   verify: $(for f in tests/pathb-ir/*.ir tests/pathb-ssa/cases/*.ir; do ruby scripts/pathb-ssa.rb --check "$f" 2>&1; done | awk '{f+=$2; c+=$4; p+=$6} END {printf "%d functions, %d converted, %d slots promoted", f, c, p}')"
+echo "ok   verify: $(printf '%s' "$summary" | awk '{f+=$2; c+=$4; p+=$6} END {printf "%d functions, %d converted, %d slots promoted", f, c, p}')"
 for f in tests/pathb-ssa/cases/*.ir; do
   a=${f%.ir}.args
   [ -f "$a" ] || continue
   while read -r line; do
     [ -z "$line" ] && continue
     inp=${line%%=>*}; want=$(echo "${line##*=>}" | tr -d ' ')
-    if ! got=$(ruby scripts/pathb-ssa.rb --run $inp "$f" 2>&1); then echo "FAIL run $f [$inp]: $got"; fail=1; continue; fi
+    if ! got=$(pathb_ssa --run $inp "$f" 2>&1); then echo "FAIL run $f [$inp]: $got"; fail=1; continue; fi
     ssa=$(echo "$got" | sed -n 's/.*ssa=\([^ ]*\).*/\1/p'); st=$(echo "$got" | sed -n 's/.*structured=\([^ ]*\).*/\1/p')
     if [ "$ssa" != "$want" ] || { [ "$st" != unsupported ] && [ "$st" != "$want" ]; }; then
       echo "FAIL run $f [$inp]: want $want, got $got"; fail=1
@@ -27,8 +40,8 @@ for f in tests/pathb-ssa/cases/*.ir; do
   done < "$a"
 done
 # Address-taken slot: `n` (its address is stored into p) must stay in memory; the pointer slot p is promoted.
-if ruby scripts/pathb-ssa.rb tests/pathb-ssa/cases/addr_taken.ir | grep -q '(ssa-promoted "p")' &&
-   ruby scripts/pathb-ssa.rb tests/pathb-ssa/cases/addr_taken.ir | grep -q '(slot "n" int 4 4)'; then
+addr_taken=$(pathb_ssa tests/pathb-ssa/cases/addr_taken.ir)
+if grep -q '(ssa-promoted "p")' <<< "$addr_taken" && grep -q '(slot "n" int 4 4)' <<< "$addr_taken"; then
   echo "ok   addr_taken: n stays in memory, p promoted"
 else
   echo "FAIL addr_taken: promotion of an address-taken slot"; fail=1

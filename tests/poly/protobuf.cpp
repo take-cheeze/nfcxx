@@ -438,6 +438,33 @@ static void run_lang(const Lg& lg) {
   CHECK(back.as<ProtoMessage&>().bytes() == expect);
 }
 
+#ifdef TEST_PHP
+// PHP: statements over $variables (`return` gives the value), so its checks are written here, not through Lg.
+static void php_checks() {
+  g_lang = "php";
+  ProtoSchema schema;
+  schema.add(kProto);
+  Context ctx;
+  ctx.enable_protobuf(schema);
+  const std::string expect = schema.from_json("demo.Shape", kShapeJson);
+  const char* shape =
+      "['name' => 'tri', 'color' => 'BLUE', 'points' => [['x' => 1, 'y' => -2], ['x' => 3, 'y' => 4]], 'tags' => ['a' => 1],"
+      " 'nums' => [1, 2, 300], 'visible' => false, 'area' => 2.5]";
+  CHECK(ctx.eval<std::string>("php", "return $protobuf->encode('demo.Shape', " + std::string(shape) + ");") == expect);
+  ctx.set("hb", expect);
+  CHECK(ctx.eval<std::string>("php", "$s = $protobuf->decode('demo.Shape', $hb); return $s['color'];") == "BLUE");
+  CHECK(ctx.eval<int>("php", "return $s['points'][0]['y'];") == -2);
+  CHECK(ctx.eval<std::string>("php", "return $protobuf->encode('demo.Shape', $s);") == expect);
+  CHECK(ctx.eval<std::string>("php", "return $protobuf->to_json('demo.Shape', $hb);") == kShapeCanon);
+  CHECK(ctx.eval<std::string>("php", "$m = $protobuf->parse('demo.Shape', $hb); return $m->get('name');") == "tri");
+  CHECK(ctx.eval<int>("php", "return $m->get('points')[1]->get('y');") == 4);
+  CHECK(!ctx.eval<bool>("php", "return $m->has('big');") && ctx.eval<long long>("php", "return $m->get('big');") == 0);
+  ctx.eval_void("php", "$protobuf->add('message Ping { int32 n = 1; }');");
+  CHECK(schema.has("Ping") && ctx.eval<std::string>("php", "return $protobuf->encode('Ping', ['n' => 150]);") == std::string("\x08\x96\x01"));
+  CHECK(throws([&] { ctx.eval_void("php", "$protobuf->encode('Ping', ['m' => 1]);"); }, "Ping has no field m"));
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   host_checks();
@@ -483,6 +510,14 @@ int main() {
        "{name = \"tri\", color = \"BLUE\", points = {{x = 1, y = -2}, {x = 3, y = 4}}, tags = {a = 1}, nums = {1, 2, 300},"
        " visible = false, area = 2.5}",
        "{n = 150}", "%1.%2", false, true, false});
+#endif
+#ifdef TEST_PHP
+  try {
+    php_checks();
+  } catch (const std::exception& e) {
+    std::printf("FAIL [php] exception: %s\n", e.what());
+    ++failures;
+  }
 #endif
   if (failures) {
     std::printf("%d of %d checks failed\n", failures, checks);
