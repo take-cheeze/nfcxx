@@ -338,6 +338,19 @@ when every column's drain is done (`g.finish()`), then the fills, the vector's D
 the slowest column and the round trip, while a launch's first 83 KB object adds 8 k cycles at its start. What is left
 at short contexts is these four synchronisations a layer, not the stream or the cores' pace.
 
+Tracing shims 0-5 as well (the drains, and shim 3's vector fills) splits a gather (o -> gate_up, cycles from the
+launch's start): columns 0-3's drains done at 160-161 k, core (0,2) idle from 166 k, the controller starts the fills at
+174.5 k (shims 4-5's timers decode several k cycles off, so the last column's drain is not placed), the 25 pieces end at
+188.2 k, weights flow again at ~191 k. So ~9 k cycles of waiting for the slowest column and the controller, then
+~14 k of fill. The fill runs at the cores' pace, not the stream's: every GEMV core works through the whole 2560-wide
+sum of squares, residual and norm (~12 k cycles). Sending fewer bytes therefore does not help: the residual h in each
+gather's [o, h, gain] triple is what every core already holds (`h1`: the previous launch leaves it there, and the
+gathers' h is h1 drained), so the gathers now send pairs of 256 o and their 256 gains (10 pieces fewer a mid launch,
+logit errors unchanged, the core program 256 B smaller) and a mid launch takes 928.5-928.9 us vs 928.9-931.7 us,
+within noise. A trap on the way: with only one-piece acquires IRON gives the cores' vin FIFO 2 buffers, choosing
+between 2 is a select, and LLVM then unrolls every piece loop of the core program (+2.7 KB, it no longer links);
+`vin.cons(depth=4)` keeps the 4-way lookup and the loops.
+
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips

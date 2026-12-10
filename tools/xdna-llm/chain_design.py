@@ -145,7 +145,7 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
     k_ldbf = K("LDBF", [piece_ty, xin_ty, st_ty, i32])
     k_ldf = K("LDF", [piece_ty, xin_ty, st_ty, i32])
     k_ss = K("SS", [piece_ty, h_ty, st_ty, i32, i32])
-    k_res = K("RES", [piece_ty, piece_ty, piece_ty, h_ty, st_ty, i32])
+    k_res = K("RES", [piece_ty, h_ty, st_ty, i32])
     k_nx = K("NX", [piece_ty, h_ty, xin_ty, st_ty, i32])
     k_emit = K("EMIT", [h_ty, o_ty, i32, i32])
     k_gemmr = K("GEMMR", [c_ty, h_ty, xin_ty, i32, i32])
@@ -203,10 +203,10 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
                 vin.release(1)
 
         def triples(n):
-            for i in range_(n):
-                t = vin.acquire(3)
-                k_res(t[0], t[1], t[2], h1, st, i)
-                vin.release(3)
+            for i in range_(2 * n):  # pieces of 256 o (or d) and their 256 gains: the residual is h1 (see k_res)
+                t = vin.acquire(1)
+                k_res(t, h1, st, i)
+                vin.release(1)
 
         b = CFG_M if m == 1 else CFG_M + 5  # this core's loop counts: the same code on every GEMV core
         def emit_h():
@@ -250,7 +250,7 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
             gemm(cfg[b + 4], NK_LAST)
 
     # vin pieces after the config piece in each chain kind (an attention core only passes them on)
-    VIN_A = ATTN // 2 // PIECE + 2 * (HID // PIECE + 3 * HID // PIECE) + HID // PIECE + INTER // PIECE
+    VIN_A = ATTN // 2 // PIECE + 2 * (HID // PIECE + 2 * HID // PIECE) + HID // PIECE + INTER // PIECE
     VIN_B, VIN_C = HID // PIECE, HID // PIECE
 
     def att_fn(vin, af, aof, cfg, xin, h1, k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr):
@@ -300,7 +300,9 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
             c = col * CORES + i
             bufs = [Buffer(st_ty, name=f"st{c}"), Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"),
                     Buffer(h_ty, name=f"h{c}"), Buffer(o_ty, name=f"gate{c}")]
-            workers.append(Worker(core_fn, fn_args=[vin.cons(), cw[i].cons(), co[i].prod(), *bufs, *kerns,
+            # 4 vin buffers: with 2 (what one-piece acquires get by default) choosing one is so cheap that LLVM
+            # unrolls every piece loop of the core program (+2.7 KB of a 16 KB program)
+            workers.append(Worker(core_fn, fn_args=[vin.cons(depth=4), cw[i].cons(), co[i].prod(), *bufs, *kerns,
                                                     col * CORES + i * m, m],
                                   tile=Tile(col, 2 + i), stack_size=0x600))
         wsrc.append(s)
@@ -336,8 +338,8 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
 
         def fill(group, off, n, triple=False):
             if triple:
-                vp.fill(ar, group=group, offset=off, sizes=[1, n, 3, PIECE], strides=[0, PIECE, HID, 1],
-                        transfer_len=3 * n * PIECE)
+                vp.fill(ar, group=group, offset=off, sizes=[1, 2 * n, 2, PIECE // 2],
+                        strides=[0, PIECE // 2, 2 * HID, 1], transfer_len=2 * n * PIECE)
             else:
                 vp.fill(ar, group=group, offset=off, sizes=[1, 1, 1, n * PIECE], strides=[0, 0, 0, 1],
                         transfer_len=n * PIECE)

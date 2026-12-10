@@ -186,21 +186,22 @@ void ss_c(const float *__restrict p, float *__restrict h1, float *__restrict st,
 #endif
 
 #ifdef K_RES
-// h1 = h + o * rms(o)^-1 * g (g already holds offset + weight); sums h1^2
-void res_c(const float *__restrict po, const float *__restrict ph, const float *__restrict pg, float *__restrict h1,
-           float *__restrict st, int32_t idx) {
+// h1 += o * rms(o)^-1 * g (g already holds offset + weight) for 256 elements a piece (256 o, then their 256 g); sums
+// h1^2.  The residual is h1 itself: every GEMV core keeps the whole residual stream (the previous launch leaves it
+// there, and the gathers' h is h1 drained)
+void res_c(const float *__restrict p, float *__restrict h1, float *__restrict st, int32_t idx) {
   if (idx == 0) {
     st[S_R] = rsqrt_mean(st[S_SS]);
     st[S_SS2] = 0.0f;
   }
   sp32 r = split(aie::broadcast<float, 32>(st[S_R]));
-  float *d = h1 + idx * PIECE;
+  float *d = h1 + idx * (PIECE / 2);
   a32 a = aie::zeros<accfloat, 32>();
-  for (int i = 0; i < PIECE; i += 32) {
-    v32 t = mul3(split(aie::load_v<32>(po + i)), r).to_vector<float>();
+  for (int i = 0; i < PIECE / 2; i += 32) {
+    v32 t = mul3(split(aie::load_v<32>(p + i)), r).to_vector<float>();
     a32 h;
-    h.from_vector(aie::load_v<32>(ph + i));
-    v32 hv = aie::add(mul3(split(t), split(aie::load_v<32>(pg + i))), h).to_vector<float>();
+    h.from_vector(aie::load_v<32>(d + i));
+    v32 hv = aie::add(mul3(split(t), split(aie::load_v<32>(p + PIECE / 2 + i))), h).to_vector<float>();
     aie::store_v(d + i, hv);
     a = sq3(a, split(hv));
   }
