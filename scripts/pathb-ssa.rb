@@ -577,6 +577,23 @@ end
 
 def pure_rv?(rv) = rv.is_a?(String) || (rv.is_a?(Array) && PURE_OPS.include?(head(rv)))
 
+# Whether the operands are all one value as printed (`ops.map { |v| sx(v) }.uniq.size == 1`), without printing them when
+# they are equal or all registers.
+def one_operand?(ops)
+  first = ops[0]
+  ops.each do |v|
+    next if v.eql?(first)
+    # Printed differently for sure: two strings that differ, or a string and a form (a string that does not start with a
+    # parenthesis does not print as a form).
+    return false if v.is_a?(String) && first.is_a?(String)
+    return false if v.is_a?(String) && first.is_a?(Array) && !v.start_with?("(")
+    return false if first.is_a?(String) && v.is_a?(Array) && !first.start_with?("(")
+
+    return ops.map { |x| sx(x) }.uniq.size == 1
+  end
+  true
+end
+
 def zero_of(t) = head(t) == "ptr" ? ["null", t] : ["const", t, "0"]
 
 class Converter
@@ -651,6 +668,32 @@ class Converter
     lines.join("\n")
   end
 
+  # The same function as a form, for scripts/pathb-ssa-build (which would otherwise read render's text back): the
+  # tokens of render's text, before the reader's own work (integers are still integers, literals not normalised; the
+  # driver's reform does that). Keep the two in step: pathb-ssa-build with PATHB_SSA_REFORM_CHECK=1 compares them.
+  def render_form
+    form = ["ssa-function", @fn.name, @fn.ret, @fn.params]
+    (@fn.attrs || []).each { |a| form << a }
+    @fn.slots.each { |s| form << s unless @promoted.key?("$#{s[1].raw}") }
+    form << ["ssa-promoted"] + @promoted.keys.map { |k| Str.new(k[1..]) }
+    @rpo.sort.each do |b|
+      blk = @out[b]
+      bb = ["bb", b]
+      blk[:phis].each { |ph| bb << ["phi", ph.name, ph.type] + ph.inc.keys.sort.map { |p| [p, ph.inc[p]] } }
+      eh = @cfg[b].eh
+      if eh == :term
+        bb << ["eh-unwind", 0]
+      elsif eh.is_a?(Integer) && eh > 0
+        bb << ["eh-unwind", @pad_of.fetch(eh.to_s) { raise Unsupported, "no landing pad #{eh}" }]
+      end
+      blk[:instrs].each { |i| bb << i }
+      t = blk[:term]
+      bb << (t[0] == "switch" ? ["switch", t[1]] + t[2].map { |v, c| ["case", v, c] } + [["default", t[3]]] : t)
+      form << bb
+    end
+    form
+  end
+
   private
 
   # A function that calls _setjmp (every try block of the C++ EH lowering) used to keep all its slots in memory, because the code
@@ -665,14 +708,33 @@ class Converter
     @pad_of.each_value { |p| live_in[p].each_key { |k| @promoted.delete(k) } }
   end
 
+  # The promotion candidates live at the start of each block. A block's statements are summarised once, as the slots
+  # they read before writing (gen) and those they write whole (kill): live in = gen + (live out - kill), what stepping
+  # through the statements (step_liveness) gives, without walking them again in every round.
   def slot_liveness
+    summary = Array.new(@cfg.size) do |b|
+      gen = {}
+      kill = {}
+      @cfg[b].instrs.reverse_each do |i|
+        if head(i) == "store" && (k = slot_key(i[2])) && @promoted.key?(k)
+          gen.delete(k)
+          kill[k] = true
+          loaded_slots(i[3], gen)
+        else
+          loaded_slots(i, gen)
+        end
+      end
+      [gen, kill]
+    end
     live_in = Array.new(@cfg.size) { {} }
     changed = true
     while changed
       changed = false
       (@cfg.size - 1).downto(0) do |b|
         live = live_out_of(b, live_in)
-        @cfg[b].instrs.reverse_each { |i| step_liveness(i, live) }
+        gen, kill = summary[b]
+        kill.each_key { |k| live.delete(k) }
+        live.merge!(gen)
         next if live.size == live_in[b].size
 
         live_in[b] = live
@@ -685,19 +747,7 @@ class Converter
   def drop_live_across_setjmp
     return if @promoted.empty?
 
-    live_in = Array.new(@cfg.size) { {} }
-    changed = true
-    while changed
-      changed = false
-      (@cfg.size - 1).downto(0) do |b|
-        live = live_out_of(b, live_in)
-        @cfg[b].instrs.reverse_each { |i| step_liveness(i, live) }
-        next if live.size == live_in[b].size
-
-        live_in[b] = live
-        changed = true
-      end
-    end
+    live_in = slot_liveness
     unsafe = {}
     @cfg.each_index do |b|
       live = live_out_of(b, live_in)
@@ -1001,7 +1051,7 @@ class Converter
       @out.each_value do |blk|
         blk[:phis].reject! do |ph|
           others = ph.inc.values.map { |v| resolve(v, repl) }.reject { |v| v == ph.name }
-          next false if others.empty? || others.map { |v| sx(v) }.uniq.size != 1
+          next false if others.empty? || !one_operand?(others)
 
           repl[ph.name] = others.first
           changed = true
@@ -1009,32 +1059,55 @@ class Converter
       end
       break unless changed
     end
-    @out.each_value do |blk|
-      blk[:instrs] = blk[:instrs].map { |i| map_atoms(i, repl) }
-      blk[:term] = map_atoms(blk[:term], repl)
-      blk[:phis].each { |ph| ph.inc.transform_values! { |v| map_atoms(v, repl) } }
+    unless repl.empty?   # (map_atoms with no replacement returns every form as it is)
+      @out.each_value do |blk|
+        blk[:instrs] = blk[:instrs].map { |i| map_atoms(i, repl) }
+        blk[:term] = map_atoms(blk[:term], repl)
+        blk[:phis].each do |ph|
+          ph.inc.each do |p, v|
+            nv = v.is_a?(String) && !repl.key?(v) ? v : map_atoms(v, repl)
+            ph.inc[p] = nv unless nv.equal?(v)
+          end
+        end
+      end
     end
-    while true
-      uses = Hash.new(0)
-      @out.each_value do |blk|
-        blk[:instrs].each { |i| count_atoms(head(i) == "let" ? i[2..] : i[1..], uses) }
-        count_atoms(blk[:term], uses)
-        blk[:phis].each { |ph| ph.inc.each_value { |v| count_atoms(v, uses) } }
+    # A phi or a pure let that nothing uses is removed, and so, in turn, are those only the removed ones used. A worklist
+    # over the use counts: the result is the fixpoint of removing every unused one and counting again (which this loop
+    # did, one pass over the function per round, many rounds in a function with long chains of phis).
+    uses = Hash.new(0)
+    defs = {}   # a name => the operands of each phi and pure let that defines it
+    @out.each_value do |blk|
+      blk[:instrs].each do |i|
+        ops = head(i) == "let" ? i[2..] : i[1..]
+        count_atoms(ops, uses)
+        (defs[i[1]] ||= []) << ops if head(i) == "let" && pure_rv?(i[3])
       end
-      removed = false
-      @out.each_value do |blk|
-        blk[:phis].reject! do |ph|
-          next false unless uses[ph.name].zero?
+      count_atoms(blk[:term], uses)
+      blk[:phis].each do |ph|
+        ops = ph.inc.values
+        count_atoms(ops, uses)
+        (defs[ph.name] ||= []) << ops
+      end
+    end
+    dead = {}
+    work = defs.keys.select { |n| uses[n].zero? }
+    until work.empty?
+      n = work.pop
+      next if dead[n]
 
-          removed = true
-        end
-        blk[:instrs].reject! do |i|
-          next false unless head(i) == "let" && uses[i[1]].zero? && pure_rv?(i[3])
-
-          removed = true
+      dead[n] = true
+      defs[n].each do |ops|
+        atoms(ops).each do |a|
+          uses[a] -= 1
+          work << a if uses[a].zero? && defs.key?(a) && !dead[a]
         end
       end
-      break unless removed
+    end
+    return if dead.empty?
+
+    @out.each_value do |blk|
+      blk[:phis].reject! { |ph| dead[ph.name] }
+      blk[:instrs].reject! { |i| head(i) == "let" && dead[i[1]] && pure_rv?(i[3]) }
     end
   end
 
@@ -1044,9 +1117,29 @@ class Converter
     resolve(repl[a], repl)
   end
 
+  # x with its registers replaced; x itself (not a copy) when none is.
   def map_atoms(x, repl)
     case x
-    when Array then x.map { |y| map_atoms(y, repl) }
+    when Array
+      y = nil
+      k = 0
+      n = x.size
+      while k < n
+        e = x[k]
+        m = if e.is_a?(String)
+              repl.key?(e) && e.start_with?("%") ? resolve(e, repl) : e
+            elsif e.is_a?(Array)
+              map_atoms(e, repl)
+            else
+              e
+            end
+        unless m.equal?(e)
+          y ||= x.dup
+          y[k] = m
+        end
+        k += 1
+      end
+      y || x
     when String then reg?(x) ? resolve(x, repl) : x
     else x
     end
@@ -1054,14 +1147,28 @@ class Converter
 
   def count_atoms(x, uses)
     case x
-    when Array then x.each { |y| count_atoms(y, uses) }
+    when Array
+      x.each do |y|
+        if y.is_a?(String)
+          uses[y] += 1 if y.start_with?("%")
+        elsif y.is_a?(Array)
+          count_atoms(y, uses)
+        end
+      end
     when String then uses[x] += 1 if reg?(x)
     end
   end
 
   def atoms(x, out = [])
     case x
-    when Array then x.each { |y| atoms(y, out) }
+    when Array
+      x.each do |y|
+        if y.is_a?(String)
+          out << y if y.start_with?("%")
+        elsif y.is_a?(Array)
+          atoms(y, out)
+        end
+      end
     when String then out << x if reg?(x)
     end
     out
@@ -1090,11 +1197,19 @@ class Converter
     end
     @rpo.each do |b|
       blk = @out[b]
+      sorted_preds = nil
       blk[:phis].each do |ph|
-        unless ph.inc.keys.sort == @preds[b].sort
+        sorted_preds ||= @preds[b].sort
+        unless ph.inc.keys.sort == sorted_preds
           raise Fail, "phi #{ph.name} in B#{b}: arguments from #{ph.inc.keys.sort}, predecessors #{@preds[b].sort}"
         end
-        ph.inc.each { |p, v| atoms(v).each { |a| check.(a, p, Float::INFINITY) } }
+        ph.inc.each do |p, v|
+          if v.is_a?(String)
+            check.(v, p, Float::INFINITY) if v.start_with?("%")
+          else
+            atoms(v).each { |a| check.(a, p, Float::INFINITY) }
+          end
+        end
       end
       blk[:instrs].each_with_index do |i, k|
         uses = head(i) == "let" ? i[2..] : i[1..]
@@ -1720,7 +1835,9 @@ end
 # when a converted function does not verify (the message is on stderr already).
 # live: a Hash of the names a caller keeps ({ "name" => true }): a function outside it is skipped, not converted (its
 # conversion would be dropped afterwards; scripts/pathb-ssa-build's prune). nil converts every function.
-def convert_module(forms, live = nil)
+# emit: nil (the output is text: each form printed), or a lambda called with each form and its Converter (nil for a form
+# printed as it is), whose results are the output (scripts/pathb-ssa-build: forms, so that it does not read the text back).
+def convert_module(forms, live = nil, emit = nil)
   install_module(forms)
   converted = 0
   functions = 0
@@ -1733,7 +1850,7 @@ def convert_module(forms, live = nil)
     form = forms[fi]
     fi += 1
     unless head(form) == "function"
-      output << sx(form)
+      output << (emit ? emit.call(form, nil) : sx(form))
       next
     end
     next if live && !live.key?(form[1].raw.delete('"'))
@@ -1744,7 +1861,7 @@ def convert_module(forms, live = nil)
       conv = Converter.new(fn).run
     rescue Unsupported => e
       $stderr.write(("pathb-ssa: #{sx(fn.name)}: #{e.message}; left unconverted") + "\n")
-      output << sx(form)
+      output << (emit ? emit.call(form, nil) : sx(form))
       next
     rescue Fail => e
       $stderr.write(("pathb-ssa: VERIFY FAILED in #{sx(fn.name)}: #{e.message}") + "\n")
@@ -1756,7 +1873,7 @@ def convert_module(forms, live = nil)
       main_fn = fn
       main_out = conv.out
     end
-    output << conv.render
+    output << (emit ? emit.call(form, conv) : conv.render)
   end
   [output, functions, converted, promoted_total, main_fn, main_out]
 end
