@@ -490,6 +490,7 @@ module UopGen
            "#define G_NIN #{in_ids.size}", "#define G_OUT_REG #{rid[out_id]}", "#define G_OUT_OFF #{cap.output[1]}",
            "#define G_OUT_BYTES #{cap.output[2]}"]
       h += ["#define G_HMX 1", "#define G_VTCM_KB #{Integer(env.fetch("HMX_VTCM_KB", "256"))}", "void g_hmx_lock(void);", "void g_hmx_unlock(void);"] if hmx
+      h << "#define G_KEEP_HMX 1" if hmx && env_on(env, "DSP_GRAPH_KEEP_HMX", "0")
       h << "static const unsigned G_REG_BYTES[G_NREG] = {#{arr.(regions.map { |r| rnd(nb.(r)) })}};"
       h << "static const int G_REG_BLOB[G_NREG] = {#{arr.(regions.map { |r| blob_off.fetch(r, -1) })}};"
       unless reg_off.empty?
@@ -735,6 +736,10 @@ module UopGen
         static char g_hmx_power_ctx;
         static int g_hmx_powered;
         static hmx_rt_t g_hmx_rt;
+        #ifdef G_KEEP_HMX
+        static int g_hmx_held;
+        static unsigned char* g_hmx_gv;
+        #endif
         void g_hmx_lock(void) { HAP_compute_res_hmx_lock(g_hmx_rt.ctx); }
         void g_hmx_unlock(void) { HAP_compute_res_hmx_unlock(g_hmx_rt.ctx); }
         #endif
@@ -901,6 +906,9 @@ module UopGen
         int tg_graph_open(const char* uri, remote_handle64* h) { G_PERF(); *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
         int tg_graph_close(remote_handle64 h) {
           G_VTCM_RELEASE(); G_PERF_RELEASE();
+        #ifdef G_KEEP_HMX
+          if (g_hmx_held) { hmx_rt_release(&g_hmx_rt); g_hmx_held = 0; }
+        #endif
         #ifdef G_HMX
           if (g_hmx_powered) { HAP_power_destroy(&g_hmx_power_ctx); g_hmx_powered = 0; }
         #endif
@@ -1022,6 +1030,12 @@ module UopGen
            * unmapped address faults, unlike DDR slack). A cDSP that doesn't grant that much: the tile pool alone, and those regions in
            * one DDR block instead (same results, without the speed) */
           unsigned char* gv = 0;
+        #ifdef G_KEEP_HMX
+          /* G_KEEP_HMX (DSP_GRAPH_KEEP_HMX, a program alone in its PD): VTCM and the HMX context stay acquired from the first run to
+           * close, ~0.18 ms a run less */
+          if (g_hmx_held) gv = g_hmx_gv;
+          else {
+        #endif
           if (G_GVTCM_BYTES && !g_gvtcm_ddr) {
             if (hmx_rt_acquire(&g_hmx_rt, G_VTCM_KB * 1024 + G_GVTCM_BYTES + 4096) == 0) gv = g_hmx_rt.vtcm + G_VTCM_KB * 1024;
             else if (g_hmx_rt.ctx) hmx_rt_release(&g_hmx_rt);  /* granted without a VTCM pointer */
@@ -1034,6 +1048,10 @@ module UopGen
             if (hmx_rt_acquire(&g_hmx_rt, G_VTCM_KB * 1024)) { if (g_hmx_rt.ctx) hmx_rt_release(&g_hmx_rt); return AEE_ERESOURCENOTFOUND; }
             gv = g_gvtcm_ddr;
           }
+        #ifdef G_KEEP_HMX
+          g_hmx_held = 1, g_hmx_gv = gv;
+          }
+        #endif
           __hmx_vtcm = g_hmx_rt.vtcm; __hmx_gen++;
           __hmx_vtcm_size = G_VTCM_KB * 1024 + (gv && gv != g_gvtcm_ddr ? G_GVTCM_BYTES : 0);
           for (int i = 0; i < G_NREG; i++) if (G_REG_VTCM[i] >= 0) g_R[i] = gv + G_REG_VTCM[i];
@@ -1046,7 +1064,7 @@ module UopGen
           qurt_thread_t tid; int st;
           int created = qurt_thread_create(&tid, &ta, graph_thread, &j);
           if (created == 0) qurt_thread_join(tid, &st);
-        #ifdef G_HMX
+        #if defined(G_HMX) && !defined(G_KEEP_HMX)
           hmx_rt_release(&g_hmx_rt);
         #endif
           if (created || j.rc) return AEE_EFAILED;

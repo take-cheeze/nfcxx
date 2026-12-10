@@ -200,7 +200,9 @@ module UopGen
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
 
     # model (OnnxModel::Model) -> [DSPGraph::Capture, program lines]
-    def self.capture(model, arch: "v68")
+    # keep_hmx: the program holds VTCM and the HMX context from its first run to close (it must be the only HMX program the
+    # worker runs: one HMX context per PD)
+    def self.capture(model, arch: "v68", keep_hmx: false)
       g = model.graph
       regions = []
       calls = []
@@ -571,6 +573,7 @@ module UopGen
       state.sort_by! { |s| s[1] }
 
       env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - HMX_VTCM_KB - 72).to_s, "HMX_VTCM_KB" => HMX_VTCM_KB.to_s }
+      env["DSP_GRAPH_KEEP_HMX"] = "1" if keep_hmx
       inputs = g.inputs.map { |x| input_regions.fetch(x.name) { raise Error, "input #{x.name} is not used" } }
       cap = DG::Capture.new(regions, calls, inputs, [out_region.call, 0, total], state, env, (0...calls.size).to_a, arch)
       lines = ["ncalls #{calls.size}", "threads #{POOL}", "output_bytes #{total}"]
@@ -587,8 +590,8 @@ module UopGen
     end
 
     # model path -> the tghx artifact (emit, build with HEXAGON_SDK_ROOT / HEXAGON_TOOLCHAIN, pack); returns emit's info
-    def self.compile(onnx_path, artifact_path, workdir, arch: "v68")
-      cap, lines = capture(OM.load(onnx_path), arch: arch)
+    def self.compile(onnx_path, artifact_path, workdir, arch: "v68", keep_hmx: false)
+      cap, lines = capture(OM.load(onnx_path), arch: arch, keep_hmx: keep_hmx)
       info = DG.emit_capture(workdir, cap, cap.env)
       # the profile names calls in the order the program runs them (emit_capture's schedule), as the fork's program lines do
       order = DG.schedule(cap.calls, cap.env)
