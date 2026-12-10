@@ -737,9 +737,9 @@ static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sy
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name);  /* below */
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, nfcx_sym_name(sym));
+  return mrb_class_get_under_id(M, outer, nfcx_sym_name(sym));
 }
 
 /* a call by symbol, with its arguments as an array */
@@ -757,8 +757,12 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_i
 /* name overloads of the symbol functions above (a symbol macro is its name) */
 static inline RClass *mrb_module_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, name);
+  /* outer's constant (RGSS::Rect): the runtime finds a nested class through its outer only, not by its plain name */
+  mrb_value o, v;
+  if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
+  o = nfcx_class_value(outer);
+  mrbbc_getmcnst(&v, &o, name);
+  return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;

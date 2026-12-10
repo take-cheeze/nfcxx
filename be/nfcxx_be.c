@@ -172,6 +172,16 @@ void nf_put_unqualified_type(a_type_ptr type)
     case tk_nullptr:
       fputs("nullptr_t", nf_out);
       break;
+    case tk_vector:
+      if (nf_ld_blob) {
+        /* IR mode: a GNU vector is an object of its size (docs/notes/pathb-vectors.md) */
+        fprintf(nf_out, "(array %llu unsigned_char)", (unsigned long long)f_size_of_type(type));
+        break;
+      }
+      fputs("(vector ", nf_out);
+      nf_put_type(type->variant.vector.element_type);
+      fprintf(nf_out, " %llu)", (unsigned long long)f_size_of_type(type));
+      break;
     case tk_reflection:
       /* std::meta::info (-freflection): consteval-only, so a value of it has no meaning at run time; EDG's own lowering
          makes it a void * (lower_il.c, lower_type), and so does the IR (docs/notes/reflection.md) */

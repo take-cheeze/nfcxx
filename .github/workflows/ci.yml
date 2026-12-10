@@ -252,6 +252,19 @@ jobs:
           path: build/libclang-edg
           key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
+      # Emscripten (pinned by scripts/setup-emsdk.rb), for the wasm build of nfcast-py (tests/nfcast-py/run_wasm.sh).
+      - name: Restore Emscripten
+        if: matrix.emsdk
+        id: emsdk
+        uses: actions/cache@v6
+        with:
+          path: build/emsdk
+          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
+
+      - name: Install Emscripten
+        if: matrix.emsdk && steps.emsdk.outputs.cache-hit != 'true'
+        run: scripts/setup-emsdk.sh
+
       - name: Restore AngelScript
         if: matrix.angelscript
         uses: actions/cache@v6
@@ -727,6 +740,8 @@ jobs:
             - "scripts/pathb-borrowck.rb"
             - "scripts/response-file.rb"
             - "scripts/driver-options.rb"
+            # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
+            - "scripts/mrbbc-world-dump.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
@@ -1280,6 +1295,13 @@ jobs:
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
+
+      # Compiling from the entry (docs/notes/mrbbc-world-dump.md): llvm-to-pathb.rb's script world, built with the world dump of
+      # its boot (scripts/mrbbc-world-dump.rb in nfcast-rb, which needs the libuv installed above) as BC2CPP_WORLD_DUMP. The
+      # cases must match the interpreter and main-root reachability must prune.
+      - name: bc2cpp build from the world dump (llvm-to-pathb)
+        timeout-minutes: 20
+        run: LLVM_PATHB_WORLD_DUMP=1 LLVM_PATHB_BENCH_REPEAT=1 bundle exec tests/bc2cpp/run_llvm_to_pathb.sh
 
   mrbbc-worlds:
     needs: pathb-changes

@@ -16,6 +16,9 @@
 // --gems=GEM,... (the build's gems, with their dependencies) and --without-gem=GEM (a gem taken out, with the gems that depend
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
+// --unused-gems program.rite prints the gems of those options the program can leave out, one per line (mrb_lower.hpp,
+// unused_gems; with the reason on stderr when it may name any method); --without-unused-gems takes them out, for the
+// lowering and for --list-gems given the program.
 //
 // --world-enter makes each method body report its start to the runtime, so that the compiled program can take the world image
 // at its entry (docs/notes/mrbbc-world-image.md): MRBBC_WORLD_IMAGE=FILE MRBBC_WORLD_DUMP_AT=ENTRY ./program.
@@ -142,7 +145,7 @@ int dump_gem_layer(const std::string &layer) {
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
-  bool usage = false, report = false, list_gems = false;
+  bool usage = false, report = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -184,6 +187,10 @@ int main(int argc, char **argv) {
       }
     } else if (arg == "--list-gems") {
       list_gems = true;
+    } else if (arg == "--unused-gems") {
+      unused_gems = true;
+    } else if (arg == "--without-unused-gems") {
+      without_unused = true;
     } else if (arg.compare(0, 13, "--dump-layer=") == 0) {
       dump_layer = arg.substr(13);
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
@@ -228,7 +235,7 @@ int main(int argc, char **argv) {
       usage = true;
     }
   }
-  if (list_gems && !usage) {
+  if (list_gems && !usage && !(without_unused && path != nullptr)) {
     // the gems of the build the options describe, one per line, a removed one with a leading "-"
     try {
       for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
@@ -241,9 +248,10 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
-                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
+                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
+                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);
@@ -255,6 +263,21 @@ int main(int argc, char **argv) {
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
     mrbbc::kernel_calls_as_self_calls(m);
+    if (unused_gems || without_unused) {
+      std::string why;
+      const std::vector<std::string> out = mrbbc::unused_gems(m, options, &why);
+      if (!why.empty()) std::fprintf(stderr, "mrbbc_lower: every gem kept: %s\n", why.c_str());
+      if (unused_gems) {
+        for (const std::string &g : out) std::printf("%s\n", g.c_str());
+        return 0;
+      }
+      options.without_gems.insert(options.without_gems.end(), out.begin(), out.end());
+      if (list_gems) {
+        for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
+          std::printf("%s\n", g.c_str());
+        return 0;
+      }
+    }
     if (report) {
       std::size_t functions = 0;
       const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions);

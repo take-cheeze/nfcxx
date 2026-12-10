@@ -86,6 +86,13 @@ struct LowerOptions {
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
 
+// The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
+// gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is
+// the same without them. Empty, with *why set, when the program may name any method (it makes Symbols at run time and
+// calls methods by name, or it is one --module of several). --unused-gems prints them; --without-unused-gems takes them
+// out (docs/notes/mrbbc-pathb.md).
+std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options = {}, std::string *why = nullptr);
+
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options = {});
 
