@@ -178,6 +178,17 @@ A run is the time of the whole takeover, deopts and calls back into the interpre
 code is the sampler's or perf's (`docs/notes/ast.md`, "JIT"). Test: `tests/ast/profile/jit.lua` in `tests/ast/run.sh` (both loops named,
 the pairs well formed, and no profile without the switch).
 
+With the JIT's sampler on as well (`NFCAST_JIT_PROFILE=1` or `--jit-profile`, `docs/notes/ast.md`, "JIT profile"), its
+per-instruction samples go into the same file at exit (tid `0xFFFFFFFB`, `docs/notes/profile-format.md`, "JIT instruction
+samples"), and `prof2sql` stores them in `jit_regions` and `jit_insns`. A region's `site` is its loop's site in `sites`, so the
+time of the loop's runs and where in its code the samples fell join on `(run_id, site)`:
+
+```
+SELECT s.name, s.calls, s.inclusive_ns, i.line, sum(i.samples)
+  FROM sites s JOIN jit_regions r USING (run_id, site) JOIN jit_insns i USING (run_id, region)
+ GROUP BY s.site, i.line ORDER BY sum(i.samples) DESC;
+```
+
 Runtime additions this needed (`lib/prof/nfcxx_prof.h`):
 - `__nfcxx_prof_name(site, name)`: names a site that no symbol names; it replaces what `dladdr` would give. The tier's own
   functions (hashed sites, see "Next steps", item 4) do not use it yet, so their names are still whatever `dladdr` finds.

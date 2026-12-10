@@ -3,7 +3,7 @@
 # machine and the allocation totals, sites without self_instructions and the allocation counts; the CREATE statements of
 # commit 188e7da03) gets one run and two sites. The current prof2sql then opens it, adds the missing columns, keeps the old
 # rows (new columns 0 or NULL), and imports a cprog profile, twice. The checks then read the database: the columns exist,
-# PRAGMA user_version is 2, the old rows are unchanged, and the new rows are filled.
+# PRAGMA user_version is 3, the old rows are unchanged, and the new rows are filled.
 # PROF2SQL_SRC names another prof2sql.c to test, e.g. origin/main's, to show the failure before the change.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -67,10 +67,13 @@ for table, name in (("runs", "allocs"), ("runs", "alloc_bytes"), ("runs", "frees
 if columns("runs")["machine"][3] != 0 or columns("sites")["self_instructions"][3] != 0:
     fail("machine and self_instructions should allow NULL")
 
-# 2. the schema version is recorded
+# 2. the schema version is recorded (3: the nfcast JIT's jit_regions and jit_insns tables, created empty here)
 version = db.execute("PRAGMA user_version").fetchone()[0]
-if version != 2:
-    fail("PRAGMA user_version is %d, expected 2" % version)
+if version != 3:
+    fail("PRAGMA user_version is %d, expected 3" % version)
+for table in ("jit_regions", "jit_insns"):
+    if db.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0] != 0:
+        fail("%s should exist and be empty (the profile has no JIT samples)" % table)
 
 # 3. the old rows are unchanged, and the new columns hold 0 or NULL
 old_run = db.execute("SELECT run_id, source, format_version, events, threads, open_calls, machine, allocs, alloc_bytes, frees"
@@ -97,7 +100,7 @@ for run_id, machine, allocs, nbytes, frees in runs:
         fail("run %d: main should be called once with its allocations and no self_instructions (no callgrind): %r"
              % (run_id, main))
 
-# 5. the migration is idempotent: the version is 2 and the old row is still there
+# 5. the migration is idempotent: the version is 3 and the old row is still there
 if db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] != 3:
     fail("expected three runs in the database")
 print("PASS tests/prof migrate")
