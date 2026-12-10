@@ -244,10 +244,14 @@ In order of the expected gain on the programs above:
    makes and passes only to accessors and to bodies that only read it (see "Objects kept on the stack" in
    `mrbbc-pathb.md`): it is made in a slot of the C frame and moves to the heap before any call the lookup resolves to
    another method, and before any store or return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M
-   instructions). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
+   instructions). An instance a callee makes as its last act and returns (`def add(o) = V.new(...)`): **done** (see
+   "Objects a callee makes in its caller's slot" in `mrbbc-pathb.md`): the caller asks the callee to make it in the
+   caller's slot (vec: 95.4 M to 87.7 M instructions, 3 objects allocated, none reused; a micro-benchmark of such callees:
+   1,557 M to 1,269 M). A sealed body that passes its parameters on to other sealed bodies, any levels down: **done** (see
+   "Sealed bodies that pass their parameters on" there; 923 M to 813 M on its micro-benchmark). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
    the runtime has not read (see "Float items of Arrays" in `mrbbc-pathb.md`): nn allocates 7 Floats instead of
-   60,004 (38.3 M to 33.4 M instructions). Not done: an instance a callee returns into the caller's slot, scalar
-   replacement of objects, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values
+   60,004 (38.3 M to 33.4 M instructions). Not done: an instance returned two levels up or made by an operator method
+   (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values
    reused, a Float returned from a protected region or through a block, `*args` passed whole to a method that only
    indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another

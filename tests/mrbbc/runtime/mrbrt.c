@@ -19196,9 +19196,11 @@ void mrbbc_obj_dead(const MV *v, long e0) {
 }
 
 /* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
- * method whose callers take sets the cell, so a caller never reads one that another method set. */
+ * method whose callers take sets the cell, so a caller never reads one that another method set. (A stack object is no
+ * test here: a return moves the method's own to the heap first, and one made in the caller's slot (mrbbc_sret_ask) is the
+ * caller's, which mrbbc_obj_dead never pools.) */
 void mrbbc_esc_ret(const MV *v, long own, long e0) {
-  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ && !HDR(obj_of(v))->stack;
+  esc_cell_set = own != 0 && !esc_off && e0 == esc_epoch && tag_of(v) == MRBBC_OBJ;
   if (esc_cell_set) esc_cell = *v;
 }
 
@@ -19413,12 +19415,27 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   stk_made++;
   return 1;
 }
+/* (rec is NULL at the new of a method its caller did not ask for a slot, mrbbc_sret_take: the simple new then) */
 int mrbbc_new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, void *rec) {
+  if (rec == NULL) return new_simple(dst, cls, args, n, cellp, table, 0);
   return new_stack(dst, cls, args, n, cellp, table, 0, rec);
 }
 int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask,
                         void *rec) {
+  if (rec == NULL) return new_simple(dst, cls, args, n, cellp, table, fmask);
   return new_stack(dst, cls, args, n, cellp, table, fmask, rec);
+}
+
+/* Instances a callee makes in its caller's slot (mrb_lower.cpp's sret_*; "Objects a callee makes in its caller's slot" in
+ * mrbbc-pathb.md): the caller asks right before it calls the function of a method whose new is its last act, with the
+ * slot; the function takes the request on entry, before anything can raise or call, and its new fills the slot
+ * (mrbbc_new_stack) instead of taking a heap object. The request is the runtime's, so both tiers of nfcast-rb see it. */
+static void *sret_req;
+void mrbbc_sret_ask(void *rec) { sret_req = rec; }
+void *mrbbc_sret_take(void) {
+  void *r = sret_req;
+  sret_req = NULL;
+  return r;
 }
 
 /* *v moves to the heap when it is a stack object (once: the slot keeps the copy, which every later escape and fix gives) */

@@ -1,0 +1,1 @@
+- mrbbc: an instance that a callee makes as its last act and returns is made in its caller's stack slot, and a sealed method may pass a stack object on to other sealed methods (vec: 95.4 M to 87.7 M instructions, no instances reused or allocated in the loop).
