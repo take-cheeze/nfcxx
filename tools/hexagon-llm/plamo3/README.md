@@ -45,6 +45,17 @@ TOKENIZER_PYTHON=... run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --text "ä¼
 run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --warm --eval-ids prompt_and_fp32_output.npy --eval-from PROMPT_LEN   # teacher-forced
 ```
 
+Without the tinygrad fork, nfcxx compiles the same programs from standard ONNX ops (`docs/notes/uop-onnx-dsp.md`):
+
+```sh
+export_q8b.py CHECKPOINT blkstd --chunk 6 --rows 8 --head 1 --std   # int4 DequantizeLinear, RMSNormalization, RotaryEmbedding, ...
+python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f; onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2])' \
+  blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx                       # each chunk: int4 DequantizeLinear + MatMul -> MatMulNBits
+../common/compile_nfcxx.rb nb/chunk_00_05.onnx tghx/chunk_00_05.tghx   # HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN
+```
+
+The programs have the same inputs and outputs, so `run_q8b.py` runs them as it runs the fork's.
+
 `TOKENIZER_PYTHON` names a Python with the checkpoint's tokenizer dependencies (numba, transformers). The programs are 314,
 318, 318 and 464 MB, under the worker's 512 MB cap. The first run in a worker sends the empty caches in full (25 MB); later runs
 pass `--warm` to send none (the old slots stay masked).
@@ -60,9 +71,10 @@ pass `--warm` to send none (the old slots stay masked).
 | the same, gigabit link | 0.178 | 0.174 s | 0.004 s |
 | 256 slots, attention without a concat, the fork's row reductions | 0.153 | 0.151 s | 0.002 s |
 | the same, int4 GEMM in chunks with the codes by DMA (tinygrad#21) | 0.116 | 0.102 s | 0.002 s |
-| the same, the block written into the cache first, q/k norms summed whole (2026-12-10) | **0.095** | 0.092 s | 0.003 s |
+| the 0.116 build, the K = 2560 int4 GEMMs at DMA speed (tinygrad#22) | 0.100 | 0.096 s | 0.004 s |
+| the 0.116 build, the block written into the cache first, q/k norms summed whole (2026-12-10; apart from the row above) | **0.095** | 0.092 s | 0.003 s |
 
-(The 0.116 row is 8.6 tokens/s. On 2026-12-10 the 0.116 build measured 0.105 s/token, device 0.101 s, on a three-sentence
+(The 0.116 row is 8.6 tokens/s. The 0.100 row is 10.0 tokens/s on 32 sentences; the #21 build ran 0.104 s/token, device 0.100 s, on the same day. On 2026-12-10 the 0.116 build measured 0.105 s/token, device 0.101 s, on a three-sentence
 text; the 0.095 build measured on the same text right after. Its one layer runs 737 us of kernels besides the int4 GEMMs,
 against 1145 us; the 32-sentence run's output tokens and the teacher-forced agreement below are unchanged.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
 picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps, with the head on the DSP too. On the device,

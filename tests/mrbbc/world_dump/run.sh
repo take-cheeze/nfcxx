@@ -9,7 +9,13 @@
 #   - the layers are cached: a second program reuses them (the cached files are not written again);
 #   - without --entry the dump is taken at exit (the program runs to its end); an entry the program never calls is dumped at
 #     exit with entry_reached false;
-#   - mrbbc_lower --dump-layer of an unknown layer is a usage error.
+#   - mrbbc_lower --dump-layer of an unknown layer is a usage error;
+#   - the reflective sites (trace.rb): a send of a name known at run time in a method body is a site (its body, the path to
+#     its irep, its pc and name) with the names it was called with; a send of the boot code is none. At the entry the trace
+#     covers the boot ("trace": "entry"); with --until exit the world is still the one at the entry (the methods the boot ran
+#     only), but the program runs to its end and the trace covers it ("exit"): a site in a block, a splatted public_send and a
+#     method(name) included. world.json carries them. With the bc2cpp world built (build/bc2cpp/rpg-maker-clone), bc2cpp's
+#     WorldDump finds each site in its own compile of trace.rb, and prunes what the traced names leave out only when trusted.
 # Exit 77 (skip) without mrbc_rb (Prism; run under bundle exec) or the mruby tool.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -31,6 +37,7 @@ dump="$root/scripts/mrbbc-world-dump.rb"
 app=$root/tests/mrbbc/world_dump/app.rb
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
+trace=$root/tests/mrbbc/world_dump/trace.rb
 
 out=$(ruby "$dump" "$app" -o "$work/at" --entry 'Game#main_loop' --without-gem=time 2>&1) || bad "the dump at the entry: $out"
 [ "$out" = "$(printf 'hello x\nbefore')" ] || bad "the boot's output [$out] (the program stops when the entry starts)"
@@ -86,8 +93,74 @@ ruby -rjson -e '
   bad.("world Game: #{wc.("Game")&.slice("layer")}") unless wc.("Game")["layer"] == "app"
   order = wc.("Game")["methods"].map { |m| m["name"] }
   bad.("world Game methods in definition order: #{order}") unless order.index("initialize") < order.index("key_up")
+  bad.("a send of the boot is no reflective site: #{app["reflective_sites"]}") unless app["reflective_sites"] == [] &&
+                                                                                    app["trace"] == "entry"
   exit($fail ? 1 : 0)
 ' "$work/at" || fail=1
+
+# the reflective sites: at the entry, the boot's calls of them
+out=$(ruby "$dump" "$trace" -o "$work/trace-at" --entry 'Game#main_loop' 2>&1) || bad "the trace at the entry: $out"
+[ "$out" = before ] || bad "the trace at the entry: the output [$out]"
+ruby -rjson -e '
+  app = JSON.parse(File.read(ARGV[0]))
+  sites = app["reflective_sites"]
+  ok = app["trace"] == "entry" && sites.size == 1 &&
+       sites[0].slice("owner", "method", "singleton", "path", "sym", "calls", "complete", "names") ==
+       { "owner" => "Game", "method" => "handle", "singleton" => false, "path" => "", "sym" => "send", "calls" => 1,
+         "complete" => true, "names" => ["on_up"] } && sites[0]["pc"].is_a?(Integer)
+  puts "FAIL the trace at the entry: #{app["trace"]} #{sites}" unless ok
+  exit(ok ? 0 : 1)
+' "$work/trace-at/app.json" || fail=1
+# --until exit: the world at the entry, the trace to the end
+out=$(ruby "$dump" "$trace" -o "$work/trace-exit" --entry 'Game#main_loop' --until exit 2>&1) || bad "the trace to exit: $out"
+[ "$out" = "$(printf 'before\nu\nafter')" ] || bad "the trace to exit: the output [$out] (the program runs to its end)"
+ruby -rjson -e '
+  app = JSON.parse(File.read(File.join(ARGV[0], "app.json")))
+  w = JSON.parse(File.read(File.join(ARGV[0], "world.json")))
+  bad = ->(what) { puts "FAIL #{what}"; $fail = true }
+  bad.("the trace to exit: #{app.slice("trace", "entry_reached")}") unless app["trace"] == "exit" && app["entry_reached"]
+  entered = app["entered"].map { |m| m["name"] }
+  bad.("the methods the boot ran are those before the entry: #{entered}") unless entered == %w[handle on_up]
+  by = app["reflective_sites"].to_h { |s| [s["method"], s] }
+  want = { "handle" => ["", "send", 2, %w[on_up on_down]], "each_key" => ["0", "__send__", 2, %w[on_up on_down]],
+           "poke" => ["", "public_send", 1, %w[on_left]], "main_loop" => ["", "method", 1, %w[on_up]] }
+  bad.("the sites: #{by.keys}") unless by.keys.sort == want.keys.sort
+  want.each do |m, (path, sym, calls, names)|
+    s = by[m] || {}
+    bad.("the site of Game##{m}: #{s}") unless s["owner"] == "Game" && s["path"] == path && s["sym"] == sym &&
+                                              s["calls"] == calls && s["names"] == names && s["complete"]
+  end
+  bad.("world.json: #{w.slice("trace")}") unless w["trace"] == "exit" && w["reflective_sites"] == app["reflective_sites"]
+  exit($fail ? 1 : 0)
+' "$work/trace-exit" || fail=1
+world_root=$root/build/bc2cpp/rpg-maker-clone
+if [ -x "$world_root/3rd/mruby/bin/mrbc" ]; then
+  (cd "$world_root" && BC2CPP_WORLD_ROOT=$world_root MRBC=$world_root/3rd/mruby/bin/mrbc ruby -e '
+    nf, src, dump = ARGV
+    require "set"
+    require File.join(nf, "bc2cpp/scripts/bc2cpp/check_support")
+    require File.join(nf, "bc2cpp/tools/bc2cpp/registry")
+    require File.join(nf, "bc2cpp/tools/bc2cpp/main_reachability")
+    suite = FixtureCheck.new("world_dump_trace")
+    suite.require_mrbc!
+    w = WorldDump.read(dump)
+    suite.compile(File.read(src)) do |ireps, root|
+      registry = build_registry(ireps, root).first
+      suite.check("bc2cpp finds every traced site in its bytecode", WorldDump.sites(w, ireps, registry).size == w.sites.size)
+      keys = registry.values.flatten.select(&:irep).to_set { |d| "#{d.owner}##{d.name}" }
+      run = ->(trust) { MainReachability.analyze(ireps, registry, WorldDump.roots(w), prunable_keys: keys, seed_named: false,
+                                                 boot_world: w, trust_trace: trust) }
+      trusted, untrusted = run.(true), run.(false)
+      suite.check("trusted, the trace prunes what its names leave out (#{trusted.dead_keys.to_a.sort})",
+                  trusted.refusals.empty? && trusted.dead_keys == Set["Game#on_right"])
+      suite.check("without the opt-in every body is kept (would prune #{untrusted.would_prune.to_a.sort})",
+                  !untrusted.refusals.empty? && untrusted.dead_keys.empty? && untrusted.would_prune == Set["Game#on_right"])
+    end
+    suite.finish!
+  ' "$root" "$trace" "$work/trace-exit/world.json") > "$work/bc2cpp.out" 2>&1 || bad "bc2cpp on the trace: $(cat "$work/bc2cpp.out")"
+else
+  echo "mrbbc-world-dump: bc2cpp's side of the trace not checked (no bc2cpp world in build/bc2cpp/rpg-maker-clone)"
+fi
 
 # the cache: a second program reuses the layers
 stamp=$(stat -c %Y "$work"/cache/layers/*/core.json 2> /dev/null || stat -f %m "$work"/cache/layers/*/core.json)

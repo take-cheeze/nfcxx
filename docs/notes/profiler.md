@@ -162,6 +162,41 @@ join the default run if valgrind is assumed. Its checks: callgrind's self Ir sum
 least fib's self Ir; the callgrind entries of `main` and `fib` equal their nm addresses; and for each site the profile's
 calls equal callgrind's calls and `self_instructions` equals the self Ir found through nm.
 
+## nfcast JIT (`NFCAST_TIER_PROFILE=1` with `--jit`)
+
+The JIT's loops (`lib/ast/nfcast_jit.cpp`) are machine code with no C, so they cannot call the runtime themselves. The host calls it
+instead, around each run of a loop's code (`jit_enter` in `lib/ast/nfcast_tier.cpp`): one enter/exit pair per takeover, the exit
+recorded also when the run leaves by an error. The site is the 32-bit FNV-1a hash of the loop's name,
+`nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the same name perf sees (`NFCAST_JIT_PERF`, `docs/notes/ast.md`, "JIT"). The host
+names the site through `__nfcxx_prof_name`, so the string table and `prof2sql`'s `sites.name` show the loop.
+
+The host does not link `lib/prof`: `prof_bind` builds the runtime as the compiled units do (`build_prof_lib`) and `dlopen`s it. The
+loader then knows it by its soname, so a unit loaded before or after binds to the same copy and one file is written. When the runtime
+cannot be built or loaded, the loops run unprofiled (`NFCAST_TIER_DEBUG=1` says why).
+
+A run is the time of the whole takeover, deopts and calls back into the interpreter included: the per-instruction view of the
+code is the sampler's or perf's (`docs/notes/ast.md`, "JIT"). Test: `tests/ast/profile/jit.lua` in `tests/ast/run.sh` (both loops named,
+the pairs well formed, and no profile without the switch).
+
+With the JIT's sampler on as well (`NFCAST_JIT_PROFILE=1` or `--jit-profile`, `docs/notes/ast.md`, "JIT profile"), its
+per-instruction samples go into the same file at exit (tid `0xFFFFFFFB`, `docs/notes/profile-format.md`, "JIT instruction
+samples"), and `prof2sql` stores them in `jit_regions` and `jit_insns`. A region's `site` is its loop's site in `sites`, so the
+time of the loop's runs and where in its code the samples fell join on `(run_id, site)`:
+
+```
+SELECT s.name, s.calls, s.inclusive_ns, i.line, sum(i.samples)
+  FROM sites s JOIN jit_regions r USING (run_id, site) JOIN jit_insns i USING (run_id, region)
+ GROUP BY s.site, i.line ORDER BY sum(i.samples) DESC;
+```
+
+Runtime additions this needed (`lib/prof/nfcxx_prof.h`):
+- `__nfcxx_prof_name(site, name)`: names a site that no symbol names; it replaces what `dladdr` would give. The tier's own
+  functions use it too: a version's sites are named the first time it runs (`name_tier_sites`), as
+  `nfcast_tier:<chunk>:<line defined>:<function>`, or `nfcast_tier:<chunk>:<loop line>:loop in <function>` for a unit that starts
+  at a loop (`tests/ast/profile/two.lua` in `tests/ast/run.sh` checks the names of `tri` and `fib`).
+- `__nfcxx_prof_chunk(tid, data, bytes)`: writes a chunk with a reserved tid, for data the caller owns
+  (`docs/notes/profile-format.md`).
+
 ## Path B hooks (`--profile` on the SSA route)
 
 `scripts/pathb-cc.rb --profile` (and `scripts/pathb-ssa-build --profile`) sets `Qbe.prof` in `scripts/pathb-ssa-qbe.rb`. The

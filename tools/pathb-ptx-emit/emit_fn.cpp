@@ -1079,7 +1079,8 @@ void Fn::compile() {
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
-  if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0);
+  if (g_range_fold) fold_ranges(lines, prologue_, kernel ? maxntid_ : 0);
+  if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0, kernel, [this](const std::string &c) { return fresh(c); });
   if (g_device_checks && g_check_merge) merge_check_traps();
   if (g_dead_frame) drop_dead_frame();
 }
