@@ -3485,6 +3485,78 @@ Not done:
   blocks in class bodies.
 - A native mark callback under MMTk sees the unboxed words, not Floats.
 
+#### Floats across rescues and in blocks' upvars
+
+Three more of the gaps of "Float block results and Float readers", in the layouts where the lowered code reads Floats
+(`flt_inline`). `float_rescue_locals.rb`, `float_upvar_locals.rb` and `float_ary_sum.rb` cover them.
+
+- **Float locals of a function with a rescue** (`flt_catch_mode`, `flt_catch_pairs`, `flt_region_edge`, `mrb_lower.cpp`).
+  A function whose catch table is one rescue (no ensure, not nested, mixed or hosted: one protected region, with its
+  handler in the function's own code) keeps unboxed Float locals as one with no catch table does. The region is a function
+  of its own, so each function has its own pair (double and flag) of each such local, made at its start; `flt_local` is
+  switched to the pairs of the function the instruction is lowered in. The code before a protect call boxes the locals the
+  region may read (live at its first pc), and the region boxes, at its fall-out and at each exit trampoline
+  (`finish_region`), the locals live where the code goes on. A raise leaves the region by a long jump and loses its
+  doubles, so a local is taken only when it is dead where the handler starts: the liveness of the temporaries now runs in
+  such a function too, with an edge from each protected pc to the handler and the reads and writes of EXCEPT, RESCUE and
+  RAISEIF (`flt_catch_use`). A rescue clause that reads the local (`rescue; s + 100.0`) leaves it boxed.
+- **A Float returned from the protected region** (`flt_ret_region`). `def f(a, b) = a / b rescue 0.0`: the region's last
+  instruction is a `+ - * /` of a temporary R (or a MOVE of an unboxed local into it) and the code after the region is
+  `RETURN R` or a JMP to one. Such a body is a `flt_ret` body; the function takes the request on entry as before and posts
+  it again right before the protect call (`flt_region_ask`), the region's function takes it first thing
+  (`flt_region_take`), and the region's end gives the double (`emit_fret_give`): `unboxed_reader` takes the region's end
+  as R's reader. The RETURN outside then returns R's older value, which the caller does not read, as it got the double. A
+  region that raises took the request and gave nothing, so the handler's value is returned as a value.
+- **Float upvars of blocks** (`pvf_all`, `pvf_frame`, `pvf_set`, `pvf_upvar`, `pvf_return`, `pvf_expose_reads`;
+  `mrbbc_pvf_set`, `mrbbc_pvf_expose` in `mrbrt.c`). `s = 0.0; xs.each { |x| s += x * k }` made a box at each step for the
+  SETUPVAR. The creator's slot is the only place both functions see, and it holds values, so the double is kept in a box
+  that only that slot references: a private box, marked by the header bit an Array uses for `fitems` (no Float has items).
+  A local L of a body (not a class body) is a pvf local when a block sets it with SETUPVAR right after a `+ - * /` of the
+  value, every GETUPVAR and SETUPVAR of it in every block is one lowered here (level 0, the frame `%3`, or level 1 of a block
+  at depth 2, the home `%4`), no block in the body uses ARGARY, and a Float is likely (the body loads a Float literal into L,
+  or a block that sets it has a Float literal: a loop of Integers would only pay the tests). Then:
+  - a SETUPVAR of an operator's unboxed result writes the double into the slot's box when it is a private Float box (an
+    inline test of the kind byte and the bit), and otherwise makes one (`mrbbc_pvf_set`);
+  - every read that copies the slot's value out first makes the box an ordinary Float (clears the bit,
+    `mrbbc_pvf_expose`): the body's own instructions that read L (by `reg_use`), and a block's GETUPVAR whose reader is not
+    a Float operator. The next set then makes a new box, so an object a program holds never changes;
+  - a GETUPVAR whose reader is a Float operator copies the box into the temporary without exposing it, as the operator
+    reads only its double; the operator's slow path (`call_binop`, `Ctx::pvf_held`) exposes it first, as the runtime's
+    operator may hand it to program code;
+  - the block's value after `s += x` (a RETURN of the SETUPVAR's register right after it) would copy the box out: an inline
+    loop that drops the block's value (`pvf_drops`: each, times, upto, downto, each_with_index, each_with_object, step and
+    the Hash loops) puts the word 8 (never a value; the collector skips it) in the block's ret slot before the call, and
+    the block then returns its register's older value. Any other caller gets the slot's box, exposed (`v = l.(2.0);
+    v.equal?(s)` is true, as before), and a `flt_blk` loop that asked gets the double.
+  The bit needs no change in the collector: a private box is an ordinary Float object that one slot references.
+- **The blockless `Array#sum` of Floats** (`vals_sum_fd`). It raised NotImplementedError for any element but an Integer. It
+  now computes mruby's `Enumerable#sum` (0, then `+` of each element in order: an Integer sum until the first Float, a Float
+  from there on), and for an Array that still has unboxed items (`fitems`: map's result, a literal stored into) it reads
+  their doubles without boxing them, so `xs.map { |x| x * 0.5 }.sum` makes no box for the items.
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| catch (a Float loop in a method with a rescue, and `a / b rescue 0.0`, 2,000 calls each) | 404,001 | 2,001 | 41.4 M | 21.3 M |
+| upvar (`s += x * 1.5` in an each and an each_with_index of 100 Floats, 2,000 times) | 400,101 | 4,101 | 123.0 M | 119.3 M |
+| iters micro (each_with_object, map, map!, select, `ys.sum`, min_by, inject of Floats) | NotImplementedError | 808,101 | - | 524.1 M |
+
+Valgrind instruction counts, layout 8, QBE. The upvar loop saves the allocation but pays the box's test and the drop test;
+its gain in a program that collects is larger than the count shows. On the other benchmarks: mandel 106.1 M (106.1 M
+before), vec 80.1 M (80.1 M), nn 33.7 M (33.7 M), arrays 58.2 M (58.2 M), blocks 197.2 M (197.2 M), strings 92.9 M
+(92.9 M) and iters 473.1 M (473.1 M), with the same allocations.
+
+Not done:
+
+- Float locals of a function with an ensure, several rescues or nested regions, and a local the rescue clause reads (it
+  would need the doubles stored where the handler can read them, before each instruction that may raise).
+- A Float returned from inside a region by an early `return`, or by a call whose value the region's end returns.
+- Float upvars at level 2 and deeper (`mrbbc_upframe`), upvars a block only reads (no box is made then anyway, but the
+  operator reads it boxed), and the creator's own Float operators on such a local (they expose it: `s += x` in the
+  creator between the block's runs makes a new box at the block's next set).
+- map!, min_by and the other iterators the runtime runs (their blocks are called through `mrbbc_yield`), `min` and `max` of
+  an Array with unboxed items (they box them), and readers more general than `GETIV; RETURN` (`def x; @x; end` is the same
+  bytecode and was already a Float reader).
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
