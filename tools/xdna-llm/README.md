@@ -359,7 +359,9 @@ per-column rate), and the waits did not shrink.
 
 What does shorten a gather is the cores' own work in it: the residual update ran 60 cycles a 32-lane step, latency-bound;
 two independent 32-lane chains an iteration take 64 cycles for 64 (+160 B of program), and a mid launch drops
-from 930.2-930.6 to 928.0-928.1 us (step 24.84 -> 24.77 ms), `--check` the same.
+from 930.2-930.6 to 928.0-928.1 us (step 24.84 -> 24.77 ms), `--check` the same. Likewise the sum of squares (two
+accumulators) and the fp32 -> bf16 load of the SwiGLU output (32 lanes a step, 6 cycles for 32 instead of 10 for 16):
+924.4-924.6 us (step 24.64-24.68 ms). The GEMV core program is now 16,256 of 16,384 B.
 
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:

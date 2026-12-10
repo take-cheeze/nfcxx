@@ -33,7 +33,6 @@ __attribute__((noinline)) float rsqrt_mean(float ss) {
 }
 #endif
 
-static inline float sum16(aie::accum<accfloat, 16> a) { return aie::reduce_add(a.to_vector<float>()); }
 
 // fp32 products from three bf16 products: a = a_hi + a_lo (bf16 each), a b ~ a_hi b_hi + a_hi b_lo + a_lo b_hi,
 // relative error < 2^-16.  aie::mul on fp32 vectors spends nine bf16 products and its loops are latency-bound: the
@@ -157,15 +156,15 @@ void ldbf_c(const float *__restrict p, uint16_t *__restrict xin, float *__restri
 void ldf_c(const float *__restrict p, uint16_t *__restrict xin, float *__restrict st, int32_t idx) {
   aie::set_rounding(aie::rounding_mode::conv_even);  // the core default is floor: a downward bias on every input
   bfloat16 *d = (bfloat16 *)xin + idx * PIECE;
-  aie::accum<accfloat, 16> a = aie::zeros<accfloat, 16>();
-  for (int i = 0; i < PIECE; i += 16) chess_prepare_for_pipelining {
-    aie::accum<accfloat, 16> v;
-    v.from_vector(aie::load_v<16>(p + i));
-    aie::vector<bfloat16, 16> b = v.to_vector<bfloat16>();
+  a32 a = aie::zeros<accfloat, 32>();
+  for (int i = 0; i < PIECE; i += 32) chess_prepare_for_pipelining {
+    a32 v;
+    v.from_vector(aie::load_v<32>(p + i));
+    b32 b = v.to_vector<bfloat16>();
     aie::store_v(d + i, b);
     a = aie::add(a, b);
   }
-  float t = sum16(a);
+  float t = sum32(a);
   st[S_SX] = idx ? st[S_SX] + t : t;
 }
 #endif
@@ -173,13 +172,17 @@ void ldf_c(const float *__restrict p, uint16_t *__restrict xin, float *__restric
 #ifdef K_SS
 // sum of squares of a piece into st[S_SS]; copy (the first launch's embedding row): also h1 = p, into st[S_SS2]
 void ss_c(const float *__restrict p, float *__restrict h1, float *__restrict st, int32_t idx, int32_t copy) {
-  a32 a = aie::zeros<accfloat, 32>();
-  for (int i = 0; i < PIECE; i += 32) {
-    v32 v = aie::load_v<32>(p + i);
-    if (copy) aie::store_v(h1 + idx * PIECE + i, v);
+  a32 a = aie::zeros<accfloat, 32>(), a2 = aie::zeros<accfloat, 32>();
+  for (int i = 0; i < PIECE; i += 64) {  // two independent chains: the loop is latency-bound
+    v32 v = aie::load_v<32>(p + i), v2 = aie::load_v<32>(p + i + 32);
+    if (copy) {
+      aie::store_v(h1 + idx * PIECE + i, v);
+      aie::store_v(h1 + idx * PIECE + i + 32, v2);
+    }
     a = sq3(a, split(v));
+    a2 = sq3(a2, split(v2));
   }
-  float t = sum32(a);
+  float t = sum32(aie::add(a, a2));
   int slot = copy ? S_SS2 : S_SS;
   st[slot] = idx ? st[slot] + t : t;
 }
