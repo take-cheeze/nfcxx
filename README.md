@@ -80,6 +80,7 @@ tests/qbe-mir/eh-host.sh  # an exception thrown in qbemir-compiled code, caught 
 tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test compiles nothing
 tests/qbe-mir/cache-trim.sh  # the code cache's bound (QBEMIR_CACHE_MAX): least recently used files deleted past it
 tests/qbe-mir/gdb-jit.sh  # gdb names qbemir's functions in backtraces and breakpoints (GDB's JIT interface; skipped without gdb)
+tests/qbe-mir/tierup.sh   # the sljit tier's hot functions compiled again by MIR while they run (QBEMIR_TIERUP): results, threads, exceptions
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".
