@@ -8,12 +8,17 @@
 # name on an sljit function and one on its tier-up stub ("NAME [entry]"), a function before and after its tier-up
 # (QBEMIR_TIERUP=1: one breakpoint with a location in each version), and the C++ throw through sljit frames.
 # Skips (exit 0) when gdb is not installed. Needs scripts/setup-qbe-mir.sh.
+# QBEMIR_ARCH (tests/qbe-mir/arch.sh): another target's qbemir-run runs under qemu's gdb stub (qemu-<arch> -g PORT),
+# debugged by gdb-multiarch, "run" becoming "continue"; QBEMIR_GDB=1 there, since qemu hides the tracer from the process.
 set -u
 cd "$(dirname "$0")/../.."
 root=$PWD
-run=$root/build/qbe-mir/qbemir-run
+. tests/qbe-mir/arch.sh
+run=$qmdir/qbemir-run
 [ -x "$run" ] || { echo "qbe-mir: run scripts/setup-qbe-mir.sh first" >&2; exit 2; }
-command -v gdb >/dev/null 2>&1 || { echo "qbe-mir gdb-jit: skipped (no gdb)"; exit 0; }
+gdb=gdb
+[ ${#qmexec[@]} -eq 0 ] || gdb=gdb-multiarch
+command -v $gdb >/dev/null 2>&1 || { echo "qbe-mir gdb-jit: skipped (no $gdb)"; exit 0; }
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 pass=0 fail=0
@@ -42,9 +47,13 @@ export function w $main() {
 }
 EOF
 # an inline asm helper as Path B writes one (scripts/pathb-ssa-qbe.rb), which reads address 0 too
+case $qmarch in
+riscv64) body=('	addi sp, sp, -16' '	sd ra, 8(sp)' '	sd s0, 0(sp)' '	addi s0, sp, 16' '	lw a0, 0(zero)'
+               '	ld ra, 8(sp)' '	ld s0, 0(sp)' '	addi sp, sp, 16' '	ret') ;;
+*) body=('	pushq %rbp' '	movq %rsp, %rbp' '	movl 0, %eax' '	popq %rbp' '	ret') ;;
+esac
 helper=$(printf '%s\n' '.text' '.weak __pathb_asm_gdbtest' '.type __pathb_asm_gdbtest, @function' \
-  '__pathb_asm_gdbtest:' '	pushq %rbp' '	movq %rsp, %rbp' '	movl 0, %eax' '	popq %rbp' '	ret' \
-  '.size __pathb_asm_gdbtest, .-__pathb_asm_gdbtest' | base64 -w0)
+  '__pathb_asm_gdbtest:' "${body[@]}" '.size __pathb_asm_gdbtest, .-__pathb_asm_gdbtest' | base64 -w0)
 cat > "$d/asm.ssa" <<EOF
 export function w \$main() {
 @s
@@ -120,7 +129,15 @@ gdbrun() {   # gdbrun OUT GDB-COMMANDS... -- QBEMIR-RUN-ARGS...
   local cmds=()
   while [ "$1" != -- ]; do cmds+=(-ex "$1"); shift; done
   shift
-  (cd "$d" && timeout 120 gdb -q -batch -nx -ex "set breakpoint pending on" "${cmds[@]}" --args "$run" "$@") >"$out" 2>&1
+  if [ ${#qmexec[@]} -eq 0 ]; then
+    (cd "$d" && timeout 120 gdb -q -batch -nx -ex "set breakpoint pending on" "${cmds[@]}" --args "$run" "$@") >"$out" 2>&1
+    return
+  fi
+  local port=$((20000 + RANDOM % 20000)) c=() x
+  for x in "${cmds[@]}"; do [ "$x" = run ] && x=continue; c+=("$x"); done
+  (cd "$d" && { QBEMIR_GDB=${QBEMIR_GDB-1} timeout 120 "${qmexec[@]}" -g "$port" "$run" "$@" & sleep 1
+    timeout 120 gdb-multiarch -q -batch -nx -ex "set sysroot $QEMU_LD_PREFIX" -ex "file $run" \
+      -ex "target remote :$port" -ex "set breakpoint pending on" "${c[@]}"; wait; }) >"$out" 2>&1
 }
 
 check() {   # check NAME OUT PATTERN... (each an extended regexp, in order, one per backtrace line)
@@ -138,7 +155,7 @@ check "crash, lazily compiled" "$d/lazy" "${crash[@]}"
 gdbrun "$d/eager" run bt -- --eager leaf.ssa middle.ssa main.ssa
 check "crash, compiled at link" "$d/eager" "${crash[@]}"
 mkdir -p "$d/cache"
-( (cd "$d" && "$run" --eager --cache cache leaf.ssa middle.ssa main.ssa) ) >/dev/null 2>&1   # fills the cache, crashes
+( (cd "$d" && exec "${qmexec[@]}" "$run" --eager --cache cache leaf.ssa middle.ssa main.ssa) ) >/dev/null 2>&1   # fills the cache, crashes
 gdbrun "$d/cached" run bt -- --cache cache leaf.ssa middle.ssa main.ssa
 if ls "$d/cache"/*.qmc >/dev/null 2>&1; then check "crash, from the code cache" "$d/cached" "${crash[@]}"
 else echo "FAIL crash, from the code cache: no cache file"; fail=$((fail+1)); fi
@@ -171,8 +188,12 @@ sl "sljit breakpoint" "$d/sl3" leaf middle main && \
 gdbrun "$d/sl4" "break 'slmid [entry]'" run bt -- --sljit mirsl.ssa
 check "breakpoint on a tier-up stub" "$d/sl4" "#0 .* in slmid \[entry\] \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
 QBEMIR_TIERUP=1 gdbrun "$d/sl5" "break tleaf" run bt continue bt continue bt "info breakpoints" -- --sljit tier.ssa
+# (riscv64: GDB's prologue analysis takes the load of MIR's tleaf, its first instruction, for prologue and puts the
+# breakpoint after it, so the second call stops at the crash, in MIR's version: one stop fewer)
+again=("#0 .* in tleaf \(\)" "#1 .* in main \(\)")
+[ "$qmarch" = riscv64 ] && again=()
 if grep -Eq '^1\.2 ' "$d/sl5"; then
-  check "before and after tier-up" "$d/sl5" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" \
+  check "before and after tier-up" "$d/sl5" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "${again[@]}" \
     "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
 else echo "FAIL before and after tier-up: no location of the breakpoint in each version"; sed 's,^,     ,' "$d/sl5"; fail=$((fail+1)); fi
 QBEMIR_GDB=0 gdbrun "$d/sloff" run bt -- --sljit leaf.ssa middle.ssa main.ssa
@@ -184,7 +205,7 @@ if PATHB_KEEP=$d NFCXX_PATH=b ./nfcxx tests/qbe-mir/cases/eh_frames.cpp -o "$d/n
    && scripts/pathb-ssa-build --il="$d/eh_frames.ssa" -o /dev/null "$d/eh_frames.ir" >>"$d/err" 2>&1; then
   throw=("__cxa_throw" "in thrower\(int\) \(\)" "in mid\(int, long" "in outer\(int, int\*\) \(\)" "in main \(\)"
     "main \(.*qbemir-run\.c")
-  libs=(-l libstdc++.so.6 -l libatomic.so.1 -l "$root/build/qbe-mir/libnfcxxld.so")
+  libs=(-l libstdc++.so.6 -l libatomic.so.1 -l "$qmdir/libnfcxxld.so")
   gdbrun "$d/throw" "catch throw" run bt -- "${libs[@]}" eh_frames.ssa
   check "C++ throw" "$d/throw" "${throw[@]}"
   QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/slthrow" "catch throw" run bt -- --sljit "${libs[@]}" eh_frames.ssa

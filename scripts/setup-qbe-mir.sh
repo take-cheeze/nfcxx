@@ -12,12 +12,19 @@
 # The submodule follows nfcxx, the branch merging them (.gitmodules). sljit (the submodule 3rd/sljit, upstream
 # zherczeg/sljit) is the baseline tier's code generator (tools/qbe-mir/qbesljit.c, qbemir_sljit). QBE's parse.c,
 # util.c and cfg.c come from 3rd/qbe as they are: parse-hooks.h turns parse.c's exit on an error into a return.
+# Targets (docs/notes/qbe-mir.md, "Targets"): the one of $CC (`$CC -dumpmachine`: x86_64, riscv64, ...), whose pieces
+# are tools/qbe-mir/qbemir-<arch>.c and qbesljit-<arch>.c. A cross build goes to build/qbe-mir-<arch>:
+#   CC=riscv64-linux-gnu-gcc scripts/setup-qbe-mir.sh    # build/qbe-mir-riscv64 (run it with qemu-riscv64)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 mir=$root/3rd/mir
 sljit=$root/3rd/sljit/sljit_src
-out=$root/build/qbe-mir
 cc=${CC:-cc}
+arch=$("$cc" -dumpmachine | cut -d- -f1)
+if [ "$arch" = "$(uname -m)" ]; then out=$root/build/qbe-mir; else out=$root/build/qbe-mir-$arch; fi
+for f in qbemir qbesljit; do
+  [ -f "$root/tools/qbe-mir/$f-$arch.c" ] || { echo "setup-qbe-mir: no qbemir for $arch (tools/qbe-mir/$f-$arch.c)" >&2; exit 1; }
+done
 jobs=$(nproc 2>/dev/null || echo 4)
 
 git -C "$root" submodule update --init 3rd/qbe 3rd/mir 3rd/sljit
@@ -26,7 +33,11 @@ rm -rf "$out"
 mkdir -p "$out/o"
 q=$root/3rd/qbe
 t=$root/tools/qbe-mir
-printf '#define Deftgt T_amd64_sysv\n' > "$out/o/config.h"
+case $arch in
+x86_64) printf '#define Deftgt T_amd64_sysv\n' ;;
+riscv64) printf '#define Deftgt T_rv64\n' ;;
+*) printf '#define Deftgt T_arm64\n' ;;
+esac > "$out/o/config.h"
 mirflags=(-O3 -DNDEBUG -fPIC -g -std=gnu11 -fsigned-char -w)
 qflags=(-O2 -fPIC -g -std=c99 -D_GNU_SOURCE -w -I"$out/o" -I"$q")
 pids=()
@@ -40,22 +51,26 @@ slflags=(-DSLJIT_CONFIG_AUTO=1 -DSLJIT_DEBUG=0 -DSLJIT_VERBOSE=0 -I"$sljit")
 "$cc" -O2 -fPIC -g -std=gnu11 -w "${slflags[@]}" -c "$sljit/sljitLir.c" -o "$out/o/sljit.o" & pids+=($!)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter "${slflags[@]}" -I"$out/o" -I"$q" -I"$mir" \
   -c "$t/qbesljit.c" -o "$out/o/qbesljit.o" & pids+=($!)
+"$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter "${slflags[@]}" -I"$out/o" -I"$q" -I"$mir" \
+  -c "$t/qbesljit-$arch.c" -o "$out/o/qbesljit-arch.o" & pids+=($!)
 # the code cache's files are for this build only: its key holds a hash of qbemir's and MIR's code generator sources
-build=$(cat "$t/qbemir.c" "$t/qbemir-elf.c" "$t/qbesljit.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
-  "$mir"/mir-x86_64.c | sha1sum | cut -c1-16)
+build=$(cat "$t/qbemir.c" "$t/qbemir-elf.c" "$t/qbesljit.c" "$t/qbemir-$arch.c" "$t/qbesljit-$arch.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c \
+  "$mir"/mir-gen.h "$mir"/mir-gen-$arch.c "$mir"/mir-$arch.c | sha1sum | cut -c1-16)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -DQBEMIR_BUILD="\"$build\"" -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -c "$t/qbemir-elf.c" -o "$out/o/qbemir-elf.o" & pids+=($!)
+"$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$t" \
+  -c "$t/qbemir-$arch.c" -o "$out/o/qbemir-arch.o" & pids+=($!)
 "$cc" -O2 -g -Wall -I"$t" -c "$t/qbemir-run.c" -o "$out/o/qbemir-run.o" & pids+=($!)
 # Path B's support library (be/nfcxx_ldrt.c: long double, __int128, __atomic_*_N, __builtin_cpu_*), which native Path B
 # links take as libnfcxxld.a, as a shared object for `qbemir-run -l` (C++ from Path B in process)
 "$cc" -O2 -fno-strict-aliasing -fPIC -shared -o "$out/libnfcxxld.so" "$root/be/nfcxx_ldrt.c" -lm & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
-ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbemir-elf,qbesljit,sljit,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
+ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbemir-elf,qbemir-arch,qbesljit,qbesljit-arch,sljit,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
 # The same as a shared object that exports only qbemir_* (everything else is local, so a host's symbols cannot interpose on
 # QBE's or MIR's): lib/eval dlopens it for its qbemir route (docs/notes/eval.md), so that hosts need not link MIR.
 printf '{ global: qbemir_*; local: *; };\n' > "$out/o/libqbemir.map"
 "$cc" -shared -o "$out/libqbemir.so" -Wl,--version-script="$out/o/libqbemir.map" \
-  "$out"/o/{qbemir,qbemir-elf,qbesljit,sljit,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o -ldl -lm -lpthread
+  "$out"/o/{qbemir,qbemir-elf,qbemir-arch,qbesljit,qbesljit-arch,sljit,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o -ldl -lm -lpthread
 "$cc" -rdynamic -o "$out/qbemir-run" "$out/o/qbemir-run.o" "$out/libqbemir.a" -ldl -lm -lpthread
 echo "built: $out/qbemir-run, $out/libqbemir.a, $out/libqbemir.so, $out/libnfcxxld.so"

@@ -365,6 +365,11 @@ none refused (`tests/qbe-mir/expected`); and qbemir's own in the same form, `tes
 (a template with pointers, 64-byte-aligned thread-local data, `env` through a function pointer, narrow references).
 - **`abi10`:** its C driver is wrong when c2mir compiles it, because c2mir passes 128-byte-aligned structs differently
   from gcc. That IL runs against a gcc-built host instead (`tests/qbe-mir/abi10-host.c`).
+- **`abi_cc`** (`tests/qbe-mir/il/abi_cc.ssa`, qbemir's own): calls both ways between IL and gcc's code
+  (`tests/qbe-mir/abi_cc-host.c`) with many float and int arguments, small and floating point structs, structs by
+  reference and aggregates returned, so that MIR's and sljit's calls are checked against gcc's, not against each other.
+  It found a bug in qbemir's `call()` on x86-64: a call with an aggregate result and aggregate arguments took the
+  result's class from the last argument. `run.sh` counts 95 with it and `tls_env_narrow`.
 
 The fib example from the design discussion translates in about 0.3 ms and links in 0.2 ms.
 
@@ -713,6 +718,116 @@ Only code that is not yet tiered pays this, and frames that were already running
   saving of float registers around calls (`fsave`) are the larger part now.
 - Allocs on a loop: a second, growing area addressed through a frame slot (rsp must stay put for the unwind rule and
   the stack arguments).
+
+## Targets
+
+qbemir and its sljit tier are built for the target of `$CC` (`$CC -dumpmachine`); what depends on it is in one file
+each, behind a small interface:
+
+| file | interface | what it holds |
+|---|---|---|
+| `tools/qbe-mir/qbemir-<arch>.c` | `qbemir-arch.h` | QBE's `Target` for the parser; the C ABI class of an aggregate (`AClass`: in memory, or one or two parts of a class at an offset) and how MIR passes it (`qarch_blktype`: a block type, or `MIR_T_UNDEF` for its parts as scalars); the unwind rules of MIR's frame (CIE and FDE instructions from the code hook's `MIR_gen_frame_t`); the code cache's call relocations; the cycle counter; and for `qbemir-elf.c` the ELF machine, GDB's view of MIR's prologue and the inline asm object's relocations |
+| `tools/qbe-mir/qbesljit-<arch>.c` | `qbesljit-arch.h` | the sljit tier's calls and parameters beyond sljit's own (the classification, raw instructions that load and store the argument registers and call), the prologue sljit writes (read back for the FDE), the tier-up stub, and tierhot with the floating point scratch registers kept |
+
+`scripts/setup-qbe-mir.sh` builds the host's target into `build/qbe-mir`, another (a cross compiler as `CC`) into
+`build/qbe-mir-<arch>`. The tests take the target from `QBEMIR_ARCH` (`tests/qbe-mir/arch.sh`, sourced by each script):
+another target's programs run under `qemu-<arch>` (`QBEMIR_EMU`), with the cross compilers as `CC` and `CXX` (C hosts,
+inline asm) and a sysroot of symbolic links to `/usr/<arch>-linux-gnu` as `QEMU_LD_PREFIX` (made in its build
+directory: c2mir reads `/usr/include`). A test list of its own is `tests/qbe-mir/expected-<arch>` when there is one
+(none so far). Path B makes x86-64 IL; another target runs it as far as the two agree (sizes, `va_list`, `long double`).
+
+```
+CC=riscv64-linux-gnu-gcc scripts/setup-qbe-mir.sh     # build/qbe-mir-riscv64
+QBEMIR_ARCH=riscv64 tests/qbe-mir/run.sh              # (and cache.sh, cache-trim.sh, sljit.sh, tierup.sh, eh-host.sh, gdb-jit.sh, cases.sh)
+```
+
+x86-64 (SysV) is the code that was there, moved: `qbemir-x86_64.c`, `qbesljit-x86_64.c`.
+
+### RISC-V
+
+RISC-V 64 Linux, RV64GC with the LP64D ABI, tried under qemu-user (`qemu-riscv64`) with Ubuntu's cross toolchain
+(`riscv64-linux-gnu-gcc`, `g++`) and `gdb-multiarch`.
+
+**MIR.** MIR's riscv64 back end runs its own C tests under qemu as well as it does on x86-64 (the failures are headers
+missing from the cross sysroot and x86-only tests). qbemir needs three changes to it, on the branch `riscv64` of the
+submodule (on `nfcxx`; not pushed, not merged into `nfcxx` yet):
+- **the code hook and relocatable code** (`code-hook`, `code-relocs` for riscv64): the frame (fp kept, the saved
+  registers, s0 and ra among them, at their offsets from fp, and the new `MIR_gen_frame_t.cfa_off`: CFA = fp +
+  `cfa_off`, the frame's size), each call, and the relocations. riscv64 code loads every address from a constant pool
+  and calls through a register, so the only relocations are 64-bit absolute ones at the pool's slots (and self-relative
+  ones for switch tables): no call or jump to patch. `MIR_gen_builtin_addr` covers riscv64's builtins.
+- **va_start after named arguments on the stack:** with a0-a7 used by named arguments, `va_start` pointed at
+  `prev sp + (n - 8) * 8`, past the named floating point and block arguments on the stack: `vararg2`'s functions with
+  ten ints and ten doubles read the wrong varargs.
+- **a float argument in an integer register when fa0-fa7 are used:** the psABI passes it there (as a vararg), MIR put
+  it on the stack, so MIR's code and gcc's disagreed from the ninth float argument on. MIR's own calls agreed with
+  each other, so QBE's tests did not see it; the sljit tier (and `tests/qbe-mir/il/abi_cc.ssa`, against gcc) did.
+
+**qbemir** (`qbemir-riscv64.c`):
+- **ABI:** aggregates as QBE's `rv64/abi.c` classifies them: larger than 16 bytes by reference (MIR copies a block
+  and passes its address); a struct of one or two scalars, at least one a float (no unions), in fa and a registers
+  when there are enough of both and it is not a vararg, otherwise in one or two integer registers (MIR's block
+  case). MIR has no case for the floating point struct, so qbemir passes its parts as scalar arguments (`MIR_T_UNDEF`)
+  and returns them as two results; a parameter of that kind is two parameters stored into a buffer on entry.
+- **Unwinding:** the CIE (data alignment -8, return address column ra, CFA = sp on entry) and, from the code hook, an
+  FDE whose rule holds at every call: CFA = s0 + `cfa_off`, each saved register at its offset. Exceptions land as on
+  x86-64 (qbemir's personality wrapper at the call's return address).
+- **TLS, env, narrow references:** as on x86-64 (`qbemir.tls.base`, the env cell). Data that narrow (32-bit)
+  references reach goes to the low 2 GiB: riscv64 Linux has no `MAP_32BIT`, so qbemir asks `mmap` for addresses from
+  256 MiB up until it gets one below 2 GiB.
+- **Code cache:** the ABS64 and SELF64 relocations, nothing else (`qarch_relsize`).
+- **GDB:** `EM_RISCV` objects; MIR's prologue for GDB is `addi sp; sd ra; sd s0; mv s0, sp` (or `c.mv`).
+- **Inline asm:** the helpers are assembled with `-mno-relax` (no relaxation relocations to apply) and loaded with
+  `R_RISCV_64`, `32`, `32_PCREL`, `ADD*`/`SUB*`/`SET*`, `CALL`/`CALL_PLT` (through a 24-byte stub `auipc t1; ld t1;
+  jr t1` when the target is out of reach), `JAL`, `BRANCH`, `RVC_JUMP`/`RVC_BRANCH`, `PCREL_HI20`/`GOT_HI20` with their
+  `PCREL_LO12_I`/`S` (the LO12 finds its HI20 by the label), and `HI20`/`LO12` when the address fits.
+- **Atomics:** MIR's riscv64 code for qbemir's helpers (`qbemir.cas.*`, xadd) as they are: C compiled by gcc.
+
+**sljit tier** (`qbesljit-riscv64.c`):
+- **Calls and parameters** beyond sljit's own, as the psABI has them (the classification above, plus a float in an
+  integer register when fa0-fa7 are used, a variadic aggregate of 16-byte alignment in an even register pair, an
+  aggregate split between a7 and the stack). The raw instructions are `ld`/`lw`/`fld`/`flw` and `sd`/`fsd` from the
+  frame (a `w` argument loaded with `lw`, sign-extended as the psABI wants; a float with `flw`, NaN-boxed), through
+  t2 when an offset does not fit 12 bits; the call is `jalr ra, 0(t1)`, the target moved from a5 to t1 before the
+  argument registers are loaded. `vaarg` reads `va_list` as a pointer to the next 8-byte slot.
+- **A variadic function stays MIR's:** its varargs must follow its register save area just below the CFA, where
+  sljit's prologue puts ra and the saved registers. (`tests/qbe-mir/sljit/refused-riscv64` lists the tests this
+  leaves to MIR under `QBEMIR_SLJIT_FORCE`: `vararg1`, `vararg2`.)
+- **Unwinding:** sljit's prologue is read back: `addi sp, sp, -N` (or `c.addi16sp`; past 2 KiB -2048 first, the rest
+  by `addi` or a `sub` of t1 loaded by `lui`/`addi`/`xori`), then `sd`/`c.sdsp` of ra and the saved registers and
+  `fsd`/`c.fsdsp` of the floating point ones, up to the first store of a register that is not callee-saved.
+- **sljit's code size:** `sljit_get_generated_code_size` says twice the size of riscv code (it counts 16-bit units as
+  4 bytes), so each FDE and GDB symbol covered the next function too, and GDB unwound a breakpoint in one function by
+  the next one's rule; qbesljit halves it (`qsl_codesize`). A bug to report upstream.
+- **Tiering:** the stub is `auipc t1, 0; ld t1, 16(t1); jr t1` and the 8-byte target (24 bytes, the cache flushed after
+  writing it); tierhot keeps ft0-ft11 and fa0-fa7 around the call.
+
+**Tests** (qemu-riscv64, `QBEMIR_ARCH=riscv64`):
+
+| test | result |
+|---|---|
+| `run.sh` | 94 passed, 0 failed (x86-64's 95 but `dark.ssa`, which QBE skips on rv64); the same with `-O0 --eager` |
+| `cache.sh` | 92 passed (326 functions from the cache), 0 failed |
+| `cache-trim.sh` | 109 passed, 0 failed |
+| `eh-host.sh` (the IL made by Path B on the host, the host program by `riscv64-linux-gnu-g++`) | ok |
+| `gdb-jit.sh` (`gdb-multiarch` against `qemu-riscv64 -g`) | 14 ok, 0 failed |
+| `sljit.sh --cases` | 94 and 94 (`--eager`) passed; 92 with every function sljit's (`vararg1`, `vararg2` left to MIR); exceptions ok; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
+| `tierup.sh` | ok (kernels, exceptions, landing pads; 1, 5 and 100 threads) |
+| `cases.sh` (Path B's x86-64 IL) | 68 ok, 6 failed, 1 skipped: x86-64's 5 known failures (nfcxx's step) and `cpu_supports` |
+
+`gdb-jit.sh` under qemu: "run" becomes "continue" against qemu's gdb stub, and qbemir is told to register
+(`QBEMIR_GDB=1`), since qemu hides the debugger from the process. GDB's riscv prologue analysis takes the load in
+MIR's one-instruction `tleaf` for prologue and puts a breakpoint after it, so the tier-up test there stops once fewer.
+
+**Not done:**
+- A variadic function in the sljit tier (see above).
+- MIR's interpreter shim (`_MIR_get_interp_shim`) still takes a ninth float argument from the stack; qbemir does not
+  use MIR's interpreter. `_MIR_get_ff_call` is fixed.
+- Path B targets x86-64 only (`pathb-ssa-build` knows x86-64, i386 and arm64), so C++ runs on riscv64 only where
+  x86-64's IL means the same: `cpu_supports` (x86's `__builtin_cpu_supports`) fails, and the cases whose x86 inline asm
+  needs an x86 assembler are left out.
+- Not tried on RISC-V hardware; qemu-user does not check misaligned accesses or the instruction cache.
+- The `riscv64` branch of MIR is to be merged into `nfcxx` and pushed with the rest of the fork's branches.
 
 ## Next
 

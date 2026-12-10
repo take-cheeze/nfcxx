@@ -10,8 +10,9 @@
      undefined, as MIR's 32-bit instructions leave it, and every w use reads only the lower half;
    - phis become copies: each phi has a staging variable written at the end of every predecessor and read at the start
      of its block, so no parallel-copy ordering is needed (MIR's coalescing removes most of the copies);
-   - aggregates by value are classified as QBE's amd64 sysv.c does, and passed as MIR's block arguments of the matching
-     case (MIR_T_BLK + 1..4, or MIR_T_BLK in memory); an aggregate returned in registers is MIR's multiple results;
+   - aggregates by value are classified by the target's C ABI (qbemir-<arch>.c: on x86-64 as QBE's amd64/sysv.c does),
+     and passed as MIR's block arguments of the matching case (MIR_T_BLK + 1..4, or MIR_T_BLK in memory) or as their
+     parts; an aggregate returned in registers is MIR's multiple results;
    - xadd and cmpxchg are calls of small helpers here (__atomic builtins);
    - QBE's blit is inline loads then stores up to 64 bytes, a call of memmove above.
    - exceptions: every function's code gets an .eh_frame entry, and a function with exception tables an LSDA, both
@@ -39,9 +40,9 @@
 #include "qbesljit.h"
 /* QBE after MIR: QBE's macros (R, die, ...) would change MIR's headers */
 #include "all.h"
+#include "qbemir-arch.h"
 
-/* ---- what QBE's main.c provides to parse.c, util.c and cfg.c ---- */
-Target T = {.name = "amd64_sysv", .gpr0 = 1, .ngpr = 16, .fpr0 = 17, .nfpr = 16};
+/* ---- what QBE's main.c provides to parse.c, util.c and cfg.c (T: qbemir-<arch>.c) ---- */
 char debug['Z'+1];
 int pic;
 void filluse(Fn *f) { (void)f; die_("qbemir", "filluse is not part of qbemir"); }   /* cfg.c's jthread, not called */
@@ -220,13 +221,13 @@ static int64_t rt_cas_l(int64_t *p, int64_t e, int64_t d)
 static void pb_nop(void) {}
 static void pb_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void pb_check(int cond, int code) { (void)code; if (cond) abort(); }
-static uint64_t pb_rdtsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (uint64_t)hi << 32 | lo; }
+static uint64_t pb_rdtsc(void) { return qarch_rdtsc(); }
 
 /* ---- exceptions ----
    MIR writes no unwind information, so qbemir does, when MIR's generator has made a function (MIR_gen_set_code_hook,
    the code-hook branch of take-cheeze/mir): an .eh_frame CIE and FDE for the function, registered with __register_frame. The
-   hook makes every function with a frame keep the frame pointer, so one rule holds at all its calls: CFA = rbp + 16,
-   rbp at CFA - 16, and each callee-saved register where the prologue put it.
+   hook makes every function with a frame keep the frame pointer, so one rule holds at all its calls (qarch_fde_rules;
+   on x86-64: CFA = rbp + 16, rbp at CFA - 16, and each callee-saved register where the prologue put it).
 
    A function with exception tables also gets an LSDA in the Itanium C++ ABI's format, as QBE's emitter writes it
    (3rd/qbe emit.c ehtabend): its call sites, action chains, typeinfos and exception specifications, so libstdc++'s
@@ -474,49 +475,6 @@ typedef struct EhInfo {
 	struct EhInfo *next;
 } EhInfo;
 
-typedef struct { unsigned char *b; size_t n, cap; } Bytes;
-
-static void
-bput(Bytes *x, const void *p, size_t n)
-{
-	if (x->n + n > x->cap) {
-		x->cap = (x->n + n) * 2 + 64;
-		x->b = realloc(x->b, x->cap);
-		if (!x->b)
-			abort();
-	}
-	memcpy(x->b + x->n, p, n);
-	x->n += n;
-}
-
-static void bbyte(Bytes *x, unsigned v) { unsigned char c = (unsigned char)v; bput(x, &c, 1); }
-static void bu32(Bytes *x, uint32_t v) { bput(x, &v, 4); }
-static void bu64(Bytes *x, uint64_t v) { bput(x, &v, 8); }
-
-static void
-buleb(Bytes *x, uint64_t v)
-{
-	do {
-		unsigned c = v & 0x7f;
-		v >>= 7;
-		bbyte(x, c | (v ? 0x80 : 0));
-	} while (v);
-}
-
-static void
-bsleb(Bytes *x, int64_t v)
-{
-	for (;;) {
-		unsigned c = v & 0x7f;
-		v >>= 7;   /* arithmetic */
-		if ((v == 0 && !(c & 0x40)) || (v == -1 && (c & 0x40))) {
-			bbyte(x, c);
-			return;
-		}
-		bbyte(x, c | 0x80);
-	}
-}
-
 static size_t
 ulebsize(uint64_t v)
 {
@@ -625,9 +583,6 @@ mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_fram
 	return l;
 }
 
-/* DWARF register numbers of MIR's x86-64 hard registers (rax rcx rdx rbx rsp rbp rsi rdi r8..r15) */
-static const unsigned char dwreg[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
-
 /* a function's code is in place: its unwind tables, registered before the code can run */
 static void
 unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t *fr)
@@ -636,7 +591,7 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 	EhInfo *e = *ehslot(q, f);
 	unsigned char *lsda = 0;
 	Bytes x = {0};
-	size_t cie, fde, at;
+	size_t cie, fde;
 	uint32_t n32;
 
 	if (!fr->fp_p && !e)
@@ -649,9 +604,7 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 	bu32(&x, 0);   /* a CIE */
 	bbyte(&x, 1);
 	bput(&x, lsda ? "zPLR" : "zR", lsda ? 5 : 3);
-	buleb(&x, 1);   /* code alignment */
-	bsleb(&x, -8);  /* data alignment */
-	bbyte(&x, 16);  /* the return address column */
+	qarch_cie(&x);   /* code and data alignment, the return address column */
 	if (lsda) {
 		void *p = e->kind == 1 ? (void *)pers_gxx : (void *)pers_gcc;
 		buleb(&x, 11);
@@ -663,8 +616,7 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 		buleb(&x, 1);
 		bbyte(&x, 0x00);
 	}
-	bbyte(&x, 0x0c); bbyte(&x, 7); buleb(&x, 8);   /* CFA = rsp + 8 */
-	bbyte(&x, 0x80 | 16); buleb(&x, 1);           /* the return address at CFA - 8 */
+	qarch_cie_rules(&x);   /* at the function's entry */
 	while ((x.n - cie) % 8)
 		bbyte(&x, 0);
 	n32 = (uint32_t)(x.n - cie - 4);
@@ -680,15 +632,8 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 		bu64(&x, (uint64_t)(uintptr_t)lsda);
 	} else
 		buleb(&x, 0);
-	if (fr->fp_p) {   /* after the prologue (no call comes before it): CFA = rbp + 16, rbp at CFA - 16, the saves */
-		bbyte(&x, 0x0c); bbyte(&x, 6); buleb(&x, 16);
-		bbyte(&x, 0x80 | 6); buleb(&x, 2);
-		for (int r = 0; r < fr->nsaved; r++) {
-			at = (size_t)((16 - fr->saved_off[r]) / 8);
-			bbyte(&x, 0x80 | dwreg[fr->saved_reg[r] & 15]);
-			buleb(&x, at);
-		}
-	}
+	if (fr->fp_p)   /* after the prologue (no call comes before it), from the frame pointer */
+		qarch_fde_rules(&x, fr);
 	while ((x.n - fde) % 8)
 		bbyte(&x, 0);
 	n32 = (uint32_t)(x.n - fde - 4);
@@ -721,7 +666,7 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 
 static void *xrealloc(void *, size_t);
 
-#define CACHE_MAGIC "qbemir-code-cache 1\n"
+#define CACHE_MAGIC "qbemir-code-cache 2\n"
 #ifndef QBEMIR_BUILD
 #define QBEMIR_BUILD __DATE__ " " __TIME__
 #endif
@@ -828,6 +773,7 @@ cachesave1(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_fra
 	bu64(&x, len);
 	bput(&x, code, len);
 	bbyte(&x, (unsigned)fr->fp_p);
+	bu64(&x, (uint64_t)fr->cfa_off);
 	bbyte(&x, (unsigned)fr->nsaved);
 	for (int r = 0; r < fr->nsaved; r++) {
 		bbyte(&x, (unsigned)fr->saved_reg[r]);
@@ -1095,8 +1041,9 @@ readent(QbeMir *q, Rd *r, Loaded *ld)
 	ld->code = r->p;
 	r->p += ld->len;
 	ld->fr.fp_p = rd8(r);
+	ld->fr.cfa_off = (long long)rd64(r);
 	ld->fr.nsaved = rd8(r);
-	if (ld->fr.nsaved > 16)
+	if (ld->fr.nsaved > (int)(sizeof ld->fr.saved_reg / sizeof ld->fr.saved_reg[0]))
 		return r->bad = 1, 0;
 	for (int i = 0; i < ld->fr.nsaved; i++) {
 		ld->fr.saved_reg[i] = rd8(r);
@@ -1165,9 +1112,9 @@ readent(QbeMir *q, Rd *r, Loaded *ld)
 		default:
 			return r->bad = 1, 0;
 		}
-		size_t need = x->kind == MIR_GEN_RELOC_CALL || x->kind == MIR_GEN_RELOC_JMP ? 6 : 8;
-		if (x->kind > MIR_GEN_RELOC_JMP || x->off + need > ld->len
-		    || (need == 6 && x->slot + 8 > ld->len))
+		size_t need = x->kind <= MIR_GEN_RELOC_JMP ? qarch_relsize(x->kind) : 0;
+		int call = x->kind == MIR_GEN_RELOC_CALL || x->kind == MIR_GEN_RELOC_JMP;
+		if (!need || x->off + need > ld->len || (call && x->slot + 8 > ld->len))
 			return r->bad = 1, 0;
 	}
 	if (r->bad || !ok)
@@ -1192,22 +1139,8 @@ patch(uint8_t *buf, uint8_t *at, const Loaded *ld)
 			v = base + (uint64_t)x->add;
 			memcpy(buf + x->off, &v, 8);
 			break;
-		default: {   /* a call or jmp, through the slot or direct */
-			int jmp = x->kind == MIR_GEN_RELOC_JMP;
-			int64_t rel = (int64_t)(x->s - (base + x->off + 6));
-			int32_t d;
-			memcpy(buf + x->slot, &x->s, 8);
-			if (rel == (int32_t)rel) {
-				buf[x->off] = 0x40;
-				buf[x->off + 1] = jmp ? 0xe9 : 0xe8;
-				d = (int32_t)rel;
-			} else {
-				buf[x->off] = 0xff;
-				buf[x->off + 1] = jmp ? 0x25 : 0x15;
-				d = (int32_t)((int64_t)x->slot - (int64_t)(x->off + 6));
-			}
-			memcpy(buf + x->off + 2, &d, 4);
-		}
+		default:   /* a call or jmp (x86-64: through the slot or direct) */
+			qarch_patchcall(buf, base, x->kind, x->off, x->slot, x->s);
 		}
 	}
 }
@@ -1563,78 +1496,18 @@ onfunc(Fn *fn)
 
 static void ondbgfile(char *f) { (void)f; }
 
-/* ---- the System V classification of an aggregate (QBE's amd64/sysv.c) ---- */
-typedef struct {
-	int inmem;
-	int ncls;
-	int cls[2];    /* Kl or Kd for each eightbyte */
-	uint64_t size;
-	uint64_t align;
-} AClass;
-
-static void
-classify(AClass *a, Typ *t, uint64_t s)
-{
-	Field *f;
-	int *cls;
-	uint64_t s1;
-	uint n;
-
-	for (n = 0, s1 = s; n < t->nunion; n++, s = s1)
-		for (f = t->fields[n]; f->type != FEnd; f++) {
-			if (s > 16)
-				fail("aggregate classification past 16 bytes");
-			cls = &a->cls[s/8];
-			switch (f->type) {
-			case FPad: s += f->len; break;
-			case Fs: case Fd:
-				if (*cls == Kx)
-					*cls = Kd;
-				s += f->len;
-				break;
-			case Fb: case Fh: case Fw: case Fl:
-				*cls = Kl;
-				s += f->len;
-				break;
-			case FTyp:
-				classify(a, &typs[f->len], s);
-				s += typs[f->len].size;
-				break;
-			default: break;
-			}
-		}
-}
-
+/* ---- the C ABI class of an aggregate (qbemir-<arch>.c: on x86-64, QBE's amd64/sysv.c) ---- */
 static void
 typclass(AClass *a, int ty)
 {
-	Typ *t;
-	uint64_t sz, al;
-
 	if (ty < 0 || ty >= ntyps)
 		fail("unknown aggregate type %d", ty);
-	t = &typs[ty];
-	sz = t->size;
-	al = (uint64_t)1 << (t->align < 0 ? 0 : t->align);
-	if (al < 8)
-		al = 8;
-	sz = (sz + al-1) & -al;
-	a->size = t->size;
-	a->align = (uint64_t)1 << (t->align < 0 ? 0 : t->align);
-	a->inmem = t->isdark || sz > 16 || sz == 0;
-	a->ncls = sz > 8 ? 2 : 1;
-	a->cls[0] = a->cls[1] = Kx;
-	if (a->inmem)
-		return;
-	classify(a, t, 0);
-	for (int n = 0; n < 2; n++)
-		if (a->cls[n] == Kx)
-			a->cls[n] = Kl;
+	qarch_typclass(a, typs, &typs[ty]);
 }
 
 /* the class of aggregate type ty, for qbesljit.c (its parser's types are gone by then: this file keeps them) */
 void
-qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_t *align)
+qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], int off[2], uint64_t *size, uint64_t *align)
 {
 	AClass a;
 	typclass(&a, ty);
@@ -1642,30 +1515,22 @@ qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_
 	*ncls = a.ncls;
 	cls[0] = a.cls[0];
 	cls[1] = a.cls[1];
+	off[0] = a.off[0];
+	off[1] = a.off[1];
 	*size = a.size;
 	*align = a.align;
 }
 
-/* MIR's block case for an aggregate argument; gp and fp count the argument registers used so far */
+/* MIR's block case for an aggregate argument (MIR_T_UNDEF: its parts as scalar arguments); gp and fp count the
+   argument registers used so far */
 static MIR_type_t
-blktype(AClass *a, int *gp, int *fp)
+blktype(AClass *a, int *gp, int *fp, int va)
 {
-	int ng = 0, nf = 0;
-
-	if (a->inmem)
-		return MIR_T_BLK;
-	for (int n = 0; n < a->ncls; n++)
-		a->cls[n] == Kd ? nf++ : ng++;
-	if (*gp + ng > 6 || *fp + nf > 8)
-		return MIR_T_BLK;
-	*gp += ng;
-	*fp += nf;
-	if (nf == 0)
-		return MIR_T_BLK + 1;
-	if (ng == 0)
-		return MIR_T_BLK + 2;
-	return a->cls[0] == Kl ? MIR_T_BLK + 3 : MIR_T_BLK + 4;
+	return qarch_blktype(a, gp, fp, va);
 }
+
+/* the memory type of an aggregate's part of class k, and its type as a scalar argument */
+static MIR_type_t partmem(int k) { return k == Kw ? MIR_T_I32 : k == Ks ? MIR_T_F : k == Kd ? MIR_T_D : MIR_T_I64; }
 
 /* ---- the module being written ---- */
 static MIR_context_t ctx;
@@ -2266,27 +2131,27 @@ call(Ins *i, Ins *a0, Ins *a1)
 	MIR_op_t *ops;
 	MIR_reg_t res[2], buf = 0;
 	MIR_op_t env;
-	AClass ac;
+	AClass ac, rc;   /* an aggregate argument's class, the aggregate result's */
 	Ins *a;
 	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0, hasenv = 0;
 	Fn *cf;
 
 	cf = calleefn(i->arg[0]);
-	vars = xrealloc(0, (a1 - a0 + 2) * sizeof vars[0]);
-	ops = xrealloc(0, (a1 - a0 + 6) * sizeof ops[0]);
+	vars = xrealloc(0, (2 * (a1 - a0) + 2) * sizeof vars[0]);   /* (an aggregate may be two parts) */
+	ops = xrealloc(0, (2 * (a1 - a0) + 6) * sizeof ops[0]);
 	nop = 2;   /* the proto and the callee go first */
 	if (rtype(i->arg[1]) == RType) {
 		aggr = 1;
-		typclass(&ac, i->arg[1].val);
-		inmem = ac.inmem;
-		buf = entryalloc(ac.size + 16, ac.align);
+		typclass(&rc, i->arg[1].val);
+		inmem = rc.inmem;
+		buf = entryalloc(rc.size + 16, rc.align);
 		if (inmem) {
-			vars[nvar++] = (MIR_var_t){MIR_T_RBLK, "r", ac.size};
-			ops[nop++] = MIR_new_mem_op(ctx, MIR_T_RBLK, ac.size, buf, 0, 1);
+			vars[nvar++] = (MIR_var_t){MIR_T_RBLK, "r", rc.size};
+			ops[nop++] = MIR_new_mem_op(ctx, MIR_T_RBLK, rc.size, buf, 0, 1);
 			gp++;
 		} else
-			for (int n = 0; n < ac.ncls; n++) {
-				rt[nres] = kty(ac.cls[n]);
+			for (int n = 0; n < rc.ncls; n++) {
+				rt[nres] = kty(rc.cls[n]);
 				res[nres] = newreg(rt[nres]);
 				ops[nop++] = RG(res[nres]);
 				nres++;
@@ -2316,7 +2181,17 @@ call(Ins *i, Ins *a0, Ins *a1)
 			continue;
 		case Oargc:
 			typclass(&ac, a->arg[0].val);
-			t = blktype(&ac, &gp, &fp);
+			t = blktype(&ac, &gp, &fp, vararg);
+			if (t == MIR_T_UNDEF) {   /* its parts, as scalars */
+				MIR_reg_t at = addrreg(a->arg[1]);
+				for (int n = 0; n < ac.ncls; n++) {
+					MIR_type_t pt = partmem(ac.cls[n]);
+					if (!vararg)
+						vars[nvar++] = (MIR_var_t){pt, "a", 0};
+					ops[nop++] = MM(pt, ac.off[n], at);
+				}
+				continue;
+			}
 			if (!vararg)
 				vars[nvar++] = (MIR_var_t){t, "a", ac.size};
 			ops[nop++] = MIR_new_mem_op(ctx, t, ac.size, addrreg(a->arg[1]), 0, 1);
@@ -2385,7 +2260,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 		EMIT(movk(i->cls), RG(tmpreg(i->to.val)), i->cls == Ks ? MIR_new_float_op(ctx, 0) : i->cls == Kd ? MIR_new_double_op(ctx, 0) : IM(0));
 	if (aggr) {
 		for (int n = 0; n < nres; n++)
-			EMIT(movt(rt[n]), MM(rt[n], 8*n, buf), RG(res[n]));
+			EMIT(movt(rt[n]), MM(partmem(rc.cls[n]), rc.off[n], buf), RG(res[n]));
 		if (!req(i->to, R))
 			EMIT(MIR_MOV, RG(tmpreg(i->to.val)), RG(buf));
 	}
@@ -2607,7 +2482,7 @@ retaggr(Ref r)
 	for (n = 0; n < ac.ncls; n++) {
 		MIR_type_t t = kty(ac.cls[n]);
 		MIR_reg_t v = newreg(t);
-		EMIT(movt(t), RG(v), MM(t, 8*n, src));
+		EMIT(movt(t), RG(v), MM(partmem(ac.cls[n]), ac.off[n], src));
 		ops[n] = RG(v);
 	}
 	emit_(MIR_RET, n, ops);
@@ -2906,22 +2781,32 @@ function(Fn *f)
 		nres = fnres(f, rt);
 	for (i = f->start->ins; i < &f->start->ins[f->start->nins] && ispar(i->op); i++)
 		npar++;
-	vars = xrealloc(0, (npar + 1) * sizeof vars[0]);
-	char (*pname)[16] = xrealloc(0, (npar + 1) * sizeof pname[0]);
+	vars = xrealloc(0, (2 * npar + 1) * sizeof vars[0]);
+	char (*pname)[16] = xrealloc(0, (2 * npar + 1) * sizeof pname[0]);   /* a%d, and a%d.1 for an aggregate's part */
+	char *parts = xrealloc(0, npar + 1);   /* by parameter: 0, or the aggregate's parts passed as scalars */
 	if (f->retty >= 0 && ac.inmem) {
 		vars[nvar++] = (MIR_var_t){MIR_T_RBLK, "ret.addr", ac.size};
 		gp++;
 	}
 	for (i = f->start->ins; i < &f->start->ins[npar]; i++) {
-		snprintf(pname[i - f->start->ins], 16, "a%d", (int)(i - f->start->ins));
-		MIR_var_t v = {0, pname[i - f->start->ins], 0};
+		int np = (int)(i - f->start->ins);
+		snprintf(pname[np], 16, "a%d", np);
+		MIR_var_t v = {0, pname[np], 0};
+		parts[np] = 0;
 		if (i->op == Opare)   /* not a MIR parameter: read from this thread's env cell on entry */
 			continue;
 		if (i->op == Oparc) {
 			AClass pc;
 			typclass(&pc, i->arg[0].val);
-			v.type = blktype(&pc, &gp, &fp);
+			v.type = blktype(&pc, &gp, &fp, 0);
 			v.size = pc.size;
+			if (v.type == MIR_T_UNDEF) {   /* its parts, as scalars: a%d, a%d.1 */
+				parts[np] = (char)pc.ncls;
+				snprintf(pname[npar + np], 16, "a%d.1", np);
+				for (int n = 0; n < pc.ncls; n++)
+					vars[nvar++] = (MIR_var_t){partmem(pc.cls[n]), n ? pname[npar + np] : pname[np], 0};
+				continue;
+			}
 		} else {
 			v.type = argty(i->op, i->cls);
 			if (v.type == MIR_T_F || v.type == MIR_T_D)
@@ -2969,7 +2854,20 @@ function(Fn *f)
 			EMIT(MIR_MOV, RG(tmpreg(i->to.val)), MM(MIR_T_I64, 0, cell));
 			continue;
 		}
-		MIR_reg_t a = MIR_reg(ctx, pname[i - f->start->ins], fitem->u.func);
+		int np = (int)(i - f->start->ins);
+		if (parts[np]) {   /* the aggregate's parts into a buffer of its own, which the temporary points at */
+			AClass pc;
+			typclass(&pc, i->arg[0].val);
+			MIR_reg_t buf = newreg(MIR_T_I64);
+			EMIT(MIR_ALLOCA, RG(buf), IM((int64_t)((pc.size + 15) & -16)));   /* (16-aligned: parts are 16 bytes at most) */
+			for (int n = 0; n < pc.ncls; n++) {
+				MIR_reg_t a = MIR_reg(ctx, n ? pname[npar + np] : pname[np], fitem->u.func);
+				EMIT(movt(partmem(pc.cls[n])), MM(pc.cls[n] == Kw ? MIR_T_U32 : partmem(pc.cls[n]), pc.off[n], buf), RG(a));
+			}
+			EMIT(MIR_MOV, RG(tmpreg(i->to.val)), RG(buf));
+			continue;
+		}
+		MIR_reg_t a = MIR_reg(ctx, pname[np], fitem->u.func);
 		EMIT(i->op == Opar ? movk(i->cls) : MIR_MOV, RG(tmpreg(i->to.val)), RG(a));
 	}
 	ehshared = 0;
@@ -3036,6 +2934,7 @@ function(Fn *f)
 	(void)nm;
 	free(vars);
 	free(pname);
+	free(parts);
 	free(treg);
 	free(cxaddr);
 	free(cxexp);
@@ -3053,6 +2952,27 @@ isbig(DatRec *d)
 	return (d->lnk.align > 16 || d->low) && !d->lnk.thread;
 }
 
+/* n bytes of fresh memory in the low 2 GiB, or MAP_FAILED. x86-64 Linux has MAP_32BIT; elsewhere (riscv64) try
+   address hints from 256 MiB up and keep the first mapping the kernel places where it was asked to. */
+static void *
+lowmap(size_t n)
+{
+	int fl = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_32BIT
+	return mmap(0, n, PROT_READ | PROT_WRITE, fl | MAP_32BIT, -1, 0);
+#else
+	for (uintptr_t h = (uintptr_t)1 << 28; h + n <= (uintptr_t)1 << 31; h += (uintptr_t)1 << 24) {
+		void *p = mmap((void *)h, n, PROT_READ | PROT_WRITE, fl, -1, 0);
+		if (p == MAP_FAILED)
+			return p;
+		if ((uintptr_t)p + n <= (uintptr_t)1 << 31)
+			return p;
+		munmap(p, n);
+	}
+	return MAP_FAILED;
+#endif
+}
+
 /* memory in the low 2 GiB, for the data that narrow references reach (as a non-PIE program's data would be): pieces
    of 64 KiB or more, freed with the context */
 static unsigned char *
@@ -3065,11 +2985,7 @@ lowalloc(QbeMir *q, DatRec *d, size_t al, size_t sz)
 		at = (((uintptr_t)m->p + m->used + al - 1) & -(uintptr_t)al) - (uintptr_t)m->p;
 	if (!m || at + sz > m->n) {
 		size_t n = sz + al > 65536 ? (sz + al + 4095) & -(size_t)4096 : 65536;
-		int fl = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef MAP_32BIT
-		fl |= MAP_32BIT;
-#endif
-		void *p = mmap(0, n, PROT_READ | PROT_WRITE, fl, -1, 0);
+		void *p = lowmap(n);
 		if (p == MAP_FAILED)
 			fail("$%s: no memory in the low 2 GiB", d->name);
 		q->low = xrealloc(q->low, (q->nlow + 1) * sizeof *q->low);

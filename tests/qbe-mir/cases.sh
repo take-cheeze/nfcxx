@@ -7,14 +7,20 @@
 #   QBE_MIR_KEEP    a directory to keep each case's files in (default: a temporary one)
 # Outcomes: ok; refused (qbemir says the IL uses something it does not support); FAIL (anything else).
 # Needs scripts/setup-qbe-mir.sh and a Path B build of nfcxx. Exit status 1 when any case FAILs.
+# QBEMIR_ARCH (tests/qbe-mir/arch.sh): Path B makes x86-64 IL (its types' sizes, va_list, long double), which another
+# target runs only where those agree; the inline asm cases (x86 asm) are x86-64's only.
 cd "$(dirname "$0")/../.."
-run=build/qbe-mir/qbemir-run
+root=$PWD
+. tests/qbe-mir/arch.sh
+run=$qmdir/qbemir-run
 [ -x "$run" ] || { echo "qbe-mir: run scripts/setup-qbe-mir.sh first" >&2; exit 2; }
+asm=(tests/c/inline_asm_*.c)
+[ "$qmarch" = x86_64 ] || asm=()
 out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
 ok=0 refused=0 failed=0 skipped=0
-for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp tests/c/inline_asm_*.c; do
+for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}"; do
   n=$(basename "$f") n=${n%.*} d=$out/$n
   rm -rf "$d"; mkdir -p "$d"
   if [ -n "$(sed -n 's,^// PATHB-SKIP: *\(.*\),\1,p' "$f" | head -1)" ]; then skipped=$((skipped+1)); continue; fi
@@ -32,8 +38,8 @@ for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp tests/c/inline_asm_*.c; do
     ssas+=("${ir%.ir}.ssa")
   done
   # shellcheck disable=SC2086
-  (cd "$d" && timeout 60 "$OLDPWD/$run" ${QBE_MIR_FLAGS:-} -l libstdc++.so.6 -l libatomic.so.1 \
-     -l "$OLDPWD/build/qbe-mir/libnfcxxld.so" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
+  (cd "$d" && timeout 60 "${qmexec[@]}" "$run" ${QBE_MIR_FLAGS:-} -l libstdc++.so.6 -l libatomic.so.1 \
+     -l "$qmdir/libnfcxxld.so" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
   if grep -q 'not supported' "$d/qerr"; then echo "refused $n: $(head -1 "$d/qerr" | sed 's,.*\.ssa: ,,')"; refused=$((refused+1))
   elif [ $((got & 255)) -eq $((want & 255)) ]; then echo "ok   $n"; ok=$((ok+1))
   else echo "FAIL $n: want $want got $got: $(head -1 "$d/qerr")"; failed=$((failed+1)); fi
