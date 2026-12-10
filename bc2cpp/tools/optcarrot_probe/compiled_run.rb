@@ -205,6 +205,14 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
   end
   compiled_env = scan_env.merge('OUT_DIR' => temp, 'ONLY_OWNERS' => owners.join(','))
   compiled_cpp, diagnostics = run_bc2cpp(sources, compiled_env, SHARD_TIER_ARGS)
+  # BC2CPP_SPECIALIZE (codegen_entry_specialize.rb; the variable reaches bc2cpp through this process's environment):
+  # which plan rows were specialized and which stayed generic, and why (specialize_plan.rb --refused reads these).
+  specialize_lines = diagnostics.lines.grep(/\Abc2cpp: specialize: /)
+  unless specialize_lines.empty?
+    puts specialize_lines
+    puts "bc2cpp specialized #{specialize_lines.count { |l| !l.include?('stays generic') }} of " \
+         "#{specialize_lines.size} planned methods"
+  end
   File.write(File.join(generated_dir, 'optcarrot_probe_gen.cpp'), compiled_cpp)
   FileUtils.cp(File.join(temp, 'optcarrot_probe_decls.h'), generated_dir)
   # BC2CPP_SHARDS (docs/bc2cpp-shards.md): each further shard is a translation unit of its own, so it goes to src/.

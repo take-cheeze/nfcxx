@@ -2132,3 +2132,6 @@ checks:
     fixture_capabilities:
     - full_library
     - cxx
+  scripts/bc2cpp/specialize_plan_check.rb:
+    tier: fast
+    capabilities: []
