@@ -27,3 +27,7 @@
 	path = 3rd/shokado
 	url = https://github.com/shokado/shokado
 	shallow = true
+[submodule "3rd/mir"]
+	path = 3rd/mir
+	url = https://github.com/take-cheeze/mir
+	branch = nfcxx

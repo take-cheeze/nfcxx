@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # encoding: UTF-8
 #
-# bc2cpp coverage report: regenerates tools/bc2cpp/bc2cpp.rb's whole-program
+# bc2cpp coverage report: regenerates tools/bc2cpp/legacy_cpp.rb's whole-program
 # closed-world diagnostic (every owner across all three compiled gems --
 # mruby-rpg2k-compiled/mruby-lcf-compiled/mruby-rgss-compiled -- combined,
 # with the actual closed gem set and outside-source proof inputs) and prints a small,
@@ -10,12 +10,12 @@
 # compiled clean), and both the resolved AND the poisoned-to-unknown side of
 # every ivar/return/argument fact the diagnostic proves -- an "unknown"
 # count that used to be silently dropped (ClassLayout's own analyze() only
-# ever returned the resolved half; this script's own bc2cpp.rb change adds
+# ever returned the resolved half; this script's own legacy_cpp.rb change adds
 # a `.known`/`.unknowns` split mirroring the one ArrayElementLayout already
 # had, so the poisoned ivars are reportable too).
 #
 # Deliberately NOT the generated C++ itself: a single gem's own generated
-# output runs past 250K lines, and even an unrelated bc2cpp.rb/mrblib edit
+# output runs past 250K lines, and even an unrelated legacy_cpp.rb/mrblib edit
 # can reshuffle register numbers and line order across the whole file --
 # tracking that in git would make every commit's diff unreviewable and put
 # any two concurrent bc2cpp-touching PRs into a guaranteed merge conflict in
@@ -45,7 +45,7 @@ require_relative '../../tools/bc2cpp/symbol_cache'
 require_relative '../../tools/bc2cpp/nomethod_reviewed_probe'
 require_relative '../../tools/bc2cpp/closed_world_env'
 
-BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 MRBC = MrbcRbDefault.from_env
 # Optional output path for callers that need to capture the report.
 REPORT_PATH = ENV['BC2CPP_COVERAGE_REPORT_PATH']
@@ -54,7 +54,7 @@ srcs = closed_world_mrblib_srcs(ROOT)
 native_srcs = bc2cpp_rgss_native_srcs(ROOT, 'closed') + core_native_srcs("#{ROOT}/3rd/mruby") +
               external_gem_native_srcs(ROOT)
 # INTEGER_CONSTANT_PROOF's own out-of-closed-world poison source -- see
-# foreign_mrblib_srcs (compiled_gems.rb) and bc2cpp.rb's own IntegerConstants
+# foreign_mrblib_srcs (compiled_gems.rb) and legacy_cpp.rb's own IntegerConstants
 # header. Passed here for the same reason NATIVE_SRCS is: this report must
 # measure what a real gem build actually produces, and bc2cpp skips the whole
 # analysis unless BOTH inputs are present.
@@ -83,7 +83,7 @@ cmd = [RbConfig.ruby, BC2CPP, '--annotated', *srcs].shelljoin
 Dir.mktmpdir do |dir|
   env['OUT_DIR'] = dir
   @stdout, @stderr, status = Open3.capture3(bc2cpp_closed_world_probe_env(env), cmd)
-  raise "bc2cpp.rb failed (exit #{status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(@stderr)}" unless status.success?
+  raise "legacy_cpp.rb failed (exit #{status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(@stderr)}" unless status.success?
 end
 
 # DYNAMIC_DISPATCH_STATS_SUPPORT: a second, SEPARATE run with SKIP_
@@ -104,7 +104,7 @@ Dir.mktmpdir do |dir|
   shipped_env = env.merge('OUT_SYMBOL' => 'coverage_report_shipped', 'SKIP_UNSUPPORTED' => '1', 'OUT_DIR' => dir,
                           'BC2CPP_SITE_ORIGIN_TABLE' => ENV['BC2CPP_COVERAGE_ORIGIN_TABLE'])
   @shipped_stdout, @shipped_stderr, shipped_status = Open3.capture3(bc2cpp_closed_world_probe_env(shipped_env), cmd)
-  raise "bc2cpp.rb (SKIP_UNSUPPORTED=1) failed (exit #{shipped_status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(@shipped_stderr)}" unless shipped_status.success?
+  raise "legacy_cpp.rb (SKIP_UNSUPPORTED=1) failed (exit #{shipped_status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(@shipped_stderr)}" unless shipped_status.success?
 end
 # BC2CPP_COVERAGE_KEEP_DIR: keep the shipped run's generated C++ (stdout, plus
 # any OUT_DIR files) for a semantic diff of two compiler revisions.
@@ -114,13 +114,13 @@ if (keep = ENV['BC2CPP_COVERAGE_KEEP_DIR'])
 end
 
 # ---------------------------------------------------------------------------
-# Section counts, straight off bc2cpp.rb's own `== header ==` diagnostic --
+# Section counts, straight off legacy_cpp.rb's own `== header ==` diagnostic --
 # see that file's own `warn '== ... =='` call sites for the exact section
 # list this depends on.
 # ---------------------------------------------------------------------------
 def section_lines(text, header)
   start = text.index("== #{header} ==")
-  raise "section #{header.inspect} not found in bc2cpp.rb's own diagnostic" unless start
+  raise "section #{header.inspect} not found in legacy_cpp.rb's own diagnostic" unless start
 
   rest = text[start..]
   stop = rest.index("\n==", 1)

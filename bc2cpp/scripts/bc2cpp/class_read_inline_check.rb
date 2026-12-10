@@ -2,7 +2,7 @@
 # encoding: UTF-8
 # frozen_string_literal: true
 
-# CLASS_READ_INLINE (tools/bc2cpp/bc2cpp.rb's prelude, codegen_send.rb's obj_class_expr / exact_class_guard): every
+# CLASS_READ_INLINE (tools/bc2cpp/legacy_cpp.rb's prelude, codegen_send.rb's obj_class_expr / exact_class_guard): every
 # compiled class guard tests the receiver through bc2cpp_class_is, and every hoisted class read goes through
 # bc2cpp_obj_class, instead of calling the out-of-line mrb_obj_class.
 #

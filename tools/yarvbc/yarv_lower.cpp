@@ -343,6 +343,7 @@ class Lowerer {
   void emit_times(Fn &f, const Insn &in, std::size_t depth);
   void emit_yield(Fn &f, const Insn &in, std::size_t depth, const CallInfo &ci);
   std::string user_call() const;
+  std::string user_yield() const;
   void check_params(const Iseq &is, Kind kind) const;
 };
 
@@ -672,15 +673,8 @@ void Lowerer::emit_yield(Fn &f, const Insn &in, std::size_t depth, const CallInf
   f.line("(eval (call void &\"mrbbc_raise\" @\"" + syms_.item("LocalJumpError") + "\" @\"" + syms_.item("no block given (yield)") +
          "\"))");
   f.line("(label \"" + ok + "\")");
-  const std::string id = f.fresh(), fr = f.fresh();
-  f.line("(let " + id + " long (call long &\"mrbbc_blk_id\" %2))");
-  f.line("(let " + fr + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %2))");
-  for (std::size_t m = 0; m < blocks_.size(); ++m) {
-    const std::string hit = f.fresh();
-    f.line("(let " + hit + " bool (eq long " + id + " (const long " + num(static_cast<long long>(m)) + ")))");
-    f.line("(if " + hit + " (then (eval (call void &\"mrb_b" + std::to_string(m) + "\" " + f.stack(base) + " " + f.named(argv) +
-           " (const long " + num(static_cast<long long>(argc)) + ") " + fr + "))))");
-  }
+  f.line("(eval (call void &\"mrbbc_user_yield\" " + f.stack(base) + " %2 " + f.named(argv) +
+         " (const long " + num(static_cast<long long>(argc)) + ")))");
 }
 
 void Lowerer::emit(Fn &f, const Iseq &is, const Insn &in, std::size_t depth) {
@@ -869,6 +863,25 @@ std::string Lowerer::user_call() const {
   return uc.str();
 }
 
+std::string Lowerer::user_yield() const {
+  // The runtime also calls this entry when it invokes a compiled block.
+  std::ostringstream out;
+  out << "(function \"mrbbc_user_yield\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+      << " (param %1 \"blk\" (ptr (const (struct \"MV\")))) (param %2 \"argv\" (ptr (struct \"MV\")))"
+      << " (param %3 \"argc\" long))\n";
+  if (!blocks_.empty()) {
+    out << "  (let %4 long (call long &\"mrbbc_blk_id\" %1))\n"
+        << "  (let %5 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %1))\n";
+    for (std::size_t block = 0; block < blocks_.size(); ++block) {
+      const std::string hit = "%" + std::to_string(6 + block);
+      out << "  (let " << hit << " bool (eq long %4 (const long " << block << ")))\n"
+          << "  (if " << hit << " (then (eval (call void &\"mrb_b" << block << "\" %0 %2 %3 %5)) (return)))\n";
+    }
+  }
+  out << "  (return))\n";
+  return out.str();
+}
+
 std::string Lowerer::run(const std::string &source_name) {
   const Iseq &root = mod_.iseqs[mod_.root];
   if (root.type != IseqType::Top && root.type != IseqType::Main) {
@@ -895,7 +908,7 @@ std::string Lowerer::run(const std::string &source_name) {
   for (std::size_t b = 0; b < blocks_.size(); ++b) {
     lower_function(mod_.iseqs[blocks_[b]], "mrb_b" + std::to_string(b), Kind::Block);
   }
-  functions_ << user_call();
+  functions_ << user_call() << user_yield();
 
   std::ostringstream out;
   out << "(ir-module \"" << source_name

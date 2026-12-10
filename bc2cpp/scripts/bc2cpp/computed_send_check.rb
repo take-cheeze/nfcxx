@@ -19,7 +19,7 @@ require_relative '../../tools/bc2cpp/closed_world_env'
 require_relative 'fixture_runtime'
 
 ROOT = BC2CPP_WORLD_ROOT
-BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 
 failures = []
 check = lambda do |what, ok|
@@ -111,7 +111,7 @@ Dir.mktmpdir do |dir|
     env = { 'MRBC' => MRBC_BIN, 'SKIP_UNSUPPORTED' => '1', 'OUT_SYMBOL' => 'cs', 'OUT_DIR' => out_dir,
             'BC2CPP_SELF_REGISTERING' => '1', 'BC2CPP_SIG_DIRS' => '', 'BC2CPP_COMPUTED_SEND' => switch, **extra }
     out, err, status = Open3.capture3(bc2cpp_closed_world_probe_env(env), RbConfig.ruby, BC2CPP, '--annotated', src)
-    abort "bc2cpp.rb failed:\n#{err[-3000..]}" unless status.success?
+    abort "legacy_cpp.rb failed:\n#{err[-3000..]}" unless status.success?
     out
   end
   if MRBC_BIN

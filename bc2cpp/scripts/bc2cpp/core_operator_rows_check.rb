@@ -15,7 +15,7 @@ require 'tmpdir'
 require 'fileutils'
 require_relative 'check_support'
 require_relative '../../tools/bc2cpp/static_dispatch_registrations'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 suite = FixtureCheck.new('core_operator_rows_check')
 suite.require_mrbc!

@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 # The scripts the wasm explorer's page runs itself (tools/wasm-explorer/inbrowser.js), built for the browser through mrbbc:
-# scripts/llvm-to-pathb.rb and scripts/pathb-wasm-emit.rb, each lowered for wasm32 (bc2cpp --backend=mrbbc
+# scripts/llvm-to-pathb.rb and scripts/pathb-wasm-emit.rb, each lowered for wasm32 (bc2cpp
 # --mrbbc-pointer=4), written as C (scripts/pathb-c-emit.rb) and compiled with Emscripten together with the mrbbc runtime
 # (tests/mrbbc/runtime: mrbrt.c, its host layer on POSIX calls mrbrt_posix.c, uv_driver.c) and Onigmo built with emcc.
 # Each is a module like the front end's (scripts/setup-pathb.sh): build/mrbbc-wasm/NAME.js and NAME.wasm, a factory
@@ -77,7 +77,7 @@ TARGETS.each do |name, factory|
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'program',
                'BC2CPP_MRBBC_LOWER' => lower)
     ir = File.join(dir, 'program.ir')
-    File.binwrite(ir, run!(env, RbConfig.ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--backend=mrbbc',
+    File.binwrite(ir, run!(env, RbConfig.ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                            "--mrbbc-value=#{VALUE}", '--mrbbc-pointer=4', File.join(ROOT, "scripts/#{name}.rb")))
     c = File.join(dir, 'program.c')
     File.binwrite(c, run!({}, File.join(ROOT, 'scripts/mrb.rb'), File.join(ROOT, 'scripts/pathb-c-emit.rb'), ir))

@@ -125,6 +125,13 @@ static mrb_value box_payload(mrb_state *m, mrb_value self) {
   return mrb_fixnum_value(*p);
 }
 
+/* Box#plus(other, maybe = nil): its int plus the other Box's ("d") and the optional one's ("d!", 0 for nil) */
+static mrb_value box_plus(mrb_state *m, mrb_value self) {
+  int *other = NULL, *maybe = NULL;
+  mrb_get_args(m, "d|d!", &other, &box_type, &maybe, &box_type);
+  return mrb_fixnum_value(*(int *)mrb_data_get_ptr(m, self, &box_type) + *other + (maybe != NULL ? *maybe : 0));
+}
+
 /* a method table (the shape of the fork's MRB_MT_ENTRY rows): Gauge#width, Gauge#width=, Gauge#full? */
 static mrb_value gauge_width(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@width")); }
 static mrb_value gauge_set_width(mrb_state *m, mrb_value self) {
@@ -186,6 +193,7 @@ static void define_natives(void) {
   box_cls = mrb_define_class(&M, "Box", M.object_class);
   mrb_define_class_method(&M, box_cls, "make", box_make, MRB_ARGS_REQ(1));
   mrb_define_method(&M, box_cls, "payload", box_payload, MRB_ARGS_NONE());
+  mrb_define_method(&M, box_cls, "plus", box_plus, MRB_ARGS_ARG(1, 1));
 }
 
 static mrb_value protect_ok(mrb_state *mrb, void *ud) {
@@ -359,6 +367,14 @@ static void entry(MV *ret) {
     check(rd->data == p1, "a write through DATA_PTR is in the data field");
   }
   check(box_releases == 0, "no Box is released while live");
+  /* after the release check: the second Box is garbage once this block ends */
+  {
+    mrb_value two = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(2));
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 1, two)) == 11, "mrb_get_args \"d\" reads another Box's data (9 + 2)");
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, two)) == 13 &&
+              mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, mrb_nil_value())) == 11,
+          "mrb_get_args \"d!\" takes a Box or nil (NULL)");
+  }
 
   third = mrb_ary_entry(out, -1);
   check(mrb_fixnum(third) == 11, "mrb_ary_entry with a negative index reads the last element");
@@ -395,6 +411,11 @@ static void entry(MV *ret) {
     mrbbc_getglobal(&gv_out, "$compat_gv");
     check(mrb_fixnum(gv_out) == 77, "mrb_gv_set sets runtime global");
     check(MRB_INT_MIN < 0 && MRB_INT_MIN < MRB_INT_MAX, "MRB_INT_MIN is defined and less than MRB_INT_MAX");
+  {
+    /* a C pointer kept in a value (RGSS::_display) reads back as that pointer */
+    static int target;
+    check(mrb_cptr(mrb_cptr_value(&M, &target)) == &target, "mrb_cptr of mrb_cptr_value is the pointer");
+  }
 
     mrb_method_t sort_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "sort!"));
     check(MRB_METHOD_FUNC_P(sort_m), "mrb_method_search finds Array#sort! as a C function");

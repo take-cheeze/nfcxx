@@ -163,6 +163,11 @@ void mrbbc_blk_enter(const MV *blk);
  * the running block's home and frame, and its disp owners (nd of them). */
 void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
+/* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless
+ * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
+ * lists take a heap copy of the frame. */
+void mrbbc_clo_open(const MV *blk, const MV *recv);
+void mrbbc_gc_leave_open(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
@@ -219,6 +224,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
 #define MRBBC_NATIVE_ID_BASE 16384
+/* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
+#define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
@@ -467,7 +474,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
-                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY };
+                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -634,6 +641,9 @@ double *mrbbc_fret_slot(void);
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
 void mrbbc_flt_stage(long i, double d);
+/* Float items of Arrays kept unboxed (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt) */
+double *mrbbc_ary_fd(void *p);
+void mrbbc_ary_fbox(void *p, void *e);
 int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask);
 /* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
  * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
@@ -644,6 +654,17 @@ void mrbbc_esc_bump(void);
 void mrbbc_obj_dead(const MV *v, long e0);
 void mrbbc_esc_ret(const MV *v, long own, long e0);
 int mrbbc_esc_take(const MV *v);
+/* Objects kept on the stack (mrb_lower.cpp's stk_*, "Objects kept on the stack" in mrbbc-pathb.md): the simple new of a
+ * site whose instance is made in a slot of the caller's C frame (rec, MRBBC_OBJ_REC_BYTES); a stack object that a call
+ * may keep moves to the heap (mrbbc_stk_escape: its slot keeps the copy, and the count of moves grows), and a register
+ * that held one that moved takes the copy (mrbbc_stk_fix). Any other value is left as it is. */
+#define MRBBC_OBJ_REC_BYTES 512
+int mrbbc_new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, void *rec);
+int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask,
+                        void *rec);
+void mrbbc_stk_escape(MV *v);
+void mrbbc_stk_fix(MV *v);
+long *mrbbc_stk_counter(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
@@ -869,6 +890,12 @@ int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+/* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
+ * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
+ * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus
@@ -936,6 +963,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_int_times_ary(MV *dst, const MV *recv);
 /* The builtin iterators run as a loop in the caller (iter_inline): see mrbbc_it_begin. The kinds of a site; each of a Hash
  * or a Range runs as HASH_EACH or RANGE_EACH, and PAIRS2 marks a block of exactly two parameters (Hash#each yields it two). */
 enum {
@@ -954,6 +982,9 @@ void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);
 void mrbbc_it_end(MV *dst, MV *st);
 void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd);
+long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, const MV *ext);
+int mrbbc_it_vstep(MV *st, const MV *ext);
+void mrbbc_vrest_make(MV *dst, MV *rest, const MV *ext);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
@@ -1094,6 +1125,15 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* The world image (docs/notes/mrbbc-world-image.md): the world itself at the entry's start, to be restored. The host reports
+ * the start with the call's arguments (mrbbc_world_enter_call: the method body's argv, blk, argc and kw); with
+ * mrbbc_world_image_setup(path) the image is written then. mrbbc_world_restore runs a program from an image (restored, then
+ * the entry called), and mrbbc_world_start is driver.c's start: 1 when the program ran from an image (MRBBC_WORLD_RESTORE=FILE
+ * or one linked into the program), 0 when the caller runs mrb_irep_0. */
+void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, long kw);
+void mrbbc_world_image_setup(const char *path);
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret);
+int mrbbc_world_start(MV *ret);
 /* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
  * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
  * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */

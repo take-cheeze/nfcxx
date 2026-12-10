@@ -117,6 +117,7 @@
 # visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
 # method (the pinned mruby counts it).
 # obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or instance_variable_get/set).
+# string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
@@ -147,6 +148,16 @@ qbe_emit() {
     env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
   else
     "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
+  fi
+}
+# The C emitter of MRBBC_BACKEND=c, the same way: its native build (--script=pathb-c-emit) when built and fresh, else
+# scripts/mrb.rb under CRuby.
+c_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-c-emit.rb") || exit 1
+c_emit() {
+  if [ -n "$c_emit_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
+  else
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
@@ -264,7 +275,7 @@ build() {
     return 0
   fi
   if [ "$BACKEND" = c ]; then
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
+    c_emit "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \

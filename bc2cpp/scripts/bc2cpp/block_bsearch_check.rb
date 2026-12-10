@@ -81,7 +81,7 @@ ensure
 end
 
 require_relative "../../tools/bc2cpp/irep_arity"
-require_relative "../../tools/bc2cpp/bc2cpp"
+require_relative "../../tools/bc2cpp/legacy_cpp"
 require "set"
 # Pins for two recent block-recognition changes, kept in this FixtureCheck file so CI runs them.
 # BLOCK_FALLBACK_UPVAR_SAFE_METHODS (irep_arity.rb): bc2cpp's own synchronous iterators may capture outer locals; lambda may not.

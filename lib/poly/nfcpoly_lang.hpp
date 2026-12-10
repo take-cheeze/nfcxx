@@ -50,6 +50,14 @@ struct LangRegistrar {
   LangRegistrar(const char* name, const char* alias1, const char* alias2, LangFactory factory);
 };
 
+// A static object in a backend's translation unit: makes `name` an eval language served by the backend registered as
+// `canonical`, when no backend registers `name` itself (as its name or an alias). nfcpoly_ast.cpp makes "lua" such a
+// language: a program that links the nfcast backend and not nfcpoly_lua.cpp runs its Lua on nfcast (poly.md, "Lua on
+// nfcast"). The language reports itself under its canonical name (Lang::name(), Value::class_name of its values).
+struct LangFallback {
+  LangFallback(const char* name, const char* canonical);
+};
+
 // The started interpreter of a language (starting it, with the declarations replayed, on first use). Throws
 // UnsupportedLanguage.
 Lang* get_lang(Impl* impl, std::string_view language);

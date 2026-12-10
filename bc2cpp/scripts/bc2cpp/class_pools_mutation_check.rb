@@ -53,7 +53,7 @@ mutate = lambda do |(_name, file, pattern, replacement, expected, needs_run)|
     next :site_gone unless text.include?(pattern)
 
     File.write(path, text.sub(pattern) { replacement })
-    env = { 'BC2CPP_TOOL' => File.join(dir, 'bc2cpp', 'bc2cpp.rb') }
+    env = { 'BC2CPP_TOOL' => File.join(dir, 'bc2cpp', 'legacy_cpp.rb') }
     env['PL_GENERATED_ONLY'] = '1' unless needs_run
     # A mutant stops at the FAIL line it is expected to cause (Bc2cppMutantPool.run).
     Bc2cppMutantPool.run(env, [RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'scripts/bc2cpp/class_pools_check.rb')],

@@ -1,0 +1,11 @@
+(ir-module "t.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "main"
+  (ret int)
+  (params (param %0 "i" int) (param %1 "j" int))
+  (slot "x" int 4 4)
+  (store int $"x" (and int %0 %1))
+  (block
+    (let %2 int (load int $"x"))
+    (store int $"x" (xor int %2 (or int %0 (const int 7))))
+    (let %3 int (load int $"x"))
+    (return %3)))

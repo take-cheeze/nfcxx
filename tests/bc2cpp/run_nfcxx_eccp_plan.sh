@@ -64,7 +64,7 @@ end
 cases << '<min.rec' << '<min.rec a b' << '<min.rec a b c d' << "<min.rec 'dir with space' keep 1"
 File.write('cases', cases.join("\n") + "\n")
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-eccp-plan-main.rb --reference-script scripts/nfcxx-eccp-plan.rb \
   --source scripts/driver-state.rb --source scripts/host-sys.rb --source scripts/ecp-arg.rb --source scripts/nfcxx-linkargs.rb \
   --source scripts/nfcxx-eccp-plan.rb --tail 'nfcxx_eccp_plan_main(ARGV)\n' --entry 'nfcxx_eccp_plan_main(ARGV)' \

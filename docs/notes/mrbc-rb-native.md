@@ -40,7 +40,7 @@ The program is one closed mrbbc world, in this load order:
    fails when a rewritten text is no longer in its file.
 5. `native/main.rb` (`MrbcRb::Cli.run(ARGV)`, whose value is the exit status), or the file given by `--main`.
 
-`bc2cpp.rb --backend=mrbbc` lowers the program (with `--mrbbc-native` for the two Prism methods) to Path B IR, and
+`bc2cpp.rb` lowers the program (with `--mrbbc-native` for the two Prism methods) to Path B IR, and
 `scripts/pathb-qbe-emit.rb` turns it into QBE IL. The IL is about 200 MB. QBE keeps every function of a file in memory until
 the end and would need more than 8 GB for one file, so `build.rb` splits the IL into parts of about 24 MB (the types in each
 part, the data definitions exported from a part of their own) and runs QBE on them in parallel (`QBE_JOBS`). The link adds

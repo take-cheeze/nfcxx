@@ -8,7 +8,8 @@ method starts (the method its host calls, such as `Game#main_loop`), and at that
 model as JSON. A compiler can then compile against that world, starting from the entry.
 
 The dump is a description, not an image: nothing restores it. The compiled program still runs its boot. The dump only
-tells the compiler what that boot builds.
+tells the compiler what that boot builds. The [world image](mrbbc-world-image.md) is the restorable form. It is taken at
+the same point, and the program starts from it without running its boot.
 
 ## Layers
 
@@ -257,7 +258,7 @@ proof, so every registered name was a root, and nothing was pruned.
   world. Take the dump with the input the compiled program will see.
 - It covers what the runtime keeps in its class registry. An object's singleton methods (`def obj.x` on a non-class)
   and class-level instance variables are not listed.
-- The mrbbc backend (`bc2cpp --backend=mrbbc`) lowers every irep of the program and doesn't read the dump yet.
+- The mrbbc backend (`bc2cpp`) lowers every irep of the program and doesn't read the dump yet.
 - The trace is the dumped run's own. Its `reflective_sites` say nothing about a run with other input (see
   [Why the trace is opt-in](#why-the-trace-is-opt-in)).
 - Under `--until exit`, the trace ends when the program exits through `exit`/`atexit`. A run killed by a signal leaves
