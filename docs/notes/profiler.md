@@ -127,6 +127,9 @@ the allocations libc makes (fopen, strdup) are counted in the site of the call t
 
 ## Compute counts (C programs, from callgrind)
 
+Where valgrind is not installed, `tools/prof/nfcgrind.c` writes the same callgrind format from a `-g` build by
+single-stepping the program under ptrace (`docs/notes/nfcgrind.md`).
+
 The compute count of a site is its **self instructions**: callgrind's `Ir` (instructions executed) for the site's function,
 counting only the cost lines of the function's own code. Callgrind records the cost of a call on the call line as the
 callee's inclusive cost, so the self figure leaves out the callees. It is stored as `sites.self_instructions`

@@ -14,7 +14,7 @@
 require 'tmpdir'
 require 'set'
 require_relative '../../tools/bc2cpp/call_records'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 failures = []
 check = lambda do |description, ok|

@@ -1,0 +1,12 @@
+# The same crate for mrustc's minicargo (tools/mmtk-mrbbc/mrustc.sh), which builds rlibs only: no staticlib, no profile.
+[package]
+name = "mmtk_mrbbc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../src/lib.rs"
+
+[dependencies]
+mmtk = { version = "=0.33.0", default-features = false, features = ["immix_non_moving"] }

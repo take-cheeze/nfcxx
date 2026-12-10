@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Native methods called with keyword arguments (tests/mrbbc/native_kwargs): bc2cpp --backend=mrbbc lowers app.rb with
+# Native methods called with keyword arguments (tests/mrbbc/native_kwargs): bc2cpp lowers app.rb with
 # initialize, level, option, configure and new as native names (BC2CPP_MRBBC_NATIVE), and driver.cpp defines class Gauge
 # through the compatibility layer. A native function gets the keywords as one more argument, their Hash, as mruby's C API
 # gives them to a format without ':'; a Ruby initialize behind a native-named new still gets them as keywords. Every value
@@ -40,7 +40,7 @@ Dir.mktmpdir('mrbbc-native-kwargs') do |work|
              'BC2CPP_MRBBC_NATIVE' => 'initialize,level,option,configure,new')
   %w[8 4 16].each do |value|
     base = File.join(work, "app#{value}")
-    File.write("#{base}.ir", run.call(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--backend=mrbbc',
+    File.write("#{base}.ir", run.call(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       "--mrbbc-value=#{value}", File.join(dir, 'app.rb')))
     File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
     File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))

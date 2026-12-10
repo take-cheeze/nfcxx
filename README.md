@@ -24,6 +24,10 @@ tests/hs/run.sh           # Haskell inputs: modules, the FFI, packages, nfcxx wi
 ./nfcxx -fsanitize=address x.cpp -o x # AddressSanitizer via the gcc backend (docs/notes/asan.md); tests/asan/run.sh
 ./nfcxx -fsafe-pointers x.cpp -o x # Fil-C-style pointer checks on Path B, prototype (docs/notes/safe-pointers.md); tests/safeptr/run.sh
 ./nfcxx --trace=t.json x.cpp # Chrome/Perfetto trace of the driver steps (docs/notes/tracing.md)
+build/nfcgrind/nfcgrind --collect-from=main --annotate ./x # callgrind-style Ir per function and source line from -g debug info, no valgrind (tools/prof/nfcgrind.c, docs/notes/nfcgrind.md)
+tests/nfcgrind/run.sh     # nfcgrind against callgrind, gcc and Path B -g builds
+./nfcxx --profile-ir x.cpp -o x; NFCXX_PROFILE_IR=x.cg ./x # block counters: callgrind-style Ir per line at native speed, switched at start-up (docs/notes/profile-ir.md)
+tests/profile-ir/run.sh   # --profile-ir against nfcgrind and callgrind, every counter mode, exceptions, -c
 ./nfcc -c x.c -o x.o         # drop-in cc for C, for make/rake/autoconf (docs/notes/realworld.md)
 tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit code>); C++17 evaluation order: docs/notes/eval-order.md
 ./nfcxx x.cpp # GNU extended inline asm (__asm__) on the qbe backend: lowered to out-of-line thunks, x86_64 (docs/notes/inline-asm.md); tests/c/inline_asm_*.c
@@ -42,12 +46,19 @@ scripts/setup-poly-rb.sh  # nfcpoly's Ruby: the mrbbc runtime and nfcast-rb in a
 scripts/setup-poly-lua.sh # Lua 5.4 built with C++ exceptions for lib/poly (Python uses the system python3-dev)
 scripts/setup-poly-js.sh  # QuickJS-NG (plain C) for lib/poly
 scripts/setup-poly-go.sh  # yaegi, a Go interpreter, in a cgo shared library for lib/poly (needs Go >= 1.24 and the Go module proxy; one library for both back ends)
-tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary (Path B and gcc; docs/notes/poly.md)
+tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document, protobuf without protoc, an ffi module (Path B and gcc; docs/notes/poly.md)
+tests/poly/run.sh         # also tests/poly/sys.cpp: nfcpoly::bind_sys gives scripts raw Linux system calls, native library calls and native memory (docs/notes/poly.md, "System calls and the Win32 API")
+tests/poly/win32.sh       # the Win32 half (win32_call; win32/win32_const with the metadata table): cross-compiled by MinGW-w64, run under Wine (x86_64 and i686)
+tests/poly/linux-sys-check.sh   # regenerates the Linux tables of scripts/gen-poly-linux-sys.rb and checks them against the kernel's syscall_64.tbl
+scripts/setup-poly-win32meta.sh # downloads Microsoft's Win32 metadata (pinned, sha256) and generates the table of win32/win32_const/win32_fn
+tests/poly/win32meta-check.sh   # checks that table against MinGW-w64's headers and import libraries
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
-tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4 (both backends; docs/notes/ast.md)
+tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4, with the LuaJIT 3.0 syntax (both backends; docs/notes/ast.md, docs/notes/luajit.md)
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)
 tests/sycl/run.sh         # SYCL programs on the host path and on WebGPU (Chromium/SwiftShader through Playwright), traps and refusals
+scripts/elvm-build.rb prog.cpp -o prog.eir  # C/C++ to ELVM's EIR (Brainfuck, Whitespace, sed, TeX, ... through ELVM's elc); integers only (docs/notes/elvm.md)
+tests/elvm/run.sh         # ELVM programs on tools/eir-run (or ELVM's eli with ELVM_ELI), printf, 64-bit arithmetic, classes, traps
 scripts/setup-shokado.sh  # Shokado (3rd/shokado): bto-c, skd-llc; then scripts/sycl-build.rb --backend=shokado prog.cpp -o prog: kernels to Bento, compiled by Shokado to SPIR-V, run on Vulkan (docs/notes/sycl-shokado.md)
 scripts/linux-qemu.sh     # minimal x86_64 Linux 6.8 (tinyconfig) + busybox initramfs, booted under qemu-system-x86_64; KCC=nfcc builds it with nfcc (docs/notes/linux-kernel.md)
 ./nfcxx --cosmo hello.c -o hello.com # Cosmopolitan: cosmocc (APE binary, runs on several OSes) via scripts/setup-cosmo.sh; C only so far (docs/notes/cosmo.md)
@@ -73,8 +84,16 @@ tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
 ./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
+scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR, no assembler or linker (docs/notes/qbe-mir.md)
+tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)
+tests/qbe-mir/cases.sh    # tests/cases/*.cpp (and tests/qbe-mir/cases): nfcxx (Path B) IL run in process by qbemir, exceptions included
+tests/qbe-mir/eh-host.sh  # an exception thrown in qbemir-compiled code, caught by a g++-built caller
+tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test compiles nothing
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".
+
+`scripts/bc2cpp` lowers Ruby source and slot-based bytecode to Path B IR. See the supported input formats, setup
+commands, and runtime examples in the [bc2cpp guide](docs/notes/mrbbc-pathb.md#compiling-ruby-with-bc2cpp).
 
 License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite bundle keeps its own license.

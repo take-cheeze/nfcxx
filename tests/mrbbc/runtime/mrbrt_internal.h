@@ -119,6 +119,7 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
+  uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
@@ -335,7 +336,9 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
-       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR, BC_COUNT };
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
+       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -421,12 +424,11 @@ static inline MV ptr_value(int tag, const void *p) {
   (void)tag; /* the object's header has it */
   return word_value((MRBBC_WORD)(uintptr_t)p);
 }
+RT_SHARED MV int_boxed(int64_t i);
+/* a small integer in the word; a boxed one (int_boxed, out of line, so that this stays small enough to inline) outside */
 static inline MV int_value(int64_t i) {
-  int64_t *b;
   if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
-  b = gc_alloc(GC_INT, sizeof *b); /* a boxed integer */
-  *b = i;
-  return ptr_value(MRBBC_INT, b);
+  return int_boxed(i);
 }
 /* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
 static inline double flt_of(const MV *v) {
@@ -444,6 +446,15 @@ static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
 #endif
 
 static inline int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
+/* tag_of(v) == MRBBC_STR, without tag_of's tests of the immediate values one by one */
+static inline int is_str(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_STR;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_STR;
+#endif
+}
 
 static inline double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
 
@@ -531,6 +542,7 @@ RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noretu
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
 RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);

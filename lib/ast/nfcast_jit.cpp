@@ -187,11 +187,14 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   jit_set_replay(call, &rp);
   bool stop = false;
   try {
-    for (Node* n : s.chain)
-      if (jit_current(n)->exec(f) == C_BREAK) {
+    for (Node* n : s.chain) {
+      int rc = jit_current(n)->exec(f);
+      if (rc == C_BREAK) {
         stop = true;
         break;
       }
+      if (rc == C_CONTINUE) break;  // the rest of the iteration is skipped; a repeat still tests its condition
+    }
     if (!stop && c.kind == TierLoopState::REPEAT && c.until && jit_current(c.until)->eval(f).truthy()) stop = true;
   } catch (...) {
     jit_set_replay(call, nullptr);
@@ -344,13 +347,50 @@ class Asm {
     return static_cast<int>(labels_.size()) - 1;
   }
   void bind(int l) {
+    // A jump to L that is the last instruction (other labels may have been bound after it) goes to the next one: it is taken out (its
+    // fix, its mark, and the lines from it on, so the code from here on keeps the line it was given last), and the labels bound after
+    // it move back to its start, which is now here.
+    bool after_jmp = jmp_label_ >= 0 && jmp_at_ + 5 == b.size();
+    if (after_jmp && jmp_label_ == l && !fixes_.empty() && fixes_.back().label == l && fixes_.back().at == jmp_at_ + 1) {
+      fixes_.pop_back();
+      for (long& at : labels_)
+        if (at == static_cast<long>(b.size())) at = static_cast<long>(jmp_at_);
+      b.resize(jmp_at_);
+      if (!starts.empty() && starts.back() == jmp_at_) starts.pop_back();
+      if (!lines.empty() && lines.back().pc >= jmp_at_) {
+        int line = lines.back().line;
+        while (!lines.empty() && lines.back().pc >= jmp_at_) lines.pop_back();
+        at_line(line);
+      }
+      ++jumps_dropped_;
+      after_jmp = false;
+    }
+    if (!after_jmp) jmp_label_ = -1;
+    // Code may jump here: the next load must not rely on what was stored before unless no jump lands on L (see load).
     labels_[static_cast<std::size_t>(l)] = static_cast<long>(b.size());
-    bound_at_ = b.size();  // code may jump here: the next load must not rely on what was stored before (see load)
   }
+  // The labels a jump lands on (in the fixes, the deopt entries' dispatch included), as the first pass found them: see load.
+  std::vector<bool> targets() const {
+    std::vector<bool> t(labels_.size(), false);
+    for (const Fix& f : fixes_) t[static_cast<std::size_t>(f.label)] = true;
+    return t;
+  }
+  void set_targets(const std::vector<bool>& t) { targets_ = t; }
+  // Whether every reload left out across a label (see load) was right: no jump of this pass lands on those labels.
+  bool reloads_ok() const {
+    std::vector<bool> t = targets();
+    for (int l : crossed_)
+      if (t[static_cast<std::size_t>(l)]) return false;
+    return true;
+  }
+  int reloads_dropped() const { return reloads_dropped_; }
+  int jumps_dropped() const { return jumps_dropped_; }
   void jmp(int l) {
     mark();
+    jmp_at_ = b.size();
     b.push_back(0xE9);
     rel32(l);
+    jmp_label_ = l;
   }
   void jcc(int cc, int l) {
     mark();
@@ -397,12 +437,28 @@ class Asm {
   }
   // REG = word K and word K = REG (REG is RAX, RCX or RDX): a memory access in REGS, or a register move when K is allocated.
   // A load of the word the instruction just before stored from the same register is left out: REG holds it already (`s = s + i`
-  // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no label was
-  // bound since (every jump lands on a label, a deopt's re-entry too), so no path reaches the load without passing the store. The
-  // reference is still counted (note), so the allocation is the same.
+  // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no path reaches
+  // the load without passing the store: every jump lands on a label (a deopt's re-entry too, through the dispatch at the end), so
+  // either no label was bound since, or none of those bound is a target. A label is bound before the jumps to it are all emitted
+  // (a loop's back edge, an entry made by a later site), so the targets are the first pass's (set_targets): the label numbers are
+  // the same in both passes, the allocation changes no control flow. The labels crossed are kept, and compile checks them against
+  // this pass's own jumps (reloads_ok), generating the code again without crossing any if one is a target after all. The reference
+  // is still counted (note), so the allocation is the same.
   void load(int reg, int k) {
     note(k);
-    if (stored_k_ == k && stored_reg_ == reg && stored_end_ == b.size() && bound_at_ != b.size()) return;
+    if (stored_k_ == k && stored_reg_ == reg && stored_end_ == b.size()) {
+      std::vector<int> here;  // the labels bound here
+      for (std::size_t l = 0; l < labels_.size(); ++l)
+        if (labels_[l] == static_cast<long>(b.size())) here.push_back(static_cast<int>(l));
+      bool any_target = false;
+      for (int l : here)
+        if (static_cast<std::size_t>(l) >= targets_.size() || targets_[static_cast<std::size_t>(l)]) any_target = true;
+      if (!any_target) {
+        crossed_.insert(crossed_.end(), here.begin(), here.end());
+        if (!here.empty()) ++reloads_dropped_;
+        return;
+      }
+    }
     int p = phys_of(k);
     if (p >= 0) mov_rr(reg, p);
     else mem_op(0x8B, reg, k);
@@ -532,6 +588,32 @@ class Asm {
     bytes({0x31, 0xC0});              // xor eax, eax
     bind(done);
   }
+  // `x ~>> y` (nfcr_sar): a count of 63 or more fills with the sign (sar by 63), a negative one shifts left (0 from 64 on).
+  void sar_rax_rcx() {
+    int neg = label(), zero = label(), big = label(), done = label();
+    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx
+    jcc(CC_S, neg);
+    bytes({0x48, 0x83, 0xF9, 0x3F});  // cmp rcx, 63
+    jcc(CC_G, big);
+    bind(done);                       // (the sar below is shared: rcx in 0..63)
+    bytes({0x48, 0xD3, 0xF8});        // sar rax, cl
+    int out = label();
+    jmp(out);
+    bind(big);
+    bytes({0xB9, 0x3F, 0x00, 0x00, 0x00});  // mov ecx, 63
+    jmp(done);
+    bind(neg);
+    neg_rcx();
+    bytes({0x48, 0x83, 0xF9, 0x40});  // cmp rcx, 64
+    jcc(CC_GE, zero);
+    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx (-INT64_MIN is itself)
+    jcc(CC_S, zero);
+    bytes({0x48, 0xD3, 0xE0});        // shl rax, cl
+    jmp(out);
+    bind(zero);
+    bytes({0x31, 0xC0});              // xor eax, eax
+    bind(out);
+  }
   void neg_rcx() { bytes({0x48, 0xF7, 0xD9}); }  // neg rcx
   void xor_edx_edx() { bytes({0x31, 0xD2}); }
   void div_rcx() { bytes({0x48, 0xF7, 0xF1}); }  // unsigned rdx:rax / rcx, quotient in rax
@@ -558,6 +640,7 @@ class Asm {
   void sd_op(std::uint8_t opc, int dst, int src) { bytes({0xF2, 0x0F, opc, modrm(3, dst, src)}); }  // addsd 58, mulsd 59, subsd 5C, divsd 5E
   void ucomisd(int x, int y) { bytes({0x66, 0x0F, 0x2E, modrm(3, x, y)}); }        // flags of xmmX against xmmY
   void btc_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF8, 0x3F}); }                     // flip the sign bit (the unary minus of a float)
+  void btr_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF0, 0x3F}); }                     // clear the sign bit (math.abs of a float)
   // A call of the absolute address FN (through RAX, which holds nothing the caller needs: the operands are in xmm0 and xmm1).
   void call_abs(std::uintptr_t fn) {
     mov_imm(RAX, static_cast<std::int64_t>(fn));
@@ -612,9 +695,15 @@ class Asm {
   std::vector<long> refs_;      // word -> references (weighted by the loop depth) in the code emitted so far
   int depth_ = 0;
   int pushes_ = 0;              // see pushes()
-  // The last store (word, register, and the end of its instruction) and where a label was last bound: see load.
+  // The last store (word, register, and the end of its instruction), the targets of the first pass and the labels a load was left
+  // out across: see load. The last jump (its start and label): see bind.
   int stored_k_ = -1, stored_reg_ = -1;
-  std::size_t stored_end_ = static_cast<std::size_t>(-1), bound_at_ = static_cast<std::size_t>(-1);
+  std::size_t stored_end_ = static_cast<std::size_t>(-1);
+  std::vector<bool> targets_;
+  std::vector<int> crossed_;
+  int reloads_dropped_ = 0, jumps_dropped_ = 0;
+  std::size_t jmp_at_ = static_cast<std::size_t>(-1);
+  int jmp_label_ = -1;
 
   void note(int k) {
     if (static_cast<std::size_t>(k) >= refs_.size()) refs_.resize(static_cast<std::size_t>(k) + 1, 0);
@@ -718,6 +807,7 @@ struct Gen {
   std::vector<int> in_slots, in_regs;  // the live-ins, in the order they were first used
   std::set<int> written;        // the live-ins the loop assigns
   std::vector<int> breaks;      // the exits of the enclosing loops
+  std::vector<int> conts;       // where a `continue` goes in each (the end of its body: the condition, or the increment of a for)
   std::vector<char> tab;        // per register: 1 when it holds a live-in table (see Code::reg_tab)
   // The units being generated, innermost last: a statement, a condition or an expression that the interpreter runs when its operation
   // leaves the code (see Code::Site). A statement unit continues at CONT, the label after it; a condition unit at ENTRY_T or ENTRY_F
@@ -914,7 +1004,24 @@ struct Gen {
       case TierView::K_AND:
       case TierView::K_OR:
         return failt("a comparison or a logical operator used as a value (only conditions are compiled)");
+      case TierView::K_COND: {  // `c ? x : y` (LuaJIT 3.0): two numbers of one kind
+        // A deopt in the condition (a table element) goes on at a label inside this expression, which is sound only when nothing of
+        // an enclosing expression waits on the machine stack or in an argument area.
+        if (a.pushes() > 0 || args_depth > 0) return failt("a conditional expression inside another expression's operands");
+        int els = a.label(), end = a.label();
+        if (!branch(v.kids[0], false, els)) return TY_NONE;
+        int t1 = expr(v.kids[1], expect);
+        if (t1 == TY_NONE) return TY_NONE;
+        a.jmp(end);
+        a.bind(els);
+        int t2 = expr(v.kids[2], expect);
+        if (t2 == TY_NONE) return TY_NONE;
+        if (t1 != t2) return failt("a conditional expression whose two values are of different kinds (an integer and a float)");
+        a.bind(end);
+        return t1;
+      }
       case TierView::K_CALL:
+        if (bound_native(v)) return math_call(v, expect);
         if (expect == TY_NONE) return failt("a call whose result kind is not known here (it is not an operand or a value of a local)");
         return call_expr(n, expect);
       case TierView::K_UPVAL:
@@ -1054,7 +1161,7 @@ struct Gen {
   int arith(const TierView& v) {
     switch (v.op) {
       case AR_ADD: case AR_SUB: case AR_MUL: case AR_DIV: case AR_POW: case AR_IDIV: case AR_MOD:
-      case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR:
+      case AR_BAND: case AR_BOR: case AR_BXOR: case AR_SHL: case AR_SHR: case AR_SAR:
         break;
       default:
         return failt("an operator outside the subset");
@@ -1096,9 +1203,54 @@ struct Gen {
         if (v.op == AR_BAND) a.and_rax_rcx();
         else if (v.op == AR_BOR) a.or_rax_rcx();
         else if (v.op == AR_BXOR) a.xor_rax_rcx();
+        else if (v.op == AR_SAR) a.sar_rax_rcx();
         else a.shift_rax_rcx(v.op == AR_SHR);
         return TY_INT;
     }
+  }
+
+  // `math.sqrt(x)` and `math.abs(x)` whose callee was bound at load (State::bind_globals: the callee is a constant native): sqrtsd, and
+  // a negation of a negative integer (the most negative one stays) or the sign bit of a float cleared. TY_NONE when it is refused.
+  static bool bound_native(const TierView& v) {
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    return fv.kind == TierView::K_CONST && fv.k.is_native();
+  }
+  // A bound math function call gives one value: `math.sqrt(math.abs(x))` passes one argument.
+  static bool one_value(Node* n) {
+    TierView v;
+    tier_view(n, v);
+    if (v.kind != TierView::K_CALL || !bound_native(v)) return false;
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    return native_math_op(fv.k) != 0;
+  }
+  int math_call(const TierView& v, int expect) {
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    int op = native_math_op(fv.k);
+    if (!op) return failt("a call of a library function the code does not lower");
+    if (v.kids.size() != 2 || (v.multi_last && !one_value(v.kids[1]))) return failt("a math function called with other than one argument");
+    int t = expr(v.kids[1], expect == TY_NONE ? TY_INT : expect);
+    if (t == TY_NONE) return TY_NONE;
+    if (t != TY_INT && t != TY_FLT) return failt("a math function of something that is not a number");
+    if (op == 1) {
+      if (t == TY_INT) a.cvtsi2sd(0, RAX);
+      else a.movq_x_r(0, RAX);
+      a.sd_op(0x51, 0, 0);  // sqrtsd xmm0, xmm0
+      a.movq_r_x(RAX, 0);
+      return TY_FLT;
+    }
+    if (t == TY_FLT) {
+      a.btr_rax_63();
+      return TY_FLT;
+    }
+    int done = a.label();
+    a.test_rax_rax();
+    a.jcc(CC_GE, done);
+    a.neg_rax();
+    a.bind(done);
+    return TY_INT;
   }
 
   // XMM0 = RAX and XMM1 = RCX as doubles: an integer is converted (cvtsi2sd, rounded as the C conversion), a float is moved.
@@ -1625,6 +1777,10 @@ struct Gen {
         --inner_loops;
         return r;
       }
+      case TierView::K_CONTINUE:
+        if (conts.empty()) return fail("a continue outside a loop");
+        a.jmp(conts.back());
+        return true;
       case TierView::K_BREAK:
         if (breaks.empty()) return fail("a break outside a loop");
         a.jmp(breaks.back());
@@ -1728,7 +1884,9 @@ struct Gen {
     a.bind(top);
     if (!branch(v.cond, false, exit)) return false;
     breaks.push_back(exit);
+    conts.push_back(top);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
     a.jmp(top);
     a.bind(exit);
@@ -1741,8 +1899,12 @@ struct Gen {
     a.enter_loop();
     a.bind(top);
     breaks.push_back(exit);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     if (!branch(v.cond, true, exit)) return false;
     a.jmp(top);
     a.bind(exit);
@@ -1838,8 +2000,12 @@ struct Gen {
     a.load(RAX, hi);
     a.store(var, RAX);
     breaks.push_back(done);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     loop_tail(hi, hc, -1, step, top, done);
     a.bind(done);
     a.leave_loop();
@@ -1868,8 +2034,12 @@ struct Gen {
     a.load(RAX, hi);
     a.store(var, RAX);
     breaks.push_back(done);
+    int cont = a.label();
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
+    conts.pop_back();
     breaks.pop_back();
+    a.bind(cont);
     fincrement(hi, hs);
     next_continue(hi, hl, hs, top);
     a.bind(done);
@@ -1966,8 +2136,12 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
+    int cont = g.a.label();
+    g.conts.push_back(cont);
     if (!g.stmt(v.blocks[0])) return false;
+    g.conts.pop_back();
     g.breaks.pop_back();
+    g.a.bind(cont);
     g.loop_tail(hi, hc, hs, 0, top, done);
     g.a.bind(done);
     g.a.leave_loop();
@@ -1991,8 +2165,12 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
+    int cont = g.a.label();
+    g.conts.push_back(cont);
     if (!g.stmt(v.blocks[0])) return false;
+    g.conts.pop_back();
     g.breaks.pop_back();
+    g.a.bind(cont);
     g.fincrement(hi, hs);
     g.a.bind(check);
     g.next_continue(hi, hl, hs, top);
@@ -2214,15 +2392,29 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     phys[static_cast<std::size_t>(k)] = kFirstAllocReg + next++;
   }
 
-  Gen g;
-  g.fr = &f;
-  g.a.set_phys(phys);
-  std::unique_ptr<Code> code(new Code());
-  code->kind = kind;
-  if (!top_level(g, loop, kind, *code) || !g.a.finish()) {
-    why = g.ok ? "internal: an unbound label" : g.why;
-    return nullptr;
+  // The second pass leaves out the reloads across the labels no jump of the first lands on (Asm::load); in the unexpected case that one
+  // of them is a target in the second pass, it is generated once more without crossing any label.
+  std::vector<bool> targets = g1.a.targets();
+  std::unique_ptr<Gen> gp;
+  std::unique_ptr<Code> code;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    gp.reset(new Gen());
+    gp->fr = &f;
+    gp->a.set_phys(phys);
+    if (attempt == 0) gp->a.set_targets(targets);
+    code.reset(new Code());
+    code->kind = kind;
+    if (!top_level(*gp, loop, kind, *code) || !gp->a.finish()) {
+      why = gp->ok ? "internal: an unbound label" : gp->why;
+      return nullptr;
+    }
+    if (gp->a.reloads_ok()) break;
+    if (attempt == 1) {
+      why = "internal: a reload left out across a label that is jumped to";
+      return nullptr;
+    }
   }
+  Gen& g = *gp;
   for (std::size_t k = 0; k < g.in_slots.size(); ++k) {
     code->in_slots.push_back(g.in_slots[k]);
     code->in_regs.push_back(g.in_regs[k]);

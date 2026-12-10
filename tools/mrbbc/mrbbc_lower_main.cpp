@@ -20,6 +20,9 @@
 // unused_gems; with the reason on stderr when it may name any method); --without-unused-gems takes them out, for the
 // lowering and for --list-gems given the program.
 //
+// --world-enter makes each method body report its start to the runtime, so that the compiled program can take the world image
+// at its entry (docs/notes/mrbbc-world-image.md): MRBBC_WORLD_IMAGE=FILE MRBBC_WORLD_DUMP_AT=ENTRY ./program.
+//
 // --trace-reflection makes each reflective call site of a method body report the names it is called with (the world dump's
 // reflective_sites; docs/notes/mrbbc-world-dump.md).
 //
@@ -162,6 +165,8 @@ int main(int argc, char **argv) {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
+    } else if (arg == "--world-enter") {
+      options.world_enter = true;
     } else if (arg == "--trace-reflection") {
       options.trace_reflection = true;
     } else if (arg == "--no-flt-inline") {
@@ -245,7 +250,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

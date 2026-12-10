@@ -502,3 +502,37 @@ Local measurements and differential drivers are `build/bench/keep-summary-compar
 the frozen-input CPU replay and artifact hashes are under `build/bench/keep-summary-full`. The AOT
 lexical check and corpus benchmark are `build/bench/keep-summary-aot-{check,bench}.{rb,log}`;
 the rebuild and runner logs are under `build/bench/keep-summary-build`.
+
+## Self-build step time
+
+`bundle exec scripts/setup-bc2cpp-self.sh` from a cold `build/` on a 4-core, 15 GB host (the
+`self-aot` runner has 4 cores and 16 GB), with `NFCXX_CCACHE=0` because CI has no ccache. EDG is
+built by the toolchain action before the step and is not counted. The CI log of the same step
+before this change showed 140 s bootstrap, 311 s generation and 358 s native build (810 s).
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Bootstrap mruby build (`mrbc`, manifest) | 95 s | 41 s |
+| CRuby/YJIT generation (408 files, 6,613 methods, 16 units) | 288 s | 241 s |
+| Native build of the generated runtime (16 units through nfcxx/gcc -O2) | 251 s | 197 s |
+| Step wall time | 634 s | 479 s |
+| CPU time | 1,344 s | 1,069 s |
+
+- Under `bundle exec`, RUBYOPT carried `-r.../bundler/setup` into each of the ~30 Ruby helpers the
+  nfcxx driver starts per compile; a hello-world compile took 5.6 s instead of 0.6 s. The driver
+  drops it for its children (`scripts/nfcxx.rb`); the bootstrap build alone went from about 95 s to
+  47.5 s.
+- The generation ends with about 21 million live objects. From Ruby's default heap it ran 250 GCs
+  (40 major) for 56 to 60 s; with the heaps started near their final size
+  (`bc2cpp/tools/self_compile/build.rb`) it ran 31 (5 major) for 23 s, and peak RSS grew from 3.2 to
+  4.6 GB. Two concurrent replays of the same inputs took 289 s and 251 s.
+- Rake's `-j8` ran 7 compiles at once, so the 16 units compiled as 7 + 7 + 2 with a 40 s tail;
+  `-j(JOBS + 1)` runs 8 + 8. Onigmo's bundled `make` ran serially on the presym critical path and now
+  gets the build's job count. Native-build reruns of one generation: 213 to 216 s before, 201 to
+  206 s with the Onigmo change, 189 to 195 s with both.
+- All 18 generated `bc2cpp_self_*` C++ files and headers are byte-identical to the baseline's;
+  the route check and `tests/bc2cpp/runner_generation.rb` (fresh C++/bytecode parity) pass.
+
+What remains was not changed: method compilation (about 130 s) and the exit-handler text passes
+(ShardOutput, KeepSummary, ClassTestFuse; about 50 s) in the single-process generation, and about
+650 CPU-s of gcc -O2 on the 16 units, of which `-fkeep-static-functions` accounts for about 8%.

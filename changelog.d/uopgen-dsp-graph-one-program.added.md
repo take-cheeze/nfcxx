@@ -1,0 +1,1 @@
+Hexagon `dsp_graph` programs: a whole decoder as one program (more than 16 recurrent states), `compile_nfcxx.rb --keep-hmx`, an on-disk int4 repack cache, and `--loop` programs that decode several tokens per FastRPC call. PLaMo 3 on the Q8B: 0.102 -> 0.088 s a pass. The float -> int64 `Cast` now tolerates v68 qf32 rounding.

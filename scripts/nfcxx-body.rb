@@ -919,11 +919,15 @@ module NfcxxBody
       fail_fallback(f, prc) unless prc == 0
     end
     cache_store(v("out")) if @cache_entry && a("srcs").size == 1
+    # -MD/-MMD: the dependency file, written by the host C++ compiler's -M pass as on the gcc route (the compile cache is
+    # off for these: scripts/nfcxx-cache.rb)
+    depmode(v("out"))
     raise Exit.new(0)
   end
 
+  # -isystem DIR (and -idirafter DIR, which the loop keeps with them) ahead of the -include files, which may be found there
   def pb_pre
-    a("preinc").flat_map { |f| ["-include", f] }
+    a("sysdirs").map { |d| "-isystem#{d}" } + a("preinc").flat_map { |f| ["-include", f] }
   end
 
   # Path B links the objects with EDG's runtime (one link line, or the -c objects)

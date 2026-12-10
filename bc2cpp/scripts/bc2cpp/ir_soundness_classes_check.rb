@@ -12,7 +12,7 @@ require 'set'
 
 # The fixtures declare no RBS; the repository's signatures name engine classes these fixtures lack.
 ENV['BC2CPP_SIG_DIRS'] = ''
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 require_relative 'check_support'
 require_relative 'ir_instruction_fixtures'

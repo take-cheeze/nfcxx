@@ -348,3 +348,27 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
   runtime calls with their own inline caches.
 - The trampolines are global, 2048 of them for all the modules of a process (`NFCAST_RB_TRAMPOLINES` sets another number;
   nfcpoly's engine has 8192). A World takes about four a module.
+
+## PHP on nfcast
+
+The interpreter is not tied to mrbbc's IR: it runs any Path B module whose functions take and return words, and
+`tools/phpfe`'s lowering is one. `tools/phpfe/nfcast/nfcast_php_main.cpp` (`nfcast-php`) loads a PHP file lowered by
+`php_lower --id 0`, and the runtime's PHP preludes (`spl`, `reflection`, ... lowered with `--id NAME`), against the PHP
+runtime (`build/phpfe/phprt.o`, linked `-rdynamic`), and runs it as the compiled program's `driver.c` does.
+`tests/nfcast-php/run.sh` runs `tests/phpfe/run/*.php` so and compares stdout and the exit status with php's (93
+programs); `NFCAST_PHP_CXX=./nfcxx` builds the runner and the interpreter with nfcxx (Path B or gcc back end).
+
+What PHP needed of the interpreter:
+
+- **Several modules in one process** (each prelude is a module of its own): a function knows its module, and a call
+  goes to its callee's.
+- **`_setjmp`**: phpfe's `try` is `(let %r int (call int &"_setjmp" BUF))` on a buffer from `phprt_try_push`, and a
+  throw is a `longjmp` to it. The statement does not call `_setjmp`; it arms BUF in a C frame of the interpreter's own
+  (`sj_frame`) that runs the rest of the call, so the frame is live when the runtime jumps back. A buffer armed again (a
+  `try` in a loop) is re-armed in its owner frame, reached by a `longjmp` to that frame's `rearm`, so a loop does not grow
+  the C stack. `_setjmp` and `_longjmp` are declared over word buffers, not through `<setjmp.h>`, whose declaration
+  contradicts the one nfcxx's gcc back end gives EDG's exceptions.
+- `(static)` and `(weak)` functions, `(extern)` globals and undeclared ones (both found with `dlsym`), `iconv`, `p2i`,
+  `i2p`, a 64-bit `bitcast`, and `eq`/`ne` of doubles.
+- The dispatch over node types (`special`) is a fold, not a recursion over a list of some 70 types, which is past EDG's
+  instantiation depth.

@@ -297,6 +297,22 @@ static void gather_check() {
   CHECK(rgot[3].shape == (Shape{2, 1, 3}) && vals(rgot[3]) == pick({5}, 1));
   CHECK(std::signbit(rgot[0].data[0].f) == std::signbit(rdv[9]));   // rd[0, 3, 0] is -0.0
   round_trip(r, {r1, r2, r3, r4}, rfeeds, rgot);
+  // OneHot: a constant depth, values (off, on), the new axis last (default) and first, negative indices from the end
+  hir::Graph o;
+  int oi = o.add_input("oi", i64, {2, 2});
+  int od = o.add_initializer("od", arr(i64, {}, {4}));
+  int ov = o.add_initializer("ov", arr(f32, {2}, {-1.5, 2.5}));
+  int o1 = o.add_node("OneHot", {oi, od, ov}, {}, "o1");
+  int o2 = o.add_node("OneHot", {oi, od, ov}, {Attribute::Int("axis", 0)}, "o2");
+  std::map<std::string, Array> ofeeds{{"oi", arr(i64, {2, 2}, {0, 3, -1, 1})}};   // -1 is 3
+  std::vector<Array> ogot{run(o, o1, ofeeds), run(o, o2, ofeeds)};
+  CHECK(ogot[0].shape == (Shape{2, 2, 4}) && vals(ogot[0]) == (V{2.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, 2.5,
+                                                                 -1.5, -1.5, -1.5, 2.5, -1.5, 2.5, -1.5, -1.5}));
+  CHECK(ogot[1].shape == (Shape{4, 2, 2}) && vals(ogot[1]) == (V{2.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, 2.5,
+                                                                 -1.5, -1.5, -1.5, -1.5, -1.5, 2.5, 2.5, -1.5}));
+  round_trip(o, {o1, o2}, ofeeds, ogot);
+  CHECK_ERR(o.add_node("OneHot", {oi, o.add_input("odyn", i64, {}), ov}), "initializer");
+  CHECK_ERR(o.add_node("OneHot", {oi, od, o.add_initializer("ov3", arr(f32, {3}, {0, 1, 2}))}), "two elements");
 }
 
 // The float32 correctly rounded erf (float of std::erf) is the reference for float32; the lowering is one rounding of a float64 series.

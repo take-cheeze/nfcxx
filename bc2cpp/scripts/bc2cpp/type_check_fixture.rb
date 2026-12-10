@@ -67,7 +67,7 @@ module TypeCheckFixture
       request = File.join(work, 'plan.json')
       File.write(request, JSON.generate(plan))
       environment = common.merge(TypeCheckVariants::CONTROL_KEYS.to_h { |key| [key, nil] })
-      stdout, stderr, status = Open3.capture3(environment, RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb'),
+      stdout, stderr, status = Open3.capture3(environment, RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb'),
                                             '--annotated', TypeCheckVariants::FLAG, request, *sources, chdir: directory)
       raise "#{label} failed (#{status}):\n#{stderr}\n#{stdout}" unless status.success?
 

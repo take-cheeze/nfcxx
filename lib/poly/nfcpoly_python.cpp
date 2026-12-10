@@ -216,6 +216,10 @@ struct PyLang : Lang {
     Py_XDECREF(last_exc);
     Py_XDECREF(globals);  // the objects the script made live on while something still references them
     Py_XDECREF(helpers);
+    // An error that went through a host function and back (a script error re-raised by a trampoline) leaves a cycle:
+    // exception, traceback, frame, the globals. Only the cycle collector frees it, and so the host objects in those
+    // globals: run it now, so that closing the context finalizes them (tests/poly/capi.c, the nested error).
+    PyGC_Collect();
   }
   const char* name() const override { return "python"; }
 
@@ -279,6 +283,15 @@ struct PyLang : Lang {
           PyList_SET_ITEM(list.get(), k++, x);  // steals
         }
         return list.release();
+      }
+      case Var::Map: {
+        Ref dict(check(PyDict_New()));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          Ref key(encode(Var::string(v.keys()[k])));
+          Ref x(encode(v.a()[k]));
+          if (PyDict_SetItem(dict.get(), key.get(), x.get()) < 0) throw_error();
+        }
+        return dict.release();
       }
       case Var::Obj: {
         auto it = types.find(v.ci());
@@ -377,6 +390,20 @@ struct PyLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     PyObject* o = static_cast<PHandle*>(v.handle())->o;
+    if (dict_is_map(o)) {
+      if (depth > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      PyObject *key, *val;
+      Py_ssize_t pos = 0;
+      while (PyDict_Next(o, &pos, &key, &val)) {
+        keys.push_back(utf8_of(key));
+        vals.push_back(deep_var(decode(val), depth + 1));
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     if (!PyList_Check(o) && !PyTuple_Check(o)) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
     Ref seq(check(PySequence_Fast(o, "array")));
@@ -424,6 +451,19 @@ struct PyLang : Lang {
     if (v.kind() != Var::Script || v.handle()->lang != this) return false;
     PyObject* o = static_cast<PHandle*>(v.handle())->o;
     return PyList_Check(o) || PyTuple_Check(o);
+  }
+  // A dict whose keys are all str.
+  static bool dict_is_map(PyObject* o) {
+    if (!PyDict_Check(o)) return false;
+    PyObject *key, *val;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(o, &pos, &key, &val))
+      if (!PyUnicode_Check(key)) return false;
+    return true;
+  }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    return dict_is_map(static_cast<PHandle*>(v.handle())->o);
   }
 
   // ---- declarations ----

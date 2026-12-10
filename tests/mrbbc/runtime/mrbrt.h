@@ -137,6 +137,14 @@ int mrbbc_tag(const MV *v);
 #ifndef MRBBC_GC_CONSERVATIVE
 #define MRBBC_GC_CONSERVATIVE 0
 #endif
+/* -DMRBBC_GC_MMTK=1: the objects are MMTk's (tools/mmtk-mrbbc, a non-moving plan; docs/notes/mrbbc-mmtk.md), traced by the
+ * same code with the same precise roots. */
+#ifndef MRBBC_GC_MMTK
+#define MRBBC_GC_MMTK 0
+#endif
+#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
+#error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
+#endif
 typedef struct MrbbcGCFrame {
   struct MrbbcGCFrame *prev;
   MV *base;
@@ -224,6 +232,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
 #define MRBBC_NATIVE_ID_BASE 16384
+/* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
+#define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
@@ -472,7 +482,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
-                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY };
+                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -726,7 +736,8 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
                        MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS, MRBBC_S1_HASH_DEFAULT_EQ,
                        MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET,
-                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND };
+                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND,
+                       MRBBC_S1_HASH_DEFAULT_PROC_EQ };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
@@ -898,6 +909,12 @@ int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+/* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
+ * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
+ * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus
@@ -911,6 +928,8 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
+void mrbbc_new_blk_check(const MV *cls);
 /* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
@@ -965,6 +984,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_int_times_ary(MV *dst, const MV *recv);
 /* The builtin iterators run as a loop in the caller (iter_inline): see mrbbc_it_begin. The kinds of a site; each of a Hash
  * or a Range runs as HASH_EACH or RANGE_EACH, and PAIRS2 marks a block of exactly two parameters (Hash#each yields it two). */
 enum {
@@ -1108,7 +1128,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
-                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH };
+                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
+                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);
@@ -1126,6 +1147,15 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* The world image (docs/notes/mrbbc-world-image.md): the world itself at the entry's start, to be restored. The host reports
+ * the start with the call's arguments (mrbbc_world_enter_call: the method body's argv, blk, argc and kw); with
+ * mrbbc_world_image_setup(path) the image is written then. mrbbc_world_restore runs a program from an image (restored, then
+ * the entry called), and mrbbc_world_start is driver.c's start: 1 when the program ran from an image (MRBBC_WORLD_RESTORE=FILE
+ * or one linked into the program), 0 when the caller runs mrb_irep_0. */
+void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, long kw);
+void mrbbc_world_image_setup(const char *path);
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret);
+int mrbbc_world_start(MV *ret);
 /* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
  * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
  * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */

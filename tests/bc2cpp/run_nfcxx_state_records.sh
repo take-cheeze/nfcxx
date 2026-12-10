@@ -19,7 +19,7 @@ File.open(File.join(work, 'cases'), 'wb') do |file|
   cases.each { |args| file.puts JSON.generate(args.map { |arg| [arg].pack('m0') }) }
 end
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-state-records-main.rb --reference-script scripts/nfcxx-state-records.rb \
   --source scripts/nfcxx-state.rb --tail '$stdout.write(state.records)\n' --entry '$stdout.write(state.records); 0' \
   --cases-format base64-json --cases "$work/cases" --bench 'root /tmp inputs a.cpp' --repeat "${PATHB_BENCH_REPEAT:-3}" --chdir "$root"

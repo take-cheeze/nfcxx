@@ -5,7 +5,7 @@ require_relative '../../tools/mrbc_rb/mrbc_default.rb'
 require 'digest'
 require 'tmpdir'
 require_relative '../../tools/bc2cpp/irep'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative 'check_support'
 
 suite = FixtureCheck.new('name_strings_check')

@@ -32,6 +32,11 @@ struct Lang {
   virtual std::string inspect(const Var& v) = 0;
   virtual std::string type_name(const Var& v) = 0;
   virtual bool is_array(const Var& v) = 0;
+  // A Script value of this language that to_var turns into a Map (a dict, a table with string keys, a plain object).
+  virtual bool is_map(const Var&) { return false; }
+  // A Script value of this language that holds raw bytes it does not convert to a string (a JavaScript Uint8Array): its
+  // bytes into OUT. For the modules that take bytes (protobuf); a plain conversion keeps such a value in its language.
+  virtual bool bytes(const Var&, std::string&) { return false; }
 
   // Declarations, replayed into a language that starts after they were made.
   virtual void define_fn(const std::string& name, Callable* c) = 0;
@@ -48,6 +53,14 @@ using LangFactory = std::unique_ptr<Lang> (*)(Impl*);
 // A static object in a backend's translation unit: makes `name` (and the aliases, which may be null) an eval language.
 struct LangRegistrar {
   LangRegistrar(const char* name, const char* alias1, const char* alias2, LangFactory factory);
+};
+
+// A static object in a backend's translation unit: makes `name` an eval language served by the backend registered as
+// `canonical`, when no backend registers `name` itself (as its name or an alias). nfcpoly_ast.cpp makes "lua" such a
+// language: a program that links the nfcast backend and not nfcpoly_lua.cpp runs its Lua on nfcast (poly.md, "Lua on
+// nfcast"). The language reports itself under its canonical name (Lang::name(), Value::class_name of its values).
+struct LangFallback {
+  LangFallback(const char* name, const char* canonical);
 };
 
 // The started interpreter of a language (starting it, with the declarations replayed, on first use). Throws

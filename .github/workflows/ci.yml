@@ -36,76 +36,11 @@ env:
   GCC_BACKEND: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
 
 jobs:
-  # Builds the EDG front end and QBE once and saves them to the Actions cache (.github/actions/toolchain); the
-  # test jobs below, the Path B jobs and the hexagon and realworld workflows, restore them instead of rebuilding.
-  # build/ holds absolute paths, so every job uses the same checkout path.
-  build:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
-    runs-on: ubuntu-24.04
-    env:
-      # sccache stores compiler outputs in the GitHub Actions cache.
-      SCCACHE_GHA_ENABLED: "true"
-      # CMake reads these when configuring the EDG build (scripts/setup-edg.sh).
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: python3 ruby
-
-      # The driver's compiled helpers (scripts/nfcxx-mrbbc.rb, docs/notes/mrbbc-pathb.md), built here once for the test entries
-      # that run the driver with them (matrix.mrbbc), with the mrbbc lowerer and Onigmo their stamps name. The key is a digest
-      # of every file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the QBE revision; the stamps are
-      # checked again where the helpers are restored, so a key that missed an input fails there instead of testing a stale
-      # helper. A hit needs no gems: the --check of setup-mrbbc-scripts.sh only refreshes the helpers' times.
-      - name: Cache key of the driver's compiled helpers
-        id: mrbbc-key
-        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the driver's compiled helpers
-        id: mrbbc-scripts
-        uses: actions/cache@v6
-        with:
-          path: |
-            build/mrbbc-scripts
-            build/mrbbc/mrbbc_lower
-            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
-            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
-          key: ${{ steps.mrbbc-key.outputs.key }}
-
-      - uses: ruby/setup-ruby@v1
-        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
-        with:
-          ruby-version: "4.0"
-          bundler-cache: true
-
-      - name: Build the driver's compiled helpers
-        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get install -y -qq libuv1-dev pkg-config
-          scripts/setup-mrbbc-scripts.sh --require
-
-      # The upstream harness scripts and their offline self-test (tests/upstream): under a minute.
-      - name: Syntax of the upstream scripts and Python
-        run: |
-          for f in tests/upstream/*.sh; do bash -n "$f"; done
-          python3 -m py_compile tests/upstream/*.py
-
-      - name: Native upstream harness self-test
-        run: python3 tests/upstream/nightly-self-test.py
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
+  # No build stage before it: each leg restores EDG and QBE through the toolchain action (built there on a miss) and builds the
+  # driver's compiled helpers itself on a miss, so the legs do not wait for a second runner slot after pathb-changes.
   test:
-    if: github.event_name != 'schedule'
-    needs: [build, pathb-changes]
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    needs: pathb-changes
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -272,7 +207,7 @@ jobs:
           path: build/angelscript
           key: angelscript-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-angelscript.sh') }}
 
-      # The Path B harness (scripts/setup-pathb.sh), keyed as the pathb-build job keys it: its inputs are be/ and the script, and the EDG revision.
+      # The Path B harness (scripts/setup-pathb.sh), keyed as the pathb-test job keys it: its inputs are be/ and the script, and the EDG revision.
       - name: Path B harness cache key
         if: matrix.pathb
         id: pathb-key
@@ -290,8 +225,12 @@ jobs:
         if: matrix.pathb && steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      # The driver's compiled helpers, built by the build job (same key): the entry's tests then run the driver with them, not
-      # with its Ruby fallback. The --check verifies each stamp against this checkout and refreshes the restored times.
+      # The driver's compiled helpers (scripts/nfcxx-mrbbc.rb, docs/notes/mrbbc-pathb.md), with the mrbbc lowerer and Onigmo their
+      # stamps name: the entry's tests then run the driver with them, not with its Ruby fallback. The key is a digest of every
+      # file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the QBE revision; on a miss the leg builds them
+      # (2-3 min) and saves them. The --check verifies each stamp against this checkout and refreshes the restored times, so a key
+      # that missed an input fails there instead of testing a stale helper. The lowerer's stamp (scripts/setup-mrbbc.sh: the
+      # digest of its build) comes with it, so a job that runs setup-mrbbc.sh on the restored lowerer does not compile it again.
       - name: Cache key of the driver's compiled helpers
         if: matrix.mrbbc
         id: mrbbc-key
@@ -299,15 +238,28 @@ jobs:
 
       - name: Restore the driver's compiled helpers
         if: matrix.mrbbc
-        uses: actions/cache/restore@v6
+        id: mrbbc-scripts
+        uses: actions/cache@v6
         with:
           path: |
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
             build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
             build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
           key: ${{ steps.mrbbc-key.outputs.key }}
-          fail-on-cache-miss: true
+
+      - uses: ruby/setup-ruby@v1
+        if: matrix.mrbbc && !matrix.interp && steps.mrbbc-scripts.outputs.cache-hit != 'true'
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Build the driver's compiled helpers
+        if: matrix.mrbbc && steps.mrbbc-scripts.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y -qq libuv1-dev pkg-config
+          scripts/setup-mrbbc-scripts.sh --require
 
       - name: Check the driver's compiled helpers
         if: matrix.mrbbc
@@ -332,31 +284,10 @@ jobs:
         run: sccache --show-stats
 
   # Linux arm64 (moved here from arm.yml so that build-and-test can depend on them; check names unchanged).
-  arm-build:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
-    name: arm build
-    runs-on: ubuntu-24.04-arm
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: python3 python3-dev ruby rake clang
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
+  # No arm build stage before it: the toolchain action restores EDG and QBE, or builds them on a miss.
   arm-test:
-    if: github.event_name != 'schedule'
-    needs: arm-build
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    needs: pathb-changes
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
@@ -572,6 +503,7 @@ jobs:
   #   tests/pathb-qbe/run.sh   stage 3 translation validation: IR -> QBE -> run, against EXPECT and the gcc backend
   #   (tests/pathb-egraph/run.sh, the e-graph pass, is a matrix entry of the test job above)
   #   tests/wasm/run.sh        the wasm emitter (scripts/pathb-wasm-emit.rb): IR -> wasm, run under node, against EXPECT
+  #   tests/elvm/run.sh        the ELVM emitter (scripts/pathb-eir-emit.rb): IR -> EIR, run on tools/eir-run
   #   tests/pathb-qbe/hosted.sh  hosted Path B (NFCXX_PATH=b driver, hosted probes, tinyxml2)
   #   tests/ehshim/run.sh      the EH shim (lib/ehshim): libstdc++ exceptions and exception_ptr on gcc, qbe and Path B
   #   tests/safeptr/run.sh     -fsafe-pointers (lib/safeptr, docs/notes/safe-pointers.md), and the Path B probes under it
@@ -625,6 +557,7 @@ jobs:
             - "tools/mrbbc/**"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
+            - "tools/mmtk-mrbbc/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
             - "Gemfile"
@@ -636,6 +569,7 @@ jobs:
             - "tests/nfcast-rb/**"
             - "scripts/nfcast-rb-build.rb"
             - "scripts/mrbbc-world-dump.rb"
+            - "scripts/mrbbc-world-image.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
@@ -657,6 +591,15 @@ jobs:
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
             bc2cpp:
+            - "scripts/bc2cpp"
+            - "scripts/bc2cpp-legacy"
+            - "scripts/setup-slot-bytecode.sh"
+            - "tools/common/stack_slots.*"
+            - "tools/lua54bc/**"
+            - "tools/squirrelbc/**"
+            - "tools/mpy/**"
+            - "tools/quickjs/**"
+            - "tools/yarvbc/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -714,6 +657,9 @@ jobs:
             # these a change that the interpreter takes and the compiled build does not (a backtick, ENV, a regexp) reached main
             # unchecked. tests/ci/scope_check.rb keeps this list in step with the run_*.sh scripts.
             - "scripts/pathb-ssa.rb"
+            # pathb-ssa's native entry (scripts/nfcxx-mrbbc.rb), and the suite the mrbbc job runs it on
+            - "scripts/pathb-ssa-main.rb"
+            - "tests/pathb-ssa/**"
             - "scripts/pathb-egraph.rb"
             - "scripts/pathb-ssa-qbe.rb"
             - "scripts/pathb-nothrow.rb"
@@ -725,7 +671,14 @@ jobs:
             - "scripts/pathb-spirv-emit.rb"
             - "scripts/pathb-spirv-kernel-emit.rb"
             - "scripts/pathb-wasm-emit.rb"
+            # the ELVM target (tests/elvm/run.sh); globs: scope_check.rb lists plain .rb paths, and no world compiles these
+            - "scripts/pathb-eir-emit*"
+            - "scripts/elvm-build*"
+            - "lib/elvm/**"
+            - "tools/eir-run/**"
+            - "tests/elvm/**"
             - "scripts/llvm-to-pathb.rb"
+            - "scripts/pathb-c-emit.rb"
             - "scripts/sycl-rewrite.rb"
             - "scripts/cpp-feature-checklist.rb"
             - "scripts/cpp-feature-report.rb"
@@ -741,6 +694,8 @@ jobs:
             - "scripts/driver-options.rb"
             # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
             - "scripts/mrbbc-world-dump.rb"
+            # the world image optcarrot's native route restores (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb)
+            - "scripts/mrbbc-world-image.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
@@ -787,53 +742,13 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: ruby scripts/ci-scope.rb
 
-  pathb-build:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      # ninja jobs for the Path B harness build (scripts/setup-pathb.sh); the runner has 4 cores and 16 GB, and
-      # the harness links with -flto, so do not oversubscribe it.
-      PATHB_JOBS: "4"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: python3 ruby rake
-
-      # The harness (build/pathb) depends on be/, on the script that assembles it and on the EDG revision. An
-      # exact hit skips the build; on a miss sccache still serves the unchanged EDG compiles.
-      - name: Path B harness cache key
-        id: key
-        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Path B harness
-        id: harness
-        uses: actions/cache@v6
-        with:
-          path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-
-      - name: Build the Path B harness
-        if: steps.harness.outputs.cache-hit != 'true'
-        run: scripts/setup-pathb.sh
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
-  # One suite per job, all restoring the pathb-build job's caches. The slowest suite sets the total time.
+  # One suite per job. Each restores the Path B harness (build/pathb) from the cache and builds it on a miss (sccache serves
+  # the unchanged EDG compiles), as the test job's Path B legs do. There is no build job before them: the harness's inputs
+  # (be/, scripts/setup-pathb.sh, the EDG revision) seldom change, so the cache nearly always hits, and a separate job only
+  # put a second wait for a runner in front of every leg. The slowest suite sets the total time.
   pathb-test:
-    if: github.event_name != 'schedule'
-    # Skipped with pathb-build when the change does not touch Path B.
-    needs: pathb-build
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
+    needs: pathb-changes
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -848,6 +763,7 @@ jobs:
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
+              tests/elvm/run.sh
               FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
@@ -896,11 +812,18 @@ jobs:
         run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the Path B harness
-        uses: actions/cache/restore@v6
+        id: harness
+        uses: actions/cache@v6
         with:
           path: build/pathb
           key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-          fail-on-cache-miss: true
+
+      - name: Build the Path B harness
+        if: steps.harness.outputs.cache-hit != 'true'
+        env:
+          # the runner has 4 cores and 16 GB, and the harness links with -flto, so do not oversubscribe it
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
 
       - name: Restore Playwright Chromium cache
         if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
@@ -926,7 +849,7 @@ jobs:
   # lost a leg). The run's jobs are listed first for that (JOBS_FILE); a run whose list is missing does not pass.
   build-and-test:
     if: always() && github.event_name != 'schedule'
-    needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
+    needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem, mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
@@ -1042,6 +965,7 @@ jobs:
               sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
               bundle exec tests/nfcast-rb/run.sh
               bundle exec tests/mrbbc/world_dump/run.sh
+              bundle exec tests/mrbbc/world_image/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
@@ -1057,6 +981,11 @@ jobs:
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+          # The runtime on MMTk (tools/mmtk-mrbbc, built with the runner's cargo; docs/notes/mrbbc-mmtk.md): the collector
+          # tests, then the lowered programs linked with the binding.
+          - name: MMTk (runtime and lowering, value 8)
+            run: |
+              bundle exec tests/mrbbc/mmtk/run.sh
           # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
           # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
           # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).
@@ -1106,9 +1035,11 @@ jobs:
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
 
-      # The native build of scripts/pathb-qbe-emit.rb, which tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb
-      # --which): about 8 ms against 300 ms under CRuby with Bundler. Restored from the build job's cache of the driver's
-      # compiled helpers when that has been saved (same key; restore only, the build job saves it), else built here.
+      # The native builds of scripts/pathb-qbe-emit.rb and, for MRBBC_BACKEND=c, scripts/pathb-c-emit.rb, which
+      # tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb --which): about 8 ms against 300 ms under CRuby with
+      # Bundler. The QBE emitter is restored from the test job's cache of the driver's compiled helpers when that has been
+      # saved (same key; restore only, the test job's mrbbc legs save it), else built here; the C emitter, not a driver helper, is built
+      # here (about 15 s).
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
@@ -1119,17 +1050,21 @@ jobs:
           path: |
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
             build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
             build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
-      - name: Native QBE emitter
+      - name: Native QBE and C emitters
         run: |
-          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit --check || {
+          # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
+          # sources, which would leave a pathb-qbe-emit checked before it stale; checked after, it is refreshed (or rebuilt)
+          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit --check || {
             sudo apt-get install -y -qq libuv1-dev pkg-config
-            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit
+            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
+          test -n "$(scripts/mrb.rb --which scripts/pathb-c-emit.rb)"
 
       - name: Install Arm cross compilers and emulators
         if: matrix.arm
@@ -1207,13 +1142,16 @@ jobs:
           sudo apt-get install -y -qq libuv1-dev pkg-config
           git submodule update --init --depth 1 3rd/mruby-onig-regexp
           scripts/setup-mrbbc.sh
+          scripts/setup-slot-bytecode.sh
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --all
           # scripts/mrb.rb's native builds (tests/mrb-mrbbc, below): the most-run scripts; worlds-mrbbc.list covers the rest
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck \
+            --script=pathb-c-emit --script=pathb-ssa
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
+          ruby tests/bc2cpp/slot_bytecode.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
           bundle exec ruby tests/bc2cpp/mrbbc_range_slices.rb
@@ -1246,6 +1184,12 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_services.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_app.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_theme_settings.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_app_more.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_site_more.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
@@ -1272,6 +1216,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_slices.rb
           bundle exec ruby tests/bc2cpp/mrbbc_string_builders.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_errors.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_symbol_encoding.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_symbol_methods.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue_gaps.rb
           bundle exec ruby tests/bc2cpp/mrbbc_nested_rescue.rb
@@ -1287,7 +1233,8 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
-          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck bash tests/mrb-mrbbc/run.sh
+          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
+          bash tests/pathb-ssa/run.sh
           MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
 
@@ -1333,10 +1280,10 @@ jobs:
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 3/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 0/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 1/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 2/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 3/4
           CMDS
 
   # mrbc-snapshot: the oracle-free verification. bc2cpp/tools/mrbc_rb/snapshot.txt (and snapshot_world.txt for the inputs of the pinned
@@ -1527,7 +1474,7 @@ jobs:
 
   # nfcxx (the EDG front end) against clang inside bc2cpp: both AST producers (return kinds, and the host program's main_ast roots) and both
   # preprocessors (and the analysis headers' presym ids) on the pinned world's mruby, and the C++ Fiber check compiled with nfcxx (tests/bc2cpp/run_nfcxx_parity.sh, docs/notes/nfcxx-ast.md). The
-  # toolchain action restores build/edg and build/qbe from the cache that ci.yml's build job saves (same keys,
+  # toolchain action restores build/edg and build/qbe from the cache that ci.yml's other jobs save (same keys,
   # so the checkout path must stay the same). The AST front end (scripts/setup-libclang-edg.sh) is a separate EDG
   # configuration, cached below. The checkout takes only the submodules those need.
   nfcxx-clang-parity:

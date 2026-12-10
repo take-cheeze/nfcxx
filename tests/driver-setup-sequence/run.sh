@@ -15,8 +15,9 @@ ruby -e '
   ok = true
   check = ->(name, cond) { puts(cond ? "ok   #{name}" : "FAIL #{name}"); ok &&= cond }
 
-  # 1. the override: shared makes the default gcc, path_b then makes the final backend pathb
-  o = base.merge("shared"=>"1", "path_b"=>"1")
+  # 1. the override: an explicit gcc (NFCXX_BACKEND=gcc) is the backend before it, path_b then makes the final backend pathb
+  gcc = { "backend"=>"gcc", "backend_explicit"=>"1" }
+  o = base.merge(gcc).merge("path_b"=>"1")
   r = NfcxxSetup.sequence(o, {})
   s = r[:steps].to_h { |n, _, b| [n, b] }
   %w[asan instantiate freestanding host_cflags gnu_opts k1om target].each { |n| check.("#{n} sees gcc before the override", s[n] == "gcc") }
@@ -24,7 +25,7 @@ ruby -e '
   check.("final backend is pathb", r[:state]["backend"] == "pathb")
 
   # 2. no override: the default is used everywhere
-  o = base.merge("shared"=>"1")
+  o = base.merge(gcc)
   s = seen.(o)
   check.("without path_b, backend_env sees gcc too", s["backend_env"] == "gcc" && s["host_cflags"] == "gcc")
 

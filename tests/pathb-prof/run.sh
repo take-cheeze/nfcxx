@@ -16,8 +16,7 @@ nm "$out/cprog.o" | grep -q "__nfcxx_prof_enter_addr"
 nm "$out/cprog.o" | grep -q "__nfcxx_prof_exit_addr"
 if nm "$out/plain.o" | grep -q "__nfcxx_prof_"; then echo "FAIL: a build without --profile calls the hooks" >&2; exit 1; fi
 $cc -std=c11 -O2 -pthread -rdynamic -Ilib/prof "$out/cprog.o" lib/prof/nfcxx_prof.c lib/prof/nfcxx_prof_cyg.c \
-  lib/prof/nfcxx_machine.c lib/prof/nfcxx_alloc.c -lm \
-  -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free -o "$out/cprog"
+  lib/prof/nfcxx_machine.c lib/prof/nfcxx_alloc.c -lm -o "$out/cprog" # nfcxx_alloc.c defines malloc and friends: no --wrap
 rm -f "$out/cprog.prof"
 NFCXX_PROFILE="$PWD/$out/cprog.prof" "$out/cprog" | grep -q "^55$"
 "$out/check_any" "$out/cprog.prof" main | grep -q "sites=2 pairs=178 threads=1"

@@ -1,0 +1,11 @@
+--- a/proc-macro-error/src/lib.rs
++++ b/proc-macro-error/src/lib.rs
+@@ -469,7 +469,7 @@
+ 
+ fn abort_now() -> ! {
+     check_correctness();
+-    panic!(AbortNow)
++    std::panic::panic_any(AbortNow)
+ }
+ 
+ thread_local! {

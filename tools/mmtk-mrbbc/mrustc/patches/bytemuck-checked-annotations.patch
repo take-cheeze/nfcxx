@@ -1,0 +1,74 @@
+--- a/bytemuck/src/checked.rs
++++ b/bytemuck/src/checked.rs
+@@ -253,7 +253,7 @@
+ pub fn try_from_bytes<T: CheckedBitPattern>(
+   s: &[u8],
+ ) -> Result<&T, CheckedCastError> {
+-  let pod = crate::try_from_bytes(s)?;
++  let pod: &T::Bits = crate::try_from_bytes(s)?;
+ 
+   if <T as CheckedBitPattern>::is_valid_bit_pattern(pod) {
+     Ok(unsafe { &*(pod as *const <T as CheckedBitPattern>::Bits as *const T) })
+@@ -273,7 +273,7 @@
+ pub fn try_from_bytes_mut<T: CheckedBitPattern + NoUninit>(
+   s: &mut [u8],
+ ) -> Result<&mut T, CheckedCastError> {
+-  let pod = unsafe { internal::try_from_bytes_mut(s) }?;
++  let pod: &mut T::Bits = unsafe { internal::try_from_bytes_mut(s) }?;
+ 
+   if <T as CheckedBitPattern>::is_valid_bit_pattern(pod) {
+     Ok(unsafe { &mut *(pod as *mut <T as CheckedBitPattern>::Bits as *mut T) })
+@@ -291,7 +291,7 @@
+ pub fn try_pod_read_unaligned<T: CheckedBitPattern>(
+   bytes: &[u8],
+ ) -> Result<T, CheckedCastError> {
+-  let pod = crate::try_pod_read_unaligned(bytes)?;
++  let pod: T::Bits = crate::try_pod_read_unaligned(bytes)?;
+ 
+   if <T as CheckedBitPattern>::is_valid_bit_pattern(&pod) {
+     Ok(unsafe { transmute!(pod) })
+@@ -315,7 +315,7 @@
+ pub fn try_cast<A: NoUninit, B: CheckedBitPattern>(
+   a: A,
+ ) -> Result<B, CheckedCastError> {
+-  let pod = crate::try_cast(a)?;
++  let pod: B::Bits = crate::try_cast(a)?;
+ 
+   if <B as CheckedBitPattern>::is_valid_bit_pattern(&pod) {
+     Ok(unsafe { transmute!(pod) })
+@@ -335,7 +335,7 @@
+ pub fn try_cast_ref<A: NoUninit, B: CheckedBitPattern>(
+   a: &A,
+ ) -> Result<&B, CheckedCastError> {
+-  let pod = crate::try_cast_ref(a)?;
++  let pod: &B::Bits = crate::try_cast_ref(a)?;
+ 
+   if <B as CheckedBitPattern>::is_valid_bit_pattern(pod) {
+     Ok(unsafe { &*(pod as *const <B as CheckedBitPattern>::Bits as *const B) })
+@@ -354,7 +354,7 @@
+ >(
+   a: &mut A,
+ ) -> Result<&mut B, CheckedCastError> {
+-  let pod = unsafe { internal::try_cast_mut(a) }?;
++  let pod: &mut B::Bits = unsafe { internal::try_cast_mut(a) }?;
+ 
+   if <B as CheckedBitPattern>::is_valid_bit_pattern(pod) {
+     Ok(unsafe { &mut *(pod as *mut <B as CheckedBitPattern>::Bits as *mut B) })
+@@ -382,7 +382,7 @@
+ pub fn try_cast_slice<A: NoUninit, B: CheckedBitPattern>(
+   a: &[A],
+ ) -> Result<&[B], CheckedCastError> {
+-  let pod = crate::try_cast_slice(a)?;
++  let pod: &[B::Bits] = crate::try_cast_slice(a)?;
+ 
+   if pod.iter().all(|pod| <B as CheckedBitPattern>::is_valid_bit_pattern(pod)) {
+     Ok(unsafe {
+@@ -404,7 +404,7 @@
+ >(
+   a: &mut [A],
+ ) -> Result<&mut [B], CheckedCastError> {
+-  let pod = unsafe { internal::try_cast_slice_mut(a) }?;
++  let pod: &mut [B::Bits] = unsafe { internal::try_cast_slice_mut(a) }?;
+ 
+   if pod.iter().all(|pod| <B as CheckedBitPattern>::is_valid_bit_pattern(pod)) {
+     Ok(unsafe {

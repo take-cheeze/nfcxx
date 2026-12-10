@@ -82,7 +82,10 @@ pushing it on the stack (`Pushed`), and the arguments of a call are evaluated st
 Allocation never collects, which is why a native function can build a result without rooting every piece. The strings the
 nodes refer to are constants of their function (and of the functions nested in it, whether or not a closure of the inner one
 exists yet), marked through the closures. `NFCAST_GC_STRESS=1` (or `State::gc_stress`) collects at every safe point; the
-tests run every program that way.
+tests run every program that way. The next collection starts at `State::gc_pause` percent (200; `collectgarbage("setpause")`) of
+what the last left. Memory the collector does not allocate counts too when the host reports it (`State::adjust_bytes`,
+`State::host_bytes` for a host object's buffers). `State::memory_limit` (`NFCAST_MEMORY_LIMIT`) is a ceiling: above it, a safe point
+collects and raises "not enough memory" if that was not enough (see [luajit.md](luajit.md), "Garbage collection").
 
 A host object is a `HostObject` the host subclasses (its class key, its members, how it prints and compares) and the collector
 deletes when it is unreachable. A `HostMember` is a property or a method. The nodes cache the member of the last class they saw.
@@ -322,6 +325,13 @@ a fresh local per loop iteration, varargs, multiple results, metatables (`__inde
 `__name`), `<const>`, `pcall`, `xpcall`, `error` with levels, `load` of a string. The libraries are base, string (`len sub upper
 lower reverse rep byte char find match gmatch gsub format`), table (`insert remove concat unpack pack move sort`) and math
 (`random` is Lua's xoshiro256**, so a seeded sequence equals Lua's).
+
+On top of 5.4, the parser takes the LuaJIT 3.0 syntax (`c ? a : b`, `a?.b`, `a ?? b`, `! && || !=`, `~>>`, compound assignment,
+`continue`, `const`, short functions `|a| -> e`, `...name`, underscores in numbers, `# line` directives), and `bit`, `table.new`
+and `table.clear` are there as in LuaJIT. `NFCAST_EXT=0` (or `State::ext_syntax = false`) turns both off. The 3.0-only parts are
+there too: compound assignment calls its metamethod with a third argument `true`, and `...name` is not built as a table when it is
+only indexed. `NFCAST_BIND=1` (`State::bind_globals`) binds library fields such as `math.sqrt` at load, which the tier and the JIT
+then compile. See [luajit.md](luajit.md).
 
 Not there: coroutines, `goto` and labels, to-be-closed variables (`<close>`), `__gc`, `__close` and weak tables (`__mode` is
 ignored), `utf8`, `string.pack` / `unpack`, `io`, `os`, `package`, `debug`, `dofile`, `loadfile`, a custom environment for
@@ -865,11 +875,25 @@ real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two
 of the file): the unmodified HEAD fails the same two, with the same output, so they are the environment's, not the JIT's.
 
 **A store and the load after it.** `Asm::load` leaves out the load of a word into the register the instruction just before stored
-it from, when no label was bound in between (no jump can land between them): `s = s + i` followed by a read of `s` no longer moves
-`s` back into RAX. A store at the end of a statement followed by a load at the start of the next one keeps both, since a label is
-bound at the statement boundary (a deopt's re-entry). On `s = s + i * 3; if s > 1000000 then s = s - 999999 end` over 100M
-iterations (`tests/ast/profile/jit_hot.lua`'s loop) this took the run from about 141 ms to about 133 ms (medians of 5 runs, a shared
-machine); `s = s + i * i` is unchanged at about 97 ms (it has no such pair).
+it from, when no path reaches the load without passing the store: `s = s + i` followed by a read of `s` no longer moves `s` back into
+RAX. Every jump lands on a label (a deopt's re-entry too, through the dispatch at the end of the code), so the question is whether a
+label bound between the two is a jump target. Statement boundaries bind one (the statement's `cont`, an entry for the deopt sites
+that need it), but most are never jumped to. Whether one is can only be known once the code is complete: a loop's back edge and an
+entry made by a later site come after the bind. So the answer comes from the first pass of the register allocation, which emits the
+same labels and the same jumps (`Asm::targets`), and the second pass leaves out the load when none of the labels bound in between is
+among them. The second pass records the labels it crossed and `compile` checks them against its own jumps (`Asm::reloads_ok`); if one
+is a target after all, it generates the code once more without crossing any label. (Over the 3100 loops of `tests/ast/jit.cpp` that
+check has never failed: 276 loads were left out across a label.)
+
+`Asm::bind` also takes out a `jmp` to the label it binds when the jump is the last instruction (labels bound after the jump move back to
+its start): the last block of an `if` without `else` ended with a jump to the `if`'s end, bound right after the label of
+the false branch (`Gen::conditional`). There were 404 in those 3100 loops.
+
+On `s = s + i * 3; if s > 1000000 then s = s - 999999 end` over 200M iterations (`tests/ast/profile/jit_hot.lua`'s loop), both
+together take the run from about 354 ms to about 286 ms (medians of 5 runs of the `tests/ast/driver.cpp` driver, a shared machine);
+the first part, the load right after a store with no label between, had taken the 100M-iteration run from about 141 ms to about 133
+ms. `tests/ast/jit.cpp` checks that this loop's code has no register move undone by the next one, and that no loop it compiles has a
+jump to the next instruction.
 
 **perf.** `NFCAST_JIT_PERF` tells perf about every loop the JIT maps (off when unset; `perf_note` in `nfcast_jit.cpp`). Each loop is
 named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.

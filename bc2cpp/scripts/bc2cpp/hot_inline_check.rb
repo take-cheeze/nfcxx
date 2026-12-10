@@ -2,7 +2,7 @@
 # encoding: UTF-8
 # frozen_string_literal: true
 
-# HOT_INLINE (tools/bc2cpp/bc2cpp.rb): the per-element Array helpers are always inlined, except in a build
+# HOT_INLINE (tools/bc2cpp/legacy_cpp.rb): the per-element Array helpers are always inlined, except in a build
 # optimized for size.
 #
 #   generated code (needs a host mrbc)

@@ -23,6 +23,6 @@ A case that does not work on Path B stays on qbe and carries a `QBE-ONLY: <reaso
 | tests/float-to-int | Path B | `classify.c`: `__builtin_fpclassify` ignores its five class arguments |
 | tests/long-double-abi | qbe | both directions: Path B refuses a variadic call with a long double argument |
 | tests/ehshim | gcc, Path B | none |
-| tests/cxx-driver | gcc (default) | `NFCXX_BACKEND=pathb` fails 16 of 52 option checks: `-isystem DIR`, `-include FILE`, dependency files, `-fno-rtti` refusal, `--keep-intermediates`, the object cache |
+| tests/cxx-driver | gcc (default) | `NFCXX_BACKEND=pathb` fails 3 option checks: the `-fno-rtti` refusal, `--keep-intermediates`, the object cache |
 
 tests/mruby: qbe-prep.sh, qbe-asm.sh, weak-symbols test cproc's own preprocessing and are deleted with cproc.

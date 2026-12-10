@@ -21,7 +21,7 @@ require_relative '../../tools/bc2cpp/world_root'
 require 'json'
 require 'set'
 require 'tmpdir'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative '../../tools/bc2cpp/class_world_gate'
 
 ROOT = BC2CPP_WORLD_ROOT

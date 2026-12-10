@@ -127,6 +127,27 @@ struct MethodMember : nfcast::HostMember {
   }
 };
 
+// A function of a module (ClassInfo::module): json.decode(s), the receiver bound, not passed.
+struct ModuleFn {
+  Callable* c;
+  ClassInfo* ci;
+  void* p;
+};
+void module_tramp(nfcast::State& S, Args a, Rets& r, nfcast::Native& self);
+
+struct ModuleMember : nfcast::HostMember {
+  Callable* c;
+  std::string name;
+  std::map<void*, std::unique_ptr<ModuleFn>> fns;  // per module object
+  ModuleMember(Callable* callable, std::string n) : c(callable), name(std::move(n)) {}
+  Value get(nfcast::State& S, nfcast::HostObject* self) override;
+  void set(nfcast::State& S, nfcast::HostObject*, const Value&) override { S.rt_error("cannot assign to function '" + name + "'"); }
+  void call(nfcast::State& S, nfcast::HostObject* self, Args a, Rets& r) override {
+    Value sv = Value::host(self);
+    run_callable(S, c, &sv, a, r);
+  }
+};
+
 // ---- the language -----------------------------------------------------------------------------------------------------
 struct AstLang : Lang {
   std::unique_ptr<nfcast::State> S;
@@ -199,9 +220,30 @@ struct AstLang : Lang {
         }
         return tv;
       }
+      case Var::Map: {
+        nfcast::Table* t = S->new_table(0, static_cast<std::uint32_t>(v.a().size()));
+        Value tv = Value::table(t);
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          Value kv = S->strv(v.keys()[k]);
+          Value ev = push(v.a()[k]);
+          t->set(*S, kv, ev);
+        }
+        return tv;
+      }
       case Var::Obj: {
         if (defined.find(v.ci()) == defined.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in ast");
-        return Value::host(S->new_host<AstObj>(v.ci(), v.ptr(), v.owned()));
+        AstObj* o = S->new_host<AstObj>(v.ci(), v.ptr(), v.owned());
+        if (v.ci()->key == type_key<Json>()) {
+          // A wrapper of a document's root counts the document, so that the collector sees the memory it keeps.
+          const Json* j = static_cast<const Json*>(v.ptr());
+          if (j->is_root()) S->host_bytes(o, j->memory());
+        }
+        if (v.ci()->key == type_key<FfiBuffer>()) S->host_bytes(o, static_cast<const FfiBuffer*>(v.ptr())->bytes.size());
+        if (v.ci()->key == type_key<ProtoMessage>()) {  // a message's own bytes (a view shares them: not counted again)
+          const ProtoMessage* m = static_cast<const ProtoMessage*>(v.ptr());
+          if (m->is_root()) S->host_bytes(o, m->size());
+        }
+        return Value::host(o);
       }
       case Var::Script: {
         Handle* h = v.handle();
@@ -227,6 +269,18 @@ struct AstLang : Lang {
     return count == n;
   }
 
+  // A table without a metatable whose keys are all strings (and that is not empty: {} is an array).
+  bool table_is_map(nfcast::Table* t) {
+    if (t->meta) return false;
+    bool any = false;
+    Value k, v;
+    while (t->next(*S, k, v)) {
+      if (k.t != nfcast::T_STR) return false;
+      any = true;
+    }
+    return any;
+  }
+
   // ---- Lang ----
   Var eval(std::string_view code) override {
     std::string err;
@@ -249,8 +303,21 @@ struct AstLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     Value tv = S->pinned(static_cast<AHandle*>(v.handle())->id);
-    if (tv.t != nfcast::T_TAB || !table_is_array(tv.tab())) return v;
+    if (tv.t != nfcast::T_TAB) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
+    if (!table_is_array(tv.tab())) {
+      if (!table_is_map(tv.tab())) return v;
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      Value k, e;
+      while (tv.tab()->next(*S, k, e)) {
+        keys.emplace_back(k.s()->view());
+        vals.push_back(deep_var(decode(e), depth + 1));
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     std::vector<Var> out;
     std::int64_t n = tv.tab()->length();
     for (std::int64_t k = 1; k <= n; ++k) out.push_back(deep_var(decode(tv.tab()->get_int(k)), depth + 1));
@@ -298,6 +365,11 @@ struct AstLang : Lang {
     Value x = S->pinned(static_cast<AHandle*>(v.handle())->id);
     return x.t == nfcast::T_TAB && table_is_array(x.tab());
   }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    Value x = S->pinned(static_cast<AHandle*>(v.handle())->id);
+    return x.t == nfcast::T_TAB && !table_is_array(x.tab()) && table_is_map(x.tab());
+  }
 
   // ---- declarations ----
   void define_fn(const std::string& name, Callable* c) override {
@@ -337,7 +409,10 @@ struct AstLang : Lang {
       if (p.name == name) m.reset(new PropMember(ci, p));
     if (!m)
       for (auto& me : ci->methods)
-        if (me.first == name) m.reset(new MethodMember(me.second, ci->name + "." + name));
+        if (me.first == name) {
+          if (ci->module) m.reset(new ModuleMember(me.second, ci->name + "." + name));
+          else m.reset(new MethodMember(me.second, ci->name + "." + name));
+        }
     if (!m) return nullptr;  // not remembered: the class may still gain members
     nfcast::HostMember* raw = m.get();
     members[key] = std::move(m);
@@ -465,6 +540,20 @@ void fn_tramp(nfcast::State& S, Args a, Rets& r, nfcast::Native& self) {
   run_callable(S, static_cast<Callable*>(self.data), nullptr, a, r);
 }
 
+Value ModuleMember::get(nfcast::State& S, nfcast::HostObject* self) {
+  AstObj* o = static_cast<AstObj*>(self);
+  std::unique_ptr<ModuleFn>& f = fns[o->p];
+  if (!f) f.reset(new ModuleFn{c, o->ci, o->p});
+  return Value::function(S.new_native(module_tramp, S.keep_name(name), f.get()));
+}
+
+void module_tramp(nfcast::State& S, Args a, Rets& r, nfcast::Native& self) {  // json.decode(s)
+  ModuleFn* f = static_cast<ModuleFn*>(self.data);
+  AstLang* lang = lang_of(S);
+  Value sv = lang->push(Var::object(f->ci, f->p, nullptr));
+  run_callable(S, f->c, &sv, a, r);
+}
+
 void method_tramp(nfcast::State& S, Args a, Rets& r, nfcast::Native& self) {  // obj.method(obj, args...)
   Callable* c = static_cast<Callable*>(self.data);
   if (a.n < 1) raise_error(S, "ArgumentError", "wrong number of arguments (given 0, expected receiver first)");
@@ -529,6 +618,8 @@ void err_tostring(nfcast::State& S, Args a, Rets& r, nfcast::Native&) {
 
 std::unique_ptr<Lang> make_ast(Impl* impl) { return std::unique_ptr<Lang>(new AstLang(impl)); }
 LangRegistrar registrar("ast", "nfcast", nullptr, &make_ast);
+// "lua" is nfcast too when PUC Lua's backend (nfcpoly_lua.cpp) is not linked in (poly.md, "Lua on nfcast").
+LangFallback lua_fallback("lua", "ast");
 
 }  // namespace
 }  // namespace detail

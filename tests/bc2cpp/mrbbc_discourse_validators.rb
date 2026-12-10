@@ -1,12 +1,12 @@
 #!/usr/bin/env ruby
-# Pinned Discourse lib/validators: 24 site-setting validators (tests/mrbbc/discourse/upstream/validators, checked against
-# manifest.json), compiled whole and unchanged through mrbbc. They read SiteSetting, call I18n.t and
-# CategoriesController::MIN_CATEGORIES_TOPICS (validators_fixtures.rb) and ActiveSupport's blank?/present?
-# (active_support_prelude.rb). The CRuby reference loads the same files. Each group runs in three value layouts with
-# default and stress GC and must match CRuby byte for byte.
+# Pinned Discourse lib/validators: 30 site-setting validators (tests/mrbbc/discourse/upstream/validators, checked against
+# manifest.json), compiled whole and unchanged through mrbbc. They read SiteSetting, call I18n.t, Category.exists?,
+# UserNameSuggester.sanitize_username and CategoriesController::MIN_CATEGORIES_TOPICS (validators_fixtures.rb) and
+# ActiveSupport's blank?/present?/presence (active_support_prelude.rb). The CRuby reference loads the same files. Each group
+# runs in three value layouts with default and stress GC and must match CRuby byte for byte.
 #
-# Left out: allowed_iframes_validator.rb and csp_script_src_validator.rb, whose blocks use Ruby 3.4's `it`, which the CRuby
-# 3.3 reference reads as a method call; and the validators that query models (Category, UserNameSuggester), Mail or files.
+# The reference is the Ruby running this script, which must be 3.4 or newer: two validators' blocks use `it`.
+# Left out: the validators that query models beyond Category.exists?, parse with Mail, or connect to servers (POP3).
 #
 #   bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb
 require 'digest'
@@ -16,6 +16,8 @@ require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
+abort "the CRuby reference must be Ruby 3.4 or newer (`it`), not #{RUBY_VERSION}" if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('3.4')
+
 root = File.expand_path('../..', __dir__)
 fixtures = File.join(root, 'tests/mrbbc/discourse')
 upstream = File.join(fixtures, 'upstream')
@@ -23,7 +25,7 @@ manifest = JSON.parse(File.read(File.join(upstream, 'manifest.json')))
 raise 'Discourse fixture pin is stale' unless manifest.fetch('pin') == File.read(File.join(root, 'worlds/discourse/PIN')).strip
 
 names = manifest.fetch('files').keys.grep(%r{\Avalidators/}).sort
-raise "expected 24 validators, the manifest has #{names.size}" unless names.size == 24
+raise "expected 30 validators, the manifest has #{names.size}" unless names.size == 30
 
 files = names.map do |name|
   path = File.join(upstream, name)
@@ -36,7 +38,7 @@ files = names.map do |name|
 end
 sources = [File.join(fixtures, 'active_support_prelude.rb'), File.join(fixtures, 'validators_fixtures.rb'), *files]
 entry = File.join(fixtures, 'validators_entry.rb')
-groups = %w[lists regex numbers logins email locale misc]
+groups = %w[lists regex numbers logins email locale misc more]
 
 checks = 0
 Dir.mktmpdir('mrbbc-discourse-validators') do |dir|
