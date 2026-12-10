@@ -1300,12 +1300,12 @@ compile does not, and parallel compiles (make -j) would race to build the same f
 every compile. Falling back to the Ruby costs nothing but the helper's speed, so a stale or missing helper is not worth
 stopping a compile for: it is the setup's job, done once.
 
-In CI the `build` job builds them (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
+In CI the `test` entries that need them build them on a cache miss (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
 built from, plus the QBE revision, keys `build/mrbbc-scripts` with the lowerer and Onigmo it names in the Actions cache), and
 the `test` entries with `mrbbc: true` in `.github/ci-test-matrix.yml` (the cases and the driver-options entries, which run
-`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them, check every stamp with `--check` and run
+`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them (building and saving them on a miss), check every stamp with `--check` and run
 `tests/driver-mrbbc/run.sh`, so those jobs exercise the compiled path. A cache hit costs seconds; a miss about two minutes of
-the build job. The `mrbc-rb` job builds them from scratch as before.
+each such leg. The `mrbc-rb` job builds them from scratch as before.
 
 #### Staleness: the stamp
 

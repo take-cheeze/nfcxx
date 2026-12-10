@@ -21,7 +21,7 @@ module CiScope
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
     tools/pathb-spirv-emit/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
-  FULL_JOBS = %w[build test arm-build arm-test macos-suites].freeze
+  FULL_JOBS = %w[test arm-test macos-suites].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
   BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot checks nfcxx-clang-parity].freeze
