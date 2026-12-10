@@ -437,6 +437,7 @@ State::State() : impl(new Impl) {
   if (const char* e = std::getenv("NFCAST_INLINE")) inlining = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_EXT")) ext_syntax = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_BIND")) bind_globals = e[0] == '1';
+  if (const char* e = std::getenv("NFCAST_FFI")) allow_ffi = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_MEMORY_LIMIT")) {
     char* end = nullptr;
     unsigned long long n = std::strtoull(e, &end, 10);

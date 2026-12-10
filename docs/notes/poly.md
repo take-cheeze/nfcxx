@@ -256,6 +256,7 @@ or corruption`: `longjmp` over frames that EDG registered on its try stack.
 | `bool`; integer types; `float`, `double` | boolean; integer; float (Go: `bool`, `int` or `uint`, `float64`) | integers are range checked (`ConversionError`; a `TypeError` in a script); a float parameter accepts an integer, an integer parameter a whole float (`5.0`); no implicit truthiness |
 | `std::string`, `std::string_view`, `const char*` | string | byte strings (Python: UTF-8 text, other bytes become `bytes`; JavaScript: UTF-8 text, other bytes become a `Uint8Array`, and a string with a lone surrogate stays in JavaScript, where `as<std::string>()` throws `ConversionError`); a view or `const char*` is for parameters (valid during the call); as a result it is refused at compile time |
 | `std::vector<T>`, `std::optional<T>` | Array / table / list; nil / None / null | copies; a Lua table is an array when its keys are exactly 1..n (`{}` is one), a Python tuple is one too, a JavaScript `Array` is one (typed arrays and array-likes are not; more than 2^24 elements refuse the copy) |
+| `std::map<std::string, T>`, `std::unordered_map<std::string, T>` | Hash / table / dict / object / `map[string]any` | copies; see "Maps and JSON" below for which script values are maps |
 | `Value` | any | rooted until destroyed; `as<T>()`, `call(name, args...)`, `execute(args...)`, `inspect()`, `class_name()` |
 | registered class `T` | an object of the script class | `T&`, `const T&`, `T*` (nil is nullptr) share the object; `T` by value copies it in, and as a result is a new object the script owns |
 
@@ -277,7 +278,7 @@ lower-case identifiers.
 
 Several languages in one `Context`: every declaration is visible in all of them, and one host object is the same C++ object in
 each (`tests/poly/host.cpp`, "cross"). A script array declared with `set` is copied into plain data and visible everywhere; a
-script value that is not plain data (a function, a table with keys) stays in its own language, and passing one into another
+script value that is not plain data (a function, a table with keys that are not all strings) stays in its own language, and passing one into another
 language (`Value::call` argument) throws `ConversionError`.
 
 **JavaScript specifics** (`tests/poly/host.cpp`, "js only"). JavaScript has one number type, so a rule decides what the host
@@ -291,6 +292,98 @@ constructor must be called with `new` (`TypeError` otherwise), methods and field
 the prototype, so `Object.keys(v)` is empty and `JSON.stringify(v)` is `{}`, `String(v)` is `<Vec3 object>`, and a JavaScript
 `class P extends Vec3` is accepted wherever a `Vec3` is. `inspect()` is `JSON.stringify` for arrays, objects and strings and
 `String(v)` for the rest.
+
+## Maps and JSON
+
+**Maps.** `Var` has a map kind: string keys, in order, and values of any kind. A map is copied when it crosses, like an array.
+`Value::is_map()` says whether a value is one, and `as<std::map<std::string, T>>()` (or `std::unordered_map`) converts it. A map
+from C++ or from another language arrives as the language's own dictionary:
+
+| language | a map is | a map arrives as |
+| --- | --- | --- |
+| Ruby | a `Hash` whose keys are all `String`s or `Symbol`s (a symbol gives its name) | a `Hash` with `String` keys |
+| Lua, ast, astro | a table without a metatable whose keys are all strings; `{}` is an empty array, not a map | a table |
+| Python | a `dict` (or a subclass) whose keys are all `str` | a `dict` |
+| JavaScript | an ordinary object whose prototype is `Object.prototype` or `null`; not an array, a function, a class instance, a `Map` | an object; keys are defined, so `"__proto__"` is a key |
+| Go | a `map` with a `string` key type, in key order | a `map[string]any` (`ctx.set` declares a `map[string]any` literal) |
+
+A Lua array with a `nil` in it is neither an array nor a map (its length is not its count), so it stays in Lua.
+
+**JSON.** `nfcpoly::Json` (`nfcpoly.hpp`) is one node of an immutable document. `Json::parse(text)` reads RFC 8259 JSON into
+two buffers:
+
+- an array of 16-byte nodes. A container records where its subtree ends, so skipping a member is one step, and its count;
+- the string bytes. Each object key is stored once however many objects use it.
+
+The document is reference counted, and a node keeps its document alive. Reading is lazy:
+
+- `at(i)`, `find(key)` (the last member wins when a key repeats, as in `value()`), `get(key)`, `pointer("/a/0/b")` (RFC 6901) and
+  `keys()` walk the nodes;
+- `boolean()`, `integer()`, `number()` and `string()` read a scalar. `string()` is a view into the document;
+- `encode()` writes compact text, `value()` converts a subtree to plain values (maps and arrays) in one pass, and `memory()` is
+  the document's size.
+
+Numbers without a fraction or an exponent that fit 64 bits are integers, others doubles; `encode` writes a double with the
+fewest digits that read back the same, and with `.0` when it is whole, so it stays a double. Strings are validated as UTF-8,
+`\u` escapes are decoded (surrogate pairs combined, a lone surrogate becomes U+FFFD), and nesting stops at 1000 levels. Errors
+are `JsonError` with the line and column. `json_encode(Value)` and `json_decode(text)` are the free functions.
+
+`Context::enable_json()` registers `Json` as a class, so a `Json` crosses into a script as an object that every language
+shares: passing it on copies nothing, and `&v.as<Json&>()` is the same C++ object after a round trip through Lua, ast, Python,
+Ruby and JavaScript. It also binds `json`, a module object:
+
+| | Ruby, Python, JavaScript | Lua, ast | Go |
+| --- | --- | --- | --- |
+| text to plain values | `json.decode(s)` | `json.decode(s)` | `json.Decode(s)` (`any`) |
+| text to a lazy document | `json.parse(s)` | `json.parse(s)` | `json.Parse(s)` (`*Json`) |
+| value to text | `json.encode(v)` | `json.encode(v)` | `json.Encode(v)` |
+| a document's member | `doc.get("k")`, `doc.get(0)` | `doc:get("k")` | `doc.Get("k")` (`any`: `.(*Json)` for a container) |
+
+The `Json` methods in scripts are `get` (a key, or a 0-based index in every language, so that it matches JSON Pointer; nil when
+missing), `has`, `pointer`, `size`, `keys`, `type`, `value`, `encode` and `memory`. A scalar member comes back as a plain value, an
+array or object member as another `Json` of the same document. `encode` takes plain values, maps, arrays, `Json` nodes, and
+anything a language turns into those; a function or a host object is a `JsonError`, and so is NaN or an infinity. A `JsonError`
+that a bound function throws reaches the host as itself, like any host exception (`tests/poly/json.cpp`).
+
+- A module (`ClassInfo::module`) is a class whose methods are called with a dot in Lua and ast too (`json.decode`, not
+  `json:decode`). The `json` object is a host object in the other languages.
+- In Python, `json` shadows the standard module in the context's globals until a script imports `json`.
+- astro has no registered classes, so it gets `json.decode` and `json.encode` (a table of functions) but no `Json` objects:
+  `json.parse` there is a `ConversionError`.
+- In the ast backend, the wrapper of a document's root reports the document's `memory()` to nfcast's collector
+  (`State::host_bytes`), so a script that parses many documents and drops them collects as often as that memory needs.
+
+Tests: `tests/poly/json.cpp`, built and run by `tests/poly/run.sh` with `host.cpp` and `ops.cpp`. It checks the document from C++
+(numbers, escapes, errors with positions, the depth limit, repeated keys, shared keys), and in each of the seven languages: a
+script map to the host and back, a host map in the script, `json.encode` and `json.decode`, `json.parse` read lazily, and a host
+document shared with the script. It also passes one document and one map through Lua, ast, Python, Ruby and JavaScript.
+
+## ffi
+
+`Context::enable_ffi()` binds `ffi`, a module object: C functions declared at run time and called directly
+(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs. nfcffi
+([ffi.md](ffi.md)) compiles wrappers with nfcxx instead, and so handles structs by value and callbacks, which this module does
+not.
+
+| | Ruby, Python, JavaScript | Lua, ast, astro | Go |
+| --- | --- | --- | --- |
+| declare | `ffi.cdef("size_t strlen(const char *);")` | the same | `ffi.Cdef(...)` |
+| call a function of the program or its libraries | `ffi.call("strlen", ["abc"])` | `ffi.call("strlen", {"abc"})` | `ffi.Call("strlen", []any{"abc"})` |
+| load a library | `m = ffi.load("m")`, `m.call("fabs", [-2.5])` | `m:call(...)` | `m.Call(...)` |
+| a buffer for C to fill | `b = ffi.buffer(32)`, `b.string()`, `b.get(i)`, `b.set(i, x)`, `b.size()`, `b.address()` | `b:string()` | `b.String()` |
+| read memory | `ffi.string(address_or_buffer, len)` (len optional: up to the NUL) | the same | `ffi.String(...)` |
+
+`ffi.has(name)` (and `lib.has`) says whether a function is declared and found. The argument and result rules are nfcast's: an
+argument is an integer, float, boolean, string (a NUL-terminated copy for the call), nil (NULL; in a Lua array, write `0`, since
+a table ends at its first nil), an `FfiBuffer`, or an integer address. A result is an integer, float, boolean, a string for
+`char *`, an integer address for another pointer, or nil for NULL. Errors are `FfiError`, a host exception, so they reach the
+host as themselves. astro has no registered classes: it can declare and call (`ffi.call`), but not use buffers or `ffi.load`. In
+the ast backend, a buffer's bytes count in nfcast's collector pacing.
+
+Test: `tests/poly/ffi.cpp`, built and run by `tests/poly/run.sh`. In each language it calls `strlen`, `abs`, `labs`, `ldexp`,
+`toupper`, `strtod`, `strcmp`, `strtoull` (the wrap), and `strchr` (a string result). It runs `snprintf` and `memset` into a
+buffer, and `fabs`, `sqrtf` and `fmaf` from `ffi.load("m")`. It also checks the errors: an undeclared function, a wrong count, a
+wrong kind, a struct definition, a missing library.
 
 Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound
@@ -628,7 +721,8 @@ None of these is covered by a test unless stated.
 
 - No sandbox and no time limit: a script runs in the host process and can loop forever. Not thread safe: one `Context` per
   thread. Python is one interpreter per process (contexts have separate globals but share modules and `sys`).
-- Everything crossing the boundary is copied through the neutral `Var` (strings and arrays twice); this is an embedding API, not
+- Everything crossing the boundary is copied through the neutral `Var` (strings, arrays and maps twice), except registered objects,
+  which are shared (a `Json` document is one); this is an embedding API, not
   a fast path.
 - Constness is not enforced for scripts; inheritance is not tracked (a `Derived` is not accepted as a `Base`); a wrapper returned
   for `T&` is a new script object on every call. Only a Ruby or a JavaScript script can subclass a bound class.

@@ -316,6 +316,22 @@ struct JsLang : Lang {
         }
         return arr.release();
       }
+      case Var::Map: {
+        Val obj(ctx, check(JS_NewObject(ctx)));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          const std::string& key = v.keys()[k];
+          JSValue x = encode(v.a()[k]);
+          JSAtom atom = JS_NewAtomLen(ctx, key.data(), key.size());
+          if (atom == JS_ATOM_NULL) {
+            JS_FreeValue(ctx, x);
+            throw_error(false);
+          }
+          int rc = JS_DefinePropertyValue(ctx, obj.get(), atom, x, JS_PROP_C_W_E);  // defines "__proto__" as a key too
+          JS_FreeAtom(ctx, atom);
+          if (rc < 0) throw_error(false);
+        }
+        return obj.release();
+      }
       case Var::Obj: {
         auto it = classes.find(v.ci());
         if (it == classes.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in js");
@@ -474,6 +490,33 @@ struct JsLang : Lang {
   Var deep_var(const Var& v, int depth_) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     JSValue jv = static_cast<JHandle*>(v.handle())->v;
+    if (plain_object(jv)) {
+      if (depth_ > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
+      JSPropertyEnum* tab = nullptr;
+      uint32_t len = 0;
+      if (JS_GetOwnPropertyNames(ctx, &tab, &len, jv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) throw_error(false);
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      try {
+        for (uint32_t k = 0; k < len; ++k) {
+          std::size_t n = 0;
+          const char* name = JS_AtomToCStringLen(ctx, &n, tab[k].atom);
+          if (!name) throw_error(false);
+          keys.emplace_back(name, n);
+          JS_FreeCString(ctx, name);
+          Val e(ctx, JS_GetProperty(ctx, jv, tab[k].atom));
+          if (JS_IsException(e.get())) throw_error(false);
+          vals.push_back(deep_var(decode(e.get()), depth_ + 1));
+        }
+      } catch (...) {
+        JS_FreePropertyEnum(ctx, tab, len);
+        throw;
+      }
+      JS_FreePropertyEnum(ctx, tab, len);
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     if (!JS_IsArray(jv)) return v;
     if (depth_ > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
     int64_t n = 0;
@@ -560,6 +603,27 @@ struct JsLang : Lang {
   bool is_array(const Var& v) override {
     if (v.kind() != Var::Script || v.handle()->lang != this) return false;
     return JS_IsArray(static_cast<JHandle*>(v.handle())->v);
+  }
+  // An ordinary object whose prototype is Object.prototype or null ({a: 1}, JSON.parse's objects, Object.create(null)):
+  // not an array, a function, a class instance with its own prototype, a Map, a Date, ...
+  bool plain_object(JSValueConst jv) {
+    if (!JS_IsObject(jv) || JS_GetClassID(jv) != 1 /* JS_CLASS_OBJECT */ || JS_IsFunction(ctx, jv)) return false;
+    Val proto(ctx, JS_GetPrototype(ctx, jv));
+    if (JS_IsException(proto.get())) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      return false;
+    }
+    if (JS_IsNull(proto.get())) return true;
+    Val up(ctx, JS_GetPrototype(ctx, proto.get()));
+    if (JS_IsException(up.get())) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      return false;
+    }
+    return JS_IsNull(up.get());  // the prototype is Object.prototype (or an object without one)
+  }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    return plain_object(static_cast<JHandle*>(v.handle())->v);
   }
 
   // ---- declarations ----

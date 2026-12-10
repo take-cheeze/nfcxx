@@ -32,6 +32,8 @@ struct Lang {
   virtual std::string inspect(const Var& v) = 0;
   virtual std::string type_name(const Var& v) = 0;
   virtual bool is_array(const Var& v) = 0;
+  // A Script value of this language that to_var turns into a Map (a dict, a table with string keys, a plain object).
+  virtual bool is_map(const Var&) { return false; }
 
   // Declarations, replayed into a language that starts after they were made.
   virtual void define_fn(const std::string& name, Callable* c) = 0;

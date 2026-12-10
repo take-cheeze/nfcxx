@@ -240,6 +240,58 @@ The arena design is the bigger step. It is worth doing, but it touches nfcast's 
   those stores happen in the interpreter's nodes and also in the code that the C tier and the JIT generate. The quad-color
   scheme keeps the barrier cheap (newly allocated objects need none), but it still has to be added to all three.
 
+## ffi
+
+LuaJIT's FFI is its most used extension. nfcast has the part of it that needs no C types at run time. It is off by default,
+because a script that has it can call any C function and read any address. `NFCAST_FFI=1`, or `State::allow_ffi` set before
+`open_libs()`, turns it on.
+
+```lua
+ffi.cdef[[ size_t strlen(const char *s); int snprintf(char *buf, size_t n, const char *fmt, ...); ]]
+print(ffi.C.strlen("hello"))                  -- 5
+local buf = ffi.buffer(32)                    -- bytes the script owns, for C to fill
+ffi.C.snprintf(buf, 32, "%d-%s", 42, "x")
+print(buf:string())                           -- 42-x
+local m = ffi.load("m")                       -- dlopen; a short name finds libm.so.6
+m.fabs(-2.5)
+```
+
+The prototypes are read and called by `lib/ffi/nfcffi_cdef.hpp`, which nfcpoly also uses ([poly.md](poly.md), "ffi"); no compiler
+runs, unlike nfcffi ([ffi.md](ffi.md)).
+
+- **Declarations.** `ffi.cdef` reads function prototypes, `typedef`s and opaque `struct S;`. Comments, preprocessor lines,
+  qualifiers and `__attribute__` are skipped.
+  - Types: the integer types (`bool`, `char`, `short`, `int`, `long`, `long long`, unsigned forms, `size_t`, `int8_t` to `uint64_t`,
+    `intptr_t`, ...), `float`, `double`, and pointers. A function-pointer or array parameter is a plain pointer.
+  - Refused with a message: struct definitions, structs or unions by value, and `long double`.
+- **Calls.** `ffi.C.name` looks the function up with `dlsym(RTLD_DEFAULT)`, the first time it is used, and keeps the function in
+  `ffi.C`. `ffi.load(name)` gives a namespace of its own.
+  - A call converts each argument by its declared type, and an extra argument of a variadic function by C's default promotions.
+  - Accepted arguments: integers, floats, booleans, strings (a NUL-terminated copy for the duration of the call), `nil` (NULL), a
+    buffer, or an integer address for a pointer.
+  - Results: integers (a `uint64_t` past 2^63 wraps, as LuaJIT's 64-bit integers do), floats, booleans, a string for `char *`, an
+    integer address for any other pointer, and `nil` for NULL.
+  - A wrong argument kind is a "bad argument" error, and so is a wrong argument count.
+- **The call itself** (x86-64 System V) goes through one variadic function pointer that passes 6 integer registers, 8 SSE
+  registers and 16 stack words. The arguments are sorted into those slots by class, in order, exactly as the ABI assigns them, so
+  the same call serves every prototype of up to 6 integer and 8 floating arguments, plus 16 more on the stack:
+  - a non-variadic callee ignores `al` and the extra stack words;
+  - a `float` travels in the low half of its register;
+  - a variadic callee finds `al` set.
+
+  It gives the same results built by g++, by nfcxx's gcc back end and by Path B.
+- **Buffers.** `ffi.buffer(n)` (zeroed) or `ffi.buffer(s)` (the bytes and a NUL) is a host object with `size`, `address`,
+  `string([n])` (up to the first NUL, or n bytes), `get(i)` and `set(i, byte)`. Its bytes count in the collector's pacing
+  (`State::host_bytes`). `ffi.string(buffer or address [, len])` reads memory.
+- **Not done:** cdata (typed pointers, `ffi.new`, struct fields, arithmetic on 64-bit boxed integers), callbacks, `ffi.cast`,
+  `ffi.typeof`, `ffi.metatype` and `ffi.gc`. A redeclaration after a function was first used does not reach `ffi.C`, which keeps
+  the first one; LuaJIT refuses redeclarations altogether. Calling through the C tier and the JIT is an ordinary call of a native
+  function: nothing is inlined.
+
+Tests: `tests/ast/luajit/ffi/ffi.lua`, which `tests/ast/run.sh` runs with `NFCAST_FFI=1`, interpreted and with the tier. It
+calls the C library and libm (`strlen`, `snprintf` with integer, string and double extras, `memset` into a buffer, `strchr`
+results as strings, `strtoull`'s wrap, `sqrtf` and `fmaf` with floats), and checks the error messages.
+
 ## Not done, and possible next steps
 
 - The arena allocator with bitmaps, then generational collection (above).

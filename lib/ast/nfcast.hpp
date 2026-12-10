@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -378,6 +379,11 @@ struct State {
   // value `math.abs` has then (a later change of `math` does not reach it), and a field that is nil then is a load error, which catches
   // misspellings. Off by default; NFCAST_BIND=1 turns it on.
   bool bind_globals = false;
+  // The ffi library (LuaJIT's ffi.cdef, ffi.C, ffi.load and ffi.string, without cdata; docs/notes/luajit.md, "ffi"): C functions
+  // declared at run time and called directly. Off by default, because it lets a script call any C function and read any address:
+  // NFCAST_FFI=1, or set it before open_libs().
+  bool allow_ffi = false;
+  std::shared_ptr<void> ffi_state;  // the ffi library's declarations and libraries
 
   // ---- inlining ----
   // A call site that has called the same script function INLINE_WARM times is rewritten into a node that runs a private copy of

@@ -11,6 +11,11 @@
 #include <ctime>
 
 #include "nfcast_impl.hpp"
+#include "../ffi/nfcffi_cdef.hpp"
+
+#include <deque>
+#include <map>
+#include <memory>
 
 namespace nfcast {
 
@@ -1749,12 +1754,267 @@ void open_math(State& S) {
   t->set_str(S, S.str("mininteger"), Value::integer(INT64_MIN));
 }
 
+// ---- ffi --------------------------------------------------------------------------------------------------------------
+namespace {
+
+namespace cdef = nfcffi::cdef;
+
+struct FfiFn {  // one C function: the native's data
+  std::shared_ptr<cdef::Lib> lib;
+  cdef::Proto proto;
+  void* addr;
+};
+struct FfiState {
+  cdef::Decls decls;
+  std::deque<std::shared_ptr<cdef::Lib>> libs;  // [0] is the program (RTLD_DEFAULT); a native points at its entry
+  std::vector<std::unique_ptr<FfiFn>> fns;
+};
+FfiState& ffi_of(State& S) { return *static_cast<FfiState*>(S.ffi_state.get()); }
+
+const char kFfiBufKey = 0;
+
+// ffi.buffer(n): bytes a script owns, for C to fill. buf:size(), buf:address(), buf:string([n]), buf:get(i), buf:set(i, byte).
+struct FfiBuf : HostObject {
+  std::vector<unsigned char> bytes;
+  FfiBuf() {}  // user-provided: new FfiBuf() then skips the zero-initialization that Path B cannot emit here
+  const void* type_key() const override { return &kFfiBufKey; }
+  HostMember* member(State& S, String* name) override;
+  std::string describe() const override { return "ffi buffer"; }
+};
+FfiBuf* as_buf(const Value& v) {
+  if (v.t != T_HOST) return nullptr;
+  HostObject* h = v.hostobj();
+  return h->type_key() == &kFfiBufKey ? static_cast<FfiBuf*>(h) : nullptr;
+}
+
+using BufFn = void (*)(State& S, FfiBuf* b, Args a, Rets& r);
+void buf_method_native(State& S, Args a, Rets& r, Native& self);
+struct BufMethod : HostMember {
+  BufFn fn;
+  const char* name;
+  BufMethod(BufFn f, const char* n) : fn(f), name(n) { is_method = true; }
+  Value get(State& S, HostObject*) override { return Value::function(S.new_native(buf_method_native, name, this)); }
+  void set(State& S, HostObject*, const Value&) override { S.rt_error(std::string("cannot assign to ") + name); }
+  void call(State& S, HostObject* self, Args a, Rets& r) override { fn(S, static_cast<FfiBuf*>(self), a, r); }
+};
+void buf_method_native(State& S, Args a, Rets& r, Native& self) {  // buf.size(buf): the receiver first
+  BufMethod* m = static_cast<BufMethod*>(self.data);
+  FfiBuf* b = a.n > 0 ? as_buf(a.v[0]) : nullptr;
+  if (!b) S.rt_error(std::string("bad self for ") + m->name + " (an ffi buffer expected)");
+  Args rest;
+  rest.v = a.v + 1;
+  rest.n = a.n - 1;
+  m->fn(S, b, rest, r);
+}
+std::size_t buf_index(State& S, FfiBuf* b, const Value& v, const char* fname) {
+  if (v.t != T_INT && !(v.t == T_FLT && v.d == static_cast<double>(static_cast<std::int64_t>(v.d))))
+    S.rt_error(std::string("bad argument #1 to '") + fname + "' (number has no integer representation)");
+  std::int64_t i = v.t == T_INT ? v.i : static_cast<std::int64_t>(v.d);
+  if (i < 0 || static_cast<std::uint64_t>(i) >= b->bytes.size())
+    S.rt_error(std::string(fname) + ": index " + std::to_string(i) + " out of range (size " + std::to_string(b->bytes.size()) + ")");
+  return static_cast<std::size_t>(i);
+}
+HostMember* FfiBuf::member(State&, String* name) {
+  static std::map<std::string, std::unique_ptr<BufMethod>> members = [] {
+    std::map<std::string, std::unique_ptr<BufMethod>> m;
+    m["size"].reset(new BufMethod([](State&, FfiBuf* b, Args, Rets& r) {
+      r.push(Value::integer(static_cast<std::int64_t>(b->bytes.size())));
+    }, "size"));
+    m["address"].reset(new BufMethod([](State&, FfiBuf* b, Args, Rets& r) {
+      r.push(Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(b->bytes.data()))));
+    }, "address"));
+    m["get"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
+      r.push(Value::integer(b->bytes[buf_index(S, b, a[0], "get")]));
+    }, "get"));
+    m["set"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets&) {
+      std::size_t i = buf_index(S, b, a[0], "set");
+      if (a[1].t != T_INT) S.rt_error("set: the byte must be an integer");
+      b->bytes[i] = static_cast<unsigned char>(a[1].i);
+    }, "set"));
+    m["string"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
+      std::size_t len = 0;
+      if (a[0].is_nil()) {
+        while (len < b->bytes.size() && b->bytes[len]) ++len;
+      } else {
+        if (a[0].t != T_INT || a[0].i < 0 || static_cast<std::uint64_t>(a[0].i) > b->bytes.size()) S.rt_error("string: length out of range");
+        len = static_cast<std::size_t>(a[0].i);
+      }
+      r.push(S.strv(std::string_view(reinterpret_cast<const char*>(b->bytes.data()), len)));
+    }, "string"));
+    return m;
+  }();
+  auto it = members.find(std::string(name->view()));
+  return it == members.end() ? nullptr : it->second.get();
+}
+
+// A C function: converts the arguments by the declared parameter types, calls, converts the result.
+void ffi_call_native(State& S, Args a, Rets& r, Native& self) {
+  FfiFn* f = static_cast<FfiFn*>(self.data);
+  const cdef::Proto& p = f->proto;
+  if (static_cast<std::size_t>(a.n) < p.params.size() || (!p.variadic && static_cast<std::size_t>(a.n) > p.params.size()))
+    S.rt_error("ffi: " + p.name + " takes " + std::to_string(p.params.size()) + (p.variadic ? " or more" : "") + " arguments, got " +
+               std::to_string(a.n));
+  std::string err;
+  cdef::Result res;
+  {
+    std::vector<std::string> strings;  // C strings for the call
+    strings.reserve(static_cast<std::size_t>(a.n));
+    try {
+      cdef::Call call(p);
+      for (int k = 0; k < a.n && err.empty(); ++k) {
+        const Value& v = a.v[k];
+        const cdef::Type* t = call.next_type();
+        bool ptr = t && t->is_pointer();
+        auto bad = [&](const char* what) {
+          err = "bad argument #" + std::to_string(k + 1) + " to '" + p.name + "' (" + what + ", got " + State::type_name(v) + ")";
+        };
+        if (v.is_nil()) {
+          if (t && !ptr) bad("number expected");
+          else call.pointer(nullptr);
+        } else if (v.t == T_FALSE || v.t == T_TRUE) {
+          if (ptr) bad("pointer expected");
+          else call.integer(v.t == T_TRUE);
+        } else if (v.t == T_INT) {
+          if (ptr) call.pointer(reinterpret_cast<const void*>(static_cast<std::intptr_t>(v.i)));
+          else call.integer(v.i);
+        } else if (v.t == T_FLT) {
+          if (ptr) bad("pointer expected");
+          else if (t && !t->is_float()) {
+            if (v.d != static_cast<double>(static_cast<std::int64_t>(v.d))) bad("number has no integer representation");
+            else call.integer(static_cast<std::int64_t>(v.d));
+          } else {
+            call.number(v.d);
+          }
+        } else if (v.t == T_STR) {
+          if (t && !ptr) bad("number expected");
+          else {
+            strings.emplace_back(v.s()->view());
+            call.pointer(strings.back().c_str());
+          }
+        } else if (FfiBuf* b = as_buf(v)) {
+          if (t && !ptr) bad("number expected");
+          else call.pointer(b->bytes.data());
+        } else {
+          bad(ptr ? "pointer expected" : "number expected");
+        }
+      }
+      if (err.empty()) res = call.invoke(f->addr);
+    } catch (const cdef::Error& e) {
+      err = e.what();
+    }
+  }
+  if (!err.empty()) S.rt_error(err);
+  switch (p.ret.kind) {
+    case cdef::Type::Void: break;
+    case cdef::Type::Bool: r.push(Value::boolean(res.i != 0)); break;
+    case cdef::Type::Float: r.push(Value::number(res.f)); break;
+    case cdef::Type::Double: r.push(Value::number(res.d)); break;
+    case cdef::Type::Str: r.push(res.p ? S.strv(static_cast<const char*>(res.p)) : Value()); break;
+    case cdef::Type::Ptr:
+      r.push(res.p ? Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(res.p))) : Value());
+      break;
+    default: r.push(Value::integer(res.i)); break;  // a uint64_t past 2^63 wraps, as in LuaJIT's 64-bit integers
+  }
+}
+
+// The __index of ffi.C and of a library namespace: the declared function NAME, kept in the namespace for the next lookups.
+void ffi_ns_index(State& S, Args a, Rets& r, Native& self) {
+  std::shared_ptr<cdef::Lib>& lib = *static_cast<std::shared_ptr<cdef::Lib>*>(self.data);
+  if (a[1].t != T_STR) S.rt_error("ffi: a function name must be a string");
+  std::string name(a[1].s()->view());
+  FfiState& st = ffi_of(S);
+  const cdef::Proto* p = st.decls.find(name);
+  if (!p) S.rt_error("ffi: '" + name + "' is not declared (ffi.cdef)");
+  void* addr = lib->find(name);
+  if (!addr) S.rt_error("ffi: missing symbol '" + name + "' in " + lib->name());
+  st.fns.emplace_back(new FfiFn{lib, *p, addr});
+  Value fn = Value::function(S.new_native(ffi_call_native, S.keep_name("ffi." + lib->name() + "." + name), st.fns.back().get()));
+  Table* t = a[0].tab();
+  t->set_str(S, a[1].s(), fn);
+  r.push(fn);
+}
+
+Value ffi_namespace(State& S, const std::shared_ptr<cdef::Lib>& lib) {
+  FfiState& st = ffi_of(S);
+  st.libs.push_back(lib);
+  Table* t = S.new_table();
+  Value tv = Value::table(t);
+  Table* mt = S.new_table();
+  t->meta = mt;
+  mt->set_str(S, S.str("__index"), Value::function(S.new_native(ffi_ns_index, "ffi.index", &st.libs.back())));
+  return tv;
+}
+
+void ffi_cdef(State& S, Args a, Rets&, Native&) {
+  String* text = check_str(S, a, 1, "cdef");
+  try {
+    ffi_of(S).decls.cdef(text->view());
+  } catch (const cdef::Error& e) {
+    S.rt_error(e.what());
+  }
+}
+void ffi_load(State& S, Args a, Rets& r, Native&) {
+  String* name = check_str(S, a, 1, "load");
+  std::shared_ptr<cdef::Lib> lib;
+  try {
+    lib = std::make_shared<cdef::Lib>(std::string(name->view()));
+  } catch (const cdef::Error& e) {
+    S.rt_error(e.what());
+  }
+  r.push(ffi_namespace(S, lib));
+}
+void ffi_string(State& S, Args a, Rets& r, Native&) {  // ffi.string(buffer or address [, len])
+  const char* p = nullptr;
+  if (FfiBuf* b = as_buf(a[0])) p = reinterpret_cast<const char*>(b->bytes.data());
+  else if (a[0].t == T_INT) p = reinterpret_cast<const char*>(static_cast<std::intptr_t>(a[0].i));
+  else if (!a[0].is_nil()) S.arg_error(1, "string", "address or buffer expected");
+  if (!p) S.rt_error("ffi.string: a NULL pointer");
+  if (a[1].is_nil()) {
+    r.push(S.strv(p));
+  } else {
+    std::int64_t n = check_int(S, a, 2, "string");
+    if (n < 0) S.rt_error("ffi.string: negative length");
+    r.push(S.strv(std::string_view(p, static_cast<std::size_t>(n))));
+  }
+}
+void ffi_buffer(State& S, Args a, Rets& r, Native&) {  // ffi.buffer(size) zeroed, or ffi.buffer(string) with a NUL after it
+  FfiBuf* b = S.new_host<FfiBuf>();
+  Value bv = Value::host(b);
+  if (a[0].t == T_STR) {
+    std::string_view s = a[0].s()->view();
+    b->bytes.assign(s.begin(), s.end());
+    b->bytes.push_back(0);
+  } else {
+    std::int64_t n = check_int(S, a, 1, "buffer");
+    if (n < 0 || n > (std::int64_t(1) << 32)) S.rt_error("ffi.buffer: size out of range");
+    b->bytes.assign(static_cast<std::size_t>(n), 0);
+  }
+  S.host_bytes(b, b->bytes.size());
+  r.push(bv);
+}
+
+}  // namespace
+
+void open_ffi(State& S) {
+  S.ffi_state = std::make_shared<FfiState>();
+  Table* f = S.new_table();
+  S.globals->set_str(S, S.str("ffi"), Value::table(f));
+  register_function(S, f, "ffi.", "cdef", ffi_cdef);
+  register_function(S, f, "ffi.", "load", ffi_load);
+  register_function(S, f, "ffi.", "string", ffi_string);
+  register_function(S, f, "ffi.", "buffer", ffi_buffer);
+  f->set_str(S, S.str("C"), ffi_namespace(S, std::make_shared<cdef::Lib>()));
+  f->set_str(S, S.str("os"), S.strv("Linux"));
+  f->set_str(S, S.str("arch"), S.strv("x64"));
+}
+
 void State::open_libs() {
   open_base(*this);
   open_string(*this);
   open_table(*this);
   open_math(*this);
   if (ext_syntax) open_luajit(*this);  // bit, table.new, table.clear (docs/notes/luajit.md)
+  if (allow_ffi) open_ffi(*this);      // ffi (docs/notes/luajit.md, "ffi")
 }
 
 }  // namespace nfcast

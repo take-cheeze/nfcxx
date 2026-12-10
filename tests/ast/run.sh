@@ -12,7 +12,8 @@
 #   - tests/ast/luajit/*.lua  the LuaJIT 2.1/3.0 syntax and libraries (docs/notes/luajit.md), in the same seven configurations; their
 #                            .out files are nfcast's, checked by hand against LuaJIT v2.1 where the two languages agree (5.4
 #                            integers, error messages and 64-bit operators are not LuaJIT's). NFCAST_EXT=0 must refuse syntax.lua;
-#                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier
+#                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier;
+#                            luajit/ffi/ffi.lua with NFCAST_FFI=1 (the ffi library), likewise
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
@@ -30,7 +31,7 @@
 cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
-unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND
+unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
@@ -103,6 +104,14 @@ for be in $backends; do
     if ! (cd tests/ast/luajit/bind && env NFCAST_BIND=1 NFCXX_BACKEND=$be NFCAST_TIER=$1 NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/bind.$2" "$out/driver" bind.lua > "$out/bind.$2.out" 2> "$out/bind.$2.err") ||
        ! cmp -s "$out/bind.$2.out" tests/ast/luajit/bind/bind.out; then
       echo "FAIL $be ast case luajit/bind/bind ($2, NFCAST_BIND=1)"; diff tests/ast/luajit/bind/bind.out "$out/bind.$2.out" | head -10; head -5 "$out/bind.$2.err"; fail=1
+    fi
+  done
+  # The ffi library (NFCAST_FFI=1): tests/ast/luajit/ffi/ffi.lua calls the C library and libm, interpreted and with the tier.
+  for cfg in "0 plain" "sync tier"; do
+    set -- $cfg
+    if ! (cd tests/ast/luajit/ffi && env NFCAST_FFI=1 NFCXX_BACKEND=$be NFCAST_TIER=$1 NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/ffi.$2" "$out/driver" ffi.lua > "$out/ffi.$2.out" 2> "$out/ffi.$2.err") ||
+       ! cmp -s "$out/ffi.$2.out" tests/ast/luajit/ffi/ffi.out; then
+      echo "FAIL $be ast case luajit/ffi/ffi ($2, NFCAST_FFI=1)"; diff tests/ast/luajit/ffi/ffi.out "$out/ffi.$2.out" | head -10; head -5 "$out/ffi.$2.err"; fail=1
     fi
   done
   echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 or to the LuaJIT-syntax .out files of tests/ast/luajit (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"

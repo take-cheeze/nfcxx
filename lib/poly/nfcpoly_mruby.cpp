@@ -10,6 +10,7 @@
 #include <mruby/compile.h>
 #include <mruby/data.h>
 #include <mruby/error.h>
+#include <mruby/hash.h>
 #include <mruby/proc.h>
 #include <mruby/string.h>
 #include <mruby/variable.h>
@@ -177,6 +178,16 @@ struct MrubyLang : Lang {
         }
         return ary;
       }
+      case Var::Map: {  // a Hash with String keys
+        mrb_value h = mrb_hash_new_capa(mrb, static_cast<mrb_int>(v.a().size()));
+        int ai = mrb_gc_arena_save(mrb);
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          mrb_value key = mrb_str_new(mrb, v.keys()[k].data(), static_cast<mrb_int>(v.keys()[k].size()));
+          mrb_hash_set(mrb, h, key, encode(v.a()[k]));
+          mrb_gc_arena_restore(mrb, ai);
+        }
+        return h;
+      }
       case Var::Obj: {
         auto it = classes.find(v.ci());
         if (it == classes.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in ruby");
@@ -212,6 +223,27 @@ struct MrubyLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     mrb_value rv = static_cast<MHandle*>(v.handle())->v;
+    if (hash_is_map(rv)) {
+      if (depth > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
+      ArenaGuard guard(mrb);
+      mrb_value ks = mrb_hash_keys(mrb, rv);
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      for (mrb_int k = 0; k < RARRAY_LEN(ks); ++k) {
+        mrb_value key = mrb_ary_entry(ks, k);
+        if (mrb_symbol_p(key)) {
+          mrb_int n = 0;
+          const char* name = mrb_sym_name_len(mrb, mrb_symbol(key), &n);
+          keys.emplace_back(name, static_cast<std::size_t>(n));
+        } else {
+          keys.emplace_back(RSTRING_PTR(key), static_cast<std::size_t>(RSTRING_LEN(key)));
+        }
+        vals.push_back(deep_var(decode(mrb_hash_get(mrb, rv, key)), depth + 1));
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     if (!mrb_array_p(rv)) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
     ArenaGuard guard(mrb);
@@ -245,6 +277,20 @@ struct MrubyLang : Lang {
   std::string type_name(const Var& v) override {
     ArenaGuard guard(mrb);
     return mrb_obj_classname(mrb, encode(v));
+  }
+  // A Hash whose keys are all Strings or Symbols ({"a" => 1}, {a: 1}).
+  bool hash_is_map(mrb_value h) {
+    if (!mrb_hash_p(h)) return false;
+    ArenaGuard guard(mrb);
+    mrb_value ks = mrb_hash_keys(mrb, h);
+    for (mrb_int k = 0; k < RARRAY_LEN(ks); ++k) {
+      mrb_value key = mrb_ary_entry(ks, k);
+      if (!mrb_string_p(key) && !mrb_symbol_p(key)) return false;
+    }
+    return true;
+  }
+  bool is_map(const Var& v) override {
+    return v.kind() == Var::Script && v.handle()->lang == this && hash_is_map(static_cast<MHandle*>(v.handle())->v);
   }
   bool is_array(const Var& v) override {
     return v.kind() == Var::Script && v.handle()->lang == this && mrb_array_p(static_cast<MHandle*>(v.handle())->v);
