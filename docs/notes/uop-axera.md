@@ -61,10 +61,12 @@ form in the tokenizer, packing float32 big-endian, and computing `C/8` without r
 
 ## Not covered
 
-- Still only in onnx-simplifier: the fixture-reading emitters and decoders (`elementwise_emit.py`,
+- Not ported to Ruby: the fixture-reading emitters and decoders (`elementwise_emit.py`,
   `reshape_emit.py`, `reshape_dma_emit.py`, `transpose_emit.py`, `stem_gather_compose_emit.py`,
   `binary_op_register_decode.py`, `teng2_register_decode.py`, `transpose_decode.py`, `add_cv3_decode.py`),
   `patch_scales.py`, `teng2_cluster_patch*.py`, `replay.py` and `legalize.py`. They read `.axmodel` files through
-  `onnx`.
+  `onnx`. They moved, in Python, to `tools/axera` with the rest of onnx-simplifier's `scripts/axera`.
 
-- Full `.axmodel` binary template patching (1,925 `.axmodel.gz` fixtures in `onnx-simplifier/scripts/axera/fixtures/`) and `AXCL` device execution remain in `onnx-simplifier` until `nfcuop` adds `QuantizeLinear`/`DequantizeLinear` and a fixture fetch script.
+- Full `.axmodel` binary template patching (1,925 `.axmodel.gz` fixtures, fetched by `tools/axera/fetch_fixtures.sh`)
+  and `AXCL` device execution are in Python in `tools/axera`, not yet on `nfcuop`, which first needs
+  `QuantizeLinear`/`DequantizeLinear`.

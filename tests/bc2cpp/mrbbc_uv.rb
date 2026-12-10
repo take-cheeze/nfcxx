@@ -33,8 +33,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
            .to_h { |key| [key, nil] }
   env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => File.join(dir, 'no-world'), 'OUT_DIR' => dir,
              'OUT_SYMBOL' => 'host', 'BC2CPP_MRBBC_LOWER' => lower)
-  build = lambda do |value, name, sources, hosted = true|
-    ir, err, result = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+  build = lambda do |value, name, sources, hosted = true, natives: []|
+    lower_env = natives.empty? ? env : env.merge('BC2CPP_MRBBC_NATIVE' => natives.join(','))
+    ir, err, result = Open3.capture3(lower_env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                   "--mrbbc-value=#{value}", *sources)
     check.call("lower #{name}: #{err}", result.success?)
     ir_path = File.join(dir, "#{name}.ir")
@@ -122,6 +123,47 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     head = rb.read(4)
     $stdout.write([io.path == ARGV[0], head.bytes, head.encoding.to_s, rb.read(0), rb.read(3).bytes, rb.read(1 << 20).bytesize,
                    rb.read(1), rb.read(0), rb.read, rb.read(nil), io.read.bytesize, io.read, io.read(2)].inspect)
+  RUBY
+  # The byte reads and the position of a File.open's IO (rpg-maker-clone's LCF reader: getbyte, seek, pos, eof? and size of
+  # a database it does not map), where the program also has a native gem with those names (StringIO's): the runtime's
+  # File answers them (mrbrt.c's FILE_READ_IO)
+  byte_io = fixture.call('byte_io', <<~'RUBY')
+    io = File.open(ARGV[0], "rb")
+    out = [io.getbyte, io.pos, io.read(2).bytes, io.pos, io.eof?, io.size]
+    io.seek(1)
+    out << io.getbyte << io.pos
+    io.seek(io.size)
+    out << io.eof? << io.getbyte << io.pos
+    out << (begin; io.readbyte; rescue EOFError => e; e.class; end)
+    io.seek(0)
+    out << io.readbyte << io.tell
+    buf = "old content".dup
+    out << io.read(3, buf).equal?(buf) << buf.bytes << io.pos
+    io.seek(io.size)
+    out << io.read(2, buf) << buf
+    lines = []
+    File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
+    out << lines
+    $stdout.write(out.inspect)
+  RUBY
+  # The same reads in a program with no native gem that has its own methods of those names (pathb-cil-emit's read, an
+  # alias each_line): the call dispatches, and a File's misses every program branch, so the runtime's File answers it
+  own_read = fixture.call('own_read', <<~'RUBY')
+    class Chunk
+      def initialize(s) = @s = s
+      def read = @s
+      def getbyte = 7
+      def each = yield(@s)
+      alias each_line each
+    end
+    out = [Chunk.new("own").read, Chunk.new("x").getbyte]
+    Chunk.new("one").each_line { |l| out << l }
+    out << File.open(ARGV[0], "rb") { |f| f.read }.bytesize
+    out << File.open(ARGV[0], "rb") { |f| [f.getbyte, f.getbyte] }
+    lines = []
+    File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
+    out << lines
+    $stdout.write(out.inspect)
   RUBY
   # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
   # second close is nil, rewind reads the content again, and a read or a rewind after close is IOError (the cases below)
@@ -363,9 +405,11 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
+     [byte_io, "byte_io#{value}", [rom_file, lines_file]],
+     [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
-      exe = build.call(value, name, [src])
+      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
       actual, err, result = Open3.capture3(exe, *args2, stdin_data: "input\x00bytes")

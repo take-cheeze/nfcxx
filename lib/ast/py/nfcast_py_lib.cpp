@@ -1630,6 +1630,26 @@ NATIVE(m_str_endswith) {
   return affix(S, a, false, "endswith");
 }
 
+static NRes remove_affix(State& S, const CallArgs& a, bool prefix, const char* nm) {
+  SELF_STR(nm);
+  if (!check_args(I, a, nm, 2, 2)) return NRes::err();
+  if (!is_kind(a.pos[1], K_STR))
+    return I->raise_fmt(I->e_type, "%s() argument must be str, not %s", nm, I->tname(a.pos[1]));
+  const std::string& p = as_str(a.pos[1])->s;
+  if (p.empty() || p.size() > s.size()) return NRes::ret(a.pos[0]);
+  if (prefix ? s.compare(0, p.size(), p) != 0 : s.compare(s.size() - p.size(), p.size(), p) != 0)
+    return NRes::ret(a.pos[0]);
+  return ret_str(I, prefix ? s.substr(p.size()) : s.substr(0, s.size() - p.size()));
+}
+NATIVE(m_str_removeprefix) {
+  UNUSED;
+  return remove_affix(S, a, true, "removeprefix");
+}
+NATIVE(m_str_removesuffix) {
+  UNUSED;
+  return remove_affix(S, a, false, "removesuffix");
+}
+
 static NRes find_impl(State& S, const CallArgs& a, bool rev, bool raise, const char* nm) {
   SELF_STR(nm);
   if (a.npos < 2 || !is_kind(a.pos[1], K_STR)) return I->raise_fmt(I->e_type, "%s() argument must be str", nm);
@@ -2800,6 +2820,8 @@ void StateImpl::init_builtins() {
   meth(t_str, "replace", m_str_replace);
   meth(t_str, "startswith", m_str_startswith);
   meth(t_str, "endswith", m_str_endswith);
+  meth(t_str, "removeprefix", m_str_removeprefix);
+  meth(t_str, "removesuffix", m_str_removesuffix);
   meth(t_str, "find", m_str_find);
   meth(t_str, "rfind", m_str_rfind);
   meth(t_str, "index", m_str_index);

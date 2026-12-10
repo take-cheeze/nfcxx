@@ -18,7 +18,9 @@ suite.require_mrbc!
 # The fixtures declare no RBS; the repository's signatures name engine classes these fixtures lack.
 ENV['BC2CPP_SIG_DIRS'] = ''
 TOOLS = ENV['BC2CPP_TOOLS_DIR'] || File.expand_path('../../tools/bc2cpp', __dir__)
-require File.join(TOOLS, 'bc2cpp')
+# Baseline trees used for comparison may predate the separate legacy compiler entry.
+compiler = File.join(TOOLS, 'legacy_cpp.rb')
+require File.file?(compiler) ? compiler : File.join(TOOLS, 'bc2cpp.rb')
 
 check = suite.method(:check)
 
