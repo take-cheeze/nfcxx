@@ -18001,6 +18001,21 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #define GC_TOMB ((void *)1)
 
 static GCHdr *all_objects = NULL;
+#if MRBBC_GC_MMTK
+/* tools/mmtk-mrbbc (libmmtk_mrbbc.a): the objects' memory, the collections and the GC workers */
+void mrbbc_mmtk_init(void);
+void mrbbc_mmtk_enable(void);
+void mrbbc_mmtk_disable(void);
+void *mrbbc_mmtk_alloc(size_t bytes);
+void mrbbc_mmtk_collect(void);
+int mrbbc_mmtk_is_live(void *obj);
+size_t mrbbc_mmtk_used_bytes(void);
+typedef void (*MmtkVisit)(void *ctx, void *obj);
+/* the visitor of the GC worker that runs the scan (each worker its own): mark_obj gives each object it finds to it */
+static __thread MmtkVisit mmtk_visit;
+static __thread void *mmtk_visit_ctx;
+static int mmtk_ready;
+#endif
 static long gc_count = 0;             /* the objects allocated and not yet swept */
 static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
 static size_t gc_live = 0;            /* bytes that survived the last collection */
@@ -18263,12 +18278,30 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
   GCHdr *h;
   if (stack_base != NULL && !gc_busy && gc_allocated + need > gc_threshold) gc_collect();
   if (need > UINT32_MAX) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+#if MRBBC_GC_MMTK
+  /* MMTk's cells are 16-byte aligned; MMTk collects by itself when its heap is full (the trigger, MMTK_GC_TRIGGER) */
+  if (!mmtk_ready) {
+    mrbbc_mmtk_init();
+    mmtk_ready = 1;
+  }
+  if (mmtk_visit != NULL) {
+    /* a GC worker's scan allocated (its visitor is set): the one mutator's allocator is not the worker's to use */
+    fputs("mrbbc: an allocation during a scan of the collector\n", stderr);
+    abort();
+  }
+  need = (need + 15) & ~(size_t)15;
+  block = 0;
+  h = mrbbc_mmtk_alloc(need);
+  (void)raw_alloc;
+  (void)raw_free;
+#else
   h = raw_alloc(need, &block);
   if (h == NULL && stack_base != NULL && !gc_busy) {
     /* out of memory before the threshold (a small heap): collect here, where the threshold's collection would run */
     gc_collect();
     h = raw_alloc(need, &block);
   }
+#endif
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memset(h, 0, need);
   h->block = (uint16_t)block;
@@ -18292,7 +18325,11 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
 
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
+#if MRBBC_GC_MMTK
+  (void)p; /* the size is the cell's (tools/mmtk-mrbbc reads it): the buffer counts for the threshold only */
+#else
   HDR(p)->size += (uint32_t)n;
+#endif
   gc_allocated += n;
   gc_total += n;
   if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
@@ -18302,7 +18339,11 @@ static void **gray = NULL;     /* the marked objects not yet traversed */
 static size_t gray_n = 0, gray_cap = 0;
 
 static void mark_obj(const void *p) {
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_MMTK
+  /* marked: a Float literal's box or a block record, born marked and not MMTk's (mrbbc_flt_lit, mrbbc_block_rec) */
+  if (p != NULL && !HDR(p)->marked) mmtk_visit(mmtk_visit_ctx, (void *)p);
+  return;
+#elif MRBBC_GC_CONSERVATIVE
   if (p == NULL || !set_has(p) || HDR(p)->marked) return;
 #else
   if (p == NULL || HDR(p)->marked) return;
@@ -18385,7 +18426,11 @@ static void traverse(const void *p) {
       /* The ivar nodes, here rather than through each other (an inline slot is not an object: see MObj): a GC_IVAR node is
        * marked without being traversed, as its value and the rest of the list are marked here. */
       for (v = o->ivars; v != NULL; v = v->next) {
+#if MRBBC_GC_MMTK
+        if (!obj_slot(o, v)) mark_obj(v); /* MMTk keeps its own marks: the node is traced (its value and next again) */
+#else
         if (!obj_slot(o, v)) HDR(v)->marked = 1;
+#endif
         mark_value(&v->val);
       }
       mark_obj(o->sdefs);
@@ -18595,7 +18640,9 @@ static void free_object(GCHdr *h) {
     default: break;
   }
   gc_count--;
-  raw_free(h, h->block);
+#if !MRBBC_GC_MMTK
+  raw_free(h, h->block);  /* under MMTk the cell is MMTk's: released after this collection's weak-reference phase */
+#endif
 }
 
 static void sweep(void) {
@@ -18603,8 +18650,12 @@ static void sweep(void) {
   size_t live = 0;
   while (*pp != NULL) {
     GCHdr *h = *pp;
+#if MRBBC_GC_MMTK
+    if (mrbbc_mmtk_is_live(h + 1)) {
+#else
     if (h->marked) {
       h->marked = 0;
+#endif
       live += sizeof(GCHdr) + h->size;
       pp = &h->next;
     } else {
@@ -18638,6 +18689,39 @@ static size_t auto_threshold(void) {
   return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
 }
 
+#if MRBBC_GC_MMTK
+/* The runtime's part of a collection, from the GC worker that processes the weak references (the program's thread waits
+ * in the collection): the transitive closure is complete, so the objects that are not live are the dead ones; the sweep
+ * frees their buffers and unlinks them before MMTk releases their cells. */
+void mrbbc_mmtk_sweep(void) {
+  gc_busy = 1;
+  gc_runs++;
+  ivar_epoch++;
+  meth_epoch++;
+  sweep();
+  if (!gc_forced) gc_threshold = auto_threshold();
+  gc_allocated = 0;
+  gc_busy = 0;
+}
+
+/* The fields of obj (traverse) and the roots (mark_roots), each object given to visit: tools/mmtk-mrbbc's scans. */
+void mrbbc_mmtk_scan_object(void *obj, MmtkVisit visit, void *ctx) {
+  mmtk_visit = visit;
+  mmtk_visit_ctx = ctx;
+  traverse(obj);
+}
+
+void mrbbc_mmtk_scan_roots(MmtkVisit visit, void *ctx) {
+  mmtk_visit = visit;
+  mmtk_visit_ctx = ctx;
+  mark_roots();
+}
+
+static void gc_collect(void) {
+  if (stack_base == NULL || gc_busy || !mmtk_ready) return;
+  mrbbc_mmtk_collect();
+}
+#else
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -18651,6 +18735,7 @@ static void gc_collect(void) {
   gc_allocated = 0;
   gc_busy = 0;
 }
+#endif
 
 void mrbbc_gc_register(const MV *v) {
   if (gc_registered_n == gc_registered_cap) {
@@ -18891,6 +18976,20 @@ static void gc_report(void) {
   fprintf(stderr, "\n");
 }
 
+#if MRBBC_GC_MMTK
+/* MMTk collects only while the entry runs, as the runtime's own collector does (stack_base) */
+static void gc_mmtk_on(int on) {
+  if (!mmtk_ready) {
+    mrbbc_mmtk_init();
+    mmtk_ready = 1;
+  }
+  /* Object is made on first use: before the first scan of the roots, which reads it on a GC worker */
+  if (on) (void)object_cls();
+  if (on) mrbbc_mmtk_enable();
+  else mrbbc_mmtk_disable();
+}
+#endif
+
 void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
   const char *env = getenv("MRBBC_GC_THRESHOLD");
   const char *stats = getenv("MRBBC_GC_STATS");
@@ -18899,7 +18998,13 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
   if (stats != NULL && *stats != '\0' && *stats != '0') atexit(gc_report);
   stack_base = __builtin_frame_address(0);
   entry_ret = ret;
+#if MRBBC_GC_MMTK
+  gc_mmtk_on(1);
+#endif
   entry(ret);
+#if MRBBC_GC_MMTK
+  gc_mmtk_on(0);
+#endif
   entry_ret = NULL;
   stack_base = NULL;
 }
@@ -18935,6 +19040,9 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   void *outer_base = stack_base;
   MV *outer_ret = entry_ret;
   if (outer_base == NULL) stack_base = __builtin_frame_address(0);
+#if MRBBC_GC_MMTK
+  if (outer_base == NULL) gc_mmtk_on(1);
+#endif
   entry_ret = ret;
   if (run_status_depth++ == 0) run_status_guard = runtime_guard;
   exit_pending = exit_bang = 0;
@@ -18942,6 +19050,9 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   run_status_guard = previous_run_guard;
   run_status_depth--;
   entry_ret = outer_ret;
+#if MRBBC_GC_MMTK
+  if (outer_base == NULL) gc_mmtk_on(0);
+#endif
   stack_base = outer_base;
   /* a SystemExit that exit or exit! raised (a rescue in C, mrbbc_protect, may have taken one and the run gone on) */
   exited = !ok && exit_pending && strcmp(err->kind, "SystemExit") == 0;

@@ -1,0 +1,10 @@
+--- a/mmtk/src/util/statistics/counter/mod.rs
++++ b/mmtk/src/util/statistics/counter/mod.rs
+@@ -103,6 +103,6 @@
+     }
+ 
+     fn print_diff(val: u64) {
+-        print!("{:.*}", 2, val as f64 / 1e6f64);
++        print!("{:.2}", val as f64 / 1e6f64);
+     }
+ }

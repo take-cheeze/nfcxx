@@ -137,6 +137,14 @@ int mrbbc_tag(const MV *v);
 #ifndef MRBBC_GC_CONSERVATIVE
 #define MRBBC_GC_CONSERVATIVE 0
 #endif
+/* -DMRBBC_GC_MMTK=1: the objects are MMTk's (tools/mmtk-mrbbc, a non-moving plan; docs/notes/mrbbc-mmtk.md), traced by the
+ * same code with the same precise roots. */
+#ifndef MRBBC_GC_MMTK
+#define MRBBC_GC_MMTK 0
+#endif
+#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
+#error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
+#endif
 typedef struct MrbbcGCFrame {
   struct MrbbcGCFrame *prev;
   MV *base;
