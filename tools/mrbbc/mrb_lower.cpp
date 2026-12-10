@@ -7892,6 +7892,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Main) {
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
+    // FILE_READ_IO: the File reads (mrbrt.c's file_io_methods, in its order) whose calls here go to mrbbc_native_user_call
+    {
+      static const char *const file_io[] = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
+                                            "pos=",    "seek",     "size", "read", "readline", "each_line"};
+      long mask = 0;
+      for (size_t i = 0; i < sizeof file_io / sizeof file_io[0]; i++)
+        if (sh.native_names.count(file_io[i]) != 0) mask |= 1L << i;
+      if (mask != 0) c.line("(eval (call void &\"mrbbc_file_io_natives\" (const long " + std::to_string(mask) + ")))");
+    }
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
     // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
     // by name, handed to the runtime in one call (mrbbc_gem_tables)
