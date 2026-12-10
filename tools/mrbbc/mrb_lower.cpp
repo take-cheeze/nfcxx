@@ -7680,6 +7680,7 @@ bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(li
 // call (a method defined later, method_missing, send, a native method) asks nothing and gives a value as before.
 bool flt_ret_wide(Shared &sh, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing);
 bool flt_ret_catches_ok(const mrb::Irep &body);
+std::size_t flt_ret_region(const mrb::Irep &body, const std::vector<mrb::Insn> &insns);
 bool flt_ret(Shared &sh, const mrb::Irep &body) {
   auto it = sh.flt_ret.find(&body);
   if (it != sh.flt_ret.end()) return it->second;
@@ -7720,6 +7721,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
     }
     if (!body.catches.empty()) any = false;  // (only flt_ret_wide's returns, outside the protected regions)
     if (!any) any = flt_ret_wide(sh, body, insns, landing);
+    if (!any) any = flt_ret_region(body, insns) != SIZE_MAX;  // (a Float returned from a protected region)
   }
   sh.flt_ret[&body] = ok && any;
   return ok && any;
@@ -7731,6 +7733,97 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
 bool flt_ret_catches_ok(const mrb::Irep &body) {
   for (const mrb::Catch &h : body.catches) {
     if (h.type != 0) return false;  // (MRB_CATCH_RESCUE)
+  }
+  return true;
+}
+
+// Float locals of a function with a rescue (docs/notes/mrbbc-pathb.md, "Unboxed Floats across rescues"): a function whose
+// catch table is one rescue (no ensure), lowered as one protected region (shape: lower_irep's single rescue, whose handler
+// is in the function's own code). The region is a function of its own, which mrbbc_protect runs and a raise leaves by a
+// long jump, so each function keeps its own pair of each local (lower_irep's flt_ctx_pairs): the code around the protect
+// call boxes its locals before it, the region boxes its own at each of its exits (finish_region), and a local is taken only
+// when it is dead where the handler starts (unbox_local), so the double a raise loses is never read.
+std::map<const Ctx *, std::map<std::uint32_t, Unboxed>> flt_catch_pairs(Ctx &oc, const std::vector<Region *> &regions,
+                                                                         const std::map<std::uint32_t, Unboxed> &own) {
+  std::map<const Ctx *, std::map<std::uint32_t, Unboxed>> out;
+  out[&oc] = own;
+  for (Region *r : regions) {
+    Ctx &rc = *r->ctx;
+    std::string pairs;
+    for (const auto &e : own) {
+      const Unboxed u{rc.fresh(), rc.fresh()};
+      pairs += "  (let " + u.d + " double (i2f double (const " + wty() + " 0)))\n";
+      pairs += "  (let " + u.flag + " bool (const bool 0))\n";
+      out[&rc][e.first] = u;
+    }
+    const std::string prologue = rc.body.str();
+    rc.body.str(std::string());
+    rc.body << pairs << prologue;
+  }
+  return out;
+}
+
+// A Float returned from a protected region (`def f(a, b) = a / b rescue 0.0`): the body's one rescue covers code whose last
+// instruction is a + - * / of a temporary R (or a MOVE of a local into it, which gives the local's double), and the code right after the region is RETURN R or a JMP to one. The index of
+// that operator, or SIZE_MAX. lower_irep (in flt_catch_mode) has the region take the request again (the function took it
+// on entry and posts it again right before the protect call), and the region's end gives the operator's unboxed result.
+std::size_t flt_ret_region(const mrb::Irep &body, const std::vector<mrb::Insn> &insns) {
+  if (body.catches.size() != 1 || body.catches[0].type != 0) return SIZE_MAX;
+  const mrb::Catch &h = body.catches[0];
+  for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.pc + in.len != h.end || in.pc < h.begin) continue;
+    const bool local = in.op == mrb::OP_MOVE && in.args.at(1) >= 1 && in.args.at(1) < body.nlocals;  // (an unboxed local's)
+    if (in.op != mrb::OP_ADD && in.op != mrb::OP_SUB && in.op != mrb::OP_MUL && in.op != mrb::OP_DIV && !local) return SIZE_MAX;
+    const std::uint32_t r = in.args.at(0);
+    if (r < body.nlocals) return SIZE_MAX;
+    const mrb::Insn *nx = &insns[i + 1];
+    if (nx->op == mrb::OP_JMP) {
+      const std::size_t t = jump_target(*nx, s16(nx->args.at(0)));
+      nx = nullptr;
+      for (const mrb::Insn &m : insns) {
+        if (m.pc == t) nx = &m;
+      }
+    }
+    return nx != nullptr && nx->op == mrb::OP_RETURN && nx->args.at(0) == r ? i : SIZE_MAX;
+  }
+  return SIZE_MAX;
+}
+
+// The region's own request (flt_ret_region): taken first thing in the region's function
+std::string flt_region_take(Ctx &rc) {
+  const std::string f = rc.fresh();
+  const std::string prologue = rc.body.str();
+  rc.body.str(std::string());
+  rc.body << "  (let " << f << " long (call long &\"mrbbc_fret_take\"))\n" << prologue;
+  return f;
+}
+
+// and posted again right before the protect call when the function was asked
+void flt_region_ask(Ctx &c, const std::string &fret) {
+  const std::string asked = c.fresh();
+  c.line("(let " + asked + " bool (ne long " + fret + " (const long 0)))");
+  c.line("(if " + asked + " (then (eval (call void &\"mrbbc_fret_ask\"))))");
+}
+
+bool flt_catch_mode(const mrb::Irep &irep, Kind kind, bool shape) {
+  return flt_inline() && !irep.catches.empty() && kind != Kind::Class && shape && flt_ret_catches_ok(irep);
+}
+
+// The reads and writes of the rescue opcodes, for the liveness of flt_catch_mode: EXCEPT writes R[a], RESCUE reads R[a] and
+// R[b] and writes R[b], RAISEIF reads R[a] (a raise leaves the function's code).
+template <class D, class U>
+bool flt_catch_use(const mrb::Insn &in, D def, U use) {
+  if (in.op == mrb::OP_EXCEPT) {
+    def(in.args.at(0));
+  } else if (in.op == mrb::OP_RESCUE) {
+    def(in.args.at(1));
+    use(in.args.at(0));
+    use(in.args.at(1));
+  } else if (in.op == mrb::OP_RAISEIF) {
+    use(in.args.at(0));
+  } else {
+    return false;
   }
   return true;
 }
@@ -11674,7 +11767,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // without a catch table there is no other. (A local may also be read by a block after the return; dead_from asks only
   // of temporaries, which no block sees.)
   std::vector<std::vector<bool>> live;
-  if (irep.catches.empty() && flt_inline()) {
+  // Float locals of a function with one rescue (flt_catch_mode): the same liveness with each protected pc's edge to its
+  // handler, which unbox_local asks of a local at the handler
+  const bool flt_catch = flt_catch_mode(irep, kind, rescue && !ensure && !two && !nest && !mixed && host == nullptr &&
+                                                       regions.size() == 1 && region_at(rt) == nullptr);
+  // (a Float returned from the protected region: the operator at its end, and the region's own request)
+  const std::size_t flt_rret = flt_catch && kind == Kind::Method && !oc.fret.empty() ? flt_ret_region(irep, insns) : SIZE_MAX;
+  const std::string flt_rfret = flt_rret != SIZE_MAX ? flt_region_take(*regions[0]->ctx) : std::string();
+  if ((irep.catches.empty() || flt_catch) && flt_inline()) {
     const std::size_t n = insns.size();
     const std::size_t nr = std::max<std::size_t>(irep.nregs, 1) + kRegSlack;
     std::map<std::size_t, std::size_t> at;
@@ -11701,6 +11801,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           edge(insns[j].pc);
           if (insns[j].op != mrb::OP_JMP) break;
         }
+      }
+      for (const mrb::Catch &h : flt_catch ? irep.catches : std::vector<mrb::Catch>()) {
+        if (in.pc >= h.begin && in.pc < h.end) edge(h.target);  // (a raise goes to the handler)
       }
       if (i + 1 < n) succ[i].push_back(i + 1);
     }
@@ -11735,6 +11838,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const RegUse u = flt_reg_use(in);
           for (unsigned r : u.def) def(r);
           for (unsigned r : u.use) use(r);
+        } else if (flt_catch && flt_catch_use(in, def, use)) {
         } else {
           l.assign(nr, true);
         }
@@ -11778,7 +11882,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // Float operator (move_unbox: the temporary is unboxed for it, as an operator's result is). Every other instruction that
   // may read L boxes it into its slot first (materialize): any instruction but the loads, MOVE, NOP, JMP and the Float and
   // integer operators boxes them all, and those box the locals they read. A load or another MOVE into L clears fL.
-  const bool local_unbox = flt_inline() && irep.catches.empty() && kind != Kind::Class;
+  const bool local_unbox = flt_inline() && (irep.catches.empty() || flt_catch) && kind != Kind::Class;
   std::set<std::uint32_t> upvar_regs;  // the registers a nested irep reads or sets
   if (local_unbox) {
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
@@ -11791,8 +11895,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     };
     scan(irep);
   }
+  // (flt_catch_mode: L is dead where each handler starts)
+  auto flt_catch_dead = [&](std::uint32_t L) {
+    for (const mrb::Catch &h : irep.catches) {
+      for (std::size_t i = 0; i < insns.size(); ++i) {
+        if (insns[i].pc == h.target && (live.empty() || L >= live[i].size() || live[i][L])) return false;
+      }
+    }
+    return !live.empty();
+  };
   auto unbox_local = [&](std::uint32_t L) {
-    return local_unbox && L >= 1 && L < irep.nlocals && upvar_regs.count(L) == 0;
+    return local_unbox && L >= 1 && L < irep.nlocals && upvar_regs.count(L) == 0 && (!flt_catch || flt_catch_dead(L));
   };
   // Floats across calls (docs/notes/mrbbc-pathb.md): a GETIV into a temporary whose reader is a Float operator takes the
   // double of an instance variable that holds one unboxed (emit_getiv's give); a SETIV of an operator's unboxed result keeps
@@ -11867,6 +11980,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
       const mrb::Insn &in = insns[j];
       if (!ops_only && fret_fold.fall(j, oc.esc) == R + 1) return j;  // (flt_ret_wide)
+      if (!ops_only && idx == flt_rret && j == idx + 1 && p.args.at(0) == R) return j;  // (flt_ret_region)
       if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
       const unsigned a = in.args.empty() ? 0 : in.args[0];
       if (float_operator(in.op)) {
@@ -11976,6 +12090,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.body.str(std::string());
     oc.body << pairs << prologue;
   }
+  // (flt_catch_mode: each function, the region's too, has its own pairs; flt_local is the pairs of the code being lowered)
+  std::map<const Ctx *, std::map<std::uint32_t, Unboxed>> flt_ctx_pairs;
+  if (flt_catch && !flt_local.empty()) flt_ctx_pairs = flt_catch_pairs(oc, regions, flt_local);
+  auto flt_switch = [&](const Ctx &x) {
+    if (const auto it = flt_ctx_pairs.find(&x); it != flt_ctx_pairs.end()) flt_local = it->second;
+  };
   // Objects that do not escape (esc_plan): the flags and the epoch, at the very start too
   EscPlan esc = esc_plan(sh, irep, oc);
   if (!esc.prologue.empty()) {
@@ -12006,6 +12126,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
            it->second.flag + " (const bool 0))");
     flt_local_share(c, L, it->second.d, flt_partners, flt_local);
     c.line("))");
+  };
+  // (flt_catch_mode) a protect call, or a region's exit, boxes the locals of the function it is in
+  // (only the locals live at the pc it goes on at: the region's first, or an exit's target)
+  auto flt_region_edge = [&](Ctx &x, std::size_t to) {
+    if (flt_ctx_pairs.empty()) return;
+    flt_switch(x);
+    std::size_t k = 0;
+    while (k < insns.size() && insns[k].pc != to) ++k;
+    for (const auto &e : flt_local) {
+      if (k >= insns.size() || live.empty() || e.first >= live[k].size() || live[k][e.first]) materialize(x, e.first);
+    }
   };
   // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
   //  - send: a blockless zero-argument min, max, sum, first, last, size, length or empty? of R[a] right after it, which
@@ -12184,6 +12315,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // mixed mode: the ensure clause's exit (pend_leave) at the start of a region of the function's code takes its held
         // jumps before the region is entered (the check is in the function, not in the region)
         if (&pc == &oc && in.pc == pend_leave && pend_leave != 0 && r == region_at(in.pc) && pend_check_here) pend_leave_check(oc);
+        flt_region_edge(pc, r->begin);  // (flt_catch_mode: the region reads the slots)
+        if (!flt_rfret.empty()) flt_region_ask(pc, oc.fret);  // (flt_ret_region)
         if (!r->rec.empty()) emit_protect_nested(*r);
         else emit_protect(*r, pc);
       }
@@ -12192,6 +12325,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     Ctx &c = here != nullptr ? *here->ctx : oc;
     c.pc = in.pc;
     c.line("");
+    flt_switch(c);
     // Live roots: the fall-through from the instruction before clears the registers that die here (live_clears). Not
     // where an earlier instruction's code already did this one's (a run, an elided or fused instruction).
     if (auto lv = live_nil.fall.find(in.pc); lv != live_nil.fall.end() && here == nullptr && idx >= lit_run_end &&
@@ -12227,7 +12361,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         materialize(c, x[0]);
         if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) materialize(c, x[1]);
         else if (in.op != mrb::OP_ADDI && in.op != mrb::OP_SUBI) materialize(c, x[0] + 1);
-      } else if (!skipped && in.op == mrb::OP_RETURN && !oc.fret.empty() && flt_local.count(x[0]) != 0) {
+      } else if (!skipped && in.op == mrb::OP_RETURN && !oc.fret.empty() && flt_local.count(x[0]) != 0 && &c == &oc) {
         emit_fret_give(c, oc.fret, c.reg(x[0]), flt_local.at(x[0]));
       } else if (!skipped && (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL ||
                               in.op == mrb::OP_RETURN)) {
@@ -14818,6 +14952,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       unboxed[x[0]] = emit_fret_got(c);
     }
     fret_fold_emit(c, fret_fold.fall(idx + 1, oc.esc));  // the RETURN this falls into (flt_ret_wide)
+    if (idx == flt_rret) {  // the region's end gives its operator's result (flt_ret_region)
+      if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
+        emit_fret_give(c, flt_rfret, c.reg(x[0]), u->second);
+        unboxed.erase(u);
+      }
+    }
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
     if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK &&
         in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE && in.op != mrb::OP_RETTRUE &&
@@ -14842,10 +14982,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       rc.line("(let " + sp + " (ptr unsigned_char) (offset " + kData + " 0))");
       rc.line("(store long " + sp + " (const long " + std::to_string(status) + "))");
     };
+    flt_region_edge(rc, r.end);  // (flt_catch_mode: the code after the region reads the slots)
     set_status(-1);
     rc.line("(return)");
     for (std::size_t k : r.exits) {
       rc.body << "  (label \"x" << k << "\")\n";
+      flt_region_edge(rc, k);
       set_status(k == r.end ? -1 : static_cast<long long>(k) + 2);
       rc.line("(return)");
     }
