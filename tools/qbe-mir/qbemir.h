@@ -50,6 +50,10 @@ int qbemir_cache_save(QbeMir *);
 int qbemir_cache_trim(const char *dir, unsigned long long max);
 /* How many functions qbemir_link took from the cache, and how many MIR compiled into it. */
 void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
+/* Describe each function's code to a debugger through GDB's JIT interface (__jit_debug_register_code), so that a
+   backtrace names the functions and a breakpoint by name finds them; set before qbemir_link. On by default when
+   QBEMIR_GDB=1 is in the environment or a debugger traces the process (QBEMIR_GDB=0: off); otherwise nothing is done. */
+void qbemir_gdb(QbeMir *, int on);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

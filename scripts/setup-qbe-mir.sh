@@ -35,20 +35,21 @@ pids=()
 "$cc" "${qflags[@]}" -Ddie_=qbe_util_die_ -c "$q/util.c" -o "$out/o/qbe-util.o" & pids+=($!)
 "$cc" "${qflags[@]}" -c "$q/cfg.c" -o "$out/o/qbe-cfg.o" & pids+=($!)
 # the code cache's files are for this build only: its key holds a hash of qbemir's and MIR's code generator sources
-build=$(cat "$t/qbemir.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
+build=$(cat "$t/qbemir.c" "$t/qbemir-elf.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
   "$mir"/mir-x86_64.c | sha1sum | cut -c1-16)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -DQBEMIR_BUILD="\"$build\"" -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)
+"$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -c "$t/qbemir-elf.c" -o "$out/o/qbemir-elf.o" & pids+=($!)
 "$cc" -O2 -g -Wall -I"$t" -c "$t/qbemir-run.c" -o "$out/o/qbemir-run.o" & pids+=($!)
 # Path B's support library (be/nfcxx_ldrt.c: long double, __int128, __atomic_*_N, __builtin_cpu_*), which native Path B
 # links take as libnfcxxld.a, as a shared object for `qbemir-run -l` (C++ from Path B in process)
 "$cc" -O2 -fno-strict-aliasing -fPIC -shared -o "$out/libnfcxxld.so" "$root/be/nfcxx_ldrt.c" -lm & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
-ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
+ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbemir-elf,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
 # The same as a shared object that exports only qbemir_* (everything else is local, so a host's symbols cannot interpose on
 # QBE's or MIR's): lib/eval dlopens it for its qbemir route (docs/notes/eval.md), so that hosts need not link MIR.
 printf '{ global: qbemir_*; local: *; };\n' > "$out/o/libqbemir.map"
 "$cc" -shared -o "$out/libqbemir.so" -Wl,--version-script="$out/o/libqbemir.map" \
-  "$out"/o/{qbemir,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o -ldl -lm -lpthread
+  "$out"/o/{qbemir,qbemir-elf,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o -ldl -lm -lpthread
 "$cc" -rdynamic -o "$out/qbemir-run" "$out/o/qbemir-run.o" "$out/libqbemir.a" -ldl -lm -lpthread
 echo "built: $out/qbemir-run, $out/libqbemir.a, $out/libqbemir.so, $out/libnfcxxld.so"

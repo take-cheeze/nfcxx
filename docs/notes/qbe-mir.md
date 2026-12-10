@@ -4,13 +4,14 @@
 in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is no `.s` file, assembler, linker,
 `dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` can use it (opt-in, see
 "nfceval" below); `lib/ffi` and the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the
-result.
+result. Inline asm is assembled by a child `cc` (see "Inline asm").
 
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
 tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test), and tests/qbe-mir/il, through qbemir
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
+tests/qbe-mir/gdb-jit.sh        # gdb's backtraces and breakpoints in qbemir's code (skipped without gdb)
 ```
 
 The library API is in `tools/qbe-mir/qbemir.h`:
@@ -20,6 +21,7 @@ The library API is in `tools/qbe-mir/qbemir.h`:
 - `qbemir_link(q, lazy)`
 - `qbemir_init(q)` (static constructors and destructors)
 - `qbemir_sym(q, name)`
+- `qbemir_gdb(q, on)` (GDB's JIT interface; see "Debuggers")
 
 ## MIR's source
 
@@ -78,6 +80,83 @@ in process:
 **Over-aligned data.** MIR places data at its own alignment (16 at most). A datum aligned above that is allocated by
 qbemir (`aligned_alloc`) and reached through an import whose name holds its address; each pointer inside it is copied,
 after `MIR_link`, from an anonymous MIR ref data item holding the same reference.
+
+## Inline asm
+
+Path B lowers an inline `asm` statement to a call of an out-of-line helper, `__pathb_asm_<digest>`, written as assembly
+text (docs/notes/inline-asm.md, "Path B"). The text is not in the IL's code: it is a `# pathb-text BASE64` comment line
+of the IL (one per helper, and one per file-scope `asm`), which `scripts/pathb-ssa-build` decodes and appends to the
+`.s` it makes; `--il` keeps the comments. MIR reads no assembly, so before this every such program failed to link in
+qbemir (`undefined symbol __pathb_asm_...`).
+
+Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
+the same weak helper), and `qbemir_link`, before MIR links, has the system's assembler make an object of them
+(`${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
+sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
+symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,
+`"i"(&x)`), then the process (`dlsym`). The IL's calls of the helpers then resolve to the object's symbols, and so do
+`__start_SEC`/`__stop_SEC` of a section the asm adds to (asm goto's jump tables), as a linker would define them.
+- A call or jump out of reach of a 32-bit displacement goes through a stub (`jmp *0(%rip)` and the address), a GOT
+  reference through a slot of the object's own. Data reached by a 32-bit displacement (`sym(%rip)`): the mapping is
+  asked for within 1 GB of it; failing that, the link fails with "not supported".
+- Not supported (the link fails with a message): an address in a 32-bit immediate (`$sym` in a template, `movl $sym`:
+  a native non-PIE link puts data in the low 2 GB, MIR does not), `.init_array`/`.fini_array` and thread-local
+  sections in the asm, common symbols. The object's `.eh_frame` (only `.cfi_*` directives make one) is not loaded.
+- **Cost.** Assembling costs about 6 ms (one `cc -c`); with a code cache (`qbemir_cache`) the object is kept in its
+  directory as `asm-HASH.o` (a hash of the text) and the next run only loads it (0.2 ms). Units without asm pay nothing.
+
+All of `tests/c/inline_asm_*.c` (basic forms, fixed registers, clobbers, flag outputs, memory operands on statics and
+arrays, `"i"(&symbol)`, asm goto with its jump table, the kernel's `static_cpu_has` forms) give the native exit code
+through Path B and qbemir, at levels 0 to 3, lazily and eagerly, and from the cache; `tests/qbe-mir/cases.sh` runs
+them.
+
+## Debuggers (GDB's JIT interface)
+
+MIR's code is in no file, so gdb showed `?? ()` for its frames, could not unwind through them, and a breakpoint by a
+function's name never resolved. qbemir now describes its code to gdb through GDB's JIT interface (the GDB manual, "JIT
+Compilation Interface"; `qbemir-elf.c`): `__jit_debug_descriptor` and `__jit_debug_register_code` (weak, so another
+JIT in the process shares the one pair), and per batch of code an ELF object in memory, made as LuaJIT's
+`lj_gdbjit.c` makes one: `ET_REL`, a `.text` section of type `SHT_NOBITS` at the code's address (the code is not
+copied), a global `STT_FUNC` symbol per function, and an `.eh_frame`.
+- **When.** The code hook (`codehook`) registers each function MIR makes; a cache load (`cacheload`) registers all the
+  functions it puts in place as one object; the inline asm object registers its helpers. `qbemir_free` unregisters
+  them all, before the code goes.
+- **Unwinding.** gdb cannot analyse MIR's prologue (`mov %rbp,-8(%rsp); lea -8(%rsp),%rbp`, not `push %rbp`), so
+  without CFI a backtrace stopped at the first MIR frame. The object carries the function's entries of qbemir's unwind
+  tables (see "Exceptions"), with the frame pointer's rules moved after the prologue (the C++ unwinder never sees a
+  function in its prologue, gdb does when it stops at a breakpoint on the function), and for a leaf without a frame an
+  FDE that says CFA = rsp + 8 throughout. The inline asm helpers have none: they begin with `push %rbp; mov %rsp,%rbp`,
+  which gdb knows.
+- **On or off.** Only when asked, so a normal run pays nothing but one read of `/proc/self/status`: `QBEMIR_GDB=1` in
+  the environment (or `0` to keep it off), `qbemir_gdb(q, on)` before `qbemir_link`, and by default when a debugger
+  traces the process as `qbemir_new` runs (`TracerPid` in `/proc/self/status`), which is the case of `gdb --args
+  qbemir-run ...`. A debugger attached later finds only what was registered: run with `QBEMIR_GDB=1` for that.
+  Registering costs an ELF object of a few hundred bytes per function, and a stop of gdb per object while it runs.
+
+```
+$ gdb -batch -ex run -ex bt --args build/qbe-mir/qbemir-run leaf.ssa middle.ssa main.ssa
+#0  0x00007fffefc00233 in leaf ()
+#1  0x00007fffefc00257 in middle ()
+#2  0x00007fffefc00296 in main ()
+#3  0x00005555555675f1 in main (argc=<optimized out>, argv=<optimized out>) at tools/qbe-mir/qbemir-run.c:158
+$ gdb -batch -ex 'catch throw' -ex run -ex bt --args build/qbe-mir/qbemir-run -l libstdc++.so.6 ... eh_frames.ssa
+#0  0x00007ffff78bb35a in __cxa_throw () from /lib/x86_64-linux-gnu/libstdc++.so.6
+#1  0x00007fffef8020d0 in thrower(int) ()
+#2  0x00007fffef801eda in mid(int, long, long, long, long, long, long) ()
+#3  0x00007fffef801bbe in outer(int, int*) ()
+#4  0x00007fffef8010ea in main ()
+#5  0x00005555555675f1 in main (argc=<optimized out>, argv=<optimized out>) at tools/qbe-mir/qbemir-run.c:158
+```
+
+`tests/qbe-mir/gdb-jit.sh` checks such backtraces (a crash in a lazily compiled, an eagerly compiled and a cached
+function; a breakpoint by name on a function not compiled yet; an inline asm helper; `QBEMIR_GDB=0`; a C++ throw), and
+skips when gdb is not installed.
+
+**Line numbers (not done).** With `pathb-ssa-build --debug-lines` the IL has a `dbgloc` line per source location (QBE's
+`dbgfile`/`dbgloc`), which qbemir reads and drops. A `.debug_line` in the same object would be cheap to write (LuaJIT
+does it), but it needs each location's code offset, and MIR does not say where an insn's code went: its code hook
+reports only the calls' ranges. It would take a change to MIR (the hook reporting the code offset of marked insns, as it
+does for calls), and the dbgloc kept on a MIR insn through MIR's optimizations.
 
 ## Thread-local data, `env`, narrow data references
 
@@ -237,7 +316,7 @@ The fib example from the design discussion translates in about 0.3 ms and links 
 
 **Path B's C++ (`tests/qbe-mir/cases.sh`):** `tests/cases/*.cpp` (66, plus 1 PATHB-SKIP) and `tests/qbe-mir/cases/*.cpp`
 (`eh_frames.cpp`: throws through frames with values in callee-saved registers, from IL code and from libstdc++;
-`eh_threads.cpp`: throws in four threads at once; `tls_threads.cpp`: thread-local data in six threads at once). All give
+`eh_threads.cpp`: throws in four threads at once; `tls_threads.cpp`: thread-local data in six threads at once), and `tests/c/inline_asm_*.c` (14, see "Inline asm"). All give
 the expected exit code at MIR levels 0 to 3, lazily and eagerly compiled, and from the code cache; none is refused
 (`qbe_gnu_forms` and `thread_local_init` were, for thread-local data). That includes the exception tests (`exceptions`, `eh_libstdcxx_throw`,
 `eh_exception_ptr`, `frame_share`, `throw_only_class_return`). An exception thrown in MIR's code is also caught by a
@@ -274,5 +353,10 @@ snippet (the IL is translated again before the cached code is used) against 0.1-
 
 - The thread-local block's helper call at the nearest common dominator of the uses (out of loops) rather than on
   entry.
+- `__builtin_return_address` and `__builtin_frame_address` (Path B's `__pathb_retaddr`, `__pathb_frameaddr`) and a
+  global register variable on `%rsp` (`__pathb_sp`) are still undefined symbols (`tests/c/builtin_frame*.c`,
+  `global_register_sp.c`): MIR keeps the frame pointer in every function that has a frame, so the first two could read
+  QBE's layout there too, but not in a leaf without one.
+
 - An sljit baseline tier, built from the same parsed IL, for code that runs once.
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.
