@@ -84,6 +84,7 @@ struct Proto {
   std::vector<std::unique_ptr<Node>> arena;  // every node of this function, including the ones that were rewritten away
   std::vector<Node*> patchables;             // nodes to patch() when the function is complete (captured locals)
   std::vector<String*> consts;               // the strings the nodes refer to, marked by the collector
+  std::vector<Value> kvals;                  // other collectable constants (State::bind_globals), marked by the collector
   std::size_t inline_nodes = 0;              // nodes of inlined bodies that were cloned into this function (nfcast_inline.inc)
   std::vector<Proto*> children;
   std::uint32_t mark_epoch = 0;
@@ -143,6 +144,7 @@ struct Node {
   int line = 0;
   Node** slot = nullptr;  // where the parent holds this node; a rewrite stores the replacement there
   bool tail = false;      // a call that is the whole of a `return`: a tail call (set by ReturnNode; a rewrite keeps it)
+  bool compound = false;  // the operator of a compound assignment (`a += b`): its metamethod gets a third argument, true (a rewrite keeps it)
   virtual ~Node() {}
   virtual Value eval(Frame& f) = 0;                                   // an expression's value (the first, if it has several)
   virtual void evalMulti(Frame& f, Rets& out) { out.push(eval(f)); }  // all its values (a call, `...`)
@@ -173,6 +175,7 @@ struct Node {
     neu->line = line;
     neu->slot = slot;
     neu->tail = tail;
+    neu->compound = compound;
     if (slot) *slot = neu;
   }
 };
@@ -227,12 +230,12 @@ String* tm_string(State& S, TM ev);
 // Generic operations with metamethods. WHERE names the operand's variable in error messages; it may be null.
 Value index_slow(State& S, const Value& obj, const Value& key, Node* where);
 void setindex_slow(State& S, const Value& obj, const Value& key, const Value& val, Node* where);
-Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb);
+Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb, bool compound = false);
 bool equals_slow(State& S, const Value& a, const Value& b);
 bool less_slow(State& S, const Value& a, const Value& b);   // a < b
 bool lesseq_slow(State& S, const Value& a, const Value& b);  // a <= b
 Value len_slow(State& S, const Value& v, Node* where);
-Value concat_slow(State& S, Value* vals, int n, Node** nodes);  // vals are on the stack
+Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound = false);  // vals are on the stack
 // Calls FN, which sits at ARGS[-1] (rooted); ARGS[0..n) are the arguments. Throws Thrown.
 void call_value(State& S, const Value& fn, Value* args, int n, Rets& out, Node* where);
 void call_closure(State& S, Closure* cl, Value* args, int n, Rets& out, bool from_native = false);
@@ -312,6 +315,14 @@ Node* n_temp(Proto& P, int line, int slot, const std::string& desc);      // bas
 // an upvalue or a global), else null; and the object and the key (or the field name) of an indexed node.
 Node* n_reread(Proto& P, Node* n, bool vars);
 void n_split_indexed(Node* n, Node** obj, Node** key, String** name);
+// Replaces READ, an index of a named vararg's table (`name[k]`, `name.n`) by a read of the frame's varargs; false when it cannot.
+bool n_va_read(Proto& P, Node* read, const std::string& var);
+int native_math_op(const Value& v);  // 1 math.sqrt, 2 math.abs, 0 anything else (nfcast_lib.cpp)
+String* n_global_name(Node* n);  // the name of a global read, else null
+// The global at the root of an assignment target (`g`, `g.a.b`, `g[k]`), else null.
+String* n_target_root(Node* n);
+// Replaces READ (State::bind_globals) by the constant V, which P's collector marks.
+void n_bind_const(Proto& P, Node* read, const Value& v);
 Node* n_vararg_pack(Proto& P, int line);                                  // {n = select('#', ...), ...}
 
 // Runs a native function. WHERE is the node that called it (null: another native called it).

@@ -1533,6 +1533,14 @@ void m_randomseed(State& S, Args a, Rets& r, Native&) {
 
 }  // namespace
 
+// The library function a native value is, for the C tier (a call of a field bound at load, State::bind_globals): 1 math.sqrt,
+// 2 math.abs, 0 anything else.
+int native_math_op(const Value& v) {
+  if (!v.is_native()) return 0;
+  NativeFn fn = v.native()->fn;
+  return fn == m_sqrt ? 1 : fn == m_abs ? 2 : 0;
+}
+
 // ---- opening ----------------------------------------------------------------------------------------------------------
 void open_base(State& S) {
   Table* g = S.globals;

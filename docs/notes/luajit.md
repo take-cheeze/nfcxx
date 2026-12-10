@@ -1,9 +1,10 @@
 # LuaJIT and nfcast: a survey, and the LuaJIT 3.0 syntax in nfcast
 
 nfcast (`lib/ast`, [ast.md](ast.md)) runs a Lua 5.4 subset. This note compares it with LuaJIT. It covers LuaJIT 2.1 as it is,
-and the 3.0 plans: the syntax Mike Pall announced for 3.0 (LuaJIT issue #1475) and later backported in part to v2.1 (commit
-a2ce811, "Backport some v3.0 syntax extensions", and its follow-ups). It then says what nfcast took over and how each piece
-works in nfcast's interpreter, inliner, C tier and JIT. Everything listed as implemented is on by default. `NFCAST_EXT=0` in the
+and the 3.0 plans: the syntax Mike Pall announced for 3.0 (LuaJIT issue #1475, "LuaJIT 3.0 Syntax Extensions") and later
+backported in part to v2.1 (issue #1476; commit a2ce811, "Backport some v3.0 syntax extensions", and its follow-ups), and the
+roadmap of the rest of 3.0 (issue #1092, "v3.0 Tracking Issue"). It then says what nfcast took over and how each piece works in
+nfcast's interpreter, inliner, C tier and JIT. Everything listed as implemented is on by default. `NFCAST_EXT=0` in the
 environment, or `State::ext_syntax = false` before `open_libs`, gives the strict Lua 5.4 parser and leaves out the LuaJIT
 libraries.
 
@@ -40,13 +41,13 @@ language:
 | `x -> e`, `\|a, b\| -> e`, `\|\| -> e`, `\|...\| -> do ... end` (short functions) | 2.1 backport | Yes |
 | `1_000_000`, `0x_ff` (underscores in numbers) | 2.1 backport | Yes |
 | `;;` (empty statements) | 2.1 (0218af7) | Already Lua 5.4 |
-| `# 123 "file"` in column 1 (line directive) | 2.1 (c41d727) | Yes. It sets the line, and the chunk name that error messages use |
-| `...name` (named varargs) | 3.0 | Yes. `name` is a `const` table of the extra arguments with `n` set to their count, built when the function is entered; `...` still works |
+| `# 123 "file"` in column 1 (line directive) | 2.1 (c41d727) | Yes. It sets the line, and the chunk name that error messages use. The name is a string with Lua's escapes, on the one line. A name that starts with `@` or `=` is shown without it, one that starts with a space is a string chunk (`[string " text"]`), any other a file name. `#10"foo"` is the same as `# 10 "foo"` |
+| `...name` (named varargs) | 3.0 | Yes. `name` is a `const` table of the extra arguments with `n` set to their count; `...` still works. When the function only reads `name[k]` and `name.n` (no other use, no closure that captures it, no store into it), the table is never built: those reads take the frame's varargs (`VaIndexNode`). The 3.0 plan says the same: "the VM can avoid the table allocation when it is only read by indexing" |
 | Bit metamethods (`__band` ...) | 3.0 | Already Lua 5.4, plus `__sar` |
 | `//` | 3.0 | Already Lua 5.4 |
-| Compound-assignment metamethods (called with a third argument `true`) | 3.0 | No. `a += b` calls `__add` as `a + b` would |
+| Compound-assignment metamethods (called with a third argument `true`) | 3.0 | Yes. `a += b` calls `__add(a, b, true)` when it calls a metamethod, and so do the other compound operators (`a ..= b` calls `__concat(a, b, true)` for the last pair, the one with `a`). The metamethod may update `a` in place and return it. `a + b` passes two arguments, as before |
 
-The precedences are LuaJIT's. `??` binds loosest (just above `or`). `?:` sits above an expression list and below every binary
+The precedences are LuaJIT's. `??` has the precedence of `or`. `?:` sits above an expression list and below every binary
 operator, and is right-associative: `a ? b : c ? d : e`. `~>>` has the precedence of the other shifts.
 
 ### Tests
@@ -60,7 +61,7 @@ not, the difference is Lua 5.4's: integers, 64-bit shifts, error messages that n
 
 ## How each piece is built
 
-All of the syntax is parsed into nodes the engine already had, plus six new node classes:
+All of the syntax is parsed into nodes the engine already had, plus seven new node classes:
 
 - **ContinueNode.** Its `exec` returns the control code `C_CONTINUE`. A loop node treats that code like the end of an iteration;
   a block stops on any code that is not `C_NORMAL`.
@@ -71,6 +72,13 @@ All of the syntax is parsed into nodes the engine already had, plus six new node
 - **TempNode `{slot, desc}`.** It reads the hidden slot back. `desc` is the name of what was stored, so an error says
   `(field 'a')`, as it would for the expression itself.
 - **VarargPackNode.** It builds the table of `...name`.
+- **VaIndexNode `{key}`.** `name[k]` or `name.n` of a `...name` whose table is never built: the frame's varargs and their count.
+  The parser counts the uses of `name` and keeps the reads that are `name[k]` or `name.n` (an assignment target is not one). When
+  the two counts agree at the end of the body and no closure captures `name`, it rewires those reads to VaIndexNode and declares
+  `name` as nil.
+
+A compound assignment marks its operator node (`Node::compound`, which a rewrite and the inliner's clone keep); `arith_slow` and
+`concat_slow` then pass `true` as the metamethod's third argument.
 
 A hidden slot is a `local` of the function that no name refers to. A safe-navigation link `a?.b` becomes a guard
 `Bind(s, a, check)` and the value `Temp(s).b`. A chain becomes `Cond(g1 and g2 ..., value, nil)`. A statement becomes
@@ -92,8 +100,11 @@ A hidden slot is a `local` of the function that no name refers to. A safe-naviga
   call in a chain) ends the chain there. `?:` is a branch; both values must have the same type, and a `?:` that would be
   evaluated with a value already pushed, such as inside the arguments of a call, is refused. `~>>` is `sar` with Lua's count
   rules. Compound assignment is the plain assignment it is parsed to, so `s += i` and `a[k] += 1` (with `k` a local) compile.
-- **Not compiled.** `??`, safe navigation and a compound assignment that needs a hidden slot. Both tiers refuse them because they
-  do not lower BindNode and TempNode, and the interpreter runs them. This is the place to start if such loops turn out to be hot.
+- **Not compiled.** `??`, safe navigation, a compound assignment that needs a hidden slot and a `...name` read (VaIndexNode).
+  Both tiers refuse them because they do not lower BindNode, TempNode and VaIndexNode, and the interpreter runs them. This is the
+  place to start if such loops turn out to be hot.
+- **Compound metamethods.** The tiers compile numbers only, so a compound operator never reaches a metamethod in their code; a
+  value that is not a number leaves it, as before.
 
 ## The libraries
 
@@ -115,9 +126,52 @@ Not taken over:
   them down paths that need the FFI.
 - **`ffi`, `string.buffer`, `goto`, coroutines.** Each is a project of its own, and none is part of the 3.0 syntax.
 
+## The rest of the 3.0 roadmap (issue #1092)
+
+The tracking issue lists what "may be handled" in the 3.0 cycle, "but there's no guarantee for that". Most of it is about LuaJIT's
+own implementation, and nfcast's design already answers some of it a different way:
+
+| Roadmap item | What it says | nfcast |
+|---|---|---|
+| Baseline | 64-bit little-endian CPUs with double-precision FP and 128-bit SIMD; x64 (x86-64-v3), ARM64, RV64; 2.1 stays for older ones | The JIT is x86-64 only; the C tier runs wherever nfcxx compiles |
+| Unified IR | "Use a unified IR for all levels" (XI-SSA) | The AST is the one representation of the interpreter, the inliner, the C tier and the JIT (`TierView`) |
+| Self-hosted VM | The VM and all builtins written in Lua, to avoid mismatches between interpreter and compiler and drop the `*.dasc` assembly | Not taken: the engine is C++. The mismatch problem is handled by differential tests (`tests/ast/run.sh`, the fuzzers) |
+| Syntax extensions | #1475 | Above |
+| Compile-time evaluation | TBD | Constant folding of number operators and of a constant `?:` condition |
+| Garbage collector | A new GC (#38), allocator limits, accounting of auxiliary memory, a memory profiler | nfcast has its own mark-and-sweep collector ([ast.md](ast.md), "Values and the heap"); none of these |
+| FFI completion | Redeclarations, constants, aggregates by value, 64-bit bit fields | No FFI |
+| JIT enhancements | Table bump optimization, allocation sinking | Not applicable to nfcast's loop JIT |
+| Pattern matching rewrite | Lua patterns only, fast when interpreted, no allocation, JIT-compiled | Lua patterns as Lua implements them; not rewritten |
+| **Repurposed global+ scope** | Resolve module fields such as `math.abs` early, at load, to a constant (no more `local abs = math.abs`), behind a flag; "exposes misspellings like a linter"; "Subsequent writes do not affect the local copy" | **Yes**: `State::bind_globals`, `NFCAST_BIND=1`. See below |
+| Instrumentation and debugging | VM instrumentation, dumps on assertions, introspection, fast breakpoints | The tier's counters, `NFCAST_TIER_DEBUG`, the JIT's sampling profiler |
+| Unconfirmed | Loadable compiler modules, JSON serializer | No |
+
+### Early binding of library fields
+
+With `State::bind_globals` (or `NFCAST_BIND=1`), a read `g.name`, where `g` is a global, is resolved when the chunk is loaded:
+
+- `g` must hold a table without a metatable at that time, and the chunk must not assign to `g` itself, to any field of it, or
+  define `function g.f()`. A chunk that builds its own module table (`M = {} function M.f() end`) is therefore left alone.
+- When `g.name` is not nil then, the read becomes that value, a constant: a later `math.max = f` does not change the code that
+  was bound before it.
+- When `g.name` is nil, the load fails with "unknown field 'name' in global 'g' (early binding)". That is the linter the
+  roadmap mentions: `math.maxx` is caught before anything runs.
+- A safe-navigation read (`g?.name`) and an assignment target are not bound. Neither is a first-level global (`print`).
+
+The binding happens at the end of the parse (`Parser::bind_globals`). The values are kept alive through the function's
+constants (`Proto::kvals`), and the inliner copies them to the function it inlines into.
+
+It helps the tiers. A bound number (`math.pi`, `math.huge`, `math.maxinteger`) is a constant there. A bound `math.sqrt(x)` or
+`math.abs(x)` is an operation rather than a call: in the C tier, `sqrt` or `fabs` or `nfcr_iabs`; in the JIT, `sqrtsd`, a cleared
+sign bit, or a negation. Without the binding, a kernel or loop that reads `math.pi` or calls `math.sqrt` is refused.
+`tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this. `tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted
+and with the tier. Other library functions bound this way are still calls that the tiers refuse.
+
 ## Not done, and possible next steps
 
-- Compound-assignment metamethods, 3.0's third argument `true`. It needs a second set of metamethod calls in `arith_slow`.
-- `??`, safe navigation and keyed compound assignment in the C tier and the JIT, which means lowering BindNode and TempNode.
-  In the JIT they would be a store and a load of a frame slot.
+- `??`, safe navigation, keyed compound assignment and `...name` reads in the C tier and the JIT, which means lowering BindNode,
+  TempNode and VaIndexNode. In the JIT the first two would be a store and a load of a frame slot.
+- More bound library functions in the tiers (`math.floor`, `math.min`/`max`, `math.sin` and the like).
 - LuaJIT 2.1's `goto` and labels, which nfcast also lacks as a Lua 5.4 feature.
+- From the roadmap: the pattern-matching rewrite and a JSON module could be done in nfcast's library. The rest belongs to
+  LuaJIT's own implementation.

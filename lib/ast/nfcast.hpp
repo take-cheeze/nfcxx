@@ -357,6 +357,11 @@ struct State {
   // `continue`, `const`, short functions, `...name`, `1_000`, `# line "file"`. A program that is valid Lua 5.4 means the same with
   // them; false reads Lua 5.4's syntax only. Read by `load`; NFCAST_EXT=0 switches them off.
   bool ext_syntax = true;
+  // Early binding of library fields (LuaJIT 3.0's planned "repurposed global+ scope", docs/notes/luajit.md): `math.abs`, where `math`
+  // is a global that holds a table when the chunk is loaded and the chunk never assigns to `math` or its fields, is replaced by the
+  // value `math.abs` has then (a later change of `math` does not reach it), and a field that is nil then is a load error, which catches
+  // misspellings. Off by default; NFCAST_BIND=1 turns it on.
+  bool bind_globals = false;
 
   // ---- inlining ----
   // A call site that has called the same script function INLINE_WARM times is rewritten into a node that runs a private copy of

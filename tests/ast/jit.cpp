@@ -1435,6 +1435,46 @@ int main() {
   // interpreter raises the error from the statement, with the same message), and pcall catches it, with the JIT on or off. The
   // third call has no zero divisor and runs to its end (in the machine code, or as native code of the C tier once the tier has
   // compiled the function: the counters do not say which, so only the results are checked).
+  // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.sqrt(x)` and `math.abs(x)` have a constant callee, which the code
+  // lowers (sqrtsd; a negation or the sign bit cleared); `math.pi` is a float constant. Any other bound library function is refused.
+  std::printf("-- library functions bound at load\n");
+  {
+    struct BindCase {
+      const char* code;
+      bool compiled;
+    };
+    const BindCase bind_cases[] = {
+        {"local s, t = 0.0, 0\n"
+         "for i = -3000, 3000 do s = s + math.sqrt(i * i + 1) * math.pi t = t + math.abs(i) end\n"
+         "return s, t",
+         true},
+        {"local s, m = 0.0, 0\n"
+         "for i = 1, 3000 do s = s + math.abs(i * -0.25) + math.sqrt(math.abs(1.5 - i)) m = m ~ math.abs(math.mininteger + i - 1) end\n"
+         "return s, m, math.abs(math.mininteger), math.sqrt(-1) ~= math.sqrt(-1)",
+         true},
+        {"local s = 0\n"
+         "for i = 1, 300 do s = s + math.floor(i / 7) end\n"
+         "return s",
+         false},
+    };
+    for (const BindCase& c : bind_cases) {
+      State P;
+      P.open_libs();
+      std::string want = eval(P, c.code);
+      State S;
+      S.open_libs();
+      S.bind_globals = true;
+      jit_on(S);
+      std::string got = eval(S, c.code);
+      CHECK(got == want);
+      if (got != want) std::printf("  got %s, want %s\n", got.c_str(), want.c_str());
+      if (avail && c.compiled) CHECK(S.stats.jit_compiled >= 1 && S.stats.jit_entries >= 1 && S.stats.jit_refused == 0);
+      if (avail && !c.compiled) CHECK(S.stats.jit_refused >= 1 && S.stats.jit_entries == 0);
+      std::printf("ok    bound: %s  (compiled %llu, refused %llu)\n", got.c_str(), (unsigned long long)S.stats.jit_compiled,
+                  (unsigned long long)S.stats.jit_refused);
+    }
+  }
+
   std::printf("-- errors under pcall\n");
   {
     const char* code =

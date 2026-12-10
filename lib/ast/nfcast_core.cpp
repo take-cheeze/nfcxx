@@ -428,6 +428,7 @@ State::State() : impl(new Impl) {
   if (const char* e = std::getenv("NFCAST_GC_STRESS")) gc_stress = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_INLINE")) inlining = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_EXT")) ext_syntax = e[0] != '0';
+  if (const char* e = std::getenv("NFCAST_BIND")) bind_globals = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_INLINE_WARM")) inline_warm = static_cast<unsigned>(std::atoi(e));
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = nullptr;
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = str(tm_name(static_cast<TM>(i)));
@@ -493,6 +494,7 @@ static void mark_proto_consts(State::Impl* I, Proto* p) {
   if (p->mark_epoch == I->epoch) return;
   p->mark_epoch = I->epoch;
   for (String* s : p->consts) mark_obj(I, s);
+  for (const Value& v : p->kvals) mark_val(I, v);
   for (Proto* c : p->children) mark_proto_consts(I, c);
 }
 

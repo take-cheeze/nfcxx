@@ -328,7 +328,7 @@ struct ArithBase : Node {
   virtual Value compute(Frame& f, const Value& a, const Value& b) = 0;
   Value generic(Frame& f, const Value& a, const Value& b) {
     f.line = line;
-    return arith_slow(*f.S, op, a, b, l_, r_);
+    return arith_slow(*f.S, op, a, b, l_, r_, compound);
   }
 };
 
@@ -658,7 +658,7 @@ struct ConcatNode : Node {
       S.top = base + i + 1;
     }
     f.line = line;
-    Value r = concat_slow(S, base, n, parts_.data());
+    Value r = concat_slow(S, base, n, parts_.data(), compound);
     S.top = base;
     return r;
   }
@@ -2520,6 +2520,33 @@ struct VarargPackNode : Node {
   }
 };
 
+// `name[k]` and `name.n` of a named vararg `...name` whose table is never built (the function only reads it that way, so the table
+// would hold exactly the extra arguments and n): read from the frame's varargs. LuaJIT 3.0 plans the same ("the VM can avoid the
+// table allocation when it is only read by indexing").
+struct VaIndexNode : Node {
+  Node* key_;
+  String* name_;
+  std::string var_;
+  VaIndexNode(Node* k, String* nm, std::string var) : key_(k), name_(nm), var_(std::move(var)) { adopt(key_); }
+  void describe(std::string& out) const override {
+    if (name_) out = "field '" + std::string(name_->view()) + "'";
+    else if (const ConstNode* c = dynamic_cast<const ConstNode*>(key_); c && c->v.t == T_INT && static_cast<std::uint64_t>(c->v.i) <= 255)
+      out = "field 'integer index'";
+    else out = "field '?'";
+  }
+  Value eval(Frame& f) override {
+    count_node(f);
+    if (name_) return name_->view() == "n" ? Value::integer(f.nva) : Value();
+    Value k = key_->eval(f);
+    std::int64_t i;
+    if (k.t == T_INT) i = k.i;
+    else if (k.t == T_FLT && k.d >= 1 && k.d <= 2147483647.0 && k.d == static_cast<double>(static_cast<std::int64_t>(k.d))) i = static_cast<std::int64_t>(k.d);
+    else if (k.t == T_STR && k.s()->view() == "n") return Value::integer(f.nva);
+    else return Value();  // any other key (nil included) is absent from the table
+    return i >= 1 && i <= f.nva ? f.va[i - 1] : Value();
+  }
+};
+
 }  // namespace
 
 #include "nfcast_tier_view.inc"  // the tier's read-only view of the node classes above
@@ -2664,6 +2691,31 @@ void n_split_indexed(Node* n, Node** obj, Node** key, String** name) {
   }
 }
 Node* n_vararg_pack(Proto& P, int line) { return mk<VarargPackNode>(P, line); }
+String* n_global_name(Node* n) {
+  GlobalNode* g = dynamic_cast<GlobalNode*>(n);
+  return g ? g->name : nullptr;
+}
+String* n_target_root(Node* n) {
+  while (n && (n->node_kind() == 2 || n->node_kind() == 3)) {
+    Node *o, *k;
+    String* nm;
+    n_split_indexed(n, &o, &k, &nm);
+    n = o;
+  }
+  return n ? n_global_name(n) : nullptr;
+}
+void n_bind_const(Proto& P, Node* read, const Value& v) {
+  if (v.is_gc()) P.kvals.push_back(v);
+  read->rewire(mk<ConstNode>(P, read->line, v));
+}
+bool n_va_read(Proto& P, Node* read, const std::string& var) {
+  Node *o, *k;
+  String* nm;
+  n_split_indexed(read, &o, &k, &nm);
+  if (!o || !read->slot) return false;
+  read->rewire(mk<VaIndexNode>(P, read->line, k, nm, var));
+  return true;
+}
 
 // ================================================================================================================
 // inlining of small script functions

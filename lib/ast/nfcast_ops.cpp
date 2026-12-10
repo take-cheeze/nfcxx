@@ -263,7 +263,7 @@ bool fold_arith(int op, const Value& a, const Value& b, Value* out) {
 
 static const char* const kOpVerb[] = {"add", "sub", "mul", "mod", "pow", "div", "idiv", "band", "bor", "bxor", "shl", "shr", "unm", "bnot", "sar"};
 
-Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb) {
+Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb, bool compound) {
   ++S.stats.generic_ops;
   bool bitwise = op == AR_BAND || op == AR_BOR || op == AR_BXOR || op == AR_SHL || op == AR_SHR || op == AR_BNOT || op == AR_SAR;
   if (!bitwise && a.is_number() && b.is_number()) return arith_numbers(S, op, a, b);
@@ -287,7 +287,8 @@ Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Nod
   Value tm;
   if (a.t != T_STR) tm = tm_value(S, a, ev);
   if (tm.is_nil() && b.t != T_STR) tm = tm_value(S, b, ev);
-  if (!tm.is_nil()) return call_tm(S, tm, a, b, nullptr);
+  const Value yes = Value::boolean(true);  // LuaJIT 3.0: `a += b` calls __add(a, b, true), which may update a in place
+  if (!tm.is_nil()) return call_tm(S, tm, a, b, compound ? &yes : nullptr);
   if (!bitwise && (a.t == T_STR || b.t == T_STR)) {
     Value x, y;
     if (to_number(a, &x) && to_number(b, &y)) {
@@ -387,7 +388,7 @@ static void append_piece(std::string& out, const Value& v) {
   else out += number_to_string(v);
 }
 
-Value concat_slow(State& S, Value* vals, int n, Node** nodes) {
+Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
   ++S.stats.generic_ops;
   bool all = true;
   for (int i = 0; i < n; ++i)
@@ -416,7 +417,8 @@ Value concat_slow(State& S, Value* vals, int n, Node** nodes) {
       bool a_bad = !str_or_num(a);
       type_error(S, a_bad ? a : b, "concatenate", nodes ? (a_bad ? nodes[i] : nodes[i + 1]) : nullptr);
     }
-    vals[i] = call_tm(S, tm, a, b, nullptr);
+    const Value yes = Value::boolean(true);  // `a ..= b`: the pair with the target is the last, and its __concat gets true
+    vals[i] = call_tm(S, tm, a, b, compound && i == 0 ? &yes : nullptr);
   }
   return vals[0];
 }

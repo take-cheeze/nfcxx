@@ -325,7 +325,10 @@ lower reverse rep byte char find match gmatch gsub format`), table (`insert remo
 
 On top of 5.4, the parser takes the LuaJIT 3.0 syntax (`c ? a : b`, `a?.b`, `a ?? b`, `! && || !=`, `~>>`, compound assignment,
 `continue`, `const`, short functions `|a| -> e`, `...name`, underscores in numbers, `# line` directives), and `bit`, `table.new`
-and `table.clear` are there as in LuaJIT. `NFCAST_EXT=0` (or `State::ext_syntax = false`) turns both off. See [luajit.md](luajit.md).
+and `table.clear` are there as in LuaJIT. `NFCAST_EXT=0` (or `State::ext_syntax = false`) turns both off. The 3.0-only parts are
+there too: compound assignment calls its metamethod with a third argument `true`, and `...name` is not built as a table when it is
+only indexed. `NFCAST_BIND=1` (`State::bind_globals`) binds library fields such as `math.sqrt` at load, which the tier and the JIT
+then compile. See [luajit.md](luajit.md).
 
 Not there: coroutines, `goto` and labels, to-be-closed variables (`<close>`), `__gc`, `__close` and weak tables (`__mode` is
 ignored), `utf8`, `string.pack` / `unpack`, `io`, `os`, `package`, `debug`, `dofile`, `loadfile`, a custom environment for

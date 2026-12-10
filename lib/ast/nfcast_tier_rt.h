@@ -30,6 +30,7 @@ static inline nfcr_i64 nfcr_add(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfc
 static inline nfcr_i64 nfcr_sub(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfcr_u64)a - (nfcr_u64)b); }
 static inline nfcr_i64 nfcr_mul(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfcr_u64)a * (nfcr_u64)b); }
 static inline nfcr_i64 nfcr_neg(nfcr_i64 a) { return (nfcr_i64)(0u - (nfcr_u64)a); }
+static inline nfcr_i64 nfcr_iabs(nfcr_i64 a) { return a < 0 ? nfcr_neg(a) : a; }  // math.abs: the most negative integer stays
 
 // `a // b` and `a % b` for B != 0 (the caller raises the error for a zero divisor): the quotient rounds towards minus infinity,
 // the remainder takes the sign of the divisor, and a divisor of -1 neither traps nor overflows.

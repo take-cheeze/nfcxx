@@ -119,6 +119,11 @@ class Lexer {
 
   // `# 123 "name"` at the start of a line (LuaJIT 3.0): the next line is line 123 (of the chunk "name"). False, with nothing
   // consumed, when the '#' is not followed by a number: then it is the length operator.
+  static std::string string_chunk(const std::string& src) {
+    std::size_t nl = src.find('\n'), len = nl == std::string::npos ? src.size() : nl;
+    if (nl == std::string::npos && src.size() < 45) return "[string \"" + src + "\"]";
+    return "[string \"" + src.substr(0, len > 45 ? 45 : len) + "...\"]";
+  }
   bool line_directive() {
     std::size_t k = 1;
     while (at(k) == ' ' || at(k) == '\t') ++k;
@@ -132,14 +137,14 @@ class Lexer {
     while (at(k) == ' ' || at(k) == '\t') ++k;
     std::string name;
     bool named = false;
-    if (at(k) == '"') {
-      ++k;
-      while (at(k) != '"') {
-        if (at(k) == -1 || at(k) == '\n' || at(k) == '\r') error("malformed line directive", 0);
-        name.push_back(static_cast<char>(at(k)));
-        ++k;
-      }
-      ++k;
+    if (at(k) == '"') {  // a string with Lua's escapes, but on this line (`\z` or `\` before a line break is malformed)
+      pos_ += k;
+      k = 0;
+      Token tk;
+      int l0 = line;
+      read_string('"', tk);
+      if (line != l0) error("malformed line directive", 0);
+      name = tk.text;
       named = true;
       while (at(k) == ' ' || at(k) == '\t') ++k;
     }
@@ -147,7 +152,13 @@ class Lexer {
     pos_ += k;
     if (cur() != -1) newline();
     line = static_cast<int>(n);
-    if (named) chunk_ = !name.empty() && (name[0] == '=' || name[0] == '@') ? name.substr(1) : name;
+    // A name that starts with '=' or '@' is shown without it, any other name as a file (LuaJIT prepends '@'), except one that starts
+    // with a space: that is a string chunk, as luaO_chunkid shows it.
+    if (named) {
+      if (!name.empty() && (name[0] == '=' || name[0] == '@')) chunk_ = name.substr(1);
+      else if (!name.empty() && name[0] == ' ') chunk_ = string_chunk(name);
+      else chunk_ = name;
+    }
     return true;
   }
 
@@ -556,6 +567,12 @@ struct FuncState {
     std::vector<std::pair<int, std::vector<VarInfo*>>> conts;
   };
   std::vector<Loop> loopstack;
+  // The named vararg `...name` (LuaJIT 3.0) of this function: how often its name is read, and the reads that are `name[k]` or
+  // `name.n` (not assigned to). When every read is one of those and no closure captures it, the table is never built.
+  VarInfo* va = nullptr;
+  int va_refs = 0;
+  bool va_escape = false;
+  std::vector<Node*> va_reads;
 };
 
 // Expression flags (LuaJIT's EXPR_F_*): NORES, the expression is a statement (no short function `x -> ...`); NOCOLON, the middle
@@ -582,6 +599,7 @@ class Parser {
       Node* body = block();
       if (lx_.t.type != TK_EOS) lx_.error("'<eof>' expected", lx_.t.type);
       finish_function(fs, body);
+      if (S_.bind_globals) bind_globals();
     } catch (...) {
       fs_ = nullptr;
       P->release();
@@ -726,6 +744,7 @@ class Parser {
       if (v->is_const) {
         // reading a constant is fine; assignment is checked where it happens
       }
+      if (v == fs_->va) ++fs_->va_refs;
       return n_local(P(), line, v);
     }
     int up = find_upvalue(*fs_, name);
@@ -928,6 +947,7 @@ class Parser {
         break;
       }
     }
+    note_write(target);
     Node* fn = body(method, line, method ? "method '" + last + "'" : "function '" + full + "'");
     return n_assign(P(), line, std::vector<Node*>{target}, std::vector<Node*>{fn});
   }
@@ -985,6 +1005,8 @@ class Parser {
   }
 
   void check_const_assign(Node* n) {
+    note_write(n);
+    if (fs_->va && std::find(fs_->va_reads.begin(), fs_->va_reads.end(), n) != fs_->va_reads.end()) fs_->va_escape = true;
     if (n->target_kind() == 1) {
       VarInfo* v = n->target_var();
       if (v && v->is_const) lx_.error("attempt to assign to const variable '" + v->name + "'", 0);
@@ -1075,6 +1097,7 @@ class Parser {
       wr = t;
     }
     Node* val = make_binary(op, rd, expr(), oline);
+    val->compound = true;
     Node* st = n_assign(P(), line, std::vector<Node*>{wr}, std::vector<Node*>{val});
     if (pre.empty()) return st;
     pre.push_back(st);
@@ -1145,6 +1168,49 @@ class Parser {
 
   // A primary expression and its suffixes. A `?.` (LuaJIT 3.0) before a suffix tests what comes before it: when that is nil, the
   // whole chain is nil (or, for a statement, which receives the tests in GOUT, the statement does nothing).
+  // State::bind_globals: the reads `g.name` of the chunk, and the globals it assigns to (`g = v`, `g.x = v`, `function g.f()`).
+  struct Bind {
+    Node* read;
+    Proto* proto;
+    String* global;
+    String* key;
+    int line;
+    std::string chunk;
+  };
+  std::vector<Bind> binds_;
+  std::vector<String*> written_;
+  void note_write(Node* target) {
+    if (!S_.bind_globals) return;
+    if (String* g = n_target_root(target)) written_.push_back(g);
+  }
+  // At the end of the chunk: each read of a field of a global table that the chunk does not write becomes the field's value now.
+  void bind_globals() {
+    Table* G = S_.globals;
+    for (const Bind& b : binds_) {
+      if (std::find(written_.begin(), written_.end(), b.global) != written_.end() || !b.read->slot) continue;
+      Value gv = G->get_str(b.global);
+      if (gv.t != T_TAB || gv.tab()->meta) continue;
+      Value v = gv.tab()->get_str(b.key);
+      if (v.is_nil())
+        throw ParseError{b.chunk + ":" + std::to_string(b.line) + ": unknown field '" + std::string(b.key->view()) + "' in global '" +
+                         std::string(b.global->view()) + "' (early binding)"};
+      n_bind_const(*b.proto, b.read, v);
+    }
+  }
+  void va_read(Node* obj, Node* read) {
+    if (fs_->va && obj->target_kind() == 1 && obj->target_var() == fs_->va) fs_->va_reads.push_back(read);
+  }
+  // The declaration of the named vararg VA at the start of a body: its table, or nil when every read of it is `name[k]` or `name.n`
+  // (they then read the frame's varargs: n_va_read).
+  Node* va_decl(Proto& child, int line, VarInfo* va) {
+    FuncState& fs = *fs_;
+    bool elide = !va->captured && !fs.va_escape && fs.va_refs == static_cast<int>(fs.va_reads.size());
+    for (Node* r : fs.va_reads)
+      if (!r->slot || (r->node_kind() != 2 && r->node_kind() != 3)) elide = false;
+    if (elide)
+      for (Node* r : fs.va_reads) n_va_read(child, r, va->name);
+    return n_localdecl(child, line, std::vector<VarInfo*>{va}, std::vector<Node*>{elide ? n_const(child, line, Value()) : n_vararg_pack(child, line)});
+  }
   Node* suffixedexp(int fl = 0, std::vector<Node*>* gout = nullptr) {
     std::vector<Node*> guards;
     int line0 = lx_.t.line;
@@ -1162,7 +1228,9 @@ class Parser {
         lx_.next();
         Node* k = expr();
         check_next(']');
+        Node* o = e;
         e = n_index(P(), line, e, k);
+        va_read(o, e);
       } else if (tt == ':') {
         if (fl & F_NOCOLON) {  // the middle of `c ? a : b`: the ':' is the ternary's
           if (nav) lx_.error("unexpected symbol", ':');
@@ -1193,7 +1261,12 @@ class Parser {
       } else if (nav || tt == '.') {  // `a?.name` and `a.name`
         if (!nav) lx_.next();
         std::string key = check_name();
+        Node* o = e;
         e = n_index(P(), line, e, n_const(P(), line, Value::str(intern(key))));
+        if (!nav) va_read(o, e);
+        if (!nav && S_.bind_globals) {
+          if (String* g = n_global_name(o)) binds_.push_back(Bind{e, &P(), g, intern(key), line, lx_.chunk()});
+        }
       } else {
         break;
       }
@@ -1458,12 +1531,13 @@ class Parser {
       }
       check_next('(');
       VarInfo* va = parlist(params, child, ')');
+      fs.va = va;
       check_next(')');
       child->nparams = static_cast<int>(params.size());
       int bl = lx_.t.line;
       if (va) activate(va);
       std::vector<Node*> stmts = statlist();
-      if (va) stmts.insert(stmts.begin(), n_localdecl(*child, bl, std::vector<VarInfo*>{va}, std::vector<Node*>{n_vararg_pack(*child, bl)}));
+      if (va) stmts.insert(stmts.begin(), va_decl(*child, bl, va));
       Node* bodynode = n_block(*child, bl, std::move(stmts));
       check_match(TK_END, TK_FUNCTION, line);
       finish_function(fs, bodynode);
@@ -1492,6 +1566,7 @@ class Parser {
       } else if (!test_next(TK_OR2)) {
         check_next('|');
         va = parlist(params, child, '|');
+        fs.va = va;
         check_next('|');
       }
       check_next(TK_ARROW);
@@ -1507,7 +1582,7 @@ class Parser {
         Node* e = expr(fl & F_NOCOLON);
         stmts.push_back(n_return(*child, bl, std::vector<Node*>{e}));
       }
-      if (va) stmts.insert(stmts.begin(), n_localdecl(*child, bl, std::vector<VarInfo*>{va}, std::vector<Node*>{n_vararg_pack(*child, bl)}));
+      if (va) stmts.insert(stmts.begin(), va_decl(*child, bl, va));
       finish_function(fs, n_block(*child, bl, std::move(stmts)));
       for (VarInfo* p : params)
         if (p->captured) child->captured_params.push_back(p->slot);

@@ -1,0 +1,10 @@
+39999287.978889	18006000	-9223372036854775808	3.5	15.707963267949
+ 3.14	ababab	1+2
+nil	[string "return math.maxx(1, 2)"]:1: unknown field 'maxx' in global 'math' (early binding)
+nil	[string "return string.lenn"]:1: unknown field 'lenn' in global 'string' (early binding)
+function
+function
+function
+2	replaced
+hi
+nil	[string "return M.hello(), M.missing"]:1: unknown field 'missing' in global 'M' (early binding)

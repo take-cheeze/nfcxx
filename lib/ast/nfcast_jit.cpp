@@ -576,6 +576,7 @@ class Asm {
   void sd_op(std::uint8_t opc, int dst, int src) { bytes({0xF2, 0x0F, opc, modrm(3, dst, src)}); }  // addsd 58, mulsd 59, subsd 5C, divsd 5E
   void ucomisd(int x, int y) { bytes({0x66, 0x0F, 0x2E, modrm(3, x, y)}); }        // flags of xmmX against xmmY
   void btc_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF8, 0x3F}); }                     // flip the sign bit (the unary minus of a float)
+  void btr_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF0, 0x3F}); }                     // clear the sign bit (math.abs of a float)
   // A call of the absolute address FN (through RAX, which holds nothing the caller needs: the operands are in xmm0 and xmm1).
   void call_abs(std::uintptr_t fn) {
     mov_imm(RAX, static_cast<std::int64_t>(fn));
@@ -947,6 +948,7 @@ struct Gen {
         return t1;
       }
       case TierView::K_CALL:
+        if (bound_native(v)) return math_call(v, expect);
         if (expect == TY_NONE) return failt("a call whose result kind is not known here (it is not an operand or a value of a local)");
         return call_expr(n, expect);
       case TierView::K_UPVAL:
@@ -1132,6 +1134,50 @@ struct Gen {
         else a.shift_rax_rcx(v.op == AR_SHR);
         return TY_INT;
     }
+  }
+
+  // `math.sqrt(x)` and `math.abs(x)` whose callee was bound at load (State::bind_globals: the callee is a constant native): sqrtsd, and
+  // a negation of a negative integer (the most negative one stays) or the sign bit of a float cleared. TY_NONE when it is refused.
+  static bool bound_native(const TierView& v) {
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    return fv.kind == TierView::K_CONST && fv.k.is_native();
+  }
+  // A bound math function call gives one value: `math.sqrt(math.abs(x))` passes one argument.
+  static bool one_value(Node* n) {
+    TierView v;
+    tier_view(n, v);
+    if (v.kind != TierView::K_CALL || !bound_native(v)) return false;
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    return native_math_op(fv.k) != 0;
+  }
+  int math_call(const TierView& v, int expect) {
+    TierView fv;
+    tier_view(v.kids[0], fv);
+    int op = native_math_op(fv.k);
+    if (!op) return failt("a call of a library function the code does not lower");
+    if (v.kids.size() != 2 || (v.multi_last && !one_value(v.kids[1]))) return failt("a math function called with other than one argument");
+    int t = expr(v.kids[1], expect == TY_NONE ? TY_INT : expect);
+    if (t == TY_NONE) return TY_NONE;
+    if (t != TY_INT && t != TY_FLT) return failt("a math function of something that is not a number");
+    if (op == 1) {
+      if (t == TY_INT) a.cvtsi2sd(0, RAX);
+      else a.movq_x_r(0, RAX);
+      a.sd_op(0x51, 0, 0);  // sqrtsd xmm0, xmm0
+      a.movq_r_x(RAX, 0);
+      return TY_FLT;
+    }
+    if (t == TY_FLT) {
+      a.btr_rax_63();
+      return TY_FLT;
+    }
+    int done = a.label();
+    a.test_rax_rax();
+    a.jcc(CC_GE, done);
+    a.neg_rax();
+    a.bind(done);
+    return TY_INT;
   }
 
   // XMM0 = RAX and XMM1 = RCX as doubles: an integer is converted (cvtsi2sd, rounded as the C conversion), a float is moved.

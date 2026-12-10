@@ -115,6 +115,7 @@ struct ParamSub {  // what a parameter is replaced by (None: it stays in its slo
 struct Cloner {
   std::vector<std::unique_ptr<Node>> made;
   std::vector<String*> strs;  // strings the new nodes refer to
+  std::vector<Value> kvs;     // other collectable constants they refer to (State::bind_globals)
   int budget;
   const ParamSub* sub = nullptr;  // per parameter slot, when parameters are substituted
   int nsub = 0;
@@ -138,6 +139,7 @@ struct Cloner {
     T* c = new T(static_cast<A&&>(a)...);
     made.emplace_back(c);
     c->line = orig->line;
+    c->compound = orig->compound;
     return c;
   }
   template <class T>
@@ -159,6 +161,7 @@ struct Cloner {
     P.inline_nodes += made.size();
     for (std::unique_ptr<Node>& n : made) P.arena.push_back(std::move(n));
     for (String* s : strs) P.consts.push_back(s);
+    for (const Value& v : kvs) P.kvals.push_back(v);
     made.clear();
   }
 
@@ -168,6 +171,7 @@ struct Cloner {
     // ---- leaves
     if (auto* x = dynamic_cast<ConstNode*>(n)) {
       if (x->v.t == T_STR) strs.push_back(x->v.s());
+      else if (x->v.is_gc()) kvs.push_back(x->v);
       return make<ConstNode>(n, x->v);
     }
     if (auto* x = dynamic_cast<LocalNode*>(n)) {
@@ -176,6 +180,7 @@ struct Cloner {
         const ParamSub& p = sub[x->slot];
         if (p.k == ParamSub::Local) return make<SubstLocal>(n, p.up + 1, p.slot, x->name);
         if (p.v.t == T_STR) strs.push_back(p.v.s());
+        else if (p.v.is_gc()) kvs.push_back(p.v);
         return make<SubstConst>(n, p.v, x->name);
       }
       return copy(x);
