@@ -198,10 +198,15 @@ In order of the expected gain on the programs above:
    types: **done** for small innermost loops of arithmetic (see "Loops versioned on their operands' types" in
    `mrbbc-pathb.md`): one guard at the loop's entry (small integers, or Floats where the values meet Floats) enters a
    fast copy whose `+ - *` leave for a slow copy on overflow, so the counters and sums stay proved there (mandel 137.5 M
-   to 109.4 M instructions, a `sum_to(n, step)` loop 210 M to 144 M). Not done: branch refinement on `is_a?`, `nil?` and
-   the like (in an open world it needs a lookup at run time, and the taken branch twice), facts from an operator's own
-   test outside such a loop, loops with sends, indexes or blocks; and, with Complex in the build, `Float op x` of an
-   unproved `x` (it may be a Complex).
+   to 109.4 M instructions, a `sum_to(n, step)` loop 210 M to 144 M). Runs of arithmetic outside such a loop, and branch
+   refinement on `is_a?`, `kind_of?`, `instance_of?` and `===` (a case's `when Integer` or `when Float`): **done** with the
+   same copies (see "Runs of arithmetic versioned on their operands' types" in `mrbbc-pathb.md`): one guard before the
+   run tests the value's own tag, so no lookup of the test's method is needed; a type test only gives the guess. A second
+   guess per loop (Float operands where the first guessed small integers with no evidence): **done** there too
+   (`sum_to(n, 0.5)` with unknown arguments: 324 M to 220 M instructions). Not done: `nil?`, `== nil` and truthiness
+   (no fact of `nil` or of a class would take out work yet), loops and runs that read Array items, instance variables or
+   call results (their copies would meet the plans keyed by pc), outer loops and loops with sends or blocks; and, with
+   Complex in the build, `Float op x` of an unproved `x` (it may be a Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT). **Done** for literal arrays (see "Arrays
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
