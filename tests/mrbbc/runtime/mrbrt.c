@@ -11849,6 +11849,12 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
     /* Symbol#to_proc uses funcall, including private Object methods, as mruby's generated proc does. */
     id = user_method(&argv[1], name, argc - 1);
+    if (id < 0 && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS && class_of_value(&argv[1]) != NULL) {
+      /* a value of a core class (reject(&:blank?) on Strings): the program's method of its class (one the class reopens, or
+       * Object's), or for a builtin's name only the class's own override, as a send finds them */
+      MDef *d = builtin_name(name) ? core_override(&argv[1], name) : find_chain(class_of_value(&argv[1]), name, NULL);
+      if (d != NULL) id = check_arity(d, argc - 1, 0);
+    }
     if (id >= 0) {
       MV nil = nil_value();
       mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
