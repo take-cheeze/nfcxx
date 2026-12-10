@@ -40,12 +40,15 @@ common = {
   'MRUBY_CONFIG' => config, 'BC2CPP_RUNNER_OPT' => '1', 'BC2CPP_RUNNER_CXX' => compiler,
   'NFCXX_BACKEND' => ENV.fetch('NFCXX_BACKEND', 'gcc')
 }
-jobs = ENV.fetch('BC2CPP_BUILD_JOBS', '8')
+jobs = Integer(ENV.fetch('BC2CPP_BUILD_JOBS', '8'))
 build = lambda do |env, log, *tasks|
   File.open(log, 'w') do |io|
     # -j limits workers; -m lets ordinary file-task prerequisites use them.
     # Keep top-level tasks ordered (the manifest reads completed gem outputs).
-    ok = system(common.merge(env), RbConfig.ruby, '-S', 'rake', '-m', "-j#{jobs}", *tasks,
+    # Rake's -j N starts N - 1 pool threads, and the invoking thread mostly waits, so -j(JOBS + 1) gives JOBS workers.
+    # With -j8 the 16 units of the generated C++ compiled 7 at a time, as 7 + 7 + 2: the last two ran alone for 40 s
+    # on a 4-core host, and the native build took 201 to 206 s; as 8 + 8 it took 189 to 195 s.
+    ok = system(common.merge(env), RbConfig.ruby, '-S', 'rake', '-m', "-j#{jobs + 1}", *tasks,
                 chdir: File.join(world, '3rd/mruby'), out: io, err: io)
     abort "bc2cpp self build failed; see #{log}" unless ok
   end
@@ -119,14 +122,24 @@ stamp = File.join(generation, 'fingerprint')
 main = File.join(generation, 'bc2cpp_self_gen.cpp')
 outputs = [main, File.join(generation, 'bc2cpp_self_decls.h'), File.join(generation, 'bc2cpp_self_entry.h')]
 outputs.concat((1...Integer(env.fetch('BC2CPP_SHARDS'))).map { |i| File.join(generation, "bc2cpp_self_gen_shard#{i}.cpp") })
+# GC_TUNING (compiled_gems.rb's GC_ENV), with the heaps sized for this generation: it ends with about 21 million live
+# objects (11.7 M of 40 bytes, 4.0 M of 80, 5.3 M of 160), and from Ruby's default heap GC ran 250 times (40 of them
+# major) for 60 s of a 289 s generation. Started at about its final size it ran 31 times (5 major) for 23 s of 251 s;
+# the peak resident memory grows from 3.2 to 4.6 GB. The generated files are byte-identical, so the settings are no
+# input of the fingerprint. A RUBY_GC_* the caller set wins.
+gc_env = Bc2cppCompiledGemGeneration::GC_ENV.merge(
+  'RUBY_GC_HEAP_0_INIT_SLOTS' => '16000000', 'RUBY_GC_HEAP_1_INIT_SLOTS' => '6000000',
+  'RUBY_GC_HEAP_2_INIT_SLOTS' => '6000000', 'RUBY_GC_HEAP_3_INIT_SLOTS' => '600000',
+  'RUBY_GC_HEAP_4_INIT_SLOTS' => '200000'
+).reject { |key, _| ENV.key?(key) }
 unless File.file?(stamp) && File.read(stamp) == fingerprint && outputs.all? { |path| File.size?(path) }
   warn "bc2cpp-self: compiling #{files.size} Ruby files with #{RUBY_DESCRIPTION}"
   File.write(File.join(generation, 'host.json'), JSON.pretty_generate(
     'ruby' => RUBY_DESCRIPTION, 'yjit' => RubyVM::YJIT.enabled?, 'sources' => files,
-    'environment' => env, 'fingerprint' => fingerprint))
+    'environment' => env, 'gc' => gc_env, 'fingerprint' => fingerprint))
   File.open(main, 'w') do |output|
     File.open(File.join(generation, 'generation.log'), 'w') do |log|
-      ok = system(env, RbConfig.ruby, '--yjit', File.join(tree, 'tools/bc2cpp/bc2cpp.rb'),
+      ok = system(env.merge(gc_env), RbConfig.ruby, '--yjit', File.join(tree, 'tools/bc2cpp/bc2cpp.rb'),
                   '--annotated', *files, out: output, err: log)
       abort "self code generation failed; see #{log.path}" unless ok
     end

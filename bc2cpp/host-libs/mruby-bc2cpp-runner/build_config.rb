@@ -52,6 +52,10 @@ MRuby::Build.new(self_aot ? 'bc2cpp-self' : 'bc2cpp-runner') do |conf|
   conf.gem File.expand_path('../mruby-require', __dir__)
   conf.gem File.expand_path('../mruby-env', __dir__)
   # Marshal (the scan cache) depends on mruby-onig-regexp, which bundles Onigmo, as build_config.rb has it.
+  # Its bundle_onigmo runs Onigmo's `make -j$rake_jobs`, serial when that global is unset, and every presym scan waits
+  # for Onigmo's header behind it: the build's own job count lets the make use the idle workers (about 7 s of a
+  # 9 s compile on 4 cores, in each of the self build's two runtimes).
+  $rake_jobs ||= Rake.application.options.thread_pool_size.to_i + 1 if defined?(Rake.application)
   conf.gem File.join(ROOT, '3rd/mruby-onig-regexp') do
     bundle_onigmo
   end
