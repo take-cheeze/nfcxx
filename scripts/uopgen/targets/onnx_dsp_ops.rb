@@ -33,6 +33,7 @@ module UopGen
       typedef float vfu __attribute__((ext_vector_type(32), aligned(4)));
       #define LD(p) (*(const vfu*)(p))
       #define ST(p, v) (*(vfu*)(p) = (v))
+      #define STA(p, v) (*(vf*)(p) = (v))
       static inline vf vsplat(float x) { return (vf)x; }
       /* qf32 accumulation (v68): a multiply of two IEEE vectors and an add to a qf32 accumulator, converted once at the end */
       static inline HVX_Vector qsplat(float x) { union { float f; int i; } c = {x}; return Q6_V_vsplat_R(c.i); }
@@ -313,7 +314,9 @@ module UopGen
     # accumulator ([:acc]) and more inputs (shapes broadcast to the output) *****
     # Trailing batch axes along which b is broadcast fold into M (the rows of a group of query heads that share a key head).
     # N % 32 == 0: register tiles of R rows x C vectors, each b vector loaded once per k for the R rows; a unit is one tile.
-    def self.matmul(as, bs, epi: nil, epi_ins: [])
+    # aligned: which operands start on 128 bytes (:b, :out, epilogue operand j); their vector accesses are then aligned when
+    # every row and batch step is a multiple of 32 floats
+    def self.matmul(as, bs, epi: nil, epi_ins: [], aligned: {})
       a = as.size == 1 ? [1] + as : as
       b = bs.size == 1 ? bs + [1] : bs
       m, k = a[-2], a[-1]
@@ -359,10 +362,12 @@ module UopGen
         const int row0 = bt * #{fm} + rt * #{r};
       C
       acc = (0...r).flat_map { |i| (0...cv).map { |c| "c#{i}_#{c}" } }
+      cst = aligned[:out] ? "STA" : "ST"
       unit << "HVX_Vector #{acc.map { |x| "#{x} = Q6_V_vzero()" }.join(", ")};\n"
       unit << "for (int kk = 0; kk < #{k}; kk++) {\n"
       unit << "  const float* br = B + kk * #{nn};\n"
-      unit << "  HVX_Vector #{(0...cv).map { |c| "b#{c} = *(const HVX_UVector*)(br + #{c * 32})" }.join(", ")};\n"
+      bty = aligned[:b] && sb.all? { |x| (x % 32).zero? } ? "HVX_Vector" : "HVX_UVector"
+      unit << "  HVX_Vector #{(0...cv).map { |c| "b#{c} = *(const #{bty}*)(br + #{c * 32})" }.join(", ")};\n"
       (0...r).each do |i|
         unit << "  { HVX_Vector a = qsplat(A[#{i * k} + kk]); #{(0...cv).map { |c| "QFMA(c#{i}_#{c}, a, b#{c});" }.join(" ")} }\n"
       end
@@ -374,11 +379,15 @@ module UopGen
             loads = { acc: "c#{i}_#{c}" }
             epi_ins.each_index do |j|
               off = "#{offset_c("(row0 + #{i})", rows_dims, est[j][0..-2])} + #{est[j].last.zero? ? "0" : col}"
-              loads[j] = est[j].last.zero? ? "vsplat(data#{j + 3}_#{epi_ins[j].reduce(1, :*)}[#{off}])" : "LD(data#{j + 3}_#{epi_ins[j].reduce(1, :*)} + #{off})"
+              ea = aligned[j] && est[j].all? { |x| (x % 32).zero? || x == 1 } && (nn % 32).zero? && est[j][-2].to_i % 32 == 0
+              loads[j] = if est[j].last.zero? then "vsplat(data#{j + 3}_#{epi_ins[j].reduce(1, :*)}[#{off}])"
+                         elsif ea then "(*(const vf*)(data#{j + 3}_#{epi_ins[j].reduce(1, :*)} + #{off}))"
+                         else "LD(data#{j + 3}_#{epi_ins[j].reduce(1, :*)} + #{off})"
+                         end
             end
-            unit << "ST(C + #{i * nn + c * 32}, #{vf_expr(epi, loads)});\n"
+            unit << "#{cst}(C + #{i * nn + c * 32}, #{vf_expr(epi, loads)});\n"
           else
-            unit << "ST(C + #{i * nn + c * 32}, QF(c#{i}_#{c}));\n"
+            unit << "#{cst}(C + #{i * nn + c * 32}, QF(c#{i}_#{c}));\n"
           end
         end
       end

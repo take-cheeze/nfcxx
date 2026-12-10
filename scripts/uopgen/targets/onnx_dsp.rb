@@ -297,7 +297,9 @@ module UopGen
         y = dest.call(name, p.dims, p.ni)
         if p.mm
           a, b = p.mm
-          nm, src, nt, = OPS.matmul(a.dims, b.dims, epi: p.expr == [:acc] ? nil : p.expr, epi_ins: p.leaves.map(&:dims))
+          al = { b: (b.off % 128).zero?, out: (y.off % 128).zero? }
+          p.leaves.each_with_index { |v, j| al[j] = (v.off % 128).zero? }
+          nm, src, nt, = OPS.matmul(a.dims, b.dims, epi: p.expr == [:acc] ? nil : p.expr, epi_ins: p.leaves.map(&:dims), aligned: al)
           call.call(nm, src, [y.arg, a.arg, b.arg, *p.leaves.map(&:arg)], nt)
         else
           nm, src, nt = OPS.elementwise(p.leaves.map(&:dims), p.dims, p.expr)
