@@ -26,7 +26,10 @@ require_relative 'world_root'
 # on the lines of its `// Owner#name (compiled from irep` header's region. With --max-calls N it also lists methods called
 # at most N times, by the `calls=` records into their `_impl` and the entries through their cfunc wrapper; a method
 # reached only by calls nfcxx inlined has no count and stays hot (--max-ir N lists it when it retired at most N).
-# On optcarrot the never-ran list is COLD_PROFILE's (BC2CPP_COLD_PROFILE, COLD_MAX_CALLS=0) exactly, method for method. Unlike COLD_PROFILE it puts no counter in the generated code,
+# On optcarrot the never-ran list is COLD_PROFILE's (BC2CPP_COLD_PROFILE, COLD_MAX_CALLS=0) exactly, method for method
+# (367 of the 625 methods both can name), and either list takes the compiled shards' .text from 1.887 MB (no list) to
+# 1.689 MB; at 100 calls --profile-ir lists 17 fewer (methods reached only by calls nfcxx inlined), 1.630 MB against
+# COLD_PROFILE's 1.637 MB. Checksums are unchanged; the fps differences were within this container's run-to-run noise. Unlike COLD_PROFILE it puts no counter in the generated code,
 # so any build of it (compacted or not) can be profiled.
 module ColdCompact
   LIST_KEY = 'BC2CPP_COLD_LIST'
