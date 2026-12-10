@@ -3302,6 +3302,97 @@ Not done:
 - Loops with a send, an index (`GETIDX`, nn's `w[j] * row[j]`) or a block, outer loops, and a second fast copy for the other
   guess (`sum_to(n, 0.5)`, whose sum is an Integer when the loop is entered).
 
+#### Runs of arithmetic versioned on their operands' types
+
+Two of the gaps "Loops versioned on their operands' types" leaves are closed with its own machinery (`ver_regions`,
+`ver_version`, `ver_type_test` and `ver_reads` in `mrb_lower.cpp`, after `ver_loops`): facts from an operator's test
+outside a versioned loop, and branch refinement on a type test. A third is a second guess for a loop.
+
+**Regions.** Outside a versioned loop, `x * x + y * y + x * y` tests `x` and `y` at each operator, and the `+` that adds
+two products tests their results again, since the runtime's path of each operator joins its fast path. A region is a run
+of the instructions `ver_op` allows (loads, `MOVE`, the operators and jumps; nothing that runs program code). It starts
+after an instruction that is not one of them (a send, an index, `ENTER`) or after a conditional jump (a branch of a
+test), and it ends before a loop's header, after at most 48 instructions. It does not start in a versioned loop's body.
+The region gets the two copies a versioned loop gets. A guard on the fall-through into it tests, once, the registers it
+reads before it writes them. When each holds what the guard asks, the guard jumps to the fast copy, which is lowered with
+those facts. There a `+ - *` of two proved small integers leaves for the slow copy when it overflows (`ver_exit`). Both
+copies go back to the original code where the run jumps out, and at its end (an appended `JMP`, unless the run ends in
+one). The original run is untouched, so a wrong guess costs only the guard's tests.
+
+The guesses are the loops' guesses: what the register is on entry (an Integer: a small integer); a Float when its value
+meets a Float in an addition, a subtraction or a comparison; else a small integer. A product or a quotient with a Float
+says nothing here, since `2.0 * y / size` has an Integer `size` as often as not. In a loop's guess it still counts, as
+before. A region's guard runs every time the region is entered, so it must take out more operand tests than it makes.
+Each guarded register must take out one test at least, or two for a register guessed with no evidence.
+
+What keeps the copies away from the lowering's other plans is a rule on what they read. Every register an instruction of
+the fast copy reads (an operand, a `MOVE`'s source, a conditional jump's register unless the comparison right before it
+wrote it) must be proved a number there. The region is cut before the first instruction that reads anything else. A copy
+thus reads only numbers and the booleans of its comparisons, never an Array kept in registers, an object on the stack or
+any other object a plan keyed by the original pcs would handle. The guard is not emitted while a Float operator's result
+is held unboxed for a reader (the copy would read the register). The copy's first instruction is a landing pc, so no
+straight-line state (KnownInts, Fused, the unboxed temporaries) is assumed there.
+
+**Branch refinement.** A region that starts the true branch of a type test takes the test's class as its guess
+(`ver_type_test`): `x.is_a?(C)`, `kind_of?`, `instance_of?`, and `C === x`, which is a case's `when C`. The class must
+be the constant `Integer` (a small integer) or `Float`, and the guess goes to `x` and to the registers it was copied from
+(a case's temporary). The guard tests the value's own tag, so the result of the program's `is_a?` or `===` does not
+matter: a redefined `is_a?` that answers true for an object of a program class leaves its guard false. No lookup is
+needed, and the open world is kept. A test that the facts decide already (an `Integer` branch of a register proved a
+Float, in a specialized entry) gets no region. The `else` side, the `nil?` and `== nil` tests and truthiness are not
+refined. The facts know only numbers, so a fact of `nil`, `true` or of a program class would take out nothing yet.
+
+**A second guess for a loop.** A loop of `ver_loops`' shape may get a second fast copy (and its slow copy), guarded
+after the first. It asks for a Float for each register the first guessed a small integer with no evidence, unless that
+register meets an Integer in an addition, a subtraction or a comparison, through `MOVE`s only. In `sum_to(n, step)`, `n`
+meets the counter in `i < n` and stays a small integer, and `step` becomes a Float. The sum, an Integer on entry that
+turns into a Float, is not guarded: its kind does not survive the back edge. The second copy runs when `step` is a Float,
+where the original loop ran before. A region gets no second guess. A second copy of a region in a function the
+QBE backend allocates registers for made its other paths spill more (arrays' `dist`, 1.25 M instructions more in all).
+
+**The unboxed temporaries.** An operator whose operands the facts prove Integers no longer leaves its result in a double
+for its reader (`float_unbox`): the result cannot be a Float, and the reader's tests of the double's flag were the most
+part of what the fast copies still did.
+
+| Program | Before | After |
+| --- | --- | --- |
+| nn | 33.7 M | 33.7 M |
+| mandel | 106.1 M | 106.1 M |
+| vec | 80.1 M | 80.1 M |
+| arrays | 58.2 M | 56.9 M |
+| iters | 473.1 M | 473.1 M |
+| blocks | 197.2 M | 192.4 M |
+| strings | 92.9 M | 92.9 M |
+| `norm(p)` (`x * x + y * y + ...` of two attr readers, Integers and Floats), `case`/`is_a?` branches, 100,000 times | 395.6 M | 388.0 M |
+| `case v when Integer ... when Float ...` and `is_a?(Float)` of values from an Array, 100,000 times | 200.8 M | 191.1 M |
+| `sum_to(100_000, step)` 20 times each with 3 and 0.5 from an Array (no specialized entry) | 324.4 M | 220.4 M |
+
+Valgrind instruction counts, layout 8, QBE; the outputs are the same. On the micro-benchmark of `norm`, the body of
+`norm` falls from 88.0 M to 82.5 M instructions; its Float calls fail the guard (a small integer guessed) and pay its
+test. nn, vec, iters and strings have no region that pays (their arithmetic reads Array items, instance variables and
+call results that are not proved). Mandelbrot's loops are versioned already; its other regions are in the generic body,
+which the specialized entry replaces. Text grows by 0 to 3 KB on the benchmarks (mandel 2.6 KB, arrays 3.2 KB).
+`ver_regions.rb` covers the regions after sends, in a case's branches and after `is_a?` and `===` (with a class whose
+`is_a?` answers true and whose operators are its own), a branch inside a run, NaN and the infinities, Bignums, `nil`,
+Strings and Arrays at the guard, and overflow at the edges of the small ranges in the middle of a run, in methods,
+blocks and the main program. `ver_guess2.rb` covers the second guess of a loop: Float and Integer steps from an Array,
+a Float count, steps that are Bignums, infinities, `nil` or a String, and an empty loop. `--no-ver-regions` turns both
+off.
+
+Not done:
+
+- regions and loops that read Array items (`GETIDX`), instance variables, upvalues or call results (nn's `w[j] *
+  row[j]`, vec's `@x * o.x`): their copies would meet the plans keyed by pc (Arrays kept in registers, arguments
+  passed as runs of values, objects on the stack), which a copy at new pcs does not find. A copy would need those plans
+  to map its pcs to the originals, or to be proved absent for the registers it reads;
+- a guard that is the operator's own test (a split at the operator, whose fast path jumps into the copy): the region's
+  guard tests once before the first operator instead, which costs the same when the guess is right and one test more
+  when it is wrong;
+- facts of `nil`, `true` and `false` and of a program class, and refinement on `nil?`, `== nil` and truthiness: no
+  operator's work depends on them yet;
+- outer loops and loops with sends or blocks;
+- a second guess for a region (see above), and a third for a loop.
+
 #### Float block results and Float readers
 
 Four of the gaps that "Floats across calls", "Float items of Arrays" and "Wider Float returns" left, in the layouts where

@@ -7488,6 +7488,7 @@ struct VerLoop {
   std::size_t head = 0;              // the index of the original loop's header
   std::size_t copy = 0;              // the index of the copy's header
   std::vector<std::pair<std::uint32_t, int>> guard;  // the registers tested before the loop, and for what (kTySmall, kTyFlt)
+  bool region = false;  // a run of arithmetic, not a loop (ver_regions): its guard is not emitted while a Float is unboxed
 };
 struct VerLoops {
   std::vector<VerLoop> loops;
@@ -7882,6 +7883,485 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 
 // whether r is among the registers of list
 bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+
+// Regions versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Runs of arithmetic versioned on their operands'
+// types"). The type facts take nothing from an operator's own test, since its runtime path joins its fast path right after
+// it: `x * x + x` tests x three times, and a `case x when Float then x * y - x` tests x again after the type test. A run
+// of arithmetic outside a versioned loop (a region: loads, MOVE, the operators and forward jumps, as ver_op has them) gets
+// two more copies, as a versioned loop does: a guard on the fall-through into the run tests, once, the registers the run
+// reads before it writes them, and jumps to the fast copy when each holds what the guard asks (a small integer or a
+// Float). The fast copy is lowered with those facts, its + - * of two proved small integers leave it for the slow copy
+// when they overflow (ver_exit, as in a versioned loop), and both copies jump back to the original code at the run's end
+// (an appended JMP, unless the run ends in one) and wherever the run jumps out. The original run is untouched.
+//
+// A region starts at an instruction of ver_op that follows one that is not (a send, an index, ...) or that follows a
+// conditional jump (the true branch of a test), and is not a loop's header; it runs while the instructions are ver_op's,
+// up to 48 of them, and stops before a loop's header (a region has no loop of its own). Every register an instruction of
+// the fast copy reads (an operand, a MOVE's source, a conditional jump's register unless the comparison right before wrote
+// it) must be proved a number there: the copies then read only numbers and the booleans of their comparisons, so no plan
+// of the lowering about an object (an Array kept in registers, an object on the stack) meets them; a run that reads
+// anything else is cut before it. The guard's registers are those the run reads before it writes them whose fact is not a
+// small integer or a Float. What each is asked to be is a guess: the test before the region when it is a type test
+// (ver_type_test: `x.is_a?(Float)`, `Integer === x`, the `when` of a case), else an Integer's fact on entry (a small
+// integer), else a Float when its value meets a Float in an operator of the run, else a small integer. A wrong guess costs
+// the guard's tests each time the region is entered, so the guard must take out more tests than it makes, each guarded
+// register at least one (two for a register guessed with no evidence).
+bool g_ver_regions = true;
+
+// The registers an instruction of a region reads as values: an operator's operands, a MOVE's source and a conditional
+// jump's register.
+std::vector<std::uint32_t> ver_reads(const mrb::Insn &in) {
+  if (in.op == mrb::OP_MOVE) return {in.args.at(1)};
+  if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) return {in.args.at(0)};
+  return ver_operands(in);
+}
+
+// The guesses a type test right before insns[p] gives (a register -> kTySmall or kTyFlt): insns[p - 1] is the JMPNOT of
+// R[a] that a SEND of R[a] sets, so that insns[p] starts the test's true branch, and the SEND is `x.is_a?(C)`,
+// `x.kind_of?(C)`, `x.instance_of?(C)` or `C === x` (a case's `when C`) with C the constant Integer or Float. x is the
+// register a MOVE copies into the call's register, and the registers that MOVEs before copied it from (a case's
+// temporary). Only a guess: whatever the program's is_a? or === do, the guard tests the value's own tag.
+std::map<std::uint32_t, int> ver_type_test(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t p) {
+  std::map<std::uint32_t, int> out;
+  if (p < 2 || insns[p - 1].op != mrb::OP_JMPNOT || insns[p - 2].op != mrb::OP_SEND) return out;
+  const mrb::Insn &snd = insns[p - 2];
+  const std::uint32_t a = snd.args.at(0);
+  if (insns[p - 1].args.at(0) != a || snd.args.at(2) != 1) return out;
+  const std::string &name = sym_at(irep, snd.args.at(1), snd.pc);
+  const bool eqq = name == "===" || name == "__case_eqq";
+  if (!eqq && name != "is_a?" && name != "kind_of?" && name != "instance_of?") return out;
+  // the last write of r before insns[i], in the straight-line code before it
+  auto writer = [&](std::size_t i, std::uint32_t r) -> const mrb::Insn * {
+    for (std::size_t k = i; k-- > 0 && i - k <= 8;) {
+      const mrb::Insn &w = insns[k];
+      if (is_jump_op(w.op) || ext_prefix(w)) return nullptr;
+      if (reg_in(reg_use(w).def, r)) return &w;
+    }
+    return nullptr;
+  };
+  const mrb::Insn *cls = writer(p - 2, eqq ? a : a + 1), *val = writer(p - 2, eqq ? a + 1 : a);
+  if (cls == nullptr || val == nullptr || cls->op != mrb::OP_GETCONST || val->op != mrb::OP_MOVE) return out;
+  const std::string &cname = sym_at(irep, cls->args.at(1), cls->pc);
+  int kind = kTyNone;
+  if (cname == "Integer") kind = kTySmall;
+  else if (cname == "Float" && flt_inline()) kind = kTyFlt;
+  if (kind == kTyNone) return out;
+  // x, and the registers it was copied from (MOVEs back from the call, at most a few, across any jump: only a guess)
+  std::uint32_t r = val->args.at(1);
+  std::size_t at = static_cast<std::size_t>(val - insns.data());
+  for (int depth = 0; depth < 4; ++depth) {
+    out[r] = kind;
+    const mrb::Insn *w = nullptr;
+    for (std::size_t k = at; k-- > 0 && at - k <= 16;) {
+      if (!ext_prefix(insns[k]) && reg_in(reg_use(insns[k]).def, r)) {
+        w = &insns[k];
+        break;
+      }
+    }
+    if (w == nullptr || w->op != mrb::OP_MOVE) break;
+    r = w->args.at(1);
+    at = static_cast<std::size_t>(w - insns.data());
+  }
+  out.erase(0);
+  return out;
+}
+
+// What ver_version plans with (ver_regions): the facts of the original code (the copies do not change them) and the
+// bookkeeping of the function's copies.
+struct VerPlan {
+  const mrb::Irep &irep;
+  bool no_complex = false;
+  const std::map<std::uint32_t, int> *pseed = nullptr;
+  TypeFacts gen;
+  std::size_t n0 = 0;      // the original instructions
+  std::size_t copied = 0;  // the instructions the regions copied, at most 2 * n0 + 64
+  std::size_t tried = 0;   // the plans whose facts were computed, at most 64
+  explicit VerPlan(const mrb::Irep &i) : irep(i) {}
+};
+
+// Plans a fast and a slow copy of the instructions [p, e] (ver_regions): a run of arithmetic (loop false), or a loop whose
+// header is p and whose back JMP is e (loop true), with the guard at p. second: the second guess of a loop, which asks
+// for a Float where the first guessed a small integer with no evidence (no Float met, and no Integer met in an addition,
+// a subtraction or a comparison). hint: ver_type_test's guesses. Returns 1 when it appended the copies, 0 when
+// it did not, and -1 when the region must be cut before an instruction that reads a register not proved a number (e is
+// then the last instruction to keep).
+int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::size_t p, std::size_t &e, bool loop,
+                bool second, const std::map<std::uint32_t, int> &hint) {
+  const mrb::Irep &irep = vp.irep;
+  const TypeFacts &gen = vp.gen;
+  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  auto target_of = [](const mrb::Insn &in) {
+    return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
+  };
+  auto cond_jump = [](int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL; };
+  ++vp.tried;
+  const std::size_t hpc = insns[p].pc, last_pc = insns[e].pc;
+  const bool tail = insns[e].op != mrb::OP_JMP && insns[e].op != mrb::OP_JMPUW;
+  if ((loop && tail) || e + 1 >= vp.n0) return 0;
+  const std::size_t after = insns[e + 1].pc;
+  // a copy of [p, e] at `at`: its jumps out of the region, a slow copy's back edge and its end go to the original code
+  bool ok = true;
+  auto make_copy = [&](std::size_t at, bool slow) {
+    std::vector<mrb::Insn> cp;
+    const std::size_t delta = at - hpc;
+    for (std::size_t k = p; k <= e; ++k) {
+      mrb::Insn d = insns[k];
+      if (d.op == mrb::OP_JMPUW) d.op = mrb::OP_JMP;  // (no catch table: the same jump)
+      d.pc += delta;
+      if (is_jump_op(d.op)) {
+        const std::size_t t = target_of(insns[k]);
+        if (t < hpc || t > last_pc || (slow && t == hpc)) {
+          const long long off = static_cast<long long>(t) - static_cast<long long>(d.pc + d.len);
+          if (off < -32768 || off > 32767) ok = false;
+          d.args.at(d.op == mrb::OP_JMP ? 0 : 1) = static_cast<std::uint16_t>(static_cast<std::int16_t>(off));
+        }
+      }
+      cp.push_back(d);
+    }
+    if (tail) {
+      mrb::Insn j;
+      j.op = mrb::OP_JMP;
+      j.name = "JMP";
+      j.len = 3;
+      j.pc = cp.back().pc + cp.back().len;
+      const long long off = static_cast<long long>(after) - static_cast<long long>(j.pc + j.len);
+      if (off < -32768 || off > 32767) ok = false;
+      j.args = {static_cast<std::uint16_t>(static_cast<std::int16_t>(off))};
+      cp.push_back(j);
+    }
+    return cp;
+  };
+  const std::vector<mrb::Insn> copy = make_copy(insns.back().pc + insns.back().len + 1, false);
+  if (!ok) return 0;
+  const std::size_t c0 = insns.size();
+  auto cidx = [&](std::size_t k) { return c0 + (k - p); };
+  // the registers [p, e] reads before it writes them, on some path from p (paths that leave it end there)
+  std::map<std::size_t, std::size_t> at;
+  for (std::size_t k = p; k <= e; ++k) at[insns[k].pc] = k;
+  std::vector<std::set<std::uint32_t>> live(e - p + 1);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t k = e + 1; k-- > p;) {
+      const mrb::Insn &in = insns[k];
+      std::set<std::uint32_t> o;
+      auto from = [&](std::size_t pc) {
+        const auto it = at.find(pc);
+        if (it != at.end()) o.insert(live[it->second - p].begin(), live[it->second - p].end());
+      };
+      if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && k < e) from(insns[k + 1].pc);
+      if (is_jump_op(in.op)) from(target_of(in));
+      const RegUse u = reg_use(in);
+      for (unsigned r : u.def) o.erase(r);
+      for (std::uint32_t r : ver_reads(in)) o.insert(r);
+      if (o != live[k - p]) {
+        live[k - p] = std::move(o);
+        changed = true;
+      }
+    }
+  }
+  std::vector<mrb::Insn> trial = insns;
+  trial.insert(trial.end(), copy.begin(), copy.end());
+  VerFacts vf = out.facts;
+  for (std::size_t k = p; k <= e; ++k) {
+    if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
+  }
+  TypeFacts tf;
+  auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
+    std::map<std::uint32_t, int> seed = gen[p];
+    for (const auto &g : cand) seed[g.first] = g.second;
+    vf.seeds[c0] = seed;
+    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed);
+    int gain = 0;
+    for (std::size_t k = p; k <= e; ++k) {
+      for (std::uint32_t r : ver_operands(insns[k])) {
+        const int g = fact(gen[k], r), v = fact(tf[cidx(k)], r);
+        if ((v == kTySmall || v == kTyFlt) && v != g) ++gain;
+      }
+    }
+    return gain;
+  };
+  // what each register is when [p, e] is entered: a loop's, the facts after the instruction before its header
+  std::map<std::uint32_t, int> entry = gen[p];
+  if (loop) {
+    const mrb::Insn &prev = insns[p - 1];
+    entry = gen[p - 1];
+    long long v = 0;
+    const std::uint32_t a = prev.args.empty() ? 0 : prev.args[0];
+    if (loadi_value(prev, v)) {
+      entry[a] = kTySmall;
+    } else if (prev.op == mrb::OP_LOADL && prev.args.at(1) < irep.pool.size() &&
+               irep.pool[prev.args.at(1)].kind == mrb::Pool::Kind::Float) {
+      entry[a] = kTyFlt;
+    } else if (prev.op == mrb::OP_MOVE) {
+      const int k = fact(entry, prev.args.at(1));
+      if (k != kTyNone) entry[a] = k;
+      else entry.erase(a);
+    } else if (!prev.args.empty()) {
+      entry.erase(a);
+    }
+  }
+  // the guesses: the type test before a region, what a register is on entry, a Float met in an operator, else a small
+  // integer (no evidence: `bare`)
+  std::map<std::uint32_t, int> cand;
+  std::set<std::uint32_t> unknown, bare, met_int;
+  for (std::uint32_t r : live[0]) {
+    const int g = fact(gen[p], r), en = fact(entry, r);
+    if (r == 0 || r >= irep.nregs || g == kTySmall || g == kTyFlt) continue;
+    if (const auto h = hint.find(r); h != hint.end()) {
+      cand[r] = h->second;
+    } else if (en == kTyFlt) {
+      if (!flt_inline()) continue;
+      cand[r] = kTyFlt;
+    } else {
+      cand[r] = kTySmall;
+      if (en == kTyNone) unknown.insert(r);
+    }
+  }
+  bare = unknown;
+  // an unknown register whose value meets a Float in + - or a comparison (through MOVEs and the results of operators, along
+  // [p, e] in order) is guessed a Float; one that meets an Integer there is not bare (a factor or a divisor of a Float is
+  // as often an Integer, and a product with a Float is a Float whatever the other factor is)
+  for (bool changed = true; changed && !unknown.empty();) {
+    changed = false;
+    gain_of(cand);
+    std::map<std::uint32_t, std::set<std::uint32_t>> from, copy_of;  // (copy_of: through MOVEs only)
+    for (std::uint32_t r : unknown) from[r].insert(r);
+    copy_of = from;
+    for (std::size_t k = p; k <= e; ++k) {
+      const mrb::Insn &in = insns[k];
+      const std::vector<std::uint32_t> ops = ver_operands(in);
+      const bool mul = in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+      if (ops.size() == 2 && !mul) {
+        for (int s = 0; s < 2; ++s) {
+          const int other = fact(tf[cidx(k)], ops[s]);
+          for (std::uint32_t r : from[ops[1 - s]]) {
+            if (other == kTyFlt && flt_inline()) {
+              if (cand[r] != kTyFlt) changed = true;
+              cand[r] = kTyFlt;
+              bare.erase(r);
+            }
+          }
+          if ((other == kTySmall || other == kTyInt) && from[ops[s]].empty()) {
+            met_int.insert(copy_of[ops[1 - s]].begin(), copy_of[ops[1 - s]].end());
+          }
+        }
+      }
+      std::set<std::uint32_t> got;
+      for (std::uint32_t r : ops) got.insert(from[r].begin(), from[r].end());
+      if (in.op == mrb::OP_MOVE) got = from[in.args.at(1)];
+      if (ops.size() == 2 && mul && (fact(tf[cidx(k)], ops[0]) == kTyFlt || fact(tf[cidx(k)], ops[1]) == kTyFlt)) got.clear();
+      const RegUse u = reg_use(in);
+      for (unsigned r : u.def) {
+        from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
+        copy_of[r] = in.op == mrb::OP_MOVE ? copy_of[in.args.at(1)] : std::set<std::uint32_t>();
+      }
+    }
+  }
+  if (second) {
+    // the other guess: a Float for each bare register that met no Integer
+    bool any = false;
+    for (std::uint32_t r : bare) {
+      if (met_int.count(r) != 0 || !flt_inline()) continue;
+      cand[r] = kTyFlt;
+      any = true;
+    }
+    if (!any) return 0;
+    for (auto it = bare.begin(); it != bare.end();) it = cand[*it] == kTyFlt ? bare.erase(it) : std::next(it);
+  }
+  // a loop's guarded kinds must survive its back edge in the fast copy
+  for (bool changed = loop; changed && !cand.empty();) {
+    changed = false;
+    gain_of(cand);
+    for (auto it = cand.begin(); it != cand.end();) {
+      if (fact(tf[c0], it->first) != it->second) {
+        it = cand.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (cand.empty()) return 0;
+  auto stable = [&](const std::map<std::uint32_t, int> &m) {
+    for (const auto &g : m) {
+      if (fact(tf[c0], g.first) != g.second) return false;
+    }
+    return true;
+  };
+  // each guarded register takes out a test (in a region two for a bare guess, which a wrong guess pays for each time)
+  int gain = gain_of(cand);
+  for (auto it = cand.begin(); it != cand.end();) {
+    std::map<std::uint32_t, int> less = cand;
+    less.erase(it->first);
+    const int g = less.empty() ? 0 : gain_of(less);
+    const int need = !loop && bare.count(it->first) != 0 ? 2 : 1;
+    if (gain - g < need && (!loop || less.empty() || stable(less))) {
+      cand = std::move(less);
+      it = cand.begin();
+      gain = g;
+    } else {
+      ++it;
+    }
+  }
+  if (cand.empty()) return 0;
+  gain = gain_of(cand);
+  if (loop && !stable(cand)) return 0;
+  // every register a region's fast copy reads is proved a number there (a conditional jump may read the comparison's result
+  // right before it; a loop's copies read what ver_loops' do)
+  for (std::size_t k = p; !loop && k <= e; ++k) {
+    const mrb::Insn &in = insns[k];
+    for (std::uint32_t r : ver_reads(in)) {
+      if (cond_jump(in.op) && k > p && comparison_op(insns[k - 1].op) && insns[k - 1].args.at(0) == r) continue;
+      if (ty_num(fact(tf[cidx(k)], r))) continue;
+      if (loop || k <= p + 1) return 0;
+      e = k - 1;
+      return -1;
+    }
+  }
+  if (gain < (loop ? 2 : static_cast<int>(cand.size()) + 1)) return 0;
+  if (vp.copied + 2 * copy.size() > 2 * vp.n0 + 64) return 0;
+  // the slow copy, where the fast one's exits go, with the facts that hold there
+  const std::vector<mrb::Insn> slow = make_copy(copy.back().pc + copy.back().len + 1, true);
+  if (!ok) return 0;
+  const std::size_t s0 = c0 + copy.size();
+  for (std::size_t k = p; k <= e; ++k) {
+    if (!ver_math(insns[k].op)) continue;
+    bool both = true;
+    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[cidx(k)], r) == kTySmall;
+    if (both) {
+      out.exit_to[cidx(k)] = slow[k + 1 - p].pc;
+      out.exit_pcs.insert(slow[k + 1 - p].pc);
+      std::map<std::uint32_t, int> fs = tf[cidx(k)];
+      fs[insns[k].args.at(0)] = kTyInt;
+      if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) fs.erase(insns[k].args.at(1));
+      vf.seeds[s0 + (k + 1 - p)] = std::move(fs);
+    } else {
+      vf.exits.erase(cidx(k));
+    }
+  }
+  out.exit_pcs.insert(copy.front().pc);  // the guard's jump lands there: no straight-line state is assumed
+  out.facts = vf;
+  VerLoop l{p, c0, std::vector<std::pair<std::uint32_t, int>>(cand.begin(), cand.end())};
+  l.region = !loop;
+  out.loops.push_back(l);
+  insns = std::move(trial);
+  insns.insert(insns.end(), slow.begin(), slow.end());
+  vp.copied += copy.size() + slow.size();
+  return 1;
+}
+
+// Plans the versioned regions of a function, and the second guesses of its loops, and appends their copies to insns, after
+// the versioned loops' (see above).
+VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns, VerLoops out) {
+  if (!g_ver_regions || !word_layout() || !irep.catches.empty() || insns.empty()) return out;
+  auto ends_op = [](int op) {
+    return op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
+           op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP;
+  };
+  auto target_of = [](const mrb::Insn &in) {
+    return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
+  };
+  auto cond_jump = [](int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL; };
+  VerPlan vp(irep);
+  while (vp.n0 < insns.size() && insns[vp.n0].pc < irep.iseq.size()) ++vp.n0;
+  const std::size_t n0 = vp.n0;
+  if (n0 < 3 || n0 > 4000 || !ends_op(insns[n0 - 1].op)) return out;
+  vp.no_complex = ver_no_complex(sh);
+  vp.pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
+  auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  // the loops' headers: the targets of backward jumps, and the versioned loops'
+  std::set<std::size_t> heads;
+  for (std::size_t i = 0; i < n0; ++i) {
+    if (is_jump_op(insns[i].op) && target_of(insns[i]) <= insns[i].pc) heads.insert(target_of(insns[i]));
+  }
+  bool have_gen = false;
+  auto need_gen = [&] {
+    if (!have_gen) vp.gen = type_facts(irep, insns, vp.no_complex, &out.facts, vp.pseed);
+    have_gen = true;
+  };
+  // the second guess of the loops of ver_loops' shape (its first guess is ver_loops')
+  for (std::size_t b = 0; b < n0 && vp.tried < 64; ++b) {
+    const mrb::Insn &bk = insns[b];
+    if (bk.op != mrb::OP_JMP) continue;
+    const std::size_t hpc = target_of(bk);
+    std::size_t h = b;
+    while (h > 0 && insns[h].pc > hpc) --h;
+    if (insns[h].pc != hpc || h == 0 || hpc >= bk.pc || b - h + 1 > 48) continue;
+    bool last = true;
+    for (std::size_t k = b + 1; k < n0; ++k) {
+      if ((insns[k].op == mrb::OP_JMP || insns[k].op == mrb::OP_JMPUW) && target_of(insns[k]) == hpc) last = false;
+    }
+    const mrb::Insn &prev = insns[h - 1];
+    if (!last || is_jump_op(prev.op) || ends_op(prev.op) || prev.op == mrb::OP_ENTER || ext_prefix(prev) ||
+        prev.op == mrb::OP_ERR)
+      continue;
+    bool ok = true;
+    for (std::size_t k = h; ok && k <= b; ++k) {
+      const mrb::Insn &in = insns[k];
+      if (!ver_op(in.op) || in.ext != 0) ok = false;
+      if (ok && is_jump_op(in.op) && target_of(in) > hpc && target_of(in) <= in.pc) ok = false;
+    }
+    if (!ok) continue;
+    need_gen();
+    std::size_t e = b;
+    ver_version(vp, insns, out, h, e, true, true, {});
+  }
+  // the instructions of the versioned loops (a region there would run when the loop's guard failed)
+  std::vector<bool> in_loop(n0, false);
+  for (const VerLoop &l : out.loops) {
+    heads.insert(insns[l.head].pc);
+    for (std::size_t k = l.head; k < n0 && (k == l.head || heads.count(insns[k].pc) == 0); ++k) {
+      in_loop[k] = true;
+      if (insns[k].op == mrb::OP_JMP && target_of(insns[k]) == insns[l.head].pc) break;
+    }
+  }
+  // the regions
+  std::size_t taken_end = 0;
+  for (std::size_t p = 1; p < n0 && vp.tried < 64; ++p) {
+    const mrb::Insn &prev = insns[p - 1];
+    const mrb::Insn &first = insns[p];
+    if (p <= taken_end || in_loop[p] || !ver_op(first.op) || first.ext != 0 || is_jump_op(first.op) ||
+        heads.count(first.pc) != 0)
+      continue;
+    if ((ver_op(prev.op) && !cond_jump(prev.op)) || prev.op == mrb::OP_JMP || prev.op == mrb::OP_JMPUW ||
+        ends_op(prev.op) || ext_prefix(prev) || prev.op == mrb::OP_ERR)
+      continue;
+    std::size_t e = p;
+    while (e + 1 < n0 && e + 1 - p < 48 && ver_op(insns[e + 1].op) && insns[e + 1].ext == 0 &&
+           heads.count(insns[e + 1].pc) == 0 && !in_loop[e + 1])
+      ++e;
+    need_gen();
+    // a cheap bound first: two operand tests at least that a fact does not take out already
+    auto open_tests = [&](std::size_t to) {
+      int n = 0;
+      for (std::size_t k = p; k <= to; ++k) {
+        for (std::uint32_t r : ver_operands(insns[k])) {
+          const int g = fact(vp.gen[k], r);
+          if (g != kTySmall && g != kTyFlt) ++n;
+        }
+      }
+      return n;
+    };
+    const std::map<std::uint32_t, int> hint = ver_type_test(irep, insns, p);
+    // (a test the facts decide already: the branch is not taken, or there is nothing to guard)
+    bool decided = false;
+    for (const auto &h : hint) {
+      const int g = fact(vp.gen[p], h.first);
+      decided = decided || (g != kTyNone && (g == kTyFlt) != (h.second == kTyFlt));
+    }
+    if (decided) continue;
+    int got = -1;
+    while (got == -1 && e > p && open_tests(e) >= 2 && vp.tried < 64) got = ver_version(vp, insns, out, p, e, false, false, hint);
+    if (got == 1) taken_end = e;
+  }
+  return out;
+}
 
 // Floats returned unboxed (docs/notes/mrbbc-pathb.md, "Floats across calls"): a method body that may return a Float an
 // operator left in a double. Its RETURN of R[r] comes right after the + - * or / that writes R[r] (a temporary), or returns
@@ -10933,7 +11413,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long len = pr.len();      // the registers 1..len take the parameters
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
-  const VerLoops ver = ver_loops(sh, irep, insns);  // loops versioned on their operands' types (copies appended)
+  // loops and runs of arithmetic versioned on their operands' types (copies appended)
+  const VerLoops ver = ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
 
   // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
   // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
@@ -12701,7 +13182,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                              idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
       c.body << nil_stores(c, lv->second) << "\n";
     }
-    if (const VerLoop *vl = ver.at_head(idx); vl != nullptr && here == nullptr && idx >= lit_run_end && idx >= def_run_end) {
+    for (const VerLoop &l : ver.loops) {
+      const VerLoop *vl = l.head == idx ? &l : nullptr;  // (a loop's or a region's guards, in their order)
+      if (vl == nullptr || here != nullptr || idx < lit_run_end || idx < def_run_end || (vl->region && !unboxed.empty())) continue;
       std::map<std::uint32_t, std::string> flags;  // (unboxed Float locals)
       for (const auto &g : vl->guard) {
         if (const auto f = flt_local.find(g.first); f != flt_local.end()) flags[g.first] = f->second.flag;
@@ -13075,7 +13558,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
-        const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx);
+        // (not when the type facts prove both operands Integers: the result is no Float)
+        const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx) &&
+                           (ty_can_flt(ty_of(idx, x[0])) || ty_can_flt(ty_of(idx, x[0] + 1)));
         if (unbox) {
           c.pend_d = c.fresh();
           c.pend_flag = c.fresh();
@@ -16280,6 +16765,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
+  g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -16457,6 +16943,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_ic = options.no_ic;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
+  g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
