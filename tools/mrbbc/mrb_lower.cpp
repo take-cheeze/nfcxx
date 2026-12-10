@@ -8388,6 +8388,16 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
     while (e + 1 < n0 && e + 1 - p < 48 && ver_op(insns[e + 1].op) && insns[e + 1].ext == 0 &&
            heads.count(insns[e + 1].pc) == 0 && !in_loop[e + 1])
       ++e;
+    // (a run whose last result the next instruction takes unboxed, a SETUPVAR of a Float upvar, a SETIV, a SETIDX or a
+    // RETURN, ends before it: the copy's exit would box what those store as a double)
+    auto takes_unboxed = [](int op) {
+      return op == mrb::OP_SETUPVAR || op == mrb::OP_SETIV || op == mrb::OP_SETIDX || op == mrb::OP_RETURN ||
+             op == mrb::OP_RETURN_BLK;
+    };
+    auto stored = [](const mrb::Insn &in) { return in.args.at(0) + (in.op == mrb::OP_SETIDX ? 2u : 0u); };
+    while (e > p && e + 1 < n0 && takes_unboxed(insns[e + 1].op) && stored(insns[e + 1]) == insns[e].args.at(0) &&
+           ver_math(insns[e].op))
+      --e;
     need_gen();
     // a cheap bound first: two operand tests at least that a fact does not take out already
     auto open_tests = [&](std::size_t to) {
