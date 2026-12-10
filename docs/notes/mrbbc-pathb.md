@@ -2595,10 +2595,13 @@ it makes and to keep what it made, a redefined `initialize` with another layout,
 Not done:
 
 - `def +(o) = V.new(...)` called as an operator (`a + b`): `ADD` of objects is the runtime's path, which `esc_flow` counts
-  as a use that lets both operands out, so its result and operands stay on the heap.
+  as a use that lets both operands out, so its result and operands stay on the heap. Done, see "Operators, return slots
+  past the last act, blocks and the main program" below.
 - A callee whose new is not its last act (`r = V.new(...); r.normalize!; r`), and a caller two levels up (a producer that
-  returns another producer's result moves it to the heap at its `RETURN`).
-- Scalar replacement, blocks and bodies with a catch table, as for "Objects kept on the stack".
+  returns another producer's result moves it to the heap at its `RETURN`). Done for straight code after the new and for
+  a call followed only by its `RETURN`, see the same section.
+- Scalar replacement, blocks and bodies with a catch table, as for "Objects kept on the stack". Blocks: done, see the same
+  section.
 
 #### Sealed bodies that pass their parameters on
 
@@ -2626,6 +2629,115 @@ two positions, mutual recursion, a body that writes its own and its parameter's 
 objects (with `MRBBC_GC_THRESHOLD=1`), the deepest body redefined to keep its parameter (every level above then holds the
 copy: `equal?` and a later write agree), `method_missing` two levels down, an instance variable added two levels down, and
 a Fiber.
+
+#### Operators, return slots past the last act, blocks and the main program
+
+Four more shapes keep their objects on the stack or in the caller's slot ("Objects kept on the stack", "Objects a callee
+makes in its caller's slot"): an operator method called as `a + b`, a callee that uses its new before it returns it, a
+callee that returns another producer's result, and the news of blocks and of the main program.
+
+##### Operator methods called through the guarded branches
+
+`def +(o) = V.new(@x + o.x, @y + o.y)` called as `a + b` is `ADD`, whose slow path was the runtime's: `mrbbc_binop` found
+the method (`obj_op`, `user_method`) and called it, so `esc_flow` counted the operator as a use that lets both operands out,
+and its result was a heap object. The code is in `mrb_lower.cpp` (`opsend_name`, `opsend_prepare`, `opsend_esc_call`,
+`opsend_begin`, `opsend_call`, and a line each in `esc_prepare`, `esc_flow`, `call_binop` and the operators' case) and in
+`mrbrt.c` (`mrbbc_find_op`).
+
+- **The analysis.** In a program that defines `+`, `-`, `*` or `/` as a method body of one required parameter
+  (`opsend_prepare`), `ADD` .. `DIV` of that name are guarded calls of R[a] with the argument R[a+1] (`opsend_esc_call`,
+  right after `esc_call`). So the pools, the stack sites, the sealed bodies and the slots see them as named sends: an
+  operator body is a producer, its caller's site may be a stack site and ask for its slot, and the operands are sealed
+  when every operator body of the name keeps them. An operator writes only R[a] (no spread).
+- **The lowering.** The integer and Float paths of the operator are unchanged. When a plan has a site at the operator
+  (`opsend_begin`), its slow path (`call_binop`) becomes a call (`opsend_call`): `mrbbc_find_op` gives the number of the
+  program method that `obj_op` would call for an object left operand (a cell per site keeps the class and the method
+  epoch, for an object with no singleton method and no extension), and -1 for any other operand (a String, an Array, a
+  Float the inline path did not take, a Set, an object without the method). The number goes through the hooks of a send
+  (`esc_send_hook`, `stk_send_hook`) and `emit_method_branches` (so `sret_ask` asks for the slot), then the unwind check;
+  -1 runs `mrbbc_binop` as before. The other paths pass nothing, so `opsend_begin` marks the pools' site safe and reads the
+  count of moves before them, and the slow path clears the mark again.
+- **Floats.** A body that returns an operator's result is no producer (`esc_flow`'s `opbits`): `def dot(o) = @x * o.x +
+  ...` stays a Float return (`flt_ret` refuses producers), and its caller simply does not own what it returns.
+
+`method_missing` is not called for an operator (`obj_op` raises NoMethodError), as before. A singleton operator, an
+extended module's, a redefinition and `define_method` change the number the lookup gives, and the hooks escape the operands
+for it. `obj_opsend.rb` covers + - * / of stack and slot objects in loops, chains (`a + b + c`), Integer, Float, String and
+Array operands in the same methods, a global, an Array and a return that keep results, `dup`, `equal?` and `object_id`, a
+singleton and an extended operator, a class without the operator, an Integer with an object operand (TypeError), the
+operator redefined to keep its operands, and `define_method` of one.
+
+##### Return slots past the last act
+
+A callee's new filled its caller's slot only when it was the body's last act. `sret_more` (called by `stk_prepare`) adds two
+shapes; `sret_late_ok` checks the first, and `stk_plan` and `sret_ask` take a line each.
+
+- **A new used before its return** (`r = V.new(...); r.half!; r.bump!(1); r`): from the new to the `RETURN` of its value
+  the code is straight (no jump lands in it) and only moves, loads, guarded sends, operators and `ADDI`/`SUBI`, and no
+  instruction reads self or a register that may hold a parameter, since the slot's previous object may be one of them (`acc
+  = acc.mid(d)`). A send with a receiver passes self to the lookup, which reads its class only for a protected method, so
+  such a send counts as a read of self in a program that names `protected`. The new is in `sret_news` and `sret_late`: the
+  body's plan treats the instance as one of its sites' (escaped before any use that might keep it, fixed after a call that
+  moved it, and the bodies it is passed to are callees with plans) but leaves it at that `RETURN`, which gives it to the
+  caller. An exception after the new leaves the slot filled, which no frame can see: the caller holds nothing that may be
+  the previous object (the site's test), and the callee does not read its parameters again.
+- **A call that passes the slot on** (`def add(o) = sum(o)`): a guarded call some method of whose name may make its
+  instance in the slot, followed only by `MOVE`s of its value and the `RETURN` of it (a fixpoint, so `add2` calling `add`
+  calling `sum` is three levels). The body takes the request on entry like any slot body, and the branch of such a method
+  asks with that pointer (`sret_ask`), NULL when its own caller did not ask. An operator body may pass it on, and an
+  operator site asks for its slot as a named send does.
+
+`obj_sret_late.rb` covers both shapes from loops (the slot's previous object as the receiver and as the argument), an
+operator that passes the slot three levels down, callers that do not ask (the main program, a block), a store of the
+result, an exception after the new (a subclass whose `half!` raises), `half!` redefined to keep its receiver (the callee moves
+the instance before it returns it), the passed-on producer redefined to return its receiver, and `method_missing` in the
+callee after the new.
+
+##### Stack objects in blocks
+
+A block body (a function of its own, called by the runtime's iterator or directly by an inlined loop) is analyzed when it
+has no nested block and no catch table, and is not a class body's, a `define_method` body or a `Class.new` block
+(`stk_blocks`). `esc_flow` models `GETUPVAR` (a value it does not track) and `SETUPVAR` (a store, which lets the value out).
+Its news and producer calls are stack sites under the tests of a method's, and its plan escapes them before a store into an
+upvar, before its `RETURN` (a `next` value) and before any call that does not keep them. A block's frame is on the C stack
+(it makes no closure), and each call of its function makes its own objects. The operators of the block go through the
+guarded branches too. `obj_stack_block.rb` covers `times`, `map` and a program method's `yield` with stack objects, stores
+into the method's variables, an Array and a global, the block's value, lambdas, Strings and Arrays held only by the object
+(run it with `MRBBC_GC_THRESHOLD=1`), the operator redefined to keep its operands, and a Fiber that yields from a block.
+
+##### Stack objects in the main program
+
+The main program is analyzed when it has no catch table and makes no closure: `esc_flow` lets its reps be (they are the
+bodies it defines, which do not see its registers; `BLOCK`, `LAMBDA` and `METHOD` are not modeled, so a main program with a
+block is not analyzed) and models `TCLASS`, `OCLASS`, `CLASS`, `MODULE`, `EXEC`, `SCLASS`, `TDEF`, `ALIAS`, `UNDEF` and
+`STOP` (a class body is passed only the class). Its news and operator and producer calls are stack sites, as a method's
+(`stk_blocks`, `sh.stk_main`). `obj_stack_main.rb` covers top-level loops with stores into a global, an Array and a constant,
+and a class body between two loops that aliases the operator and redefines it to keep its receiver.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| vecop (vec with `acc = acc + d * 0.001` and `def +`, `def *`, 20,000 steps) | 143.4 M | 87.5 M | obj 40,003 to 3, with 40,000 on the stack |
+| vec2op (Vec2 with `c = a + b; d = c - a` and `acc = acc + Vec2.new(...)`, 200,000 steps each) | 2,335.5 M | 1,214.8 M | obj 1,200,002 to 2, with 1,200,000 on the stack |
+| vlate 1 (`b = a.mid(d)` whose new is followed by `r.half!`, and `c = a.add2(d)` two levels to `sum`, 200,000 steps) | 1,099.9 M | 994.0 M | obj 200,004 (and 199,998 reused) to 2, with 600,000 on the stack, none moved |
+| vlate 2 (`acc = acc.add(d); acc = acc.mid(d)`, 200,000 steps) | 778.2 M | 682.0 M | obj 200,004 (and 199,999 reused) to 3, none moved |
+| vblk (`n.times { a = V.new(i, 1); b = a + d; ... }` and a `map` block, 200,000 steps each) | 1,879.6 M | 1,099.2 M | obj 800,003 to 3, with 800,000 on the stack |
+| vmain (the Vec2 loops in the main program, 200,000 steps) | 1,662.4 M | 989.2 M | obj 800,003 to 3, with 800,000 on the stack |
+| vec, Vec2, nn, arrays, blocks, strings, mandel, iters | | within 14 instructions | unchanged (no operator methods, no blocks or main loops with objects) |
+
+Valgrind instruction counts, layout 8, QBE. vecop is still 7.4 M above vec's named sends (80.1 M): the slow path tests the
+inline integer and Float paths first, and `mrbbc_find_op` is a call where a named send's lookup is another.
+
+Not done:
+
+- An operator of a comparison (`==`, `<`, ...), `method_missing` for an operator, and operators of a class whose operator
+  body has an optional or a rest parameter.
+- A new used before its return in code with branches, or that reads self or a parameter after it.
+- Blocks with a nested block, bodies with a catch table (a region's code runs in a function of its own, so the slot would
+  have to be its parent's), and a main program that makes a closure.
+- Scalar replacement (the instance variables in registers): every read of them is a send whose method the lookup decides;
+  with the stack objects the object is made in place and the caches hit, so what is left is the lookups themselves.
+- The 4-byte value of a 64-bit target: a stack address does not fit in it. The slots would have to be in the arena below
+  2 GB, in a stack of their own that an exception unwinds.
 
 #### Array indexing inline
 
