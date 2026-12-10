@@ -11,7 +11,7 @@
 cd "$(dirname "$0")/../../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp
-      lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp lib/ast/nfcast_sqlvm.cpp)
+      lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp lib/ast/nfcast_sqlvm.cpp)
 unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)

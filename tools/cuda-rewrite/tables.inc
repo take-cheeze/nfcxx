@@ -115,7 +115,7 @@ const TblEntry BUILTIN_DEFS_TBL[] = {
   {"uint64_t", "typedef unsigned long long uint64_t;\n"},
   {"ldexpf", "static inline float ldexpf(float x, int e) { return x * (float)(1 << (e > 30 ? 30 : (e < -30 ? -30 : e))); }\n"},
   {"fmaxf", "extern \"C\" float __nfcxx_fmaxf(float, float);\nstatic inline float fmaxf(float a, float b) { return __nfcxx_fmaxf(a, b); }\n"},
-  {"powf", "extern \"C\" float __nfcxx_expf(float);\nextern \"C\" float __nfcxx_logf(float);\nstatic inline float powf(float x, float y) { if (y == 0.0f) return 1.0f; if (x == 0.0f) return y > 0.0f ? 0.0f : 1.0f / 0.0f; if (x < 0.0f) return (x - x) / (x - x); return __nfcxx_expf(y * __nfcxx_logf(x)); }\n"},
+  {"powf", "#ifdef __USE_FAST_MATH__\n// -use_fast_math: nvcc's __powf, 2^(y * log2(x)) with the approximate instructions (lg2.approx.ftz.f32,\n// ex2.approx.ftz.f32) and no special cases, branch-free\nextern \"C\" float __nfcxx_log2f(float);\nextern \"C\" float __nfcxx_exp2_approx(float);\nstatic inline float powf(float x, float y) { return __nfcxx_exp2_approx(y * __nfcxx_log2f(x)); }\n#else\nextern \"C\" float __nfcxx_expf(float);\nextern \"C\" float __nfcxx_logf(float);\nstatic inline float powf(float x, float y) { if (y == 0.0f) return 1.0f; if (x == 0.0f) return y > 0.0f ? 0.0f : 1.0f / 0.0f; if (x < 0.0f) return (x - x) / (x - x); return __nfcxx_expf(y * __nfcxx_logf(x)); }\n#endif\n"},
   {"INFINITY", "#define INFINITY __builtin_inff()\n"},
   {"FLT_MAX", "#define FLT_MAX 3.40282346638528859812e+38F\n"},
   {"uintptr_t", "typedef unsigned long uintptr_t;\n"},

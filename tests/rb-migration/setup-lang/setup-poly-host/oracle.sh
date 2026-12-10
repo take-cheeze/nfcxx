@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Build the interpreters that lib/poly embeds with the HOST compilers (gcc and g++), for machines where nfcxx itself is not built
-# (tests/uop/run_poly.sh with UOP_HOST=1): the same engines and settings as scripts/setup-poly.sh (mruby with C++ exceptions),
-# scripts/setup-poly-lua.sh (Lua with ldo.c as C++) and scripts/setup-poly-js.sh (QuickJS-NG, plain C), without nfcc or nfcxx and
-# without any patch (the sources are built as they are, as setup-poly*.sh now do). Go (yaegi) is scripts/setup-poly-go.sh, which already uses the host's Go and gcc, and
-# Python is the system CPython; neither is built here.
-#   scripts/setup-poly-host.sh ruby|lua|js     builds build/poly-host/<language>/{lib,include}
+# (tests/uop/run_poly.sh with UOP_HOST=1): the same engines and settings as scripts/setup-poly-lua.sh (Lua with ldo.c as C++)
+# and scripts/setup-poly-js.sh (QuickJS-NG, plain C), without nfcc or nfcxx and without any patch (the sources are built as
+# they are, as setup-poly*.sh now do). Ruby (nfcast-rb) is scripts/setup-poly-rb.sh and Go (yaegi) scripts/setup-poly-go.sh,
+# which already use the host's compilers, and Python is the system CPython; none of them is built here.
+#   scripts/setup-poly-host.sh lua|js          builds build/poly-host/<language>/{lib,include}
 #   FORCE=1                                    rebuild even if the library exists
 # Exit status: 0 built (or up to date); 3 cannot be built here (a tool or a download is missing); 1 the build failed.
-# Sources, at the pins of the other setup scripts: mruby 4.0.0 and Lua 5.4.9 as the source tarballs of the Ubuntu archive (checked
-# against the sha256 below; the upstream tag tarball of GitHub is tried first) and QuickJS-NG v0.17.0 file by file from
-# raw.githubusercontent.com at the commit of the tag. Needs curl, tar, gcc, g++, ar; ruby with rake for mruby.
+# Sources, at the pins of the other setup scripts: Lua 5.4.9 as the source tarball of the Ubuntu archive (checked against the
+# sha256 below; the upstream tag tarball of GitHub is tried first) and QuickJS-NG v0.17.0 file by file from
+# raw.githubusercontent.com at the commit of the tag. Needs curl, tar, gcc, g++, ar.
 cd "$(dirname "$0")/.."
 root=$PWD; work=$root/build/poly-host
 lang=${1:-}
 skip() { echo "setup-poly-host: $*" >&2; exit 3; }
-case $lang in ruby|lua|js) ;; *) echo "usage: $0 ruby|lua|js" >&2; exit 1 ;; esac
+case $lang in lua|js) ;; *) echo "usage: $0 lua|js" >&2; exit 1 ;; esac
 for t in curl tar gcc g++ ar; do command -v $t >/dev/null || skip "$t not found"; done
 dest=$work/$lang
 [ -z "${FORCE:-}" ] && [ -f "$dest/.built" ] && exit 0
@@ -35,26 +35,6 @@ fetch() {
 }
 
 case $lang in
-ruby)
-  command -v ruby >/dev/null || skip "ruby (CRuby) is needed to bootstrap mruby's build"
-  if command -v rake >/dev/null; then rake=(rake)
-  elif [ -x "$(ruby -e 'print Gem.bindir')/rake" ]; then rake=("$(ruby -e 'print Gem.bindir')/rake")
-  else rake=(ruby -rrake -e 'Rake.application.run(ARGV)' --); fi
-  "${rake[@]}" --version >/dev/null 2>&1 || skip "the rake gem is needed"
-  pin=831da26b9021de0369d17b71b5667e2941a1a32d   # mruby/mruby tag 4.0.0
-  src=$work/mruby-src; rm -rf "$src" "$work/mruby-out"; mkdir -p "$src"
-  fetch "$work/mruby.tgz" e2ea271dbed14e9f2b33df773ae447b747dbc242ce2675022c0a57efea85a7b4 \
-    "https://github.com/mruby/mruby/archive/$pin.tar.gz" \
-    "http://archive.ubuntu.com/ubuntu/pool/universe/m/mruby/mruby_4.0.0.orig.tar.gz" || skip "cannot download mruby 4.0.0"
-  tar xzf "$work/mruby.tgz" -C "$src" --strip-components=1 || fail
-  # mruby's own rake build, with scripts/mruby-rt-config.rb (C++ exceptions) and the host compilers
-  cp scripts/mruby-rt-config.rb "$work/build_config-host.rb"
-  if ! (cd "$src" && MRUBY_CC=gcc MRUBY_CXX=g++ MRUBY_CONFIG=$work/build_config-host.rb MRUBY_BUILD_DIR=$work/mruby-out "${rake[@]}" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" all) >>"$log" 2>&1; then fail; fi
-  lib=$work/mruby-out/host/lib/libmruby.a
-  [ -f "$lib" ] || fail
-  rm -rf "$dest"; mkdir -p "$dest/lib" "$dest/include"
-  cp "$lib" "$dest/lib/"; cp -r "$src/include/." "$dest/include/"; cp -r "$work/mruby-out/host/include/." "$dest/include/"
-  ;;
 lua)
   src=$work/lua-src; rm -rf "$src"; mkdir -p "$src"
   fetch "$work/lua.tgz" 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6 \

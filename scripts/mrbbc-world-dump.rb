@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# mrbbc-world-dump.rb SCRIPT -o DIR [--entry Owner#name] [--gems=GEM,...] [--without-gem=GEM ...] [-- ARGS...]
+# mrbbc-world-dump.rb SCRIPT -o DIR [--entry Owner#name] [--until exit] [--gems=GEM,...] [--without-gem=GEM ...] [-- ARGS...]
 #
 # The world dump of a Ruby program (docs/notes/mrbbc-world-dump.md): its classes, modules, methods and constants as its boot
 # left them, in stacked layers. The program runs in nfcast-rb (lib/ast/rb) until the entry method starts (Owner#name,
@@ -10,12 +10,18 @@
 # mrbbc_lower takes them), each with the digest of its content and of the layers it stands on. They do not depend on the
 # program, so they are cached (MRBBC_WORLD_CACHE, default ~/.cache/nfcxx-mrbbc-world) and shared by every program.
 #
+# The run also traces the reflective call sites of the method bodies (send, public_send, method, respond_to? and the others
+# with a name argument; mrbbc_lower --trace-reflection): the names each was called with, as reflective_sites. They cover the
+# boot; with --until exit (MRBBC_WORLD_DUMP_UNTIL=exit) the world is still the one at the entry, but the program runs on to
+# its end and the trace covers that run too ("trace": "exit"). A trace is what one run did, not what every run does: bc2cpp
+# takes its names as a site's roots only under BC2CPP_WORLD_TRUST_TRACE=1.
+#
 # DIR gets:
 #   layers/core.json, layers/GEM.json  the lower layers (copies of the cached ones)
 #   app.json                           the runtime's dump (the app layer)
 #   world.json                         the stack merged: every class with its methods and constants, each tagged with
 #                                      the layer that defined it ("core", a gem, or "app"), the stack with its digests,
-#                                      and the entry and the methods the boot ran
+#                                      and the entry, the methods the boot ran and the reflective sites
 #
 # Tools: MRBC (mrbc_rb; run under bundle exec, as tests/nfcast-rb/run.sh does), MRBBC_LOWER (built into the cache when
 # unset) and NFCAST_RB (built into the cache by scripts/nfcast-rb-build.rb when unset).
@@ -159,7 +165,8 @@ module MrbbcWorldDump
       'stack' => stack.map { |l| { 'layer' => l['layer'], 'digest' => l['digest'], 'base' => l['base'] } } +
                  [{ 'layer' => 'app', 'digest' => app['digest'] }],
       'removed_gems' => removed, 'at' => app['at'], 'entry' => app['entry'], 'entry_reached' => app['entry_reached'],
-      'entered' => app['entered'], 'gems' => app['gems'], 'classes' => classes.values }
+      'entered' => app['entered'], 'gems' => app['gems'], 'trace' => app['trace'],
+      'reflective_sites' => app.fetch('reflective_sites', []), 'classes' => classes.values }
   end
 
   def program_part?(k)
@@ -171,10 +178,13 @@ module MrbbcWorldDump
     entry = nil
     gems = nil
     without = []
+    until_exit = false
     parser = OptionParser.new do |o|
-      o.banner = 'usage: mrbbc-world-dump.rb SCRIPT -o DIR [--entry Owner#name] [--gems=GEM,...] [--without-gem=GEM] [-- ARGS...]'
+      o.banner = 'usage: mrbbc-world-dump.rb SCRIPT -o DIR [--entry Owner#name] [--until exit] [--gems=GEM,...] ' \
+                 '[--without-gem=GEM] [-- ARGS...]'
       o.on('-o DIR') { |v| out = v }
       o.on('--entry SPEC') { |v| entry = v }
+      o.on('--until WHEN', %w[entry exit]) { |v| until_exit = v == 'exit' }
       o.on('--gems LIST') { |v| gems = v.split(',') }
       o.on('--without-gem GEM') { |v| without << v }
     end
@@ -207,11 +217,11 @@ module MrbbcWorldDump
     ir = File.join(work, 'program.ir')
     mrbc = ENV['MRBC'] || File.join(ROOT, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb')
     run!(mrbc, '-o', rite, script)
-    File.write(ir, run!(lower, *flags, rite))
+    File.write(ir, run!(lower, *flags, '--trace-reflection', rite))
     app_path = File.join(out, 'app.json')
     File.delete(app_path) if File.exist?(app_path)
     env = { 'MRBBC_WORLD_DUMP' => File.expand_path(app_path), 'MRBBC_WORLD_DUMP_AT' => entry || 'exit',
-            'NFCAST_RB_TIER' => 'off' }
+            'NFCAST_RB_TIER' => 'off', 'MRBBC_WORLD_DUMP_UNTIL' => until_exit ? 'exit' : nil }
     # the program runs as it would: its output is its own (the dump goes to the file)
     system(env, nfcast_tool, ir, *args, chdir: File.dirname(File.expand_path(script)))
     abort "mrbbc-world-dump: the run wrote no dump (#{app_path})" unless File.file?(app_path)

@@ -1,5 +1,5 @@
 // nfcpoly: evaluate scripts of other languages from C++ and share objects with them, GraalVM-polyglot style.
-// Languages: Ruby (mruby), Lua, Python, JavaScript and Go (yaegi). Each is a backend (nfcpoly_mruby.cpp, nfcpoly_lua.cpp, nfcpoly_python.cpp,
+// Languages: Ruby (nfcast-rb), Lua, Python, JavaScript and Go (yaegi). Each is a backend (nfcpoly_rb.cpp, nfcpoly_lua.cpp, nfcpoly_python.cpp,
 // nfcpoly_js.cpp, nfcpoly_go.cpp) that registers itself when linked in; this header and nfcpoly.cpp are the language-neutral core and include
 // no interpreter header.
 //
@@ -854,7 +854,7 @@ class Context {
   }
   void eval_void(std::string_view language, std::string_view code) { eval_value(language, code); }
 
-  detail::Impl* impl() const { return p_.get(); }  // for the language-specific accessors (nfcpoly_mruby.hpp, ...)
+  detail::Impl* impl() const { return p_.get(); }  // for the language-specific accessors (nfcpoly_rb.hpp, ...)
 
  private:
   std::unique_ptr<detail::Impl> p_;

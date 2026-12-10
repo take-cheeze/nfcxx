@@ -46,6 +46,66 @@ std::string ruby_float_s(double d) {
 
 void FnCtx::emit(const std::string &s) { lines.push_back("  " + s); }
 
+// Whether line l may write register r: r is its first operand (after the guard and the opcode, up to the first comma)
+// or inside braces (a vector load's destinations, a scope). A store's address counts too: conservative.
+static bool line_writes(const std::string &l, const std::string &r) {
+  size_t i = l.find_first_not_of(" \t");
+  if (i == std::string::npos) return false;
+  if (l[i] == '/' ) return false;
+  auto has = [&](size_t a, size_t b) {
+    for (size_t k = l.find(r, a); k != std::string::npos && k < b; k = l.find(r, k + 1)) {
+      const size_t e = k + r.size();
+      if (e >= l.size() || !(isalnum(static_cast<unsigned char>(l[e])) || l[e] == '_')) return true;
+    }
+    return false;
+  };
+  if (l.find('{') != std::string::npos || l.find('}') != std::string::npos) return has(0, l.size());
+  if (l[i] == '@') {
+    i = l.find(' ', i);
+    if (i == std::string::npos) return false;
+    i = l.find_first_not_of(" \t", i);
+    if (i == std::string::npos) return false;
+  }
+  const size_t sp = l.find_first_of(" \t", i);
+  if (sp == std::string::npos) return false;
+  const size_t c = l.find(',', sp);
+  return has(sp, c == std::string::npos ? l.size() : c);
+}
+
+void FnCtx::hoist_part(size_t from, const std::string &key, const std::string &r, const std::vector<std::string> &ops) {
+  if (!g_hoist_parts || if_heads.empty() || from >= lines.size()) return;
+  for (size_t k = from; k < lines.size(); k++) {  // only plain arithmetic moves
+    const std::string &l = lines[k];
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || !(l.compare(i, 4, "mul.") == 0 || l.compare(i, 4, "add.") == 0 || l.compare(i, 4, "cvt.") == 0))
+      return;
+  }
+  // the outermost if (innermost first, up to a loop or switch) whose lines up to here write none of ops
+  int best = -1;
+  size_t end = from;
+  for (int h = static_cast<int>(if_heads.size()) - 1; h >= 0 && if_heads[h].memo; h--) {
+    bool w = false;
+    for (size_t k = if_heads[h].line; k < end && !w; k++)
+      for (const std::string &o : ops)
+        if (line_writes(lines[k], o)) {
+          w = true;
+          break;
+        }
+    if (w) break;
+    best = h;
+    end = if_heads[h].line;
+  }
+  if (best < 0) return;
+  const size_t at = if_heads[best].line;
+  std::vector<std::string> moved(lines.begin() + from, lines.end());
+  lines.resize(from);
+  lines.insert(lines.begin() + at, moved.begin(), moved.end());
+  for (size_t h = best; h < if_heads.size(); h++) {
+    if_heads[h].line += moved.size();
+    if (if_heads[h].memo) (*if_heads[h].memo)[key] = r;
+  }
+}
+
 std::string FnCtx::fresh(const std::string &cls) {
   int n = count[cls];
   count[cls] = n + 1;
@@ -321,8 +381,14 @@ bool g_addr_space = true;
 bool g_nc = true;
 bool g_device_checks = true;
 bool g_check_merge = true;
+bool g_assume_sink = true;
+bool g_hoist_parts = false;
+bool g_dead_frame = true;
 bool g_check_prove = true;
 bool g_check_hoist = true;
+bool g_check_branch_facts = true;
+bool g_check_vote = true;
+bool g_range_fold = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;

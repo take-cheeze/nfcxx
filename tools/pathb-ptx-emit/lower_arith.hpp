@@ -8,6 +8,7 @@
 
 #include <map>
 #include <set>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,13 @@ extern bool g_device_checks;
 // (loads, arithmetic), the checks' predicates are or-ed and one trap comes before the next store, call, branch, label or
 // barrier (Fn::merge_check_traps in emit_fn.cpp), so ptxas can schedule the run's loads together.
 extern bool g_check_merge;
+// --assume-sink=off: an assume's warp trap stays where the assume is (Fn::merge_check_traps holds it to the end of its run)
+extern bool g_assume_sink;
+// --hoist-parts=on: an address part made inside an if moves up before it (FnCtx::hoist_part). Off by default: it makes
+// the SASS smaller (flash_attn_ext_vec's mask rows) but measured slower (docs/notes/gpu.md)
+extern bool g_hoist_parts;
+// --dead-frame=off: a function keeps its local depot when only dead address computations read it (Fn::drop_dead_frame)
+extern bool g_dead_frame;
 // --check-prove=off: every check stays. On by default: a check that a range analysis of the function's registers shows
 // can never fail is dropped (prove_checks in check_prove.cpp); the ranges use the thread index limits (.maxntid) and the
 // facts of the __builtin_assume checks that dominate the check.
@@ -100,9 +108,25 @@ extern bool g_check_prove;
 // before the body can leave its straight code, is tested once before the loop when the loop's entry test holds
 // (Fn::hoist_loop_checks): a trap inside the loop cost llama.cpp's fused mul_mat_vec_q 16 registers.
 extern bool g_check_hoist;
+// --check-branch-facts=off: check_prove uses no branch conditions. On by default: a check in a block entered only from one
+// branch may use what the branch's predicate says of its registers (`if (tid < D) ... KQ[... + tid]`), where no write of
+// the register lies between the test and the check.
+extern bool g_check_branch_facts;
+// --check-vote=off: each check that stays traps in its own thread. On by default: in a kernel, a check (sm_70+) whose
+// trap follows a barrier (or the kernel's entry) in straight code outside any loop, with a warp shuffle or vote after it,
+// traps the warp when any of its active threads fails (activemask, vote.sync.any), as an assume does: a thread's own trap
+// makes ptxas guard each later shuffle with a divergence test and WARPSYNC copies.
+extern bool g_check_vote;
+// --range-fold=off: no folding by the intervals. On by default: an integer instruction the range analysis of check_prove.cpp
+// shows always gives one value becomes a mov of it (fold_ranges: the sign fixup of a signed division of a non-negative
+// value, as llama.cpp's mul_mat_vec_q's tid / 2).
+extern bool g_range_fold;
+void fold_ranges(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 // Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
-// kernel's .maxntid (0: none, or not a kernel).
-void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
+// kernel's .maxntid (0: none, or not a kernel), KERNEL whether the function is a kernel, FRESH a new register of a class
+// ("r", "p").
+void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid, bool kernel,
+                  const std::function<std::string(const std::string &)> &fresh);
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
@@ -219,21 +243,45 @@ class FnCtx {
   // the address before its varying term (cur|S) => (the term's M, the address with it): the next unrolled copy, M + 1,
   // is that address plus S sign-extended (lower_mem's index); forgotten and kept as wide_memo
   std::map<std::string, std::pair<long long, std::string>> row_steps;
-  // the register of key in wide_memo, made by make when it is not there
+  // The ifs being compiled, outermost first (Fn::stmt's if): the line of each one's branch and its wide_memo from before
+  // it (which its else and join restore). A null memo is a loop or a switch: a part is not moved out of it (a later
+  // line of its body may write an operand, and the back edge brings that value to the part).
+  struct IfHead {
+    size_t line;
+    std::map<std::string, std::string> *memo;
+  };
+  std::vector<IfHead> if_heads;
+  // The lines [from, end) just made for wide_memo's key (register r) from the registers ops, moved up before the
+  // outermost enclosing if whose code so far writes none of ops (--hoist-parts): the part is then computed on every path
+  // and the join keeps it, so the next if's address (the next unrolled copy of a mask row in flash_attn_ext_vec, each
+  // behind its own if) reuses it instead of computing it again. The moved lines are pure (mul.wide, add.s64, cvt).
+  void hoist_part(size_t from, const std::string &key, const std::string &r, const std::vector<std::string> &ops);
+  // the register of key in wide_memo, made by make when it is not there; ops: the registers make reads (empty: the part
+  // stays where it is made)
   template <class F>
-  std::string memo_wide(const std::string &key, F make) {
+  std::string memo_wide(const std::string &key, F make, const std::vector<std::string> &ops = {}) {
     if (auto it = wide_memo.find(key); it != wide_memo.end()) return it->second;
+    const size_t from = lines.size();
+    // a part made within another's make stays (the outer one's lines would move without its operands checked)
+    if (memo_depth_ > 0) memo_nested_ = true;
+    const bool outer = memo_depth_ == 0;
+    if (outer) memo_nested_ = false;
+    memo_depth_++;
     std::string r = make();
+    memo_depth_--;
     wide_memo[key] = r;
+    if (!ops.empty() && outer && !memo_nested_) hoist_part(from, key, r, ops);
     return r;
   }
+  int memo_depth_ = 0;
+  bool memo_nested_ = false;
   // the 64-bit sign extension of the 32-bit register s (cvt.s64.s32, once)
   std::string wide_of(const std::string &s) {
     return memo_wide("cvt|" + gname(s), [&] {
       std::string r = fresh("rd");
       emit("cvt.s64.s32 " + r + ", " + s + ";");
       return r;
-    });
+    }, {s});
   }
   // promoted slot register => the stores to it so far: an if's join keeps a slot's fact when neither branch stored it
   std::map<std::string, unsigned> slot_stores;

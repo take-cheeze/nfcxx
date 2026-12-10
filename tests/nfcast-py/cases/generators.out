@@ -1,0 +1,29 @@
+[0, 1, 2, 3] [0, 2, 4] 5050
+0 1 done
+StopIteration
+0 1 2
+returned ['a', 'b']
+outer got inner-ret:S
+1 2 10 20 0 1
+outer stopped outer-ret
+gen caught boom
+1 recovered
+thrower finally
+closed
+RuntimeError generator ignored GeneratorExit
+got GeneratorExit
+close twice ok
+RuntimeError generator raised StopIteration
+generator [1, 9] []
+gen caught via delegation
+1 recovered
+thrower finally
+delegator finally
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+1 [2, 3] end
+[1]
+True
+ValueError generator already executing
+[(0, 'a'), (1, 'b'), (2, 'c')] [(0, 0), (1, 1)] {0: 0, 1: 1} ['0', '1', '2'] [2, 1, 0]
+3 3 True False 0,1,2
+0 1 2 [0, 1, 'x', 'y'] (0, 1) True

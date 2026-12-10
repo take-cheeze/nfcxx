@@ -16,6 +16,8 @@
 #                            the stack of the frames of the SSA route (docs/notes/pathb-ssa-qbe.md, "Frames"), not gcc's
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
+#   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
+#                            its hot loop
 #   NFCAST_TIER_CACHE=dir   where the tier keeps the code it compiles (default: the library's, under $TMPDIR; a rerun reuses it)
 #   LUA   a Lua 5.4.9 interpreter (optional). When set, the programs of tests/ast/cases and tests/ast/bytecode/cases are dumped with
 #         string.dump and each dump is run (plain, with forced collection, and with the tier at threshold 1); the dump must print what
@@ -23,7 +25,7 @@
 #         refuse.lua (a to-be-closed variable) must be refused at load time (docs/notes/ast.md, "Bytecode"). Without LUA this is skipped
 cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
-srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
+srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -107,13 +109,58 @@ for be in $backends; do
   # for the process, docs/notes/profiler.md, "Next steps", item 4). tri makes 11 calls, fib(20) makes 21891.
   rm -f "$out/two.prof"
   if ! (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_PROFILE=1 NFCXX_PROFILE="$out/two.prof" "$out/driver" two.lua > "$out/two.out" 2> "$out/two.err") ||
-     ! grep -qx "55" "$out/two.out" || ! grep -qx "6765" "$out/two.out" || ! "$out/check_any" "$out/two.prof" | grep -q "sites=2 pairs=21902 threads=1"; then
+     ! grep -qx "55" "$out/two.out" || ! grep -qx "6765" "$out/two.out" || ! "$out/check_any" "$out/two.prof" | grep -q "sites=2 pairs=21902 threads=1" ||
+     ! grep -qa "nfcast_tier:two.lua:3:local 'tri'" "$out/two.prof" || ! grep -qa "nfcast_tier:two.lua:4:local 'fib'" "$out/two.prof"; then
     echo "FAIL $be ast profile two units"; cat "$out/two.out"; head -5 "$out/two.err"; "$out/check_any" "$out/two.prof" 2>&1 | head -3; prof_ok=0; fail=1
+  fi
+  # The JIT's loops (docs/notes/profiler.md, "nfcast JIT"): the host calls the runtime around each run of a loop's machine code, and
+  # names the loop's site; how many runs there are depends on when each loop is taken over, so the check is the names and the pairing.
+  rm -f "$out/jit.prof"
+  if ! (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_PROFILE=1 NFCXX_PROFILE="$out/jit.prof" "$out/driver" --jit jit.lua > "$out/jit.out" 2> "$out/jit.err") ||
+     ! grep -q "^25000250000" "$out/jit.out" || ! "$out/check_any" "$out/jit.prof" > /dev/null ||
+     ! grep -qa "nfcast_jit:jit.lua:7:for" "$out/jit.prof" || ! grep -qa "nfcast_jit:jit.lua:11:while" "$out/jit.prof"; then
+    echo "FAIL $be ast profile jit"; cat "$out/jit.out"; head -5 "$out/jit.err"; "$out/check_any" "$out/jit.prof" 2>&1 | head -3; prof_ok=0; fail=1
   fi
   rm -f "$out/plain.prof"
   (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCXX_PROFILE="$out/plain.prof" "$out/driver" fib.lua > "$out/plain.out") && grep -qx "6765" "$out/plain.out" && test ! -e "$out/plain.prof" ||
     { echo "FAIL $be ast profile: a profile written without NFCAST_TIER_PROFILE"; fail=1; prof_ok=0; }
-  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile, and no profile without NFCAST_TIER_PROFILE"
+  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile with their functions named, the JIT's loops are named sites, and no profile without NFCAST_TIER_PROFILE"
+  # The sampling profiler of the JIT's loops (docs/notes/ast.md, "JIT profile"; x86-64 Linux only): --jit-profile writes the report to
+  # NFCAST_JIT_PROFILE_OUT, and it names the hot loop of jit_hot.lua by its line. The samples are not counted here (tests/ast/jit.cpp
+  # checks that they land in the loop); the program's output must not change.
+  if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    rm -f "$out/jitprof.txt"
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_JIT_PROFILE_OUT="$out/jitprof.txt" "$out/driver" --jit-profile jit_hot.lua > "$out/jitprof.out" 2> "$out/jitprof.err") &&
+       grep -qx "59800167166833333" "$out/jitprof.out" && grep -q "^nfcast JIT profile: " "$out/jitprof.txt" && grep -q "for loop at jit_hot.lua:4 in main chunk" "$out/jitprof.txt"; then
+      echo "ok   $be ast jit profile: --jit-profile reports the hot loop of jit_hot.lua ($(head -1 "$out/jitprof.txt" | sed 's/^nfcast JIT profile: //'))"
+    else
+      echo "FAIL $be ast jit profile"; cat "$out/jitprof.out"; head -5 "$out/jitprof.err"; head -8 "$out/jitprof.txt" 2>/dev/null; fail=1
+    fi
+    # perf (docs/notes/ast.md, "JIT", "perf"): NFCAST_JIT_PERF=dump writes a jitdump whose code load of the loop is preceded by its
+    # debug info, the Lua lines 4 to 6 (tests/ast/jitdump_check.c checks the layout too); NFCAST_JIT_PERF=map lists the loop.
+    gcc -std=c11 -O2 -Wall -Wextra -Werror tests/ast/jitdump_check.c -o "$out/jitdump_check" || { echo "FAIL $be ast jit perf (jitdump_check)"; fail=1; }
+    rm -rf "$out/perfdir"; mkdir -p "$out/perfdir"
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_JIT_PERF=dump NFCAST_JIT_PERF_DIR="$out/perfdir" "$out/driver" --jit jit_hot.lua > "$out/perfdump.out" 2>&1) &&
+       grep -qx "59800167166833333" "$out/perfdump.out" &&
+       "$out/jitdump_check" "$out"/perfdir/jit-*.dump nfcast_jit:jit_hot.lua:4:for 4 5 6 > "$out/perfdump.check" 2>&1 &&
+       pid=$(cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_JIT_PERF=map sh -c 'echo $$; exec "$0" --jit jit_hot.lua' "$out/driver" | head -1) &&
+       grep -q " nfcast_jit:jit_hot.lua:4:for$" "/tmp/perf-$pid.map"; then
+      echo "ok   $be ast jit perf: the jitdump carries the loop's code and its Lua lines, the perf map names the loop"
+    else
+      echo "FAIL $be ast jit perf"; cat "$out/perfdump.out" "$out/perfdump.check" 2>/dev/null | head -8; fail=1
+    fi
+    rm -f "/tmp/perf-${pid:-none}.map"
+    # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
+    # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
+    rm -f "$out/jitprof.prof"
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_PROFILE=1 NFCXX_PROFILE="$out/jitprof.prof" NFCAST_JIT_PROFILE_OUT="$out/jitprof2.txt" "$out/driver" --jit-profile jit_hot.lua > "$out/jitprof2.out" 2> "$out/jitprof2.err") &&
+       grep -qx "59800167166833333" "$out/jitprof2.out" && "$out/check_any" "$out/jitprof.prof" > /dev/null &&
+       grep -qa "for loop at jit_hot.lua:4 in main chunk" "$out/jitprof.prof" && grep -qa "nfcast_jit:jit_hot.lua:4:for" "$out/jitprof.prof"; then
+      echo "ok   $be ast jit profile in the profile file: the samples chunk and the loop's site"
+    else
+      echo "FAIL $be ast jit profile in the profile file"; cat "$out/jitprof2.out"; head -5 "$out/jitprof2.err"; "$out/check_any" "$out/jitprof.prof" 2>&1 | head -3; fail=1
+    fi
+  fi
   # The compute count (docs/notes/profiler.md, "Next steps", item 3): State::stats.node_evals counts the interpreter's node evaluations
   # only in a build with -DNFCAST_COUNT_NODES (the default build compiles the counter out, so its count is 0). This block builds the
   # whole engine and the driver once more with that define, into $out/count, and runs tests/ast/counts/loop.lua there: it makes exactly

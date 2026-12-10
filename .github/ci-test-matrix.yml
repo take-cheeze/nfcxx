@@ -1,7 +1,8 @@
 # The entries of the `test` job's matrix in ci.yml (one job per entry). They live here, not in the workflow, so that the
 # selection step (scripts/ci-scope.rb, job pathb-changes) can leave entries out and the leg never starts: an entry with
 # `gcc_only: true` exists only for the gcc backend, which runs on pushes to main only (GCC_BACKEND, top of ci.yml). Every
-# other key is read by the job's steps as matrix.<key> (go, interp, sqlvm, onnx, suite, group, backend, pathb, dotnet, mrbbc, run, name).
+# other key is read by the job's steps as matrix.<key> (go, interp, sqlvm, onnx, suite, group, backend, pathb, dotnet, mrbbc, emsdk,
+# run, name).
 # mrbbc: true restores the driver's compiled helpers (built by the build job) so the entry's driver runs them, not its Ruby.
 # Mixed entries (qbe and gcc in one `run`) guard their gcc lines with `[ "$GCC_BACKEND" = 1 ]`.
 # The short suites share a leg in groups (a leg costs a runner slot and ~1-1.5 min of checkout and cache restores, more than
@@ -151,7 +152,16 @@
     POLY_PROGRAMS=sql NFCXX_BACKEND=gcc tests/poly/run.sh
 - name: nfcast engine and tier (Path B backend)
   pathb: true   # NFCXX_BACKEND=pathb needs the Path B harness
-  run: NFCXX_BACKEND=pathb tests/ast/run.sh
+  emsdk: true   # tests/nfcast-py/run_wasm.sh
+  # nfcast-py (lib/ast/py) shares this leg: plain C++17 built with the host compiler, then 32-bit (-m32), wasm under node,
+  # and a compile for the Wio Terminal's Cortex-M4 (the PSP's psp-g++ is not on the runner: rpg-maker-clone's psp shell)
+  run: |
+    NFCXX_BACKEND=pathb tests/ast/run.sh
+    tests/nfcast-py/run.sh
+    sudo apt-get install -y -q g++-multilib gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+    NFCAST_PY_FLAGS=-m32 tests/nfcast-py/run.sh
+    NFCAST_PY_CROSS_REQUIRE=wio tests/nfcast-py/cross_check.sh
+    (source build/emsdk/emsdk_env.sh && tests/nfcast-py/run_wasm.sh)
 - name: nfcast engine and tier (gcc backend)
   gcc_only: true
   run: NFCXX_BACKEND=gcc tests/ast/run.sh

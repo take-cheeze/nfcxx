@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # nfcpoly: build the host test (tests/poly/host.cpp with lib/poly/nfcpoly.cpp and the language backends) with nfcxx and run
-# it, per back end. The languages' interpreters are built per back end, unpatched, by scripts/setup-poly.sh (mruby with C++
-# exceptions), scripts/setup-poly-lua.sh (Lua with ldo.c as C++) and scripts/setup-poly-js.sh (QuickJS, plain C); Python is the
+# it, per back end. Ruby is nfcast-rb (lib/poly/nfcpoly_rb.cpp: the engine is a shared library built once by
+# scripts/setup-poly-rb.sh, for both back ends). The other languages' interpreters are built per back end, unpatched, by
+# scripts/setup-poly-lua.sh (Lua with ldo.c as C++) and scripts/setup-poly-js.sh (QuickJS, plain C); Python is the
 # system CPython (python3-config), and is skipped with a SKIP line when its development files are missing. Go is yaegi in a cgo
 # shared library built by scripts/setup-poly-go.sh (one library for both back ends), skipped with a SKIP line when Go or the
 # module proxy is missing. ASTro's luastro is built by scripts/setup-poly-astro.sh (ASTroGen is Ruby, the source comes from GitHub:
@@ -19,15 +20,18 @@ cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 langs=${POLY_LANGS:-"ruby lua python ast js go astro"}
 programs=${POLY_PROGRAMS:-"host ops"}
-astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
+# Ruby: the mruby C API layer over the runtime (tests/mrbbc/runtime/mruby_compat) and the engine library (scripts/setup-poly-rb.sh)
+rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb)
+rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
+astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
   defs=(); incs=(-I lib/poly); srcs=(); libs=(); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)
-        if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly.sh 2>&1); then echo "FAIL $be poly ruby (mruby build)"; tail -20 <<<"$out"; bad=1; continue; fi
-        defs+=(-DTEST_RUBY); incs+=(-I build/poly/$be/include); srcs+=(lib/poly/nfcpoly_mruby.cpp); libs+=(build/poly/$be/lib/libmruby.a); built+=(ruby) ;;
+        if ! out=$(scripts/setup-poly-rb.sh 2>&1); then echo "FAIL $be poly ruby (nfcast-rb engine build)"; tail -20 <<<"$out"; bad=1; continue; fi
+        defs+=(-DTEST_RUBY); incs+=("${rbincs[@]}"); srcs+=(lib/poly/nfcpoly_rb.cpp); libs+=("${rblibs[@]}"); built+=(ruby) ;;
       lua)
         if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly-lua.sh 2>&1); then echo "FAIL $be poly lua (Lua build)"; tail -20 <<<"$out"; bad=1; continue; fi
         defs+=(-DTEST_LUA); incs+=(-I build/poly-lua/$be/include); srcs+=(lib/poly/nfcpoly_lua.cpp); libs+=(build/poly-lua/$be/lib/liblua.a); built+=(lua) ;;

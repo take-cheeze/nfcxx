@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 require_relative 'mrbbc_build'
+require_relative 'reference_ruby'
 require 'json'
 
 # The mrbbc script-world route uses the existing shell-word case format and exact CRuby parity.
@@ -34,10 +35,11 @@ module ScriptWorldMrbbcRun
                                                output: File.join(dir, 'script'), return_status: true)
       seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
       puts format('mrbbc build to executable: %.3f s; %d bytes', seconds, File.size(executable))
+      ruby_env, ruby = ScriptWorldReferenceRuby.command
       bad = 0
       cases.each do |case_args, uncaught|
         args, input = options[:cases_format] == 'base64-json' ? [case_args, ''] : split_stdin(case_args, chdir)
-        expected = capture([RbConfig.ruby, reference, *args], chdir, input)
+        expected = capture([*ruby, reference, *args], chdir, input, ruby_env)
         actual = capture([executable, *args], chdir, input)
         if uncaught
           expected[1] = without_backtrace(expected[1])
@@ -54,6 +56,7 @@ module ScriptWorldMrbbcRun
         args, input = split_stdin(Shellwords.split(bench), chdir)
         puts "benchmark: #{bench} (best of #{options[:repeat]}; includes process startup)"
         { 'mrbbc' => [executable, *args], 'CRuby' => [RbConfig.ruby, reference, *args] }.each do |label, command|
+          # the benchmark keeps the plain command: its CRuby time is the one users see
           times = Array.new(options[:repeat]) do
             start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             _, _, status = capture(command, chdir, input)
@@ -72,8 +75,8 @@ module ScriptWorldMrbbcRun
     [args.drop(1), File.binread(File.expand_path(args.first[1..], chdir))]
   end
 
-  def self.capture(command, chdir, input)
-    out, err, status = Open3.capture3(*command, chdir: chdir, stdin_data: input, binmode: true)
+  def self.capture(command, chdir, input, env = {})
+    out, err, status = Open3.capture3(env, *command, chdir: chdir, stdin_data: input, binmode: true)
     [out, err, status.exitstatus || "signal #{status.termsig}"]
   end
 
