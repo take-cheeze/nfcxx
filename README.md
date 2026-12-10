@@ -74,6 +74,7 @@ tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit statu
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR, no assembler or linker (docs/notes/qbe-mir.md)
 tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)
+tests/qbe-mir/cases.sh    # tests/cases/*.cpp: nfcxx (Path B) IL run in process by qbemir (QBE_MIR_FLAGS=--eh-terminate)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".
