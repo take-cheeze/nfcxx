@@ -2304,6 +2304,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
   if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
   if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
+  if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
+  if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -7782,7 +7784,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError", "RegexpError"};
+                                                "NoMatchingPatternError", "RegexpError", "IOError", "EOFError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7800,6 +7802,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   /* a Regexp that does not compile (Regexp.new of a bad pattern) */
   if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
+  if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_EOF_ERROR) sup = builtin_cls(BC_IO_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
