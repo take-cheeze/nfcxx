@@ -19,6 +19,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | continuous, two groups of 32 in threads (`--groups 2`) | 226/256 | 9157/9876 (93%) | 43.5 tok/s |
 | the same, weight prefetch and `down` summed on the card | 225/256 | 9135/9876 (92%) | 46.0 tok/s |
 | the same, silu(gate) * up on the card (`--swiglu`) | 223/256 | 9010/9876 (91%) | 49.8 tok/s |
+| the same, the whole MLP on the card (`--mlp`) | 225/256 | 9071/9876 (92%) | 64.1 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -111,6 +112,16 @@ translations at once:
   two buffers misaligns; a buffer the DPU reads directly must be 1-D and indexed by a loop inside the DPU block,
   and too many such values fail register allocation. So the GEMM datapaths apply the row scale (IFD 1, one
   buffer) and write g and u side by side; one elementwise datapath then streams (g, u) and their column scales.
+- **The whole MLP on the card** (`card_build.py --mlp ACT_SCALES.json`): core c's quarter of the intermediate
+  columns is exactly down's K part c, so each core runs gate/up, SwiGLU, quantizes act and multiplies it by its
+  rows of down; the graph returns the four partial products (the host sums them), and neither gate_up's output nor
+  down's input crosses PCIe. act is quantized at a fixed per-layer scale (calibrated max x 2 / 127 on the GPTQ
+  calibration tokens, folded into up's column scales) into three int8 parts (v = p0 + p1 / 254 + p2 / 254^2:
+  a row's small values keep their precision); rounding on the DPU is v + 1536 - 1536 (float18 has a 10-bit
+  mantissa), the int8 cast saturates. In simulation (`sim --silu-luts 2 --down-scale`) as accurate as the host
+  MLP. Trap: DPU literal constants of later datapaths are staged by the compiler at L1 offset 0, over buffers
+  earlier datapaths still read (row 0 of g/u came out inf in some lanes): the quantize and down datapaths take
+  their constants through IFD 1 from a buffer of ours, and the SiLU LUT is loaded into registers once (`A.init`).
 - **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
   decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
@@ -124,6 +135,7 @@ plamo3_hybrid.py pack CHECKPOINT PACKED                      # int8 per channel 
 plamo3_gptq.py CHECKPOINT GPTQ --bits 8 --group 0 --ids CAL_IDS.npy
 plamo3_hybrid.py pack-gptq PACKED PACKED_GPTQ --gptq GPTQ
 plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arithmetic on the host
-card_build.py PACKED_GPTQ card64sw.axm --rows 64 --swiglu    # 97 graphs, 2.6 GB
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64sw.axm --batch 64 --rows 64 --groups 2   # on the card host
+plamo3_hybrid.py calib PACKED_GPTQ CAL_IDS.npy --out ACT_SCALES.json   # the MLP act's per-layer scales
+card_build.py PACKED_GPTQ card64mlp.axm --rows 64 --mlp ACT_SCALES.json   # 73 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64mlp.axm --batch 64 --rows 64 --groups 2   # on the card host
 ```
