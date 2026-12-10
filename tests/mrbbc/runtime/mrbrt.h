@@ -614,6 +614,17 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 void mrbbc_vals_sum(MV *dst, const MV *src, long n);
 void mrbbc_mret_ask(void);
 long mrbbc_mret_take(void);
+/* Floats returned unboxed (mrb_lower.cpp's flt_ret) */
+void mrbbc_fret_ask(void);
+long mrbbc_fret_take(void);
+void mrbbc_fret_give(double d);
+long mrbbc_fret_got(void);
+double *mrbbc_fret_slot(void);
+/* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
+void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
+void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
+void mrbbc_flt_stage(long i, double d);
+int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask);
 /* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
  * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
  * epoch; an owned instance that died; and the owned value a method returns to its caller. */
