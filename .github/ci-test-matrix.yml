@@ -151,7 +151,10 @@
     POLY_PROGRAMS=sql NFCXX_BACKEND=gcc tests/poly/run.sh
 - name: nfcast engine and tier (Path B backend)
   pathb: true   # NFCXX_BACKEND=pathb needs the Path B harness
-  run: NFCXX_BACKEND=pathb tests/ast/run.sh
+  # nfcast-py (lib/ast/py) shares this leg: plain C++17 built with the host compiler, under a minute
+  run: |
+    NFCXX_BACKEND=pathb tests/ast/run.sh
+    tests/nfcast-py/run.sh
 - name: nfcast engine and tier (gcc backend)
   gcc_only: true
   run: NFCXX_BACKEND=gcc tests/ast/run.sh
