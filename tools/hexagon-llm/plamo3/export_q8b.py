@@ -8,7 +8,11 @@ quantizes the first's residual), fused into one GEMM where the stacked K fits th
 Inputs and outputs are those of plamo3_onnx.build_block(state=True), so run_phone_spec.py's block_inputs drives them.
 
   export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 256] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
-               [--head 1] [--concat-attn]
+               [--head 1] [--split-scores | --concat-attn] [--batch]
+
+By default each layer writes the block's keys and values into the cache first and attends over the slots alone; attn_mask is
+then [rows, C], the slots after the writes (run_q8b.py slot_mask). --split-scores and --concat-attn build the earlier forms,
+whose attn_mask is [rows, C + rows] (run_q8b.py --block-mask).
 """
 
 import argparse
@@ -37,7 +41,7 @@ KEYS = {
 
 
 def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, qdir, fuse_terms, kt_cache=False, split_attn=False, past_k_len=0,
-               block_mask=False):
+               block_mask=False, first=None, std=False):
     nh, nkv, hd, inter = m.nh, m.nkv, m.hd, m.I
     g = nh // nkv
     p = f"model.layers.layers.{i}."
@@ -48,6 +52,13 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
         name = f"l{i}_w_{key}"
         if not terms:
             return b.node("MatMul", [x, b.const(name, B)])
+        if std:
+            assert terms == 1 and not fuse_terms, "--std: one int4 term"
+            if z is not None:
+                q, s = z[key + "_q"].T.astype(np.int8), z[key + "_s"].astype(np.float32)
+            else:
+                q, s = quant_g128(B)
+            return b.node("MatMul", [x, std_q4(b, name, q, s)])
         fuse = fuse_terms and terms > 1 and terms * B.shape[0] <= Q4_MAX_K
         y, qs, ss = None, [], []
         for t in range(terms):
@@ -70,9 +81,14 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     def gain(name, off):
         return b.const(f"l{i}_{name}", (off + m.w(p + name + ".weight")).astype(np.float32))
 
-    cos3, sin3 = rope_cs[(i + 1) % m.pattern == 0]
+    cos3, sin3 = rope_cs.get((i + 1) % m.pattern == 0, (None, None))
 
     def rope(x):
+        if std:  # x [rows, heads, hd] -> RotaryEmbedding over [1, heads, rows, hd] -> [heads, rows, hd]
+            nhx = c["nh_of"][x]
+            x4 = b.node("Reshape", [b.node("Transpose", [x], perm=[1, 0, 2]), c[f"r4_{nhx}"]])
+            y = b.node("RotaryEmbedding", [x4, *c["rope_half"][(i + 1) % m.pattern == 0], c["pos2"]], interleaved=0)
+            return b.node("Reshape", [y, c[f"r3_{nhx}"]])
         x1 = b.node("Slice", [x, c["s0"], c["sh"], c["axl"]])
         x2 = b.node("Slice", [x, c["sh"], c["shd"], c["axl"]])
         rot = b.node("Concat", [b.node("Neg", [x2]), x1], axis=-1)
@@ -83,16 +99,43 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     shape_kv = b.const(f"l{i}_rkv", np.array([rows, nkv, hd], np.int64))
     shape_qg = b.const(f"l{i}_rqg", np.array([nkv, g, rows, hd], np.int64))
     shape_att = b.const(f"l{i}_ratt", np.array([rows, q_dim], np.int64))
-    x = b.rms(hidden, gain("pre_mixer_norm", 1.0), c["eps"])
+    rms = (lambda x, gn, eps: b.node("RMSNormalization", [x, gn], axis=-1, epsilon=1e-6)) if std else b.rms
+    x = rms(hidden, gain("pre_mixer_norm", 1.0), c["eps"])
     qkv = mm(x, "qkv")
     q, k, v = b.node_multi("Split", [qkv, b.const(f"l{i}_sqkv", np.array([q_dim, k_dim, k_dim], np.int64))], 3, axis=-1)
-    q = b.node("Transpose", [rope(b.rms(b.node("Reshape", [q, shape_q]), gain("mixer.q_norm", 1.0), c["eps"]))],
+    if std:
+        def head(t, n, gn):
+            t = b.node("RMSNormalization", [b.node("Reshape", [t, shape_q if n == nh else shape_kv]), gain(gn, 1.0)],
+                       axis=-1, epsilon=1e-6)
+            c["nh_of"][t] = n
+            return rope(t)  # [heads, rows, hd]
+        q, k = head(q, nh, "mixer.q_norm"), head(k, nkv, "mixer.k_norm")
+    else:
+      q = b.node("Transpose", [rope(rms_head(b, c, b.node("Reshape", [q, shape_q]), gain("mixer.q_norm", 1.0), hd))],
                perm=[1, 0, 2])
-    k = b.node("Transpose", [rope(b.rms(b.node("Reshape", [k, shape_kv]), gain("mixer.k_norm", 1.0), c["eps"]))],
-               perm=[1, 0, 2])
+      k = b.node("Transpose", [rope(rms_head(b, c, b.node("Reshape", [k, shape_kv]), gain("mixer.k_norm", 1.0), hd))],
+                 perm=[1, 0, 2])
     v = b.node("Transpose", [b.node("Reshape", [v, shape_kv])], perm=[1, 0, 2])
     qg = b.node("Reshape", [q, shape_qg])
-    if split_attn:
+    if first is not None:
+        # the block's keys and values written into the cache first (as build_block writes the next cache), then one score
+        # set over the C slots with first's slot mask: one max, sum and P @ V over 256 keys, no second score set for the
+        # block's own keys (whose 32-partial reductions the fork rendered lane by lane: ~0.3 ms a layer)
+        keep_m, keep_t, wsel_t, mask_s = first
+        kt_n = b.node("Transpose", [k], perm=[0, 2, 1])  # [nkv, hd, rows]
+        wk, wv = b.node("MatMul", [kt_n, wsel_t]), b.node("MatMul", ["wsel", v])
+        nk = b.node("Add", [b.node("Mul", [past_k, keep_t]), wk])  # [nkv, hd, C]
+        nv = b.node("Add", [b.node("Mul", [past_v, keep_m]), wv])  # [nkv, C, hd]
+        s = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, b.node("Unsqueeze", [nk, c["ax1"]])]), c["scale"]]), mask_s])
+        if std:
+            att = b.node("MatMul", [b.node("Softmax", [s], axis=-1), b.node("Unsqueeze", [nv, c["ax1"]])])
+        else:
+          e = b.node("Exp", [b.node("Sub", [s, b.node("ReduceMax", [s], axes=[-1], keepdims=1)])])
+          att = b.node("Div", [b.node("MatMul", [e, b.node("Unsqueeze", [nv, c["ax1"]])]),
+                               b.node("ReduceSum", [e, c["axl"]], keepdims=1)])
+        att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
+        k, v = nk, nv
+    elif split_attn:
         # no concat at all: the cache (C slots, K kept as [nkv, hd, C]) and the block's own keys are two score matrices sharing
         # one softmax -- a max over both, exp, and the two P @ V products summed and divided by both sums. Every axis stays a
         # multiple of 32 (C = 256): concatenating 248 cached and 8 new keys split a vector and became lane-by-lane code
@@ -129,28 +172,58 @@ def layer_body(b, m, c, i, hidden, rope_cs, past_k, past_v, mask, rows, terms, q
     else:
         kall = b.node("Concat", [past_k, k], axis=1)  # [nkv, C + rows, hd]
         kt = b.node("Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2])
-    if not split_attn:
+    if not split_attn and first is None:
         vg = b.node("Unsqueeze", [b.node("Concat", [past_v, v], axis=1), c["ax1"]])
         s = b.node("Add", [b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]]), mask])
         att = b.node("MatMul", [b.node("Softmax", [s], axis=-1), vg])
         att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
-    o = b.rms(mm(att, "o"), gain("post_mixer_norm", 0.2), c["eps"])
+    o = rms(mm(att, "o"), gain("post_mixer_norm", 0.2), c["eps"])
     h1 = b.node("Add", [hidden, o])
-    x = b.rms(h1, gain("pre_mlp_norm", 1.0), c["eps"])
+    x = rms(h1, gain("pre_mlp_norm", 1.0), c["eps"])
     gu = mm(x, "gu")
     gate, up = b.node_multi("Split", [gu, b.const(f"l{i}_sgu", np.array([inter, inter], np.int64))], 2, axis=-1)
     a = b.node("Mul", [b.node("Mul", [gate, b.node("Sigmoid", [gate])]), up])
-    mo = b.rms(mm(a, "d"), gain("post_mlp_norm", 0.2**1.5), c["eps"])
+    mo = rms(mm(a, "d"), gain("post_mlp_norm", 0.2**1.5), c["eps"])
     return b.node("Add", [h1, mo]), k, v
 
 
+def rms_head(b, c, x, gain, n):
+    """b.rms over a head (n = hd) with the 1 / n scale and eps applied before the sum: sqrt(sum(x^2 / n + eps / n)). The
+    reduction's second stage then ends in the sum alone (one op after it), which the fork keeps as 32 x 32 transpose blocks;
+    with the mean's scale and eps after it, both stages of the q and k norms rendered lane by lane (~0.13 ms a layer)."""
+    sq = b.node("Add", [b.node("Mul", [b.node("Mul", [x, x]), c["inv_hd"]]), c["eps_hd"]])
+    r = b.node("Sqrt", [b.node("ReduceSum", [sq, c["axl"]], keepdims=1)])
+    return b.node("Mul", [b.node("Div", [x, r]), gain])
+
+
+def std_q4(b, name, q, s):
+    """q [K, N] codes in [-8, 7], s [K / 128, N] scales -> a standard blockwise int4 DequantizeLinear (axis 0, block_size 128),
+    which onnxsim.fuse_dequantize_matmul_nbits turns into com.microsoft::MatMulNBits with the MatMul it feeds"""
+    K, N = q.shape
+    u = (q.astype(np.int8).reshape(-1) & 15).astype(np.uint8)  # INT4: element 2i in the low nibble of byte i
+    b.inits.append(h.make_tensor(name + "_q", T.INT4, [K, N], (u[0::2] | (u[1::2] << 4)).tobytes(), raw=True))
+    sc = b.const(name + "_s", s.astype(np.float32))
+    return b.node("DequantizeLinear", [name + "_q", sc], axis=0, block_size=128)
+
+
 def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False,
-                block_mask=False):
+                block_mask=False, write_first=False, std=False):
+    assert not std or write_first, "--std: the write-first form"
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)
+    if std:
+        # RotaryEmbedding (opset 23): cos / sin caches [MAX_POS, hd / 2] (the tables' halves are equal) and position_ids [1, rows]
+        c["rope_half"] = {full: tuple(b.const(f"{n}_half_{int(full)}", t[:, : m.hd // 2])
+                                      for n, t in zip(("cos", "sin"), P._rope_tables(m, full, MAX_POS)))
+                          for full in (False, True)}
+        c["pos2"] = b.node("Unsqueeze", ["position_ids", b.const("ax0", np.array([0], np.int64))])
+        c["nh_of"] = {}
+        for n in {m.nh, m.nkv}:
+            c[f"r4_{n}"] = b.const(f"r4_{n}", np.array([1, n, rows, m.hd], np.int64))
+            c[f"r3_{n}"] = b.const(f"r3_{n}", np.array([n, rows, m.hd], np.int64))
     rope_cs = {}
-    for full in (False, True):
+    for full in ((False, True) if not std else ()):
         cos, sin = P._rope_tables(m, full, MAX_POS)
         rope_cs[full] = tuple(
             b.node("Unsqueeze", [b.node("Gather", [b.const(f"{n}_tab_{int(full)}", t), "position_ids"], axis=0), c["ax1"]])
@@ -159,12 +232,17 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
     inputs = [
         h.make_tensor_value_info("hidden", T.FLOAT, [rows, H]),
         h.make_tensor_value_info("position_ids", T.INT64, [rows]),
-        h.make_tensor_value_info("attn_mask", T.FLOAT, [rows, cache_len + rows]),
+        # (write_first: the mask over the C slots after this pass's writes -- run_q8b.py slot_mask -- instead of the cache's
+        # slots before them and the block's rows)
+        h.make_tensor_value_info("attn_mask", T.FLOAT, [rows, cache_len if write_first else cache_len + rows]),
         h.make_tensor_value_info("wsel", T.FLOAT, [cache_len, rows]),
         h.make_tensor_value_info("wmask", T.FLOAT, [cache_len, 1]),
     ]
     keep_m = b.node("Sub", [b.const("one_c", np.array(1.0, np.float32)), "wmask"])
     keep_t, wsel_t = (b.node("Transpose", [x], perm=[1, 0]) for x in (keep_m, "wsel")) if kt_cache else (None, None)
+    c["inv_hd"] = b.const("inv_hd", np.array(1.0 / hd, np.float32))
+    c["eps_hd"] = b.const("eps_hd", np.array(1e-6 / hd, np.float32))  # (_common eps / hd)
+    first = (keep_m, keep_t, wsel_t, "attn_mask") if write_first else None
     outputs = []
     hidden = "hidden"
     for i in layers:
@@ -173,8 +251,12 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         for n, s in ((pk, kshape), (pv, [nkv, cache_len, hd])):
             inputs.append(h.make_tensor_value_info(n, T.FLOAT, s))
         hidden, k, v = layer_body(b, m, c, i, hidden, rope_cs, pk, pv, "attn_mask", rows, terms, qdir, fuse_terms, kt_cache, split_attn,
-                                  cache_len, block_mask)
+                                  cache_len, block_mask, first, std)
         for past, new, s, t in ((pk, k, kshape, kt_cache), (pv, v, [nkv, cache_len, hd], False)):
+            if first is not None:  # layer_body wrote the cache already
+                b.nodes.append(h.make_node("Identity", [new], [f"next_{past}"]))
+                outputs.append(h.make_tensor_value_info(f"next_{past}", T.FLOAT, s))
+                continue
             kept = b.node("Mul", [past, keep_t if t else keep_m])
             written = b.node("MatMul", [new, wsel_t] if t else ["wsel", new])
             b.nodes.append(h.make_node("Add", [kept, written], [f"next_{past}"]))
@@ -182,33 +264,37 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
     if head_terms:
         # the final norm, the LM head as group-int4 terms and each row's greedy choice: output 0 is the token ids (as float,
         # exact below 2^24) instead of the hidden state, so a pass returns 4 bytes a row and the host runs no head
-        x = b.rms(hidden, b.const("final_gain", (1.0 + m.w("model.norm.weight")).astype(np.float32)), c["eps"])
+        fg = b.const("final_gain", (1.0 + m.w("model.norm.weight")).astype(np.float32))
+        x = b.node("RMSNormalization", [hidden, fg], axis=-1, epsilon=1e-6) if std else b.rms(hidden, fg, c["eps"])
         W = np.ascontiguousarray(m.w("lm_head.weight").T, dtype=np.float32)  # [H, V]
         lg = None
         for t in range(head_terms):
             q, s = quant_g128(W)
             W = W - dequant_g128(q, s)
-            pr = b.node("MatMul", [x, P._qconst4_grouped(b, f"head_t{t}", q, s)])
+            pr = b.node("MatMul", [x, (std_q4 if std else P._qconst4_grouped)(b, f"head_t{t}", q, s)])
             lg = pr if lg is None else b.node("Add", [lg, pr])
-        # argmax in two levels: the max of each 128-logit block, the block holding the largest, then the argmax inside it
-        # (the same first index as one ArgMax). The fork compiles a single ArgMax over 107520 logits to scalar-like
-        # reductions (35 ms a pass on the Q8B); this is 0.25 ms.
-        V, Bk = W.shape[1], 128
-        assert V % Bk == 0
-        lg3 = b.node("Reshape", [lg, b.const("am_s3", np.array([rows, V // Bk, Bk], np.int64))])
-        blk = b.node("ArgMax", [b.node("ReduceMax", [lg3], axes=[-1], keepdims=0)], axis=-1, keepdims=1)  # [rows, 1]
-        bi = b.node("Expand", [b.node("Unsqueeze", [blk, b.const("am_ax2", np.array([2], np.int64))]),
-                               b.const("am_e", np.array([rows, 1, Bk], np.int64))])
-        j = b.node("ArgMax", [b.node("GatherElements", [lg3, bi], axis=1)], axis=-1, keepdims=0)  # [rows, 1]
-        ids = b.node("Add", [b.node("Mul", [blk, b.const("am_b", np.array(Bk, np.int64))]), j])
-        ids = b.node("Reshape", [ids, b.const("am_s1", np.array([rows], np.int64))])
+        if std:  # one ArgMax: nfcxx's kernel does the blocks itself
+            ids = b.node("ArgMax", [lg], axis=-1, keepdims=0)
+        else:
+            # argmax in two levels: the max of each 128-logit block, the block holding the largest, then the argmax inside it
+            # (the same first index as one ArgMax). The fork compiles a single ArgMax over 107520 logits to scalar-like
+            # reductions (35 ms a pass on the Q8B); this is 0.25 ms.
+            V, Bk = W.shape[1], 128
+            assert V % Bk == 0
+            lg3 = b.node("Reshape", [lg, b.const("am_s3", np.array([rows, V // Bk, Bk], np.int64))])
+            blk = b.node("ArgMax", [b.node("ReduceMax", [lg3], axes=[-1], keepdims=0)], axis=-1, keepdims=1)  # [rows, 1]
+            bi = b.node("Expand", [b.node("Unsqueeze", [blk, b.const("am_ax2", np.array([2], np.int64))]),
+                                   b.const("am_e", np.array([rows, 1, Bk], np.int64))])
+            j = b.node("ArgMax", [b.node("GatherElements", [lg3, bi], axis=1)], axis=-1, keepdims=0)  # [rows, 1]
+            ids = b.node("Add", [b.node("Mul", [blk, b.const("am_b", np.array(Bk, np.int64))]), j])
+            ids = b.node("Reshape", [ids, b.const("am_s1", np.array([rows], np.int64))])
         b.nodes.append(h.make_node("Cast", [ids], ["token_out"], to=T.FLOAT))
         outputs.insert(0, h.make_tensor_value_info("token_out", T.FLOAT, [rows]))
     else:
         b.nodes.append(h.make_node("Identity", [hidden], ["hidden_out"]))
         outputs.insert(0, h.make_tensor_value_info("hidden_out", T.FLOAT, [rows, H]))
     graph = h.make_graph(b.nodes, f"plamo3_q8b_{layers[0]}_{layers[-1]}", inputs, outputs, b.inits)
-    proto = h.make_model(graph, opset_imports=[h.make_opsetid("", P.OPSET)])
+    proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 23 if std else P.OPSET)])
     proto.ir_version = 9
     return P._save(proto, out_path, external=False)
 
@@ -227,9 +313,16 @@ def main() -> int:
     ap.add_argument("--fuse-terms", action="store_true")
     ap.add_argument("--concat-attn", action="store_true",
                     help="attend over Concat(cache, block) with the K cache as [nkv, C, hd] (the earlier form)")
+    ap.add_argument("--split-scores", action="store_true",
+                    help="the cache and the block's own keys as two score sets (the earlier form): by default the block is "
+                         "written into the cache first and attended there")
     ap.add_argument("--batch", action="store_true",
-                    help="the block's own keys take the host's mask columns (run_q8b.py --batch: rows of several sequences)")
+                    help="with --split-scores: the block's own keys take the host's mask columns (run_q8b.py --batch: rows of "
+                         "several sequences). The default form needs no flag: its mask is the host's")
     ap.add_argument("--head", type=int, default=0, help="int4 terms of an LM head + ArgMax appended to the last program")
+    ap.add_argument("--std", action="store_true",
+                    help="standard ONNX ops for nfcxx (compile_nfcxx.rb, after onnxsim.fuse_dequantize_matmul_nbits): int4 "
+                         "DequantizeLinear, RMSNormalization, RotaryEmbedding, Softmax and one ArgMax (opset 23)")
     a = ap.parse_args()
     m = R.Plamo3Reference.from_checkpoint(a.checkpoint)
     os.makedirs(a.out, exist_ok=True)
@@ -238,7 +331,8 @@ def main() -> int:
         end = min(start + a.chunk - 1, hi)
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
-                    a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch)
+                    a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch,
+                    not a.concat_attn and not a.split_scores, a.std)
         print("chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True)
         m._cache.clear()
     return 0

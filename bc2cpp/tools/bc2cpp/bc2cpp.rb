@@ -1604,12 +1604,14 @@ BC2CPP_MAIN = lambda do
     require_relative 'main_reachability'
     definitions = CodeGen.block_self_bodies.merge(registry) { |_name, original, settled| (original + settled).uniq }
     main_reach = MainReachability.analyze(ireps, definitions, MainRoots.selected, native_paths: native_paths || [],
-                                         prunable_keys: gen.unregistered_keys(lists: StaticDispatchLists.current), aliases: CodeGen.core_aliases || {},
-                                         boot_world: !MainRoots.env_path('BC2CPP_WORLD_DUMP').nil?)
+                                         prunable_keys: MainReachability.prunable_keys(gen.unregistered_keys(lists: StaticDispatchLists.current), definitions),
+                                         aliases: CodeGen.core_aliases || {},
+                                         boot_world: MainRoots.world)
     warn "== main-root reachability: #{main_reach.labels.size}/#{ireps.size} instruction sequences retained =="
     main_reach.refusals.each { |reason| warn "  retain all: #{reason}" }
     main_reach.notes.each { |reason| warn "  retain named roots: #{reason}" }
     main_reach.dead_keys.sort.each { |key| warn "  unreachable: #{key}" }
+    main_reach.would_prune.sort.each { |key| warn "  unreachable if the world dump's trace is trusted: #{key}" }
   end
   # SHARED_GENERATION: everything above is the same for every unit; each continues from here in its own fork.
   if shared_units
@@ -3460,7 +3462,7 @@ BC2CPP_MAIN = lambda do
     keys = definitions.values.flatten.to_set { |d| "#{d.owner}##{d.name}" }
     evidence = MainReachability.analyze(ireps, definitions, MainRoots.selected, native_paths: native_paths || [],
                                         prunable_keys: keys, aliases: CodeGen.core_aliases || {}, seed_named: false, trace: true,
-                                        boot_world: !MainRoots.env_path('BC2CPP_WORLD_DUMP').nil?)
+                                        boot_world: MainRoots.world)
     entries = gen.named_registration_entries(compiled, registration_owners).map do |row|
       why = evidence.reasons.fetch(row[:name], [])
       row.merge(reasons: why, bounded_name_reached: evidence.names.include?(row[:name]))
@@ -3472,6 +3474,8 @@ BC2CPP_MAIN = lambda do
                world_digest: MainRoots.env_path('BC2CPP_WORLD_DUMP')&.then { |path| Digest::SHA256.file(path).hexdigest }, omission_digest: StaticDispatchLists.current.digest,
                native_inventory: ENV['BC2CPP_NATIVE_INVENTORY'],
                entries: entries, unresolved: evidence.notes, refusals: evidence.refusals,
+               world_trace: MainRoots.world&.trace, world_trust_trace: WorldDump.trust_trace?,
+               would_prune_if_trace_trusted: evidence.would_prune.sort,
                notice: 'Unreached entries are diagnostic candidates, not an omission proof.' }
     File.write(File.join(report_dir, "#{symbol}_named_reachability.json"), JSON.pretty_generate(report) + "\n")
   end

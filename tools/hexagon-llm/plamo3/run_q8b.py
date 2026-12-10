@@ -60,6 +60,18 @@ def batch_inputs(emb, spec, rows, cache_len, span):
     return hidden, pos, mask, wsel, wmask
 
 
+def slot_mask(mask, wsel, wmask):
+    """block_inputs / batch_inputs' mask [rows, C + rows] (the cache's slots before the pass, then the block's rows) in the
+    form export_q8b.py's programs take by default [rows, C]: the slots after the pass's writes, where a written slot shows
+    what its block row's column did and every other slot what the cache column did."""
+    C = wsel.shape[0]
+    out = mask[:, :C].copy()
+    slots, rows = np.nonzero(wsel)
+    out[:, slots] = mask[:, C + rows]
+    assert np.array_equal(np.sort(slots), np.nonzero(wmask[:, 0])[0])
+    return out
+
+
 def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
     """Greedy decoding of several prompts, batch of them at a time, over step(spec) -> the greedy token after each row
     (spec as batch_inputs takes it). Each pass gives every decoding sequence one row first, then fills the rest with
@@ -150,6 +162,9 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=0,
                     help="decode this many sequences at once (programs exported with export_q8b.py --batch): each owns "
                          "cache-len / batch slots, a pass packs their rows (one per decoding sequence, prompts fill the rest)")
+    ap.add_argument("--block-mask", action="store_true",
+                    help="programs exported with --split-scores or --concat-attn: the mask as [rows, cache + rows] (the cache "
+                         "before the pass, then the block's rows) instead of over the cache slots after the pass's writes")
     ap.add_argument("--batch-file", help="--batch: one text per line (default: --text)")
     ap.add_argument("--out-ids", help="--batch: write each sequence's output token ids here (JSON)")
     ap.add_argument("--sim-head-terms", type=int, default=0, help="host LM head quantized like export_q8b's int4 head")
@@ -202,6 +217,8 @@ def main() -> int:
         """one pass over the programs with these block inputs -> (logits [n, V] or None, the greedy token of each of the
         first n rows)"""
         hidden, pos, mask, wsel, wmask = feeds
+        if not a.block_mask:
+            mask = slot_mask(mask, wsel, wmask)
         last_events.clear()  # this pass's events, every request's (--no-chain sends one per program)
         for name, lo, hi in groups:
             inputs = [hidden, pos, mask, wsel, wmask]

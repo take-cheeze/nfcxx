@@ -363,7 +363,9 @@ check "guard options with -fstack-protector-strong" pb -c $sg -fstack-protector-
 used gcc int.c && tail -1 "$tmp/log" | grep -q 'stack-protector-guard' && ok "guard options with a protector (given before it): gcc" || bad "guard options with a protector: gcc" "$(tail -1 "$tmp/log")"
 refuses "an option gcc does not know is gcc's error" "unrecognized\|unknown" pb -c -fno-such-option "$tmp/int.c" -o "$tmp/x.o"
 # a compile that Path B itself refuses moves to gcc only when asked (NFCXX_PATHB_FALLBACK=gcc)
-printf 'typedef int v4 __attribute__((vector_size(16)));\nv4 f(v4 a, v4 b) { return a + b; }\n' > "$tmp/vec.c"   # a vector type: Path B has none
+# a call of an external function that passes a vector: Path B passes vectors in memory between its own routines, and the
+# SSE class another compiler's function expects is not lowered (docs/notes/pathb-vectors.md)
+printf 'typedef int v4 __attribute__((vector_size(16)));\nv4 ext(v4);\nv4 f(v4 a) { return ext(a); }\n' > "$tmp/vec.c"
 if ! pb -c "$tmp/vec.c" -o "$tmp/x.o" >/dev/null 2>&1; then
   ok "a unit Path B refuses fails without NFCXX_PATHB_FALLBACK"
   NFCXX_PATHB_FALLBACK=gcc pb -c "$tmp/vec.c" -o "$tmp/fb.o" >/dev/null 2>&1 && tail -1 "$tmp/log" | grep -q '^gcc .*Path B refused' &&

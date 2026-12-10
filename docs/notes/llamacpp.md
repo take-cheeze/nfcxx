@@ -345,3 +345,92 @@ chain, the signed `tid / 2` of a thread index nvcc divides unsigned) and about 4
 its shared stores (an `if (use_gate)` per store, each recomputing the shared address, where nvcc unswitches the stores).
 The tail's first `threadIdx.x < 32` check is a thread's own trap, so ptxas keeps a `BRA.DIV` before each row's
 shuffles. The q4_0 kernel without the gate is 2% slower in decode (9.68 against 9.48 us) and at parity in the harness.
+
+
+### flash_attn_ext_vec: prologue, frame and epilogue (2026-12-10)
+
+In decode (n_ctx 256, grid 1 x 4 x 14) each block runs the main loop once or not at all, so the kernel is its
+prologue, one iteration and its epilogue, a latency chain. A driver-API harness (`cuLaunchKernel` of the cubin with the
+decode shapes, CUDA graphs of back-to-back launches, nsys kernel durations; a 32 MB memset between launches for an L2 as
+cold as decode's) and `%clock64` stamps at the loop head, the loop exit, the dst store and the end (thread 0 of each
+block) located the gap:
+
+- The Q loads waited for the whole prologue: two branches came before them, the ALiBi slope's `powf` (special-cased,
+  branchy) and the `__builtin_assume` warp trap, and ptxas does not move a load above a branch. nvcc's `__powf` is
+  branch-free and ptxas hoists its Q loads among the first 65 instructions. Now: fast-math `powf` as nvcc's, and the
+  assume trap sinks to the end of its straight run (docs/notes/gpu.md). Q loads at instruction 58 (nvcc 65).
+- 48 bytes of dead stack (`STACK:48`, nvcc 0): the frame of the inlined helpers' slots, all in registers. Dropped
+  (`--dead-frame`), about 25 ns a call.
+- The epilogue's remaining device checks (`threadIdx.x < 32` for `KQ_max_shared[j][threadIdx.x]`, which the source does
+  not bound: the block could be wider than 32; the sinks block's `j < ncols`, guarded by a branch the range analysis
+  does not use; the KQ index chain) cost 110-150 cycles a block in the stamps (removing their traps by hand: 2.46 ->
+  2.42 us in the harness). Their vote form did not help. With every check off the kernel matches nvcc's in the harness.
+- The mask rows' shared base (`--hoist-parts`, now opt-in) made the main loop 443 SASS instructions (nvcc 444) but the
+  kernel slower in both the harness and decode (the prologue's division order changed); `ld.global.nc` for Q (nvcc's
+  `.CONSTANT`) made no difference.
+
+Per call (nsys), main (#2390) / this / nvcc: harness with a warm L2 2.26 / 2.16 / 2.18 us, with the 32 MB flush 5.12 /
+4.95 / 4.81 us; decode 2.75 / 2.66 / 2.53 us (PDL off for all). To EXIT: 904 / 890 / 827 SASS instructions (main loop
+450 / 450 / 444; WARPSYNC on the executed path 2 / 2 / 0, all others in ptxas's BRA.DIV copies). Decode (every
+ggml-cuda unit rebuilt, three rounds interleaved, idle GPU): 464.3 / 467.3 / 486.6 tok/s; flash_attn_ext_vec 2.75 /
+2.66 / 2.53 us; total kernel time 235.3 / 233.8 / 222.4 ms. test-backend-ops FLASH_ATTN_EXT 2924/2924, MUL_MAT 1187/1187,
+MUL_MAT_ID 869/869. The generated text changes after its 20th word and is now the same as nvcc's build: rope's
+`powf(theta_scale, ...)` is `__powf` as nvcc's (with only the flash-attention unit rebuilt it was unchanged).
+
+### Branch facts and warp traps for the remaining checks (2026-12-10)
+
+The device checks that were still in flash_attn_ext_vec's epilogue and in the fused-gate mul_mat_vec_q's tail
+(docs/notes/gpu.md, "Branch facts" and "Warp traps for checks"):
+
+- flash_attn_ext_vec: the check prover now uses branch conditions. That removes the three `KQ[... + tid]` checks under
+  `if (tid < D)`, the sinks' `KQ_max[j]` after `if (j >= ncols) break;`, and dst_meta's `KQ_max[tid]` under
+  `gridDim.y != 1 && tid < ncols`, leaving 3 of 6 traps.
+  - `KQ_max_shared[j][threadIdx.x]` after the barrier stays, since no bound on blockDim.x is in the source. It is now
+    the warp's trap (a vote), and ptxas drops the shuffles' `BRA.DIV`/`WARPSYNC` copies: 1096 -> 992 SASS instructions.
+  - Two traps are left:
+    - the store's `threadIdx.x < 32` inside `if (threadIdx.y == 0)`, which is divergent to ptxas, so it keeps the
+      thread's trap;
+    - the `__builtin_assume(tid < nthreads)` vote, about 20 ns a call (its fact proves the main loop's KQ checks).
+- mul_mat_vec_q (fused gate): the tail's `threadIdx.x < 32` after `__syncthreads(); if (threadIdx.y > 0) return;` and
+  `if (use_gate)` is now the warp's trap. `BRA.DIV` goes from 5 to 0, SASS from 1456 to 992, and ptxas takes 80
+  registers instead of 88.
+  - `scripts/ptxas-occupancy.rb` then capped it to 72 (7 blocks), which made the 1216-block launch slower (18.8 -> 20.5
+    us). A kernel at half the SM's warps (6 x 4 of 48) is no longer capped.
+  - The signed `tid / 2` and `tid % 2` lose their sign fixup (`--range-fold`).
+
+Harness, us per call (RTX 5050; mmvq: best of 8 graphs, weights rotated; fa: nsys over graphs). "base" is cdfa4ef08
+(#2405's branch) with the same IR.
+
+| kernel | base | this | checks off | nvcc |
+| --- | --- | --- | --- | --- |
+| flash_attn_ext_vec, warm L2 | 2.167 | 2.122 | 2.149 | 2.18 |
+| flash_attn_ext_vec, 32 MB flush | 4.96 | 4.91 | 4.95 | 4.83 |
+| mmvq fused, 32 blocks | 1.387 | 1.360 | | 1.292 |
+| mmvq fused, 224 blocks | 3.170 | 3.108 | | 3.470 |
+| mmvq fused, 1216 blocks | 19.36 | 18.77 | | 21.26 |
+| mmvq q4_0 without the gate | 9.650 | 9.641 | | 9.649 |
+
+With the warp traps the kernel is faster than with every check off (2.122 against 2.149 us), because the vote form
+also changes ptxas's schedule. Checks off is therefore no longer the floor.
+
+Decode (`llama-simple -n 128`, PDL off for all, three interleaved rounds). The base build is this tree's objects with
+mmvq.cu, fattn.cu and the f16-f16 vector instance rebuilt by cdfa4ef08. The load average was 20 at the start; round 2
+was disturbed for every build, so the table gives rounds 1 and 3.
+
+| build | tok/s | kernel time per run | fa_vec | mmvq 32 / 224 / 1216 |
+| --- | --- | --- | --- | --- |
+| base | 460-488 | 221.8 ms | 2.66 us | 1.35 / 3.25 / 19.54 us |
+| this | 493-495 | 219.4 ms | 2.64 us | 1.34 / 3.20 / 18.93 us |
+| nvcc | 487-488 | 222.4 ms | 2.53 us | 1.14 / 3.27 / 21.15 us |
+
+The generated text is the same for all three builds. test-backend-ops (full rebuild): FLASH_ATTN_EXT 2924/2924,
+MUL_MAT 1187/1187, MUL_MAT_ID 869/869.
+
+Still to do:
+- flash_attn_ext_vec is still 4% behind nvcc in decode (2.64 against 2.53 us), though it matches or beats nvcc in the
+  warm harness. Two causes are known:
+  - the assume's warp trap before the loop-entry branch, about 20 ns;
+  - the thread trap inside `if (threadIdx.y == 0)`, about 6 ns.
+- The 32-block mmvq launch is still 1.34 against 1.14 us in decode (1.36 against 1.29 in the harness). Its loop has 46
+  IMADs to nvcc's 17, which is the row address chain of uint32 indices (loop strength reduction and nonnegativity).
+  The per-store `if (use_gate)` before the barrier is also still there.

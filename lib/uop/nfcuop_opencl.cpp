@@ -42,6 +42,7 @@ struct Api {
   cl_int (*BuildProgram)(handle, cl_uint, const handle*, const char*, void*, void*);
   cl_int (*GetProgramBuildInfo)(handle, handle, cl_uint, size_t, void*, size_t*);
   handle (*CreateKernel)(handle, const char*, cl_int*);
+  cl_int (*GetKernelWorkGroupInfo)(handle, handle, cl_uint, size_t, void*, size_t*) = nullptr;
   cl_int (*SetKernelArg)(handle, cl_uint, size_t, const void*);
   handle (*CreateBuffer)(handle, cl_bitfield, size_t, void*, cl_int*);
   cl_int (*EnqueueWriteBuffer)(handle, handle, cl_uint, size_t, size_t, const void*, cl_uint, const handle*, handle*);
@@ -91,6 +92,7 @@ bool load_api(const std::string& library, Api* api, std::string* why) {
   sym("clBuildProgram", &a.BuildProgram);
   sym("clGetProgramBuildInfo", &a.GetProgramBuildInfo);
   sym("clCreateKernel", &a.CreateKernel);
+  a.GetKernelWorkGroupInfo = reinterpret_cast<decltype(a.GetKernelWorkGroupInfo)>(dlsym(a.lib, "clGetKernelWorkGroupInfo"));
   sym("clSetKernelArg", &a.SetKernelArg);
   sym("clCreateBuffer", &a.CreateBuffer);
   sym("clEnqueueWriteBuffer", &a.EnqueueWriteBuffer);
@@ -291,6 +293,11 @@ std::shared_ptr<OpenCLModule> OpenCLModule::build(const OpenCLProgram& p, const 
     handle h = I.api.CreateKernel(k.grf256 ? I.program256 : I.program, k.name.c_str(), &rc);
     check(rc, "clCreateKernel");
     I.kernels.push_back(h);
+    if (std::getenv("NFCUOP_OPENCL_SPILL") && I.api.GetKernelWorkGroupInfo) {   // the registers spilled to memory, per kernel (Intel)
+      cl_ulong spill = 0;
+      if (I.api.GetKernelWorkGroupInfo(h, I.device, 0x4109, sizeof spill, &spill, nullptr) == 0 && spill)
+        std::fprintf(stderr, "nfcuop_opencl: %s (%s) spills %llu bytes\n", k.name.c_str(), k.label.c_str(), static_cast<unsigned long long>(spill));
+    }
     for (size_t a = 0; a < k.args.size(); a++)
       check(I.api.SetKernelArg(h, static_cast<cl_uint>(a), sizeof(handle), &I.buffers[static_cast<size_t>(k.args[a])]), "clSetKernelArg");
   }

@@ -18,4 +18,10 @@ rm -f "$out/prof.db"
 NFCXX_PROFILE="$PWD/$out/allocsites.prof" "$out/allocsites" | grep -q "^10$"
 "$out/prof2sql" "$out/allocsites.prof" "$out/prof.db"
 "$out/dbcheck" "$out/prof.db"
+# The nfcast JIT's data (docs/notes/profile-format.md, "JIT instruction samples"): a site named by __nfcxx_prof_name and a
+# samples chunk written by __nfcxx_prof_chunk, imported as a fourth run (tests/prof/jitchunk.c checks the rows).
+$cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/prof tests/prof/jitchunk.c lib/prof/nfcxx_prof.c lib/prof/nfcxx_machine.c -lsqlite3 -lpthread -ldl -o "$out/jitchunk"
+NFCXX_PROFILE="$PWD/$out/jitchunk.prof" "$out/jitchunk" write
+"$out/prof2sql" "$out/jitchunk.prof" "$out/prof.db"
+"$out/jitchunk" check "$out/prof.db"
 echo "PASS tests/prof sqlite"

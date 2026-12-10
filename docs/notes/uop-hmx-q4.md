@@ -24,25 +24,41 @@ program's thread pool) and given at least 2816 KB of VTCM, it is threaded:
 
 - **Chunks.** Helper threads expand chunks of up to 8 groups into a 256 KB VTCM ring, while the thread that holds the HMX lock
   multiplies them.
-- **Codes by user DMA.** The user DMA engine copies each 32-column block's codes into VTCM, three blocks ahead. The HMX thread
-  queues the copies and executes `dmpoll` while it waits, since a done bit can stay clear until the issuing thread runs a DMA
-  instruction (`docs/notes/uop-hexagon-measure.md`).
+- **Codes by user DMA.** The user DMA engine copies each 32-column block's codes into VTCM, as many blocks ahead as fit
+  480 KB (3 to 12). The HMX thread queues the copies and executes `dmpoll` while it waits, since a done bit can stay clear
+  until the issuing thread runs a DMA instruction (`docs/notes/uop-hexagon-measure.md`).
 
 Otherwise the kernel runs on one thread. `HMX_REF` builds a version with the HMX instructions stubbed out, which only has to
 compile.
 
 On the Q8B (V68), 8 rows, per call:
 
-| GEMM | one handoff per group, `l2fetch` | chunks | chunks + DMA |
-|---|---:|---:|---:|
-| 8 x 2560 x 20480 | 2.15 ms | 1.54 | 1.36 |
-| 8 x 10240 x 2560 | 1.11 ms | 0.70 | 0.58 |
+| GEMM | one handoff per group, `l2fetch` | chunks | chunks + DMA | + vector row stores, fewer publications |
+|---|---:|---:|---:|---:|
+| 8 x 2560 x 20480 | 2.15 ms | 1.54 | 1.36 (1.43 later) | 1.17 |
+| 8 x 10240 x 2560 | 1.11 ms | 0.70 | 0.58 | 0.59 |
+| 8 x 2560 x 4096 | | | 0.27 | 0.235 |
+| 8 x 3072 x 2560 | | | 0.20 | 0.17 |
+
+The user DMA engine alone streams the codes at 23-24 GB/s (8 x 2560 x 20480: 1.13 ms), so the K = 2560 GEMMs went from 76%
+to 96% of that. On those shapes (gc = 5, 640 column blocks of 40 KB) three things cost time, found with cycle counters and
+ablations:
+- **The epilogue's row stores.** It wrote each output row's 64 bytes with 16 scalar word stores to L2 lines not yet present,
+  which stalled the helper (0.13 ms of 1.41). One masked HVX store per row instead.
+- **A barrier per chunk.** The HMX thread published each chunk with a `barrier`, which drains the HMX pipeline. It now
+  publishes at each block's end and about every 8 groups (every 2 chunks of 5; fewer than the ring's slots, so a waiting
+  helper always gets one): 1.28 -> 1.23 ms. Every chunk stays right for gc = 8, where publishing less often was slower.
+- **DMA depth.** Three blocks in flight were only 120 KB at K = 2560. As many blocks as fit 480 KB are queued now (3 to 12).
+
+Tried and dropped: the scales by DMA too (a 2.5 KB descriptor per block slowed the code stream, 1.28 -> 1.44 ms), `l2fetch` of
+the scales 4 to 16 blocks ahead, `pause` in the spin loops, the HMX bias table loaded once instead of per group (no change),
+and larger chunks (gc 10 or 20: 1.66 ms, the helpers ran out of parallel work).
 
 The kernel was bound by neither DDR nor the HMX:
 - With no work in the slices, the per-group handoffs alone took 0.90 of the 2.15 ms, about 70 ns each.
 - With the weights never fetched, the kernel still took 1.69 ms.
 
-The outputs of all three versions are bit-identical, including runs that interleave two matrices.
+The outputs of all versions are bit-identical, including runs that interleave the matrices.
 
 Operand layout (`pack_int4_hmx`):
 - **codes**: `(N/32, K/32, 512)` bytes. Tile `(nb, kb)` is the 32 x 32 block of codes + 8 in HMX halfword order
@@ -59,6 +75,6 @@ Operand layout (`pack_int4_hmx`):
   numpy on 4,009 random values, as did `quant_g128`, `unpack_qconst4` and `pack_int4_hmx` on a 512 x 96 weight.
 - The header compiles for Hexagon: with clang-19 in its `HMX_REF` form (the open assembler has no HMX instructions), and with
   the SDK's `hexagon-clang` (`HEXAGON_TOOLCHAIN` set) in full, threaded and not, holding `mxmem` loads.
-- On the device, the same header runs in every `tools/hexagon-llm` build (PLaMo 3 at 0.116 s/token on the Q8B).
+- On the device, the same header runs in every `tools/hexagon-llm` build (PLaMo 3 at 0.100 s/token on the Q8B).
 
 `hexagon.yml` runs every `tests/uop/hmx/run*.sh`.

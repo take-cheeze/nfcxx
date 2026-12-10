@@ -27,6 +27,17 @@ abort message of `error.o`), copied out by the script, so a link that does not n
 (`g++ x.o $(scripts/pathb-ldrt.rb)`) has everything. The driver and
 `tests/pathb-qbe/run.sh` link no EH shim then (the shim hands libstdc++'s throws to EDG's runtime).
 
+After libstdc++ the script names `libnfcxxedgrt.a`, a copy of `libC.a` whose `_ZTI*`, `_ZTV*` and `_ZTS*` definitions are
+local symbols. It serves an object of the gcc backend in the program (the default backend's fallback for a file Path B
+refuses builds that file alone with the gcc backend): its `throw` calls `libC.a`'s `throw.o`, which needs
+`std::type_info::operator==`, `std::bad_cast::bad_cast()` and the like that libstdc++ has inline only, so `typeinfo.o` and
+`exception.o` came into the link. Their weak definitions of the vtables of `std::type_info`, of `__cxxabiv1`'s type_info
+classes and of `std::exception`, and of the fundamental types' type_info objects, won over libstdc++.so's, so every
+type_info of the program pointed at EDG's vtables, which lack the slots libstdc++'s personality routine calls: a throw in
+the Path B objects crashed. Local in the copy, they serve EDG's runtime only. The two runtimes still do not meet: an
+exception thrown in the gcc object is not caught by a handler in a Path B object, nor the other way round
+(`tests/cxx-driver/run.sh`, "a throw in Path B code with an object of the gcc backend in the program").
+
 ## Why
 
 The portable lowering pays on every call of a function with destructions, a `try` or a `noexcept` specification: a
