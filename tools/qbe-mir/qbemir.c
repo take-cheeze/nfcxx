@@ -14,8 +14,8 @@
      case (MIR_T_BLK + 1..4, or MIR_T_BLK in memory); an aggregate returned in registers is MIR's multiple results;
    - xadd and cmpxchg are calls of small helpers here (__atomic builtins);
    - QBE's blit is inline loads then stores up to 64 bytes, a call of memmove above.
-   Refused with a message: exception tables (ehpad, ehunwind, eh.lp, ehptr, ehsel), env parameters, thread-local
-   symbols, 4-byte data references. */
+   Refused with a message: exception tables (ehpad, ehunwind, eh.lp, ehptr, ehsel; unless qbemir_eh_terminate, which
+   drops them), env parameters, thread-local symbols, 4-byte data references. */
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -99,15 +99,30 @@ struct QbeMir {
 	int linked;
 	int broken;   /* a MIR error left a module or function open: the context cannot be used again */
 	int c2mir;
+	int ehterm;   /* qbemir_eh_terminate */
 	/* the IL units' exported definitions. They are not MIR exports: other units reach them through the resolver, by
 	   address, as native code would (MIR links an export to its importers directly and may inline it there, which
 	   breaks a caller whose prototype differs, as in QBE's tests' C drivers) */
-	struct Export { char *name; MIR_item_t item; } *exp;
+	struct Export { char *name; MIR_item_t item; void *addr; } *exp;   /* addr: an over-aligned datum (item 0) */
 	size_t nexp;
+	/* Path B's `# pathb-startup .init_array|.fini_array PRIO SYM` lines: the constructors qbemir_init runs and the
+	   destructors it registers with atexit, by priority and then in the order of the units */
+	struct Startup { int fini, prio; size_t seq; MIR_item_t item; } *st;
+	size_t nst;
+	/* data aligned beyond 16 bytes, which MIR cannot place: qbemir allocates them, and their pointers are copied in
+	   after linking from MIR ref data items that hold the same references */
+	void **mem;
+	size_t nmem;
+	struct Patch { unsigned char *at; MIR_item_t ref; } *pat;
+	size_t npat;
 	char err[1024];
 };
 
 static QbeMir *linking;   /* the context qbemir_link is linking (resolve's exports) */
+static QbeMir *adding;    /* the context qbemir_add_il is adding a unit to */
+
+/* the import name of memory qbemir allocated: resolve answers it with the address itself */
+#define MEM_PREFIX "qbemir.mem."
 
 /* ---- run-time helpers the translated code calls ---- */
 static int32_t rt_xadd_w(int32_t *p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
@@ -123,7 +138,29 @@ static int64_t rt_cas_l(int64_t *p, int64_t e, int64_t d)
 	return e;
 }
 
+/* Path B's helpers (scripts/pathb-ssa-build's ASM_HELPERS, appended to its assembly as weak functions): the same here,
+   after the units' own definitions. __pathb_retaddr, __pathb_frameaddr and __pathb_sp read the caller's frame as QBE
+   lays it out; they are not provided (a unit that uses them fails to link). */
+static void pb_nop(void) {}
+static void pb_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static void pb_check(int cond, int code) { (void)code; if (cond) abort(); }
+static uint64_t pb_rdtsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (uint64_t)hi << 32 | lo; }
+
+/* the linker's __dso_handle (a module's identity for __cxa_atexit, which C++ static destructors register with): one for
+   all the code MIR makes */
+static char dso_handle;
+
 static struct { const char *name; void *addr; } rtsyms[] = {
+	{"__dso_handle", (void *)&dso_handle},
+	{"__pathb_barrier", (void *)pb_nop},
+	{"__pathb_escape", (void *)pb_nop},
+	{"__pathb_vasink_w", (void *)pb_nop},
+	{"__pathb_vasink_l", (void *)pb_nop},
+	{"__pathb_vasink_s", (void *)pb_nop},
+	{"__pathb_vasink_d", (void *)pb_nop},
+	{"__pathb_fence", (void *)pb_fence},
+	{"__pathb_rdtsc", (void *)pb_rdtsc},
+	{"pathb_check", (void *)pb_check},
 	{"qbemir.xadd.w", (void *)rt_xadd_w},
 	{"qbemir.xadd.l", (void *)rt_xadd_l},
 	{"qbemir.cas.w", (void *)rt_cas_w},
@@ -140,6 +177,8 @@ static void *
 resolve(const char *name)
 {
 	void *p;
+	if (strncmp(name, MEM_PREFIX, strlen(MEM_PREFIX)) == 0)
+		return (void *)(uintptr_t)strtoull(name + strlen(MEM_PREFIX), 0, 16);
 	if (strncmp(name, IMPORT_PREFIX, strlen(IMPORT_PREFIX)) == 0)
 		name += strlen(IMPORT_PREFIX);
 	if (linking && (p = findsym(linking, name)))
@@ -162,6 +201,7 @@ typedef struct {
 	size_t n, cap;
 	Rel *rel;
 	size_t nrel;
+	unsigned char *big;   /* an over-aligned datum's memory (bigalloc) */
 } DatRec;
 
 static DatRec *dats;
@@ -1038,7 +1078,11 @@ instr(Ins *i)
 		return;
 	case Oehptr:
 	case Oehsel:
-		fail("@%s: exception tables are not supported", fn->name);
+		/* (only in a landing pad, which nothing enters once its tables are dropped) */
+		if (!adding->ehterm)
+			fail("@%s: exception tables are not supported", fn->name);
+		EMIT(MIR_MOV, RG(to), MIR_new_int_op(ctx, 0));
+		return;
 	}
 	if (i->op >= Ocmpw && i->op <= Ocmpl1) {
 		int l = i->op >= Ocmpl, c = i->op - (l ? Ocmpl : Ocmpw);
@@ -1167,7 +1211,7 @@ function(Fn *f)
 
 	fn = f;
 	name = symname(f->name);
-	if (f->ehtab || f->eh_lp)
+	if ((f->ehtab || f->eh_lp) && !adding->ehterm)
 		fail("@%s: exception tables are not supported", name);
 	/* results: the first return found (the IL's returns of a function agree) */
 	if (f->retty >= 0) {
@@ -1273,6 +1317,48 @@ function(Fn *f)
 	return fitem;
 }
 
+/* a datum aligned beyond what MIR gives its data: allocated here, reached through an import that resolve answers with
+   its address (bigalloc, before anything refers to it); each pointer in it comes from an anonymous MIR ref data item,
+   copied in when qbemir_link is done (bigfill) */
+static int
+isbig(DatRec *d)
+{
+	return d->lnk.align > 16 && !d->lnk.thread;
+}
+
+static MIR_item_t
+bigalloc(DatRec *d)
+{
+	QbeMir *q = adding;
+	size_t al = (size_t)d->lnk.align, sz = (d->n + al - 1) / al * al;
+	char nm[64];
+
+	if (al & (al - 1))
+		fail("$%s: alignment %zu is not a power of two", d->name, al);
+	if (!sz)
+		sz = al;
+	d->big = aligned_alloc(al, sz);
+	if (!d->big)
+		fail("$%s: out of memory", d->name);
+	q->mem = xrealloc(q->mem, (q->nmem + 1) * sizeof *q->mem);
+	q->mem[q->nmem++] = d->big;
+	memset(d->big, 0, sz);
+	memcpy(d->big, d->b, d->n);
+	snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)d->big);
+	return MIR_new_import(ctx, nm);
+}
+
+static void
+bigfill(DatRec *d)
+{
+	QbeMir *q = adding;
+	for (size_t r = 0; r < d->nrel; r++) {
+		q->pat = xrealloc(q->pat, (q->npat + 1) * sizeof *q->pat);
+		q->pat[q->npat++] = (struct Patch){d->big + d->rel[r].off,
+			MIR_new_ref_data(ctx, NULL, itemof(d->rel[r].sym), d->rel[r].add)};
+	}
+}
+
 static MIR_item_t
 datum(DatRec *d)
 {
@@ -1367,10 +1453,49 @@ seterr(QbeMir *q, const char *unit)
 }
 
 static void
-addexport(QbeMir *q, char *name, MIR_item_t it)
+addexport(QbeMir *q, char *name, MIR_item_t it, void *addr)
 {
 	q->exp = xrealloc(q->exp, (q->nexp+1) * sizeof q->exp[0]);
-	q->exp[q->nexp++] = (struct Export){name, it};
+	q->exp[q->nexp++] = (struct Export){name, it, addr};
+}
+
+/* the unit's `# pathb-startup SECTION PRIO SYM` comments (scripts/pathb-ssa-build puts them in the IL; native builds
+   turn them into .init_array/.fini_array entries); fit holds the item of each of the unit's functions */
+static void
+startups(QbeMir *q, const char *text, size_t len, MIR_item_t *fit)
+{
+	static const char key[] = "# pathb-startup ";
+	const char *p = text, *e = text + len, *nl;
+	char sect[32], sym[512];
+	int prio;
+
+	for (; p < e; p = nl + 1) {
+		size_t l, n;
+		nl = memchr(p, '\n', e - p);
+		if (!nl)
+			nl = e;
+		l = nl - p;
+		if (l < sizeof key - 1 || memcmp(p, key, sizeof key - 1) != 0 || l >= 600)
+			continue;
+		char line[600];
+		memcpy(line, p, l);
+		line[l] = 0;
+		if (sscanf(line + sizeof key - 1, "%31s %d %511s", sect, &prio, sym) != 3)
+			continue;
+		if (strcmp(sect, ".init_array") != 0 && strcmp(sect, ".fini_array") != 0)
+			die("startup section %s is not supported", sect);
+		for (n = 0; n < nfn; n++) {
+			char *s = symname(fns[n]->name);
+			int eq = strcmp(s, sym) == 0;
+			free(s);
+			if (eq)
+				break;
+		}
+		if (n == nfn)
+			die("startup function %s is not defined in the unit", sym);
+		q->st = xrealloc(q->st, (q->nst + 1) * sizeof *q->st);
+		q->st[q->nst++] = (struct Startup){sect[1] == 'f', prio, q->nst, fit[n]};
+	}
 }
 
 int
@@ -1408,6 +1533,7 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		return seterr(q, unit);
 	}
 	snprintf(uname, sizeof uname, "u%d", q->nunit++);
+	adding = q;
 	parse(f, (char *)unit, ondbgfile, ondata, onfunc);
 	fclose(f);
 	f = 0;
@@ -1419,7 +1545,7 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	MIR_module_t m = MIR_new_module(ctx, uname);
 	/* every definition is known by name before its first reference */
 	for (size_t n = 0; n < ndat; n++)
-		symset(dats[n].name, MIR_new_forward(ctx, dats[n].name));
+		symset(dats[n].name, isbig(&dats[n]) ? bigalloc(&dats[n]) : MIR_new_forward(ctx, dats[n].name));
 	for (size_t n = 0; n < nfn; n++) {
 		char *s = symname(fns[n]->name);
 		symset(s, MIR_new_forward(ctx, s));
@@ -1427,15 +1553,25 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		free(s);
 	}
 	for (size_t n = 0; n < ndat; n++) {
+		if (isbig(&dats[n])) {
+			bigfill(&dats[n]);
+			if (dats[n].lnk.export)
+				addexport(q, strdup(dats[n].name), 0, dats[n].big);
+			continue;
+		}
 		MIR_item_t it = datum(&dats[n]);
 		if (dats[n].lnk.export)
-			addexport(q, strdup(dats[n].name), it);
+			addexport(q, strdup(dats[n].name), it, 0);
 	}
+	MIR_item_t *fit = xrealloc(0, (nfn + 1) * sizeof *fit);
 	for (size_t n = 0; n < nfn; n++) {
 		MIR_item_t it = function(fns[n]);
+		fit[n] = it;
 		if (fns[n]->lnk.export)
-			addexport(q, symname(fns[n]->name), it);
+			addexport(q, symname(fns[n]->name), it, 0);
 	}
+	startups(q, text, len, fit);
+	free(fit);
 	MIR_finish_module(ctx);
 	MIR_load_module(ctx, m);
 	inmodule = 0;
@@ -1504,6 +1640,8 @@ qbemir_link(QbeMir *q, int lazy)
 	linking = q;
 	MIR_link(q->ctx, lazy ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, resolve);
 	linking = 0;
+	for (size_t n = 0; n < q->npat; n++)
+		memcpy(q->pat[n].at, q->pat[n].ref->addr, 8);
 	q->linked = 1;
 	failjb = old;
 	return 0;
@@ -1519,7 +1657,7 @@ lookup(QbeMir *q, const char *name, int passes)
 
 	for (size_t e = q->nexp; e-- > 0;)
 		if (strcmp(q->exp[e].name, name) == 0)
-			return q->exp[e].item->addr;
+			return q->exp[e].item ? q->exp[e].item->addr : q->exp[e].addr;
 	/* (not MIR_get_global_item: it stops at an anonymous item) */
 	for (int pass = 0; pass < passes; pass++)
 		for (MIR_module_t m = DLIST_HEAD(MIR_module_t, *l); m; m = DLIST_NEXT(MIR_module_t, m))
@@ -1550,6 +1688,35 @@ qbemir_sym(QbeMir *q, const char *name)
 	return lookup(q, name, 2);
 }
 
+static int
+stcmp(const void *a, const void *b)
+{
+	const struct Startup *x = a, *y = b;
+	if (x->prio != y->prio)
+		return x->prio < y->prio ? -1 : 1;
+	return x->seq < y->seq ? -1 : x->seq > y->seq;
+}
+
+void
+qbemir_eh_terminate(QbeMir *q, int on)
+{
+	q->ehterm = on;
+}
+
+void
+qbemir_init(QbeMir *q)
+{
+	/* ascending priority, then unit order, as the native .init_array; destructors run in the reverse of that order,
+	   as .fini_array does, and after anything atexit registered later (the constructors' own destructors first) */
+	qsort(q->st, q->nst, sizeof *q->st, stcmp);
+	for (size_t n = 0; n < q->nst; n++)
+		if (q->st[n].fini)
+			atexit((void (*)(void))q->st[n].item->addr);
+	for (size_t n = 0; n < q->nst; n++)
+		if (!q->st[n].fini)
+			((void (*)(void))q->st[n].item->addr)();
+}
+
 void
 qbemir_dump(QbeMir *q, FILE *f)
 {
@@ -1570,5 +1737,10 @@ qbemir_free(QbeMir *q)
 	for (size_t e = 0; e < q->nexp; e++)
 		free(q->exp[e].name);
 	free(q->exp);
+	free(q->st);
+	for (size_t n = 0; n < q->nmem; n++)
+		free(q->mem[n]);
+	free(q->mem);
+	free(q->pat);
 	free(q);
 }

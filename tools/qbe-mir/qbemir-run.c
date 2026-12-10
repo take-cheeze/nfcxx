@@ -1,15 +1,18 @@
 /* qbemir-run: run QBE IL in this process through qbemir (docs/notes/qbe-mir.md).
 
-     qbemir-run [-O N] [--eager] [--dump] [--time] [--driver FILE.c]... FILE.ssa... [-- ARG...]
+     qbemir-run [-O N] [--eager] [--dump] [--time] [--eh-terminate] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
 
    Each FILE.ssa is a unit of QBE IL; each --driver FILE.c a unit of C, compiled by MIR's c2mir into the same context
    (QBE's tests keep their C drivers this way). After linking, main(argc, argv) of any unit runs and its value is the
    exit status. --eager compiles every function at link time (the default compiles each on its first call); --dump
-   prints the MIR of every unit on standard error; --time prints the time of each step on standard error. */
+   prints the MIR of every unit on standard error; --time prints the time of each step on standard error; -l loads a
+   shared library (-lstdc++, or a path) whose symbols the units then find through dlsym; --eh-terminate translates
+   C++ functions with exception tables without them (an exception thrown through them ends the program). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dlfcn.h>
 
 #include "qbemir.h"
 
@@ -48,7 +51,7 @@ slurp(const char *path, size_t *len)
 int
 main(int argc, char **argv)
 {
-	int opt = 2, eager = 0, dump = 0, tm = 0, a, rc;
+	int opt = 2, eager = 0, dump = 0, tm = 0, ehterm = 0, a, rc;
 	const char *il[256], *c[256];
 	int nil = 0, nc = 0;
 	double t0, t1, t2;
@@ -69,10 +72,24 @@ main(int argc, char **argv)
 			dump = 1;
 		else if (strcmp(argv[a], "--time") == 0)
 			tm = 1;
-		else if (strcmp(argv[a], "--driver") == 0 && a+1 < argc && nc < 256)
+		else if (strcmp(argv[a], "--eh-terminate") == 0)
+			ehterm = 1;
+		else if (strncmp(argv[a], "-l", 2) == 0 && (argv[a][2] || a+1 < argc)) {
+			/* a shared library whose symbols the units may use (libstdc++ for C++ from Path B): -lNAME or a path */
+			const char *l = argv[a][2] ? argv[a] + 2 : argv[++a];
+			char nm[512];
+			if (strchr(l, '/') || strstr(l, ".so"))
+				snprintf(nm, sizeof nm, "%s", l);
+			else
+				snprintf(nm, sizeof nm, "lib%s.so", l);
+			if (!dlopen(nm, RTLD_NOW | RTLD_GLOBAL)) {
+				fprintf(stderr, "qbemir-run: %s\n", dlerror());
+				return 2;
+			}
+		} else if (strcmp(argv[a], "--driver") == 0 && a+1 < argc && nc < 256)
 			c[nc++] = argv[++a];
 		else if (argv[a][0] == '-') {
-			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
+			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--eh-terminate] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
 			return 2;
 		} else if (nil < 256)
 			il[nil++] = argv[a];
@@ -82,6 +99,7 @@ main(int argc, char **argv)
 		fprintf(stderr, "qbemir-run: MIR could not be set up\n");
 		return 2;
 	}
+	qbemir_eh_terminate(q, ehterm);
 	t0 = now();
 	for (int n = 0; n < nil + nc; n++) {
 		const char *path = n < nil ? il[n] : c[n - nil];
@@ -106,6 +124,7 @@ main(int argc, char **argv)
 		return 3;
 	}
 	t2 = now();
+	qbemir_init(q);
 	mainf = (int (*)(int, char **))qbemir_sym(q, "main");
 	if (!mainf) {
 		fprintf(stderr, "qbemir-run: no main\n");
@@ -117,6 +136,6 @@ main(int argc, char **argv)
 	if (tm)
 		fprintf(stderr, "qbemir-run: translate %.2f ms, link%s %.2f ms, run %.2f ms\n", t1 - t0,
 		        eager ? " and compile" : "", t2 - t1, now() - t2);
-	qbemir_free(q);
-	return rc;
+	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
+	exit(rc);
 }

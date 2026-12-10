@@ -38,7 +38,10 @@ pids=()
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)
 "$cc" -O2 -g -Wall -I"$t" -c "$t/qbemir-run.c" -o "$out/o/qbemir-run.o" & pids+=($!)
+# Path B's support library (be/nfcxx_ldrt.c: long double, __int128, __atomic_*_N, __builtin_cpu_*), which native Path B
+# links take as libnfcxxld.a, as a shared object for `qbemir-run -l` (C++ from Path B in process)
+"$cc" -O2 -fno-strict-aliasing -fPIC -shared -o "$out/libnfcxxld.so" "$root/be/nfcxx_ldrt.c" -lm & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 ar rcs "$out/libqbemir.a" "$out"/o/{qbemir,qbe-parse,qbe-util,qbe-cfg,mir,mir-gen,c2mir}.o
 "$cc" -rdynamic -o "$out/qbemir-run" "$out/o/qbemir-run.o" "$out/libqbemir.a" -ldl -lm -lpthread
-echo "built: $out/qbemir-run, $out/libqbemir.a"
+echo "built: $out/qbemir-run, $out/libqbemir.a, $out/libnfcxxld.so"
