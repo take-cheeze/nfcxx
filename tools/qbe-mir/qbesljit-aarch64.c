@@ -325,3 +325,29 @@ qsl_hotcall(void)
 {
 	return (void *)qbesljit_hotsave;
 }
+
+/* ---- exceptions ----
+   this thread's flag of a landed exception at tpidr_el0 + off (initial-exec TLS: off positive, past the TCB) */
+int
+qsl_tpoff(void *addr, int32_t *off)
+{
+	uintptr_t tp;
+	__asm__("mrs %0, tpidr_el0" : "=r"(tp));
+	intptr_t o = (intptr_t)((uintptr_t)addr - tp);
+	if (o <= 0 || o >= 1 << 24 || (o & 7))
+		return 0;
+	*off = (int32_t)o;
+	return 1;
+}
+
+/* the word at tpidr_el0 + off into x0 (SLJIT_R0: free after a call, its result stored), and a jump when not 0:
+   mrs x0, tpidr_el0; (add x0, x0, hi, lsl 12;) ldr x0, [x0, lo] */
+struct sljit_jump *
+qsl_tptest(struct sljit_compiler *C, int32_t off)
+{
+	ins(C, 0xd53bd040);   /* mrs x0, tpidr_el0 */
+	if (off >> 12)
+		ins(C, 0x91400000 | (uint32_t)((off >> 12) & 0xfff) << 10);   /* add x0, x0, hi, lsl 12 */
+	ins(C, 0xf9400000 | (uint32_t)((off & 0xfff) >> 3) << 10);         /* ldr x0, [x0, lo] */
+	return sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+}

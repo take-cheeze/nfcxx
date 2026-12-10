@@ -1,6 +1,16 @@
 /* qbemir's per-target pieces (docs/notes/qbe-mir.md, "Targets"): what qbemir.c and qbemir-elf.c ask of the target they
    are built for. Each target has its own file, qbemir-<arch>.c (the arch as `cc -dumpmachine` and MIR name it:
-   x86_64, riscv64, ...), which scripts/setup-qbe-mir.sh builds with the rest. Internal to qbemir. */
+   x86_64, riscv64, ...), which scripts/setup-qbe-mir.sh builds with the rest. Internal to qbemir.
+
+   The interface (a new target defines all of it; each item is described below):
+     qbemir.c      T (QBE's Target), AClass, qarch_typclass, qarch_blktype (aggregates in calls); qarch_cie,
+                   qarch_cie_rules, qarch_fde_rules (unwind tables of MIR's code); qarch_relsize, qarch_patchcall (the
+                   code cache); qarch_rdtsc; qarch_pbframe (Path B's frame helpers);
+                   qarch_markerasm (Path B's AArch64 class-result markers)
+     qbemir-elf.c  declared in qbemir-elf.h: qarch_elf_machine, qarch_elf_name; qarch_prologue, qarch_leafcie,
+                   qarch_leafcielen (GDB's view of MIR's frame); qarch_asm_* (the inline asm object: the assembler's
+                   flags, its relocations and their stubs)
+   Bytes and its b* writers below are shared helpers, not part of what a target defines. */
 #ifndef QBEMIR_ARCH_H
 #define QBEMIR_ARCH_H
 
@@ -97,6 +107,11 @@ void qarch_patchcall(uint8_t *buf, uint64_t base, int kind, size_t off, size_t s
 /* __pathb_rdtsc: the target's cycle or time counter */
 uint64_t qarch_rdtsc(void);
 
+/* Path B's __pathb_retaddr, __pathb_frameaddr and __pathb_sp (__builtin_return_address(0), __builtin_frame_address(0),
+   the stack pointer), as the caller's MIR frame has them: helpers that read the frame pointer and the frame record of
+   the function that calls them (qbemir.c, pbframenames). Null where the target has none: a unit that calls one then fails
+   to link. */
+extern void *const qarch_pbframe[3];
 /* a line of the IL that stands for assembly text (Path B's AArch64 class-result markers, `# pathb-hidden-...`): the
    text (malloc'd, *len bytes), or 0 */
 char *qarch_markerasm(const char *line, size_t n, size_t *len);

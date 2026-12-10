@@ -398,3 +398,12 @@ far:
 	snprintf(c->err, c->nerr, "inline asm: %s is out of reach of relocation type %u (not supported)", nm, t);
 	return -1;
 }
+
+/* Path B's frame helpers (qbemir.c, pbframenames): MIR's frame keeps x29 at the frame's sp, the caller's x29 at [x29]
+   and x30 at [x29, 8] (mir-gen-aarch64.c's prologue); a call moves no sp */
+void qbemir_pb_retaddr(void), qbemir_pb_frameaddr(void), qbemir_pb_sp(void);
+__asm__(".text\n"
+        ".p2align 2\n.hidden qbemir_pb_retaddr\nqbemir_pb_retaddr:\n\tldr x0, [x29, 8]\n\tret\n"
+        ".p2align 2\n.hidden qbemir_pb_frameaddr\nqbemir_pb_frameaddr:\n\tmov x0, x29\n\tret\n"
+        ".p2align 2\n.hidden qbemir_pb_sp\nqbemir_pb_sp:\n\tmov x0, sp\n\tret\n");
+void *const qarch_pbframe[3] = {(void *)qbemir_pb_retaddr, (void *)qbemir_pb_frameaddr, (void *)qbemir_pb_sp};

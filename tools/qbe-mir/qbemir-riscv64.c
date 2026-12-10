@@ -449,6 +449,15 @@ bad:
 	return -1;
 }
 
+/* Path B's frame helpers (qbemir.c, pbframenames): MIR's frame keeps s0 at the frame's sp, the caller's s0 at 0(s0)
+   and ra at 8(s0) (mir-gen-riscv64.c's prologue); a call moves no sp */
+void qbemir_pb_retaddr(void), qbemir_pb_frameaddr(void), qbemir_pb_sp(void);
+__asm__(".text\n"
+        ".p2align 2\n.hidden qbemir_pb_retaddr\nqbemir_pb_retaddr:\n\tld a0, 8(s0)\n\tret\n"
+        ".p2align 2\n.hidden qbemir_pb_frameaddr\nqbemir_pb_frameaddr:\n\tmv a0, s0\n\tret\n"
+        ".p2align 2\n.hidden qbemir_pb_sp\nqbemir_pb_sp:\n\tmv a0, sp\n\tret\n");
+void *const qarch_pbframe[3] = {(void *)qbemir_pb_retaddr, (void *)qbemir_pb_frameaddr, (void *)qbemir_pb_sp};
+
 /* ---- Path B's AArch64 class-result markers: none here ---- */
 char *
 qarch_markerasm(const char *line, size_t n, size_t *len)

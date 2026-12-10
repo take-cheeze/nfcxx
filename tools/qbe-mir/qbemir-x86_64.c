@@ -280,6 +280,14 @@ qarch_asm_reloc(AsmRel *c, size_t r, int64_t S, const char *nm, int func)
 	return 0;
 }
 
+/* Path B's frame helpers (qbemir.c, pbframenames): MIR's frame record at rbp, as push %rbp; mov %rsp,%rbp makes it */
+void qbemir_pb_retaddr(void), qbemir_pb_frameaddr(void), qbemir_pb_sp(void);
+__asm__(".text\n"
+        ".p2align 4\n.hidden qbemir_pb_retaddr\nqbemir_pb_retaddr:\n\tmovq 8(%rbp), %rax\n\tret\n"
+        ".p2align 4\n.hidden qbemir_pb_frameaddr\nqbemir_pb_frameaddr:\n\tmovq %rbp, %rax\n\tret\n"
+        ".p2align 4\n.hidden qbemir_pb_sp\nqbemir_pb_sp:\n\tleaq 8(%rsp), %rax\n\tret\n");
+void *const qarch_pbframe[3] = {(void *)qbemir_pb_retaddr, (void *)qbemir_pb_frameaddr, (void *)qbemir_pb_sp};
+
 /* ---- Path B's AArch64 class-result markers: none here ---- */
 char *
 qarch_markerasm(const char *line, size_t n, size_t *len)

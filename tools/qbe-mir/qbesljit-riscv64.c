@@ -321,3 +321,33 @@ qsl_hotcall(void)
 {
 	return (void *)qbesljit_hotsave;
 }
+
+/* this thread's flag of a landed exception at tp + off (an initial-exec thread-local: TLS variant I, the same offset
+   from tp in every thread; 0 too: the executable's first thread-local is at tp) */
+int
+qsl_tpoff(void *addr, int32_t *off)
+{
+	uintptr_t tp;
+	__asm__("mv %0, tp" : "=r"(tp));
+	intptr_t o = (intptr_t)((uintptr_t)addr - tp);
+	if (o > 0x7ffff7ff || o < -0x7ffff800)
+		return 0;
+	*off = (int32_t)o;
+	return 1;
+}
+
+/* the word at tp + off into a0 (SLJIT_R0: free after a call, its result stored), and a jump when not 0:
+   ld a0, off(tp), or lui a0, hi; add a0, a0, tp; ld a0, lo(a0) */
+struct sljit_jump *
+qsl_tptest(struct sljit_compiler *C, int32_t off)
+{
+	if (off >= -2048 && off < 2048)
+		ins(C, (uint32_t)(off & 0xfff) << 20 | 4 << 15 | 3 << 12 | 10 << 7 | 0x03);
+	else {
+		int32_t hi = (int32_t)(((int64_t)off + 0x800) >> 12), lo = off - (int32_t)((uint32_t)hi << 12);
+		ins(C, ((uint32_t)hi & 0xfffff) << 12 | 10 << 7 | 0x37);
+		ins(C, 4 << 20 | 10 << 15 | 10 << 7 | 0x33);
+		ins(C, (uint32_t)(lo & 0xfff) << 20 | 10 << 15 | 3 << 12 | 10 << 7 | 0x03);
+	}
+	return sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+}
