@@ -195,6 +195,8 @@ module UopGen
     # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
     # over a MatMul's accumulator (mm: [a, b]): spliced into its one elementwise reader, or computed when anything else reads it
     Pend = Struct.new(:expr, :leaves, :mm, :dims, :ni)
+    # a Softmax over a pending a @ b * scale + mask, to be computed with the MatMul reading it (OnnxDSPOps.attention)
+    Attn = Struct.new(:qk, :scale, :mask, :src, :ni)
     OPS = OnnxDSPOps
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
@@ -218,7 +220,7 @@ module UopGen
       in_by_name = g.inputs.to_h { |x| [x.name, x] }
       in_index = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
       inits = g.initializers
-      call = ->(name, src, args, t = 0) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, [0], t) }
+      call = ->(name, src, args, t = 0, outs = [0]) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, outs, t) }
 
       # readers of each value (node positions), for in-place state writes
       readers = Hash.new { |h, k| h[k] = [] }
@@ -350,6 +352,34 @@ module UopGen
         calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, v.n * 4], v.arg], [0], t)
         vals["#{name}@f32"] = Val.new(out, 0, :f32, v.dims)
       end
+      # Softmax(a @ b * scale + mask) read only by a MatMul: one attention kernel when the MatMul comes (its values are not
+      # computed yet when the Softmax is). a [g, heads, rows, k], b [g, 1, k, n] (the keys of a query head group), mask [rows, n]
+      attention = lambda do |node|
+        src = node.inputs[0]
+        p = vals[src]
+        next nil unless p.is_a?(Pend) && p.mm && readers[src].size == 1 && !alias_of[src] && !alias_of[node.outputs[0]]
+        next nil unless [-1, p.dims.size - 1].include?(node["axis"] || -1)
+
+        a, b = p.mm
+        next nil unless a.dims.size == 4 && b.dims == [a.dims[0], 1, a.dims[3], p.dims[3]] && a.dtype == :f32 && b.dtype == :f32
+        n = b.dims[3]
+        next nil unless (n % 32).zero? && n <= 2048 && ((a.dims[1] * a.dims[2]) % 4).zero?
+
+        e = p.expr
+        e = [e[0], e[2], e[1]] if e[0] == :add && e[1] == [:in, 0]
+        next nil unless e[0] == :add && e[2] == [:in, 0] && p.leaves.size == 1
+        mu = e[1]
+        mu = [mu[0], mu[2], mu[1]] if mu[0] == :mul && mu[1].is_a?(Array) && mu[1][0] == :const
+        next nil unless mu[0] == :mul && mu[1] == [:acc] && mu[2].is_a?(Array) && mu[2][0] == :const
+        mask = p.leaves[0]
+        next nil unless mask.dtype == :f32 && mask.dims.size >= 2 && mask.dims[-2] == a.dims[2] &&
+                        OPS.bstrides(mask.dims, p.dims) == [0, 0, n, 1]
+        rd = readers[node.outputs[0]]
+        next nil unless rd.size == 1 && g.nodes[rd[0]].op_type == "MatMul" && g.nodes[rd[0]].domain.empty? &&
+                        g.nodes[rd[0]].inputs[0] == node.outputs[0] && g.nodes[rd[0]].inputs[1] != node.outputs[0]
+
+        Attn.new(p, mu[2][1], mask, src, p.ni)
+      end
       dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
 
       g.nodes.each_with_index do |node, ni|
@@ -478,6 +508,10 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg, cs.arg, sn.arg, pos.arg], nt)
           vals[oname] = y
         when ["", "Softmax"]
+          if (at = attention.call(node))
+            vals[oname] = at # computed with the MatMul that reads it (onnx_dsp_ops.rb attention)
+            next
+          end
           x = f32.call(node.inputs[0])
           ax = node["axis"] || -1
           raise Error, "#{node.name}: Softmax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
@@ -487,6 +521,28 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "MatMul"]
+          if (at = vals[node.inputs[0]]).is_a?(Attn)
+            v = f32.call(node.inputs[1])
+            a, b = at.qk.mm
+            gq, n, d = a.dims[0], b.dims[3], v.dims[-1]
+            if v.dims == [gq, 1, n, d] && (d % 32).zero?
+              od = a.dims[0..2] + [d]
+              y = dest.call(oname, od, ni)
+              al = { b: (b.off % 128).zero? && (n % 32).zero?, v: (v.off % 128).zero? && (d % 32).zero?,
+                     mask: (at.mask.off % 128).zero?, out: (y.off % 128).zero? }
+              nm, src, nt = OPS.attention(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale, aligned: al)
+              sb = OPS.attention_scratch(gq, a.dims[1] * a.dims[2], n) * 4
+              call.call(nm, src, [y.arg, a.arg, b.arg, at.mask.arg, v.arg, [add_region.call(sb), 0, sb]], nt, [0, 5])
+              vals[oname] = y
+              next
+            end
+            # not attention-shaped values after all: the scores and the softmax as their own kernels
+            x = f32.call(at.src)
+            sy = dest.call(node.inputs[0], x.dims, at.ni)
+            nm, src, nt = OPS.softmax(x.n / x.dims.last, x.dims.last)
+            call.call(nm, src, [sy.arg, x.arg], nt)
+            vals[node.inputs[0]] = sy
+          end
           a, b = f32.call(node.inputs[0]), f32.call(node.inputs[1])
           raise Error, "#{node.name}: MatMul of a 1-d operand" if a.dims.size < 2 || b.dims.size < 2
 

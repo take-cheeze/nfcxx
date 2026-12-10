@@ -33,11 +33,14 @@ end
   kind = ->(pre) { names.count { |n| n.start_with?(pre) } }
   check(kind.("hmx_q4_") == 5, "5 int4 GEMMs (qkv, o, gate_up, down, head): #{names.inspect}")
   check(kind.("nx_rms_") == 7, "7 RMS norms (4 in the layer, q and k heads, the final): #{kind.("nx_rms_")}")
-  check(kind.("nx_rope_") == 2 && kind.("nx_softmax_") == 1 && kind.("nx_argmax_") == 1, "rope, softmax, argmax")
-  # the cache writes (kept * keep + new @ wsel) and the scores (q @ k * scale + mask) are matmuls with a fused epilogue; with
-  # --scatter only the scores, the writes two scatters of the block's rows over indices expanded once from wslot
+  check(kind.("nx_rope_") == 2 && kind.("nx_argmax_") == 1, "rope, argmax")
+  # the scores, softmax and P @ V: one attention kernel (the scores' matmul and the softmax are not computed on their own)
+  check(kind.("nx_attention_") == 1 && kind.("nx_softmax_").zero?, "#{file}: one attention kernel: #{names.inspect}")
+  # the cache writes (kept * keep + new @ wsel) are matmuls with a fused epilogue; with --scatter two scatters of the block's
+  # rows over indices expanded once from wslot
   epi = cap.calls.select { |c| c.name.start_with?("nx_matmul_") && c.args.size > 3 }
-  check(epi.size == (scatter ? 1 : 3), "#{file}: matmuls with an epilogue (the cache writes, the scores): #{epi.map(&:name)}")
+  check(epi.size == (scatter ? 0 : 2), "#{file}: matmuls with an epilogue (the cache writes): #{epi.map(&:name)}")
+  check(kind.("nx_matmul_") == epi.size, "#{file}: no other matmul (the scores and P @ V are in the attention kernel)")
   check(kind.("nx_scatter_") == (scatter ? 2 : 0) && kind.("nx_expand_i64_") == (scatter ? 2 : 0) && kind.("nx_copy_").zero?,
         "#{file}: scatters, index expands, no cache copy: #{names.inspect}")
 
@@ -96,6 +99,26 @@ end
     end
   end
 end
+
+# attention fusion: Softmax(q @ k * scale + mask) @ v is one nx_attention kernel when v is a key / value head's ([g, 1, n, d]);
+# with v per query head it falls back to the scores' matmul (with its epilogue), the softmax and the P @ V matmul
+attn_model = lambda do |v_heads|
+  f = OM::FLOAT
+  nodes = [OM::Node.new("MatMul", "", "qk", %w[q kt], ["s0"], {}), OM::Node.new("Mul", "", "sc", %w[s0 scale], ["s1"], {}),
+           OM::Node.new("Add", "", "mk", %w[s1 mask], ["s2"], {}), OM::Node.new("Softmax", "", "sm", ["s2"], ["p"], { "axis" => -1 }),
+           OM::Node.new("MatMul", "", "pv", %w[p v], ["y"], {})]
+  inits = { "scale" => OM::Tensor.new("scale", f, [], [0.125].pack("e")) }
+  ins = [OM::Value.new("q", f, [2, 3, 8, 64]), OM::Value.new("kt", f, [2, 1, 64, 128]), OM::Value.new("mask", f, [8, 128]),
+         OM::Value.new("v", f, [2, v_heads, 128, 64])]
+  OM::Model.new(9, { "" => 23 }, OM::Graph.new("attn", nodes, inits, ins, [OM::Value.new("y", f, [2, 3, 8, 64])], {}))
+end
+fused = OD.capture(attn_model.call(1))[0].calls.map(&:name)
+check(fused.size == 1 && fused[0].start_with?("nx_attention_2x24x128x64"), "fused attention: #{fused.inspect}")
+fused_call = OD.capture(attn_model.call(1))[0].calls[0]
+check(fused_call.args.size == 6 && fused_call.outs == [0, 5], "attention writes its output and its score scratch: #{fused_call.outs.inspect}")
+back = OD.capture(attn_model.call(3))[0].calls.map(&:name)
+check(back.size == 3 && back[0].start_with?("nx_matmul_") && back[1].start_with?("nx_softmax_") && back[2].start_with?("nx_matmul_"),
+      "attention fallback for per-query-head values: #{back.inspect}")
 
 # the refusals name the op
 bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Erf", "", "e", ["x"], ["y"], {})], {},
