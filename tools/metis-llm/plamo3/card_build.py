@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import axm_graph  # noqa: E402
 import metis_gemm as G  # noqa: E402
-import sum_kernel  # noqa: E402
+import post_kernels  # noqa: E402
 import swiglu_kernel as SW  # noqa: E402
 
 MATS = ("qkv", "o", "gu", "down")
@@ -42,7 +42,10 @@ def main():
                     help="gate/up graphs return silu(gate) * up (`swiglu_kernel.py`), the row scales a second input")
     ap.add_argument("--mlp", metavar="ACT_SCALES.json",
                     help="gate/up graphs run the whole MLP (SwiGLU, act quantized at these per-layer scales, down) "
-                         "and sum the cores' partial down products on the card (`sum_kernel.py`); no down graphs")
+                         "and sum the cores' partial down products on the card (`post_kernels.py`); no down graphs")
+    ap.add_argument("--head-gmax", type=int, default=0, metavar="GB",
+                    help="the head graph returns each lane's largest scaled logit over groups of GB column blocks "
+                         "(`post_kernels.py` gmax), not the logits")
     ap.add_argument("--no-mlp-sum", action="store_true", help="with --mlp: return the partials, summed on the host")
     a = ap.parse_args()
     L = json.load(open(os.path.join(a.packed, "config.json")))["num_hidden_layers"]
@@ -75,8 +78,13 @@ def main():
     post = {}
     if mlp_sum:
         H = shapes["down"][1]
-        kernels["sum"] = str(sum_kernel.compile_(a.rows, H, a.cores, os.path.join(work, "sum")))
-        post["sum"] = (a.cores, H // 64 // a.cores * 64 * 2)  # core c sums column blocks [c Q, (c + 1) Q)
+        kernels["sum"] = str(post_kernels.compile_sum(a.rows, H, a.cores, os.path.join(work, "sum")))
+        post["sum"] = (H // 64 // a.cores * 64 * 2, True)  # core c sums column blocks [c Q, (c + 1) Q)
+    if a.head_gmax:
+        K, N = shapes["head"]
+        Nc = N // a.cores
+        kernels["gmax"] = str(post_kernels.compile_gmax(a.rows, Nc, a.head_gmax, os.path.join(work, "gmax")))
+        post["gmax"] = (a.rows * Nc * 2, False)  # core c reduces its own logits (no barrier)
     graphs = {}
     for i in range(L):
         for m in MATS:
@@ -92,10 +100,13 @@ def main():
             else:
                 graphs[f"l{i}_{m}"] = (m, G.core_blobs(W, a.cores))
     graphs["head"] = ("head", G.core_blobs(np.load(os.path.join(a.packed, "head.q.npy")), a.cores))
+    if a.head_gmax:
+        hs = np.load(os.path.join(a.packed, "head.s.npy")).astype(np.float32).reshape(-1)
+        graphs["head"] += ("gmax", [post_kernels.gmax_blob(hs, c, a.cores) for c in range(a.cores)])
     t = time.time()
     axm_graph.merge_sharded(a.out, kernels, graphs, a.cores, post)
     meta = {"rows": a.rows, "cores": a.cores, "split": not a.no_split, "pipe": not a.no_pipe, "interleave": True,
-            "psum": psum, "swiglu": a.swiglu, "mlp": act_scale, "mlp_sum": mlp_sum, "layers": L,
+            "psum": psum, "swiglu": a.swiglu, "mlp": act_scale, "mlp_sum": mlp_sum, "head_gmax": a.head_gmax, "layers": L,
             "shapes": {m: list(s) for m, s in shapes.items()}}
     json.dump(meta, open(a.out + ".json", "w"))
     print(f"merged {len(graphs)} graphs into {a.out} ({os.path.getsize(a.out) / 1e9:.2f} GB) in {time.time() - t:.0f}s")

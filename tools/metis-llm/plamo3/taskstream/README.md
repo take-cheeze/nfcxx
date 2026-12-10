@@ -222,7 +222,7 @@ one graph a layer), not from kernel schedules.
   merge.
 - **Cross-core sync inside a graph works:** a core's call list can hold several kernels, and `c2c_init()` plus
   `c2c_barrier(cores)` at the top of a kernel (the SDK's multicore wrapper does the same) makes all cores finish
-  their earlier calls first. `sum_kernel.py` uses that to sum the cores' partial MLP outputs on the card.
+  their earlier calls first. `post_kernels.py` uses that to sum the cores' partial MLP outputs on the card.
 
 - **More than 16 transfers in one `start_dma`** gave `ZE_RESULT_ERROR_DEVICE_LOST`. alto groups them by 16, and
   so does `gen_card`. The card recovered for later runs; if it doesn't, use `axdevice --reload-firmware`.

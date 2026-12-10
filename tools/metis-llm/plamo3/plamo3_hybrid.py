@@ -212,6 +212,44 @@ class CardGemm:
                 out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2).reshape(n, I)
         return out
 
+    def _fill(self, x, xq, lo, a, n):
+        """Rows a .. a + n of xq (and lo) into the graph input x."""
+        R, K = self.rows, xq.shape[1]
+        if self.split and self.meta.get("interleave"):  # a row's hi and lo parts adjacent
+            x[0:2 * n:2] = xq[a:a + n].reshape(n, K // 64, 64)
+            x[1:2 * n:2] = lo[a:a + n].reshape(n, K // 64, 64)
+            x[2 * n:] = 0
+        elif self.split:  # older models: the lo parts R rows after the hi parts
+            x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
+            x[n:R] = 0
+            x[R:R + n] = lo[a:a + n].reshape(n, K // 64, 64)
+            x[R + n:] = 0
+        else:
+            x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
+            x[n:R] = 0
+
+    def head_gmax(self, xq, lo):
+        """The LM head with its logits reduced on the card (`card_build.py --head-gmax`, `post_kernels.gmax`): per row,
+        core and group of GB column blocks, each lane's largest logit (times its column scale, over the row's scale).
+        Returns [rows, cores, groups, 64] float."""
+        K, N, P, x, _ = self.buf["head"]
+        R, C, GB = self.rows, self.cores, self.meta["head_gmax"]
+        G = N // C // 64 // GB
+        o = getattr(self.local, "hg", None)
+        if o is None:
+            o = self.local.hg = np.zeros((C, R, G, 64), np.float16)
+        xq = xq.numpy() if hasattr(xq, "numpy") else xq
+        lo = lo.numpy() if hasattr(lo, "numpy") else lo
+        out = torch.empty((xq.shape[0], C, G, 64))
+        for a in range(0, xq.shape[0], R):
+            n = min(R, xq.shape[0] - a)
+            self._fill(x, xq, lo, a, n)
+            with self.lock:
+                self.inst._run_graph(graph="head", inputs=[x], outputs=[o])
+                self.calls += 1
+            out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2, 3)
+        return out
+
     def __call__(self, i, m, xq, lo=None):
         """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
         [rows, K], and the result is the dot of (xq + lo / SPLIT_LO)."""
@@ -222,18 +260,7 @@ class CardGemm:
         out = torch.empty((xq.shape[0], N))
         for a in range(0, xq.shape[0], R):
             n = min(R, xq.shape[0] - a)
-            if self.split and self.meta.get("interleave"):  # a row's hi and lo parts adjacent
-                x[0:2 * n:2] = xq[a:a + n].reshape(n, K // 64, 64)
-                x[1:2 * n:2] = lo[a:a + n].reshape(n, K // 64, 64)
-                x[2 * n:] = 0
-            elif self.split:  # older models: the lo parts R rows after the hi parts
-                x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
-                x[n:R] = 0
-                x[R:R + n] = lo[a:a + n].reshape(n, K // 64, 64)
-                x[R + n:] = 0
-            else:
-                x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
-                x[n:R] = 0
+            self._fill(x, xq, lo, a, n)
             with self.lock:
                 self.inst._run_graph(graph=m if i is None else f"l{i}_{m}", inputs=[x], outputs=[o])
                 self.calls += 1
@@ -277,6 +304,7 @@ class Hybrid:
         # the LM head is one more int8 GEMM (per-row activations like the others: a host int8 Linear quantizes
         # the whole batch with one scale, which makes a row's logits depend on the other rows)
         self.s[None, "head"] = packed.t("head.s")
+        self.head_t, self.head_lock = None, threading.Lock()  # `_head_t`
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "hexagon-llm",
                                         "common"))
         import plamo3_reference as R
@@ -493,7 +521,7 @@ class Hybrid:
                         self.n[i, "n_post_mlp"])
         return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
 
-    def step(self, segs, kv):
+    def step(self, segs, kv, as_ids=False):
         """One pass over mixed work: segs = [(slot, ids, start)], each slot's tokens ids at positions start ..
         start + len - 1 (a prompt chunk, or one decode token). Their rows are packed into one set of card GEMMs;
         attention runs the one-token segments batched over all slots and the longer ones a segment at a time.
@@ -554,7 +582,56 @@ class Hybrid:
             d = self.mlp_out(i, rms(h, self.n[i, "n_mlp"]))
             t0 = self._t("mlp", t0)
             h = h + rms(d, self.n[i, "n_post_mlp"])
-        return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
+        last = rms(h[torch.as_tensor(starts[1:] - 1)], self.norm)
+        return self.head_ids(last) if as_ids else self.linear(None, "head", last)
+
+    def head_ids(self, x):
+        """Greedy next ids of the final hidden rows x [n, H]: the argmax of the LM head's logits."""
+        if not (isinstance(self.gemm, CardGemm) and self.gemm.meta.get("head_gmax")):
+            return self.linear(None, "head", x).argmax(-1)
+        return self.head_argmax(x)
+
+    def _head_t(self):
+        """The LM head's int8 weights as [V, K] (a column's weights contiguous), cached as head.qT.npy."""
+        with self.head_lock:
+            if self.head_t is None:
+                path = os.path.join(self.p.d, "head.qT.npy")
+                if not os.path.exists(path):
+                    np.save(path + ".tmp.npy", np.ascontiguousarray(self.p.np("head.q").T))
+                    os.replace(path + ".tmp.npy", path)
+                self.head_t = np.load(path, mmap_mode="r")
+        return self.head_t
+
+    def head_argmax(self, x, tol=4e-3, most=4):
+        """The card returns each lane's largest logit over groups of GB column blocks (`CardGemm.head_gmax`); the
+        host recomputes the GB columns of a row's best (core, group, lane) entries (up to `most`, those within tol
+        of the largest, relative: the card rounds through fp16) from x and takes the argmax."""
+        t = time.perf_counter()
+        sx = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
+        y = x / sx
+        hi = torch.round(y)
+        lo = (y - hi).mul_(LO).round_()
+        t0 = self._t("quantize", t)
+        gm = self.gemm.head_gmax(hi.to(torch.int8), lo.to(torch.int8))
+        self.gemm_time += time.perf_counter() - t0
+        t0 = time.perf_counter()
+        n, C, G, _ = gm.shape
+        GB = self.gemm.meta["head_gmax"]
+        Nc = self.gemm.meta["shapes"]["head"][1] // C
+        flat = gm.reshape(n, -1)
+        top, idx = flat.topk(most, -1)
+        WT, s = self._head_t(), self.s[None, "head"].reshape(-1)
+        ids = torch.empty(n, dtype=torch.long)
+        blk = torch.arange(GB) * 64
+        for r in range(n):
+            e = idx[r][top[r] >= top[r, 0] - tol * top[r, 0].abs()]
+            c, g, ln = e // (G * 64), e // 64 % G, e % 64
+            cols = (c * Nc + g * GB * 64 + ln)[:, None] + blk  # [entries, GB]
+            cols = cols.reshape(-1).numpy()
+            logit = torch.from_numpy(WT[cols].astype(np.float32)) @ x[r] * s[cols]
+            ids[r] = int(cols[int(logit.argmax())])
+        self._t("head argmax", t0)
+        return ids
 
     def serve(self, prompts, max_new, slots, rows, groups=1):
         """Greedy translation of all prompts with continuous batching: `slots` sequences in flight (KV caches);
@@ -612,7 +689,7 @@ class Hybrid:
                     n = min(room, st[2])
                     segs.append((b, prompts[st[0]][st[1]:st[1] + n], st[1]))
                     room -= n
-            nxt = self.step(segs, kv).argmax(-1)
+            nxt = self.step(segs, kv, as_ids=True)
             self.passes += 1
             self.rows_used += sum(len(t) for _, t, _ in segs)
             for (b, t, a), tok in zip(segs, nxt.tolist()):

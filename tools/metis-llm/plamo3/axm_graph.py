@@ -92,11 +92,12 @@ def merge_sharded(out, kernels, graphs, cores, post=None):
     kernel once per core (call_graphs: one list a core), core c with its blob as the constant pool and its output at
     offset c * (the kernel's output size): the graph's output is [core][kernel output].
 
-    post: {shape: (cores, shift)}: kernels that run after a graph's kernel on every core, over all cores' outputs
-    (graphs[g] = (shape, blobs, post shape)). The outputs then go to a scratch pool; core c's post kernel takes it at
-    an offset of c * shift bytes and starts with a barrier over the cores (`sum_kernel.add_barrier`); the graph's
-    output is [core][post kernel output]."""
-    import sum_kernel
+    post: {shape: (shift, barrier)}: kernels that run after a graph's kernel on every core (graphs[g] = (shape,
+    blobs, post shape[, post blobs])). The first kernel's outputs then go to a scratch pool; core c's post kernel
+    reads it from byte c * shift on, with its post blob (if any) as its constant pool. barrier: it starts with a
+    barrier over the cores (`post_kernels.add_barrier`), to read other cores' outputs. The graph's output is
+    [core][post kernel output]."""
+    import post_kernels
 
     post = post or {}
     info, sources = {}, []
@@ -113,14 +114,14 @@ def merge_sharded(out, kernels, graphs, cores, post=None):
         const = z.read(mp["ddr_constant"]["blob_file"]) if "ddr_constant" in mp else b""
         info[shape] = (k["arguments"], const, inp, outp)
         src = z.read(k["source_file"]).decode().replace(k["name"], shape).replace(k["name"].upper(), shape.upper())
-        if shape in post:
-            src = sum_kernel.add_barrier(src, shape, post[shape][0])
+        if shape in post and post[shape][1]:
+            src = post_kernels.add_barrier(src, shape, cores)
         sources.append(src)
         generation = m["generation"]
     pools, gjson, blobs, in_bufs, out_bufs = [], {}, {}, [], []
     in_size = out_size = scratch_size = 0
     for g, (shape, wblobs, *pk) in graphs.items():
-        pk = pk[0] if pk else None
+        pk, pblobs = (pk + [None, None])[:2]
         argnames, const, inp, outp = info[shape]
         csize = len(const)
         assert len(wblobs) == cores
@@ -132,7 +133,7 @@ def merge_sharded(out, kernels, graphs, cores, post=None):
         out_bufs.append({"name": "output_0", "size": cores * gosz, "offset": 0, "graph": g})
         if pk:
             pin = info[pk][2]["size"]  # a post kernel reads every core's output, from its core's shift on
-            scratch_size = max(scratch_size, cores * osz, (cores - 1) * post[pk][1] + pin)
+            scratch_size = max(scratch_size, cores * osz, (cores - 1) * post[pk][0] + pin)
         calls = []
         for c, blob in enumerate(wblobs):
             assert len(blob) <= csize, (g, len(blob), csize)
@@ -147,8 +148,17 @@ def merge_sharded(out, kernels, graphs, cores, post=None):
             calls.append([{"kernel": shape, "arguments": [
                 {"name": a, "pool": args[a][0], "offset": args[a][1], "size": args[a][2]} for a in argnames]}])
             if pk:
-                pargs = {"ddr_input": ("scratch_pool", c * post[pk][1], info[pk][2]["size"]),
+                pargs = {"ddr_input": ("scratch_pool", c * post[pk][0], info[pk][2]["size"]),
                          "ddr_output": ("output_pool", c * gosz, gosz)}
+                if "ddr_constant" in info[pk][0]:
+                    pconst = info[pk][1]
+                    pb = pblobs[c] if pblobs else b""
+                    assert len(pb) <= len(pconst), (g, len(pb), len(pconst))
+                    pname = f"{g}_p{c}"
+                    pools.append({"name": pname, "size": len(pconst), "alignment": 64, "memory": "ddr", "depth": 1,
+                                  "blob_file": f"bin/{pname}.bin"})
+                    blobs[f"bin/{pname}.bin"] = pb + pconst[len(pb):]
+                    pargs["ddr_constant"] = (pname, 0, len(pconst))
                 calls[-1].append({"kernel": pk, "arguments": [
                     {"name": a, "pool": pargs[a][0], "offset": pargs[a][1], "size": pargs[a][2]} for a in info[pk][0]]})
         gjson[g] = {
