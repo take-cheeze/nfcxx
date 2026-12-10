@@ -25,6 +25,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | one graph a layer, the residual stream on the card (`fused_build.py`) | 225/256 | 9055/9876 (92%) | 89.6 tok/s |
 | the same, the MLP kernel's weights prefetched (two L1 slots) | 227/256 | 9076/9876 (92%) | 96.3 tok/s |
 | the same, nq split over the cores' rows, qkv times its row scales on the card | 225/256 | 9055/9876 (92%) | 103.5 tok/s |
+| the same, 2 torch threads a group, a 0.2 ms GIL switch interval | 226/256 | 9074/9876 (92%) | 112.9 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -167,7 +168,11 @@ translations at once:
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
   two groups of sequences from two threads: while one group's GEMM is on the card the other does its host work
   (norms, attention, quantization: ~150 ms a pass on h8, which the card otherwise waits for). Past that, h8's
-  five threads are the limit (2 x 64 sequences or 3 groups: no faster).
+  five threads are the limit (2 x 64 sequences or 3 groups: no faster). Two host threads must not starve the card's
+  runtime: a card call releases the GIL but takes it back on return, and with Python's default 5 ms switch interval
+  a busy host thread held it ~2.5 ms on average (a 6.6 ms layer call took 9.2 ms; `sys.setswitchinterval(2e-4)`:
+  6.9 ms); and torch's default 5 threads in each group's thread oversubscribe h8's 5 cores (calls 8.7 ms).
+  `--threads` defaults to (cores - 1) / groups: 2 on h8 (3: 91 tok/s, 1: 105, 2: 112.9). The card is now ~90% busy.
 - Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
   model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
   level gave and the traps.

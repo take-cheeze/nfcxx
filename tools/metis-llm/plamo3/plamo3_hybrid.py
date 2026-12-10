@@ -921,7 +921,16 @@ def main():
     ap.add_argument("--resid", choices=["card", "host"], help="sim: the residual stream as a fused card layer has it")
     ap.add_argument("--ctx", type=int, default=512, help="KV cache positions a sequence")
     ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
+    ap.add_argument("--threads", type=int,
+                    help="torch's threads, each group's thread this many (run: default (cores - 1) / groups)")
     a = ap.parse_args()
+    if a.threads is None and a.cmd == "run":  # a core for the card's runtime, the rest split over the groups:
+        a.threads = max(1, ((os.cpu_count() or 2) - 1) // a.groups)  # oversubscribed, the card calls slow down
+    if a.threads:
+        torch.set_num_threads(a.threads)
+    # a card call releases the GIL, and takes it back on return: within the default 5 ms switch interval of a busy
+    # host thread, which adds ~2.5 ms to a 6.6 ms layer call
+    sys.setswitchinterval(2e-4)
     if a.cmd == "pack":
         pack(a.a, a.b)
     elif a.cmd == "pack-gptq":
