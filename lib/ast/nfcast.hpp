@@ -280,6 +280,7 @@ struct Stats {
   std::uint64_t jit_bailouts = 0;      // times compiled code handed a loop back to the interpreter: the guard misses, and the deopts (a
                                        // zero divisor, which raises the error)
   std::uint64_t jit_refused = 0;       // loops the JIT refused at compile time (counted once per loop)
+  std::uint64_t jit_tierups = 0;       // times machine code left a loop because its iterations reached TierOptions::jit_tierup
   std::uint64_t jit_call_mismatches = 0;  // calls in compiled code whose result was not the kind the code expected: the statement that
                                           // made the call was finished by the interpreter, and the loop went on in the interpreter from there
   // Compute count (docs/notes/ast.md, "Stats"; docs/notes/profiler.md, "Next steps", item 3): one per evaluation of a node by the
@@ -304,6 +305,9 @@ struct TierOptions {
   unsigned timeout = 120;           // seconds one compile may take
   bool osr = true;                  // a hot loop is compiled and taken over in the middle of the call (NFCAST_TIER_OSR=0 turns it off)
   bool jit = false;                 // a hot integer loop is compiled to x86-64 machine code (nfcast_jit.hpp; the driver takes --jit, with the tier on)
+  unsigned jit_tierup = 1000000;    // with jit and osr: iterations a loop runs in machine code before the C tier is asked to compile it; once
+                                    // that code is ready it takes the loop over at the next iteration the interpreter runs, and the machine code
+                                    // runs it until then (0: never; NFCAST_JIT_TIERUP=n; docs/notes/ast.md, "JIT tier-up")
   unsigned share = 0;               // 1: versions with the same Merkle hash of their lowered form share one shared object (NFCAST_TIER_SHARE=1;
                                     // docs/notes/astro.md, "lib/ast spike"); 2: the same, but every version is still generated and compared
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler

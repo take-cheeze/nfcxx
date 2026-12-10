@@ -89,8 +89,8 @@ not overflow. Its main ideas:
 | Idea | How MMC does it | mrbbc |
 | --- | --- | --- |
 | SSA from RITE | `saa.rb`, `irep.rb` | mrbbc lowers instruction by instruction to Path B IR; QBE or the C compiler builds SSA from the memory slots it can prove local |
-| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **later**: mrbbc compiles one body per method; specialization would need a guarded dispatch, since mrbbc keeps an open world |
-| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | **later**: a natural extension of KnownInts from constants to "small integer" and "Float" facts |
+| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **done** for the numeric kinds the type facts prove at a call site (see "Methods specialized by argument types" in `mrbbc-pathb.md`): the lookup's branch of the method calls an entry lowered with its parameters' facts, so the open world keeps the generic entry for every other path |
+| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | partly: small loops of arithmetic are versioned on their operands' types, with one guard per loop entry (`ver_loops`) |
 | unboxed numbers | `mrb_int` and `mrb_float2` locals in the C code | **next** for Float temporaries (below) |
 | escape analysis ("place" sets) | objects, Arrays and Procs that do not escape are `alloca`ed; objects returned one or two levels up are bump-allocated in the caller's area | **later**: the largest win on allocation-bound programs (vec, nn below), and the base for the `LAMBDA` and varargs ideas |
 | instance variables as C structs | a class's ivars become a fixed struct | no: mrbbc keeps mruby's open ivar tables; the accessor inline cache covers much of the cost |
@@ -194,10 +194,14 @@ In order of the expected gain on the programs above:
    table (its protected regions are functions of their own) or that a block reads, and Floats in Array elements and
    instance variables (nn, vec).
 2. **Type facts beyond constants**: **done** for "this register holds a small integer, an Integer or a Float" from
-   constants and arithmetic results, merged at joins (the catalog's guard removal). Not done: facts from a guard that
-   passed (MMC's branch refinement), which needs the code after the guard twice (one copy per outcome) or a loop
-   versioned on its operands' types; and, with Complex in the build, `Float op x` of an unproved `x` (it may be a
-   Complex).
+   constants and arithmetic results, merged at joins (the catalog's guard removal). A loop versioned on its operands'
+   types: **done** for small innermost loops of arithmetic (see "Loops versioned on their operands' types" in
+   `mrbbc-pathb.md`): one guard at the loop's entry (small integers, or Floats where the values meet Floats) enters a
+   fast copy whose `+ - *` leave for a slow copy on overflow, so the counters and sums stay proved there (mandel 137.5 M
+   to 109.4 M instructions, a `sum_to(n, step)` loop 210 M to 144 M). Not done: branch refinement on `is_a?`, `nil?` and
+   the like (in an open world it needs a lookup at run time, and the taken branch twice), facts from an operator's own
+   test outside such a loop, loops with sends, indexes or blocks; and, with Complex in the build, `Float op x` of an
+   unproved `x` (it may be a Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT). **Done** for literal arrays (see "Arrays
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
@@ -234,7 +238,10 @@ In order of the expected gain on the programs above:
    Float instance variables set from an operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates
    1 Float instead of 220,001, nn 60,004 instead of 260,004; **done** too for a method whose branches join at its
    return, one that returns another such method's value, and a return after a rescue (see "Wider Float returns, and
-   rest parameters walked by a block builtin" there). `*args` that a block builtin such as `each`, `map`, `inject` or
+   rest parameters walked by a block builtin" there). Floats and Integers passed to a program method: **done** as facts,
+   not as unboxed doubles (see "Methods specialized by argument types" in `mrbbc-pathb.md`): a call site whose arguments
+   are proved numbers calls an entry of the method lowered with those facts (Mandelbrot 137.5 M to 110.1 M
+   instructions); the arguments stay boxed. `*args` that a block builtin such as `each`, `map`, `inject` or
    `sum` walks as an inlined loop, and a blockless `sum` of it: **done** there too (the loop reads the frame's
    registers; the Array is made only for each's value when it is read). The frame of a method or the main program with
    a `map`, `select` or `reject` site on the stack, and the loops of Hash and Range receivers (`map`, `select`,
@@ -244,12 +251,20 @@ In order of the expected gain on the programs above:
    makes and passes only to accessors and to bodies that only read it (see "Objects kept on the stack" in
    `mrbbc-pathb.md`): it is made in a slot of the C frame and moves to the heap before any call the lookup resolves to
    another method, and before any store or return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M
-   instructions). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
+   instructions). An instance a callee makes as its last act and returns (`def add(o) = V.new(...)`): **done** (see
+   "Objects a callee makes in its caller's slot" in `mrbbc-pathb.md`): the caller asks the callee to make it in the
+   caller's slot (vec: 95.4 M to 87.7 M instructions, 3 objects allocated, none reused; a micro-benchmark of such callees:
+   1,557 M to 1,269 M). A sealed body that passes its parameters on to other sealed bodies, any levels down: **done** (see
+   "Sealed bodies that pass their parameters on" there; 923 M to 813 M on its micro-benchmark). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
    the runtime has not read (see "Float items of Arrays" in `mrbbc-pathb.md`): nn allocates 7 Floats instead of
-   60,004 (38.3 M to 33.4 M instructions). Not done: an instance a callee returns into the caller's slot, scalar
-   replacement of objects, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values
-   reused, a Float returned from a protected region or through a block, `*args` passed whole to a method that only
-   indexes it.
+   60,004 (38.3 M to 33.4 M instructions). Float block results of the inline `sum`, `inject` and `map` loops, map's
+   results and `Array.new(n, 0.0)` with unboxed Float items, Float readers `def x = @x`, and the identity of copied Float
+   locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
+   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Not done: an instance returned two levels up or
+   made by an operator method (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a
+   catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values reused, a Float
+   returned from a protected region or by a block to a loop other than sum, inject and map, Float locals of a function
+   with a catch table or that a block reads or sets, `*args` passed whole to a method that only indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
