@@ -11020,6 +11020,13 @@ static void ic_fast(SendIC *ic, int finder) {
   ic->fid = ic->def != NULL ? ic->def->id : 0;
 }
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
+/* the offsets the lowering reads a hit at (emit_find_ic, with 8-byte pointers) */
+#if UINTPTR_MAX > 0xffffffffu
+typedef char send_ic_offsets[offsetof(SendIC, fast) == 16 && offsetof(SendIC, fid) == 20 && offsetof(SendIC, epoch) == 48 &&
+                                     offsetof(SendIC, recv) == 56
+                                 ? 1
+                                 : -1];
+#endif
 
 /* a hit of the cell's method: the visibility for finder 1, the count unless the cell has checked it already */
 static inline int ic_hit(SendIC *ic, int finder, const MV *caller, const MV *recv, const char *name, long argc, long kw) {
