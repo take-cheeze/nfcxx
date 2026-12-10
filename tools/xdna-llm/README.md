@@ -110,38 +110,45 @@ has no headroom to give up a core).
   changed (first block, block count, last block, slot), keeps the words that differ and their coefficients, and
   checks that a combined change is predicted exactly; a step rewrites them (3 instruction buffers of ~3 KB). The
   kind's config piece (block count, valid slots, the rope table) comes from a per-token buffer.
-- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies); q split into bf16 hi + lo and scaled by
-  log2(e)/sqrt(128) up front. AIE2P has no native bf16 matrix multiply (`aie::mmul` on bf16 is emulated with
-  32-lane elementwise MACs), so the scores are elementwise MACs laid out to need no reduction: a 32-lane k vector is
-  16 positions x one dim pair, a q pair is broadcast as one 32-bit word, three heads' chains run interleaved, and a
+- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies); q scaled by log2(e)/sqrt(128) up front and
+  rounded to bf16. AIE2P has no native bf16 matrix multiply (`aie::mmul` on bf16 is emulated with 32-lane
+  elementwise MACs), so the scores are elementwise MACs laid out to need no reduction: a 32-lane k vector is 16
+  positions x one dim pair, a q pair is broadcast as one 32-bit word, three heads' chains run interleaved, and a
   score is the even plus the odd lanes of its accumulator. The softmax keeps each head's max and partial sums in 16
-  lanes (summed once after the last block); the max moves only when a block's exceeds it by 8 (lazy rescale, rare),
-  and the exp is a 2^x polynomial (relative error < 3e-6). p is split hi + lo against the bf16 v rows read straight
-  from the FIFO object.
-- Measured per 16 positions streamed from DDR on one core (config, then blocks, checked against NumPy): the
-  previous kernel (fp32 cache, each (position, head) score a chain of 8 dependent MACs and a 5-level shuffle
-  reduction, ~70 cycles) 8.9 us; this one **2.1 us**, of which the shim stream of the 8 KB block alone is ~0.6 us.
-  (The 3.5 us an 8-position block quoted before came from a bench that never ran the config call, so its block
-  header was garbage and the scores loop was skipped.) Scalar fp32 is soft-float on the core, so all softmax
-  bookkeeping is vector masks. One Peano trap: vector values live across a branch holding the rescale came out
-  wrong, so the softmax runs as two passes, the rare rescale in memory first.
+  lanes (summed once after the last block); the max moves only when some score exceeds it by 8 (a plain vector
+  compare: the lane reductions run only then, rarely). The exp is a 2^x polynomial without float <-> int
+  conversions (those are emulated, with shift/saturate mode switches): x + 1.5 2^23 rounds, the integer part is read
+  from the bits and clamped as an integer. p in bf16 against the bf16 v rows read straight from the FIFO object.
+- Measured per 16 positions streamed from DDR on one core (config, then blocks, checked against NumPy; builds
+  alternated in one process, `t_ab.py`-style, since the NPU clock moves minute to minute): the previous kernel (fp32
+  cache, each (position, head) score a chain of 8 dependent MACs and a 5-level shuffle reduction, ~70 cycles) 8.9 us;
+  the dim-pair layout with q and p split into bf16 hi + lo 2.05 us; the cheaper exp 1.94; p in bf16 1.68; q in bf16
+  too **1.53 us**. Removing parts of the 2.05 us kernel: no compute at all 0.60 us (the 8 KB block's stream and the
+  call; a depth-4 FIFO overlaps almost none of it: 0.05 us), no scores 1.55, no PV 1.41. The lo halves bought nothing
+  the bf16 cache and bf16 output keep: attention against the host's grows from 2e-3 to 3.5e-3 (worst 7.8e-3), the
+  logits stay within 1.7e-3 and `--check` is unchanged. (The 3.5 us an 8-position block quoted before came from a
+  bench that never ran the config call, so its block header was garbage and the scores loop was skipped.) Scalar fp32
+  is soft-float on the core, so all softmax bookkeeping is vector masks. One Peano trap: vector values live across a
+  branch holding the rescale came out wrong, so the softmax runs as two passes, the rare rescale in memory first.
 - The host's attention (`--host-attn`, and the multi-row passes) reads the same bf16 cache: per (row, KV head) it
   takes the 6 query heads together, block by block, converting each v row once: 0.6-0.8 ms a layer for 8 rows at
   position 500 against 3.2-4.2 ms for the fp32 per-head loop before.
 
 Decode ms/token by position: this build with NPU and with host attention (`--host-attn`), alternated in one
-process, and the previous build (fp32 cache, the per-head kernel) the same way right after (load average 130-145
-for both, best of 3 x 24 tokens):
+process; the dim-pair build before the kernel's cheaper exp and bf16-only q/p (`dim-pair, hi+lo`) the same way right
+after it (load average 13-15, best of 2 x 24 tokens); and the build before that (fp32 cache, the per-head kernel),
+measured earlier at load average 130-145:
 
-| position | NPU attention | host attention | previous: NPU | previous: host |
-|---|---|---|---|---|
-| 45 | **25.1 ms** | 26.7 ms | 25.8 ms | 28.5 ms |
-| 200 | **25.5 ms** | 28.6 ms | 28.1 ms | 32.8 ms |
-| 1000 | **28.1 ms** | 42.3 ms | 39.6 ms | 51.9 ms |
-| 3000 | **31.9 ms** | 53.0 ms | 56.5 ms | 84.9 ms |
+| position | NPU attention | host attention | dim-pair, hi+lo: NPU | fp32 cache: NPU | fp32 cache: host |
+|---|---|---|---|---|---|
+| 45 | **25.3 ms** | 27.4 ms | 25.5 ms | 25.8 ms | 28.5 ms |
+| 200 | **25.6 ms** | 28.5 ms | 25.8 ms | 28.1 ms | 32.8 ms |
+| 1000 | **27.3 ms** | 37.1 ms | 28.3 ms | 39.6 ms | 51.9 ms |
+| 3000 | **30.2 ms** | 48.2 ms | 31.9 ms | 56.5 ms | 84.9 ms |
 
-A cached position now costs ~2.3 us a token (~10 us before). The attention outputs agree with the host's within
-2.4e-3, the logits within 2e-3 (the same argmax); `--check` is unchanged (11/11 at 0.140, 43/44 at 0.187, also
+(The host attention column at 3000 is the dim-pair run's: this build's own read 67.8 ms, the host's code is the same.)
+A cached position now costs ~1.7 us a token (~10 us with the fp32 cache). The attention outputs agree with the
+host's within 3.5e-3 (worst 7.8e-3), the logits within 2e-3 (the same argmax); `--check` is unchanged (11/11 at 0.140, 43/44 at 0.187, also
 with `--spec`).
 
 **Glue math.** The norms, residual updates and SwiGLU run on every core between the GEMVs, and the weight stream
@@ -301,7 +308,7 @@ What remains between the queued prompt and the 2.6 ms a token of weight stream i
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips
-are gone; attention then cost the device ~14 us a cached position a token, ~2.3 us since the bf16 cache and the
+are gone; attention then cost the device ~14 us a cached position a token, ~1.7 us since the bf16 cache and the
 kernel rework above.
 
 Where the 6.6 ms of decode went before (quiet host, before `hostops.c`): 25 launches x ~75 us of submit/complete is 1.9 ms;
