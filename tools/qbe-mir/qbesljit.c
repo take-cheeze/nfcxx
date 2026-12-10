@@ -71,16 +71,19 @@ extern void __deregister_frame(void *);
 #endif
 
 /* a symbol the code refers to: a constant (an address; a thread-local symbol's offset in the block when tls) or a
-   rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound */
+   rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound; or (hot, not bound)
+   one of tiering's addresses (QSL_HOTCOUNT...), a constant already in place, which the code cache moves */
 typedef struct {
 	char *name;
 	int64_t off;
 	MIR_item_t item;
 	int call, tyid, tls;
+	int hot;           /* one of tiering's or qbesljit's own addresses (QSL_HOTCOUNT...): patched again by the code cache */
 	int cell;          /* a call through a cell: the constant is the cell's address (see cellref) */
 	sljit_uw cellv;    /* the cell, unless the callee's stub has one */
 	struct sljit_const *k;   /* (while compiling) */
 	struct sljit_jump *j;
+	struct sljit_label *l;   /* (QSL_EHTLS: the label after the instruction, its offset in the 4 bytes before) */
 	sljit_uw at;
 } SRef;
 
@@ -116,6 +119,7 @@ typedef struct {
 	SEh *eh;
 	unsigned char *frame;   /* the FDE registered (__register_frame) */
 	int bound, linked;
+	int put;   /* loaded by qbesljit_put (from qbemir's code cache): code from sljit_malloc_exec */
 	char *file;   /* its source file (qbesljit_srcfile) and the code address of each dbgloc line, for GDB */
 	QbemirGdbLine *lines;
 	size_t nline;
@@ -174,7 +178,9 @@ fnfree(SFn *f)
 		__deregister_frame(f->frame);
 		free(f->frame);
 	}
-	if (f->code)
+	if (f->code && f->put)
+		sljit_free_exec(f->code);
+	else if (f->code)
 		sljit_free_code(f->code, NULL);
 	free(f->hot);   /* (its stub stays in its chunk) */
 	free(f->file);
@@ -1221,6 +1227,23 @@ static struct { struct sljit_jump *j; struct sljit_label *back; int reload; } *h
 static size_t nhots;
 
 static void
+hotref(int kind, struct sljit_const *k)
+{
+	SRef *r = newref("qbesljit.hot");
+	r->hot = kind;
+	r->k = k;
+}
+
+/* the address of the function's count in reg (a constant the code cache patches again) */
+static void
+hotcount(sljit_s32 reg)
+{
+	hotref(QSL_HOTCOUNT, sljit_emit_const(C, SLJIT_MOV, reg, 0, (sljit_sw)(uintptr_t)&curhot->count));
+}
+
+static sljit_sw hotfn(void);
+
+static void
 hotcheck(int loop)
 {
 	struct sljit_jump *j;
@@ -1230,7 +1253,7 @@ hotcheck(int loop)
 	if (loop && lcreg) {
 		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, lcreg, 0, lcreg, 0, SLJIT_IMM, 1);
 	} else {
-		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
+		hotcount(SLJIT_R0);
 		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
 	}
 	j = sljit_emit_jump(C, SLJIT_ZERO);
@@ -1240,16 +1263,20 @@ hotcheck(int loop)
 	hots[nhots].j = j;
 	hots[nhots].reload = loop && lcreg;
 	hots[nhots++].back = sljit_emit_label(C);
-	if (!loop && lcreg)   /* (after the entry's decrement, and after tierhot) */
-		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+	if (!loop && lcreg) {   /* (after the entry's decrement, and after tierhot) */
+		hotcount(SLJIT_R0);
+		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
+	}
 }
 
 /* before a return: the count in lcreg stored back */
 static void
 hotret(void)
 {
-	if (curhot && lcreg)
-		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count, lcreg, 0);
+	if (curhot && lcreg) {   /* (R2: not R0, which a function returning nothing leaves as it was) */
+		hotcount(SLJIT_R2);
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R2), 0, lcreg, 0);
+	}
 }
 
 #if defined(__x86_64__) && !defined(_WIN32)
@@ -1288,21 +1315,36 @@ __asm__(".text\n"
 #define HOTCALL qbesljit_hotsave
 #endif
 
+/* the function the out-of-line count calls */
+static sljit_sw
+hotfn(void)
+{
+#ifdef HOTCALL
+	return SLJIT_FUNC_ADDR(HOTCALL);
+#else
+	return SLJIT_FUNC_ADDR(tierhot);
+#endif
+}
+
 static void
 hotcalls(void)
 {
 	for (size_t n = 0; n < nhots; n++) {
 		sljit_set_label(hots[n].j, sljit_emit_label(C));
-		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)curhot);
+		/* (the addresses as patchable constants, so that the code cache can move the code: qbesljit_put) */
+		hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
+		hotref(QSL_HOTFN, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, (sljit_sw)hotfn()));
 #ifdef HOTCALL
-		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(HOTCALL));
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 #else
 		fsave(0);
-		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tierhot));
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 		fsave(1);
 #endif
-		if (hots[n].reload)
-			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+		if (hots[n].reload) {
+			hotcount(SLJIT_R0);
+			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
+		}
 		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
 	}
 	nhots = 0;
@@ -1396,6 +1438,9 @@ tlsflagtest(void)
 	unsigned char b[10] = {0x64, 0x48, 0x83, 0x3c, 0x25, 0, 0, 0, 0, 0};
 	memcpy(b + 5, &ehtlsoff, 4);
 	sljit_emit_op_custom(C, b, 10);
+	SRef *r = newref("qbesljit.ehtls");   /* (the offset: another process's may differ, qbesljit_put sets it) */
+	r->hot = QSL_EHTLS;
+	r->l = sljit_emit_label(C);
 	return sljit_emit_jump(C, SLJIT_NOT_EQUAL);
 }
 
@@ -1802,8 +1847,11 @@ instr(Ins *i)
 		return;
 	case Oneg:
 		if (k == Ks || k == Kd) {
+			/* (into a register: sljit negates a value in memory with a constant of its own, by absolute address,
+			   which the code cache could not move) */
 			a = fop(i->arg[0], k, SLJIT_FR0);
-			sljit_emit_fop1(C, SLJIT_NEG_F64 | w, d.a, d.w, a.a, a.w);
+			sljit_emit_fop1(C, SLJIT_NEG_F64 | w, SLJIT_FR1, 0, a.a, a.w);
+			sljit_emit_fop1(C, movop(k), d.a, d.w, SLJIT_FR1, 0);
 		} else {
 			a = iop(i->arg[0], SLJIT_R0);
 			sljit_emit_op2(C, SLJIT_SUB | w, d.a, d.w, SLJIT_IMM, 0, a.a, a.w);
@@ -1928,7 +1976,8 @@ instr(Ins *i)
 				sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, a.a, a.w);
 			sljit_get_local_base(C, SLJIT_R0, 0, dynslot);
 			fsave(0);
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(dynalloc));
+			hotref(QSL_DYNALLOC, sljit_emit_const(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_FUNC_ADDR(dynalloc)));
+			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_R2, 0);
 			fsave(1);
 			sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_RETURN_REG, 0);
 			return;
@@ -2032,7 +2081,8 @@ dynret(void)
 	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), dynslot);
 	none = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
 	fsave(0);
-	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(dynfree));
+	hotref(QSL_DYNFREE, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_FUNC_ADDR(dynfree)));
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 	fsave(1);
 	sljit_set_label(none, sljit_emit_label(C));
 }
@@ -2675,7 +2725,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sf.len = sljit_get_generated_code_size(C);
 		sf.xoff = sljit_get_executable_offset(C);
 		for (size_t r = 0; r < sf.nref; r++)
-			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
+			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j)
+			             : sf.ref[r].l ? sljit_get_label_addr(sf.ref[r].l) - 5 : sljit_get_const_addr(sf.ref[r].k);
 		if (cfa)
 			cfaat = sljit_get_const_addr(cfa);
 		if (frcfa)
@@ -2764,6 +2815,8 @@ qbesljit_bind(QbeSljit *s, void *(*item)(const char *), int64_t (*tlsoff)(const 
 		SFn *f = &s->fn[n];
 		for (size_t r = 0; r < f->nref; r++) {
 			SRef *x = &f->ref[r];
+			if (x->hot)
+				continue;
 			if (x->tls) {   /* the offset in the block: a constant, or an item's address */
 				void *it;
 				x->off += tlsoff(x->name, &it);
@@ -2905,7 +2958,7 @@ qbesljit_link(QbeSljit *s)
 		for (size_t r = 0; r < f->nref; r++) {
 			SRef *x = &f->ref[r];
 			sljit_uw v = (x->item ? (sljit_uw)(uintptr_t)x->item->addr : 0) + (sljit_uw)x->off;
-			if (x->tyid)
+			if (x->tyid || x->hot)
 				continue;
 			if (x->cell) {   /* the stub's target word, or the reference's own */
 				if (isstub(s, v))
@@ -2949,4 +3002,188 @@ qbesljit_stats(QbeSljit *s, size_t *made, size_t *refused, double *ms)
 	*made = s->made;
 	*refused = s->refused;
 	*ms = s->ms;
+}
+
+/* ---- the code cache (qbemir-cache.c; qbesljit.h): a linked function saved, and loaded again ---- */
+
+size_t
+qbesljit_count(QbeSljit *s)
+{
+	return s->nfn;
+}
+
+void *
+qbesljit_entry(QbeSljit *s, size_t n)
+{
+	return n < s->nfn ? s->fn[n].entry : 0;
+}
+
+int
+qbesljit_get(QbeSljit *s, size_t n, QslFn *o)
+{
+	SFn *f;
+
+	memset(o, 0, sizeof *o);
+	if (n >= s->nfn || !s->fn[n].linked)
+		return 0;
+	f = &s->fn[n];
+	o->name = f->name;
+	o->code = f->code;
+	o->len = f->len;
+	o->hot = f->hot != 0;
+	o->dyn = f->dyn;
+	o->dynoff = (int64_t)f->dynoff;
+	o->ref = xalloc((f->nref + 1) * sizeof *o->ref);
+	for (size_t r = 0; r < f->nref; r++) {
+		SRef *x = &f->ref[r];
+		QslRef *y = &o->ref[o->nref++];
+		y->at = x->tyid ? 0 : (size_t)(x->at - (sljit_uw)(uintptr_t)f->code);
+		y->kind = x->hot ? x->hot : x->tyid ? QSL_TYPE : x->call ? QSL_CALL : x->cell ? QSL_CELL : QSL_SYM;
+		y->tyid = x->tyid;
+		y->off = x->off;
+		y->item = x->item;
+	}
+	if (f->eh) {
+		o->ehkind = f->eh->kind;
+		o->site = f->eh->site;
+		o->nsite = f->eh->nsite;
+		o->act = f->eh->act;
+		o->nact = f->eh->nact;
+		o->spec = f->eh->spec;
+		o->nspec = f->eh->nspec;
+		o->types = f->eh->types;
+		o->nty = f->eh->nty;
+	}
+	return 1;
+}
+
+long
+qbesljit_put(QbeSljit *s, const QslFn *f)
+{
+	SFn sf;
+	Prologue g;
+
+	memset(&sf, 0, sizeof sf);
+	if (!f->len || !prologue(f->code, f->len, &g) || (f->hot && !s->tier) || (f->ehkind && !qmsl_personality(f->ehkind)))
+		return -1;
+	if (!(sf.code = sljit_malloc_exec(f->len)))
+		return -1;
+	sf.put = 1;
+	sf.dyn = f->dyn;
+	sf.dynoff = (sljit_sw)f->dynoff;
+	memcpy(sf.code, f->code, f->len);
+	sf.len = f->len;
+	sf.name = xalloc(strlen(f->name) + 1);
+	strcpy(sf.name, f->name);
+	sf.ref = xalloc((f->nref + 1) * sizeof *sf.ref);
+	for (size_t r = 0; r < f->nref; r++) {
+		const QslRef *y = &f->ref[r];
+		SRef *x = &sf.ref[sf.nref++];
+		x->name = xalloc(1);
+		x->off = y->off;
+		x->call = y->kind == QSL_CALL;
+		x->tyid = y->kind == QSL_TYPE ? y->tyid : 0;
+		x->hot = y->kind >= QSL_HOTCOUNT ? y->kind : 0;
+		x->cell = y->kind == QSL_CELL;
+		if (y->kind == QSL_EHTLS && !tlsflagoff()) {   /* (this process has no fixed offset for the flag) */
+			fnfree(&sf);
+			return -1;
+		}
+		x->at = (sljit_uw)(uintptr_t)sf.code + y->at;
+		if ((y->kind != QSL_TYPE && y->at > f->len) || (x->tyid && (x->tyid < 1 || x->tyid >= f->nty))) {
+			fnfree(&sf);
+			return -1;
+		}
+	}
+	if (f->ehkind) {
+		SEh *e = sf.eh = xalloc(sizeof *e);
+		e->kind = f->ehkind;
+		e->pers = qmsl_personality(f->ehkind);
+		e->site = xalloc((f->nsite + 1) * sizeof *e->site);
+		memcpy(e->site, f->site, f->nsite * sizeof *e->site);
+		e->nsite = f->nsite;
+		e->act = xalloc(f->nact + 1);
+		memcpy(e->act, f->act, f->nact);
+		e->nact = f->nact;
+		e->spec = xalloc(f->nspec + 1);
+		memcpy(e->spec, f->spec, f->nspec);
+		e->nspec = f->nspec;
+		e->types = f->types;
+		e->nty = f->nty;
+	}
+	sf.entry = sf.code;
+	if (f->hot) {
+		sf.hot = xalloc(sizeof *sf.hot);
+		sf.hot->count = (int32_t)s->tier;
+		sf.hot->s = s;
+		if (!(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {
+			fnfree(&sf);
+			return -1;
+		}
+	}
+	s->fn = realloc(s->fn, (s->nfn + 1) * sizeof *s->fn);
+	if (!s->fn)
+		abort();
+	s->fn[s->nfn++] = sf;   /* (not counted in made: it was compiled by an earlier run) */
+	return (long)(s->nfn - 1);
+}
+
+void
+qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
+{
+	SFn *f = &s->fn[n];
+	uint64_t *ty = 0;
+	Prologue g;
+
+	if (f->eh)
+		ty = xalloc(((size_t)f->eh->nty + 1) * sizeof *ty);
+	for (size_t r = 0; r < f->nref; r++) {
+		SRef *x = &f->ref[r];
+		sljit_uw v = (sljit_uw)val[r];
+		switch (x->hot) {
+		case QSL_HOTCOUNT: v = (sljit_uw)(uintptr_t)&f->hot->count; break;
+		case QSL_HOT: v = (sljit_uw)(uintptr_t)f->hot; break;
+		case QSL_HOTFN: v = (sljit_uw)hotfn(); break;
+		case QSL_DYNALLOC: v = (sljit_uw)SLJIT_FUNC_ADDR(dynalloc); break;
+		case QSL_DYNFREE: v = (sljit_uw)SLJIT_FUNC_ADDR(dynfree); break;
+		case QSL_EHTLS:
+			memcpy((unsigned char *)x->at, &ehtlsoff, 4);
+			continue;
+		}
+		if (x->tyid) {
+			if (ty)
+				ty[x->tyid] = val[r];
+		} else if (x->cell) {   /* the stub's target word, or the reference's own (as qbesljit_link) */
+			if (isstub(s, v))
+				v += 8;
+			else {
+				x->cellv = v;
+				v = (sljit_uw)(uintptr_t)&x->cellv;
+			}
+			sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, 0);
+		} else if (x->call)
+			sljit_set_jump_addr(x->at, v, 0);
+		else
+			sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, 0);
+	}
+	prologue(f->code, f->len, &g);
+	if (f->eh) {
+		SEh *e = f->eh;
+		e->lsda = qmsl_lsda(e->site, e->nsite, e->act, e->nact, e->types, ty, e->nty, e->spec, e->nspec);
+		f->frame = frame(f->code, f->len, &g, dynreg(f, e->pers), e->lsda);
+	} else
+		f->frame = frame(f->code, f->len, &g, dynreg(f, 0), 0);
+	free(ty);
+	SLJIT_CACHE_FLUSH((char *)f->code, (char *)f->code + f->len);
+	__register_frame(f->frame);
+	f->bound = f->linked = 1;
+}
+
+void
+qbesljit_putdone(QbeSljit *s)
+{
+	size_t from = s->nbound;
+	s->nbound = s->nfn;
+	if (s->gdb)
+		gdbreg(s, from);
 }

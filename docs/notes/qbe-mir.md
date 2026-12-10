@@ -147,8 +147,8 @@ Compilation Interface"; `qbemir-elf.c`): `__jit_debug_descriptor` and `__jit_deb
 JIT in the process shares the one pair), and per batch of code an ELF object in memory, made as LuaJIT's
 `lj_gdbjit.c` makes one: `ET_REL`, a `.text` section of type `SHT_NOBITS` at the code's address (the code is not
 copied), a global `STT_FUNC` symbol per function, and an `.eh_frame`.
-- **When.** The code hook (`codehook`) registers each function MIR makes; a cache load (`cacheload`) registers all the
-  functions it puts in place as one object; the inline asm object registers its helpers. With the sljit tier, each
+- **When.** The code hook (`codehook`) registers each function MIR makes; a cache load (`cacheload`, or `imgload` for
+  the whole image) registers all the functions it puts in place as one object; the inline asm object registers its helpers. With the sljit tier, each
   `qbesljit_link` (once the code is final) registers the functions it linked as one object (`qbesljit_gdb`): each by
   its name and code range, with the FDE registered for it, and its tier-up stub as `NAME [entry]` (a `jmp`, described
   as a leaf). A function tiered up to MIR is registered by the code hook under the same name, so `break NAME` gets a
@@ -327,26 +327,72 @@ lock around it.
 
 ## Code cache
 
-`qbemir_cache(q, dir)` (`qbemir-run --cache DIR`) keeps MIR's machine code in a directory, so a run of the same units
-does not compile them again. The file is named by a hash of everything the code depends on: the units' text in order
-(IL and C), MIR's optimization level, and the build (a hash of qbemir's and MIR's code generator sources, which
-`scripts/setup-qbe-mir.sh` passes in; another build never reads another's files).
+`qbemir_cache(q, dir)` (`qbemir-run --cache DIR`) keeps the machine code in a directory, so a run of the same units
+neither parses nor compiles them again. The file is named by a hash of everything the code depends on: the units' text
+in order (IL and C), MIR's optimization level, the sljit tier's settings (on, and with tiering), `QBEMIR_EHSHARED`, and
+the build (a hash of qbemir's, the cache's and MIR's code generator sources, which `scripts/setup-qbe-mir.sh` passes in;
+another build never reads another's files). The code is in `tools/qbe-mir/qbemir-cache.c` (included by `qbemir.c`).
+
+A file has three sections, each with its own checksum, so a damaged one is only left out (format version 2):
+- **IMAGE**, the whole context: a hit with it parses no unit, translates nothing, and makes no MIR module.
+- **FUNCS**, MIR's code of each function by item number: the partial path, taken when the image does not load. The
+  units are parsed and translated, and each saved function takes the place of MIR's code generation.
+- **TIER**, the code MIR made for hot sljit functions (see "Tiering" under "sljit tier").
+
+With a cache, `qbemir_add_il` and `qbemir_add_c` only keep the unit's text and hash it into the key. `qbemir_link`
+tries the image first. If the file has none, or it does not load (a damaged section, a name that no longer resolves,
+a personality routine that cannot be found), it parses the units as before (`replay`) and takes the partial path. So
+an error in the IL shows at `qbemir_link`, not at `qbemir_add_il`, when there is a cache.
+
+**The image** holds everything the run needs:
+- every item's address by its number: a MIR function's code, a place in the data, memory qbemir allocates (over-aligned
+  or low data, sljit stubs), an sljit function, or a name resolved at load (an import, a MIR helper);
+- the data: the first bytes of each MIR data section, laid out as MIR lays it (the same offsets mod 16), and every
+  address in it (MIR's ref data, narrow references, the low and over-aligned regions, the thread-local template) as a
+  relocation by item, name or region;
+- the symbols: exports, every named definition (for `qbemir_sym`), the thread-local ones by offset; the startup
+  functions;
+- each MIR function's code with its relocations and exception tables (the LSDA's call sites, actions, specs and
+  typeinfo references), and the CIE/FDE is made again at load;
+- each sljit function's code (`qbesljit_get`/`qbesljit_put`) and its LSDA's parts. Every address in it is a patch
+  point, made again at load: symbols, typeinfos, call cells (the callee's stub word, or a cell of the reference), the
+  hot count (every load and store of it, also the count kept in a register, goes through a patched constant), the
+  tier-up and dynamic-alloc helpers (`dynalloc`, `dynfree`; the FDE's personality is `dynpers` again, registered with
+  the function's own and its slot offset), and the 4-byte `fs:[off]` of this thread's EH flag, which another binary
+  (`qbemir-run`, `libqbemir.so` in a host) has elsewhere: a process with no such offset does not load the image;
+- the units tiering may need again (their text is the IL the caller adds anyway; their symbols by item);
+- the inline asm's text (its object is cached as before).
+
+Not in it: MIR's line marks and sljit's line tables for GDB. A function loaded from the image is registered with GDB
+by name and range, without lines. Destructors registered by an image's startups go to the context's `__dso_handle`
+(resolved at load like any name), so `qbemir_fini` runs them as for a translated context.
+
+`imgload` reads the file, puts all MIR code in one piece of code memory, puts each sljit function in sljit's
+executable memory, lays out the data, resolves names (the process's symbols, the asm object's), applies the
+relocations, makes the unwind tables and LSDAs, registers them with the unwinder and with gdb, and runs nothing until
+`qbemir_init`. On failure it undoes all of it and the partial path runs. The image is written only when every
+function has code: `qbemir_cache_save` (and an eager link) first has MIR compile the functions a lazy run did not
+call, under a `setjmp`; a function MIR cannot compile leaves the file without an image. sljit code is kept on
+x86-64 only (a constant's place is the 8 bytes before its label there). sljit's float negation to memory used an
+absolute address of its own constant; qbesljit now negates in a register, so its code holds no address it does not
+report. `QBEMIR_CACHEDEBUG=1` prints what the image held and how long it took to load, why it was not
+used, and which sections were damaged.
 
 - **Relocatable code.** MIR folds addresses into code: an item's address as an immediate, or added into a displacement
   during optimization, with the instruction picked by whether the address fits in 32 bits. The `code-relocs` branch's
   `MIR_gen_set_relocatable` keeps every address whole (a 64-bit immediate, a constant pool slot, a switch table entry)
   and reports each place to the hook: the item, and an absolute, self-relative or call/jump kind. A call is `call
   [rip+slot]`, made `call rel32` when the target is in range, so a loaded call is the direct one again when it can be.
-- **Items.** The code refers to MIR items (data, functions' thunks, imports, MIR's own constants). The units are still
-  translated and linked on a run that hits (the translation is the cheap part), and an item is known by its number among
-  the context's items once `MIR_link` has made its own, the same for the same units. Imports MIR makes while generating
-  code (its helpers, `mir.*`) are known by name (`MIR_gen_builtin_addr`).
-- **Loading.** With a cache, `qbemir_link` links lazily, puts every saved function in one piece of code memory with its
+- **Items.** The code refers to MIR items (data, functions' thunks, imports, MIR's own constants). An item is known by
+  its number among the context's items once `MIR_link` has made its own, the same for the same units. Imports MIR
+  makes while generating code (its helpers, `mir.*`) are known by name (`MIR_gen_builtin_addr`).
+- **The partial path.** `qbemir_link` links lazily, puts every saved function in one piece of code memory with its
   relocations applied (one change of protection), points each function's thunk at its code and registers its unwind
   tables and LSDA as if MIR had just made it. A function not in the file is compiled when first called (or at once,
   eagerly), and saved: lazily compiled ones when the process ends (`qbemir_cache_save`; qbemir-run does it at exit).
-- **Safety.** The file has a checksum; a file that does not read, or a function whose items cannot all be found, is not
-  used, and MIR compiles instead. Files are written to a temporary name and renamed.
+- **Safety.** Each section has a checksum; a file or section that does not read, or a function whose items cannot all
+  be found, is not used, and MIR compiles instead. Files are written to a temporary name and renamed. A file loaded
+  from its image is written again only when tiering added code.
 - **The bound.** Each distinct input, optimization level and qbemir build adds a file, so the directory is kept within
   `QBEMIR_CACHE_MAX` bytes (a `K`, `M` or `G` suffix; `0` for no bound; 256 MiB by default). After each write
   (`qbemir_cache_save`) the cache's files past the bound are deleted least recently used first, down to 3/4 of it so
@@ -358,9 +404,25 @@ does not compile them again. The file is named by a hash of everything the code 
   writer that died; younger, it counts). Files of another qbemir build are never read again, so never refreshed: dead
   weight at once, they age and go first as new files come. `qbemir-run --cache-trim DIR` (`qbemir_cache_trim`) trims without running anything.
 
-`eh_libstdcxx_throw`: compiled lazily, 262 ms of compiling during its run; from the cache, 63 functions loaded in the
-link step (7 ms), and its run takes 20 ms. All of Path B's cases and QBE's tests pass from a filled cache with nothing
-compiled again (`tests/qbe-mir/cache.sh` checks that, the same output, and a corrupted file). `tests/qbe-mir/cache-trim.sh`
+**Numbers** (best of several runs on the shared 4-core VM; `qbemir-run --time`, `tests/qbe-mir/sljit/bench.c --cache`):
+
+| | no cache | cold (fills it) | warm, partial path (before) | warm, image |
+|---|---:|---:|---:|---:|
+| 500 functions, `-O2` eager: translate + link | 148 ms | 209 ms | 26 ms | 0.85 ms |
+| 500 functions, `--sljit`: translate + link | 13 ms | 22 ms | 16 ms (sljit not cached) | 1.4 ms |
+| `eh_libstdcxx_throw`: translate + link | 22 + 6 ms | 0.6 + 21 ms (parsed in link) | 22 + 7 ms | 0.55 + 1.0 ms |
+| `eh_libstdcxx_throw` with `--sljit` and tiering at 1: run | | 465 ms (63 tier-ups) | | 28-36 ms (no tier-up) |
+
+On the image, the bench's 500 functions load in 0.5 ms (`-O2`) and 1.1 ms (sljit, which allocates each function on
+its own); `eh_libstdcxx_throw`'s 83 functions and 389 items in 0.6 ms. The rest of its link is the unwinder's and
+gdb's registration. Its translate step is the key's hash of 400 KB of IL. A cold run with a cache costs more than
+none: the lazy run's uncalled functions are compiled for the image, and relocatable code is a little slower to make.
+The section checksum went from FNV a byte at a time to 8 bytes at a time: it was half of `imgload`'s instructions.
+
+`eh_libstdcxx_throw`'s run is 20-40 ms whatever the path (its exceptions). All of Path B's cases and QBE's tests pass
+from a filled cache with nothing parsed or compiled (`tests/qbe-mir/cache.sh` checks that, the same output, the
+partial path when only the image section is damaged, and a file corrupted in its middle; `cases.sh` with `--cache`
+reports `0 compiled, 0 units parsed (the whole image)` for all 83 cases warm). `tests/qbe-mir/cache-trim.sh`
 fills a directory with 20 programs past a bound of about five: the files stay within it after every run, a program
 used in between survives and keeps loading from the cache, and other files stay untouched. Relocatable code costs
 little: an address is a 10-byte `movabs` where it could have been a 32-bit immediate.
@@ -458,7 +520,8 @@ release a snippet with `qbemir_fini` and `qbemir_free`. Hosts
 with a version script exporting only `qbemir_*`, so a host needs no MIR to build (or links `libqbemir.a` with
 `-DNFCEVAL_QBEMIR_STATIC`). `tests/eval/run.sh` runs nfceval's host test this way (Path B). Cold, it saves the back end's
 tail (QBE, assembler, link: about 0.5 s of 3-4 s, the rest is the front end); warm, it takes 1-6 ms per distinct
-snippet (the IL is translated again before the cached code is used) against 0.1-0.2 ms for `dlopen`.
+snippet before the image (the IL was translated again before the cached code was used), and 0.5-0.9 ms now (nothing
+parsed or translated: see "Code cache"), against 0.1-0.2 ms for `dlopen`.
 
 ## sljit tier
 
@@ -467,7 +530,7 @@ QBE's parsed IL with [sljit](https://github.com/zherczeg/sljit) (`3rd/sljit`, a 
 the MIR module is built. Every other function goes to MIR as before. The code is in `tools/qbe-mir/qbesljit.c`; qbemir.c
 only gains the hook, the imports and the patching, and lends it what it keeps (`qmsl_*` in `qbesljit.h`: the
 aggregate types' classification, the personality wrappers, the LSDA's making). Without the option nothing changes
-(the cache key differs too).
+(the cache key differs too). Its code is cached in the image like MIR's (see "Code cache").
 Hot sljit functions are compiled again by MIR as the program runs (see "Tiering" below).
 
 **Eligible.** A function is refused, and goes to MIR, when any of these hold:
@@ -612,9 +675,9 @@ tree, as without `--sljit`). QBE's ABI tests (`abi1` to `abi10`, `vararg1`, `var
 sljit's, so they test the calls and parameters above against c2mir's drivers (and `abi10` against gcc's:
 `QBEMIR_TIER=sljit` with its host). `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at
 `-O3 --eager`; the cases also with `QBEMIR_SLJIT_EHTLS=0` and `QBEMIR_EHSHARED` at 0 and 100000, and with
-`QBEMIR_SLJIT_FORCE=1`. `cache.sh` with `--sljit` gives the same output; a unit that is
-all sljit has nothing in the MIR cache (only the C drivers' functions are), which it accepts when qbemir-run says MIR
-took none. `eh-host.sh` passes with `QBEMIR_TIER=sljit`: the exception from sljit code is caught by g++'s caller.
+`QBEMIR_SLJIT_FORCE=1`. `cache.sh` with `--sljit` gives the same output, and loads sljit's functions from the image
+like MIR's (on the partial path sljit compiles them again). `eh-host.sh` passes with `QBEMIR_TIER=sljit`: the
+exception from sljit code is caught by g++'s caller.
 
 **Numbers** (4-core VM, `tests/qbe-mir/sljit/bench.c`, eager, best of 10). The compile test has 500 small functions
 (loops, calls, phis, float):
@@ -735,10 +798,17 @@ the process. It pays when many functions get hot at once: `eh_libstdcxx_throw` a
 325-456 ms of compiling) runs in 367-497 ms in the calling thread and 34-99 ms in the background (33-92 ms at the
 default count, where nothing tiers).
 
-**Code cache.** Tiered code is not saved. Its items are made after linking, so they have no number a later run would
-know (`cachesave1` already skips such functions). The MIR functions of the unit are saved and loaded as before, and the
-sljit tier's code is not cached either. A cached run of a tiered program compiles its hot functions again, at a few
-tenths of a millisecond each. The cache key is the sljit tier's, whatever the count.
+**Code cache.** Tiered code is saved in the file's TIER section: the code MIR made for the function (`tiersave1`, from
+the code hook while `tiermake` runs, in the calling thread or the background worker), by the unit's number and the
+function's number in it. Its items are made after linking, in the tier's own module, so their addresses are kept by
+kind: an item of the context by number, a name, or a constant's bytes (MIR's own constants of the tiered module,
+copied into the file). A run loaded from the image puts each tiered function in place of its sljit code at once: no
+sljit code, no count, no stub call. On the partial path the tiered code is loaded at link and the function's `Tier`
+entry is marked made, so the count running out switches to it without compiling. A run that tiers more functions
+marks the file dirty and `qbemir_cache_save` writes it again with the image and FUNCS sections as they were (a
+tier-up still in progress in the background when the save runs is saved by a later run). So tier state persists as
+the set of functions that went hot in some run; the count starts from zero for the others. The cache key is the sljit
+tier's (with tiering on or off), whatever the count.
 
 **The count.** A tier-up of a kernel costs 0.1-0.8 ms (parse, translate, link, and `MIR_gen` at `-O2`, which is most of
 it). That is about what `-O2` costs a function at start. MIR's `-O2` code saves about 2 ns a loop iteration over
@@ -772,8 +842,7 @@ In the background (`QBEMIR_TIERBG=1`): `run.sh` with `--sljit` at 1 (93: `dark.s
 
 Also:
 - `run.sh` passes with `--sljit -O0` and `QBEMIR_SLJIT_NOREG=1` at 1, and with `--sljit -O3 --eager` at 3.
-- `cache.sh` with `--sljit` at 1 gives the same output as before. The same 6 all-sljit tests report 0 functions from
-  the cache.
+- `cache.sh` with `--sljit` at 1 gives the same output as before.
 - Path B's cases (`cases.sh`) with `--sljit` at 1: 83 ok, none refused, including `eh_frames`, `eh_threads` and
   `tls_threads`, with 392 tier-ups and none failed (all 501 of their functions are sljit's now: their exception tables,
   aggregates and thread-local data tier too). 5 fail in the front end (`nfcxx` itself fails, before qbemir runs: the EDG build
@@ -832,8 +901,9 @@ rest, and frames that were already running when their function was tiered.
   looks the function up under a mutex.
 - Off x86-64 the test after a call with a landing pad is MIR's hybrid: in a function with few such calls, the count
   of every thread's landed exceptions, so while another thread has one in flight each such call goes through the stub.
-- Code is not in the code cache. A cached run still compiles sljit functions, which is cheap, and tiers hot
-  functions again (see "Tiering").
+- On the code cache's partial path (no image) sljit functions are compiled again; tiered ones are loaded. sljit code
+  is cached on x86-64 only. Its line numbers for GDB are not cached: a function loaded from the image is registered
+  by name and range, without lines.
 - In GDB's JIT interface (see "Debuggers") an sljit function and its MIR version have the same name.
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
@@ -845,7 +915,7 @@ rest, and frames that were already running when their function was tiered.
   is no faster than sljit's (`kfib`, above), and MIR does not inline within the unit.
 
 **Next.**
-- Tiering: save tiered code in the cache, keyed by the function's text. Weigh loop iterations below calls, or add
+- Tiering: weigh loop iterations below calls, or add
   on-stack replacement, so that a function called once does not tier for nothing.
 - On-stack replacement at loop headers (a design, not done). The count at a loop end already knows the loop: when it
   runs out there, the tier-up would make, besides the normal function, an entry of MIR's version at that header,
@@ -870,6 +940,9 @@ rest, and frames that were already running when their function was tiered.
   with locations: MIR does not say where a value lives).
 - `__pathb_retaddr`/`__pathb_frameaddr`/`__pathb_sp` and the inline asm `.eh_frame` on aarch64 and riscv64.
 - sljit tier: see its section (tiering in the background, more eligible functions).
-- Translation: building the MIR module is now the larger part (see "Translation cost"); a hit in the code cache still
-  parses and translates every unit, which a cache of the module (or of its items' numbering) could skip.
+- Translation: building the MIR module is now the larger part (see "Translation cost"); a full hit in the code cache
+  skips it (the image), a partial one does not.
+- Code cache: the image needs every function compiled when it is saved (a cold lazy run pays for the uncalled ones);
+  sljit's part is x86-64 only; the key hashes all the IL (0.5 ms on 400 KB), which a cheaper hash or the caller's own
+  hash could cut.
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.
