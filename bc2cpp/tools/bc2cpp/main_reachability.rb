@@ -4,18 +4,30 @@ require_relative 'world_root'
 require_relative 'main_roots'
 require_relative 'static_dispatch_registrations'
 require_relative 'core_native_candidates'
+require_relative 'world_dump'
 
 module MainReachability
   # These expose bodies or dispatch from names not bounded by this name closure.
   REFLECTION = (MainRoots::REFLECTION | Set['const_get']).freeze
-  Result = Struct.new(:labels, :dead_keys, :names, :refusals, :notes, :reasons, keyword_init: true)
+  # would_prune: with a world dump's trace not trusted (WorldDump.trust_trace?), the bodies trusting it would prune.
+  Result = Struct.new(:labels, :dead_keys, :names, :refusals, :notes, :reasons, :would_prune, keyword_init: true)
 
   module_function
 
   # boot_world: a world dump (WorldDump) gives the roots, so a reflective site no method body holds (the top level and the
-  # class bodies, which the boot ran) is a note rather than a refusal.
+  # class bodies, which the boot ran) is a note rather than a refusal. As the dump's World (MainRoots.world; true stands for
+  # one without a trace), its trace of the reflective sites in method bodies (WorldDump.sites) bounds a traced site by the
+  # names it was called with, under trust_trace (default: BC2CPP_WORLD_TRUST_TRACE=1, WorldDump.trust_trace?) alone; without
+  # it the site still refuses, and Result#would_prune says what trusting the trace would prune.
+  # bytecode_kept (default: BC2CPP_BYTECODE_KEPT=1, bytecode_kept?): the build keeps every method's bytecode, so a body the
+  # pass leaves out still runs, interpreted. A reflective site there is a note, not a refusal: what it calls stays callable
+  # either way. A site the world dump traced adds the names it was called with as roots, any trace and without the opt-in
+  # (a name the trace missed costs speed, not correctness), so the bodies it called are compiled.
   def analyze(ireps, definitions, roots, native_paths: [], prunable_keys: Set.new, aliases: {}, seed_named: true, trace: false,
-              boot_world: false)
+              boot_world: false, trust_trace: nil, bytecode_kept: bytecode_kept?)
+    traced = boot_world.respond_to?(:sites) ? WorldDump.sites(boot_world, ireps, definitions) : {}
+    trust = trust_trace.nil? ? WorldDump.trust_trace? : trust_trace
+    untrusted = 0
     methods = definitions.values.flatten.filter_map do |definition|
       label = definition.irep || definition.copy_irep
       next unless label
@@ -110,10 +122,28 @@ module MainReachability
               cite.call(literal_names, 'lookup', "#{irep.file}:#{insn.lineno}: #{insn.sym}")
             else
               reason = "#{irep.file}:#{insn.lineno}: #{insn.sym} requires named-call roots"
+              site = traced[[irep.label, insn.addr]] if WorldDump::TRACED_REFLECTION.include?(insn.sym.to_s)
+              why = site && WorldDump.untrusted_reason(boot_world, site)
               if boot_world && body.nil?
                 notes << "#{reason} (boot code: bounded by the world dump)"
               elsif CoreDefs.core_source?(irep.file)
                 notes << reason
+              elsif bytecode_kept && site
+                cite.call(site.fetch('names'), 'trace', "#{irep.file}:#{insn.lineno}: #{insn.sym} (world dump trace)")
+                notes << "#{reason} (bytecode kept: what it calls stays callable, interpreted; the world dump's trace " \
+                         "compiles #{site.fetch('names').join(' ')})"
+              elsif bytecode_kept
+                notes << "#{reason} (bytecode kept: what it calls stays callable, interpreted)"
+              elsif site && !why && trust
+                cite.call(site.fetch('names'), 'trace', "#{irep.file}:#{insn.lineno}: #{insn.sym} (world dump trace)")
+                notes << "#{reason} (method body: bounded by the world dump's trace, #{site['calls']} calls of " \
+                         "#{site.fetch('names').join(' ')}; trusted under #{WorldDump::TRUST_ENV}=1)"
+              elsif site && !why
+                untrusted += 1
+                refusals << "#{reason} (traced: #{site.fetch('names').join(' ')}; #{WorldDump::TRUST_ENV}=1 would take " \
+                            'them as its roots)'
+              elsif site
+                refusals << "#{reason} (traced: #{site.fetch('names').join(' ')}; not trusted: #{why})"
               else
                 refusals << reason
               end
@@ -133,11 +163,35 @@ module MainReachability
       live.each { |body| pending.delete(body); scan.call(body) }
     end
     if refusals.any?
-      return Result.new(labels: ireps.keys.to_set, dead_keys: Set.new, names: names, refusals: refusals.uniq, notes: notes.uniq, reasons: reasons)
+      would = Set.new
+      if untrusted > 0
+        trusting = analyze(ireps, definitions, roots, native_paths: native_paths, prunable_keys: prunable_keys, aliases: aliases,
+                           seed_named: seed_named, boot_world: boot_world, trust_trace: true, bytecode_kept: bytecode_kept)
+        would = trusting.dead_keys if trusting.refusals.empty?
+      end
+      return Result.new(labels: ireps.keys.to_set, dead_keys: Set.new, names: names, refusals: refusals.uniq, notes: notes.uniq,
+                        reasons: reasons, would_prune: would)
     end
 
     dead = methods.reject { |d| reached.include?(d.irep) }.map { |d| "#{d.owner}##{d.name}" }.to_set & prunable_keys
-    Result.new(labels: reached, dead_keys: dead, names: names, refusals: [], notes: notes.uniq, reasons: reasons)
+    Result.new(labels: reached, dead_keys: dead, names: names, refusals: [], notes: notes.uniq, reasons: reasons,
+               would_prune: Set.new)
+  end
+
+  # The keys (Owner#name) whose bodies the pass may leave uncompiled when nothing reaches them. In general only the ones
+  # the build leaves out of its method tables (`unregistered`: CodeGen#unregistered_keys, the table-omission proof's): a
+  # registered name stays callable by name, and its body must be there. BC2CPP_BYTECODE_KEPT=1 says the build keeps every
+  # method's bytecode and installs the compiled entries over it (the script world, tools/script_world): a body left
+  # uncompiled there still runs, interpreted, so every body of `definitions` may be left out.
+  def prunable_keys(unregistered, definitions)
+    return unregistered unless bytecode_kept?
+
+    unregistered | definitions.values.flatten.to_set { |d| "#{d.owner}##{d.name}" }
+  end
+
+  # BC2CPP_BYTECODE_KEPT=1: the build keeps every method's bytecode and installs the compiled entries over it.
+  def bytecode_kept?
+    ENV['BC2CPP_BYTECODE_KEPT'] == '1'
   end
 
   def finite_lookup?(irep, index, insn, names)

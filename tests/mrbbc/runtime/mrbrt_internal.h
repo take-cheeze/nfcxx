@@ -244,7 +244,16 @@ typedef struct MIvar {
   MV val;
   struct MIvar *next;
   long sym;
+#if MRBBC_VALUE != 16
+  /* the Float of an instance variable the lowered code keeps unboxed: val is then the word MRBBC_W_FLTIV (an immediate the
+   * collector skips) and the double is here; ivar_val boxes it on the first read that needs a value (mrb_lower.cpp's
+   * emit_getiv reads it itself for a Float operator) */
+  double d;
+#endif
 } MIvar;
+#if MRBBC_VALUE != 16
+#define MRBBC_W_FLTIV 8u
+#endif
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {

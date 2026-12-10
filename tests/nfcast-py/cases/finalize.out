@@ -1,0 +1,24 @@
+got 1
+finally break
+after break
+finally rebind
+after rebind
+returning
+finally local
+after return
+finally del
+after del
+finally temporary
+after temporary
+finally first
+1
+after first
+finally inner
+finally outer
+after nested
+kept is still paused
+finally kept
+after explicit close
+after never started
+finally attr
+after attr reset
