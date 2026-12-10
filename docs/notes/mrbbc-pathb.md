@@ -2301,17 +2301,85 @@ lambda (it stays on the heap), a `Fiber.yield` from the block, and Strings made 
 
 Not done:
 
-- A block made by a block (depth 2 and more): the direct call would need the creator's `disp` in the frame. Nested loops
-  run their inner loop through the yield path, and the outer block, which makes a closure, is not a site.
+- A block made by a block (depth 2 and more): done, see "Nested blocks and more builtin iterators" below.
 - A block given to a program method that only `yield`s it or calls `blk.call` without storing it: the method's body
   would need a second entry that takes the frame instead of a closure (MMC's blocks as direct calls), selected by the
   same `find_ic` branches.
-- The other block builtins (`each_with_index`, `select`, `inject`, `each_with_object`, Hash#each ...), and a map site's
-  frame on the stack (map's other path would have to keep a Lazy's block).
+- The other block builtins (`each_with_index`, `select`, `inject`, `each_with_object`, Hash#each ...): done, see "Nested
+  blocks and more builtin iterators" below. A map site's frame on the stack (map's other path would have to keep a Lazy's
+  block) is not.
 - A `LAMBDA` made in a loop is still a new closure each time; reusing a dead one needs the liveness of the value, which
   `live_clears` does not export.
 - The block's own frame setup (`mrbbc_gc_enter`, which clears the frame with `memset`) and its bind are a third of what
   remains per step; an entry of the block function that takes the item in a register would remove the bind.
+
+#### Nested blocks and more builtin iterators
+
+The loops of "Blocks that do not escape" now take blocks made by blocks, and eleven more builtins (`iter_kind_of`,
+`iter_inline_sites` and `emit_iter_inline` in `mrb_lower.cpp`, `mrbbc_it_*` in `mrbrt.c`):
+
+- **Blocks made by blocks.** A site may be in a block (`a.each { |x| b.each { |y| ... } }`, `n.times { |i| n.times { |j|
+  ... } }`): the creator is a method, the main program or a block that is not a lambda's or a define_method's body and
+  is not in one (`iter_block_creator_ok`; their frames, returns and upvars are their own). The direct call gives the block
+  the frames its closure would have (`mrbbc_block_nested`): the creator's frame (`%3` of the block), the creator's home
+  (`%4`: the method's frame, which a `return` leaves and level `depth - 1` reads), and a disp. A block at depth 1 or 2
+  reads no disp (its level 1 is the home), unless it makes blocks itself, which take the disp on; a block at depth 3 or
+  more reads its levels 2 and up there (`mrbbc_upframe`). For those (`iter_needs_disp`) the site fills a slot of the
+  creator that the collector does not read (`Ctx::raw_slots`, 16 pointers: the frames are rooted by their own records)
+  with the creator's frame and the creator's own disp (`mrbbc_it_disp`), and passes it. A creator with a catch table
+  does not take such a site (its protected regions are functions of their own, without the slot): the call goes through
+  the closure as before. A block's break goes to its maker's frame, as before, so a `break` in the inner block leaves
+  the inner loop, and a `return` at any depth passes through each loop's block site to the method.
+- **Blocks that make blocks.** A block whose every closure is the block of one of its own sites, of a builtin whose other
+  path does not keep the block (`iter_stack_frame`), keeps its frame on the stack, so `iter_block_ok` takes it too: the
+  outer block of a nested loop is inlined, and its method's frame stays on the stack. A block with a `map`, `select` or
+  `reject` site is not one (a Lazy keeps those blocks): it runs through the yield path, with a heap frame, and its own
+  sites still run as loops.
+- **More builtins.** `each_with_index`, `select`/`filter`, `reject`, `inject`/`reduce` with and without an initial value,
+  `sum`, `count`, `any?` and `all?` with a block, and `each_with_object(obj)` of an Array; `each` and `each_pair` of a
+  Hash, `each_key` and `each_value`; `each` of a Range of Integers; and `Integer#step(limit[, step])`. The slot is ten
+  values now: the receiver, the limit (or each_with_object's object, or a Hash's pairs), the index, the block's argv
+  (self and one or two arguments), the block's value, the result being made, step's step (or each_key's count), and the
+  kind the receiver gave (each of a Hash or a Range is not each of an Array). `mrbbc_it_begin` answers the block's
+  argument count, or 0 for a receiver the builtin does not take here: a Set, a Lazy, a Struct, an Array of an
+  Enumerator's several values (`multi`), a Hash for the Array methods, a Range of other bounds or of 2**20 values or
+  more (mrbbc_iter raises there), a limit or step that is not an Integer, a step of 0. The step is `mrbbc_it_ary` (one
+  item of an Array), `mrbbc_it_each` (an Array's item, else a Hash's pair or a Range's Integer), `mrbbc_it_int` (times,
+  upto, downto) or `mrbbc_it_next`; `mrbbc_it_post` takes the block's value where the builtin uses it (select's and
+  reject's element, inject's accumulator, sum, count, and the stop of any? and all?); `mrbbc_it_end` gives the value.
+- **The runtime's semantics.** Each step is the builtin's: an Array's length is read at each step (an element pushed in
+  the block is visited, one popped is not), inject without a value starts from the first element (nil for an empty
+  Array), and the value is the receiver, the result, the accumulator or each_with_object's object. Hash#each yields the
+  pairs the Hash had when it started (`hash_iter` makes them first): `mrbbc_it_begin` copies the keys and values to one
+  Array, and each step makes the `[key, value]` pair, or, for a block of exactly two required parameters (`|k, v|`,
+  `pairs2`), passes the key and the value as two arguments, which binds them as the pair would be spread. each_key and
+  each_value read the count once (`hash_each_side`); step stops after the value whose next would overflow. A `break`
+  leaves the loop with its value, as before. `sum` with a block was the blockless `sum` (`MRBBC_M_SUM`: the block was
+  dropped); a site adds the block's Integers, as mruby's `sum` does, and raises the blockless sum's NotImplementedError
+  for another value. A receiver the site does not take still goes to `MRBBC_M_SUM`.
+- **The other path.** `each_with_index` whose receiver is a blockless `map`, `each`, `select` ... is that call's
+  `with_index` (`mrbbc_with_index`) and not a site. The closure of a site in a block is `mrbbc_block_nested` (and
+  `mrbbc_clo_own_nested` in a heap frame), as the `OP_BLOCK` case makes it.
+
+On the micro-benchmark iters (`grid`: `a.each { b.each { } }` over 20 by 10; `tri`: `n.times { n.times { } }` with n 12;
+`stats`: select, reject, inject with and without a value, reduce, sum, count, any?, all?, each_with_index,
+each_with_object, step and Range#each over 20 values; `hsum`: Hash#each, each_key and each_value over 10 pairs; 3,000
+rounds; valgrind, layout 8) the count falls from 960.1 M to 468.1 M instructions, and the allocations from 147,000
+closures, 108,000 heap frames and 45,002 Arrays to 3,000 heap frames (`stats`, whose select and reject keep it on the
+heap) and 12,002 Arrays (the results, and the Hash's pairs). The blocks benchmark stays at 197.9 M (197.7 M before), nn
+goes from 73.3 M to 73.5 M. `blocks_iter_nested.rb` covers nested loops at depths 2 to 4 with upvars of each level,
+break, next and return at each depth, a raise and an ensure across them, `yield` and `block_given?` in an inner block,
+instance variables, the new builtins with their break values, mutation under each_with_index, select, inject, Hash#each
+and each_key, the fallback receivers (a Hash, a Range, pairs, an Enumerator's pairs), blocks in a lambda, a
+define_method body and a Fiber, and Strings made in the blocks.
+
+Not done:
+
+- A frame with a `map`, `select` or `reject` site stays on the heap, and so a block with one is not inlined: the other
+  path would have to keep a Lazy's block (a closure that owns a heap copy of the frame).
+- Hash#select, reject, map, count, inject and each_with_index, and Range's methods other than each, run through the yield
+  path (the runtime makes their pairs or values first).
+- A site in a block with a catch table, at depth 3 or more or making blocks, uses the closure.
 
 ### Opcodes
 

@@ -13436,34 +13436,140 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
-/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
- * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
- * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an
- * Integer), st[3] and st[4] the block's argv (self, then the item), st[5] the block's value, st[6] map's result.
+/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each, map, each_with_index,
+ * select (filter), reject, inject (reduce), sum, count, any?, all? and each_with_object of an Array, Hash#each (each_pair),
+ * each_key and each_value, Range#each of Integers, and Integer#times, upto, downto and step. The loop calls the block's
+ * function directly, with no closure and no yield. st is a slot of MRBBC_IT_SLOTS values in the caller's frame (a root):
+ * st[0] the receiver, st[1] the limit (or each_with_object's object, or a Hash#each's pairs), st[2] the next index or
+ * Integer, st[3], st[4] and st[5] the block's argv (self, then one or two arguments), st[6] the block's value, st[7] the
+ * result being made (map's, select's or reject's Array, inject's or sum's accumulator, count's, any?'s or all?'s), st[8]
+ * step's step or each_key's count, st[9] the kind the receiver gave (an Integer: each of a Hash or a Range is not each of
+ * an Array).
  * mrbbc_it_begin answers 0, and changes nothing, when the receiver is not the builtin's (another class, an Array of an
- * Enumerator's several values, a limit that is not an Integer): the caller then makes the closure and calls the builtin, as
- * before. The steps are those of mrbbc_iter, mrbbc_int_times and mrbbc_int_step: an Array's length is read at each step,
- * times and upto read their bounds once. */
-int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind) {
-  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) {
-    if (tag_of(recv) != MRBBC_ARY || HDR(ptr_of(recv))->multi) return 0;
-  } else if (tag_of(recv) != MRBBC_INT) {
-    return 0;
-  } else if ((kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO) && tag_of(limit) != MRBBC_INT) {
-    return 0;
-  }
-  st[0] = *recv;
-  st[1] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *limit : nil_value();
-  st[2] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *recv : int_value(0);
-  st[3] = *self;
-  st[4] = st[5] = st[6] = nil_value();
-  if (kind == MRBBC_IT_MAP) st[6] = new_ary_value(ary_of(&st[0])->len);
-  return 1;
+ * Enumerator's several values, an argument that is not an Integer, a step of 0, a Range too long or of other bounds): the
+ * caller then makes the closure and calls the builtin, which raises or runs as before. Else it answers the count of the
+ * block's arguments. The steps are those of the builtins (mrbbc_iter, mrbbc_iter2, mrbbc_each_with_index, mrbbc_blk_misc,
+ * enum_inject, hash_iter, hash_each_side, mrbbc_int_times and mrbbc_int_step): an Array's length is read at each step;
+ * times, upto, downto, step and a Range read their bounds once; Hash#each yields the pairs the Hash had at the start, each
+ * as a new [key, value] Array (or as two arguments to a block of exactly two parameters, which binds them the same way);
+ * each_key and each_value read the count once. Array#sum with a block adds the block's Integers (the runtime's sum takes
+ * Integers only). */
+static int it_kind(const MV *st) { return (int)int_of(&st[9]); }
+
+static int it_ary_kind(int kind) {
+  return kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP || kind == MRBBC_IT_EACH_WITH_INDEX || kind == MRBBC_IT_SELECT ||
+         kind == MRBBC_IT_REJECT || kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT || kind == MRBBC_IT_SUM ||
+         kind == MRBBC_IT_COUNT || kind == MRBBC_IT_ANY || kind == MRBBC_IT_ALL || kind == MRBBC_IT_EACH_WITH_OBJECT;
 }
 
-/* The next item into st[4]: 0 when the loop is done. mrbbc_it_ary steps each and map (the index is below the Array's length,
- * a small Integer), mrbbc_it_next the Integer loops. */
-int mrbbc_it_ary(MV *st) {
+long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
+  const int pairs2 = (kind & MRBBC_IT_PAIRS2) != 0, tag = tag_of(recv);
+  int dyn;
+  long argc = 1;
+  int64_t from = 0, to = 0;
+  kind &= MRBBC_IT_PAIRS2 - 1;
+  dyn = kind;
+  if (tag == MRBBC_ARY) {
+    if (!it_ary_kind(kind) || HDR(ptr_of(recv))->multi) return 0;
+  } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
+    dyn = MRBBC_IT_HASH_EACH;
+  } else if (kind == MRBBC_IT_EACH && tag == MRBBC_RANGE) {
+    const MRange *range = (const MRange *)ptr_of(recv);
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) return 0;
+    from = int_of(&range->first);
+    to = int_of(&range->last) - (range->exclude ? 1 : 0);
+    if (to >= from && to - from >= (1LL << 20)) return 0;
+    dyn = MRBBC_IT_RANGE_EACH;
+  } else if (kind == MRBBC_IT_EACH_PAIR || kind == MRBBC_IT_EACH_KEY || kind == MRBBC_IT_EACH_VALUE) {
+    if (tag != MRBBC_HASH) return 0;
+    if (kind == MRBBC_IT_EACH_PAIR) dyn = MRBBC_IT_HASH_EACH;
+  } else if (tag != MRBBC_INT || (kind != MRBBC_IT_TIMES && kind != MRBBC_IT_UPTO && kind != MRBBC_IT_DOWNTO &&
+                                  kind != MRBBC_IT_STEP1 && kind != MRBBC_IT_STEP2)) {
+    return 0;
+  } else if (kind != MRBBC_IT_TIMES && tag_of(&args[0]) != MRBBC_INT) {
+    return 0;
+  } else if (kind == MRBBC_IT_STEP2 && (tag_of(&args[1]) != MRBBC_INT || int_of(&args[1]) == 0)) {
+    return 0;
+  }
+  /* (each kind sets the slots it reads; mrbbc_it_end clears them all) */
+  st[0] = *recv;
+  st[2] = int_value(0);
+  st[3] = *self;
+  st[9] = int_value(dyn);
+  switch (dyn) {
+    case MRBBC_IT_UPTO:
+    case MRBBC_IT_DOWNTO:
+      st[1] = args[0];
+      st[2] = *recv;
+      break;
+    case MRBBC_IT_STEP1:
+    case MRBBC_IT_STEP2:
+      st[1] = args[0];
+      st[2] = *recv;
+      st[8] = int_value(dyn == MRBBC_IT_STEP2 ? int_of(&args[1]) : 1);
+      break;
+    case MRBBC_IT_RANGE_EACH:
+      st[1] = int_value(to);
+      st[2] = int_value(from);
+      break;
+    case MRBBC_IT_MAP:
+    case MRBBC_IT_SELECT:
+    case MRBBC_IT_REJECT:
+      st[7] = new_ary_value(ary_of(&st[0])->len);
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX:
+      argc = 2;
+      break;
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      st[1] = args[0];
+      argc = 2;
+      break;
+    case MRBBC_IT_INJECT_INIT:
+      st[7] = args[0];
+      argc = 2;
+      break;
+    case MRBBC_IT_INJECT:
+      st[7] = nil_value();
+      if (ary_of(&st[0])->len > 0) {
+        st[7] = ary_of(&st[0])->items[0];
+        st[2] = int_value(1);
+      }
+      argc = 2;
+      break;
+    case MRBBC_IT_SUM:
+    case MRBBC_IT_COUNT:
+      st[7] = int_value(0);
+      break;
+    case MRBBC_IT_ANY:
+      st[7] = bool_value(0);
+      break;
+    case MRBBC_IT_ALL:
+      st[7] = bool_value(1);
+      break;
+    case MRBBC_IT_HASH_EACH: {
+      /* the pairs of the start, keys and values in turn */
+      long n = hash_of(&st[0])->len, i;
+      st[1] = new_ary_value(2 * n);
+      for (i = 0; i < n; i++) {
+        mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
+        mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
+      }
+      argc = pairs2 ? 2 : 1;
+      st[8] = int_value(pairs2);
+      break;
+    }
+    case MRBBC_IT_EACH_KEY:
+    case MRBBC_IT_EACH_VALUE:
+      st[8] = int_value(hash_of(&st[0])->len);
+      break;
+    default:
+      break;
+  }
+  return argc;
+}
+
+/* The next item of an Array into st[4], 0 when the loop is done (the index is below the Array's length, a small Integer) */
+static inline int it_ary_step(MV *st) {
   const MAry *a = ary_of(&st[0]);
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
@@ -13472,21 +13578,103 @@ int mrbbc_it_ary(MV *st) {
   return 1;
 }
 
-int mrbbc_it_next(MV *st, int kind) {
-  int64_t i = int_of(&st[2]);
+/* The step of the kinds that take one item of an Array: map, select, reject, sum, count, any?, all? */
+int mrbbc_it_ary(MV *st) { return it_ary_step(st); }
+
+int mrbbc_it_next(MV *st);
+/* each's step: an Array's item, else the pair of a Hash or the Integer of a Range */
+int mrbbc_it_each(MV *st) {
+  const MV each = int_value(MRBBC_IT_EACH);
+  if (same_value(&st[9], &each)) return it_ary_step(st);
+  return mrbbc_it_next(st);
+}
+
+/* The step of times, upto and downto (the kind of the site): the next Integer into st[4] */
+int mrbbc_it_int(MV *st, int kind) {
+  const int64_t i = int_of(&st[2]);
+  if (kind == MRBBC_IT_TIMES ? i >= int_of(&st[0]) : kind == MRBBC_IT_DOWNTO ? i < int_of(&st[1]) : i > int_of(&st[1]))
+    return 0;
+  st[4] = st[2];
+  st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
+  return 1;
+}
+
+/* The next arguments into st[4] and st[5]: 0 when the loop is done. */
+int mrbbc_it_next(MV *st) {
+  const int kind = it_kind(st);
+  int64_t i;
+  if (kind == MRBBC_IT_STEP1 || kind == MRBBC_IT_STEP2) {
+    const MV nil = nil_value();
+    if (same_value(&st[2], &nil)) return 0; /* the next would have overflowed */
+  }
+  i = int_of(&st[2]);
   switch (kind) {
     case MRBBC_IT_EACH:
     case MRBBC_IT_MAP:
-      return mrbbc_it_ary(st);
+    case MRBBC_IT_SELECT:
+    case MRBBC_IT_REJECT:
+    case MRBBC_IT_SUM:
+    case MRBBC_IT_COUNT:
+    case MRBBC_IT_ANY:
+    case MRBBC_IT_ALL:
+      return it_ary_step(st);
+    case MRBBC_IT_EACH_WITH_INDEX:
+    case MRBBC_IT_EACH_WITH_OBJECT:
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_INJECT: {
+      const MAry *a = ary_of(&st[0]);
+      if (i >= a->len) return 0;
+      if (kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT) {
+        st[4] = st[7];
+        st[5] = a->items[i];
+      } else {
+        st[4] = a->items[i];
+        st[5] = kind == MRBBC_IT_EACH_WITH_INDEX ? int_value(i) : st[1];
+      }
+      st[2] = int_value(i + 1);
+      return 1;
+    }
     case MRBBC_IT_TIMES:
       if (i >= int_of(&st[0])) return 0;
       break;
     case MRBBC_IT_UPTO:
+    case MRBBC_IT_RANGE_EACH:
       if (i > int_of(&st[1])) return 0;
       break;
-    default:
+    case MRBBC_IT_DOWNTO:
       if (i < int_of(&st[1])) return 0;
       break;
+    case MRBBC_IT_STEP1:
+    case MRBBC_IT_STEP2: {
+      const int64_t to = int_of(&st[1]), by = int_of(&st[8]);
+      if (by > 0 ? i > to : i < to) return 0;
+      st[4] = st[2];
+      /* the runtime's loop stops after the value whose next would overflow */
+      st[2] = (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by);
+      return 1;
+    }
+    case MRBBC_IT_HASH_EACH: {
+      const MAry *p = ary_of(&st[1]);
+      if (2 * i >= p->len) return 0;
+      if (int_of(&st[8])) {
+        st[4] = p->items[2 * i];
+        st[5] = p->items[2 * i + 1];
+      } else {
+        st[4] = new_ary_value(2);
+        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i]);
+        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i + 1]);
+      }
+      st[2] = int_value(i + 1);
+      return 1;
+    }
+    case MRBBC_IT_EACH_KEY:
+    case MRBBC_IT_EACH_VALUE:
+      if (i >= int_of(&st[8])) return 0;
+      st[4] = kind == MRBBC_IT_EACH_VALUE ? hash_of(&st[0])->vals[i] : hash_of(&st[0])->keys[i];
+      st[2] = int_value(i + 1);
+      return 1;
+    default:
+      return 0;
   }
   st[4] = st[2];
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
@@ -13494,13 +13682,75 @@ int mrbbc_it_next(MV *st, int kind) {
 }
 
 /* map's step: the block's value joins the result. */
-void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[6], &st[5]); }
+void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[7], &st[6]); }
 
-/* The loop's value into dst (the receiver, map's result), and the slot let go. */
-void mrbbc_it_end(MV *dst, MV *st, int kind) {
+/* The step after the block's value (st[6]) of the kinds that use it: 1 when the loop stops there (any? at a truthy value,
+ * all? at a falsy one). */
+int mrbbc_it_post(MV *st) {
+  const int truthy = mrbbc_truthy_ptr(&st[6]);
+  int64_t total;
+  switch (it_kind(st)) {
+    case MRBBC_IT_MAP:
+      mrbbc_ary_push(&st[7], &st[6]);
+      return 0;
+    case MRBBC_IT_SELECT:
+      if (truthy) mrbbc_ary_push(&st[7], &st[4]);
+      return 0;
+    case MRBBC_IT_REJECT:
+      if (!truthy) mrbbc_ary_push(&st[7], &st[4]);
+      return 0;
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_INJECT:
+      st[7] = st[6];
+      return 0;
+    case MRBBC_IT_SUM:
+      if (tag_of(&st[6]) != MRBBC_INT || __builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total))
+        mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+      st[7] = int_value(total);
+      return 0;
+    case MRBBC_IT_COUNT:
+      if (truthy) st[7] = int_value(int_of(&st[7]) + 1);
+      return 0;
+    case MRBBC_IT_ANY:
+      if (!truthy) return 0;
+      st[7] = bool_value(1);
+      return 1;
+    case MRBBC_IT_ALL:
+      if (truthy) return 0;
+      st[7] = bool_value(0);
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* The loop's value into dst (the receiver, or the result made, or each_with_object's object), and the slot let go. */
+void mrbbc_it_end(MV *dst, MV *st) {
+  const int kind = it_kind(st);
   long k;
-  *dst = kind == MRBBC_IT_MAP ? st[6] : st[0];
+  switch (kind) {
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      *dst = st[1];
+      break;
+    case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT: case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
+    case MRBBC_IT_SUM: case MRBBC_IT_COUNT: case MRBBC_IT_ANY: case MRBBC_IT_ALL:
+      *dst = st[7];
+      break;
+    default:
+      *dst = st[0];
+      break;
+  }
   for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
+}
+
+/* The disp of a block a block runs directly (iter_inline at depth 2 and more): the frame the running block was made in
+ * (outer), then that block's own disp (nd frames), as mrbbc_block_nested makes a closure's. disp is a slot of the caller
+ * that the collector does not read (it holds frames, which their own records root). */
+void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd) {
+  MV **d = (MV **)disp;
+  long k;
+  d[0] = outer;
+  for (k = 0; k < nd; k++) d[k + 1] = ((MV *const *)pdisp)[k];
 }
 
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
