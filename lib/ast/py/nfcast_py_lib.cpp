@@ -286,6 +286,8 @@ bool StateImpl::to_vector(Value v, std::vector<Value>& out) {
     bool done;
     if (!iter_native(it, x, done)) return false;
     if (done) return true;
+    // list(range(10**12)) must stop at the limit, not at the allocator
+    if (out.size() == out.capacity() && !reserve((out.size() + 1) * std::uint64_t(sizeof(Value)))) return false;
     out.push_back(x);
   }
 }
@@ -1341,6 +1343,10 @@ NATIVE(m_str_join) {
   }
   std::vector<Value> items;
   if (!I->to_vector(a.pos[1], items)) return NRes::err();
+  std::uint64_t total = items.empty() ? 0 : s.size() * static_cast<std::uint64_t>(items.size() - 1);
+  for (const Value& x : items)
+    if (is_kind(x, K_STR)) total += as_str(x)->s.size();
+  if (!I->reserve(total)) return NRes::err();
   std::string out;
   for (std::size_t k = 0; k < items.size(); k++) {
     if (!is_kind(items[k], K_STR)) return I->raise_fmt(I->e_type, "sequence item %zu: expected str instance, %s found", k, I->tname(items[k]));
@@ -1624,6 +1630,26 @@ NATIVE(m_str_endswith) {
   return affix(S, a, false, "endswith");
 }
 
+static NRes remove_affix(State& S, const CallArgs& a, bool prefix, const char* nm) {
+  SELF_STR(nm);
+  if (!check_args(I, a, nm, 2, 2)) return NRes::err();
+  if (!is_kind(a.pos[1], K_STR))
+    return I->raise_fmt(I->e_type, "%s() argument must be str, not %s", nm, I->tname(a.pos[1]));
+  const std::string& p = as_str(a.pos[1])->s;
+  if (p.empty() || p.size() > s.size()) return NRes::ret(a.pos[0]);
+  if (prefix ? s.compare(0, p.size(), p) != 0 : s.compare(s.size() - p.size(), p.size(), p) != 0)
+    return NRes::ret(a.pos[0]);
+  return ret_str(I, prefix ? s.substr(p.size()) : s.substr(0, s.size() - p.size()));
+}
+NATIVE(m_str_removeprefix) {
+  UNUSED;
+  return remove_affix(S, a, true, "removeprefix");
+}
+NATIVE(m_str_removesuffix) {
+  UNUSED;
+  return remove_affix(S, a, false, "removesuffix");
+}
+
 static NRes find_impl(State& S, const CallArgs& a, bool rev, bool raise, const char* nm) {
   SELF_STR(nm);
   if (a.npos < 2 || !is_kind(a.pos[1], K_STR)) return I->raise_fmt(I->e_type, "%s() argument must be str", nm);
@@ -1777,6 +1803,7 @@ static NRes pad(State& S, const CallArgs& a, int mode, const char* nm) {
   std::int64_t len = I->str_len(self);
   if (w <= len) return NRes::ret(a.pos[0]);
   std::int64_t padn = w - len, left = mode == 0 ? 0 : mode == 1 ? padn : padn / 2 + (padn & w & 1);
+  if (!I->reserve(static_cast<std::uint64_t>(padn) * fill.size() + s.size())) return NRes::err();
   std::string out;
   for (std::int64_t k = 0; k < left; k++) out += fill;
   out += s;
@@ -1803,6 +1830,7 @@ NATIVE(m_str_zfill) {
   if (!get_int(I, a.pos[1], w)) return NRes::err();
   std::int64_t len = I->str_len(self);
   if (w <= len) return NRes::ret(a.pos[0]);
+  if (!I->reserve(static_cast<std::uint64_t>(w - len) + s.size())) return NRes::err();
   std::string out = s;
   std::size_t at = !out.empty() && (out[0] == '-' || out[0] == '+') ? 1 : 0;
   out.insert(at, std::string(w - len, '0'));
@@ -2022,7 +2050,7 @@ NATIVE(m_list_append) {
     I->exc = Value::null();
     return I->raise_fmt(I->e_type, "list.append() takes exactly one argument (%d given)", a.npos - 1);
   }
-  self->v.push_back(a.pos[1]);
+  I->list_push(self, a.pos[1]);
   return NRes::ret(Value());
 }
 NATIVE(m_list_extend) {
@@ -2035,7 +2063,9 @@ NATIVE(m_list_extend) {
   }
   std::vector<Value> items;
   if (!I->to_vector(a.pos[1], items)) return NRes::err();
+  std::size_t cap = self->v.capacity();
   self->v.insert(self->v.end(), items.begin(), items.end());
+  I->charge_growth(self->v, cap);
   return NRes::ret(Value());
 }
 NATIVE(m_list_insert) {
@@ -2047,7 +2077,9 @@ NATIVE(m_list_insert) {
   std::int64_t n = static_cast<std::int64_t>(self->v.size());
   if (i < 0) i = std::max<std::int64_t>(0, i + n);
   if (i > n) i = n;
+  std::size_t cap = self->v.capacity();
   self->v.insert(self->v.begin() + i, a.pos[2]);
+  I->charge_growth(self->v, cap);
   return NRes::ret(Value());
 }
 NATIVE(m_list_pop) {
@@ -2661,7 +2693,7 @@ void StateImpl::init_types() {
   E("UnicodeError", e_value);
   E("OSError", e_exc);
   E("EOFError", e_exc);
-  E("MemoryError", e_exc);
+  e_memory = E("MemoryError", e_exc);
 
   const char* names[] = {"__init__", "__str__", "__repr__", "__call__", "__iter__", "__next__", "__len__", "__getitem__", "__setitem__", "__delitem__",
                          "__contains__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__", "__bool__", "__enter__", "__exit__",
@@ -2788,6 +2820,8 @@ void StateImpl::init_builtins() {
   meth(t_str, "replace", m_str_replace);
   meth(t_str, "startswith", m_str_startswith);
   meth(t_str, "endswith", m_str_endswith);
+  meth(t_str, "removeprefix", m_str_removeprefix);
+  meth(t_str, "removesuffix", m_str_removesuffix);
   meth(t_str, "find", m_str_find);
   meth(t_str, "rfind", m_str_rfind);
   meth(t_str, "index", m_str_index);

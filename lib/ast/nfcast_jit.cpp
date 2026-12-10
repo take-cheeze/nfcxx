@@ -343,7 +343,10 @@ class Asm {
     labels_.push_back(-1);
     return static_cast<int>(labels_.size()) - 1;
   }
-  void bind(int l) { labels_[static_cast<std::size_t>(l)] = static_cast<long>(b.size()); }
+  void bind(int l) {
+    labels_[static_cast<std::size_t>(l)] = static_cast<long>(b.size());
+    bound_at_ = b.size();  // code may jump here: the next load must not rely on what was stored before (see load)
+  }
   void jmp(int l) {
     mark();
     b.push_back(0xE9);
@@ -393,8 +396,13 @@ class Asm {
     u32(static_cast<std::uint32_t>(8 * n));
   }
   // REG = word K and word K = REG (REG is RAX, RCX or RDX): a memory access in REGS, or a register move when K is allocated.
+  // A load of the word the instruction just before stored from the same register is left out: REG holds it already (`s = s + i`
+  // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no label was
+  // bound since (every jump lands on a label, a deopt's re-entry too), so no path reaches the load without passing the store. The
+  // reference is still counted (note), so the allocation is the same.
   void load(int reg, int k) {
     note(k);
+    if (stored_k_ == k && stored_reg_ == reg && stored_end_ == b.size() && bound_at_ != b.size()) return;
     int p = phys_of(k);
     if (p >= 0) mov_rr(reg, p);
     else mem_op(0x8B, reg, k);
@@ -404,6 +412,9 @@ class Asm {
     int p = phys_of(k);
     if (p >= 0) mov_rr(p, reg);
     else mem_op(0x89, reg, k);
+    stored_k_ = k;
+    stored_reg_ = reg;
+    stored_end_ = b.size();
   }
   // The allocation: PHYS[k] is the register (R12-R15) word k lives in, or -1 for memory. The registers in use are saved at the entry.
   void set_phys(const std::vector<int>& phys) {
@@ -601,6 +612,9 @@ class Asm {
   std::vector<long> refs_;      // word -> references (weighted by the loop depth) in the code emitted so far
   int depth_ = 0;
   int pushes_ = 0;              // see pushes()
+  // The last store (word, register, and the end of its instruction) and where a label was last bound: see load.
+  int stored_k_ = -1, stored_reg_ = -1;
+  std::size_t stored_end_ = static_cast<std::size_t>(-1), bound_at_ = static_cast<std::size_t>(-1);
 
   void note(int k) {
     if (static_cast<std::size_t>(k) >= refs_.size()) refs_.resize(static_cast<std::size_t>(k) + 1, 0);
@@ -2113,8 +2127,8 @@ void perf_open() {
 
 }  // namespace
 
-// Tells perf about the code of LOOP, now mapped at CODE.mem (BYTES long), under NAME.
-static void perf_note(const Code& code, std::size_t bytes, const std::string& name) {
+// Tells perf about the code of LOOP, now mapped at CODE.mem (BYTES long), under NAME; FILE is its chunk, the file name of the lines.
+static void perf_note(const Code& code, std::size_t bytes, const std::string& name, const std::string& file) {
   std::lock_guard<std::mutex> lock(perf_mu);
   if (perf_mode < 0) perf_open();
   if (perf_mode == 1) {
@@ -2122,8 +2136,37 @@ static void perf_note(const Code& code, std::size_t bytes, const std::string& na
                  name.c_str());
     std::fflush(perf_map);
   } else if (perf_mode == 2) {
-    // JIT_CODE_LOAD (id 0): the record header, pid, tid, vma, code_addr, code_size, code_index, the name with its NUL, the bytes.
     std::uint64_t addr = reinterpret_cast<std::uintptr_t>(code.mem);
+    // JIT_CODE_DEBUG_INFO (id 2), before the load it describes (perf inject attaches it to the next load at that address): the record
+    // header, code_addr, nr_entry, then per entry the address, the line, a discriminator (0) and the file name with its NUL. One entry
+    // per run of bytes with one Lua line (Code::pc_lines, the same table the sampler names lines by), so `perf annotate` shows the
+    // Lua line of each instruction. Entries without a line (0) are left out.
+    {
+      std::size_t n = 0;
+      for (const Code::PcLine& pl : code.pc_lines)
+        if (pl.line > 0) ++n;
+      if (n > 0) {
+        struct {
+          std::uint32_t id, total_size;
+          std::uint64_t timestamp, code_addr, nr_entry;
+        } d = {2, 0, perf_now(), addr, n};
+        static_assert(sizeof d == 32, "jitdump debug info record");
+        std::size_t entry = 8 + 4 + 4 + file.size() + 1;
+        d.total_size = static_cast<std::uint32_t>(sizeof d + n * entry);
+        perf_write(&d, sizeof d);
+        for (const Code::PcLine& pl : code.pc_lines) {
+          if (pl.line <= 0) continue;
+          struct {
+            std::uint64_t addr;
+            std::uint32_t line, discrim;
+          } e = {addr + pl.pc, static_cast<std::uint32_t>(pl.line), 0};
+          static_assert(sizeof e == 16, "jitdump debug entry");
+          perf_write(&e, sizeof e);
+          perf_write(file.c_str(), file.size() + 1);
+        }
+      }
+    }
+    // JIT_CODE_LOAD (id 0): the record header, pid, tid, vma, code_addr, code_size, code_index, the name with its NUL, the bytes.
     struct {
       std::uint32_t id, total_size;
       std::uint64_t timestamp;
@@ -2224,7 +2267,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     static const char* const kinds[] = {"while", "repeat", "for", "for"};
     code->symbol = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
                    std::to_string(loop->line) + ":" + (kind >= 0 && kind < 4 ? kinds[kind] : "loop");
-    perf_note(*code, bytes, code->symbol);
+    perf_note(*code, bytes, code->symbol, f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?"));
   }
   prof_register(*code);  // a no-op unless the profiler is on (nfcast_jitprof.hpp)
   return code;

@@ -38,6 +38,7 @@
 #include "mrb_gems.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14291,6 +14292,98 @@ void setup_gems(Shared &sh, const mrb::Module &module, const LowerOptions &optio
 }
 
 }  // namespace
+
+// The gems the program can leave out (mrb_lower.hpp). A gem is used when a name the program can call is a method it
+// provides on a builtin receiver (GemLayers::tokens, the test of a send site's guard), or one of its classes is a constant
+// the program can name. The names are the module's symbols (which a literal and a dynamic send alike name: the gem tables
+// of a dynamic send take the program's symbols too), the identifier-like strings of its pools (send("name")), and the
+// operators of its operator instructions (ADD is a send of +, GETIDX of []: their names are no symbol of the irep).
+// kRuntimeDispatchNames, which mrbrt.c calls by name itself (the conversions, hash and eql?, ===, to_proc, ...), count
+// too, on a core receiver only: a class of the gem's own has no instance unless the program names the gem's class or
+// method. A program that can make a Symbol at run time (an INTERN, to_sym, intern, Marshal) and call a method by one
+// (kTracedReflection, const_get) may name any method: it uses every gem. Taking a gem out takes out the gems that depend
+// on it (GemLayers), so the gems are tried one at a time against what is already out, and a gem stays when taking it
+// out would hide a used name. An open-world module (--module) is one of several in one runtime, whose names it does
+// not see: it keeps every gem.
+std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options, std::string *why) {
+  static const char *const kRuntimeDispatchNames[] = {
+      "to_s", "inspect", "to_str", "to_ary", "to_a", "to_hash", "to_proc", "to_i", "to_int", "to_f", "hash", "eql?", "==",
+      "===", "=~", "!~", "<=>", "call", "each", "initialize", "initialize_copy", "coerce", "method_missing",
+      "respond_to_missing?"};
+  std::set<std::string> names;
+  bool makes_symbols = false, reflects = false;
+  auto identifier = [](const std::string &v) {
+    if (v.empty() || v.size() > 64) return false;
+    for (unsigned char ch : v)
+      if (!(std::isalnum(ch) || ch == '_' || ch == '?' || ch == '!' || ch == '=')) return false;
+    return true;
+  };
+  std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms) {
+      names.insert(sym);
+      if (sym == "to_sym" || sym == "intern" || sym == "Marshal") makes_symbols = true;
+      if (kTracedReflection.count(sym) != 0 || sym == "const_get") reflects = true;
+    }
+    for (const mrb::Pool &p : irep.pool)
+      if (p.kind == mrb::Pool::Kind::Str && identifier(p.s)) names.insert(p.s);
+    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+      switch (in.op) {
+        case mrb::OP_INTERN: makes_symbols = true; break;
+        case mrb::OP_ADD: case mrb::OP_ADDI: case mrb::OP_ADDILV: names.insert("+"); break;
+        case mrb::OP_SUB: case mrb::OP_SUBI: case mrb::OP_SUBILV: names.insert("-"); break;
+        case mrb::OP_MUL: names.insert("*"); break;
+        case mrb::OP_DIV: names.insert("/"); break;
+        case mrb::OP_EQ: names.insert("=="); break;
+        case mrb::OP_LT: names.insert("<"); break;
+        case mrb::OP_LE: names.insert("<="); break;
+        case mrb::OP_GT: names.insert(">"); break;
+        case mrb::OP_GE: names.insert(">="); break;
+        case mrb::OP_GETIDX: names.insert("[]"); break;
+        case mrb::OP_SETIDX: names.insert("[]="); break;
+        default: break;
+      }
+    }
+    for (const auto &child : irep.reps) walk(child);
+  };
+  walk(module.root);
+  std::vector<std::string> out;
+  if (options.module_mode) {
+    if (why != nullptr) *why = "an open-world module (--module): the other modules may name any gem's methods";
+    return out;
+  }
+  if (makes_symbols && reflects) {
+    if (why != nullptr) *why = "the program makes Symbols at run time and calls methods by name: it may call any gem's";
+    return out;
+  }
+  std::set<std::string> gem_classes;
+  for (const gem_table::GemClass &c : gem_table::kGemClasses) gem_classes.insert(c.name);
+  // a receiver of tokens that is a core class (a token is "C", or "C." for C's singleton methods)
+  auto core_receiver = [&](const std::string &tokens) {
+    std::istringstream in(tokens);
+    std::string t;
+    while (in >> t) {
+      if (!t.empty() && t.back() == '.') t.pop_back();
+      if (gem_classes.count(t) == 0) return true;
+    }
+    return false;
+  };
+  std::vector<std::string> without = options.without_gems;
+  for (const std::string &g : GemLayers(options.gems, options.gems_set, options.without_gems).listing()) {
+    if (g[0] == '-') continue;
+    without.push_back(g);
+    const GemLayers trial(options.gems, options.gems_set, without);
+    bool used = false;
+    for (const std::string &h : trial.hidden_classes()) used = used || names.count(h) != 0;
+    for (auto it = names.begin(); !used && it != names.end(); ++it) used = !trial.tokens(*it).empty();
+    for (const char *name : kRuntimeDispatchNames) used = used || core_receiver(trial.tokens(name));
+    if (used) {
+      without.pop_back();
+    } else {
+      out.push_back(g);
+    }
+  }
+  return out;
+}
 
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {

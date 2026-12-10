@@ -2004,10 +2004,12 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
 
 /* (a class Class.new or Struct.new made that no constant names yet is not found by its placeholder name: GETCONST Class is
  * still the builtin, after `k = Class.new`) */
+/* The top-level class or module of a plain name. A nested one (LCF::File) has the plain name as its key too, but is not the
+ * top-level constant (File): its full name differs. */
 static MClass *find_class(const char *key) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (!c->anon && strcmp(c->key, key) == 0) return c;
+    if (!c->anon && strcmp(c->key, key) == 0 && strcmp(c->name, key) == 0) return c;
   }
   return NULL;
 }
@@ -2789,6 +2791,29 @@ void mrbbc_getconst(MV *dst, const char *name) {
   if (c == NULL) c = core_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
   if (c == NULL && strcmp(name, "URI") == 0) c = uri_module_cls();
+  /* then the modules Object includes (`class Object; include RGSS; end`): their constants and their classes, last included
+   * first, after Object's own (the top-level classes and the core's), as CRuby reads a top-level constant */
+  if (c == NULL) {
+    MClass *o = object_cls();
+    long i;
+    for (i = o->ninc - 1; i >= 0; i--) {
+      MClass *m = o->incs[i], *nested;
+      MConst *k = const_find(m, name);
+      char full[512];
+      if (k != NULL) {
+        *dst = k->val;
+        ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+        return;
+      }
+      if (snprintf(full, sizeof full, "%s::%s", m->name, name) >= (int)sizeof full) continue;
+      nested = find_full(full);
+      if (nested != NULL) {
+        set_obj(dst, MRBBC_CLS, nested);
+        ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+        return;
+      }
+    }
+  }
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
     ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;

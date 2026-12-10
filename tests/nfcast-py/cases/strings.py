@@ -19,3 +19,9 @@ print("a=b=c".partition("="), "a=b=c".rpartition("="), "line1\nline2\r\nline3".s
 print("123".isdigit(), "abc".isalpha(), "ab1".isalnum(), "  ".isspace(), "ABC".isupper(), "abc".islower(), "".isdigit())
 print(str(12), str(1.0), str(None), str(True), str([1, "a"]), repr([1, "a"]), str((1,)), str({1: "x"}))
 print(format(3.5, ".1f"), format(42, "b"), format("s", ">3"), format(1.0), format(1e20), format(0.1, ".3"))
+print("save.json".removesuffix(".json"), "save.json".removesuffix(".txt"), "ab".removesuffix(""), "a".removesuffix("ab"))
+print("chapter1".removeprefix("chapter"), "x".removeprefix("chapter"), "".removeprefix(""))
+try:
+    "a".removesuffix(1)
+except TypeError as e:
+    print("TypeError", e)

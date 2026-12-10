@@ -9,12 +9,16 @@
 #   - a dump that is not one, or whose entry never ran, is refused;
 #   - with the dump, a reflective send of the boot (the top level and the class bodies) is a note: the pass prunes the
 #     bodies nothing reaches from the entry; without it the same send keeps every body;
+#   - the pass leaves out only the unregistered bodies (a registered name stays callable), and any body nothing reaches in a
+#     build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1, the script world: MainReachability.prunable_keys);
 #   - a reflective send in a method body still keeps every body;
 #   - the dump's trace of the reflective sites in method bodies (reflective_sites): a traced site, found in this compile's
 #     bytecode by its body, the path to its irep and its address, is bounded by its traced names under
 #     BC2CPP_WORLD_TRUST_TRACE=1 (the pass prunes what those names do not reach), and keeps every body without it, which
 #     the result's would_prune reports; a trace that stopped at the entry, an incomplete one, a traced name that is itself
-#     reflective and a site that is not this bytecode's are not trusted even with it.
+#     reflective and a site that is not this bytecode's are not trusted even with it;
+#   - in a build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1), a reflective send in a method body is a note, traced or
+#     not: a body left out still runs, interpreted. A traced site's names are roots without the opt-in, whatever the trace.
 #
 # Usage: ruby scripts/bc2cpp/world_dump_check.rb
 
@@ -75,11 +79,12 @@ Dir.mktmpdir('world_dump_check') do |dir|
   suite.check('a dump whose entry never ran is refused', refused.call(world(entry: 'main_loop', reached: false)))
 
   suite.require_mrbc!
-  analyze = lambda do |source, roots, boot_world|
+  analyze = lambda do |source, roots, boot_world, kept: false|
     suite.compile(source) do |ireps, root|
       registry = build_registry(ireps, root).first
       keys = registry.values.flatten.select(&:irep).to_set { |d| "#{d.owner}##{d.name}" }
-      MainReachability.analyze(ireps, registry, roots, prunable_keys: keys, seed_named: false, boot_world: boot_world)
+      MainReachability.analyze(ireps, registry, roots, prunable_keys: keys, seed_named: false, boot_world: boot_world,
+                                                       bytecode_kept: kept)
     end
   end
 
@@ -102,6 +107,22 @@ Dir.mktmpdir('world_dump_check') do |dir|
   without = analyze.call(boot, dump, false)
   suite.check('without it the send keeps every body', !without.refusals.empty? && without.dead_keys.empty?)
 
+  puts '-- the bodies the pass may leave out (MainReachability.prunable_keys)'
+  # As bc2cpp.rb runs it: every registered name a root (seed_named), the unregistered keys (none here) prunable.
+  prunable = lambda do |kept|
+    ENV['BC2CPP_BYTECODE_KEPT'] = kept
+    suite.compile(boot) do |ireps, root|
+      registry = build_registry(ireps, root).first
+      MainReachability.analyze(ireps, registry, dump, prunable_keys: MainReachability.prunable_keys(Set.new, registry), boot_world: true)
+    end
+  ensure
+    ENV.delete('BC2CPP_BYTECODE_KEPT')
+  end
+  suite.check('a registered body stays: its name is callable', prunable.call(nil).dead_keys.empty?)
+  kept = prunable.call('1')
+  suite.check("a build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1) prunes it (#{kept.dead_keys.to_a.sort.join(' ')})",
+              kept.dead_keys == Set['Game#unused'] && !kept.labels.empty?)
+
   puts '-- a reflective send after the entry'
   late = <<~RUBY
     class Game
@@ -110,8 +131,14 @@ Dir.mktmpdir('world_dump_check') do |dir|
       def unused; 2; end
     end
   RUBY
-  late_reach = analyze.call(late, WorldDump.roots(WorldDump.read(write.call('late.json', world(entry: 'main_loop')))), true)
+  late_roots = WorldDump.roots(WorldDump.read(write.call('late.json', world(entry: 'main_loop'))))
+  late_reach = analyze.call(late, late_roots, true)
   suite.check('a send in a method body still keeps every body', !late_reach.refusals.empty? && late_reach.dead_keys.empty?)
+  late_kept = analyze.call(late, late_roots, true, kept: true)
+  # ('tick', a string of main_loop, is a name it reaches: MainReachability.lookup_names)
+  suite.check("with the bytecode kept it is a note, and the rest is left interpreted (#{late_kept.dead_keys.to_a.sort.join(' ')})",
+              late_kept.refusals.empty? && late_kept.notes.any? { |n| n.include?('bytecode kept') } &&
+              late_kept.dead_keys == Set['Game#unused'])
 
   puts '-- a traced reflective send in a method body'
   traced = <<~RUBY
@@ -134,7 +161,7 @@ Dir.mktmpdir('world_dump_check') do |dir|
     { 'id' => 1, 'owner' => 'Game', 'method' => method, 'singleton' => false, 'path' => path, 'pc' => insn.addr, 'sym' => sym,
       'calls' => 3, 'complete' => true }
   end
-  run = lambda do |trust, trace: 'exit', handle: {}, each_key: {}|
+  run = lambda do |trust, trace: 'exit', handle: {}, each_key: {}, kept: false|
     suite.compile(traced) do |ireps, root|
       registry = build_registry(ireps, root).first
       sites = [site_of.call(ireps, registry, 'handle', '', 'send').merge('names' => %w[on_up on_down]).merge(handle),
@@ -142,7 +169,7 @@ Dir.mktmpdir('world_dump_check') do |dir|
       w = WorldDump.read(write.call('traced.json', world(entry: 'main_loop', trace: trace, sites: sites)))
       keys = registry.values.flatten.select(&:irep).to_set { |d| "#{d.owner}##{d.name}" }
       MainReachability.analyze(ireps, registry, WorldDump.roots(w), prunable_keys: keys, seed_named: false, boot_world: w,
-                                                                    trust_trace: trust)
+                                                                    trust_trace: trust, bytecode_kept: kept)
     end
   end
   trusted = run.call(true)
@@ -173,6 +200,19 @@ Dir.mktmpdir('world_dump_check') do |dir|
               run.call(true, handle: { 'names' => %w[on_up send] }).refusals.any? { |r| r.include?('reflective send') })
   more = run.call(true, handle: { 'names' => %w[on_up on_left] })
   suite.check("a traced name is a root (#{more.dead_keys.to_a.sort.join(' ')})", more.dead_keys.empty? && more.refusals.empty?)
+
+  puts '-- the trace in a build that keeps the bytecode (BC2CPP_BYTECODE_KEPT=1)'
+  # A body left out still runs, interpreted: no opt-in, and a trace that stopped at the entry still says what to compile.
+  kept = run.call(false, trace: 'entry', kept: true)
+  suite.check("without the opt-in the traced names are roots and the rest is pruned (#{kept.dead_keys.to_a.sort.join(' ')})",
+              kept.refusals.empty? && kept.dead_keys == Set['Game#on_left'] &&
+              kept.notes.count { |n| n.include?("the world dump's trace compiles on_up on_down") } == 2)
+  kept_wide = run.call(false, kept: true, handle: { 'names' => %w[on_up on_left] }, each_key: { 'names' => %w[on_up] })
+  suite.check("each traced name is a root (#{kept_wide.dead_keys.to_a.sort.join(' ')})",
+              kept_wide.refusals.empty? && kept_wide.dead_keys == Set['Game#on_down'])
+  kept_untraced = run.call(false, kept: true, handle: { 'pc' => -1 }, each_key: { 'pc' => -1 })
+  suite.check("an untraced site is a note too, and what it may call stays interpreted (#{kept_untraced.dead_keys.to_a.sort.join(' ')})",
+              kept_untraced.refusals.empty? && kept_untraced.dead_keys == Set['Game#on_up', 'Game#on_down', 'Game#on_left'])
 end
 
 suite.finish!

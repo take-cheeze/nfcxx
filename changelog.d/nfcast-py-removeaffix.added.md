@@ -1,0 +1,1 @@
+- nfcast-py: `str.removeprefix` and `str.removesuffix`.

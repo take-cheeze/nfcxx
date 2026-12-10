@@ -17,3 +17,6 @@ True True True True True
 True True True True True True False
 12 1.0 None True [1, 'a'] [1, 'a'] (1,) {1: 'x'}
 3.5 101010   s 1.0 1e+20 0.1
+save save.json ab a
+1 x 
+TypeError removesuffix() argument must be str, not int
