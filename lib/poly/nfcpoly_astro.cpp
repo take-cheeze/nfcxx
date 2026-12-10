@@ -55,6 +55,7 @@ struct AstroLang : Lang {
     Var last;  // what the global held when it was last copied
   };
   std::vector<Callable*> fns;
+  std::vector<Var> selves;  // per entry of fns: the module object of a module's function, else nil
   std::vector<LiveVar> live;
   std::vector<long> free_ids;
   long next_id = kLastErrRoot + 1;
@@ -117,6 +118,15 @@ struct AstroLang : Lang {
         nfc_lv t = nfc_ls_mk_table(static_cast<unsigned>(v.a().size()), 0);
         long long k = 1;
         for (const Var& e : v.a()) nfc_ls_table_seti(t, k++, push(e));
+        return t;
+      }
+      case Var::Map: {
+        nfc_lv t = nfc_ls_mk_table(0, static_cast<unsigned>(v.a().size()));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          if (v.keys()[k].find('\0') != std::string::npos)
+            throw ConversionError("nfcpoly: astro cannot take a map key with a NUL byte");
+          nfc_ls_table_set_str(t, v.keys()[k].c_str(), push(v.a()[k]));
+        }
         return t;
       }
       case Var::Obj: throw ConversionError("nfcpoly: astro (luastro) has no registered classes: " + v.ci()->name + " cannot cross into it");
@@ -201,8 +211,21 @@ struct AstroLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     nfc_lv t = nfc_ls_root_get(static_cast<AHandle*>(v.handle())->id);
-    if (nfc_ls_kind(t) != NFC_TABLE || !nfc_ls_table_is_array(t)) return v;
+    if (nfc_ls_kind(t) != NFC_TABLE) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
+    if (!nfc_ls_table_is_array(t)) {
+      if (!table_is_map(t)) return v;
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      nfc_lv k = 0, e = 0;
+      while (nfc_ls_table_next(t, &k, &e)) {
+        keys.emplace_back(nfc_ls_str_data(k), nfc_ls_str_len(k));
+        vals.push_back(deep_var(decode(e), depth + 1));
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     std::vector<Var> out;
     long long n = nfc_ls_table_len(t);
     for (long long k = 1; k <= n; ++k) out.push_back(deep_var(decode(nfc_ls_table_geti(t, k)), depth + 1));
@@ -255,6 +278,20 @@ struct AstroLang : Lang {
     nfc_lv t = nfc_ls_root_get(static_cast<AHandle*>(v.handle())->id);
     return nfc_ls_kind(t) == NFC_TABLE && nfc_ls_table_is_array(t);
   }
+  static bool table_is_map(nfc_lv t) {  // keys all strings, not empty ({} is an array)
+    bool any = false;
+    nfc_lv k = 0, e = 0;
+    while (nfc_ls_table_next(t, &k, &e)) {
+      if (nfc_ls_kind(k) != NFC_STR) return false;
+      any = true;
+    }
+    return any;
+  }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    nfc_lv t = nfc_ls_root_get(static_cast<AHandle*>(v.handle())->id);
+    return nfc_ls_kind(t) == NFC_TABLE && !nfc_ls_table_is_array(t) && table_is_map(t);
+  }
 
   // ---- declarations ----
   void define_fn(const std::string& name, Callable* c) override {
@@ -270,7 +307,24 @@ struct AstroLang : Lang {
     nfc_lv out = 0;
     if (nfc_ls_eval(src.data(), src.size(), &out) != 0) throw Error("nfcpoly: astro could not define " + name);
   }
-  void define_value(const std::string& name, const Var& v) override { nfc_ls_set_global(name.c_str(), push(v)); }
+  void define_value(const std::string& name, const Var& v) override {
+    if (v.kind() == Var::Obj && v.ci()->module) {  // a module (json): a table of closures, as define_fn makes them
+      std::string src = name + " = {}";
+      for (auto& m : v.ci()->methods) {
+        fns.push_back(m.second);
+        selves.resize(fns.size());
+        selves.back() = v;
+        std::string params, pass = std::to_string(fns.size() - 1);
+        for (int k = 0; k < m.second->arity(); ++k) params += "a" + std::to_string(k) + ", ";
+        pass += ", " + params;
+        src += "\n" + name + "." + m.first + " = function(" + params + "extra) return __nfc_call(" + pass + "extra) end";
+      }
+      nfc_lv out = 0;
+      if (nfc_ls_eval(src.data(), src.size(), &out) != 0) throw Error("nfcpoly: astro could not define " + name);
+      return;
+    }
+    nfc_ls_set_global(name.c_str(), push(v));
+  }
   void define_variable(const std::string& name, Callable* get, Callable* set) override {
     live.push_back(LiveVar{name, get, set, Var()});
   }
@@ -343,7 +397,9 @@ struct AstroLang : Lang {
         std::vector<Var> av;
         av.reserve(static_cast<std::size_t>(want));
         for (long k = 0; k < want; ++k) av.push_back(self->decode(args[k]));
-        Var r = c->invoke(nullptr, av.data());
+        const Var* sp = static_cast<std::size_t>(id) < self->selves.size() && self->selves[id].kind() == Var::Obj
+                            ? &self->selves[id] : nullptr;  // a module's function gets its module object
+        Var r = c->invoke(sp, av.data());
         nfc_lv lv = self->push(r);
         self->sync_in();
         *out = lv;

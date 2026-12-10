@@ -1,0 +1,20 @@
+5	7	12345678901	12.0	6.0
+65	true	=value	nil
+-1	2500.0
+true
+32	15	42-x-2.50|  0.3
+42-x-2.50|  0.3	42
+AAAx-2.50|  0.3	65	true
+AAA	6
+5	text	4
+2.5	1.5	6.5
+false	ffi: 'undeclared_function' is not declared (ffi.cdef)
+false	ffi: strlen takes 1 arguments, got 0
+false	bad argument #1 to 'abs' (number expected, got string)
+false	bad argument #1 to 'strlen' (pointer expected, got number)
+false	ffi.cdef: struct definitions are not supported (declare it opaque: struct S;) near '{'
+false	ffi.cdef: long double is not supported near 'f'
+false	ffi.load: cannot load 'no_such_library_nfcffi': no_such_library_nfcffi: cannot open shared object file: No such file or directory
+false	get: index 32 out of range (size 32)
+false	ffi: missing symbol 'definitely_not_a_symbol_nfcffi' in C
+table	Linux	x64

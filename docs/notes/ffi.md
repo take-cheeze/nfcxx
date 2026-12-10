@@ -191,6 +191,13 @@ ctx.eval<long long>("python", "lib = ffi_load('/abs/dyn.h', src_text, ['add_int'
 - Test: `tests/ffi/poly_host.cpp`, with CPython (`python3-config`); `tests/ffi/run.sh` builds it when the CPython
   development files are present and skips it otherwise.
 
+## cdef: without a compiler
+
+`lib/ffi/nfcffi_cdef.hpp` is a lighter path, header only: C prototypes parsed at run time (LuaJIT's `ffi.cdef`), found with
+`dlsym` and called through one generic System V call, with no compiler, no front end and no generated code. It takes scalars and
+pointers only: no structs by value, no callbacks, no `long double`. nfcast's `ffi` library ([luajit.md](luajit.md), "ffi") and
+nfcpoly's `Context::enable_ffi` ([poly.md](poly.md), "ffi") are built on it.
+
 ## Not yet
 
 - **ABI.** The checks above cover the SysV x86-64 cases the tests use. Other targets are not covered.

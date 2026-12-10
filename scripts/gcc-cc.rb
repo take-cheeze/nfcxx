@@ -136,12 +136,18 @@ if compile && !csrc.empty? && File.file?(csrc) && !obj.empty?
   #    every COMDAT function weak. gcc compiles a copy of the C without the COMDAT groups' __weak__ on function
   #    definitions (the object's symbols stay as weak as before, see weak-symbols). NFCXX_WEAK_INLINE=0 compiles the C
   #    as EDG wrote it. Only Linux: on Mach-O the weak attribute is what ld64 coalesces by.
+  #    Such a copy is compiled -fno-ipa-ra -fno-ipa-stack-alignment: without the attribute gcc takes the unit's copy of
+  #    a COMDAT function for the one that runs, and keeps a caller's values in the registers that copy leaves alone
+  #    (or its stack alignment), but the link keeps one copy of each, which may be another unit's, compiled otherwise.
+  #    nfcast-rb's Builder::jump kept here.end() in %rsi across a call of std::find<int*>, and when the program's
+  #    links chose another unit's std::find (nfcpoly with every language), a forward goto became a backward one.
   if ENV["NFCXX_WEAK_INLINE"] != "0" && host == "Linux" && File.binread(csrc).include?("__weak__)) /* COMDAT group:")
     gsrc = File.join(tmp, "inline.c")
     text = File.binread(csrc).gsub(%r{__attribute__\(\(__weak__\)\) /\* COMDAT group: (\w+) \*/([^;{}]*?)(?<!\w)\1\(}) do
       "/* COMDAT group: #{$1} */#{$2}#{$1}("
     end
     File.binwrite(gsrc, text)
+    args += ["-fno-ipa-ra", "-fno-ipa-stack-alignment"] unless clang
   end
   build = []
   skip = false

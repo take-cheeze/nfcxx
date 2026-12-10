@@ -253,6 +253,15 @@ struct LuaLang : Lang {
         }
         break;
       }
+      case Var::Map: {
+        lua_createtable(L, 0, static_cast<int>(v.a().size()));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          lua_pushlstring(L, v.keys()[k].data(), v.keys()[k].size());
+          push(L, v.a()[k]);
+          lua_rawset(L, -3);
+        }
+        break;
+      }
       case Var::Obj: {
         auto it = metas.find(v.ci());
         if (it == metas.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in lua");
@@ -301,6 +310,26 @@ struct LuaLang : Lang {
     return count == n;
   }
 
+  // A table without a metatable whose keys are all strings (and that is not empty: {} is an array).
+  static bool table_is_map(lua_State* L, int idx) {
+    idx = lua_absindex(L, idx);
+    if (lua_getmetatable(L, idx)) {
+      lua_pop(L, 1);
+      return false;
+    }
+    bool any = false;
+    lua_pushnil(L);
+    while (lua_next(L, idx)) {
+      lua_pop(L, 1);
+      if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 1);
+        return false;
+      }
+      any = true;
+    }
+    return any;
+  }
+
   // ---- Lang ----
   Var eval(std::string_view code) override {
     lua_State* L = cur;
@@ -328,8 +357,24 @@ struct LuaLang : Lang {
     lua_State* L = cur;
     StackGuard guard(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, static_cast<LHandle*>(v.handle())->ref);
-    if (lua_type(L, -1) != LUA_TTABLE || !table_is_array(L, -1)) return v;
+    if (lua_type(L, -1) != LUA_TTABLE) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
+    if (!table_is_array(L, -1)) {
+      if (!table_is_map(L, -1)) return v;
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      lua_pushnil(L);
+      while (lua_next(L, -2)) {
+        std::size_t n = 0;
+        const char* k = lua_tolstring(L, -2, &n);  // a string key: no conversion that would upset lua_next
+        keys.emplace_back(k, n);
+        vals.push_back(deep_var(decode(L, -1), depth + 1));
+        lua_pop(L, 1);
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     std::vector<Var> out;
     lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, -1));
     for (lua_Integer k = 1; k <= n; ++k) {
@@ -376,6 +421,13 @@ struct LuaLang : Lang {
     StackGuard guard(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, static_cast<LHandle*>(v.handle())->ref);
     return lua_type(L, -1) == LUA_TTABLE && table_is_array(L, -1);
+  }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    lua_State* L = cur;
+    StackGuard guard(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, static_cast<LHandle*>(v.handle())->ref);
+    return lua_type(L, -1) == LUA_TTABLE && !table_is_array(L, -1) && table_is_map(L, -1);
   }
 
   // ---- declarations ----
@@ -553,6 +605,11 @@ int run_callable(lua_State* L, Callable* c, int mode) {
 
 int fn_tramp(lua_State* L) { return run_callable(L, static_cast<Callable*>(lua_touserdata(L, lua_upvalueindex(1))), 0); }
 int method_tramp(lua_State* L) { return run_callable(L, static_cast<Callable*>(lua_touserdata(L, lua_upvalueindex(1))), 1); }
+int module_tramp(lua_State* L) {  // a module's function: the receiver is upvalue 2, not an argument
+  lua_pushvalue(L, lua_upvalueindex(2));
+  lua_insert(L, 1);
+  return run_callable(L, static_cast<Callable*>(lua_touserdata(L, lua_upvalueindex(1))), 1);
+}
 
 int ctor_call(lua_State* L) {  // Name(...): the class table is slot 1
   lua_remove(L, 1);
@@ -575,7 +632,12 @@ int obj_index(lua_State* L) {  // (object, key)
   for (auto& m : o->ci->methods) {
     if (m.first == key) {
       lua_pushlightuserdata(L, m.second);
-      lua_pushcclosure(L, method_tramp, 1);
+      if (o->ci->module) {
+        lua_pushvalue(L, 1);
+        lua_pushcclosure(L, module_tramp, 2);
+      } else {
+        lua_pushcclosure(L, method_tramp, 1);
+      }
       return 1;
     }
   }
