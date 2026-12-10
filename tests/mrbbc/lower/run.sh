@@ -149,6 +149,16 @@ qbe_emit() {
     "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
   fi
 }
+# The C emitter of MRBBC_BACKEND=c, the same way: its native build (--script=pathb-c-emit) when built and fresh, else
+# scripts/mrb.rb under CRuby.
+c_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-c-emit.rb") || exit 1
+c_emit() {
+  if [ -n "$c_emit_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
+  else
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
+  fi
+}
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
 TARGET=${MRBBC_TARGET:-host}
@@ -264,7 +274,7 @@ build() {
     return 0
   fi
   if [ "$BACKEND" = c ]; then
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
+    c_emit "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \

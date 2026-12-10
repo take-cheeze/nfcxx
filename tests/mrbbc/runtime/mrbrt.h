@@ -869,6 +869,12 @@ int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+/* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
+ * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
+ * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus
@@ -936,6 +942,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_int_times_ary(MV *dst, const MV *recv);
 /* The builtin iterators run as a loop in the caller (iter_inline): see mrbbc_it_begin. The kinds of a site; each of a Hash
  * or a Range runs as HASH_EACH or RANGE_EACH, and PAIRS2 marks a block of exactly two parameters (Hash#each yields it two). */
 enum {

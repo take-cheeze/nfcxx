@@ -1,0 +1,514 @@
+(ir-module "vector_ops.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(abi-type "__nfcxx_vec16" 16 16 (memory))
+(global "kc" (const (array 16 unsigned_char)) 16 16 (static) (init
+    (scalar 0 int (const int 1))
+    (scalar 4 int (const int -2))
+    (scalar 8 int (const int 3))
+    (scalar 12 int (const int -4))))
+(global "kbits" (const (array 16 unsigned_char)) 16 16 (static) (init
+    (scalar 0 long_long (const long_long 266))
+    (scalar 8 long_long (const long_long 2))))
+(global "bad" int 4 4 (static) (init (zero 0 4)))
+(global "tmp" (array 16 unsigned_char) 16 16 (static) (init
+    (scalar 0 int (const int 2))
+    (scalar 4 int (const int 2))
+    (scalar 8 int (const int 2))
+    (scalar 12 int (const int 2))))
+(global "tmp.1" (array 16 unsigned_char) 16 16 (static) (init
+    (scalar 0 int (const int 1))
+    (scalar 4 int (const int 1))
+    (scalar 8 int (const int 1))
+    (scalar 12 int (const int 1))))
+(global "tmp.2" (array 16 unsigned_char) 16 16 (static) (init
+    (scalar 0 int (const int 2))
+    (scalar 4 int (const int 2))
+    (scalar 8 int (const int 2))
+    (scalar 12 int (const int 2))))
+(global "tmp.3" (array 16 unsigned_char) 16 16 (static) (init
+    (scalar 0 int (const int 3))
+    (scalar 4 int (const int 3))
+    (scalar 8 int (const int 3))
+    (scalar 12 int (const int 3))))
+(global "tmp.4" (array 16 unsigned_char) 16 16 (static) (init
+    (scalar 0 unsigned_char (const unsigned_char 0))
+    (scalar 1 unsigned_char (const unsigned_char 0))
+    (scalar 2 unsigned_char (const unsigned_char 0))
+    (scalar 3 unsigned_char (const unsigned_char 0))
+    (scalar 4 unsigned_char (const unsigned_char 0))
+    (scalar 5 unsigned_char (const unsigned_char 0))
+    (scalar 6 unsigned_char (const unsigned_char 0))
+    (scalar 7 unsigned_char (const unsigned_char 0))
+    (scalar 8 unsigned_char (const unsigned_char 3))
+    (scalar 9 unsigned_char (const unsigned_char 0))
+    (scalar 10 unsigned_char (const unsigned_char 0))
+    (scalar 11 unsigned_char (const unsigned_char 0))
+    (scalar 12 unsigned_char (const unsigned_char 0))
+    (scalar 13 unsigned_char (const unsigned_char 0))
+    (scalar 14 unsigned_char (const unsigned_char 0))
+    (scalar 15 unsigned_char (const unsigned_char 0))))
+
+(function "_Z5twiceDv4_i"
+  (ret void)
+  (params (sret %0 (struct "__nfcxx_vec16")) (param %1 "a" (byval (struct "__nfcxx_vec16"))))
+  (slot "tmp" (array 16 unsigned_char) 16 16)
+  (slot "tmp.1" (array 16 unsigned_char) 16 16)
+  (slot "tmp.2" (array 16 unsigned_char) 16 16)
+  (copy 16 $"tmp" %1)
+  (copy 16 $"tmp.1" %1)
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.2" $"tmp" $"tmp.1"))
+  (copy 16 %0 $"tmp.2")
+  (return))
+
+(function "_Z5widenDv16_h"
+  (ret void)
+  (params (sret %0 (struct "__nfcxx_vec16")) (param %1 "b" (byval (struct "__nfcxx_vec16"))))
+  (slot "tmp" (array 16 unsigned_char) 16 16)
+  (copy 16 $"tmp" %1)
+  (copy 16 %0 $"tmp")
+  (return))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "a" (array 16 unsigned_char) 16 16)
+  (slot "b" (array 16 unsigned_char) 16 16)
+  (slot "tmp" (array 16 unsigned_char) 16 16)
+  (slot "tmp.1" (array 16 unsigned_char) 16 16)
+  (slot "tmp.2" (array 16 unsigned_char) 16 16)
+  (slot "tmp.3" (array 16 unsigned_char) 16 16)
+  (slot "tmp.4" (array 16 unsigned_char) 16 16)
+  (slot "tmp.5" (array 16 unsigned_char) 16 16)
+  (slot "tmp.6" (array 16 unsigned_char) 16 16)
+  (slot "tmp.7" (array 16 unsigned_char) 16 16)
+  (slot "tmp.8" (array 16 unsigned_char) 16 16)
+  (slot "c" (array 16 unsigned_char) 16 16)
+  (slot "tmp.9" (array 16 unsigned_char) 16 16)
+  (slot "tmp.10" (array 16 unsigned_char) 16 16)
+  (slot "tmp.11" (array 16 unsigned_char) 16 16)
+  (slot "m" (array 16 unsigned_char) 16 16)
+  (slot "tmp.12" (array 16 unsigned_char) 16 16)
+  (slot "tmp.13" (array 16 unsigned_char) 16 16)
+  (slot "tmp.14" (array 16 unsigned_char) 16 16)
+  (slot "tmp.15" (array 16 unsigned_char) 16 16)
+  (slot "q" (array 16 unsigned_char) 16 16)
+  (slot "tmp.16" (array 16 unsigned_char) 16 16)
+  (slot "tmp.17" (array 16 unsigned_char) 16 16)
+  (slot "tmp.18" (array 16 unsigned_char) 16 16)
+  (slot "f" (array 16 unsigned_char) 16 16)
+  (slot "tmp.19" (array 16 unsigned_char) 16 16)
+  (slot "tmp.20" (array 16 unsigned_char) 16 16)
+  (slot "tmp.21" (array 16 unsigned_char) 16 16)
+  (slot "tmp.22" (array 16 unsigned_char) 16 16)
+  (slot "tmp.23" (array 16 unsigned_char) 16 16)
+  (slot "fl" (array 16 unsigned_char) 16 16)
+  (slot "tmp.24" (array 16 unsigned_char) 16 16)
+  (slot "bits" (array 16 unsigned_char) 16 16)
+  (slot "tmp.25" (array 16 unsigned_char) 16 16)
+  (slot "tmp.26" (array 16 unsigned_char) 16 16)
+  (slot "tmp.27" (array 16 unsigned_char) 16 16)
+  (slot "t" (array 16 unsigned_char) 16 16)
+  (slot "s" (struct "S") 32 16)
+  (slot "tmp.28" (array 16 unsigned_char) 16 16)
+  (slot "tmp.29" (array 16 unsigned_char) 16 16)
+  (slot "tmp.30" (array 16 unsigned_char) 16 16)
+  (slot "tmp.31" (array 16 unsigned_char) 16 16)
+  (slot "w" (array 16 unsigned_char) 16 16)
+  (slot "tmp.32" (array 16 unsigned_char) 16 16)
+  (slot "tmp.33" (array 16 unsigned_char) 16 16)
+  (slot "tmp.34" (array 16 unsigned_char) 16 16)
+  (slot "w2" (array 16 unsigned_char) 16 16)
+  (store int $"a" (const int 1))
+  (let %0 (ptr int) (offset $"a" 4))
+  (store int %0 (const int 2))
+  (let %1 (ptr int) (offset $"a" 8))
+  (store int %1 (const int 3))
+  (let %2 (ptr int) (offset $"a" 12))
+  (store int %2 (const int 4))
+  (store int $"b" (const int 10))
+  (let %3 (ptr int) (offset $"b" 4))
+  (store int %3 (const int 20))
+  (let %4 (ptr int) (offset $"b" 8))
+  (store int %4 (const int 30))
+  (let %5 (ptr int) (offset $"b" 12))
+  (store int %5 (const int 40))
+  (copy 16 $"tmp" $"a")
+  (copy 16 $"tmp.1" $"b")
+  (copy 16 $"tmp.2" @"tmp")
+  (eval (call void &"__nfcxx_vh_d9b924679164110f" $"tmp.3" $"tmp.1" $"tmp.2"))
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.4" $"tmp" $"tmp.3"))
+  (copy 16 $"tmp.5" $"b")
+  (copy 16 $"tmp.6" @"tmp.1")
+  (eval (call void &"__nfcxx_vh_22dbad2207ecf551" $"tmp.7" $"tmp.5" $"tmp.6"))
+  (eval (call void &"__nfcxx_vh_b2763e6822004862" $"tmp.8" $"tmp.4" $"tmp.7"))
+  (copy 16 $"c" $"tmp.8")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %6 (ptr int) (index $"c" (const int 0) 4))
+        (let %7 int (load int %6))
+        (let %8 bool (eq int %7 (const int 16)))
+        (let %9 bool (const bool 0))
+        (if %8
+          (then
+            (bounds (const int 3) 4)
+            (let %10 (ptr int) (index $"c" (const int 3) 4))
+            (let %11 int (load int %10))
+            (let %12 bool (eq int %11 (const int 64)))
+            (set %9 %12)))
+        (let %13 bool (eq bool %9 (const bool 0)))
+        (if %13
+          (then
+            (block
+              (let %14 int (load int @"bad"))
+              (let %15 int (wadd int %14 (const int 1)))
+              (store int @"bad" %15))))))
+    (step
+      (let %16 bool (ne int (const int 0) (const int 0)))
+      (if %16 (then) (else (break)))))
+  (copy 16 $"tmp.9" $"a")
+  (copy 16 $"tmp.10" @"tmp.2")
+  (eval (call void &"__nfcxx_vh_13f081cd2808b56b" $"tmp.11" $"tmp.9" $"tmp.10"))
+  (copy 16 $"m" $"tmp.11")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %17 (ptr int) (index $"m" (const int 0) 4))
+        (let %18 int (load int %17))
+        (let %19 bool (eq int %18 (const int 0)))
+        (let %20 bool (const bool 0))
+        (if %19
+          (then
+            (bounds (const int 2) 4)
+            (let %21 (ptr int) (index $"m" (const int 2) 4))
+            (let %22 int (load int %21))
+            (let %23 bool (eq int %22 (const int -1)))
+            (set %20 %23)))
+        (let %24 bool (eq bool %20 (const bool 0)))
+        (if %24
+          (then
+            (block
+              (let %25 int (load int @"bad"))
+              (let %26 int (wadd int %25 (const int 1)))
+              (store int @"bad" %26))))))
+    (step
+      (let %27 bool (ne int (const int 0) (const int 0)))
+      (if %27 (then) (else (break)))))
+  (copy 16 $"tmp.12" $"m")
+  (copy 16 $"tmp.13" $"a")
+  (copy 16 $"tmp.14" $"b")
+  (eval (call void &"__nfcxx_vh_476c64f2839ec154" $"tmp.15" $"tmp.12" $"tmp.13" $"tmp.14"))
+  (copy 16 $"q" $"tmp.15")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %28 (ptr int) (index $"q" (const int 0) 4))
+        (let %29 int (load int %28))
+        (let %30 bool (eq int %29 (const int 10)))
+        (let %31 bool (const bool 0))
+        (if %30
+          (then
+            (bounds (const int 3) 4)
+            (let %32 (ptr int) (index $"q" (const int 3) 4))
+            (let %33 int (load int %32))
+            (let %34 bool (eq int %33 (const int 4)))
+            (set %31 %34)))
+        (let %35 bool (eq bool %31 (const bool 0)))
+        (if %35
+          (then
+            (block
+              (let %36 int (load int @"bad"))
+              (let %37 int (wadd int %36 (const int 1)))
+              (store int @"bad" %37))))))
+    (step
+      (let %38 bool (ne int (const int 0) (const int 0)))
+      (if %38 (then) (else (break)))))
+  (copy 16 $"tmp.16" $"a")
+  (copy 16 $"tmp.17" @"tmp.3")
+  (eval (call void &"__nfcxx_vh_d9b924679164110f" $"tmp.18" $"tmp.16" $"tmp.17"))
+  (copy 16 $"f" $"tmp.18")
+  (loop
+    (body
+      (block
+        (bounds (const int 1) 4)
+        (let %39 (ptr int) (index $"f" (const int 1) 4))
+        (let %40 int (load int %39))
+        (let %41 bool (eq int %40 (const int 6)))
+        (let %42 bool (eq bool %41 (const bool 0)))
+        (if %42
+          (then
+            (block
+              (let %43 int (load int @"bad"))
+              (let %44 int (wadd int %43 (const int 1)))
+              (store int @"bad" %44))))))
+    (step
+      (let %45 bool (ne int (const int 0) (const int 0)))
+      (if %45 (then) (else (break)))))
+  (bounds (const int 2) 4)
+  (let %46 (ptr int) (index $"a" (const int 2) 4))
+  (store int %46 (const int 99))
+  (loop
+    (body
+      (block
+        (bounds (const int 2) 4)
+        (let %47 (ptr int) (index $"a" (const int 2) 4))
+        (let %48 int (load int %47))
+        (let %49 bool (eq int %48 (const int 99)))
+        (let %50 bool (eq bool %49 (const bool 0)))
+        (if %50
+          (then
+            (block
+              (let %51 int (load int @"bad"))
+              (let %52 int (wadd int %51 (const int 1)))
+              (store int @"bad" %52))))))
+    (step
+      (let %53 bool (ne int (const int 0) (const int 0)))
+      (if %53 (then) (else (break)))))
+  (copy 16 $"tmp.19" @"kc")
+  (copy 16 $"tmp.20" $"a")
+  (eval (call void &"__nfcxx_vh_42a4dc4c27c12bfc" $"tmp.21" $"tmp.20" $"tmp.19"))
+  (copy 16 $"a" $"tmp.21")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %54 (ptr int) (index $"a" (const int 0) 4))
+        (let %55 int (load int %54))
+        (let %56 bool (eq int %55 (const int 2)))
+        (let %57 bool (const bool 0))
+        (if %56
+          (then
+            (bounds (const int 1) 4)
+            (let %58 (ptr int) (index $"a" (const int 1) 4))
+            (let %59 int (load int %58))
+            (let %60 bool (eq int %59 (const int 0)))
+            (set %57 %60)))
+        (let %61 bool (eq bool %57 (const bool 0)))
+        (if %61
+          (then
+            (block
+              (let %62 int (load int @"bad"))
+              (let %63 int (wadd int %62 (const int 1)))
+              (store int @"bad" %63))))))
+    (step
+      (let %64 bool (ne int (const int 0) (const int 0)))
+      (if %64 (then) (else (break)))))
+  (copy 16 $"tmp.22" $"a")
+  (eval (call void &"__nfcxx_vh_24fabd96a1ea3923" $"tmp.23" $"tmp.22"))
+  (copy 16 $"a" $"tmp.23")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %65 (ptr int) (index $"a" (const int 0) 4))
+        (let %66 int (load int %65))
+        (let %67 bool (eq int %66 (const int -3)))
+        (let %68 bool (eq bool %67 (const bool 0)))
+        (if %68
+          (then
+            (block
+              (let %69 int (load int @"bad"))
+              (let %70 int (wadd int %69 (const int 1)))
+              (store int @"bad" %70))))))
+    (step
+      (let %71 bool (ne int (const int 0) (const int 0)))
+      (if %71 (then) (else (break)))))
+  (store float $"fl" (const float 3.0))
+  (let %72 (ptr float) (offset $"fl" 4))
+  (store float %72 (const float 5.0))
+  (let %73 (ptr float) (offset $"fl" 8))
+  (store float %73 (const float -2.0))
+  (let %74 (ptr float) (offset $"fl" 12))
+  (store float %74 (const float 0.0))
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %75 (ptr float) (index $"fl" (const int 0) 4))
+        (let %76 float (load float %75))
+        (let %77 bool (eq float %76 (const float 3.0)))
+        (let %78 bool (const bool 0))
+        (if %77
+          (then
+            (bounds (const int 2) 4)
+            (let %79 (ptr float) (index $"fl" (const int 2) 4))
+            (let %80 float (load float %79))
+            (let %81 bool (eq float %80 (const float -2.0)))
+            (set %78 %81)))
+        (let %82 bool (eq bool %78 (const bool 0)))
+        (if %82
+          (then
+            (block
+              (let %83 int (load int @"bad"))
+              (let %84 int (wadd int %83 (const int 1)))
+              (store int @"bad" %84))))))
+    (step
+      (let %85 bool (ne int (const int 0) (const int 0)))
+      (if %85 (then) (else (break)))))
+  (copy 16 $"tmp.24" $"fl")
+  (copy 16 $"bits" $"tmp.24")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 4)
+        (let %86 (ptr int) (index $"bits" (const int 0) 4))
+        (let %87 int (load int %86))
+        (let %88 bool (eq int %87 (const int 0x40400000)))
+        (let %89 bool (eq bool %88 (const bool 0)))
+        (if %89
+          (then
+            (block
+              (let %90 int (load int @"bad"))
+              (let %91 int (wadd int %90 (const int 1)))
+              (store int @"bad" %91))))))
+    (step
+      (let %92 bool (ne int (const int 0) (const int 0)))
+      (if %92 (then) (else (break)))))
+  (copy 16 $"tmp.26" @"kc")
+  (copy 16 $"tmp.27" $"tmp.26")
+  (eval (call void &"_Z5twiceDv4_i" (sret (struct "__nfcxx_vec16") $"tmp.25") (byval (struct "__nfcxx_vec16") $"tmp.27")))
+  (copy 16 $"t" $"tmp.25")
+  (loop
+    (body
+      (block
+        (bounds (const int 1) 4)
+        (let %93 (ptr int) (index $"t" (const int 1) 4))
+        (let %94 int (load int %93))
+        (let %95 bool (eq int %94 (const int -4)))
+        (let %96 bool (eq bool %95 (const bool 0)))
+        (if %96
+          (then
+            (block
+              (let %97 int (load int @"bad"))
+              (let %98 int (wadd int %97 (const int 1)))
+              (store int @"bad" %98))))))
+    (step
+      (let %99 bool (ne int (const int 0) (const int 0)))
+      (if %99 (then) (else (break)))))
+  (store int $"s" (const int 7))
+  (let %100 (ptr (array 16 unsigned_char)) (offset $"s" 16))
+  (store unsigned_int %100 (const unsigned_int 0))
+  (let %101 (ptr unsigned_int) (offset %100 4))
+  (store unsigned_int %101 (const unsigned_int 0))
+  (let %102 (ptr unsigned_int) (offset %100 8))
+  (store unsigned_int %102 (const unsigned_int 0))
+  (let %103 (ptr unsigned_int) (offset %100 12))
+  (store unsigned_int %103 (const unsigned_int 0))
+  (copy 16 $"tmp.28" @"kc")
+  (let %104 (ptr (array 16 unsigned_char)) (offset $"s" 16))
+  (copy 16 %104 $"tmp.28")
+  (eval (call void &"__nfcxx_vh_3ab82763052e41df" $"tmp.29" (const int 2)))
+  (let %105 (ptr (array 16 unsigned_char)) (offset $"s" 16))
+  (copy 16 $"tmp.30" %105)
+  (eval (call void &"__nfcxx_vh_d9b924679164110f" $"tmp.31" $"tmp.30" $"tmp.29"))
+  (copy 16 %105 $"tmp.31")
+  (loop
+    (body
+      (block
+        (let %106 (ptr (array 16 unsigned_char)) (offset $"s" 16))
+        (bounds (const int 3) 4)
+        (let %107 (ptr int) (index %106 (const int 3) 4))
+        (let %108 int (load int %107))
+        (let %109 bool (eq int %108 (const int -8)))
+        (let %110 bool (const bool 0))
+        (if %109
+          (then
+            (let %111 int (load int $"s"))
+            (let %112 bool (eq int %111 (const int 7)))
+            (set %110 %112)))
+        (let %113 bool (eq bool %110 (const bool 0)))
+        (if %113
+          (then
+            (block
+              (let %114 int (load int @"bad"))
+              (let %115 int (wadd int %114 (const int 1)))
+              (store int @"bad" %115))))))
+    (step
+      (let %116 bool (ne int (const int 0) (const int 0)))
+      (if %116 (then) (else (break)))))
+  (store long_long $"w" (const long_long 266))
+  (let %117 (ptr long_long) (offset $"w" 8))
+  (store long_long %117 (const long_long 0))
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 2)
+        (let %118 (ptr long_long) (index $"w" (const int 0) 8))
+        (let %119 long_long (load long_long %118))
+        (let %120 bool (eq long_long %119 (const long_long 266)))
+        (let %121 bool (const bool 0))
+        (if %120
+          (then
+            (bounds (const int 1) 2)
+            (let %122 (ptr long_long) (index $"w" (const int 1) 8))
+            (let %123 long_long (load long_long %122))
+            (let %124 bool (eq long_long %123 (const long_long 0)))
+            (set %121 %124)))
+        (let %125 bool (eq bool %121 (const bool 0)))
+        (if %125
+          (then
+            (block
+              (let %126 int (load int @"bad"))
+              (let %127 int (wadd int %126 (const int 1)))
+              (store int @"bad" %127))))))
+    (step
+      (let %128 bool (ne int (const int 0) (const int 0)))
+      (if %128 (then) (else (break)))))
+  (copy 16 $"tmp.33" @"tmp.4")
+  (copy 16 $"tmp.34" $"tmp.33")
+  (eval (call void &"_Z5widenDv16_h" (sret (struct "__nfcxx_vec16") $"tmp.32") (byval (struct "__nfcxx_vec16") $"tmp.34")))
+  (copy 16 $"w2" $"tmp.32")
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 2)
+        (let %129 (ptr long_long) (index $"w2" (const int 0) 8))
+        (let %130 long_long (load long_long %129))
+        (let %131 bool (eq long_long %130 (const long_long 0)))
+        (let %132 bool (const bool 0))
+        (if %131
+          (then
+            (bounds (const int 1) 2)
+            (let %133 (ptr long_long) (index $"w2" (const int 1) 8))
+            (let %134 long_long (load long_long %133))
+            (let %135 bool (eq long_long %134 (const long_long 3)))
+            (set %132 %135)))
+        (let %136 bool (eq bool %132 (const bool 0)))
+        (if %136
+          (then
+            (block
+              (let %137 int (load int @"bad"))
+              (let %138 int (wadd int %137 (const int 1)))
+              (store int @"bad" %138))))))
+    (step
+      (let %139 bool (ne int (const int 0) (const int 0)))
+      (if %139 (then) (else (break)))))
+  (loop
+    (body
+      (block
+        (bounds (const int 0) 2)
+        (let %140 (ptr long_long) (index @"kbits" (const int 0) 8))
+        (let %141 long_long (load long_long %140))
+        (let %142 bool (eq long_long %141 (const long_long 266)))
+        (let %143 bool (const bool 0))
+        (if %142
+          (then
+            (bounds (const int 1) 2)
+            (let %144 (ptr long_long) (index @"kbits" (const int 1) 8))
+            (let %145 long_long (load long_long %144))
+            (let %146 bool (eq long_long %145 (const long_long 2)))
+            (set %143 %146)))
+        (let %147 bool (eq bool %143 (const bool 0)))
+        (if %147
+          (then
+            (block
+              (let %148 int (load int @"bad"))
+              (let %149 int (wadd int %148 (const int 1)))
+              (store int @"bad" %149))))))
+    (step
+      (let %150 bool (ne int (const int 0) (const int 0)))
+      (if %150 (then) (else (break)))))
+  (let %151 int (load int @"bad"))
+  (return %151))
