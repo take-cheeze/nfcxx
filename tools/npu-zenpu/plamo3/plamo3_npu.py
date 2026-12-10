@@ -261,8 +261,11 @@ MEDUSA = False  # run --medusa: load_head() takes the head with draft heads (med
 
 def load_head(dev, out):
     """(graph, rows a run): head_rR.blob with the most rows in `out`, else head.blob (one row). With MEDUSA, the
-    head_med_kK_rR.blob of medusa_head.py, whose graph gets `med_k` = K (0 for the others)."""
+    head_med_kK_rR.blob of medusa_head.py, whose graph gets `med_k` = K (0 for the others). The graph's `vocab_order`:
+    `out`/vocab_order.npy (a head whose logits are not in token order, plamo3_head_mix.py), else None."""
     import glob
+    order = os.path.join(out, "vocab_order.npy")
+    order = np.load(order) if os.path.exists(order) else None
     if MEDUSA:
         found = sorted(glob.glob(os.path.join(out, "head_med_k*_r*.blob")))
         if not found:
@@ -270,13 +273,13 @@ def load_head(dev, out):
         k, rows = (int(v) for v in re.match(r"head_med_k(\d+)_r(\d+)\.blob", os.path.basename(found[-1])).groups())
         with open(found[-1], "rb") as f:
             g = dev.graph(f.read())
-        g.med_k = k
+        g.med_k, g.vocab_order = k, order
         return g, rows
     best = max(((int(os.path.basename(p)[6:-5]), p) for p in glob.glob(os.path.join(out, "head_r*.blob"))), default=None)
     rows, path = best or (1, os.path.join(out, "head.blob"))
     with open(path, "rb") as f:
         g = dev.graph(f.read())
-    g.med_k = 0
+    g.med_k, g.vocab_order = 0, order
     return g, rows
 
 
@@ -288,9 +291,11 @@ def med_drafts(head, head_rows, row, top=1):
         return []
     y = head.view("logits", (head_rows * (k + 1), -1))
     rows = [y[head_rows * (j + 1) + row] for j in range(k)]
+    order = getattr(head, "vocab_order", None)
+    tok = (lambda t: int(t)) if order is None else (lambda t: int(order[t]))  # noqa: E731
     if top == 1:
-        return [int(np.argmax(r)) for r in rows]
-    return [[int(t) for t in sorted(np.argpartition(r, -top)[-top:], key=lambda t: -r[t])] for r in rows]
+        return [tok(np.argmax(r)) for r in rows]
+    return [[tok(t) for t in sorted(np.argpartition(r, -top)[-top:], key=lambda t: -r[t])] for r in rows]
 
 
 def med_tree(guesses, room):

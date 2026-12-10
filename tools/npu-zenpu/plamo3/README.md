@@ -359,7 +359,11 @@ The int8 head costs 6.7 ms a pass and int4's 3.8. This head keeps the columns of
 int8 and the rest in int4 (the GPTQ codes). Every token stays reachable. Token frequency comes from the model's own
 translations of Wikipedia and web text (the Medusa training data, `medusa_train.py gen`, 2.0 M generated tokens, not
 FLORES). The logits come out int8 tokens first. The build's `vocab_order.npy` maps them back, and `Npu.best()` /
-`Npu.in_token_order()` apply it (`plamo_batch.py` and `plamo3_mix.py` use them; `plamo_decode.py` does not).
+`Npu.in_token_order()` apply it (`plamo_batch.py` and `plamo3_mix.py` use them). `load_head()` gives the head graph its
+`vocab_order` too, so the draft heads' guesses (`med_drafts()`) and `plamo_decode.py`'s programs map it as well: with a
+4-row mixed head (`plamo3_npu.py head DIR --rows 4` on a copy of the build's head files) single-text decoding runs at
+the int4 head's speed (two texts, alternated: 40.0-41.4 against 38.6-49.6 ms a token) and `--check` gives the int4
+head's 8 of 9 greedy choices and its logit errors (0.17 / 0.24 / 0.32).
 
 Over 200 sentences, 32 at a time (int4 layers, fp16 boundaries):
 
