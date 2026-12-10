@@ -112,6 +112,7 @@ typedef struct GCHdr {
    * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
    * enum_multi_block */
   uint8_t multi : 2;
+  uint8_t listed : 1; /* under MMTk: on the list of objects the sweep visits (gc_alloc, gc_grow) */
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)

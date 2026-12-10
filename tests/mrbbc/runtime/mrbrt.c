@@ -18000,6 +18000,8 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #endif
 #define GC_TOMB ((void *)1)
 
+/* the kinds the collector counts (kind_live, kind_allocs); a kind past them is counted with none */
+#define GC_KIND_LIMIT 18
 static GCHdr *all_objects = NULL;
 #if MRBBC_GC_MMTK
 /* tools/mmtk-mrbbc (libmmtk_mrbbc.a): the objects' memory, the collections and the GC workers */
@@ -18007,6 +18009,7 @@ void mrbbc_mmtk_init(void);
 void mrbbc_mmtk_enable(void);
 void mrbbc_mmtk_disable(void);
 void *mrbbc_mmtk_alloc(size_t bytes);
+uintptr_t *mrbbc_mmtk_fast_path(size_t *los);
 void mrbbc_mmtk_collect(void);
 int mrbbc_mmtk_is_live(void *obj);
 size_t mrbbc_mmtk_used_bytes(void);
@@ -18015,6 +18018,29 @@ typedef void (*MmtkVisit)(void *ctx, void *obj);
 static __thread MmtkVisit mmtk_visit;
 static __thread void *mmtk_visit_ctx;
 static int mmtk_ready;
+/* The allocation fast path (mrbbc_mmtk_fast_path): the plan's bump pointer, cursor then limit, or NULL (MarkSweep); a
+   cell of up to mmtk_los bytes is cut from it inline, and only a full buffer or a large object calls into MMTk. */
+static uintptr_t *mmtk_bump;
+static size_t mmtk_los;
+/* Whether the sweep frees something of an object of kind (free_object): only those are on the list under MMTk. A
+   String or an Array frees only a heap buffer, so it joins the list when it gets one (gc_grow), not when it is made:
+   most stay inline. */
+static int mmtk_kind_frees(uint8_t kind) {
+  switch (kind) {
+    case GC_FOREIGN: case GC_HASH: case GC_BIG: case GC_CLS: case GC_REGEX: case GC_MATCH:
+      return 1;
+    default:
+      return 0;
+  }
+}
+/* The live objects of each kind and their bytes, as the collection's scan finds them (mrbbc_mmtk_scan_object) */
+static size_t mmtk_scanned[GC_KIND_LIMIT + 1], mmtk_scanned_bytes;
+static void mmtk_start(void) {
+  if (mmtk_ready) return;
+  mrbbc_mmtk_init();
+  mmtk_bump = mrbbc_mmtk_fast_path(&mmtk_los);
+  mmtk_ready = 1;
+}
 #endif
 static long gc_count = 0;             /* the objects allocated and not yet swept */
 static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
@@ -18269,7 +18295,6 @@ static void set_remove(const void *p) {
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
 /* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
-#define GC_KIND_LIMIT 18
 static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
@@ -18280,10 +18305,7 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
   if (need > UINT32_MAX) mrbbc_raise("NoMemoryError", "failed to allocate memory");
 #if MRBBC_GC_MMTK
   /* MMTk's cells are 16-byte aligned; MMTk collects by itself when its heap is full (the trigger, MMTK_GC_TRIGGER) */
-  if (!mmtk_ready) {
-    mrbbc_mmtk_init();
-    mmtk_ready = 1;
-  }
+  mmtk_start();
   if (mmtk_visit != NULL) {
     /* a GC worker's scan allocated (its visitor is set): the one mutator's allocator is not the worker's to use */
     fputs("mrbbc: an allocation during a scan of the collector\n", stderr);
@@ -18291,7 +18313,15 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
   }
   need = (need + 15) & ~(size_t)15;
   block = 0;
-  h = mrbbc_mmtk_alloc(need);
+  h = NULL;
+  if (mmtk_bump != NULL && need <= mmtk_los) {
+    uintptr_t cur = mmtk_bump[0];
+    if (cur != 0 && cur + need <= mmtk_bump[1]) {
+      mmtk_bump[0] = cur + need;
+      h = (GCHdr *)cur;
+    }
+  }
+  if (h == NULL) h = mrbbc_mmtk_alloc(need);
   (void)raw_alloc;
   (void)raw_free;
 #else
@@ -18307,8 +18337,18 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
   h->block = (uint16_t)block;
   h->kind = kind;
   h->size = (uint32_t)size;
+#if MRBBC_GC_MMTK
+  /* under MMTk only an object whose sweep frees something is on the list (mmtk_kind_frees); MMTk reclaims the others'
+     cells, and the collection's scan counts them (mrbbc_mmtk_scan_object) */
+  if (mmtk_kind_frees(kind)) {
+    h->next = all_objects;
+    all_objects = h;
+    h->listed = 1;
+  }
+#else
   h->next = all_objects;
   all_objects = h;
+#endif
 #if MRBBC_GC_CONSERVATIVE
   set_insert(h + 1);
 #endif
@@ -18326,7 +18366,14 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
 #if MRBBC_GC_MMTK
-  (void)p; /* the size is the cell's (tools/mmtk-mrbbc reads it): the buffer counts for the threshold only */
+  /* the size is the cell's (tools/mmtk-mrbbc reads it): the buffer counts for the threshold only. A String's or an
+     Array's first heap buffer puts it on the sweep's list (mmtk_kind_frees). */
+  GCHdr *h = HDR(p);
+  if (!h->listed) {
+    h->next = all_objects;
+    all_objects = h;
+    h->listed = 1;
+  }
 #else
   HDR(p)->size += (uint32_t)n;
 #endif
@@ -18693,12 +18740,34 @@ static size_t auto_threshold(void) {
 /* The runtime's part of a collection, from the GC worker that processes the weak references (the program's thread waits
  * in the collection): the transitive closure is complete, so the objects that are not live are the dead ones; the sweep
  * frees their buffers and unlinks them before MMTk releases their cells. */
+/* MRBBC_GC_STATS: the time in collections (the request to MMTk until it returns, the scan and the sweep included) and in
+   the runtime's sweep, in nanoseconds */
+static uint64_t mmtk_gc_ns, mmtk_sweep_ns;
+static uint64_t mmtk_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
 void mrbbc_mmtk_sweep(void) {
+  uint64_t t0 = mmtk_now_ns();
+  long total = 0;
+  int k;
   gc_busy = 1;
   gc_runs++;
   ivar_epoch++;
   meth_epoch++;
   sweep();
+  /* the counts of the live objects are the scan's: the list holds only the objects whose sweep frees something */
+  for (k = 0; k <= GC_KIND_LIMIT; k++) {
+    if (k < GC_KIND_LIMIT) kind_live[k] = mmtk_scanned[k];
+    total += (long)mmtk_scanned[k];
+    mmtk_scanned[k] = 0;
+  }
+  gc_count = total;
+  gc_live = mmtk_scanned_bytes;
+  mmtk_scanned_bytes = 0;
+  mmtk_sweep_ns += mmtk_now_ns() - t0;
   if (!gc_forced) gc_threshold = auto_threshold();
   gc_allocated = 0;
   gc_busy = 0;
@@ -18706,6 +18775,10 @@ void mrbbc_mmtk_sweep(void) {
 
 /* The fields of obj (traverse) and the roots (mark_roots), each object given to visit: tools/mmtk-mrbbc's scans. */
 void mrbbc_mmtk_scan_object(void *obj, MmtkVisit visit, void *ctx) {
+  const GCHdr *h = HDR(obj);
+  /* MMTk scans each live object once per collection, on parallel workers */
+  __atomic_fetch_add(&mmtk_scanned[h->kind < GC_KIND_LIMIT ? h->kind : GC_KIND_LIMIT], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&mmtk_scanned_bytes, sizeof(GCHdr) + h->size, __ATOMIC_RELAXED);
   mmtk_visit = visit;
   mmtk_visit_ctx = ctx;
   traverse(obj);
@@ -18718,8 +18791,11 @@ void mrbbc_mmtk_scan_roots(MmtkVisit visit, void *ctx) {
 }
 
 static void gc_collect(void) {
+  uint64_t t0;
   if (stack_base == NULL || gc_busy || !mmtk_ready) return;
+  t0 = mmtk_now_ns();
   mrbbc_mmtk_collect();
+  mmtk_gc_ns += mmtk_now_ns() - t0;
 }
 #else
 static void gc_collect(void) {
@@ -18966,6 +19042,9 @@ static void gc_report(void) {
   const char *stats = getenv("MRBBC_GC_STATS");
   int k;
   fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)gc_total, (unsigned long)gc_peak, gc_runs);
+#if MRBBC_GC_MMTK
+  fprintf(stderr, "mrbbc-gc: mmtk collections %.3f ms (the runtime's sweep %.3f ms)\n", mmtk_gc_ns / 1e6, mmtk_sweep_ns / 1e6);
+#endif
   if (stats == NULL || strcmp(stats, "2") != 0) return;
   /* MRBBC_GC_STATS=2: also the objects allocated by kind (GC_STR, GC_ARY, ...; vec is a frame or a buffer of values) */
   fprintf(stderr, "mrbbc-gc: allocs");
@@ -18979,10 +19058,7 @@ static void gc_report(void) {
 #if MRBBC_GC_MMTK
 /* MMTk collects only while the entry runs, as the runtime's own collector does (stack_base) */
 static void gc_mmtk_on(int on) {
-  if (!mmtk_ready) {
-    mrbbc_mmtk_init();
-    mmtk_ready = 1;
-  }
+  mmtk_start();
   /* Object is made on first use: before the first scan of the roots, which reads it on a GC worker */
   if (on) (void)object_cls();
   if (on) mrbbc_mmtk_enable();

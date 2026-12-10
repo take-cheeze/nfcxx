@@ -20,18 +20,18 @@ The runtime keeps its object layout and its tracing code; MMTk owns the memory a
 
 | MMTk asks for | What the runtime gives (mrbrt.c under `MRBBC_GC_MMTK`) |
 | --- | --- |
-| Allocation | `gc_alloc` takes the cell from `mrbbc_mmtk_alloc` (MMTk's `alloc` and `post_alloc` on the one mutator; the large-object space past the plan's `max_non_los_default_alloc_bytes`). Every size is rounded to 16, the alignment the runtime's pools gave. The 16-byte `GCHdr` stays in front of each object; the object's reference is the address just past it, as before (the lowered code reads the kind byte at -4) |
+| Allocation | `gc_alloc` bumps the mutator's Immix cursor inline (`mrbbc_mmtk_fast_path` gives the address of the allocator's `BumpPointer{cursor, limit}` in the mutator, and the large-object threshold); past the limit, or with another plan, it calls `mrbbc_mmtk_alloc` (MMTk's `alloc` and `post_alloc` on the one mutator; the large-object space past the plan's `max_non_los_default_alloc_bytes`). Immix's `post_alloc` does nothing without the `vo_bit` feature, so the inline path skips it. Every size is rounded to 16, the alignment the runtime's pools gave. The 16-byte `GCHdr` stays in front of each object; the object's reference is the address just past it, as before (the lowered code reads the kind byte at -4) |
 | An object's size | `GCHdr.size`, which under MMTk is the payload's size only: `gc_grow` no longer adds the buffers an object owns to it (they still count for the threshold) |
 | Mark bits, the other metadata | On the side (`side_first`/`side_after`): the header's bits stay the runtime's (frozen, multi) |
 | Scanning an object | `scan_object_and_trace_edges` calls `mrbbc_mmtk_scan_object`, the runtime's per-kind `traverse`; its `mark_obj` gives each object it finds to MMTk's tracer through a thread-local visitor, so GC workers scan in parallel. No slot type: the values are tagged words, and nothing moves |
 | Roots | `scan_roots_in_mutator_thread` calls `mrbbc_mmtk_scan_roots`, the runtime's `mark_roots` (the registered frames, the protected values, the globals, the fibers' contexts), and hands the objects over as pinning roots |
 | Objects that are not MMTk's | A Float literal's box and a block record in a C frame are born marked (`mrbbc_flt_lit`, `mrbbc_block_rec`); `mark_obj` skips a marked header, so MMTk never sees them |
-| Freeing an object | MMTk has no per-object hook. The runtime's sweep runs in the weak-reference phase (`process_weak_refs` calls `mrbbc_mmtk_sweep`), after the transitive closure and before MMTk releases the cells: it walks the list of objects, asks `mrbbc_mmtk_is_live` for each, frees the dead ones' buffers (an Array's items, a Hash's tables, a Regexp, a foreign object's `release`) and unlinks them. It also moves the epochs of the lookup caches and the escape pools on, and sets the next threshold, as `gc_collect` did |
+| Freeing an object | MMTk has no per-object hook. The runtime's sweep runs in the weak-reference phase (`process_weak_refs` calls `mrbbc_mmtk_sweep`), after the transitive closure and before MMTk releases the cells: it walks the list of objects, asks `mrbbc_mmtk_is_live` for each, frees the dead ones' buffers (an Array's items, a Hash's tables, a Regexp, a foreign object's `release`) and unlinks them. Only the kinds that can own a buffer are on that list (`mmtk_kind_frees`: foreign, Hash, Bignum, class, Regexp, MatchData; a String or an Array joins it in `gc_grow`, when it gets its first heap buffer, so the inline ones never do; the header's `listed` bit says which are on it); the others' cells are MMTk's alone. The live counts (`MRBBC_GC_STATS`) come from the scan instead, which counts the objects and bytes it visits. It also moves the epochs of the lookup caches and the escape pools on, and sets the next threshold, as `gc_collect` did |
 | Stopping the world | One mutator, the program's thread, which is the one that triggers every collection: it parks in `block_for_gc`, `stop_all_mutators` waits for that, `resume_mutators` lets it go |
 | When to collect | The runtime's threshold (the default growth rule, `MRBBC_GC_THRESHOLD`, `mrbbc_gc_set_threshold`) still decides, through `handle_user_collection_request`; MMTk's own trigger (a 4 GiB fixed heap by default) is the backstop. Collections are enabled while the entry runs (`mrbbc_run`, `mrbbc_run_status`), as before |
 
-MMTk's options come from the environment: `MMTK_PLAN` (MarkSweep by default; the plan must not move objects,
-because the runtime's C holds raw pointers: MarkSweep, NoGC, or Immix built with `immix_non_moving`),
+MMTk's options come from the environment: `MMTK_PLAN` (Immix by default, built with mmtk's `immix_non_moving` feature; the plan must not move objects,
+because the runtime's C holds raw pointers: Immix, MarkSweep or NoGC),
 `MMTK_THREADS`, `MMTK_GC_TRIGGER` (`DynamicHeapSize:16m,1g`, ...).
 
 The scan runs on GC worker threads, so whatever it calls must not allocate: `object_cls()` (Object, made on first use)
@@ -46,10 +46,30 @@ the collector". A foreign object's `mark` callback (`MForeign.mark`) runs on a w
 | --- | --- | --- |
 | `gc_test`, default threshold and `MRBBC_GC_THRESHOLD=1` | ok (43325 collections; about 13 s, against 0.1 s with the runtime's collector) | ok |
 | `fiber_test`, heap stacks, guard-page stacks, ucontext; both thresholds | ok (24, 6 and 24 collections by default, 1226 at threshold 1) | ok |
-| The lowered programs (`tests/mrbbc/lower/run.sh`, value layout 8) | 724 programs match mruby 4.0, 409 runtime errors match, 58 refused (exit 3), 0 failures | not run |
+| The lowered programs (`tests/mrbbc/lower/run.sh`, value layout 8) | 724 programs match mruby 4.0, 409 runtime errors match, 58 refused (exit 3), 0 failures (MarkSweep, and Immix with the inline path) | the same (MarkSweep, the crates' C compiled by gcc) |
 
 The mrustc build's crates run with `debug_assertions` (minicargo's default), which is how it found that a GC worker
 was started with a null tls (`spawn_gc_thread` now gives each worker the address of a thread-local byte).
+
+## Performance
+
+`tests/mrbbc/mmtk/bench.sh` (run it under `bundle exec`) lowers each program in `tests/mrbbc/mmtk/bench` once, links it
+with the runtime's own collector and with MMTk, and prints the best of `MRBBC_BENCH_RUNS` times. On a loaded 4-core
+machine, MMTk's time over the runtime's own:
+
+| Program | MarkSweep, a call per allocation | Immix, inline bump | + only buffer-owning kinds on the sweep list | + Strings and Arrays listed at their first heap buffer |
+| --- | --- | --- | --- | --- |
+| binary_trees | 1.7-1.9x | 1.18x | 1.14x | 1.24x |
+| hash_churn | 1.6-1.8x | 1.23x | 1.14x | 1.29x |
+| short_arrays | 3.3-4.9x | 1.66x | 1.59x | 0.84x |
+| strings | 1.7-2.6x | 1.65x | about 1.6-2.1x | 1.22x |
+
+(Each column was measured on its own run, under different load: compare within a column more than across.)
+
+A call to `mrbbc_mmtk_alloc` costs about 42 ns with Immix and 73-94 ns with MarkSweep (malloc: about 30 ns). Keeping
+only the buffer-owning kinds on the sweep list took binary_trees' sweep from about 300 ms to under 0.1 ms. Listing a String or an Array only once it owns a heap buffer did the same for short_arrays and strings. What remains
+is the hand-off to the GC workers: a forced collection costs about 1.1-1.4 ms with Immix, against about 0.3 ms with MarkSweep, so
+`gc_test` at threshold 1 takes about 50 s.
 
 ## mrustc
 
@@ -86,11 +106,9 @@ first crates needed; the rest of the crates had not all been compiled through it
 
 ## What is next
 
-- **Allocation fast path.** Every allocation is a call into Rust (`memory_manager::alloc`). A bump or free-list fast
-  path inlined in C (MMTk exposes the allocator's cursor and limit) is what mmtk-ruby and mmtk-openjdk do.
-- **The owned buffers.** The sweep walks every object, as the runtime's own sweep did; allocating an Array's items and
+- **The owned buffers.** The sweep walks every object that owns a malloc'd buffer; allocating an Array's items and
   a Hash's tables in MMTk too (mmtk-ruby's route) would remove both the walk and the malloc'd buffers.
-- **Moving and generational plans** (Immix, GenImmix, StickyImmix) need the C helpers' raw pointers pinned or
+- **Moving and generational plans** (moving Immix, GenImmix, StickyImmix) need the C helpers' raw pointers pinned or
   re-read after an allocation, and write barriers in the runtime and in the code `mrb_lower.cpp` emits.
-- **The forced collections** of `MRBBC_GC_THRESHOLD=1` cost a hand-off to the GC workers each (about 0.3 ms on 4
-  cores), so the stress runs are slow.
+- **The forced collections** of `MRBBC_GC_THRESHOLD=1` cost a hand-off to the GC workers each (about 1.1-1.4 ms with
+  Immix on 4 cores), so the stress runs are slow.

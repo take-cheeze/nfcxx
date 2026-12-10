@@ -4,7 +4,9 @@
 //! just past the header) and its tracing code: MMTk calls back into C to scan an object (`mrbbc_mmtk_scan_object`,
 //! the per-kind `traverse` of mrbrt.c) and the roots (`mrbbc_mmtk_scan_roots`, its `mark_roots`), and C reports each
 //! object it finds through `trace_cb`. Objects never move (the C helpers hold raw pointers, so the plan must be a
-//! non-moving one: MarkSweep by default), so roots are reported as pinning roots and no slot type is needed.
+//! non-moving one: Immix built with `immix_non_moving` by default, or MarkSweep), so roots are reported as pinning
+//! roots and no slot type is needed. Immix allocates by bumping a pointer, which the runtime does inline
+//! (`mrbbc_mmtk_fast_path`); MarkSweep allocates from free lists, through `mrbbc_mmtk_alloc` every time.
 //!
 //! Objects own malloc'd buffers (an Array's items, a Hash's keys...). MMTk has no per-object free hook, so the
 //! runtime's own sweep runs in the weak-reference phase (`process_weak_refs`), once the transitive closure is
@@ -17,7 +19,7 @@
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use mmtk::util::alloc::AllocationError;
+use mmtk::util::alloc::{AllocationError, AllocatorInfo};
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::opaque_pointer::{OpaquePointer, VMMutatorThread, VMThread, VMWorkerThread};
 use mmtk::util::{Address, ObjectReference};
@@ -87,7 +89,7 @@ pub extern "C" fn mrbbc_mmtk_init() {
         return;
     }
     let mut builder = MMTKBuilder::new_no_env_vars();
-    builder.set_option("plan", "MarkSweep");
+    builder.set_option("plan", "Immix");
     builder.set_option("gc_trigger", "FixedHeapSize:4g");
     for (k, v) in std::env::vars() {
         if let Some(name) = k.strip_prefix("MMTK_") {
@@ -124,6 +126,24 @@ pub extern "C" fn mrbbc_mmtk_disable() {
         if COLLECTION_READY {
             let _ = memory_manager::disable_collection(mmtk());
         }
+    }
+}
+
+/// The allocation fast path for the runtime's C: the address of the default allocator's bump pointer (`cursor`, then
+/// `limit`: the cell is at `cursor` when `cursor + bytes <= limit`, and the cursor moves past it) when the plan allocates
+/// by bumping (Immix), NULL when it does not (MarkSweep's free lists: every allocation calls `mrbbc_mmtk_alloc`); and in
+/// `*los` the size past which an allocation is a large object, which only `mrbbc_mmtk_alloc` takes. A bump allocation
+/// needs no post-alloc step (Immix's sets nothing without the `vo_bit` feature).
+#[no_mangle]
+pub extern "C" fn mrbbc_mmtk_fast_path(los: *mut usize) -> *mut usize {
+    unsafe { *los = LOS_THRESHOLD };
+    let selector = memory_manager::get_allocator_mapping(mmtk(), AllocationSemantics::Default);
+    match AllocatorInfo::new::<Mrbbc>(selector) {
+        AllocatorInfo::BumpPointer { bump_pointer_offset } => {
+            let base = the_mutator() as *mut Mutator<Mrbbc> as *mut u8;
+            unsafe { base.add(bump_pointer_offset) as *mut usize }
+        }
+        _ => std::ptr::null_mut(),
     }
 }
 
