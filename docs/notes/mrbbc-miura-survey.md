@@ -246,10 +246,14 @@ In order of the expected gain on the programs above:
    another method, and before any store or return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M
    instructions). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
    the runtime has not read (see "Float items of Arrays" in `mrbbc-pathb.md`): nn allocates 7 Floats instead of
-   60,004 (38.3 M to 33.4 M instructions). Not done: an instance a callee returns into the caller's slot, scalar
-   replacement of objects, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values
-   reused, a Float returned from a protected region or through a block, `*args` passed whole to a method that only
-   indexes it.
+   60,004 (38.3 M to 33.4 M instructions). Float block results of the inline `sum`, `inject` and `map` loops, map's
+   results and `Array.new(n, 0.0)` with unboxed Float items, Float readers `def x = @x`, and the identity of copied Float
+   locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
+   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Not done: an instance a callee returns into the
+   caller's slot, scalar replacement of objects, the frame of a block with a `map`, `select` or `reject` site on the
+   stack, `BLOCK` values reused, a Float returned from a protected region or by a block to a loop other than sum, inject
+   and map, Float locals of a function with a catch table or that a block reads or sets, `*args` passed whole to a method
+   that only indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

@@ -635,6 +635,12 @@ long mrbbc_fret_take(void);
 void mrbbc_fret_give(double d);
 long mrbbc_fret_got(void);
 double *mrbbc_fret_slot(void);
+/* Float block results (mrb_lower.cpp's flt_blk) */
+void mrbbc_fret_ask_fpin(double d);
+double *mrbbc_fpin_slot(void);
+void mrbbc_it_push_flt(MV *st, double d);
+void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q);
+long mrbbc_flt_same(double a, double b);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
