@@ -1,1 +1,1 @@
-- mruby_compat defines `mrb_uint` and `MRB_PRESYM_MAX`, `gen_presym.rb` reads the symbols a macro's body names (`#define X MRB_SYM(name)`), and `mrb_cptr` gives back the pointer `mrb_cptr_value` stored; rpg-maker-clone's LCF ROM schema tables and its display pointer need these.
+- mruby_compat: `mrb_uint`, `MRB_PRESYM_MAX`, `mrb_get_args`'s `d` (and `d!`) specifier, `mrb_cptr` giving back the pointer `mrb_cptr_value` stored, and `gen_presym.rb` reading the symbols a macro's body names; rpg-maker-clone's native gems need them.
