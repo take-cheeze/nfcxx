@@ -377,6 +377,12 @@ def apply_wrapper_addr(addr, cur_ty, w, types, locals, params, stmts, regi)
     if cur_ty && types.key?(cur_ty)
       vf = types[cur_ty][:fields][w[:idx]]
       cur_ty = vf ? vf[:type].strip : nil
+      # A variant need not start at 0: a #[repr(C, u8)] enum has its tag first and the variants after it.
+      if vf && vf[:off] != 0
+        r = regi; regi += 1
+        stmts << "(let %#{r} (ptr #{rust_type_to_pathb(cur_ty, types)}) (offset #{addr} #{vf[:off]}))"
+        addr = "%#{r}"
+      end
       [addr, cur_ty, regi]
     else
       [addr, nil, regi]
@@ -1320,7 +1326,7 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi)
     when :downcast
       vf = types[ty] && types[ty][:fields][w[:idx]]
       return nil unless vf
-      ty = vf[:type].strip
+      off += vf[:off]; ty = vf[:type].strip
     when :deref
       return nil unless boxed
       off, ty = boxed
@@ -1916,7 +1922,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       end
       fsz, _ = type_size_align(fty, types)
       fpt = rust_type_to_pathb(fty, types)
-      if fsz != nbytes || fpt.start_with?("(")
+      if fsz != nbytes || fpt.start_with?("(") || fpt == "bool"   # a bool niche: a byte
         fpt = nbytes == 1 ? "unsigned_char" : (nbytes == 2 ? "unsigned_short" : (nbytes == 4 ? "unsigned_int" : "unsigned_long"))
       end
       taddr = toff == 0 ? addr_root : begin r = regi; regi += 1; stmts << "(let %#{r} (ptr #{fpt}) (offset #{addr_root} #{toff}))"; "%#{r}"; end
@@ -4168,6 +4174,7 @@ functions.each do |fn|
                 if fsz > 8 || fpt.start_with?("(")
                   fpt = "unsigned_long"
                 end
+                fpt = "unsigned_char" if fpt == "bool"   # a bool niche: a byte
                 dpt = dest_ty ? rust_type_to_pathb(dest_ty, types) : "long"
                 r = regi; regi += 1
                 if toff == 0
@@ -4482,7 +4489,9 @@ functions.each do |fn|
             end
             fsz, _ = type_size_align(fty, types)
             fpt = rust_type_to_pathb(fty, types)
-            if fsz != nbytes || fpt.start_with?("(")
+            # A bool or char niche holds values out of the type's range (Option<GroupState>'s tag is 7 in a bool):
+            # compared as an unsigned integer of the same size.
+            if fsz != nbytes || fpt.start_with?("(") || fpt == "bool"
               fpt = nbytes == 1 ? "unsigned_char" : (nbytes == 2 ? "unsigned_short" : (nbytes == 4 ? "unsigned_int" : "unsigned_long"))
             end
             r = regi; regi += 1

@@ -43,6 +43,7 @@ check wide tests/mrustc/wide.rs $'1311768467463790320 2546374083900298872 338858
 check bits tests/mrustc/bits.rs $'34567812 81234567 f0123456789abcde fff7\n78563412 efcdab8967452301 feff ab\n1e6a2c48 f7b3d591e6a2c480 80\n[1, 2, 1, 2, 3, 4, 5, 6]\n[1, 127, 127, 127, 3, 4, 5, 6]\n[0, 0, 0, 9] 9\ntrue false\n16 [1, 2, 13, 4] [5, 6]\ntrue false true x\n["ab"] ["x", "yz", "w"]'
 check strmatch tests/mrustc/strmatch.rs $'[1, 2, 3, 0, 0]\n[0, 49, 0, 49, 50] ["ςx", ""]'
 check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16 8 5\nzst 0'
+check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
 
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]
