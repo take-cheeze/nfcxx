@@ -1,0 +1,11 @@
+[package]
+name = "nfcpoly"
+version = "0.1.0"
+edition = "2021"
+description = "Rust binding of nfcpoly's C API (lib/poly/nfcpoly.h): Ruby, Lua, Python, JavaScript, PHP, ... evaluated from Rust"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+# The C++ side (lib/poly/nfcpoly.cpp, nfcpoly_c.cpp and the language backends) is built by nfcxx and linked by it: see
+# docs/notes/poly.md, "The C API", and tests/poly/rust/run.sh.

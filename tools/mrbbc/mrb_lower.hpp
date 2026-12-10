@@ -59,6 +59,10 @@ struct LowerOptions {
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
   bool prune_uncalled = false;
   bool prune_strict = false;
+  // --world-enter: each method body mrb_mN reports its start, with its call, to the runtime (mrbbc_world_enter_call) first,
+  // so that a compiled program can take the world image (docs/notes/mrbbc-world-image.md) at its entry, as nfcast-rb's
+  // interpreter does for any program. The method and block numbers are those of the program lowered without it.
+  bool world_enter = false;
   std::vector<std::string> keep_names;
   // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
   // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
@@ -81,6 +85,13 @@ struct LowerOptions {
 // last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+
+// The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
+// gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is
+// the same without them. Empty, with *why set, when the program may name any method (it makes Symbols at run time and
+// calls methods by name, or it is one --module of several). --unused-gems prints them; --without-unused-gems takes them
+// out (docs/notes/mrbbc-pathb.md).
+std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options = {}, std::string *why = nullptr);
 
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options = {});

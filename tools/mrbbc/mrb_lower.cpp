@@ -38,6 +38,7 @@
 #include "mrb_gems.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -4069,6 +4070,14 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
          num((singleton ? 1 : 0) | (kd ? 2 : 0)) + ") " + vis + " " + shadow + "))");
 }
 
+// FILE_READ_IO: the runtime's methods of a File that File.open read whole (mrbrt.c's file_io_methods). Their ids are no program
+// method's, so a call of one that dispatches hands its id to mrbbc_native_user_call, as a native method's does.
+bool file_io_read(const std::string &name) {
+  static const std::set<std::string> names = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
+                                              "pos=",    "seek",     "size", "read", "readline", "each_line"};
+  return names.count(name) != 0;
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
@@ -4531,6 +4540,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
+  // Integer#times without a block: the Array 0...receiver (mrbbc_int_times_ary), where the times check at the SEND0 has
+  // found the next call one that gives the Enumerator's result on that Array
+  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
@@ -4594,7 +4606,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
@@ -4669,7 +4681,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.vcall_taken = va != nullptr;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-      if ((native || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else {
@@ -5009,6 +5021,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (lines_plain) {
     c.line("(eval (call void &\"mrbbc_str_lines\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (times_plain) {
+    c.line("(eval (call void &\"mrbbc_int_times_ary\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (eql_one) {
     c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (between) {
@@ -9678,6 +9692,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
   std::size_t elided_pc = SIZE_MAX;  // a SEND or GETIDX that its ARRAY did already (a literal array that does not escape)
+  // a STRING left to the EQ right after it (the comparison of a String with the literal, mrbbc_eq_strlit): the EQ's index
+  // and the literal's data item and length
+  std::size_t strlit_eq_idx = SIZE_MAX;
+  std::string strlit_item;
+  std::size_t strlit_len = 0;
   // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
   // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
   // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
@@ -10438,6 +10457,38 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw std::runtime_error("malformed: STRING at pc " + std::to_string(in.pc) + " reads a pool entry that is not a string");
         }
         const std::string item = string_data(sh, k.s);
+        // The right operand of the == (EQ) or != (a SEND of the builtin, the program defining no != of its own) right
+        // after: `c == "("`. A temporary register that dies at the operator, so nothing else reads the String. When the
+        // left operand is a String the operator compares bytes and keeps neither, so mrbbc_str_new_cmp passes the frozen
+        // String of the literal (made once) instead of a new one; for any other left operand it makes the new String.
+        // For an EQ in the same straight-line code (no jump lands on it, no region starts there), with no unboxed Float
+        // about, the STRING makes nothing: the EQ compares the left operand with the literal's bytes (mrbbc_eq_strlit),
+        // which makes the String only for a left operand that is not a String.
+        bool cmp_arg = false;
+        if (in.op == mrb::OP_STRING && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
+            idx + 1 >= lit_run_end) {
+          const mrb::Insn &nx = insns[idx + 1];
+          if (nx.op == mrb::OP_EQ && nx.args.at(0) + 1 == x[0]) {
+            bool own = landing.count(nx.pc) == 0 && region_at(nx.pc) == here && nx.pc != pend_leave && unboxed.empty() &&
+                       flt_local.empty() && (oc.esc == nullptr || esc.pre.count(idx + 1) == 0);
+            for (const Region *r : regions) own = own && r->begin != nx.pc;
+            if (own) {
+              strlit_eq_idx = idx + 1;
+              strlit_item = item;
+              strlit_len = k.s.size();
+              break;
+            }
+            cmp_arg = true;
+          } else if (nx.op == mrb::OP_SEND) {
+            cmp_arg = nx.args.at(0) + 1 == x[0] && nx.args.at(2) == 1 && sym_at(irep, nx.args.at(1), nx.pc) == "!=" &&
+                      sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
+          }
+        }
+        if (cmp_arg) {
+          c.line("(eval (call void &\"mrbbc_str_new_cmp\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                 num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
+          break;
+        }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
         c.line("(eval (call void &\"" + std::string(make) + "\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                num(static_cast<long long>(k.s.size())) + ")))");
@@ -10473,6 +10524,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             fused_var = cmp;
             fused_ctx = &c;
           }
+        }
+        if (strlit_eq_idx == idx) {
+          // R[a] == the literal of the STRING before (left to this EQ): R[a+1] gets the String only when R[a] is not one
+          strlit_eq_idx = SIZE_MAX;
+          c.line("(eval (call void &\"mrbbc_eq_strlit\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item +
+                 "\" (const long " + num(static_cast<long long>(strlit_len)) + ")))");
+          set_cmp_from(c, cmp, c.reg(x[0]));
+          break;
         }
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
         const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx);
@@ -12132,9 +12191,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     break;
   }
-  if (!consumed) refuse_method(name, "without a block is not lowered unless map, each, select, ... consumes it (pc " + std::to_string(in.pc) + ")");
-  lower_send(c, sh, in, name == "times" ? "__times_ary" : "bytes", x[0], n, k, false, SendMode::kDirect);
-  break;
+  // a times no consumer here takes goes on to the times check below (all?, any?, find, inject, ...), which lowers or refuses it
+  if (!consumed && name == "each_byte") refuse_method(name, "without a block is not lowered unless map, each, select, ... consumes it (pc " + std::to_string(in.pc) + ")");
+  if (consumed) {
+    lower_send(c, sh, in, name == "times" ? "__times_ary" : "bytes", x[0], n, k, false, SendMode::kDirect);
+    break;
+  }
 }
         if ((name == "each_char" || name == "each_line") && in.op == mrb::OP_SEND0 && n == 0 && k == 0 &&
             sh.defined.count(name) == 0) {
@@ -12180,6 +12242,49 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             break;
           }
           if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
+        }
+        // A blockless Integer#times is an Enumerator in CRuby; it is lowered as the Array 0...n (times_plain) only where the
+        // next call on the same register gives the same result on that Array (`n.times.all? { |i| }`, `n.times.map { }`,
+        // `n.times.to_a`): only the block literal and loads into other registers may come between, with no jump landing
+        // there. A call whose result is the receiver (each, each_with_index, each_slice) or that would see the Enumerator
+        // itself is not one; any other use is refused, not approximated.
+        if (name == "times" && (in.op == mrb::OP_SEND0 || in.op == mrb::OP_SEND) && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          static const std::set<std::string> times_consumers = {
+              "all?", "any?", "none?", "one?", "map", "collect", "flat_map", "filter_map", "select", "filter", "reject",
+              "find", "detect", "find_index", "to_a", "entries", "sum", "count", "inject", "reduce", "each_with_object",
+              "min_by", "max_by", "sort_by", "group_by", "partition", "take_while", "drop_while"};
+          std::size_t user = SIZE_MAX;
+          bool landing = false;
+          for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 8; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.args.empty()) break;
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_SYMBOL || nx.op == mrb::OP_ARRAY || nx.op == mrb::OP_ARRAY2 ||
+                is_load_or_move(nx.op)) {
+              // neither written nor copied (a MOVE from it, an Array literal of it): the Array must not outlive the call
+              const std::uint32_t r = x[0];
+              if (nx.args[0] == r || (nx.op == mrb::OP_MOVE && nx.args.size() >= 2 && nx.args[1] == r) ||
+                  (nx.op == mrb::OP_ARRAY && nx.args.size() >= 2 && r >= nx.args[0] && r < nx.args[0] + nx.args[1]) ||
+                  (nx.op == mrb::OP_ARRAY2 && nx.args.size() >= 3 && r >= nx.args[1] && r < nx.args[1] + nx.args[2]))
+                break;
+              continue;
+            }
+            if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+                nx.args[0] == x[0] && (nx.op == mrb::OP_SEND0 || (nx.args.size() >= 3 && (nx.args[2] >> 4) == 0))) {
+              const std::string nn = method_name(nx.args[1]);
+              if (times_consumers.count(nn) != 0 && sh.defined.count(nn) == 0) user = j;
+            }
+            break;
+          }
+          if (user != SIZE_MAX) {
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[user].pc) landing = true;
+            }
+          }
+          if (user == SIZE_MAX || landing)
+            refuse_method(name, "without a block is not lowered unless the next call (all?, map, select, to_a, ...) consumes it");
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
           emit_iter_inline(c, sh, it->second, x[0], in.pc + in.len, [&] {
@@ -13502,6 +13607,98 @@ void setup_gems(Shared &sh, const mrb::Module &module, const LowerOptions &optio
 
 }  // namespace
 
+// The gems the program can leave out (mrb_lower.hpp). A gem is used when a name the program can call is a method it
+// provides on a builtin receiver (GemLayers::tokens, the test of a send site's guard), or one of its classes is a constant
+// the program can name. The names are the module's symbols (which a literal and a dynamic send alike name: the gem tables
+// of a dynamic send take the program's symbols too), the identifier-like strings of its pools (send("name")), and the
+// operators of its operator instructions (ADD is a send of +, GETIDX of []: their names are no symbol of the irep).
+// kRuntimeDispatchNames, which mrbrt.c calls by name itself (the conversions, hash and eql?, ===, to_proc, ...), count
+// too, on a core receiver only: a class of the gem's own has no instance unless the program names the gem's class or
+// method. A program that can make a Symbol at run time (an INTERN, to_sym, intern, Marshal) and call a method by one
+// (kTracedReflection, const_get) may name any method: it uses every gem. Taking a gem out takes out the gems that depend
+// on it (GemLayers), so the gems are tried one at a time against what is already out, and a gem stays when taking it
+// out would hide a used name. An open-world module (--module) is one of several in one runtime, whose names it does
+// not see: it keeps every gem.
+std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options, std::string *why) {
+  static const char *const kRuntimeDispatchNames[] = {
+      "to_s", "inspect", "to_str", "to_ary", "to_a", "to_hash", "to_proc", "to_i", "to_int", "to_f", "hash", "eql?", "==",
+      "===", "=~", "!~", "<=>", "call", "each", "initialize", "initialize_copy", "coerce", "method_missing",
+      "respond_to_missing?"};
+  std::set<std::string> names;
+  bool makes_symbols = false, reflects = false;
+  auto identifier = [](const std::string &v) {
+    if (v.empty() || v.size() > 64) return false;
+    for (unsigned char ch : v)
+      if (!(std::isalnum(ch) || ch == '_' || ch == '?' || ch == '!' || ch == '=')) return false;
+    return true;
+  };
+  std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms) {
+      names.insert(sym);
+      if (sym == "to_sym" || sym == "intern" || sym == "Marshal") makes_symbols = true;
+      if (kTracedReflection.count(sym) != 0 || sym == "const_get") reflects = true;
+    }
+    for (const mrb::Pool &p : irep.pool)
+      if (p.kind == mrb::Pool::Kind::Str && identifier(p.s)) names.insert(p.s);
+    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+      switch (in.op) {
+        case mrb::OP_INTERN: makes_symbols = true; break;
+        case mrb::OP_ADD: case mrb::OP_ADDI: case mrb::OP_ADDILV: names.insert("+"); break;
+        case mrb::OP_SUB: case mrb::OP_SUBI: case mrb::OP_SUBILV: names.insert("-"); break;
+        case mrb::OP_MUL: names.insert("*"); break;
+        case mrb::OP_DIV: names.insert("/"); break;
+        case mrb::OP_EQ: names.insert("=="); break;
+        case mrb::OP_LT: names.insert("<"); break;
+        case mrb::OP_LE: names.insert("<="); break;
+        case mrb::OP_GT: names.insert(">"); break;
+        case mrb::OP_GE: names.insert(">="); break;
+        case mrb::OP_GETIDX: names.insert("[]"); break;
+        case mrb::OP_SETIDX: names.insert("[]="); break;
+        default: break;
+      }
+    }
+    for (const auto &child : irep.reps) walk(child);
+  };
+  walk(module.root);
+  std::vector<std::string> out;
+  if (options.module_mode) {
+    if (why != nullptr) *why = "an open-world module (--module): the other modules may name any gem's methods";
+    return out;
+  }
+  if (makes_symbols && reflects) {
+    if (why != nullptr) *why = "the program makes Symbols at run time and calls methods by name: it may call any gem's";
+    return out;
+  }
+  std::set<std::string> gem_classes;
+  for (const gem_table::GemClass &c : gem_table::kGemClasses) gem_classes.insert(c.name);
+  // a receiver of tokens that is a core class (a token is "C", or "C." for C's singleton methods)
+  auto core_receiver = [&](const std::string &tokens) {
+    std::istringstream in(tokens);
+    std::string t;
+    while (in >> t) {
+      if (!t.empty() && t.back() == '.') t.pop_back();
+      if (gem_classes.count(t) == 0) return true;
+    }
+    return false;
+  };
+  std::vector<std::string> without = options.without_gems;
+  for (const std::string &g : GemLayers(options.gems, options.gems_set, options.without_gems).listing()) {
+    if (g[0] == '-') continue;
+    without.push_back(g);
+    const GemLayers trial(options.gems, options.gems_set, without);
+    bool used = false;
+    for (const std::string &h : trial.hidden_classes()) used = used || names.count(h) != 0;
+    for (auto it = names.begin(); !used && it != names.end(); ++it) used = !trial.tokens(*it).empty();
+    for (const char *name : kRuntimeDispatchNames) used = used || core_receiver(trial.tokens(name));
+    if (used) {
+      without.pop_back();
+    } else {
+      out.push_back(g);
+    }
+  }
+  return out;
+}
+
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -13590,6 +13787,36 @@ void number_sym_ids(Shared &sh) {
 }
 
 }  // namespace
+
+// --world-enter: a call of mrbbc_world_enter_call with the body's number and its call (argv, blk, argc, kw) at the start of
+// each method body mrb_mN (and its second entry mrb_mN_y, pblk_lower_entries), after its slots
+// (docs/notes/mrbbc-world-image.md).
+static std::string world_enter_hooks(const std::string &text) {
+  static const std::string head = "(function \"mrb_m";
+  std::string out;
+  out.reserve(text.size() + text.size() / 16);
+  std::size_t from = 0;
+  for (std::size_t at = text.find(head); at != std::string::npos; at = text.find(head, from)) {
+    std::size_t digits = at + head.size(), end = digits;
+    while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) ++end;
+    std::size_t body = text.find('\n', at);
+    const bool second = text.compare(end, 3, "_y\"") == 0;
+    if (end == digits || end >= text.size() || (text[end] != '"' && !second) || body == std::string::npos ||
+        text.find("(param %4 \"kw\" long)", at) > body) {
+      out.append(text, from, at + head.size() - from);
+      from = at + head.size();
+      continue;
+    }
+    ++body;
+    while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+    out.append(text, from, body - from);
+    out += "  (eval (call void &\"mrbbc_world_enter_call\" (const int " + text.substr(digits, end - digits) +
+           ") %1 %2 %3 %4))\n";
+    from = body;
+  }
+  out.append(text, from, std::string::npos);
+  return out;
+}
 
 // The instruction of body at pc.
 mrb::Insn pblk_insn_at(const mrb::Irep &body, std::size_t pc) {
@@ -13925,6 +14152,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.data << "))\n";
   }
   emit_i64_exports(sh, options);
+  if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes

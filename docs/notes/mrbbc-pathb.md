@@ -283,6 +283,48 @@ links no part. It also checks that each part is named after a gem that `--list-g
 that test's program is about 30 KB of text smaller without those seven gems than it was when their builtins were in
 `mrbrt.c` (1,214,286 to 1,183,881 bytes; mruby-print only: 1,163,814 to 1,133,393).
 
+#### The gems a program can leave out: `--unused-gems`
+
+```sh
+build/mrbbc/mrbbc_lower --unused-gems program.rite                          # the gems it can leave out, one per line
+build/mrbbc/mrbbc_lower --without-unused-gems program.rite > program.ir     # lowered without them
+build/mrbbc/mrbbc_lower --without-unused-gems --list-gems program.rite      # the build that leaves
+```
+
+`mrbbc_lower` can work out from the program which gems it never uses (`unused_gems` in `mrb_lower.cpp`). A gem is used
+when a name the program can call is one of its methods on a builtin receiver (the same test that decides a send
+site's guard), or when the program can name one of its classes. The names it can call are:
+
+- the module's symbols. A dynamic `send` or `respond_to?` already names one of them, since the gem tables of a dynamic
+  send take the program's symbols;
+- the identifier-like strings of its pools (`send("name")`);
+- the operators of its operator instructions (`ADD` is a send of `+`, `GETIDX` of `[]`). These names are not symbols of
+  the irep.
+
+The names `mrbrt.c` calls by name itself (`to_s`, `to_str`, `hash`, `eql?`, `===`, `to_proc`, `<=>`, ...) count too, but
+only on a core receiver. A gem's own class (Time, Complex, Random) has no instance unless the program names the gem's
+class or one of its methods.
+
+Taking those gems out (with the gems that depend on them) hides nothing the program can name. So its lowering emits no
+guard, and it runs as it does with every gem. The gems are tried one at a time against what is already out, because two
+gems may both provide a name that the program then needs from one of them.
+
+Two cases keep every gem, and `mrbbc_lower` says which on stderr:
+- a program that can make a Symbol at run time (an `INTERN`, `to_sym`, `intern`, Marshal) and call a method by one
+  (`send`, `method`, `respond_to?`, `const_get`, ...) may name any method;
+- an open-world module (`--module`) is one of several loaded into one runtime, and the others may name any gem's
+  methods.
+
+For bc2cpp's `--backend=mrbbc` and the script-world builder, `BC2CPP_MRBBC_UNUSED_GEMS=1` turns this on. The lowering
+gets `--without-unused-gems`, and `mrbbc_build.rb` links without the parts of the gems it left out: it reads them from
+`--without-unused-gems --list-gems` of the program's RITE file. For `scripts/llvm-to-pathb.rb`, 13 gems can go
+(mruby-bigint, -compar-ext, -encoding, -error, -eval, -inline-struct, -marshal, -metaprog, -numeric-ext, -objectspace,
+-random, -sleep, -toplevel-ext). Two of them have runtime parts: built with mrbbc at value 8, `.text` goes from 1,821,153
+to 1,809,129 bytes (x86-64, GCC 13), and the output is the same on every `tests/llvm-pathb` case.
+`tests/bc2cpp/mrbbc_gem_layers.rb` builds its program this way in every layout: the output must be the full build's, the
+IR must have no guard, and nm must find none of a removed gem's part. It also checks that a program keeps the gems it
+names, and every gem when it sends a Symbol made at run time.
+
 ### rpg-maker-clone census
 
 rpg-maker-clone's `ruby scripts/bc2cpp-rpg/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]`
@@ -4320,6 +4362,21 @@ scripts/mrb.rb scripts/pathb-c-emit.rb prog.ir > prog.c
 arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -std=c99 -Os -DMRBBC_VALUE=4 \
   -Itests/mrbbc/runtime -c prog.c
 ```
+
+The emitter has a native build of its own (`pathb-c-emit` in `MRB_SCRIPT_LIST`, `bundle exec ruby
+scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit`), which `scripts/mrb.rb` runs when it is fresh and which
+`tests/mrbbc/lower/run.sh` resolves once for `MRBBC_BACKEND=c` (`c_emit`, as `qbe_emit`). Its world,
+`tests/bc2cpp/run_pathb_c_emit.sh` (`worlds-mrbbc.list`), compares it with CRuby on IR lowered from every 8th program of
+`tests/mrbbc/lower` (LP64, and ILP32 with `--no-ic --sym-ids` for every 24th), on the IR of the emitter itself and of
+`pathb-qbe-emit.rb`, and on the refusal and error paths. Lowering the script needed two forms:
+- `Integer#times` without a block (`n_disp.times.all? do |k| ... end`): an Enumerator in CRuby, lowered as the Array
+  `0...n` (`mrbbc_int_times_ary`) only where the next call on its register is one whose result on that Array is the
+  Enumerator's (`all?`, `any?`, `none?`, `map`, `select`, `reject`, `find`, `to_a`, `sum`, `count`, `inject`,
+  `each_with_object`, ...), with only the block literal and loads, Array literals or moves of other registers between and
+  no jump landing there (`int_times_enum.rb`). Any other use, and a call whose result is the receiver (`each`), is refused
+  (`err/int_times_unconsumed.rb`).
+- `count(obj)` in a program that defines a `count` of its own (`CEmit#count`): the dispatch runs the program's method for
+  its receivers and falls through to the builtin `Array#count` / `String#count` for the others (`int_program_count.rb`).
 
 ### WebAssembly
 

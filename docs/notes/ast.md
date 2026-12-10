@@ -864,6 +864,27 @@ runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
 of the file): the unmodified HEAD fails the same two, with the same output, so they are the environment's, not the JIT's.
 
+**A store and the load after it.** `Asm::load` leaves out the load of a word into the register the instruction just before stored
+it from, when no path reaches the load without passing the store: `s = s + i` followed by a read of `s` no longer moves `s` back into
+RAX. Every jump lands on a label (a deopt's re-entry too, through the dispatch at the end of the code), so the question is whether a
+label bound between the two is a jump target. Statement boundaries bind one (the statement's `cont`, an entry for the deopt sites
+that need it), but most are never jumped to. Whether one is can only be known once the code is complete: a loop's back edge and an
+entry made by a later site come after the bind. So the answer comes from the first pass of the register allocation, which emits the
+same labels and the same jumps (`Asm::targets`), and the second pass leaves out the load when none of the labels bound in between is
+among them. The second pass records the labels it crossed and `compile` checks them against its own jumps (`Asm::reloads_ok`); if one
+is a target after all, it generates the code once more without crossing any label. (Over the 3100 loops of `tests/ast/jit.cpp` that
+check has never failed: 276 loads were left out across a label.)
+
+`Asm::bind` also takes out a `jmp` to the label it binds when the jump is the last instruction (labels bound after the jump move back to
+its start): the last block of an `if` without `else` ended with a jump to the `if`'s end, bound right after the label of
+the false branch (`Gen::conditional`). There were 404 in those 3100 loops.
+
+On `s = s + i * 3; if s > 1000000 then s = s - 999999 end` over 200M iterations (`tests/ast/profile/jit_hot.lua`'s loop), both
+together take the run from about 354 ms to about 286 ms (medians of 5 runs of the `tests/ast/driver.cpp` driver, a shared machine);
+the first part, the load right after a store with no label between, had taken the 100M-iteration run from about 141 ms to about 133
+ms. `tests/ast/jit.cpp` checks that this loop's code has no register move undone by the next one, and that no loop it compiles has a
+jump to the next instruction.
+
 **perf.** `NFCAST_JIT_PERF` tells perf about every loop the JIT maps (off when unset; `perf_note` in `nfcast_jit.cpp`). Each loop is
 named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
 
@@ -879,8 +900,10 @@ named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
   perf annotate -i perf.jit.data nfcast_jit:prog.lua:12:for
   ```
 
-  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. There is no
-  `JIT_CODE_DEBUG_INFO` record yet, so the annotation shows instructions without Lua lines.
+  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. Before each load the dump
+  has a `JIT_CODE_DEBUG_INFO` record (id 2): one entry per run of bytes with one Lua line (`Code::pc_lines`, the table the sampler
+  names lines by), with the chunk as the file name, so `perf inject --jit` gives each loop's ELF a line table and `perf annotate`
+  shows the Lua line of each instruction. `tests/ast/jitdump_check.c` checks the layout and the lines of a loop in `tests/ast/run.sh`.
 
 Limits: a loop's code is unmapped only with its function, and neither file says when (the map has no unload; the dump relies on the
 times of later loads at the same address). Checked here: the dump's layout with a parser of the specification and the code bytes with

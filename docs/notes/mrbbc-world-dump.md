@@ -8,7 +8,8 @@ method starts (the method its host calls, such as `Game#main_loop`), and at that
 model as JSON. A compiler can then compile against that world, starting from the entry.
 
 The dump is a description, not an image: nothing restores it. The compiled program still runs its boot. The dump only
-tells the compiler what that boot builds.
+tells the compiler what that boot builds. The [world image](mrbbc-world-image.md) is the restorable form. It is taken at
+the same point, and the program starts from it without running its boot.
 
 ## Layers
 
@@ -148,6 +149,13 @@ method body holds is in the top level or a class body, so it ran during the boot
 a note, and no longer keeps every body. A reflective send inside a method body can still run after the entry, with names
 the boot never saw, so it still keeps every body unless its names are literals.
 
+The pass removes only the bodies it may remove (`MainReachability.prunable_keys`):
+- In general, these are the bodies the build leaves out of its method tables (the table-omission proof). A registered
+  name can still be called by name, so its body must be there.
+- A build that keeps every method's bytecode and installs the compiled entries over it (`BC2CPP_BYTECODE_KEPT=1`) may
+  leave out any body nothing reaches. Such a body still runs there, interpreted. The script world
+  (`bc2cpp/tools/script_world`) is such a build.
+
 ### Trusting the trace: `BC2CPP_WORLD_TRUST_TRACE=1`
 
 A reflective site in a method body that the dump traced (`reflective_sites`) can be bounded by the names it was called
@@ -179,6 +187,17 @@ NoMethodError (or a refusal), not at compile time. The opt-in is for a build who
 it will run, such as a scripted play-through to the end with `--until exit`. Without the opt-in, the build stays sound:
 anything not observed is retained, and the report only shows what the trace would let the pass prune.
 
+### The trace in a build that keeps the bytecode
+
+A build that keeps every method's bytecode (`BC2CPP_BYTECODE_KEPT=1`, the script world) needs neither the opt-in nor a
+trace to prune. A body the pass leaves out still runs there, interpreted, so pruning never removes a method; it only
+decides what is compiled. A reflective site in a method body is a note, not a "retain all", traced or not. When the dump
+traced the site, the names it was called with become roots, whatever the trace ("entry" or "exit", complete or not), and
+the bodies they reach are compiled. A name the trace missed then costs speed, not correctness: its body runs
+interpreted. The note says which:
+`... requires named-call roots (bytecode kept: what it calls stays callable, interpreted; the world dump's trace compiles
+on_up on_down)`.
+
 A dump without an entry, or whose entry was never reached, is refused.
 `bc2cpp/scripts/bc2cpp/world_dump_check.rb` checks:
 - the roots;
@@ -187,7 +206,51 @@ A dump without an entry, or whose entry was never reached, is refused.
 - that a `send` in a method body does not;
 - that a traced `send` in a method body is pruned with `BC2CPP_WORLD_TRUST_TRACE=1`, keeps every body without it (and
   reports `would_prune`), and is not trusted when the trace stopped at the entry, is incomplete, saw a reflective name,
-  or does not match the bytecode.
+  or does not match the bytecode;
+- that in a build that keeps the bytecode a `send` in a method body is a note, its traced names are roots without the
+  opt-in (from a trace that stopped at the entry too), and an untraced one leaves what it may call interpreted.
+
+### A real build: llvm-to-pathb.rb
+
+`bc2cpp/tools/script_world/compiled_run.rb --world-dump` builds a script world from the entry:
+1. It writes the program as the dump runs it (`ScriptSealedBuild.dump_program`). This is the script-world program,
+   whose last statements are moved into `ScriptWorld.run`, with Ruby stand-ins for the native `ScriptWorldProbe` and a
+   call of `ScriptWorld.run`, which the C main makes in the compiled build.
+2. It takes the dump with `--entry ScriptWorld.run --until exit`, with the first `--bench` arguments (and stdin) as the
+   program's: the world is the one at the entry, and the trace of the reflective sites covers the whole run, which the
+   build uses as described above. The runner prints how many sites and names the trace has. llvm-to-pathb makes no
+   reflective call, so its trace is empty; the run to its end costs about 1.5 s.
+3. It gives `world.json` to both bc2cpp runs as `BC2CPP_WORLD_DUMP`.
+
+The runner prints the main-root reachability line, the compiled methods it installs and the size of the executable.
+`LLVM_PATHB_WORLD_DUMP=1 tests/bc2cpp/run_llvm_to_pathb.sh` builds `scripts/llvm-to-pathb.rb` this way. It runs the 33
+cases against the interpreter and fails unless the pass prunes without a "retain all". This is a step of CI's `mrbc-rb`
+job.
+
+The numbers for `scripts/llvm-to-pathb.rb` (1,800 lines, the nfcxx LLVM IR to Path B translator), measured on the
+world at pin `0fd5601` (x86-64, GCC 13):
+
+| build | instruction sequences retained | compiled methods installed | executable | `.text` |
+| --- | --- | --- | --- | --- |
+| no roots (the pass does not run) | 530 of 530 | 263 | 15,591,480 B | 1,617,365 B |
+| `BC2CPP_WORLD_DUMP` | 303 of 530 | 150 | 12,768,280 B (-18%) | 1,316,277 B (-19%) |
+| `BC2CPP_MAIN_AST` of the C main (`scripts/bc2cpp/main_ast.rb`) | 303 of 530 | 150 | 12,768,280 B | 1,316,277 B |
+
+All 33 cases give the same output in every build. The executable's size moves by a few KB between runs, because it
+holds the build's temporary paths. The benchmark (a 4.5 MB `.ll`) takes the same time within this machine's noise: a
+body the entry never reaches never runs.
+
+What goes is the core library the program never names. The 530 instruction sequences are those of the core and gem
+mrblibs (`Array#permutation`, `Hash#merge!`, `String#gsub`, `Integer#downto`, ...) as well as the script's. Every method
+of the script is reached from `main`.
+
+For this program the dump and a host AST manifest of the C main give the same roots. The main calls `ScriptWorld.run`
+alone, and the boot only defines classes and methods. The dump adds no reflection to bound and no name to keep. It
+reaches the same result without a C front end. It pays off on a program whose boot does run reflection: a `send` in
+the top level or in a class body makes the manifest keep every body, and the dump does not (`world_dump_check.rb`).
+
+Before `BC2CPP_BYTECODE_KEPT`, the same build with the dump retained 530 of 530. The script world has no table-omission
+proof, so every registered name was a root, and nothing was pruned.
 
 ### Limits
 
@@ -217,3 +280,6 @@ A dump without an entry, or whose entry was never reached, is refused.
   and prunes what the traced names leave out only when trusted.
 
 It runs in the mrbbc CI job.
+
+`LLVM_PATHB_WORLD_DUMP=1 tests/bc2cpp/run_llvm_to_pathb.sh` (above) builds a real program from its dump with bc2cpp. It
+runs in the `mrbc-rb` CI job.

@@ -264,7 +264,7 @@ static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *ro
  * optional arguments; '!' and '?' are accepted and ignored. A missing optional argument leaves its variable as it was.
  * Keywords (':') and floats are not supported yet. */
 static inline double mrb_as_float(mrb_state *M, mrb_value v);  /* below, with the API batch */
-static inline int nfcx_spec_takes(char c) { return c == 's' ? 2 : 1; }
+static inline int nfcx_spec_takes(char c) { return c == 's' || c == 'd' ? 2 : 1; }
 
 static inline char *nfcx_cstr_copy(mrb_value s) {
   mrb_int n = RSTRING_LEN(s);
@@ -281,6 +281,7 @@ inline void nfcx_type_error(mrb_value v, const char *want) {
   mrbbc_raise("TypeError", msg);
 }
 
+static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t);  /* below */
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
@@ -291,7 +292,7 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
-    else if (strchr("oSAHibnzsf", *p) != NULL) {
+    else if (strchr("oSAHibnzsfd", *p) != NULL) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
       if (seen_opt) opt++;
       else req++;
@@ -351,6 +352,13 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           *va_arg(ap, mrb_int *) = mrb_fixnum(v);
           break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
+        case 'd': {
+          /* the data pointer of an object of the type (TypeError for another), or NULL for nil with '!' after it */
+          void **out = va_arg(ap, void **);
+          const mrb_data_type *t = va_arg(ap, const mrb_data_type *);
+          *out = p[1] == '!' && mrb_nil_p(v) ? NULL : mrb_data_get_ptr(M, v, t);
+          break;
+        }
         case 'f': *va_arg(ap, double *) = mrb_as_float(M, v); break;
         case 'n':
           if (mrb_type(v) != MRB_TT_SYMBOL) nfcx_type_error(v, "Symbol");
@@ -737,9 +745,9 @@ static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sy
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name);  /* below */
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, nfcx_sym_name(sym));
+  return mrb_class_get_under_id(M, outer, nfcx_sym_name(sym));
 }
 
 /* a call by symbol, with its arguments as an array */
@@ -757,8 +765,12 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_i
 /* name overloads of the symbol functions above (a symbol macro is its name) */
 static inline RClass *mrb_module_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, name);
+  /* outer's constant (RGSS::Rect): the runtime finds a nested class through its outer only, not by its plain name */
+  mrb_value o, v;
+  if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
+  o = nfcx_class_value(outer);
+  mrbbc_getmcnst(&v, &o, name);
+  return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;
