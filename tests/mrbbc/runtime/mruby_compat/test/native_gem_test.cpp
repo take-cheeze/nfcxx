@@ -412,6 +412,13 @@ static void entry(MV *ret) {
     mrbbc_module(&pkg, &nilv, "CompatPkg", &pkg_tgt);
     mrbbc_class(&nested_file, &pkg, &nilv, "File", &pkg);
     check(mrbbc_tag(&nested_file) == MRBBC_CLS, "nested CompatPkg::File class is allowed");
+    {
+      /* a nested class is its outer's constant, not a top-level one of its plain name */
+      RClass *outer = nfcx_class_of_value(pkg);
+      RClass *got = mrb_class_get_under_id(core, outer, mrb_intern_lit(core, "File"));
+      check(strcmp(got->name, "CompatPkg::File") == 0 && mrbbc_obj_identity(&got->v) == mrbbc_obj_identity(&nested_file),
+            "mrb_class_get_under_id(CompatPkg, :File) is CompatPkg::File");
+    }
 
     MV obj_cls = mrb_nil_value(), err_cls = mrb_nil_value(), std_err = mrb_nil_value(), no_meth = mrb_nil_value();
     mrbbc_class(&obj_cls, &nilv, &nilv, "Object", &nilv);
