@@ -1243,6 +1243,23 @@ static void profile_section() {
   prof::Totals t = prof::totals();
   CHECK(got > 0);
   CHECK(t.in_jit >= got && t.total == t.in_jit + t.outside);
+  // The profile as data (for_each_profile): the hot loop's instructions cover its bytes, and their samples sum to its own.
+  int regions = 0;
+  bool covered = true;
+  std::uint64_t listed = 0;
+  prof::for_each_profile([&](const prof::RegionProfile& p) {
+    ++regions;
+    std::uint32_t at = 0;
+    std::uint64_t sum = 0;
+    for (const prof::Insn& in : p.insns) {
+      covered = covered && in.offset == at && in.length > 0;
+      at += in.length;
+      sum += in.samples;
+    }
+    covered = covered && at == p.bytes.size() && sum == p.samples && p.freed;
+    if (p.name == name) listed += p.samples;
+  });
+  CHECK(regions >= 1 && covered && listed >= got && listed > 0);
   prof::ReportOptions o;
   std::string rep = prof::report(o);
   CHECK(rep.find(name) != std::string::npos);

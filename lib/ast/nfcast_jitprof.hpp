@@ -10,7 +10,9 @@
 // false, start() fails, every other function does nothing and the report says that the profiler is not available.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace nfcast {
 namespace jit {
@@ -55,6 +57,25 @@ Totals totals();
 
 // The samples of the loops whose name contains NAME (Code::name, "for loop at test:3 in main chunk"), live or freed.
 std::uint64_t samples_of(const std::string& name);
+
+// The profile as data, for an exporter (a profile file, a database): every loop registered since the last reset(), live or freed, in
+// the order they were registered, with its instructions. Works after the sampling stopped (and at exit). F is called outside the
+// profiler's lock, on copies, so it may call the profiler. The totals (samples in the loops, all samples) are totals().
+struct Insn {
+  std::uint32_t offset = 0;  // in the code
+  std::uint32_t length = 0;  // bytes
+  int line = 0;              // the Lua line it does the work of (Code::pc_lines), 0 when none is known
+  std::uint64_t samples = 0;
+};
+struct RegionProfile {
+  std::string name;  // Code::name
+  unsigned seq = 0;  // 1 for the first loop registered, then 2, ... (two loops may have one name: a loop compiled again)
+  bool freed = false;  // its Code is gone (the bytes are the copy made at registration)
+  std::uint64_t samples = 0;
+  std::vector<std::uint8_t> bytes;  // the code (Code::code_bytes of them)
+  std::vector<Insn> insns;          // ascending, covering the bytes
+};
+void for_each_profile(const std::function<void(const RegionProfile&)>& f);
 
 // The report. CONTEXT: the instructions shown are those with samples and CONTEXT instructions before and after each, a negative
 // CONTEXT shows them all. DISASM: when objdump is on the PATH, each instruction is also shown as objdump decodes it (the bytes are

@@ -282,6 +282,27 @@ double pct(std::uint64_t a, std::uint64_t b) { return b ? 100.0 * static_cast<do
 
 void at_exit_report() { prof::write_report(); }
 
+// The instructions of a region with their samples: [starts[i], starts[i+1]) (the last one to the end of the code), the samples of
+// their bytes, and the line of their first byte (Code::pc_lines). Called with the mutex held.
+std::vector<prof::Insn> insns_of(const Region* r) {
+  std::vector<std::uint32_t> st = r->starts;
+  if (st.empty() || st[0] != 0) st.insert(st.begin(), 0);
+  std::vector<prof::Insn> out;
+  std::size_t li = 0;
+  for (std::size_t i = 0; i < st.size(); ++i) {
+    std::size_t end = i + 1 < st.size() ? st[i + 1] : r->len;
+    if (st[i] >= r->len) break;
+    prof::Insn in;
+    in.offset = st[i];
+    in.length = static_cast<std::uint32_t>(end - st[i]);
+    for (std::size_t b = st[i]; b < end && b < r->len; ++b) in.samples += r->counts[b].load(std::memory_order_relaxed);
+    while (li + 1 < r->lines.size() && r->lines[li + 1].pc <= st[i]) ++li;
+    in.line = !r->lines.empty() && r->lines[li].pc <= st[i] ? r->lines[li].line : 0;
+    out.push_back(in);
+  }
+  return out;
+}
+
 }  // namespace
 
 void prof_register(Code& c) {
@@ -395,6 +416,25 @@ std::uint64_t samples_of(const std::string& name) {
   return n;
 }
 
+void for_each_profile(const std::function<void(const RegionProfile&)>& f) {
+  std::vector<RegionProfile> all;
+  {
+    Book& bk = book();
+    std::lock_guard<std::mutex> lk(bk.mu);
+    for (const auto& r : bk.regions) {
+      RegionProfile p;
+      p.name = r->name;
+      p.seq = r->seq;
+      p.freed = r->slot < 0;
+      p.samples = r->samples.load();
+      p.bytes = r->bytes;
+      p.insns = insns_of(r.get());
+      all.push_back(std::move(p));
+    }
+  }
+  for (const RegionProfile& p : all) f(p);  // outside the lock: F may call the profiler
+}
+
 std::string report(const ReportOptions& o) {
   Book& bk = book();
   std::lock_guard<std::mutex> lk(bk.mu);
@@ -426,18 +466,16 @@ std::string report(const ReportOptions& o) {
                   r->len, r->starts.size(), static_cast<unsigned long long>(rn), pct(rn, t.total), r->slot < 0 ? ", code freed" : "");
     s += buf;
     // The instructions: [starts[i], starts[i+1]) (the last one to the end), each with the samples of its bytes and its line.
-    std::vector<std::uint32_t> st = r->starts;
-    if (st.empty() || st[0] != 0) st.insert(st.begin(), 0);
-    std::size_t n = st.size();
+    std::vector<prof::Insn> ins = insns_of(r);
+    std::size_t n = ins.size();
+    std::vector<std::uint32_t> st(n);
     std::vector<std::uint64_t> cnt(n, 0);
     std::vector<int> line(n, 0);
     std::map<int, std::uint64_t> by_line;
-    std::size_t li = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      std::size_t end = i + 1 < n ? st[i + 1] : r->len;
-      for (std::size_t b = st[i]; b < end && b < r->len; ++b) cnt[i] += r->counts[b].load(std::memory_order_relaxed);
-      while (li + 1 < r->lines.size() && r->lines[li + 1].pc <= st[i]) ++li;
-      line[i] = !r->lines.empty() && r->lines[li].pc <= st[i] ? r->lines[li].line : 0;
+      st[i] = ins[i].offset;
+      cnt[i] = ins[i].samples;
+      line[i] = ins[i].line;
       by_line[line[i]] += cnt[i];
     }
     std::vector<std::pair<int, std::uint64_t>> lines(by_line.begin(), by_line.end());
@@ -551,6 +589,7 @@ bool running() { return false; }
 bool enable_from_env() { return false; }
 Totals totals() { return Totals(); }
 std::uint64_t samples_of(const std::string&) { return 0; }
+void for_each_profile(const std::function<void(const RegionProfile&)>&) {}
 std::string report(const ReportOptions&) { return "nfcast JIT profile: not available on this host (x86-64 Linux only)\n"; }
 void reset() {}
 

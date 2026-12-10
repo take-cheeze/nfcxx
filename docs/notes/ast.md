@@ -874,7 +874,9 @@ instructions of JIT-compiled methods, reimplemented here with nothing but libc: 
 beat with a loop whose period divides a millisecond) in the environment of any program: the first loop the JIT compiles reads it, starts
 the profiler, and the report is written at exit (`atexit`). The test driver takes `--jit-profile` (which implies `--jit`; the tier must
 be on, `NFCAST_TIER=sync`) and writes the report when the program ends. From C++: `jit::prof::start(hz)`, `stop()`, `report(options)`,
-`totals()`, `samples_of(name)`, `reset()`. The report goes to stderr, or to the file `NFCAST_JIT_PROFILE_OUT` names.
+`totals()`, `samples_of(name)`, `reset()`, and `for_each_profile(f)`, the profile as data for an exporter (per loop: name, freed or
+not, samples, a copy of the bytes, and per instruction its offset, length, line and samples; it works after the sampling stopped).
+The report goes to stderr, or to the file `NFCAST_JIT_PROFILE_OUT` names.
 `NFCAST_JIT_PROFILE_CONTEXT=<n>` shows the instructions with samples and n on each side (default 2; `all` shows every one),
 `NFCAST_JIT_PROFILE_ALL=1` also shows the loops that have no samples, and `NFCAST_JIT_PROFILE_DISASM=1` adds objdump's decoding of each
 instruction when `objdump` is on the PATH (the bytes are written to a temporary file and `objdump -D -b binary -m i386:x86-64` reads
