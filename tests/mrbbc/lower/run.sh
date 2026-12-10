@@ -139,10 +139,15 @@ MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
 QBE=${QBE:-$root/build/qbe/qbe}
 # The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
 # --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
-# scripts/mrb.rb, which runs it under CRuby.
+# scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the
+# programs under test (MRBBC_GC_THRESHOLD=1 collects before every allocation, MRBBC_GC_STATS prints to stderr) are not its.
 qbe_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-qbe-emit.rb") || exit 1
 qbe_emit() {
-  if [ -n "$qbe_emit_exe" ]; then "$qbe_emit_exe" "$@"; else "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"; fi
+  if [ -n "$qbe_emit_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
+  else
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
+  fi
 }
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
