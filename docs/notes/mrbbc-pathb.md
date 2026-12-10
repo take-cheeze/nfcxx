@@ -341,7 +341,7 @@ Two cases keep every gem, and `mrbbc_lower` says which on stderr:
 - an open-world module (`--module`) is one of several loaded into one runtime, and the others may name any gem's
   methods.
 
-For bc2cpp's `--backend=mrbbc` and the script-world builder, `BC2CPP_MRBBC_UNUSED_GEMS=1` turns this on. The lowering
+For bc2cpp and the script-world builder, `BC2CPP_MRBBC_UNUSED_GEMS=1` turns this on. The lowering
 gets `--without-unused-gems`, and `mrbbc_build.rb` links without the parts of the gems it left out: it reads them from
 `--without-unused-gems --list-gems` of the program's RITE file. For `scripts/llvm-to-pathb.rb`, 13 gems can go
 (mruby-bigint, -compar-ext, -encoding, -error, -eval, -inline-struct, -marshal, -metaprog, -numeric-ext, -objectspace,
