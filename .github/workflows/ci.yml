@@ -272,7 +272,7 @@ jobs:
           path: build/angelscript
           key: angelscript-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-angelscript.sh') }}
 
-      # The Path B harness (scripts/setup-pathb.sh), keyed as the pathb-build job keys it: its inputs are be/ and the script, and the EDG revision.
+      # The Path B harness (scripts/setup-pathb.sh), keyed as the pathb-test job keys it: its inputs are be/ and the script, and the EDG revision.
       - name: Path B harness cache key
         if: matrix.pathb
         id: pathb-key
@@ -787,53 +787,13 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: ruby scripts/ci-scope.rb
 
-  pathb-build:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      # ninja jobs for the Path B harness build (scripts/setup-pathb.sh); the runner has 4 cores and 16 GB, and
-      # the harness links with -flto, so do not oversubscribe it.
-      PATHB_JOBS: "4"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: python3 ruby rake
-
-      # The harness (build/pathb) depends on be/, on the script that assembles it and on the EDG revision. An
-      # exact hit skips the build; on a miss sccache still serves the unchanged EDG compiles.
-      - name: Path B harness cache key
-        id: key
-        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Path B harness
-        id: harness
-        uses: actions/cache@v6
-        with:
-          path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-
-      - name: Build the Path B harness
-        if: steps.harness.outputs.cache-hit != 'true'
-        run: scripts/setup-pathb.sh
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
-  # One suite per job, all restoring the pathb-build job's caches. The slowest suite sets the total time.
+  # One suite per job. Each restores the Path B harness (build/pathb) from the cache and builds it on a miss (sccache serves
+  # the unchanged EDG compiles), as the test job's Path B legs do. There is no build job before them: the harness's inputs
+  # (be/, scripts/setup-pathb.sh, the EDG revision) seldom change, so the cache nearly always hits, and a separate job only
+  # put a second wait for a runner in front of every leg. The slowest suite sets the total time.
   pathb-test:
-    if: github.event_name != 'schedule'
-    # Skipped with pathb-build when the change does not touch Path B.
-    needs: pathb-build
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.changed == 'true'
+    needs: pathb-changes
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -896,11 +856,18 @@ jobs:
         run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the Path B harness
-        uses: actions/cache/restore@v6
+        id: harness
+        uses: actions/cache@v6
         with:
           path: build/pathb
           key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
-          fail-on-cache-miss: true
+
+      - name: Build the Path B harness
+        if: steps.harness.outputs.cache-hit != 'true'
+        env:
+          # the runner has 4 cores and 16 GB, and the harness links with -flto, so do not oversubscribe it
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
 
       - name: Restore Playwright Chromium cache
         if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
@@ -926,7 +893,7 @@ jobs:
   # lost a leg). The run's jobs are listed first for that (JOBS_FILE); a run whose list is missing does not pass.
   build-and-test:
     if: always() && github.event_name != 'schedule'
-    needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
+    needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-test,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem, mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
