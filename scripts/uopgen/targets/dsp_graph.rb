@@ -992,18 +992,27 @@ module UopGen
           for (int k = 0; k < G_NSTATE; k++) n -= G_ST_LEN[k];
           return n;
         }
+        /* which state pairs skip the transfer: flags bit k = state input k is on the DSP (left out of the input), bit 16+k = state
+         * output k's slice is left out of the output (k < 16). For more states flags bit 23 says the input begins with a header of
+         * G_NSTATE bytes (padded to 128): byte k bit 0 / bit 1 = the same two facts for state k. */
+        #define G_FLAG_STATE_HDR (1 << 23)
+        #define G_STATE_HDR_BYTES ((G_NSTATE + 127) & ~127)
+        static int g_st_skip(int flags, const uint8* in, int inLen, int k, int out) {
+          if (flags & G_FLAG_STATE_HDR) return in && k < inLen ? (in[k] >> out) & 1 : 0;
+          return k < 16 ? (flags >> (out ? 16 + k : k)) & 1 : 0;
+        }
         #define GRAPH_STACK (256 * 1024)
         static char g_gstack[GRAPH_STACK] __attribute__((aligned(128)));
 
         static void graph_thread(void* p) {
           job_t* j = (job_t*)p;
           qurt_hvx_lock(QURT_HVX_MODE_128B);
-          j->rc = pool_start(j->threads);
+          j->rc = pool_start(j->threads) ? AEE_EBUSY : 0;  /* the helper threads did not start */
           if (j->rc == 0 && j->start == 0 && j->inLen > 0) {
-            int off = 0;
+            int off = j->flags & G_FLAG_STATE_HDR ? G_STATE_HDR_BYTES : 0;
             for (int i = 0; i < G_NIN; i++) {
               int skip = 0;
-              for (int k = 0; k < G_NSTATE; k++) if (G_ST_IN[k] == i && (j->flags >> k & 1)) skip = 1;
+              for (int k = 0; k < G_NSTATE; k++) if (G_ST_IN[k] == i && g_st_skip(j->flags, j->in, j->inLen, k, 0)) skip = 1;
               if (skip) continue;  /* on the DSP since the last run */
               if (off + (int)G_IN_BYTES[i] > j->inLen) { j->rc = AEE_EBADPARM; break; }
               g_copy(g_R[G_IN_REG[i]], j->in + off, G_IN_BYTES[i]);
@@ -1088,7 +1097,8 @@ module UopGen
         #if defined(G_HMX) && !defined(G_KEEP_HMX)
           hmx_rt_release(&g_hmx_rt);
         #endif
-          if (created || j.rc) return AEE_EFAILED;
+          if (created) return AEE_EITEMBUSY;  /* the graph thread did not start */
+          if (j.rc) return j.rc;               /* AEE_EBUSY / AEE_EBADPARM / AEE_ENOMEMORY from the graph thread */
           if (j.iters > 1) {  /* the runs' outputs other than the state, one run after another */
             const int n = j.iters * g_nonstate_bytes();
             memcpy(out, g_iter_out, n < outLen ? n : outLen);
@@ -1100,7 +1110,7 @@ module UopGen
         #define G_OUT_COPY(from, len) do { int n_ = (len); if (at + n_ > outLen) n_ = outLen - at; if (n_ > 0) { memcpy(out + at, o + (from), n_); at += n_; } } while (0)
               for (int k = 0; k < G_NSTATE; k++) {
                 G_OUT_COPY(cur, G_ST_OFF[k] - cur);
-                if (!(flags >> (16 + k) & 1)) {
+                if (!g_st_skip(flags, in, inLen, k, 1)) {
                   if (G_ST_INPLACE[k]) g_copy((unsigned char*)o + G_ST_OFF[k], g_R[G_IN_REG[G_ST_IN[k]]], G_IN_BYTES[G_ST_IN[k]]);  /* its value is in the input */
                   G_OUT_COPY(G_ST_OFF[k], G_ST_LEN[k]);
                 }
@@ -1219,8 +1229,10 @@ module UopGen
           // run graph calls [start, start+count) on `threads` hardware threads; start == 0 takes the inputs (input.bin), the batch
           // that ends the graph returns the output. times[0] = us for the batch, times[1+i] = us for call start+i (if room).
           // Recurrent state (graph.h G_NSTATE: an input fed by an output slice) is looped back on the DSP after every run. flags bit k
-          // (k < G_NSTATE): state input k is already on the DSP, so `input` leaves it out; bit 16+k: state output k's slice is left out of
-          // `output`. Both packed without the skipped ranges.
+          // (k < 16): state input k is already on the DSP, so `input` leaves it out; bit 16+k: state output k's slice is left out of
+          // `output`. Both packed without the skipped ranges. Bit 23 (any number of states): `input` begins with G_NSTATE bytes
+          // (padded to 128), byte k bit 0 / bit 1 the same two facts for state k, and bits 0-22 are not read. Bits 24-30: run the
+          // whole program that many more times, looping the state back each time.
           long run(in long start, in long count, in long threads, in long flags, in sequence<uint8> input,
                    rout sequence<uint8> output, rout sequence<uint64> times);
         };

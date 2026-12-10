@@ -1,5 +1,5 @@
 repository https://github.com/onnxsim/onnxsim
-commit bf380344e8799e5821a3ebd2675e3342f60c0907
-branch take-cheeze/onnx-remote-workers-to-nfcxx
+commit fe653bea96c7495a51f6c679766902db741c800a
+branch take-cheeze/onnx-remote-max-tensors
 path tools/onnx-remote
 files remote_transport.h remote_transport.cpp
