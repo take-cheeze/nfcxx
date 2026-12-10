@@ -66,18 +66,18 @@
 # Modelled, with the bash's order of the lines: C sources (-c, and a link with C++ or alone), -E (exec g++ -E), -fsyntax-only,
 # -fsanitize=address (--asan on the compile, the ASan link options, the VLA runtime), -fsanitize=CHECKS (--sanitize=CHECKS
 # on each compile; the names the bash implements), -fsafe-pointers (--safe-pointers, the runtime ahead of the objects),
-# -shared (--pic and -shared on the link; the default backend takes gcc for it), the depfile options -MP, -MF, -MT, -MQ
-# with -c, and -MD and -MMD with -c and an explicit --backend=pathb (the bash writes no depfile on
-# the Path B compile: its -c path returns before the depfile). --cache and --cache-log have no plan line of their own (the
+# -shared (--pic and -shared on the link; the default backend takes gcc for it), and the depfile options -MP, -MF, -MT and
+# -MQ (read; they matter only with -MD or -MMD, whose compiles are the driver body's: it writes the dependency file after
+# the Path B compile). --cache and --cache-log have no plan line of their own (the
 # cache and the Path B paths return before the cache). --keep-intermediates, --pathb-c and --obfuscate-kernels have none
 # either: the bash reads them on the EDG and CUDA paths only.
 #
-# Not covered (exit 3): the gcc backend (the default with -shared, or with -MD or -MMD and no -fsafe-pointers, and the
-# --backend=gcc choice); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
+# Not covered (exit 3): the gcc backend (the default with -shared, and the --backend=gcc choice); -MD and -MMD (the driver
+# body writes their dependency file); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
 # CUDA options; C++ modules; SYCL (a -I directory with the oneAPI kernel header); --cosmo, --emit-c,
 # --emit-hip, --bundle-libs, --cuda-driver, --keep-intermediates, and any other --option (--instantiate=auto|used,
 # --promote-slots, --unroll, --struct-slots and --module-dir are read and planned as no line: see parse);
-# freestanding builds with address sanitizing or safe pointers; -MD and -MMD with the default backend and no -fsafe-pointers (the default takes gcc for them); -c with no C++ or C source; -x
+# freestanding builds with address sanitizing or safe pointers; -c with no C++ or C source; -x
 # with a language other than c++; --trace and --time-log with C sources, a link of object files only, or -E with --trace (the
 # bash's spans for those are not modelled here). --trace and --time-log on C++ compiles and links are modelled: the plan has
 # TRACE and TIMELOG lines, and START and SPAN (SPANF for a pathb-cc span) around the driver's steps, in the bash's order (the
@@ -518,10 +518,10 @@ class Plan
     @cflags = NfcxxIsaMacros.options(@isa) + @cflags unless @isa.empty?
   end
 
-  # The backend choice of the bash: default (Path B unless -shared or a depfile is asked for), or pathb. -fsafe-pointers takes
+  # The backend choice of the bash: default (Path B unless -shared is asked for), or pathb. -fsafe-pointers takes
   # Path B whatever the choice. A default-selected build may fall back to gcc on a failure; the other Path B builds may not.
   def default_selected?
-    @choice == "default" && !@shared && @depmode.nil? && @target.to_s.empty?
+    @choice == "default" && !@shared && @target.to_s.empty?
   end
 
   # The --target block of the bash (after the backend choice, before the link): --target=linux_k1om needs --freestanding and
@@ -543,6 +543,8 @@ class Plan
     exit_with("nfcxx: a source on stdin is supported only with -E", 2) if @stdin_src
     exit_with("nfcxx: -x #{@xlang}: only C++ sources (use nfcc for C)", 2) unless ["", "c++", "none"].include?(@xlang)
     exit_with("nfcxx: #{@depmode} needs -c (dependency files are written for a compile only)", 2) if @depmode && !@compile_only
+    # the dependency file of -MD or -MMD is the driver body's step after the Path B compile (scripts/nfcxx-body.rb, depmode)
+    unported("#{@depmode}: the dependency file is written by the driver body (scripts/nfcxx-body.rb)") if @depmode
     if (@ncpp.positive? || (@nobj.positive? && @cfiles.empty?)) && !@facts.flag?("eccp")
       exit_with("nfcxx: EDG not built; run scripts/setup-edg.sh", 2)
     end
@@ -556,7 +558,7 @@ class Plan
     unported("-c with no C++ or C source (the bash links the objects with -c ignored)") if @compile_only && @ncpp.zero? && @cfiles.empty?
     target_checks
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
-    unported("the gcc backend: the default is gcc for -shared and for -MD or -MMD (scripts/nfcxx-gcc-plan.rb)") unless
+    unported("the gcc backend: the default is gcc for -shared (scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
     @default_backend = @choice == "default" && default_selected?
     # each check is named as the bash names it (sanitize=, split on commas; a trailing comma is no check)

@@ -803,7 +803,7 @@ class Plan
   # the backend: an explicit --backend=, else gcc unless the default would be Path B (which is not ported)
   def select_backend
     if @backend.empty?
-      if !@backend_explicit && @cosmo == 0 && @emit_c == 0 && @target.empty? && !@preprocess && @depmode.empty? && !@shared
+      if !@backend_explicit && @cosmo == 0 && @emit_c == 0 && @target.empty? && !@preprocess && !@shared
         unported("the default backend is Path B for this argument list (give --backend=gcc)")
       end
       @backend = "gcc"

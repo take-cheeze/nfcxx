@@ -12,7 +12,11 @@ Path B is chosen when all of these hold:
 - `--freestanding` takes Path B on x86-64 Linux only: the front end reads `lib/` and no host headers (`scripts/pathb-dump --freestanding`,
   GNU 13 emulation), the program links EDG's runtime and libc, not the host's libstdc++ (`docs/notes/freestanding.md`); on other hosts it keeps qbe;
 - not `--cosmo` (cosmocc is a gcc-backend link);
-- not `--emit-c`, `--target=`, `-E`, `-M` or `-shared`;
+- not `--emit-c`, `--target=`, `-E`, `-M` or `-shared`. A compile with `-MD` or `-MMD` (the dependency files of CMake, ninja and
+  make) takes Path B too: the driver writes the dependency file after the Path B compile with the host preprocessor's `-M`/`-MM`
+  pass, as on the gcc route, so these builds get Path B's zero-cost exceptions instead of the gcc backend's setjmp/longjmp ones
+  (`docs/notes/pathb-zero-cost-eh.md`). The Path B compile takes `-isystem DIR` and `-idirafter DIR`, and `-include FILE` is
+  looked for in the working directory and then along the include path, as gcc does;
 - the host is any host the Path B harness builds on (x86-64 and aarch64 Linux, macOS arm64); `scripts/pathb-cc` takes the QBE target
   from the host (`PATHB_QBE_TARGET` overrides it).
 

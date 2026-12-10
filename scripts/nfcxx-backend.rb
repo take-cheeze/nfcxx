@@ -50,7 +50,7 @@ module NfcxxBackend
       backend = "gcc"
       fs_ok = !flag.("freestanding") || pb_fs == 1
       if !flag.("backend_explicit") && fs_ok && !flag.("cosmo") && !flag.("emit_c") &&
-         opts.fetch("target", "").empty? && !flag.("preprocess") && opts.fetch("depmode", "").empty? && !flag.("shared")
+         opts.fetch("target", "").empty? && !flag.("preprocess") && !flag.("shared")
         backend = "pathb"
         default_backend = 1
       end
@@ -68,7 +68,6 @@ module NfcxxBackend
     emit_c = flag.("emit_c")
     target = opts.fetch("target", "")
     preprocess = flag.("preprocess")
-    depmode = opts.fetch("depmode", "")
     shared = flag.("shared")
     system_name, machine = opts.fetch("host", "Linux x86_64").split(" ", 2)
     pb_fs = pb_fs_host?(system_name, machine) ? 1 : 0
@@ -78,7 +77,7 @@ module NfcxxBackend
     if backend.empty?
       backend = "gcc"
       fs_ok = !freestanding || pb_fs == 1
-      if !backend_explicit && fs_ok && !cosmo && !emit_c && target.empty? && !preprocess && depmode.empty? && !shared
+      if !backend_explicit && fs_ok && !cosmo && !emit_c && target.empty? && !preprocess && !shared
         backend = "pathb"
         default_backend = 1
       end
