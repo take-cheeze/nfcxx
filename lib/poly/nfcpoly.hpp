@@ -454,6 +454,12 @@ class Json {
   // that fits 64 bits is an integer, any other number a double. Strings must be UTF-8; \u escapes are decoded (a lone
   // surrogate becomes U+FFFD). Nesting is limited to 1000 levels.
   static Json parse(std::string_view text);
+  // JSON5 (json5.org): comments, trailing commas, member names without quotes, 'single-quoted' strings with JSON5's
+  // escapes and line continuations, hexadecimal numbers, a leading + or a bare decimal point, Infinity and NaN.
+  static Json parse_json5(std::string_view text);
+  // JSON Lines (jsonlines.org): one value per line (no line break inside one), blank lines skipped, \r\n accepted. The
+  // document is one array of the values; an error names the line of the input.
+  static Json parse_lines(std::string_view text);
 
   Type type() const;
   const char* type_name() const;  // "null", "boolean", "integer", "number", "string", "array", "object"
@@ -470,7 +476,8 @@ class Json {
   long long integer() const;                       // also a whole double in range
   double number() const;                           // an integer or a double
   std::string_view string() const;                 // valid while the document lives
-  std::string encode() const;                      // this node as compact JSON text
+  std::string encode() const;                      // this node as compact JSON text (NaN, an infinity: JsonError)
+  std::string encode5() const;                     // as JSON5: bare identifier names, NaN and Infinity
   Value value() const;                             // the subtree as plain values: Map, array, scalars
   std::size_t memory() const;                      // bytes held by the whole document
   bool is_root() const { return doc_ && node_ == 0; }  // the node parse() returned
@@ -488,6 +495,12 @@ class Json {
 std::string json_encode(const Value& value);
 // Json::parse(text).value().
 Value json_decode(std::string_view text);
+// VALUE as compact JSON5: as json_encode, with member names that are identifiers left bare and NaN, Infinity, -Infinity.
+std::string json5_encode(const Value& value);
+Value json5_decode(std::string_view text);  // Json::parse_json5(text).value()
+// VALUES (an array, or a Json array) as JSON Lines: each element compact on its own line, every line ending in \n.
+std::string json_lines_encode(const Value& values);
+Value json_lines_decode(std::string_view text);  // Json::parse_lines(text).value(): an array
 
 // ---- ffi ---------------------------------------------------------------------------------------------------------
 // An error of the ffi module (a declaration that does not parse, a missing symbol, an argument of the wrong kind).
@@ -570,6 +583,83 @@ class ProtoMessage {
   std::shared_ptr<const std::string> buf_;
   std::uint32_t off_ = 0, len_ = 0;
   int msg_ = -1;
+};
+
+// ---- FlatBuffers -------------------------------------------------------------------------------------------------
+// A FlatBuffers error: a schema that does not parse, an unknown type or field, a value of the wrong kind, a buffer whose
+// offsets lead outside it. what() starts with "flatbuffers: ".
+struct FlatError : Error {
+  using Error::Error;
+};
+
+namespace detail {
+struct FlatPool;  // nfcpoly.cpp
+}
+
+class FlatTable;
+
+// Tables, structs, enums and unions read from .fbs schema text (namespace, table, struct, enum (bit_flags), union,
+// root_type, file_identifier, fixed arrays in structs, field ids, deprecated, required, defaults, optional scalars
+// `= null`), with no flatc and no generated code. A FlatSchema is a handle: copies share the same types. A table converts
+// to and from plain values: a map whose keys are the field names, numbers, booleans, strings, enum names, arrays for
+// vectors (a string for a vector of bytes when encoding), maps for structs and tables, and for a union field `u` the
+// member's table under "u" with its type's name under "u_type", as flatc's JSON has them.
+class FlatSchema {
+ public:
+  FlatSchema();
+  // Adds the declarations of one .fbs text. A name resolves in the current namespace, then in the enclosing ones; one not
+  // declared yet is resolved when it is used, so files may come in any order (`include` is read and skipped). Throws
+  // FlatError with the line.
+  FlatSchema& add(std::string_view fbs_text);
+  bool has(std::string_view type) const;       // a table or struct, by full name ("ns.Monster")
+  std::vector<std::string> types() const;      // the tables and structs, in declaration order
+  std::string root_type() const;               // the last root_type declared ("" when none)
+  // TYPE "" (in every call below) is the root type. VALUE (a map, a FlatTable, or a Json object) as a finished buffer: the
+  // root offset, the file_identifier when TYPE is the root type and the schema declares one, then the tables. A scalar
+  // field equal to its default is left out, as flatc's builders do; a required field that is missing is an error.
+  std::string encode(std::string_view type, const Value& value) const;
+  // The buffer as plain values: the fields present, in declaration order.
+  Value decode(std::string_view type, std::string_view bytes) const;
+  // The buffer as a FlatTable that reads it in place (the bytes are copied once and then shared).
+  FlatTable parse(std::string_view type, std::string bytes) const;
+  std::string to_json(std::string_view type, std::string_view bytes) const;  // flatc --json's shape: enums by name
+  // JSON (or JSON5, which flatc's JSON parser accepts too: unquoted names, trailing commas, comments) to a buffer.
+  std::string from_json(std::string_view type, std::string_view json_text) const;
+  std::string identifier(std::string_view bytes) const;  // the 4 bytes after the root offset
+
+ private:
+  friend class FlatTable;
+  std::shared_ptr<detail::FlatPool> pool_;
+};
+
+// One table of one buffer, read in place where it is asked for. Copying one, or passing one to a script of any language,
+// shares the buffer; a table field is a FlatTable over the same bytes. After Context::enable_flatbuffers() the class is
+// "FlatTable" in every language.
+class FlatTable {
+ public:
+  FlatTable() = default;  // empty: type() is ""
+  const std::string& type() const;
+  bool has(std::string_view field) const;  // set in the buffer (a scalar equal to its default may be left out)
+  // A field as a plain value: an absent scalar reads as its default (an optional scalar as nil), any other absent field
+  // as nil.
+  Value get(std::string_view field) const;
+  std::optional<FlatTable> table(std::string_view field) const;  // a table (or union) field as a view; nullopt if absent
+  std::vector<std::string> keys() const;  // the fields present, in declaration order
+  Value value() const;                    // the table as plain values (FlatSchema::decode)
+  std::string bytes() const;              // the buffer, when this is its root table; else the table encoded on its own
+  std::string json() const;
+  std::size_t size() const;               // bytes of the whole buffer
+  bool is_root() const { return root_; }
+  FlatSchema schema() const;
+
+ private:
+  friend class FlatSchema;
+  friend struct detail::FlatPool;
+  std::shared_ptr<detail::FlatPool> pool_;
+  std::shared_ptr<const std::string> buf_;
+  std::uint32_t pos_ = 0;  // the table's offset in the buffer
+  int obj_ = -1;
+  bool root_ = false;
 };
 
 namespace detail {
@@ -1089,6 +1179,18 @@ class Context {
   // Wire bytes are a string: bytes in Python, a Uint8Array in JavaScript when they are not UTF-8 text. docs/notes/poly.md,
   // "protobuf".
   Context& enable_protobuf(ProtoSchema schema = ProtoSchema());
+
+  // Registers class FlatTable (above) and binds `flatbuffers`, a module object over SCHEMA (shared with the host), in every
+  // language (Go: capitalized):
+  //   flatbuffers.add(fbs_text)              -- declare types; flatbuffers.has(type), flatbuffers.types(), flatbuffers.root_type()
+  //   buf = flatbuffers.encode(type, v)      -- a map (or a FlatTable, or a Json object) to a buffer; type "" is the root type
+  //   flatbuffers.decode(type, buf)          -- a buffer to plain values
+  //   t = flatbuffers.parse(type, buf)       -- a FlatTable read in place: t.get(f), t.has(f), t.keys(), t.value(), t.bytes(),
+  //                                             t.json(), t.type(), t.size(); a table field comes back as another FlatTable
+  //   flatbuffers.to_json(type, buf), flatbuffers.from_json(type, text), flatbuffers.identifier(buf)
+  // A buffer is a string (bytes in Python, a Uint8Array in JavaScript when it is not UTF-8 text). docs/notes/poly.md,
+  // "FlatBuffers".
+  Context& enable_flatbuffers(FlatSchema schema = FlatSchema());
 
   detail::Impl* impl() const { return p_.get(); }  // for the language-specific accessors (nfcpoly_rb.hpp, ...)
 

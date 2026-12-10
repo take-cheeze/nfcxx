@@ -1,0 +1,4 @@
+- bc2cpp: the C++ route's fiber and store paths call less on optcarrot (180 frames, 9.84G to 8.65G instructions under callgrind; hot path 268 to 303 frames/s; checksum unchanged):
+  - The fiber runtime drops its pins at the end of a run without rooting each one; only the run's result is rooted. The preamble's GC_KEEP wrapper of `mrb_ary_clear` had rooted every parked frame, and the pins Array now keeps its buffer.
+  - A parked frame's pin and a finished step's return to the frame pool store in place instead of calling `mrb_ary_push`.
+  - Where flash is not the limit (not `-Os`), an embedded store's immediate-over-immediate test and an element read's immediate test before its root are made at the site. `-Os` builds keep the shared helpers; .text grows 15 KB (0.4%) on the optcarrot binary.

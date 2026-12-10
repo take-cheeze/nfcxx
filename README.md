@@ -46,7 +46,7 @@ scripts/setup-poly-rb.sh  # nfcpoly's Ruby: the mrbbc runtime and nfcast-rb in a
 scripts/setup-poly-lua.sh # Lua 5.4 built with C++ exceptions for lib/poly (Python uses the system python3-dev)
 scripts/setup-poly-js.sh  # QuickJS-NG (plain C) for lib/poly
 scripts/setup-poly-go.sh  # yaegi, a Go interpreter, in a cgo shared library for lib/poly (needs Go >= 1.24 and the Go module proxy; one library for both back ends)
-tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document, protobuf without protoc, an ffi module (Path B and gcc; docs/notes/poly.md)
+tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document (also JSON5 and JSON Lines), protobuf without protoc, FlatBuffers without flatc, an ffi module (Path B and gcc; docs/notes/poly.md)
 tests/poly/run.sh         # also tests/poly/sys.cpp: nfcpoly::bind_sys gives scripts raw Linux system calls, native library calls and native memory (docs/notes/poly.md, "System calls and the Win32 API")
 tests/poly/win32.sh       # the Win32 half (win32_call; win32/win32_const with the metadata table): cross-compiled by MinGW-w64, run under Wine (x86_64 and i686)
 tests/poly/linux-sys-check.sh   # regenerates the Linux tables of scripts/gen-poly-linux-sys.rb and checks them against the kernel's syscall_64.tbl

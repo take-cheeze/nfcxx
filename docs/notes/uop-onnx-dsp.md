@@ -43,6 +43,18 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     that share a key head).
   - `RMSNormalization` and `Softmax` over the last axis, `RotaryEmbedding` (opset 23, `interleaved` 0, the whole head, `[B,
     H, S, D]`), `ArgMax` over the last axis, `Cast` of int64 to float.
+  - Attention: `Softmax(q @ k * scale + mask) @ v`, where the scores' only reader is the softmax and the softmax's only
+    reader is a `MatMul` with a key / value head's values (`[g, 1, n, d]`), is one kernel. Each tile of 4 query rows reads
+    its mask rows and computes only the 32-key blocks any of them leaves open (a mask value above -1e6), with an `l2fetch`
+    of those blocks' keys and values. The skipped keys' softmax weights would be exp(-87) (the exp's clamp), below float
+    resolution beside the row's largest weight, 1. A row masked entirely takes every block, as the three kernels do. On the
+    Q8B, PLaMo 3's layer (4 key heads of 6 query heads, 8 rows, 256 slots): 425 us as three kernels; fused 112 us over a
+    28-key prefix, 324 us with every key open. Values per query head fall back to the three kernels.
+  - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
+    only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
+    `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
+  - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
+    independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
   - A kernel whose work is at least 8K elements splits its rows over the program's 4-thread pool.
   - HVX has no float division, square root or exp: a reciprocal is a bit estimate and three Newton steps, 1/sqrt the same
