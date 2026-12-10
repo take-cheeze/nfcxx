@@ -23,6 +23,7 @@ using nfcpoly::Value;
 
 static int failures = 0, checks = 0;
 static const char* g_lang = "";
+static std::string g_code;  // the last snippet, printed when an exception nothing expected ends the test
 #define CHECK(c)                                                                  \
   do {                                                                            \
     ++checks;                                                                     \
@@ -46,6 +47,7 @@ struct Lg {
       default: return "nil";
     }
   }
+  std::string as_int(const std::string& e) const { return style == Go ? "(" + e + ").(int)" : e; }  // Go: an `any` result
   std::string mem(const std::string& n) const {
     switch (style) {
       case Ruby: case Lua: return "Mem.new(" + n + ")";
@@ -88,8 +90,8 @@ static void run(const Lg& lg) {
   Context ctx;
   nfcpoly::bind_sys(ctx);
   const char* id = lg.id;
-  auto num = [&](const std::string& code) { return ctx.eval<long long>(id, code); };
-  auto str = [&](const std::string& code) { return ctx.eval<std::string>(id, code); };
+  auto num = [&](const std::string& code) { g_code = code; return ctx.eval<long long>(id, code); };
+  auto str = [&](const std::string& code) { g_code = code; return ctx.eval<std::string>(id, code); };
   static int serial = 0;
   auto var = [&] { return "v" + std::to_string(++serial); };  // a fresh variable name per program (Go and JS redeclare otherwise)
 
@@ -148,7 +150,7 @@ static void run(const Lg& lg) {
     std::string v = var();
     CHECK(str(lg.prog(v, lg.mem("4"), "native_call(" + libc + ", \"memcpy\", \"ptr\", " + v + ", \"abc\", 3)", lg.m(v, "cstr", "0"))) == "abc");
     v = var();
-    CHECK(num(lg.prog(v, lg.mem("4"), "", "native_call(" + libc + ", \"memset\", \"ptr\", " + v + ", 65, 2) - " + lg.m(v, "addr", ""))) == 0);
+    CHECK(num(lg.prog(v, lg.mem("4"), "", lg.as_int("native_call(" + libc + ", \"memset\", \"ptr\", " + v + ", 65, 2)") + " - " + lg.m(v, "addr", ""))) == 0);
     v = var();  // qsort-free use of a pointer stored inside memory: a char* in a Mem, read back through mem_cstr
     CHECK(str(lg.prog(v, lg.mem("8"), lg.m(v, "set", "0, \"ptr\", native_call(" + libc + ", \"getenv\", \"ptr\", \"NFCPOLY_SYS_TEST\")"),
                       "mem_cstr(" + lg.m(v, "get", "0, \"ptr\"") + ")")) == "yes");
@@ -223,7 +225,23 @@ static void run(const Lg& lg) {
   }
 }
 
+static void run_all();
 int main() {
+  try {
+    run_all();
+  } catch (const std::exception& e) {
+    std::printf("FAIL [%s] uncaught exception: %s\n  in: %s\n", g_lang, e.what(), g_code.c_str());
+    return 1;
+  }
+  if (failures) {
+    std::printf("%d of %d checks failed\n", failures, checks);
+    return 1;
+  }
+  std::printf("all %d checks passed\n", checks);
+  return 0;
+}
+
+static void run_all() {
 #ifdef TEST_RUBY
   run({"ruby", Lg::Ruby});
 #endif
@@ -256,10 +274,4 @@ int main() {
     CHECK(!ctx.eval<bool>("python", "'native_call' in globals() or 'Mem' in globals()"));
 #endif
   }
-  if (failures) {
-    std::printf("%d of %d checks failed\n", failures, checks);
-    return 1;
-  }
-  std::printf("all %d checks passed\n", checks);
-  return 0;
 }

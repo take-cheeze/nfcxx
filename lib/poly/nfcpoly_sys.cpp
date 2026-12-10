@@ -418,16 +418,20 @@ void bind_sys(Context& ctx) {
     return m;
   });
   ctx.bind_fn("mem_wstr", mem_wstr);
-  ctx.bind_fn("mem_read", [](long long addr, long long len) {
+  // The raw readers take the address as a Value: in Go, native_call's result is an `any`, which then needs no type assertion.
+  ctx.bind_fn("mem_read", [](const Value& a, long long len) {
+    long long addr = integer_of(a, "mem_read");
     if (len < 0) throw std::invalid_argument("mem_read: negative length");
     if (!addr && len) throw std::invalid_argument("mem_read: NULL address");
     return std::string(reinterpret_cast<const char*>(static_cast<Word>(addr)), static_cast<std::size_t>(len));
   });
-  ctx.bind_fn("mem_cstr", [](long long addr) {
+  ctx.bind_fn("mem_cstr", [](const Value& a) {
+    long long addr = integer_of(a, "mem_cstr");
     if (!addr) throw std::invalid_argument("mem_cstr: NULL address");
     return std::string(reinterpret_cast<const char*>(static_cast<Word>(addr)));
   });
-  ctx.bind_fn("mem_wcstr", [](long long addr) {
+  ctx.bind_fn("mem_wcstr", [](const Value& a) {
+    long long addr = integer_of(a, "mem_wcstr");
     if (!addr) throw std::invalid_argument("mem_wcstr: NULL address");
     const unsigned char* p = reinterpret_cast<const unsigned char*>(static_cast<Word>(addr));
     return utf16_to_utf8(p, utf16_len(p, static_cast<std::size_t>(-1) / 4));

@@ -611,7 +611,7 @@ Python). With it there is no sandbox at all: the script can do anything the proc
 | `m.get(off, type)`, `m.set(off, type, v)` | one value: `"i8"` .. `"u64"`, `"ptr"`, `"f32"`, `"f64"`, native byte order |
 | `m.cstr(off)`, `m.wstr(off)` | the NUL-terminated string at `off` (`wstr`: UTF-16, returned as UTF-8) |
 | `mem_str(s)`, `mem_wstr(s)` | a `Mem` holding `s` and a NUL: bytes, or UTF-16 for the `W` functions of Win32 |
-| `mem_read(addr, len)`, `mem_cstr(addr)`, `mem_wcstr(addr)` | reads at a raw address (a returned pointer): not checked |
+| `mem_read(addr, len)`, `mem_cstr(addr)`, `mem_wcstr(addr)` | reads at a raw address (a returned pointer): not checked. The address may be any integer-class value, so in Go a `native_call` result (an `any`) goes in without `.(int)`; arithmetic on it needs the assertion |
 
 The arguments of the three call functions are integer-class: nil is 0 (NULL), `false`/`true` 0/1, an integer is passed as it is,
 a `Mem` (or any registered object) is its address, and a string is the address of a NUL-terminated copy that lives for the call; a
@@ -643,7 +643,7 @@ astro gets the functions only (no classes, so no `Mem`). On Linux it checks the 
 `write` to a pipe the host reads, a `read` into a `Mem`, `pipe2` filling a `Mem` and the script's own pipe, `-EBADF` and
 `native_error()` for a bad descriptor), `native_call` into `libc.so.6` and the program itself (`strlen`, `getenv` as `"str"` and as a
 pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bit `labs`), the errors (a float argument, an unknown
-return type, function or library), and `Mem` (every type, bounds, UTF-16 with a surrogate pair). `tests/poly/win32.sh` is the Windows
+return type, function or library), and `Mem` (every type, bounds, UTF-16 with a surrogate pair). 352 checks over the seven languages, on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
 half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
 and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
 `ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
