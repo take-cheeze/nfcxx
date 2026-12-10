@@ -36,6 +36,14 @@ Two differences from render_c:
   kernel reads is one kernel with them (`[row k]`): a sub-group per row runs each reduction's `[sg]` loop, stores its value
   as its own kernel did and keeps it in a register, then the lanes store the row. The row is read again from the cache:
   a softmax read its [2, 6, 2048, 2048] scores from memory three times, now once.
+- Attention with 16-bit products (`flash[...]`): a product `P @ V` whose P is a row-fused `E / sum`, with
+  `E = exp2((x - max) * c)` and x elementwise over the scores `S = Q @ K^T` (through reshapes only), S and P read by
+  nothing else, is one kernel. A sub-group takes 8 rows and walks the keys 32 at a time: S by DPAS (Q's tiles stay in
+  registers), x by the graph's own expression, the running row max by a sub-group max, the row sums and the product
+  rescaled by E at (old max, new max), and `p = E(x, new max)`, which is already a DPAS A tile (lane = key), into
+  `O += p @ V`; O is divided by the sums at the end. This is not the unfused kernels' bits: the division moves to the end
+  and the sums run in blocks (`NFCUOP_OPENCL_NO_FLASH=1` keeps the unfused kernels). The forward attention of a layer went
+  from 2.4 ms (the scores product, the softmax row and the product with V) to 1.4 ms.
 - A Float32 operand of a 16-bit product that other kernels read as well, or that is an input, gets a 16-bit copy (an
   identity Reshape stored in 16 bits) that the products whose 2D block reads can load read instead. The kernel that
   stores the operand writes the copy beside it (elementwise, reductions, products); an input is converted by a kernel of
@@ -125,8 +133,8 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 | | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
 |---|---|---|---|
-| nfcuop OpenCL, XMX fp16 | 9.1 ms | 23.0 ms | 4.7e-4 / 1.1e-3 |
-| nfcuop OpenCL, XMX bf16 | 9.1 ms | 23.0 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX fp16 | 8.1 ms | 23.0 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 7.8 ms | 23.0 ms | 3.7e-3 / 8.4e-3 |
 | nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
 | nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
 | OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |
@@ -134,8 +142,8 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 The program build (with the driver's cache cold) takes about 2 s forward and 9 s backward for the 16-bit precisions. The
 slowest products left are the attention gradients `P^T @ dO` (19-21 TFLOPS with 16 bits, with 2 x 4 tiles in 4 x 1
-sub-groups for an A read transposed). The rest of the forward is mostly the softmax, one 1.65 ms row kernel over
-[2, 6, 2048, 2048] (the correctly rounded division and the exp of every element). A Gather of constant indices in steps
+sub-groups for an A read transposed). The backward still stores the attention probabilities (its products read them):
+the softmax row (1.7 ms) and its gradient's row (1.8 ms) over [2, 6, 2048, 2048]. A Gather of constant indices in steps
 (RoPE's rotate-half) is a strided slice, not a one-hot sum.
 
 ## Device selection
@@ -143,12 +151,13 @@ sub-groups for an A read transposed). The rest of the forward is mostly the soft
 The default is the first GPU of a platform whose name contains "Intel". Environment variables override it:
 `NFCUOP_OPENCL_LIB` (default `libOpenCL.so.1`), `NFCUOP_OPENCL_PLATFORM` and `NFCUOP_OPENCL_DEVICE` (an index). On a machine
 with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. `NFCUOP_OPENCL_FLAGS` replaces the build options
-(`-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt`).
+(`-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt`). `NFCUOP_OPENCL_SPILL=1` prints the bytes each kernel spills
+(Intel's `CL_KERNEL_SPILL_MEM_SIZE_INTEL`).
 
 ## Not yet
 
 - The weights' 16-bit copies are made on every run (about 0.8 ms of the backward); a training step could keep them.
 - B contiguous along K (and tf32's A contiguous along M) without a copy: a shuffle after a block read, or staging in local
   memory.
-- Fusing the attention scores' scale, mask, exp and division into the products around them (flash attention).
+- Flash attention in the backward pass (recomputing P per block for dV and dS rather than storing it).
 - A root that is a reshape of a stored node still copies it in its own kernel.

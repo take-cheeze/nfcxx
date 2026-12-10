@@ -577,7 +577,17 @@ class Renderer {
   std::unordered_map<const UOp*, std::vector<const UOp*>> rowfuse_;
   std::unordered_set<const UOp*> fused_;
   std::unordered_map<const UOp*, std::string> local_;
-  void cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label);   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
+  void cl_row_kernel(const UOp* n, const std::string& out, const std::string& kname, const std::string& label);
+  // Flash attention (flash_): a 16-bit product P @ V whose P is a row-fused softmax E / sum, E = exp2((x - max) * c), of x
+  // elementwise over the scores S = Q @ K^T, read by nothing else. One kernel computes S, P and the product a block of keys
+  // at a time; S and P are never stored (flash_skip_).
+  struct Flash {
+    const UOp *S, *P, *mx, *sm, *E, *x, *q, *kt, *v;
+    MatMul m1, m2;   // S = Q @ K^T, and P @ V
+  };
+  std::unordered_map<const UOp*, Flash> flash_;
+  std::unordered_set<const UOp*> flash_skip_;
+  void cl_flash(const UOp* n, const std::string& out, const std::string& kname);   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
   // The 16-bit copy of n that the kernel being generated writes beside n, or "" (then the copy has a kernel of its own).
   std::string dual_buf(const UOp* n) {
     auto sh = shadow_.find(n);
@@ -1427,6 +1437,181 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   return true;
 }
 
+// A flash attention kernel (flash_). A sub-group takes 16 rows of S (two 8-row DPAS tiles), a work-group 4 sub-groups. Per
+// block of 32 keys: S = Q @ K^T for the block (16-bit 2D block reads, DPAS), x from S by the graph's own expression, the
+// running row max m (a sub-group max per row), the rows' running sums and products rescaled by E at (old max, new max), and
+// p = E at (x, new max), which is already in the layout of a DPAS A tile (lane = key) and goes into O += p @ V. At the end
+// O / sum. The division moves from each element of P to the end, and the sum is over blocks: not the unfused kernels'
+// bits (NFCUOP_OPENCL_NO_FLASH=1 keeps them).
+void Renderer::cl_flash(const UOp* n, const std::string& out, const std::string& kname) {
+  const Flash& f = flash_.at(n);
+  const MatMul &m1 = f.m1, &m2 = f.m2;
+  const char* const saved_ix = ix_;
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore_ix{ix_, saved_ix};
+  ix_ = numel(f.S->shape) <= INT32_MAX && numel(n->shape) <= INT32_MAX ? "int32_t" : "int64_t";
+  const std::string IX = ix_;
+  auto L = [](int64_t v) { return std::to_string(v); };
+  used_.clear();
+  used_.insert(out);
+  for (const UOp* u : {f.S, f.P, f.mx, f.sm}) def_[u] = cur_kernel_;
+  const std::string pq = cl_base(f.q), pk = cl_base(f.kt), pv = cl_base(f.v);
+  const std::string dual = dual_buf(n);
+  const bool hC = half_.count(n) > 0;
+  const int TN = static_cast<int>(m2.N / 16);
+  // 8 rows a sub-group (TMF tiles of 8), 16 * U keys a block, WG sub-groups a work-group; NFCUOP_OPENCL_FLASH=TMF,U,WG overrides
+  // them (experiments). On the B60, the attention of a Qwen2.5-1.5B layer (12288 x 2048 keys, d 128, batch 2): 1.4 ms with
+  // 1, 2, 4; two row tiles (256 registers) 1.5 ms; 64-key blocks 2.0 ms. Q's tiles stay in registers: reloading them every
+  // block took 2.4 ms.
+  int TMF = 1, U = 2, WG = 4;
+  if (const char* e = std::getenv("NFCUOP_OPENCL_FLASH")) std::sscanf(e, "%d,%d,%d", &TMF, &U, &WG);
+  const int WR = WG * 8 * TMF;
+  std::vector<int64_t> cst(n->shape.size());
+  for (int64_t st = 1, k = static_cast<int64_t>(cst.size()); k-- > 0;) { cst[static_cast<size_t>(k)] = st; st *= n->shape[static_cast<size_t>(k)]; }
+  const std::string mad = mm_prec_ == MatmulPrecision::BF16 ? "intel_sub_group_bf16_bf16_matrix_mad_k16" : "intel_sub_group_f16_f16_matrix_mad_k16";
+  std::ostringstream o;
+  o << "  const int l = get_sub_group_local_id();\n";
+  o << "  const " << IX << " m0 = (" << IX << ")get_group_id(0) * " << WR << " + (" << IX << ")get_sub_group_id() * " << 8 * TMF << ";\n";
+  o << "  if (m0 >= " << m1.M << ") return;\n";
+  o << "  " << IX << " oa = " << m1.a.off << ", ob = " << m1.b.off << ", ov = " << m2.b.off << ", oc = 0, op = 0;\n";
+  if (!m2.batch.empty()) {
+    o << "  " << IX << " bt = (" << IX << ")get_group_id(1);\n";
+    for (size_t q = m2.batch.size(); q-- > 0;) {
+      const size_t a1 = m1.batch[q], a2 = m2.batch[q];
+      o << "  { const " << IX << " q = bt % " << n->shape[a2] << "; bt /= " << n->shape[a2] << "; oa += q * " << m1.a.st[a1] << "; ob += q * "
+        << m1.b.st[a1] << "; ov += q * " << m2.b.st[a2] << "; oc += q * " << cst[a2] << "; op += q * " << m2.a.st[a2] << "; }\n";
+    }
+  }
+  o << "  const __global ushort* Q = (const __global ushort*)" << pq << " + oa;\n";
+  o << "  const __global ushort* KT = (const __global ushort*)" << pk << " + ob;\n";
+  o << "  const __global ushort* V = (const __global ushort*)" << pv << " + ov;\n";
+  o << "  __global " << (hC ? "ushort" : "float") << "* C = (__global " << (hC ? "ushort" : "float") << "*)" << out << " + oc;\n";
+  if (!dual.empty()) o << "  __global ushort* D = (__global ushort*)" << dual << " + oc;\n";
+  // the index of P's row of each of the 16 rows, in P's leading axes
+  const size_t RP = f.P->shape.size();
+  const int64_t KP = f.P->shape.back();
+  std::vector<int64_t> pst(RP, 1);
+  for (size_t k = RP - 1; k-- > 0;) pst[k] = (k + 2 < RP ? pst[k + 1] * f.P->shape[k + 1] : 1);
+  for (int tm = 0; tm < TMF; tm++)
+    for (int i = 0; i < 8; i++) {
+      const std::string pr = "pr" + L(tm) + L(i);
+      o << "  const " << IX << " " << pr << " = (op + (m0 + " << 8 * tm + i << ") * " << m2.a.st[m2.m] << ") / " << KP << ";\n";
+      for (size_t k = 0; k + 1 < RP; k++)
+        if (f.P->shape[k] > 1)
+          o << "  const " << IX << " " << pr << "_" << k << " = " << pr << (pst[k] > 1 ? " / " + L(pst[k]) : "") << " % " << f.P->shape[k] << ";\n";
+    }
+  auto pidx = [&](int tm, int i, const std::string& j) {
+    Idx idx(RP, "0");
+    for (size_t k = 0; k + 1 < RP; k++) if (f.P->shape[k] > 1) idx[k] = "pr" + L(tm) + L(i) + "_" + L(k);
+    idx[RP - 1] = j;
+    return idx;
+  };
+  for (int tm = 0; tm < TMF; tm++) {
+    o << "  float8 mx" << tm << " = -INFINITY, ls" << tm << " = 0.0f;\n";
+    for (int tn = 0; tn < TN; tn++) o << "  float8 o" << tm << tn << " = 0.0f;\n";
+  }
+  const int64_t sAm = m1.a.st[m1.m], sBk = m1.b.st[m1.k], sVk = m2.b.st[m2.k];
+  // Q's tiles stay in registers (K / 16 per 8 rows)
+  for (int tm = 0; tm < TMF; tm++)
+    for (int64_t kk = 0; kk < m1.K / 16; kk++)
+      o << "  ushort8 qa" << tm << "_" << kk << ";\n  intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)Q, " << m1.K * 2 << ", " << m1.M << ", " << sAm * 2
+        << ", (int2)(" << 16 * kk << ", (int)(m0 + " << 8 * tm << ")), (private ushort*)&qa" << tm << "_" << kk << ");\n";
+  o << "  for (" << IX << " j0 = 0; j0 < " << m2.K << "; j0 += " << 16 * U << ") {\n";
+  for (int tm = 0; tm < TMF; tm++)
+    for (int u = 0; u < U; u++) o << "    float8 s" << tm << u << " = 0.0f;\n";
+  for (int64_t kk = 0; kk < m1.K / 16; kk++) {
+    for (int u = 0; u < U; u++)
+      o << "    { uint8 ub; intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void*)KT, " << m1.N * 2 << ", " << m1.K << ", " << sBk * 2
+        << ", (int2)((int)(j0 + " << 16 * u << "), " << 16 * kk << "), (private uint*)&ub);"
+        << [&] { std::string e; for (int tm = 0; tm < TMF; tm++) e += " s" + L(tm) + L(u) + " = " + mad + "(as_short8(qa" + L(tm) + "_" + L(kk) + "), as_int8(ub), s" + L(tm) + L(u) + ");"; return e; }()
+        << " }\n";
+  }
+  for (int u = 0; u < U; u++) o << "    const " << IX << " jj" << u << " = j0 + " << 16 * u << " + l;\n";
+  // x from S
+  for (int tm = 0; tm < TMF; tm++)
+    for (int u = 0; u < U; u++)
+      for (int i = 0; i < 8; i++) {
+        local_[f.S] = "sv";
+        KGen g = kgen();
+        const std::string v = elem(f.x, pidx(tm, i, "jj" + L(u)), g);
+        local_.erase(f.S);
+        o << "    { const float sv = s" << tm << u << ".s" << i << ";";
+        for (const std::string& st2 : g.stmts) o << " " << st2;
+        o << " s" << tm << u << ".s" << i << " = " << v << "; }\n";
+      }
+  // E at (a, b): the graph's expression with x = a and max = b
+  auto E = [&](int tm, int i, const std::string& a, const std::string& b) {
+    local_[f.x] = a;
+    local_[f.mx] = b;
+    KGen g = kgen();
+    std::string v = elem(f.E, pidx(tm, i, "jj0"), g);
+    local_.erase(f.x);
+    local_.erase(f.mx);
+    std::string pre;
+    for (const std::string& st2 : g.stmts) pre += st2 + " ";
+    return std::make_pair(pre, v);
+  };
+  for (int tm = 0; tm < TMF; tm++)
+    for (int i = 0; i < 8; i++) {
+      const std::string si = ".s" + L(i);
+      o << "    {\n      const float mo = mx" << tm << si << ", mn = fmax(mo, " << "sub_group_reduce_max(" << [&] { std::string e = "s" + L(tm) + "0" + si; for (int u = 1; u < U; u++) e = "fmax(" + e + ", s" + L(tm) + L(u) + si + ")"; return e; }()
+        << "));\n      mx" << tm << si << " = mn;\n      const float mu = mn == -INFINITY ? 0.0f : mn;\n";
+      const auto al = E(tm, i, "mo", "mu");
+      o << "      " << al.first << "const float al = " << al.second << ";\n      ls" << tm << si << " *= al;";
+      for (int tn = 0; tn < TN; tn++) o << " o" << tm << tn << si << " *= al;";
+      o << "\n";
+      for (int u = 0; u < U; u++) {
+        const auto pe = E(tm, i, "xv", "mu");
+        o << "      { const float xv = s" << tm << u << si << "; " << pe.first << "const float p = " << pe.second << "; ls" << tm << si << " += p; s" << tm << u
+          << si << " = p; }\n";
+      }
+      o << "    }\n";
+    }
+  for (int tm = 0; tm < TMF; tm++)
+    for (int u = 0; u < U; u++) {
+      o << "    const short8 ap" << tm << u << " = as_short8((ushort8)(";
+      for (int i = 0; i < 8; i++) o << (i ? ", " : "") << "nfc_st16(s" << tm << u << ".s" << i << ")";
+      o << "));\n";
+    }
+  for (int u = 0; u < U; u++)
+    for (int tn = 0; tn < TN; tn++) {
+      o << "    { uint8 ub; intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void*)V, " << m2.N * 2 << ", " << m2.K << ", " << sVk * 2
+        << ", (int2)(" << 16 * tn << ", (int)(j0 + " << 16 * u << ")), (private uint*)&ub);";
+      for (int tm = 0; tm < TMF; tm++) o << " o" << tm << tn << " = " << mad << "(ap" << tm << u << ", as_int8(ub), o" << tm << tn << ");";
+      o << " }\n";
+    }
+  o << "  }\n";
+  for (int tm = 0; tm < TMF; tm++)
+    for (int i = 0; i < 8; i++) {
+      o << "  { const float lr = sub_group_reduce_add(ls" << tm << ".s" << i << ");";
+      for (int tn = 0; tn < TN; tn++) {
+        const std::string at = "(m0 + " + L(8 * tm + i) + ") * " + L(cst[m2.m]) + " + (" + L(16 * tn) + " + l) * " + L(cst[m2.n]);
+        const std::string val = "o" + L(tm) + L(tn) + ".s" + L(i) + " / lr";
+        o << " C[" << at << "] = " << (hC ? "nfc_st16(" + val + ")" : val) << ";";
+        if (!dual.empty()) o << " D[" << at << "] = nfc_st16(" << val << ");";
+      }
+      o << " }\n";
+    }
+  OpenCLKernel k;
+  k.name = kname;
+  k.xmx = true;
+  k.grf256 = TMF > 1;
+  k.flops = 2.0 * static_cast<double>(m1.M) * static_cast<double>(m1.B) * (static_cast<double>(m1.N) * m1.K + static_cast<double>(m2.N) * m2.K);
+  k.label = std::string(mm_prec_ == MatmulPrecision::BF16 ? "flash[xmx bf16] " : "flash[xmx fp16] ") + L(m1.M) + "x" + L(m2.N) + " keys " + L(m2.K) +
+            " d " + L(m1.K) + (m1.B > 1 ? " (batch " + L(m1.B) + ")" : "");
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  (k.grf256 ? cl_src256_ : cl_src_) << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* "
+                                    << k.label << " */\n" << decls << o.str() << "}\n\n";
+  k.global[0] = (m1.M + WR - 1) / WR * 16 * WG;
+  k.global[1] = m1.B;
+  k.local[0] = 16 * WG;
+  k.local[1] = 1;
+  cl_prog_.kernels.push_back(k);
+  cl_prog_.xmx_kernels++;
+  prog_.kernel_names.push_back(k.label);
+  prog_.kernels++;
+}
+
 // A row-fused kernel (rowfuse_): a sub-group per row of n (all its axes but the last). Each reduction of the group runs the
 // loop of a [sg] reduction kernel (lanes 16 apart along the row, then a sub-group reduction), stores its value as that kernel
 // did, and is read from a private variable after it; then the lanes store the row of n, 16 apart.
@@ -1505,6 +1690,10 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   const std::string kname = "k" + std::to_string(cur_kernel_);
   const std::string label = std::string(name(n->op)) + " " + name(n->dtype) + to_string(n->shape) + (half_.count(n) ? " [h]" : "");
   std::ostringstream ko;
+  if (flash_.count(n)) {
+    cl_flash(n, out, kname);
+    return;
+  }
   if (xmx_ && n->op == Op::ReduceSum && cl_matmul(n, out, kname, ko)) {
     prog_.kernel_names.push_back(cl_prog_.kernels.back().label);
     (cl_prog_.kernels.back().grf256 ? cl_src256_ : cl_src_) << ko.str();
@@ -2037,6 +2226,72 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       for (const UOp* r : group) fused_.insert(r);
       rowfuse_[n] = group;
     }
+    // flash attention: the pattern of Flash, checked in full; anything else keeps its kernels
+    if (xmx_ && mm_prec_ != MatmulPrecision::TF32 && !std::getenv("NFCUOP_OPENCL_NO_FLASH"))
+      for (const UOp* pv : order_) {
+        Flash f{};
+        if (!real_.count(pv) || pv->op != Op::ReduceSum || !match_matmul(pv, &f.m2, &real_)) continue;
+        f.P = f.m2.a.base;
+        auto rf = rowfuse_.find(f.P);
+        if (rf == rowfuse_.end() || rf->second.size() != 2 || f.P->op != Op::FDiv || is_root.count(f.P) || readers[f.P] != 1) continue;
+        f.mx = rf->second[0];
+        f.sm = rf->second[1];
+        if (f.mx->op != Op::ReduceMax || f.sm->op != Op::ReduceSum) continue;
+        auto strip = [](const UOp* u) { while (is_movement(u->op)) u = u->src[0]; return u; };
+        f.E = f.P->src[0];
+        if (strip(f.P->src[1]) != f.sm || f.sm->src[0] != f.E || real_.count(f.E) || f.E->op != Op::Exp2 || f.E->src[0]->op != Op::Mul) continue;
+        const UOp* sub = f.E->src[0]->src[0];
+        const UOp* c = f.E->src[0]->src[1];
+        if (sub->op != Op::Sub) std::swap(sub, c);
+        f.x = f.mx->src[0];
+        if (sub->op != Op::Sub || strip(c)->op != Op::Const || sub->src[0] != f.x || strip(sub->src[1]) != f.mx || real_.count(f.x)) continue;
+        // x reads one product, S, through reshapes only (so that an element of S and of P share their flat index)
+        bool ok = true;
+        std::vector<std::pair<const UOp*, bool>> stack{{f.x, false}};
+        std::unordered_set<const UOp*> seen;
+        while (ok && !stack.empty()) {
+          auto [u, bent] = stack.back();
+          stack.pop_back();
+          if (u->op == Op::Var || u->op == Op::Const) continue;
+          if (real_.count(u)) {
+            MatMul mm;
+            if (u->op == Op::ReduceSum && match_matmul(u, &mm, &real_)) {
+              ok = !bent && (f.S == nullptr || f.S == u);
+              f.S = u;
+            }
+            continue;
+          }
+          if (!seen.insert(u).second && !bent) continue;
+          for (const UOp* x : u->src) stack.push_back({x, bent || (is_movement(u->op) && u->op != Op::Reshape)});
+        }
+        if (!ok || !f.S || is_root.count(f.S) || half_.count(f.S) || shadow_.count(f.S) || !match_matmul(f.S, &f.m1, &real_)) continue;
+        int inside = 0;
+        for (const UOp* y : {f.P, f.mx, f.sm}) inside += reads_of[y].count(f.S) ? 1 : 0;
+        if (readers[f.S] != inside) continue;
+        auto h16 = [&](const MatMul& mm, bool a, const UOp** base) {
+          const UOp* b0 = a ? mm.a.base : mm.b.base;
+          if (!(a ? block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2))) return false;
+          if (half_.count(b0)) { *base = b0; return true; }
+          auto sh = shadow_.find(b0);
+          if (sh == shadow_.end()) return false;
+          *base = sh->second;
+          return true;
+        };
+        if (!h16(f.m1, true, &f.q) || !h16(f.m1, false, &f.kt) || !h16(f.m2, false, &f.v)) continue;
+        const MatMul &m1 = f.m1, &m2 = f.m2;
+        std::vector<int64_t> cst1(f.S->shape.size());
+        for (int64_t st = 1, k = static_cast<int64_t>(cst1.size()); k-- > 0;) { cst1[static_cast<size_t>(k)] = st; st *= f.S->shape[static_cast<size_t>(k)]; }
+        const int64_t KP = f.P->shape.back();
+        ok = m1.M == m2.M && m1.N == m2.K && m1.B == m2.B && m1.batch.size() == m2.batch.size() && m2.a.off == 0 && m2.a.st[m2.k] == 1 &&
+             cst1[m1.n] == 1 && cst1[m1.m] == m2.a.st[m2.m] && m1.K % 16 == 0 && m2.N % 16 == 0 && m2.N <= 128 && m2.K % 64 == 0 &&
+             m1.M % 16 == 0 && KP == m2.K && m2.a.st[m2.m] % KP == 0;
+        for (size_t q = 0; ok && q < m1.batch.size(); q++)
+          ok = f.S->shape[m1.batch[q]] == pv->shape[m2.batch[q]] && cst1[m1.batch[q]] == m2.a.st[m2.batch[q]] && m2.a.st[m2.batch[q]] % KP == 0;
+        if (!ok) continue;
+        flash_[pv] = f;
+        flash_skip_.insert(f.S);
+        flash_skip_.insert(f.P);
+      }
   }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
@@ -2063,7 +2318,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
   for (const UOp* u : order_) {
-    if (!real_.count(u) || dual_.count(u) || fused_.count(u)) continue;
+    if (!real_.count(u) || dual_.count(u) || fused_.count(u) || flash_skip_.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }

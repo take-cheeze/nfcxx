@@ -259,6 +259,35 @@ int main() {
                {"x", random_array({256, c.n}, 33)}}},
              dpas, false, tf32, 3);
   }
+  {  // attention (flash_ with 16-bit products): Q K^T scaled, a mask with -inf, softmax, @ V; two heads, 256 queries and keys
+    ut::Session s;
+    const int64_t T = 256, D = 32;
+    auto q = s.placeholder("q", {1, 2, T, D});
+    auto kk = s.placeholder("k", {1, 2, T, D});
+    auto v = s.placeholder("v", {1, 2, T, D});
+    auto mask = s.placeholder("mask", {T, T});
+    auto sc = ut::matmul(q, kk.transpose({0, 1, 3, 2})) * (1.0 / std::sqrt(static_cast<double>(D))) + mask.reshape({1, 1, T, T});
+    auto o = ut::matmul(sc.softmax(3), v);
+    std::vector<double> mv;
+    for (int64_t i = 0; i < T; i++)
+      for (int64_t j = 0; j < T; j++) mv.push_back(j <= i ? 0.0 : -INFINITY);   // causal
+    Case c{"attention", {o.uop()}, {{"q", random_array({1, 2, T, D}, 40)}, {"k", random_array({1, 2, T, D}, 41)}, {"v", random_array({1, 2, T, D}, 42)},
+                                    {"mask", Array::from_doubles(DType::Float32, {T, T}, mv)}}};
+    run_case(c, dpas, false, tf32);
+    if (dpas)
+      for (MatmulPrecision prec : {MatmulPrecision::FP16, MatmulPrecision::BF16}) {
+        OpenCLOptions oo;
+        oo.xmx = true;
+        oo.matmul = prec;
+        int flash = 0;
+        for (const OpenCLKernel& k : render_opencl(c.roots, oo).kernels) flash += k.label.rfind("flash", 0) == 0 ? 1 : 0;
+        checks++;
+        if (flash != 1) {
+          failed++;
+          std::printf("FAIL attention: %d flash kernel(s), expected 1\n", flash);
+        }
+      }
+  }
   std::printf("test_opencl: %d checks, %d failed\n", checks, failed);
   return failed ? 1 : 0;
 }
