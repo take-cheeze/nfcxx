@@ -37,7 +37,8 @@ dirs.each do |dir|
   Dir.glob(File.join(dir, '**', '*.{cxx,hxx,cpp,hpp,h,c}')).sort.each do |file|
     next if file.end_with?('gen_presym.rb')
     File.read(file, encoding: 'UTF-8').each_line do |line|
-      next if line.match?(/^\s*#\s*define\b/) # a macro's own definition, not a use
+      # the definition of a symbol macro itself is not a use; another macro's body that names a symbol is
+      next if line.match?(/^\s*#\s*define\s+MRB_(?:SYM|SYM_B|SYM_Q|SYM_E|IVSYM|GVSYM|CVSYM|OPSYM)\b/)
       line.scan(/\b(MRB_(?:SYM|SYM_B|SYM_Q|SYM_E|IVSYM|GVSYM|CVSYM|OPSYM))\(\s*(\w+)\s*\)/) do |macro, name|
         found["#{macro}__#{name}"] = FORMS.fetch(macro).call(name)
       end
@@ -60,6 +61,8 @@ ids.each_with_index { |id, i| lines << "  #{id} = #{i + 1}," }
 lines << '};'
 lines << ''
 lines << "#define NFCX_PRESYM_COUNT #{ids.size}"
+lines << '/* mruby\'s bound of the presym ids (a table packing an id in a few bits checks against it) */'
+lines << '#define MRB_PRESYM_MAX NFCX_PRESYM_COUNT'
 lines << ''
 lines << '/* one table for all the C++ units (an inline variable), not a copy in each */'
 lines << '#ifdef __cplusplus'
