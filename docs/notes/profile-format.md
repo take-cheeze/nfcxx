@@ -128,6 +128,37 @@ Rules:
 
 `prof2sql` stores the rows in `sites(allocs, alloc_bytes, frees)`; the `(outside)` and `(overflow)` rows have calls 0.
 
+## Names and caller chunks (prototype, format version 1)
+
+The string table (tid 0) holds names from `dladdr`, or the name a caller gave with `__nfcxx_prof_name` (the nfcast JIT's loops,
+`docs/notes/profiler.md`, "nfcast JIT"), which wins. `__nfcxx_prof_chunk(tid, data, bytes)` writes `{ tid, count = bytes }` and the
+bytes, under the file's lock, at the time of the call; the reserved tids a caller may use are listed here as they are taken.
+
+## JIT instruction samples (tid 0xFFFFFFFB, layout 1)
+
+Written at exit by the nfcast host (`export_jit_samples` in `lib/ast/nfcast_tier.cpp`) when the tier profile
+(`NFCAST_TIER_PROFILE=1`) and the JIT's sampler (`NFCAST_JIT_PROFILE` or `--jit-profile`, `docs/notes/ast.md`, "JIT profile") are
+both on, through `__nfcxx_prof_chunk`. `count` is bytes. Host byte order, packed:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `layout` | u32 | 1 |
+| `regions` | u32 | the compiled loops that follow |
+| `total` | u64 | every sample the sampler took (in a loop or not) |
+| `in_jit` | u64 | the samples inside a loop's code |
+| per region: `site` | u32 | the loop's site in the event records (FNV-1a of its symbol), so the region joins its enter/exit pairs |
+| `seq`, `freed` | u32, u32 | the order it was compiled in (1, 2, ...); 1 when its code was unmapped before the end |
+| `nbytes`, `ninsns` | u32, u32 | its code bytes and instructions |
+| `symlen`, `namelen` | u32, u32 | the lengths of the two names |
+| `samples` | u64 | its samples |
+| `symbol`, `name`, `code` | bytes | `nfcast_jit:<chunk>:<line>:<kind>`; `for loop at <chunk>:<line> in <function>`; the machine code |
+| per instruction | 4 x u32 | `offset`, `length`, `line` (the Lua line, 0 unknown; signed), `samples` |
+
+`tools/prof/prof2sql.c` stores it in `jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code)` and
+`jit_insns(run_id, region, offset, length, line, samples)`, and the totals in `runs.jit_samples_total` and
+`runs.jit_samples_in_jit` (schema version 3). `tests/prof/jitchunk.c` writes a chunk by hand and checks the rows
+(`tests/prof/sqlite.sh`); `tests/ast/run.sh` checks that a real run writes one.
+
 ## Open items
 
 - Confirm the record layout and size buckets (the size-to-cost fit in the design discussion) before writing the binary

@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
 #include <string>
@@ -41,6 +42,7 @@
 #include "../eval/nfceval_build.hpp"
 #include "nfcast_impl.hpp"
 #include "nfcast_jit.hpp"
+#include "nfcast_jitprof.hpp"
 
 namespace nfcast {
 
@@ -246,6 +248,7 @@ struct TierLoop {
   // failed (not again until the loop is entered anew); and the iterations counted towards the compile.
   std::unique_ptr<jit::Code> jit;
   bool jit_refused = false, jit_blocked = false;
+  bool jit_prof_named = false;  // TierOptions::profile: its site has been given its name (prof_bind)
   std::uint32_t jit_edges = 0;
 };
 
@@ -267,6 +270,12 @@ struct TierState {
   std::string driver, cache, rt_text, rt_dir;
   std::string prof_dir;  // TierOptions::profile: where lib/prof is (the sources of the runtime)
   std::string prof_lib;  // TierOptions::profile: the runtime as one shared object, built once (build_prof_lib)
+  // TierOptions::profile with the JIT: the runtime's entry points, which the host calls around each run of a loop's machine code
+  // (prof_bind). Null when the runtime could not be had; tried once.
+  bool prof_tried = false;
+  void (*prof_enter)(std::uint32_t) = nullptr;
+  void (*prof_exit)(std::uint32_t) = nullptr;
+  void (*prof_name)(std::uint32_t, const char*) = nullptr;
   bool cache_ok = false, rt_ok = false, resolved = false;
   std::uint64_t next_serial = 1;
   std::vector<Version*> pending;  // compiles running (Async)
@@ -2257,6 +2266,103 @@ bool build_prof_lib(TierState* T, std::string* err) {
   return true;
 }
 
+// The JIT samples chunk (export_jit_samples, below): the runtime's __nfcxx_prof_chunk, once prof_bind has loaded it.
+void (*g_prof_chunk)(std::uint32_t, const void*, std::uint32_t) = nullptr;
+void export_jit_samples();
+
+// TierOptions::profile with the JIT (docs/notes/profiler.md, "nfcast JIT"): a loop's machine code has no C to call the runtime, so
+// the host calls it around each run of the code (jit_enter), with the loop as the site. The host does not link lib/prof: it loads the
+// same shared object the compiled units depend on (build_prof_lib). The loader knows it by its soname afterwards, so a unit loaded
+// later binds to this copy, and one loaded earlier made this dlopen return that one: one runtime, one file, either way. The handle is
+// never closed (the runtime writes the file at exit). False, with a note, when the runtime cannot be built or loaded: the loops then
+// run unprofiled.
+bool prof_bind(TierState* T) {
+  if (T->prof_tried) return T->prof_enter != nullptr;
+  T->prof_tried = true;
+  resolve(T);
+  std::string err;
+  if (T->prof_dir.empty()) {
+    err = "cannot find lib/prof (the profiler runtime)";
+  } else if (T->prof_lib.empty() && !build_prof_lib(T, &err)) {
+    // ERR says why
+  } else {
+    void* enter = nullptr;
+    void* h = bld::open_so(T->prof_lib, "__nfcxx_prof_enter", &enter, &err);
+    if (h) {
+      void* exit = ::dlsym(h, "__nfcxx_prof_exit");
+      void* name = ::dlsym(h, "__nfcxx_prof_name");
+      if (exit) {
+        T->prof_enter = reinterpret_cast<void (*)(std::uint32_t)>(enter);
+        T->prof_exit = reinterpret_cast<void (*)(std::uint32_t)>(exit);
+        T->prof_name = reinterpret_cast<void (*)(std::uint32_t, const char*)>(name);  // null in a runtime from before it existed
+        g_prof_chunk = reinterpret_cast<void (*)(std::uint32_t, const void*, std::uint32_t)>(::dlsym(h, "__nfcxx_prof_chunk"));
+        if (g_prof_chunk) std::atexit(export_jit_samples);
+      } else {
+        err = T->prof_lib + " has no __nfcxx_prof_exit";
+      }
+    }
+  }
+  if (!err.empty()) note(T, "the JIT's loops are not profiled: %s", err);
+  return T->prof_enter != nullptr;
+}
+
+// The site of a JIT loop in the profile: a 32-bit FNV-1a hash of its symbol (jit::Code::symbol), so the loop at one line of one chunk
+// keeps its site when it is compiled again. A function of the tier hashes its serial instead (site_of), and the two are not told
+// apart if their hashes meet.
+std::uint32_t jit_site(const std::string& name) {
+  std::uint32_t h = 2166136261u;
+  for (unsigned char c : name) {
+    h ^= c;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// The JIT's instruction samples in the profile (docs/notes/profile-format.md, "JIT instruction samples"): with the profile and the
+// sampler both on (NFCAST_TIER_PROFILE and NFCAST_JIT_PROFILE or --jit-profile), the sampler's loops are written at exit as one chunk
+// with tid 0xFFFFFFFB, which prof2sql stores in jit_regions and jit_insns. Registered with atexit after the runtime is loaded, so it
+// runs before the runtime's own exit handler, which closes the file.
+
+template <class T>
+void put(std::string& b, T v) {
+  b.append(reinterpret_cast<const char*>(&v), sizeof v);
+}
+
+void export_jit_samples() {
+  if (!g_prof_chunk) return;
+  jit::prof::Totals t = jit::prof::totals();
+  std::string body;
+  std::uint32_t n = 0;
+  jit::prof::for_each_profile([&](const jit::prof::RegionProfile& r) {
+    ++n;
+    put<std::uint32_t>(body, jit_site(r.symbol));
+    put<std::uint32_t>(body, r.seq);
+    put<std::uint32_t>(body, r.freed ? 1u : 0u);
+    put<std::uint32_t>(body, static_cast<std::uint32_t>(r.bytes.size()));
+    put<std::uint32_t>(body, static_cast<std::uint32_t>(r.insns.size()));
+    put<std::uint32_t>(body, static_cast<std::uint32_t>(r.symbol.size()));
+    put<std::uint32_t>(body, static_cast<std::uint32_t>(r.name.size()));
+    put<std::uint64_t>(body, r.samples);
+    body += r.symbol;
+    body += r.name;
+    body.append(reinterpret_cast<const char*>(r.bytes.data()), r.bytes.size());
+    for (const jit::prof::Insn& i : r.insns) {
+      put<std::uint32_t>(body, i.offset);
+      put<std::uint32_t>(body, i.length);
+      put<std::int32_t>(body, static_cast<std::int32_t>(i.line));
+      put<std::uint32_t>(body, static_cast<std::uint32_t>(i.samples));
+    }
+  });
+  if (n == 0 && t.total == 0) return;  // the sampler was off: nothing to say
+  std::string chunk;
+  put<std::uint32_t>(chunk, 1);  // the layout of this chunk
+  put<std::uint32_t>(chunk, n);
+  put<std::uint64_t>(chunk, t.total);
+  put<std::uint64_t>(chunk, t.in_jit);
+  chunk += body;
+  g_prof_chunk(0xFFFFFFFBu, chunk.data(), static_cast<std::uint32_t>(chunk.size()));
+}
+
 // Starts the build of V from SRC: from the cache if the shared object is there, else by running the driver.
 void start_build(State& S, Version* v, const std::string& src) {
   TierState* T = S.tier;
@@ -2440,6 +2546,7 @@ bool lookup(State& S, Closure* cl, Frame* fr, int kind, int idx, const std::stri
 // other way into the same cell is used meanwhile, so a cell that is assigned and is reached in more than one place (two upvalues
 // of two functions of the unit that are one variable, or a local of the loop's frame that a function of the unit also has as an
 // upvalue) is a guard that fails.
+// Called as (bind)(...): the parentheses keep argument-dependent lookup from finding std::bind (<functional> is included).
 bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clos, std::vector<nfcr_W>& fv, Frame* fr,
           const std::vector<std::pair<Cell*, bool>>* extra) {
   TierState* T = S.tier;
@@ -2523,7 +2630,7 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
     ++S.stats.tier_guard_misses;
     return false;
   }
-  if (!bind(S, cl, v->meta, T->closbuf, T->fvbuf, nullptr, nullptr)) {
+  if (!(bind)(S, cl, v->meta, T->closbuf, T->fvbuf, nullptr, nullptr)) {
     ++S.stats.tier_bailouts;
     ++S.stats.tier_guard_misses;
     return false;
@@ -2696,7 +2803,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   extra.clear();
   for (std::size_t k = 0; k < n; ++k)
     if (v->in_cell[k]) extra.push_back(std::make_pair(static_cast<Cell*>(f.base[v->in_slots[k]].o), static_cast<bool>(v->in_written[k])));
-  const char* why = S.depth >= S.max_depth ? "the depth" : !stack_room(S, v->meta) ? "the stack" : !bind(S, f.cl, v->meta, T->closbuf, T->fvbuf, &f, &extra) ? "a binding" : nullptr;
+  const char* why = S.depth >= S.max_depth ? "the depth" : !stack_room(S, v->meta) ? "the stack" : !(bind)(S, f.cl, v->meta, T->closbuf, T->fvbuf, &f, &extra) ? "a binding" : nullptr;
   if (why) {
     ++S.stats.tier_osr_bailouts;
     ++v->runs;  // a guard that keeps failing (a cell reached in two ways, say) is given up like a run that keeps being abandoned
@@ -2830,6 +2937,22 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
   // in the interpreter and goes on in the code (jit::run). A zero divisor raises the error from there. A call whose result was not the
   // kind the code expected, or whose callee raised an error, leaves the code: the interpreter finishes that iteration (kRunGo: the loop
   // goes on in the interpreter from ST, which run() sets; kRunStop: it ended there), and the callee's error is raised by run().
+  // TierOptions::profile: the run of the code is one call of the loop's site; the exit is recorded when run() leaves by an error too.
+  struct ProfCall {
+    void (*exit)(std::uint32_t) = nullptr;
+    std::uint32_t site = 0;
+    ~ProfCall() {
+      if (exit) exit(site);
+    }
+  } pc;
+  TierState* T = S.tier;
+  if (T->opt.profile && prof_bind(T)) {
+    pc.site = jit_site(tl->jit->symbol);
+    if (!tl->jit_prof_named && T->prof_name) T->prof_name(pc.site, tl->jit->symbol.c_str());
+    tl->jit_prof_named = true;
+    pc.exit = T->prof_exit;
+    T->prof_enter(pc.site);
+  }
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
   if (r == jit::kRunGo || r == jit::kRunStop) return r == jit::kRunGo ? 3 : 1;
   ++S.stats.jit_entries;
