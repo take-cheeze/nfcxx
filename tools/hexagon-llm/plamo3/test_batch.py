@@ -18,7 +18,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "common"))
-from run_q8b import batch_inputs, generate_batch  # noqa: E402
+from run_q8b import batch_inputs, generate_batch, slot_mask  # noqa: E402
 
 
 class Model:
@@ -66,6 +66,11 @@ def main():
     assert blk[:5, :5].tolist() == [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 1, 0], [0, 0, 0, 0, 1]]
     assert (mask[2, :64] == 0).nonzero()[0].tolist() == [48, 49, 50, 51]  # sequence 3's positions 0-3
     assert blk[5:, 5:].tolist() == np.eye(3, dtype=bool).tolist() and not mask[5:, :64].__eq__(0).any()
+    # the same over the slots after the pass's writes (the default export): a row sees its sequence's slots up to its own
+    _, _, mask, wsel, wmask = batch_inputs(np.zeros((10, 1), np.float32), spec, 8, 64, 16)
+    sm = slot_mask(mask, wsel, wmask) == 0
+    assert [sm[r].nonzero()[0].tolist() for r in range(5)] == [[0], [0, 1], [48, 49, 50, 51, 52], [48, 49, 50, 51, 52, 53], [16]]
+    assert not sm[5:].any()  # padding rows: nothing (all -1e9, a uniform softmax whose output is dropped)
     print("mask layout ok")
 
 
