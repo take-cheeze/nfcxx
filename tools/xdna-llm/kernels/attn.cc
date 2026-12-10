@@ -1,25 +1,27 @@
 // Attention on an attention core (chain_design.py): one KV head and its 6 query heads, for one decode step.
 // Each kernel is built alone (-DK_<name>).  fp32 math as hostops.c's attn_rows, with bf16 MACs:
 //   q, k: RMS norm * gain and RoPE in fp32 (three-product multiplies, relative error < 2^-16)
-//   scores q.k: q (times 1/sqrt(128)) split into bf16 hi + lo, the cached k rounded to bf16
-//   softmax online over blocks of 8 cached positions (fp32 exp), p split into hi + lo, v rounded to bf16
-// The cache streams in as blocks of [8 positions][128] k then the same v (fp32, the host's layout too).
+//   scores q.k: q (times log2(e)/sqrt(128)) split into bf16 hi + lo, k from the bf16 cache
+//   softmax online over blocks of 16 positions (fp32 2^x on log2-unit scores), p split into hi + lo, v bf16
+// The cache streams in as blocks of 16 positions (bf16, the host's layout too): k [64 dim pairs][16 positions][2]
+// (a vector: 16 positions x a dim pair, so scores need no lane reductions), then v [16 positions][128]; the current
+// position's block last: this position's k and v go into their slot there.
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
 #define HD 128
 #define NQ 6
-#define BLK 8
+#define KB 16
 // scratch: fp32 words of the core's h buffer
 #define S_T0 0     // int32: first valid slot of the streamed blocks
-#define S_T1 1     // int32: end slot (the current position's slot)
+#define S_T1 1     // int32: the current position's slot (the last valid one)
 #define S_CS 32    // cos [128] | signed sin [128]
 #define S_QH 288   // bf16 q * scale, hi [6][128] (384 words)
 #define S_QL 672   // lo
-#define S_KV 1056  // this position's k (normed, roped) and v: fp32 [2][128]
+#define S_KV 1056  // this position's k (normed, roped) and v: bf16 [2][128] (128 words)
 #define S_ACC 1312 // [6][128]
-#define S_M 2080   // running max [6][8] (each head's value in 8 lanes: the softmax stays in vector registers;
-#define S_L 2128   // running sum [6][8]; 1/sum after the last block           scalar fp32 is emulated in software)
+#define S_M 2080   // running max [6 heads][16 lanes, the same] (the softmax stays in vector registers: scalar fp32
+#define S_L 2176   // running sum [6][16 lanes, partial sums]; 1/sum after the last block    is emulated in software)
 // the config piece (from the per-token buffer): t0, t1 at word 32, the rope table at 64
 #define P_HDR 32
 #define P_CS 64
@@ -96,120 +98,143 @@ void ain_c(const uint8_t *__restrict r0_, const uint8_t *__restrict r1_, float *
   float *tmp = sc + S_ACC;
   bfloat16 *qh = (bfloat16 *)(sc + S_QH), *ql = (bfloat16 *)(sc + S_QL);
   for (int h = 0; h < NQ; h++) {
-    norm_rope(r0 + h * HD, r1, cs, true, 0.08838834764831845f, tmp);
+    norm_rope(r0 + h * HD, r1, cs, true, 0.12751743082459868f, tmp);  // 1/sqrt(128) log2(e)
     for (int c = 0; c < 4; c++) {
       sp32 s = split(aie::load_v<32>(tmp + 32 * c));
       aie::store_v(qh + h * HD + 32 * c, s.h);
       aie::store_v(ql + h * HD + 32 * c, s.l);
     }
   }
-  norm_rope(r0 + NQ * HD, r1 + HD, cs, false, 1.0f, sc + S_KV);
-  for (int i = 0; i < HD; i += 32) aie::store_v(sc + S_KV + HD + i, aie::load_v<32>(r0 + (NQ + 1) * HD + i));
+  norm_rope(r0 + NQ * HD, r1 + HD, cs, false, 1.0f, tmp);
+  bfloat16 *kv = (bfloat16 *)(sc + S_KV);
+  for (int i = 0; i < HD; i += 32) {
+    aie::store_v(kv + i, tobf(aie::load_v<32>(tmp + i)));
+    aie::store_v(kv + HD + i, tobf(aie::load_v<32>(r0 + (NQ + 1) * HD + i)));
+  }
   for (int i = 0; i < NQ * HD; i += 32) aie::store_v(sc + S_ACC + i, aie::zeros<float, 32>());
-  for (int i = 0; i < NQ * BLK; i += 16) {
-    aie::store_v(sc + S_M + i, aie::broadcast<float, 16>(-1e30f));
-    aie::store_v(sc + S_L + i, aie::zeros<float, 16>());
+  for (int i = 0; i < NQ * KB; i += 32) {
+    aie::store_v(sc + S_M + i, aie::broadcast<float, 32>(-1e30f));
+    aie::store_v(sc + S_L + i, aie::zeros<float, 32>());
   }
 }
 #endif
 
 #ifdef K_ABLK
-struct sp16 {
-  b16 h, l;
-};
-static inline sp16 split16(v16 a) {
-  a16 x;
-  x.from_vector(a);
-  b16 h = x.to_vector<bfloat16>();
-  return {h, aie::msc(x, h, aie::broadcast<bfloat16, 16>(1.0f)).to_vector<bfloat16>()};
-}
-static inline v16 fms(sp16 a, sp16 b) { return aie::mac(aie::mac(aie::mul(a.h, b.h), a.h, b.l), a.l, b.h).to_vector<float>(); }
-static inline v16 fm16(v16 a, v16 b) { return fms(split16(a), split16(b)); }
-
 // exp(x) for x <= 0 in fp32: y = x log2(e) = n + f (n rounded, |f| <= 1/2), e^(f ln 2) from a degree-6 Taylor
 // polynomial (|f ln 2| <= 0.347: relative error ~1e-7), 2^n added to the exponent bits
-static inline v16 exp_le0(v16 x) {
-  const sp16 l2e = split16(aie::broadcast<float, 16>(1.4426950408889634f));
-  const sp16 ln2 = split16(aie::broadcast<float, 16>(0.6931471805599453f));
-  v16 y = aie::max(fms(split16(x), l2e), -126.0f);
-  aie::vector<int32, 16> n = aie::to_fixed<int32>(y, 0);  // nearest (the kernels set conv_even)
-  sp16 t = split16(fms(split16(aie::sub(y, aie::to_float<float>(n, 0))), ln2));
-  const float c[7] = {1.0f, 1.0f, 1.0f / 2, 1.0f / 6, 1.0f / 24, 1.0f / 120, 1.0f / 720};
-  v16 p = aie::broadcast<float, 16>(c[6]);
-  for (int k = 5; k >= 0; k--) p = aie::add(fms(split16(p), t), c[k]);
-  return aie::add(p.cast_to<int32>(), aie::upshift(n, 23)).cast_to<float>();
+extern "C++" {  // (a template: C++ linkage inside the extern "C" block)
+// 2^x for x <= 0 in fp32: x = n + f (n rounded, |f| <= 1/2, exact), 2^f = e^(f ln 2) from a degree-5 Taylor
+// polynomial (|f ln 2| <= 0.347: relative error < 3e-6), 2^n added to the exponent bits
+template <unsigned N>
+static inline aie::vector<float, N> exp2_le0(aie::vector<float, N> x) {
+  using V = aie::vector<float, N>;
+  using B = aie::vector<bfloat16, N>;
+  using A = aie::accum<accfloat, N>;
+  struct S {
+    B h, l;
+  };
+  auto sp = [](V a) {
+    A t;
+    t.from_vector(a);
+    B h = t.template to_vector<bfloat16>();
+    return S{h, aie::msc(t, h, aie::broadcast<bfloat16, N>(1.0f)).template to_vector<bfloat16>()};
+  };
+  auto fms = [](S a, S b) { return aie::mac(aie::mac(aie::mul(a.h, b.h), a.h, b.l), a.l, b.h).template to_vector<float>(); };
+  V y = aie::max(x, -126.0f);
+  aie::vector<int32, N> n = aie::to_fixed<int32>(y, 0);  // nearest (the kernels set conv_even)
+  S f = sp(aie::sub(y, aie::to_float<float>(n, 0)));
+  const float c[6] = {1.0f, 0.6931471805599453f, 0.2402265069591007f, 0.05550410866482158f, 0.009618129107628477f,
+                      0.0013333558146428443f};
+  V p = aie::broadcast<float, N>(c[5]);
+  for (int k = 4; k >= 0; k--) p = aie::add(fms(sp(p), f), c[k]);
+  return aie::add(p.template cast_to<int32>(), aie::upshift(n, 23)).template cast_to<float>();
+}
 }
 
-// rows [nr][128] of k and v (fp32), rows [v0, v1) valid: scores, the online softmax, the weighted v sum
-static void rows(const float *K, const float *V, int nr, int v0, int v1, float *sc, uint16_t *xs) {
+static inline v32 bcast16(v16 a, v16 b) { return aie::concat(a, b); }
+static inline v16 fm16(v16 a, v16 b) { return fm(aie::concat(a, a), aie::concat(b, b)).extract<16>(0); }
+
+// one block: k [64][16][2], v [16][128] bf16, slots [v0, v1) valid: scores, the online softmax, the weighted v sum.
+// Scores and probabilities are [head][16 slots]; the running sums stay per lane until the last block.  Scores are in
+// log2 units (q carries log2 e).  A head's running max moves only when a block's max exceeds it by more than 8 (p <=
+// 2^8 otherwise): most blocks skip the rescale.
+static void block(const bfloat16 *Kt, const bfloat16 *V, int v0, int v1, float *sc) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  const bfloat16 *qh = (const bfloat16 *)(sc + S_QH), *ql = (const bfloat16 *)(sc + S_QL);
-  bfloat16 *vb = (bfloat16 *)xs;
-  alignas(32) float s[NQ * BLK];  // scores [head][slot]; invalid slots -1e30 (only stores: no scalar fp32 math)
-  for (int i = 0; i < BLK; i++) {
-    if (i >= nr) {
-      for (int h = 0; h < NQ; h++) s[h * BLK + i] = -1e30f;
-      continue;
+  const uint32_t *qh = (const uint32_t *)(sc + S_QH), *ql = (const uint32_t *)(sc + S_QL);  // [head][dim pair]
+  alignas(64) float s[NQ * KB];
+  alignas(64) static const int32_t iota[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  aie::vector<int32, 16> io = aie::load_v<16>(iota);
+  aie::mask<16> ok = aie::ge(io, v0) & aie::lt(io, v1);
+  // scores, three heads at a time (three accumulator chains interleave): lanes (slot, dim parity)
+  for (int g = 0; g < NQ; g += 3) {
+    const uint32_t *h0 = qh + g * 64, *l0 = ql + g * 64;
+    a32 A0 = aie::zeros<accfloat, 32>(), A1 = aie::zeros<accfloat, 32>(), A2 = aie::zeros<accfloat, 32>();
+#pragma clang loop unroll_count(2)
+    for (int dp = 0; dp < 64; dp++) {
+      b32 k = aie::load_v<32>(Kt + dp * 32);
+      A0 = aie::mac(aie::mac(A0, aie::broadcast<uint32, 16>(h0[dp]).cast_to<bfloat16>(), k),
+                    aie::broadcast<uint32, 16>(l0[dp]).cast_to<bfloat16>(), k);
+      A1 = aie::mac(aie::mac(A1, aie::broadcast<uint32, 16>(h0[64 + dp]).cast_to<bfloat16>(), k),
+                    aie::broadcast<uint32, 16>(l0[64 + dp]).cast_to<bfloat16>(), k);
+      A2 = aie::mac(aie::mac(A2, aie::broadcast<uint32, 16>(h0[128 + dp]).cast_to<bfloat16>(), k),
+                    aie::broadcast<uint32, 16>(l0[128 + dp]).cast_to<bfloat16>(), k);
     }
-    b32 k[4];
-    for (int c = 0; c < 4; c++) {
-      k[c] = tobf(aie::load_v<32>(K + i * HD + 32 * c));
-      aie::store_v(vb + i * HD + 32 * c, tobf(aie::load_v<32>(V + i * HD + 32 * c)));
-    }
-    bool ok = i >= v0 && i < v1;
-    for (int h = 0; h < NQ; h++) {
-      a32 a = aie::mul(aie::load_v<32>(qh + h * HD), k[0]);
-      a = aie::mac(a, aie::load_v<32>(ql + h * HD), k[0]);
-      for (int c = 1; c < 4; c++) {
-        a = aie::mac(a, aie::load_v<32>(qh + h * HD + 32 * c), k[c]);
-        a = aie::mac(a, aie::load_v<32>(ql + h * HD + 32 * c), k[c]);
-      }
-      s[h * BLK + i] = ok ? aie::reduce_add(a.to_vector<float>()) : -1e30f;
+    const v16 neg = aie::broadcast<float, 16>(-1e30f);
+    v32 t0 = A0.to_vector<float>(), t1 = A1.to_vector<float>(), t2 = A2.to_vector<float>();
+    aie::store_v(s + g * KB, aie::select(neg, aie::add(aie::filter_even(t0, 1), aie::filter_odd(t0, 1)), ok));
+    aie::store_v(s + (g + 1) * KB, aie::select(neg, aie::add(aie::filter_even(t1, 1), aie::filter_odd(t1, 1)), ok));
+    aie::store_v(s + (g + 2) * KB, aie::select(neg, aie::add(aie::filter_even(t2, 1), aie::filter_odd(t2, 1)), ok));
+  }
+  // online softmax, a head pair a 32-lane vector.  First the rare part, in memory (values live across a branch came
+  // out wrong): a head's m moves to the block max if that exceeds it by more than 8; then l, acc *= 2^(m - m')
+  for (int q = 0; q < NQ / 2; q++) {
+    v32 x = aie::load_v<32>(s + 32 * q);
+    v32 bm = bcast16(aie::broadcast<float, 16>(aie::reduce_max(x.extract<16>(0))),
+                     aie::broadcast<float, 16>(aie::reduce_max(x.extract<16>(1))));
+    v32 mo = aie::load_v<32>(sc + S_M + 32 * q);
+    aie::mask<32> chg = aie::gt(bm, aie::add(mo, 8.0f));
+    if (chg.empty()) continue;
+    v32 mn = aie::select(mo, bm, chg);
+    aie::store_v(sc + S_M + 32 * q, mn);
+    alignas(64) float av[32];
+    v32 al = exp2_le0<32>(aie::sub(mo, mn));
+    aie::store_v(av, al);
+    aie::store_v(sc + S_L + 32 * q, fm(aie::load_v<32>(sc + S_L + 32 * q), al));
+    for (int j = 0; j < 2; j++) {
+      if (!chg.test(16 * j)) continue;
+      sp32 as = split(aie::broadcast<float, 32>(av[16 * j]));
+      float *acc = sc + S_ACC + (2 * q + j) * HD;
+      for (int c = 0; c < 4; c++) aie::store_v(acc + 32 * c, mul3(split(aie::load_v<32>(acc + 32 * c)), as).to_vector<float>());
     }
   }
-  // online softmax, two heads a 16-lane vector: m' = max(m, max s), p = exp(s - m'), l' = l alpha + sum p with
-  // alpha = exp(m - m') (all six heads' in one vector)
-  alignas(32) float pv[NQ * BLK], av[16];
-  // (the three head pairs written out: their exps are independent chains the scheduler interleaves)
-  v16 v[3], mn[3], dm = aie::zeros<float, 16>();
-  for (int q = 0; q < 3; q++) {
-    v[q] = aie::load_v<16>(s + 16 * q);
-    v16 mo = aie::load_v<16>(sc + S_M + 16 * q);
-    v16 bm = aie::concat(aie::broadcast<float, 8>(aie::reduce_max(v[q].extract<8>(0))),
-                         aie::broadcast<float, 8>(aie::reduce_max(v[q].extract<8>(1))));
-    mn[q] = aie::max(mo, bm);
-    v16 d = aie::sub(mo, mn[q]);
-    dm[2 * q] = d[0];
-    dm[2 * q + 1] = d[8];
-    aie::store_v(sc + S_M + 16 * q, mn[q]);
+  // p = 2^(s - m) (0 in invalid slots), l += p
+  alignas(64) bfloat16 ph[NQ * KB], pl[NQ * KB];
+  for (int q = 0; q < NQ / 2; q++) {
+    v32 x = aie::load_v<32>(s + 32 * q), mn = aie::load_v<32>(sc + S_M + 32 * q);
+    v32 e = aie::select(exp2_le0<32>(aie::sub(x, mn)), aie::zeros<float, 32>(),
+                        aie::lt(x, aie::broadcast<float, 32>(-1e29f)));
+    aie::store_v(sc + S_L + 32 * q, aie::add(aie::load_v<32>(sc + S_L + 32 * q), e));
+    sp32 t = split(e);
+    aie::store_v(ph + 32 * q, t.h);
+    aie::store_v(pl + 32 * q, t.l);
   }
-  v16 e0 = exp_le0(aie::sub(v[0], mn[0])), e1 = exp_le0(aie::sub(v[1], mn[1]));
-  v16 e2 = exp_le0(aie::sub(v[2], mn[2])), ea = exp_le0(dm);
-  aie::store_v(pv, e0);
-  aie::store_v(pv + 16, e1);
-  aie::store_v(pv + 32, e2);
-  aie::store_v(av, ea);
-  for (int q = 0; q < NQ * BLK; q += 16) {
-    v16 pe = aie::load_v<16>(pv + q);
-    v16 al = aie::concat(aie::broadcast<float, 8>(av[q / 8]), aie::broadcast<float, 8>(av[q / 8 + 1]));
-    v16 ps = aie::concat(aie::broadcast<float, 8>(aie::reduce_add(pe.extract<8>(0))),
-                         aie::broadcast<float, 8>(aie::reduce_add(pe.extract<8>(1))));
-    aie::store_v(sc + S_L + q, aie::add(fm16(aie::load_v<16>(sc + S_L + q), al), ps));
-  }
-  // acc' = acc alpha + sum_i p_i v_i: the four 32-dim accumulators of a head live, each p split once
+  // acc += sum_i p_i v_i, the four 32-dim accumulators of a head live
   for (int h = 0; h < NQ; h++) {
-    sp32 as = split(aie::broadcast<float, 32>(av[h]));
     float *acc = sc + S_ACC + h * HD;
-    a32 a0 = mul3(split(aie::load_v<32>(acc)), as), a1 = mul3(split(aie::load_v<32>(acc + 32)), as);
-    a32 a2 = mul3(split(aie::load_v<32>(acc + 64)), as), a3 = mul3(split(aie::load_v<32>(acc + 96)), as);
-    for (int i = 0; i < nr; i++) {
-      sp32 p = split(aie::broadcast<float, 32>(pv[h * BLK + i]));
-      const bfloat16 *v = vb + i * HD;
+    a32 a0, a1, a2, a3;
+    a0.from_vector(aie::load_v<32>(acc));
+    a1.from_vector(aie::load_v<32>(acc + 32));
+    a2.from_vector(aie::load_v<32>(acc + 64));
+    a3.from_vector(aie::load_v<32>(acc + 96));
+#pragma clang loop unroll_count(8)
+    for (int i = 0; i < KB; i++) {
+      b32 pH = aie::broadcast<bfloat16, 32>(ph[h * KB + i]), pL = aie::broadcast<bfloat16, 32>(pl[h * KB + i]);
+      const bfloat16 *v = V + i * HD;
       b32 v0 = aie::load_v<32>(v), v1 = aie::load_v<32>(v + 32), v2 = aie::load_v<32>(v + 64), v3 = aie::load_v<32>(v + 96);
-      a0 = aie::mac(aie::mac(a0, p.h, v0), p.l, v0);
-      a1 = aie::mac(aie::mac(a1, p.h, v1), p.l, v1);
-      a2 = aie::mac(aie::mac(a2, p.h, v2), p.l, v2);
-      a3 = aie::mac(aie::mac(a3, p.h, v3), p.l, v3);
+      a0 = aie::mac(aie::mac(a0, pH, v0), pL, v0);
+      a1 = aie::mac(aie::mac(a1, pH, v1), pL, v1);
+      a2 = aie::mac(aie::mac(a2, pH, v2), pL, v2);
+      a3 = aie::mac(aie::mac(a3, pH, v3), pL, v3);
     }
     aie::store_v(acc, a0.to_vector<float>());
     aie::store_v(acc + 32, a1.to_vector<float>());
@@ -217,34 +242,37 @@ static void rows(const float *K, const float *V, int nr, int v0, int v1, float *
     aie::store_v(acc + 96, a3.to_vector<float>());
   }
 }
-#endif
 
-#ifdef K_ABLK
-// streamed block b of nb, k [8][128] then v [8][128]; slots t0 .. t1 - 1 (of all the blocks) are valid.  After the
-// last block: this position (its own k and v), then 1/sum.
-void ablk_c(const uint8_t *__restrict k, const uint8_t *__restrict v, float *__restrict sc, uint16_t *__restrict xs,
-            int32_t b, int32_t nb) {
+// streamed block b of nb: k [64][16][2], v [16][128] bf16; slots t0 .. t1 (of all the blocks) are valid, t1 this
+// position's (its k and v from the scratch go in first).  After the last block: 1/sum.
+void ablk_c(uint8_t *__restrict k, uint8_t *__restrict v, float *__restrict sc, int32_t b, int32_t nb) {
   const int32_t *hd = (const int32_t *)sc;
-  int t0 = hd[S_T0] - b * BLK, t1 = hd[S_T1] - b * BLK;
-  rows((const float *)k, (const float *)v, BLK, t0 < 0 ? 0 : t0, t1 > BLK ? BLK : t1, sc, xs);
-  if (b != nb - 1) return;
-  rows(sc + S_KV, sc + S_KV + HD, 1, 0, 1, sc, xs);
-  for (int q = 0; q < NQ * BLK; q += 16) {
-    v16 l = aie::load_v<16>(sc + S_L + q);
-    v16 r = aie::inv(l);
-    for (int n = 0; n < 2; n++) r = fm16(r, aie::sub(2.0f, fm16(l, r)));  // Newton: r (2 - l r)
-    aie::store_v(sc + S_L + q, r);
+  int t0 = hd[S_T0] - b * KB, cur = hd[S_T1] - b * KB;
+  if (cur < KB) {
+    const uint32_t *kv = (const uint32_t *)(sc + S_KV);
+    uint32_t *K32 = (uint32_t *)k;
+    for (int dp = 0; dp < HD / 2; dp++) K32[dp * KB + cur] = kv[dp];
+    for (int c = 0; c < HD; c += 32)
+      aie::store_v((bfloat16 *)v + cur * HD + c, aie::load_v<32>((const bfloat16 *)(sc + S_KV) + HD + c));
   }
+  block((const bfloat16 *)k, (const bfloat16 *)v, t0 < 0 ? 0 : t0, cur < KB ? cur + 1 : KB, sc);
+  if (b != nb - 1) return;
+  alignas(64) float sum[16];
+  for (int h = 0; h < NQ; h++) sum[h] = aie::reduce_add(aie::load_v<16>(sc + S_L + h * KB));
+  for (int h = NQ; h < 16; h++) sum[h] = 1.0f;
+  v16 l = aie::load_v<16>(sum), r = aie::inv(l);
+  for (int n = 0; n < 2; n++) r = fm16(r, aie::sub(2.0f, fm16(l, r)));  // Newton: r (2 - l r)
+  aie::store_v(sc + S_L, r);
 }
 #endif
 
 #ifdef K_AOUT
-// output piece i (16 words): 0..23 the attention output (bf16, head i/4, 32 dims), 24..39 this position's k, v
+// output piece i (16 words): 0..23 the attention output (bf16, head i/4, 32 dims), 24..31 this position's k, v (bf16)
 void aout_c(const float *__restrict sc, float *__restrict o, int32_t i) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   if (i < 4 * NQ) {
     int h = i >> 2, c = i & 3;
-    v32 v = mul3(split(aie::load_v<32>(sc + S_ACC + h * HD + 32 * c)), split(aie::broadcast<float, 32>(sc[S_L + h * BLK])))
+    v32 v = mul3(split(aie::load_v<32>(sc + S_ACC + h * HD + 32 * c)), split(aie::broadcast<float, 32>(sc[S_L + h])))
                 .to_vector<float>();
     aie::store_v((bfloat16 *)o, tobf(v));
   } else {

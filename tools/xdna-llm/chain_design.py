@@ -62,10 +62,13 @@ ARENA = A_Y + 2 * INTER * NT
 # logits.  25 launches then queue up front with no host work in between.
 BLOCK = (ARENA * 4 + 0xFFFF) // 0x10000 * 0x10000
 BLOCKW = BLOCK // 4
-# KV cache, per layer: [KV head][block of 8 positions][k [8][128], v [8][128]] fp32 (MAXLEN positions + one block)
+# KV cache, per layer: [KV head][block of KB positions][k [64 dim pairs][KB][2], v [KB][128]] bf16 (MAXLEN positions
+# + one block); sizes and offsets in fp32 words (bf16 pairs).  A block is the attention FIFO's two 4096 B objects;
+# k's layout makes an attention core's vector 16 positions x a dim pair (scores without lane reductions).
 NKV, HD, MAXLEN = 4, 128, 4096
-NB = MAXLEN // 8 + 1
-KVB = 2 * 8 * HD
+KB = 16
+NB = MAXLEN // KB + 1
+KVB = KB * HD
 CACHE = NKV * NB * KVB
 # multi-row shapes (rows, k): the LM head in 6 launches
 VOCAB, HEAD_PARTS = 107520, 6
@@ -113,14 +116,14 @@ KINDS = {"first": (0, 8, 0), "mid": (1, 8, 1), "midf": (1, 8, 1), "last": (1, 21
 TOKK = {k: i for i, k in enumerate(KINDS)}
 TOKW = len(KINDS) * PIECE
 PATCHED = ("mid", "midf", "last")  # instruction streams patched per token (the cache fill and the k/v write)
-KVP0 = (1, 2, 8 * KVB + 3 * HD)    # (first block, blocks, k/v word offset) they are built with
+KVP0 = (1, 2, 5, 3)  # (first block, blocks, the position's block, its slot) they are built with
 
 
 @iron.jit
 def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_last: CompileTime[int],
           rows: CompileTime[str] = "", att: CompileTime[int] = 0, tokk: CompileTime[int] = 0,
-          kv_lo8: CompileTime[int] = KVP0[0], kv_nobj: CompileTime[int] = KVP0[1],
-          kv_poff: CompileTime[int] = KVP0[2]):
+          kv_lo: CompileTime[int] = KVP0[0], kv_nobj: CompileTime[int] = KVP0[1],
+          kv_blk: CompileTime[int] = KVP0[2], kv_cur: CompileTime[int] = KVP0[3]):
     f32 = np.float32
     piece_ty = np.ndarray[(PIECE,), np.dtype[f32]]
     c_ty = np.ndarray[(CHUNKB,), np.dtype[np.uint8]]
@@ -159,7 +162,7 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
                                 compile_flags=["-DK_GEMMR", "-DGEMMR_NAME=gemmr4_c"])
     k_acp = KA("ACP", [piece_ty, h_ty])
     k_ain = KA("AIN", [c4_ty, c4_ty, h_ty])
-    k_ablk = KA("ABLK", [c4_ty, c4_ty, h_ty, xin_ty, i32, i32])
+    k_ablk = KA("ABLK", [c4_ty, c4_ty, h_ty, i32, i32])
     k_aout = KA("AOUT", [h_ty, o_ty, i32])
     akerns = [k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr]
 
@@ -262,15 +265,15 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
         vin.release(1)
         rows_mode(vin, af, aof, cfg, xin, h1, k_gemmr4, k_ldx, k_emitr)
         for _ in range_(cfg[0]):
-            for _ in range_(cfg[CFG_ATT]):  # attention: the record, then the cached blocks, then 40 output pieces
+            for _ in range_(cfg[CFG_ATT]):  # attention: the record, then the cache blocks, then 32 output pieces
                 r = af.acquire(2)
                 k_ain(r[0], r[1], h1)
                 af.release(2)
                 for b in range_(cfg[CFG_NOBJ]):
                     kv = af.acquire(2)
-                    k_ablk(kv[0], kv[1], h1, xin, b, cfg[CFG_NOBJ])
+                    k_ablk(kv[0], kv[1], h1, b, cfg[CFG_NOBJ])
                     af.release(2)
-                for i in range_(4 * NQH + 2 * HD // ROWS):
+                for i in range_(4 * NQH + HD // ROWS):
                     o = aof.acquire(1)
                     k_aout(h1, o, i)
                     aof.release(1)
@@ -380,12 +383,15 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
             for j in range(NATT):
                 ap[j].fill(ar, group=g, offset=A_QKV + j * BJ, sizes=[1, 1, 1, 2 * CODEB // 4], strides=[0, 0, 0, 1],
                            transfer_len=2 * CODEB // 4)
-                ap[j].fill(kvc, group=g, offset=(j * NB + kv_lo8) * KVB, sizes=[1, 1, 1, kv_nobj * KVB],
+                ap[j].fill(kvc, group=g, offset=(j * NB + kv_lo) * KVB, sizes=[1, 1, 1, kv_nobj * KVB],
                            strides=[0, 0, 0, 1], transfer_len=kv_nobj * KVB)
                 ao[j].drain(ar, wait=True, group=g, offset=A_ATT + j * NQH * HD // 2, sizes=[1, 1, 1, NQH * HD // 2],
                             strides=[0, 0, 0, 1], transfer_len=NQH * HD // 2)
-                ao[j].drain(kvc, wait=True, group=g, offset=j * NB * KVB + kv_poff, sizes=[1, 1, 2, HD],
-                            strides=[0, 0, KVB // 2, 1], transfer_len=2 * HD)
+                kb = (j * NB + kv_blk) * KVB  # this position's k: a dim pair every KB words; v: a row
+                ao[j].drain(kvc, wait=True, group=g, offset=kb + kv_cur, sizes=[1, 1, HD // 2, 1],
+                            strides=[0, 0, KB, 1], transfer_len=HD // 2)
+                ao[j].drain(kvc, wait=True, group=g, offset=kb + KVB // 2 + kv_cur * HD // 2,
+                            sizes=[1, 1, 1, HD // 2], strides=[0, 0, 0, 1], transfer_len=HD // 2)
             g.finish()
             g = TaskGroup()
         if do_a:
@@ -446,7 +452,7 @@ def _spec(kind):
 
 def build(bdir, kinds=None):
     """one xclbin (every kind has the same core programs) and an instruction stream per kind; for the PATCHED kinds,
-    patch.npz: the instruction words that encode (first cache block, blocks, k/v offset), linear in each"""
+    patch.npz: the instruction words that encode the cache parameters (KVP0), linear in each"""
     for kind in kinds or list(KINDS) + [f"rows_{s}" for s in SHAPES]:
         out = Path(bdir) / kind
         out.mkdir(parents=True, exist_ok=True)
@@ -461,22 +467,19 @@ def derive_patch(out, kind):
     def variant(kvp, name):
         d = out / name
         d.mkdir(exist_ok=True)
-        kw = dict(_spec(kind), kv_lo8=kvp[0], kv_nobj=kvp[1], kv_poff=kvp[2])
+        kw = dict(_spec(kind), kv_lo=kvp[0], kv_nobj=kvp[1], kv_blk=kvp[2], kv_cur=kvp[3])
         chain.specialize(**kw).compile(xclbin_path=d / "final.xclbin", inst_path=d / "insts.bin")
         w = np.fromfile(d / "insts.bin", np.uint32).astype(np.int64)
         assert w.size == base.size, f"{kind}: instruction stream length changes with {kvp}"
         return w
 
-    steps = [(1, 0, 0), (0, 1, 0), (0, 0, HD)]
     coef = []
-    for k, st in enumerate(steps):
-        kvp = tuple(a + b for a, b in zip(KVP0, st))
-        dw = variant(kvp, f"v{k}") - base
-        assert np.all(dw % st[k] == 0), f"{kind}: non-integral coefficient"
-        coef.append(dw // st[k])
+    for k in range(len(KVP0)):
+        kvp = tuple(a + (k == i) for i, a in enumerate(KVP0))
+        coef.append(variant(kvp, f"v{k}") - base)
     coef = np.stack(coef)
     idx = np.nonzero(coef.any(axis=0))[0]
-    test = (KVP0[0] + 37, KVP0[1] + 11, KVP0[2] + 5 * KVB + 2 * HD)  # a combined change must be predicted exactly
+    test = (KVP0[0] + 37, KVP0[1] + 11, KVP0[2] + 101, KVP0[3] + 9)  # a combined change must be predicted exactly
     w = variant(test, "vt")
     pred = base[idx] + (np.array(test) - np.array(KVP0)) @ coef[:, idx]
     assert np.array_equal(w[idx], pred) and np.array_equal(np.delete(w, idx), np.delete(base, idx)), \
@@ -490,12 +493,13 @@ def patch_insts(words, p, kvp):
 
 
 def kv_params(pos, window=None):
-    """(first cache block, blocks, k/v word offset) and the header (t0, t1) of a decode step at pos: the cached
-    positions lo .. pos-1 stream in as whole blocks from lo // 8; slots t0 .. t1-1 of those are valid"""
+    """(first cache block, blocks, pos's block, its slot) and the header (t0, t1) of a decode step at pos: positions
+    lo .. pos stream in as whole blocks from lo // KB, pos's own block last (the core puts pos's k/v in slot t1);
+    slots t0 .. t1 of those are valid"""
     lo = 0 if window is None else max(0, pos - window + 1)
-    lo8 = lo // 8
-    nobj = (pos - 1) // 8 - lo8 + 1
-    return (lo8, nobj, (pos // 8) * KVB + (pos % 8) * HD), (lo - lo8 * 8, pos - lo8 * 8)
+    lo16 = lo // KB
+    nobj = pos // KB - lo16 + 1
+    return (lo16, nobj, pos // KB, pos % KB), (lo - lo16 * KB, pos - lo16 * KB)
 
 
 def qkv_order():

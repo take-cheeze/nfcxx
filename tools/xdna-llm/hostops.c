@@ -1,6 +1,6 @@
 // Host-side work of plamo3_chain.py (loaded with ctypes, built on first use):
 //   attn_rows     attention of consecutive positions for one layer: q/k RMS norm and RoPE, the new k/v into the
-//                 fp32 cache, softmax(q K^T * scale) V, bf16 (nearest even) output; (row, head) pairs in parallel
+//                 bf16 cache, softmax(q K^T * scale) V, bf16 (nearest even) output; (row, KV head) pairs in parallel
 //   stage_rows    the multi-row passes' input: optional RMS norm * gain, bf16, the kernel's [k/512][256][rows][2]
 //                 layout, and the -136 fold of every row
 //   finish_*      their output: (raw - fold) * row scale, then a residual update or SwiGLU (staged for down)
@@ -42,57 +42,102 @@ static int nthreads(void) {
 }
 void hostops_threads(int n) { nthr = n < 1 ? 1 : n; }
 
+static inline float bf16f(uint16_t b);
+
 // softmax(q K^T * scale) V over n cached positions, bf16 out
-// the KV cache of one layer (the NPU's layout): [KV head][block of 8 positions][k [8][HD], v [8][HD]]
-#define KVB (2 * 8 * HD)
-static inline float *kpos(float *c, int nb, int h, int pos) {
-  return c + ((size_t)h * nb + pos / 8) * KVB + (pos % 8) * HD;
+// the KV cache of one layer (the NPU's layout): [KV head][block of 16 positions][k [HD/2][16][2], v [16][HD]] bf16
+#define KB 16
+#define KVB (2 * KB * HD)
+static inline uint16_t *kblk(uint16_t *c, int nb, int h, int pos) { return c + ((size_t)h * nb + pos / KB) * KVB; }
+#define KAT(b, pos, d) ((b)[((d) >> 1) * 2 * KB + ((pos) % KB) * 2 + ((d) & 1)])  // k[pos][d] in its block b
+#define VROW(b, pos) ((b) + KVB / 2 + ((pos) % KB) * HD)
+
+static inline float u2f(uint32_t u) {
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
 }
 
-static void attend(const float *qh, float *c, int nb, int h, int lo, int n, float scale, uint16_t *out) {
-  float s[8192], acc[HD];
-  float mx = -INFINITY;
-  for (int t = 0; t < n; t++) {
-    const float *K = kpos(c, nb, h, lo + t);
-    float d = 0.0f;
-    for (int i = 0; i < HD; i++) d += qh[i] * K[i];
-    s[t] = d * scale;
-    if (s[t] > mx) mx = s[t];
+// the g query heads of KV head h (q, out: [g][HD]) over positions lo .. lo+n-1: each k and v converted once for all g
+#define GMAX 8
+static void attend(const float *q, int g, uint16_t *c, int nb, int h, int lo, int n, float scale, uint16_t *out) {
+  float *s = malloc(sizeof(float) * g * n), acc[GMAX][HD], mx[GMAX], sum[GMAX];
+  for (int e = 0; e < g; e++) mx[e] = -INFINITY;
+  for (int b = lo / KB; b <= (lo + n - 1) / KB; b++) {  // a block's 16 scores at once: k as dim pairs (uint32)
+    const uint32_t *K = (const uint32_t *)(c + ((size_t)h * nb + b) * KVB);
+    float t[GMAX][KB] = {{0}};
+    for (int dp = 0; dp < HD / 2; dp++) {
+      float k0[KB], k1[KB];
+      for (int j = 0; j < KB; j++) {
+        uint32_t u = K[dp * KB + j];
+        k0[j] = u2f(u << 16);
+        k1[j] = u2f(u & 0xFFFF0000u);
+      }
+      for (int e = 0; e < g; e++) {
+        float q0 = q[e * HD + 2 * dp], q1 = q[e * HD + 2 * dp + 1];
+        for (int j = 0; j < KB; j++) t[e][j] += q0 * k0[j] + q1 * k1[j];
+      }
+    }
+    for (int j = 0; j < KB; j++) {
+      int p = b * KB + j - lo;
+      if (p < 0 || p >= n) continue;
+      for (int e = 0; e < g; e++) {
+        float v = s[e * n + p] = t[e][j] * scale;
+        if (v > mx[e]) mx[e] = v;
+      }
+    }
   }
-  float sum = 0.0f;
-  for (int t = 0; t < n; t++) sum += (s[t] = vexpf(s[t] - mx));
-  for (int i = 0; i < HD; i++) acc[i] = 0.0f;
-  for (int t = 0; t < n; t++) {
-    const float *V = kpos(c, nb, h, lo + t) + KVB / 2;
-    for (int i = 0; i < HD; i++) acc[i] += s[t] * V[i];
+  for (int e = 0; e < g; e++) {
+    float *se = s + e * n, sm = 0.0f;
+    for (int t = 0; t < n; t++) sm += (se[t] = vexpf(se[t] - mx[e]));
+    sum[e] = sm;
+    for (int i = 0; i < HD; i++) acc[e][i] = 0.0f;
   }
-  float inv = 1.0f / sum;
-  for (int i = 0; i < HD; i++) out[i] = bf16(acc[i] * inv);
+  for (int t = 0; t < n; t++) {
+    const uint16_t *V = VROW(kblk(c, nb, h, lo + t), lo + t);
+    float v[HD];
+    for (int i = 0; i < HD; i++) v[i] = bf16f(V[i]);
+    for (int e = 0; e < g; e++) {
+      float p = s[e * n + t];
+      for (int i = 0; i < HD; i++) acc[e][i] += p * v[i];
+    }
+  }
+  for (int e = 0; e < g; e++) {
+    float inv = 1.0f / sum[e];
+    for (int i = 0; i < HD; i++) out[e * HD + i] = bf16(acc[e][i] * inv);
+  }
+  free(s);
 }
 
 // rows consecutive positions pos0.. of one layer: qkv [rows][(nh + 2 nkv) hd], cs [rows][2 hd] (this layer's rope
-// table per row), window 0 for full attention, cache: nb blocks a KV head (kpos).  Every row's k/v go into the cache
-// first; then the (row, head) pairs run in parallel (HOSTOPS_THREADS), row j attending to positions lo_j .. pos0 + j.
+// table per row), window 0 for full attention, cache: nb blocks a KV head (kblk).  Every row's k/v go into the cache
+// first; then the (row, KV head) pairs run in parallel (HOSTOPS_THREADS), row j attending to positions lo_j .. pos0 + j.
 // Returns -1 (nothing done) for an unsupported shape.
 int attn_rows(const float *qkv, int rows, int nh, int nkv, int hd, int pos0, int window, const float *cs,
-              const float *qn, const float *kn, float *cache, int nb, float scale, uint16_t *out) {
-  if (hd != HD || nh > 32 || rows > 16 || pos0 + rows > (nb - 1) * 8 || pos0 + rows > 8192) return -1;
+              const float *qn, const float *kn, uint16_t *cache, int nb, float scale, uint16_t *out) {
+  if (hd != HD || nh > 32 || rows > 16 || nh / nkv > GMAX || pos0 + rows > (nb - 1) * KB) return -1;
   int g = nh / nkv, w = (nh + 2 * nkv) * HD;
   static float q[16 * 32 * HD];
   for (int j = 0; j < rows; j++) {
     const float *x = qkv + (size_t)j * w, *c = cs + (size_t)j * 2 * HD;
     for (int h = 0; h < nh; h++) norm_rope(x + h * HD, qn, c, q + ((size_t)j * nh + h) * HD);
     for (int h = 0; h < nkv; h++) {
-      float *k = kpos(cache, nb, h, pos0 + j);
-      norm_rope(x + (nh + h) * HD, kn, c, k);
-      memcpy(k + KVB / 2, x + (nh + nkv + h) * HD, HD * sizeof(float));
+      int p = pos0 + j;
+      uint16_t *b = kblk(cache, nb, h, p), *v = VROW(b, p);
+      float t[HD];
+      norm_rope(x + (nh + h) * HD, kn, c, t);
+      for (int d = 0; d < HD; d++) {
+        KAT(b, p, d) = bf16(t[d]);
+        v[d] = bf16(x[(nh + nkv + h) * HD + d]);
+      }
     }
   }
 #pragma omp parallel for collapse(2) schedule(static) num_threads(rows > 1 ? nthreads() : 1)  // one row (a decode step): too little to share
   for (int j = 0; j < rows; j++)
-    for (int h = 0; h < nh; h++) {
+    for (int h = 0; h < nkv; h++) {
       int p = pos0 + j, lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
-      attend(q + ((size_t)j * nh + h) * HD, cache, nb, h / g, lo, p + 1 - lo, scale, out + ((size_t)j * nh + h) * HD);
+      size_t o = ((size_t)j * nh + h * g) * HD;
+      attend(q + o, g, cache, nb, h, lo, p + 1 - lo, scale, out + o);
     }
   return 0;
 }

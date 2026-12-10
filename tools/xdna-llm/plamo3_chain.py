@@ -166,7 +166,7 @@ class ChainModel:
 
     def _cache_sync(self, rng, to_dev):
         """the cache blocks of positions [lo, hi) of every layer and KV head, to or from the device"""
-        lo, hi = rng[0] // 8, (rng[1] - 1) // 8 + 1
+        lo, hi = rng[0] // C.KB, (rng[1] - 1) // C.KB + 1
         for c in self.cache:
             for h in range(C.NKV):
                 self._sync(c, (h * C.NB + lo) * C.KVB, (hi - lo) * C.KVB, to_dev)

@@ -100,31 +100,48 @@ has no headroom to give up a core).
 - Launch k (0 = the first, k = layer k-1) gets a view of two 64 KiB-aligned blocks of one buffer: its own (gains,
   inputs, scratch) and the next, where it writes the next launch's residual and q/k/v, regrouped per KV head (the
   qkv rows are permuted at packing) next to the layer's q/k norm gains: each attention core's input is one 8 KB read.
-- The KV cache is fp32 `[KV head][block of 8 positions][k [8][128], v [8][128]]` per layer, one buffer the host's
-  prompt passes write too: a step streams blocks lo/8 .. (p-1)/8 as one linear read (a strided k/v pattern would
-  need a 1024-long dimension; the shim's are 10 bits), and the attention core writes this position's k and v back.
+- The KV cache is bf16 `[KV head][block of 16 positions][k [64 dim pairs][16][2], v [16][128]]` per layer (a
+  block is 8 KB, the attention core's two FIFO objects), one buffer the host's prompt passes write too: a step
+  streams blocks lo/16 .. p/16 as one linear read (a strided k/v pattern would need a 1024-long dimension; the shim's
+  are 10 bits). The core puts this position's k and v into their slot of the last block in its own memory (so no
+  separate pass for it) and writes them back to the cache.
 - The cache read's offset and length and the k/v write's offset change every token. They are plain words of the
   instruction stream: the build compiles each patched kind (mid, midf, last) 4 more times with one parameter
-  changed, keeps the words that differ (20 a kind: 5 per attention core) and their coefficients, and checks that a
-  combined change is predicted exactly; a step rewrites them (3 instruction buffers of ~3 KB). The kind's config
-  piece (block count, valid slots, the rope table) comes from a per-token buffer.
-- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies), q.k with q split into bf16 hi + lo (k
-  rounded to bf16), an online softmax over 8-position blocks, p split hi + lo against v rounded to bf16. Its first
-  version took 14.2 us a block (1.8 us a position): scalar fp32 is emulated in software and its softmax bookkeeping
-  was scalar. Kept in vector registers (each head's max and sum in 8 lanes), with a degree-6 exp after rounding
-  (|t| <= 0.35) and each p split once, a block takes 3.5 us (one core, the NPU clock up).
+  changed (first block, block count, last block, slot), keeps the words that differ and their coefficients, and
+  checks that a combined change is predicted exactly; a step rewrites them (3 instruction buffers of ~3 KB). The
+  kind's config piece (block count, valid slots, the rope table) comes from a per-token buffer.
+- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies); q split into bf16 hi + lo and scaled by
+  log2(e)/sqrt(128) up front. AIE2P has no native bf16 matrix multiply (`aie::mmul` on bf16 is emulated with
+  32-lane elementwise MACs), so the scores are elementwise MACs laid out to need no reduction: a 32-lane k vector is
+  16 positions x one dim pair, a q pair is broadcast as one 32-bit word, three heads' chains run interleaved, and a
+  score is the even plus the odd lanes of its accumulator. The softmax keeps each head's max and partial sums in 16
+  lanes (summed once after the last block); the max moves only when a block's exceeds it by 8 (lazy rescale, rare),
+  and the exp is a 2^x polynomial (relative error < 3e-6). p is split hi + lo against the bf16 v rows read straight
+  from the FIFO object.
+- Measured per 16 positions streamed from DDR on one core (config, then blocks, checked against NumPy): the
+  previous kernel (fp32 cache, each (position, head) score a chain of 8 dependent MACs and a 5-level shuffle
+  reduction, ~70 cycles) 8.9 us; this one **2.1 us**, of which the shim stream of the 8 KB block alone is ~0.6 us.
+  (The 3.5 us an 8-position block quoted before came from a bench that never ran the config call, so its block
+  header was garbage and the scores loop was skipped.) Scalar fp32 is soft-float on the core, so all softmax
+  bookkeeping is vector masks. One Peano trap: vector values live across a branch holding the rescale came out
+  wrong, so the softmax runs as two passes, the rare rescale in memory first.
+- The host's attention (`--host-attn`, and the multi-row passes) reads the same bf16 cache: per (row, KV head) it
+  takes the 6 query heads together, block by block, converting each v row once: 0.6-0.8 ms a layer for 8 rows at
+  position 500 against 3.2-4.2 ms for the fp32 per-head loop before.
 
-Against the host's attention (the same build with `--host-attn`, alternated in one process, load average ~70):
+Decode ms/token by position: this build with NPU and with host attention (`--host-attn`), alternated in one
+process, and the previous build (fp32 cache, the per-head kernel) the same way right after (load average 130-145
+for both, best of 3 x 24 tokens):
 
-| position | NPU attention | host attention |
-|---|---|---|
-| 45 | **25.5 ms** | 27.3 ms |
-| 200 | **27.6 ms** | 30.3 ms |
-| 1000 | **39.3 ms** | 47.1 ms |
-| 3000 | **55.9 ms** | 71.2 ms |
+| position | NPU attention | host attention | previous: NPU | previous: host |
+|---|---|---|---|---|
+| 45 | **25.1 ms** | 26.7 ms | 25.8 ms | 28.5 ms |
+| 200 | **25.5 ms** | 28.6 ms | 28.1 ms | 32.8 ms |
+| 1000 | **28.1 ms** | 42.3 ms | 39.6 ms | 51.9 ms |
+| 3000 | **31.9 ms** | 53.0 ms | 56.5 ms | 84.9 ms |
 
-The attention outputs agree with the host's within 9e-3 (bf16 rounding of the output and the cache), this
-position's k/v exactly, the logits within 2e-3; `--check` is unchanged (11/11 at 0.140, 43/44 at 0.187, 28/28
+A cached position now costs ~2.3 us a token (~10 us before). The attention outputs agree with the host's within
+2.4e-3, the logits within 2e-3 (the same argmax); `--check` is unchanged (11/11 at 0.140, 43/44 at 0.187, also
 with `--spec`).
 
 **Glue math.** The norms, residual updates and SwiGLU run on every core between the GEMVs, and the weight stream
@@ -284,8 +301,8 @@ What remains between the queued prompt and the 2.6 ms a token of weight stream i
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips
-are gone; attention now costs the device ~14 us a cached position a token (the attention cores' kernel ~10, the
-cache stream the rest).
+are gone; attention then cost the device ~14 us a cached position a token, ~2.3 us since the bf16 cache and the
+kernel rework above.
 
 Where the 6.6 ms of decode went before (quiet host, before `hostops.c`): 25 launches x ~75 us of submit/complete is 1.9 ms;
 the in-launch DDR round trips of the cross-core gathers (3 a layer) and pipeline fill ~2.2 ms; host attention, the KV
