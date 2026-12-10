@@ -1,0 +1,1 @@
+- mrbbc: a program method whose parameters are used in arithmetic gets entries lowered with the Integer or Float facts that a hot call site proves of its arguments, so their operators skip the type tests (Mandelbrot 137.5 M to 110.1 M instructions); every other call (redefinition, send, method_missing, super) uses the generic entry.

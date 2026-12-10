@@ -41,6 +41,11 @@
 
 #include "nfcast_jit.hpp"
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+
 #if defined(__x86_64__) && defined(__linux__)
 #include <sched.h>
 #include <signal.h>
@@ -624,5 +629,299 @@ void write_report() {
 }
 
 }  // namespace prof
+
+// ---- exact counts (nfcast_jitprof.hpp, "count"; docs/notes/ast.md, "JIT counts") ----
+//
+// A record per counted loop: its names, its instructions with their segments and lines, its calls, and its counters (in the mapping
+// while the code lives, a copy once it is freed). The records are kept until exit (reset() drops the freed ones), so the file has
+// every loop of the run. With the runtime of `nfcxx --profile-ir` linked in (its __nfcxx_ir_register, a weak reference here) and
+// NFCXX_PROFILE_IR set, each loop is also given to it as an object of its own (its descriptor, version 2 of lib/prof/nfcxx_ir.c),
+// whose counters are the loop's: that runtime writes them with the program's functions, and keeps them when the code is freed
+// (__nfcxx_ir_unregister copies them). The records are never freed, so the descriptors stay valid for it.
+
+#if defined(__linux__)
+extern "C" void __nfcxx_ir_register(void* desc) __attribute__((weak));
+extern "C" void __nfcxx_ir_unregister(void* desc) __attribute__((weak));
+#define NFCAST_HAVE_IR 1
+#else
+#define NFCAST_HAVE_IR 0
+#endif
+
+namespace {
+
+struct IrDesc {  // lib/prof/nfcxx_ir.c's struct nfcxx_ir_desc, version 2
+  std::uint64_t version, nseg;
+  std::uint64_t* cnt;
+  std::uint8_t* on;
+  const char* str;
+  const std::uint32_t* cost;
+  std::uint64_t ncost;
+  const std::uint32_t* call;
+  std::uint64_t ncall;
+  std::uint64_t unused;
+  std::uint64_t storage;  // 0: global
+  void* tls;
+  std::uint64_t str_len;
+};
+
+struct CountRec {
+  std::string name, symbol, chunk;
+  std::vector<Code::CountInsn> insns;
+  std::vector<Code::CountCall> calls;
+  std::vector<std::string> callees;  // per call: the helper's name (dladdr), or its address
+  std::uint32_t nseg = 0, flag_safe = 0;
+  std::uintptr_t base = 0;           // where the code was mapped (the addresses of the per-instruction output)
+  std::uint64_t* live = nullptr;     // the counters while the code is mapped
+  std::vector<std::uint64_t> kept;   // their copy once it is freed
+  bool freed = false;
+  IrDesc desc{};
+  bool in_ir = false;
+  std::string str;
+  std::vector<std::uint32_t> cost, call;
+  std::uint8_t on = 0;
+  const std::uint64_t* counts() const { return freed ? kept.data() : live; }
+};
+
+struct CountBook {
+  std::mutex mu;
+  std::vector<std::unique_ptr<CountRec>> recs;
+  int state = -1;  // -1: the environment not read yet
+  bool on = false, ir = false;
+  std::string path;
+  bool atexit_set = false;
+};
+
+CountBook& count_book() {
+  static CountBook* b = new CountBook;  // never destroyed: the exit handler and late unregistrations use it
+  return *b;
+}
+
+void count_at_exit() {
+  std::string path;
+  {
+    CountBook& bk = count_book();
+    std::lock_guard<std::mutex> lk(bk.mu);
+    path = bk.path;
+  }
+  if (!path.empty() && !count::write(path)) std::fprintf(stderr, "nfcast JIT counts: cannot write %s\n", path.c_str());
+}
+
+void count_read_env_locked(CountBook& bk) {
+  if (bk.state >= 0) return;
+  bk.state = 1;
+  const char* p = std::getenv("NFCAST_JIT_COUNT");
+  if (p && *p && std::strcmp(p, "0") != 0) bk.path = p;
+#if NFCAST_HAVE_IR
+  const char* ir = std::getenv("NFCXX_PROFILE_IR");
+  bk.ir = __nfcxx_ir_register != nullptr && ir && *ir;
+#endif
+  bk.on = !bk.path.empty() || bk.ir;
+  if (!bk.path.empty() && !bk.atexit_set) {
+    bk.atexit_set = true;
+    std::atexit(count_at_exit);
+  }
+}
+
+std::string callee_name(std::uintptr_t fn) {
+#if defined(__linux__) || defined(__APPLE__)
+  Dl_info di;
+  if (dladdr(reinterpret_cast<void*>(fn), &di) && di.dli_sname && di.dli_saddr == reinterpret_cast<void*>(fn)) return di.dli_sname;
+#endif
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(fn));
+  return buf;
+}
+
+}  // namespace
+
+void count_register(Code& c) {
+  if (!c.counts) return;
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  std::unique_ptr<CountRec> r(new CountRec);
+  r->name = c.name;
+  r->symbol = c.symbol;
+  // the chunk: the symbol is "nfcast_jit:<chunk>:<line>:<kind>"
+  std::string sym = c.symbol;
+  std::size_t a = sym.find(':'), z = sym.rfind(':');
+  z = z == std::string::npos || z == 0 ? z : sym.rfind(':', z - 1);
+  r->chunk = a != std::string::npos && z != std::string::npos && z > a ? sym.substr(a + 1, z - a - 1) : std::string("?");
+  r->insns = c.count_insns;
+  r->calls = c.count_calls;
+  for (const Code::CountCall& k : c.count_calls) r->callees.push_back(k.callee_name ? k.callee_name : callee_name(k.callee));
+  r->nseg = c.nseg;
+  r->flag_safe = c.count_flag_safe;
+  r->live = c.counts;
+  r->base = reinterpret_cast<std::uintptr_t>(c.mem);
+#if NFCAST_HAVE_IR
+  if (bk.ir) {
+    // The tables of lib/prof/nfcxx_ir.c: {seg, fn, file, line, ninstr} per (segment, line), {seg, fn, file, line, callee} per call;
+    // the strings are the loop's symbol, its chunk and the callees.
+    r->str.append(r->symbol).push_back('\0');
+    std::uint32_t fl = static_cast<std::uint32_t>(r->str.size());
+    r->str.append(r->chunk).push_back('\0');
+    std::map<std::pair<std::uint32_t, int>, std::uint32_t> per;
+    for (const Code::CountInsn& in : r->insns) ++per[{in.seg, in.line}];
+    for (const auto& e : per) r->cost.insert(r->cost.end(), {e.first.first, 0, fl, static_cast<std::uint32_t>(e.first.second), e.second});
+    for (std::size_t k = 0; k < r->calls.size(); ++k) {
+      std::uint32_t off = static_cast<std::uint32_t>(r->str.size());
+      r->str.append(r->callees[k]).push_back('\0');
+      r->call.insert(r->call.end(), {r->calls[k].seg, 0, fl, static_cast<std::uint32_t>(r->calls[k].line), off});
+    }
+    r->desc = IrDesc{2, r->nseg, r->live, &r->on, r->str.data(), r->cost.data(), r->cost.size() / 5, r->call.data(),
+                     r->call.size() / 5, 0, 0, nullptr, r->str.size()};
+    __nfcxx_ir_register(&r->desc);
+    r->in_ir = true;
+  }
+#endif
+  c.count_rec = r.get();
+  bk.recs.push_back(std::move(r));
+}
+
+void count_unregister(Code& c) {
+  if (!c.count_rec) return;
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  CountRec* r = static_cast<CountRec*>(c.count_rec);
+#if NFCAST_HAVE_IR
+  if (r->in_ir && __nfcxx_ir_unregister) __nfcxx_ir_unregister(&r->desc);  // it copies the counts and the tables
+#endif
+  r->kept.assign(r->live, r->live + r->nseg);
+  r->live = nullptr;
+  r->freed = true;
+  c.count_rec = nullptr;
+}
+
+namespace count {
+
+bool enabled() {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  count_read_env_locked(bk);
+  return bk.on;
+}
+
+void enable(const std::string& path) {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  count_read_env_locked(bk);
+  bk.on = true;
+  if (!path.empty()) {
+    bk.path = path;
+    if (!bk.atexit_set) {
+      bk.atexit_set = true;
+      std::atexit(count_at_exit);
+    }
+  }
+}
+
+namespace {
+LoopCounts counts_of(const CountRec& r) {
+  LoopCounts lc;
+  lc.name = r.name;
+  lc.symbol = r.symbol;
+  lc.chunk = r.chunk;
+  lc.freed = r.freed;
+  lc.nseg = r.nseg;
+  lc.flag_safe = r.flag_safe;
+  const std::uint64_t* cnt = r.counts();
+  for (const Code::CountInsn& in : r.insns) {
+    std::uint64_t n = cnt[in.seg];
+    lc.insn_counts.push_back(n);
+    lc.insn_offsets.push_back(in.offset);
+    lc.insn_lines.push_back(in.line);
+    lc.ir += n;
+    lc.line_ir[in.line] += n;
+  }
+  return lc;
+}
+}  // namespace
+
+void for_each(const std::function<void(const LoopCounts&)>& f) {
+  std::vector<LoopCounts> all;
+  {
+    CountBook& bk = count_book();
+    std::lock_guard<std::mutex> lk(bk.mu);
+    for (const auto& r : bk.recs) all.push_back(counts_of(*r));
+  }
+  for (const LoopCounts& lc : all) f(lc);
+}
+
+bool write(const std::string& path_in) {
+  std::string path;
+  for (std::size_t i = 0; i < path_in.size(); ++i) {
+    if (path_in[i] == '%' && i + 1 < path_in.size() && path_in[i + 1] == 'p') {
+#if defined(__linux__) || defined(__APPLE__)
+      path += std::to_string(static_cast<long>(getpid()));
+#endif
+      ++i;
+    } else {
+      path += path_in[i];
+    }
+  }
+  // NFCAST_JIT_COUNT_INSTR=1: per instruction (callgrind's "positions: instr line", the address of each instruction of the loop as it
+  // was mapped), so the counts can be set against callgrind's --dump-instr=yes run of the same program address by address.
+  const char* ins = std::getenv("NFCAST_JIT_COUNT_INSTR");
+  bool instr = ins && *ins && std::strcmp(ins, "0") != 0;
+  std::string body;
+  std::uint64_t total = 0;
+  {
+    CountBook& bk = count_book();
+    std::lock_guard<std::mutex> lk(bk.mu);
+    for (const auto& rp : bk.recs) {
+      const CountRec& r = *rp;
+      const std::uint64_t* cnt = r.counts();
+      std::map<int, std::uint64_t> per;
+      for (const Code::CountInsn& in : r.insns) per[in.line] += cnt[in.seg];
+      std::uint64_t self = 0;
+      for (const auto& e : per) self += e.second;
+      if (!self) continue;
+      total += self;
+      body += "\nob=nfcast JIT\nfl=" + r.chunk + "\nfn=" + r.symbol + "\n";
+      char a[32];
+      if (instr) {
+        for (const Code::CountInsn& in : r.insns) {
+          if (!cnt[in.seg]) continue;
+          std::snprintf(a, sizeof a, "0x%llx ", static_cast<unsigned long long>(r.base + in.offset));
+          body += a + std::to_string(in.line) + " " + std::to_string(cnt[in.seg]) + "\n";
+        }
+      } else {
+        for (const auto& e : per)
+          if (e.second) body += std::to_string(e.first) + " " + std::to_string(e.second) + "\n";
+      }
+      for (std::size_t k = 0; k < r.calls.size(); ++k) {
+        std::uint64_t n = cnt[r.calls[k].seg];
+        if (!n) continue;
+        a[0] = 0;
+        if (instr) std::snprintf(a, sizeof a, "0x%llx ", static_cast<unsigned long long>(r.base));
+        body += "cfn=" + r.callees[k] + "\ncalls=" + std::to_string(n) + " 0\n" + a + std::to_string(r.calls[k].line) + " 0\n";
+      }
+    }
+  }
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return false;
+  long pid = 0;
+#if defined(__linux__) || defined(__APPLE__)
+  pid = static_cast<long>(getpid());
+#endif
+  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast JIT counters\npid: %ld\npart: 1\n\npositions: %s\nevents: Ir\n"
+               "summary: %llu\ntotals: %llu\n", pid, instr ? "instr line" : "line", static_cast<unsigned long long>(total), static_cast<unsigned long long>(total));
+  std::fputs(body.c_str(), f);
+  return std::fclose(f) == 0;
+}
+
+void reset() {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  std::vector<std::unique_ptr<CountRec>> keep;
+  for (auto& r : bk.recs) {
+    if (r->freed && !r->in_ir) continue;  // a record given to the --profile-ir runtime stays: it holds its descriptor
+    if (r->live) std::memset(r->live, 0, 8 * r->nseg);
+    keep.push_back(std::move(r));
+  }
+  bk.recs.swap(keep);
+}
+
+}  // namespace count
 }  // namespace jit
 }  // namespace nfcast
