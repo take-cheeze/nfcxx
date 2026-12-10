@@ -64,6 +64,10 @@ struct LowerOptions {
   // interpreter does for any program. The method and block numbers are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
+  // --trace-reflection: each reflective call site of a method body (a send, __send__, public_send, method, ... with a name
+  // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
+  // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
+  bool trace_reflection = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

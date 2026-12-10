@@ -1059,4 +1059,8 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
 void mrbbc_world_image_setup(const char *path);
 void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret);
 int mrbbc_world_start(MV *ret);
+/* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
+ * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
+ * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat);
 #endif /* MRBBC_MRBRT_H */

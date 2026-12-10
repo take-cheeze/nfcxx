@@ -16,6 +16,9 @@
 // --world-enter makes each method body report its start to the runtime, so that the compiled program can take the world image
 // at its entry (docs/notes/mrbbc-world-image.md): MRBBC_WORLD_IMAGE=FILE MRBBC_WORLD_DUMP_AT=ENTRY ./program.
 //
+// --trace-reflection makes each reflective call site of a method body report the names it is called with (the world dump's
+// reflective_sites; docs/notes/mrbbc-world-dump.md).
+//
 // --dump-layer=LAYER prints one layer of the world dump (docs/notes/mrbbc-world-dump.md) as JSON: "core" (the classes and
 // methods of mruby's core) or a gem (the classes and methods it adds, and the gems it depends on), from the gem table. The
 // layers under a program's app layer (the dump its run writes) are the core and the gems of its build (--list-gems).
@@ -155,6 +158,8 @@ int main(int argc, char **argv) {
       options.flat_dispatch = true;
     } else if (arg == "--world-enter") {
       options.world_enter = true;
+    } else if (arg == "--trace-reflection") {
+      options.trace_reflection = true;
     } else if (arg == "--no-flt-inline") {
       options.no_flt_inline = true;
     } else if (arg == "--no-mul-inline") {
@@ -212,7 +217,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;

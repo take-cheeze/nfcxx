@@ -15,7 +15,9 @@
  *
  * A site is the offset of the function from the start of the executable image (see nfcxx_prof_cyg.c). Its name is the
  * exported symbol that contains it (dladdr), or "+0x<offset>" when there is none. A site gets its name the first time a
- * flush sees it, so a site from a thread still running at exit may have no name.
+ * flush sees it, so a site from a thread still running at exit may have no name. Code that has no symbol names its sites
+ * itself with __nfcxx_prof_name (the nfcast tier and JIT: their sites are hashes, not offsets), which takes precedence.
+ * Other reserved tids are written by the caller through __nfcxx_prof_chunk (docs/notes/profile-format.md lists them).
  *
  * Each thread buffers up to PROF_CHUNK_RECORDS records and writes them as one chunk. A chunk's records are in the order
  * the thread produced them, so a thread's enters and exits nest as its calls nest. Chunks of different threads may
@@ -500,6 +502,36 @@ void __nfcxx_prof_exit(uint32_t site) {
 }
 
 int __nfcxx_prof_enabled(void) { return g_enabled; }
+
+void __nfcxx_prof_name(uint32_t site, const char *name) {
+  name_slot *s;
+  char *copy;
+  if (!g_enabled || name == NULL) return;
+  copy = strdup(name);
+  if (copy == NULL) return;
+  pthread_mutex_lock(&g_lock);
+  s = slot_of(site, 1);
+  if (s != NULL) {
+    free(s->name);
+    s->name = copy;
+    copy = NULL;
+  }
+  pthread_mutex_unlock(&g_lock);
+  free(copy);
+}
+
+void __nfcxx_prof_chunk(uint32_t tid, const void *data, uint32_t bytes) {
+  uint32_t hdr[2];
+  if (!g_enabled) return;
+  pthread_mutex_lock(&g_lock);
+  if (g_fd >= 0) {
+    hdr[0] = tid;
+    hdr[1] = bytes;
+    write_all(hdr, sizeof hdr);
+    write_all(data, bytes);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
 
 static void flush_at_exit(void) {
   flush_tls();
