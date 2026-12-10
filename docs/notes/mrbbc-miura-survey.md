@@ -241,7 +241,11 @@ In order of the expected gain on the programs above:
    rest parameters walked by a block builtin" there). Floats and Integers passed to a program method: **done** as facts,
    not as unboxed doubles (see "Methods specialized by argument types" in `mrbbc-pathb.md`): a call site whose arguments
    are proved numbers calls an entry of the method lowered with those facts (Mandelbrot 137.5 M to 110.1 M
-   instructions); the arguments stay boxed. `*args` that a block builtin such as `each`, `map`, `inject` or
+   instructions). Floats passed to such an entry unboxed: **done** (see "Float arguments passed unboxed, and cheaper
+   specialized calls" in `mrbbc-pathb.md`): the caller passes the double in a slot of its frame and makes no box, and
+   the entry keeps the parameter as an unboxed local (the micro-benchmark makes 7,198 Floats instead of 50,000; with
+   facts read by the unboxed operators and the send cache's inline hit fixed, Mandelbrot 106.1 M to 58.0 M
+   instructions). `*args` that a block builtin such as `each`, `map`, `inject` or
    `sum` walks as an inlined loop, and a blockless `sum` of it: **done** there too (the loop reads the frame's
    registers; the Array is made only for each's value when it is read). The frame of a method or the main program with
    a `map`, `select` or `reject` site on the stack, and the loops of Hash and Range receivers (`map`, `select`,

@@ -1794,9 +1794,102 @@ Not done:
 - facts of `self`'s class;
 - an entry for a call with a block, a splat or keywords, or for a method with optional parameters;
 - facts other than the three numeric kinds (a String, an Array, an instance of a program class);
-- Float arguments passed unboxed (see above);
+- Float arguments passed unboxed (see above; now done, see the next section);
 - entries chosen by a guard at run time, where the caller has no fact: that would need the facts of a passed guard (branch
   refinement).
+
+#### Float arguments passed unboxed, and cheaper specialized calls
+
+An entry `mrb_m<n>_t<k>` whose fact for a parameter is a Float now takes the double, not a box, and keeps the parameter
+as an unboxed Float local (`flt_local`). A caller that holds the argument unboxed passes the raw double and makes no box.
+The code is in `mrb_lower.cpp`: `spec_farg_param`, `spec_farg_pure`, `spec_farg_site`, `spec_farg_prelude`,
+`spec_farg_call`, `spec_farg_fallback`, `spec_farg_take`, `spec_farg_materialize` and `spec_farg_leave`. Each hooks
+in with a line or two: in `lower_irep`, its `unboxed_reader`, its `materialize` and the `SEND`; in
+`emit_method_branches`; and in `root_frame`.
+
+**Which parameters** (`spec_farg_param`). These conditions hold only for layout 8 on a 64-bit target and layout 4 on a
+32-bit one (`flt_inline`):
+
+- the body has no catch table;
+- no nested irep reads or sets the parameter;
+- no instruction of the body writes it.
+
+Under these conditions, the parameter's flag is the constant true for the whole body. Nothing has to merge or reset it.
+
+**The protocol.** It is static, so no state is shared between the caller and the entry through the IR's globals or the
+runtime, and both nfcast-rb tiers need nothing. Only `spec_call` calls an entry, so every call of one goes through
+`spec_farg_call`, which works as follows:
+
+- The branch passes, as the entry's block, a raw slot of the caller's frame (`farg<pc>_<m>`, which the collector does
+  not scan).
+- Word 0 of the slot is nil's word. The entry copies it into its block register, as it would for a blockless call.
+- The double of each parameter the entry takes goes at `8 * position`.
+- An argument the caller holds unboxed gives its double, and its place in the argument vector is set to 0.
+- Any other argument gives the double of the Float in its place. The facts prove it a Float, so it is loaded without a
+  test.
+
+The entry loads the doubles before anything can raise or call (`spec_farg_take`). A read of the parameter that needs a
+value, such as an argument of a call, a return or `equal?`, boxes it (`spec_farg_materialize`). The read keeps the
+caller's box when the place in the vector held one, and makes one otherwise. At its leave, the entry writes that box back
+to the caller's vector (`spec_farg_leave`). After the call, the caller's local that the argument came from adopts that
+box if it still holds the same bits. So a Float stays one object, as when the caller boxed it: `x.equal?(y)` and identity
+are kept.
+
+A parameter that only Float operators read (`spec_farg_pure`: each read is a `MOVE` into a temporary consumed by
+`+ - * /` or an ordering) has neither the leave copy nor the caller's adoption.
+
+At a call whose arguments are unboxed, `unboxed_reader` leaves an argument unboxed only when a method of the name has an
+entry for the call's facts that takes it (`spec_farg_site`). That check runs `spec_pick`, so it makes the entry as the
+branch would. Before the branches, `spec_farg_prelude` boxes such an argument into its register and its place unless the
+id is a method whose entry takes it. If no branch code takes the arguments (the `--shared-dispatch` path, or another way
+of lowering the send), `spec_farg_fallback` boxes them before the call. In both cases the call sees what it saw before.
+Redefinition, `define_method`, `send`, `method_missing` and `super` all reach the generic `mrb_m<n>`, which gets boxes.
+
+**Cheaper calls.**
+
+- The send cache's inline hit (`emit_find_ic`) read stale offsets after `SendIC` gained `argc1` and `kw`, so it never
+  hit, and every send called `mrbbc_find_ic`. The offsets are fixed, and `mrbrt.c` asserts the layout (`send_ic_layout`).
+- `spec_call` takes an entry only for a send with no keywords and with the body's count of required parameters. An
+  entry therefore binds its frame without testing the count or the keyword flag, and without the
+  `mrbbc_method_enter_bind` path (`spec_bind` in `root_frame`).
+- Facts now reach `emit_unboxed_use`. An operand that the facts prove a Float, or a small integer, is read as a double
+  with no tag or header test. Mandelbrot gains the most from this.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel | 106.1 M | 58.0 M |
+| micro (`dot`, `clamp`, `lerp`, `fib(22)`, as above) | 114.3 M | 98.0 M |
+| arrays | 58.2 M | 50.7 M |
+| blocks | 197.2 M | 195.4 M |
+| nn | 33.7 M | 32.4 M |
+| vec | 80.1 M | 80.3 M |
+
+Valgrind instruction counts, layout 8, QBE; the outputs are the same. The micro-benchmark makes 7,198 Floats instead of
+50,000 (`MRBBC_GC_STATS=2`), and `spec_float_args.rb` makes 763 instead of 1,963. `spec_float_args.rb` covers these
+cases:
+
+- the methods `dot`, `clamp` and `lerp`;
+- a parameter that is returned, passed on, compared by `equal?`, or read by a nested call;
+- 14 parameters, and Float and Integer arguments mixed;
+- an instance method;
+- NaN, the infinities and -0.0;
+- a redefinition by `define_method` and by `def` while the caller's loop runs;
+- collections between the calls.
+
+Not done:
+
+- a Float parameter that the body writes, that a block reads, or in a method with a catch table;
+- layouts where a Float is not one word (16, and 8 on a 32-bit target);
+- the remaining cost of a call:
+  - `mrbbc_frame_link` and `mrbbc_gc_leave`, which link the frame for the collector and also take the pending alias
+    owner of an aliased method, so a frameless entry has to handle that;
+  - `mrbbc_unwinding` after the call;
+  - the `mrbbc_fret_*` handshake of a Float return.
+
+  On the micro-benchmark these total about 12 M instructions, and `frame_link` is 5.7 M of them.
+- an entry for a call with a block, or for a method with optional parameters;
+- facts of `self`'s class;
+- entries chosen by a run-time guard.
 
 #### Accessors at their call sites
 
