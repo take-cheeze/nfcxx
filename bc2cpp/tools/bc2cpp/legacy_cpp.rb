@@ -2117,11 +2117,23 @@ BC2CPP_MAIN = lambda do
     // EMBED_STORE_OUTLINED (codegen_ivar_poly.rb ivar_set_code, and the synthesized attr writers of codegen_emit.rb):
     // an embedded mrb_value slot's store, the same frozen test, keep of the old value, store and write barrier as the
     // inline form, in one out-of-line copy. It returns the stored value, so a writer returns through it.
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store_unfrozen(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
+  CPP
+  puts '#define BC2CPP_NO_EMBED_STORE_IMMEDIATE 1' if ENV['BC2CPP_EMBED_STORE_IMMEDIATE'] == '0'
+  puts <<~'CPP'
+    // EMBED_STORE_IMMEDIATE: an immediate over an immediate has no old value to keep and no barrier, so that store
+    // (most of them: counters, flags, pixels) returns before the full form's register saves. The full form is its
+    // own function, so the test runs without a frame. BC2CPP_EMBED_STORE_IMMEDIATE=0 drops the test.
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store_full(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
       if (!bc2cpp_stores_itself(*slot, v)) bc2cpp_keep_old(M, *slot);
       *slot = v;
       mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(obj), v);
       return v;
+    }
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store_unfrozen(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
+    #ifndef BC2CPP_NO_EMBED_STORE_IMMEDIATE
+      if (mrb_immediate_p(*slot) && mrb_immediate_p(v)) { *slot = v; return v; }
+    #endif
+      return bc2cpp_embed_store_full(M, obj, slot, v);
     }
     [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
       if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
@@ -2130,7 +2142,11 @@ BC2CPP_MAIN = lambda do
     // EMBED_STORE_AT: the slot as obj's struct offset in alignof(mrb_value) units, value first (mostly the result of
     // the call just before, in the first argument register), so a site neither loads DATA_PTR nor moves the value.
     [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at_unfrozen(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
-      bc2cpp_embed_store_unfrozen(M, obj, (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value)), v);
+      mrb_value* slot = (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value));
+    #ifndef BC2CPP_NO_EMBED_STORE_IMMEDIATE
+      if (mrb_immediate_p(*slot) && mrb_immediate_p(v)) { *slot = v; return; }
+    #endif
+      bc2cpp_embed_store_full(M, obj, slot, v);
     }
     [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
       if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
