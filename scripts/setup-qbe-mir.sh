@@ -2,28 +2,19 @@
 # Build qbemir (tools/qbe-mir; docs/notes/qbe-mir.md): QBE IL compiled to machine code in memory by MIR, in process.
 #   build/qbe-mir/libqbemir.a   the library (qbemir.h): QBE's parser, the translator, MIR and c2mir
 #   build/qbe-mir/qbemir-run    runs IL (and C drivers through c2mir) in its own process
-# MIR is fetched at the pinned commit below into build/mir-src (network access to github.com, once), from the fork
-# take-cheeze/mir, where each change to MIR is a branch on upstream (vnmakarov/mir):
+# MIR is the submodule 3rd/mir: the fork take-cheeze/mir, where each change to MIR is a branch on upstream
+# (vnmakarov/mir):
 #   code-hook   MIR_gen_set_code_hook: each function's code, frame and calls, for qbemir's unwind tables
-# The pin is the tip of the branch qbemir needs (with several, a branch merging them). QBE's parse.c, util.c and cfg.c
-# come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return.
+# The submodule follows the branch qbemir needs (.gitmodules; with several, a branch merging them). QBE's parse.c,
+# util.c and cfg.c come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-mir_repo=https://github.com/take-cheeze/mir.git
-mir_pin=ccaf16b660af31da584780af006cd448971b8a2d   # code-hook, on vnmakarov/mir master of 2026-12-02 (b1360f38)
-mir=$root/build/mir-src
+mir=$root/3rd/mir
 out=$root/build/qbe-mir
 cc=${CC:-cc}
 jobs=$(nproc 2>/dev/null || echo 4)
 
-git -C "$root" submodule update --init 3rd/qbe
-if [ "$(git -C "$mir" rev-parse HEAD 2>/dev/null || true)" != "$mir_pin" ]; then
-  rm -rf "$mir"
-  mkdir -p "$mir"
-  git -C "$mir" init -q
-  git -C "$mir" fetch -q --depth 1 "$mir_repo" "$mir_pin"
-  git -C "$mir" checkout -q FETCH_HEAD
-fi
+git -C "$root" submodule update --init 3rd/qbe 3rd/mir
 
 rm -rf "$out"
 mkdir -p "$out/o"

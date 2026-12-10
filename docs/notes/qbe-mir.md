@@ -6,7 +6,7 @@ in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is n
 the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the result.
 
 ```
-scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, qbemir-run and libnfcxxld.so (fetches MIR at a pinned commit)
+scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
 tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test) through qbemir
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
@@ -22,15 +22,16 @@ The library API is in `tools/qbe-mir/qbemir.h`:
 
 ## MIR's source
 
-`scripts/setup-qbe-mir.sh` fetches MIR from the fork [take-cheeze/mir](https://github.com/take-cheeze/mir) at a pinned
-commit. Each change qbemir needs in MIR is a branch there, on upstream's master:
+MIR is the submodule `3rd/mir`: the fork [take-cheeze/mir](https://github.com/take-cheeze/mir) of
+[vnmakarov/mir](https://github.com/vnmakarov/mir). Each change qbemir needs in MIR is a branch there, on upstream's master:
 
 | branch | what it adds |
 |---|---|
 | `code-hook` | `MIR_gen_set_code_hook`: each function's code, frame and calls, for qbemir's unwind tables (see "Exceptions") |
 
-The pin is the tip of the branch qbemir needs; once there are several, a branch merging them. To update MIR, rebase
-the branches onto upstream, push them, and move the pin.
+The submodule follows the branch qbemir needs (`branch = code-hook` in `.gitmodules`); once there are several, a branch
+merging them. To update MIR, rebase the branches onto upstream and push them, then
+`git submodule update --remote 3rd/mir` and commit the new submodule commit.
 
 ## How it works
 
