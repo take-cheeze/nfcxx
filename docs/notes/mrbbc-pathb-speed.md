@@ -143,6 +143,71 @@ On the large ir-opt inputs, after the fixes, most of the native time is in:
 These are runtime design costs rather than local fixes. A chunk-walking sweep that freed pool objects in place was
 tried and was slower (16.3 s against 14.5 s on the 2.4 MB input). A larger GC growth factor made no difference.
 
+## String literal comparisons and the allocator
+
+A later pass profiled `scripts/pathb-ssa-structurize.rb` as a native helper. The input was the 1.5 MB SSA text of
+`eh_libstdcxx_throw` (the largest SSA input of the `pathb_ssa_structurize` world), and the profiler was callgrind. The
+script has `# frozen_string_literal: false`, and its tokenizer compares each character with literals (`c == " "`,
+`c == "("`, `text[j] != ")"`). Each such literal made a new String, so the run made 15.3 million objects. 10.5 million of
+them were literals that the comparison dropped at once. The allocation (`gc_alloc`, `raw_alloc`, the `memset` of every
+object, `new_str_storage`), the sweep of the dead objects, and `binop_rest`, which reached String `==` only after its
+Integer and Time tests, took about 60% of the instructions.
+
+The changes:
+
+- **Literal operands of `==` and `!=` (lowering).** When a `STRING` into a temporary register comes right before the `EQ`
+  that reads it, the `STRING` emits nothing and the `EQ` calls `mrbbc_eq_strlit`. If the left operand is a String, that
+  function compares its bytes with the literal's data. Otherwise it makes the String as before and calls `mrbbc_binop`,
+  so a program's own `==` still gets a new, unfrozen String it may keep or change. For a `SEND` of `!=` (which mruby
+  emits for `!=`), when the program defines no `!=` and no method by a dynamic name, `mrbbc_str_new_cmp` passes the
+  literal's frozen String (one per literal, as `mrbbc_str_new_frozen` makes them) if the left operand is a String.
+  Otherwise it passes a new String. String `==` and `!=` compare bytes and keep neither operand, so no program can tell
+  the difference. The fusion does not apply when a jump lands on the `EQ`, when a region starts there, or when an
+  unboxed Float is in flight. Test: `tests/mrbbc/lower/string_literal_compare.rb`.
+- **Allocation fast path.** `gc_alloc` takes a pooled block from its size class's free list, or from the current chunk,
+  when no collection is due. It zeroes the block with inline stores instead of calling `memset`. Everything else (a
+  collection, a block from malloc, a fresh chunk) is in an out-of-line slow path, so the fast path needs no frame. The
+  statistics `gc_total` and `gc_peak` are now brought up to date at each collection and at the report, not at every
+  allocation, and the live count per kind is the number allocated minus the number swept. A new String
+  (`new_str_storage`) sets every field itself, so only its header is zeroed.
+- **Smaller fast paths:**
+  - String `==`/`!=` of two Strings at the top of `mrbbc_binop`, with a direct header test (`is_str`) instead of `tag_of`;
+  - `String#[]` with an Integer index in `mrbbc_getidx`, before `getidx_full`'s tests of other receivers;
+  - `check_mutable` reads the frozen bit from the header;
+  - `String#getbyte` in a small `mrbbc_str_one`, with the other methods out of line;
+  - a cached constant in a small `mrbbc_getconst`;
+  - the boxing of a large Integer out of line, so that `int_value` inlines;
+  - a mixed hash for the table of frozen literals (the literals' data items are a few bytes apart, so the low address
+    bits collided).
+
+Instructions (callgrind) went from 7.66 G to 3.53 G for pathb-ssa-structurize on the 1.5 MB SSA, and from 3.92 G to
+3.35 G for pathb-qbe-emit on `tests/pathb-ir/eh_libstdcxx_throw.ir`. Wall times are the best of 3, interleaved, on the
+same machine, with process startup included. "Before" is the helper built from the parent commit. Every output was
+byte-identical to CRuby's.
+
+| Script | Input | Before | After | CRuby 4.0 (YJIT) |
+| --- | --- | --- | --- | --- |
+| pathb-ssa-structurize | `eh_libstdcxx_throw.ssa` (1.5 MB) | 1.18 s | 0.56 s | 1.16 s |
+| pathb-qbe-emit | `tests/pathb-ir/eh_libstdcxx_throw.ir` (2.4 MB) | 0.35 s | 0.33 s | 0.59 s |
+| pathb-borrowck | `tests/pathb-ir/eh_libstdcxx_throw.ir` | 0.20 s | 0.15 s | 0.36 s |
+| pathb-wgsl-emit | `tests/pathb-ir/eh_libstdcxx_throw.ir` | 0.41 s | 0.28 s | 0.45 s |
+| llvm-to-pathb | the world's `bench.ll` (4.5 MB) | 2.90 s | 1.71 s | 3.16 s |
+
+The native worlds (`SCRIPT_WORLD_BACKEND=mrbbc tests/bc2cpp/run_<world>.sh`) still pass with every case unchanged.
+Their own benchmark is one run each, so these figures are noisier than the table above (mrbbc / CRuby):
+
+| World | Before | After |
+| --- | --- | --- |
+| pathb_ssa_structurize | 1.37 s / 1.28 s | 0.64 s / 1.24 s |
+| pathb_qbe_emit | 0.42 s / 0.72 s | 0.34 s / 0.64 s |
+| pathb_borrowck | 0.21 s / 0.46 s | 0.16 s / 0.45 s |
+| pathb_wgsl_emit | 0.45 s / 0.61 s | 0.30 s / 0.63 s |
+| llvm_to_pathb | 3.65 s / 3.47 s | 2.18 s / 3.73 s |
+
+What is left in pathb-qbe-emit's profile is the method call path (`mrbbc_method_enter_bind`, `mrbbc_bind`,
+`check_arity`, the inline cache lookup, and the nil fill of each frame), Array growth through `realloc`, and `is_a?`.
+Each is a few percent.
+
 ## Reproducing
 
 1. Build the helpers: `ruby scripts/setup-mrbbc-scripts.rb --all`. The binaries go to `build/mrbbc-scripts/`.

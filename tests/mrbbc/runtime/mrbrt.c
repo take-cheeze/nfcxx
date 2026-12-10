@@ -38,6 +38,7 @@ RT_SHARED int gc_protect(const MV *v) {
 RT_SHARED void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
+static void *gc_alloc_dirty(uint8_t kind, size_t size);
 RT_SHARED void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
 
@@ -614,7 +615,10 @@ static int str_ascii_only(const MStr *s) {
 static MStr *new_str_storage(long n) {
   MStr *s;
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
-  s = gc_alloc(GC_STR, sizeof(MStr));
+  /* every field is set here (the inline buffer's bytes past n are never read) */
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr));
+  s->enc = MRBBC_ENC_UTF8;
+  s->ascii_len = 0;
   if ((size_t)n < MRBBC_STR_INLINE) {
     s->cap = MRBBC_STR_INLINE;
     s->p = s->inline_buf;
@@ -696,18 +700,29 @@ static FrozenLit *frozen_lits;
 static size_t frozen_lits_cap, frozen_lits_n;
 
 void mrbbc_gc_register(const MV *v);
+/* the first slot of the table to probe for the literal at p: the address's bits mixed (the literals' data items are
+ * neighbours, a few bytes apart, so the low bits alone made runs of collisions) */
+static inline size_t frozen_slot(const char *p, size_t mask) {
+  return (size_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & mask;
+}
+static void frozen_lit_add(MV *dst, const char *p, long n) __attribute__((noinline));
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
-  size_t k, mask;
-  MV v;
   if (frozen_lits_cap != 0) {
-    mask = frozen_lits_cap - 1;
-    for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {
+    size_t mask = frozen_lits_cap - 1, k;
+    for (k = frozen_slot(p, mask); frozen_lits[k].p != NULL; k = (k + 1) & mask) {
       if (frozen_lits[k].p == p && frozen_lits[k].n == n) {
         *dst = frozen_lits[k].v;
         return;
       }
     }
   }
+  frozen_lit_add(dst, p, n);
+}
+
+/* the first use of the literal at p: its String (another address's with the same bytes, or a new one) in the table */
+static void frozen_lit_add(MV *dst, const char *p, long n) {
+  size_t k, mask;
+  MV v;
   /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
    * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
    * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
@@ -728,7 +743,7 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
     if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     for (i = 0; i < frozen_lits_cap; i++) {
       if (frozen_lits[i].p == NULL) continue;
-      for (k = ((uintptr_t)frozen_lits[i].p >> 3) & (cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      for (k = frozen_slot(frozen_lits[i].p, cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
       table[k] = frozen_lits[i];
     }
     free(frozen_lits);
@@ -736,13 +751,33 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
     frozen_lits_cap = cap;
   }
   mask = frozen_lits_cap - 1;
-  for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {}
+  for (k = frozen_slot(p, mask); frozen_lits[k].p != NULL; k = (k + 1) & mask) {}
   frozen_lits[k].p = p;
   frozen_lits[k].n = n;
   frozen_lits[k].v = v;
   frozen_lits_n++;
   mrbbc_gc_register(&v);
   *dst = v;
+}
+
+/* The lowering passes a literal that is the right operand of an == or != (`c == "("`) here, the register dying at the
+ * operator. String#== and #!= of a String compare the bytes and keep neither operand, so the literal's frozen String (one
+ * per literal, mrbbc_str_new_frozen) stands for the new String nothing could tell from it; any other left operand gets a
+ * new String, as its == may keep or change it. */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
+  if (is_str(a)) {
+    /* String#== (mrbbc_binop's): the same bytes; the encoding tags do not enter, as there */
+    const MStr *s = str_of(a);
+    *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
+    return;
+  }
+  mrbbc_str_new(rhs, p, n);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+}
+
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
+  if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
+  else mrbbc_str_new(dst, p, n);
 }
 
 
@@ -2759,12 +2794,18 @@ static long gem_find(const char *const *v, long n, const char *name) {
 static int gem_removed_dyn(const MV *recv, const char *name);
 static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce) __attribute__((noinline));
+/* a cached constant here, in a small frame; the lookup is getconst_miss's */
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
   if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
     *dst = ce->val;
     return;
   }
+  getconst_miss(dst, name, ce);
+}
+
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce) {
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) {
     *dst = top->val;
@@ -3543,6 +3584,15 @@ static int value_frozen(const MV *v) {
   }
 }
 
+#if MRBBC_VALUE != 16
+/* a boxed Integer (int_value's, outside the small range) */
+RT_SHARED MV int_boxed(int64_t i) {
+  int64_t *b = gc_alloc(GC_INT, sizeof *b);
+  *b = i;
+  return ptr_value(MRBBC_INT, b);
+}
+#endif
+
 static void frozen_error(const MV *v) __attribute__((noreturn, noinline, cold));
 static void frozen_error(const MV *v) {
   char msg[256];
@@ -3553,6 +3603,19 @@ static void frozen_error(const MV *v) {
 
 /* (every mutation passes here: the error is out of line, so the check is a few instructions) */
 RT_SHARED void check_mutable(const MV *v) {
+#if MRBBC_VALUE != 16
+  /* value_frozen's answer from the header alone: an object (not a boxed Integer or Float) is mutable unless it is frozen,
+   * and every immediate value is frozen */
+  MRBBC_WORD w = v->w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
+    GCHdr *h = (GCHdr *)(uintptr_t)w - 1;
+    int t = kind_tag(h->kind);
+    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen) {
+      if (h->kind == GC_STR) ((MStr *)(void *)(h + 1))->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
+      return;
+    }
+  }
+#endif
   if (value_frozen(v)) frozen_error(v);
   if (tag_of(v) == MRBBC_STR) str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
 }
@@ -6501,6 +6564,14 @@ static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
+    /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    long n = sa->len;
+    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
+    return;
+  }
   if (op <= MRBBC_OP_NEQ && tag_of(a) == MRBBC_FLT) {
     int tb = tag_of(b);
     if (tb == MRBBC_FLT || tb == MRBBC_INT) {
@@ -7480,6 +7551,13 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 }
 
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
+/* String#[] of an Integer: the byte at the index as a new String of the receiver's encoding tag, nil outside */
+static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
+  const MStr *s = str_of(recv);
+  long i = index_long(idx);
+  if (i < 0) i += s->len;
+  *dst = i >= 0 && i < s->len ? new_str_enc(s->enc, s->p + i, 1) : nil_value();
+}
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 
@@ -7489,6 +7567,10 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     long i = index_long(idx);
     if (i < 0) i += a->len;
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
+    return;
+  }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
+    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
     return;
   }
   if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
@@ -7569,11 +7651,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     return;
   }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
-    const MStr *s = str_of(recv);
-    long i = index_long(idx);
-    if (i < 0) i += s->len;
-    if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
-    *dst = r;
+    str_aref_int(dst, recv, idx);
     return;
   }
   if (tag_of(recv) == MRBBC_MATCH) {
@@ -9084,15 +9162,21 @@ void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n
   buf_release(&out);
 }
 
+static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
-  if (which == MRBBC_S_GETBYTE && tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_INT) {
-    /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below) */
+  if (which == MRBBC_S_GETBYTE && is_str(recv) && tag_of(arg) == MRBBC_INT) {
+    /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below);
+     * here, in a small frame, and the other methods in str_one_rest */
     const MStr *t = str_of(recv);
     int64_t idx = int_of(arg);
     if (idx < 0) idx += t->len;
     *dst = idx < 0 || idx >= t->len ? nil_value() : int_value((unsigned char)t->p[idx]);
     return;
   }
+  str_one_rest(dst, recv, arg, which);
+}
+
+static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_FORCE_ENCODING) {
     /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). */
     if (tag_of(recv) != MRBBC_STR) no_method("force_encoding", recv);
@@ -18188,11 +18272,37 @@ static void set_remove(const void *p) {
 
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
-/* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
+/* The collector's counts per kind: objects ever allocated and objects swept (alive now: the difference;
+ * mrbbc_gc_type_counts). */
 #define GC_KIND_LIMIT 18
-static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
+static size_t kind_freed[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
-RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
+/* gc_total and gc_peak (MRBBC_GC_STATS) are brought up to date at a collection (and read with the bytes since the last one
+ * at the report), not at every allocation: between two collections gc_live stays and gc_allocated only grows, so the peak
+ * of that span is at its end. */
+static void gc_account(void) {
+  gc_total += gc_allocated;
+  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
+}
+
+/* Puts the fresh block h (block: its size class) of an object of kind with size bytes in the list of every object. */
+static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, unsigned block) {
+  h->block = (uint16_t)block;
+  h->kind = kind;
+  h->size = (uint32_t)size;
+  h->next = all_objects;
+  all_objects = h;
+#if MRBBC_GC_CONSERVATIVE
+  set_insert(h + 1);
+#endif
+  gc_count++;
+  if (kind < GC_KIND_LIMIT) kind_allocs[kind]++;
+  gc_allocated += need;
+  return h + 1;
+}
+
+/* gc_alloc's path for what its fast one (below) does not take: a collection due, a block from malloc or a fresh chunk */
+static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, int zero) {
   size_t need = sizeof(GCHdr) + size;
   unsigned block;
   GCHdr *h;
@@ -18205,32 +18315,52 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
     h = raw_alloc(need, &block);
   }
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  memset(h, 0, need);
-  h->block = (uint16_t)block;
-  h->kind = kind;
-  h->size = (uint32_t)size;
-  h->next = all_objects;
-  all_objects = h;
-#if MRBBC_GC_CONSERVATIVE
-  set_insert(h + 1);
-#endif
-  gc_count++;
-  if (kind < GC_KIND_LIMIT) {
-    kind_live[kind]++;
-    kind_allocs[kind]++;
-  }
-  gc_allocated += need;
-  gc_total += need;
-  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
-  return h + 1;
+  memset(h, 0, zero ? need : sizeof(GCHdr));
+  return gc_link(h, kind, size, need, block);
 }
+
+/* The allocation. Its fast path takes a pooled block off its free list (or off the current chunk) while no collection is
+ * due, and zeroes it with inline stores: the memset call per object, the bookkeeping and the frame of the slow path were
+ * a quarter of an allocating program's time (scripts/pathb-ssa-structurize.rb, docs/notes/mrbbc-pathb-speed.md). zero 0
+ * leaves the payload as it was, for a caller that writes all of it; the header is zeroed either way. */
+static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
+#if defined(POOL_SMALL) && !MRBBC_GC_CONSERVATIVE
+  size_t need = sizeof(GCHdr) + size;
+  if (__builtin_expect(need <= POOL_SMALL && gc_allocated + need <= gc_threshold, 1)) {
+    size_t k = (need + 15) / 16, i;
+    uint64_t *q = pool_free[k];
+    if (q != NULL) {
+      pool_free[k] = *(void **)q;
+    } else if ((size_t)(pool_end - pool_next) >= k * 16) {
+      q = (uint64_t *)(void *)pool_next;
+      pool_next += k * 16;
+    } else {
+      return gc_alloc_slow(kind, size, zero);
+    }
+    /* the block is k * 16 bytes; the empty asm keeps the loop from becoming a call of memset */
+    if (zero) {
+      for (i = 0; i < 2 * k; i += 2) {
+        q[i] = q[i + 1] = 0;
+        __asm__("" : : "r"(q) : "memory");
+      }
+    } else {
+      q[0] = q[1] = 0;
+    }
+    return gc_link((GCHdr *)(void *)q, kind, size, need, (unsigned)k);
+  }
+#endif
+  return gc_alloc_slow(kind, size, zero);
+}
+
+RT_SHARED void *gc_alloc(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 1); }
+
+/* gc_alloc without the zeroing of the payload: for an object whose every field the caller sets before anything else runs */
+static void *gc_alloc_dirty(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 0); }
 
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
   HDR(p)->size += (uint32_t)n;
   gc_allocated += n;
-  gc_total += n;
-  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
 }
 
 static void **gray = NULL;     /* the marked objects not yet traversed */
@@ -18544,7 +18674,7 @@ static void sweep(void) {
       pp = &h->next;
     } else {
       *pp = h->next;
-      if (h->kind < GC_KIND_LIMIT) kind_live[h->kind]--;
+      if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
       free_object(h);
     }
   }
@@ -18557,15 +18687,15 @@ static void sweep(void) {
 void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   size_t i;
   for (i = 0; i < 13; i++) live[i] = allocs[i] = 0;
-  live[3] = kind_live[GC_INT]; allocs[3] = kind_allocs[GC_INT];
-  live[4] = kind_live[GC_STR]; allocs[4] = kind_allocs[GC_STR];
-  live[5] = kind_live[GC_ARY]; allocs[5] = kind_allocs[GC_ARY];
-  live[6] = kind_live[GC_HASH]; allocs[6] = kind_allocs[GC_HASH];
-  live[7] = kind_live[GC_OBJ]; allocs[7] = kind_allocs[GC_OBJ];
-  live[8] = kind_live[GC_CLS]; allocs[8] = kind_allocs[GC_CLS];
-  live[10] = kind_live[GC_CLO]; allocs[10] = kind_allocs[GC_CLO];
-  live[11] = kind_live[GC_FOREIGN]; allocs[11] = kind_allocs[GC_FOREIGN];
-  live[12] = kind_live[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
+  live[3] = kind_allocs[GC_INT] - kind_freed[GC_INT]; allocs[3] = kind_allocs[GC_INT];
+  live[4] = kind_allocs[GC_STR] - kind_freed[GC_STR]; allocs[4] = kind_allocs[GC_STR];
+  live[5] = kind_allocs[GC_ARY] - kind_freed[GC_ARY]; allocs[5] = kind_allocs[GC_ARY];
+  live[6] = kind_allocs[GC_HASH] - kind_freed[GC_HASH]; allocs[6] = kind_allocs[GC_HASH];
+  live[7] = kind_allocs[GC_OBJ] - kind_freed[GC_OBJ]; allocs[7] = kind_allocs[GC_OBJ];
+  live[8] = kind_allocs[GC_CLS] - kind_freed[GC_CLS]; allocs[8] = kind_allocs[GC_CLS];
+  live[10] = kind_allocs[GC_CLO] - kind_freed[GC_CLO]; allocs[10] = kind_allocs[GC_CLO];
+  live[11] = kind_allocs[GC_FOREIGN] - kind_freed[GC_FOREIGN]; allocs[11] = kind_allocs[GC_FOREIGN];
+  live[12] = kind_allocs[GC_FLT] - kind_freed[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
 static size_t auto_threshold(void) {
@@ -18577,6 +18707,7 @@ static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
   gc_runs++;
+  gc_account();
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
   meth_epoch++;
   gray_n = 0;
@@ -18777,7 +18908,8 @@ static void gc_report(void) {
                                                    "foreign", "flt", "regex", "match", "range", "big", "cpx"};
   const char *stats = getenv("MRBBC_GC_STATS");
   int k;
-  fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)gc_total, (unsigned long)gc_peak, gc_runs);
+  size_t total = gc_total + gc_allocated, peak = gc_live + gc_allocated > gc_peak ? gc_live + gc_allocated : gc_peak;
+  fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)total, (unsigned long)peak, gc_runs);
   if (stats == NULL || strcmp(stats, "2") != 0) return;
   /* MRBBC_GC_STATS=2: also the objects allocated by kind (GC_STR, GC_ARY, ...; vec is a frame or a buffer of values) */
   fprintf(stderr, "mrbbc-gc: allocs");

@@ -8724,6 +8724,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
   std::size_t elided_pc = SIZE_MAX;  // a SEND or GETIDX that its ARRAY did already (a literal array that does not escape)
+  // a STRING left to the EQ right after it (the comparison of a String with the literal, mrbbc_eq_strlit): the EQ's index
+  // and the literal's data item and length
+  std::size_t strlit_eq_idx = SIZE_MAX;
+  std::string strlit_item;
+  std::size_t strlit_len = 0;
   // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
   // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
   // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
@@ -9392,6 +9397,38 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw std::runtime_error("malformed: STRING at pc " + std::to_string(in.pc) + " reads a pool entry that is not a string");
         }
         const std::string item = string_data(sh, k.s);
+        // The right operand of the == (EQ) or != (a SEND of the builtin, the program defining no != of its own) right
+        // after: `c == "("`. A temporary register that dies at the operator, so nothing else reads the String. When the
+        // left operand is a String the operator compares bytes and keeps neither, so mrbbc_str_new_cmp passes the frozen
+        // String of the literal (made once) instead of a new one; for any other left operand it makes the new String.
+        // For an EQ in the same straight-line code (no jump lands on it, no region starts there), with no unboxed Float
+        // about, the STRING makes nothing: the EQ compares the left operand with the literal's bytes (mrbbc_eq_strlit),
+        // which makes the String only for a left operand that is not a String.
+        bool cmp_arg = false;
+        if (in.op == mrb::OP_STRING && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
+            idx + 1 >= lit_run_end) {
+          const mrb::Insn &nx = insns[idx + 1];
+          if (nx.op == mrb::OP_EQ && nx.args.at(0) + 1 == x[0]) {
+            bool own = landing.count(nx.pc) == 0 && region_at(nx.pc) == here && nx.pc != pend_leave && unboxed.empty() &&
+                       flt_local.empty() && (oc.esc == nullptr || esc.pre.count(idx + 1) == 0);
+            for (const Region *r : regions) own = own && r->begin != nx.pc;
+            if (own) {
+              strlit_eq_idx = idx + 1;
+              strlit_item = item;
+              strlit_len = k.s.size();
+              break;
+            }
+            cmp_arg = true;
+          } else if (nx.op == mrb::OP_SEND) {
+            cmp_arg = nx.args.at(0) + 1 == x[0] && nx.args.at(2) == 1 && sym_at(irep, nx.args.at(1), nx.pc) == "!=" &&
+                      sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
+          }
+        }
+        if (cmp_arg) {
+          c.line("(eval (call void &\"mrbbc_str_new_cmp\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                 num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
+          break;
+        }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
         c.line("(eval (call void &\"" + std::string(make) + "\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                num(static_cast<long long>(k.s.size())) + ")))");
@@ -9427,6 +9464,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             fused_var = cmp;
             fused_ctx = &c;
           }
+        }
+        if (strlit_eq_idx == idx) {
+          // R[a] == the literal of the STRING before (left to this EQ): R[a+1] gets the String only when R[a] is not one
+          strlit_eq_idx = SIZE_MAX;
+          c.line("(eval (call void &\"mrbbc_eq_strlit\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item +
+                 "\" (const long " + num(static_cast<long long>(strlit_len)) + ")))");
+          set_cmp_from(c, cmp, c.reg(x[0]));
+          break;
         }
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
         const bool unbox = (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpDiv) && float_unbox(idx);
