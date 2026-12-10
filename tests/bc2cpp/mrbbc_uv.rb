@@ -137,6 +137,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     out << (begin; io.readbyte; rescue EOFError => e; e.class; end)
     io.seek(0)
     out << io.readbyte << io.tell
+    buf = "old content".dup
+    out << io.read(3, buf).equal?(buf) << buf.bytes << io.pos
+    io.seek(io.size)
+    out << io.read(2, buf) << buf
     $stdout.write(out.inspect)
   RUBY
   # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
@@ -382,7 +386,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [byte_io, "byte_io#{value}", [rom_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
-      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size] : [])
+      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
       actual, err, result = Open3.capture3(exe, *args2, stdin_data: "input\x00bytes")

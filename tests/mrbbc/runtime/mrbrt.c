@@ -15242,7 +15242,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
  * seek, ...) finds them; mrbbc_native_user_call serves those ids. */
 static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
-    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 1}, {"readline", 0, 0}};
+    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}};
 static void file_io_define(MClass *file) {
   static MClass *done = NULL;
   size_t i;
@@ -15336,6 +15336,20 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     }
     mrbbc_setiv(io, "file_data", &empty);
     *dst = line;
+    return;
+  }
+  if (strcmp(name, "read") == 0 && argc == 2 && tag_of(&arg[1]) == MRBBC_STR) {
+    /* io.read(length, outbuf): outbuf's content becomes what read(length) gives ("" at the end), and outbuf is returned
+     * (nil at the end for a positive length), as CRuby's; arg[1] follows the length in the argument vector */
+    MV got;
+    int mark;
+    host_file_read(&got, io, arg, name, 1);
+    mark = gc_protect(&got);
+    check_mutable(&arg[1]);
+    mrbbc_str_resize((MV *)&arg[1], 0);
+    if (tag_of(&got) == MRBBC_STR) mrbbc_str_append((MV *)&arg[1], str_of(&got)->p, str_of(&got)->len);
+    gc_unprotect(mark);
+    *dst = tag_of(&got) == MRBBC_NIL ? got : arg[1];
     return;
   }
   if (strcmp(name, "read") != 0 || argc > 1) {
