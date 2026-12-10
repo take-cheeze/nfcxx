@@ -6,6 +6,7 @@ require 'fileutils'
 require 'rbconfig'
 require 'yaml'
 require_relative '../../scripts/ci-scope'
+require_relative '../../scripts/nfcxx-mrbbc'
 
 SCRIPT = File.expand_path('../../scripts/ci-scope.rb', __dir__)
 checks = 0
@@ -25,13 +26,21 @@ rejects = lambda do |label, &test|
 end
 
 [%w[bc2cpp/tools/bc2cpp/bc2cpp.rb], %w[tests/bc2cpp/fetch.sh], %w[docs/notes/test.md],
- %w[tools/mrbbc/mrb_lower.cpp], %w[tests/mrbbc/lower/a.rb],
+ %w[tests/mrbbc/lower/a.rb], %w[tests/mrbbc/nfcxx/run.sh],
  %w[tools/cext2mrbgem/a.rb], %w[tests/cext2mrbgem/run.sh],
  %w[tools/ocamlbc/ocaml_lower.cpp], %w[tests/ocamlbc/progs/a.ml],
  %w[bc2cpp/new.rb docs/new.md tests/bc2cpp/new.sh], ["docs/notes/\nbe/x.md"],
  ["docs/\xff.md".b]].each do |paths|
   check.call("isolated PR: #{paths.inspect}") do
     CiScope.select('pull_request', paths) == { 'full_ci' => 'false', 'changed' => 'false' }
+  end
+end
+
+# nfcpoly's Ruby engine is built from the lowerer and the runtime and runs mrbc_rb: the general suites test it
+%w[tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mruby_compat/mruby.h
+   bc2cpp/tools/mrbc_rb/cli.rb].each do |path|
+  check.call("shared isolated path keeps the general suites: #{path}") do
+    CiScope.select('pull_request', [path])['full_ci'] == 'true'
   end
 end
 
@@ -105,8 +114,12 @@ check.call('bc2cpp worlds name scripts') { world_scripts.length > 10 }
 check.call("bc2cpp paths include every script a world compiles (#{(world_scripts - listed).join(' ')})") { (world_scripts - listed).empty? }
 # scripts/mrb.rb is the launcher that runs the native builds of the world scripts (tests/mrb-mrbbc), not a world script itself
 launchers = %w[mrb.rb]
-check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers).join(' ')})") do
-  (listed - world_scripts - launchers).empty?
+# the entries that mrb.rb's native builds compile after their world's script (scripts/nfcxx-mrbbc.rb, MRB_SCRIPT_LIST: a script
+# that is also a library, such as pathb-ssa.rb), which the mrbc-rb job builds and checks
+native_entries = NfcxxMrbbc::MRB_SCRIPT_LIST.flat_map { |h| h.build.drop(1) }.map { |path| path.delete_prefix('scripts/') }
+check.call("bc2cpp paths include the native builds' entries (#{(native_entries - listed).join(' ')})") { (native_entries - listed).empty? }
+check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_scripts - launchers - native_entries).join(' ')})") do
+  (listed - world_scripts - launchers - native_entries).empty?
 end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze

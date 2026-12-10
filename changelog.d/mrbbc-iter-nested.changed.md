@@ -1,0 +1,1 @@
+- mrbbc: run nested builtin-iterator blocks, and each_with_index, select, reject, inject, sum, count, any?, all?, each_with_object, step, Hash#each, each_key, each_value and Range#each blocks, as loops without closures

@@ -244,7 +244,16 @@ typedef struct MIvar {
   MV val;
   struct MIvar *next;
   long sym;
+#if MRBBC_VALUE != 16
+  /* the Float of an instance variable the lowered code keeps unboxed: val is then the word MRBBC_W_FLTIV (an immediate the
+   * collector skips) and the double is here; ivar_val boxes it on the first read that needs a value (mrb_lower.cpp's
+   * emit_getiv reads it itself for a Float operator) */
+  double d;
+#endif
 } MIvar;
+#if MRBBC_VALUE != 16
+#define MRBBC_W_FLTIV 8u
+#endif
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
@@ -401,12 +410,11 @@ static inline MV ptr_value(int tag, const void *p) {
   (void)tag; /* the object's header has it */
   return word_value((MRBBC_WORD)(uintptr_t)p);
 }
+RT_SHARED MV int_boxed(int64_t i);
+/* a small integer in the word; a boxed one (int_boxed, out of line, so that this stays small enough to inline) outside */
 static inline MV int_value(int64_t i) {
-  int64_t *b;
   if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
-  b = gc_alloc(GC_INT, sizeof *b); /* a boxed integer */
-  *b = i;
-  return ptr_value(MRBBC_INT, b);
+  return int_boxed(i);
 }
 /* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
 static inline double flt_of(const MV *v) {
@@ -424,6 +432,15 @@ static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
 #endif
 
 static inline int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
+/* tag_of(v) == MRBBC_STR, without tag_of's tests of the immediate values one by one */
+static inline int is_str(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_STR;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_STR;
+#endif
+}
 
 static inline double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
 

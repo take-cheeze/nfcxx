@@ -22,6 +22,9 @@ if [ $frames = 1 ] && [ $update = 1 ]; then
   echo "run.sh: --update with a PATHB_EH=frames harness ($cpfe): the goldens are the tables harness's output" >&2; exit 2
 fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# Vector operations call helpers compiled by GNU C++ (docs/notes/pathb-vectors.md): the IR names them, and their list goes
+# to a scratch file here (scripts/pathb-cc.rb compiles it), so a golden shows the calls and not a gap.
+export NFCXX_IR_VEC_HELPERS="$tmp/vec-helpers"
 fail=0; gaps=0; fskip=0
 # a golden that differs: a failure, or with a frames harness a skip
 golden_diff() { # NAME DIFF

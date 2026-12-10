@@ -24,6 +24,7 @@ typedef struct nfcx_frame {
   mrb_int argc;            /* the arguments, not counting self */
   const mrb_value *argv;   /* argv[0] is the first argument (self is the runtime's argv[-1]) */
   mrb_value blk;           /* the block, or nil */
+  struct RProc *proc;      /* the method's proc when it was defined from one (mrb_proc_cfunc_env_get), else NULL */
 } nfcx_frame;
 
 inline nfcx_frame *nfcx_frames = NULL;
@@ -41,6 +42,7 @@ typedef struct nfcx_native {
   mrb_aspec aspec;
   uintptr_t owner;
   const char *name;
+  struct RProc *proc;  /* the proc it was defined from (mrb_define_method_raw), else NULL */
 } nfcx_native;
 
 inline nfcx_native *nfcx_natives = NULL;
@@ -58,8 +60,27 @@ static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t 
   nfcx_natives[nfcx_native_n].aspec = aspec;
   nfcx_natives[nfcx_native_n].owner = owner;
   nfcx_natives[nfcx_native_n].name = name;
+  nfcx_natives[nfcx_native_n].proc = NULL;
   return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
 }
+
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* the C function's call as C++ code: 0 when it returned (its value in *r), 1 when it raised (the error in *exc), 2 when another
+ * C++ exception left it. The try is in a function of its own, which always returns: a C++ implementation whose exceptions
+ * keep a stack of handler records (setjmp-based ones do) pushes one for a function with a try, and the hook that calls this
+ * leaves by a raise (a longjmp), which would leave that record behind. */
+static inline int nfcx_native_call_cxx(mrb_func_t fn, mrb_value self, mrb_value *r, mrb_value *exc) {
+  try {
+    *r = fn(nfcx_M, self);
+    return 0;
+  } catch (const nfcx_cxx_raise &e) {
+    *exc = e.exc;
+    return 1;
+  } catch (...) {
+    return 2;
+  }
+}
+#endif
 
 /* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
 static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
@@ -72,14 +93,14 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   if (nfcx_frame_n == nfcx_frame_cap) {
     int cap = nfcx_frame_cap ? nfcx_frame_cap * 2 : 16;
     nfcx_frame *p = (nfcx_frame *)realloc(nfcx_frames, sizeof *p * (size_t)cap);
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    if (p == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
     nfcx_frames = p;
     nfcx_frame_cap = cap;
   }
   /* the call's values live in a buffer the collector scans while the method runs: self, the arguments, then the block. The
    * buffer is filled after mrbbc_gc_enter, which clears the slots it roots. */
   buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
-  if (buf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
   mrbbc_gc_enter(&gc, buf, argc + 2);
   for (long j = 0; j <= argc; j++) buf[j] = argv[j];
   buf[argc + 1] = *blk;
@@ -87,11 +108,31 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.argc = argc;
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
+  f.proc = nfcx_natives[k].proc;
   nfcx_frames[nfcx_frame_n++] = f;
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+  /* the C function runs as C++ code; what it throws is raised here, after the C++ frames are gone (NFCX_MRUBY_CXX_EXCEPTION) */
+  {
+    int failed, saved = nfcx_runtime_zone;
+    mrb_value exc = mrb_nil_value();
+    nfcx_runtime_zone = 0;
+    failed = nfcx_native_call_cxx(nfcx_natives[k].fn, f.self, &r, &exc);
+    nfcx_runtime_zone = saved;
+    nfcx_frame_n--;
+    mrbbc_gc_leave(&gc);
+    free(buf);
+    if (failed == 1) {
+      mrb_value none = mrb_nil_value();
+      mrbbc_raise_call(&exc, 1, &none);
+    }
+    if (failed == 2) (mrbbc_raise)("RuntimeError", "a C++ exception left a native method");
+  }
+#else
   r = nfcx_natives[k].fn(nfcx_M, f.self);
   nfcx_frame_n--;
   mrbbc_gc_leave(&gc);
   free(buf);
+#endif
   *ret = r;
   return 1;
 }
@@ -223,7 +264,7 @@ static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *ro
  * optional arguments; '!' and '?' are accepted and ignored. A missing optional argument leaves its variable as it was.
  * Keywords (':') and floats are not supported yet. */
 static inline double mrb_as_float(mrb_state *M, mrb_value v);  /* below, with the API batch */
-static inline int nfcx_spec_takes(char c) { return c == 's' ? 2 : 1; }
+static inline int nfcx_spec_takes(char c) { return c == 's' || c == 'd' ? 2 : 1; }
 
 static inline char *nfcx_cstr_copy(mrb_value s) {
   mrb_int n = RSTRING_LEN(s);
@@ -240,6 +281,7 @@ inline void nfcx_type_error(mrb_value v, const char *want) {
   mrbbc_raise("TypeError", msg);
 }
 
+static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t);  /* below */
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
@@ -250,7 +292,7 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
-    else if (strchr("oSAHibnzsf", *p) != NULL) {
+    else if (strchr("oSAHibnzsfd", *p) != NULL) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
       if (seen_opt) opt++;
       else req++;
@@ -310,6 +352,13 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           *va_arg(ap, mrb_int *) = mrb_fixnum(v);
           break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
+        case 'd': {
+          /* the data pointer of an object of the type (TypeError for another), or NULL for nil with '!' after it */
+          void **out = va_arg(ap, void **);
+          const mrb_data_type *t = va_arg(ap, const mrb_data_type *);
+          *out = p[1] == '!' && mrb_nil_p(v) ? NULL : mrb_data_get_ptr(M, v, t);
+          break;
+        }
         case 'f': *va_arg(ap, double *) = mrb_as_float(M, v); break;
         case 'n':
           if (mrb_type(v) != MRB_TT_SYMBOL) nfcx_type_error(v, "Symbol");
@@ -354,20 +403,49 @@ static inline mrb_bool mrb_block_given_p(mrb_state *M) {
   return !mrb_nil_p(nfcx_top_frame()->blk);
 }
 
-static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
-  MV *vec;
+static inline mrb_value nfcx_yield_raw(mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  MV *vec, small[16];
   mrb_value ret;
   mrb_int k;
-  (void)M;
-  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
-  vec = (MV *)malloc(sizeof(MV) * (size_t)(argc + 1));
+  vec = argc < 16 ? small : (MV *)malloc(sizeof(MV) * (size_t)(argc + 1));
   if (vec == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   vec[0] = mrb_nil_value();
   for (k = 0; k < argc; k++) vec[k + 1] = argv[k];
   mrbbc_yield(&ret, &blk, vec, (long)argc);
-  free(vec);
+  if (vec != small) free(vec);
   return ret;
 }
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+struct nfcx_yield_job {
+  mrb_value blk;
+  mrb_int argc;
+  const mrb_value *argv;
+  mrb_value ret;
+};
+static inline void nfcx_yield_body(void *p) {
+  struct nfcx_yield_job *j = (struct nfcx_yield_job *)p;
+  j->ret = nfcx_yield_raw(j->blk, j->argc, j->argv);
+}
+/* the yield, protected as mrb_funcall is: a raise in the block comes out as a C++ throw (in C++ code) */
+static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  struct nfcx_yield_job j = {blk, argc, argv, mrb_nil_value()};
+  MrbbcCallError err;
+  int saved = nfcx_runtime_zone, ok;
+  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  memset(&err, 0, sizeof err);
+  nfcx_runtime_zone = 1;
+  ok = mrbbc_protect(nfcx_yield_body, &j, &err);
+  nfcx_runtime_zone = saved;
+  if (!ok) nfcx_raise_error(M, &err);
+  return j.ret;
+}
+#else
+static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  (void)M;
+  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  return nfcx_yield_raw(blk, argc, argv);
+}
+#endif
 static inline mrb_value mrb_yield(mrb_state *M, mrb_value blk, mrb_value arg) { return mrb_yield_argv(M, blk, 1, &arg); }
 
 /* ---- objects, instances and C data ---- */
@@ -667,9 +745,9 @@ static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sy
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name);  /* below */
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, nfcx_sym_name(sym));
+  return mrb_class_get_under_id(M, outer, nfcx_sym_name(sym));
 }
 
 /* a call by symbol, with its arguments as an array */
@@ -687,8 +765,12 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_i
 /* name overloads of the symbol functions above (a symbol macro is its name) */
 static inline RClass *mrb_module_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name) {
-  (void)M; (void)outer;
-  return mrb_class_get(M, name);
+  /* outer's constant (RGSS::Rect): the runtime finds a nested class through its outer only, not by its plain name */
+  mrb_value o, v;
+  if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
+  o = nfcx_class_value(outer);
+  mrbbc_getmcnst(&v, &o, name);
+  return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;
@@ -715,11 +797,19 @@ inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, 
   return mrb_funcall_argv(M, recv, mrb_intern_cstr(M, name), argc, args);
 }
 
-/* exceptions: a class (or a name) is raised; exception objects are not in the runtime yet */
+/* exceptions: a String is raised as a RuntimeError; an exception object (mrb_exc_new_str, or one a rescue gave) is raised
+ * as itself, as Ruby's raise of it */
 static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
   (void)M;
   if (mrb_type(exc) == MRB_TT_STRING) mrbbc_raise("RuntimeError", RSTRING_PTR(exc));
-  mrbbc_raise("RuntimeError", "exception objects are not in the mrbbc runtime yet");
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+  if (mrbbc_tag(&exc) == MRBBC_OBJ && !nfcx_runtime_zone) throw nfcx_cxx_raise(exc);
+#endif
+  if (mrbbc_tag(&exc) == MRBBC_OBJ) {
+    mrb_value none = mrb_nil_value();
+    mrbbc_raise_call(&exc, 1, &none);
+  }
+  mrbbc_raise("TypeError", "exception object expected");
 }
 
 /* ---- API batch 3: VM frames, method records and the rest of the first list ----
@@ -729,10 +819,15 @@ static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
 typedef struct mrb_irep {
   const uint32_t *iseq;
 } mrb_irep;
+/* A proc here is only the C function of mrb_proc_new_cfunc_with_env (mruby_host.h) with its environment: fn, and nenv
+ * values in env (registered with the collector). */
 typedef struct RProc {
   union {
     const mrb_irep *irep;
   } body;
+  mrb_func_t fn;
+  int nenv;
+  mrb_value *env;
 } RProc;
 #define MRB_PROC_CFUNC_P(p) ((void)(p), 0)
 typedef struct mrb_callinfo {
@@ -751,6 +846,7 @@ typedef struct mrb_method_t {
   uint32_t flags;
   union {
     mrb_func_t func;
+    RProc *proc;  /* MRB_METHOD_FROM_PROC (mruby_host.h): flags without MRB_METHOD_FUNC_FL */
   } as;
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)

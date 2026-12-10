@@ -9,9 +9,16 @@
 // --prune-uncalled[=strict] leaves out the bodies of the methods nothing can call (mrb_lower.hpp, LowerOptions); --keep-name
 // and --keep-names=FILE (one name a line) add names the natives or the runtime call by name.
 //
+// --module=METHOD_BASE,BLOCK_BASE lowers an open-world module, one of several loaded into one runtime (nfcast-rb's World;
+// LowerOptions::module_mode); --native-method=NAME and --native-methods=FILE (one name a line) name the methods defined
+// outside the module (by the modules before it, or in C), which its sends look up at run time.
+//
 // --gems=GEM,... (the build's gems, with their dependencies) and --without-gem=GEM (a gem taken out, with the gems that depend
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
+// --unused-gems program.rite prints the gems of those options the program can leave out, one per line (mrb_lower.hpp,
+// unused_gems; with the reason on stderr when it may name any method); --without-unused-gems takes them out, for the
+// lowering and for --list-gems given the program.
 //
 // --trace-reflection makes each reflective call site of a method body report the names it is called with (the world dump's
 // reflective_sites; docs/notes/mrbbc-world-dump.md).
@@ -135,7 +142,7 @@ int dump_gem_layer(const std::string &layer) {
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
-  bool usage = false, report = false, list_gems = false;
+  bool usage = false, report = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -175,6 +182,10 @@ int main(int argc, char **argv) {
       }
     } else if (arg == "--list-gems") {
       list_gems = true;
+    } else if (arg == "--unused-gems") {
+      unused_gems = true;
+    } else if (arg == "--without-unused-gems") {
+      without_unused = true;
     } else if (arg.compare(0, 13, "--dump-layer=") == 0) {
       dump_layer = arg.substr(13);
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
@@ -193,13 +204,33 @@ int main(int argc, char **argv) {
         if (!line.empty()) options.keep_names.push_back(line);
     } else if (arg.compare(0, 16, "--native-method=") == 0) {
       options.native_methods.push_back(arg.substr(16));
+    } else if (arg.compare(0, 17, "--native-methods=") == 0) {
+      // one name per line
+      std::ifstream names(arg.substr(17));
+      if (!names) {
+        std::fprintf(stderr, "%s: cannot open\n", arg.substr(17).c_str());
+        return 1;
+      }
+      for (std::string line; std::getline(names, line);)
+        if (!line.empty()) options.native_methods.push_back(line);
+    } else if (arg.compare(0, 9, "--module=") == 0) {
+      // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp, LowerOptions::module_mode)
+      int mb = -1, bb = -1;
+      char tail = 0;
+      if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 || mb < 0 || bb < 0 || mb >= 16384) {
+        usage = true;
+      } else {
+        options.module_mode = true;
+        options.method_base = mb;
+        options.block_base = bb;
+      }
     } else if (path == nullptr && arg.compare(0, 2, "--") != 0) {
       path = argv[i];
     } else {
       usage = true;
     }
   }
-  if (list_gems && !usage) {
+  if (list_gems && !usage && !(without_unused && path != nullptr)) {
     // the gems of the build the options describe, one per line, a removed one with a leading "-"
     try {
       for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
@@ -212,9 +243,10 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
-                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
+                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
+                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);
@@ -226,6 +258,21 @@ int main(int argc, char **argv) {
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
     mrbbc::kernel_calls_as_self_calls(m);
+    if (unused_gems || without_unused) {
+      std::string why;
+      const std::vector<std::string> out = mrbbc::unused_gems(m, options, &why);
+      if (!why.empty()) std::fprintf(stderr, "mrbbc_lower: every gem kept: %s\n", why.c_str());
+      if (unused_gems) {
+        for (const std::string &g : out) std::printf("%s\n", g.c_str());
+        return 0;
+      }
+      options.without_gems.insert(options.without_gems.end(), out.begin(), out.end());
+      if (list_gems) {
+        for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
+          std::printf("%s\n", g.c_str());
+        return 0;
+      }
+    }
     if (report) {
       std::size_t functions = 0;
       const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions);

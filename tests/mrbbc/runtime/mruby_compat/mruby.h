@@ -22,6 +22,33 @@
 #include <stdlib.h>
 #include "../mrbrt.h"
 
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* C++ exceptions (the host defines NFCX_MRUBY_CXX_EXCEPTION before it includes this header), as mruby's
+ * MRB_USE_CXX_EXCEPTION: a raise in C++ code is a C++ throw, so the destructors of the C++ frames between it and its handler
+ * run. The runtime raises with longjmp, which skips C++ frames (and, under a compiler whose exceptions keep a stack of
+ * handlers, as EDG's C generator does, leaves that stack pointing at dead frames). So the layer keeps the two apart:
+ *   - in C++ code (nfcx_runtime_zone 0: the host, and a C function of a method while it runs) every raise of the layer
+ *     (mrb_raise, mrb_raisef, mrb_exc_raise, and the layer's own errors) throws nfcx_cxx_raise, which holds the exception
+ *     object; mrb_funcall and mrb_yield run Ruby under the runtime's protection and throw what it raised; mrb_protect_error
+ *     is a C++ try;
+ *   - in the runtime's frames (zone 1: inside a protected call, where only C runs) a raise is the runtime's longjmp;
+ *   - the method hook (nfcx_native_hook) is the border: it runs the C function in zone 0 inside a C++ try, and raises what
+ *     came out of it with the runtime's raise once the C++ frames are gone (any other C++ exception is a RuntimeError).
+ * A runtime function that raises by itself (mrbbc_*, not through the layer) still longjmps: C++ code does not call one
+ * that can raise outside a protected call. */
+inline int nfcx_runtime_zone = 0;
+struct nfcx_cxx_raise {
+  MV exc;  /* registered with the collector while the C++ exception is in flight */
+  explicit nfcx_cxx_raise(MV e) : exc(e) { mrbbc_gc_register(&exc); }
+  nfcx_cxx_raise(const nfcx_cxx_raise &o) : exc(o.exc) { mrbbc_gc_register(&exc); }
+  nfcx_cxx_raise &operator=(const nfcx_cxx_raise &) = delete;
+  ~nfcx_cxx_raise() { mrbbc_gc_unregister(&exc); }
+};
+/* the layer's raise of a class name and a message: a throw in C++ code, the runtime's raise in its frames (mruby_host.h) */
+[[noreturn]] inline void nfcx_raise_cxx(const char *cls, const char *msg);
+#define mrbbc_raise(cls, msg) nfcx_raise_cxx((cls), (msg))
+#endif
+
 /* The larger helpers are inline, not static inline: a program has one copy, not one in each unit that includes this. The
  * largest are also noinline and noclone, as a unit's own clone of one would be a copy again. */
 #ifdef __cplusplus
@@ -380,15 +407,27 @@ static inline void mrb_check_type(mrb_state *M, mrb_value v, int t) {
   if (mrb_type(v) != t) mrbbc_raise("TypeError", "wrong argument type");
   (void)M;
 }
-/* pointers: the object's identity as a pointer (the runtime's objects are not mruby structs) */
-static inline void *mrb_cptr(mrb_value v) { return (void *)(uintptr_t)mrbbc_obj_identity(&v); }
+/* pointers: a C pointer mrb_cptr_value made (an Integer) as that pointer, else the object's identity as a pointer (the
+ * runtime's objects are not mruby structs) */
+static inline void *mrb_cptr(mrb_value v) {
+  if (mrbbc_tag(&v) == MRBBC_INT) return (void *)(intptr_t)mrbbc_int_require(&v);
+  return (void *)(uintptr_t)mrbbc_obj_identity(&v);
+}
 static inline RBasic *mrb_basic_ptr(mrb_value v) { RBasic *b = (RBasic *)calloc(1, sizeof *b); b->v = v; b->c = mrb_class(NULL, v); return b; }
 static inline RObject *mrb_obj_ptr(mrb_value v) { return nfcx_robject(v); }
 static inline RClass *mrb_class_ptr(mrb_value v) { return nfcx_class_of_value(v); }
 static inline const char *mrb_class_name(mrb_state *M, RClass *c) { (void)M; return c->name; }
 static inline int mrb_obj_is_kind_of(mrb_state *M, mrb_value v, RClass *c) {
   RClass *k = mrb_class(M, v);
-  return k == c || strcmp(k->name, c->name) == 0;
+  mrb_value cv, r;
+  if (k == c || strcmp(k->name, c->name) == 0) return 1;
+  /* a superclass or an included module: the runtime's is_a? with the class as a value (a core class by its constant) */
+  if (mrbbc_tag(&v) != MRBBC_OBJ) return 0;
+  cv = mrb_obj_value(c);
+  if (mrbbc_tag(&cv) != MRBBC_CLS && c->builtin && mrbbc_const_defined(c->name)) mrbbc_getconst(&cv, c->name);
+  if (mrbbc_tag(&cv) != MRBBC_CLS) return 0;
+  mrbbc_reflect(&r, &v, &cv, MRBBC_R_IS_A);
+  return mrb_test(r);
 }
 /* mruby's mrb_ary_set: an index past the end extends the array with nil first */
 static inline void mrb_ary_set(mrb_state *M, mrb_value ary, mrb_int i, mrb_value v) {
@@ -500,11 +539,16 @@ static inline void mrb_str_resize(mrb_state *M, mrb_value s, mrb_int n) { (void)
 
 /* calls: a program method of a program object is run through the runtime's dispatch (mrbbc_find_send gives its number,
  * mrbbc_user_call runs it). A method the program does not define is NoMethodError for now: builtin dispatch is milestone 2. */
+/* The host's call of a name neither the program nor nfcx_builtin has (mruby_host.h; an nfcast-rb World runs the runtime's
+ * builtin of the name): true with the result in *out. NULL (the default) keeps NoMethodError. */
+typedef bool (*nfcx_funcall_hook_fn)(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, const mrb_value *argv,
+                                     mrb_value blk, mrb_value *out);
+inline nfcx_funcall_hook_fn nfcx_funcall_hook = NULL;
 /* a call with a block (blk: a block value, or a Symbol as &:name gives, or nil for none) */
-static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
+static inline mrb_value nfcx_funcall_raw(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
   const char *name = nfcx_sym_name(sym);
-  mrb_value ret;
-  mrb_value *vec = (mrb_value *)malloc(sizeof(mrb_value) * (size_t)(argc + 1));
+  mrb_value ret, small[16];
+  mrb_value *vec = argc < 16 ? small : (mrb_value *)malloc(sizeof(mrb_value) * (size_t)(argc + 1));
   int id;
   vec[0] = recv;
   for (mrb_int i = 0; i < argc; i++) vec[i + 1] = argv[i];
@@ -512,16 +556,54 @@ static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb
   id = mrbbc_find_any(&recv, name, (long)argc, 0);
   if (id < 0) {
     mrb_value out;
-    free(vec);
+    if (vec != small) free(vec);
     if (nfcx_builtin(M, recv, name, argc, argv, &out)) return out;
     /* mruby's Object#initialize takes no arguments and does nothing */
     if (strcmp(name, "initialize") == 0 && argc == 0) return mrb_nil_value();
+    if (nfcx_funcall_hook != NULL && nfcx_funcall_hook(M, recv, name, argc, argv, blk, &out)) return out;
     mrbbc_no_method(&recv, name);
   }
   mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
-  free(vec);
+  if (vec != small) free(vec);
   return ret;
 }
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* the exception object of an error the runtime's protection caught (below) */
+static inline mrb_value nfcx_error_object(mrb_state *M, MrbbcCallError *err);
+/* the error of a protected call, raised on: thrown in C++ code, raised again in the runtime's frames */
+[[noreturn]] static inline void nfcx_raise_error(mrb_state *M, MrbbcCallError *err) {
+  if (nfcx_runtime_zone) mrbbc_reraise(err);
+  throw nfcx_cxx_raise(nfcx_error_object(M, err));
+}
+struct nfcx_funcall_job {
+  mrb_state *M;
+  mrb_value recv;
+  mrb_sym sym;
+  mrb_int argc;
+  const mrb_value *argv;
+  mrb_value blk, ret;
+};
+static inline void nfcx_funcall_body(void *p) {
+  struct nfcx_funcall_job *j = (struct nfcx_funcall_job *)p;
+  j->ret = nfcx_funcall_raw(j->M, j->recv, j->sym, j->argc, j->argv, j->blk);
+}
+/* the call, protected: a raise inside it comes out as a C++ throw (in C++ code) */
+static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
+  struct nfcx_funcall_job j = {M, recv, sym, argc, argv, blk, mrb_nil_value()};
+  MrbbcCallError err;
+  int saved = nfcx_runtime_zone, ok;
+  memset(&err, 0, sizeof err);
+  nfcx_runtime_zone = 1;
+  ok = mrbbc_protect(nfcx_funcall_body, &j, &err);
+  nfcx_runtime_zone = saved;
+  if (!ok) nfcx_raise_error(M, &err);
+  return j.ret;
+}
+#else
+static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
+  return nfcx_funcall_raw(M, recv, sym, argc, argv, blk);
+}
+#endif
 __attribute__((noinline, noclone)) inline mrb_value mrb_funcall_argv(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv) {
   return mrb_funcall_with_block(M, recv, sym, argc, argv, mrb_nil_value());
 }
@@ -603,16 +685,16 @@ static inline void nfcx_protect_trampoline(void *p) {
   struct nfcx_protect_ctx *ctx = (struct nfcx_protect_ctx *)p;
   ctx->result = ctx->body(ctx->mrb, ctx->userdata);
 }
-static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error) {
-  struct nfcx_protect_ctx ctx = {mrb, body, userdata, mrb_nil_value()};
-  MrbbcCallError err;
-  memset(&err, 0, sizeof err);
-  if (mrbbc_protect(nfcx_protect_trampoline, &ctx, &err)) {
-    if (error) *error = 0;
-    return ctx.result;
-  }
-  if (error) *error = 1;
+/* the exception object of an error the runtime caught: its own object, else an object of its class with its message */
+static inline mrb_value nfcx_error_object(mrb_state *mrb, MrbbcCallError *errp) {
+  MrbbcCallError &err = *errp;
   if (!mrb_nil_p(err.exception)) return err.exception;
+  /* the object a rescue of the error gives (its class's, with its message), when the runtime has the class */
+  {
+    mrb_value obj;
+    mrbbc_rescue_class(&obj, &err);
+    if (mrbbc_tag(&obj) == MRBBC_OBJ) return obj;
+  }
   mrb_value msg = mrb_str_new_cstr(mrb, err.message);
   const char *kname = err.kind[0] ? err.kind : "RuntimeError";
   RClass *k = mrb_class_defined(mrb, kname) ? mrb_class_get(mrb, kname) : mrb->eStandardError_class;
@@ -623,10 +705,35 @@ static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func
   mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@mesg"), msg);
   return obj;
 }
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+/* a C++ try: in C++ code every raise of the layer is a throw (a C++ exception of another kind goes on through) */
+static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error) {
+  if (error) *error = 0;
+  try {
+    return body(mrb, userdata);
+  } catch (const nfcx_cxx_raise &e) {
+    if (error) *error = 1;
+    return e.exc;
+  }
+}
+#else
+static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error) {
+  struct nfcx_protect_ctx ctx = {mrb, body, userdata, mrb_nil_value()};
+  MrbbcCallError err;
+  memset(&err, 0, sizeof err);
+  if (mrbbc_protect(nfcx_protect_trampoline, &ctx, &err)) {
+    if (error) *error = 0;
+    return ctx.result;
+  }
+  if (error) *error = 1;
+  return nfcx_error_object(mrb, &err);
+}
+#endif
 static inline RException *mrb_exc_ptr(mrb_value e) {
   static RException exc_buf;
   static RBasic mesg_buf;
   mrb_value m = mrb_iv_get(nfcx_M, e, mrb_intern_lit(nfcx_M, "@mesg"));
+  if (!mrb_string_p(m)) m = mrb_iv_get(nfcx_M, e, "mesg");  /* the runtime's own exception object's message */
   if (mrb_string_p(m)) {
     mesg_buf.v = m;
     mesg_buf.tt = MRB_TT_STRING;
@@ -666,6 +773,8 @@ static inline void mrb_class_shrink(mrb_state *M) { (void)M; }
 #ifndef E_TYPE_ERROR
 #define E_TYPE_ERROR nfcx_class_named("TypeError", 1)
 #endif
+
+#include "mruby_host.h"
 
 #endif /* C++ declarations */
 

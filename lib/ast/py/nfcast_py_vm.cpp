@@ -87,6 +87,7 @@ static int seq_repeat(StateImpl* I, Value seq, std::int64_t n, Value& out) {
       I->raise(I->e_overflow, "repeated string is too long");
       return 1;
     }
+    if (!I->reserve(s.size() * static_cast<std::uint64_t>(n))) return 1;
     std::string r;
     r.reserve(s.size() * n);
     for (std::int64_t k = 0; k < n; k++) r += s;
@@ -98,6 +99,7 @@ static int seq_repeat(StateImpl* I, Value seq, std::int64_t n, Value& out) {
     I->raise(I->e_overflow, "repeated sequence is too long");
     return 1;
   }
+  if (!I->reserve(v.size() * static_cast<std::uint64_t>(n) * sizeof(Value))) return 1;
   std::vector<Value> r;
   r.reserve(v.size() * n);
   for (std::int64_t k = 0; k < n; k++) r.insert(r.end(), v.begin(), v.end());
@@ -240,6 +242,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
           I->raise_fmt(I->e_type, "can only concatenate str (not \"%s\") to str", I->tname(b));
           return 1;
         }
+        if (!I->reserve(std::uint64_t(as_str(a)->s.size()) + as_str(b)->s.size())) return 1;
         out = vobj(I->new_str(as_str(a)->s + as_str(b)->s));
         return 0;
       }
@@ -266,7 +269,9 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
             return 1;
           }
           List* l = static_cast<List*>(a.o);
+          std::size_t cap = l->v.capacity();
           l->v.insert(l->v.end(), extra.begin(), extra.end());
+          I->charge_growth(l->v, cap);
           out = a;
           return 0;
         }
@@ -276,6 +281,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
         }
         auto& x = ka == K_LIST ? static_cast<List*>(a.o)->v : static_cast<Tuple*>(a.o)->v;
         auto& y = ka == K_LIST ? static_cast<List*>(b.o)->v : static_cast<Tuple*>(b.o)->v;
+        if (!I->reserve((std::uint64_t(x.size()) + y.size()) * sizeof(Value))) return 1;
         std::vector<Value> r(x);
         r.insert(r.end(), y.begin(), y.end());
         if (ka == K_LIST) {
@@ -1874,10 +1880,17 @@ St VM::run() {
   for (;;) {
     if (I->interrupt || I->S->gc_stress) {
       t->top = f;
+      I->measure_young();
       bool drop_due = I->drop_wanted && f->depth <= I->drop_depth;
       if (I->nest == 0 && (I->gc_wanted || I->S->gc_stress || drop_due)) {
         I->collect(true);
         I->drop_wanted = false;
+      }
+      // Past the limit after a collection (or in a nested run, which cannot collect): the next instruction raises.
+      if (I->S->heap_limit && I->bytes > I->mem_ceiling() && !t->aborting) {
+        I->out_of_memory();
+        f->pc++;
+        goto error;
       }
       if (!I->close_queue.empty() && I->nest == 0 && I->fin_active == 0) {
         Gen* g = I->close_queue.front();
@@ -2271,7 +2284,7 @@ St VM::run() {
         }
         case LIST_APPEND: {
           Value v = pop();
-          static_cast<List*>(f->r[f->sp - in.arg].o)->v.push_back(v);
+          I->list_push(static_cast<List*>(f->r[f->sp - in.arg].o), v);
           break;
         }
         case SET_ADD: {

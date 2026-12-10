@@ -7,6 +7,7 @@
 #include "../mrbrt.h"
 
 typedef int64_t mrb_int;
+typedef uint64_t mrb_uint;  /* mruby's unsigned mrb_int */
 typedef long mrb_sym;
 typedef double mrb_float;  /* the type of a Float (mrb_float(v) is its value) */
 
@@ -49,6 +50,9 @@ typedef struct mrb_state {
   /* the symbol table of the fork: this layer keeps its symbols in the runtime, so the table is empty */
   mrb_sym symidx;
   const char *const *symtbl;
+  /* mrb_open's (mruby_host.h): Kernel's functions are Object's methods here, and the host's pointer */
+  RClass *kernel_module;
+  void *ud;
 } mrb_state;
 enum mrb_vtype {
   MRB_TT_FALSE = 0, MRB_TT_TRUE, MRB_TT_SYMBOL, MRB_TT_INTEGER, MRB_TT_STRING, MRB_TT_ARRAY,
