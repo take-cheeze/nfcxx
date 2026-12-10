@@ -8,6 +8,16 @@ root=$(cd ../.. && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 fail=0
+# The SSA converter that checks the results below: its native mrbbc build when one is built and fresh (scripts/mrb.rb --which;
+# the runtime settings meant for programs under test are not its), else CRuby.
+pathb_ssa_exe=$(ruby "$root/scripts/mrb.rb" --which "$root/scripts/pathb-ssa.rb") || exit 1
+pathb_ssa() {
+  if [ -n "$pathb_ssa_exe" ]; then
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$pathb_ssa_exe" "$@"
+  else
+    ruby "$root/scripts/pathb-ssa.rb" "$@"
+  fi
+}
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline helper.ir > "$out/helper_inline.ir" || fail=1
 if diff -u helper_inline.golden.ir "$out/helper_inline.ir"; then echo "inline helper: ok"; else echo "inline helper: FAIL"; fail=1; fi
 if grep -q '(call int &"square"' "$out/helper_inline.ir"; then echo "inline helper: FAIL (square still called)"; fail=1; fi
@@ -80,7 +90,7 @@ ril=ok
 grep -q '(call' "$out/ril.ir" && ril="FAIL (a call is left)"
 while read -r inp _ want; do
   for f in ril ril_sroa; do
-    got=$(ruby "$root/scripts/pathb-ssa.rb" --run $inp "$out/$f.ir" 2>&1)
+    got=$(pathb_ssa --run $inp "$out/$f.ir" 2>&1)
     [ "$got" = "structured=$want ssa=$want" ] || ril="FAIL ($f.ir on $inp: $got, want $want)"
   done
 done < return_in_loop.args
@@ -93,7 +103,7 @@ un=ok
 [ "$(grep -o '(loop' "$out/unroll.ir" | wc -l)" = 1 ] || un="FAIL (want one loop left)"
 [ "$(grep -o '(cshr' "$out/unroll.ir" | wc -l)" = 4 ] || un="FAIL (want four shr copies)"
 while read -r inp _ want; do
-  got=$(ruby "$root/scripts/pathb-ssa.rb" --run $inp "$out/unroll.ir" 2>&1)
+  got=$(pathb_ssa --run $inp "$out/unroll.ir" 2>&1)
   [ "$got" = "structured=$want ssa=$want" ] || un="FAIL (on $inp: $got, want $want)"
 done < unroll.args
 echo "unroll: $un"; [ "$un" = ok ] || fail=1

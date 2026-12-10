@@ -4363,6 +4363,21 @@ arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -st
   -Itests/mrbbc/runtime -c prog.c
 ```
 
+The emitter has a native build of its own (`pathb-c-emit` in `MRB_SCRIPT_LIST`, `bundle exec ruby
+scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit`), which `scripts/mrb.rb` runs when it is fresh and which
+`tests/mrbbc/lower/run.sh` resolves once for `MRBBC_BACKEND=c` (`c_emit`, as `qbe_emit`). Its world,
+`tests/bc2cpp/run_pathb_c_emit.sh` (`worlds-mrbbc.list`), compares it with CRuby on IR lowered from every 8th program of
+`tests/mrbbc/lower` (LP64, and ILP32 with `--no-ic --sym-ids` for every 24th), on the IR of the emitter itself and of
+`pathb-qbe-emit.rb`, and on the refusal and error paths. Lowering the script needed two forms:
+- `Integer#times` without a block (`n_disp.times.all? do |k| ... end`): an Enumerator in CRuby, lowered as the Array
+  `0...n` (`mrbbc_int_times_ary`) only where the next call on its register is one whose result on that Array is the
+  Enumerator's (`all?`, `any?`, `none?`, `map`, `select`, `reject`, `find`, `to_a`, `sum`, `count`, `inject`,
+  `each_with_object`, ...), with only the block literal and loads, Array literals or moves of other registers between and
+  no jump landing there (`int_times_enum.rb`). Any other use, and a call whose result is the receiver (`each`), is refused
+  (`err/int_times_unconsumed.rb`).
+- `count(obj)` in a program that defines a `count` of its own (`CEmit#count`): the dispatch runs the program's method for
+  its receivers and falls through to the builtin `Array#count` / `String#count` for the others (`int_program_count.rb`).
+
 ### WebAssembly
 
 The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled

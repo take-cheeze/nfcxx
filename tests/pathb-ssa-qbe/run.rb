@@ -16,6 +16,7 @@ require "open3"
 require_relative "../../scripts/pathb-egraph"
 require_relative "../../scripts/pathb-ssa-qbe"
 require_relative "../pathb-egraph/check"
+require_relative "../../scripts/nfcxx-mrbbc"
 
 QBE = ENV["QBE"] || File.expand_path("../../build/qbe/qbe", __dir__)
 
@@ -78,13 +79,20 @@ def native_ok(arity, inputs, il, ctypes = nil)
   end
 end
 
+# The SSA converter: its native mrbbc build when one is built and fresh (scripts/mrb.rb's choice, resolved once; the runtime
+# settings meant for programs under test are not its), else CRuby.
+SSA_SCRIPT = File.expand_path("../../scripts/pathb-ssa.rb", __dir__)
+SSA_EXE = NfcxxMrbbc.mrb_exe(SSA_SCRIPT)
+SSA_CMD = SSA_EXE ? [SSA_EXE] : ["ruby", SSA_SCRIPT]
+SSA_ENV = { "MRBBC_GC_THRESHOLD" => nil, "MRBBC_GC_STATS" => nil }.freeze
+
 files = ARGV.empty? ? Dir["tests/pathb-ssa/cases/*.ir"] + Dir["tests/pathb-egraph/cases/*.ir"] + Dir["tests/pathb-ssa-qbe/cases/*.ir"] : ARGV
 totals = Hash.new(0)
 files.sort.each do |f|
   args_file = f.sub(/\.ir\z/, ".args")
   next unless File.exist?(args_file)
 
-  ssa = `ruby #{File.expand_path('../../scripts/pathb-ssa.rb', __dir__)} #{f} 2>/dev/null`
+  ssa, = Open3.capture2(SSA_ENV, *SSA_CMD, f, err: File::NULL)
   forms = read_forms(ssa)
   main = forms.find { |x| head(x) == "ssa-function" && x[1].raw == '"main"' }
   unless main

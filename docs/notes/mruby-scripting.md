@@ -281,10 +281,10 @@ bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --scrip
 
 | Piece | What it is |
 | --- | --- |
-| `scripts/nfcxx-mrbbc.rb`, `MRB_SCRIPT_LIST` | The scripts with a native build, as entries of the driver helpers' registry: `pathb-cil-emit`, `pathb-borrowck`, `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-spirv-emit`, `pathb-spirv-kernel-emit`, `pathb-ssa-structurize`, `llvm-to-pathb`, `sycl-rewrite`, `cpp-feature-checklist`, `cpp-feature-report`, `driver-options`, `response-file`, plus the driver's own `pathb-qbe-emit` and `pathb-ir-opt` (`HELPER_LIST`). Each is built from the unchanged script, whose own `exit` sets the status. `pathb-ssa` is left out: its `if $0 == __FILE__` main does not run in a native build. |
+| `scripts/nfcxx-mrbbc.rb`, `MRB_SCRIPT_LIST` | The scripts with a native build, as entries of the driver helpers' registry: `pathb-cil-emit`, `pathb-borrowck`, `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-spirv-emit`, `pathb-spirv-kernel-emit`, `pathb-ssa-structurize`, `llvm-to-pathb`, `sycl-rewrite`, `cpp-feature-checklist`, `cpp-feature-report`, `driver-options`, `response-file`, `pathb-c-emit` (the C backend of the mrbbc lowering, which `tests/mrbbc/lower/run.sh` runs for `MRBBC_BACKEND=c`), `pathb-ssa`, plus the driver's own `pathb-qbe-emit` and `pathb-ir-opt` (`HELPER_LIST`). Each is built from the unchanged script, whose own `exit` sets the status. `pathb-ssa.rb` is also a library (`pathb-egraph.rb` and the others require it), and its `if $0 == __FILE__` main does not run in a native build: its build adds an entry, `scripts/pathb-ssa-main.rb` (`main(ARGV)`, whose value is the status, as the driver helpers' `*-main.rb` are). |
 | `scripts/setup-mrbbc-scripts.rb` | Builds them (`--script=NAME`, repeatable, or `--mrb-scripts`; `--all` builds only the driver helpers) with the helpers' stamps (the build's inputs and their digest). |
-| `scripts/mrb.rb` | Without `MRB`, it runs `build/mrbbc-scripts/NAME` for this checkout's own `scripts/NAME.rb` when its stamp says it is fresh (`NfcxxMrbbc.mrb_exe`), else CRuby (stage 8). `NFCXX_MRB_BACKEND`: `auto` (the default; the script's own `NFCXX_<NAME>_BACKEND=ruby` also picks CRuby), `ruby` (always CRuby), `mrbbc` (the native build or exit 1: none for that script, or it is stale). `MRB=<exe>` names an mruby interpreter to run the script on instead. |
-| `tests/mrb-mrbbc/run.sh` | The table against the native world list, the backend choice and its refusals, and each built script through `scripts/mrb.rb` against CRuby: no arguments, a missing input, and for the emitters the IR of `tests/pathb-ir` (byte for byte, stderr and status). `MRB_MRBBC_REQUIRE=NAME,...` fails when those are not built. CI builds `pathb-qbe-emit` (with `--all`), `pathb-wasm-emit`, `pathb-wgsl-emit` and `pathb-borrowck` and requires them. |
+| `scripts/mrb.rb` | Without `MRB`, it runs `build/mrbbc-scripts/NAME` for this checkout's own `scripts/NAME.rb` when its stamp says it is fresh (`NfcxxMrbbc.mrb_exe`), else CRuby (stage 8). `--which SCRIPT` prints that executable, or nothing for CRuby: a test that runs the script once per case resolves it once and runs the executable itself (with `MRBBC_GC_THRESHOLD` and `MRBBC_GC_STATS` unset: they are meant for the programs under test), as `tests/pathb-ssa/run.sh`, `tests/pathb-egraph/run.sh`, `tests/pathb-ir-opt/run.sh` and `tests/pathb-ssa-qbe/run.rb` do for `pathb-ssa`. `NFCXX_MRB_BACKEND`: `auto` (the default; the script's own `NFCXX_<NAME>_BACKEND=ruby` also picks CRuby), `ruby` (always CRuby), `mrbbc` (the native build or exit 1: none for that script, or it is stale). `MRB=<exe>` names an mruby interpreter to run the script on instead. |
+| `tests/mrb-mrbbc/run.sh` | The table against the native world list, the backend choice and its refusals, and each built script through `scripts/mrb.rb` against CRuby: no arguments, a missing input, and for the emitters the IR of `tests/pathb-ir` (byte for byte, stderr and status). `MRB_MRBBC_REQUIRE=NAME,...` fails when those are not built. CI builds `pathb-qbe-emit` (with `--all`), `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-borrowck`, `pathb-c-emit` and `pathb-ssa` and requires them, and runs `tests/pathb-ssa/run.sh` on the native `pathb-ssa`. |
 
 The native builds follow CRuby where CRuby and mruby differ, since their worlds compare with CRuby (for example the shortest
 `Float#to_s`). The scripts are written to give the same output on both: on the 98 files of `tests/pathb-ir`, `pathb-qbe-emit`,
@@ -293,9 +293,21 @@ uncaught exception differs in its report (no location or backtrace, and the runt
 mruby and CRuby 3.4 say `for nil`); the exception class and the status are the same.
 
 Through `scripts/mrb.rb` on `tests/pathb-ir/thread_local_init.ir` (2.4 MB), launcher included: `pathb-qbe-emit` 1.29 s on the
-interpreter, 0.55 s native; `pathb-borrowck` 1.60 s and 0.44 s.
+interpreter, 0.55 s native; `pathb-borrowck` 1.60 s and 0.44 s. `pathb-c-emit` on the IR of a `tests/mrbbc/lower` program
+(89 of them): 135 ms through `scripts/mrb.rb` under CRuby, 8 ms native; the suite's C-backend pass took 134 s instead of
+215 s, run back to back.
 
-Under CRuby (stage 8): the scripts not in the table (`pathb-ssa.rb`, `cil-link.rb`, `qbe2cil.rb`, the bundle worlds
+`pathb-ssa` gives CRuby's stdout, stderr and status on every file of `tests/pathb-ir`, `tests/pathb-ssa/cases` and
+`tests/pathb-egraph/cases` (the print and `--check`), on every `--run` of their `.args` and of `tests/pathb-ssa-qbe/cases`,
+and on the usage paths; only an uncaught exception's report differs, as above. Its `Machine` applies `and`, `or` and `xor`
+by name, not by `send`: a native build runs a `send` of `+`, `-` or `*` but not of `&`, `|` or `^` (NotImplementedError).
+Per file, launcher excluded: 0.02 s against CRuby's 0.07 on `vla_bounds.ir`, 0.08 s against 0.20 on the 80 KB `bitfield.ir`,
+and slower than CRuby (YJIT) on the seven largest (1.33 s against 0.95 on the 1.7 MB `eval_order_calls.ir`, 2.16 s against
+1.40 on the 2.4 MB `eh_libstdcxx_throw.ir`); over the 117 files of `tests/pathb-ir` and `tests/pathb-ssa/cases` (the print),
+13.2 s against 18.9. `tests/pathb-ssa/run.sh` went from 42 s to 16 s (it also runs each file's `--check` once now, not
+twice), `tests/pathb-ssa-qbe/run.rb` from 11.2 s to 5.7 s.
+
+Under CRuby (stage 8): the scripts not in the table (`cil-link.rb`, `qbe2cil.rb`, the bundle worlds
 `pathb-egraph`, `pathb-structure` and `pathb-ssa-qbe`, which load other scripts, and the rest), and every script when nothing
 is built.
 

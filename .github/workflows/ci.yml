@@ -714,6 +714,9 @@ jobs:
             # these a change that the interpreter takes and the compiled build does not (a backtick, ENV, a regexp) reached main
             # unchecked. tests/ci/scope_check.rb keeps this list in step with the run_*.sh scripts.
             - "scripts/pathb-ssa.rb"
+            # pathb-ssa's native entry (scripts/nfcxx-mrbbc.rb), and the suite the mrbbc job runs it on
+            - "scripts/pathb-ssa-main.rb"
+            - "tests/pathb-ssa/**"
             - "scripts/pathb-egraph.rb"
             - "scripts/pathb-ssa-qbe.rb"
             - "scripts/pathb-nothrow.rb"
@@ -726,6 +729,7 @@ jobs:
             - "scripts/pathb-spirv-kernel-emit.rb"
             - "scripts/pathb-wasm-emit.rb"
             - "scripts/llvm-to-pathb.rb"
+            - "scripts/pathb-c-emit.rb"
             - "scripts/sycl-rewrite.rb"
             - "scripts/cpp-feature-checklist.rb"
             - "scripts/cpp-feature-report.rb"
@@ -1106,9 +1110,11 @@ jobs:
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
 
-      # The native build of scripts/pathb-qbe-emit.rb, which tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb
-      # --which): about 8 ms against 300 ms under CRuby with Bundler. Restored from the build job's cache of the driver's
-      # compiled helpers when that has been saved (same key; restore only, the build job saves it), else built here.
+      # The native builds of scripts/pathb-qbe-emit.rb and, for MRBBC_BACKEND=c, scripts/pathb-c-emit.rb, which
+      # tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb --which): about 8 ms against 300 ms under CRuby with
+      # Bundler. The QBE emitter is restored from the build job's cache of the driver's compiled helpers when that has been
+      # saved (same key; restore only, the build job saves it), else built here; the C emitter, not a driver helper, is built
+      # here (about 15 s).
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
@@ -1123,13 +1129,16 @@ jobs:
             build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
-      - name: Native QBE emitter
+      - name: Native QBE and C emitters
         run: |
-          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit --check || {
+          # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
+          # sources, which would leave a pathb-qbe-emit checked before it stale; checked after, it is refreshed (or rebuilt)
+          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit --check || {
             sudo apt-get install -y -qq libuv1-dev pkg-config
-            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit
+            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
+          test -n "$(scripts/mrb.rb --which scripts/pathb-c-emit.rb)"
 
       - name: Install Arm cross compilers and emulators
         if: matrix.arm
@@ -1211,7 +1220,8 @@ jobs:
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --all
           # scripts/mrb.rb's native builds (tests/mrb-mrbbc, below): the most-run scripts; worlds-mrbbc.list covers the rest
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck \
+            --script=pathb-c-emit --script=pathb-ssa
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
@@ -1287,7 +1297,8 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
-          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck bash tests/mrb-mrbbc/run.sh
+          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
+          bash tests/pathb-ssa/run.sh
           MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
 
