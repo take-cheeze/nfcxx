@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Uncaught native class raises, and raised exception objects and unsupported hooks. Rescue and rescued exception objects are in
-# mrbbc_rescue.rb.
+# Uncaught native class raises, raised exception objects, classes with their own initialize, and unsupported hooks. Rescue and
+# rescued exception objects are in mrbbc_rescue.rb.
 require 'open3'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'

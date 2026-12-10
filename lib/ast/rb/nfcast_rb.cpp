@@ -248,7 +248,7 @@ struct Module {
   std::uint64_t hook_every = 0, hook_count = 0;
   void (*hook)(Module*, void*) = nullptr;
   void* hook_data = nullptr;
-  void (*enter)(int, void*) = nullptr;  // set_enter_hook
+  void (*enter)(int, const std::uint64_t*, int, void*) = nullptr;  // set_enter_hook
   void* enter_data = nullptr;
   void* so = nullptr;
 };
@@ -289,7 +289,7 @@ static u64 call_fn(Fn* fn, const u64* a, int n) {
     m->hook(m, m->hook_data);
     if (fn->compiled) return call_fn(fn, a, n);
   }
-  if (m->enter && fn->method_id >= 0) m->enter(fn->method_id, m->enter_data);
+  if (m->enter && fn->method_id >= 0) m->enter(fn->method_id, a, n, m->enter_data);
   Frame f;
   f.regs = static_cast<u64*>(alloca(sizeof(u64) * (fn->nregs ? fn->nregs : 1)));
   f.slots = static_cast<unsigned char*>(alloca(fn->slots_size + 16));
@@ -1842,7 +1842,7 @@ void set_call_hook(Module* m, std::uint64_t every, void (*hook)(Module*, void*),
   m->hook_data = data;
 }
 
-void set_enter_hook(Module* m, void (*hook)(int, void*), void* data) {
+void set_enter_hook(Module* m, void (*hook)(int, const std::uint64_t*, int, void*), void* data) {
   for (auto& f : m->fns) {
     const std::string& n = f->name;
     f->method_id = -1;

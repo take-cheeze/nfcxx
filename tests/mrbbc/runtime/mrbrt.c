@@ -38,6 +38,7 @@ RT_SHARED int gc_protect(const MV *v) {
 RT_SHARED void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
+static void *gc_alloc_dirty(uint8_t kind, size_t size);
 RT_SHARED void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
 
@@ -614,7 +615,10 @@ static int str_ascii_only(const MStr *s) {
 static MStr *new_str_storage(long n) {
   MStr *s;
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
-  s = gc_alloc(GC_STR, sizeof(MStr));
+  /* every field is set here (the inline buffer's bytes past n are never read) */
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr));
+  s->enc = MRBBC_ENC_UTF8;
+  s->ascii_len = 0;
   if ((size_t)n < MRBBC_STR_INLINE) {
     s->cap = MRBBC_STR_INLINE;
     s->p = s->inline_buf;
@@ -696,18 +700,29 @@ static FrozenLit *frozen_lits;
 static size_t frozen_lits_cap, frozen_lits_n;
 
 void mrbbc_gc_register(const MV *v);
+/* the first slot of the table to probe for the literal at p: the address's bits mixed (the literals' data items are
+ * neighbours, a few bytes apart, so the low bits alone made runs of collisions) */
+static inline size_t frozen_slot(const char *p, size_t mask) {
+  return (size_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & mask;
+}
+static void frozen_lit_add(MV *dst, const char *p, long n) __attribute__((noinline));
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
-  size_t k, mask;
-  MV v;
   if (frozen_lits_cap != 0) {
-    mask = frozen_lits_cap - 1;
-    for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {
+    size_t mask = frozen_lits_cap - 1, k;
+    for (k = frozen_slot(p, mask); frozen_lits[k].p != NULL; k = (k + 1) & mask) {
       if (frozen_lits[k].p == p && frozen_lits[k].n == n) {
         *dst = frozen_lits[k].v;
         return;
       }
     }
   }
+  frozen_lit_add(dst, p, n);
+}
+
+/* the first use of the literal at p: its String (another address's with the same bytes, or a new one) in the table */
+static void frozen_lit_add(MV *dst, const char *p, long n) {
+  size_t k, mask;
+  MV v;
   /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
    * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
    * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
@@ -728,7 +743,7 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
     if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     for (i = 0; i < frozen_lits_cap; i++) {
       if (frozen_lits[i].p == NULL) continue;
-      for (k = ((uintptr_t)frozen_lits[i].p >> 3) & (cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      for (k = frozen_slot(frozen_lits[i].p, cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
       table[k] = frozen_lits[i];
     }
     free(frozen_lits);
@@ -736,13 +751,33 @@ void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
     frozen_lits_cap = cap;
   }
   mask = frozen_lits_cap - 1;
-  for (k = ((uintptr_t)p >> 3) & mask; frozen_lits[k].p != NULL; k = (k + 1) & mask) {}
+  for (k = frozen_slot(p, mask); frozen_lits[k].p != NULL; k = (k + 1) & mask) {}
   frozen_lits[k].p = p;
   frozen_lits[k].n = n;
   frozen_lits[k].v = v;
   frozen_lits_n++;
   mrbbc_gc_register(&v);
   *dst = v;
+}
+
+/* The lowering passes a literal that is the right operand of an == or != (`c == "("`) here, the register dying at the
+ * operator. String#== and #!= of a String compare the bytes and keep neither operand, so the literal's frozen String (one
+ * per literal, mrbbc_str_new_frozen) stands for the new String nothing could tell from it; any other left operand gets a
+ * new String, as its == may keep or change it. */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
+  if (is_str(a)) {
+    /* String#== (mrbbc_binop's): the same bytes; the encoding tags do not enter, as there */
+    const MStr *s = str_of(a);
+    *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
+    return;
+  }
+  mrbbc_str_new(rhs, p, n);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+}
+
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
+  if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
+  else mrbbc_str_new(dst, p, n);
 }
 
 
@@ -2339,6 +2374,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
   if (strcmp(name, "ScriptError") == 0) return builtin_cls(BC_SCRIPT_ERROR);
   if (strcmp(name, "NotImplementedError") == 0) return builtin_cls(BC_NOT_IMPLEMENTED_ERROR);
+  if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
+  if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -2792,12 +2829,18 @@ static long gem_find(const char *const *v, long n, const char *name) {
 static int gem_removed_dyn(const MV *recv, const char *name);
 static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce) __attribute__((noinline));
+/* a cached constant here, in a small frame; the lookup is getconst_miss's */
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
   if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
     *dst = ce->val;
     return;
   }
+  getconst_miss(dst, name, ce);
+}
+
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce) {
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) {
     *dst = top->val;
@@ -3740,6 +3783,15 @@ static int value_frozen(const MV *v) {
   }
 }
 
+#if MRBBC_VALUE != 16
+/* a boxed Integer (int_value's, outside the small range) */
+RT_SHARED MV int_boxed(int64_t i) {
+  int64_t *b = gc_alloc(GC_INT, sizeof *b);
+  *b = i;
+  return ptr_value(MRBBC_INT, b);
+}
+#endif
+
 static void frozen_error(const MV *v) __attribute__((noreturn, noinline, cold));
 static void frozen_error(const MV *v) {
   char msg[256];
@@ -3750,6 +3802,19 @@ static void frozen_error(const MV *v) {
 
 /* (every mutation passes here: the error is out of line, so the check is a few instructions) */
 RT_SHARED void check_mutable(const MV *v) {
+#if MRBBC_VALUE != 16
+  /* value_frozen's answer from the header alone: an object (not a boxed Integer or Float) is mutable unless it is frozen,
+   * and every immediate value is frozen */
+  MRBBC_WORD w = v->w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
+    GCHdr *h = (GCHdr *)(uintptr_t)w - 1;
+    int t = kind_tag(h->kind);
+    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen) {
+      if (h->kind == GC_STR) ((MStr *)(void *)(h + 1))->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
+      return;
+    }
+  }
+#endif
   if (value_frozen(v)) frozen_error(v);
   if (tag_of(v) == MRBBC_STR) str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
 }
@@ -6736,6 +6801,14 @@ static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
+    /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    long n = sa->len;
+    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
+    return;
+  }
   if (op <= MRBBC_OP_NEQ && tag_of(a) == MRBBC_FLT) {
     int tb = tag_of(b);
     if (tb == MRBBC_FLT || tb == MRBBC_INT) {
@@ -7740,6 +7813,13 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 }
 
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
+/* String#[] of an Integer: the byte at the index as a new String of the receiver's encoding tag, nil outside */
+static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
+  const MStr *s = str_of(recv);
+  long i = index_long(idx);
+  if (i < 0) i += s->len;
+  *dst = i >= 0 && i < s->len ? new_str_enc(s->enc, s->p + i, 1) : nil_value();
+}
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
 
@@ -7749,6 +7829,10 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     long i = index_long(idx);
     if (i < 0) i += a->len;
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
+    return;
+  }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
+    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
     return;
   }
   if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
@@ -7829,11 +7913,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     return;
   }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
-    const MStr *s = str_of(recv);
-    long i = index_long(idx);
-    if (i < 0) i += s->len;
-    if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
-    *dst = r;
+    str_aref_int(dst, recv, idx);
     return;
   }
   if (tag_of(recv) == MRBBC_MATCH) {
@@ -8054,7 +8134,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
-                                                "NotImplementedError"};
+                                                "NotImplementedError", "IOError", "EOFError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -8075,6 +8155,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
+  if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_EOF_ERROR) sup = builtin_cls(BC_IO_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
@@ -9227,15 +9310,21 @@ void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n
   buf_release(&out);
 }
 
+static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
-  if (which == MRBBC_S_GETBYTE && tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_INT) {
-    /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below) */
+  if (which == MRBBC_S_GETBYTE && is_str(recv) && tag_of(arg) == MRBBC_INT) {
+    /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below);
+     * here, in a small frame, and the other methods in str_one_rest */
     const MStr *t = str_of(recv);
     int64_t idx = int_of(arg);
     if (idx < 0) idx += t->len;
     *dst = idx < 0 || idx >= t->len ? nil_value() : int_value((unsigned char)t->p[idx]);
     return;
   }
+  str_one_rest(dst, recv, arg, which);
+}
+
+static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_FORCE_ENCODING) {
     /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). */
     if (tag_of(recv) != MRBBC_STR) no_method("force_encoding", recv);
@@ -10756,6 +10845,8 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
  * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
  * first, as its lists keep them. */
 static const char *world_path, *world_at;
+static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
+static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
 static int world_entry_id = -2;  /* the entry's method number once it is defined, -2 before (-1: no entry, dump at exit) */
 static int world_done;
 static unsigned char *world_entered;  /* by method number: entered before the entry (mrbbc_world_enter) */
@@ -11155,8 +11246,12 @@ static void world_at_exit(void) {
     world_close(f);
     return;
   }
-  if (world_done || world_path == NULL) return;
+  if (world_done || (world_path == NULL && world_image_path == NULL)) return;
   world_done = world_at == NULL;
+  if (world_image_path != NULL)
+    fprintf(stderr, "mrbbc: the world image's entry %s was never called (no image written)\n",
+            world_at != NULL ? world_at : "(none)");
+  if (world_path == NULL) return;
   if (!mrbbc_world_dump(world_path)) fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
   if (world_at != NULL) fprintf(stderr, "mrbbc: the world dump's entry %s was never called (dumped at exit)\n", world_at);
 }
@@ -11166,7 +11261,7 @@ static void world_at_exit(void) {
 void mrbbc_world_dump_setup(const char *path, const char *at) {
   const char *until = getenv("MRBBC_WORLD_DUMP_UNTIL");
   world_until_exit = until != NULL && strcmp(until, "exit") == 0;
-  world_path = path;
+  world_path = path != NULL && *path != '\0' ? path : NULL;
   world_at = at != NULL && *at != '\0' && strcmp(at, "exit") != 0 ? at : NULL;
   world_entry_id = world_at != NULL ? -2 : -1;
   atexit(world_at_exit);
@@ -11196,18 +11291,25 @@ static int world_resolve(void) {
 
 /* The host's report that the module function of method number id starts: recorded (the methods entered during the boot), and
  * the dump is written, and the program ends, when it is the entry. */
-void mrbbc_world_enter(int id) {
-  if (world_done || world_path == NULL || id < 0 || id >= MRBBC_NATIVE_ID_BASE) return;
+void mrbbc_world_enter(int id) { mrbbc_world_enter_call(id, NULL, NULL, 0, 0); }
+
+/* mrbbc_world_enter with the call's arguments (the method body's argv, blk, argc and kw): the entry's receiver, arguments and
+ * block go into the world image (see "the world image" below), which is written after the dump. The program then ends:
+ * status 0, or 3 when the image is refused (the reason on stderr). */
+void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, long kw) {
+  if (world_done || (world_path == NULL && world_image_path == NULL) || id < 0 || id >= MRBBC_NATIVE_ID_BASE) return;
   if (world_at != NULL && (id >= world_nentered || !world_entered[id])) {
     /* a method not entered before: the entry is resolved again (it may have been defined since) */
     int e = world_resolve();
     if (e >= 0) world_entry_id = e;
     if (e == id) {
       world_done = 1;
-      if (!mrbbc_world_dump(world_path)) {
+      fflush(stdout);
+      if (world_path != NULL && !mrbbc_world_dump(world_path)) {
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
+      if (world_image_path != NULL) exit(world_image_write(world_image_path, id, argv, blk, argc, kw) ? 0 : 3);
       if (world_file == NULL) exit(0);
       return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
@@ -11232,6 +11334,1390 @@ void mrbbc_world_enter(int id) {
     world_caporder = n;
   }
   world_order[world_norder++] = id;
+}
+
+/* ---- the world image (docs/notes/mrbbc-world-image.md) ----
+ * The world dump describes the world the boot made; the image is that world itself, to be restored. When the entry starts
+ * (the dump's MRBBC_WORLD_DUMP_AT), world_image_write writes the object model and the heap reachable from it: the classes and
+ * modules (the registry, Object, BasicObject, Kernel and the builtin classes the boot touched), their method tables (MDef,
+ * by method number: the bodies are the program's compiled functions, so the image names their numbers), constants, class
+ * and object instance variables, the globals, the owners of the method numbers, the gem layers' names, the main object, and
+ * the entry's receiver, arguments and block. A heap object is one record however many times it is referenced, so sharing is
+ * kept. A world that holds what cannot be restored (an open file, a native handle, a fiber, a Time, a MatchData, a block
+ * whose frame is on the C stack, the default Random's state, ...) is refused: no image is written and the reason is printed,
+ * and the program can still run its boot.
+ *
+ * mrbbc_world_restore (driver.c's start, through mrbbc_world_start) reads an image into a fresh runtime and calls the entry
+ * with the receiver and arguments it recorded, skipping the boot: the program runs from its entry on. The format is binary:
+ *   "MRBBCWI\n", version, value layout (MRBBC_VALUE) and pointer size (each a varint), the program tag (a string, the
+ *   digest of the IR the image was taken from when the taker was given one), the entry's text;
+ *   the objects: their count, then one record each (kind, length, payload), in the order their indices were given;
+ *   the roots: the registry, the globals, the method owners, the gem layers, the builtin classes and the entry's call.
+ * A varint is LEB128 (a signed one zigzagged), a string its length + 1 (0 for none) and its bytes. A value is a tag byte
+ * (nil, false, true, Integer, Float, Symbol, object) and its payload. An image is checked for its layout and pointer size:
+ * the lowering of another layout is another program. */
+enum { WI_V_NIL, WI_V_FALSE, WI_V_TRUE, WI_V_INT, WI_V_FLT, WI_V_SYM, WI_V_REF };
+enum { WI_K_STR = 1, WI_K_ARY, WI_K_HASH, WI_K_OBJ, WI_K_CLS, WI_K_CLO, WI_K_VEC, WI_K_RANGE, WI_K_CPX, WI_K_BIG, WI_K_REGEX,
+       WI_K_WK };
+/* the runtime's own objects a fresh runtime makes again (WI_K_WK): the identity is the new runtime's; the classes and the
+ * main object get the image's state */
+enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK_STREAM, WI_WK_ARGV, WI_WK_ENV, WI_WK_ENC };
+#define WI_MAGIC "MRBBCWI\n"
+#define WI_VERSION 1
+
+static int world_in_fiber(void);
+static void host_stream(MV *dst, int fd);
+static GCHdr *gc_all_objects(void);
+typedef struct WBuf { unsigned char *p; size_t n, cap; } WBuf;
+static void wb_put(WBuf *b, const void *p, size_t n) {
+  if (b->n + n > b->cap) {
+    size_t cap = b->cap ? b->cap : 4096;
+    unsigned char *q;
+    while (cap < b->n + n) cap *= 2;
+    q = realloc(b->p, cap);
+    if (q == NULL) {
+      fprintf(stderr, "mrbbc: out of memory writing the world image\n");
+      exit(1);
+    }
+    b->p = q;
+    b->cap = cap;
+  }
+  if (n > 0) memcpy(b->p + b->n, p, n);
+  b->n += n;
+}
+static void wb_byte(WBuf *b, int c) {
+  unsigned char u = (unsigned char)c;
+  wb_put(b, &u, 1);
+}
+static void wb_uv(WBuf *b, uint64_t v) {
+  do {
+    unsigned char c = (unsigned char)(v & 0x7f);
+    v >>= 7;
+    if (v) c |= 0x80;
+    wb_put(b, &c, 1);
+  } while (v);
+}
+static void wb_sv(WBuf *b, int64_t v) { wb_uv(b, ((uint64_t)v << 1) ^ (uint64_t)(v < 0 ? -1 : 0)); }
+static void wb_strn(WBuf *b, const char *s, long n) {
+  if (s == NULL) {
+    wb_uv(b, 0);
+    return;
+  }
+  wb_uv(b, (uint64_t)n + 1);
+  wb_put(b, s, (size_t)n);
+}
+static void wb_str(WBuf *b, const char *s) { wb_strn(b, s, s != NULL ? (long)strlen(s) : 0); }
+
+/* the writer: the objects by index (their addresses, and a hash of the addresses to their indices), and the first refusal */
+typedef struct WImg {
+  const void **objs;
+  long n, cap;
+  long *slots; /* open addressing: index + 1 */
+  long nslots;
+  char refusal[256];
+} WImg;
+
+static void wi_refuse(WImg *w, const char *what) {
+  if (w->refusal[0] == '\0') snprintf(w->refusal, sizeof w->refusal, "%s", what);
+}
+static long wi_find(const WImg *w, const void *p) {
+  size_t i;
+  if (w->nslots == 0) return -1;
+  for (i = ((uintptr_t)p >> 3) & (size_t)(w->nslots - 1); w->slots[i]; i = (i + 1) & (size_t)(w->nslots - 1)) {
+    if (w->objs[w->slots[i] - 1] == p) return w->slots[i] - 1;
+  }
+  return -1;
+}
+/* the index of the object at p, given now if it has none */
+static long wi_index(WImg *w, const void *p) {
+  long k = wi_find(w, p);
+  size_t i;
+  if (k >= 0) return k;
+  if (2 * (w->n + 1) > w->nslots) {
+    long cap = w->nslots ? 2 * w->nslots : 1024, j;
+    long *t = calloc((size_t)cap, sizeof *t);
+    if (t == NULL) exit(1);
+    for (j = 0; j < w->n; j++) {
+      for (i = ((uintptr_t)w->objs[j] >> 3) & (size_t)(cap - 1); t[i]; i = (i + 1) & (size_t)(cap - 1)) {}
+      t[i] = j + 1;
+    }
+    free(w->slots);
+    w->slots = t;
+    w->nslots = cap;
+  }
+  if (w->n == w->cap) {
+    long cap = w->cap ? 2 * w->cap : 1024;
+    const void **o = realloc((void *)w->objs, (size_t)cap * sizeof *o);
+    if (o == NULL) exit(1);
+    w->objs = o;
+    w->cap = cap;
+  }
+  w->objs[w->n] = p;
+  for (i = ((uintptr_t)p >> 3) & (size_t)(w->nslots - 1); w->slots[i]; i = (i + 1) & (size_t)(w->nslots - 1)) {}
+  w->slots[i] = w->n + 1;
+  return w->n++;
+}
+static void wi_ref(WImg *w, WBuf *b, const void *p) { wb_uv(b, p == NULL ? 0 : (uint64_t)wi_index(w, p) + 1); }
+
+static void wi_value(WImg *w, WBuf *b, const MV *v) {
+  switch (tag_of(v)) {
+    case MRBBC_NIL: wb_byte(b, WI_V_NIL); return;
+    case MRBBC_FALSE: wb_byte(b, WI_V_FALSE); return;
+    case MRBBC_TRUE: wb_byte(b, WI_V_TRUE); return;
+    case MRBBC_INT:
+      wb_byte(b, WI_V_INT);
+      wb_sv(b, int_of(v));
+      return;
+    case MRBBC_FLT: {
+      double d = flt_of(v);
+      uint64_t bits;
+      memcpy(&bits, &d, sizeof bits);
+      wb_byte(b, WI_V_FLT);
+      wb_uv(b, bits);
+      return;
+    }
+    case MRBBC_SYM:
+      wb_byte(b, WI_V_SYM);
+      wb_str(b, sym_of(v));
+      return;
+    default:
+      wb_byte(b, WI_V_REF);
+      wi_ref(w, b, ptr_of(v));
+      return;
+  }
+}
+
+static void wi_defs(WImg *w, WBuf *b, const MDef *d) {
+  long n = 0;
+  const MDef *e;
+  for (e = d; e != NULL; e = e->next) n++;
+  wb_uv(b, (uint64_t)n);
+  for (e = d; e != NULL; e = e->next) {
+    wb_str(b, e->name);
+    wb_sv(b, e->id);
+    wb_sv(b, e->min);
+    wb_sv(b, e->max);
+    wb_byte(b, e->kd);
+    wb_byte(b, e->visibility);
+    wb_byte(b, e->fast);
+    wi_ref(w, b, e->alias_owner);
+    wb_str(b, e->ivar);
+    wb_byte(b, e->has_proc);
+    if (e->has_proc) wi_value(w, b, &e->proc);
+    wi_ref(w, b, e->dm_owner);
+    wb_str(b, e->dm_sym >= 0 ? sym_names[e->dm_sym] : NULL);
+    wb_byte(b, e->dm_kind);
+  }
+}
+static void wi_consts(WImg *w, WBuf *b, const MConst *k) {
+  long n = 0;
+  const MConst *e;
+  for (e = k; e != NULL; e = e->next) n++;
+  wb_uv(b, (uint64_t)n);
+  for (e = k; e != NULL; e = e->next) {
+    wb_str(b, e->name);
+    wb_byte(b, e->priv);
+    wi_value(w, b, &e->val);
+  }
+}
+static void wi_ivars(WImg *w, WBuf *b, const MIvar *v) {
+  long n = 0;
+  const MIvar *e;
+  for (e = v; e != NULL; e = e->next) n++;
+  wb_uv(b, (uint64_t)n);
+  for (e = v; e != NULL; e = e->next) {
+    wb_str(b, e->name);
+    wi_value(w, b, &e->val);
+  }
+}
+static void wi_cls_list(WImg *w, WBuf *b, MClass *const *v, long n) {
+  long i;
+  wb_uv(b, (uint64_t)n);
+  for (i = 0; i < n; i++) wi_ref(w, b, v[i]);
+}
+static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
+  long i;
+  wb_str(b, c->key);
+  wb_str(b, c->name);
+  wb_byte(b, c->anon);
+  wb_byte(b, c->is_module);
+  wb_byte(b, c->is_struct);
+  wb_byte(b, c->is_data);
+  wb_uv(b, (uint64_t)(c->ivar_slots > 0 ? c->ivar_slots : 0));
+  wi_ref(w, b, c->super);
+  wb_uv(b, (uint64_t)(c->smembers != NULL ? c->nsmembers : 0));
+  for (i = 0; c->smembers != NULL && i < c->nsmembers; i++) wb_str(b, c->smembers[i]);
+  wi_cls_list(w, b, c->incs, c->ninc);
+  wi_cls_list(w, b, c->pres, c->npre);
+  wi_cls_list(w, b, c->exts, c->next_);
+  wi_defs(w, b, c->defs);
+  wi_defs(w, b, c->sdefs);
+  wi_consts(w, b, c->consts);
+  wi_consts(w, b, c->sconsts);
+  wi_ivars(w, b, c->ivars);
+}
+static void wi_obj_body(WImg *w, WBuf *b, const MObj *o) {
+  wi_defs(w, b, o->sdefs);
+  wi_ref(w, b, o->ext);
+  wi_ivars(w, b, o->ivars);
+}
+
+/* the heap frame (a GC_VEC) a block's frame pointer p is in: its owner when it is one, else any frame of the heap; NULL when
+ * p is on the C stack */
+static const void *wi_frame_owner(const void *owner, const MV *p) {
+  GCHdr *h;
+  if (owner != NULL && HDR(owner)->kind == GC_VEC && (const MV *)owner <= p &&
+      p < (const MV *)owner + HDR(owner)->size / sizeof(MV))
+    return owner;
+  for (h = gc_all_objects(); h != NULL; h = h->next) {
+    const MV *v = (const MV *)(const void *)(h + 1);
+    if (h->kind == GC_VEC && v <= p && p < v + h->size / sizeof(MV)) return v;
+  }
+  return NULL;
+}
+static void wi_frame(WImg *w, WBuf *b, const void *owner, const MV *p) {
+  const void *o;
+  if (p == NULL) {
+    wb_uv(b, 0);
+    return;
+  }
+  o = wi_frame_owner(owner, p);
+  if (o == NULL) {
+    wi_refuse(w, "a block whose frame is on the C stack (a block of a running method or top level that the boot keeps)");
+    wb_uv(b, 0);
+    return;
+  }
+  wi_ref(w, b, o);
+  wb_uv(b, (uint64_t)(p - (const MV *)o));
+}
+
+static int wi_host_class(const MClass *c) {
+  static const char *const names[] = {"IO", "File", "Dir", "File::Stat", "Process::Status", "Thread"};
+  size_t i;
+  if (c == NULL || c->name == NULL) return 0;
+  for (i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (strcmp(c->name, names[i]) == 0) return 1;
+  return 0;
+}
+
+/* the record of object k */
+static void wi_record(WImg *w, WBuf *out, long k) {
+  const void *p = w->objs[k];
+  const GCHdr *h = HDR(p);
+  WBuf b = {NULL, 0, 0};
+  int kind = 0, i;
+  int flags = (h->frozen ? 1 : 0) | (h->multi << 1);
+  /* the runtime's own objects */
+  if (h->kind == GC_CLS) {
+    const MClass *c = p;
+    int which = -1, arg = 0;
+    if (c == object_cls()) which = WI_WK_OBJECT;
+    else if (c == basic_cls) which = WI_WK_BASIC;
+    else if (c == kernel_mod) which = WI_WK_KERNEL;
+    for (i = 0; which < 0 && i < BC_COUNT; i++) {
+      if (bcls[i] == c) which = WI_WK_BUILTIN, arg = i;
+    }
+    if (which >= 0) {
+      kind = WI_K_WK;
+      wb_byte(&b, which);
+      wb_uv(&b, (uint64_t)arg);
+      wb_byte(&b, flags);
+      wi_class_body(w, &b, c);
+    } else {
+      kind = WI_K_CLS;
+      wb_byte(&b, flags);
+      wi_class_body(w, &b, c);
+    }
+  } else if (h->kind == GC_OBJ) {
+    const MObj *o = p;
+    int which = -1, arg = 0;
+    if (tag_of(&main_value) == MRBBC_OBJ && obj_of(&main_value) == o) which = WI_WK_MAIN;
+    for (i = 0; which < 0 && i < 3; i++) {
+      if (tag_of(&host_streams[i]) == MRBBC_OBJ && obj_of(&host_streams[i]) == o) which = WI_WK_STREAM, arg = i;
+    }
+    for (i = 0; which < 0 && i < 3; i++) {
+      if (tag_of(&enc_objects[i]) == MRBBC_OBJ && obj_of(&enc_objects[i]) == o) which = WI_WK_ENC, arg = i;
+    }
+    if (which >= 0) {
+      kind = WI_K_WK;
+      wb_byte(&b, which);
+      wb_uv(&b, (uint64_t)arg);
+      wb_byte(&b, flags);
+      if (which == WI_WK_MAIN) wi_obj_body(w, &b, o);
+    } else {
+      if (wi_host_class(o->cls)) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "an instance of %s (a host object: an open file or stream, a thread, a process status)",
+                 o->cls->name);
+        wi_refuse(w, msg);
+      }
+      kind = WI_K_OBJ;
+      wb_byte(&b, flags);
+      wb_uv(&b, o->nslot);
+      wi_ref(w, &b, o->cls);
+      wi_obj_body(w, &b, o);
+    }
+  } else if (h->kind == GC_ARY && tag_of(&host_args) == MRBBC_ARY && ary_of(&host_args) == p) {
+    kind = WI_K_WK;
+    wb_byte(&b, WI_WK_ARGV);
+    wb_uv(&b, 0);
+    wb_byte(&b, flags);
+  } else if (h->kind == GC_HASH && tag_of(&host_env) == MRBBC_HASH && hash_of(&host_env) == p) {
+    kind = WI_K_WK;
+    wb_byte(&b, WI_WK_ENV);
+    wb_uv(&b, 0);
+    wb_byte(&b, flags);
+  } else {
+    switch (h->kind) {
+      case GC_STR: {
+        const MStr *s = p;
+        kind = WI_K_STR;
+        wb_byte(&b, flags);
+        wb_byte(&b, s->enc);
+        wb_strn(&b, s->p, s->len);
+        break;
+      }
+      case GC_ARY: {
+        const MAry *a = p;
+        long j;
+        kind = WI_K_ARY;
+        wb_byte(&b, flags);
+        wb_uv(&b, (uint64_t)a->len);
+        for (j = 0; j < a->len; j++) wi_value(w, &b, &a->items[j]);
+        break;
+      }
+      case GC_HASH: {
+        const MHash *hs = p;
+        long j;
+        kind = WI_K_HASH;
+        wb_byte(&b, flags);
+        wb_uv(&b, (uint64_t)hs->len);
+        wb_byte(&b, hs->ident);
+        wb_byte(&b, hs->has_dflt);
+        wi_ref(w, &b, hs->cls);
+        wi_value(w, &b, &hs->dflt);
+        wi_value(w, &b, &hs->dflt_val);
+        for (j = 0; j < hs->len; j++) {
+          wi_value(w, &b, &hs->keys[j]);
+          wi_value(w, &b, &hs->vals[j]);
+        }
+        break;
+      }
+      case GC_VEC: {
+        const MV *v = p;
+        size_t j, n = h->size / sizeof(MV);
+        kind = WI_K_VEC;
+        wb_uv(&b, (uint64_t)n);
+        for (j = 0; j < n; j++) wi_value(w, &b, &v[j]);
+        break;
+      }
+      case GC_CLO: {
+        const Clo *c = p;
+        kind = WI_K_CLO;
+        wb_byte(&b, flags);
+        wb_sv(&b, c->id);
+        wi_value(w, &b, &c->self);
+        wi_frame(w, &b, c->frame_o, c->frame);
+        wi_frame(w, &b, c->home_o, c->home);
+        for (i = 0; i < MRBBC_MAX_DEPTH; i++) wi_frame(w, &b, c->disp_o[i], c->disp[i]);
+        wb_sv(&b, c->lambda);
+        wb_sv(&b, c->lam_min);
+        wb_sv(&b, c->lam_max);
+        wb_sv(&b, c->returns_here);
+        wb_sv(&b, c->meth);
+        wb_str(&b, c->mname);
+        wb_sv(&b, c->mid);
+        wb_sv(&b, c->mkd);
+        wb_sv(&b, c->mfast);
+        wb_sv(&b, c->mbuiltin);
+        wb_sv(&b, c->mowner_kind);
+        wb_sv(&b, c->mmin);
+        wb_sv(&b, c->mmax);
+        wi_ref(w, &b, c->malias);
+        wi_ref(w, &b, c->mowner);
+        wb_byte(&b, c->mhas_proc);
+        if (c->mhas_proc) wi_value(w, &b, &c->mproc);
+        wi_ref(w, &b, c->mdm_owner);
+        wb_str(&b, c->mdm_sym >= 0 ? sym_names[c->mdm_sym] : NULL);
+        wb_sv(&b, c->mdm_kind);
+        wb_sv(&b, c->collect);
+        wb_sv(&b, c->collect_single);
+        wb_sv(&b, c->spread);
+        break;
+      }
+      case GC_RANGE: {
+        const MRange *r = p;
+        kind = WI_K_RANGE;
+        wb_byte(&b, flags);
+        wi_value(w, &b, &r->first);
+        wi_value(w, &b, &r->last);
+        wb_byte(&b, r->exclude);
+        break;
+      }
+      case GC_CPX: {
+        const MCpx *c = p;
+        kind = WI_K_CPX;
+        wb_byte(&b, flags);
+        wi_value(w, &b, &c->re);
+        wi_value(w, &b, &c->im);
+        break;
+      }
+      case GC_BIG: {
+        const MBig *g = p;
+        size_t j;
+        kind = WI_K_BIG;
+        wb_byte(&b, flags);
+        wb_byte(&b, g->neg);
+        wb_uv(&b, (uint64_t)g->n);
+        for (j = 0; j < g->n; j++) wb_uv(&b, g->d[j]);
+        break;
+      }
+      case GC_REGEX: {
+        const MRegex *r = p;
+        kind = WI_K_REGEX;
+        wb_byte(&b, flags);
+        wb_sv(&b, r->flags);
+        wb_strn(&b, r->src, r->srclen);
+        break;
+      }
+      default: {
+        static const char *const names[] = {"?", "String", "Array", "Hash", "frame", "Object", "ivar", "method", "Class",
+                                            "Integer", "Proc", "native handle (a fiber, or a value of a native gem)",
+                                            "Float", "Regexp", "MatchData", "Range", "Integer", "Complex", "Time"};
+        char msg[160];
+        snprintf(msg, sizeof msg, "a %s object", h->kind < sizeof names / sizeof names[0] ? names[h->kind] : "?");
+        wi_refuse(w, msg);
+        break;
+      }
+    }
+  }
+  wb_byte(out, kind);
+  wb_uv(out, (uint64_t)b.n);
+  wb_put(out, b.p, b.n);
+  free(b.p);
+}
+
+
+/* Write the image of the world at the start of method id, called with argv[0..argc] (self first), blk and kw; 1 when it was
+ * written, 0 when it was refused (the reason on stderr) or could not be written. */
+static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw) {
+  WImg w;
+  WBuf objs = {NULL, 0, 0}, roots = {NULL, 0, 0}, head = {NULL, 0, 0};
+  MClass *c;
+  MIvar *g;
+  MDef *entry;
+  long i, n;
+  int k;
+  FILE *f;
+  const char *tag = getenv("MRBBC_WORLD_IMAGE_PROGRAM");
+  memset(&w, 0, sizeof w);
+  /* what the image cannot hold */
+  if (argv == NULL) wi_refuse(&w, "the host gave the entry's start without its call (mrbbc_world_enter_call)");
+  if (kw != 0) wi_refuse(&w, "the entry is called with keyword arguments");
+  if (symtab != NULL) wi_refuse(&w, "a program lowered with --sym-ids (its top level sets the symbol table)");
+  if (random_default_used()) wi_refuse(&w, "the boot drew from the default random generator (Kernel#rand, srand, shuffle)");
+  if (world_in_fiber()) wi_refuse(&w, "the entry is called in a fiber");
+  if (tag_of(&thread_current_v) != MRBBC_NIL || tag_of(&thread_locals_v) != MRBBC_NIL)
+    wi_refuse(&w, "the boot used Thread.current or a fiber-local variable");
+  if (tag_of(&child_status_v) != MRBBC_NIL) wi_refuse(&w, "the boot ran a child process ($?)");
+  {
+    int kind;
+    MClass *owner = owner_of(id, &kind);
+    MDef *d = owner == NULL ? NULL : kind == OWNER_INSTANCE ? owner->defs : owner->sdefs;
+    for (entry = NULL; d != NULL && entry == NULL; d = d->next) {
+      if (d->id == id) entry = d;
+    }
+    if (entry == NULL || entry->has_proc || entry->ivar != NULL || entry->alias_owner != NULL)
+      wi_refuse(&w, "the entry is not a method a def made (a define_method, alias or accessor)");
+  }
+  /* the roots (the objects they reach are given indices as they are written) */
+  n = 0;
+  for (c = class_registry; c != NULL; c = c->next) n++;
+  wb_uv(&roots, (uint64_t)n);
+  for (c = class_registry; c != NULL; c = c->next) wi_ref(&w, &roots, c);
+  /* Object, BasicObject and the builtin classes the runtime made: their state (the program's methods, constants, ...) */
+  wi_ref(&w, &roots, object_cls());
+  wi_ref(&w, &roots, basic_cls);
+  for (k = 0; k < BC_COUNT; k++) wi_ref(&w, &roots, bcls[k]);
+  wi_ref(&w, &roots, tag_of(&main_value) == MRBBC_OBJ ? obj_of(&main_value) : NULL);
+  n = 0;
+  for (g = gvar_head; g != NULL; g = g->next) n++;
+  wb_uv(&roots, (uint64_t)n);
+  for (g = gvar_head; g != NULL; g = g->next) {
+    wb_str(&roots, g->name);
+    wi_value(&w, &roots, &g->val);
+  }
+  n = 0;
+  for (i = 0; i < owners_n; i++) n += owners[i] != NULL;
+  for (i = 0; i < native_owners_n; i++) n += native_owners[i] != NULL;
+  wb_uv(&roots, (uint64_t)n);
+  for (i = 0; i < owners_n; i++) {
+    if (owners[i] == NULL) continue;
+    wb_sv(&roots, i);
+    wb_byte(&roots, owner_kinds[i]);
+    wi_ref(&w, &roots, owners[i]);
+  }
+  for (i = 0; i < native_owners_n; i++) {
+    if (native_owners[i] == NULL) continue;
+    wb_sv(&roots, i + MRBBC_NATIVE_ID_BASE);
+    wb_byte(&roots, native_owner_kinds[i]);
+    wi_ref(&w, &roots, native_owners[i]);
+  }
+  wb_uv(&roots, (uint64_t)gem_nhidden);
+  for (i = 0; i < gem_nhidden; i++) wb_str(&roots, gem_hidden_consts[i]);
+  wb_uv(&roots, (uint64_t)gem_nlayers);
+  for (i = 0; i < gem_nlayers; i++) {
+    wb_str(&roots, gem_layer_names[i]);
+    wb_str(&roots, gem_layer_tokens[i]);
+  }
+  /* the entry's call */
+  wb_sv(&roots, id);
+  wb_uv(&roots, (uint64_t)(argc > 0 ? argc : 0));
+  for (i = 0; argv != NULL && i <= argc; i++) wi_value(&w, &roots, &argv[i]);
+  if (argv == NULL) wb_byte(&roots, WI_V_NIL);
+  if (blk != NULL) wi_value(&w, &roots, blk);
+  else wb_byte(&roots, WI_V_NIL);
+  /* the objects, each written once (a record may give more objects indices: w.n grows) */
+  for (i = 0; i < w.n; i++) wi_record(&w, &objs, i);
+  if (w.refusal[0] != '\0') {
+    fprintf(stderr, "mrbbc: the world image is refused: %s\n", w.refusal);
+    free(objs.p);
+    free(roots.p);
+    free((void *)w.objs);
+    free(w.slots);
+    return 0;
+  }
+  wb_put(&head, WI_MAGIC, 8);
+  wb_uv(&head, WI_VERSION);
+  wb_uv(&head, MRBBC_VALUE);
+  wb_uv(&head, sizeof(void *));
+  wb_uv(&head, BC_COUNT);
+  wb_str(&head, tag != NULL && *tag != '\0' ? tag : NULL);
+  wb_str(&head, world_at);
+  wb_uv(&head, (uint64_t)w.n);
+  f = fopen(path, "wb");
+  k = f != NULL && fwrite(head.p, 1, head.n, f) == head.n && fwrite(objs.p, 1, objs.n, f) == objs.n &&
+      fwrite(roots.p, 1, roots.n, f) == roots.n;
+  if (f != NULL && fclose(f) != 0) k = 0;
+  if (!k) fprintf(stderr, "mrbbc: cannot write the world image %s\n", path);
+  free(head.p);
+  free(objs.p);
+  free(roots.p);
+  free((void *)w.objs);
+  free(w.slots);
+  return k;
+}
+
+/* Ask for the image: written to path when the entry of mrbbc_world_dump_setup starts (call that one too, with a NULL path for
+ * no dump). */
+void mrbbc_world_image_setup(const char *path) { world_image_path = path != NULL && *path != '\0' ? path : NULL; }
+
+/* ---- restoring an image ----
+ * The objects are made in two passes: each record's shell first (so that a reference to an object of a later record has its
+ * address), then their contents. The objects are rooted by world_tab while the image is read (mark_roots), so the
+ * collector may run between any two allocations. Names (of methods, constants, ivars, globals, classes) are kept in a pool
+ * that is never freed, as the lowered code's static strings are. */
+static void **world_tab;
+static long world_tab_n;
+
+typedef struct RImg {
+  const unsigned char *p, *end;
+  const char *error;
+} RImg;
+static void ri_fail(RImg *r, const char *what) {
+  if (r->error == NULL) r->error = what;
+  r->p = r->end;
+}
+static int ri_byte(RImg *r) {
+  if (r->p >= r->end) {
+    ri_fail(r, "truncated");
+    return 0;
+  }
+  return *r->p++;
+}
+static uint64_t ri_uv(RImg *r) {
+  uint64_t v = 0;
+  int shift = 0;
+  for (;;) {
+    int c = ri_byte(r);
+    if (r->error != NULL) return 0;
+    if (shift < 64) v |= (uint64_t)(c & 0x7f) << shift;
+    shift += 7;
+    if (!(c & 0x80)) return v;
+    if (shift > 70) {
+      ri_fail(r, "a bad number");
+      return 0;
+    }
+  }
+}
+static int64_t ri_sv(RImg *r) {
+  uint64_t u = ri_uv(r);
+  return (int64_t)(u >> 1) ^ -(int64_t)(u & 1);
+}
+static long ri_len(RImg *r, uint64_t most) {
+  uint64_t n = ri_uv(r);
+  if (n > most || n > (uint64_t)(r->end - r->p) * 8 + 64) {
+    ri_fail(r, "a bad length");
+    return 0;
+  }
+  return (long)n;
+}
+/* a string: its bytes in the image (*n of them), NULL for none */
+static const char *ri_bytes(RImg *r, long *n) {
+  uint64_t k = ri_uv(r);
+  const char *s;
+  if (k == 0 || r->error != NULL) {
+    *n = 0;
+    return NULL;
+  }
+  if (k - 1 > (uint64_t)(r->end - r->p)) {
+    ri_fail(r, "a bad string");
+    *n = 0;
+    return NULL;
+  }
+  s = (const char *)r->p;
+  *n = (long)(k - 1);
+  r->p += k - 1;
+  return s;
+}
+
+/* the name pool: one copy of each name */
+static char **name_pool;
+static long name_pool_n, name_pool_cap;
+static const char *pool_name(const char *s, long n) {
+  long i;
+  size_t h = 2166136261u;
+  char *c;
+  for (i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+  if (2 * (name_pool_n + 1) > name_pool_cap) {
+    long cap = name_pool_cap ? 2 * name_pool_cap : 256, j;
+    char **t = calloc((size_t)cap, sizeof *t);
+    if (t == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (j = 0; j < name_pool_cap; j++) {
+      size_t k, hh = 2166136261u;
+      const char *q;
+      if (name_pool[j] == NULL) continue;
+      for (q = name_pool[j]; *q; q++) hh = (hh ^ (unsigned char)*q) * 16777619u;
+      for (k = hh & (size_t)(cap - 1); t[k] != NULL; k = (k + 1) & (size_t)(cap - 1)) {}
+      t[k] = name_pool[j];
+    }
+    free(name_pool);
+    name_pool = t;
+    name_pool_cap = cap;
+  }
+  for (i = (long)(h & (size_t)(name_pool_cap - 1)); name_pool[i] != NULL; i = (i + 1) & (name_pool_cap - 1)) {
+    if ((long)strlen(name_pool[i]) == n && memcmp(name_pool[i], s, (size_t)n) == 0) return name_pool[i];
+  }
+  c = alloc((size_t)n + 1);
+  memcpy(c, s, (size_t)n);
+  c[n] = '\0';
+  name_pool[i] = c;
+  name_pool_n++;
+  return c;
+}
+static const char *ri_name(RImg *r) {
+  long n;
+  const char *s = ri_bytes(r, &n);
+  if (s == NULL) return NULL;
+  if (memchr(s, '\0', (size_t)n) != NULL) {
+    ri_fail(r, "a name with a NUL byte");
+    return NULL;
+  }
+  return pool_name(s, n);
+}
+static void *ri_ptr(RImg *r, int gc_kind) {
+  uint64_t k = ri_uv(r);
+  void *p;
+  if (k == 0) return NULL;
+  if (k > (uint64_t)world_tab_n) {
+    ri_fail(r, "a bad reference");
+    return NULL;
+  }
+  p = world_tab[k - 1];
+  if (p == NULL || (gc_kind != 0 && HDR(p)->kind != gc_kind)) {
+    ri_fail(r, "a reference of the wrong kind");
+    return NULL;
+  }
+  return p;
+}
+static MClass *ri_cls(RImg *r) { return ri_ptr(r, GC_CLS); }
+/* the tag of a value that points to an object of the kind (in every layout) */
+static int wi_kind_tag(int kind) {
+  switch (kind) {
+    case GC_STR: return MRBBC_STR;
+    case GC_ARY: return MRBBC_ARY;
+    case GC_HASH: return MRBBC_HASH;
+    case GC_OBJ: return MRBBC_OBJ;
+    case GC_CLS: return MRBBC_CLS;
+    case GC_CLO: return MRBBC_BLK;
+    case GC_REGEX: return MRBBC_REGEXP;
+    case GC_RANGE: return MRBBC_RANGE;
+    case GC_BIG: return MRBBC_BIG;
+    case GC_CPX: return MRBBC_CPX;
+    default: return MRBBC_NIL;
+  }
+}
+static MV ri_value(RImg *r) {
+  int t = ri_byte(r);
+  switch (t) {
+    case WI_V_NIL: return nil_value();
+    case WI_V_FALSE: return bool_value(0);
+    case WI_V_TRUE: return bool_value(1);
+    case WI_V_INT: return int_value(ri_sv(r));
+    case WI_V_FLT: {
+      uint64_t bits = ri_uv(r);
+      double d;
+      memcpy(&d, &bits, sizeof d);
+      return flt_value(d);
+    }
+    case WI_V_SYM: {
+      const char *s = ri_name(r);
+      return s != NULL ? sym_value(intern(s)) : nil_value();
+    }
+    case WI_V_REF: {
+      void *p = ri_ptr(r, 0);
+      if (p == NULL || wi_kind_tag(HDR(p)->kind) == MRBBC_NIL) {
+        ri_fail(r, "a value that is not an object of a value's kind");
+        return nil_value();
+      }
+      return ptr_value(wi_kind_tag(HDR(p)->kind), p);
+    }
+    default: ri_fail(r, "a bad value"); return nil_value();
+  }
+}
+
+/* a list of defs into *head (empty before), in the image's order: each node is linked as it is made */
+static void ri_defs(RImg *r, MDef **head) {
+  long n = ri_len(r, 1u << 24), i;
+  MDef **tail = head;
+  *head = NULL;
+  for (i = 0; i < n && r->error == NULL; i++) {
+    MDef *d = gc_alloc(GC_DEF, sizeof *d);
+    const char *dm;
+    *tail = d;
+    tail = &d->next;
+    d->name = ri_name(r);
+    if (d->name == NULL) {
+      ri_fail(r, "a method without a name");
+      return;
+    }
+    d->sym = intern(d->name);
+    d->id = (int)ri_sv(r);
+    d->min = (long)ri_sv(r);
+    d->max = (long)ri_sv(r);
+    d->kd = ri_byte(r);
+    d->visibility = ri_byte(r);
+    d->fast = ri_byte(r);
+    d->alias_owner = ri_cls(r);
+    d->ivar = ri_name(r);
+    d->has_proc = ri_byte(r);
+    if (d->has_proc) d->proc = ri_value(r);
+    d->dm_owner = ri_cls(r);
+    dm = ri_name(r);
+    d->dm_sym = dm != NULL ? intern(dm) : -1;
+    d->dm_kind = ri_byte(r);
+  }
+}
+static void ri_consts(RImg *r, MConst **head) {
+  long n = ri_len(r, 1u << 24), i;
+  MConst **tail = head;
+  *head = NULL;
+  for (i = 0; i < n && r->error == NULL; i++) {
+    MConst *e = alloc(sizeof *e);
+    memset(e, 0, sizeof *e);
+    *tail = e;
+    tail = &e->next;
+    e->name = ri_name(r);
+    if (e->name == NULL) {
+      ri_fail(r, "a constant without a name");
+      return;
+    }
+    e->sym = intern(e->name);
+    e->priv = ri_byte(r);
+    e->val = ri_value(r);
+  }
+}
+/* the ivars of self (none before): read newest first, set oldest first, so the list and the inline slots are as they were */
+static void ri_ivars(RImg *r, const MV *self) {
+  long n = ri_len(r, 1u << 20), i;
+  const char **names;
+  MV *vals;
+  MIvar **head = ivars_of(self);
+  if (n == 0 || r->error != NULL) return;
+  names = alloc((size_t)n * sizeof *names);
+  /* the values are kept by a heap frame, rooted through world_tab's last slot, while the nodes are made */
+  vals = mrbbc_frame_alloc(n);
+  world_tab[world_tab_n] = vals;
+  for (i = 0; i < n && r->error == NULL; i++) {
+    names[i] = ri_name(r);
+    vals[i] = ri_value(r);
+    if (names[i] == NULL) ri_fail(r, "an instance variable without a name");
+  }
+  for (i = n; i-- > 0 && r->error == NULL;) {
+    MIvar *v = ivar_new_node(self);
+    v->name = names[i];
+    v->sym = intern(names[i]);
+    v->val = vals[i];
+    v->next = *head;
+    *head = v;
+  }
+  world_tab[world_tab_n] = NULL;
+  free(names);
+}
+static void ri_cls_list(RImg *r, MClass ***v, long *n, long *cap) {
+  long k = ri_len(r, 1u << 20), i;
+  *n = 0;
+  for (i = 0; i < k && r->error == NULL; i++) {
+    MClass *m = ri_cls(r);
+    if (m != NULL) cls_list_add(v, n, cap, m);
+  }
+}
+/* a class's contents; a builtin one (fill_only) keeps its name, superclass and kind */
+static void ri_class_body(RImg *r, MClass *c, int fill_only) {
+  const char *key = ri_name(r), *name = ri_name(r);
+  int anon = ri_byte(r), is_module = ri_byte(r), is_struct = ri_byte(r), is_data = ri_byte(r);
+  long slots = ri_len(r, OBJ_SLOTS_MAX), nm, i;
+  MClass *super = ri_cls(r);
+  MV self = ptr_value(MRBBC_CLS, c);
+  if (!fill_only) {
+    if (key == NULL || name == NULL) {
+      ri_fail(r, "a class without a name");
+      return;
+    }
+    c->key = key;
+    c->name = name;
+    c->anon = anon;
+    c->is_module = is_module;
+    c->is_struct = is_struct;
+    c->is_data = is_data;
+    c->super = super;
+  }
+  if (c->ivar_slots < slots) c->ivar_slots = (int)slots;
+  nm = ri_len(r, 1u << 16);
+  if (nm > 0 || !fill_only) {
+    const char **m = nm > 0 ? alloc((size_t)nm * sizeof *m) : NULL;
+    for (i = 0; i < nm; i++) m[i] = ri_name(r);
+    free((void *)c->smembers);
+    c->smembers = m;
+    c->nsmembers = nm;
+  }
+  ri_cls_list(r, &c->incs, &c->ninc, &c->capinc);
+  ri_cls_list(r, &c->pres, &c->npre, &c->cappre);
+  ri_cls_list(r, &c->exts, &c->next_, &c->capext);
+  ri_defs(r, &c->defs);
+  ri_defs(r, &c->sdefs);
+  ri_consts(r, &c->consts);
+  ri_consts(r, &c->sconsts);
+  c->ivars = NULL;
+  ri_ivars(r, &self);
+}
+static void ri_obj_body(RImg *r, MObj *o) {
+  MV self = ptr_value(MRBBC_OBJ, o);
+  ri_defs(r, &o->sdefs);
+  o->ext = ri_cls(r);
+  o->ivars = NULL;
+  o->nused = o->nadded = 0;
+  ri_ivars(r, &self);
+}
+/* a block's frame pointer: the heap frame (*owner, which the block keeps) and the offset in it */
+static MV *ri_frame(RImg *r, void **owner) {
+  MV *v = ri_ptr(r, GC_VEC);
+  uint64_t off;
+  *owner = v;
+  if (v == NULL) return NULL;
+  off = ri_uv(r);
+  if (off >= HDR(v)->size / sizeof(MV)) {
+    ri_fail(r, "a frame pointer out of its frame");
+    *owner = NULL;
+    return NULL;
+  }
+  return v + off;
+}
+
+/* pass 1: the shell of a record (kind, its payload at r) as object k */
+static void ri_shell(RImg *r, int kind, long k) {
+  void *p = NULL;
+  MV v;
+  switch (kind) {
+    case WI_K_WK: {
+      int which = ri_byte(r);
+      long arg = (long)ri_uv(r);
+      switch (which) {
+        case WI_WK_OBJECT: p = object_cls(); break;
+        case WI_WK_BASIC: p = basic_object_cls(); break;
+        case WI_WK_KERNEL: p = kernel_module(); break;
+        case WI_WK_BUILTIN:
+          if (arg < 0 || arg >= BC_COUNT) break;
+          p = builtin_cls((int)arg);
+          break;
+        case WI_WK_MAIN: mrbbc_main_object(&v); p = obj_of(&v); break;
+        case WI_WK_STREAM:
+          if (arg < 0 || arg > 2) break;
+          host_stream(&v, (int)arg);
+          p = obj_of(&v);
+          break;
+        case WI_WK_ARGV: host_constant(&v, "ARGV"); p = ptr_of(&v); break;
+        case WI_WK_ENV:
+          if (!host_constant(&v, "ENV") || tag_of(&v) != MRBBC_HASH) {
+            ri_fail(r, "ENV is not in this build of the runtime");
+            return;
+          }
+          p = ptr_of(&v);
+          break;
+        case WI_WK_ENC:
+          if (arg < 0 || arg > 2) break;
+          (void)builtin_cls(BC_ENCODING);
+          p = obj_of(&enc_objects[arg]);
+          break;
+        default: break;
+      }
+      if (p == NULL) ri_fail(r, "an unknown runtime object");
+      break;
+    }
+    case WI_K_STR: {
+      long n;
+      const char *s;
+      MStr *str;
+      int flags = ri_byte(r), enc = ri_byte(r);
+      s = ri_bytes(r, &n);
+      if (r->error != NULL) return;
+      str = new_str_storage(n);
+      if (n > 0) memcpy(str->p, s, (size_t)n);
+      str->enc = (unsigned char)enc;
+      HDR(str)->frozen = flags & 1;
+      p = str;
+      break;
+    }
+    case WI_K_ARY: {
+      long n;
+      (void)ri_byte(r);
+      n = ri_len(r, 1u << 30);
+      v = new_ary_value(n);
+      p = ptr_of(&v);
+      break;
+    }
+    case WI_K_HASH: {
+      long n;
+      (void)ri_byte(r);
+      n = ri_len(r, 1u << 30);
+      mrbbc_hash_new(&v, n);
+      p = ptr_of(&v);
+      break;
+    }
+    case WI_K_OBJ: {
+      long nslot;
+      MObj *o;
+      (void)ri_byte(r);
+      nslot = ri_len(r, OBJ_SLOTS_MAX);
+      o = gc_alloc(GC_OBJ, sizeof *o + (size_t)nslot * sizeof(MIvar));
+      o->nslot = (unsigned char)nslot;
+      p = o;
+      break;
+    }
+    case WI_K_CLS: p = gc_alloc(GC_CLS, sizeof(MClass)); break;
+    case WI_K_CLO: p = gc_alloc(GC_CLO, sizeof(Clo)); break;
+    case WI_K_VEC: {
+      long n = ri_len(r, 1u << 24);
+      if (n < 1) {
+        ri_fail(r, "an empty frame");
+        return;
+      }
+      p = mrbbc_frame_alloc(n);
+      break;
+    }
+    case WI_K_RANGE: p = gc_alloc(GC_RANGE, sizeof(MRange)); break;
+    case WI_K_CPX: p = gc_alloc(GC_CPX, sizeof(MCpx)); break;
+    case WI_K_BIG: {
+      MBig *g;
+      long n, j;
+      (void)ri_byte(r);
+      g = gc_alloc(GC_BIG, sizeof *g);
+      g->neg = ri_byte(r);
+      n = ri_len(r, 1u << 24);
+      g->d = calloc(n ? (size_t)n : 1, sizeof(uint32_t));
+      if (g->d == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      for (j = 0; j < n; j++) g->d[j] = (uint32_t)ri_uv(r);
+      g->n = (size_t)n;
+      p = g;
+      break;
+    }
+    case WI_K_REGEX: p = gc_alloc(GC_REGEX, sizeof(MRegex)); break;
+    default: ri_fail(r, "an unknown record"); return;
+  }
+  world_tab[k] = p;
+}
+
+/* pass 2: the contents of object k (its record's payload at r) */
+static void ri_fill(RImg *r, int kind, long k) {
+  void *p = world_tab[k];
+  int flags = 0;
+  switch (kind) {
+    case WI_K_WK: {
+      int which = ri_byte(r);
+      (void)ri_uv(r);
+      flags = ri_byte(r);
+      if (which == WI_WK_OBJECT || which == WI_WK_BASIC || which == WI_WK_KERNEL || which == WI_WK_BUILTIN)
+        ri_class_body(r, p, 1);
+      else if (which == WI_WK_MAIN)
+        ri_obj_body(r, p);
+      else
+        return; /* the new runtime's object as it is */
+      break;
+    }
+    case WI_K_STR: return;
+    case WI_K_ARY: {
+      MAry *a = p;
+      long n, j;
+      flags = ri_byte(r);
+      n = (long)ri_uv(r);
+      for (j = 0; j < n && r->error == NULL; j++) {
+        a->items[j] = ri_value(r);
+        a->len = j + 1;
+      }
+      break;
+    }
+    case WI_K_HASH: {
+      MHash *h = p;
+      long n, j;
+      flags = ri_byte(r);
+      n = (long)ri_uv(r);
+      h->ident = ri_byte(r);
+      h->has_dflt = ri_byte(r);
+      h->cls = ri_cls(r);
+      h->dflt = ri_value(r);
+      h->dflt_val = ri_value(r);
+      for (j = 0; j < n && r->error == NULL; j++) {
+        h->keys[j] = ri_value(r);
+        h->vals[j] = ri_value(r);
+        h->len = j + 1;
+      }
+      break;
+    }
+    case WI_K_OBJ: {
+      MObj *o = p;
+      flags = ri_byte(r);
+      (void)ri_uv(r);
+      o->cls = ri_cls(r);
+      if (o->cls == NULL) ri_fail(r, "an object without a class");
+      ri_obj_body(r, o);
+      break;
+    }
+    case WI_K_CLS:
+      flags = ri_byte(r);
+      ri_class_body(r, p, 0);
+      break;
+    case WI_K_CLO: {
+      Clo *c = p;
+      const char *s;
+      int i;
+      flags = ri_byte(r);
+      c->id = (long)ri_sv(r);
+      c->self = ri_value(r);
+      c->frame = ri_frame(r, &c->frame_o);
+      c->home = ri_frame(r, &c->home_o);
+      for (i = 0; i < MRBBC_MAX_DEPTH; i++) {
+        c->disp[i] = ri_frame(r, &c->disp_o[i]);
+      }
+      c->lambda = (long)ri_sv(r);
+      c->lam_min = (long)ri_sv(r);
+      c->lam_max = (long)ri_sv(r);
+      c->returns_here = (long)ri_sv(r);
+      c->meth = (long)ri_sv(r);
+      c->mname = ri_name(r);
+      c->mid = (int)ri_sv(r);
+      c->mkd = (int)ri_sv(r);
+      c->mfast = (int)ri_sv(r);
+      c->mbuiltin = (int)ri_sv(r);
+      c->mowner_kind = (int)ri_sv(r);
+      c->mmin = (long)ri_sv(r);
+      c->mmax = (long)ri_sv(r);
+      c->malias = ri_cls(r);
+      c->mowner = ri_cls(r);
+      c->mhas_proc = ri_byte(r);
+      if (c->mhas_proc) c->mproc = ri_value(r);
+      c->mdm_owner = ri_cls(r);
+      s = ri_name(r);
+      c->mdm_sym = s != NULL ? intern(s) : -1;
+      c->mdm_kind = (int)ri_sv(r);
+      c->collect = (long)ri_sv(r);
+      c->collect_single = (long)ri_sv(r);
+      c->spread = (long)ri_sv(r);
+      break;
+    }
+    case WI_K_VEC: {
+      MV *v = p;
+      long n = (long)ri_uv(r), j;
+      for (j = 0; j < n && r->error == NULL; j++) v[j] = ri_value(r);
+      return;
+    }
+    case WI_K_RANGE: {
+      MRange *g = p;
+      flags = ri_byte(r);
+      g->first = ri_value(r);
+      g->last = ri_value(r);
+      g->exclude = ri_byte(r);
+      break;
+    }
+    case WI_K_CPX: {
+      MCpx *c = p;
+      flags = ri_byte(r);
+      c->re = ri_value(r);
+      c->im = ri_value(r);
+      break;
+    }
+    case WI_K_BIG: flags = ri_byte(r); break;
+    case WI_K_REGEX: {
+      MRegex *x = p;
+      long n;
+      int rf;
+      const char *src;
+      flags = ri_byte(r);
+      rf = (int)ri_sv(r);
+      src = ri_bytes(r, &n);
+      if (src != NULL && r->error == NULL) {
+#if MRBBC_NO_REGEXP
+        x->src = alloc((size_t)n + 1);
+        if (n > 0) memcpy(x->src, src, (size_t)n);
+        x->src[n] = '\0';
+        x->srclen = n;
+        x->flags = rf;
+#else
+        regex_compile(x, src, n, rf);
+#endif
+      }
+      break;
+    }
+    default: return;
+  }
+  HDR(p)->frozen = flags & 1;
+  HDR(p)->multi = (flags >> 1) & 3;
+}
+
+static void ri_records(RImg *r, long n, int pass) {
+  long k;
+  for (k = 0; k < n && r->error == NULL; k++) {
+    int kind = ri_byte(r);
+    long len = ri_len(r, (uint64_t)(r->end - r->p));
+    RImg rec;
+    rec.p = r->p;
+    rec.end = r->p + len;
+    rec.error = NULL;
+    if (r->error != NULL) return;
+    if (pass == 1) ri_shell(&rec, kind, k);
+    else ri_fill(&rec, kind, k);
+    if (rec.error != NULL) {
+      r->error = rec.error;
+      return;
+    }
+    r->p += len;
+  }
+}
+
+/* the restored program's entry call (world_restore_main) */
+static const unsigned char *restore_image;
+static size_t restore_size;
+static const char *restore_name;
+
+static void world_restore_fail(const char *what) {
+  fprintf(stderr, "%s: the world image %s cannot be restored: %s\n", mrbbc_progname, restore_name, what);
+  exit(1);
+}
+
+/* the image into the runtime, then the entry's call: the restored program's mrb_irep_0 */
+static void world_restore_main(MV *ret) {
+  RImg r;
+  long n, nobj, i, id, argc;
+  MClass *head = NULL, **tail = &head, *c;
+  MIvar *gtail = NULL;
+  MV *call;
+  MrbbcGCFrame frame;
+  int k;
+  r.p = restore_image;
+  r.end = restore_image + restore_size;
+  r.error = NULL;
+  if (restore_size < 8 || memcmp(restore_image, WI_MAGIC, 8) != 0) world_restore_fail("not a world image");
+  r.p += 8;
+  if (ri_uv(&r) != WI_VERSION) world_restore_fail("an image of another version");
+  if (ri_uv(&r) != MRBBC_VALUE) world_restore_fail("an image of another value layout (MRBBC_VALUE)");
+  if (ri_uv(&r) != sizeof(void *)) world_restore_fail("an image of another pointer size");
+  if (ri_uv(&r) != BC_COUNT) world_restore_fail("an image of another runtime (its builtin classes differ)");
+  {
+    long tn;
+    const char *tag = ri_bytes(&r, &tn), *want = getenv("MRBBC_WORLD_RESTORE_PROGRAM");
+    if (want != NULL && *want != '\0' && (tag == NULL || (long)strlen(want) != tn || memcmp(want, tag, (size_t)tn) != 0))
+      world_restore_fail("an image of another program (MRBBC_WORLD_RESTORE_PROGRAM)");
+    (void)ri_bytes(&r, &tn); /* the entry's text */
+  }
+  nobj = ri_len(&r, (uint64_t)(r.end - r.p));
+  if (r.error != NULL) world_restore_fail(r.error);
+  /* one slot more than the objects: ri_ivars roots its values there */
+  world_tab = calloc((size_t)nobj + 1, sizeof *world_tab);
+  if (world_tab == NULL) world_restore_fail("out of memory");
+  world_tab_n = nobj;
+  {
+    RImg first = r;
+    ri_records(&first, nobj, 1);
+    if (first.error != NULL) world_restore_fail(first.error);
+    ri_records(&r, nobj, 2);
+    if (r.error != NULL) world_restore_fail(r.error);
+  }
+  /* the registry, in the image's order, then any class the new runtime made that it does not have */
+  n = ri_len(&r, (uint64_t)nobj);
+  for (i = 0; i < n && r.error == NULL; i++) {
+    c = ri_cls(&r);
+    if (c == NULL) {
+      ri_fail(&r, "a registry without a class");
+      break;
+    }
+    *tail = c;
+    tail = &c->next;
+  }
+  *tail = NULL;
+  for (c = class_registry; c != NULL; c = c->next) {
+    MClass *d;
+    for (d = head; d != NULL && d != c; d = d->next) {}
+    if (d == NULL) {
+      *tail = c;
+      tail = &c->next;
+    }
+  }
+  *tail = NULL;
+  class_registry = head;
+  (void)ri_cls(&r); /* Object, BasicObject, the builtin classes and the main object: made in pass 1 */
+  (void)ri_cls(&r);
+  for (k = 0; k < BC_COUNT; k++) (void)ri_cls(&r);
+  (void)ri_ptr(&r, GC_OBJ);
+  /* the globals, in their list's order */
+  n = ri_len(&r, 1u << 24);
+  gvar_head = NULL;
+  for (i = 0; i < n && r.error == NULL; i++) {
+    MIvar *g = gc_alloc(GC_IVAR, sizeof *g);
+    if (gtail == NULL) gvar_head = g;
+    else gtail->next = g;
+    gtail = g;
+    g->name = ri_name(&r);
+    if (g->name == NULL) {
+      ri_fail(&r, "a global without a name");
+      break;
+    }
+    g->sym = intern(g->name);
+    g->val = ri_value(&r);
+  }
+  memset(gvar_cache, 0, sizeof gvar_cache);
+  /* the owners of the method numbers */
+  n = ri_len(&r, 1u << 24);
+  for (i = 0; i < n && r.error == NULL; i++) {
+    long mid = (long)ri_sv(&r);
+    int kind = ri_byte(&r);
+    c = ri_cls(&r);
+    if (mid < 0 || mid >= MRBBC_NATIVE_ID_BASE + (1L << 20) || c == NULL) {
+      ri_fail(&r, "a bad method owner");
+      break;
+    }
+    set_owner((int)mid, c, kind);
+  }
+  /* the gem layers: the tables the program's prologue (which the restore skips) hands over (mrbbc_gem_tables), as the
+   * image wrote them, in their sorted order */
+  {
+    const char **hidden = NULL, **names = NULL, **tokens = NULL;
+    long nh = 0, nl = 0;
+    n = ri_len(&r, 1u << 20);
+    if (r.error == NULL && n > 0 && (hidden = calloc((size_t)n, sizeof *hidden)) == NULL) ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      const char *s = ri_name(&r);
+      if (s != NULL) hidden[nh++] = s;
+    }
+    n = ri_len(&r, 1u << 20);
+    if (r.error == NULL && n > 0 && ((names = calloc((size_t)n, sizeof *names)) == NULL ||
+                                     (tokens = calloc((size_t)n, sizeof *tokens)) == NULL))
+      ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      const char *s = ri_name(&r), *t = ri_name(&r);
+      if (s != NULL && t != NULL) {
+        names[nl] = s;
+        tokens[nl++] = t;
+      }
+    }
+    if (r.error == NULL && (nh != 0 || nl != 0)) mrbbc_gem_tables(hidden, nh, names, tokens, nl);
+  }
+  /* the entry's call: self, the arguments and the block in a frame of their own */
+  id = (long)ri_sv(&r);
+  argc = ri_len(&r, 1u << 16);
+  if (r.error != NULL) world_restore_fail(r.error);
+  call = mrbbc_gc_enter_heap(&frame, argc + 2);
+  for (i = 0; i <= argc && r.error == NULL; i++) call[i] = ri_value(&r);
+  call[argc + 1] = ri_value(&r);
+  if (r.error != NULL) world_restore_fail(r.error);
+  if (r.p != r.end) world_restore_fail("trailing bytes");
+  if (id < 0 || id >= MRBBC_NATIVE_ID_BASE) world_restore_fail("a bad entry");
+  free(world_tab);
+  world_tab = NULL;
+  world_tab_n = 0;
+  /* the lookup caches start again (the classes and nodes are new) */
+  meth_epoch++;
+  ivar_epoch++;
+  mrbbc_user_call((int)id, ret, call, &call[argc + 1], argc);
+  mrbbc_gc_leave(&frame);
+}
+
+/* Run the program from the world image (len bytes at image; name names it in an error): the image is restored and the entry
+ * called with the receiver, arguments and block it recorded. The value is the entry's (driver.c prints it as the top level's).
+ * An image that cannot be restored is an error (status 1), not a fallback: the caller asked for this image. */
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret) {
+  restore_image = image;
+  restore_size = len;
+  restore_name = name != NULL ? name : "(embedded)";
+  mrbbc_run(world_restore_main, ret);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+/* an image linked into the program (scripts/mrbbc-world-image.rb --embed): its bytes and their count */
+extern const unsigned char mrbbc_world_image[] __attribute__((weak));
+extern const unsigned long mrbbc_world_image_size __attribute__((weak));
+#endif
+
+/* The start of a program (driver.c): 1 when it ran from a world image, MRBBC_WORLD_RESTORE=FILE's or the one linked into the
+ * program (MRBBC_WORLD_RESTORE=0 runs the boot instead), 0 when the caller is to run mrb_irep_0. MRBBC_WORLD_IMAGE=FILE (with
+ * MRBBC_WORLD_DUMP_AT=ENTRY) takes an image instead, in a program lowered with --world-enter. */
+int mrbbc_world_start(MV *ret) {
+  const char *file = getenv("MRBBC_WORLD_RESTORE");
+  const char *take = getenv("MRBBC_WORLD_IMAGE");
+  if (take != NULL && *take != '\0') {
+    mrbbc_world_image_setup(take);
+    mrbbc_world_dump_setup(getenv("MRBBC_WORLD_DUMP"), getenv("MRBBC_WORLD_DUMP_AT"));
+    return 0;
+  }
+  if (file != NULL && strcmp(file, "0") == 0) return 0;
+  if (file != NULL && *file != '\0') {
+    FILE *f = fopen(file, "rb");
+    unsigned char *buf = NULL;
+    size_t n = 0, cap = 0, got;
+    if (f == NULL) {
+      fprintf(stderr, "%s: cannot read the world image %s\n", mrbbc_progname, file);
+      exit(1);
+    }
+    do {
+      if (n == cap) {
+        unsigned char *p;
+        cap = cap ? 2 * cap : 65536;
+        p = realloc(buf, cap);
+        if (p == NULL) exit(1);
+        buf = p;
+      }
+      got = fread(buf + n, 1, cap - n, f);
+      n += got;
+    } while (got > 0);
+    fclose(f);
+    mrbbc_world_restore(buf, n, file, ret);
+    return 1;
+  }
+#if defined(__GNUC__) || defined(__clang__)
+  if (&mrbbc_world_image_size != NULL && mrbbc_world_image != NULL) {
+    mrbbc_world_restore(mrbbc_world_image, (size_t)mrbbc_world_image_size, "(linked into the program)", ret);
+    return 1;
+  }
+#endif
+  return 0;
 }
 
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
@@ -11910,6 +13396,10 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       for (m = 0; nil_methods[m] != NULL && (nil || m < 6); m++)
         if (strcmp(key, nil_methods[m]) == 0) ans = 1;
     }
+    /* call: of the builtin values, a Proc and a Method answer it (both are blocks here); a program class's own call was
+     * found above */
+    else if (strcmp(key, "call") == 0)
+      ans = tag_of(&roots[0]) == MRBBC_BLK;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
@@ -11944,6 +13434,9 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+#if MRBBC_LIBUV
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+#endif
 /* Several modules (mrbrt.h, mrbbc_set_module_hook): a module calls this only for a number outside its own, which the hook
  * hands to the module that has it. Without the hook (one closed program) a program number is ignored, as before. */
 static MrbbcModuleHook module_hook = NULL;
@@ -11954,6 +13447,9 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
     if (module_hook != NULL && id >= 0) module_hook(id, ret, argv, blk, argc, 0);
     return;
   }
+#if MRBBC_LIBUV
+  if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
+#endif
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
@@ -13688,6 +15184,24 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
     roots[4] = int_value(i);
     mrbbc_yield(&roots[2], &roots[1], &roots[3], 1);
     if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Integer#times without a block, where the call after it consumes the Enumerator (mrb_lower.cpp's times check): the Array
+ * 0...receiver, empty for a receiver of 0 or less, whose items that call sees in the Enumerator's order */
+void mrbbc_int_times_ary(MV *dst, const MV *recv) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int64_t i, to;
+  if (tag_of(recv) != MRBBC_INT) mrbbc_no_method(recv, "times");
+  to = int_of(recv);
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(to > 0 ? (long)to : 0);
+  for (i = 0; i < to; i++) {
+    roots[1] = int_value(i);
+    mrbbc_ary_push(&roots[0], &roots[1]);
   }
   *dst = roots[0];
   mrbbc_gc_leave(&frame);
@@ -16042,6 +17556,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
 /* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
  * content (io.read, once: a second read is ""). The block's value is the result. The IO is closed when the block returns, so a
  * read after it raises IOError, as CRuby does. */
+static void file_io_define(MClass *file); /* FILE_READ_IO, below */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
   MV roots[6];
   MrbbcGCFrame frame;
@@ -16068,6 +17583,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   host_read(&roots[2], fd, 1);
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
+  file_io_define(o->cls);
   o->ivars = NULL;
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
@@ -16089,6 +17605,37 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   mrbbc_gc_leave(&frame);
 }
 
+static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc);
+
+/* FILE_READ_IO: the reads a File that File.open read whole answers by name (host_file_read), as methods of File with the
+ * ids MRBBC_FILE_IO_ID_BASE + their index, so that a call the lowering dispatches like a native gem's (StringIO's getbyte,
+ * seek, ...) finds them; mrbbc_native_user_call serves those ids. The lowering's file_io_read names the same methods. */
+static const struct { const char *name; long min, max; } file_io_methods[] = {
+    {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
+    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
+static void file_io_define(MClass *file) {
+  static MClass *done = NULL;
+  size_t i;
+  if (done == file) return;
+  done = file;
+  for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
+    if (find_def(file->defs, file_io_methods[i].name) == NULL)
+      add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
+              file_io_methods[i].max, 2);
+  }
+}
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
+  if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
+  if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
+  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+  if (strcmp(file_io_methods[k].name, "each_line") == 0)
+    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
+  else
+    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  return 1;
+}
+
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
 static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
@@ -16103,6 +17650,50 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     if (tag_of(&p) != MRBBC_STR) mrbbc_raise("IOError", "no path for stream");
     file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
     return;
+  }
+  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data, the rest, leaves
+   * of file_whole */
+  if ((strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) && argc == 0) {
+    const MStr *s = str_of(&data);
+    if (s->len == 0) {
+      if (name[0] == 'r') mrbbc_raise("EOFError", "end of file reached");
+      *dst = nil_value();
+      return;
+    }
+    *dst = int_value((unsigned char)s->p[0]);
+    empty = new_str_enc(s->enc, s->p + 1, s->len - 1);
+    mrbbc_setiv(io, "file_data", &empty);
+    return;
+  }
+  if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
+    *dst = bool_value(str_of(&data)->len == 0);
+    return;
+  }
+  if ((strcmp(name, "pos") == 0 || strcmp(name, "tell") == 0 || strcmp(name, "size") == 0 || strcmp(name, "seek") == 0 ||
+       strcmp(name, "pos=") == 0) && ivar_defined(io, "file_whole")) {
+    MV whole;
+    long len, at;
+    mrbbc_getiv(&whole, io, "file_whole");
+    len = str_of(&whole)->len;
+    if (argc == 0 && name[0] == 's' && name[1] == 'i') {
+      *dst = int_value(len);
+      return;
+    }
+    if (argc == 0 && (name[0] == 'p' || name[0] == 't')) {
+      *dst = int_value(len - str_of(&data)->len);
+      return;
+    }
+    if (argc == 1 && (name[0] == 'p' || strcmp(name, "seek") == 0)) {
+      /* seek(offset) from the start (whence IO::SEEK_SET, the only one here); a position past the end reads nothing */
+      if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+      at = (long)int_of(arg);
+      if (at < 0) mrbbc_raise("Errno::EINVAL", "Invalid argument");
+      if (at > len) at = len;
+      empty = new_str_enc(str_of(&whole)->enc, str_of(&whole)->p + at, len - at);
+      mrbbc_setiv(io, "file_data", &empty);
+      *dst = name[0] == 's' ? int_value(0) : *arg;
+      return;
+    }
   }
   if (strcmp(name, "readline") == 0 && argc == 0) {
     /* the next line (with its "\n"), the rest left to read; EOFError at the end */
@@ -16119,6 +17710,20 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     }
     mrbbc_setiv(io, "file_data", &empty);
     *dst = line;
+    return;
+  }
+  if (strcmp(name, "read") == 0 && argc == 2 && tag_of(&arg[1]) == MRBBC_STR) {
+    /* io.read(length, outbuf): outbuf's content becomes what read(length) gives ("" at the end), and outbuf is returned
+     * (nil at the end for a positive length), as CRuby's; arg[1] follows the length in the argument vector */
+    MV got;
+    int mark;
+    host_file_read(&got, io, arg, name, 1);
+    mark = gc_protect(&got);
+    check_mutable(&arg[1]);
+    mrbbc_str_resize((MV *)&arg[1], 0);
+    if (tag_of(&got) == MRBBC_STR) mrbbc_str_append((MV *)&arg[1], str_of(&got)->p, str_of(&got)->len);
+    gc_unprotect(mark);
+    *dst = tag_of(&got) == MRBBC_NIL ? got : arg[1];
     return;
   }
   if (strcmp(name, "read") != 0 || argc > 1) {
@@ -18201,6 +19806,7 @@ static int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRES
 static int gc_busy = 0;               /* a collection is running */
 static void *stack_base = NULL;       /* the frame of mrbbc_run: the top of the C stack that the collector scans */
 static MV *entry_ret = NULL;          /* the result slot of the entry, while the entry runs */
+static GCHdr *gc_all_objects(void) { return all_objects; } /* (the world image's search for a block's frame) */
 
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   long k;
@@ -18442,11 +20048,37 @@ static void set_remove(const void *p) {
 
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
-/* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
+/* The collector's counts per kind: objects ever allocated and objects swept (alive now: the difference;
+ * mrbbc_gc_type_counts). */
 #define GC_KIND_LIMIT 18
-static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
+static size_t kind_freed[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
-RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
+/* gc_total and gc_peak (MRBBC_GC_STATS) are brought up to date at a collection (and read with the bytes since the last one
+ * at the report), not at every allocation: between two collections gc_live stays and gc_allocated only grows, so the peak
+ * of that span is at its end. */
+static void gc_account(void) {
+  gc_total += gc_allocated;
+  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
+}
+
+/* Puts the fresh block h (block: its size class) of an object of kind with size bytes in the list of every object. */
+static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, unsigned block) {
+  h->block = (uint16_t)block;
+  h->kind = kind;
+  h->size = (uint32_t)size;
+  h->next = all_objects;
+  all_objects = h;
+#if MRBBC_GC_CONSERVATIVE
+  set_insert(h + 1);
+#endif
+  gc_count++;
+  if (kind < GC_KIND_LIMIT) kind_allocs[kind]++;
+  gc_allocated += need;
+  return h + 1;
+}
+
+/* gc_alloc's path for what its fast one (below) does not take: a collection due, a block from malloc or a fresh chunk */
+static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, int zero) {
   size_t need = sizeof(GCHdr) + size;
   unsigned block;
   GCHdr *h;
@@ -18459,32 +20091,52 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
     h = raw_alloc(need, &block);
   }
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  memset(h, 0, need);
-  h->block = (uint16_t)block;
-  h->kind = kind;
-  h->size = (uint32_t)size;
-  h->next = all_objects;
-  all_objects = h;
-#if MRBBC_GC_CONSERVATIVE
-  set_insert(h + 1);
-#endif
-  gc_count++;
-  if (kind < GC_KIND_LIMIT) {
-    kind_live[kind]++;
-    kind_allocs[kind]++;
-  }
-  gc_allocated += need;
-  gc_total += need;
-  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
-  return h + 1;
+  memset(h, 0, zero ? need : sizeof(GCHdr));
+  return gc_link(h, kind, size, need, block);
 }
+
+/* The allocation. Its fast path takes a pooled block off its free list (or off the current chunk) while no collection is
+ * due, and zeroes it with inline stores: the memset call per object, the bookkeeping and the frame of the slow path were
+ * a quarter of an allocating program's time (scripts/pathb-ssa-structurize.rb, docs/notes/mrbbc-pathb-speed.md). zero 0
+ * leaves the payload as it was, for a caller that writes all of it; the header is zeroed either way. */
+static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
+#if defined(POOL_SMALL) && !MRBBC_GC_CONSERVATIVE
+  size_t need = sizeof(GCHdr) + size;
+  if (__builtin_expect(need <= POOL_SMALL && gc_allocated + need <= gc_threshold, 1)) {
+    size_t k = (need + 15) / 16, i;
+    uint64_t *q = pool_free[k];
+    if (q != NULL) {
+      pool_free[k] = *(void **)q;
+    } else if ((size_t)(pool_end - pool_next) >= k * 16) {
+      q = (uint64_t *)(void *)pool_next;
+      pool_next += k * 16;
+    } else {
+      return gc_alloc_slow(kind, size, zero);
+    }
+    /* the block is k * 16 bytes; the empty asm keeps the loop from becoming a call of memset */
+    if (zero) {
+      for (i = 0; i < 2 * k; i += 2) {
+        q[i] = q[i + 1] = 0;
+        __asm__("" : : "r"(q) : "memory");
+      }
+    } else {
+      q[0] = q[1] = 0;
+    }
+    return gc_link((GCHdr *)(void *)q, kind, size, need, (unsigned)k);
+  }
+#endif
+  return gc_alloc_slow(kind, size, zero);
+}
+
+RT_SHARED void *gc_alloc(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 1); }
+
+/* gc_alloc without the zeroing of the payload: for an object whose every field the caller sets before anything else runs */
+static void *gc_alloc_dirty(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 0); }
 
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
   HDR(p)->size += (uint32_t)n;
   gc_allocated += n;
-  gc_total += n;
-  if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
 }
 
 static void **gray = NULL;     /* the marked objects not yet traversed */
@@ -18737,6 +20389,8 @@ static void mark_roots(void) {
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
   if (entry_ret != NULL) mark_value(entry_ret);
+  /* the objects of a world image being restored (and the frame of the values it is setting) */
+  for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
   mark_error_roots(gc_top);
 #if MRBBC_GC_CONSERVATIVE
   scan_c_stack();
@@ -18798,7 +20452,7 @@ static void sweep(void) {
       pp = &h->next;
     } else {
       *pp = h->next;
-      if (h->kind < GC_KIND_LIMIT) kind_live[h->kind]--;
+      if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
       free_object(h);
     }
   }
@@ -18811,15 +20465,15 @@ static void sweep(void) {
 void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   size_t i;
   for (i = 0; i < 13; i++) live[i] = allocs[i] = 0;
-  live[3] = kind_live[GC_INT]; allocs[3] = kind_allocs[GC_INT];
-  live[4] = kind_live[GC_STR]; allocs[4] = kind_allocs[GC_STR];
-  live[5] = kind_live[GC_ARY]; allocs[5] = kind_allocs[GC_ARY];
-  live[6] = kind_live[GC_HASH]; allocs[6] = kind_allocs[GC_HASH];
-  live[7] = kind_live[GC_OBJ]; allocs[7] = kind_allocs[GC_OBJ];
-  live[8] = kind_live[GC_CLS]; allocs[8] = kind_allocs[GC_CLS];
-  live[10] = kind_live[GC_CLO]; allocs[10] = kind_allocs[GC_CLO];
-  live[11] = kind_live[GC_FOREIGN]; allocs[11] = kind_allocs[GC_FOREIGN];
-  live[12] = kind_live[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
+  live[3] = kind_allocs[GC_INT] - kind_freed[GC_INT]; allocs[3] = kind_allocs[GC_INT];
+  live[4] = kind_allocs[GC_STR] - kind_freed[GC_STR]; allocs[4] = kind_allocs[GC_STR];
+  live[5] = kind_allocs[GC_ARY] - kind_freed[GC_ARY]; allocs[5] = kind_allocs[GC_ARY];
+  live[6] = kind_allocs[GC_HASH] - kind_freed[GC_HASH]; allocs[6] = kind_allocs[GC_HASH];
+  live[7] = kind_allocs[GC_OBJ] - kind_freed[GC_OBJ]; allocs[7] = kind_allocs[GC_OBJ];
+  live[8] = kind_allocs[GC_CLS] - kind_freed[GC_CLS]; allocs[8] = kind_allocs[GC_CLS];
+  live[10] = kind_allocs[GC_CLO] - kind_freed[GC_CLO]; allocs[10] = kind_allocs[GC_CLO];
+  live[11] = kind_allocs[GC_FOREIGN] - kind_freed[GC_FOREIGN]; allocs[11] = kind_allocs[GC_FOREIGN];
+  live[12] = kind_allocs[GC_FLT] - kind_freed[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
 static size_t auto_threshold(void) {
@@ -18831,6 +20485,7 @@ static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
   gc_runs++;
+  gc_account();
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
   meth_epoch++;
   gray_n = 0;
@@ -19069,7 +20724,8 @@ static void gc_report(void) {
                                                    "foreign", "flt", "regex", "match", "range", "big", "cpx"};
   const char *stats = getenv("MRBBC_GC_STATS");
   int k;
-  fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)gc_total, (unsigned long)gc_peak, gc_runs);
+  size_t total = gc_total + gc_allocated, peak = gc_live + gc_allocated > gc_peak ? gc_live + gc_allocated : gc_peak;
+  fprintf(stderr, "mrbbc-gc: total %lu peak %lu collections %ld\n", (unsigned long)total, (unsigned long)peak, gc_runs);
   if (stats == NULL || strcmp(stats, "2") != 0) return;
   /* MRBBC_GC_STATS=2: also the objects allocated by kind (GC_STR, GC_ARY, ...; vec is a frame or a buffer of values) */
   fprintf(stderr, "mrbbc-gc: allocs");
@@ -19344,6 +21000,8 @@ typedef struct Fiber {
 
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
+/* the world image refuses an entry called in a fiber */
+static int world_in_fiber(void) { return cur_ctx != &root_ctx; }
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -26376,6 +28034,7 @@ __attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args,
   gem_absent("mruby-random");
 }
 RT_ABSENT void random_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; gem_absent("mruby-random"); }
+RT_ABSENT int random_default_used(void) { return 0; }
 RT_ABSENT int lazy_value(const MV *v) { (void)v; return 0; }
 RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
   (void)dst, (void)lz, (void)limit, (void)each_blk, (void)one;
