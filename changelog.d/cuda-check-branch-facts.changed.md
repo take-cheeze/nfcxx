@@ -4,4 +4,4 @@
   of its test) instead of the thread, so ptxas does not wrap the later shuffles in divergence tests
   (`NFCXX_CUDA_CHECK_VOTE=0` keeps the thread's trap). An integer instruction that the range analysis shows always gives
   one value becomes a mov (`NFCXX_CUDA_RANGE_FOLD=0` turns it off). flash_attn_ext_vec keeps 3 of its 6 traps and
-  mul_mat_vec_q's fused-gate kernel loses its 5 divergence branches (1528 -> 1072 SASS instructions).
+  mul_mat_vec_q's fused-gate kernel loses its 5 divergence branches (1456 -> 992 SASS instructions), and a kernel at half the SM's warps no longer gets an occupancy register cap.

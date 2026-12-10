@@ -226,8 +226,8 @@ placeholders, and each device module is registered with the runtime.
     `if (use_gate)`), outside any loop, with a shuffle or vote after it. The failing thread is in the vote, so the warp
     traps exactly where that thread would have (the grid stops either way). A thread's own trap there made ptxas wrap
     each later shuffle in `BRA.DIV` / `WARPSYNC` copies: flash_attn_ext_vec's `KQ_max_shared[j][threadIdx.x]` after the
-    barrier (no bound on blockDim.x in the source: a 64 x 2 block reads past the row and must trap) 1144 -> 1048 SASS
-    instructions; the fused-gate mul_mat_vec_q's tail `threadIdx.x < 32` 1528 -> 1072 instructions, `BRA.DIV` 5 -> 0.
+    barrier (no bound on blockDim.x in the source: a 64 x 2 block reads past the row and must trap) 1096 -> 992 SASS
+    instructions; the fused-gate mul_mat_vec_q's tail `threadIdx.x < 32` 1456 -> 992 instructions, `BRA.DIV` 5 -> 0.
     Inside a loop or divergent code the vote cost more than it saved (the assume's earlier measurements), so those keep
     the thread's trap (`if (threadIdx.y == 0) KQ_max_shared[j][threadIdx.x] = ...`).
 - **Range folding** (`NFCXX_CUDA_RANGE_FOLD=0`, `pathb-ptx-emit --range-fold=off`; on by default, checks or not): an
