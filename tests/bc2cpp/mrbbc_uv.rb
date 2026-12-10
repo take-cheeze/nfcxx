@@ -137,6 +137,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     out << (begin; io.readbyte; rescue EOFError => e; e.class; end)
     io.seek(0)
     out << io.readbyte << io.tell
+    buf = String.new("old content")
+    out << io.read(3, buf).equal?(buf) << buf.bytes << io.pos
+    io.seek(io.size)
+    out << io.read(2, buf) << buf
     $stdout.write(out.inspect)
   RUBY
   # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
