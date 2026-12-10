@@ -327,27 +327,56 @@ qsl_hotcall(void)
 }
 
 /* ---- exceptions ----
-   this thread's flag of a landed exception at tpidr_el0 + off (initial-exec TLS: off positive, past the TCB) */
+   this thread's flag of a landed exception at tpidr_el0 + off (initial-exec TLS: off positive, past the TCB). The
+   load takes any 32-bit offset in two 16-bit halves, so that the code cache can put another process's in (qsl_tpset):
+   mrs x0, tpidr_el0; movz x17, lo; movk x17, hi, lsl 16; ldr x0, [x0, x17] */
 int
 qsl_tpoff(void *addr, int32_t *off)
 {
 	uintptr_t tp;
 	__asm__("mrs %0, tpidr_el0" : "=r"(tp));
 	intptr_t o = (intptr_t)((uintptr_t)addr - tp);
-	if (o <= 0 || o >= 1 << 24 || (o & 7))
+	if (o <= 0 || o != (int32_t)o)
 		return 0;
 	*off = (int32_t)o;
 	return 1;
 }
 
-/* the word at tpidr_el0 + off into x0 (SLJIT_R0: free after a call, its result stored), and a jump when not 0:
-   mrs x0, tpidr_el0; (add x0, x0, hi, lsl 12;) ldr x0, [x0, lo] */
-struct sljit_jump *
-qsl_tptest(struct sljit_compiler *C, int32_t off)
+const size_t qsl_tplen = 16;
+
+static void
+tpimm(uint32_t w[4], int32_t off)
 {
-	ins(C, 0xd53bd040);   /* mrs x0, tpidr_el0 */
-	if (off >> 12)
-		ins(C, 0x91400000 | (uint32_t)((off >> 12) & 0xfff) << 10);   /* add x0, x0, hi, lsl 12 */
-	ins(C, 0xf9400000 | (uint32_t)((off & 0xfff) >> 3) << 10);         /* ldr x0, [x0, lo] */
+	uint32_t u = (uint32_t)off;
+	w[0] = 0xd53bd040;                          /* mrs x0, tpidr_el0 */
+	w[1] = 0xd2800000 | (u & 0xffff) << 5 | 17;  /* movz x17, lo */
+	w[2] = 0xf2a00000 | (u >> 16) << 5 | 17;     /* movk x17, hi, lsl 16 */
+	w[3] = 0xf8716800;                          /* ldr x0, [x0, x17] */
+}
+
+void
+qsl_tpload(struct sljit_compiler *C, int32_t off)
+{
+	uint32_t w[4];
+	tpimm(w, off);
+	for (int n = 0; n < 4; n++)
+		ins(C, w[n]);
+}
+
+struct sljit_jump *
+qsl_tpjump(struct sljit_compiler *C)
+{
 	return sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
 }
+
+void
+qsl_tpset(unsigned char *p, int32_t off)
+{
+	uint32_t w[4];
+	tpimm(w, off);
+	memcpy(p, w, 16);
+}
+
+/* the frame record (qbesljit.c, pbframe): sljit's own prologue keeps one, x29 and x30 at [sp] and x29 pointing to them
+   for the whole body (TMP_FP, which no code of sljit's changes after the prologue): as MIR's frames have it */
+const int qsl_fprec = -2;

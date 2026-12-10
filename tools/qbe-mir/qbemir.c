@@ -124,7 +124,7 @@ struct QbeMir {
 	size_t nexp;
 	/* Path B's `# pathb-startup .init_array|.fini_array PRIO SYM` lines: the constructors qbemir_init runs and the
 	   destructors it registers (__cxa_atexit with dso), by priority and then in the order of the units */
-	struct Startup { int fini, prio; size_t seq; MIR_item_t item; } *st;
+	struct Startup { int fini, prio; size_t seq; MIR_item_t item; void *addr; } *st;   /* (addr: from the image) */
 	size_t nst;
 	/* the context's __dso_handle: the destructors of its code (.fini_array, C++ statics) are registered with it, so
 	   that qbemir_fini runs them (__cxa_finalize) before qbemir_free frees the code. inited: qbemir_init has run;
@@ -165,6 +165,23 @@ struct QbeMir {
 	size_t ncent;
 	int cdirty;
 	size_t cloaded, cmade;
+	/* the whole context's image in the cache file (qbemir-cache.c): with a cache, qbemir_add_il and qbemir_add_c only
+	   keep each unit (pend) and qbemir_link parses them (nparsed) only when the file has no image of the context; img,
+	   the image loaded in their place (no MIR module then). imghave: the file holds a valid image; noimg: none can be
+	   made. memr: the data qbemir allocated (bigalloc), with its first bytes. tsave: the tiered functions' code saved
+	   (a record each), tdirty when this process made one. */
+	struct Pend { char *name, *text; size_t len; int c; } *pend;
+	size_t npend, nparsed;
+	int keydone, geninit;
+	struct Img *img;
+	int imghave, noimg;
+	struct MemR { unsigned char *p, *init; size_t n, al; int low; } *memr;
+	size_t nmemr;
+	struct TSave { uint32_t unit, n; unsigned char *b; size_t len; } *tsave;
+	size_t ntsave, ctiered;
+	int tdirty;
+	struct AMap *amap;   /* items by address (qbemir-cache.c's addrid) */
+	size_t namap;
 	/* GDB's JIT interface (qbemir-elf.c): the objects registered, one per function MIR made or per cache load */
 	int gdb;
 	void **gdbobj;
@@ -189,10 +206,12 @@ struct QbeMir {
 	struct TUnit {
 		char *text, *types;
 		size_t len, ntypes, nfn;
-		struct TSym { char *name; MIR_item_t item; int64_t tls; } *sym;   /* (tls: its offset, item 0) */
+		struct TSym { char *name; MIR_item_t item; int64_t tls; void *addr; } *sym;   /* (tls: its offset, or -1; addr
+		                                                                                   in place of item: the image's) */
 		size_t nsym;
 		size_t (*fn)[2];
 		int cut;
+		size_t unitno;   /* the unit's number in the context */
 	} *tunit;
 	size_t ntunit;
 	struct Tier { void *entry; size_t unit, n; void *code; int tried; } *tier;
@@ -647,21 +666,29 @@ mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_fram
 	return l;
 }
 
+static void unwind2(QbeMir *, uint8_t *, size_t, const MIR_gen_frame_t *, unsigned char *, int);
+
 /* a function's code is in place: its unwind tables, registered before the code can run */
 static void
 unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t *fr)
 {
-	MIR_context_t c = q->ctx;
 	EhInfo *e = *ehslot(q, f);
-	unsigned char *lsda = 0;
+
+	if (!fr->fp_p && !e)
+		return;   /* no frame: a leaf, never in a stack the unwinder walks */
+	unwind2(q, code, len, fr, e ? mklsda(q->ctx, e, code, len, fr) : 0, e ? e->kind : 0);
+}
+
+/* the same, with the LSDA made (of a function with exception tables of kind 1 or 2), or 0 */
+static void
+unwind2(QbeMir *q, uint8_t *code, size_t len, const MIR_gen_frame_t *fr, unsigned char *lsda, int kind)
+{
 	Bytes x = {0};
 	size_t cie, fde;
 	uint32_t n32;
 
-	if (!fr->fp_p && !e)
-		return;   /* no frame: a leaf, never in a stack the unwinder walks */
-	if (e)
-		lsda = mklsda(c, e, code, len, fr);
+	if (!fr->fp_p && !lsda)
+		return;
 	/* the CIE */
 	cie = x.n;
 	bu32(&x, 0);
@@ -670,7 +697,7 @@ unwind(QbeMir *q, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen_frame_t
 	bput(&x, lsda ? "zPLR" : "zR", lsda ? 5 : 3);
 	qarch_cie(&x);   /* code and data alignment, the return address column */
 	if (lsda) {
-		void *p = e->kind == 1 ? (void *)pers_gxx : (void *)pers_gcc;
+		void *p = kind == 1 ? (void *)pers_gxx : (void *)pers_gcc;
 		buleb(&x, 11);
 		bbyte(&x, 0x00);   /* the personality: an absolute pointer */
 		bu64(&x, (uint64_t)(uintptr_t)p);
@@ -893,16 +920,27 @@ static void
 keyfinish(QbeMir *q)
 {
 	char s[256];
-	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
-	                 (unsigned long long)q->keylen);
+	const char *eh = getenv("QBEMIR_EHSHARED");
+	/* (the sljit tier's code counts for tiering or not, whatever the count; QBEMIR_EHSHARED changes MIR's code) */
+	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
+	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0, eh ? eh : "");
 	keyadd(q, s, (size_t)n);
 }
 
+/* a cache file section's checksum: FNV-1a's step on 8 bytes at a time (a byte at a time was half of a warm load) */
 static uint64_t
 fnv(uint64_t h, const void *p, size_t n)
 {
 	const unsigned char *b = p;
-	for (size_t i = 0; i < n; i++)
+	uint64_t w;
+	size_t i;
+
+	for (i = 0; i + 8 <= n; i += 8) {
+		memcpy(&w, b + i, 8);
+		h = (h ^ w) * 0x100000001b3ull;
+		h ^= h >> 32;
+	}
+	for (; i < n; i++)
 		h = (h ^ b[i]) * 0x100000001b3ull;
 	return h;
 }
@@ -1030,40 +1068,6 @@ int
 qbemir_cache_trim(const char *dir, unsigned long long max)
 {
 	return cachetrim(dir, max ? (uint64_t)max : cachemax(), 0);
-}
-
-int
-qbemir_cache_save(QbeMir *q)
-{
-	char path[4096], tmp[4200];
-	FILE *f;
-
-	if (!q->cachedir || !q->cdirty)
-		return 0;
-	cachepath(q, path, sizeof path);
-	snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid());
-	if (!(f = fopen(tmp, "wb")))
-		return -1;
-	fwrite(CACHE_MAGIC, 1, sizeof CACHE_MAGIC - 1, f);
-	fwrite(q->key, sizeof q->key, 1, f);
-	fwrite(&q->nids, sizeof q->nids, 1, f);
-	uint64_t n = q->ncent, sum = 0xcbf29ce484222325ull;
-	fwrite(&n, sizeof n, 1, f);
-	for (size_t i = 0; i < q->ncent; i++)
-		sum = fnv(fnv(sum, &(uint64_t){q->cent[i].n}, 8), q->cent[i].b, q->cent[i].n);
-	fwrite(&sum, sizeof sum, 1, f);   /* of what follows */
-	for (size_t i = 0; i < q->ncent; i++) {
-		uint64_t l = q->cent[i].n;
-		fwrite(&l, sizeof l, 1, f);
-		fwrite(q->cent[i].b, 1, q->cent[i].n, f);
-	}
-	if (fclose(f) != 0 || rename(tmp, path) != 0) {
-		remove(tmp);
-		return -1;
-	}
-	q->cdirty = 0;
-	cachetrim(q->cachedir, cachemax(), strrchr(path, '/') + 1);   /* the directory has grown: keep it bounded */
-	return 0;
 }
 
 typedef struct { const unsigned char *p, *e; int bad; } Rd;
@@ -1260,103 +1264,14 @@ qbemir_gdb(QbeMir *q, int on)
 	q->gdb = on;
 }
 
-/* after MIR_link (lazily): the saved code of every function the file has, in place of MIR's */
-static void
-cacheload(QbeMir *q)
-{
-	char path[4096];
-	FILE *f;
-	long sz;
-	unsigned char *file;
-	Loaded *ld = 0;
-	size_t nld = 0, total = 0;
-	struct stat st;
-
-	cachepath(q, path, sizeof path);
-	if (!(f = fopen(path, "rb")))
-		return;
-	if (fstat(fileno(f), &st) != 0 || fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
-		fclose(f);
-		return;
-	}
-	file = xrealloc(0, (size_t)sz);
-	if (fread(file, 1, (size_t)sz, f) != (size_t)sz) {
-		fclose(f);
-		free(file);
-		return;
-	}
-	fclose(f);
-	Rd r = {file, file + sz, 0};
-	char magic[sizeof CACHE_MAGIC - 1];
-	uint64_t key[2];
-	rd(&r, magic, sizeof magic);
-	rd(&r, key, sizeof key);
-	uint32_t nids = rd32(&r);
-	uint64_t n = rd64(&r), sum = rd64(&r);
-	if (r.bad || memcmp(magic, CACHE_MAGIC, sizeof magic) != 0 || memcmp(key, q->key, sizeof key) != 0
-	    || nids != q->nids || n > (uint64_t)sz || fnv(0xcbf29ce484222325ull, r.p, (size_t)(r.e - r.p)) != sum) {
-		free(file);
-		return;
-	}
-	ld = xrealloc(0, (n + 1) * sizeof *ld);
-	for (uint64_t i = 0; i < n && !r.bad; i++) {
-		uint64_t l = rd64(&r);
-		if (r.bad || l > (uint64_t)(r.e - r.p))
-			break;
-		Rd e = {r.p, r.p + l, 0};
-		const unsigned char *start = r.p;
-		r.p += l;
-		if (!readent(q, &e, &ld[nld])) {
-			free(ld[nld].fr.calls);
-			free(ld[nld].rel);
-			continue;
-		}
-		/* kept as it is, to be written again with what this process compiles */
-		unsigned char *b = xrealloc(0, l);
-		memcpy(b, start, l);
-		q->cent = xrealloc(q->cent, (q->ncent + 1) * sizeof *q->cent);
-		q->cent[q->ncent++] = (struct CEnt){idof(q, ld[nld].f), b, l};
-		total = (total + 15) / 16 * 16;
-		ld[nld].at = total;
-		total += ld[nld].len;
-		nld++;
-	}
-	if (nld) {
-		/* all the functions in one piece of code memory: one change of its protection */
-		uint8_t *base = _MIR_get_new_code_addr(q->ctx, total), *buf = calloc(1, total);
-		for (size_t i = 0; i < nld; i++) {
-			memcpy(buf + ld[i].at, ld[i].code, ld[i].len);
-			patch(buf + ld[i].at, base + ld[i].at, &ld[i]);
-		}
-		if (base && _MIR_publish_code_by_addr(q->ctx, base, buf, total) == base) {
-			size_t f0 = q->nframes;
-			for (size_t i = 0; i < nld; i++) {
-				MIR_item_t fi = ld[i].f;
-				uint8_t *code = base + ld[i].at;
-				fi->u.func->machine_code = fi->u.func->call_addr = code;
-				_MIR_redirect_thunk(q->ctx, fi->addr, code);
-				unwind(q, fi, code, ld[i].len, &ld[i].fr);
-			}
-			if (q->gdb)
-				gdbloaded(q, base, ld, nld, f0);
-			q->cloaded = nld;
-			/* a hit: the file is recently used, for the directory's bound (cachetrim); refreshed at most hourly */
-			if (time(0) - st.st_mtime > CACHE_TOUCH_AGE)
-				utimensat(AT_FDCWD, path, 0, 0);
-		} else {   /* not in place: forget the file; MIR compiles every function */
-			for (size_t i = 0; i < q->ncent; i++)
-				free(q->cent[i].b);
-			q->ncent = 0;
-		}
-		free(buf);
-	}
-	for (size_t i = 0; i < nld; i++) {
-		free(ld[i].fr.calls);
-		free(ld[i].rel);
-	}
-	free(ld);
-	free(file);
-}
+static void cacheload(QbeMir *);
+/* (qbemir-cache.c) */
+static int cachesave(QbeMir *);
+static struct Tier *tiercur;   /* the tiered function MIR is making (tiermake) */
+static void tiersave1(QbeMir *, MIR_item_t, uint8_t *, size_t, const MIR_gen_frame_t *);
+static int imgload(QbeMir *);
+static void *imglookup(QbeMir *, const char *, int);
+static void imgfree(QbeMir *);
 
 /* MIR has made a function's code */
 static void
@@ -1364,7 +1279,9 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 {
 	QbeMir *q = data;
 	(void)c;
-	if (q->cachedir)
+	if (q->cachedir && tiercur)   /* a tiered function: saved by its sljit function's unit and number */
+		tiersave1(q, f, code, len, fr);
+	else if (q->cachedir)
 		cachesave1(q, f, code, len, fr);
 	size_t f0 = q->nframes;
 	unwind(q, f, code, len, fr);
@@ -1386,6 +1303,20 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 		gdbkeep(q, qbemir_gdb_addx(1, &nm, &code, &len, &x, nln ? &ex : 0));
 		free(ln);
 	}
+}
+
+/* MIR's generator, set up once: at link, or at a tier-up of a context loaded from the cache's image */
+static void
+geninit(QbeMir *q)
+{
+	if (q->geninit)
+		return;
+	q->geninit = 1;
+	MIR_gen_init(q->ctx);
+	MIR_gen_set_optimize_level(q->ctx, q->opt);
+	MIR_gen_set_code_hook(q->ctx, codehook, q);
+	if (q->cachedir)
+		MIR_gen_set_relocatable(q->ctx, 1);
 }
 
 /* ---- the unit being collected (QBE's parser calls back with each definition) ---- */
@@ -1720,12 +1651,12 @@ itemof(const char *name)
 	if (s)
 		return s->item;
 	if (tierunit) {   /* tiering: a symbol of the function's unit, by its address there */
-		struct TSym k = {(char *)name, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
-		if (t && !t->item)
+		struct TSym k = {(char *)name, 0, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
+		if (t && t->tls >= 0)
 			fail("$%s is thread-local data, referred to without thread", name);
 		if (t) {
 			char nm[64];
-			void *a = t->item->addr;
+			void *a = t->item ? t->item->addr : t->addr;
 			for (size_t n = 0; adding && n < adding->ntier; n++)   /* a function tiered already: its MIR code */
 				if (adding->tier[n].entry == a && adding->tier[n].code)
 					a = adding->tier[n].code;
@@ -1871,8 +1802,8 @@ tlslook(const char *raw, const char *fname)
 	Sym1 *s = symfind(nm);
 
 	if (!s && tierunit) {   /* tiering: thread-local data of the function's unit, at its offset in the block */
-		struct TSym k = {nm, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
-		if (t && !t->item) {
+		struct TSym k = {nm, 0, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
+		if (t && t->tls >= 0) {
 			symset(nm, 0);
 			s = symfind(nm);
 			s->tls = t->tls;
@@ -3362,6 +3293,13 @@ bigalloc(DatRec *d)
 	}
 	memset(d->big, 0, sz);
 	memcpy(d->big, d->b, d->n);
+	if (q->cachedir) {   /* for the cache's image: the datum as it starts (the program may change it) */
+		struct MemR *m;
+		q->memr = xrealloc(q->memr, (q->nmemr + 1) * sizeof *q->memr);
+		m = &q->memr[q->nmemr++];
+		*m = (struct MemR){d->big, xrealloc(0, sz), sz, al, d->low};
+		memcpy(m->init, d->big, sz);
+	}
 	snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)d->big);
 	return MIR_new_import(ctx, nm);
 }
@@ -3835,7 +3773,7 @@ ilitems(const char *t, size_t len, size_t *nitem)
 /* a unit's sljit functions, for tiering (slcode[n]: function n's entry, or 0): its text is kept, to be cut into
    items when one of them is hot (tiercut) */
 static void
-tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode)
+tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode, int un)
 {
 	struct TUnit u = {0};
 	size_t any = 0;
@@ -3848,6 +3786,7 @@ tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode)
 	memcpy(u.text, text, len);
 	u.len = len;
 	u.nfn = nfn;
+	u.unitno = (size_t)un;
 	for (size_t n = 0; n < nfn; n++)
 		if (slcode[n]) {
 			q->tier = xrealloc(q->tier, (q->ntier + 1) * sizeof *q->tier);
@@ -3871,7 +3810,8 @@ tiersyms(struct TUnit *u)
 			if ((s->tls == -1 && s->item) || s->tls >= 0) {
 				u->sym[u->nsym].name = strdup(s->name);
 				u->sym[u->nsym].item = s->tls >= 0 ? 0 : s->item;
-				u->sym[u->nsym++].tls = s->tls;
+				u->sym[u->nsym].addr = 0;
+				u->sym[u->nsym++].tls = s->tls >= 0 ? s->tls : -1;
 			}
 	qsort(u->sym, u->nsym, sizeof *u->sym, tsymcmp);
 }
@@ -3923,13 +3863,15 @@ tierfree(QbeMir *q, size_t ntier, size_t ntunit)
 
 static void noiface(MIR_context_t c, MIR_item_t it) { (void)c; (void)it; }
 
-/* the lazy interface of a tiered context: MIR's, under qlock */
+/* the lazy interface of a tiered context, or one with a cache: MIR's, under qlock (a function another thread made
+   meanwhile, or qbemir_cache_save, is not made again) */
 static void *
 lazygen(MIR_context_t c, MIR_item_t it)
 {
 	void *code;
 	pthread_mutex_lock(&qlock);
-	MIR_gen(c, it);
+	if (!it->u.func->machine_code)
+		MIR_gen(c, it);
 	code = it->u.func->machine_code;
 	pthread_mutex_unlock(&qlock);
 	return code;
@@ -3980,6 +3922,7 @@ tiermake(QbeMir *q, struct Tier *t)
 		tierunit = 0;
 		linking = 0;
 		free(buf);
+		tiercur = 0;
 		if (stage)   /* a module not finished, or not linked: no more modules in this context */
 			q->tierbroken = 1;
 		if (getenv("QBEMIR_TIERDEBUG"))
@@ -3989,6 +3932,7 @@ tiermake(QbeMir *q, struct Tier *t)
 	tiercut(u);
 	if (!u->fn)
 		fail("the unit's text does not cut into its functions");
+	geninit(q);   /* (a context loaded from the cache's image has no generator yet) */
 	size_t a = u->fn[t->n][0], len = u->fn[t->n][1] - a;
 	buf = xrealloc(0, u->ntypes + len + 1);
 	if (u->ntypes)
@@ -4019,7 +3963,9 @@ tiermake(QbeMir *q, struct Tier *t)
 	MIR_link(ctx, noiface, resolve);
 	linking = 0;
 	stage = 0;
+	tiercur = t;
 	MIR_gen(ctx, it);
+	tiercur = 0;
 	code = it->u.func->machine_code;
 	unitclear();
 	free(buf);
@@ -4126,19 +4072,68 @@ tierbgadd(QbeMir *q, void *entry)
 	return 1;
 }
 
-static int addil(QbeMir *, const char *, const char *, size_t);
+static int addil(QbeMir *, const char *, const char *, size_t, int);
+static int addc(QbeMir *, const char *, const char *, size_t, int);
+
+/* with a cache, a unit is only kept (and its text hashed into the key): qbemir_link parses the units when the cache
+   file has no image of the whole context (qbemir-cache.c) */
+static int
+pendadd(QbeMir *q, const char *unit, const char *text, size_t len, int c)
+{
+	struct Pend *p;
+
+	if (q->broken || q->linked) {
+		snprintf(q->err, sizeof q->err, "%s: the context %s", unit, q->linked ? "is linked" : "is broken");
+		return -1;
+	}
+	if (c)
+		keyadd(q, "|c|", 3);
+	else
+		keyadd(q, q->sl ? "|il-sljit|" : "|il|", q->sl ? 10 : 4);
+	keyadd(q, text, len);
+	q->pend = xrealloc(q->pend, (q->npend + 1) * sizeof *q->pend);
+	p = &q->pend[q->npend++];
+	p->name = strdup(unit);
+	p->text = xrealloc(0, len + 1);
+	memcpy(p->text, text, len);
+	p->text[len] = 0;
+	p->len = len;
+	p->c = c;
+	q->nunit++;
+	return 0;
+}
+
+/* the units kept: parsed and translated now, in their order (under qlock) */
+static int
+replay(QbeMir *q)
+{
+	int r = 0;
+	for (size_t n = 0; n < q->npend && !r; n++) {
+		struct Pend *p = &q->pend[n];
+		r = p->c ? addc(q, p->name, p->text, p->len, (int)n) : addil(q, p->name, p->text, p->len, (int)n);
+	}
+	for (size_t n = 0; n < q->npend; n++) {
+		free(q->pend[n].name);
+		free(q->pend[n].text);
+	}
+	free(q->pend);
+	q->pend = 0;
+	q->npend = 0;
+	return r;
+}
 
 int
 qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 {
 	pthread_mutex_lock(&qlock);
-	int r = addil(q, unit, text, len);
+	int r = q->cachedir ? pendadd(q, unit, text, len, 0) : addil(q, unit, text, len, q->nunit++);
 	pthread_mutex_unlock(&qlock);
 	return r;
 }
 
+/* a unit of IL, number un of the context */
 static int
-addil(QbeMir *q, const char *unit, const char *text, size_t len)
+addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 {
 	jmp_buf jb, *old = failjb;
 	size_t ntier0 = q->ntier, ntunit0 = q->ntunit;
@@ -4177,9 +4172,8 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len)
 			q->broken = 1;
 		return seterr(q, unit);
 	}
-	snprintf(uname, sizeof uname, "u%d", q->nunit++);
-	keyadd(q, q->sl ? "|il-sljit|" : "|il|", q->sl ? 10 : 4);
-	keyadd(q, text, len);
+	snprintf(uname, sizeof uname, "u%d", un);
+	q->nparsed++;
 	adding = q;
 	parse(f, (char *)unit, ondbgfile, ondata, onfunc);
 	fclose(f);
@@ -4200,7 +4194,7 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len)
 				fail("@%s: the sljit tier refuses it (QBEMIR_SLJIT_FORCE): %s", fns[n]->name, why);
 		}
 		if (q->tierup)
-			tierunitadd(q, text, len, slcode);
+			tierunitadd(q, text, len, slcode, un);
 	}
 	inmodule = 1;
 	MIR_module_t m = MIR_new_module(ctx, uname);
@@ -4281,6 +4275,15 @@ srcgetc(void *d)
 int
 qbemir_add_c(QbeMir *q, const char *unit, const char *text, size_t len)
 {
+	pthread_mutex_lock(&qlock);
+	int r = q->cachedir ? pendadd(q, unit, text, len, 1) : addc(q, unit, text, len, q->nunit++);
+	pthread_mutex_unlock(&qlock);
+	return r;
+}
+
+static int
+addc(QbeMir *q, const char *unit, const char *text, size_t len, int un)
+{
 	struct c2mir_options o;
 	Src s = {text, text + len};
 	MIR_module_t m, last;
@@ -4294,13 +4297,12 @@ qbemir_add_c(QbeMir *q, const char *unit, const char *text, size_t len)
 		c2mir_init(q->ctx);
 		q->c2mir = 1;
 	}
-	keyadd(q, "|c|", 3);
-	keyadd(q, text, len);
+	q->nparsed++;
 	l = MIR_get_module_list(q->ctx);
 	last = DLIST_TAIL(MIR_module_t, *l);
 	memset(&o, 0, sizeof o);
 	o.message_file = stderr;
-	o.module_num = q->nunit++;
+	o.module_num = un;
 	if (!c2mir_compile(q->ctx, &o, srcgetc, &s, unit, NULL)) {
 		snprintf(q->err, sizeof q->err, "%s: c2mir failed", unit);
 		return -1;
@@ -4325,12 +4327,27 @@ static int
 link1(QbeMir *q, int lazy)
 {
 	jmp_buf jb, *old = failjb;
-	int tiered = q->sl && q->ntier;   /* (lazy generation under qlock: see "tiering") */
+	int tiered;   /* (lazy generation under qlock: see "tiering") */
 
 	if (q->broken || q->linked) {
 		snprintf(q->err, sizeof q->err, "link: the context %s", q->linked ? "is linked" : "is broken");
 		return -1;
 	}
+	if (q->cachedir && !q->keydone) {
+		keyfinish(q);
+		q->keydone = 1;
+	}
+	/* a cache file with the image of the whole context: nothing to parse, translate or compile (qbemir-cache.c) */
+	if (q->npend && imgload(q)) {
+		replay(q);   /* (parses nothing: npend is 0 after imgload) */
+		q->linked = 1;
+		return 0;
+	}
+	if (replay(q)) {   /* the units kept, parsed now */
+		q->broken = 1;
+		return -1;
+	}
+	tiered = q->sl && q->ntier;
 	/* line numbers for a debugger: all the code made now, so that a breakpoint by line finds its line in a function
 	   not called yet (a debugger takes the next line it knows of in the file, in a function made already) */
 	if (q->gdb && q->ndfile)
@@ -4342,13 +4359,7 @@ link1(QbeMir *q, int lazy)
 		q->broken = 1;
 		return seterr(q, "link");
 	}
-	MIR_gen_init(q->ctx);
-	MIR_gen_set_optimize_level(q->ctx, q->opt);
-	MIR_gen_set_code_hook(q->ctx, codehook, q);
-	if (q->cachedir) {
-		MIR_gen_set_relocatable(q->ctx, 1);
-		keyfinish(q);
-	}
+	geninit(q);
 	if (q->nasmtext) {
 		char err[sizeof q->err];
 		if (!(q->asmobj = asmobj_load(q->asmtext, q->nasmtext, q->cachedir, asmlook, q, q->gdb, err, sizeof err)))
@@ -4356,8 +4367,10 @@ link1(QbeMir *q, int lazy)
 	}
 	linking = q;
 	/* with a cache, the code it has is put in place first: link lazily, then compile the rest if asked */
-	MIR_link(q->ctx, lazy || q->cachedir ? tiered ? lazyiface : MIR_set_lazy_gen_interface : MIR_set_gen_interface,
-	         resolve);
+	/* (with a cache, lazily generated code goes through lazyiface too: qbemir_cache_save generates the functions
+	   not called yet, under qlock) */
+	MIR_link(q->ctx, lazy || q->cachedir ? tiered || q->cachedir ? lazyiface : MIR_set_lazy_gen_interface
+	                                     : MIR_set_gen_interface, resolve);
 	linking = 0;
 	if (q->sl) {   /* the sljit tier's references to symbols, now that MIR_link has their addresses */
 		qbesljit_gdb(q->sl, q->gdb);
@@ -4372,15 +4385,18 @@ link1(QbeMir *q, int lazy)
 				for (MIR_item_t it = DLIST_HEAD(MIR_item_t, m->items); it; it = DLIST_NEXT(MIR_item_t, it))
 					if (it->item_type == MIR_func_item && !it->u.func->machine_code)
 						MIR_gen(q->ctx, it);
-			qbemir_cache_save(q);
 		}
 	}
 	for (size_t n = 0; n < q->npat; n++)
 		patchat(&q->pat[n], q->pat[n].at ? q->pat[n].at : (unsigned char *)q->pat[n].in->addr);
 	for (size_t n = 0; n < q->ntpat; n++)   /* the template is complete before any code runs */
 		patchat(&q->tpat[n], q->tls.tmpl + (uintptr_t)q->tpat[n].at);
+	for (size_t n = 0; n < q->nst; n++)
+		q->st[n].addr = q->st[n].item->addr;
 	q->linked = 1;
 	failjb = old;
+	if (q->cachedir && !lazy)   /* eager: the file is written at link, before any code runs */
+		cachesave(q);
 	return 0;
 }
 
@@ -4395,6 +4411,8 @@ lookup(QbeMir *q, const char *name, int passes)
 	for (size_t e = q->nexp; e-- > 0;)
 		if (strcmp(q->exp[e].name, name) == 0)
 			return q->exp[e].item ? q->exp[e].item->addr : q->exp[e].addr;
+	if (q->img)   /* loaded from the cache's image: no MIR module */
+		return imglookup(q, name, passes);
 	/* (not MIR_get_global_item: it stops at an anonymous item) */
 	for (int pass = 0; pass < passes; pass++)
 		for (MIR_module_t m = DLIST_HEAD(MIR_module_t, *l); m; m = DLIST_NEXT(MIR_module_t, m))
@@ -4452,15 +4470,19 @@ qbemir_init(QbeMir *q)
 	qsort(q->st, q->nst, sizeof *q->st, stcmp);
 	for (size_t n = 0; n < q->nst; n++)
 		if (q->st[n].fini)
-			__cxa_atexit((void (*)(void *))q->st[n].item->addr, 0, &q->dso);
+			__cxa_atexit((void (*)(void *))q->st[n].addr, 0, &q->dso);
 	for (size_t n = 0; n < q->nst; n++)
 		if (!q->st[n].fini)
-			((void (*)(void))q->st[n].item->addr)();
+			((void (*)(void))q->st[n].addr)();
 }
 
 void
 qbemir_dump(QbeMir *q, FILE *f)
 {
+	pthread_mutex_lock(&qlock);
+	if (q->npend && replay(q))   /* (units a cache kept: parsed now) */
+		fprintf(f, "qbemir: %s\n", q->err);
+	pthread_mutex_unlock(&qlock);
 	MIR_output(q->ctx, f);
 }
 
@@ -4504,7 +4526,7 @@ qbemir_free(QbeMir *q)
 	free(q->dfile);
 	if (q->c2mir)
 		c2mir_finish(q->ctx);
-	if (q->linked)
+	if (q->geninit)
 		MIR_gen_finish(q->ctx);
 	if (!q->broken)
 		MIR_finish(q->ctx);
@@ -4563,5 +4585,19 @@ qbemir_free(QbeMir *q)
 	tierfree(q, 0, 0);
 	free(q->tier);
 	free(q->tunit);
+	imgfree(q);
+	for (size_t n = 0; n < q->npend; n++) {
+		free(q->pend[n].name);
+		free(q->pend[n].text);
+	}
+	free(q->pend);
+	for (size_t n = 0; n < q->nmemr; n++)
+		free(q->memr[n].init);
+	free(q->memr);
+	for (size_t n = 0; n < q->ntsave; n++)
+		free(q->tsave[n].b);
+	free(q->tsave);
 	free(q);
 }
+
+#include "qbemir-cache.c"   /* the code cache's file and the context's image (one translation unit with this file) */

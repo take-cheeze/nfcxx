@@ -1,7 +1,7 @@
 /* The sljit tier against MIR (docs/notes/qbe-mir.md, "sljit tier"): the time to make the code of IL units, and the
    time a kernel of them runs.
 
-     bench MODE REPS FILE.ssa... [-- FN ARG]
+     bench MODE REPS [--cache DIR] FILE.ssa... [-- FN ARG]
 
    MODE is sljit (the sljit tier, MIR -O2 for what sljit leaves), O0, O1 or O2 (MIR alone, at that level). Each of REPS
    rounds adds the units to a new context and links it eagerly (every function compiled); the best round's times are
@@ -9,6 +9,8 @@
    (MIR's code generation). With -- FN ARG, the exported function FN(ARG) (long (long)) then runs, best of 3 (N
    calls with -- FN ARG N: their total, the first's and the best's times are printed). In the sljit mode tiering
    (QBEMIR_TIERUP) makes hot functions again with MIR as they run: its count and time are printed too.
+   With --cache DIR each round uses qbemir's code cache in DIR (qbemir_cache, then qbemir_cache_save after the link):
+   the first round's times are printed as "cold" (when DIR starts empty) and the best of the others as "warm".
    Built by tests/qbe-mir/sljit.sh and tests/qbe-mir/tierup.sh. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,13 +50,13 @@ slurp(const char *path, size_t *len)
 int
 main(int argc, char **argv)
 {
-	const char *mode, *fname = 0;
+	const char *mode, *fname = 0, *cache = 0;
 	char *text[64];
 	size_t len[64];
 	int reps, nf = 0, sl, opt;
 	long arg = 0, ncall = 3;
 	int calls = 0;
-	double bt = 1e9, bl = 1e9, slms = 0;
+	double bt = 1e9, bl = 1e9, slms = 0, ct = 0, cl = 0;
 	size_t made = 0, refused = 0;
 	QbeMir *q = 0;
 
@@ -74,6 +76,10 @@ main(int argc, char **argv)
 				ncall = atol(argv[a + 3]), calls = 1;
 			break;
 		}
+		if (strcmp(argv[a], "--cache") == 0 && a + 1 < argc) {
+			cache = argv[++a];
+			continue;
+		}
 		if (nf < 64 && !(text[nf] = slurp(argv[a], &len[nf]))) {
 			fprintf(stderr, "bench: cannot read %s\n", argv[a]);
 			return 2;
@@ -87,7 +93,7 @@ main(int argc, char **argv)
 		if (q)
 			qbemir_free(q);
 		q = qbemir_new(opt);
-		if (!q || (sl && qbemir_sljit(q, 1)))
+		if (!q || (sl && qbemir_sljit(q, 1)) || (cache && qbemir_cache(q, cache)))
 			return 2;
 		t0 = now();
 		for (int n = 0; n < nf; n++)
@@ -101,7 +107,14 @@ main(int argc, char **argv)
 			return 3;
 		}
 		t2 = now();
+		if (cache && qbemir_cache_save(q))
+			fprintf(stderr, "bench: the cache could not be written\n");
 		qbemir_sljit_stats(q, &m, &x, &ms);
+		if (cache && r == 0) {
+			ct = t1 - t0;
+			cl = t2 - t1;
+			continue;
+		}
 		if (t1 - t0 + t2 - t1 < bt + bl) {
 			bt = t1 - t0;
 			bl = t2 - t1;
@@ -110,7 +123,14 @@ main(int argc, char **argv)
 			slms = ms;
 		}
 	}
-	printf("%-5s translate %8.3f ms  link %8.3f ms  total %8.3f ms", mode, bt, bl, bt + bl);
+	if (cache) {
+		size_t ld, mk;
+		qbemir_cache_stats(q, &ld, &mk);
+		printf("%-5s cold: translate %8.3f ms  link %8.3f ms  total %8.3f ms\n", mode, ct, cl, ct + cl);
+		printf("%-5s warm: translate %8.3f ms  link %8.3f ms  total %8.3f ms  (%zu functions from the cache, %zu "
+		       "compiled)", mode, bt, bl, bt + bl, ld, mk);
+	} else
+		printf("%-5s translate %8.3f ms  link %8.3f ms  total %8.3f ms", mode, bt, bl, bt + bl);
 	if (sl)
 		printf("  (sljit: %zu functions in %.3f ms, %zu to MIR)", made, slms, refused);
 	if (fname) {

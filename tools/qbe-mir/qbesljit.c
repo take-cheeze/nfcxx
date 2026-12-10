@@ -69,16 +69,19 @@ extern void __register_frame(void *);
 extern void __deregister_frame(void *);
 
 /* a symbol the code refers to: a constant (an address; a thread-local symbol's offset in the block when tls) or a
-   rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound */
+   rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound; or (hot, not bound)
+   one of tiering's addresses (QSL_HOTCOUNT...), a constant already in place, which the code cache moves */
 typedef struct {
 	char *name;
 	int64_t off;
 	MIR_item_t item;
 	int call, tyid, tls;
+	int hot;           /* one of tiering's or qbesljit's own addresses (QSL_HOTCOUNT...): patched again by the code cache */
 	int cell;          /* a call through a cell: the constant is the cell's address (see cellref) */
 	sljit_uw cellv;    /* the cell, unless the callee's stub has one */
 	struct sljit_const *k;   /* (while compiling) */
 	struct sljit_jump *j;
+	struct sljit_label *l;   /* (QSL_EHTLS: the label after the instruction, its offset in the 4 bytes before) */
 	sljit_uw at;
 } SRef;
 
@@ -114,6 +117,7 @@ typedef struct {
 	SEh *eh;
 	unsigned char *frame;   /* the FDE registered (__register_frame) */
 	int bound, linked;
+	int put;   /* loaded by qbesljit_put (from qbemir's code cache): code from sljit_malloc_exec */
 	char *file;   /* its source file (qbesljit_srcfile) and the code address of each dbgloc line, for GDB */
 	QbemirGdbLine *lines;
 	size_t nline;
@@ -127,6 +131,7 @@ struct QbeSljit {
 	size_t made, refused;
 	double ms;
 	int debug, force, lastref;   /* QBEMIR_SLJIT_DEBUG, QBEMIR_SLJIT_FORCE; the last function refused */
+	const char *mir;   /* QBEMIR_SLJIT_MIR: names of functions left to MIR, separated by commas (for tests) */
 	int ehtls;   /* the test after a call with a pad reads this thread's flag off the thread pointer (see ehtest) */
 	/* tiering: each function's count to start with (0: no tiering), what is called when it runs out, and the stubs'
 	   executable memory (chunks of sljit's allocator, kept until qbesljit_free) */
@@ -155,6 +160,7 @@ qbesljit_new(void)
 		s->debug = getenv("QBEMIR_SLJIT_DEBUG") ? atoi(getenv("QBEMIR_SLJIT_DEBUG")) : 0;
 		s->force = getenv("QBEMIR_SLJIT_FORCE") && *getenv("QBEMIR_SLJIT_FORCE");
 		s->ehtls = !(e && strcmp(e, "0") == 0) && tlsflagoff();   /* (=0: MIR's choice of test, for tests) */
+		s->mir = getenv("QBEMIR_SLJIT_MIR");
 	}
 	return s;
 }
@@ -170,7 +176,9 @@ fnfree(SFn *f)
 		__deregister_frame(f->frame);
 		free(f->frame);
 	}
-	if (f->code)
+	if (f->code && f->put)
+		sljit_free_exec(f->code);
+	else if (f->code)
 		sljit_free_code(f->code, NULL);
 	free(f->hot);   /* (its stub stays in its chunk) */
 	free(f->file);
@@ -410,19 +418,30 @@ refuse(const char *fmt, const char *a)
    of calls, copies of aggregates passed by reference), the exception
    and the selector a landing pad reads, the hidden result pointer, this thread's block of thread-local data, a
    variadic function's CFA, the head of the dynamic allocs' area (dynslot, see dynalloc), the address of this thread's
-   flag of a landed exception (flagslot, see ehtest), a variadic function's register save area (va_list's: 6 integer
-   registers, then 8 SSE ones of 16 bytes), a blit buffer. Where SLJIT_LOCALS_OFFSET is not 0 (AArch64), sljit's own
-   x29 and x30 lie between the stack arguments (outdown bytes) and the rest, and all is SLJIT_LOCALS_OFFSET higher
-   (sljit's SLJIT_MEM1(SLJIT_SP)): see qsl_spadj. */
+   flag of a landed exception (flagslot, see ehtest), the frame record (frecslot, see pbframe), a variadic function's
+   register save area (va_list's: 6 integer registers, then 8 SSE ones of 16 bytes), a blit buffer. Where
+   SLJIT_LOCALS_OFFSET is not 0 (AArch64), sljit's own x29 and x30 lie between the stack arguments (outdown bytes) and
+   the rest, and all is SLJIT_LOCALS_OFFSET higher (sljit's SLJIT_MEM1(SLJIT_SP)): see qsl_spadj. */
 /* a stack argument's place at a call: [sp + off] (SLJIT_MEM1(SLJIT_SP) is SLJIT_LOCALS_OFFSET above sp) */
 #define OUTOFF(off) ((off) - SLJIT_LOCALS_OFFSET)
 static sljit_sw outstk, outdown, argarea, tbase, phibase, allocbase, xbase, ehslot, retslot, tlsslot, cfaslot, dynslot,
-                flagslot, rsa, blitbuf, framesize;
+                flagslot, frecslot, rsa, blitbuf, framesize;
 static sljit_sw *allocs, xat;   /* each alloc's place, in the order of the code; the aggregate buffers' next */
 static size_t nalloc, atalloc;
 static int abipar;   /* the parameters (or the result) are beyond sljit's entry: read from the argument registers */
 static int needtls;  /* thread-local symbols or env: this thread's block (qbemir.tls.base) on entry */
 static int ndyn;     /* the dynamic allocs (dynamic()) */
+/* The function calls __pathb_retaddr or __pathb_frameaddr (__builtin_return_address, __builtin_frame_address),
+   qbemir's helpers that read the caller's frame pointer: the record at 0(fp) the caller's fp, at 8(fp) the return
+   address, as MIR's and QBE's code keep it. Where the target has one (qsl_fprec >= 0: the frame pointer is sljit's
+   SLJIT_S(qsl_fprec), x86-64's rbp is S4), such a function keeps one: the frame's 16 bytes at frecslot get fp as it
+   was on entry and the return address (at CFA - 8, from the CFA, a constant patched as the stack arguments' is), and fp
+   points to them for the whole body. The register allocator uses S0..S(qsl_fprec - 1) only, and the entry declares
+   qsl_fprec + 1 saved registers: sljit's prologue saves fp and its returns restore it, and the FDE (read from the
+   prologue) tells the unwinder where it is, so a landing pad gets it back too. A callee that walks the chain
+   (__builtin_frame_address(1)) gets this function's record, then its caller's. When S(qsl_fprec) is one sljit's entry
+   would give a parameter, the parameters are read as abipar's are. Elsewhere (qsl_fprec -1) such a function is MIR's. */
+static int pbframe;
 
 /* exception tables: their kind (qbemir.c's ehkind: 1 C++, 2 eh.lp), the pads by index (padof: by block id, -1) */
 static int ehkind, npads, *padof;
@@ -596,6 +615,7 @@ eligible(Fn *f)
 	needtls = 0;
 	nalloc = 0;
 	ndyn = 0;
+	pbframe = 0;
 	if (f->vararg) {
 		if (!qsl_vafn)
 			return refuse("variadic%s", "");
@@ -677,11 +697,14 @@ eligible(Fn *f)
 				if (a == &b->ins[b->nins])
 					return refuse("arguments without a call%s", "");
 				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's
-				   frame pointer (rbp, s0), which is not one in sljit's code (MIR's keeps one) */
+				   frame pointer, which such a function keeps where the target has a frame record (pbframe) */
 				if (rtype(a->arg[0]) == RCon && f->con[a->arg[0].val].type == CAddr) {
 					const char *nm = str(f->con[a->arg[0].val].sym.id);
-					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0)
-						return refuse("a call of %s (it reads the frame pointer)", nm);
+					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0) {
+						if (qsl_fprec == -1)
+							return refuse("a call of %s (it reads the frame pointer)", nm);
+						pbframe = qsl_fprec >= 0;   /* (-2: sljit's frame has one) */
+					}
 				}
 				if (rtype(a->arg[1]) == RType)
 					cplx = 1;
@@ -772,6 +795,11 @@ eligible(Fn *f)
 			}
 		}
 	}
+	/* the frame record's register is one sljit's entry would give a parameter (qsl_fprec below the 4 it takes; riscv64's
+	   s0 is S0): the parameters come from the argument registers instead (no aggregate among them, or abipar would be
+	   set: no buffer to add) */
+	if (pbframe && qsl_fprec < 4)
+		abipar = 1;
 	outdown = SLJIT_LOCALS_OFFSET ? (outstk + 15) & -16 : 0;   /* (see qsl_spadj) */
 	argarea = SLJIT_LOCALS_OFFSET ? outdown : outstk;
 	tbase = qsl_abi ? argarea + NAREG * 8 : 0;
@@ -784,7 +812,8 @@ eligible(Fn *f)
 	cfaslot = tlsslot + 8;
 	dynslot = cfaslot + 8;
 	flagslot = dynslot + 8;
-	rsa = (flagslot + 8 + 15) & -16;
+	frecslot = flagslot + 8;
+	rsa = (frecslot + 16 + 15) & -16;
 	blitbuf = rsa + (f->vararg ? 176 : 0);
 	framesize = blitbuf + 64;
 	if (framesize > SLJIT_MAX_LOCAL_SIZE)
@@ -893,6 +922,7 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 	}
 #undef USE
 	int64_t lcw = 0;   /* tiering's count at the loop ends (hotcheck): a load and a store each, so twice the weight */
+	int nsmax = pbframe ? qsl_fprec : 6;   /* (S(qsl_fprec) is the frame pointer of pbframe) */
 	for (int n = 0; loopend && n < nb; n++)
 		if (loopend[blk[n]->id])
 			lcw += 2 * bw[n];
@@ -901,10 +931,10 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 		for (int t = Tmp0; t < f->ntmp; t++)
 			if (wt[t] > 1 && !treg[t] && (best == 0 || wt[t] > wt[best])) {
 				isf = f->tmp[t].cls == Ks || f->tmp[t].cls == Kd;
-				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < 6)
+				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < nsmax)
 					best = t;
 			}
-		if (lcw > 1 && !lcreg && nint + ni < 6
+		if (lcw > 1 && !lcreg && nint + ni < nsmax
 		&& (!best || f->tmp[best].cls == Ks || f->tmp[best].cls == Kd || lcw >= wt[best])) {
 			lcreg = SLJIT_S(nint + ni++);
 			continue;
@@ -1171,6 +1201,23 @@ static struct { struct sljit_jump *j; struct sljit_label *back; int reload; } *h
 static size_t nhots;
 
 static void
+hotref(int kind, struct sljit_const *k)
+{
+	SRef *r = newref("qbesljit.hot");
+	r->hot = kind;
+	r->k = k;
+}
+
+/* the address of the function's count in reg (a constant the code cache patches again) */
+static void
+hotcount(sljit_s32 reg)
+{
+	hotref(QSL_HOTCOUNT, sljit_emit_const(C, SLJIT_MOV, reg, 0, (sljit_sw)(uintptr_t)&curhot->count));
+}
+
+static sljit_sw hotfn(void);
+
+static void
 hotcheck(int loop)
 {
 	struct sljit_jump *j;
@@ -1180,7 +1227,7 @@ hotcheck(int loop)
 	if (loop && lcreg) {
 		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, lcreg, 0, lcreg, 0, SLJIT_IMM, 1);
 	} else {
-		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
+		hotcount(SLJIT_R0);
 		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
 	}
 	j = sljit_emit_jump(C, SLJIT_ZERO);
@@ -1190,16 +1237,20 @@ hotcheck(int loop)
 	hots[nhots].j = j;
 	hots[nhots].reload = loop && lcreg;
 	hots[nhots++].back = sljit_emit_label(C);
-	if (!loop && lcreg)   /* (after the entry's decrement, and after tierhot) */
-		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+	if (!loop && lcreg) {   /* (after the entry's decrement, and after tierhot) */
+		hotcount(SLJIT_R0);
+		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
+	}
 }
 
 /* before a return: the count in lcreg stored back */
 static void
 hotret(void)
 {
-	if (curhot && lcreg)
-		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count, lcreg, 0);
+	if (curhot && lcreg) {   /* (R2: not R0, which a function returning nothing leaves as it was) */
+		hotcount(SLJIT_R2);
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R2), 0, lcreg, 0);
+	}
 }
 
 /* tierhot for qsl_hotcall (qbesljit-<arch>.c), which keeps the floating point scratch registers around it */
@@ -1209,21 +1260,32 @@ qbesljit_tierhot(void *h)
 	tierhot(h);
 }
 
+/* the function the out-of-line count calls */
+static sljit_sw
+hotfn(void)
+{
+	return qsl_hotcall() ? SLJIT_FUNC_ADDR(qsl_hotcall()) : SLJIT_FUNC_ADDR(tierhot);
+}
+
 static void
 hotcalls(void)
 {
 	for (size_t n = 0; n < nhots; n++) {
 		sljit_set_label(hots[n].j, sljit_emit_label(C));
-		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)curhot);
+		/* (the addresses as patchable constants, so that the code cache can move the code: qbesljit_put) */
+		hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
+		hotref(QSL_HOTFN, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, (sljit_sw)hotfn()));
 		if (qsl_hotcall())
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(qsl_hotcall()));
+			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 		else {
 			fsave(0);
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tierhot));
+			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 			fsave(1);
 		}
-		if (hots[n].reload)
-			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+		if (hots[n].reload) {
+			hotcount(SLJIT_R0);
+			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
+		}
 		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
 	}
 	nhots = 0;
@@ -1276,6 +1338,19 @@ xarg(int load, int a, int k)
 /* this thread's flag of a landed exception (ehtest's mode 2) at its offset from the thread pointer (qsl_tpoff) */
 static int32_t ehtlsoff;
 
+/* the test: the target's load of the flag (qsl_tpload), a label just after it (the code cache finds the instructions
+   qsl_tplen bytes before it and sets another process's offset there, qsl_tpset), the jump */
+static struct sljit_jump *
+tlsflagtest(void)
+{
+	qsl_tpload(C, ehtlsoff);
+	SRef *r = newref("qbesljit.ehtls");   /* (the offset: another process's may differ, qbesljit_put sets it) */
+	r->hot = QSL_EHTLS;
+	r->l = sljit_emit_label(C);
+	return qsl_tpjump(C);
+}
+
+/* the flag's offset from the thread pointer, and whether the target has one for it */
 static int
 tlsflagoff(void)
 {
@@ -1332,7 +1407,7 @@ ehafter(void)
       after the call when the exception was another thread's;
    1  this thread's flag (qbemir.c's eh_has), through its address, which the function asks for on entry
       (qbemir.eh.flag) and keeps in flagslot: MIR's choice for a function with many such calls (qmsl_ehshared);
-   2  the same flag at its fixed offset from the thread pointer (qsl_tptest; x86-64: cmp qword fs:[off], 0; riscv64:
+   2  the same flag at its fixed offset from the thread pointer (qsl_tpload; x86-64: cmp qword fs:[off], 0; riscv64:
       ld from tp): no call on entry.
    The flag is exact, so in 1 and 2 every call of a pad goes to one dispatch of that pad. */
 static int ehmode;
@@ -1351,7 +1426,7 @@ ehtest(void)
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), flagslot);
 		j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
 	} else
-		j = qsl_tptest(C, ehtlsoff);
+		j = tlsflagtest();
 	stubs = realloc(stubs, (nstub + 1) * sizeof *stubs);
 	if (!stubs)
 		abort();
@@ -1679,8 +1754,11 @@ instr(Ins *i)
 		return;
 	case Oneg:
 		if (k == Ks || k == Kd) {
+			/* (into a register: sljit negates a value in memory with a constant of its own, by absolute address,
+			   which the code cache could not move) */
 			a = fop(i->arg[0], k, SLJIT_FR0);
-			sljit_emit_fop1(C, SLJIT_NEG_F64 | w, d.a, d.w, a.a, a.w);
+			sljit_emit_fop1(C, SLJIT_NEG_F64 | w, SLJIT_FR1, 0, a.a, a.w);
+			sljit_emit_fop1(C, movop(k), d.a, d.w, SLJIT_FR1, 0);
 		} else {
 			a = iop(i->arg[0], SLJIT_R0);
 			sljit_emit_op2(C, SLJIT_SUB | w, d.a, d.w, SLJIT_IMM, 0, a.a, a.w);
@@ -1805,7 +1883,8 @@ instr(Ins *i)
 				sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, a.a, a.w);
 			sljit_get_local_base(C, SLJIT_R0, 0, dynslot);
 			fsave(0);
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(dynalloc));
+			hotref(QSL_DYNALLOC, sljit_emit_const(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_FUNC_ADDR(dynalloc)));
+			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_R2, 0);
 			fsave(1);
 			sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_RETURN_REG, 0);
 			return;
@@ -1918,7 +1997,8 @@ dynret(void)
 	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), dynslot);
 	none = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
 	fsave(0);
-	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(dynfree));
+	hotref(QSL_DYNFREE, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_FUNC_ADDR(dynfree)));
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 	fsave(1);
 	sljit_set_label(none, sljit_emit_label(C));
 }
@@ -2321,8 +2401,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	sljit_s32 types;
 	SFn sf;
 	QslPrologue g;
-	struct sljit_const *cfa = 0;
-	sljit_uw cfaat = 0;
+	struct sljit_const *cfa = 0, *frcfa = 0;
+	sljit_uw cfaat = 0, frcfaat = 0;
 
 	fn = f;
 	s->lastref = 0;
@@ -2333,6 +2413,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	loops(f);
 	ehsetup(f);
 	ok = eligible(f);
+	if (ok && s->mir) {   /* named in QBEMIR_SLJIT_MIR */
+		size_t n = strlen(f->name);
+		for (const char *m = s->mir; (m = strstr(m, f->name)); m += n)
+			if ((m == s->mir || m[-1] == ',') && (m[n] == ',' || !m[n])) {
+				ok = refuse("QBEMIR_SLJIT_MIR%s", "");
+				break;
+			}
+	}
 	if (!ok) {
 		free(allocs);
 		allocs = 0;
@@ -2403,7 +2491,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	}
 	if (!getenv("QBEMIR_SLJIT_NOREG"))
 		regalloc(f, nint, &nsaved, &nfloat);
-	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
+	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), pbframe ? qsl_fprec + 1 : nint + nsaved,
+	                 (sljit_s32)framesize);
 	if (outdown)
 		qsl_spadj(C, -outdown);
 	if (abipar)
@@ -2421,6 +2510,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		}
 		if (needtls)   /* (after the parameters: the call keeps no float register) */
 			tlsbase();
+	}
+	if (pbframe) {   /* the frame record: fp on entry, the return address at CFA - 8; fp points to it */
+		frcfa = sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, 0);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_SP, 0);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), -8);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), frecslot + 8, SLJIT_R0, 0);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), frecslot, SLJIT_S(qsl_fprec), 0);
+		sljit_get_local_base(C, SLJIT_S(qsl_fprec), 0, frecslot);
 	}
 	if (ehmode == 1) {   /* this thread's flag of a landed exception */
 		fsave(0);
@@ -2523,9 +2620,12 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sf.len = qsl_codesize(sljit_get_generated_code_size(C));
 		sf.xoff = sljit_get_executable_offset(C);
 		for (size_t r = 0; r < sf.nref; r++)
-			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
+			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j)
+			             : sf.ref[r].l ? sljit_get_label_addr(sf.ref[r].l) - qsl_tplen : sljit_get_const_addr(sf.ref[r].k);
 		if (cfa)
 			cfaat = sljit_get_const_addr(cfa);
+		if (frcfa)
+			frcfaat = sljit_get_const_addr(frcfa);
 		if (ndlab && (sf.lines = malloc(ndlab * sizeof *sf.lines))) {
 			for (size_t n = 0; n < ndlab; n++)   /* (the file: its number in gdbreg's object) */
 				sf.lines[sf.nline++] = (QbemirGdbLine){sljit_get_label_addr(dlab[n].l), 0, dlab[n].line};
@@ -2580,6 +2680,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	}
 	if (cfaat)   /* where the stack arguments are */
 		sljit_set_const(cfaat, SLJIT_MOV, (sljit_sw)g.cfa, sf.xoff);
+	if (frcfaat)   /* (and the return address, for the frame record) */
+		sljit_set_const(frcfaat, SLJIT_MOV, (sljit_sw)g.cfa, sf.xoff);
 	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
 		sf.frame = frame(sf.code, sf.len, &g, dynreg(&sf, 0), 0);
 		__register_frame(sf.frame);
@@ -2609,6 +2711,8 @@ qbesljit_bind(QbeSljit *s, void *(*item)(const char *), int64_t (*tlsoff)(const 
 		SFn *f = &s->fn[n];
 		for (size_t r = 0; r < f->nref; r++) {
 			SRef *x = &f->ref[r];
+			if (x->hot)
+				continue;
 			if (x->tls) {   /* the offset in the block: a constant, or an item's address */
 				void *it;
 				x->off += tlsoff(x->name, &it);
@@ -2751,7 +2855,7 @@ qbesljit_link(QbeSljit *s)
 		for (size_t r = 0; r < f->nref; r++) {
 			SRef *x = &f->ref[r];
 			sljit_uw v = (x->item ? (sljit_uw)(uintptr_t)x->item->addr : 0) + (sljit_uw)x->off;
-			if (x->tyid)
+			if (x->tyid || x->hot)
 				continue;
 			if (x->cell) {   /* the stub's target word, or the reference's own */
 				if (isstub(s, v))
@@ -2795,4 +2899,188 @@ qbesljit_stats(QbeSljit *s, size_t *made, size_t *refused, double *ms)
 	*made = s->made;
 	*refused = s->refused;
 	*ms = s->ms;
+}
+
+/* ---- the code cache (qbemir-cache.c; qbesljit.h): a linked function saved, and loaded again ---- */
+
+size_t
+qbesljit_count(QbeSljit *s)
+{
+	return s->nfn;
+}
+
+void *
+qbesljit_entry(QbeSljit *s, size_t n)
+{
+	return n < s->nfn ? s->fn[n].entry : 0;
+}
+
+int
+qbesljit_get(QbeSljit *s, size_t n, QslFn *o)
+{
+	SFn *f;
+
+	memset(o, 0, sizeof *o);
+	if (n >= s->nfn || !s->fn[n].linked)
+		return 0;
+	f = &s->fn[n];
+	o->name = f->name;
+	o->code = f->code;
+	o->len = f->len;
+	o->hot = f->hot != 0;
+	o->dyn = f->dyn;
+	o->dynoff = (int64_t)f->dynoff;
+	o->ref = xalloc((f->nref + 1) * sizeof *o->ref);
+	for (size_t r = 0; r < f->nref; r++) {
+		SRef *x = &f->ref[r];
+		QslRef *y = &o->ref[o->nref++];
+		y->at = x->tyid ? 0 : (size_t)(x->at - (sljit_uw)(uintptr_t)f->code);
+		y->kind = x->hot ? x->hot : x->tyid ? QSL_TYPE : x->call ? QSL_CALL : x->cell ? QSL_CELL : QSL_SYM;
+		y->tyid = x->tyid;
+		y->off = x->off;
+		y->item = x->item;
+	}
+	if (f->eh) {
+		o->ehkind = f->eh->kind;
+		o->site = f->eh->site;
+		o->nsite = f->eh->nsite;
+		o->act = f->eh->act;
+		o->nact = f->eh->nact;
+		o->spec = f->eh->spec;
+		o->nspec = f->eh->nspec;
+		o->types = f->eh->types;
+		o->nty = f->eh->nty;
+	}
+	return 1;
+}
+
+long
+qbesljit_put(QbeSljit *s, const QslFn *f)
+{
+	SFn sf;
+	QslPrologue g;
+
+	memset(&sf, 0, sizeof sf);
+	if (!f->len || !qsl_prologue(f->code, f->len, &g) || (f->hot && !s->tier) || (f->ehkind && !qmsl_personality(f->ehkind)))
+		return -1;
+	if (!(sf.code = sljit_malloc_exec(f->len)))
+		return -1;
+	sf.put = 1;
+	sf.dyn = f->dyn;
+	sf.dynoff = (sljit_sw)f->dynoff;
+	memcpy(sf.code, f->code, f->len);
+	sf.len = f->len;
+	sf.name = xalloc(strlen(f->name) + 1);
+	strcpy(sf.name, f->name);
+	sf.ref = xalloc((f->nref + 1) * sizeof *sf.ref);
+	for (size_t r = 0; r < f->nref; r++) {
+		const QslRef *y = &f->ref[r];
+		SRef *x = &sf.ref[sf.nref++];
+		x->name = xalloc(1);
+		x->off = y->off;
+		x->call = y->kind == QSL_CALL;
+		x->tyid = y->kind == QSL_TYPE ? y->tyid : 0;
+		x->hot = y->kind >= QSL_HOTCOUNT ? y->kind : 0;
+		x->cell = y->kind == QSL_CELL;
+		if (y->kind == QSL_EHTLS && !tlsflagoff()) {   /* (this process has no fixed offset for the flag) */
+			fnfree(&sf);
+			return -1;
+		}
+		x->at = (sljit_uw)(uintptr_t)sf.code + y->at;
+		if ((y->kind != QSL_TYPE && y->at > f->len) || (x->tyid && (x->tyid < 1 || x->tyid >= f->nty))) {
+			fnfree(&sf);
+			return -1;
+		}
+	}
+	if (f->ehkind) {
+		SEh *e = sf.eh = xalloc(sizeof *e);
+		e->kind = f->ehkind;
+		e->pers = qmsl_personality(f->ehkind);
+		e->site = xalloc((f->nsite + 1) * sizeof *e->site);
+		memcpy(e->site, f->site, f->nsite * sizeof *e->site);
+		e->nsite = f->nsite;
+		e->act = xalloc(f->nact + 1);
+		memcpy(e->act, f->act, f->nact);
+		e->nact = f->nact;
+		e->spec = xalloc(f->nspec + 1);
+		memcpy(e->spec, f->spec, f->nspec);
+		e->nspec = f->nspec;
+		e->types = f->types;
+		e->nty = f->nty;
+	}
+	sf.entry = sf.code;
+	if (f->hot) {
+		sf.hot = xalloc(sizeof *sf.hot);
+		sf.hot->count = (int32_t)s->tier;
+		sf.hot->s = s;
+		if (!(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {
+			fnfree(&sf);
+			return -1;
+		}
+	}
+	s->fn = realloc(s->fn, (s->nfn + 1) * sizeof *s->fn);
+	if (!s->fn)
+		abort();
+	s->fn[s->nfn++] = sf;   /* (not counted in made: it was compiled by an earlier run) */
+	return (long)(s->nfn - 1);
+}
+
+void
+qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
+{
+	SFn *f = &s->fn[n];
+	uint64_t *ty = 0;
+	QslPrologue g;
+
+	if (f->eh)
+		ty = xalloc(((size_t)f->eh->nty + 1) * sizeof *ty);
+	for (size_t r = 0; r < f->nref; r++) {
+		SRef *x = &f->ref[r];
+		sljit_uw v = (sljit_uw)val[r];
+		switch (x->hot) {
+		case QSL_HOTCOUNT: v = (sljit_uw)(uintptr_t)&f->hot->count; break;
+		case QSL_HOT: v = (sljit_uw)(uintptr_t)f->hot; break;
+		case QSL_HOTFN: v = (sljit_uw)hotfn(); break;
+		case QSL_DYNALLOC: v = (sljit_uw)SLJIT_FUNC_ADDR(dynalloc); break;
+		case QSL_DYNFREE: v = (sljit_uw)SLJIT_FUNC_ADDR(dynfree); break;
+		case QSL_EHTLS:
+			qsl_tpset((unsigned char *)x->at, ehtlsoff);
+			continue;
+		}
+		if (x->tyid) {
+			if (ty)
+				ty[x->tyid] = val[r];
+		} else if (x->cell) {   /* the stub's target word, or the reference's own (as qbesljit_link) */
+			if (isstub(s, v))
+				v += qsl_stubto;
+			else {
+				x->cellv = v;
+				v = (sljit_uw)(uintptr_t)&x->cellv;
+			}
+			sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, 0);
+		} else if (x->call)
+			sljit_set_jump_addr(x->at, v, 0);
+		else
+			sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, 0);
+	}
+	qsl_prologue(f->code, f->len, &g);
+	if (f->eh) {
+		SEh *e = f->eh;
+		e->lsda = qmsl_lsda(e->site, e->nsite, e->act, e->nact, e->types, ty, e->nty, e->spec, e->nspec);
+		f->frame = frame(f->code, f->len, &g, dynreg(f, e->pers), e->lsda);
+	} else
+		f->frame = frame(f->code, f->len, &g, dynreg(f, 0), 0);
+	free(ty);
+	SLJIT_CACHE_FLUSH((char *)f->code, (char *)f->code + f->len);
+	__register_frame(f->frame);
+	f->bound = f->linked = 1;
+}
+
+void
+qbesljit_putdone(QbeSljit *s)
+{
+	size_t from = s->nbound;
+	s->nbound = s->nfn;
+	if (s->gdb)
+		gdbreg(s, from);
 }
