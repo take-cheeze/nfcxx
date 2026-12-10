@@ -32,6 +32,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--rows", type=int, default=32)
     ap.add_argument("--cores", type=int, default=4)
+    ap.add_argument("--no-split", action="store_true",
+                    help="ROWS plain input rows (default: ROWS output rows from 2 ROWS hi/lo input rows)")
     a = ap.parse_args()
     L = json.load(open(os.path.join(a.packed, "config.json")))["num_hidden_layers"]
     shapes = {m: np.load(os.path.join(a.packed, f"l0.{m}.q.npy"), mmap_mode="r").shape for m in MATS}
@@ -42,7 +44,7 @@ def main():
     for m, (K, N) in shapes.items():
         t = time.time()
         placeholder = rng.integers(-127, 128, (K, N // a.cores), dtype=np.int8)
-        kernels[m] = str(G.build(placeholder, a.rows, os.path.join(work, m), cores=1))
+        kernels[m] = str(G.build(placeholder, a.rows, os.path.join(work, m), cores=1, split=not a.no_split))
         print(f"kernel {m} {K}x{N}: {time.time() - t:.0f}s", flush=True)
     graphs = {}
     for i in range(L):
@@ -52,7 +54,8 @@ def main():
     graphs["head"] = ("head", G.core_blobs(np.load(os.path.join(a.packed, "head.q.npy")), a.cores))
     t = time.time()
     axm_graph.merge_sharded(a.out, kernels, graphs, a.cores)
-    meta = {"rows": a.rows, "cores": a.cores, "shapes": {m: list(s) for m, s in shapes.items()}, "layers": L}
+    meta = {"rows": a.rows, "cores": a.cores, "split": not a.no_split, "layers": L,
+            "shapes": {m: list(s) for m, s in shapes.items()}}
     json.dump(meta, open(a.out + ".json", "w"))
     print(f"merged {len(graphs)} graphs into {a.out} ({os.path.getsize(a.out) / 1e9:.2f} GB) in {time.time() - t:.0f}s")
 

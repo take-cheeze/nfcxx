@@ -27,9 +27,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from metis_gemm import OUT_SCALE, parts_of  # noqa: E402
+from metis_gemm import SPLIT_LO as LO  # noqa: E402  the low int8 part of an activation row: the residual times LO
 
 EPS = 1e-6
-LO = 254.0  # the low int8 part of an activation row is the rounding residual times this
 MATS = ("qkv", "o", "gu", "down")
 STOP = (1, 16)
 
@@ -152,7 +152,7 @@ class CardGemm:
         from axelera.runtime import Context
 
         self.meta = json.load(open(axm + ".json"))
-        self.cores, self.rows = self.meta["cores"], self.meta["rows"]
+        self.cores, self.rows, self.split = self.meta["cores"], self.meta["rows"], self.meta.get("split", False)
         self.ctx = Context()
         self.conn = self.ctx.device_connect(self.ctx.list_devices()[device_id], num_sub_devices=self.cores)
         self.inst = self.conn.load_model_instance(self.ctx.load_model(axm), num_sub_devices=self.cores,
@@ -160,23 +160,30 @@ class CardGemm:
         self.buf = {}
         for m, (K, N) in self.meta["shapes"].items():
             P = parts_of(K)
-            self.buf[m] = (K, N, P, np.zeros((self.rows, K // 64, 64), np.int8),
+            self.buf[m] = (K, N, P, np.zeros(((2 if self.split else 1) * self.rows, K // 64, 64), np.int8),
                            np.zeros((self.cores, P * self.rows, N // self.cores // 64, 64), np.float16))
         self.calls = 0
 
-    def __call__(self, i, m, xq):
+    def __call__(self, i, m, xq, lo=None):
+        """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
+        [rows, K], and the result is the dot of (xq + lo / SPLIT_LO)."""
         K, N, P, x, o = self.buf[m]
         R, C = self.rows, self.cores
         xq = xq.numpy() if hasattr(xq, "numpy") else xq
+        lo = lo.numpy() if hasattr(lo, "numpy") else lo
         out = torch.empty((xq.shape[0], N))
         for a in range(0, xq.shape[0], R):
             n = min(R, xq.shape[0] - a)
             x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
-            x[n:] = 0
+            x[n:R] = 0
+            if self.split:
+                x[R:R + n] = lo[a:a + n].reshape(n, K // 64, 64)
+                x[R + n:] = 0
             self.inst._run_graph(graph=m if i is None else f"l{i}_{m}", inputs=[x], outputs=[o])
             self.calls += 1
-            y = torch.from_numpy(o).view(C, P, R, N // C)[:, :, :n].float().sum(1)  # [core, row, cols], threaded
-            out[a:a + n] = y.permute(1, 0, 2).reshape(n, N)
+            y = torch.from_numpy(o).view(C, P, R, N // C)[:, :, :n]  # [core, K part, row, the core's columns]
+            y = (y[:, 0] if P == 1 else y.float().sum(1)).permute(1, 0, 2)
+            out[a:a + n] = y.reshape(n, N)  # one pass: reorder and fp16 -> fp32
         return out
 
 
@@ -236,9 +243,13 @@ class Hybrid:
             return y * (sx / OUT_SCALE) * self.s[i, m]
         # two int8 rows a row (x = sx * (hi + lo / LO)): ~15-bit activations, the weights are streamed once
         lo = torch.clamp(torch.round((x / sx - hi) * LO), -127, 127)
-        y = self.gemm(i, m, torch.cat([hi, lo]).to(torch.int8)).float()
-        n = x.shape[0]
-        return (y[:n] + y[n:] / LO) * (sx / OUT_SCALE) * self.s[i, m]
+        if getattr(self.gemm, "split", False):  # the card combines hi and lo (half the output to send back)
+            y = self.gemm(i, m, hi.to(torch.int8), lo.to(torch.int8))
+        else:
+            y = self.gemm(i, m, torch.cat([hi, lo]).to(torch.int8)).float()
+            n = x.shape[0]
+            y = y[:n] + y[n:] / LO
+        return y * (sx / OUT_SCALE) * self.s[i, m]
 
     def forward(self, ids, pos, kv, lens):
         """One step for B sequences: ids [B, T] at positions pos [B, T]; kv[i] = (K, V) [B, nkv, ctx, hd]; lens [B]
