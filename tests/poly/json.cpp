@@ -269,7 +269,7 @@ static void run_lang(const Lg& lg) {
   // JSON5 and JSON Lines
   let("d5", jsfn("decode5", str("{y: {z: 3,}, /* c */}")));
   CHECK(ctx.eval<int>(id, fmt(lg.yz, "", "").replace(0, 1, "d5")) == 3);
-  CHECK(ctx.eval<std::string>(id, jsfn("encode5", jsfn("decode5", str("{a: [1, +2, .5], \"b c\": 0x10}")))) == "{a:[1,2,0.5],\"b c\":16}");
+  CHECK(ctx.eval<std::string>(id, jsfn("encode5", jsfn("decode5", str("{\"b c\": [1, +2, .5, 0x10,]}")))) == "{\"b c\":[1,2,0.5,16]}");  // one key: a Lua table has no order
   ctx.set("jl", std::string("{\"y\": {\"z\": 3}}\n\n[1]\n"));
   let("ls", jsfn("decode_lines", "jl"));
   CHECK(ctx.eval_value(id, "ls").as<std::vector<Value>>().size() == 2);
