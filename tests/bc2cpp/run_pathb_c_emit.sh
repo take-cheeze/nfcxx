@@ -30,7 +30,7 @@ cases=build/bc2cpp/pathb_c_emit.mrbbc.cases
   echo "$irs/bad_close.ir $irs/bad_close.ir"  # the usage line, status 1
   echo "!tests/pathb-ir/no_such_file.ir"      # an uncaught exception: the report without its backtrace
 } > "$cases"
-"$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-c-emit.rb \
+"$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-c-emit.rb \
   --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
   --bench "$irs/pathb-c-emit.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_c_emit: the cases differ"; exit 1; }
 echo "PASS mrbbc pathb_c_emit"

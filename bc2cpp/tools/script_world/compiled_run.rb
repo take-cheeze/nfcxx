@@ -21,6 +21,9 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 #                match without its backtrace (compiled code has no line table, so mruby prints (unknown):0 there)
 #     --bench    arguments of a timed run (repeatable); --repeat N runs each N times (default 3) and keeps the best;
 #                --bench-status N is the exit status a timed run must give (default 0)
+#     --jobs N   (mrbbc) run N cases at a time (0: one per processor), the CRuby side starting while the native build is
+#                made. Only for a world whose cases change no file another case reads: they share the --chdir directory.
+#                The cases, their comparison and the report are the same as one at a time (default 1)
 #     --world-dump (cpp) compile from the entry: take the world dump of the program's boot (nfcxx's
 #                scripts/mrbbc-world-dump.rb, docs/notes/mrbbc-world-dump.md; ScriptSealedBuild.dump_program) and give it to
 #                bc2cpp as BC2CPP_WORLD_DUMP, so main-root reachability keeps only what ScriptWorld.run and the boot reach.
@@ -56,6 +59,7 @@ OptionParser.new do |o|
   o.on('--bench-status N', Integer) { |v| options[:bench_status] = v }
   o.on('--chdir DIR') { |v| options[:chdir] = File.expand_path(v) }
   o.on('--world-dump') { options[:world_dump] = true }
+  o.on('--jobs N', Integer) { |v| options[:jobs] = v }
 end.parse!
 %i[script tail entry cases].each { |key| abort "--#{key} is required" unless options[key] }
 options[:tail] = options[:tail].gsub('\n', "\n")
@@ -66,6 +70,7 @@ if options[:backend] == 'mrbbc'
   exit ScriptWorldMrbbcRun.run(options)
 end
 abort '--source, --reference-script and --cases-format require the mrbbc backend' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
+options.delete(:jobs) # the C++ route runs its cases one at a time
 
 ROOT = BC2CPP_WORLD_ROOT
 MRUBY = File.join(ROOT, '3rd/mruby')
