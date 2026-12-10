@@ -156,6 +156,29 @@ module UopGen
       b[15] == 1 ? -v : v
     end
 
+    # pack_matmul_nbits, cached on disk by the bytes' digest (NFCXX_Q4_PACK_CACHE, default ~/.cache/nfcxx/q4pack; "0" for none):
+    # the repack is ~20 s for a 2560 x 20480 weight in Ruby, and a model's rebuilds repack the same weights
+    def self.pack_cached(codes, scales, k, n, scale_f16)
+      dir = ENV.fetch("NFCXX_Q4_PACK_CACHE", File.join(Dir.home, ".cache/nfcxx/q4pack"))
+      return pack_matmul_nbits(codes, scales, k, n, scale_f16: scale_f16) if dir == "0"
+
+      require "digest"
+      key = Digest::SHA256.hexdigest([codes, scales, k, n, scale_f16, PACK_VERSION].join("\0"))
+      path = File.join(dir, "#{key}.bin")
+      if File.exist?(path)
+        b = File.binread(path)
+        nc = (n / 32) * (k / 32) * 512
+        return [b.byteslice(0, nc), b.byteslice(nc..)] if b.bytesize == nc + (n / 32) * (k / 128) * 128
+      end
+      out = pack_matmul_nbits(codes, scales, k, n, scale_f16: scale_f16)
+      FileUtils.mkdir_p(dir)
+      tmp = "#{path}.#{Process.pid}.tmp"
+      File.binwrite(tmp, out[0] + out[1])
+      File.rename(tmp, path)
+      out
+    end
+    PACK_VERSION = 1
+
     # HMX halfword of byte j's low nibble (hmx_q4.h: 128 (j / 128) + (b odd ? 64 : 0) + b / 2, b = j % 128)
     def self.lo_h(j)
       b = j % 128
@@ -347,7 +370,7 @@ module UopGen
           s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
           raise Error, "#{node.name}: scales of data type #{s.dtype}" unless [OM::FLOAT, OM::FLOAT16].include?(s.dtype)
 
-          codes, sc = pack_matmul_nbits(w.data, s.data, k, n, scale_f16: s.dtype == OM::FLOAT16)
+          codes, sc = pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
           out = add_region.call(m * n * 2)
           cr = add_region.call(codes.bytesize, codes)
           sr = add_region.call(sc.bytesize, sc)
