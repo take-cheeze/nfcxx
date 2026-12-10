@@ -22816,11 +22816,24 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v) {
   if (i < 0 || i >= a->len) mrbbc_raise("IndexError", "array index out of range");
   a->items[i] = *v;
 }
-/* whether a constant of this name is defined (a program class or a host constant), without raising */
+/* whether a constant of this name is defined at the top level (Object's, a program class or a host constant), without
+ * raising */
 int mrbbc_const_defined(const char *name) {
   MV probe;
-  if (find_class(name) != NULL || core_class(name) != NULL) return 1;
+  if (const_find(object_cls(), name) != NULL || find_class(name) != NULL || core_class(name) != NULL) return 1;
   return host_constant(&probe, name);
+}
+/* mruby's mrb_const_defined(mod, name): a constant of mod or of its ancestors, or a class nested in mod; Object's only
+ * when mod is Object (or not a class) */
+int mrbbc_const_defined_at(const MV *mod, const char *name) {
+  MClass *c;
+  MV probe;
+  char full[512];
+  if (tag_of(mod) != MRBBC_CLS || (c = cls_of(mod)) == object_cls()) return mrbbc_const_defined(name);
+  if (const_find(c, name) != NULL || anc_const(&probe, c, name)) return 1;
+  if (c->anon || c->name == NULL) return 0;
+  snprintf(full, sizeof full, "%s::%s", c->name, name);
+  return find_full(full) != NULL;
 }
 
 /* a string's length set to n (the bytes past the old length are zero), and the bytes p..p+n appended to it: the storage grows

@@ -927,6 +927,8 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
+/* a constant of mod or its ancestors (mruby's mrb_const_defined) */
+int mrbbc_const_defined_at(const MV *mod, const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
