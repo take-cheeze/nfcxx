@@ -392,7 +392,10 @@ class Plan
         nil # the directory of module files: a module source is refused by checks
       elsif x == "--profile-ir" || x.start_with?("--profile-ir=")
         @profile_ir = x == "--profile-ir" ? "clone" : x.delete_prefix("--profile-ir=")
-        exit_with("nfcxx: --profile-ir is gated or always (got #{@profile_ir})", 2) unless %w[clone cold gated always nop].include?(@profile_ir)
+        unless @profile_ir.match?(/\A(?:(clone|cold|gated|always|nop)(,(global|tls|atomic))?|(global|tls|atomic))\z/)
+          exit_with("nfcxx: --profile-ir=MODE[,STORAGE]: MODE is clone, cold, gated, always or nop, STORAGE global, tls or atomic " \
+                    "(got #{@profile_ir})", 2)
+        end
       elsif x == "--profile"
         @profile = true # the Path B hooks, the profiler runtime and the allocation wraps (profile_runtime_objects)
       elsif x.start_with?("--")
@@ -827,9 +830,22 @@ class Plan
   def profile_runtime_objects
     return [] unless @profile || @profile_ir
 
-    @files << PROF_WRAP if @profile && !@files.include?(PROF_WRAP)
+    # the allocation counts (as the gcc route has them, scripts/nfcxx-loop.rb): a dynamic link defines malloc and friends
+    # (nfcxx_alloc.c, which forwards to glibc's __libc_*); a -static link cannot (libc.a's malloc.o would clash), so it wraps
+    # them (nfcxx_alloc_wrap.c and --wrap, which also reaches libc.a's own calls)
+    static_link = @files.include?("-static")
+    @files << PROF_WRAP if @profile && static_link && !@files.include?(PROF_WRAP)
     flags = @pb_flags.reject { |f| f == "--profile" || f.start_with?("--profile-ir") }
-    rt = (@profile ? PROF_RT : []) + (@profile_ir ? [IR_RT] : [])
+    prof_rt = PROF_RT.map { |c| c == "nfcxx_alloc.c" && static_link ? "nfcxx_alloc_wrap.c" : c }
+    rt = (@profile ? prof_rt : []) + (@profile_ir ? [IR_RT] : [])
+    # --profile-ir: one runtime state for the program and its shared objects (each carries a copy of the runtime, which looks the
+    # state up by name), and the wrapped pthread_create seen by the libraries' calls (per-thread counters)
+    if @profile_ir
+      %w[__nfcxx_ir_state pthread_create].each do |sym|
+        opt = "-Wl,--export-dynamic-symbol=#{sym}"
+        @files << opt unless @files.include?(opt)
+      end
+    end
     rt.each_with_index.map do |c, n|
       dst = "TMP/r#{n}.o"
       # NFCXX_PROF_NO_TSC: the clock is CLOCK_MONOTONIC (the SSA route has no rdtsc; see nfcxx_prof.c)

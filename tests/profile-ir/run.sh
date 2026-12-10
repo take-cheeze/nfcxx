@@ -80,7 +80,7 @@ for m in always cold gated; do
   done
 done
 echo "  --profile-ir=always, cold, gated: the same counts"
-# threads: the workers' calls are counted (the counters are not atomic: two threads in one block can lose an update)
+# threads: the workers' calls are counted (per-thread counters, the default: no update is lost)
 NFCXX_PROFILE_IR="$PWD/$out/threads.cg" "$out/prog" threads > "$out/threads.stdout" || test $? = 3
 grep -qx "411755 1" "$out/threads.stdout"
 $chk calls "$out/threads.cg" worker sum_squares 2
@@ -105,6 +105,41 @@ $chk calls "$out/eh.cg" main "$top" 10
 $chk calls "$out/eh.cg" "$mid" "$leaf" 10
 agree "$out/eh.cg" "$out/eh_g" eh.cpp 18 "$leaf" "$mid" "$top"
 echo "  --profile-ir: eh.cpp agrees with nfcgrind$([ "$have_vg" = 1 ] && echo " and callgrind")"
+
+# per-thread counters, shared objects, fork (mt.c): 8 threads in one loop count exactly (as callgrind, which runs them one at
+# a time); a linked --pic shared object (global counters) and a dlopen'd one closed before exit go to the program's file; the
+# forked child writes FILE.PID, counting from the fork
+mkdir -p "$out/mtg"
+build "$out/libmtlib.so" --backend=pathb --profile-ir -shared -fPIC tests/profile-ir/mtlib.c
+build "$out/mtplug.so" --backend=pathb --profile-ir -shared -fPIC tests/profile-ir/mtplug.c
+build "$out/mt" --profile-ir -pthread tests/profile-ir/mt.c -L"$out" -lmtlib -Wl,-rpath,"$PWD/$out" -ldl
+rm -f "$out"/mt.cg*
+NFCXX_PROFILE_IR="$PWD/$out/mt.cg" "$out/mt" "$PWD/$out/mtplug.so" > /dev/null
+grep -qx "ob=(1) $PWD/$out/libmtlib.so" "$out/mt.cg"
+grep -qx "ob=([0-9]*) $PWD/$out/mt" "$out/mt.cg"
+$chk calls "$out/mt.cg" worker __pathb_vld_loadl 1600008
+$chk calls "$out/mt.cg" worker lib_add 8
+test "$($chk fn "$out/mt.cg" plug_twice)" = 21
+child=$(ls "$out"/mt.cg.[0-9]*)
+$chk calls "$child" main __pathb_vld_loadl 3
+test "$($chk fn "$child" worker)" = 0
+if [ "$have_vg" = 1 ]; then
+  build "$out/mtg/libmtlib.so" --backend=pathb -g -shared -fPIC tests/profile-ir/mtlib.c
+  build "$out/mtg/mtplug.so" --backend=pathb -g -shared -fPIC tests/profile-ir/mtplug.c
+  build "$out/mtg/mt" -g -pthread tests/profile-ir/mt.c -L"$out/mtg" -lmtlib -Wl,-rpath,"$PWD/$out/mtg" -ldl
+  valgrind --tool=callgrind --skip-plt=no --callgrind-out-file="$out/mtg/mt.vg" "$out/mtg/mt" "$PWD/$out/mtg/mtplug.so" > /dev/null 2>&1
+  $chk compare --skip-line=20 --skip-line=28 tests/profile-ir/mt.c "$out/mt.cg" "$out/mtg/mt.vg" lib_add plug_twice > "$out/mt.vg.cmp" ||
+    { cat "$out/mt.vg.cmp"; exit 1; }
+  grep -q "ok   line tests/profile-ir/mt.c:15 .*=16000000 " "$out/mt.vg.cmp"
+fi
+# atomic counters are exact too; global ones lose updates under contention (not checked: it depends on the machine)
+build "$out/mt_atomic" --profile-ir=atomic -pthread tests/profile-ir/mt.c -L"$out" -lmtlib -Wl,-rpath,"$PWD/$out" -ldl
+NFCXX_PROFILE_IR="$PWD/$out/mt_atomic.cg" "$out/mt_atomic" > /dev/null
+test "$($chk fn "$out/mt_atomic.cg" worker)" = "$($chk fn "$out/mt.cg" worker)"
+# tls counters are local-exec: refused in position-independent code
+if ./nfcxx --backend=pathb --profile-ir=tls -shared -fPIC tests/profile-ir/mtlib.c -o "$out/bad.so" > "$out/bad.log" 2>&1; then exit 1; fi
+grep -q "tls counters are not position-independent" "$out/bad.log"
+echo "  --profile-ir: threads, shared objects, dlopen and fork"
 
 # C++ without libstdc++ in the link: names are demangled all the same
 build "$out/plain" --profile-ir tests/profile-ir/plain.cpp

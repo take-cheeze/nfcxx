@@ -32,13 +32,24 @@
 # __nfcxx_ir_register, a weak reference: without the runtime the counters stay off), which turns counts into Ir at exit.
 
 mode = "clone"
-args = ARGV.reject { |a| a.start_with?("--mode=") && (mode = a.delete_prefix("--mode=")) }
-unless args.length == 2 && %w[clone cold gated always nop].include?(mode)
-  warn "usage: pathb-ircount.rb [--mode=clone|cold|gated|always|nop] IN.s OUT.s"
+storage = "global"
+args = ARGV.reject do |a|
+  (a.start_with?("--mode=") && (mode = a.delete_prefix("--mode="))) ||
+    (a.start_with?("--storage=") && (storage = a.delete_prefix("--storage=")))
+end
+unless args.length == 2 && %w[clone cold gated always nop].include?(mode) && %w[global tls atomic].include?(storage)
+  warn "usage: pathb-ircount.rb [--mode=clone|cold|gated|always|nop] [--storage=global|tls|atomic] IN.s OUT.s"
   exit 2
 end
 src, dst = args
 lines = File.read(src).lines.map(&:chomp)
+
+# the update of counter N, by where the counters live (docs/notes/profile-ir.md, "Counter storage")
+UPDATE = case storage
+         when "tls" then ->(n) { "\taddq $1, %fs:__nfcxx_ir_tcnt@tpoff+#{8 * n}" } # this thread's (local-exec: executables only)
+         when "atomic" then ->(n) { "\tlock addq $1, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
+         else ->(n) { "\taddq $1, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
+         end
 
 FLAG_READERS = /\A(j(?!mp\b)[a-z]+|set[a-z]+|cmov[a-z]+|adc[bwlq]?|sbb[bwlq]?|rc[lr][bwlq]?|pushf[wq]?|lahf|cmc)\b/.freeze
 
@@ -184,7 +195,7 @@ while i < lines.length
       next unless csec == sec || csec == ".gcc_except_table"
       next if bt.match?(/\A\.(hidden|weak|globl|local)\s/)
 
-      out << "\taddq $1, .Lnfcxx_ir_cnt+#{8 * plan[k]}(%rip)" if plan[k]
+      out << UPDATE.call(plan[k]) if plan[k]
       if k.zero?
         out << "#{cname}:"
       elsif bt == ".type #{name}, @function"
@@ -207,12 +218,12 @@ while i < lines.length
       case fmode
       when "cold"
         out << "\tcmpb $0, .Lnfcxx_ir_on(%rip)" << "\tjne .Lnfcxx_ir_c#{s}" << ".Lnfcxx_ir_r#{s}:"
-        stubs << ".Lnfcxx_ir_c#{s}:" << "\taddq $1, .Lnfcxx_ir_cnt+#{8 * s}(%rip)" << "\tjmp .Lnfcxx_ir_r#{s}"
+        stubs << ".Lnfcxx_ir_c#{s}:" << UPDATE.call(s) << "\tjmp .Lnfcxx_ir_r#{s}"
       when "gated"
-        out << "\tcmpb $0, .Lnfcxx_ir_on(%rip)" << "\tje .Lnfcxx_ir_s#{s}" << "\taddq $1, .Lnfcxx_ir_cnt+#{8 * s}(%rip)" <<
+        out << "\tcmpb $0, .Lnfcxx_ir_on(%rip)" << "\tje .Lnfcxx_ir_s#{s}" << UPDATE.call(s) <<
           ".Lnfcxx_ir_s#{s}:"
       when "always"
-        out << "\taddq $1, .Lnfcxx_ir_cnt+#{8 * s}(%rip)"
+        out << UPDATE.call(s)
       when "nop"
         out << "\t.byte 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00"
       end
@@ -237,10 +248,11 @@ if nseg.positive?
   esc = lambda do |s|
     s.bytes.map { |b| b == 34 || b == 92 || b < 32 || b > 126 ? format("\\%03o", b) : b.chr }.join
   end
-  out << "" << "/* pathb-ircount: #{nseg} counters (#{mode}) */"
+  out << "" << "/* pathb-ircount: #{nseg} counters (#{mode}, #{storage}) */"
   out << "\t.section .rodata.nfcxx_ir,\"a\""
   out << ".Lnfcxx_ir_str:"
   strings.each_key { |s| out << "\t.asciz \"#{esc.call(s)}\"" }
+  out << ".Lnfcxx_ir_strings_end:"
   out << "\t.balign 4"
   out << ".Lnfcxx_ir_cost:"
   costs.each { |c| out << "\t.long #{c.join(", ")}" }
@@ -249,19 +261,48 @@ if nseg.positive?
   out << "\t.long 0"
   out << "\t.data"
   out << "\t.balign 8"
+  # the descriptor (struct nfcxx_ir_desc in lib/prof/nfcxx_ir.c, version 2)
   out << ".Lnfcxx_ir_desc:"
-  out << "\t.quad 1, #{nseg}, .Lnfcxx_ir_cnt, .Lnfcxx_ir_on, .Lnfcxx_ir_str, .Lnfcxx_ir_cost, #{costs.length}, " \
-         ".Lnfcxx_ir_call, #{calls.length}, 0"
+  out << "\t.quad 2, #{nseg}, .Lnfcxx_ir_cnt, .Lnfcxx_ir_on, .Lnfcxx_ir_str, .Lnfcxx_ir_cost, #{costs.length}, " \
+         ".Lnfcxx_ir_call, #{calls.length}, 0, #{%w[global tls atomic].index(storage)}, " \
+         "#{storage == "tls" ? ".Lnfcxx_ir_tls" : "0"}, .Lnfcxx_ir_strings_end-.Lnfcxx_ir_str"
   out << ".Lnfcxx_ir_on:"
   out << "\t.byte 0"
   out << "\t.bss"
   out << "\t.balign 64"
   out << ".Lnfcxx_ir_cnt:"
   out << "\t.zero #{8 * nseg}"
+  if storage == "tls"
+    # the counters of each thread; the accumulated counts of exited threads are .Lnfcxx_ir_cnt
+    out << "\t.section .tbss,\"awT\",@nobits"
+    out << "\t.balign 64"
+    out << "\t.type __nfcxx_ir_tcnt, @object"
+    out << "\t.size __nfcxx_ir_tcnt, #{8 * nseg}"
+    out << "__nfcxx_ir_tcnt:"
+    out << "\t.zero #{8 * nseg}"
+  end
   out << "\t.section .init_array,\"aw\""
   out << "\t.balign 8"
   out << "\t.quad .Lnfcxx_ir_init"
+  out << "\t.section .fini_array,\"aw\""
+  out << "\t.balign 8"
+  out << "\t.quad .Lnfcxx_ir_fini"
   out << "\t.text"
+  if storage == "tls"
+    # the runtime asks each thread where its counters are
+    out << ".Lnfcxx_ir_tls:"
+    out << "\tmovq %fs:0, %rax"
+    out << "\tleaq __nfcxx_ir_tcnt@tpoff(%rax), %rax"
+    out << "\tret"
+  end
+  # an object unloaded (dlclose) before the counts are written: the runtime copies its counts and tables
+  out << "\t.weak __nfcxx_ir_unregister"
+  out << ".Lnfcxx_ir_fini:"
+  out << "\tmovq __nfcxx_ir_unregister@GOTPCREL(%rip), %rax"
+  out << "\ttestq %rax, %rax"
+  out << "\tje .Lnfcxx_ir_none"
+  out << "\tleaq .Lnfcxx_ir_desc(%rip), %rdi"
+  out << "\tjmp *%rax"
   # a weak reference: an object linked without the runtime (no --profile-ir at the link) runs with its counters off
   out << "\t.weak __nfcxx_ir_register"
   out << ".Lnfcxx_ir_init:"
