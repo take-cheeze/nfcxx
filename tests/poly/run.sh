@@ -11,18 +11,20 @@
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend> and DIR/ops-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
-#   POLY_PROGRAMS="host ops sql"   the test programs (default: host ops). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#   POLY_PROGRAMS="host ops capi sql" the test programs (default: host ops capi). capi is tests/poly/capi.c: the C API
+#                                  (lib/poly/nfcpoly.h) from C, compiled by nfcc. sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 langs=${POLY_LANGS:-"ruby lua python ast js go astro"}
-programs=${POLY_PROGRAMS:-"host ops"}
+programs=${POLY_PROGRAMS:-"host ops capi"}
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
-  defs=(); incs=(-I lib/poly); srcs=(); libs=(); built=(); bad=0
+  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)
@@ -68,7 +70,7 @@ for be in $backends; do
   jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   need_build=0
   for t in $programs; do
-    args=("${defs[@]}" "${incs[@]}" tests/poly/$t.cpp lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}" "${sqlobjs[@]}")
+    args=("${defs[@]}" "${incs[@]}" $(tsrc $t) lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}" "${sqlobjs[@]}")
     cached=$(bin_cache_file "$t-$be" "NFCXX_BACKEND=$be" ./nfcxx "${args[@]}")
     eval "cached_$t=\$cached"
     if [ -n "$cached" ] && [ -x "$cached" ]; then
@@ -80,12 +82,13 @@ for be in $backends; do
   if [ "$need_build" = 1 ]; then
     objdir="$tmp/objs-$be"; mkdir -p "$objdir"
     all_srcs=(lib/poly/nfcpoly.cpp "${srcs[@]}")
-    for t in $programs; do [ -x "$tmp/$t-$be" ] || all_srcs+=(tests/poly/$t.cpp); done
+    for t in $programs; do [ -x "$tmp/$t-$be" ] || all_srcs+=($(tsrc $t)); done
     pids=()
     for f in "${all_srcs[@]}"; do
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-      (NFCXX_BACKEND=$be ./nfcxx -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1) &
+      drv=./nfcxx; case $f in *.c) drv=./nfcc ;; esac
+      (NFCXX_BACKEND=$be $drv -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1) &
       pids+=($!)
     done
     cbad=0
@@ -97,7 +100,7 @@ for be in $backends; do
     for f in "${srcs[@]}"; do shared_objs+=("$objdir/$(printf '%s' "$f" | tr '/' '_').o"); done
     for t in $programs; do
       [ -x "$tmp/$t-$be" ] && continue
-      tobj="$objdir/$(printf '%s' "tests/poly/$t.cpp" | tr '/' '_').o"
+      tobj="$objdir/$(printf '%s' "$(tsrc $t)" | tr '/' '_').o"
       if ! out=$(NFCXX_BACKEND=$be ./nfcxx "$tobj" "${shared_objs[@]}" "${libs[@]}" "${sqlobjs[@]}" -o "$tmp/$t-$be" 2>&1); then
         echo "FAIL $be poly/$t (link)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; continue 2
       fi

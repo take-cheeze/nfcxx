@@ -925,6 +925,22 @@ static void ast_tests() {
 }
 #endif
 
+#if defined(TEST_AST) && !defined(TEST_LUA)
+// Without PUC Lua's backend, "lua" is served by nfcast (LangFallback in nfcpoly_ast.cpp): the shared checks pass under that
+// name, it is listed, and it is the same interpreter as "ast".
+static void lua_on_nfcast_tests() {
+  shared_tests(Lg{Ast, "lua"});
+  g_lang = "lua (nfcast)";
+  std::printf("-- [lua on nfcast] the name, the interpreter\n");
+  std::vector<std::string> names = Context::languages();
+  CHECK(std::find(names.begin(), names.end(), "lua") != names.end());
+  Context ctx;
+  ctx.eval_void("lua", "shared_by_name = 41");
+  CHECK(ctx.eval<int>("ast", "return shared_by_name + 1") == 42);
+  CHECK(ctx.eval_value("lua", "return {}").class_name() == ctx.eval_value("ast", "return {}").class_name());
+}
+#endif
+
 // ---- astro only (ASTro's luastro) -----------------------------------------------------------------------------------------------
 // Not part of the shared checks: luastro has no userdata, so it has no registered classes (docs/notes/poly.md), and the shared checks
 // are written with classes. This is what it does have, once, with the same helpers; one Context at a time (its interpreter is a
@@ -2315,6 +2331,9 @@ int main(int argc, char** argv) {
 #endif
   try {
     for (const Lg& L : langs) shared_tests(L);
+#if defined(TEST_AST) && !defined(TEST_LUA)
+    lua_on_nfcast_tests();
+#endif
 #ifdef TEST_RUBY
     ruby_tests();
 #endif
