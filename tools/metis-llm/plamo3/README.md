@@ -1,4 +1,15 @@
-# PLaMo 3 Translate 2B on the Axelera Metis 113m (Voyager SDK 1.9, `axelera.transformers`)
+# PLaMo 3 Translate 2B on the Axelera Metis 113m
+
+Two paths: the Voyager SDK's LLM compiler (`plamo3_ax.py`, `build.py`, `run_metis.py`), and our own int8 GEMM
+programs on the card with the rest of the model on the host (`plamo3_hybrid.py`, `card_build.py`, `metis_gemm.py`,
+`axm_graph.py`). On 24 held-out translate prompts (`make_eval.py`: float greedy references), on h8 (Core 3 304, 6 GB):
+
+| path | rows identical | reference tokens before the first difference | throughput |
+|---|---|---|---|
+| SDK, batch 1 | 9/24 | 413/938 (44%) | 3.4 tok/s |
+| ours, batch 24 | 18/24 | 831/938 (89%) | 10.7 tok/s |
+
+## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
 The SDK's LLM path compiles Llama/Qwen3-style decoders: the backbone (all decoder layers, int8 SmoothQuant weights,
 static KV cache) runs on the card; the embedding and the LM head run on the host. `plamo3_ax.py` maps PLaMo 3 onto it
@@ -39,3 +50,42 @@ took a walk in the park."); the fake-quantized model on the host gives the same 
 | prefill (padded to 512) | 1966 |
 
 The backbone reads 2.4 GB of int8 weights a token: 175 ms is ~14 GB/s, compute is idle.
+`run_metis.py` quantizes the host LM head to dynamic int8 (`quantize_lm_head`, 38 -> 8.5 ms) unless `--fp32-head`.
+
+What the SDK will not do: batch (`compile_batch_size > 1 not supported yet`), and more than one AI core for an LLM
+(`build.py --num-cores 4` compiles a byte-identical model.c: the LLM pipeline ignores num_cores). Its accuracy on
+the 24 prompts is the 44% above.
+
+## Our path: int8 GEMMs on the card, the rest on the host
+
+Decode is bound by streaming the int8 weights, which costs the same for one row as for 128, so this path runs many
+translations at once:
+
+- **GEMMs** (`metis_gemm.py`): x [M, K] int8 (a host input) @ W [K, N] int8 (card DDR). Each 64-column block of W is
+  one contiguous DDR range (stored blocked: a strided column copy splits into K transfers of 64 bytes, 0.1 GB/s),
+  copied to L1, programmed into the IMC (<= 64 tiles of 64 x 64) and run on the M rows. K over 4096 runs in parts
+  summed on the host. Output is fp16: the DPU takes the int32 sum through float18 (~2^-12 relative; float32 output
+  gives the same error, int32 output is refused). On 4 cores the 26 MB down projection streams at ~23.5 GB/s.
+- **One model, many graphs** (`axm_graph.merge_sharded`, `card_build.py`): switching between model instances costs
+  ~3 ms a call (two instances of one program alternated: 4.5 ms a call against ~1.1). So all 24 x 4 layer matrices
+  and the LM head are graphs of one "graph"-type .axm, the SDK's own format: one kernel per matrix shape (5 kernels;
+  a core's code memory holds the one model.elf, 4 unrolled 4-core kernels already overflow it), every graph calling
+  its shape's kernel once per core with that core's column share of the weights as its constant pool. A graph with
+  one call list per core runs the cores in parallel (one list holding all four calls takes 5.1 ms, four lists 3.1).
+  A graph's constant pool is the weights followed by the kernel's other constants (its DPU scale literal), kept.
+- **Numerics** (`plamo3_hybrid.py`): weights int8 per output channel, GPTQ (`plamo3_gptq.py --bits 8 --group 0`
+  on 8192 translate-prompt tokens; plain rounding: 86% in simulation, GPTQ 88%); activations per row, sent as two
+  int8 rows (x = s (hi + lo / 254), ~15 bits, the weights streamed once): one int8 row a row gives 44% in
+  simulation. The LM head is a card GEMM too: a host int8 Linear quantizes all rows with one scale, which made a
+  row's logits depend on the rest of the batch.
+- **Host** (`Hybrid`): norms, RoPE, attention over a per-sequence KV cache, SiLU, residuals, embedding. All prompts
+  are prefilled together (their tokens are the rows of one pass), then all sequences decode together.
+
+```sh
+plamo3_hybrid.py pack CHECKPOINT PACKED                      # int8 per channel (RTN) + float tensors
+plamo3_gptq.py CHECKPOINT GPTQ --bits 8 --group 0 --ids CAL_IDS.npy
+plamo3_hybrid.py pack-gptq PACKED PACKED_GPTQ --gptq GPTQ
+plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arithmetic on the host
+card_build.py PACKED_GPTQ card128.axm --rows 128             # 97 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card128.axm --batch 24   # on the card host (no *.q.npy needed)
+```

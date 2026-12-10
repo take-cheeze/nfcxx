@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Build the card model of our PLaMo 3 path: every layer matrix as a graph of one multi-graph .axm.
+
+    python card_build.py PACKED_DIR OUT.axm [--rows 32] [--cores 4]
+
+PACKED_DIR is plamo3_hybrid.py pack / pack-gptq output (l<i>.<m>.q.npy: int8 [K, N]). Four kernels (one per matrix
+shape: qkv, o, gu, down), each compiled for one core's share of the columns and ROWS input rows; graph l<i>_<m>
+runs its shape's kernel on every core, core c over its column share of layer i's matrix m (`axm_graph.merge_sharded`);
+graph head is the LM head (head.q.npy), a fifth kernel.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import axm_graph  # noqa: E402
+import metis_gemm as G  # noqa: E402
+
+MATS = ("qkv", "o", "gu", "down")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("packed")
+    ap.add_argument("out")
+    ap.add_argument("--rows", type=int, default=32)
+    ap.add_argument("--cores", type=int, default=4)
+    a = ap.parse_args()
+    L = json.load(open(os.path.join(a.packed, "config.json")))["num_hidden_layers"]
+    shapes = {m: np.load(os.path.join(a.packed, f"l0.{m}.q.npy"), mmap_mode="r").shape for m in MATS}
+    shapes["head"] = np.load(os.path.join(a.packed, "head.q.npy"), mmap_mode="r").shape
+    work = tempfile.mkdtemp(prefix="card-", dir=os.path.dirname(os.path.abspath(a.out)))
+    kernels = {}
+    rng = np.random.default_rng(0)
+    for m, (K, N) in shapes.items():
+        t = time.time()
+        placeholder = rng.integers(-127, 128, (K, N // a.cores), dtype=np.int8)
+        kernels[m] = str(G.build(placeholder, a.rows, os.path.join(work, m), cores=1))
+        print(f"kernel {m} {K}x{N}: {time.time() - t:.0f}s", flush=True)
+    graphs = {}
+    for i in range(L):
+        for m in MATS:
+            W = np.load(os.path.join(a.packed, f"l{i}.{m}.q.npy"))
+            graphs[f"l{i}_{m}"] = (m, G.core_blobs(W, a.cores))
+    graphs["head"] = ("head", G.core_blobs(np.load(os.path.join(a.packed, "head.q.npy")), a.cores))
+    t = time.time()
+    axm_graph.merge_sharded(a.out, kernels, graphs, a.cores)
+    meta = {"rows": a.rows, "cores": a.cores, "shapes": {m: list(s) for m, s in shapes.items()}, "layers": L}
+    json.dump(meta, open(a.out + ".json", "w"))
+    print(f"merged {len(graphs)} graphs into {a.out} ({os.path.getsize(a.out) / 1e9:.2f} GB) in {time.time() - t:.0f}s")
+
+
+if __name__ == "__main__":
+    main()

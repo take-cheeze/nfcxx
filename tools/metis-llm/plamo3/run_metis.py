@@ -42,6 +42,26 @@ def tokenizer_call(checkpoint, what, payload):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def evaluate(model, path, gen):
+    """Greedy output against make_eval.py's float references: rows identical, and the share of reference tokens
+    produced before the first difference."""
+    same = agree = total = 0
+    rows = [json.loads(line) for line in open(path)]
+    t = time.time()
+    ntok = 0
+    for r in rows:
+        ids, ref = r["ids"], r["ref"]
+        x = dict(input_ids=torch.tensor([ids]), attention_mask=torch.ones(1, len(ids), dtype=torch.long))
+        out = model.generate(**x, max_new_tokens=len(ref), **gen)[0, len(ids):].tolist()
+        ntok += len(out)
+        k = next((i for i, (u, v) in enumerate(zip(out, ref)) if u != v), min(len(out), len(ref)))
+        same += out == ref
+        agree += k
+        total += len(ref)
+    print(f"{same}/{len(rows)} rows identical, {agree}/{total} reference tokens before the first difference; "
+          f"{ntok} tokens in {time.time() - t:.1f}s", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("checkpoint")
@@ -51,16 +71,22 @@ def main():
     ap.add_argument("--ids", help="JSON list of prompt ids instead of --text")
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--device-id", type=int, default=0)
+    ap.add_argument("--fp32-head", action="store_true", help="keep the host LM head in fp32 (default: int8 dynamic)")
+    ap.add_argument("--eval", help="make_eval.py output: translate its prompts, compare with the float references")
     a = ap.parse_args()
+
+    t = time.time()
+    model = AxPlamo3ForCausalLM.load_compiled(a.build_dir, device_id=a.device_id)
+    if not a.fp32_head:
+        model.quantize_lm_head()
+    print(f"load {time.time() - t:.1f}s", flush=True)
+    gen = dict(do_sample=False, use_cache=True, eos_token_id=list(STOP), pad_token_id=STOP[0])
+    if a.eval:
+        return evaluate(model, a.eval, gen)
 
     ids = json.loads(a.ids) if a.ids else tokenizer_call(a.checkpoint, "encode", prompt(a.text, a.target))
     print("prompt tokens:", len(ids), flush=True)
-    t = time.time()
-    model = AxPlamo3ForCausalLM.load_compiled(a.build_dir, device_id=a.device_id)
-    print(f"load {time.time() - t:.1f}s", flush=True)
-
     x = dict(input_ids=torch.tensor([ids]), attention_mask=torch.ones(1, len(ids), dtype=torch.long))
-    gen = dict(do_sample=False, use_cache=True, eos_token_id=list(STOP), pad_token_id=STOP[0])
     model.generate(**x, max_new_tokens=1, **gen)  # warm-up
     t = time.time()
     model.generate(**x, max_new_tokens=1, **gen)
