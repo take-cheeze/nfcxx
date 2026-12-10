@@ -4,7 +4,8 @@
 #   pass:    int.cu builds, links, runs on the GPU and checks every intrinsic against the CUDA definitions (0 mismatches).
 #   pass:    half.cu and half_arith.cu: the 16-bit half type (conversions, __hadd, __hmul, __hfma) against CUDA host results.
 #   pass:    half2.cu (the packed __half2 and its pair functions) and int8.cu (8-bit integers), against host results.
-#   pass:    prelude_gaps.cu (make_half2, powf within 1e-5 relative, memcpy and memset exact).
+#   pass:    prelude_gaps.cu (make_half2, powf within 1e-5 relative, memcpy and memset exact), also with
+#            NFCXX_CUDA_FAST_MATH=1, where powf is nvcc's __powf (lg2.approx, a multiply, ex2.approx; no branches).
 #   pass:    block.cu (__syncthreads_or, __reduce_add_sync, __threadfence_system, __nanosleep, __isnanf, __shfl_up_sync),
 #            hmax.cu (__hmax) and math.cu (the float math and __dp4a, __ldg, __saturatef, __fdividef, within tolerances).
 #   pass:    shared_bf16.cu (a static __shared__ array named like a dynamic one in another kernel; nv_bfloat162 as two lanes).
@@ -12,6 +13,7 @@
 #   pass:    bf16_class.cu (nv_bfloat16 as a 2-byte class: its operators, bit for bit against CUDA; a class with a destructor local).
 #   pass:    bf16_forms.cu (__float2bfloat16, __bfloat162float, __float22bfloat162_rn, __bfloat1622float2, __low2/high2bfloat16
 #            against CUDA host results, bit for bit, NaN canonical as the host).
+#   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
@@ -67,12 +69,14 @@ pass half2_member.cu "half2 member: no error, 0 mismatches"
 pass scalars.cu "scalars: no error, 0 mismatches"
 pass shared_bf16.cu "shared bf16: no error, 0 mismatches"
 pass prelude_gaps.cu "prelude gaps: no error, 0 mismatches"
+NFCXX_CUDA_FAST_MATH=1 pass prelude_gaps.cu "prelude gaps: no error, 0 mismatches"
 pass fma_round.cu "half fma: no error, 0 mismatches"
 pass float2int_round.cu "float2int_rn: no error, 0 mismatches"
 pass bf16_forms.cu "bf16 forms: no error, 0 mismatches"
 pass bf16_class.cu "bf16 class: no error, 0 mismatches"
 pass asm_ptx_widths.cu "ptx widths: no error, 0 mismatches"
 pass math_fns.cu "math_fns: no error, 9175155 checks, 0 mismatches"
+NFCXX_CUDA_FAST_MATH=1 pass tanh_fast.cu "tanh fast: no error, 0 mismatches"
 pass math2.cu "math2: no error, 0 mismatches"
 pass min_mixed_enum_class.cu "min mixed: no error, 0 mismatches"
 pass atomics.cu "atomics: no error, 0 mismatches"
