@@ -8565,12 +8565,14 @@ long mrbbc_vargs_take(void) {
   mrbbc_vargs_req = 0;
   return r;
 }
-/* dst[0] = the length (an Integer), dst[1 .. cap] = the first items (the frame's nil past the length) */
+/* dst[0] = the length (an Integer), dst[1 .. cap] = the first items, nil past the length (stored: the frame's zeroed slot
+   is false in the word layouts, whose false is the zero word) */
 void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
   const long n = mrbbc_vargs_len[pos];
   long i;
   dst[0] = int_value(n);
   for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+  for (; i < cap; i++) dst[1 + i] = nil_value();
 }
 /* A fused parameter passed on whole to a call (vargs_pass): when the mask has its bit, the callee is asked with the
  * length and items of its slot (mrbbc_vargs_fill's), or the array is made of them for a callee that is not asked
