@@ -318,8 +318,10 @@ static void bc2cpp_fiber_ref(mrb_state* M, mrb_value refs, mrb_value v) {
   if (mrb_immediate_p(v))
     return;
   struct RArray* a = mrb_ary_ptr(refs);
-  if (mrb_likely(!ARY_EMBED_P(a) && !ARY_SHARED_P(a) && !mrb_frozen_p(a) &&
-                 a->as.heap.len < a->as.heap.aux.capa)) {
+  // (no mrb_likely: this header is copied as it is, and BC2CPP_BRANCH_HINTS=0
+  // output carries no hint; branch_hints_check)
+  if (!ARY_EMBED_P(a) && !ARY_SHARED_P(a) && !mrb_frozen_p(a) &&
+      a->as.heap.len < a->as.heap.aux.capa) {
     a->as.heap.ptr[a->as.heap.len++] = v;
     mrb_field_write_barrier(M, (struct RBasic*)a, mrb_basic_ptr(v));
     return;
