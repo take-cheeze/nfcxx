@@ -256,7 +256,9 @@ static MClass *owner_of(int id, int *kind) {
 
 static void frames_close_to(MrbbcGCFrame *stop);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
+static void flt_seen_abort(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) {
+  flt_seen_abort();
   if (runtime_guard) {
     snprintf(runtime_guard->error->kind, sizeof runtime_guard->error->kind, "%s", cls);
     snprintf(runtime_guard->error->message, sizeof runtime_guard->error->message, "%s", message);
@@ -4777,21 +4779,31 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
  * its double is fd[i]. ary_flt_seen boxes those items, frees fd and clears the bit for good. It runs inside ary_of, where a
  * caller may hold new objects in C locals only, so it allocates without collecting (the next allocation collects). */
 static int gc_busy;
+/* gc_busy as ary_flt_seen found it while it boxes, -1 otherwise: a NoMemoryError raised by a box (raise_record) gives it back
+ * (flt_seen_abort). The Array keeps its fitems bit until every item is boxed, so the next ary_of boxes the rest. */
+static int flt_seen_busy = -1;
+static void flt_seen_abort(void) {
+  if (flt_seen_busy >= 0) {
+    gc_busy = flt_seen_busy;
+    flt_seen_busy = -1;
+  }
+}
 RT_SHARED void ary_flt_seen(MAry *a) {
-  HDR(a)->fitems = 0;
 #if MRBBC_VALUE != 16
   if (a->fd != NULL) {
-    const int busy = gc_busy;
     long k;
+    flt_seen_busy = gc_busy;
     gc_busy = 1;
     for (k = 0; k < a->len; k++) {
       if (a->items[k].w == MRBBC_W_FLTIV) a->items[k] = flt_value(a->fd[k]);
     }
-    gc_busy = busy;
+    gc_busy = flt_seen_busy;
+    flt_seen_busy = -1;
     free(a->fd);
     a->fd = NULL;
   }
 #endif
+  HDR(a)->fitems = 0;
 }
 /* the doubles of the Array p's unboxed items (the lowered code's first unboxed store): one per item it has room for (its
  * length cannot change while fitems is set, as only the runtime changes it) */
