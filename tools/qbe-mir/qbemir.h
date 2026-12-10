@@ -42,6 +42,12 @@ int qbemir_cache(QbeMir *, const char *dir);
 int qbemir_cache_save(QbeMir *);
 /* How many functions qbemir_link took from the cache, and how many MIR compiled into it. */
 void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
+/* The sljit baseline tier (docs/notes/qbe-mir.md, "sljit tier"), set before any unit is added (or QBEMIR_TIER=sljit in
+   the environment at qbemir_new): each function sljit can take is compiled by sljit when its unit is added, with no
+   optimization, and the rest by MIR as usual. 0 on success. */
+int qbemir_sljit(QbeMir *, int on);
+/* How many functions sljit compiled, how many it left to MIR, and its time (ms). */
+void qbemir_sljit_stats(QbeMir *, size_t *made, size_t *refused, double *ms);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);
