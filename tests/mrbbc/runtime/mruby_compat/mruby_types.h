@@ -7,6 +7,7 @@
 #include "../mrbrt.h"
 
 typedef int64_t mrb_int;
+typedef uint64_t mrb_uint;  /* mruby's unsigned mrb_int */
 typedef long mrb_sym;
 typedef double mrb_float;  /* the type of a Float (mrb_float(v) is its value) */
 

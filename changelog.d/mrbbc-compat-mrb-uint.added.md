@@ -1,0 +1,1 @@
+- mruby_compat defines `mrb_uint`, the unsigned `mrb_int`, which native code such as rpg-maker-clone's LCF ROM schema tables uses.
