@@ -54,6 +54,7 @@ inputs = {
   "pathb-wasm-emit" => ir.first(20).map { |f| [f] },
   "pathb-wgsl-emit" => ir.first(20).map { |f| [f] },
   "pathb-borrowck" => ir.first(20).map { |f| [f] },
+  "pathb-c-emit" => ir.first(20).map { |f| [f] },
 }
 required = ENV.fetch("MRB_MRBBC_REQUIRE", "").split(",")
 (required - NAMES).each { |name| expect("MRB_MRBBC_REQUIRE #{name}", false, "not a native script") }

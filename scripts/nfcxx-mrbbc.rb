@@ -99,7 +99,7 @@ module NfcxxMrbbc
   # and pathb-ir-opt.rb are HELPER_LIST's. Not pathb-ssa.rb: its `if $0 == __FILE__` main does not run in a native build.
   MRB_SCRIPT_LIST = %w[pathb-cil-emit pathb-borrowck pathb-wasm-emit pathb-wgsl-emit pathb-spirv-emit pathb-spirv-kernel-emit
                        pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
-                       driver-options response-file].map do |name|
+                       driver-options response-file pathb-c-emit].map do |name|
     Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
                status: false, script: "#{name}.rb")
   end.freeze

@@ -281,10 +281,10 @@ bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --scrip
 
 | Piece | What it is |
 | --- | --- |
-| `scripts/nfcxx-mrbbc.rb`, `MRB_SCRIPT_LIST` | The scripts with a native build, as entries of the driver helpers' registry: `pathb-cil-emit`, `pathb-borrowck`, `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-spirv-emit`, `pathb-spirv-kernel-emit`, `pathb-ssa-structurize`, `llvm-to-pathb`, `sycl-rewrite`, `cpp-feature-checklist`, `cpp-feature-report`, `driver-options`, `response-file`, plus the driver's own `pathb-qbe-emit` and `pathb-ir-opt` (`HELPER_LIST`). Each is built from the unchanged script, whose own `exit` sets the status. `pathb-ssa` is left out: its `if $0 == __FILE__` main does not run in a native build. |
+| `scripts/nfcxx-mrbbc.rb`, `MRB_SCRIPT_LIST` | The scripts with a native build, as entries of the driver helpers' registry: `pathb-cil-emit`, `pathb-borrowck`, `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-spirv-emit`, `pathb-spirv-kernel-emit`, `pathb-ssa-structurize`, `llvm-to-pathb`, `sycl-rewrite`, `cpp-feature-checklist`, `cpp-feature-report`, `driver-options`, `response-file`, `pathb-c-emit` (the C backend of the mrbbc lowering, which `tests/mrbbc/lower/run.sh` runs for `MRBBC_BACKEND=c`), plus the driver's own `pathb-qbe-emit` and `pathb-ir-opt` (`HELPER_LIST`). Each is built from the unchanged script, whose own `exit` sets the status. `pathb-ssa` is left out: its `if $0 == __FILE__` main does not run in a native build. |
 | `scripts/setup-mrbbc-scripts.rb` | Builds them (`--script=NAME`, repeatable, or `--mrb-scripts`; `--all` builds only the driver helpers) with the helpers' stamps (the build's inputs and their digest). |
 | `scripts/mrb.rb` | Without `MRB`, it runs `build/mrbbc-scripts/NAME` for this checkout's own `scripts/NAME.rb` when its stamp says it is fresh (`NfcxxMrbbc.mrb_exe`), else CRuby (stage 8). `NFCXX_MRB_BACKEND`: `auto` (the default; the script's own `NFCXX_<NAME>_BACKEND=ruby` also picks CRuby), `ruby` (always CRuby), `mrbbc` (the native build or exit 1: none for that script, or it is stale). `MRB=<exe>` names an mruby interpreter to run the script on instead. |
-| `tests/mrb-mrbbc/run.sh` | The table against the native world list, the backend choice and its refusals, and each built script through `scripts/mrb.rb` against CRuby: no arguments, a missing input, and for the emitters the IR of `tests/pathb-ir` (byte for byte, stderr and status). `MRB_MRBBC_REQUIRE=NAME,...` fails when those are not built. CI builds `pathb-qbe-emit` (with `--all`), `pathb-wasm-emit`, `pathb-wgsl-emit` and `pathb-borrowck` and requires them. |
+| `tests/mrb-mrbbc/run.sh` | The table against the native world list, the backend choice and its refusals, and each built script through `scripts/mrb.rb` against CRuby: no arguments, a missing input, and for the emitters the IR of `tests/pathb-ir` (byte for byte, stderr and status). `MRB_MRBBC_REQUIRE=NAME,...` fails when those are not built. CI builds `pathb-qbe-emit` (with `--all`), `pathb-wasm-emit`, `pathb-wgsl-emit`, `pathb-borrowck` and `pathb-c-emit` and requires them. |
 
 The native builds follow CRuby where CRuby and mruby differ, since their worlds compare with CRuby (for example the shortest
 `Float#to_s`). The scripts are written to give the same output on both: on the 98 files of `tests/pathb-ir`, `pathb-qbe-emit`,
@@ -293,7 +293,9 @@ uncaught exception differs in its report (no location or backtrace, and the runt
 mruby and CRuby 3.4 say `for nil`); the exception class and the status are the same.
 
 Through `scripts/mrb.rb` on `tests/pathb-ir/thread_local_init.ir` (2.4 MB), launcher included: `pathb-qbe-emit` 1.29 s on the
-interpreter, 0.55 s native; `pathb-borrowck` 1.60 s and 0.44 s.
+interpreter, 0.55 s native; `pathb-borrowck` 1.60 s and 0.44 s. `pathb-c-emit` on the IR of a `tests/mrbbc/lower` program
+(89 of them): 135 ms through `scripts/mrb.rb` under CRuby, 8 ms native; the suite's C-backend pass took 134 s instead of
+215 s, run back to back.
 
 Under CRuby (stage 8): the scripts not in the table (`pathb-ssa.rb`, `cil-link.rb`, `qbe2cil.rb`, the bundle worlds
 `pathb-egraph`, `pathb-structure` and `pathb-ssa-qbe`, which load other scripts, and the rest), and every script when nothing

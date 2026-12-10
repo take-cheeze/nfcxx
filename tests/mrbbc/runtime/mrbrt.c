@@ -13496,6 +13496,24 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Integer#times without a block, where the call after it consumes the Enumerator (mrb_lower.cpp's times check): the Array
+ * 0...receiver, empty for a receiver of 0 or less, whose items that call sees in the Enumerator's order */
+void mrbbc_int_times_ary(MV *dst, const MV *recv) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int64_t i, to;
+  if (tag_of(recv) != MRBBC_INT) mrbbc_no_method(recv, "times");
+  to = int_of(recv);
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(to > 0 ? (long)to : 0);
+  for (i = 0; i < to; i++) {
+    roots[1] = int_value(i);
+    mrbbc_ary_push(&roots[0], &roots[1]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
 /* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
  * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
  * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an

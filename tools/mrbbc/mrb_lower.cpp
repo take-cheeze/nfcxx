@@ -4243,8 +4243,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by" && !dispatch;
   // Integer#divmod(other) (mrbbc_divmod): the floored quotient and remainder as a pair
   const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod" && !dispatch;
-  // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other) (mrbbc_send1_more)
-  const int send1_more = (!has_blk && n == 1 && k == 0 && !dispatch)
+  // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other) (mrbbc_send1_more). count(obj)
+  // also when the program defines a count of its own (pathb-c-emit.rb's CEmit#count): the dispatch runs the program's for
+  // its receivers and falls through to the builtin for an Array or a String (NoMethodError for any other receiver)
+  const int send1_more = (!has_blk && n == 1 && k == 0 && (!dispatch || name == "count"))
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
          name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice :
@@ -4351,6 +4353,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
+  // Integer#times without a block: the Array 0...receiver (mrbbc_int_times_ary), where the times check at the SEND0 has
+  // found the next call one that gives the Enumerator's result on that Array
+  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
@@ -4414,7 +4419,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
@@ -4825,6 +4830,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (lines_plain) {
     c.line("(eval (call void &\"mrbbc_str_lines\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (times_plain) {
+    c.line("(eval (call void &\"mrbbc_int_times_ary\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (eql_one) {
     c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (between) {
@@ -11134,6 +11141,49 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             break;
           }
           if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
+        }
+        // A blockless Integer#times is an Enumerator in CRuby; it is lowered as the Array 0...n (times_plain) only where the
+        // next call on the same register gives the same result on that Array (`n.times.all? { |i| }`, `n.times.map { }`,
+        // `n.times.to_a`): only the block literal and loads into other registers may come between, with no jump landing
+        // there. A call whose result is the receiver (each, each_with_index, each_slice) or that would see the Enumerator
+        // itself is not one; any other use is refused, not approximated.
+        if (name == "times" && (in.op == mrb::OP_SEND0 || in.op == mrb::OP_SEND) && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          static const std::set<std::string> times_consumers = {
+              "all?", "any?", "none?", "one?", "map", "collect", "flat_map", "filter_map", "select", "filter", "reject",
+              "find", "detect", "find_index", "to_a", "entries", "sum", "count", "inject", "reduce", "each_with_object",
+              "min_by", "max_by", "sort_by", "group_by", "partition", "take_while", "drop_while"};
+          std::size_t user = SIZE_MAX;
+          bool landing = false;
+          for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 8; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.args.empty()) break;
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_SYMBOL || nx.op == mrb::OP_ARRAY || nx.op == mrb::OP_ARRAY2 ||
+                is_load_or_move(nx.op)) {
+              // neither written nor copied (a MOVE from it, an Array literal of it): the Array must not outlive the call
+              const std::uint32_t r = x[0];
+              if (nx.args[0] == r || (nx.op == mrb::OP_MOVE && nx.args.size() >= 2 && nx.args[1] == r) ||
+                  (nx.op == mrb::OP_ARRAY && nx.args.size() >= 2 && r >= nx.args[0] && r < nx.args[0] + nx.args[1]) ||
+                  (nx.op == mrb::OP_ARRAY2 && nx.args.size() >= 3 && r >= nx.args[1] && r < nx.args[1] + nx.args[2]))
+                break;
+              continue;
+            }
+            if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+                nx.args[0] == x[0] && (nx.op == mrb::OP_SEND0 || (nx.args.size() >= 3 && (nx.args[2] >> 4) == 0))) {
+              const std::string nn = method_name(nx.args[1]);
+              if (times_consumers.count(nn) != 0 && sh.defined.count(nn) == 0) user = j;
+            }
+            break;
+          }
+          if (user != SIZE_MAX) {
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[user].pc) landing = true;
+            }
+          }
+          if (user == SIZE_MAX || landing)
+            refuse_method(name, "without a block is not lowered unless the next call (all?, map, select, to_a, ...) consumes it");
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
           emit_iter_inline(c, sh, it->second, x[0], in.pc + in.len, [&] {
