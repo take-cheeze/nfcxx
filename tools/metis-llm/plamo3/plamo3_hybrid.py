@@ -20,6 +20,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -157,12 +158,20 @@ class CardGemm:
         self.conn = self.ctx.device_connect(self.ctx.list_devices()[device_id], num_sub_devices=self.cores)
         self.inst = self.conn.load_model_instance(self.ctx.load_model(axm), num_sub_devices=self.cores,
                                                   aipu_cores=self.cores)
-        self.buf = {}
-        for m, (K, N) in self.meta["shapes"].items():
-            P = parts_of(K)
-            self.buf[m] = (K, N, P, np.zeros(((2 if self.split else 1) * self.rows, K // 64, 64), np.int8),
-                           np.zeros((self.cores, P * self.rows, N // self.cores // 64, 64), np.float16))
+        self.local = threading.local()  # each thread its own input/output buffers
+        self.lock = threading.Lock()  # one graph on the card at a time; the host work around it overlaps
         self.calls = 0
+
+    @property
+    def buf(self):
+        b = getattr(self.local, "buf", None)
+        if b is None:
+            b = self.local.buf = {}
+            for m, (K, N) in self.meta["shapes"].items():
+                P = 1 if self.meta.get("psum") else parts_of(K)  # psum: the card sums the K parts
+                b[m] = (K, N, P, np.zeros(((2 if self.split else 1) * self.rows, K // 64, 64), np.int8),
+                        np.zeros((self.cores, P * self.rows, N // self.cores // 64, 64), np.float16))
+        return b
 
     def __call__(self, i, m, xq, lo=None):
         """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
@@ -174,13 +183,21 @@ class CardGemm:
         out = torch.empty((xq.shape[0], N))
         for a in range(0, xq.shape[0], R):
             n = min(R, xq.shape[0] - a)
-            x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
-            x[n:R] = 0
-            if self.split:
+            if self.split and self.meta.get("interleave"):  # a row's hi and lo parts adjacent
+                x[0:2 * n:2] = xq[a:a + n].reshape(n, K // 64, 64)
+                x[1:2 * n:2] = lo[a:a + n].reshape(n, K // 64, 64)
+                x[2 * n:] = 0
+            elif self.split:  # older models: the lo parts R rows after the hi parts
+                x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
+                x[n:R] = 0
                 x[R:R + n] = lo[a:a + n].reshape(n, K // 64, 64)
                 x[R + n:] = 0
-            self.inst._run_graph(graph=m if i is None else f"l{i}_{m}", inputs=[x], outputs=[o])
-            self.calls += 1
+            else:
+                x[:n] = xq[a:a + n].reshape(n, K // 64, 64)
+                x[n:R] = 0
+            with self.lock:
+                self.inst._run_graph(graph=m if i is None else f"l{i}_{m}", inputs=[x], outputs=[o])
+                self.calls += 1
             y = torch.from_numpy(o).view(C, P, R, N // C)[:, :, :n]  # [core, K part, row, the core's columns]
             y = (y[:, 0] if P == 1 else y.float().sum(1)).permute(1, 0, 2)
             out[a:a + n] = y.reshape(n, N)  # one pass: reorder and fp16 -> fp32
@@ -362,6 +379,143 @@ class Hybrid:
                         self.n[i, "n_post_mlp"])
         return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
 
+    def step(self, segs, kv):
+        """One pass over mixed work: segs = [(slot, ids, start)], each slot's tokens ids at positions start ..
+        start + len - 1 (a prompt chunk, or one decode token). Their rows are packed into one set of card GEMMs;
+        attention runs the one-token segments batched over all slots and the longer ones a segment at a time.
+        Returns the last position's logits of every segment, [len(segs), V]."""
+        lens = [len(t) for _, t, _ in segs]
+        ids = np.concatenate([np.asarray(t) for _, t, _ in segs])
+        pos = torch.from_numpy(np.concatenate([np.arange(a, a + n) for (_, _, a), n in zip(segs, lens)]))
+        h = torch.from_numpy(self.embed[ids].astype(np.float32))
+        R = h.shape[0]
+        qd, kd = self.nh * self.hd, self.nkv * self.hd
+        g = self.nh // self.nkv
+        starts = np.concatenate([[0], np.cumsum(lens)])
+        one = [j for j, n in enumerate(lens) if n == 1]
+        rows1 = torch.as_tensor(starts[one], dtype=torch.long)
+        slots1 = torch.as_tensor([segs[j][0] for j in one], dtype=torch.long)
+        at1 = torch.as_tensor([segs[j][2] for j in one], dtype=torch.long)
+        nslot = kv[0][0].shape[0]
+        if one:
+            S1 = int(at1.max()) + 1
+            # the one-token rows attend over every slot (idle slots' queries are zero): slices of the cache as it
+            # lies, no gathered copy; a slot attends its positions <= its token's
+            lim = torch.full((nslot,), -1, dtype=torch.long)
+            lim[slots1] = at1
+            mask1 = torch.where(torch.arange(S1)[None] <= lim[:, None], 0.0, -math.inf)[:, None, None]
+            mask1[lim < 0] = 0.0  # idle slots: anything finite
+        for i in range(self.p.L):
+            t0 = time.perf_counter()
+            qkv = self.linear(i, "qkv", rms(h, self.n[i, "n_attn"]))
+            t0 = time.perf_counter()
+            q = rms(qkv[:, :qd].reshape(R, self.nh, self.hd), self.n[i, "n_q"])
+            k = rms(qkv[:, qd:qd + kd].reshape(R, self.nkv, self.hd), self.n[i, "n_k"])
+            v = qkv[:, qd + kd:].reshape(R, self.nkv, self.hd)
+            cos, sin = self.rope[self.full[i]]
+            cs, sn = cos[pos][:, None], sin[pos][:, None]
+            q, k = q * cs + rot(q) * sn, k * cs + rot(k) * sn
+            t0 = self._t("qk norm+rope", t0)
+            K, V = kv[i]
+            att = torch.empty(R, qd)
+            if one:
+                K[slots1, :, at1] = k[rows1]
+                V[slots1, :, at1] = v[rows1]
+                qa = torch.zeros(nslot, self.nkv, g, self.hd)
+                qa[slots1] = q[rows1].reshape(-1, self.nkv, g, self.hd) * (1.0 / math.sqrt(self.hd))
+                sc = torch.matmul(qa, K[:, :, :S1].transpose(-1, -2)) + mask1  # [slot, nkv, g, S]
+                att[rows1] = torch.matmul(torch.softmax(sc, -1), V[:, :, :S1]).reshape(nslot, qd)[slots1]
+            for j, ((b, _, a0), n) in enumerate(zip(segs, lens)):
+                if n == 1:
+                    continue
+                r0 = starts[j]
+                K[b, :, a0:a0 + n], V[b, :, a0:a0 + n] = k[r0:r0 + n].transpose(0, 1), v[r0:r0 + n].transpose(0, 1)
+                qq = q[r0:r0 + n].reshape(n, self.nkv, g, self.hd).permute(1, 2, 0, 3)  # [nkv, g, T, hd]
+                mask = torch.full((n, a0 + n), -math.inf).triu(a0 + 1)
+                sc = qq @ K[b, :, None, :a0 + n].transpose(-1, -2) / math.sqrt(self.hd) + mask
+                att[r0:r0 + n] = (torch.softmax(sc, -1) @ V[b, :, None, :a0 + n]).permute(2, 0, 1, 3).reshape(n, qd)
+            t0 = self._t("attention", t0)
+            h = h + rms(self.linear(i, "o", att), self.n[i, "n_post_attn"])
+            gu = self.linear(i, "gu", rms(h, self.n[i, "n_mlp"]))
+            t0 = time.perf_counter()
+            act = torch.nn.functional.silu(gu[:, :self.I]) * gu[:, self.I:]
+            t0 = self._t("silu", t0)
+            h = h + rms(self.linear(i, "down", act), self.n[i, "n_post_mlp"])
+        return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
+
+    def serve(self, prompts, max_new, slots, rows, groups=1):
+        """Greedy translation of all prompts with continuous batching: `slots` sequences in flight (KV caches);
+        every pass carries `rows` rows (one card GEMM chunk): first a token for every decoding sequence, the rest
+        prompt tokens, a waiting prompt taking a free slot as one ends. max_new: a prompt's limit (int or list).
+        groups > 1: that many groups of slots / groups sequences, each a thread with passes of its own.
+        Returns the new ids per prompt, cut after the stop token."""
+        if isinstance(max_new, int):
+            max_new = [max_new] * len(prompts)
+        outs = [[] for _ in prompts]
+        waiting = list(range(len(prompts)))[::-1]
+        self.passes = self.rows_used = 0
+        if groups == 1:
+            self._serve(prompts, max_new, slots, rows, waiting, outs)
+            return outs
+        # groups of sequences served by threads of their own off the one queue: while one group's GEMM is on the
+        # card, the others do their host work (the card runs one graph at a time, `CardGemm.lock`)
+        ts = [threading.Thread(target=self._serve, args=(prompts, max_new, slots // groups, rows, waiting, outs))
+              for _ in range(groups)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return outs
+
+    def _serve(self, prompts, max_new, slots, rows, waiting, outs):
+        kv = self.new_cache(slots)
+        free = list(range(slots))[::-1]
+        live = {}  # slot -> [prompt index, tokens fed so far, tokens left to prefill]
+        while True:
+            if not live:
+                try:
+                    b, w = free.pop(), waiting.pop()
+                except IndexError:
+                    return
+                live[b] = [w, 0, len(prompts[w])]
+            segs = []
+            for b, st in live.items():
+                if not st[2]:
+                    segs.append((b, [outs[st[0]][-1]], st[1]))
+            room = rows - len(segs)
+            for b, st in list(live.items()) + [(None, None)] * len(waiting):
+                if room <= 0:
+                    break
+                if st is None:  # admit a waiting prompt
+                    if not free:
+                        break
+                    try:
+                        w = waiting.pop()  # atomic: the queue may be shared with other threads
+                    except IndexError:
+                        break
+                    b = free.pop()
+                    st = live[b] = [w, 0, len(prompts[w])]
+                if st[2]:
+                    n = min(room, st[2])
+                    segs.append((b, prompts[st[0]][st[1]:st[1] + n], st[1]))
+                    room -= n
+            nxt = self.step(segs, kv).argmax(-1)
+            self.passes += 1
+            self.rows_used += sum(len(t) for _, t, _ in segs)
+            for (b, t, a), tok in zip(segs, nxt.tolist()):
+                st = live[b]
+                st[1] += len(t)
+                if st[2]:
+                    st[2] -= len(t)
+                    if st[2]:
+                        continue  # mid-prompt: its logits are not needed
+                o = outs[st[0]]
+                o.append(tok)
+                if tok in STOP or len(o) >= max_new[st[0]] or st[1] + 1 >= self.ctx:
+                    del live[b]
+                    free.append(b)
+        return outs
+
     def new_cache(self, B):
         return [(torch.zeros(B, self.nkv, self.ctx, self.hd), torch.zeros(B, self.nkv, self.ctx, self.hd))
                 for _ in range(self.p.L)]
@@ -388,32 +542,45 @@ class Hybrid:
         return outs
 
 
-def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None):
+def report(data, outs, dt, model, label):
+    """Agreement of outs with the references of data (the first len(outs) rows), and the speed."""
+    same = agree = total = 0
+    for r, out in zip(data, outs):
+        ref = r["ref"]
+        out = out[:len(ref)]
+        k = next((i for i, (u, v) in enumerate(zip(out, ref)) if u != v), min(len(out), len(ref)))
+        same += out == ref
+        agree += k
+        total += len(ref)
+    ntok = sum(len(o) for o in outs)
+    print("host:", {k: round(v, 1) for k, v in sorted(model.prof.items(), key=lambda kv: -kv[1])}, flush=True)
+    print(f"{label}: {same} identical, {agree}/{total} tokens before the first difference; "
+          f"{ntok} tokens in {dt:.1f}s ({ntok / dt:.1f} tok/s, GEMMs {model.gemm_time:.1f}s)", flush=True)
+
+
+def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None, rows=0, groups=1, ctx=512):
+    """batch: sequences decoded together; rows: continuous batching (`Hybrid.serve`) with this many rows a pass
+    (0: batches of `batch` prompts, each prefilled then decoded to its longest reference)."""
     p = Packed(packed_dir)
     if card:
         gemm = CardGemm(card)
     else:
         gemm = SimGemm(p, mant_bits) if mode.startswith("w8a") else FloatGemm(p, mode, ckpt)
-    model = Hybrid(p, gemm, split=mode != "w8a8")
-    rows = [json.loads(line) for line in open(eval_path)]
-    same = agree = total = ntok = 0
+    model = Hybrid(p, gemm, ctx=ctx, split=mode != "w8a8")
+    data = [json.loads(line) for line in open(eval_path)]
     t = time.time()
-    for a in range(0, len(rows), batch):
-        chunk = rows[a:a + batch]
+    if rows:
         with torch.no_grad():
-            outs = model.generate([r["ids"] for r in chunk], max(len(r["ref"]) for r in chunk))
-        ntok += sum(len(o) for o in outs)
-        for r, out in zip(chunk, outs):
-            ref = r["ref"]
-            out = out[:len(ref)]
-            k = next((i for i, (u, v) in enumerate(zip(out, ref)) if u != v), min(len(out), len(ref)))
-            same += out == ref
-            agree += k
-            total += len(ref)
-        dt = time.time() - t
-        print("host:", {k: round(v, 1) for k, v in sorted(model.prof.items(), key=lambda kv: -kv[1])}, flush=True)
-        print(f"{a + len(chunk)} rows: {same} identical, {agree}/{total} tokens before the first difference; "
-              f"{ntok} tokens in {dt:.1f}s ({ntok / dt:.1f} tok/s, GEMMs {model.gemm_time:.1f}s)", flush=True)
+            outs = model.serve([r["ids"] for r in data], [len(r["ref"]) for r in data], batch, rows, groups)
+        report(data, outs, time.time() - t, model, f"{len(data)} rows")
+        print(f"{model.passes} passes, {model.rows_used / model.passes:.1f} of {rows} rows used a pass")
+        return
+    outs = []
+    for a in range(0, len(data), batch):
+        chunk = data[a:a + batch]
+        with torch.no_grad():
+            outs += model.generate([r["ids"] for r in chunk], max(len(r["ref"]) for r in chunk))
+        report(data, outs, time.time() - t, model, f"{len(outs)} rows")
 
 
 def main():
@@ -427,13 +594,18 @@ def main():
     ap.add_argument("--gptq", help="pack-gptq: plamo3_gptq.py output (int8, per channel)")
     ap.add_argument("--card", help="run: card_build.py's .axm")
     ap.add_argument("--mant-bits", type=int, help="sim: round GEMM outputs to this many mantissa bits")
+    ap.add_argument("--rows", type=int, default=0,
+                    help="continuous batching, this many rows a pass (the card model's rows), --batch sequences")
+    ap.add_argument("--ctx", type=int, default=512, help="KV cache positions a sequence")
+    ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
     a = ap.parse_args()
     if a.cmd == "pack":
         pack(a.a, a.b)
     elif a.cmd == "pack-gptq":
         pack_gptq(a.a, a.gptq, a.b)
     else:
-        sim(a.a, a.b, a.batch, a.mode, a.checkpoint, a.card if a.cmd == "run" else None, a.mant_bits)
+        sim(a.a, a.b, a.batch, a.mode, a.checkpoint, a.card if a.cmd == "run" else None, a.mant_bits,
+            a.rows, a.groups, a.ctx)
 
 
 if __name__ == "__main__":

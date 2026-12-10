@@ -10,6 +10,15 @@ programs on the card with the rest of the model on the host (`plamo3_hybrid.py`,
 | ours, batch 24 | 18/24 | 815/938 (87%) | 15.2 tok/s |
 | ours, batch 64 (64 prompts) | 57/64 | 2259/2469 (91%) | 31.0 tok/s |
 
+A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight), card model `--rows 64`:
+
+| scheduler | rows identical | tokens before the first difference | throughput |
+|---|---|---|---|
+| batches of 64, prefill then decode | 228/256 | 9036/9876 (91%) | 32.8 tok/s |
+| continuous batching (`--rows 64`) | 222/256 | 8987/9876 (91%) | 38.4 tok/s |
+| continuous, two groups of 32 in threads (`--groups 2`) | 226/256 | 9157/9876 (93%) | 43.5 tok/s |
+| the same, weight prefetch and `down` summed on the card | 225/256 | 9135/9876 (92%) | 46.0 tok/s |
+
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
 The SDK's LLM path compiles Llama/Qwen3-style decoders: the backbone (all decoder layers, int8 SmoothQuant weights,
@@ -84,6 +93,20 @@ translations at once:
   combines a row's hi and lo parts in one datapath (`split`), so it returns one fp16 row a row. Decode attention
   multiplies a KV head's query heads with the cache slice as it lies: broadcasting the cache over the query
   heads made torch copy it every layer (60 of 140 s at batch 64 on h8's 5-thread Core 3).
+- **Where a pass goes** (64 rows, 97 graph calls, ~350 ms on the card): kernels ~35% (they stream the weights
+  at ~20 GB/s of DDR, near the ceiling), PCIe transfers ~45% (~1 GB/s; 180 MB a pass, most of it gate_up's
+  output and down's input and output), ~0.6 ms a call fixed. So the kernels prefetch the next column block's
+  weights into a second L1 slot while computing (`pipe`: -20% kernel time at 128 rows), and down sums its four K
+  parts on the card (`psum`: each part's DPU adds the fp16 block so far, read back through IFD 1), a quarter of
+  its output to send. A row's hi and lo parts are adjacent input rows: an IFD loop stride must stay under 128
+  rows. 128 rows a pass compile and run, but cost almost twice 64 (transfers scale with rows), and decode fills
+  them only with many sequences in flight: slower here (40 tok/s).
+- **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
+  decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
+  one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
+  two groups of sequences from two threads: while one group's GEMM is on the card the other does its host work
+  (norms, attention, quantization: ~150 ms a pass on h8, which the card otherwise waits for). Past that, h8's
+  five threads are the limit (2 x 64 sequences or 3 groups: no faster).
 - h8 is shared: another session's NPU jobs take `~/cache/npu.lock`; run under `flock ~/cache/npu.lock` to time.
 
 ```sh
@@ -91,6 +114,6 @@ plamo3_hybrid.py pack CHECKPOINT PACKED                      # int8 per channel 
 plamo3_gptq.py CHECKPOINT GPTQ --bits 8 --group 0 --ids CAL_IDS.npy
 plamo3_hybrid.py pack-gptq PACKED PACKED_GPTQ --gptq GPTQ
 plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arithmetic on the host
-card_build.py PACKED_GPTQ card128.axm --rows 128             # 97 graphs, 2.6 GB
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card128.axm --batch 24   # on the card host (no *.q.npy needed)
+card_build.py PACKED_GPTQ card64p.axm --rows 64              # 97 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64p.axm --batch 64 --rows 64 --groups 2   # on the card host
 ```

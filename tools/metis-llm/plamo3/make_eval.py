@@ -1,7 +1,7 @@
 """Float greedy references for checking a Metis build: prompts from CALIB.jsonl that build.py did not calibrate on,
 translated by the eager float SDK model (on the CPU: the float model does not fit an 8 GB GPU).
 
-    python make_eval.py CHECKPOINT CALIB.jsonl OUT.jsonl [--rows 24] [--max-new 64]
+    python make_eval.py CHECKPOINT CALIB.jsonl OUT.jsonl [--rows 24] [--max-new 64] [--start 0]
 
 OUT rows are {"ids": prompt, "ref": greedy continuation up to and including the stop token}; run_metis.py --eval
 compares the card's output with them.
@@ -28,6 +28,7 @@ def main():
     ap.add_argument("calib")
     ap.add_argument("out")
     ap.add_argument("--rows", type=int, default=24)
+    ap.add_argument("--start", type=int, default=0, help="skip this many eval rows (to extend an earlier OUT)")
     ap.add_argument("--max-new", type=int, default=64)
     ap.add_argument("--skip", type=int, default=256, help="rows build.py may have calibrated on (its shuffle, seed 0)")
     a = ap.parse_args()
@@ -39,7 +40,7 @@ def main():
     random.Random(1).shuffle(pool)
     model = plamo3_ax.from_plamo(a.checkpoint).eval()
     with open(a.out, "w") as f, torch.no_grad():
-        for n, i in enumerate(pool[: a.rows]):
+        for n, i in enumerate(pool[a.start:a.start + a.rows], a.start):
             ids = rows[i]["ids"][: rows[i]["p"]]
             t = time.time()
             out = model.generate(torch.tensor([ids]), attention_mask=torch.ones(1, len(ids), dtype=torch.long),
