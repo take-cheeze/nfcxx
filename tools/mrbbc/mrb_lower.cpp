@@ -10221,6 +10221,45 @@ void opsend_begin(Ctx &c, const mrb::Insn &in) {
   c.op_name = name;
 }
 
+// The number of the program method an operator of recv calls (mrbbc_find_op), its cell's hit taken in place in a word
+// layout with 8-byte pointers: the flag, the method epoch unchanged and the same receiver word (the cell's OpIC offsets).
+void opsend_find(Ctx &c, const std::string &id, const std::string &recv, const std::string &sym, const std::string &cell) {
+  const std::string call = "(call int &\"mrbbc_find_op\" " + recv + " " + sym + " " + cell + ")";
+  if (!word_layout() || g_pointer_bytes != 8) {
+    c.line("(let " + id + " int " + call + ")");
+    return;
+  }
+  const std::string w = wty();
+  const std::string hit = c.fresh(), okp = c.fresh(), ok = c.fresh(), nz = c.fresh();
+  c.line("(let " + id + " int (const int -1))");
+  c.line("(let " + hit + " bool (const bool 0))");
+  c.line("(let " + okp + " (ptr int) (offset " + cell + " 36))");
+  c.line("(let " + ok + " int (load int " + okp + "))");
+  c.line("(let " + nz + " bool (ne int " + ok + " (const int 0)))");
+  c.line("(if " + nz + " (then");
+  const std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), sp = c.fresh(), snap = c.fresh(), now = c.fresh();
+  c.line("  (let " + epp + " (ptr (ptr long)) (offset " + cell + " 0))");
+  c.line("  (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  c.line("  (let " + cur + " long (load long " + ep + "))");
+  c.line("  (let " + sp + " (ptr long) (offset " + cell + " 8))");
+  c.line("  (let " + snap + " long (load long " + sp + "))");
+  c.line("  (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  c.line("  (if " + now + " (then");
+  const std::string rp = c.fresh(), rw = c.fresh(), same = c.fresh();
+  c.line("    (let " + rp + " (ptr " + w + ") (offset " + cell + " 16))");
+  c.line("    (let " + rw + " " + w + " (load " + w + " " + rp + "))");
+  const std::string vw = load_word(c, recv);
+  c.line("    (let " + same + " bool (eq " + w + " " + rw + " " + vw + "))");
+  c.line("    (if " + same + " (then");
+  const std::string ip = c.fresh(), iv = c.fresh();
+  c.line("      (let " + ip + " (ptr int) (offset " + cell + " 32))");
+  c.line("      (let " + iv + " int (load int " + ip + "))");
+  c.line("      (set " + id + " " + iv + ")");
+  c.line("      (set " + hit + " (const bool 1))))))))");
+  const std::string r = c.fresh();
+  c.line("(if " + hit + " (then) (else (let " + r + " int " + call + ") (set " + id + " " + r + ")))");
+}
+
 // The slow path of that operator (call_binop's): the program method an object operand's class answers, by number, through
 // the branches of a send of the name with the hooks of the plans; mrbbc_binop for -1.
 bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
@@ -10237,10 +10276,9 @@ bool opsend_call(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   const CallArgs ca = emit_call_args(c, key, c.reg(a), a, 1, 0);
   const std::string blk = nil_block(c, "onil" + std::to_string(c.pc) + "_" + c.fresh().substr(1));
   const std::string cell = "mrbbc_opic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << cell << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  sh.data << "(global \"" << cell << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
   const std::string id = c.fresh(), neg = c.fresh();
-  c.line("(let " + id + " int (call int &\"mrbbc_find_op\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" @\"" + cell +
-         "\"))");
+  opsend_find(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", "@\"" + cell + "\"");
   esc_send_hook(c, id, name, a, 1);
   stk_send_hook(c, id, name, a, 1, ca.argv);
   emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);

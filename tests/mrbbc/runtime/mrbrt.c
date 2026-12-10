@@ -21828,27 +21828,41 @@ void *mrbbc_sret_take(void) {
 /* Operator methods (mrb_lower.cpp's opsend_*; "Operator methods called through the guarded branches" in mrbbc-pathb.md):
  * the slow path of `a + b` (ADD .. DIV) of a program that defines the operator asks here for the number of the program
  * method that obj_op would call for an object a (user_method), and calls it through the site's branches, as a named send's;
- * -1 for any other operand, or no such method (mrbbc_binop's path then). The cell keeps the class and the method epoch of
- * the last answer, for an object with no singleton method and no extension. */
+ * -1 for any other operand, or no such method (mrbbc_binop's path then). The cell keeps the class, the receiver and the
+ * method epoch of the last answer, for an object with no singleton method and no extension; the lowered code takes the
+ * answer in place for the same receiver word and epoch (opsend_call, as SEND_IC_INLINE's hit: a def, an extend and a
+ * collection move the epoch). The offsets are the lowering's. */
 typedef struct {
-  const MClass *cls;
+  const unsigned long *ep; /* &meth_epoch, for the lowered hit */
   unsigned long epoch;
-  long id;
+  MV recv;
+  const MClass *cls;
+  int id, ok;
 } OpIC;
-typedef char mrbbc_opic_size[sizeof(OpIC) <= 32 ? 1 : -1];
+typedef char mrbbc_opic_size[sizeof(OpIC) <= 48 ? 1 : -1];
+#if MRBBC_VALUE != 16 && UINTPTR_MAX > 0xffffffffu
+typedef char mrbbc_opic_offsets[offsetof(OpIC, epoch) == 8 && offsetof(OpIC, recv) == 16 && offsetof(OpIC, id) == 32 &&
+                                        offsetof(OpIC, ok) == 36 ? 1 : -1];
+#endif
 int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
   OpIC *ic = cell;
   const MObj *o;
   int id;
   if (tag_of(recv) != MRBBC_OBJ) return -1;
   o = obj_of(recv);
-  if (o->ext == NULL && o->sdefs == NULL && ic->cls == o->cls && ic->epoch == meth_epoch) return (int)ic->id;
+  if (o->ext == NULL && o->sdefs == NULL && ic->ok && ic->cls == o->cls && ic->epoch == meth_epoch) {
+    ic->recv = *recv;
+    return ic->id;
+  }
   id = user_method(recv, name, 1);
   if (id < 0) id = -1;
   if (o->ext == NULL && o->sdefs == NULL) {
+    ic->ep = &meth_epoch;
     ic->cls = o->cls;
     ic->epoch = meth_epoch;
+    ic->recv = *recv;
     ic->id = id;
+    ic->ok = 1;
   }
   return id;
 }
