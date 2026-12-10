@@ -20,6 +20,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, weight prefetch and `down` summed on the card | 225/256 | 9135/9876 (92%) | 46.0 tok/s |
 | the same, silu(gate) * up on the card (`--swiglu`) | 223/256 | 9010/9876 (91%) | 49.8 tok/s |
 | the same, the whole MLP on the card (`--mlp`) | 225/256 | 9071/9876 (92%) | 64.1 tok/s |
+| the same, the cores' MLP partials summed on the card | 225/256 | 9016/9876 (91%) | 66.9 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -122,6 +123,12 @@ translations at once:
   MLP. Trap: DPU literal constants of later datapaths are staged by the compiler at L1 offset 0, over buffers
   earlier datapaths still read (row 0 of g/u came out inf in some lanes): the quantize and down datapaths take
   their constants through IFD 1 from a buffer of ours, and the SiLU LUT is loaded into registers once (`A.init`).
+- **Summing across cores on the card** (`sum_kernel.py`, `axm_graph.merge_sharded(post=...)`): every core's call
+  list in an MLP graph has a second kernel, which waits for all cores (`c2c_init` + `c2c_barrier(4)` patched into its
+  C, as the SDK's multicore wrapper does) and sums its quarter of the columns of the four partials (in a scratch
+  pool on the card). The graph returns 0.33 MB instead of 1.3 MB: 6.0 -> 5.4 ms a call. With this sixth kernel the
+  code memory image reached ~63.6 KB of 64 KB and the qkv graphs silently returned the first-run layer's result;
+  the merge now puts every task stream in DDR (`streams_to_ddr`, image ~33 KB). See `taskstream/README.md`.
 - **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
   decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
@@ -139,6 +146,6 @@ plamo3_gptq.py CHECKPOINT GPTQ --bits 8 --group 0 --ids CAL_IDS.npy
 plamo3_hybrid.py pack-gptq PACKED PACKED_GPTQ --gptq GPTQ
 plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arithmetic on the host
 plamo3_hybrid.py calib PACKED_GPTQ CAL_IDS.npy --out ACT_SCALES.json   # the MLP act's per-layer scales
-card_build.py PACKED_GPTQ card64mlp.axm --rows 64 --mlp ACT_SCALES.json   # 73 graphs, 2.6 GB
+card_build.py PACKED_GPTQ card64mlp.axm --rows 64 --mlp ACT_SCALES.json   # 73 graphs, 2.6 GB, MLP sum on the card
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64mlp.axm --batch 64 --rows 64 --groups 2   # on the card host
 ```

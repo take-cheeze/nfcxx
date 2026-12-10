@@ -213,6 +213,17 @@ one graph a layer), not from kernel schedules.
 
 ## Device traps
 
+- **Code memory full gives wrong results, not an error.** A core's 64 KB holds the one `model.elf` of every
+  kernel: `.text`, `.rodata` (alto puts task streams under 32 KB there), `.data`, `.bss`, and the stack. Adding a
+  sixth kernel took the image to ~63.6 KB. It still loaded and ran, but every qkv graph then returned the result of
+  whichever qkv graph ran first (its patched pool addresses apparently overwritten, as if the stack ran into
+  `.bss`). `axm_graph.streams_to_ddr` moves every stream to `.dea_memory` (DDR) and runs it with
+  `task_handler_run_stream`; the image is then ~33 KB. Check the section sizes (`readelf -S model.elf`) after a
+  merge.
+- **Cross-core sync inside a graph works:** a core's call list can hold several kernels, and `c2c_init()` plus
+  `c2c_barrier(cores)` at the top of a kernel (the SDK's multicore wrapper does the same) makes all cores finish
+  their earlier calls first. `sum_kernel.py` uses that to sum the cores' partial MLP outputs on the card.
+
 - **More than 16 transfers in one `start_dma`** gave `ZE_RESULT_ERROR_DEVICE_LOST`. alto groups them by 16, and
   so does `gen_card`. The card recovered for later runs; if it doesn't, use `axdevice --reload-firmware`.
 - **Tokens:** don't leave produced tokens unconsumed; only the last ODR of a kernel produces to software.

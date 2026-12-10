@@ -16,6 +16,7 @@ ddr_constant):
 """
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,14 +83,22 @@ def merge(out, programs):
     return out
 
 
-def merge_sharded(out, kernels, graphs, cores):
+def merge_sharded(out, kernels, graphs, cores, post=None):
     """One kernel per matrix shape, shared by every graph and core (a core's code memory holds the one model.elf,
     which fits a few kernels only).
 
     kernels: {shape: 1-core default-type .axm}, compiled for one core's share of the columns. Its constant pool is
     the weights (a placeholder, replaced per graph) followed by the kernel's other constants, which are kept. graphs: {graph: (shape, [weight blob of core 0, ..., core cores-1])}. A graph calls its shape's
     kernel once per core (call_graphs: one list a core), core c with its blob as the constant pool and its output at
-    offset c * (the kernel's output size): the graph's output is [core][kernel output]."""
+    offset c * (the kernel's output size): the graph's output is [core][kernel output].
+
+    post: {shape: (cores, shift)}: kernels that run after a graph's kernel on every core, over all cores' outputs
+    (graphs[g] = (shape, blobs, post shape)). The outputs then go to a scratch pool; core c's post kernel takes it at
+    an offset of c * shift bytes and starts with a barrier over the cores (`sum_kernel.add_barrier`); the graph's
+    output is [core][post kernel output]."""
+    import sum_kernel
+
+    post = post or {}
     info, sources = {}, []
     for shape, path in kernels.items():
         z = zipfile.ZipFile(path)
@@ -101,21 +110,29 @@ def merge_sharded(out, kernels, graphs, cores):
         ins = m["inputs"]
         inp = ins[0] if len(ins) == 1 else {"size": mp["ddr_input"]["size"], "shape": [mp["ddr_input"]["size"]],
                                              "dtype": "int8"}
-        const = z.read(mp["ddr_constant"]["blob_file"])
+        const = z.read(mp["ddr_constant"]["blob_file"]) if "ddr_constant" in mp else b""
         info[shape] = (k["arguments"], const, inp, outp)
-        sources.append(z.read(k["source_file"]).decode().replace(k["name"], shape).replace(k["name"].upper(),
-                                                                                        shape.upper()))
+        src = z.read(k["source_file"]).decode().replace(k["name"], shape).replace(k["name"].upper(), shape.upper())
+        if shape in post:
+            src = sum_kernel.add_barrier(src, shape, post[shape][0])
+        sources.append(src)
         generation = m["generation"]
     pools, gjson, blobs, in_bufs, out_bufs = [], {}, {}, [], []
-    in_size = out_size = 0
-    for g, (shape, wblobs) in graphs.items():
+    in_size = out_size = scratch_size = 0
+    for g, (shape, wblobs, *pk) in graphs.items():
+        pk = pk[0] if pk else None
         argnames, const, inp, outp = info[shape]
         csize = len(const)
         assert len(wblobs) == cores
         osz = outp["size"]
-        in_size, out_size = max(in_size, inp["size"]), max(out_size, cores * osz)
+        gout = info[pk][3] if pk else outp  # the graph's output: [core][the last kernel's output]
+        gosz = gout["size"]
+        in_size, out_size = max(in_size, inp["size"]), max(out_size, cores * gosz)
         in_bufs.append({"name": "input_0", "size": inp["size"], "offset": 0, "graph": g})
-        out_bufs.append({"name": "output_0", "size": cores * osz, "offset": 0, "graph": g})
+        out_bufs.append({"name": "output_0", "size": cores * gosz, "offset": 0, "graph": g})
+        if pk:
+            pin = info[pk][2]["size"]  # a post kernel reads every core's output, from its core's shift on
+            scratch_size = max(scratch_size, cores * osz, (cores - 1) * post[pk][1] + pin)
         calls = []
         for c, blob in enumerate(wblobs):
             assert len(blob) <= csize, (g, len(blob), csize)
@@ -126,16 +143,23 @@ def merge_sharded(out, kernels, graphs, cores):
             # unless the blob is the whole pool (a kernel with per-graph constants after the weights)
             blobs[f"bin/{cname}.bin"] = blob + const[len(blob):]
             args = {"ddr_constant": (cname, 0, csize), "ddr_input": ("input_pool", 0, inp["size"]),
-                    "ddr_output": ("output_pool", c * osz, osz)}
+                    "ddr_output": ("scratch_pool" if pk else "output_pool", c * osz, osz)}
             calls.append([{"kernel": shape, "arguments": [
                 {"name": a, "pool": args[a][0], "offset": args[a][1], "size": args[a][2]} for a in argnames]}])
+            if pk:
+                pargs = {"ddr_input": ("scratch_pool", c * post[pk][1], info[pk][2]["size"]),
+                         "ddr_output": ("output_pool", c * gosz, gosz)}
+                calls[-1].append({"kernel": pk, "arguments": [
+                    {"name": a, "pool": pargs[a][0], "offset": pargs[a][1], "size": pargs[a][2]} for a in info[pk][0]]})
         gjson[g] = {
             "inputs": [{"name": "input_0", "pool": "input_pool", "offset": 0, "size": inp["size"],
                         "shape": inp["shape"], "dtype": inp["dtype"]}],
-            "outputs": [{"name": "output_0", "pool": "output_pool", "offset": 0, "size": cores * osz,
-                         "shape": [cores] + outp["shape"], "dtype": outp["dtype"]}],
+            "outputs": [{"name": "output_0", "pool": "output_pool", "offset": 0, "size": cores * gosz,
+                         "shape": [cores] + gout["shape"], "dtype": gout["dtype"]}],
             "call_graphs": calls,
         }
+    if scratch_size:  # no buffers: only kernels read and write it
+        pools.append({"name": "scratch_pool", "size": scratch_size, "alignment": 64, "memory": "ddr", "depth": 1})
     pools += [{"name": "input_pool", "size": in_size, "alignment": 64, "memory": "ddr", "depth": 1,
                "buffers": in_bufs},
               {"name": "output_pool", "size": out_size, "alignment": 64, "memory": "ddr", "depth": 1,
@@ -144,7 +168,18 @@ def merge_sharded(out, kernels, graphs, cores):
                         "graphs": gjson, "memory_pools": pools, "source_file": "model.c"}, sources, blobs)
 
 
+def streams_to_ddr(src):
+    """Every kernel's packed task stream in DDR (.dea_memory), as alto places streams over 32 KB, not in the code
+    memory: a core's 64 KB holds the one model.elf of all kernels, and at ~63.6 KB (6 kernels) the qkv graphs all
+    returned the first-run layer's result (the stack running into .bss, it seems)."""
+    src = re.sub(r'(?<!aligned\(64\)\)\)\n)(static const uint64_t \w+_packed_tasks\[\] = \{)',
+                 r'__attribute__((section(".dea_memory"), aligned(64)))\n\1', src)
+    return re.sub(r"task_handler_run_stream_from_mem\((TASK_HANDLER_STREAM_MODE_SW), (&\w+_packed_tasks_stream)\)",
+                  r"task_handler_run_stream(\1, \2, 0, 0)", src)
+
+
 def _write(out, model, sources, blobs):
+    sources = [streams_to_ddr(s) for s in sources]
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / "model.c"
         head = sources[0][:sources[0].index("// Kernel interfaces")]

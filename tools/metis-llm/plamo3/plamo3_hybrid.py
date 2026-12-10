@@ -184,7 +184,8 @@ class CardGemm:
         sx [rows] its row scales. Returns [rows, I] float."""
         K, N2 = self.meta["shapes"]["gu"]
         R, C = self.rows, self.cores
-        I = self.meta["shapes"]["down"][1] * C if mlp else N2 // 2  # output columns: the cores' x C
+        # output columns: the cores' x C (with the sum on the card: H in all, a quarter a core)
+        I = self.meta["shapes"]["down"][1] * (1 if self.meta.get("mlp_sum") else C) if mlp else N2 // 2
         b = getattr(self.local, "sw", None)
         if b is None:
             raw = np.zeros(2 * R * K + R * 64 * 4, np.uint8)  # the graph's input: x rows, then the row scales
@@ -194,7 +195,7 @@ class CardGemm:
         raw, x, sxb, o = b
         xq, lo = (t.numpy() if hasattr(t, "numpy") else t for t in (xq, lo))
         sx = sx.numpy() if hasattr(sx, "numpy") else sx
-        out = torch.empty((xq.shape[0], I // C if mlp else I))
+        out = torch.empty((xq.shape[0], I // C if mlp and not self.meta.get("mlp_sum") else I))
         for a in range(0, xq.shape[0], R):
             n = min(R, xq.shape[0] - a)
             x[0:2 * n:2], x[1:2 * n:2], x[2 * n:] = xq[a:a + n], lo[a:a + n], 0
@@ -202,7 +203,10 @@ class CardGemm:
             with self.lock:
                 self.inst._run_graph(graph=f"l{i}_gu", inputs=[raw], outputs=[o])
                 self.calls += 1
-            if mlp:  # the cores' partial down products, times OUT_SCALE and over act's scale
+            if mlp and self.meta.get("mlp_sum"):  # summed on the card: core c returns column quarter c
+                out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2).reshape(n, -1)
+                out[a:a + n] *= self.meta["mlp"][i] / OUT_SCALE
+            elif mlp:  # the cores' partial down products, times OUT_SCALE and over act's scale
                 out[a:a + n] = torch.from_numpy(o[:, :n]).float().sum(0) * (self.meta["mlp"][i] / OUT_SCALE)
             else:
                 out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2).reshape(n, I)

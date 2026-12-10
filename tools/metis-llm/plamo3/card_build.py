@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import axm_graph  # noqa: E402
 import metis_gemm as G  # noqa: E402
+import sum_kernel  # noqa: E402
 import swiglu_kernel as SW  # noqa: E402
 
 MATS = ("qkv", "o", "gu", "down")
@@ -41,7 +42,8 @@ def main():
                     help="gate/up graphs return silu(gate) * up (`swiglu_kernel.py`), the row scales a second input")
     ap.add_argument("--mlp", metavar="ACT_SCALES.json",
                     help="gate/up graphs run the whole MLP (SwiGLU, act quantized at these per-layer scales, down) "
-                         "and return the cores' partial down products; no down graphs")
+                         "and sum the cores' partial down products on the card (`sum_kernel.py`); no down graphs")
+    ap.add_argument("--no-mlp-sum", action="store_true", help="with --mlp: return the partials, summed on the host")
     a = ap.parse_args()
     L = json.load(open(os.path.join(a.packed, "config.json")))["num_hidden_layers"]
     shapes = {m: np.load(os.path.join(a.packed, f"l0.{m}.q.npy"), mmap_mode="r").shape for m in MATS}
@@ -69,6 +71,12 @@ def main():
         kname = "mlp" if a.mlp else "swiglu"
         kernels[kname] = str(axm)
         print(f"kernel {kname}: {time.time() - t:.0f}s", flush=True)
+    mlp_sum = bool(a.mlp) and not a.no_mlp_sum
+    post = {}
+    if mlp_sum:
+        H = shapes["down"][1]
+        kernels["sum"] = str(sum_kernel.compile_(a.rows, H, a.cores, os.path.join(work, "sum")))
+        post["sum"] = (a.cores, H // 64 // a.cores * 64 * 2)  # core c sums column blocks [c Q, (c + 1) Q)
     graphs = {}
     for i in range(L):
         for m in MATS:
@@ -80,14 +88,14 @@ def main():
                 Wd = np.load(os.path.join(a.packed, f"l{i}.down.q.npy")) if a.mlp else None
                 graphs[f"l{i}_gu"] = (kname, [SW.core_blob(const, sc_off, W, s, c, a.cores, Wd,
                                                            act_scale[i] if a.mlp else 1.0)
-                                              for c in range(a.cores)])
+                                              for c in range(a.cores)]) + (("sum",) if mlp_sum else ())
             else:
                 graphs[f"l{i}_{m}"] = (m, G.core_blobs(W, a.cores))
     graphs["head"] = ("head", G.core_blobs(np.load(os.path.join(a.packed, "head.q.npy")), a.cores))
     t = time.time()
-    axm_graph.merge_sharded(a.out, kernels, graphs, a.cores)
+    axm_graph.merge_sharded(a.out, kernels, graphs, a.cores, post)
     meta = {"rows": a.rows, "cores": a.cores, "split": not a.no_split, "pipe": not a.no_pipe, "interleave": True,
-            "psum": psum, "swiglu": a.swiglu, "mlp": act_scale, "layers": L,
+            "psum": psum, "swiglu": a.swiglu, "mlp": act_scale, "mlp_sum": mlp_sum, "layers": L,
             "shapes": {m: list(s) for m, s in shapes.items()}}
     json.dump(meta, open(a.out + ".json", "w"))
     print(f"merged {len(graphs)} graphs into {a.out} ({os.path.getsize(a.out) / 1e9:.2f} GB) in {time.time() - t:.0f}s")
