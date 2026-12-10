@@ -132,9 +132,12 @@ dir=$root/tests/mrbbc/lower
 # mrbc_rb starts once per program: when MRBC is not given, it runs under the fast Ruby start (--disable-gems and the
 # bundle's load path when this suite runs under bundle exec; bc2cpp/tools/script_world/reference_ruby.rb): ~80 ms, not ~190.
 mrbc_cmd=()
+mrbc_batch=
 if [ -z "${MRBC:-}" ]; then
   MRBC=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb
   eval "mrbc_cmd=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
+  # the programs are compiled up front by bin/mrbc_rb_batch (mrbc_rb in-process, one Ruby per job; see "precompile" below)
+  mrbc_batch=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb_batch
 fi
 mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
@@ -219,8 +222,11 @@ if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && [ ! -x "$Q
   exit 77
 fi
 
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" \
-  "$src/mrbbc_lower_main.cpp" || exit 1
+# The lowerer under test (build_lower.sh: -O1, warnings as errors; a build of the same sources is kept and copied), built
+# in the background while the runtime, the nfcast-rb host and the programs' RITE are made; waited for before the programs.
+"$dir/build_lower.sh" "$work/lower" &
+lower_pid=$!
+nfcast_pid=
 # Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
@@ -239,13 +245,17 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts"), then linked into the one
   # object the programs link (a relocatable link: each part's strong definitions take the place of mrbrt.c's weak ones)
+  # (the parts compiled at once; any failure fails the suite, as before)
   parts=()
+  part_pids=()
   for src in "$rt/mrbrt.c" "$rt"/mrbrt_gem_*.c; do
     obj="$work/rt_$(basename "$src" .c).o"
     # shellcheck disable=SC2086
-    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$obj" "$src" || exit 1
+    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$obj" "$src" &
+    part_pids+=($!)
     parts+=("$obj")
   done
+  for pid in "${part_pids[@]}"; do wait "$pid" || exit 1; done
   # shellcheck disable=SC2086
   $CC $TFLAGS -r -nostdlib -o "$work/mrbrt.o" "${parts[@]}" || exit 1
 else
@@ -259,14 +269,17 @@ if [ "$BACKEND" = nfcast-rb ]; then
   if [ -z "${NFCAST_RB:-}" ]; then
     NFCAST_RB=$work/nfcast-rb
     # the runtime as the suite's programs link it: without libuv (the *_unhosted programs check its NotImplementedError)
-    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null || exit 1
+    # (in the background, with the lowerer; waited for before the programs)
+    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null &
+    nfcast_pid=$!
   fi
 fi
 
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
-  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
+  # precompiled (mrbc_rb_batch), or compiled here: a program the batch did not compile gets mrbc_rb's own run and message
+  [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
   # shellcheck disable=SC2086
@@ -408,7 +421,8 @@ run_rterr() {
 run_err() {
   local rb=$1 res=$2 base status first
   base=err_$(basename "$rb" .rb)
-  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
+  [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 ||
+    { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
   "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
   if [ "$status" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.out" ]; then
     printf 'FAIL %s: status %s, stderr [%s]\n' "$base" "$status" "$(head -n 1 "$work/$base.err")" > "$res"
@@ -427,6 +441,31 @@ run_err() {
     printf 'OK\n' > "$res"
   fi
 }
+
+# precompile: mrbc_rb starts in ~80 ms and compiles a program in a few, so the suite's ~1200 starts were most of its Ruby time.
+# mrbc_rb_batch compiles every program of the run (the same list and names as the loops below) with MrbcRb::Cli.run in
+# $jobs Ruby processes, each a share of the list; a program it does not compile is left to build and run_err, which run
+# mrbc_rb on it as before (so a refusal is reported the same way). The RITE bytes are the same as one mrbc_rb per program.
+if [ -n "$mrbc_batch" ]; then
+  : > "$work/mrbc_batch.list"
+  for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
+    case $rb in
+      "$dir"/rterr/*) base=rterr_$(basename "$rb" .rb) ;;
+      "$dir"/err/*) base=err_$(basename "$rb" .rb) ;;
+      *) base=$(basename "$rb" .rb) ;;
+    esac
+    [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+    printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
+  done
+  batch_pids=()
+  for ((i = 0; i < jobs; i++)); do
+    awk -v n="$jobs" -v i="$i" 'NR % n == i' "$work/mrbc_batch.list" | "${mrbc_cmd[@]}" "$mrbc_batch" &
+    batch_pids+=($!)
+  done
+  wait "${batch_pids[@]}"
+fi
+wait "$lower_pid" || exit 1
+[ -z "$nfcast_pid" ] || wait "$nfcast_pid" || exit 1
 
 fail=0
 n=0
