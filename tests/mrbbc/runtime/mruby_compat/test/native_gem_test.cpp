@@ -337,13 +337,6 @@ static void entry(MV *ret) {
   box = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(9));
   check(mrb_type(box) == MRB_TT_OBJECT, "Box.make(9) is an object of the native class");
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
-  {
-    mrb_value two = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(2));
-    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 1, two)) == 11, "mrb_get_args \"d\" reads another Box's data (9 + 2)");
-    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, two)) == 13 &&
-              mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, mrb_nil_value())) == 11,
-          "mrb_get_args \"d!\" takes a Box or nil (NULL)");
-  }
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
   {
@@ -374,6 +367,14 @@ static void entry(MV *ret) {
     check(rd->data == p1, "a write through DATA_PTR is in the data field");
   }
   check(box_releases == 0, "no Box is released while live");
+  /* after the release check: the second Box is garbage once this block ends */
+  {
+    mrb_value two = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(2));
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 1, two)) == 11, "mrb_get_args \"d\" reads another Box's data (9 + 2)");
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, two)) == 13 &&
+              mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, mrb_nil_value())) == 11,
+          "mrb_get_args \"d!\" takes a Box or nil (NULL)");
+  }
 
   third = mrb_ary_entry(out, -1);
   check(mrb_fixnum(third) == 11, "mrb_ary_entry with a negative index reads the last element");
