@@ -1044,7 +1044,7 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
       {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
       {"__nfcxx_fmaxf", {"llvm.maxnum.f32", 2}}, {"__nfcxx_fminf", {"llvm.minnum.f32", 2}},
       {"__nfcxx_sin_approx", {"llvm.sin.f32", 1}}, {"__nfcxx_cos_approx", {"llvm.cos.f32", 1}},
-      {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
+      {"__nfcxx_exp2_approx", {"llvm.exp2.f32", 1}}, {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
   auto fcall = [&](const std::string &fn, const std::vector<std::string> &as) {
     std::string sig, list;
     for (size_t i = 0; i < as.size(); i++) {

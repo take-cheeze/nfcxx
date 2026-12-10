@@ -196,6 +196,9 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // atomic, a call, a branch, a label, a barrier, a scope brace, or any instruction not known to be free of effects).
   // A failing check still traps before anything is written; only loads and arithmetic may run first.
   void merge_check_traps();
+  // the frame when nothing reads it: its pointer only feeds dead address computations (the slots of an inlined helper
+  // whose accesses all became registers): those lines and the depot go (ptxas drops the dead adds but keeps the frame)
+  void drop_dead_frame();
   void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
   std::unordered_map<std::string, char> addr_nonnull_;
   // pointer register or slot => the kernel pointer parameter ("%K"), or the let of a pointer field of a byval parameter,
