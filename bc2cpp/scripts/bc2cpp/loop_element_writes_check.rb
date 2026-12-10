@@ -12,7 +12,7 @@ require_relative '../../tools/mrbc_rb/mrbc_default.rb'
 # 2. With MRBC: the same four compiled from Ruby (the RITE bytecode the generator reads).
 #
 # Usage: [MRBC=path/to/mrbc] ruby scripts/bc2cpp/loop_element_writes_check.rb
-# BC2CPP_TOOL=path/to/bc2cpp.rb runs it against another tools tree (the before/after comparison).
+# BC2CPP_TOOL=path/to/legacy_cpp.rb runs it against another tools tree (the before/after comparison).
 
 require 'set'
 require 'tmpdir'

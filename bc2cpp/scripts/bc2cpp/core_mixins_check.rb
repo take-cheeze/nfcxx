@@ -85,7 +85,7 @@ check.call('a singleton def is a different owner',
 check.call('a longer name is not a definer of the shorter one', CoreMixins.definers_in('x.rb', sample, 'posi').empty?)
 
 if MrbcRbDefault.from_env
-  require_relative '../../tools/bc2cpp/bc2cpp'
+  require_relative '../../tools/bc2cpp/legacy_cpp'
   require_relative 'fixture_runtime'
   runtime = Bc2cppFixtureRuntime
   body_of = lambda do |code, fn|

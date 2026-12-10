@@ -32,7 +32,7 @@ Dir.mktmpdir('bc2cpp-route') do |tmp|
   # tree (image.rb and the runner's option list).
   root = File.join(tmp, 'checkout')
   FileUtils.mkdir_p(File.join(root, 'scripts'))
-  FileUtils.cp(File.join(REPO, 'scripts/bc2cpp'), File.join(root, 'scripts/bc2cpp'))
+  FileUtils.cp(File.join(REPO, 'scripts/bc2cpp-legacy'), File.join(root, 'scripts/bc2cpp-legacy'))
   File.symlink(File.join(REPO, 'bc2cpp'), File.join(root, 'bc2cpp'))
   report = 'echo "$0 $* MRBC=$MRBC BC2CPP_MRUBY=$BC2CPP_MRUBY WORLD=$BC2CPP_WORLD_ROOT"'
   executable(File.join(tmp, 'bytecode/bin/mruby'), report.sub('$0', 'BYTECODE'))
@@ -63,7 +63,7 @@ Dir.mktmpdir('bc2cpp-route') do |tmp|
            'BC2CPP_RUNNER' => nil, 'NFCXX_BACKEND' => nil, 'BC2CPP_RUNNER_CXX' => nil, 'BC2CPP_RUNNER_BUILD_DIR' => nil,
            'BC2CPP_STRICT_KEYS' => nil, 'BC2CPP_ESCAPE_REPORT' => nil }
   run = lambda do |env = {}|
-    stdout, stderr, status = Open3.capture3(base.merge(env), File.join(root, 'scripts/bc2cpp'), '--annotated', 'x.rb')
+    stdout, stderr, status = Open3.capture3(base.merge(env), File.join(root, 'scripts/bc2cpp-legacy'), '--annotated', 'x.rb')
     [stdout, stderr, status.exitstatus]
   end
   expect = lambda do |name, env, route, stderr_match: nil|

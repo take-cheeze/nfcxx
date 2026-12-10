@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# bc2cpp coverage probe for optcarrot: runs tools/bc2cpp/bc2cpp.rb against
+# bc2cpp coverage probe for optcarrot: runs tools/bc2cpp/legacy_cpp.rb against
 # optcarrot's own real source (3rd/optcarrot/lib) as its OWN closed world --
 # entirely separate from the real project's mruby-lcf/rgss/rpg2k registry --
 # and reports the same method-level attempted/compiled-clean/#error-reason
@@ -33,7 +33,7 @@ require_relative '../bc2cpp/compiled_gems'
 require_relative 'sealed_build'
 require 'fileutils'
 
-BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 MRBC = MrbcRbDefault.from_env
 OPTCARROT_LIB = File.join(ROOT, '3rd/optcarrot/lib')
 MRUBY_DIR = File.join(ROOT, '3rd/mruby')
@@ -56,13 +56,13 @@ cmd = [RbConfig.ruby, BC2CPP, '--annotated', *srcs].shelljoin
 Dir.mktmpdir do |dir|
   env['OUT_DIR'] = dir
   @stdout, @stderr, status = Open3.capture3(env, cmd)
-  raise "bc2cpp.rb failed (exit #{status.exitstatus}):\n#{@stderr[-6000..]}" unless status.success?
+  raise "legacy_cpp.rb failed (exit #{status.exitstatus}):\n#{@stderr[-6000..]}" unless status.success?
 end
 
 # Same section_lines/count helpers scripts/bc2cpp/coverage_report.rb uses.
 def section_lines(text, header)
   start = text.index("== #{header} ==")
-  raise "section #{header.inspect} not found in bc2cpp.rb's own diagnostic" unless start
+  raise "section #{header.inspect} not found in legacy_cpp.rb's own diagnostic" unless start
 
   rest = text[start..]
   stop = rest.index("\n==", 1)

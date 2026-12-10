@@ -11,7 +11,7 @@
 
 require 'set'
 require_relative 'check_support'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 ENV['BC2CPP_SIG_DIRS'] = ''
 suite = FixtureCheck.new('left_out_accessors_check')

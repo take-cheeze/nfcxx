@@ -12,7 +12,7 @@ require_relative '../../tools/mrbc_rb/mrbc_default.rb'
 
 require 'tmpdir'
 require 'set'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative '../../tools/bc2cpp/type_facts'
 
 unless MrbcRbDefault.from_env && File.executable?(MrbcRbDefault.from_env)

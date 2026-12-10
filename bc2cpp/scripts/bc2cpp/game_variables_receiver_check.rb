@@ -8,7 +8,7 @@
 #
 # Usage: ruby scripts/bc2cpp/game_variables_receiver_check.rb
 
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 failures = []
 check = lambda do |what, condition|

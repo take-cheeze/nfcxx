@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Runs bc2cpp.rb the way the closed build's compiled-gem codegen task does
+# Runs legacy_cpp.rb the way the closed build's compiled-gem codegen task does
 # (mruby-*-compiled/mrbgem.rake with bc2cpp_closed_world_env), for the
 require 'open3'
 require 'rbconfig'
@@ -38,7 +38,7 @@ module NomethodReviewedProbe
     gems.transform_values { |d| File.expand_path(d) }
   end
 
-  # The first line of each review-gate abort bc2cpp.rb prints (after every listing).
+  # The first line of each review-gate abort legacy_cpp.rb prints (after every listing).
   REVIEW_ABORT = /\Abc2cpp: \d+ (?:closed-world nomethod|closed-world proven-class miss) violation\(s\) /
   # The line each such abort ends with.
   REVIEW_ABORT_END = /\A(?:Read each site: |Run the verify build over the real workloads, )/
@@ -64,7 +64,7 @@ module NomethodReviewedProbe
         'BC2CPP_STATIC_DISPATCH_LISTS' => 'none',
       }
       world = closed_world_mrblib_srcs(root, core_gems: :canonical)
-      Open3.capture3(env, RbConfig.ruby, File.join(__dir__, 'bc2cpp.rb'), '--annotated', *world)
+      Open3.capture3(env, RbConfig.ruby, File.join(__dir__, 'legacy_cpp.rb'), '--annotated', *world)
     end
   end
 
@@ -104,7 +104,7 @@ module NomethodReviewedProbe
   def listing_run(gem_name, root, mrbc)
     out, err, status = run(gem_name, root, mrbc)
     unless status.success? || review_abort?(status, err)
-      raise "#{gem_name}: bc2cpp.rb failed (not on a review gate):\n#{failure_tail(err)}"
+      raise "#{gem_name}: legacy_cpp.rb failed (not on a review gate):\n#{failure_tail(err)}"
     end
 
     [out, err, status]

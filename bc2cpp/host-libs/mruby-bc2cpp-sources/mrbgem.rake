@@ -1,12 +1,12 @@
 # mruby-bc2cpp-sources: the bc2cpp source graph, compiled to bytecode and linked into this build, so that require loads
 # each file by name without eval.
 #
-# tools/bc2cpp/bake_sources.rb --dir writes every file reachable from tools/bc2cpp/bc2cpp.rb (each with its
+# tools/bc2cpp/bake_sources.rb --dir writes every file reachable from tools/bc2cpp/legacy_cpp.rb (each with its
 # require_relative and __FILE__ already resolved) under the build directory, so the sources are never copied into the
 # tree. mrbc then compiles each to a bytecode array in one generated C file, with a table from the baked name to the
 # array; MRubyRequire.load_baked(name) runs one array with mrb_load_irep. The build needs no mruby-eval.
 BC2CPP_SOURCES_ROOT = File.expand_path('../..', __dir__)
-BC2CPP_SOURCES_ENTRY = 'tools/bc2cpp/bc2cpp.rb'
+BC2CPP_SOURCES_ENTRY = 'tools/bc2cpp/legacy_cpp.rb'
 # Scripts the tools load by name rather than by require_relative: baked in with the entry, so that require finds them.
 BC2CPP_SOURCES_EXTRA = %w[scripts/rpg2k/closed_world_lint.rb
                          3rd/mruby/lib/mruby/presym.rb tools/rgss_tts_config.rb].freeze

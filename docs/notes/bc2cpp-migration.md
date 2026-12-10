@@ -205,7 +205,7 @@ notes say what each needed of the runtime):
 | `pathb_ssa_qbe` | 315 | `attr_accessor` of more than 14 names, a nested class shadowing a top-level constant, `Struct#to_s`, `Math`, `pack("H*")` and `pack("m0")`, `round(half: :even)`, Symbol blocks of more builtins |
 
 The bundle worlds (a script with the scripts it loads) are bundled by `tests/bc2cpp/bundle_script.rb` on both routes.
-They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. `optcarrot` is in
+They stay in `worlds.list` for the legacy C++ compiler. `optcarrot` is in
 `worlds-mrbbc.list` as well: its native route is `SCRIPT_WORLD_BACKEND=mrbbc tests/bc2cpp/run_optcarrot.sh` (a closed
 native bundle, built by mrbbc with the libuv runtime, that must give CRuby's checksum, 59662, for the 180 frames; see
 "Optcarrot's native route" in `mrbbc-pathb.md`). It takes about half a minute. Every world of `worlds.list` now has a

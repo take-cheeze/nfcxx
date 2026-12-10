@@ -7,7 +7,7 @@ Build from nfcxx's repository root (requires the EDG toolchain from `scripts/set
 
 ```sh
 scripts/setup-bc2cpp.sh
-scripts/bc2cpp --annotated path/to/program.rb
+scripts/bc2cpp-legacy --annotated path/to/program.rb
 ```
 
 The setup script fetches the pinned test world and the Prism/RBS submodules, then builds the optimized runner with
@@ -21,7 +21,7 @@ The runner-specific compiler setting keeps nfcxx's bootstrap helpers on the host
 `CXX=nfcxx` can make those helpers recursively build themselves.
 
 This executable runs baked mruby bytecode. The `bc2cpp-self` build, which translates bc2cpp's own Ruby methods to
-C++, is built by `scripts/setup-bc2cpp-self.sh` and run by `scripts/bc2cpp-self`; `scripts/bc2cpp` runs it in place
+C++, is built by `scripts/setup-bc2cpp-self.sh` and run by `scripts/bc2cpp-self`; `scripts/bc2cpp-legacy` runs it in place
 of this runner while it is fresh (`BC2CPP_RUNNER=auto|bytecode|self`).
 See [the self-AOT build instructions](../../../docs/notes/bc2cpp-self-aot.md).
 

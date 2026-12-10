@@ -1,7 +1,7 @@
-# The command's entry. The baked entry (tools/bc2cpp/bc2cpp.rb) runs its main block only when $PROGRAM_NAME is its own
+# The command's entry. The baked entry (tools/bc2cpp/legacy_cpp.rb) runs its main block only when $PROGRAM_NAME is its own
 # baked name, so the runner names it that way and requires it. ARGV is the command line, as the caller set it.
 module BC2CPPRunner
-  ENTRY = 'tools/bc2cpp/bc2cpp'.freeze
+  ENTRY = 'tools/bc2cpp/legacy_cpp'.freeze
   DEBUG_SOURCES = %w[escape_report cha_self_report guard_hint_report interface_table_report send_root_report site_origin_table
                      refine_report native_arms_report provable_error_report element_site_report receiver_proof_report
                      param_trace else_trace recv_trace owner_call_proof_note].map { |n| "tools/bc2cpp/#{n}" }.freeze

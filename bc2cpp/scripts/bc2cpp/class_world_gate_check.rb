@@ -19,7 +19,7 @@
 require 'tmpdir'
 require 'set'
 require_relative 'check_support'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative '../../tools/bc2cpp/class_body_scan'
 require_relative '../../tools/bc2cpp/class_world'
 require_relative '../../tools/bc2cpp/class_world_gate'

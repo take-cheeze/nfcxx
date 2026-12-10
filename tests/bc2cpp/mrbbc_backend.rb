@@ -7,7 +7,6 @@ require 'fileutils'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
-require_relative '../../bc2cpp/tools/bc2cpp/backend'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 
 root = File.expand_path('../..', __dir__)
@@ -26,13 +25,6 @@ check = lambda do |message, condition|
 
   checks += 1
 end
-%w[cpp mrbbc].each do |name|
-  argv = ["--backend=#{name}", 'one.rb', 'two.rb']
-  check.call('backend selector changes the source list', Bc2cppBackend.take_argv!(argv) == name && argv == %w[one.rb two.rb])
-end
-argv = ['one.rb']
-check.call('the default backend is C++', Bc2cppBackend.take_argv!(argv) == 'cpp' && argv == ['one.rb'])
-
 Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   # The backend needs no world signature files, native metadata, external mrbc, or inherited C++ controls.
   env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
@@ -72,12 +64,16 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   end
 
   %w[8 4 16].each do |value|
-    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", source])
+    output, error, status = run.call(["--mrbbc-value=#{value}", source])
     check.call("lowering failed: #{error}", status.success? && output.start_with?('(ir-module '))
     direct, error, status = Open3.capture3(lower, "--value=#{value}", File.join(dir, 'fixture.mrb'))
     check.call("adapter differs from mrbbc: #{error}", status.success? && direct == output)
     check.call("wrong result for layout #{value}", build_and_run.call(output, value, "method#{value}") == "42\n")
   end
+  direct, error, status = Open3.capture3(lower, '--value=16', File.join(dir, 'fixture.mrb'))
+  check.call("direct RITE lowering failed: #{error}", status.success?)
+  output, error, status = run.call(['--mrbbc-value=16', File.join(dir, 'fixture.mrb')])
+  check.call("RITE input differs from direct lowering: #{error}", status.success? && output == direct)
   check.call('a filename was executed by a shell', !File.exist?(File.join(dir, 'injected')))
 
   first = File.join(dir, 'class.rb')
@@ -169,9 +165,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     output, error, status = run.call(['--backend=mrbbc', *args])
     check.call("invalid mrbbc arguments accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end
-  [['--backend=unknown', source], ['--backend'], ['--backend=cpp', '--backend=mrbbc', source],
-   ['--mrbbc-value=8', source], ['--mrbbc-pointer=4', source], ['--mrbbc-emit=c', source],
-   ['--mrbbc-native=foo', source]].each do |args|
+  [['--backend=unknown', source], ['--backend'], ['--backend=cpp', source],
+   ['--backend=mrbbc', '--backend=mrbbc', source]].each do |args|
     output, error, status = run.call(args)
     check.call("invalid backend selector accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end

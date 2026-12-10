@@ -61,7 +61,7 @@ mrbc = File.join(bootstrap, 'bc2cpp-runner/bin/mrbc')
 generation = File.join(out, 'generation')
 inputs = File.join(generation, 'inputs')
 FileUtils.mkdir_p(inputs)
-files = bake('tools/bc2cpp/bc2cpp.rb').filter_map do |name, source|
+files = bake('tools/bc2cpp/legacy_cpp.rb').filter_map do |name, source|
   next if BC2CPPRunner::DEBUG_SOURCES.include?(name)
   path = File.join(inputs, "#{name}.rb")
   FileUtils.mkdir_p(File.dirname(path))
@@ -126,7 +126,7 @@ unless File.file?(stamp) && File.read(stamp) == fingerprint && outputs.all? { |p
     'environment' => env, 'fingerprint' => fingerprint))
   File.open(main, 'w') do |output|
     File.open(File.join(generation, 'generation.log'), 'w') do |log|
-      ok = system(env, RbConfig.ruby, '--yjit', File.join(tree, 'tools/bc2cpp/bc2cpp.rb'),
+      ok = system(env, RbConfig.ruby, '--yjit', File.join(tree, 'tools/bc2cpp/legacy_cpp.rb'),
                   '--annotated', *files, out: output, err: log)
       abort "self code generation failed; see #{log.path}" unless ok
     end
