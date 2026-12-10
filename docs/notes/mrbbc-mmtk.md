@@ -8,7 +8,7 @@ build is unchanged: the runtime's own collector, which remains the only one for 
 
 ```
 tools/mmtk-mrbbc/build.sh            # cargo: tools/mmtk-mrbbc/target/release/libmmtk_mrbbc.a
-tools/mmtk-mrbbc/build.sh mrustc     # mrustc, the crates' C through nfcc: build/mmtk-mrustc/libmmtk_mrbbc.a
+tools/mmtk-mrbbc/build.sh mrustc     # mrustc, the monomir route (Path B, QBE): build/mmtk-monomir/libmmtk_mrbbc-monomir.a
 tests/mrbbc/mmtk/run.sh              # gc_test, fiber_test (3 stack kinds) at both thresholds, then tests/mrbbc/lower/run.sh
 MRBBC_MMTK_BUILD=mrustc tests/mrbbc/mmtk/run.sh   # the same with the mrustc build (MRBBC_MMTK_LIB=<archive>: a built one)
 cc -DMRBBC_GC_MMTK=1 ... mrbrt.c prog.o libmmtk_mrbbc.a -lpthread -ldl -lm -latomic
@@ -74,10 +74,13 @@ is the hand-off to the GC workers: a forced collection costs about 1.1-1.4 ms wi
 
 ## mrustc
 
-`tools/mmtk-mrbbc/build.sh mrustc` (`mrustc.sh`) builds the binding and its 82 crates (mmtk, crossbeam, rayon's
+`tools/mmtk-mrbbc/build.sh mrustc` (`monomir.sh`, [mrustc-monomir.md](mrustc-monomir.md), "The MMTk binding") builds the
+binding with mrustc through the monomir route: `mrustc.sh` first builds it and its 82 crates (mmtk, crossbeam, rayon's
 pieces, bytemuck, sysinfo, the proc macros and the build scripts among them) with mrustc and minicargo
-(`scripts/setup-mrustc.sh`), and compiles the C that mrustc emits with nfcc (`MRBBC_MMTK_CC`, any C compiler; the
-standard library is the one `setup-mrustc` built, with gcc). mrustc has no staticlib, so the archive is the crates'
+(`scripts/setup-mrustc.sh`), their C by gcc (`MRBBC_MMTK_CC`); then each crate the archive links is dumped as
+monomorphised MIR and goes through `monomir-to-pathb.rb`, Path B and QBE in place of its gcc object (35 of 36; the
+standard library is the one `setup-mrustc` built, with gcc). The earlier route, mrustc's C compiled by nfcc, is
+dropped. mrustc has no staticlib, so the archive is the crates'
 `.rlib.o` objects plus the C of a small executable (`mrustc/glue.rs`, without its `main`), which carries the allocator
 shim and the panic handler; its own link fails (the runtime's callbacks are missing) and is not needed.
 
@@ -101,9 +104,8 @@ What it took, besides `cargo vendor`:
   instruction selection asserts on. Not in the take-cheeze/qbe pin yet.
 - The mrustc std calls libatomic for 128-bit compare-and-swap: link with `-latomic`.
 
-Status of the C compiler: with gcc as `MRBBC_MMTK_CC` the archive builds and passes the runtime checks above. With
-nfcc on strict Path B (`NFCXX_PATHB_FALLBACK=0`) the build is in progress: the four Path B fixes above were what the
-first crates needed; the rest of the crates had not all been compiled through it when this was written.
+Status: the monomir archive passes the runtime checks above (8 of 8), about 5x slower than the gcc objects (gc_test
+about 8 minutes against 1.5). The Path B fixes above were made for the dropped C route and stay, with their tests.
 
 ## What is next
 
