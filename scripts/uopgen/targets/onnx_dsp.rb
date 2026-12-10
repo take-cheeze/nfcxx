@@ -257,10 +257,11 @@ module UopGen
       inplace = {}
       # where a node's f32 output goes: its graph output's slice; for a state output, the state input's region when every
       # reader of the input comes before node i (the program then loops nothing back); else a new region
-      dest = lambda do |name, dims, i, dt = :f32|
+      # (self_ok: node i itself may read the state input, as ScatterElements, which writes its data in place, does)
+      dest = lambda do |name, dims, i, dt = :f32, self_ok: false|
         nbytes = dims.reduce(1, :*) * (dt == :i64 ? 8 : 4)
         o = alias_of[name]
-        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i } &&
+        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i || (self_ok && r == i) } &&
            in_by_name[sin].dims.reduce(1, :*) * OM::ELEM_BYTES.fetch(in_by_name[sin].dtype) == nbytes
           inplace[o] = true
           next Val.new(input_regions[sin] ||= add_region.call(nbytes), 0, dt, dims)
@@ -594,6 +595,38 @@ module UopGen
           sr = add_region.call(sc.data.bytesize, sc.data)
           nm, src, nt = OPS.gather_rows_i8(idx.n, nrow, rowlen)
           call.call(nm, src, [y.arg, [qr, 0, q.data.bytesize], [sr, 0, sc.data.bytesize], idx.arg], nt)
+          vals[oname] = y
+        when ["", "Expand"]
+          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
+          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
+          x = f32.call(node.inputs[0]) if x.dtype == :f16
+          od = OPS.broadcast(x.dims, ints.call(node.inputs[1]))
+          y = dest.call(oname, od, ni, x.dtype)
+          nm, src, nt = OPS.expand(x.dims, od, x.dtype == :i64 ? "long long" : "float")
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
+        when ["", "ScatterElements"]
+          # data with updates written at indices along axis. A state's next value is written into the state input's region
+          # (only the updated elements: a KV cache's new rows); otherwise data is copied first
+          raise Error, "#{node.name}: ScatterElements reduction #{node["reduction"]}: only none" unless [nil, "none"].include?(node["reduction"])
+
+          x = f32.call(node.inputs[0])
+          idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
+          raise Error, "#{node.name}: ScatterElements indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
+
+          upd = f32.call(node.inputs[2])
+          raise Error, "#{node.name}: indices #{idx.dims.inspect} and updates #{upd.dims.inspect} differ" unless idx.dims == upd.dims
+          raise Error, "#{node.name}: updates #{upd.dims.inspect} of rank other than data's #{x.dims.inspect}" unless upd.dims.size == x.dims.size
+
+          ax = node["axis"] || 0
+          ax += x.dims.size if ax.negative?
+          y = dest.call(oname, x.dims, ni, self_ok: true)
+          unless y.reg == x.reg && y.off == x.off
+            nm, src, nt = OPS.copy(x.dims, OPS.strides(x.dims), 0, x.n, "nx_copy")
+            call.call(nm, src, [y.arg, x.arg], nt)
+          end
+          nm, src, nt = OPS.scatter_elements(x.dims, upd.dims, ax)
+          call.call(nm, src, [y.arg, idx.arg, upd.arg], nt)
           vals[oname] = y
         else
           raise Error, "op #{node.domain.empty? ? "" : "#{node.domain}::"}#{op} (#{node.name}) is not supported yet"

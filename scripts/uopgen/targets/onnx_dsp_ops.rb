@@ -234,6 +234,8 @@ module UopGen
       unit << "float* o = data0_#{n} + #{offset_c("u", outer, ost)};\n"
       if vec
         loads = ins.each_index.map { |j| st[j].last.to_i.zero? ? "vsplat(in#{j}[0])" : "LD(in#{j} + k)" }
+        # unrolled: one vector's exp / reciprocal is a long dependent chain of qf32 ops, and four independent ones interleave
+        unit << "#pragma clang loop unroll_count(4)\n" if (inner % 128).zero?
         unit << "for (int k = 0; k < #{inner}; k += 32) ST(o + k, #{vf_expr(expr, loads)});"
       else
         loads = ins.each_index.map { |j| "vsplat(in#{j}[k * #{st[j].last.to_i}])" }
@@ -487,6 +489,24 @@ module UopGen
     end
 
     # ***** Cast int64 -> float *****
+    # ScatterElements (reduction none) into data already in the output: out[.., idx[u], ..] = upd[u] along axis, one update
+    # element a unit (a negative index counts from the end)
+    def self.scatter_elements(data, upd, axis)
+      n, m = data.reduce(1, :*), upd.reduce(1, :*)
+      ds, us = strides(data), strides(upd)
+      off = upd.each_index.reject { |d| d == axis }.map { |d| "(u / #{us[d]} % #{upd[d]}) * #{ds[d]}" }
+      unit = "long long i = data1_#{m}[u];\nif (i < 0) i += #{data[axis]};\n" \
+             "data0_#{n}[#{(off + ["(int)i * #{ds[axis]}"]).join(" + ")}] = data2_#{m}[u];"
+      kernel("nx_scatter_#{upd.join("x")}", [["float", n], ["long long", m], ["float", m]], m, unit, threads: threads(m, m * 4))
+    end
+
+    # Expand: x (dims ins, numpy-broadcast) to out, one element a unit; ty the C element type (float or long long)
+    def self.expand(ins, out, ty)
+      n, m = out.reduce(1, :*), ins.reduce(1, :*)
+      unit = "data0_#{n}[u] = data1_#{m}[#{offset_c("u", out, bstrides(ins, out))}];"
+      kernel("nx_expand_#{ty == "float" ? "" : "i64_"}#{out.join("x")}", [[ty, n], [ty, m]], n, unit, threads: threads(n, n))
+    end
+
     def self.cast_i64_f32(n)
       kernel("nx_cast_#{n}", [["float", n], ["long long", n]], n, "data0_#{n}[u] = (float)data1_#{n}[u];")
     end

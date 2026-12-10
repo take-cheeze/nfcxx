@@ -103,3 +103,33 @@ def test_loop():
 
 if __name__ == "__main__":
     test_loop()
+
+
+def test_scatter():
+    """scatter_inputs (export_q8b.py --scatter): a cache written row by row at wslot, padding rows repeating the last real
+    row, equals the wsel / wmask write (cache * (1 - wmask) + wsel @ rows) for single-sequence and batched blocks"""
+    import run_q8b as Q
+    from run_phone_spec import block_inputs
+    rng = np.random.default_rng(5)
+    rows, C = 8, 64
+    emb = rng.standard_normal((50, 3)).astype(np.float32)
+    cases = [block_inputs(emb[[4, 5, 6]], 10, rows, C), block_inputs(emb[list(range(8))], 0, rows, C),
+             Q.batch_inputs(emb, [(0, 5, 0), (0, 6, 1), (3, 7, 4), (1, 9, 0)], rows, C, 16)]
+    for hidden, pos, mask, wsel, wmask in cases:
+        sm = Q.slot_mask(mask, wsel, wmask)
+        h2, p2, m2, wslot = Q.scatter_inputs(hidden, pos, sm, wsel)
+        n = int(wmask.sum())
+        assert (h2[:n] == hidden[:n]).all() and (p2[:n] == pos[:n]).all() and (m2[:n] == sm[:n]).all()
+        assert all((x[n:] == x[n - 1]).all() for x in (h2, p2, m2, wslot))
+        cache = rng.standard_normal((C, 3)).astype(np.float32)
+        vals = h2  # the keys a row computes: a function of its hidden state, position and mask
+        want = cache * (1 - wmask) + wsel @ vals
+        got = cache.copy()
+        for r in range(rows):
+            got[wslot[r]] = vals[r]
+        assert (got == want).all()
+    print("scatter inputs ok")
+
+
+if __name__ == "__main__":
+    test_scatter()
