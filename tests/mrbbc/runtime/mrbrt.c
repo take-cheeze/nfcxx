@@ -18166,9 +18166,10 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   roots[0] = args[0];
   roots[1] = *blk;
   host_read(&roots[2], fd, 1);
+  /* before the object's allocation: defining the methods allocates, and the object is not a root until set_obj */
+  file_io_define(host_class("File"));
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
-  file_io_define(o->cls);
   o->ivars = NULL;
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
