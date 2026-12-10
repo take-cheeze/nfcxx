@@ -5,7 +5,7 @@
 # error paths. See docs/notes/ffi.md.
 # The ABI integration: abi_gcc.c, built by the system C compiler, and abi_host.cpp, built by nfcxx, print the same lines for
 # the functions of abi.h. Their output must match.
-#   NFCXX_BACKEND=gcc|pathb|qbe   (default: pathb and gcc; the poly part (the mruby build of scripts/setup-poly.sh) is Path B or gcc only)
+#   NFCXX_BACKEND=gcc|pathb|qbe   (default: pathb and gcc; the poly part (Ruby on nfcast-rb, scripts/setup-poly-rb.sh) is Path B or gcc only)
 cd "$(dirname "$0")/../.."
 root=$PWD
 backends=${NFCXX_BACKEND:-"pathb gcc"}
@@ -40,13 +40,14 @@ for be in $backends; do
   else
     echo "FAIL $be abi (host build)"; head -20 <<<"$out"; fail=1
   fi
-  # The same through nfcpoly scripts: mruby (Ruby) always, and Python when the CPython development files are installed
-  # (lib/ffi/nfcffi_poly.hpp). The mruby build is scripts/setup-poly.sh, once per back end.
-  defs=(-DTEST_RUBY); incs=(); libs=(); srcs=(lib/poly/nfcpoly_mruby.cpp)
-  if out=$(NFCXX_BACKEND=$be scripts/setup-poly.sh 2>&1); then
-    incs+=(-I build/poly/$be/include); libs+=(build/poly/$be/lib/libmruby.a)
+  # The same through nfcpoly scripts: Ruby (nfcast-rb, lib/poly/nfcpoly_rb.cpp) always, and Python when the CPython
+  # development files are installed (lib/ffi/nfcffi_poly.hpp). The Ruby engine is scripts/setup-poly-rb.sh's shared library
+  # (one for both back ends).
+  defs=(-DTEST_RUBY); incs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb); libs=(); srcs=(lib/poly/nfcpoly_rb.cpp)
+  if out=$(scripts/setup-poly-rb.sh 2>&1); then
+    libs+=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
   else
-    echo "FAIL $be ffi poly (mruby build)"; tail -10 <<<"$out"; fail=1; continue
+    echo "FAIL $be ffi poly (nfcast-rb engine build)"; tail -10 <<<"$out"; fail=1; continue
   fi
   langs="ruby"
   if command -v python3-config >/dev/null && pyinc=$(python3-config --includes 2>/dev/null) && pylib=$(python3-config --ldflags --embed 2>/dev/null) &&

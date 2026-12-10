@@ -9,6 +9,10 @@
 // --prune-uncalled[=strict] leaves out the bodies of the methods nothing can call (mrb_lower.hpp, LowerOptions); --keep-name
 // and --keep-names=FILE (one name a line) add names the natives or the runtime call by name.
 //
+// --module=METHOD_BASE,BLOCK_BASE lowers an open-world module, one of several loaded into one runtime (nfcast-rb's World;
+// LowerOptions::module_mode); --native-method=NAME and --native-methods=FILE (one name a line) name the methods defined
+// outside the module (by the modules before it, or in C), which its sends look up at run time.
+//
 // --gems=GEM,... (the build's gems, with their dependencies) and --without-gem=GEM (a gem taken out, with the gems that depend
 // on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
 // NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
@@ -198,6 +202,26 @@ int main(int argc, char **argv) {
         if (!line.empty()) options.keep_names.push_back(line);
     } else if (arg.compare(0, 16, "--native-method=") == 0) {
       options.native_methods.push_back(arg.substr(16));
+    } else if (arg.compare(0, 17, "--native-methods=") == 0) {
+      // one name per line
+      std::ifstream names(arg.substr(17));
+      if (!names) {
+        std::fprintf(stderr, "%s: cannot open\n", arg.substr(17).c_str());
+        return 1;
+      }
+      for (std::string line; std::getline(names, line);)
+        if (!line.empty()) options.native_methods.push_back(line);
+    } else if (arg.compare(0, 9, "--module=") == 0) {
+      // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp, LowerOptions::module_mode)
+      int mb = -1, bb = -1;
+      char tail = 0;
+      if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 || mb < 0 || bb < 0 || mb >= 16384) {
+        usage = true;
+      } else {
+        options.module_mode = true;
+        options.method_base = mb;
+        options.block_base = bb;
+      }
     } else if (path == nullptr && arg.compare(0, 2, "--") != 0) {
       path = argv[i];
     } else {
@@ -217,7 +241,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0]);
     return 2;

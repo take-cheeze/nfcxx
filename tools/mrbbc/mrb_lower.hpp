@@ -64,6 +64,15 @@ struct LowerOptions {
   // interpreter does for any program. The method and block numbers are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
+  // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
+  // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
+  // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it
+  // does not define is looked up at run time (another module's or a native method, or NoMethodError) instead of refused;
+  // `initialize` is always looked up so; and a method the lookup finds outside the module's own numbers is run by the
+  // runtime's dispatch (mrbbc_native_user_call, which hands it to the module that has it). The names other modules define
+  // are given as native_methods. Off (the default), the output is the closed program's, unchanged.
+  bool module_mode = false;
+  int method_base = 0, block_base = 0;
   // --trace-reflection: each reflective call site of a method body (a send, __send__, public_send, method, ... with a name
   // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
   // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.

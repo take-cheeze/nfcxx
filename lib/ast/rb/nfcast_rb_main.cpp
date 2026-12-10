@@ -124,11 +124,18 @@ bool tier_setup(const std::string& ir_text) {
   std::string base = xdg && *xdg ? xdg : std::string(env_or("HOME", "/tmp")) + "/.cache";
   t.dir = env_or("NFCAST_RB_CACHE", (base + "/nfcast-rb").c_str());
   t.emit = env_or("NFCAST_RB_EMIT", NFCAST_RB_ROOT "/build/mrbbc-scripts/pathb-qbe-emit");
-  t.emit_cmd = quote(t.emit);
-  if (!std::getenv("NFCAST_RB_EMIT") && access(t.emit.c_str(), X_OK) != 0) {
-    // the emitter as a script (setup-mrbbc-scripts.rb builds the native one)
-    t.emit = NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb";
-    t.emit_cmd = quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " + quote(t.emit);
+  t.emit_cmd = quote(t.emit) + " \"$1\"";
+  const std::string script_emit =
+      quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " + quote(NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb") + " \"$1\"";
+  if (!std::getenv("NFCAST_RB_EMIT")) {
+    if (access(t.emit.c_str(), X_OK) != 0) {
+      // the emitter as a script (setup-mrbbc-scripts.rb builds the native one)
+      t.emit = NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb";
+      t.emit_cmd = script_emit;
+    } else {
+      // a native emitter built from an older tree can refuse IR the current lowerer writes: the script is the reference
+      t.emit_cmd = "{ " + t.emit_cmd + " || " + script_emit + "; }";
+    }
   }
   t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
   t.cc = env_or("CC", "cc");
@@ -155,7 +162,7 @@ std::string compile_command() {
   Tier& t = g_tier;
   t.tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
   const std::string& tmp = t.tmp;
-  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; build() { " + t.emit_cmd + " \"$1\" > " + quote(tmp + ".ssa") +
+  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; build() { " + t.emit_cmd + " > " + quote(tmp + ".ssa") +
          " && " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + " && " + quote(t.cc) +
          " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; }; build " +
          quote(tmp + ".ir") + " || build " + quote(tmp + ".plain.ir") + "; mv -f " + quote(tmp + ".so") + " " + quote(t.so);

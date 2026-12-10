@@ -15,18 +15,24 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nfcast_rb {
 
 struct Module;
 
 // Parse IR text (one module) and prepare it to run. Returns nullptr and sets *err on a malformed module or one that uses
-// what the interpreter does not run (named in *err).
+// what the interpreter does not run (named in *err). A process may load several modules: each has its own functions,
+// globals and statistics (the runtime's calls into them go through the host; nfcast_rb_world.hpp joins modules lowered
+// with mrbbc_lower --module into one runtime).
 Module* load(const std::string& text, std::string* err);
 
 // The address the C code reaches the module's function NAME at (a trampoline into the interpreter, or the compiled body), or
 // nullptr when the module has no such function.
 void* function_address(Module* m, const char* name);
+
+// The names of the module's functions, in the order of the IR.
+std::vector<std::string> function_names(Module* m);
 
 // On-stack replacement: the IR of the extra functions a compiled object needs so that a call running in the interpreter can
 // move to compiled code at a loop header. For each function of the module TEXT with a loop (a backward goto), a function
