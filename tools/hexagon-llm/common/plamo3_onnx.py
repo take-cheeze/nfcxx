@@ -664,7 +664,7 @@ MASSIVE_CHANNEL = 380
 
 
 def build_layer_split(
-    model, layer_idx, out_path, cache_len=1023, external=False, massive=MASSIVE_CHANNEL
+    model, layer_idx, out_path, cache_len=1023, external=False, massive=MASSIVE_CHANNEL, kv_split=False
 ):
     """One decoder layer with the residual stream split into the ordinary channels and one
     ``massive`` channel, so that a quantized compile gives each its own range.
@@ -678,10 +678,19 @@ def build_layer_split(
     Every norm is computed from the full mean square (the two parts added), and every linear
     that reads the residual is the ordinary-channel rows plus the massive channel's row, so the
     result equals ``build_layer``'s up to float rounding.
+
+    ``kv_split``: the caches are one input per KV head, past_k_<j> / past_v_<j> float32 [1, C, hd], and the new
+    slot one output per head, k_new_<j> / v_new_<j> float32 [1, 1, hd]. Each output can then be bound straight
+    into its cache buffer at slot p (the AX8850 runner does that instead of 8 device copies per layer and token).
     """
     b = _Builder()
     c = _common(b, model)
     H, inter, nh, nkv, hd = model.H, model.I, model.nh, model.nkv, model.hd
+    if kv_split:
+        past_k = b.node("Concat", [f"past_k_{j}" for j in range(nkv)], axis=0)
+        past_v = b.node("Concat", [f"past_v_{j}" for j in range(nkv)], axis=0)
+    else:
+        past_k, past_v = "past_k", "past_v"
     g = nh // nkv
     q_dim, k_dim = nh * hd, nkv * hd
     keep = np.array([i for i in range(H) if i != massive])
@@ -777,8 +786,8 @@ def build_layer_split(
         return b.node("Add", [b.node("Mul", [x, cos_p]), b.node("Mul", [rot, sin_p])])
 
     q, k = rope(q), rope(k)
-    kall = b.node("Concat", ["past_k", k], axis=1)
-    vall = b.node("Concat", ["past_v", v], axis=1)
+    kall = b.node("Concat", [past_k, k], axis=1)
+    vall = b.node("Concat", [past_v, v], axis=1)
     qg = b.node(
         "Reshape", [q, b.const("sp_shape_qg", np.array([nkv, g, 1, hd], np.int64))]
     )
@@ -845,22 +854,36 @@ def build_layer_split(
     mo_m, mo_c = split_full(mo)
     b.nodes.append(h.make_node("Add", [h1m, mo_m], ["hidden_m_out"]))
     b.nodes.append(h.make_node("Add", [h1c, mo_c], ["hidden_c_out"]))
-    b.nodes.append(h.make_node("Identity", [k], ["k_new"]))
-    b.nodes.append(h.make_node("Identity", [v], ["v_new"]))
     inputs = [
         h.make_tensor_value_info("hidden_m", T.FLOAT, [1, H - 1]),
         h.make_tensor_value_info("hidden_c", T.FLOAT, [1, 1]),
         h.make_tensor_value_info("position_ids", T.INT64, [1]),
-        h.make_tensor_value_info("past_k", T.FLOAT, [nkv, cache_len, hd]),
-        h.make_tensor_value_info("past_v", T.FLOAT, [nkv, cache_len, hd]),
-        h.make_tensor_value_info("attn_mask", T.FLOAT, [1, cache_len + 1]),
     ]
     outputs = [
         h.make_tensor_value_info("hidden_m_out", T.FLOAT, [1, H - 1]),
         h.make_tensor_value_info("hidden_c_out", T.FLOAT, [1, 1]),
-        h.make_tensor_value_info("k_new", T.FLOAT, [nkv, 1, hd]),
-        h.make_tensor_value_info("v_new", T.FLOAT, [nkv, 1, hd]),
     ]
+    if kv_split:
+        ones = b.const("sp_split_kv", np.ones(nkv, np.int64))
+        for name, x in (("k", k), ("v", v)):
+            parts = b.node_multi("Split", [x, ones], nkv, axis=0)
+            for j in range(nkv):
+                b.nodes.append(h.make_node("Identity", [parts[j]], [f"{name}_new_{j}"]))
+        for name in ("k", "v"):
+            inputs += [h.make_tensor_value_info(f"past_{name}_{j}", T.FLOAT, [1, cache_len, hd]) for j in range(nkv)]
+        outputs += [h.make_tensor_value_info(f"{name}_new_{j}", T.FLOAT, [1, 1, hd]) for name in ("k", "v") for j in range(nkv)]
+    else:
+        b.nodes.append(h.make_node("Identity", [k], ["k_new"]))
+        b.nodes.append(h.make_node("Identity", [v], ["v_new"]))
+        inputs += [
+            h.make_tensor_value_info("past_k", T.FLOAT, [nkv, cache_len, hd]),
+            h.make_tensor_value_info("past_v", T.FLOAT, [nkv, cache_len, hd]),
+        ]
+        outputs += [
+            h.make_tensor_value_info("k_new", T.FLOAT, [nkv, 1, hd]),
+            h.make_tensor_value_info("v_new", T.FLOAT, [nkv, 1, hd]),
+        ]
+    inputs.append(h.make_tensor_value_info("attn_mask", T.FLOAT, [1, cache_len + 1]))
     graph = h.make_graph(
         b.nodes, f"plamo3_layer{layer_idx}_split", inputs, outputs, b.inits
     )
