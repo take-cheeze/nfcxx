@@ -421,6 +421,7 @@ struct Ctx {
   EscPlan *esc = nullptr;  // objects that do not escape: the plan of a method's body (esc_plan), read by the call sites' hooks
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
+  std::set<std::string> raw_slots;  // slots of the function that the collector does not read (iter_inline's disp)
 
   Ctx(Shared &s, const mrb::Irep &i, Kind k, unsigned frame_regs)
       : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {}
@@ -5671,32 +5672,119 @@ bool lambda_is_strict(const mrb::Irep &body) {
   return true;
 }
 
-// Builtin iterators as loops in the caller (iter_inline). `recv.each { |x| }`, `map`/`collect`, `n.times`, `upto(m)` and
-// `downto(m)` of a name the program does not define (the closed world of the builtins lower_send already takes) run the block
-// with no closure and no yield: a loop in the caller steps the receiver (mrbbc_it_begin, mrbbc_it_next, in a slot of the frame)
-// and calls the block's function mrb_bN directly with the caller's frame as its frame and home, as the closure would give
-// them. The BLOCK right before the call is emitted only on the other path: when the receiver is not the builtin's (a Hash, a
-// Range, a String ...; mrbbc_it_begin says so at run time) the closure is made and lower_send's call runs, as before.
+// Builtin iterators as loops in the caller (iter_inline). `recv.each { |x| }`, `map`/`collect`, `each_with_index`,
+// `select`/`filter`, `reject`, `inject`/`reduce` (with or without an initial value), `sum`, `count`, `any?`, `all?`,
+// `each_with_object(obj)`, `each_pair`, `each_key`, `each_value`, `n.times`, `upto(m)`, `downto(m)` and `step(m[, by])` of a
+// name the program does not define (the closed world of the builtins lower_send already takes) run the block with no
+// closure and no yield: a loop in the caller steps the receiver (mrbbc_it_begin, mrbbc_it_next, in a slot of the frame) and
+// calls the block's function mrb_bN directly with the frames a closure would give it. The BLOCK right before the call is
+// emitted only on the other path: when the receiver is not the builtin's (a Set, a Lazy, a String, an Array of an
+// Enumerator's several values ...; mrbbc_it_begin says so at run time) the closure is made and lower_send's call runs, as
+// before. each takes an Array, a Hash (its pairs) and a Range of Integers; the other Array methods take an Array only.
 //
 // A site: the SENDB's BLOCK is the instruction before it and writes its block register (a temporary), no jump lands on the
-// SENDB, the creator is a method or the main program (the block's depth is 1: its disp is empty), and the block is one the
-// direct call runs as mrbbc_yield would (iter_block_ok).
-enum IterKind : int { kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4 };
-constexpr std::size_t kItSlots = 7;  // the runtime's MRBBC_IT_SLOTS
+// SENDB, and the block is one the direct call runs as mrbbc_yield would (iter_block_ok). The creator is a method, the main
+// program or a block (not a lambda's or a define_method's body, nor a block in one): a block made by a block gets the
+// creator's frame, its home (%4) and, when it reads it (iter_needs_disp), a disp made in a slot of the creator
+// (mrbbc_it_disp), as mrbbc_block_nested would make the closure's.
+enum IterKind : int {
+  kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4, kItEachWithIndex = 5, kItSelect = 6, kItReject = 7,
+  kItInjectInit = 8, kItInject = 9, kItSum = 10, kItCount = 11, kItAny = 12, kItAll = 13, kItEachWithObject = 14,
+  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19
+};
+constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
+constexpr std::size_t kItSlots = 10;  // the runtime's MRBBC_IT_SLOTS
 struct IterSite {
   std::size_t block_pc = 0;
   int kind = kItEach;
   const mrb::Irep *body = nullptr;
+  unsigned nargs = 0;   // the call's arguments (R[a+1] ..)
+  bool pairs2 = false;  // the block has exactly two required parameters: Hash#each passes the key and the value as two
+  bool disp = false;    // the block reads a disp (iter_needs_disp): the site fills one in a slot of the creator
 };
 
+// The kind of a builtin iterator call of n arguments with a block, -1 for none.
+int iter_kind_of(const std::string &name, unsigned n) {
+  if (n == 0) {
+    if (name == "each") return kItEach;
+    if (name == "map" || name == "collect") return kItMap;
+    if (name == "times") return kItTimes;
+    if (name == "each_with_index") return kItEachWithIndex;
+    if (name == "select" || name == "filter") return kItSelect;
+    if (name == "reject") return kItReject;
+    if (name == "inject" || name == "reduce") return kItInject;
+    if (name == "sum") return kItSum;
+    if (name == "count") return kItCount;
+    if (name == "any?") return kItAny;
+    if (name == "all?") return kItAll;
+    if (name == "each_pair") return kItEachPair;
+    if (name == "each_key") return kItEachKey;
+    if (name == "each_value") return kItEachValue;
+  } else if (n == 1) {
+    if (name == "upto") return kItUpto;
+    if (name == "downto") return kItDownto;
+    if (name == "inject" || name == "reduce") return kItInjectInit;
+    if (name == "each_with_object") return kItEachWithObject;
+    if (name == "step") return kItStep1;
+  } else if (n == 2 && name == "step") {
+    return kItStep2;
+  }
+  return -1;
+}
+
+// Whether a block run directly reads the disp it is given: at depth 3 and more its upvars past level 1 are there
+// (mrbbc_upframe), and a block it makes (a closure, or a block it runs directly) takes it on (mrbbc_block_nested,
+// mrbbc_it_disp). At depth 1 and 2 the frame and the home are enough.
+bool iter_needs_disp(const Shared &sh, const mrb::Irep &body) {
+  return sh.depth.at(&body) >= 3 || makes_frame_closure(body);
+}
+
+// Whether a block may be the creator of sites: a block that is not a lambda's or a define_method's body and not in one (their
+// frames, returns and upvars are their own).
+bool iter_block_creator_ok(const Shared &sh, const mrb::Irep &irep) {
+  for (const mrb::Irep *b = &irep; b != nullptr && sh.block_ids.count(b) != 0;) {
+    if (sh.lambda_bodies.count(b) != 0 || sh.dm_bodies.count(b) != 0) return false;
+    const auto it = sh.creator.find(b);
+    b = it == sh.creator.end() ? nullptr : it->second;
+  }
+  return sh.depth.count(&irep) != 0;
+}
+
+std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                                                  Kind kind);
+
+// Whether every closure a function makes is the block of an iter_inline site whose other path keeps it no longer than the call:
+// the builtins of the other path (mrbbc_iter, mrbbc_iter2, mrbbc_each_with_index, mrbbc_blk_misc, mrbbc_int_times,
+// mrbbc_int_step and the Hash, Range and Set paths) yield the block during the call and keep no reference to it. map, select
+// and reject are not: a Lazy's keeps its block in the Enumerator. Such a frame stays on the stack: no closure outlives the
+// call, and the loop's direct calls get the frame as the closure would.
+bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSite> &sites) {
+  std::map<std::size_t, int> kind_at;
+  for (const auto &e : sites) kind_at[e.second.block_pc] = e.second.kind;
+  bool any = false;
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
+    if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
+    const auto k = kind_at.find(in.pc);
+    if (in.op != mrb::OP_BLOCK || k == kind_at.end() || k->second == kItMap || k->second == kItSelect ||
+        k->second == kItReject) {
+      return false;
+    }
+    any = true;
+  }
+  return any;
+}
+
 // mrbbc_yield does no more for the block than the direct call: it has no &b (mrbbc_blk_param reads the yield's handed block)
-// and no keyword parameters (mrbbc_dm_kw), makes no closure (a heap block takes its closure from mrbbc_blk_enter), and is
-// not a lambda's or a define_method's body.
+// and no keyword parameters (mrbbc_dm_kw), and is not a lambda's or a define_method's body. Its frame is on the stack (a heap
+// block takes its closure from mrbbc_blk_enter): it makes no closure, or only blocks of its own sites that keep its frame on the
+// stack (iter_stack_frame), so the loop of a block that runs another directly is inlined too.
 bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
-  if (makes_frame_closure(body)) return false;
   if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
   const auto d = sh.depth.find(&body);
-  if (d == sh.depth.end() || d->second != 1) return false;
+  if (d == sh.depth.end() || d->second < 1 || d->second > kMaxDepth) return false;
+  if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)))
+    return false;
   const std::vector<mrb::Insn> b = mrb::decode_iseq(body);
   if (!b.empty() && b[0].op == mrb::OP_ENTER) {
     Params lp;
@@ -5709,7 +5797,8 @@ bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
 std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                                                   Kind kind) {
   std::map<std::size_t, IterSite> out;
-  if (kind != Kind::Method && kind != Kind::Main) return out;
+  if (kind != Kind::Method && kind != Kind::Main && kind != Kind::Block) return out;
+  if (kind == Kind::Block && !iter_block_creator_ok(sh, irep)) return out;
   std::set<std::size_t> landing, enum_sites;
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &q = insns[i];
@@ -5730,18 +5819,35 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     const unsigned a = in.args[0], n = in.args[2] & 0x0f, k = in.args[2] >> 4;
     if (k != 0) continue;
     const std::string &name = sym_at(irep, in.args[1], in.pc);
-    int ik = -1;
-    if (n == 0 && name == "each") ik = kItEach;
-    else if (n == 0 && (name == "map" || name == "collect")) ik = kItMap;
-    else if (n == 0 && name == "times") ik = kItTimes;
-    else if (n == 1 && name == "upto") ik = kItUpto;
-    else if (n == 1 && name == "downto") ik = kItDownto;
+    const int ik = iter_kind_of(name, n);
     if (ik < 0 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
     if (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) continue;
     if (landing.count(in.pc) != 0 || enum_sites.count(in.pc) != 0) continue;
+    // each_with_index of a blockless map, each, select ... is that call's with_index (mrbbc_with_index, lower_irep's fusion)
+    if (ik == kItEachWithIndex) {
+      bool fused = false;
+      for (std::size_t q = j >= 10 ? j - 10 : 0; q + 1 < j; ++q) {
+        const mrb::Insn &w = insns[q];
+        if ((w.op != mrb::OP_SEND0 && w.op != mrb::OP_SEND) || w.args.size() < 2 || w.args[0] != a) continue;
+        if (w.op == mrb::OP_SEND && (w.args.size() < 3 || w.args[2] != 0)) continue;
+        const std::string &wn = sym_at(irep, w.args[1], w.pc);
+        fused = fused || wn == "map" || wn == "each" || wn == "select" || wn == "filter" || wn == "reject" ||
+                wn == "filter_map" || wn == "flat_map";
+      }
+      if (fused) continue;
+    }
     const mrb::Irep &body = child_at(irep, prev.args[1], prev.pc);
     if (!iter_block_ok(sh, body)) continue;
-    out[in.pc] = IterSite{prev.pc, ik, &body};
+    IterSite s{prev.pc, ik, &body, n, false, false};
+    if (kind == Kind::Block && iter_needs_disp(sh, body)) {
+      // the disp is a slot of the function's own (not of a protected region's)
+      if (!irep.catches.empty()) continue;
+      s.disp = true;
+    }
+    Params lp;
+    s.pairs2 = (ik == kItEach || ik == kItEachPair) && body_params(body, lp) && lp.req == 2 && lp.opt == 0 && lp.rest == 0 &&
+               lp.post == 0;
+    out[in.pc] = s;
   }
   return out;
 }
@@ -5753,34 +5859,64 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
                       const std::function<void()> &slow) {
   const std::string slot = "it" + std::to_string(s.block_pc), st = "$\"" + slot + "\"";
   c.add_slot(slot, kV() * kItSlots);
-  const std::string kind = "(const int " + num(s.kind) + ")";
-  const std::string limit = (s.kind == kItUpto || s.kind == kItDownto) ? c.reg(a + 1) : c.reg(a);
+  const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
+  const std::string args = s.nargs != 0 ? c.reg(a + 1) : c.reg(a);
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
-  const std::string ok = c.fresh(), no = c.fresh();
-  c.line("(let " + ok + " int (call int &\"mrbbc_it_begin\" " + st + " " + c.reg(a) + " " + limit + " " + c.reg(0) + " " + kind +
-         "))");
-  c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+  const std::string argc = c.fresh(), no = c.fresh();
+  c.line("(let " + argc + " long (call long &\"mrbbc_it_begin\" " + st + " " + c.reg(a) + " " + args + " " + c.reg(0) + " " +
+         kind + "))");
+  c.line("(let " + no + " bool (eq long " + argc + " (const long 0)))");
   c.line("(if " + no + " (then (goto " + l_slow + ")))");
+  // the frames the closure would give the block: this frame, and the home (a method's or the main program's frame, or the
+  // home of the block that runs this loop); and the disp
+  const bool nested = c.kind == Kind::Block;
+  const std::string home = nested ? "%4" : "$\"frame\"";
+  std::string disp = "$\"frame\"";  // (not read at depth 1 and 2: iter_needs_disp)
+  if (s.disp) {
+    const std::string d = "itd" + std::to_string(s.block_pc);
+    c.raw_slots.insert(d);
+    disp = "$\"" + d + "\"";
+    c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
+  }
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();
-  if (s.kind == kItEach || s.kind == kItMap) c.line("(let " + more + " int (call int &\"mrbbc_it_ary\" " + st + "))");
-  else c.line("(let " + more + " int (call int &\"mrbbc_it_next\" " + st + " " + kind + "))");
+  // the step: an Array's item for the kinds that take one (mrbbc_it_ary), an Array's item or a Hash's pair or a Range's
+  // Integer for each (mrbbc_it_each), the next Integer of times, upto and downto (mrbbc_it_int), and mrbbc_it_next for the
+  // others
+  const bool ary1 = s.kind == kItMap || s.kind == kItSelect || s.kind == kItReject || s.kind == kItSum ||
+                    s.kind == kItCount || s.kind == kItAny || s.kind == kItAll;
+  if (s.kind == kItTimes || s.kind == kItUpto || s.kind == kItDownto) {
+    c.line("(let " + more + " int (call int &\"mrbbc_it_int\" " + st + " " + kind + "))");
+  } else {
+    const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : "mrbbc_it_next";
+    c.line("(let " + more + " int (call int &\"" + step + "\" " + st + "))");
+  }
   c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");
   c.line("(if " + done + " (then (goto " + l_end + ")))");
   const std::string argv = c.fresh(), ret = c.fresh();
   c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
-  c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 5) + "))");
-  c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv +
-         " (const long 1) $\"frame\" $\"frame\" $\"frame\"))");
+  c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
+  c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv + " " + argc +
+         " $\"frame\" " + home + " " + disp + "))");
   const std::string pend = c.fresh(), go = c.fresh();
   c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
   c.line("(let " + go + " bool (eq int " + pend + " (const int 0)))");
   c.line("(if " + go + " (then) (else (goto " + l_end + ")))");
-  if (s.kind == kItMap) c.line("(eval (call void &\"mrbbc_it_push\" " + st + "))");
+  if (s.kind == kItMap) {
+    c.line("(eval (call void &\"mrbbc_it_push\" " + st + "))");
+  } else if (s.kind == kItAny || s.kind == kItAll) {
+    const std::string stop = c.fresh(), out = c.fresh();
+    c.line("(let " + stop + " int (call int &\"mrbbc_it_post\" " + st + "))");
+    c.line("(let " + out + " bool (eq int " + stop + " (const int 0)))");
+    c.line("(if " + out + " (then) (else (goto " + l_end + ")))");
+  } else if (s.kind == kItSelect || s.kind == kItReject || s.kind == kItInjectInit || s.kind == kItInject ||
+             s.kind == kItSum || s.kind == kItCount) {
+    c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");
+  }
   c.line("(goto " + l_loop + ")");
   c.line("(label " + l_end + ")");
-  c.line("(eval (call void &\"mrbbc_it_end\" " + c.reg(a) + " " + st + " " + kind + "))");
+  c.line("(eval (call void &\"mrbbc_it_end\" " + c.reg(a) + " " + st + "))");
   c.line("(goto " + l_site + ")");
   c.line("(label " + l_slow + ")");
   slow();
@@ -5790,32 +5926,21 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.line("(label " + l_after + ")");
 }
 
-// Whether every closure a function makes is the block of an iter_inline site whose other path keeps it no longer than the call:
-// the builtins each, times, upto and downto (mrbbc_iter, mrbbc_int_times, mrbbc_int_step and the Hash, Range, Set and Lazy
-// paths of each) yield the block during the call and keep no reference to it. map is not one: a Lazy's map keeps its block.
-// Such a frame stays on the stack: no closure outlives the call, and the loop's direct calls get the frame as the closure
-// would.
-bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSite> &sites) {
-  std::map<std::size_t, int> kind_at;
-  for (const auto &e : sites) kind_at[e.second.block_pc] = e.second.kind;
-  bool any = false;
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
-    if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
-    if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
-    const auto k = kind_at.find(in.pc);
-    if (in.op != mrb::OP_BLOCK || k == kind_at.end() || k->second == kItMap) return false;
-    any = true;
-  }
-  return any;
-}
-
-// The slow path's closure: the BLOCK the site left out (the OP_BLOCK case of lower_irep, for a block a method or the main
-// program makes).
+// The slow path's closure: the BLOCK the site left out (the OP_BLOCK case of lower_irep: mrbbc_block for a block a method or
+// the main program makes, mrbbc_block_nested for one a block makes).
 void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   const std::string clo = "clo" + std::to_string(s.block_pc);
   c.add_slot(clo, kV());
-  c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " +
-         num(number_of(sh.block_ids, *s.body, "block")) + ") " + c.reg(0) + " $\"frame\" $\"frame\"))");
+  const std::string id = num(number_of(sh.block_ids, *s.body, "block"));
+  if (c.kind == Kind::Block) {
+    const std::string nd = num(sh.depth.at(&c.irep) - 1);
+    c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
+           " $\"frame\" %4 %3 %5 (const long " + nd + ")))");
+    if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(dst) + " (const long " + nd + ")))");
+    return;
+  }
+  c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
+         " $\"frame\" $\"frame\"))");
   if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
 }
 
@@ -11753,6 +11878,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
   fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  for (const std::string &r : c.raw_slots) fn << "  (slot \"" << r << "\" (struct \"MV\") " << 8 * kMaxDepth << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
