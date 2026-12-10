@@ -138,7 +138,8 @@ static void host_checks() {
   s.add(kProto);
   CHECK(s.has("demo.Shape") && s.has(".demo.Point") && !s.has("Shape") && !s.has("demo.Color"));
   std::vector<std::string> types = s.types();
-  CHECK(types.size() == 2 && types[0] == "demo.Point" && types[1] == "demo.Shape");  // not the map entry
+  // the imported well-known type, then the file's own, not the map entry
+  CHECK(types.size() == 3 && types[0] == "google.protobuf.Empty" && types[1] == "demo.Point" && types[2] == "demo.Shape");
 
   std::string b = s.from_json("demo.Shape", kShapeJson);
   CHECK(s.to_json("demo.Shape", b) == kShapeCanon);
@@ -166,8 +167,7 @@ static void host_checks() {
   CHECK(throws([&] { m.message("name"); }, "is not a message field"));
 
   // a submessage is a view into the same bytes; a message is a field value
-  ProtoMessage c = s.parse("demo.Shape", s.from_json("demo.Shape", R"({"center": {"x": 5, "y": 6}, "note": "dropped?"})"));
-  CHECK(c.get("note").as<std::string>() == "dropped?");  // both members are on the wire: each reads as written
+  ProtoMessage c = s.parse("demo.Shape", s.from_json("demo.Shape", R"({"center": {"x": 5, "y": 6}})"));
   std::optional<ProtoMessage> center = c.message("center");
   CHECK(center && center->type() == "demo.Point" && center->get("x").as<int>() == 5 && center->size() == 4);
   CHECK(center->bytes() == unhex("080a100c"));
@@ -200,6 +200,71 @@ static void host_checks() {
   CHECK(hex(mk.from_json("M", R"({"m": {"7": "x"}})")) == "0a050807120178");
   CHECK(mk.decode("M", unhex("0a050807120178")).as<std::map<std::string, std::map<std::string, std::string>>>()["m"]["7"] == "x");
   CHECK(mk.to_json("M", mk.from_json("M", R"({"b": {"true": {"s": "y"}}})")) == R"({"b":{"true":{"s":"y"}}})");
+
+  // oneof: one member at a time. Encoding two is an error; on the wire, the last member read clears the others.
+  CHECK(throws([&] { s.from_json("demo.Shape", R"({"center": {"x": 5}, "note": "n"})"); }, "demo.Shape: oneof extra has both note and center"));
+  CHECK(hex(s.from_json("demo.Shape", R"({"center": null, "note": "n"})")) == "42016e");  // null is not set
+  std::string both = unhex("420178" "4a04080a100c");  // note, then center
+  CHECK(s.decode("demo.Shape", both).as<std::map<std::string, Value>>().count("note") == 0);
+  ProtoMessage bm2 = s.parse("demo.Shape", both);
+  CHECK(bm2.get("note").is_nil() && !bm2.has("note") && bm2.has("center") && bm2.message("center")->get("x").as<int>() == 5);
+  CHECK(s.parse("demo.Shape", unhex("4a04080a100c" "420178")).get("note").as<std::string>() == "x");
+  CHECK(!s.parse("demo.Shape", unhex("4a04080a100c" "420178")).message("center").has_value());
+
+  // a message field that occurs twice is the merge of the two
+  std::string twice = unhex("4a020802" "4a021004");  // center {x: 1}, then center {y: 2}
+  auto merged = s.decode("demo.Shape", twice).as<std::map<std::string, std::map<std::string, int>>>()["center"];
+  CHECK(merged["x"] == 1 && merged["y"] == 2);
+  std::optional<ProtoMessage> mc = s.parse("demo.Shape", twice).message("center");
+  CHECK(mc && mc->get("x").as<int>() == 1 && mc->get("y").as<int>() == 2 && mc->bytes() == unhex("08021004"));
+  CHECK(s.to_json("demo.Shape", twice) == R"({"center":{"x":1,"y":2}})");
+
+  // proto2 [default = ...]: what an absent field reads as
+  ProtoSchema d2;
+  d2.add("syntax = 'proto2'; enum E { A = 1; B = 2; } message D { optional int32 i = 1 [default = 7];"
+         " optional string s = 2 [default = \"a\\nb\\x41\\101\"]; optional E e = 3 [default = B]; optional double d = 4 [default = -inf];"
+         " optional bool b = 5 [default = true]; optional uint64 u = 6 [default = 0xffffffffffffffff]; optional int32 n = 7; }");
+  ProtoMessage dm = d2.parse("D", "");
+  CHECK(dm.get("i").as<int>() == 7 && dm.get("s").as<std::string>() == "a\nbAA" && dm.get("e").as<std::string>() == "B");
+  CHECK(std::isinf(dm.get("d").as<double>()) && dm.get("d").as<double>() < 0 && dm.get("b").as<bool>());
+  CHECK(dm.get("u").as<long long>() == -1 && dm.get("n").is_nil() && !dm.has("i"));
+  CHECK(d2.parse("D", unhex("0803")).get("i").as<int>() == 3);
+  CHECK(d2.decode("D", "").as<std::map<std::string, Value>>().empty());  // decode gives what is on the wire
+
+  // the well-known types: built in for their imports, with their JSON forms
+  ProtoSchema wk;
+  wk.add(R"(syntax = "proto3"; package wk; import "google/protobuf/timestamp.proto"; import "google/protobuf/duration.proto"; import "google/protobuf/wrappers.proto"; import "google/protobuf/struct.proto"; import "google/protobuf/field_mask.proto"; import "google/protobuf/any.proto"; import "google/protobuf/empty.proto";
+    message P { int32 x = 1; }
+    message W { google.protobuf.Timestamp ts = 1; google.protobuf.Duration du = 2; google.protobuf.Int64Value i = 3;
+      google.protobuf.StringValue s = 4; google.protobuf.Struct st = 5; google.protobuf.Value v = 6; google.protobuf.ListValue l = 7;
+      google.protobuf.FieldMask fm = 8; google.protobuf.Any any = 9; google.protobuf.Empty e = 10; google.protobuf.BoolValue b = 11;
+      repeated google.protobuf.Any anys = 12; double plain = 13; })");
+  CHECK(wk.has("google.protobuf.Timestamp") && wk.has("google.protobuf.ListValue") && wk.has("google.protobuf.BytesValue"));
+  wk.add("import 'google/protobuf/struct.proto';");  // a second import adds nothing
+  const char* wj =
+      R"({"ts": "1972-01-01T10:00:20.021Z", "du": "-1.5s", "i": "5", "s": "x", "st": {"a": 1, "b": [true, null, "s"], "c": {"d": {}}},)"
+      R"( "v": [1, "two"], "l": [], "fm": "fooBar,a.bC", "any": {"@type": "type.googleapis.com/wk.P", "x": 1}, "e": {}, "b": false,)"
+      R"( "anys": [{"@type": "type.googleapis.com/google.protobuf.Duration", "value": "2s"}], "plain": 3.0})";
+  std::string wb = wk.from_json("wk.W", wj);
+  CHECK(wk.to_json("wk.W", wb) ==
+        R"({"ts":"1972-01-01T10:00:20.021Z","du":"-1.500s","i":"5","s":"x","st":{"a":1,"b":[true,null,"s"],"c":{"d":{}}},)"
+        R"("v":[1,"two"],"l":[],"fm":"fooBar,a.bC","any":{"@type":"type.googleapis.com/wk.P","x":1},"e":{},"b":false,)"
+        R"("anys":[{"@type":"type.googleapis.com/google.protobuf.Duration","value":"2s"}],"plain":3})");
+  auto wm = wk.decode("wk.W", wb).as<std::map<std::string, Value>>();  // plain values keep the messages' own fields
+  CHECK(wm["ts"].as<std::map<std::string, long long>>()["seconds"] == 63108020 && wm["ts"].as<std::map<std::string, long long>>()["nanos"] == 21000000);
+  CHECK(wm["du"].as<std::map<std::string, long long>>()["nanos"] == -500000000);
+  CHECK(wk.to_json("google.protobuf.Timestamp", wk.from_json("google.protobuf.Timestamp", R"("1972-01-01T10:00:20.021+01:00")")) ==
+        R"("1972-01-01T09:00:20.021Z")");
+  CHECK(wk.to_json("google.protobuf.Timestamp", wk.from_json("google.protobuf.Timestamp", R"("0001-01-01T00:00:00Z")")) == R"("0001-01-01T00:00:00Z")");
+  CHECK(wk.to_json("google.protobuf.Timestamp", wk.from_json("google.protobuf.Timestamp", R"("1969-12-31T23:59:59.000000001Z")")) ==
+        R"("1969-12-31T23:59:59.000000001Z")");
+  CHECK(wk.to_json("google.protobuf.Duration", wk.from_json("google.protobuf.Duration", R"("0.000010s")")) == R"("0.000010s")");
+  CHECK(wk.to_json("google.protobuf.Value", wk.from_json("google.protobuf.Value", "null")) == "null");
+  CHECK(throws([&] { wk.from_json("wk.W", R"({"ts": "1972-01-01 10:00:20Z"})"); }, "bad Timestamp"));
+  CHECK(throws([&] { wk.from_json("wk.W", R"({"ts": "10000-01-01T00:00:00Z"})"); }, "bad Timestamp"));
+  CHECK(throws([&] { wk.from_json("wk.W", R"({"du": "1.5"})"); }, "bad Duration"));
+  CHECK(throws([&] { wk.from_json("wk.W", R"({"st": [1]})"); }, "Struct is a JSON object"));
+  CHECK(throws([&] { wk.from_json("wk.W", R"({"any": {"@type": "x/wk.Nope"}})"); }, "unknown message type wk.Nope"));
 
   // a schema is a handle: a copy sees the types added later, and so does a message already parsed
   ProtoSchema alias = o;
@@ -306,7 +371,7 @@ static void run_lang(const Lg& lg) {
   // a script value to wire bytes: the same bytes as the host makes
   CHECK(bytes(pb("encode", shape_t + ", " + lg.shape)) == expect);
   CHECK(ctx.eval<bool>(id, pb("has", shape_t)) && !ctx.eval<bool>(id, pb("has", str("demo.Nope"))));
-  CHECK(ctx.eval<std::vector<std::string>>(id, pb("types", "")).size() == 2);
+  CHECK(ctx.eval<std::vector<std::string>>(id, pb("types", "")).size() == 3);
 
   // wire bytes from the host, decoded in the script
   ctx.set("hb", expect);

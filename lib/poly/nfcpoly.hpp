@@ -560,6 +560,7 @@ class ProtoMessage {
   std::string bytes() const;                 // the wire bytes of this message
   std::string json() const;                  // ProtoSchema::to_json of the bytes
   std::size_t size() const { return len_; }  // bytes of this message
+  bool is_root() const { return buf_ && off_ == 0 && len_ == buf_->size(); }  // not a view into a larger message
   ProtoSchema schema() const;
 
  private:

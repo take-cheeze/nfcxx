@@ -1227,14 +1227,17 @@ struct PField {
   Kind kind = Int32;
   Mode mode = Proto2;
   bool repeated = false, optional_kw = false, in_oneof = false, packed_set = false, packed_opt = false;
-  bool packed = false, presence = false;
-  int type = -1;  // Enum: index in enums; Message, Map: index in msgs (Map: the entry message)
+  bool packed = false, presence = false, has_def = false;
+  int type = -1;    // Enum: index in enums; Message, Map: index in msgs (Map: the entry message)
+  int oneof = -1;   // the index of its oneof in the message, or -1
+  std::string def;  // proto2 [default = ...], as written
 };
 struct PMessage {
   std::string name;  // full name
   std::vector<PField> fields;
   std::unordered_map<std::string, int> by_name;  // field names and JSON names
   std::unordered_map<int, int> by_number;
+  std::vector<std::string> oneofs;
   bool map_entry = false;
 };
 struct PEnum {
@@ -1344,6 +1347,58 @@ std::string proto_json_name(const std::string& n) {  // foo_bar_baz -> fooBarBaz
   return out;
 }
 
+// ---- the well-known types (google/protobuf/*.proto), built in for `import` ----
+struct WktFile {
+  const char* path;
+  const char* marker;  // a type the file declares: present means already added
+  const char* text;
+};
+const WktFile* proto_wkt_file(std::string_view path) {
+  static const WktFile files[] = {
+      {"google/protobuf/timestamp.proto", "google.protobuf.Timestamp",
+       "syntax = 'proto3'; package google.protobuf; message Timestamp { int64 seconds = 1; int32 nanos = 2; }"},
+      {"google/protobuf/duration.proto", "google.protobuf.Duration",
+       "syntax = 'proto3'; package google.protobuf; message Duration { int64 seconds = 1; int32 nanos = 2; }"},
+      {"google/protobuf/empty.proto", "google.protobuf.Empty", "syntax = 'proto3'; package google.protobuf; message Empty {}"},
+      {"google/protobuf/field_mask.proto", "google.protobuf.FieldMask",
+       "syntax = 'proto3'; package google.protobuf; message FieldMask { repeated string paths = 1; }"},
+      {"google/protobuf/any.proto", "google.protobuf.Any",
+       "syntax = 'proto3'; package google.protobuf; message Any { string type_url = 1; bytes value = 2; }"},
+      {"google/protobuf/struct.proto", "google.protobuf.Struct",
+       "syntax = 'proto3'; package google.protobuf; message Struct { map<string, Value> fields = 1; }"
+       " message Value { oneof kind { NullValue null_value = 1; double number_value = 2; string string_value = 3;"
+       " bool bool_value = 4; Struct struct_value = 5; ListValue list_value = 6; } }"
+       " enum NullValue { NULL_VALUE = 0; } message ListValue { repeated Value values = 1; }"},
+      {"google/protobuf/wrappers.proto", "google.protobuf.DoubleValue",
+       "syntax = 'proto3'; package google.protobuf; message DoubleValue { double value = 1; }"
+       " message FloatValue { float value = 1; } message Int64Value { int64 value = 1; }"
+       " message UInt64Value { uint64 value = 1; } message Int32Value { int32 value = 1; }"
+       " message UInt32Value { uint32 value = 1; } message BoolValue { bool value = 1; }"
+       " message StringValue { string value = 1; } message BytesValue { bytes value = 1; }"},
+  };
+  for (const auto& f : files)
+    if (path == f.path) return &f;
+  return nullptr;
+}
+
+enum class Wkt { None, Timestamp, Duration, Wrapper, Struct, Value, ListValue, FieldMask, Any };
+Wkt proto_wkt(const std::string& name) {
+  if (name.compare(0, 16, "google.protobuf.") != 0) return Wkt::None;
+  std::string n = name.substr(16);
+  if (n == "Timestamp") return Wkt::Timestamp;
+  if (n == "Duration") return Wkt::Duration;
+  if (n == "Struct") return Wkt::Struct;
+  if (n == "Value") return Wkt::Value;
+  if (n == "ListValue") return Wkt::ListValue;
+  if (n == "FieldMask") return Wkt::FieldMask;
+  if (n == "Any") return Wkt::Any;
+  static const char* wrappers[] = {"DoubleValue", "FloatValue", "Int64Value", "UInt64Value", "Int32Value",
+                                   "UInt32Value", "BoolValue",  "StringValue", "BytesValue"};
+  for (const char* w : wrappers)
+    if (n == w) return Wkt::Wrapper;
+  return Wkt::None;
+}
+
 // ---- .proto text ----
 struct ProtoParser {
   std::string_view in;
@@ -1402,7 +1457,24 @@ struct ProtoParser {
       ++p;
       while (p < in.size() && in[p] != c) {
         if (in[p] == '\n') fail("newline in a string");
-        if (in[p] == '\\' && p + 1 < in.size()) ++p;
+        if (in[p] == '\\' && p + 1 < in.size()) {
+          char e = in[++p];
+          ++p;
+          if (e >= '0' && e <= '7') {  // octal, up to three digits
+            int v = e - '0';
+            for (int k = 0; k < 2 && p < in.size() && in[p] >= '0' && in[p] <= '7'; ++k) v = v * 8 + (in[p++] - '0');
+            tok += static_cast<char>(v);
+          } else if (e == 'x' || e == 'X') {
+            int v = 0;
+            for (int k = 0; k < 2 && p < in.size() && std::isxdigit(static_cast<unsigned char>(in[p])); ++k)
+              v = v * 16 + (std::isdigit(static_cast<unsigned char>(in[p])) ? in[p] - '0' : (in[p] | 0x20) - 'a' + 10), ++p;
+            tok += static_cast<char>(v);
+          } else {
+            tok += e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'a' ? '\a' : e == 'b' ? '\b' : e == 'f' ? '\f'
+                   : e == 'v' ? '\v' : e;
+          }
+          continue;
+        }
         tok += in[p++];
       }
       if (p >= in.size()) fail("unterminated string");
@@ -1496,8 +1568,14 @@ struct ProtoParser {
         expect(";");
       } else if (t == "import") {
         if (peek() == "public" || peek() == "weak") take();
-        string_lit();
+        std::string path = string_lit();
         expect(";");
+        if (const WktFile* w = proto_wkt_file(path)) {
+          if (!P.msg_index.count(w->marker)) {
+            ProtoParser sub{w->text, P, 0, 1, {}, PField::Proto2, End, {}, false};
+            sub.file();
+          }
+        }
       } else if (t == "option") {
         skip_statement();
       } else if (t == "message") {
@@ -1577,8 +1655,12 @@ struct ProtoParser {
         } while (depth);
       } else {
         val = take();
+        if (val == "-" && tt == Punct) val += take();  // -inf
       }
-      if (name == "packed") {
+      if (name == "default") {
+        f.has_def = true;
+        f.def = val;
+      } else if (name == "packed") {
         f.packed_set = true;
         f.packed_opt = val == "true";
       } else if (name == "json_name") {
@@ -1593,12 +1675,13 @@ struct ProtoParser {
     }
   }
 
-  void field(int mi, const std::string& full, const std::string& label, const std::string& type, bool in_oneof) {
+  void field(int mi, const std::string& full, const std::string& label, const std::string& type, int oneof) {
     PField f;
     f.mode = mode;
     f.repeated = label == "repeated";
     f.optional_kw = label == "optional" || label == "required";
-    f.in_oneof = in_oneof;
+    f.in_oneof = oneof >= 0;
+    f.oneof = oneof;
     if (type == "group") fail("groups are not supported");
     set_type(f, type, full);
     f.name = ident();
@@ -1664,31 +1747,34 @@ struct ProtoParser {
     std::string full = scope.empty() ? name : scope + "." + name;
     int mi = new_message(full);
     expect("{");
-    body(mi, full, false);
+    body(mi, full, -1);
   }
 
-  void body(int mi, const std::string& full, bool oneof) {
+  void body(int mi, const std::string& full, int oneof) {  // ONEOF: the group being read, or -1
     for (;;) {
       std::string t = take();
       if (tt == Punct && t == "}") return;
       if (tt == Punct && t == ";") continue;
       if (tt != Ident) fail("unexpected '" + t + "'");
-      if (!oneof && t == "message") {
+      bool top = oneof < 0;
+      if (top && t == "message") {
         message(full);
-      } else if (!oneof && t == "enum") {
+      } else if (top && t == "enum") {
         enumeration(full);
-      } else if (t == "option" || (!oneof && (t == "reserved" || t == "extensions"))) {
+      } else if (t == "option" || (top && (t == "reserved" || t == "extensions"))) {
         skip_statement();
-      } else if (!oneof && t == "extend") {
+      } else if (top && t == "extend") {
         skip_block();
-      } else if (!oneof && t == "oneof") {
-        ident();
+      } else if (top && t == "oneof") {
+        std::string name = ident();
+        int g = static_cast<int>(P.msgs[static_cast<std::size_t>(mi)].oneofs.size());
+        P.msgs[static_cast<std::size_t>(mi)].oneofs.push_back(name);
         expect("{");
-        body(mi, full, true);
-      } else if (!oneof && t == "map" && peek() == "<") {
+        body(mi, full, g);
+      } else if (top && t == "map" && peek() == "<") {
         map_field(mi, full);
-      } else if (!oneof && (t == "optional" || t == "required" || t == "repeated")) {
-        field(mi, full, t, ident(), false);
+      } else if (top && (t == "optional" || t == "required" || t == "repeated")) {
+        field(mi, full, t, ident(), -1);
       } else {
         field(mi, full, "", t, oneof);
       }
@@ -1852,6 +1938,134 @@ double pb_float_value(float f) {  // the shortest decimal that reads back as the
     if (std::strtof(b, nullptr) == f) break;
   }
   return std::strtod(b, nullptr);
+}
+
+// ---- Timestamp, Duration and FieldMask in JSON ----
+long long pb_days_from_civil(long long y, unsigned m, unsigned d) {  // H. Hinnant's algorithms
+  y -= m <= 2;
+  long long era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = static_cast<unsigned>(y - era * 400);
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<long long>(doe) - 719468;
+}
+void pb_civil_from_days(long long z, long long& y, unsigned& m, unsigned& d) {
+  z += 719468;
+  long long era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned doe = static_cast<unsigned>(z - era * 146097);
+  unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y = static_cast<long long>(yoe) + era * 400;
+  unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned mp = (5 * doy + 2) / 153;
+  d = doy - (153 * mp + 2) / 5 + 1;
+  m = mp < 10 ? mp + 3 : mp - 9;
+  y += m <= 2;
+}
+std::string pb_nanos_text(long long nanos) {  // "", ".123", ".123456" or ".123456789"
+  if (nanos == 0) return std::string();
+  char b[16];
+  if (nanos % 1000000 == 0) std::snprintf(b, sizeof b, ".%03lld", nanos / 1000000);
+  else if (nanos % 1000 == 0) std::snprintf(b, sizeof b, ".%06lld", nanos / 1000);
+  else std::snprintf(b, sizeof b, ".%09lld", nanos);
+  return b;
+}
+constexpr long long kTsMin = -62135596800LL, kTsMax = 253402300799LL;  // 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z
+std::string pb_timestamp_text(long long secs, long long nanos) {
+  if (secs < kTsMin || secs > kTsMax || nanos < 0 || nanos > 999999999) throw ProtoError("protobuf: Timestamp out of range");
+  long long days = secs >= 0 ? secs / 86400 : -((-secs + 86399) / 86400);
+  long long rem = secs - days * 86400;
+  long long y;
+  unsigned m, d;
+  pb_civil_from_days(days, y, m, d);
+  char b[40];
+  std::snprintf(b, sizeof b, "%04lld-%02u-%02uT%02lld:%02lld:%02lld", y, m, d, rem / 3600, rem / 60 % 60, rem % 60);
+  return b + pb_nanos_text(nanos) + "Z";
+}
+bool pb_digits(const std::string& s, std::size_t& p, int n, long long& out) {
+  out = 0;
+  for (int i = 0; i < n; ++i, ++p) {
+    if (p >= s.size() || !std::isdigit(static_cast<unsigned char>(s[p]))) return false;
+    out = out * 10 + (s[p] - '0');
+  }
+  return true;
+}
+long long pb_frac_nanos(const std::string& s, std::size_t& p, bool& ok) {  // after a '.': 1 to 9 digits
+  long long n = 0;
+  int k = 0;
+  while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) {
+    if (++k > 9) ok = false;
+    n = n * 10 + (s[p++] - '0');
+  }
+  if (k == 0) ok = false;
+  for (; k < 9; ++k) n *= 10;
+  return n;
+}
+void pb_parse_timestamp(const std::string& s, long long& secs, long long& nanos) {
+  std::size_t p = 0;
+  long long y, mo, d, h, mi, se;
+  bool ok = pb_digits(s, p, 4, y) && p < s.size() && s[p++] == '-' && pb_digits(s, p, 2, mo) && p < s.size() && s[p++] == '-' &&
+            pb_digits(s, p, 2, d) && p < s.size() && (s[p] == 'T' || s[p] == 't') && ++p && pb_digits(s, p, 2, h) && p < s.size() &&
+            s[p++] == ':' && pb_digits(s, p, 2, mi) && p < s.size() && s[p++] == ':' && pb_digits(s, p, 2, se);
+  nanos = 0;
+  if (ok && p < s.size() && s[p] == '.') nanos = pb_frac_nanos(s, ++p, ok);
+  long long off = 0;
+  if (ok && p < s.size() && (s[p] == 'Z' || s[p] == 'z')) {
+    ++p;
+  } else if (ok && p < s.size() && (s[p] == '+' || s[p] == '-')) {
+    int sign = s[p++] == '-' ? -1 : 1;
+    long long oh, om;
+    ok = pb_digits(s, p, 2, oh) && p < s.size() && s[p++] == ':' && pb_digits(s, p, 2, om);
+    off = sign * (oh * 3600 + om * 60);
+  } else {
+    ok = false;
+  }
+  if (!ok || p != s.size() || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59)
+    throw ProtoError("protobuf: bad Timestamp '" + s + "'");
+  secs = pb_days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60 + se - off;
+  if (secs < kTsMin || secs > kTsMax) throw ProtoError("protobuf: Timestamp out of range");
+}
+constexpr long long kDurMax = 315576000000LL;
+std::string pb_duration_text(long long secs, long long nanos) {
+  if (secs < -kDurMax || secs > kDurMax || nanos < -999999999 || nanos > 999999999 || (secs > 0 && nanos < 0) || (secs < 0 && nanos > 0))
+    throw ProtoError("protobuf: Duration out of range");
+  bool neg = secs < 0 || nanos < 0;
+  return (neg ? "-" : "") + std::to_string(secs < 0 ? -secs : secs) + pb_nanos_text(nanos < 0 ? -nanos : nanos) + "s";
+}
+void pb_parse_duration(const std::string& s, long long& secs, long long& nanos) {
+  std::size_t p = 0;
+  bool neg = p < s.size() && s[p] == '-';
+  if (neg) ++p;
+  bool ok = p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]));
+  secs = 0;
+  while (ok && p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) {
+    secs = secs * 10 + (s[p++] - '0');
+    if (secs > kDurMax) ok = false;
+  }
+  nanos = 0;
+  if (ok && p < s.size() && s[p] == '.') nanos = pb_frac_nanos(s, ++p, ok);
+  if (!ok || p + 1 != s.size() || s[p] != 's') throw ProtoError("protobuf: bad Duration '" + s + "'");
+  if (neg) secs = -secs, nanos = -nanos;
+}
+std::string pb_snake(const std::string& camel) {  // fooBar -> foo_bar (a FieldMask path)
+  std::string out;
+  for (char c : camel) {
+    if (std::isupper(static_cast<unsigned char>(c))) out += '_', out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    else out += c;
+  }
+  return out;
+}
+const Var* pb_member(const Var& m, const char* key) {
+  if (m.kind() != Var::Map) return nullptr;
+  for (std::size_t i = 0; i < m.keys().size(); ++i)
+    if (m.keys()[i] == key) return &m.a()[i];
+  return nullptr;
+}
+long long pb_int_of(const Var* v) {
+  if (!v) return 0;
+  if (v->kind() == Var::Int) return v->i();
+  if (v->kind() == Var::Str) return std::strtoll(v->s().c_str(), nullptr, 10);
+  if (v->kind() == Var::Float) return static_cast<long long>(v->d());
+  return 0;
 }
 
 // ---- values to wire bytes ----
@@ -2027,10 +2241,14 @@ struct ProtoEncoder {
     return Var::string(k);  // an integer key, as its decimal text
   }
 
+  bool null_is_value(const PField& f) {  // JSON null for a google.protobuf.Value is NullValue, not "absent"
+    return json && f.kind == PField::Message && proto_wkt(P.msgs[static_cast<std::size_t>(f.type)].name) == Wkt::Value;
+  }
+
   void field(std::string& o, int mi, int fi, const Var& v0, int depth) {
     const PField& f = proto_field(P, mi, fi);
     Var v = deep(v0);
-    if (v.kind() == Var::Nil) return;
+    if (v.kind() == Var::Nil && !null_is_value(f)) return;
     if (f.kind == PField::Map) {
       if (v.kind() == Var::Arr && v.a().empty()) return;
       if (v.kind() != Var::Map) wrong(mi, f, "a map", v);
@@ -2040,7 +2258,7 @@ struct ProtoEncoder {
         std::string entry;
         single(entry, f.type, kf, map_key(f.type, kf, v.keys()[i]), depth);
         Var val = deep(v.a()[i]);
-        if (val.kind() != Var::Nil) single(entry, f.type, vf, val, depth);
+        if (val.kind() != Var::Nil || null_is_value(vf)) single(entry, f.type, vf, val, depth);
         pb_varint(o, (static_cast<std::uint64_t>(f.number) << 3) | 2);
         pb_varint(o, entry.size());
         o += entry;
@@ -2085,6 +2303,10 @@ struct ProtoEncoder {
         json = true;
       }
     }
+    if (json) {
+      Wkt w = proto_wkt(P.msgs[static_cast<std::size_t>(mi)].name);
+      if (w != Wkt::None) v = wkt_from_json(mi, w, v, depth);
+    }
     struct Item {
       int number, fi;
       std::size_t i;
@@ -2102,8 +2324,99 @@ struct ProtoEncoder {
       throw ProtoError("protobuf: expected a map for " + P.msgs[static_cast<std::size_t>(mi)].name + ", got " + v.kind_name());
     }
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.number < b.number; });
+    {  // at most one member of a oneof
+      const PMessage& m = P.msgs[static_cast<std::size_t>(mi)];
+      std::vector<int> seen(m.oneofs.size(), -1);
+      for (const Item& it : items) {
+        const PField& f = m.fields[static_cast<std::size_t>(it.fi)];
+        if (f.oneof < 0 || deep(v.a()[it.i]).kind() == Var::Nil) continue;
+        int& s = seen[static_cast<std::size_t>(f.oneof)];
+        if (s >= 0)
+          throw ProtoError("protobuf: " + m.name + ": oneof " + m.oneofs[static_cast<std::size_t>(f.oneof)] + " has both " +
+                           m.fields[static_cast<std::size_t>(s)].name + " and " + f.name);
+        s = it.fi;
+      }
+    }
     for (const Item& it : items) field(o, mi, it.fi, v.a()[it.i], depth);
     json = was_json;
+  }
+
+  // A well-known type's JSON form as the map of its fields (which the encoder then reads in JSON mode).
+  Var wkt_from_json(int mi, Wkt w, const Var& v, int depth) {
+    const std::string& name = P.msgs[static_cast<std::size_t>(mi)].name;
+    auto one = [](const char* k, Var x) { return Var::map({k}, {std::move(x)}); };
+    switch (w) {
+      case Wkt::Timestamp:
+      case Wkt::Duration: {
+        if (v.kind() != Var::Str) break;
+        long long secs, nanos;
+        if (w == Wkt::Timestamp) pb_parse_timestamp(v.s(), secs, nanos);
+        else pb_parse_duration(v.s(), secs, nanos);
+        return Var::map({"seconds", "nanos"}, {Var::integer(secs), Var::integer(nanos)});
+      }
+      case Wkt::FieldMask: {
+        if (v.kind() != Var::Str) break;
+        std::vector<Var> paths;
+        std::size_t p = 0;
+        while (!v.s().empty() && p <= v.s().size()) {
+          std::size_t c = v.s().find(',', p);
+          if (c == std::string::npos) c = v.s().size();
+          paths.push_back(Var::string(pb_snake(v.s().substr(p, c - p))));
+          p = c + 1;
+        }
+        return one("paths", Var::array(std::move(paths)));
+      }
+      case Wkt::Wrapper:
+        if (v.kind() == Var::Map) break;
+        return one("value", v);
+      case Wkt::Struct:
+        if (v.kind() == Var::Arr && v.a().empty()) return Var::map({}, {});
+        if (v.kind() != Var::Map) throw ProtoError("protobuf: a google.protobuf.Struct is a JSON object, got " + std::string(v.kind_name()));
+        return one("fields", v);
+      case Wkt::ListValue:
+        if (v.kind() == Var::Map && v.a().empty()) return Var::map({}, {});
+        if (v.kind() != Var::Arr) throw ProtoError("protobuf: a google.protobuf.ListValue is a JSON array, got " + std::string(v.kind_name()));
+        return one("values", v);
+      case Wkt::Value:
+        switch (v.kind()) {
+          case Var::Nil: return one("nullValue", Var::integer(0));
+          case Var::Bool: return one("boolValue", v);
+          case Var::Int: return one("numberValue", Var::real(static_cast<double>(v.i())));
+          case Var::Float: return one("numberValue", v);
+          case Var::Str: return one("stringValue", v);
+          case Var::Arr: return one("listValue", v);
+          case Var::Map: return one("structValue", v);
+          default: throw ProtoError("protobuf: a " + std::string(v.kind_name()) + " is not a google.protobuf.Value");
+        }
+      case Wkt::Any: {
+        const Var* t = pb_member(v, "@type");
+        if (!t) {
+          if (v.kind() == Var::Map && v.a().empty()) return v;
+          break;
+        }
+        if (t->kind() != Var::Str) throw ProtoError("protobuf: Any: @type is not a string");
+        std::string url = t->s();
+        std::size_t slash = url.rfind('/');
+        int ti = proto_msg_index(P, slash == std::string::npos ? url : url.substr(slash + 1));
+        Var body;
+        if (proto_wkt(P.msgs[static_cast<std::size_t>(ti)].name) != Wkt::None) {
+          const Var* b = pb_member(v, "value");
+          body = b ? *b : Var();
+        } else {
+          std::vector<std::string> keys;
+          std::vector<Var> vals;
+          for (std::size_t i = 0; i < v.keys().size(); ++i)
+            if (v.keys()[i] != "@type") keys.push_back(v.keys()[i]), vals.push_back(v.a()[i]);
+          body = Var::map(std::move(keys), std::move(vals));
+        }
+        std::string bytes;
+        message(bytes, ti, body, depth + 1);
+        return Var::map({"typeUrl", "value"}, {Var::string(url), Var::string(b64_encode(bytes))});
+      }
+      default: break;
+    }
+    if (v.kind() == Var::Map || v.kind() == Var::Nil) return v;  // the message's own fields
+    throw ProtoError("protobuf: a " + std::string(v.kind_name()) + " is not the JSON form of " + name);
   }
 };
 
@@ -2130,6 +2443,8 @@ struct ProtoDecoder {
     auto i64 = [&](std::int64_t i) { return json ? Var::string(std::to_string(i)) : Var::integer(i); };
     auto real = [&](double d) {
       if (json && !std::isfinite(d)) return Var::string(std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity");
+      if (json && d == std::floor(d) && std::fabs(d) < 9007199254740992.0 && !(d == 0 && std::signbit(d)))
+        return Var::integer(static_cast<long long>(d));  // JSON writes 1, not 1.0
       return Var::real(d);
     };
     if (wt != pb_wire_type(f.kind)) {
@@ -2191,7 +2506,83 @@ struct ProtoDecoder {
     Var single;
     std::vector<Var> items;
     std::vector<std::string> keys;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;  // a singular message field: every occurrence, merged
   };
+
+  // A message field that occurs more than once is the merge of its occurrences: their bytes, concatenated.
+  Var merged(int mi, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& spans, int depth) {
+    if (spans.size() == 1) return message_value(mi, spans[0].first, spans[0].second, depth);
+    std::string cat;
+    for (const auto& sp : spans) cat.append(base + sp.first, sp.second);
+    if (wrap) {
+      auto nb = std::make_shared<const std::string>(std::move(cat));
+      return wrap_new<ProtoMessage>(wrap, new ProtoMessage(ProtoPool::make(*pool_sp, nb, 0, static_cast<std::uint32_t>(nb->size()), mi)));
+    }
+    ProtoDecoder sub{P, cat.data(), json};
+    return sub.message(mi, 0, static_cast<std::uint32_t>(cat.size()), depth + 1, -1, nullptr);
+  }
+
+  Var finish(const PField& f, Acc& a, int depth) {
+    if (!a.spans.empty()) return merged(f.type, a.spans, depth);
+    return field_value(f, a);
+  }
+
+  // A well-known type in its JSON form.
+  Var wkt_json(int mi, Wkt w, std::uint32_t off, std::uint32_t len, int depth) {
+    if (w == Wkt::Timestamp || w == Wkt::Duration || w == Wkt::FieldMask || w == Wkt::Any) {
+      bool was = json;
+      json = false;
+      Var p = message(mi, off, len, depth, -1, nullptr, true);
+      json = was;
+      if (w == Wkt::Timestamp) return Var::string(pb_timestamp_text(pb_int_of(pb_member(p, "seconds")), pb_int_of(pb_member(p, "nanos"))));
+      if (w == Wkt::Duration) return Var::string(pb_duration_text(pb_int_of(pb_member(p, "seconds")), pb_int_of(pb_member(p, "nanos"))));
+      if (w == Wkt::FieldMask) {
+        std::string out;
+        if (const Var* paths = pb_member(p, "paths"))
+          for (const Var& x : paths->a()) {
+            if (!out.empty()) out += ',';
+            out += proto_json_name(x.s());
+          }
+        return Var::string(out);
+      }
+      const Var* url = pb_member(p, "type_url");
+      if (!url || url->s().empty()) return Var::map({}, {});
+      std::size_t slash = url->s().rfind('/');
+      int ti = proto_msg_index(P, slash == std::string::npos ? url->s() : url->s().substr(slash + 1));
+      const Var* val = pb_member(p, "value");
+      std::string bytes = val ? val->s() : std::string();
+      ProtoDecoder sub{P, bytes.data(), true};
+      Var body = sub.message(ti, 0, static_cast<std::uint32_t>(bytes.size()), depth + 1, -1, nullptr);
+      std::vector<std::string> keys{"@type"};
+      std::vector<Var> vals{*url};
+      if (body.kind() == Var::Map && proto_wkt(P.msgs[static_cast<std::size_t>(ti)].name) == Wkt::None) {
+        for (std::size_t i = 0; i < body.keys().size(); ++i) keys.push_back(body.keys()[i]), vals.push_back(body.a()[i]);
+      } else {
+        keys.push_back("value");
+        vals.push_back(std::move(body));
+      }
+      return Var::map(std::move(keys), std::move(vals));
+    }
+    Var j = message(mi, off, len, depth, -1, nullptr, true);
+    switch (w) {
+      case Wkt::Wrapper: {
+        const Var* v = pb_member(j, "value");
+        return v ? *v : default_of(mi, proto_field(P, mi, 0));
+      }
+      case Wkt::Struct: {
+        const Var* v = pb_member(j, "fields");
+        return v ? *v : Var::map({}, {});
+      }
+      case Wkt::ListValue: {
+        const Var* v = pb_member(j, "values");
+        return v ? *v : Var::array({});
+      }
+      case Wkt::Value:
+        if (j.keys().empty() || j.keys()[0] == "nullValue") return Var();
+        return j.a()[0];
+      default: return j;
+    }
+  }
 
   std::string map_key_text(const Var& k) {
     if (k.kind() == Var::Str) return k.s();
@@ -2201,8 +2592,13 @@ struct ProtoDecoder {
   }
 
   // The fields present (ONLY >= 0: that field alone, into *ONE). The result is a map in declaration order.
-  Var message(int mi, std::uint32_t off, std::uint32_t len, int depth, int only, Acc* one) {
+  Var message(int mi, std::uint32_t off, std::uint32_t len, int depth, int only, Acc* one, bool raw = false) {
     if (depth > kProtoMaxDepth) throw ProtoError("protobuf: message nested too deeply");
+    if (json && only < 0 && !raw) {
+      Wkt w = proto_wkt(P.msgs[static_cast<std::size_t>(mi)].name);
+      if (w != Wkt::None) return wkt_json(mi, w, off, len, depth);
+    }
+    const int only_oneof = only >= 0 ? P.msgs[static_cast<std::size_t>(mi)].fields[static_cast<std::size_t>(only)].oneof : -1;
     const std::size_t nf = P.msgs[static_cast<std::size_t>(mi)].fields.size();
     std::vector<Acc> acc(only >= 0 ? 0 : nf);
     WireIn in{reinterpret_cast<const unsigned char*>(base), reinterpret_cast<const unsigned char*>(base) + off,
@@ -2215,11 +2611,21 @@ struct ProtoDecoder {
       const PMessage& m = P.msgs[static_cast<std::size_t>(mi)];
       auto it = m.by_number.find(static_cast<int>(num));
       if (it == m.by_number.end() || (only >= 0 && it->second != only)) {
+        // another member of the oneof being read clears it
+        if (only_oneof >= 0 && it != m.by_number.end() && m.fields[static_cast<std::size_t>(it->second)].oneof == only_oneof) *one = Acc();
         in.skip(wt);
         continue;
       }
       const PField& f = proto_field(P, mi, it->second);
       Acc& a = only >= 0 ? *one : acc[static_cast<std::size_t>(it->second)];
+      if (f.oneof >= 0 && only < 0)  // a oneof member clears the others: the last one set wins
+        for (std::size_t j = 0; j < nf; ++j)
+          if (static_cast<int>(j) != it->second && m.fields[j].oneof == f.oneof) acc[j] = Acc();
+      if (f.kind == PField::Message && !f.repeated && wt == 2) {
+        a.spans.push_back(in.span());
+        a.present = true;
+        continue;
+      }
       if (f.kind == PField::Map) {
         if (wt != 2) {
           in.skip(wt);
@@ -2278,7 +2684,7 @@ struct ProtoDecoder {
       if (!acc[i].present) continue;
       const PField& f = P.msgs[static_cast<std::size_t>(mi)].fields[i];
       keys.push_back(json ? f.json_name : f.name);
-      vals.push_back(field_value(f, acc[i]));
+      vals.push_back(finish(f, acc[i], depth));
     }
     return Var::map(std::move(keys), std::move(vals));
   }
@@ -2290,6 +2696,30 @@ struct ProtoDecoder {
   }
 
   Var default_of(int, const PField& f) {
+    if (f.has_def) {  // proto2 [default = ...]
+      const std::string& t = f.def;
+      switch (f.kind) {
+        case PField::Double: case PField::Float: {
+          double d = t == "inf" ? HUGE_VAL : t == "-inf" ? -HUGE_VAL : t == "nan" ? std::nan("") : std::strtod(t.c_str(), nullptr);
+          if (json && !std::isfinite(d)) return Var::string(std::isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity");
+          return Var::real(d);
+        }
+        case PField::Bool: return Var::boolean(t == "true");
+        case PField::String: return Var::string(t);
+        case PField::Bytes: return Var::string(json ? b64_encode(t) : t);
+        case PField::Enum: return Var::string(t);
+        case PField::UInt64: case PField::Fixed64: {
+          std::uint64_t u = std::strtoull(t.c_str(), nullptr, 0);
+          return json ? Var::string(std::to_string(u)) : Var::integer(static_cast<long long>(u));
+        }
+        case PField::Int64: case PField::SInt64: case PField::SFixed64: {
+          long long i = std::strtoll(t.c_str(), nullptr, 0);
+          return json ? Var::string(std::to_string(i)) : Var::integer(i);
+        }
+        case PField::Message: case PField::Map: case PField::Named: break;
+        default: return Var::integer(static_cast<long long>(std::strtoll(t.c_str(), nullptr, 0)));
+      }
+    }
     switch (f.kind) {
       case PField::Double: case PField::Float: return Var::real(0.0);
       case PField::Bool: return Var::boolean(false);
@@ -2326,8 +2756,9 @@ Var proto_get(const ProtoMessage& m, std::string_view name, Impl* wrap, bool* ha
   ProtoDecoder::Acc a;
   d.message(mi, off, len, 0, fi, &a);
   if (has) *has = a.present && (!f.repeated || !a.items.empty());
-  if (a.present) return ProtoDecoder::field_value(f, a);
+  if (a.present) return d.finish(f, a, 0);
   if (f.kind == PField::Map) return Var::map({}, {});
+  if (f.has_def) return d.default_of(mi, f);
   if (f.repeated) return Var::array({});
   if (f.presence) return Var();
   return d.default_of(mi, f);
@@ -2426,21 +2857,16 @@ std::optional<ProtoMessage> ProtoMessage::message(std::string_view field) const 
     throw ProtoError("protobuf: " + type() + " has no field " + std::string(field));
   const detail::PField& f = detail::proto_field(P, msg_, it->second);
   if (f.kind != detail::PField::Message || f.repeated) throw ProtoError("protobuf: " + type() + "." + f.name + " is not a message field");
-  // the last occurrence, as decode reads it
-  detail::WireIn in{reinterpret_cast<const unsigned char*>(buf_->data()), reinterpret_cast<const unsigned char*>(buf_->data()) + off_,
-                    reinterpret_cast<const unsigned char*>(buf_->data()) + off_ + len_};
-  std::optional<ProtoMessage> out;
-  while (!in.done()) {
-    std::uint64_t tag = in.varint();
-    int wt = static_cast<int>(tag & 7);
-    if (static_cast<int>(tag >> 3) == f.number && wt == 2) {
-      auto sp = in.span();
-      out = detail::ProtoPool::make(pool_, buf_, sp.first, sp.second, f.type);
-    } else {
-      in.skip(wt);
-    }
-  }
-  return out;
+  // every occurrence, merged (and cleared by a later member of its oneof), as decode reads it
+  detail::ProtoDecoder d{P, buf_->data(), false};
+  detail::ProtoDecoder::Acc a;
+  d.message(msg_, off_, len_, 0, it->second, &a);
+  if (a.spans.empty()) return std::nullopt;
+  if (a.spans.size() == 1) return detail::ProtoPool::make(pool_, buf_, a.spans[0].first, a.spans[0].second, f.type);
+  std::string cat;
+  for (const auto& sp : a.spans) cat.append(buf_->data() + sp.first, sp.second);
+  auto nb = std::make_shared<const std::string>(std::move(cat));
+  return detail::ProtoPool::make(pool_, nb, 0, static_cast<std::uint32_t>(nb->size()), f.type);
 }
 
 std::vector<std::string> ProtoMessage::keys() const {

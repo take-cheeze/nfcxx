@@ -396,8 +396,8 @@ module loader).
 `Context::enable_protobuf(schema)` binds `protobuf`, a module object over a `nfcpoly::ProtoSchema`: protocol buffers with no
 protoc and no generated code. A schema reads `.proto` text at run time (`ProtoSchema::add`): proto2 and proto3 (and `edition`
 files, read with explicit presence), packages, nested messages and enums, `repeated` (packed by proto3's default or
-`[packed = true]`), `map<K, V>`, `oneof`, `optional`, `[json_name = ...]`. Options, imports, `reserved`, `extensions`, `extend` and
-`service` blocks are skipped; groups are refused. Type names resolve as protoc resolves them, innermost scope first, and when a
+`[packed = true]`), `map<K, V>`, `oneof`, `optional`, `[json_name = ...]`, `[default = ...]`. Options, `reserved`, `extensions`,
+`extend` and `service` blocks are skipped, and so are imports, except those of the well-known types below; groups are refused. Type names resolve as protoc resolves them, innermost scope first, and when a
 field is first used, so files can be added in any order. A file that does not parse adds nothing (`ProtoError` with the line).
 
 A `ProtoSchema` is a handle: the context and the host share one, so a type that a script declares is the host's too.
@@ -414,34 +414,45 @@ A `ProtoSchema` is a handle: the context and the host share one, so a type that 
 strings map to themselves; a `bytes` field is a string of the raw bytes; an enum is its value's name (a number is taken too, and a
 number the enum does not name comes back as a number); a repeated field is an array; a map field is a map with its keys as text
 (`"7"`, `"true"`); a message field is a map, a `ProtoMessage`, or a `Json` object. Encoding writes the fields in field number
-order and leaves out a proto3 field without presence that holds its default; it checks the ranges of the 32-bit kinds. Decoding
-skips unknown fields (groups too), takes a repeated scalar packed or not whatever the declaration says, and gives the fields
-present on the wire, in declaration order. A `uint64` past `INT64_MAX` is its bits as a negative integer; a `float` reads as the
+order and leaves out a proto3 field without presence that holds its default; it checks the ranges of the 32-bit kinds, and that at
+most one member of a oneof is set (nil is not set). Decoding skips unknown fields (groups too), takes a repeated scalar packed or
+not whatever the declaration says, and gives the fields present on the wire, in declaration order. As in protobuf, a message field
+that occurs more than once is the merge of its occurrences (their bytes concatenated), and a oneof member read later clears the
+member read before it. A `uint64` past `INT64_MAX` is its bits as a negative integer; a `float` reads as the
 shortest decimal that is the same float (0.1, not 0.10000000149011612). Nesting stops at 100 levels.
 
 **Lazy messages.** `ProtoMessage` is one message over immutable, shared bytes: `parse` copies the bytes once and checks them, and
 then `get(field)` scans for that field alone. A message field comes back as another `ProtoMessage` over the same bytes (a repeated
 one as an array of them); `value()` converts the whole message. A field that is absent reads as its default (0, `""`, false, the
-first enum value, `[]`, `{}`), or as nil when it has presence (a message, proto2, `optional`, a oneof member); `has(f)` says
-whether it is on the wire. The other methods are `keys`, `bytes`, `json`, `type` and `size`. Like `Json`, a `ProtoMessage` crosses
+first enum value, `[]`, `{}`; or proto2's `[default = ...]`), or as nil when it has presence and no declared default (a message,
+proto2, `optional`, a oneof member); `has(f)` says whether it is on the wire. The other methods are `keys`, `bytes`, `json`, `type` and `size`. Like `Json`, a `ProtoMessage` crosses
 between the languages as the same object, and is accepted wherever a message value is.
 
 **JSON.** `to_json` and `ProtoMessage::json()` write the proto3 JSON mapping (JSON names, 64-bit integers as strings, bytes as
 base64, enums by name, NaN and the infinities as strings); `from_json` reads it, with field names or JSON names, 64-bit integers as
-numbers or strings, and base64 (standard or URL-safe) for bytes. A `Json` object given to `encode` is read the same way.
+numbers or strings, and base64 (standard or URL-safe) for bytes. A `Json` object given to `encode` is read the same way. A whole
+`double` or `float` is written without a fraction (`3`, not `3.0`), as protobuf does.
+
+**Well-known types.** `import "google/protobuf/timestamp.proto"` (and `duration`, `wrappers`, `struct`, `field_mask`, `any`, `empty`)
+adds those types from definitions built into nfcpoly; no file is read. In the JSON mapping they take their special forms:
+`Timestamp` is RFC 3339 text (`"1972-01-01T10:00:20.021Z"`; an offset is accepted when reading), `Duration` is `"-1.500s"`, a
+wrapper is its plain value, `Struct`, `ListValue` and `Value` are any JSON object, array or value (`null` too), `FieldMask` is
+`"fooBar,a.bC"`, and `Any` is `{"@type": "type.googleapis.com/pkg.T", ...fields}` (with `"value"` for a well-known type inside),
+its type looked up in the schema. Fractions are written with 0, 3, 6 or 9 digits, as protobuf writes them. Plain values (`encode`,
+`decode`, `get`) keep these messages as their fields (`{"seconds": ..., "nanos": ...}`).
 
 Wire bytes are a string. Bytes that are not UTF-8 text arrive in Python as `bytes` and in JavaScript as a `Uint8Array`; bytes that
 happen to be valid UTF-8 arrive as a `str` or a JavaScript string, which go back as the same bytes. The module takes a
 `Uint8Array` wherever it takes wire bytes or a `bytes` field (`Lang::bytes`), though a `Uint8Array` stays a JavaScript object
 everywhere else. Errors are `ProtoError`, a host exception. astro has no registered classes: it gets everything
-but `parse` (a `ConversionError` there). Not done: extensions, `Any` and the well-known types' special JSON forms, proto2 default
-values (`[default = ...]` is ignored), merging a message field that occurs twice (the last one wins), and checking that only one
-member of a oneof is set.
+but `parse` (a `ConversionError` there). In the ast backend, the wrapper of a message that owns its bytes (not a view into another)
+reports them to nfcast's collector (`State::host_bytes`). Not done: extensions, the JSON forms of the other well-known types
+(`Api`, `Type`, ...), and the JSON mapping's `ignoring_unknown_fields`.
 
 Test: `tests/poly/protobuf.cpp`, built and run by `tests/poly/run.sh`. From C++ it checks the wire bytes against the examples of the
 protobuf encoding guide (varints, strings, packed fields, zigzag, negative int32, fixed widths), proto2 and proto3 defaults and
 packing, unknown fields and groups, maps with integer and boolean keys, scope resolution and files in any order, the JSON mapping,
-lazy messages and views, and the errors. In each of the seven languages it encodes a script value to the host's bytes, decodes the
+lazy messages and views, oneof, merged message fields, proto2 defaults, the well-known types' JSON forms, and the errors. In each of the seven languages it encodes a script value to the host's bytes, decodes the
 host's bytes in the script and encodes them again, declares a type from the script, and (not astro) reads a lazy message, its
 repeated message field and a host message.
 

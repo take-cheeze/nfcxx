@@ -239,6 +239,10 @@ struct AstLang : Lang {
           if (j->is_root()) S->host_bytes(o, j->memory());
         }
         if (v.ci()->key == type_key<FfiBuffer>()) S->host_bytes(o, static_cast<const FfiBuffer*>(v.ptr())->bytes.size());
+        if (v.ci()->key == type_key<ProtoMessage>()) {  // a message's own bytes (a view shares them: not counted again)
+          const ProtoMessage* m = static_cast<const ProtoMessage*>(v.ptr());
+          if (m->is_root()) S->host_bytes(o, m->size());
+        }
         return Value::host(o);
       }
       case Var::Script: {
