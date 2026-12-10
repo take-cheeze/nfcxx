@@ -1526,7 +1526,7 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 
 | Layout | Register | Encoding |
 | --- | --- | --- |
-| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; nil, false, true are 0, 4, 12; any other word is the address of an object whose header gives its tag |
+| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; false, nil, true are 0, 4, 20 (CRuby's words); any other word is the address of an object whose header gives its tag |
 | `4` | a 32-bit word | the same, with small integers in -2^30..2^30-1; on a 64-bit host the objects come from an arena mapped below 2 GB (`MAP_32BIT`, x86-64 Linux) |
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 

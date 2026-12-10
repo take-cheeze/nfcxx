@@ -157,10 +157,10 @@ static MClass *class_registry = NULL;
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
 static char **host_argv;
-static MV host_args, host_streams[3];
-static MV host_env; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
-static MV thread_current_v, thread_locals_v; /* Thread.current and its fiber-local variables (sys_send0) */
-static MV child_status_v; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
+static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
+static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
+static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
+static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
 static int status_obj(const MV *v);
 static void status_text(Buf *b, const MV *v, int inspect);
 static int64_t status_raw(const MV *v);
@@ -3365,7 +3365,7 @@ void mrbbc_setglobal(const char *name, const MV *val) {
 
 /* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
  * takes it as R(0); the program's top-level defs are Object's methods, so a self call finds them. */
-static MV main_value;
+static MV main_value = MRBBC_NIL_INIT;
 
 void mrbbc_main_object(MV *dst) {
   if (tag_of(&main_value) != MRBBC_OBJ) {
@@ -3649,7 +3649,7 @@ MV *mrbbc_blk_home(const MV *blk) {
 RT_STATE(int unwind_pending, 0);
 RT_STATE(int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
 RT_STATE(MV *unwind_home, NULL);
-static MV unwind_value;
+static MV unwind_value = MRBBC_NIL_INIT;
 
 void mrbbc_return_block(const MV *value, MV *home) {
   unwind_pending = 1;
@@ -3948,14 +3948,14 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
  * when it starts (mrbbc_errinfo_push) and pops it when it leaves (mrbbc_errinfo_pop, emitted by the lowering on each exit
  * edge of the clause); a raise that leaves the clause is undone by mrbbc_protect, which restores the depth it recorded. The
  * stack and the current value are rooted by mark_roots. */
-static MV errinfo_cur;
+static MV errinfo_cur = MRBBC_NIL_INIT;
 static int errinfo_ready;
 /* catch and throw (mrbbc_catch, mrbbc_throw): the innermost catch of the running context (a CatchRec on its C stack; each
  * fiber has its own, saved in its ExecCtx), and a throw's target and value while the throw unwinds to it */
 #define THROW_KIND "#<throw>"
 static void *catch_top;
 static void *throw_target;
-static MV throw_value;
+static MV throw_value = MRBBC_NIL_INIT;
 static int throw_ready;
 static MV *errinfo_stack;
 static long errinfo_n, errinfo_cap;
@@ -3990,7 +3990,7 @@ void mrbbc_errinfo_pop(void) {
 static int ivar_defined(const MV *self, const char *key);
 static int stat_obj_p(const MV *v);
 static int stat_read(MV *dst, const MV *recv, const char *name);
-static MV explicit_cause;
+static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
 static void raise_new(const char *cls, const char *message, const MV *exception) {
@@ -7217,7 +7217,7 @@ static MV new_match_shared(const MV *s, const OnigRegion *region) {
 }
 
 /* The last match ($~): a MatchData or nil (last_match_ready 0 is nil too). A root of the collector (mark_roots). */
-static MV last_match_v;
+static MV last_match_v = MRBBC_NIL_INIT;
 static int last_match_ready = 0;
 static void set_last_match(const MV *m) {
   last_match_v = *m;
@@ -8206,7 +8206,7 @@ static MV ancestors_of(const MV *recv) {
 
 /* Encoding objects: one per encoding (ASCII_8BIT is BINARY too), each an instance of Encoding with its name in @name. They are
  * the values of the Encoding constants, so the class roots them. */
-static MV enc_objects[3];
+static MV enc_objects[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
 static void init_encodings(MClass *c) {
   static const char *const names[3] = {"UTF-8", "ASCII-8BIT", "US-ASCII"};
   static const char *const consts[3] = {"UTF_8", "ASCII_8BIT", "US_ASCII"};
@@ -13218,7 +13218,7 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
  * name it defined and the owner's kind) is the frame just below the body's own (with the home's frame between them):
  * mrbbc_dm_super finds it from the body's frame. */
 enum { DM_ROOTS = 5 };
-static MV block_param_next;
+static MV block_param_next = MRBBC_NIL_INIT;
 static long dm_marker_sym = -1;
 static MV dm_marker(void) {
   if (dm_marker_sym < 0) dm_marker_sym = intern("\001mrbbc define_method call");
@@ -13410,7 +13410,7 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
-static MV respond_all;
+static MV respond_all = MRBBC_NIL_INIT;
 static int respond_all_on;
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
@@ -13618,7 +13618,7 @@ static int frame_live(const MV *home);
 /* The block a call of a block value hands to it (`pr.call(args) { ... }`, mrbbc_call_any_blk): taken by the next yield, which
  * leaves it in block_param_next for the block's prologue (mrbbc_blk_param: its &b parameter). Every block function is entered
  * through mrbbc_yield, which sets block_param_next (nil when the call gave no block) just before it. */
-static MV yield_given;
+static MV yield_given = MRBBC_NIL_INIT;
 static int yield_given_on = 0;
 static MV block_param_next;
 
@@ -21025,7 +21025,7 @@ void mrbbc_gc_set_threshold(long bytes) {
 static long esc_epoch = 1;
 static int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
-static MV esc_cell;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
 static int esc_cell_set;
 
 long mrbbc_esc_epoch(void) { return esc_epoch; }
@@ -22200,9 +22200,9 @@ uintptr_t mrbbc_obj_identity(const MV *v) {
 #if MRBBC_VALUE == 16
   /* the int64 of nil, false and true is never written (a tag-only store), so only the tag identifies them, as the
    * word layout's words do */
-  if (tag_of(v) == MRBBC_NIL) return 0;
-  if (tag_of(v) == MRBBC_FALSE) return 4;
-  if (tag_of(v) == MRBBC_TRUE) return 12;
+  if (tag_of(v) == MRBBC_NIL) return 4; /* CRuby's words (MRBBC_W_* of the word layouts) */
+  if (tag_of(v) == MRBBC_FALSE) return 0;
+  if (tag_of(v) == MRBBC_TRUE) return 20;
   return (uintptr_t)((uint64_t)v->i ^ ((uint64_t)v->tag << 56));
 #else
   return (uintptr_t)v->w;

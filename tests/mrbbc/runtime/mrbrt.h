@@ -1,7 +1,7 @@
 /* mrbrt: the runtime of the mruby bytecode producer (tools/mrbbc). A register is an MV, in one of three layouts that the
  * lowering and this runtime agree on (mrbbc_lower --value=..., MRBBC_VALUE here; docs/notes/mrbbc-pathb.md, "Values"):
  *   MRBBC_VALUE 8 (the default): a 64-bit word. An integer of the small range (63 bits) is (i << 1) | 1, a symbol is
- *     (index << 2) | 2, nil, false and true are the words 0, 4 and 12, and any other value is the address of an object,
+ *     (index << 2) | 2, false, nil and true are the words 0, 4 and 20 (CRuby's), and any other value is the address of an object,
  *     whose header holds its tag. An integer outside the small range is a boxed object of tag MRBBC_INT.
  *   MRBBC_VALUE 4: the same with a 32-bit word (31-bit small integers). On a 64-bit host the objects are in an arena below
  *     2 GB, so their addresses fit.
@@ -78,13 +78,20 @@ typedef struct MV {
   MRBBC_WORD w;
   MRBBC_MV_TRUTH
 } MV;
-#define MRBBC_W_NIL 0u
-#define MRBBC_W_FALSE 4u
-#define MRBBC_W_TRUE 12u
+/* CRuby's words for false, nil and true (special_consts.h): the zero word is false, as a CRuby VALUE's is */
+#define MRBBC_W_FALSE 0u
+#define MRBBC_W_NIL 4u
+#define MRBBC_W_TRUE 20u
 #else
 #error "MRBBC_VALUE is 16, 8 or 4"
 #endif
 typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
+/* A static initializer of nil (a static MV is the zero word otherwise, which is false in the word layouts, as in CRuby) */
+#if MRBBC_VALUE == 16
+#define MRBBC_NIL_INIT {MRBBC_NIL, 0}
+#else
+#define MRBBC_NIL_INIT {MRBBC_W_NIL}
+#endif
 
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */
