@@ -2073,7 +2073,14 @@ BC2CPP_MAIN = lambda do
       puts <<~'CPP'
         // ELEMENT_READ_ROOTS: the caller side. An element a compiled read keeps in a local, while a call may unlink it.
         [[gnu::noinline]] inline void bc2cpp_root_value_first(mrb_value v, mrb_state* M) { bc2cpp_root(M, v); }
-        static inline void bc2cpp_keep(mrb_state* M, mrb_value v) { bc2cpp_root_value_first(v, M); }
+        // KEEP_IMMEDIATE_INLINE: most kept element reads are Integers; where flash is not the limit the site tests
+        // for an immediate itself rather than call to find out.
+        static inline void bc2cpp_keep(mrb_state* M, mrb_value v) {
+        #if defined(__GNUC__) && !defined(__OPTIMIZE_SIZE__)
+          if (mrb_immediate_p(v)) return;
+        #endif
+          bc2cpp_root_value_first(v, M);
+        }
         // An immediate old value is never freed, so rooting it is a no-op (bc2cpp_root's own first test);
         // testing here avoids the noinline root call for the common immediate old value.
         static inline void bc2cpp_keep_old(mrb_state* M, mrb_value old) {
@@ -2141,6 +2148,17 @@ BC2CPP_MAIN = lambda do
     }
     // EMBED_STORE_AT: the slot as obj's struct offset in alignof(mrb_value) units, value first (mostly the result of
     // the call just before, in the first argument register), so a site neither loads DATA_PTR nor moves the value.
+    // Where flash is not the limit (as HOT_INLINE), the immediate test is the site's own and only the rest is a call.
+    #if defined(__GNUC__) && !defined(__OPTIMIZE_SIZE__) && !defined(BC2CPP_NO_EMBED_STORE_IMMEDIATE)
+    [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at_full(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
+      bc2cpp_embed_store_full(M, obj, (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value)), v);
+    }
+    [[maybe_unused]] static inline void bc2cpp_embed_store_at_unfrozen(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
+      mrb_value* slot = (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value));
+      if (mrb_immediate_p(*slot) && mrb_immediate_p(v)) { *slot = v; return; }
+      bc2cpp_embed_store_at_full(M, v, obj, at);
+    }
+    #else
     [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at_unfrozen(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
       mrb_value* slot = (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value));
     #ifndef BC2CPP_NO_EMBED_STORE_IMMEDIATE
@@ -2148,6 +2166,7 @@ BC2CPP_MAIN = lambda do
     #endif
       bc2cpp_embed_store_full(M, obj, slot, v);
     }
+    #endif
     [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
       if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
       bc2cpp_embed_store_at_unfrozen(M, v, obj, at);
