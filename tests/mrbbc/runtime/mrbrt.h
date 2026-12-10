@@ -672,6 +672,9 @@ double *mrbbc_fpin_slot(void);
 void mrbbc_it_push_flt(MV *st, double d);
 void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q);
 long mrbbc_flt_same(double a, double b);
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all) */
+void mrbbc_pvf_set(MV *slot, double d);
+void mrbbc_pvf_expose(MV *v);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);

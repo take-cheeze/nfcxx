@@ -500,6 +500,30 @@ void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
   }
   *dst = flt_value(d);
 }
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Float upvars of blocks" in docs/notes/mrbbc-pathb.md): a
+ * local of a body that its blocks set from a Float operator's result holds a box that only its slot references, marked by
+ * the header bit that an Array uses for fitems (no Float has items). mrbbc_pvf_set writes the double into that box in place,
+ * or makes a new private box when the slot holds anything else. Every read that copies the slot's value out (the body's
+ * own reads, a block's GETUPVAR into anything but a Float operator) calls mrbbc_pvf_expose on the copy first, which clears
+ * the bit: the box is then an ordinary Float that is never written again, and the next set makes a new one. */
+void mrbbc_pvf_set(MV *slot, double d) {
+  if (sizeof(MV) == sizeof(void *)) {
+    if (tag_of(slot) == MRBBC_FLT && HDR(ptr_of(slot))->fitems) {
+      memcpy(ptr_of(slot), &d, sizeof d);
+      return;
+    }
+    {
+      const MV v = flt_value(d);
+      HDR(ptr_of(&v))->fitems = 1;
+      *slot = v;
+    }
+    return;
+  }
+  *slot = flt_value(d);
+}
+void mrbbc_pvf_expose(MV *v) {
+  if (sizeof(MV) == sizeof(void *) && tag_of(v) == MRBBC_FLT && HDR(ptr_of(v))->fitems) HDR(ptr_of(v))->fitems = 0;
+}
 /* whether two doubles have the same bits (mrb_lower.cpp's materialize: a partner whose Float is the same takes the box too) */
 long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the

@@ -453,6 +453,10 @@ struct Shared {
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_news;
   std::map<const mrb::Irep *, std::set<std::size_t>> stk_srets;
   std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
+  // Float upvars kept in a private box (pvf_all): the locals of each body, and the blocks that give such a local's Float
+  std::map<const mrb::Irep *, std::set<std::uint32_t>> pvf;
+  std::map<const mrb::Irep *, bool> pvf_ret;
+  bool pvf_done = false;
 };
 
 // An open-world module (LowerOptions::module_mode; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"): its
@@ -512,6 +516,7 @@ struct Ctx {
   // a method that may return a Float unboxed (flt_ret): the long that root_frame takes the caller's request in
   // (mrbbc_fret_take); and the name of the call being lowered whose branches ask for one (lower_irep's fret_site)
   std::string fret, fret_name;
+  std::string pvf_held;  // a register that holds a private Float box for a Float operator (lower_irep's pvf_upvar)
   bool fret_meth = false, fret_acc = false;  // its branches of a body ask (flt_ret), its accessors give
   // a method whose parameters a caller may pass as runs of values (vargs_body): the long mask of the argv positions the
   // caller fused, that root_frame takes on entry (mrbbc_vargs_take)
@@ -814,6 +819,8 @@ void store_int_const(Ctx &c, const std::string &dst, long long v) {
 
 // The slow path: the runtime does the whole operation.
 void call_binop(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
+  // (Float upvars: a GETUPVAR's private box that the runtime's operator may hand to program code, a coerce)
+  if (!c.pvf_held.empty()) c.line("(eval (call void &\"mrbbc_pvf_expose\" " + c.pvf_held + "))");
   // R[a] = R[a] OP R[a+1], the form of the VM's operators: one register (mrbbc_binop_at)
   const int ri = c.reg_index(lhs);
   if (ri >= 0 && dst == lhs && c.reg_index(rhs) == ri + 1) {
@@ -6533,6 +6540,116 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
   return sh.flt_blk[&body] = f;
 }
 
+// Float upvars of blocks (docs/notes/mrbbc-pathb.md, "Float upvars of blocks"): `s = 0.0; xs.each { |x| s += x * k }`
+// boxed a Float at each step, for the SETUPVAR. A local L of a body (not a class body) that a block sets with SETUPVAR right
+// after a + - * / of the value is a pvf local of the body when every GETUPVAR and SETUPVAR of it, in every block, is one
+// lower_irep's pvf code takes (level 0, the frame %3; or level 1 of a block at depth 2, the home %4), and no block in the
+// body reads its registers with ARGARY. Its slot may hold a private box (mrbrt.c's mrbbc_pvf_set): a Float box no other
+// value references, which such a SETUPVAR of an operator's unboxed result writes in place. Every read that copies the slot
+// out makes the box an ordinary Float first (mrbbc_pvf_expose): the body's own reads of L, and a block's GETUPVAR whose
+// reader is not a Float operator; a GETUPVAR that a Float operator reads takes the double (the register keeps an older
+// value), so the box goes nowhere. The block's value after `s += x` (RETURN of the SETUPVAR's register) is given as a double
+// when its caller asked (pvf_ret: the inline loops of each and the other iterators whose block value is dropped ask), and
+// is otherwise the slot's box, exposed: the value is the local's object, as before.
+const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) {
+  if (sh.pvf_done) return sh.pvf;
+  sh.pvf_done = true;
+  if (!flt_inline()) return sh.pvf;
+  std::set<std::pair<const mrb::Irep *, std::uint32_t>> cand, bad;
+  std::set<const mrb::Irep *> bad_owner;
+  for (const auto &e : sh.creator) {
+    const mrb::Irep &b = *e.first;
+    const auto dt = sh.depth.find(&b);
+    const unsigned d = dt != sh.depth.end() && dt->second > 0 ? static_cast<unsigned>(dt->second) : 0;
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(b);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_ARGARY) {
+        for (unsigned lv = 0; lv < d; ++lv) bad_owner.insert(upvar_body(sh, b, lv));
+      }
+      if ((in.op != mrb::OP_GETUPVAR && in.op != mrb::OP_SETUPVAR) || in.args.at(2) >= d) continue;
+      const unsigned lv = in.args.at(2);
+      const std::pair<const mrb::Irep *, std::uint32_t> key{upvar_body(sh, b, lv), in.args.at(1)};
+      if (!(lv == 0 || (d == 2 && lv == 1))) bad.insert(key);
+      const bool arith = i > 0 && (insns[i - 1].op == mrb::OP_ADD || insns[i - 1].op == mrb::OP_SUB ||
+                                   insns[i - 1].op == mrb::OP_MUL || insns[i - 1].op == mrb::OP_DIV);
+      if (in.op == mrb::OP_SETUPVAR && arith && insns[i - 1].args.at(0) == in.args.at(0)) cand.insert(key);
+    }
+  }
+  for (const auto &k : cand) {
+    if (bad.count(k) != 0 || bad_owner.count(k.first) != 0 || sh.class_ids.count(k.first) != 0 || k.second < 1 ||
+        k.second >= k.first->nlocals)
+      continue;
+    sh.pvf[k.first].insert(k.second);
+  }
+  return sh.pvf;
+}
+
+// a value word's copy from src to dst, as statements that may be in a branch (where the C emitter takes no copy)
+std::string pvf_word_copy(Ctx &c, const std::string &dst, const std::string &src) {
+  const std::string wt = wty(), sp = c.fresh(), w = c.fresh(), dp = c.fresh();
+  return "(let " + sp + " (ptr " + wt + ") (offset " + src + " 0)) (let " + w + " " + wt + " (load " + wt + " " + sp + ")) (let " +
+         dp + " (ptr " + wt + ") (offset " + dst + " 0)) (store " + wt + " " + dp + " " + w + ")";
+}
+
+// *p = the double d for a pvf local (SETUPVAR of an operator's unboxed result): in place when the slot holds a private box
+// (a Float whose header has the bit of mrbrt.c's mrbbc_pvf_set), else mrbbc_pvf_set makes one
+void pvf_set(Ctx &c, const std::string &p, const std::string &d) {
+  const std::string wt = wty(), w = load_word(c, p);
+  const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), done = c.fresh();
+  c.line("(let " + done + " bool (const bool 0))");
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  const std::string pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(), is = c.fresh(), fp = c.fresh(), f = c.fresh(),
+                    fm = c.fresh(), mine = c.fresh(), dp = c.fresh();
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + p + " 0))");
+  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -4))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
+  c.line("(if " + is + " (then");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -3))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 16)))");
+  c.line("(let " + mine + " bool (ne unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + mine + " (then (let " + dp + " (ptr double) (offset " + o + " 0)) (store double " + dp + " " + d + ") (set " +
+         done + " (const bool 1))))))))))");
+  c.line("(if " + done + " (then) (else (eval (call void &\"mrbbc_pvf_set\" " + p + " " + d + "))))");
+}
+
+// The frame (%3 or %4) of the pvf local an upvar instruction of the block `irep` names, or "".
+std::string pvf_frame(Shared &sh, const mrb::Irep &irep, const mrb::Insn &in) {
+  if (in.op != mrb::OP_GETUPVAR && in.op != mrb::OP_SETUPVAR) return "";
+  const auto dt = sh.depth.find(&irep);
+  if (dt == sh.depth.end() || dt->second <= 0 || in.args.at(2) >= static_cast<unsigned>(dt->second)) return "";
+  const unsigned lv = in.args.at(2);
+  if (!(lv == 0 || (dt->second == 2 && lv == 1))) return "";
+  const auto &all = pvf_all(sh);
+  const auto o = all.find(upvar_body(sh, irep, lv));
+  if (o == all.end() || o->second.count(in.args.at(1)) == 0) return "";
+  return lv == 0 ? "%3" : "%4";
+}
+
+// Whether a block gives the Float of `s += x` as its value when asked: a SETUPVAR of a pvf local right after a + - * / of
+// its register, followed by the RETURN of that register (a block with no catch table).
+bool pvf_ret(Shared &sh, const mrb::Irep &body) {
+  const auto found = sh.pvf_ret.find(&body);
+  if (found != sh.pvf_ret.end()) return found->second;
+  bool ok = false;
+  if (flt_inline() && body.catches.empty() && sh.block_ids.count(&body) != 0) {
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    for (std::size_t i = 1; i + 1 < insns.size() && !ok; ++i) {
+      const mrb::Insn &in = insns[i], &p = insns[i - 1], &r = insns[i + 1];
+      ok = (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL || p.op == mrb::OP_DIV) &&
+           p.args.at(0) == in.args.at(0) && r.op == mrb::OP_RETURN && r.args.at(0) == in.args.at(0) &&
+           !pvf_frame(sh, body, in).empty();
+    }
+  }
+  return sh.pvf_ret[&body] = ok;
+}
+
 // The loop of a site whose block may give its Float result (flt_blk), run first, before the site's own loop (emit_iter_inline):
 // each call of the block asks for the Float (mrbbc_fret_ask; for an inject block that takes the accumulator unboxed,
 // flt_blk's fpin, mrbbc_fret_ask_fpin stages it with the request). While the block gives one, sum and inject keep the
@@ -6608,6 +6725,15 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
   (void)kind;
 }
 
+// The iterators whose loop drops the block's value: before it calls a block that may give its Float upvar (pvf_ret), the
+// loop puts the word 8 in the block's ret slot (never a value; the collector skips it), which tells the block the value is
+// dropped, so it need not give the local's box (which would make it an ordinary Float)
+bool pvf_drops(int kind) {
+  return kind == kItEach || kind == kItTimes || kind == kItUpto || kind == kItDownto || kind == kItEachWithIndex ||
+         kind == kItEachWithObject || kind == kItStep1 || kind == kItStep2 || kind == kItEachPair || kind == kItEachKey ||
+         kind == kItEachValue;
+}
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -6657,6 +6783,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   const std::string argv = c.fresh(), ret = c.fresh();
   c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
   c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
+  if (pvf_ret(sh, *s.body) && pvf_drops(s.kind)) c.line("(store " + wty() + " " + ret + " " + wconst(8) + ")");  // (Float upvars)
   c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv + " " + argc +
          " $\"frame\" " + home + " " + disp + "))");
   const std::string pend = c.fresh(), go = c.fresh();
@@ -12000,6 +12127,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         return j;  // (Float items of Arrays)
       } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+      } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&
+                 !pvf_frame(sh, irep, in).empty()) {  // (Float upvars: pvf_set)
+        const bool ret = j + 1 < insns.size() && insns[j + 1].op == mrb::OP_RETURN && insns[j + 1].args.at(0) == R &&
+                         plain_pc(p.pc, insns[j + 1].pc);
+        return ret || dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (flt_window_op(in)) {
         const RegUse u = flt_reg_use(in);
         if (reg_in(u.use, R) || reg_in(u.def, R)) return SIZE_MAX;
@@ -12136,6 +12268,78 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     while (k < insns.size() && insns[k].pc != to) ++k;
     for (const auto &e : flt_local) {
       if (k >= insns.size() || live.empty() || e.first >= live[k].size() || live[k][e.first]) materialize(x, e.first);
+    }
+  };
+  // Float upvars of blocks (pvf_all): this body's pvf locals, whose slot may hold a private box
+  const std::set<std::uint32_t> *pvf_own = nullptr;
+  if (const auto &pa = pvf_all(sh); pa.find(&irep) != pa.end()) pvf_own = &pa.at(&irep);
+  // (the SETUPVAR whose register the RETURN right after it gives: its index, the slot's address and the double)
+  std::size_t pvf_pend = SIZE_MAX;
+  std::string pvf_pend_slot;
+  std::size_t pvf_held_until = SIZE_MAX;  // (the Float operator that reads a GETUPVAR's private box: Ctx::pvf_held)
+  // a GETUPVAR or SETUPVAR of a pvf local: true when lowered here
+  auto pvf_upvar = [&](Ctx &x, std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    const std::string fr = kind == Kind::Block ? pvf_frame(sh, irep, in) : std::string();
+    if (fr.empty()) return false;
+    const unsigned R = in.args.at(0);
+    const std::string p = x.fresh();
+    x.line("(let " + p + " (ptr unsigned_char) (offset " + fr + " " + num(kV() * static_cast<long long>(in.args.at(1))) + "))");
+    if (in.op == mrb::OP_GETUPVAR) {
+      unboxed.erase(R);
+      x.line("(copy " + vsize() + " " + x.reg(R) + " " + p + ")");
+      const std::size_t j = unboxed_reader(idx, R, false, true);
+      if (j != SIZE_MAX) {  // a Float operator reads it: the box stays private unless an operator takes its slow path
+        x.pvf_held = x.reg(R);
+        pvf_held_until = j;
+      } else {
+        x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))");
+      }
+      return true;
+    }
+    const auto u = unboxed.find(R);
+    if (u == unboxed.end()) {
+      x.line("(copy " + vsize() + " " + p + " " + x.reg(R) + ")");
+      return true;
+    }
+    x.line("(if " + u->second.flag + " (then");
+    pvf_set(x, p, u->second.d);
+    x.line(") (else " + pvf_word_copy(x, p, x.reg(R)) + "))");
+    if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_RETURN && insns[idx + 1].args.at(0) == R) {
+      pvf_pend = idx + 1;
+      pvf_pend_slot = p;
+    } else {
+      unboxed.erase(u);
+    }
+    return true;
+  };
+  // the RETURN right after such a SETUPVAR: asked (c.fret, a loop of flt_blk), the double; for a caller that drops the value
+  // (the word 8 in the ret slot, pvf_drops), nothing (the register's older value is returned); else the slot's box, which
+  // the value exposes
+  auto pvf_return = [&](Ctx &x, std::size_t idx) {
+    if (idx != pvf_pend) return;
+    pvf_pend = SIZE_MAX;
+    const unsigned R = insns[idx].args.at(0);
+    const auto u = unboxed.find(R);
+    if (u == unboxed.end()) return;
+    const std::string drop = x.fresh(), dw = load_word(x, "%0");
+    x.line("(let " + drop + " bool (eq " + wty() + " " + dw + " " + wconst(8) + "))");
+    std::string own = "(if " + drop + " (then) (else " + pvf_word_copy(x, x.reg(R), pvf_pend_slot) +
+                      " (eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))))";
+    if (!x.fret.empty() && &x == &oc) {
+      const std::string asked = x.fresh();
+      x.line("(let " + asked + " bool (ne long " + x.fret + " (const long 0)))");
+      own = "(if " + asked + " (then (eval (call void &\"mrbbc_fret_give\" " + u->second.d + "))) (else " + own + "))";
+    }
+    x.line("(if " + u->second.flag + " (then " + own + "))");
+    unboxed.erase(u);
+  };
+  // the body's own reads of its pvf locals copy the value out: each makes the box an ordinary Float first
+  auto pvf_expose_reads = [&](Ctx &x, const mrb::Insn &in, const std::set<std::uint32_t> &own) {
+    if (ext_prefix(in)) return;
+    const RegUse u = reg_use(in);
+    for (std::uint32_t L : own) {
+      if (u.all || reg_in(u.use, L)) x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(L) + "))");
     }
   };
   // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
@@ -12384,6 +12588,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         for (const auto &e : flt_local) materialize(c, e.first);
       }
     }
+    if (pvf_own != nullptr && idx >= def_run_end) pvf_expose_reads(c, in, *pvf_own);  // (Float upvars)
     const bool getiv_here = idx >= def_run_end && getiv_site(idx);
     const int fret_kind = getiv_here ? 0 : fret_site(idx);
     const bool fret_here = getiv_here || fret_kind != 0;  // (flt_ret, Floats across calls)
@@ -13239,6 +13444,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_GETUPVAR:
       case mrb::OP_SETUPVAR: {
+        if (pvf_upvar(c, idx)) break;  // (Float upvars)
         // GETUPVAR a b c: R[a] = the register b of the frame c levels out; SETUPVAR: the other way. Level 0 is the frame
         // the block was made in (%3); a deeper level would need the frame's own link, which is not lowered yet.
         // Level 1 from a block that a method makes directly is the method's own block slot (R(arity+1)), which mruby's
@@ -14761,6 +14967,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_RETURN:
         // a block's RETURN is local to the block (next); the return out of a block is RETURN_BLK
+        pvf_return(c, idx);  // (Float upvars)
         if (const auto u = unboxed.find(x[0]); u != unboxed.end() && !oc.fret.empty()) {
           emit_fret_give(c, oc.fret, c.reg(x[0]), u->second);  // (flt_ret)
           unboxed.erase(u);
@@ -14952,6 +15159,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       unboxed[x[0]] = emit_fret_got(c);
     }
     fret_fold_emit(c, fret_fold.fall(idx + 1, oc.esc));  // the RETURN this falls into (flt_ret_wide)
+    if (idx == pvf_held_until) {  // (Float upvars)
+      c.pvf_held.clear();
+      pvf_held_until = SIZE_MAX;
+    }
     if (idx == flt_rret) {  // the region's end gives its operator's result (flt_ret_region)
       if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
         emit_fret_give(c, flt_rfret, c.reg(x[0]), u->second);
