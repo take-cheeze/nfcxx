@@ -56,10 +56,18 @@ void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
 void qbemir_gdb(QbeMir *, int on);
 /* The sljit baseline tier (docs/notes/qbe-mir.md, "sljit tier"), set before any unit is added (or QBEMIR_TIER=sljit in
    the environment at qbemir_new): each function sljit can take is compiled by sljit when its unit is added, with no
-   optimization, and the rest by MIR as usual. 0 on success. */
+   optimization, and the rest by MIR as usual; hot ones are compiled again by MIR as they run (qbemir_tierup). 0 on
+   success. */
 int qbemir_sljit(QbeMir *, int on);
 /* How many functions sljit compiled, how many it left to MIR, and its time (ms). */
 void qbemir_sljit_stats(QbeMir *, size_t *made, size_t *refused, double *ms);
+/* Tiering from the sljit tier to MIR (docs/notes/qbe-mir.md, "sljit tier", "Tiering"), set before any unit is added:
+   an sljit function whose entries and loop iterations reach count is compiled by MIR (at the context's level) in the
+   thread that runs it, and every later call runs MIR's code. 0: no tiering (sljit's code only). The default is
+   QBEMIR_TIERUP from the environment at qbemir_new, or 100000. 0 on success. */
+int qbemir_tierup(QbeMir *, long count);
+/* How many functions tiering compiled with MIR so far, and its time (ms). */
+void qbemir_tier_stats(QbeMir *, size_t *tiered, double *ms);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

@@ -91,9 +91,19 @@ typedef struct {
 	unsigned char *lsda;
 } SEh;
 
+/* tiering (qbesljit_tier): what a function's code counts down, on entry and on each loop back edge, and its stub */
+typedef struct {
+	int32_t count;
+	int32_t done;
+	struct QbeSljit *s;
+	unsigned char *stub;
+} SHot;
+
 typedef struct {
 	char *name;
 	void *code;
+	void *entry;   /* what callers call: the code, or with tiering its stub (jmp *[rip+2]; the target) */
+	SHot *hot;
 	size_t len;
 	sljit_sw xoff;   /* sljit's executable offset (0 unless its allocator maps code twice) */
 	SRef *ref;
@@ -109,6 +119,15 @@ struct QbeSljit {
 	size_t made, refused;
 	double ms;
 	int debug, force, lastref;   /* QBEMIR_SLJIT_DEBUG, QBEMIR_SLJIT_FORCE; the last function refused */
+	/* tiering: each function's count to start with (0: no tiering), what is called when it runs out, and the stubs'
+	   executable memory (chunks of sljit's allocator, kept until qbesljit_free) */
+	long tier;
+	void *(*hot)(void *, void *);
+	void *hotarg;
+	unsigned char *stubs;
+	size_t nstubs;
+	void **chunks;
+	size_t nchunks;
 };
 
 QbeSljit *
@@ -131,6 +150,7 @@ fnfree(SFn *f)
 	}
 	if (f->code)
 		sljit_free_code(f->code, NULL);
+	free(f->hot);   /* (its stub stays in its chunk) */
 	for (size_t r = 0; r < f->nref; r++)
 		free(f->ref[r].name);
 	free(f->ref);
@@ -152,6 +172,9 @@ qbesljit_free(QbeSljit *s)
 	for (size_t n = 0; n < s->nfn; n++)
 		fnfree(&s->fn[n]);
 	free(s->fn);
+	for (size_t n = 0; n < s->nchunks; n++)
+		sljit_free_exec(s->chunks[n]);
+	free(s->chunks);
 	free(s);
 }
 
@@ -162,6 +185,60 @@ xalloc(size_t n)
 	if (!p)
 		abort();
 	return p;
+}
+
+/* ---- tiering (qbesljit_tier) ----
+   Every entry of a function goes through its stub, 16 bytes of executable memory: jmp *[rip+2], two bytes of padding,
+   then the target, aligned (an atomic store redirects it). The target is the sljit code until the function is hot,
+   then the code hot() returns. The code counts down hot->count on entry and at each block that ends a loop (a jump
+   back in the IL's order of blocks); at zero it calls tierhot, out of line. The count is not atomic: threads may lose
+   a decrement, or both reach zero (tierhot and hot() take that). Frames already in the sljit code stay there. */
+
+void
+qbesljit_tier(QbeSljit *s, long count, void *(*hot)(void *, void *), void *arg)
+{
+	s->tier = count > 0 && count < INT32_MAX ? count : count > 0 ? INT32_MAX - 1 : 0;
+	s->hot = hot;
+	s->hotarg = arg;
+}
+
+static unsigned char *
+stubnew(QbeSljit *s, void *to)
+{
+	static const unsigned char jmp[8] = {0xff, 0x25, 0x02, 0x00, 0x00, 0x00, 0x66, 0x90};
+	unsigned char *p;
+
+	if (!s->nstubs) {
+		void *c = sljit_malloc_exec(4096);
+		if (!c)
+			return 0;
+		s->chunks = realloc(s->chunks, (s->nchunks + 1) * sizeof *s->chunks);
+		if (!s->chunks)
+			abort();
+		s->chunks[s->nchunks++] = c;
+		s->stubs = (unsigned char *)(((uintptr_t)c + 15) & ~(uintptr_t)15);
+		s->nstubs = (4096 - (size_t)(s->stubs - (unsigned char *)c)) / 16;
+	}
+	p = s->stubs;
+	s->stubs += 16;
+	s->nstubs--;
+	memcpy(p, jmp, 8);
+	memcpy(p + 8, &to, 8);
+	return p;
+}
+
+static void
+tierhot(SHot *h)
+{
+	void *to;
+
+	__atomic_store_n(&h->count, INT32_MAX, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE))
+		return;
+	to = h->s->hot(h->s->hotarg, h->stub);
+	if (to)
+		__atomic_store_n((void **)(h->stub + 8), to, __ATOMIC_RELEASE);
+	__atomic_store_n(&h->done, 1, __ATOMIC_RELEASE);
 }
 
 /* ---- which functions ---- */
@@ -905,6 +982,84 @@ fsave(int back)
 		else
 			sljit_emit_fop1(C, op, SLJIT_MEM1(SLJIT_SP), tbase + (sljit_sw)t * 8, treg[t], 0);
 	}
+}
+
+/* tiering: count down the function's SHot (on entry, and where a loop ends); at zero, tierhot out of line, then back
+   here. Only the scratch registers and the flags change, which hold nothing between instructions. */
+static SHot *curhot;
+static struct { struct sljit_jump *j; struct sljit_label *back; } *hots;
+static size_t nhots;
+static char *loopend;   /* by block: it jumps back to an earlier block (or itself) */
+
+static void
+hotcheck(void)
+{
+	struct sljit_jump *j;
+
+	if (!curhot)
+		return;
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
+	sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
+	j = sljit_emit_jump(C, SLJIT_ZERO);
+	hots = realloc(hots, (nhots + 1) * sizeof *hots);
+	if (!hots)
+		abort();
+	hots[nhots].j = j;
+	hots[nhots++].back = sljit_emit_label(C);
+}
+
+#if defined(__x86_64__) && !defined(_WIN32)
+/* x86-64 SysV: tierhot with the vector registers kept, so that the call needs no fsave (the floating point
+   temporaries in registers stay put; the other scratch registers hold nothing there) */
+__attribute__((visibility("hidden"), used)) void
+qbesljit_tierhot(SHot *h)
+{
+	tierhot(h);
+}
+
+void qbesljit_hotsave(SHot *);
+__asm__(".text\n"
+        ".p2align 4\n"
+        ".globl qbesljit_hotsave\n"
+        ".hidden qbesljit_hotsave\n"
+        ".type qbesljit_hotsave, @function\n"
+        "qbesljit_hotsave:\n"
+        ".cfi_startproc\n"
+        "sub $264, %rsp\n"
+        ".cfi_adjust_cfa_offset 264\n"
+        "movdqu %xmm0, 0(%rsp)\n movdqu %xmm1, 16(%rsp)\n movdqu %xmm2, 32(%rsp)\n movdqu %xmm3, 48(%rsp)\n"
+        "movdqu %xmm4, 64(%rsp)\n movdqu %xmm5, 80(%rsp)\n movdqu %xmm6, 96(%rsp)\n movdqu %xmm7, 112(%rsp)\n"
+        "movdqu %xmm8, 128(%rsp)\n movdqu %xmm9, 144(%rsp)\n movdqu %xmm10, 160(%rsp)\n movdqu %xmm11, 176(%rsp)\n"
+        "movdqu %xmm12, 192(%rsp)\n movdqu %xmm13, 208(%rsp)\n movdqu %xmm14, 224(%rsp)\n movdqu %xmm15, 240(%rsp)\n"
+        "call qbesljit_tierhot\n"
+        "movdqu 0(%rsp), %xmm0\n movdqu 16(%rsp), %xmm1\n movdqu 32(%rsp), %xmm2\n movdqu 48(%rsp), %xmm3\n"
+        "movdqu 64(%rsp), %xmm4\n movdqu 80(%rsp), %xmm5\n movdqu 96(%rsp), %xmm6\n movdqu 112(%rsp), %xmm7\n"
+        "movdqu 128(%rsp), %xmm8\n movdqu 144(%rsp), %xmm9\n movdqu 160(%rsp), %xmm10\n movdqu 176(%rsp), %xmm11\n"
+        "movdqu 192(%rsp), %xmm12\n movdqu 208(%rsp), %xmm13\n movdqu 224(%rsp), %xmm14\n movdqu 240(%rsp), %xmm15\n"
+        "add $264, %rsp\n"
+        ".cfi_adjust_cfa_offset -264\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size qbesljit_hotsave, .-qbesljit_hotsave\n");
+#define HOTCALL qbesljit_hotsave
+#endif
+
+static void
+hotcalls(void)
+{
+	for (size_t n = 0; n < nhots; n++) {
+		sljit_set_label(hots[n].j, sljit_emit_label(C));
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)curhot);
+#ifdef HOTCALL
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(HOTCALL));
+#else
+		fsave(0);
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tierhot));
+		fsave(1);
+#endif
+		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
+	}
+	nhots = 0;
 }
 
 static void
@@ -2031,6 +2186,24 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		if (needtls)   /* (after the parameters: the call keeps no float register) */
 			tlsbase();
 	}
+	curhot = 0;
+	if (s->tier) {   /* tiering: count the entry; loopend[b] when b jumps back (a loop's last block) */
+		curhot = xalloc(sizeof *curhot);
+		curhot->count = (int32_t)s->tier;
+		curhot->s = s;
+		sf.hot = curhot;
+		hotcheck();
+		loopend = xalloc(f->nblk + 1);
+		int *pos = xalloc((f->nblk + 1) * sizeof *pos), np = 0;
+		for (b = f->start; b; b = b->link)
+			pos[b->id] = np++;
+		for (b = f->start; b; b = b->link) {
+			loopend[b->id] = (b->s1 && pos[b->s1->id] <= pos[b->id]) || (b->s2 && pos[b->s2->id] <= pos[b->id]);
+			for (uint n = 0; n < b->ntab; n++)
+				loopend[b->id] |= pos[b->tab[n]->id] <= pos[b->id];
+		}
+		free(pos);
+	}
 	lbl = xalloc(f->nblk * sizeof *lbl);
 	njmps = 0;
 	{
@@ -2070,6 +2243,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			} else
 				sljit_emit_op1(C, movop(p->cls), d.a, d.w, SLJIT_MEM1(SLJIT_SP), p->visit);
 		}
+		if (curhot && loopend[b->id])
+			hotcheck();
 		i = b->ins;
 		if (b == f->start)
 			i += npar;
@@ -2100,6 +2275,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		jump(b);
 	}
 	ehstubs();
+	hotcalls();
 	for (size_t n = 0; n < njmps; n++)
 		sljit_set_label(jmps[n].j, lbl[jmps[n].to->id]);
 	ok = sljit_get_compiler_error(C);
@@ -2136,8 +2312,16 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	stubs = 0;
 	free(jmps);
 	jmps = 0;
+	free(loopend);
+	loopend = 0;
+	curhot = 0;
 	if (ok && !prologue(sf.code, sf.len, &g)) {
 		snprintf(why, sizeof why, "a prologue this file does not read");
+		ok = 0;
+	}
+	sf.entry = sf.code;
+	if (ok && sf.hot && !(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {
+		snprintf(why, sizeof why, "no memory for its stub");
 		ok = 0;
 	}
 	if (!ok) {
@@ -2167,7 +2351,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	if (s->debug > 1)   /* QBEMIR_SLJIT_DEBUG=2: the code, in hex */
 		for (size_t n = 0; n < sf.len; n++)
 			fprintf(stderr, "%02x%s", ((unsigned char *)sf.code)[n], n + 1 < sf.len ? " " : "\n");
-	return sf.code;
+	return sf.entry;
 }
 
 void
@@ -2243,7 +2427,7 @@ qbesljit_sym(QbeSljit *s, const char *name)
 {
 	for (size_t n = 0; n < s->nfn; n++)
 		if (strcmp(s->fn[n].name, name) == 0)
-			return s->fn[n].code;
+			return s->fn[n].entry;
 	return 0;
 }
 

@@ -4,7 +4,8 @@
    sljit (3rd/sljit), every temporary in a stack slot: no optimization, and no MIR function for it. Its references
    to symbols (data, functions, its own unit's included) are left as patchable constants and calls, bound to MIR
    items by name while the unit's module is written and patched with their addresses once MIR_link has given them.
-   MIR's code reaches an sljit function by its address (an import qbemir answers with it). */
+   MIR's code reaches an sljit function by its address (an import qbemir answers with it). With tiering
+   (qbesljit_tier) that address is a stub, which qbemir points at MIR's code for the function once it is hot. */
 #ifndef QBESLJIT_H
 #define QBESLJIT_H
 
@@ -33,6 +34,12 @@ void *qbesljit_sym(QbeSljit *, const char *name);
 /* With QBEMIR_SLJIT_FORCE in the environment (a test of the tier's coverage), why the last qbesljit_fn refused its
    function, which the caller makes an error; 0 otherwise. */
 const char *qbesljit_forced(QbeSljit *);
+/* Tiering, set before the first qbesljit_fn (count 0: none). Each function's code then counts down from count, once
+   on entry and once at the end of each loop iteration; when the count runs out, hot(arg, entry) is called in that
+   thread, and the code it returns, if not 0, takes every later entry. An entry (qbesljit_fn's result, qbesljit_sym)
+   is then a stub that jumps to the function's current code. Frames already running keep running the sljit code,
+   which is never freed before qbesljit_free (nor its unwind tables). */
+void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry), void *arg);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 

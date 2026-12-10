@@ -166,8 +166,33 @@ struct QbeMir {
 	size_t nasmseen;
 	AsmObj *asmobj;
 	struct QbeSljit *sl;   /* the sljit tier (qbesljit.c, qbemir_sljit): the functions it takes are compiled by sljit */
+	/* tiering from sljit to MIR (see "tiering"): the count a function starts with (0: none); each unit with sljit
+	   functions: its text, its symbols (by name: the items of its module), and once a function of it is hot, its
+	   items (ilitems: [a, b) of each function, in order; fn 0 when they do not match its nfn functions) and the
+	   text of its type definitions; each sljit function: its entry (stub), its unit and number there, its MIR code */
+	long tierup;
+	struct TUnit {
+		char *text, *types;
+		size_t len, ntypes, nfn;
+		struct TSym { char *name; MIR_item_t item; int64_t tls; } *sym;   /* (tls: its offset, item 0) */
+		size_t nsym;
+		size_t (*fn)[2];
+		int cut;
+	} *tunit;
+	size_t ntunit;
+	struct Tier { void *entry; size_t unit, n; void *code; int tried; } *tier;
+	size_t ntier, ntiered;
+	int tierbroken;
+	double tierms;
 	char err[1024];
 };
+
+/* QBE's parser and the translator keep global state, and MIR's generator one state per context: one unit added, one
+   link and (with tiering) one function generated at a time in the process, whichever thread asks (see "tiering") */
+static pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
+
+/* tiering: the count an sljit function starts with, of its entries and loop iterations (QBEMIR_TIERUP) */
+#define TIERUP 100000
 
 static QbeMir *linking;   /* the context qbemir_link is linking (resolve's exports) */
 static QbeMir *adding;    /* the context qbemir_add_il is adding a unit to */
@@ -701,14 +726,35 @@ static void *xrealloc(void *, size_t);
 #define QBEMIR_BUILD __DATE__ " " __TIME__
 #endif
 
+/* the cache key: two multiplicative hashes of the units' text, 8 bytes at a time (a byte at a time was a tenth of the
+   translation of a large unit). Only with a cache: qbemir_cache comes before the first unit. */
+static void
+keymix(QbeMir *q, uint64_t w)
+{
+	q->key[0] = (q->key[0] ^ w) * 0x100000001b3ull;
+	q->key[0] ^= q->key[0] >> 32;
+	q->key[1] = (q->key[1] + w + 1) * 0x9e3779b97f4a7c15ull;
+	q->key[1] ^= q->key[1] >> 29;
+}
+
 static void
 keyadd(QbeMir *q, const void *p, size_t n)
 {
 	const unsigned char *b = p;
-	for (size_t i = 0; i < n; i++) {
-		q->key[0] = (q->key[0] ^ b[i]) * 0x100000001b3ull;   /* FNV-1a */
-		q->key[1] = (q->key[1] + b[i] + 1) * 0x9e3779b97f4a7c15ull;
-		q->key[1] ^= q->key[1] >> 29;
+	uint64_t w = 0;
+	size_t i;
+
+	if (!q->cachedir)
+		return;
+	keymix(q, n);
+	for (i = 0; i + 8 <= n; i += 8) {
+		memcpy(&w, b + i, 8);
+		keymix(q, w);
+	}
+	if (i < n) {
+		w = 0;
+		memcpy(&w, b + i, n - i);
+		keymix(q, w);
 	}
 	q->keylen += n;
 }
@@ -1680,6 +1726,15 @@ symclear(void)
 	}
 }
 
+/* tiering: the unit of the function being made again for MIR (its symbols are its unit's, by address) */
+static struct TUnit *tierunit;
+
+static int
+tsymcmp(const void *a, const void *b)
+{
+	return strcmp(((const struct TSym *)a)->name, ((const struct TSym *)b)->name);
+}
+
 /* the item of a global: a definition of the unit (its forward), or an import */
 static MIR_item_t
 itemof(const char *name)
@@ -1693,6 +1748,18 @@ itemof(const char *name)
 		fail("$%s is thread-local data, referred to without thread", name);
 	if (s)
 		return s->item;
+	if (tierunit) {   /* tiering: a symbol of the function's unit, by its address there */
+		struct TSym k = {(char *)name, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
+		if (t && !t->item)
+			fail("$%s is thread-local data, referred to without thread", name);
+		if (t) {
+			char nm[64];
+			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)t->item->addr);
+			it = MIR_new_import(ctx, nm);
+			symset(name, it);
+			return it;
+		}
+	}
 	pre = xrealloc(0, strlen(IMPORT_PREFIX) + strlen(name) + 1);
 	strcpy(pre, IMPORT_PREFIX);
 	strcat(pre, name);
@@ -1734,12 +1801,28 @@ kty(int k)
 	return k == Ks ? MIR_T_F : k == Kd ? MIR_T_D : MIR_T_I64;
 }
 
+/* a register's name: c, then n in decimal (snprintf was a fifth of making a register) */
+static const char *
+regname(char *b, char c, unsigned n)
+{
+	char d[16];
+	int k = 0, j = 1;
+
+	do
+		d[k++] = '0' + n % 10;
+	while (n /= 10);
+	b[0] = c;
+	while (k)
+		b[j++] = d[--k];
+	b[j] = 0;
+	return b;
+}
+
 static MIR_reg_t
 newreg(MIR_type_t t)
 {
 	char nm[32];
-	snprintf(nm, sizeof nm, "x%d", ++nreg);
-	return MIR_new_func_reg(ctx, fitem->u.func, t, nm);
+	return MIR_new_func_reg(ctx, fitem->u.func, t, regname(nm, 'x', ++nreg));
 }
 
 static MIR_reg_t
@@ -1750,8 +1833,7 @@ tmpreg(int t)
 	if (t < Tmp0)
 		fail("@%s: register %d in the IL", fn->name, t);
 	if (!treg[t]) {
-		snprintf(nm, sizeof nm, "q%d", t);
-		treg[t] = MIR_new_func_reg(ctx, fitem->u.func, kty(fn->tmp[t].cls), nm);
+		treg[t] = MIR_new_func_reg(ctx, fitem->u.func, kty(fn->tmp[t].cls), regname(nm, 'q', t));
 	}
 	return treg[t];
 }
@@ -1813,6 +1895,14 @@ tlslook(const char *raw, const char *fname)
 	char *nm = symname((char *)raw), *pre;
 	Sym1 *s = symfind(nm);
 
+	if (!s && tierunit) {   /* tiering: thread-local data of the function's unit, at its offset in the block */
+		struct TSym k = {nm, 0, 0}, *t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp);
+		if (t && !t->item) {
+			symset(nm, 0);
+			s = symfind(nm);
+			s->tls = t->tls;
+		}
+	}
 	if (!s) {
 		pre = xrealloc(0, strlen(TLSOFF_PREFIX) + strlen(nm) + 1);
 		strcpy(pre, TLSOFF_PREFIX);
@@ -1974,14 +2064,87 @@ copybytes(MIR_reg_t dst, MIR_reg_t src, uint64_t n)
 		EMIT(MIR_MOV, MM(ty[k], off[k], dst), RG(tmp[k]));
 }
 
+/* the unit's prototypes, by signature: a call that is not a call site of the exception tables (see "exceptions") shares
+   one with every other call of its signature (a prototype is an item of the module, each with a hash table of its own
+   in MIR, about 2,400 instructions to make) */
+typedef struct PSig {
+	struct PSig *next;
+	MIR_item_t item;
+	int vararg;
+	size_t nres, nargs;
+	MIR_type_t res[2];
+	MIR_var_t args[];
+} PSig;
+static PSig *psigs[512];
+
+static unsigned
+psighash(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+{
+	uint64_t h = (uint64_t)vararg * 31 + nres * 7 + nargs;
+	for (size_t n = 0; n < nres; n++)
+		h = (h ^ res[n]) * 0x100000001b3ull;
+	for (size_t n = 0; n < nargs; n++)
+		h = (h ^ args[n].type ^ (uint64_t)args[n].size << 8 ^ (uint64_t)(unsigned char)args[n].name[0] << 40)
+		    * 0x100000001b3ull;
+	return (unsigned)(h ^ h >> 32) % (sizeof psigs / sizeof psigs[0]);
+}
+
 static MIR_item_t
-proto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+newproto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
 {
 	char nm[32];
 	snprintf(nm, sizeof nm, "qp.%d", ++nproto);
 	if (vararg)
 		return MIR_new_vararg_proto_arr(ctx, nm, nres, res, nargs, args);
 	return MIR_new_proto_arr(ctx, nm, nres, res, nargs, args);
+}
+
+static MIR_item_t
+proto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+{
+	unsigned h = psighash(vararg, nres, res, nargs, args);
+	PSig *p;
+	size_t n;
+
+	for (p = psigs[h]; p; p = p->next) {
+		if (p->vararg != vararg || p->nres != nres || p->nargs != nargs)
+			continue;
+		for (n = 0; n < nres && p->res[n] == res[n]; n++)
+			;
+		if (n < nres)
+			continue;
+		for (n = 0; n < nargs; n++)
+			if (p->args[n].type != args[n].type || p->args[n].size != args[n].size
+			|| strcmp(p->args[n].name, args[n].name) != 0)
+				break;
+		if (n == nargs)
+			return p->item;
+	}
+	if (nres > 2)
+		return newproto(vararg, nres, res, nargs, args);
+	p = xrealloc(0, sizeof *p + nargs * sizeof p->args[0]);
+	p->item = newproto(vararg, nres, res, nargs, args);
+	p->vararg = vararg;
+	p->nres = nres;
+	p->nargs = nargs;
+	if (nres)
+		memcpy(p->res, res, nres * sizeof res[0]);
+	if (nargs)
+		memcpy(p->args, args, nargs * sizeof args[0]);   /* the names are string literals */
+	p->next = psigs[h];
+	psigs[h] = p;
+	return p->item;
+}
+
+static void
+psigclear(void)
+{
+	for (size_t n = 0; n < sizeof psigs / sizeof psigs[0]; n++)
+		while (psigs[n]) {
+			PSig *p = psigs[n];
+			psigs[n] = p->next;
+			free(p);
+		}
 }
 
 /* a call of a run-time helper: res (or 0) = name(a, b[, c]) */
@@ -2106,7 +2269,6 @@ call(Ins *i, Ins *a0, Ins *a1)
 	AClass ac;
 	Ins *a;
 	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0, hasenv = 0;
-	char nm[32];
 	Fn *cf;
 
 	cf = calleefn(i->arg[0]);
@@ -2170,9 +2332,9 @@ call(Ins *i, Ins *a0, Ins *a1)
 			ops[nop++] = opnd(a->arg[0], a->cls);
 		}
 	}
-	snprintf(nm, sizeof nm, "qp.%d", ++nproto);
-	ops[0] = MIR_new_ref_op(ctx, vararg ? MIR_new_vararg_proto_arr(ctx, nm, nres, rt, nvar, vars)
-	                                    : MIR_new_proto_arr(ctx, nm, nres, rt, nvar, vars));
+	int entry, pad = callsite(i, &entry);
+	/* a call site's prototype is its own: the code hook reports its call by it */
+	ops[0] = MIR_new_ref_op(ctx, (entry ? newproto : proto)(vararg, nres, rt, nvar, vars));
 	if (rtype(i->arg[0]) == RCon && conof(i->arg[0])->type == CAddr && conof(i->arg[0])->bits.i == 0
 	&& !(conof(i->arg[0])->sym.type & SThr)) {
 		char *s = symname(str(conof(i->arg[0])->sym.id));
@@ -2180,7 +2342,6 @@ call(Ins *i, Ins *a0, Ins *a1)
 		free(s);
 	} else
 		ops[1] = opnd(i->arg[0], Kl);
-	int entry, pad = callsite(i, &entry);
 	Site *st = 0;
 	if (entry) {
 		sites = xrealloc(sites, (nsites + 1) * sizeof *sites);
@@ -3099,6 +3260,7 @@ unitclear(void)
 	typs = 0;
 	ntyps = 0;
 	symclear();
+	psigclear();
 	freeall();
 }
 
@@ -3119,9 +3281,30 @@ qbemir_new(int opt)
 	q->tls.size = q->tls.align = TLS_HEADER;
 	q->tls.tmpl = calloc(1, TLS_HEADER);
 	q->gdb = qbemir_gdb_wanted();
+	q->tierup = getenv("QBEMIR_TIERUP") && *getenv("QBEMIR_TIERUP") ? atol(getenv("QBEMIR_TIERUP")) : TIERUP;
+	if (q->tierup < 0)
+		q->tierup = 0;
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
+}
+
+int
+qbemir_tierup(QbeMir *q, long count)
+{
+	if (q->linked || q->nunit || count < 0)
+		return -1;
+	q->tierup = count;
+	return 0;
+}
+
+void
+qbemir_tier_stats(QbeMir *q, size_t *tiered, double *ms)
+{
+	pthread_mutex_lock(&qlock);
+	*tiered = q->ntiered;
+	*ms = q->tierms;
+	pthread_mutex_unlock(&qlock);
 }
 
 int
@@ -3307,10 +3490,306 @@ sltls(const char *raw, void **item)
 	return s->tls >= 0 ? s->tls : 0;
 }
 
+/* ---- tiering: sljit's hot functions made again by MIR ----
+   With tiering (QBEMIR_TIERUP, qbemir_tierup; on by default with the sljit tier), an sljit function's code counts its
+   entries and loop iterations (qbesljit_tier) and calls tierhot when they reach the count. The function is then
+   translated again, from its own IL text, into a MIR module of its own, and MIR makes its code at the context's level;
+   the function's stub, which every caller enters through (MIR's code by an import of the stub's address, sljit's code
+   by its patched calls, qbemir_sym by the export), then jumps there. The sljit function makes no MIR function when its
+   unit is added, which keeps the start as cheap as sljit alone: its unit's text is kept instead, with the unit's
+   symbols, by name, as items of its module, and cut into items (ilitems: each function's text, and the type
+   definitions) when one of its functions is first hot.
+   The new module refers to the unit's definitions, local ones included, by their addresses (imports named with
+   MEM_PREFIX), and to everything else as the unit did (imports by name). A call of another function of the unit
+   is then a call of an import, not one MIR binds or inlines.
+
+   Threads: tierhot runs in the thread whose count ran out, under qlock, which every translation, link and code
+   generation of a tiered context takes (the lazy interface is lazyiface, not MIR's, whose lock is MIR's own): one
+   function at a time, and a function another thread made meanwhile is not made again. */
+
+/* a top-level item of IL text: [a, b), and its kind: 'f' (function), 't' (type), 'd' (data) */
+typedef struct { size_t a, b; int kind; } IlItem;
+
+/* the unit's items: each ends at a closing brace at depth 0 and starts where the one before ended (with what lies
+   between: linkage, comments, dbgfile); comments and strings are skipped */
+static IlItem *
+ilitems(const char *t, size_t len, size_t *nitem)
+{
+	IlItem *v = 0;
+	size_t nv = 0, start = 0;
+	int depth = 0, kind = 0;
+
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)t[i];
+		if (c == '#') {
+			while (i + 1 < len && t[i + 1] != '\n')
+				i++;
+		} else if (c == '"') {
+			for (i++; i < len && t[i] != '"'; i++)
+				if (t[i] == '\\')
+					i++;
+		} else if (isalpha(c)) {
+			size_t e = i;
+			while (e < len && (isalnum((unsigned char)t[e]) || t[e] == '_' || t[e] == '.'))
+				e++;
+			if (depth == 0 && !kind && (i == 0 || !strchr("$%@:", t[i - 1]))) {
+				if (e - i == 8 && memcmp(t + i, "function", 8) == 0)
+					kind = 'f';
+				else if (e - i == 4 && memcmp(t + i, "type", 4) == 0)
+					kind = 't';
+				else if (e - i == 4 && memcmp(t + i, "data", 4) == 0)
+					kind = 'd';
+			}
+			i = e - 1;
+		} else if (c == '{')
+			depth++;
+		else if (c == '}' && depth > 0 && --depth == 0) {
+			v = xrealloc(v, (nv + 1) * sizeof *v);
+			v[nv++] = (IlItem){start, i + 1, kind};
+			start = i + 1;
+			kind = 0;
+		}
+	}
+	*nitem = nv;
+	return v;
+}
+
+/* a unit's sljit functions, for tiering (slcode[n]: function n's entry, or 0): its text is kept, to be cut into
+   items when one of them is hot (tiercut) */
+static void
+tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode)
+{
+	struct TUnit u = {0};
+	size_t any = 0;
+
+	for (size_t n = 0; n < nfn; n++)
+		any += slcode[n] != 0;
+	if (!any)
+		return;
+	u.text = xrealloc(0, len);
+	memcpy(u.text, text, len);
+	u.len = len;
+	u.nfn = nfn;
+	for (size_t n = 0; n < nfn; n++)
+		if (slcode[n]) {
+			q->tier = xrealloc(q->tier, (q->ntier + 1) * sizeof *q->tier);
+			q->tier[q->ntier++] = (struct Tier){slcode[n], q->ntunit, n, 0, 0};
+		}
+	q->tunit = xrealloc(q->tunit, (q->ntunit + 1) * sizeof *q->tunit);
+	q->tunit[q->ntunit++] = u;   /* (its symbols once the module is made: tiersyms) */
+}
+
+/* the unit's symbols, by name: its items, and its own thread-local data by offset in the block (item 0) */
+static void
+tiersyms(struct TUnit *u)
+{
+	size_t n = 0;
+	for (size_t h = 0; h < sizeof symtab / sizeof symtab[0]; h++)
+		for (Sym1 *s = symtab[h]; s; s = s->next)
+			n += (s->tls == -1 && s->item) || s->tls >= 0;
+	u->sym = xrealloc(0, (n + 1) * sizeof *u->sym);
+	for (size_t h = 0; h < sizeof symtab / sizeof symtab[0]; h++)
+		for (Sym1 *s = symtab[h]; s; s = s->next)
+			if ((s->tls == -1 && s->item) || s->tls >= 0) {
+				u->sym[u->nsym].name = strdup(s->name);
+				u->sym[u->nsym].item = s->tls >= 0 ? 0 : s->item;
+				u->sym[u->nsym++].tls = s->tls;
+			}
+	qsort(u->sym, u->nsym, sizeof *u->sym, tsymcmp);
+}
+
+/* the unit's functions' texts and its type definitions (u->fn 0 when its items do not match its functions) */
+static void
+tiercut(struct TUnit *u)
+{
+	size_t ni, nf = 0;
+	IlItem *it;
+
+	if (u->cut)
+		return;
+	u->cut = 1;
+	it = ilitems(u->text, u->len, &ni);
+	for (size_t n = 0; n < ni; n++)
+		nf += it[n].kind == 'f';
+	if (nf == u->nfn) {
+		u->fn = xrealloc(0, (nf + 1) * sizeof *u->fn);
+		nf = 0;
+		for (size_t n = 0; n < ni; n++)
+			if (it[n].kind == 'f') {
+				u->fn[nf][0] = it[n].a;
+				u->fn[nf++][1] = it[n].b;
+			} else if (it[n].kind == 't') {
+				u->types = xrealloc(u->types, u->ntypes + (it[n].b - it[n].a) + 1);
+				memcpy(u->types + u->ntypes, u->text + it[n].a, it[n].b - it[n].a);
+				u->ntypes += it[n].b - it[n].a;
+				u->types[u->ntypes++] = '\n';
+			}
+	}
+	free(it);
+}
+
+static void
+tierfree(QbeMir *q, size_t ntier, size_t ntunit)
+{
+	q->ntier = ntier;
+	for (size_t n = ntunit; n < q->ntunit; n++) {
+		for (size_t k = 0; k < q->tunit[n].nsym; k++)
+			free(q->tunit[n].sym[k].name);
+		free(q->tunit[n].sym);
+		free(q->tunit[n].types);
+		free(q->tunit[n].text);
+		free(q->tunit[n].fn);
+	}
+	q->ntunit = ntunit;
+}
+
+static void noiface(MIR_context_t c, MIR_item_t it) { (void)c; (void)it; }
+
+/* the lazy interface of a tiered context: MIR's, under qlock */
+static void *
+lazygen(MIR_context_t c, MIR_item_t it)
+{
+	void *code;
+	pthread_mutex_lock(&qlock);
+	MIR_gen(c, it);
+	code = it->u.func->machine_code;
+	pthread_mutex_unlock(&qlock);
+	return code;
+}
+
+static void
+lazyiface(MIR_context_t c, MIR_item_t it)
+{
+	if (it)
+		_MIR_redirect_thunk(c, it->addr, _MIR_get_wrapper(c, it, lazygen));
+}
+
+static double
+msnow(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+/* (under qlock) the MIR code of a tiered function, or 0 */
+static void *
+tiermake(QbeMir *q, struct Tier *t)
+{
+	jmp_buf jb, *old = failjb;
+	FILE *volatile f = 0;
+	char *volatile buf = 0;
+	volatile int stage = 0;   /* 1: MIR's context holds the module */
+	struct TUnit *u = &q->tunit[t->unit];
+	double t0 = msnow();
+	char mname[32];
+	MIR_item_t it;
+	void *code;
+
+	ctx = q->ctx;
+	adding = q;
+	failjb = &jb;
+	if (setjmp(jb)) {
+		failjb = old;
+		if (f)
+			fclose(f);
+		if (qbemir_parse_errf)
+			fclose(qbemir_parse_errf);
+		qbemir_parse_errf = 0;
+		free(parsemsg);
+		parsemsg = 0;
+		unitclear();
+		tierunit = 0;
+		linking = 0;
+		free(buf);
+		if (stage)   /* a module not finished, or not linked: no more modules in this context */
+			q->tierbroken = 1;
+		if (getenv("QBEMIR_TIERDEBUG"))
+			fprintf(stderr, "qbemir tier: not made: %s\n", failmsg);
+		return 0;
+	}
+	tiercut(u);
+	if (!u->fn)
+		fail("the unit's text does not cut into its functions");
+	size_t a = u->fn[t->n][0], len = u->fn[t->n][1] - a;
+	buf = xrealloc(0, u->ntypes + len + 1);
+	if (u->ntypes)
+		memcpy(buf, u->types, u->ntypes);
+	memcpy(buf + u->ntypes, u->text + a, len);
+	f = fmemopen(buf, u->ntypes + len, "r");
+	if (!f)
+		fail("fmemopen failed");
+	qbemir_parse_errf = open_memstream(&parsemsg, &parsemsglen);
+	parse(f, "tier", ondbgfile, ondata, onfunc);
+	fclose(f);
+	f = 0;
+	fclose(qbemir_parse_errf);
+	qbemir_parse_errf = 0;
+	free(parsemsg);
+	parsemsg = 0;
+	if (nfn != 1 || ndat)
+		fail("%zu functions and %zu data in a function's text", nfn, ndat);
+	snprintf(mname, sizeof mname, "tier%zu", (size_t)(t - q->tier));
+	stage = 1;
+	MIR_module_t m = MIR_new_module(ctx, mname);
+	tierunit = u;
+	it = function(fns[0]);
+	tierunit = 0;
+	MIR_finish_module(ctx);
+	MIR_load_module(ctx, m);
+	linking = q;
+	MIR_link(ctx, noiface, resolve);
+	linking = 0;
+	stage = 0;
+	MIR_gen(ctx, it);
+	code = it->u.func->machine_code;
+	unitclear();
+	free(buf);
+	failjb = old;
+	q->ntiered++;
+	q->tierms += msnow() - t0;
+	if (getenv("QBEMIR_TIERDEBUG"))
+		fprintf(stderr, "qbemir tier: $%s: MIR's code at %p (%.3f ms)\n", MIR_item_name(ctx, it), code, msnow() - t0);
+	return code;
+}
+
+/* an sljit function is hot (qbesljit_tier): its MIR code, made now unless it was */
+static void *
+tierhot(void *arg, void *entry)
+{
+	QbeMir *q = arg;
+	struct Tier *t = 0;
+	void *code;
+
+	pthread_mutex_lock(&qlock);
+	for (size_t n = 0; n < q->ntier && !t; n++)
+		if (q->tier[n].entry == entry)
+			t = &q->tier[n];
+	if (t && !t->tried && !q->tierbroken) {
+		t->tried = 1;
+		t->code = tiermake(q, t);
+	}
+	code = t ? t->code : 0;
+	pthread_mutex_unlock(&qlock);
+	return code;
+}
+
+static int addil(QbeMir *, const char *, const char *, size_t);
+
 int
 qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 {
+	pthread_mutex_lock(&qlock);
+	int r = addil(q, unit, text, len);
+	pthread_mutex_unlock(&qlock);
+	return r;
+}
+
+static int
+addil(QbeMir *q, const char *unit, const char *text, size_t len)
+{
 	jmp_buf jb, *old = failjb;
+	size_t ntier0 = q->ntier, ntunit0 = q->ntunit;
 	void **volatile slcode = 0;   /* the sljit tier: each function's code, or 0 for MIR's */
 	FILE *volatile f;
 	char uname[32];
@@ -3340,6 +3819,7 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		unitclear();
 		if (q->sl)
 			qbesljit_drop(q->sl);
+		tierfree(q, ntier0, ntunit0);
 		free(slcode);
 		if (inmodule)
 			q->broken = 1;
@@ -3358,12 +3838,16 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	parsemsg = 0;
 	if (q->sl) {   /* the functions sljit takes: compiled now, so that MIR's code can import them by address */
 		slcode = xrealloc(0, (nfn + 1) * sizeof *slcode);
+		if (q->tierup)
+			qbesljit_tier(q->sl, q->tierup, tierhot, q);
 		for (size_t n = 0; n < nfn; n++) {
 			const char *why;
 			slcode[n] = qbesljit_fn(q->sl, fns[n]);
 			if (!slcode[n] && (why = qbesljit_forced(q->sl)))
 				fail("@%s: the sljit tier refuses it (QBEMIR_SLJIT_FORCE): %s", fns[n]->name, why);
 		}
+		if (q->tierup)
+			tierunitadd(q, text, len, slcode);
 	}
 	inmodule = 1;
 	MIR_module_t m = MIR_new_module(ctx, uname);
@@ -3424,6 +3908,8 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	MIR_finish_module(ctx);
 	MIR_load_module(ctx, m);
 	inmodule = 0;
+	if (q->ntunit > ntunit0)
+		tiersyms(&q->tunit[q->ntunit - 1]);
 	failjb = old;
 	unitclear();
 	return 0;
@@ -3470,10 +3956,22 @@ qbemir_add_c(QbeMir *q, const char *unit, const char *text, size_t len)
 	return 0;
 }
 
+static int link1(QbeMir *, int);
+
 int
 qbemir_link(QbeMir *q, int lazy)
 {
+	pthread_mutex_lock(&qlock);
+	int r = link1(q, lazy);
+	pthread_mutex_unlock(&qlock);
+	return r;
+}
+
+static int
+link1(QbeMir *q, int lazy)
+{
 	jmp_buf jb, *old = failjb;
+	int tiered = q->sl && q->ntier;   /* (lazy generation under qlock: see "tiering") */
 
 	if (q->broken || q->linked) {
 		snprintf(q->err, sizeof q->err, "link: the context %s", q->linked ? "is linked" : "is broken");
@@ -3500,7 +3998,8 @@ qbemir_link(QbeMir *q, int lazy)
 	}
 	linking = q;
 	/* with a cache, the code it has is put in place first: link lazily, then compile the rest if asked */
-	MIR_link(q->ctx, lazy || q->cachedir ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, resolve);
+	MIR_link(q->ctx, lazy || q->cachedir ? tiered ? lazyiface : MIR_set_lazy_gen_interface : MIR_set_gen_interface,
+	         resolve);
 	linking = 0;
 	if (q->sl)   /* the sljit tier's references to symbols, now that MIR_link has their addresses */
 		qbesljit_link(q->sl);
@@ -3668,5 +4167,8 @@ qbemir_free(QbeMir *q)
 	free(q->asmtext);
 	free(q->asmseen);
 	qbesljit_free(q->sl);
+	tierfree(q, 0, 0);
+	free(q->tier);
+	free(q->tunit);
 	free(q);
 }
