@@ -17,13 +17,30 @@ int qbemir_gdb_wanted(void);
    debugger analyses the prologues. */
 void *qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const size_t *len,
                      const unsigned char *const *frame);
+/* what qbemir_gdb_addx adds to qbemir_gdb_add's object, each part optional (0):
+   - ehf: a whole .eh_frame section as the code's unwinder has it (nehf bytes, without its zero word, at its own
+     address in memory: its pointers may be pc-relative), put first in the object's .eh_frame;
+   - lines: a .debug_line of nline rows (a code address, a file by its index in files, a line), in order of address
+     within each function; a row's line holds up to the next row of the function, or to the function's end */
+typedef struct QbemirGdbLine { uintptr_t addr; uint32_t file, line; } QbemirGdbLine;
+typedef struct QbemirGdbExtra {
+	const unsigned char *ehf;
+	size_t nehf;
+	const char *const *files;
+	size_t nfile;
+	const QbemirGdbLine *lines;
+	size_t nline;
+} QbemirGdbExtra;
+void *qbemir_gdb_addx(size_t n, const char *const *name, uint8_t *const *code, const size_t *len,
+                      const unsigned char *const *frame, const QbemirGdbExtra *x);
 void qbemir_gdb_remove(void *);
 
 /* ---- assembly text loaded in process ---- */
 typedef struct AsmObj AsmObj;
 /* assemble text (cc -c; the object is kept in cachedir, when given, under a hash of the text) and load it: its
-   undefined symbols are looked up with look(arg, name), then dlsym. gdb: register its functions with GDB's JIT
-   interface. 0 with a message in err on failure */
+   undefined symbols are looked up with look(arg, name), then dlsym; its .eh_frame (from .cfi_* directives) is
+   registered with the unwinder. gdb: register its functions (and that .eh_frame) with GDB's JIT interface. 0 with a
+   message in err on failure */
 AsmObj *asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(void *, const char *), void *arg,
                     int gdb, char *err, size_t nerr);
 /* a symbol the object defines (local ones too: the helpers are local or weak) */

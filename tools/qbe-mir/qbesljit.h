@@ -45,6 +45,9 @@ void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,
    with their unwind tables and their tier-up stubs ("NAME [entry]"), as one object; qbesljit_free removes them. */
 void qbesljit_gdb(QbeSljit *, int on);
+/* the source file (the IL's dbgfile) of the functions qbesljit_fn makes next, or 0: their dbgloc lines become the line
+   table GDB gets (a label at each), as MIR's marks do for MIR's code */
+void qbesljit_srcfile(QbeSljit *, const char *file);
 
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
 /* the System V class of aggregate type ty (QBE's amd64/sysv.c): in memory, or ncls eightbytes of class Kl or Kd */

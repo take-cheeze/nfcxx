@@ -112,6 +112,9 @@ typedef struct {
 	SEh *eh;
 	unsigned char *frame;   /* the FDE registered (__register_frame) */
 	int bound, linked;
+	char *file;   /* its source file (qbesljit_srcfile) and the code address of each dbgloc line, for GDB */
+	QbemirGdbLine *lines;
+	size_t nline;
 } SFn;
 
 struct QbeSljit {
@@ -133,6 +136,7 @@ struct QbeSljit {
 	int gdb;
 	void **gdbobj;
 	size_t ngdbobj;
+	char *srcfile;
 };
 
 QbeSljit *
@@ -156,6 +160,8 @@ fnfree(SFn *f)
 	if (f->code)
 		sljit_free_code(f->code, NULL);
 	free(f->hot);   /* (its stub stays in its chunk) */
+	free(f->file);
+	free(f->lines);
 	for (size_t r = 0; r < f->nref; r++)
 		free(f->ref[r].name);
 	free(f->ref);
@@ -177,6 +183,7 @@ qbesljit_free(QbeSljit *s)
 	for (size_t n = 0; n < s->ngdbobj; n++)   /* (before the code goes) */
 		qbemir_gdb_remove(s->gdbobj[n]);
 	free(s->gdbobj);
+	free(s->srcfile);
 	for (size_t n = 0; n < s->nfn; n++)
 		fnfree(&s->fn[n]);
 	free(s->fn);
@@ -566,6 +573,13 @@ eligible(Fn *f)
 				}
 				if (a == &b->ins[b->nins])
 					return refuse("arguments without a call%s", "");
+				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's rbp,
+				   which is not a frame pointer in sljit's code (MIR's keeps one) */
+				if (rtype(a->arg[0]) == RCon && f->con[a->arg[0].val].type == CAddr) {
+					const char *nm = str(f->con[a->arg[0].val].sym.id);
+					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0)
+						return refuse("a call of %s (it reads the frame pointer)", nm);
+				}
 				if (rtype(a->arg[1]) == RType)
 					cplx = 1;
 				if (n > 4)
@@ -917,6 +931,11 @@ mov(int k, Opd d, Ref r)
 
 /* the last instruction a compare: its result's temporary and its condition, for a jnz of it */
 static int lastcmp = -1, lastcond;
+
+/* the function's dbgloc lines, when it has a source file (qbesljit_srcfile): a label at each */
+static int dbglines;
+static struct { struct sljit_label *l; uint32_t line; } *dlab;
+static size_t ndlab;
 
 static void
 cmp(Ins *i)
@@ -1672,7 +1691,15 @@ instr(Ins *i)
 			sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_MEM1(SLJIT_R2), 0);
 		return;
 	}
-	case Odbgloc:
+	case Odbgloc:   /* a line: a label, whose address is the line's (only with a source file, for GDB) */
+		if (dbglines && i->arg[0].val > 0) {
+			dlab = realloc(dlab, (ndlab + 1) * sizeof *dlab);
+			if (!dlab)
+				abort();
+			dlab[ndlab].l = sljit_emit_label(C);
+			dlab[ndlab++].line = (uint32_t)i->arg[0].val;
+		}
+		return;
 	case Onop:
 		return;
 	}
@@ -2118,6 +2145,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	fn = f;
 	s->lastref = 0;
 	memset(&sf, 0, sizeof sf);
+	dbglines = s->srcfile != 0;
+	ndlab = 0;
 	cur = &sf;
 	loops(f);
 	ehsetup(f);
@@ -2298,6 +2327,11 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
 		if (cfa)
 			cfaat = sljit_get_const_addr(cfa);
+		if (ndlab && (sf.lines = malloc(ndlab * sizeof *sf.lines))) {
+			for (size_t n = 0; n < ndlab; n++)   /* (the file: its number in gdbreg's object) */
+				sf.lines[sf.nline++] = (QbemirGdbLine){sljit_get_label_addr(dlab[n].l), 0, dlab[n].line};
+			sf.file = strdup(s->srcfile);
+		}
 		if (ehkind)
 			sf.eh = ehtables(f, sf.code);
 	}
@@ -2320,6 +2354,9 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	stubs = 0;
 	free(jmps);
 	jmps = 0;
+	free(dlab);
+	dlab = 0;
+	ndlab = 0;
 	free(loopend);
 	loopend = 0;
 	curhot = 0;
@@ -2413,6 +2450,13 @@ qbesljit_gdb(QbeSljit *s, int on)
 	s->gdb = on;
 }
 
+void
+qbesljit_srcfile(QbeSljit *s, const char *file)
+{
+	free(s->srcfile);
+	s->srcfile = file ? strdup(file) : 0;
+}
+
 /* GDB's JIT interface: the functions linked since the last call, in one object (see qbemir-elf.h), each with the FDE
    registered for it (its rules start after the prologue, so a stop at the entry finds the caller), and its tier-up stub,
    if any, as "NAME [entry]" (a jmp: the return address at rsp) */
@@ -2450,7 +2494,31 @@ gdbreg(QbeSljit *s, size_t from)
 			fr[k++] = 0;
 		}
 	}
-	void *o = k ? qbemir_gdb_add(k, nm, code, len, fr) : 0;
+	/* the line tables: the functions' files, each once, and their rows */
+	const char **files = xalloc(cap * sizeof *files);
+	size_t nfile = 0, nline = 0;
+	for (size_t n = from; n < s->nfn; n++)
+		nline += s->fn[n].linked ? s->fn[n].nline : 0;
+	QbemirGdbLine *lines = xalloc((nline + 1) * sizeof *lines);
+	nline = 0;
+	for (size_t n = from; n < s->nfn; n++) {
+		SFn *f = &s->fn[n];
+		size_t fi;
+		if (!f->linked || !f->nline)
+			continue;
+		for (fi = 0; fi < nfile && strcmp(files[fi], f->file) != 0; fi++)
+			;
+		if (fi == nfile)
+			files[nfile++] = f->file;
+		for (size_t r = 0; r < f->nline; r++) {
+			lines[nline] = f->lines[r];
+			lines[nline++].file = (uint32_t)fi;
+		}
+	}
+	QbemirGdbExtra ex = {.files = files, .nfile = nfile, .lines = lines, .nline = nline};
+	void *o = k ? qbemir_gdb_addx(k, nm, code, len, fr, nline ? &ex : 0) : 0;
+	free(files);
+	free(lines);
 	if (o) {
 		s->gdbobj = realloc(s->gdbobj, (s->ngdbobj + 1) * sizeof *s->gdbobj);
 		if (!s->gdbobj)

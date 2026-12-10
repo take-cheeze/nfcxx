@@ -31,8 +31,12 @@ void *qbemir_sym(QbeMir *, const char *name);
 /* Run the IL units' constructors (Path B's `# pathb-startup .init_array` functions) and register their destructors
    (`.fini_array`) with atexit, after qbemir_link and before the program's main. */
 void qbemir_init(QbeMir *);
-/* (After qbemir_init, or once the code has registered anything with atexit or __cxa_atexit, as C++ static objects do,
-   the context must live until the process exits: qbemir_free frees the code those handlers are in.) */
+/* Runs the destructors qbemir_init registered and those the code registered with __cxa_atexit (C++ static objects),
+   newest first, as a dlclose would; they do not run again at exit. The caller promises that nothing will use the code
+   or its data again (no pointer to them is left, no thread is in them). 0 on success, also when there is nothing to
+   run; -1 (qbemir_error says why) when the code imports a way to register a handler that cannot be run early (atexit,
+   on_exit, a thread_local object's destructor): its context must then live until the process exits. */
+int qbemir_fini(QbeMir *);
 /* A code cache in directory dir (which must exist), set before any unit is added: qbemir_link puts the machine code
    saved there for the same units (same text, order, optimization level and qbemir build) in place of compiling it, and
    saves the code it compiles. The code is made relocatable, which costs a little speed (no address in an immediate).
@@ -71,6 +75,8 @@ void qbemir_tier_stats(QbeMir *, size_t *tiered, double *ms);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);
+/* Frees the context and its code. After qbemir_init it runs qbemir_fini first; if that refuses, it frees nothing (the
+   handlers would run freed code at exit), and the context stays until the process exits. */
 void qbemir_free(QbeMir *);
 
 #ifdef __cplusplus

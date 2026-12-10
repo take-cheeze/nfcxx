@@ -98,9 +98,12 @@ bool unspellable(const std::string& t) {
 }
 
 struct Loaded {
-  void* handle;                // the shared object (null on the qbemir route)
-  std::size_t unit;            // the qbemir route: the index of the unit in Impl::units
-  int (*entry)(void* const*, void*, char*, unsigned long);
+  void* handle = nullptr;      // the shared object (null on the qbemir route)
+  jit::Unit unit;              // the qbemir route: the snippet's code
+  int (*entry)(void* const*, void*, char*, unsigned long) = nullptr;
+  unsigned long used = 0;      // the engine's eval count at its last eval (least recently used: the smallest)
+  unsigned active = 0;         // evals of it running (re-entrant ones): not forgotten while running
+  bool kept = false;           // qbemir would not release it (jit::release): it stays, and set_max_loaded does not count it
 };
 
 Engine::Route route_from_env() {
@@ -127,12 +130,14 @@ struct Engine::Impl {
   unsigned timeout = 300;
   std::string prelude;
   std::vector<detail::Slot> slots;
-  std::map<std::string, Loaded> loaded;  // key -> handle
+  std::map<std::string, Loaded> loaded;  // key -> its code
   unsigned compiles = 0, loads = 0;
+  unsigned long evals = 0;
+  unsigned max_loaded = 0, forgotten = 0;
+  std::size_t gone_cached = 0, gone_compiled = 0;  // jit_cached/jit_compiled of the snippets forgotten
   Route route = route_from_env();
   std::string qbemir_lib;  // "": jit::default_lib
   int qbemir_opt = opt_from_env();
-  std::vector<jit::Unit> units;  // the qbemir route's code (never freed: see jit::Unit)
   const jit::Api* api = nullptr;
 
   std::string cache_dir() {
@@ -178,7 +183,7 @@ struct Engine::Impl {
 
   // The qbemir route: the IL (cached as BASE.ssa; the driver runs only when it is not there), compiled by qbemir with its code
   // cache in <cache>/qbemir.
-  Loaded load_qbemir(const std::string& key, const std::string& src, const std::string& base) {
+  Loaded& load_qbemir(const std::string& key, const std::string& src, const std::string& base) {
     std::string ssa = base + ".ssa";
     if (!file_exists(ssa)) {
       static const char* const extra[] = {"-c", nullptr};
@@ -211,16 +216,13 @@ struct Engine::Impl {
     jit::Unit u;
     if (!jit::load(*api, il, ssa, code, qbemir_opt, "nfceval_entry", &u, &err)) throw Error("nfceval: " + err);
     ++loads;
-    units.push_back(u);
-    Loaded l;
-    l.handle = nullptr;
-    l.unit = units.size() - 1;
+    Loaded& l = loaded[key];
+    l.unit = u;
     *reinterpret_cast<void**>(&l.entry) = u.entry;
-    loaded[key] = l;
     return l;
   }
 
-  Loaded load(const std::string& key, const std::string& src) {
+  Loaded& load(const std::string& key, const std::string& src) {
     auto it = loaded.find(key);
     if (it != loaded.end()) return it->second;
     ensure_cache();
@@ -236,12 +238,49 @@ struct Engine::Impl {
     void* h = build::open_so(so, "nfceval_entry", &sym, &err);
     if (!h) throw Error("nfceval: " + err);
     ++loads;
-    Loaded l;
+    Loaded& l = loaded[key];
     l.handle = h;
-    l.unit = 0;
     *reinterpret_cast<void**>(&l.entry) = sym;
-    loaded[key] = l;
     return l;
+  }
+
+  // Unloads the snippet under KEY (Engine::forget): false when it is not loaded, is running, or qbemir keeps it.
+  bool forget(const std::string& key) {
+    auto it = loaded.find(key);
+    if (it == loaded.end() || it->second.active || it->second.kept) return false;
+    Loaded& l = it->second;
+    if (l.handle) {
+      ::dlclose(l.handle);  // its .fini_array and __cxa_atexit handlers run
+    } else {
+      std::size_t c = l.unit.from_cache, m = l.unit.compiled;
+      std::string err;
+      if (!jit::release(*api, &l.unit, &err)) {
+        l.kept = true;
+        return false;
+      }
+      gone_cached += c;
+      gone_compiled += m;
+    }
+    loaded.erase(it);
+    ++forgotten;
+    return true;
+  }
+
+  // set_max_loaded: forgets the least recently used snippets beyond the limit (not the running ones, nor those qbemir keeps).
+  void trim() {
+    if (!max_loaded) return;
+    for (;;) {
+      std::size_t n = 0;
+      auto lru = loaded.end();
+      for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+        if (it->second.kept) continue;
+        ++n;
+        if (!it->second.active && (lru == loaded.end() || it->second.used < lru->second.used)) lru = it;
+      }
+      if (n <= max_loaded || lru == loaded.end()) return;
+      std::string key = lru->first;
+      forget(key);  // a kept one is not counted again
+    }
   }
 
   std::string cache_key(const std::string& src) const {
@@ -410,28 +449,42 @@ std::string Engine::generate(const std::string& code, const std::string& r_type)
 
 void Engine::run(const std::string& code, const std::string& r_type, void* result) {
   std::string src = generate(code, r_type);
-  Loaded l = p_->load(p_->cache_key(src), src);
+  Loaded& l = p_->load(p_->cache_key(src), src);  // (a map node: stays in place while it is running, as forget skips it)
+  l.used = ++p_->evals;
   std::vector<void*> table;
   for (const detail::Slot& s : p_->slots)
     for (void* w : s.words) table.push_back(w);
   table.push_back(nullptr);
   char err[2048];
   err[0] = 0;
+  ++l.active;
   int rc = l.entry(table.data(), result, err, sizeof err);
-  if (!l.handle) jit::after_call(*p_->api, &p_->units[l.unit]);
+  --l.active;
+  if (!l.handle) jit::after_call(*p_->api, &l.unit);
+  p_->trim();
   if (rc != 0) throw RuntimeError(err);
 }
+
+bool Engine::forget_source(const std::string& src) { return p_->forget(p_->cache_key(src)); }
+
+Engine& Engine::set_max_loaded(unsigned n) {
+  p_->max_loaded = n;
+  p_->trim();
+  return *this;
+}
+unsigned Engine::loaded() const { return static_cast<unsigned>(p_->loaded.size()); }
+unsigned Engine::forgotten() const { return p_->forgotten; }
 
 unsigned Engine::compiles() const { return p_->compiles; }
 unsigned Engine::loads() const { return p_->loads; }
 unsigned long Engine::jit_cached() const {
-  unsigned long n = 0;
-  for (const jit::Unit& u : p_->units) n += u.from_cache;
+  unsigned long n = p_->gone_cached;
+  for (const auto& kv : p_->loaded) n += kv.second.unit.from_cache;
   return n;
 }
 unsigned long Engine::jit_compiled() const {
-  unsigned long n = 0;
-  for (const jit::Unit& u : p_->units) n += u.compiled;
+  unsigned long n = p_->gone_compiled;
+  for (const auto& kv : p_->loaded) n += kv.second.unit.compiled;
   return n;
 }
 const std::string& Engine::cache_dir() const {
