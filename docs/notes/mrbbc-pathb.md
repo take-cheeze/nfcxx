@@ -172,6 +172,24 @@ with the runtime (28 dump/load cases); `run_msgpack_fallback.sh` builds the same
 `mrb_cv_get` on a class or module reads that module's constants first, as mruby (one table for both) does: mruby-marshal
 reads `Marshal::MAJOR_VERSION`, which it defines with `mrb_define_const`, through it.
 
+### CRuby C extensions (cruby_compat)
+
+A CRuby C extension compiles unmodified against `tests/mrbbc/runtime/cruby_compat` (`ruby.h`, `ruby/encoding.h`,
+`ruby/thread.h`) and runs in a lowered program. Its README has the details; in short:
+
+- A `VALUE` is the runtime's word, so extensions need the 8-byte layout and the conservative collector.
+- The runtime's special words are CRuby's: false 0, nil 4, true 0x14. A zero-filled VALUE is false, as an extension
+  expects.
+- `gen_names.rb` lists the extension's method names for `--native-method`.
+- `gen_send.rb` writes the dispatcher through which `rb_funcall` reaches builtins by name. It probes the argument counts
+  the lowerer takes, using `--report-all`.
+- A `break` out of a block that a C function yields to ends that C function, as under CRuby.
+
+`tests/mrbbc/runtime/cruby_compat/test/run.sh` builds each test extension with CRuby's mkmf and against the layer, and
+compares the two programs' output: a test extension of the API, and erb's `escape.c` (erb 6.0.2, unmodified).
+The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
+will replace it once it covers the extensions the converter converts.
+
 ### mrbgem layers
 
 The runtime implements the builtins of every mrbgem of mruby it covers, but a real mruby build has only the gems of its

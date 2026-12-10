@@ -235,6 +235,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
+/* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
+MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
@@ -604,6 +606,13 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
+/* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
+ * force_encoding) */
+int mrbbc_str_enc(const MV *value);
+void mrbbc_str_set_enc(MV *value, int enc);
+/* dst = the superclass of the class cls (nil for Object, a module, or another value); mrbbc_is_module: 1 for a module */
+void mrbbc_superclass(MV *dst, const MV *cls);
+int mrbbc_is_module(const MV *cls);
 void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));

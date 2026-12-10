@@ -697,6 +697,18 @@ int mrbbc_str_view(const MV *value, const char **data, long *size) {
   if (tag_of(value) != MRBBC_STR) return 0;
   *data = str_of(value)->p; *size = str_of(value)->len; return 1;
 }
+int mrbbc_str_enc(const MV *value) { return tag_of(value) == MRBBC_STR ? str_of(value)->enc : -1; }
+void mrbbc_str_set_enc(MV *value, int enc) {
+  if (tag_of(value) != MRBBC_STR || enc < MRBBC_ENC_UTF8 || enc > MRBBC_ENC_USASCII) return;
+  str_of(value)->enc = (unsigned char)enc;
+  str_of(value)->ascii_len = 0;
+}
+void mrbbc_superclass(MV *dst, const MV *cls) {
+  MClass *c = tag_of(cls) == MRBBC_CLS ? cls_of(cls) : NULL;
+  if (c == NULL || c->is_module || c->super == NULL) *dst = nil_value();
+  else *dst = ptr_value(MRBBC_CLS, c->super);
+}
+int mrbbc_is_module(const MV *cls) { return tag_of(cls) == MRBBC_CLS && cls_of(cls)->is_module; }
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *)) {
   mrbbc_foreign_new_marked(dst, domain, data, release, NULL);
 }
@@ -13569,6 +13581,7 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+MrbbcNativeHook mrbbc_native_hook_get(void) { return native_hook; }
 #if MRBBC_LIBUV
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 #endif
