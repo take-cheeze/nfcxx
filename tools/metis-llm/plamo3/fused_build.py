@@ -5,20 +5,22 @@ stream kept on the card.
     python fused_build.py PACKED_DIR OUT.axm --act ACT_SCALES.json [--rows 64] [--groups 2] [--gb 42]
 
 Graph l<i>_g<g> runs on every core c (`axm_graph.merge_chain`), each kernel over the last one's output on the card:
-    o (core c's quarter of the columns)                    att (from the host) -> O_c
-    nq cat (barrier; all cores alike)                      h, O -> x = h + rms(o) g_post_attn, q1 = the MLP input
-    the MLP (core c's quarter of the intermediate)         q1 -> D_c (a partial down product)
-    nq sum (barrier; all cores alike)                      x, D -> h = x + rms(d) g_post_mlp, q2 = the qkv input
-    qkv of layer i + 1 (core c's quarter)                  q2 -> the graph's output, with q2's row scales sx2
+    o (core c's quarter of the columns)                    att (from the host) -> O (its columns)
+    nq (barrier; core c's quarter of the rows)             h, O -> x = h + rms(o) g_post_attn, q1 = the MLP input
+    the MLP (barrier; core c's quarter of the intermediate) q1 -> D_c (a partial down product)
+    nq (barrier; core c's quarter of the rows)             x, D -> h = x + rms(d) g_post_mlp, q2 = the qkv input
+    qkv of layer i + 1 (barrier; core c's quarter)         q2, sx2 -> the graph's output (times the row scales)
 The last layer's graph runs the LM head and its gmax reduction (`post_kernels.py`) on q2 instead (the final norm's
 gain in place of the next layer's) and also returns h. Group g (a set of sequences the host serves in turns) has its
 own residual stream h_g on the card; graph start_g takes the embeddings into h_g and runs layer 0's qkv (its o
-kernel has zero weights: O = 0, so nq cat's x = h). The host keeps attention: each layer it sends att (hi/lo int8)
-and gets qkv and sx2. nq (`layer_kernels.py`) works in float18 on the DPU, so the residual stream is float18 / fp16
+kernel has zero weights: O = 0, so nq's x = h). The host keeps attention: each layer it sends att (hi/lo int8)
+and gets qkv (dot products times OUT_SCALE and the row scale, before the column scales). nq (`layer_kernels.py`) works in float18 on the DPU, so the residual stream is float18 / fp16
 (simulate with `plamo3_hybrid.py sim --resid card`).
 
 One pool io: [att | out (qkv_0..3 or gmax_0..3) | S1 = q1 sx1 x | D_0..3 | head_0..3 | per group: h, O = q2, sx2].
-nq's outputs are made alike by every core, which all write them to one place (identical bytes).
+Every buffer nq reads or writes is row-major at 5120 bytes a row (H = 2560; the row scales padded to that), so a
+core's nq call, its arguments c M / 4 rows further, takes rows c M / 4 ..: o's program declares the full width
+and writes its quarter of the columns at its offset (`metis_gemm.source(n_out=)`).
 """
 
 import argparse
@@ -43,8 +45,8 @@ O_SCALE = 0.02  # a typical att row scale: nq's sy for o is s_o / OUT_SCALE time
 
 def layout(M, H, C, K_att, N_qkv, N_head, GB, groups):
     """Byte offsets in the io pool (see the module doc)."""
-    h, q, sx = M * H * 2, 2 * M * H, M * 64 * 4
-    Y = {"att_size": 2 * M * K_att, "h": h, "q": q, "sx": sx, "O_c": M * (H // C) * 2, "D_c": M * H * 2,
+    row = 2 * H  # bytes a row of h / x / O (fp16), q (2 int8 rows) and sx (padded)
+    Y = {"att_size": 2 * M * K_att, "rows": M * row, "row": row, "O_c": (H // C) * 2, "D_c": M * row,
          "qkv_c": M * (N_qkv // C) * 2, "gmax_c": M * (N_head // C // 64 // GB) * 64 * 2,
          "head_c": M * (N_head // C) * 2}
     at = 0
@@ -55,12 +57,11 @@ def layout(M, H, C, K_att, N_qkv, N_head, GB, groups):
         at += size
     put("att", Y["att_size"])
     put("out", max(C * Y["qkv_c"], C * Y["gmax_c"]))
-    put("S1", q + sx + h)  # nq cat's q1 | sx1 | x
-    put("D", C * Y["D_c"])
-    assert Y["D"] == Y["S1"] + q + sx + h  # nq sum reads [x | D]
+    put("S1", 3 * Y["rows"])  # nq's q1 | sx1 | x
+    put("D", C * Y["D_c"])  # nq reads [x | D_0..3]
     put("head", C * Y["head_c"])
     for g in range(groups):
-        put(f"B{g}", h + q + sx)  # h_g | O_g (later q2) | sx2: nq sum writes [x | q | sx] here
+        put(f"B{g}", 3 * Y["rows"])  # h_g | O_g (later q2) | sx2: nq writes [x | q | sx] here
     assert all(v % 64 == 0 for v in Y.values()), Y
     return Y
 
@@ -92,16 +93,20 @@ def main():
         t = time.time()
         K, N = shapes[m]
         kernels[m] = str(G.build(rng.integers(-127, 128, (K, N // C), dtype=np.int8), M, os.path.join(work, m),
-                                 cores=1, split=True, pipe=True, psum=True))
+                                 cores=1, split=True, pipe=True, psum=True, n_out=N if m == "o" else None,
+                                 sx_pad=H // 128 if m == "qkv" else 0))
         print(f"kernel {m}: {time.time() - t:.0f}s", flush=True)
     t = time.time()
     K, N2 = shapes["gu"]
-    axm, mconst, sc_off = SW.template(K, N2 // 2 // C, M, os.path.join(work, "mlp"), Nd=shapes["down"][1])
+    axm, mconst, sc_off = SW.template(K, N2 // 2 // C, M, os.path.join(work, "mlp"), Nd=shapes["down"][1],
+                                      sx_pad=H // 128)
     kernels["mlp"] = str(axm)
     print(f"kernel mlp: {time.time() - t:.0f}s", flush=True)
-    kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), "cat", C))
-    kernels["nqs"] = str(LK.compile_nq(M, H, os.path.join(work, "nqs"), "sum", C, x_parts=C, x_first=True))
+    kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), 1, M // C))
+    kernels["nqs"] = str(LK.compile_nq(M, H, os.path.join(work, "nqs"), C, M // C, x_first=True))
     kernels["gmax"] = str(post_kernels.compile_gmax(M, shapes["head"][1] // C, a.gb, os.path.join(work, "gmax")))
+    ins = {i["name"].rsplit("_", 1)[0]: i["offset"] for i in axm_graph.kernel_info(kernels["qkv"])["inputs"]}
+    assert ins == {"x": 0, "sx": M * 2 * H}, f"qkv inputs at {ins}: not [q | sx] as nq writes them"
     print("kernels built", flush=True)
 
     Y = layout(M, H, C, shapes["o"][0], shapes["qkv"][1], shapes["head"][1], a.gb, a.groups)
@@ -122,11 +127,11 @@ def main():
         for c, b in enumerate(G.core_blobs(W, C)):
             consts[f"{name}_c{c}"] = b
 
-    NBq = H // 64 // C
+    NB = H // 64
+    RS = (M // C) * Y["row"]  # a core's nq arguments: its rows' offset
     G_ = shapes["head"][1] // C // 64 // a.gb
     qkv_out = ("qkv", io, Y["out"], C * Y["qkv_c"], (C, M, shapes["qkv"][1] // C // 64, 64), "float16")
     gmax_out = ("gmax", io, Y["out"], C * Y["gmax_c"], (C, M, G_, 64), "float16")
-    sx_out = lambda off: ("sx", io, off, Y["sx"], (M, 64), "float32")  # noqa: E731
     consts["zero_o"] = bytes(len(G.core_blobs(ld("l0.o.q"), C)[0]))
     consts["start_nq"] = LK.nq_consts(H, ones, zeros, s("l0.n_attn")).tobytes()
     gemm_pools("l0_qkv", ld("l0.qkv.q"))
@@ -148,42 +153,42 @@ def main():
         print(f"layer {i}: {time.time() - t:.0f}s", flush=True)
     for g in range(a.groups):
         B = Y[f"B{g}"]
-        O = lambda c: (io, B + Y["h"] + c * Y["O_c"])  # noqa: E731
-        qkv = lambda c, i: ("qkv", {"ddr_input": (io, B + Y["h"]), "ddr_output": (io, Y["out"] + c * Y["qkv_c"]),  # noqa: E731
-                                    "ddr_constant": f"l{i}_qkv_c{c}"})
+        q2 = (io, B + Y["rows"])
+        o = lambda c, w: ("o", {"ddr_input": (io, Y["att"]), "ddr_output": (io, B + Y["rows"] + c * Y["O_c"]),  # noqa: E731
+                                "ddr_constant": w})
+        nqc = lambda c, k: ("nqc", {"ddr_input": (io, B + c * RS), "ddr_output": (io, Y["S1"] + c * RS),  # noqa: E731
+                                    "ddr_constant": k})
+        qkv = lambda c, src, i: ("qkv", {"ddr_input": src, "ddr_output": (io, Y["out"] + c * Y["qkv_c"]),  # noqa: E731
+                                         "ddr_constant": f"l{i}_qkv_c{c}"})
         graphs[f"start_g{g}"] = {
-            "inputs": [("h", io, B, Y["h"], (C, M, NBq, 64), "float16")],
-            "outputs": [qkv_out, sx_out(Y["S1"] + Y["q"])],
-            "calls": [[("o", {"ddr_input": (io, Y["att"]), "ddr_output": O(c), "ddr_constant": "zero_o"}),
-                       ("nqc", {"ddr_input": (io, B), "ddr_output": (io, Y["S1"]), "ddr_constant": "start_nq"}),
-                       ("qkv", {"ddr_input": (io, Y["S1"]), "ddr_output": (io, Y["out"] + c * Y["qkv_c"]),
-                                "ddr_constant": f"l0_qkv_c{c}"})] for c in range(C)]}
+            "inputs": [("h", io, B, Y["rows"], (M, NB, 64), "float16")],
+            "outputs": [qkv_out],
+            "calls": [[o(c, "zero_o"), nqc(c, "start_nq"), qkv(c, (io, Y["S1"]), 0)] for c in range(C)]}
         for i in range(L):
             last = i + 1 == L
             calls = []
             for c in range(C):
-                chain = [("o", {"ddr_input": (io, Y["att"]), "ddr_output": O(c), "ddr_constant": f"l{i}_o_c{c}"}),
-                         ("nqc", {"ddr_input": (io, B), "ddr_output": (io, Y["S1"]), "ddr_constant": f"l{i}_nq1"}),
+                chain = [o(c, f"l{i}_o_c{c}"), nqc(c, f"l{i}_nq1"),
                          ("mlp", {"ddr_input": (io, Y["S1"]), "ddr_output": (io, Y["D"] + c * Y["D_c"]),
                                   "ddr_constant": f"l{i}_mlp_c{c}"}),
-                         ("nqs", {"ddr_input": (io, Y["S1"] + Y["q"] + Y["sx"]), "ddr_output": (io, B),
-                                  "ddr_constant": f"l{i}_nq2"})]
+                         ("nqs", {"ddr_input": (io, Y["S1"] + 2 * Y["rows"] + c * RS),
+                                  "ddr_output": (io, B + c * RS), "ddr_constant": f"l{i}_nq2"})]
                 if last:
                     ho = (io, Y["head"] + c * Y["head_c"])
-                    chain += [("head", {"ddr_input": (io, B + Y["h"]), "ddr_output": ho, "ddr_constant": f"head_c{c}"}),
+                    chain += [("head", {"ddr_input": q2, "ddr_output": ho, "ddr_constant": f"head_c{c}"}),
                               ("gmax", {"ddr_input": ho, "ddr_output": (io, Y["out"] + c * Y["gmax_c"]),
                                         "ddr_constant": f"head_g{c}"})]
                 else:
-                    chain.append(qkv(c, i + 1))
+                    chain.append(qkv(c, q2, i + 1))
                 calls.append(chain)
-            outs = [gmax_out if last else qkv_out, sx_out(B + Y["h"] + Y["q"])]
+            outs = [gmax_out if last else qkv_out]
             if last:
-                outs.append(("x", io, B, Y["h"], (C, M, NBq, 64), "float16"))
+                outs.append(("x", io, B, Y["rows"], (M, NB, 64), "float16"))
             graphs[f"l{i}_g{g}"] = {
                 "inputs": [("att", io, Y["att"], Y["att_size"], (2 * M, shapes["o"][0] // 64, 64), "int8")],
                 "outputs": outs, "calls": calls}
     t = time.time()
-    axm_graph.merge_chain(a.out, kernels, graphs, consts, barrier=("nqc", "nqs"))
+    axm_graph.merge_chain(a.out, kernels, graphs, consts, barrier=("nqc", "mlp", "nqs", "qkv", "head"))
     meta = {"rows": M, "cores": C, "fused": True, "groups": a.groups, "layers": L, "o_scale": O_SCALE,
             "head_gmax": a.gb, "act": act, "split": True, "interleave": True, "psum": True,
             "shapes": {m: list(v) for m, v in shapes.items()}}

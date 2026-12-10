@@ -261,25 +261,24 @@ class CardGemm:
             R, C, H = self.rows, self.cores, self.meta["shapes"]["o"][1]
             Nq, Nh = self.meta["shapes"]["qkv"][1], self.meta["shapes"]["head"][1]
             b = self.local.fu = {
-                "g": g, "h": np.zeros((C, R, H // C // 64, 64), np.float16),
+                "g": g, "h": np.zeros((R, H // 64, 64), np.float16),
                 "att": np.zeros((2 * R, self.meta["shapes"]["o"][0] // 64, 64), np.int8),
-                "qkv": np.zeros((C, R, Nq // C // 64, 64), np.float16), "sx": np.zeros((R, 64), np.float32),
+                "qkv": np.zeros((C, R, Nq // C // 64, 64), np.float16),
                 "gmax": np.zeros((C, R, Nh // C // 64 // self.meta["head_gmax"], 64), np.float16)}
         return b
 
     def _qkv(self, b, n):
-        qkv = torch.from_numpy(b["qkv"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float()
-        return qkv, torch.from_numpy(b["sx"][:n, 0].copy())
+        return torch.from_numpy(b["qkv"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float()
 
     def start(self, h):
         """Fused model: the embeddings h [n <= rows, H] into this thread's residual stream on the card, and layer
-        0's qkv. Returns (qkv [n, Nqkv]: dot products times OUT_SCALE, before the row scales sx [n])."""
-        b, n, C = self._fused(), h.shape[0], self.cores
+        0's qkv. Returns qkv [n, Nqkv]: dot products times OUT_SCALE and the row's scale (the card applies it)."""
+        b, n = self._fused(), h.shape[0]
         assert n <= self.rows, n
-        b["h"][:] = 0
-        b["h"][:, :n] = h.reshape(n, C, -1, 64).permute(1, 0, 2, 3).numpy()
+        b["h"][n:] = 0
+        b["h"][:n] = h.reshape(n, -1, 64).numpy()
         with self.lock:
-            self.inst._run_graph(graph=f"start_g{b['g']}", inputs=[b["h"]], outputs=[b["qkv"], b["sx"]])
+            self.inst._run_graph(graph=f"start_g{b['g']}", inputs=[b["h"]], outputs=[b["qkv"]])
             self.calls += 1
         return self._qkv(b, n)
 
@@ -287,19 +286,19 @@ class CardGemm:
         """Fused model: layer i from its attention output (hi / lo [n, K] int8 parts, its row scale irrelevant) to
         the next layer's qkv, as `start` returns it; the last layer's graph returns (the head's gmax [n, C, G, 64]
         as `head_gmax`, the final residual stream h [n, H])."""
-        b, n, C = self._fused(), hi.shape[0], self.cores
+        b, n = self._fused(), hi.shape[0]
         x = b["att"]
         x[0:2 * n:2] = hi.reshape(n, -1, 64).numpy()
         x[1:2 * n:2] = lo.reshape(n, -1, 64).numpy()
         x[2 * n:] = 0
         last = i + 1 == self.meta["layers"]
-        outs = [b["gmax"], b["sx"], b["h"]] if last else [b["qkv"], b["sx"]]
+        outs = [b["gmax"], b["h"]] if last else [b["qkv"]]
         with self.lock:
             self.inst._run_graph(graph=f"l{i}_g{b['g']}", inputs=[x], outputs=outs)
             self.calls += 1
         if last:
             return (torch.from_numpy(b["gmax"][:, :n]).permute(1, 0, 2, 3).float(),
-                    torch.from_numpy(b["h"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float())
+                    torch.from_numpy(b["h"][:n]).reshape(n, -1).float())
         return self._qkv(b, n)
 
     def __call__(self, i, m, xq, lo=None):
@@ -603,13 +602,13 @@ class Hybrid:
         fused = isinstance(self.gemm, CardGemm) and self.gemm.meta.get("fused")
         if fused:
             t0 = time.perf_counter()
-            raw, sx = self.gemm.start(h)
+            raw = self.gemm.start(h)
             self.gemm_time += time.perf_counter() - t0
         hc = f18(h)  # with resid: the card's view of h (`_resid`)
         for i in range(self.p.L):
             t0 = time.perf_counter()
             if fused:  # the card's qkv (raw dot products) of the residual stream it keeps
-                qkv = raw.mul_((sx / OUT_SCALE)[:, None]).mul_(self.s[i, "qkv"])
+                qkv = raw.mul_(self.s[i, "qkv"] / OUT_SCALE)
             else:
                 hc = hc if self.resid else h
                 qkv = self.linear(i, "qkv", rms(hc, self.n[i, "n_attn"]))
@@ -650,7 +649,7 @@ class Hybrid:
                 self.gemm_time += time.perf_counter() - t0
                 self._t("card", t0)
                 if i + 1 < self.p.L:
-                    raw, sx = out
+                    raw = out
                 continue
             if self.resid:
                 h, hc = self._resid(i, h, hc, att)

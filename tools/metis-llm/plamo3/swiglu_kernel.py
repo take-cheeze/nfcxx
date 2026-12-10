@@ -47,7 +47,7 @@ KC = (ROUND, SPLIT_LO, 1.0 / SPLIT_LO, SPLIT_LO**-2, OUT_SCALE)
 PARTS = 3  # int8 parts of the on-card quantized act (v = p0 + p1 / SPLIT_LO + p2 / SPLIT_LO^2)
 
 
-def source(K, I, M, n_luts=2, dbg=None, Nd=0):
+def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     """dbg: output an intermediate instead: u, g, silu; with Nd: a (act in L1), qa (act after the quantize pass),
     q (the int8 parts).
     Nd > 0: the down projection follows on the card. act (its scale folded into up's column scales) is split into
@@ -61,7 +61,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
     w = L.append
     w("@A.ir_module\nclass SwiGLU:\n    @A.prim_func")
     w(f'    def main(x: A.Buffer(({2 * M}, {KB}), "int8x64", scope=A.DDR), '
-      f'sx: A.Buffer(({M},), "float32x64", scope=A.DDR)):')
+      f'sx: A.Buffer(({M}, {sx_pad}), "float32x64", scope=A.DDR)):')  # a row's scale: word 0 of sx_pad
     i = "        "
     if dbg in ("a", "qa"):
         w(f'{i}o = A.alloc_buffer(({M * NB},), "float16x64", scope=A.DDR)')
@@ -75,8 +75,8 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
     w(f'{i}sc = A.alloc_constant(SCVAL, dtype="float32x64", scope=A.DDR)')
     w(f'{i}s = A.alloc_buffer(({2 * M}, {KB}), "int8x64", scope=A.L1)')
     w(f"{i}axol.atomic.copy(x, output=s)")
-    w(f'{i}sxl = A.alloc_buffer(({M},), "float32x64", scope=A.L1)')
-    w(f"{i}axol.atomic.copy(sx, output=sxl)")
+    w(f'{i}sxl = A.alloc_buffer(({M}, 1), "float32x64", scope=A.L1)')
+    w(f"{i}axol.atomic.copy(sx[:, 0:1], output=sxl)")
     # the SiLU LUT rows, the DPU constants KC, then sg, su of each column block: one buffer, IFD 1's stream
     C0 = n_luts + len(KC)
     w(f'{i}scl = A.alloc_buffer(({C0 + 2 * NB},), "float32x64", scope=A.L1)')
@@ -130,7 +130,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
         w(f"{e}            acc += A.mvm_1x1(ifd_stream.pop(), w_imc[kb, 0])")
         w(f"{e}        mvm_stream.push(acc)")
         w(f"{e}with A.IFD(num=1):")  # units in order: IFD 0, MVM, IFD 1, DPU, ODR
-        w(f"{e}    sxs.push(sxl[m])")
+        w(f"{e}    sxs.push(sxl[m, 0])")
         w(f"{e}with A.DPU():")
         f = e + "    "
         w(f'{f}a = A.var("float18x64")')
@@ -304,7 +304,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0):
 SC_MARK = 1234.5678  # placeholder column scale that locates the scales in a compiled constant pool
 
 
-def template(K, I, M, out_dir, n_luts=2, Nd=0):
+def template(K, I, M, out_dir, n_luts=2, Nd=0, sx_pad=1):
     """Compile the kernel for placeholder weights (random) and column scales (SC_MARK), and find the scales in
     its constant pool. Returns (axm path, constant pool bytes, offset of the scales). Nd: with down (Nd columns)."""
     import json
@@ -315,7 +315,7 @@ def template(K, I, M, out_dir, n_luts=2, Nd=0):
     Wu = rng.integers(-127, 128, (K, I), dtype=np.int8)
     Wd = rng.integers(-127, 128, (I, Nd), dtype=np.int8) if Nd else None
     mark = np.full(I, SC_MARK, np.float32)
-    axm = compile_(Wg, Wu, mark, mark, M, out_dir, n_luts, Wd=Wd)
+    axm = compile_(Wg, Wu, mark, mark, M, out_dir, n_luts, Wd=Wd, sx_pad=sx_pad)
     z = zipfile.ZipFile(axm)
     m = json.loads(z.read("model.json"))
     const = z.read(next(p["blob_file"] for p in m["memory_pools"] if p["name"] == "ddr_constant"))
@@ -347,7 +347,7 @@ def core_blob(const, sc_off, Wgu, s, c, cores, Wd=None, act_scale=1.0):
     return bytes(b)
 
 
-def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None):
+def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None, sx_pad=1):
     import axelera.compiler.alto.script as A
     import axelera.compiler.backend.tir.ops as tops
     from axelera.compiler.alto import axol
@@ -358,7 +358,7 @@ def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None):
     K, I = Wg.shape
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    src = source(K, I, M, n_luts, dbg, 0 if Wd is None else Wd.shape[1])
+    src = source(K, I, M, n_luts, dbg, 0 if Wd is None else Wd.shape[1], sx_pad)
     (out_dir / "module_src.py").write_text(src)
     W = np.concatenate([Wg, Wu], 1)
     kc = np.repeat(np.array(KC, np.float32)[:, None], 64, 1)

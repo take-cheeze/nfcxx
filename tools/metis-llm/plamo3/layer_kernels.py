@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Kernels between a layer's GEMMs, for one fused card call a layer (o, MLP, the next layer's qkv).
 
-nq (norm, add, norm, quantize), on every core over all rows, after a GEMM whose per-core outputs y sit on the card:
-    v = y * sy                       (y: the cores' column quarters side by side ("cat", after o) or the cores'
-                                      partial products summed ("sum", after down); sy its column scales)
+nq (norm, add, norm, quantize), each core over its quarter of the rows, after a GEMM whose outputs y sit on the card:
+    v = y * sy                       (y: o's output, or the cores' partial down products summed; sy its column
+                                      scales)
     x = h + rms(v) * g1              (the post-norm and the residual add)
     z = x * g2                       (the next norm's gain; its 1 / rms(x) goes into the row scale)
     q = round(z * 127 / max|z|) hi and lo int8 parts, sx = max|z| / rms(x) / 127
 so x_next = rms(x) * g2 = sx * (hi + lo / SPLIT_LO): the input of the next GEMM as the split GEMMs take it.
 A row's scale of y is irrelevant (rms is scale-free), so y may be any GEMM's raw output (times OUT_SCALE, before
-its row scale). Inputs (DDR, in this order): h [NB / NBp, M, NBp] fp16 (part-major), y. Outputs: q [2 M, NB] int8
-(rows hi, lo), sx [M] f32 (a row's scale in every lane), x fp16 (`nq_source`). The constant pool: KC (with the
+its row scale). Inputs (DDR, in this order): h [1, M, NB], y [P, M, NB] fp16. Outputs: q [2 M, NB] int8 (rows hi,
+lo), sx [M, NB / 2] f32 (a row's scale in every lane of word 0), x [M, NB] fp16 (`nq_source`). The constant pool: KC (with the
 inv-sqrt table), then sy, g1, g2 [NB] each (`nq_consts`). The DPU computes in float18.
 
-    python layer_kernels.py nq [--rows 64] [--mode cat|sum]   # build, run on one core, check against numpy
+    python layer_kernels.py nq [--rows 64] [--mc 16] [--parts 1|4]   # build, run on one core, check
 """
 
 import argparse
@@ -67,51 +67,50 @@ def _rsqrt(w, g, dst, src):
         w(f"{g}{dst} = {dst} * t")
 
 
-def nq_source(M, NB, mode="cat", P=4, x_parts=1, x_first=False):
-    """y [P, M, NBp] fp16 (cat: NBp = NB / P, block p NBp + j of a row is y[p, m, j]; sum: NBp = NB, summed over p),
-    h [NB / NBp, M, NBp] fp16 (part-major: the copy into L1 needs the parts' shapes equal). x out as
-    [x_parts, M, NB / x_parts] (x_parts = 4: the next layer's cat-mode h). The DDR outputs lie in the order they
-    are declared: [q | sx | x], or with x_first [x | q | sx]."""
-    XQ = NB // x_parts
-    nq, nsx, nx = "q", "sx", "x"
-    NBp = NB // P if mode == "cat" else NB
-    R = P + NB // NBp  # a row's pieces of NBp blocks: y's P, then h's
+def nq_source(M, NB, P=1, Mc=None, x_first=False):
+    """Inputs h [1, M, NB], y [P, M, NB] fp16, row-major; v sums y's P parts. The kernel takes Mc rows (of M, the
+    buffers' declared rows): a core's call, its arguments at an offset of c Mc rows, takes rows c Mc .. (all
+    buffers 5120 bytes a row at H = 2560, inputs and outputs alike: sx padded to NB / 2 words a row). The DDR
+    outputs lie in the order they are declared: [q | sx | x], or with x_first [x | q | sx]."""
+    Mc = Mc or M
+    SP = NB // 2  # sx's words a row: a row's bytes equal q's and x's
+    R = P + 1  # a row's pieces: y's P, then h
     W = 3 * NB + 1  # a row's staged words: x, hi, lo, sx
     L = []
     w = L.append
     w("@A.ir_module\nclass NQ:\n    @A.prim_func")
-    w(f'    def main(y: A.Buffer(({P}, {M}, {NBp}), "float16x64", scope=A.DDR), '
-      f'h: A.Buffer(({R - P}, {M}, {NBp}), "float16x64", scope=A.DDR)):')
+    w(f'    def main(y: A.Buffer(({P}, {M}, {NB}), "float16x64", scope=A.DDR), '
+      f'h: A.Buffer((1, {M}, {NB}), "float16x64", scope=A.DDR)):')
     i = "        "
-    decl = [f'{i}{nq} = A.alloc_buffer(({2 * M}, {NB}), "int8x64", scope=A.DDR)',
-            f'{i}{nsx} = A.alloc_buffer(({M},), "float32x64", scope=A.DDR)',
-            f'{i}{nx} = A.alloc_buffer(({x_parts}, {M}, {XQ}), "float16x64", scope=A.DDR)']
+    decl = [f'{i}q = A.alloc_buffer(({2 * M}, {NB}), "int8x64", scope=A.DDR)',
+            f'{i}sx = A.alloc_buffer(({M}, {SP}), "float32x64", scope=A.DDR)',
+            f'{i}x = A.alloc_buffer(({M}, {NB}), "float16x64", scope=A.DDR)']
     for d in (decl[2:] + decl[:2] if x_first else decl):
         w(d)
     w(f'{i}sc = A.alloc_constant(SCVAL, dtype="float32x64", scope=A.DDR)')
     w(f'{i}scl = A.alloc_buffer(({NKC + 3 * NB},), "float32x64", scope=A.L1)')
     w(f"{i}axol.atomic.copy(sc, output=scl)")
-    # a row's y parts, then its h, contiguous in one buffer (IFD 0 reads one buffer, in one loop nest)
-    w(f'{i}yh = A.alloc_buffer(({R}, {M}, {NBp}), "float16x64", scope=A.L1)')
-    w(f"{i}axol.atomic.copy(y, output=yh[0:{P}, :, :])")
-    w(f"{i}axol.atomic.copy(h, output=yh[{P}:{R}, :, :])")
-    w(f'{i}st = A.alloc_buffer(({M * W},), "float32x64", scope=A.L1)')
-    w(f'{i}q_l1 = A.alloc_buffer(({2 * M}, {NB}), "int8x64", scope=A.L1)')
-    w(f'{i}sx_l1 = A.alloc_buffer(({M},), "float32x64", scope=A.L1)')
-    w(f'{i}x_l1 = A.alloc_buffer(({x_parts}, {M}, {XQ}), "float16x64", scope=A.L1)')
+    # a row's y parts and h in one buffer (IFD 0 reads one buffer, in one loop nest)
+    w(f'{i}yh = A.alloc_buffer(({R}, {Mc}, {NB}), "float16x64", scope=A.L1)')
+    w(f"{i}axol.atomic.copy(y[:, 0:{Mc}, :], output=yh[0:{P}, :, :])")
+    w(f"{i}axol.atomic.copy(h[:, 0:{Mc}, :], output=yh[{P}:{R}, :, :])")
+    w(f'{i}st = A.alloc_buffer(({Mc * W},), "float32x64", scope=A.L1)')
+    w(f'{i}q_l1 = A.alloc_buffer(({2 * Mc}, {NB}), "int8x64", scope=A.L1)')
+    w(f'{i}sx_l1 = A.alloc_buffer(({Mc}, 1), "float32x64", scope=A.L1)')
+    w(f'{i}x_l1 = A.alloc_buffer(({Mc}, {NB}), "float16x64", scope=A.L1)')
     # the row computation: x, hi, lo (as float) and sx staged in st
     w(f"{i}with A.Datapath():")
     e = i + "    "
     w(f'{e}vs = A.decl_stream("float16x64")')
     w(f'{e}cs = A.decl_stream("float32x64")')
     w(f'{e}os = A.decl_stream("float32x64")')
-    w(f"{e}for m, r, j in A.grid({M}, {R}, {NBp}):")
+    w(f"{e}for m, r, j in A.grid({Mc}, {R}, {NB}):")
     w(f"{e}    with A.IFD(num=0):")
     w(f"{e}        vs.push(yh[r, m, j])")
     w(f"{e}for k in A.serial({NKC}):")
     w(f"{e}    with A.IFD(num=1):")
     w(f"{e}        cs.push(scl[k])")
-    w(f"{e}for m, k in A.grid({M}, {3 * NB}):")
+    w(f"{e}for m, k in A.grid({Mc}, {3 * NB}):")
     w(f"{e}    with A.IFD(num=1):")
     w(f"{e}        cs.push(scl[{NKC} + k])")
     w(f"{e}with A.DPU():")
@@ -123,10 +122,10 @@ def nq_source(M, NB, mode="cat", P=4, x_parts=1, x_first=False):
     w(f"{f}with A.init():")
     for k in range(NKC):
         w(f'{f}    kr[{k}] = A.cast(cs.pop(), "float18x64")')
-    w(f"{f}for m in A.serial({M}):")
+    w(f"{f}for m in A.serial({Mc}):")
     g = f + "    "
-    # v = y * sy, sum of squares
-    if mode == "sum":  # the partials in order (p-major): summed in the registers
+    # v = y * sy (y's parts in order, summed in the registers), sum of squares
+    if P > 1:
         for k in range(NB):
             w(f'{g}xb[{k}] = A.cast(vs.pop(), "float18x64")')
         for _ in range(P - 1):
@@ -135,7 +134,7 @@ def nq_source(M, NB, mode="cat", P=4, x_parts=1, x_first=False):
                 w(f"{g}xb[{k}] = xb[{k}] + a")
     for k in range(NB):
         w(f'{g}b = A.cast(cs.pop(), "float18x64")')
-        if mode == "sum":
+        if P > 1:
             w(f"{g}xb[{k}] = xb[{k}] * b")
         else:
             w(f'{g}a = A.cast(vs.pop(), "float18x64")')
@@ -193,13 +192,13 @@ def nq_source(M, NB, mode="cat", P=4, x_parts=1, x_first=False):
         w(f"{g}b = b - kr[3]")
         w(f'{g}os.push(A.cast(b, "float32x64"))')
     w(f'{g}os.push(A.cast(u, "float32x64"))')
-    w(f"{e}for n in A.serial({M * W}):")
+    w(f"{e}for n in A.serial({Mc * W}):")
     w(f"{e}    with A.ODR():")
     w(f"{e}        st[n] = os.pop()")
     # casts out of the staging buffer: hi/lo -> int8 (rows 2m, 2m + 1), x -> fp16, sx -> f32
-    for src, grid, dt, dst in ((f"m * {W} + {NB} + t * {NB} + k", (M, 2, NB), "int8x64", "q_l1[2 * m + t, k]"),
-                               (f"m * {W} + t * {XQ} + k", (M, x_parts, XQ), "float16x64", "x_l1[t, m, k]"),
-                               (f"m * {W} + {3 * NB}", (M, 1, 1), "float32x64", "sx_l1[m]")):
+    for src, grid, dt, dst in ((f"m * {W} + {NB} + t * {NB} + k", (Mc, 2, NB), "int8x64", "q_l1[2 * m + t, k]"),
+                               (f"m * {W} + k", (Mc, 1, NB), "float16x64", "x_l1[m, k]"),
+                               (f"m * {W} + {3 * NB}", (Mc, 1, 1), "float32x64", "sx_l1[m, 0]")):
         w(f"{i}with A.Datapath():")
         w(f'{e}vs = A.decl_stream("float32x64")')
         w(f'{e}os = A.decl_stream("{dt}")')
@@ -214,10 +213,10 @@ def nq_source(M, NB, mode="cat", P=4, x_parts=1, x_first=False):
         w(f"{e}for m, t, k in A.grid{grid}:")
         w(f"{e}    with A.ODR():")
         w(f"{e}        {dst} = os.pop()")
-    w(f"{i}axol.atomic.copy(q_l1, output={nq})")
-    w(f"{i}axol.atomic.copy(sx_l1, output={nsx})")
-    w(f"{i}axol.atomic.copy(x_l1, output={nx})")
-    for n in ((nx, nq, nsx) if x_first else (nq, nsx, nx)):
+    w(f"{i}axol.atomic.copy(q_l1, output=q[0:{2 * Mc}, :])")
+    w(f"{i}axol.atomic.copy(sx_l1, output=sx[0:{Mc}, 0:1])")
+    w(f"{i}axol.atomic.copy(x_l1, output=x[0:{Mc}, :])")
+    for n in (("x", "q", "sx") if x_first else ("q", "sx", "x")):
         w(f"{i}A.output({n})")
     return "\n".join(L) + "\n"
 
@@ -227,7 +226,7 @@ def nq_consts(H, sy, g1, g2):
     return np.concatenate([kc(H)] + [np.asarray(v, np.float32).reshape(-1, 64) for v in (sy, g1, g2)]).astype(np.float32)
 
 
-def compile_nq(M, H, out_dir, mode="cat", P=4, consts=None, x_parts=1, x_first=False):
+def compile_nq(M, H, out_dir, P=1, Mc=None, x_first=False, consts=None):
     """Compiled with SC_MARK scales and gains (or consts = (sy, g1, g2)); returns the .axm (its constant pool starts
     with KC, `nq_consts` replaces it)."""
     import post_kernels
@@ -235,27 +234,24 @@ def compile_nq(M, H, out_dir, mode="cat", P=4, consts=None, x_parts=1, x_first=F
     NB = H // 64
     mark = np.full(H, SC_MARK, np.float32)
     consts = consts or (mark, mark, mark)
-    axm = post_kernels._compile(nq_source(M, NB, mode, P, x_parts, x_first), out_dir, {"SCVAL": nq_consts(H, *consts)}, cls="NQ")
+    axm = post_kernels._compile(nq_source(M, NB, P, Mc, x_first), out_dir, {"SCVAL": nq_consts(H, *consts)}, cls="NQ")
     z = zipfile.ZipFile(axm)
     m = json.loads(z.read("model.json"))
     const = z.read(next(p["blob_file"] for p in m["memory_pools"] if p["name"] == "ddr_constant"))
     assert const.startswith(nq_consts(H, *consts).tobytes()), "nq constants not first in the pool"
     off = {o["name"].rsplit("_", 1)[0]: o["offset"] for o in m["outputs"]}
-    q, sx, x = 2 * M * H, M * 256, M * H * 2
-    want = {"x": 0, "q": x, "sx": x + q} if x_first else {"q": 0, "sx": q, "x": q + sx}
+    row = 2 * H  # every buffer's bytes a row
+    want = {"x": 0, "q": M * row, "sx": 2 * M * row} if x_first else {"q": 0, "sx": M * row, "x": 2 * M * row}
     assert off == want, f"nq outputs at {off}, not {want}"
     ins = {o["name"].rsplit("_", 1)[0]: o["offset"] for o in m["inputs"]}
-    assert ins == {"h": 0, "y": x}, f"nq inputs at {ins}"
+    assert ins == {"h": 0, "y": M * row}, f"nq inputs at {ins}"
     return axm
 
 
-def nq_reference(y, h, sy, g1, g2, mode, P):
-    """numpy float64: (q hi, lo, sx, x) as the kernel makes them."""
-    M, NB = h.shape[0], h.shape[1]
-    y = y.astype(np.float64)
-    v = (y.reshape(P, M, -1, 64).transpose(1, 0, 2, 3).reshape(M, -1) if mode == "cat"
-         else y.reshape(P, M, -1).sum(0)) * sy
-    x = h.reshape(M, -1).astype(np.float64) + v / np.sqrt((v * v).mean(-1, keepdims=True) + EPS_Y) * g1
+def nq_reference(y, h, sy, g1, g2):
+    """numpy float64 of y [P, M, H], h [M, H]: (q hi, lo, sx, x) as the kernel makes them."""
+    v = y.astype(np.float64).sum(0) * sy
+    x = h.astype(np.float64) + v / np.sqrt((v * v).mean(-1, keepdims=True) + EPS_Y) * g1
     z = x * g2
     mx = np.abs(z).max(-1, keepdims=True)
     t = z * 127 / mx
@@ -269,12 +265,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kind", choices=["nq"])
     ap.add_argument("--rows", type=int, default=64)
+    ap.add_argument("--mc", type=int, default=16, help="rows the kernel takes (a core's share)")
     ap.add_argument("--H", type=int, default=2560)
-    ap.add_argument("--cores", type=int, default=4)
-    ap.add_argument("--mode", default="cat", choices=["cat", "sum"])
+    ap.add_argument("--parts", type=int, default=1, help="y's parts, summed (4: the cores' down partials)")
     ap.add_argument("--compile-only", action="store_true")
     a = ap.parse_args()
-    M, H, P = a.rows, a.H, a.cores
+    M, H, P, Mc = a.rows, a.H, a.parts, a.mc
     NB = H // 64
     work = Path(tempfile.mkdtemp(prefix="nq-", dir=os.path.expanduser("~/plamo-metis")
                                  if not a.compile_only else None))
@@ -283,29 +279,40 @@ def main():
     g1 = rng.uniform(0.5, 1.5, H).astype(np.float32)
     g2 = rng.uniform(0.5, 2.0, H).astype(np.float32)
     t = time.time()
-    axm = compile_nq(M, H, work, a.mode, P, (sy, g1, g2))
+    axm = compile_nq(M, H, work, P, Mc, consts=(sy, g1, g2))
     print(f"compile {time.time() - t:.0f}s: {axm}", flush=True)
     if a.compile_only:
         return
-    NBp = NB // P if a.mode == "cat" else NB
-    y = rng.normal(0, 30, (P, M, NBp, 64)).astype(np.float16)
-    hr = rng.normal(0, 2, (M, NB, 64)).astype(np.float16)
-    hr[:, 3, 5] = 40  # an outlier channel like the model's residual stream
-    h = np.ascontiguousarray(hr.reshape(M, -1, NBp, 64).transpose(1, 0, 2, 3))  # part-major, as the kernel takes it
-    import post_kernels
-
+    y = rng.normal(0, 30, (P, M, NB, 64)).astype(np.float16)
+    h = rng.normal(0, 2, (1, M, NB, 64)).astype(np.float16)
+    h[0, :, 3, 5] = 40  # an outlier channel like the model's residual stream
     q = np.zeros((2 * M, NB, 64), np.int8)
-    sx = np.zeros((M, 64), np.float32)
+    sx = np.zeros((M, NB // 2, 64), np.float32)
     x = np.zeros((M, NB, 64), np.float16)
-    post_kernels._run(axm, [y, h], [q, sx, x])
-    hi, lo, rsx, rx = nq_reference(y, hr, sy, g1, g2, a.mode, P)
-    xd = x.reshape(M, -1).astype(np.float64)
-    print("x: max rel err", np.abs(xd - rx).max() / np.abs(rx).max())
-    print("sx: max rel err", np.abs(sx[:, 0] / rsx - 1).max(), "lanes equal", (sx == sx[:, :1]).all())
-    v = (q[0::2].reshape(M, -1) + q[1::2].reshape(M, -1) / SPLIT_LO) * sx[:, :1]
-    ref = rx * g2 / np.sqrt((rx * rx).mean(-1, keepdims=True) + EPS)
+    from axelera.runtime import Context
+
+    ctx = Context()
+    inst = ctx.device_connect(None, num_sub_devices=1).load_model_instance(ctx.load_model(str(axm)),
+                                                                           num_sub_devices=1, aipu_cores=1)
+    # rows past the kernel's: other cores' (`fused_build.py`), so this kernel must not write them. A first run
+    # with other inputs, then this one: those rows must come back as the first left them.
+    q1, sx1, x1 = q.copy(), sx.copy(), x.copy()
+    inst.run([(y * 0.5).astype(np.float16), (h * 2).astype(np.float16)], [q1, sx1, x1])
+    inst.run([y, h], [q, sx, x])
+    print("rows past the kernel's changed by a run with other inputs (must be False): x",
+          bool((x1[Mc:] != x[Mc:]).any()), "q", bool((q1[2 * Mc:] != q[2 * Mc:]).any()), "sx",
+          bool((sx1[Mc:] != sx[Mc:]).any()), "sx padding", bool((sx1[:, 1:] != sx[:, 1:]).any()),
+          "(rows taken changed:", bool((x1[:Mc] != x[:Mc]).any()), ")")
+    hi, lo, rsx, rx = nq_reference(y.reshape(P, M, H), h.reshape(M, H), sy, g1, g2)
+    r = slice(0, Mc)  # the rows the kernel took
+    xd = x.reshape(M, -1)[r].astype(np.float64)
+    print("x: max rel err", np.abs(xd - rx[r]).max() / np.abs(rx[r]).max())
+    print("sx: max rel err", np.abs(sx[r, 0, 0] / rsx[r] - 1).max(), "lanes equal", (sx[r, 0] == sx[r, 0, :1]).all())
+    qq = q.reshape(M, 2, H)[r].astype(np.float64)
+    v = (qq[:, 0] + qq[:, 1] / SPLIT_LO) * sx[r, 0, :1]
+    ref = rx[r] * g2 / np.sqrt((rx[r] * rx[r]).mean(-1, keepdims=True) + EPS)
     print("rms(x) * g2 from q: max rel err", np.abs(v - ref).max() / np.abs(ref).max(),
-          "hi mismatches", (q[0::2].reshape(M, -1) != hi).mean())
+          "hi mismatches", (qq[:, 0] != hi[r]).mean())
 
 
 if __name__ == "__main__":

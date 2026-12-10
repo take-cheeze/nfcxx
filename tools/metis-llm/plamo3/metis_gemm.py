@@ -41,7 +41,7 @@ def blocked(W, cores):
     return np.ascontiguousarray(W.reshape(P, K // P, N // 64, 64).transpose(0, 2, 1, 3).reshape(-1, 1, 64))
 
 
-def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, psum=False):
+def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, psum=False, n_out=None, sx_pad=0):
     """out: float16 (int32 sum -> float18 -> times OUT_SCALE -> fp16, ~10 bits) or float32 (the sum cast).
     split: the input has 2 M rows, a row's high int8 part in row 2 m and its low part in row 2 m + 1 (adjacent: an
     IFD loop stride must stay under 128 rows, so M rows apart would cap M at 64); one datapath runs
@@ -51,7 +51,11 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
     the SDK's weight pipeline (Omega: the prefetch goes out after this block's IMC load).
     psum (with pipe and split, K over MAX_TILES): the K parts are summed on the card, each part's DPU adding the
     output block so far (read back through IFD 1, fp16, zeroed first): one output row a row instead of one a part
-    (the PCIe transfers, not the kernels, bound these GEMMs)."""
+    (the PCIe transfers, not the kernels, bound these GEMMs).
+    n_out (1 core, pipe): the output declared n_out columns wide, this program's N columns its first: placed at a
+    column offset, cores' programs write one row-major output together (`fused_build.py`'s o).
+    sx_pad (split, no psum): a second input sx [M, sx_pad] f32 after x, a row's scale in word 0; the outputs are
+    times it (`fused_build.py`'s qkv: the host then needs no row scales)."""
     od = out + "x64"
     P, NB = parts_of(K), N // 64
     psum = psum and P > 1
@@ -65,7 +69,9 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
     # a core at 128 rows would be 6.9 MB, over the 4 MB of L1), copied to DDR after each pass
     ch = per if unroll else max(d for d in range(1, per + 1) if per % d == 0 and PO * M * d * 64 * esz <= OUT_L1
                                 and (d % 2 == 0 or not pipe))
-    oshape = f"({PO * M}, {NB // 2}, 2)" if pipe and not unroll else f"({P * M}, {NB})"  # same bytes
+    assert n_out is None or (pipe and not unroll and cores == 1 and n_out % 128 == 0), n_out
+    oshape = (f"({PO * M}, {(n_out or N) // 128}, 2)" if pipe and not unroll
+              else f"({P * M}, {NB})")  # same bytes
     lines = [f'        o = A.alloc_buffer({oshape}, "{od}", scope=A.DDR)',
              '        w = A.alloc_constant(WVAL, dtype="int8x64", scope=A.DDR)']
     if psum:  # after the weights in the constant pool (axm_graph.merge_sharded keeps a kernel's constant tail)
@@ -96,6 +102,9 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
                     *([f'{ind}        prev_stream = A.decl_stream("{od}")',
                        f"{ind}        with A.IFD(num=1):",
                        f"{ind}            prev_stream.push(o_l1[m, {col[2]}])"] if psum else []),
+                    *([f'{ind}        sx_stream = A.decl_stream("float32x64")',
+                       f"{ind}        with A.IFD(num=1):",
+                       f"{ind}            sx_stream.push(sxl[m, 0])"] if sx_pad else []),
                     f"{ind}        with A.DPU():",
                     # the DPU takes its registers declared first, then one operation a statement
                     f'{ind}            a = A.var("float18x64")',
@@ -107,6 +116,8 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
                     f'{ind}            a = a * A.cast({OUT_SCALE}, "float18x64")',
                     *([f'{ind}            b = A.cast(prev_stream.pop(), "float18x64")',
                        f'{ind}            a = a + b'] if psum else []),
+                    *([f'{ind}            b = A.cast(sx_stream.pop(), "float18x64")',
+                       f'{ind}            a = a * b'] if sx_pad else []),
                     f'{ind}            dpu_stream.push(A.cast(a, "{od}"))',
                     f"{ind}        with A.ODR():",
                     f"{ind}            o_l1[{col[0]} + m, {col[2]}] = dpu_stream.pop()"]
@@ -136,7 +147,10 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
         ind = "            " if cores > 1 else "        "
         blk = [f'{ind}s = A.alloc_buffer(({2 * M if split else M}, {K // 64}), "int8x64", scope=A.L1)',
                f"{ind}axol.atomic.copy(x, output=s)",
-               f'{ind}o_l1 = A.alloc_buffer(({P * M}, {ch}), "{od}", scope=A.L1)']
+               f'{ind}o_l1 = A.alloc_buffer(({P * M}, {ch}), "{od}", scope=A.L1)']  # blk[2]: replaced with pipe
+        if sx_pad:
+            blk += [f'{ind}sxl = A.alloc_buffer(({M}, 1), "float32x64", scope=A.L1)',
+                    f"{ind}axol.atomic.copy(sx[:, 0:1], output=sxl)"]
         if unroll:
             for p in range(P):
                 for j in range(per):
@@ -189,11 +203,13 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
             lines += blk
     lines += ["        A.output(o)"]
     return ("@A.ir_module\nclass Gemm:\n    @A.prim_func\n"
-            f'    def main(x: A.Buffer(({2 * M if split else M}, {K // 64}), "int8x64", scope=A.DDR)):\n'
+            f'    def main(x: A.Buffer(({2 * M if split else M}, {K // 64}), "int8x64", scope=A.DDR)'
+            + (f', sx: A.Buffer(({M}, {sx_pad}), "float32x64", scope=A.DDR)' if sx_pad else "") + "):\n"
             + "\n".join(lines) + "\n")
 
 
-def build(W, M, out_dir, cores=4, unroll=False, out="float16", split=False, pipe=True, psum=False):
+def build(W, M, out_dir, cores=4, unroll=False, out="float16", split=False, pipe=True, psum=False, n_out=None,
+          sx_pad=0):
     """Compile the GEMM program for W [K, N] int8 and M rows; returns the .axm path."""
     import axelera.compiler.alto.script as A
     from axelera.compiler.alto import axol
@@ -204,7 +220,8 @@ def build(W, M, out_dir, cores=4, unroll=False, out="float16", split=False, pipe
     K, N = W.shape
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    src = source(K, N, M, cores, unroll, out, split, pipe, psum)
+    assert not sx_pad or (split and not (psum and parts_of(K) > 1)), "sx_pad: split, IFD 1 free"
+    src = source(K, N, M, cores, unroll, out, split, pipe, psum, n_out, sx_pad)
     (out_dir / "module_src.py").write_text(src)
     ns = {"A": A, "axol": axol, "np": np, "WVAL": blocked(W, cores)}
     exec(compile(src, str(out_dir / "module_src.py"), "exec"), ns)

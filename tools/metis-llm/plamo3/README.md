@@ -24,6 +24,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, the head's logits reduced on the card (`--head-gmax 42`) | 226/256 | 9074/9876 (92%) | 70.1 tok/s |
 | one graph a layer, the residual stream on the card (`fused_build.py`) | 225/256 | 9055/9876 (92%) | 89.6 tok/s |
 | the same, the MLP kernel's weights prefetched (two L1 slots) | 227/256 | 9076/9876 (92%) | 96.3 tok/s |
+| the same, nq split over the cores' rows, qkv times its row scales on the card | 225/256 | 9055/9876 (92%) | 103.5 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -144,13 +145,17 @@ translations at once:
   (the last layer: the head and its gmax). nq is the work between the GEMMs, on the DPU over whole rows: the
   post-norm (`dpu_reduce` add over the 64 lanes; 1/sqrt is the SDK's chained inv-sqrt table, ~35% off over
   [1e-8, 1e8], then four Newton steps: Omega has no RSQRT or RECIP op), the residual add, the next norm, and the
-  quantization of the next GEMM's input to hi/lo int8 with a per-row scale (`max_reduce`; 1/max as rsqrt^2). The
-  cores compute it alike and write it to one place, so the cores' GEMM outputs meet with one barrier per nq. The
+  quantization of the next GEMM's input to hi/lo int8 with a per-row scale (`max_reduce`; 1/max as rsqrt^2). Each
+  core takes a quarter of the rows: every buffer nq touches is row-major at 5120 bytes a row (the row scales padded
+  to that), so a core's call with its arguments 16 rows further takes rows 16 c .. (the kernel writes only those:
+  checked); o's program declares the full width and writes its quarter of the columns at its offset. Every kernel
+  reading other cores' rows or columns starts with a barrier. The
   residual stream stays on the card in fp16 (a slot per group of sequences; the graphs are per group, sharing the
-  weight pools); the host sends att and gets qkv and its row scales: 3 calls and ~2.4 MB a layer become 1 call
-  and ~0.9 MB, and the host no longer does norms, quantization or the residual. Float18 for the residual stream
-  costs nothing measurable (`sim --resid card`: 55/64 against 56/64 for float32). Per layer on the card: o 0.3,
-  nq 0.4, MLP 3.4, nq 0.6, qkv 0.5 ms (7.2 ms a graph with the transfers). The MLP kernel prefetches its next
+  weight pools); the host sends att and gets qkv (the qkv kernel multiplies by the row scales: a second input
+  through IFD 1): 3 calls and ~2.4 MB a layer become 1 call and ~0.9 MB, and the host no longer does norms,
+  quantization or the residual. Float18 for the residual stream
+  costs nothing measurable (`sim --resid card`: 55/64 against 56/64 for float32). Per layer on the card: o 0.4,
+  nq 0.14, MLP 3.5, nq 0.18, qkv 0.58 ms (6.6 ms a graph with the transfers). The MLP kernel prefetches its next
   weight block into a second L1 slot while a block computes (4.1 -> 3.4 ms: ~23 GB/s, the DDR's rate). To fit
   L1 its act buffer is fp16 (gate/up's must stay float32: fp16 there came out inf), and down has slots of its own
   (one pair of slots for both loops fails alto's tiling: "Variable mismatch for block"; a copy issued before
