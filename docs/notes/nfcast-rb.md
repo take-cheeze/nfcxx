@@ -218,6 +218,92 @@ The interpreter's job is to start at once and run while the compile happens. On 
 (`ensure_several`, 250 KB of IR), mrbc_rb plus the lowering take 0.22 s. The compile (emitter, QBE, `cc -shared`) takes
 0.25 s more. The interpreter parses that IR and runs the whole program in 0.016 s.
 
+## Several modules and run-time definitions
+
+nfcpoly's Ruby language (`lib/poly/nfcpoly_rb.cpp`, `poly.md`) evaluates snippets one after another in one interpreter, which is a
+World: it is built on what this section describes. A later
+snippet calls the methods of an earlier one, and reopens and subclasses its classes. C++ defines classes and functions
+at run time, and calls Ruby by name. mrbbc lowers a closed program, so these are the parts it lacked.
+
+**What was already open.** Symbols are interned by name in the runtime. A module's static string of a name is only its
+lookup key, and a lookup compares the text when the address is new. Classes, constants and globals are found by name at
+run time: `mrbbc_class` of a class that exists reopens it, and a superclass is a constant read. Instance variables are
+looked up by name too. So two modules that both name `Vec` and `@x` share one class and one variable.
+
+**Method numbers.** A closed program numbers its methods 0..N-1 and its blocks 0..M-1. The runtime's method entries
+(`MDef`) carry these numbers, and one dispatcher (`mrbbc_user_call`, `mrbbc_user_yield`) per program switches on them. A
+module is lowered with `mrbbc_lower --module=METHOD_BASE,BLOCK_BASE` (`LowerOptions::module_mode`). Its numbers start at
+the bases: functions are `mrb_m<base+i>` and `mrb_b<base+j>`, and its dispatchers switch on its own range only. The
+loader (`nfcast_rb::World`) gives each module the bases the last one ended at, so the numbers of all modules are
+distinct in the one runtime. All modules share the runtime's 14-bit method numbers below `MRBBC_NATIVE_ID_BASE` (16384).
+Native methods keep their numbers above that.
+
+**The open dispatch.** A call site already looks the name up at run time (`mrbbc_find`, `mrbbc_find_send`, its inline
+cache), branches on the numbers of the program's methods of that name, and sends a native method's number to
+`mrbbc_native_user_call`. In module mode:
+- a send of a name the module defines nowhere is not refused. It is lowered as a native method's call is: a lookup, then
+  the runtime's dispatch;
+- after the module's own branches, every site (sends, self sends, `super`, `new`'s `initialize`) passes any number
+  outside the module's range to `mrbbc_native_user_call`;
+- `initialize` is always such a name, since an earlier module or C may define it.
+
+The runtime sends a number below `MRBBC_NATIVE_ID_BASE` to a module hook (`mrbbc_set_module_hook`). The World installs
+that hook and routes the number to the module whose range has it. It also defines the process's `mrbbc_user_call` and
+`mrbbc_user_yield`, which route a number or a block's number the same way. A block value made by one module and yielded
+to by another goes through the runtime's `mrbbc_yield` into the block's own module. The names that the module does not
+define but the runtime has (the methods of every class and of Object, from `mrbbc_each_method_name`) go to the lowerer as
+`--native-methods`. They then take the native path everywhere a native name does, including self calls and the
+builtin-name checks.
+
+**What changes where.**
+- The lowerer (`tools/mrbbc`): the bases, module mode's open sends, the guarded runtime dispatch, the `--module` and
+  `--native-methods` options. Without `--module` the output is byte-for-byte what it was: all 1108 programs of
+  `tests/mrbbc/lower` (values and runtime errors) lower to identical IR.
+- The runtime: the module hook. `mrbbc_each_method_name` lists the names that the runtime's classes, Object and the
+  reopened core classes define. `mrbbc_run_status` can nest: a load inside a running method keeps the outer stack base
+  and entry. With the hook unset, which is a closed program, nothing changes.
+- nfcast-rb: a function knows its module (`Fn::mod`), so the call and on-stack replacement paths no longer use one global
+  module, and several modules load into one process. The trampolines stay global.
+- `nfcast_rb::World` (`nfcast_rb_world.hpp`). `eval` compiles source as the next module through a `Compiler`, loads it,
+  and runs its top level once. It returns the last value, or the error: a syntax error, a refused construct, or the
+  exception the top level raised. Definitions made before such a raise stay. `call` and `send` call a method by name
+  from C. A name with no program or native method runs the runtime's builtin through a prelude module the World loads
+  first: `__nfcast_send<N>`, a `__send__` of the name; `__nfcast_m_<name>` for the few builtins `__send__` does not
+  reach. The prelude also defines `ScriptError < Exception` and `SyntaxError < ScriptError`.
+- The mruby compatibility layer (`mruby_host.h`) adds the embedding calls nfcpoly uses:
+  - `mrb_open`/`mrb_close`, with `kernel_module` (Object) and `ud`;
+  - `mrb_ccontext` and `mrb_load_nstring_cxt`, through a load hook. An error leaves the exception in `M->exc`;
+  - `mrb_exc_get`, `mrb_exc_new_str`, and `mrb_exc_raise` of an exception object, which keeps the object;
+  - `mrb_proc_new_cfunc_with_env`, `mrb_proc_cfunc_env_get`, `MRB_METHOD_FROM_PROC` and `mrb_define_method_raw`;
+  - `mrb_true_p`, `mrb_false_p`, `mrb_immediate_p` and `MRB_TT_CDATA`;
+  - a funcall hook for names neither a program nor the layer has.
+
+  `nfcast_rb_mruby.hpp` installs both hooks for a World.
+- A C interface (`nfcast_rb_capi.h`: `nfcast_rb_open`, `nfcast_rb_eval`, `nfcast_rb_send`, `nfcast_rb_collect`) over the one
+  World of a process, for a host whose C++ is not the library's: nfcpoly's Ruby links the World as a shared library built by the
+  system's c++ (`scripts/setup-poly-rb.sh`) and calls only these from code nfcxx compiled.
+- `x.call(...)` of a value that is not a block (`mrbbc_call_any`) runs a `call` method defined at run time, a native method
+  or another module's, when the receiver has one (a closed program lowers `call` that way only when it defines none).
+- `eval` keeps the module of each source it ran (with the external names it was compiled for): the same source again runs that
+  module's top level again instead of compiling another module. A host that evaluates one snippet in a loop does not grow.
+
+**The compile step.** `PipelineCompiler` runs `mrbc_rb` and then `mrbbc_lower --module` as programs. It stands in for a
+compiler built into the host: an in-process mrbc_rb and lowerer implement `Compiler::compile` with the same request (the
+source, the bases, the external names) and give the IR text back. A module's IR stays loaded. A later module can be
+compiled too (the tier's `compile` of its IR), but the World does not do that yet.
+
+**Limits.** These hold for the World only.
+- One World per process.
+- 16384 method numbers across all modules.
+- A module without the keyword dispatcher gets keyword arguments as a trailing hash.
+- A name both builtin and defined later than a module's compile is the builtin at that module's call sites.
+- Exceptions cross C++ frames as the runtime's longjmp: a C++ function between a raise and its rescue is not unwound.
+  The mruby layer compiled with `NFCX_MRUBY_CXX_EXCEPTION` (nfcpoly's) throws in C++ code instead: `mrb_raise` there, and the
+  error of a protected `mrb_funcall` or `mrb_yield`, is a C++ exception (`nfcx_cxx_raise`), and a native method's C++ runs
+  inside a `try` and raises into the runtime after it returned (`mruby.h`).
+- The layer keeps the runtime's objects past `mrb_close`. A C data object's `dfree` runs when the collector frees it,
+  not at close.
+
 ## Tests
 
 - `MRBBC_BACKEND=nfcast-rb tests/mrbbc/lower/run.sh` runs the whole lowering suite in the interpreter, against the same
@@ -233,7 +319,15 @@ The interpreter's job is to start at once and run while the compile happens. On 
     background compile is done;
   - the background switch on a long `fib(30)`;
   - one cache entry per IR, and no leftover temporary files;
-  - the refusal of a world-writable cache directory.
+  - the refusal of a world-writable cache directory;
+  - several modules in one runtime (`tests/nfcast-rb/multi.sh`, `world_test.cpp`), through the mruby API as nfcpoly
+    calls it:
+    - two loads that share a class: the second calls, reopens and subclasses it (with `super` into the first);
+    - a C++ function with an environment, and a C data class, called from Ruby;
+    - `mrb_funcall` of Ruby methods and of builtins, and `World::call`;
+    - a Ruby raise caught in C++ (`mrb_protect_error`, `World::call`, a load's `M->exc`);
+    - a C++ raise rescued in Ruby by its class and by its superclass, and one out of a load as the same object;
+    - a syntax error, and a raising top level whose definitions stay.
 
 The mixed runs found a runtime bug, fixed here, that the compiled programs only hid. `alias_method` with a String name kept
 a pointer to a stack buffer as the method entry's name and the symbol table's; the same held for
@@ -252,7 +346,8 @@ a pointer to a stack buffer as the method entry's name and the symbol table's; t
 - The interpreter does not specialize on values (no nodes that rewrite themselves at run time, no inlining). Its nodes
   specialize on the IR's shapes when they are made, because the IR has already resolved Ruby's dynamic operations into
   runtime calls with their own inline caches.
-- One module per process: the trampolines are global, and there are 2048 of them.
+- The trampolines are global, 2048 of them for all the modules of a process (`NFCAST_RB_TRAMPOLINES` sets another number;
+  nfcpoly's engine has 8192). A World takes about four a module.
 
 ## PHP on nfcast
 

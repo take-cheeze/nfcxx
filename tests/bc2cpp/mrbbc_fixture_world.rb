@@ -14,6 +14,7 @@ require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+require_relative '../../bc2cpp/tools/script_world/reference_ruby'
 
 class MrbbcFixtureWorld
   ROOT = File.expand_path('../..', __dir__)
@@ -61,7 +62,8 @@ class MrbbcFixtureWorld
 
   def check(label, args, stdin: '', env: {}, after: nil, &setup)
     @cases += 1
-    expected = run([RbConfig.ruby, @reference], args, stdin, env, setup, after)
+    ruby_env, ruby = ScriptWorldReferenceRuby.command
+    expected = run([*ruby, @reference], args, stdin, ruby_env.merge(env), setup, after)
     actual = run([@exe], args, stdin, env, setup, after)
     return if expected == actual
 

@@ -16,7 +16,7 @@
 
 #include "nfcpoly.hpp"
 #ifdef TEST_RUBY
-#include "nfcpoly_mruby.hpp"
+#include "nfcpoly_rb.hpp"
 #endif
 #ifdef TEST_LUA
 #include "nfcpoly_lua.hpp"

@@ -8,12 +8,28 @@
     (addr 0 (ptr (const (struct "Row"))) @"rows" 0)))
 (global "h1" (const (struct "Handle")) 8 8 (static) (init
     (addr 0 (ptr (const (struct "Row"))) @"rows" 16)))
+(global "crows" (const (array 1 (const (struct "Row")))) 16 8 (static) (init
+    (addr 0 (ptr void) &"_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1gEv" 0)
+    (scalar 8 int (const int 1))))
+(global "ch" (const (struct "Handle")) 8 8 (static) (init
+    (addr 0 (ptr (const (struct "Row"))) @"crows" 0)))
+(global "one" (const (struct "Row")) 16 8 (static) (init
+    (addr 0 (ptr void) &"_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1fEv" 0)
+    (scalar 8 int (const int 4))))
+(global "oh" (const (struct "Handle")) 8 8 (static) (init
+    (addr 0 (ptr (const (struct "Row"))) @"one" 0)))
 
 (function "_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1fEv"
   (ret int)
   (params)
   (static)
   (return (const int 5)))
+
+(function "_ZN49_INTERNAL_31_constexpr_reinterpret_table_cpp_main1gEv"
+  (ret int)
+  (params)
+  (static)
+  (return (const int 7)))
 
 (function "main"
   (ret int)
@@ -24,24 +40,49 @@
     (then
       (block
         (return (const int 1)))))
-  (nonnull @"rows")
-  (let %1 (ptr void) (load (ptr void) @"rows"))
+  (nonnull @"crows")
+  (let %1 (ptr void) (load (ptr void) @"crows"))
   (let %2 (ptr (fn int ())) (bitcast (ptr (fn int ())) %1))
-  (store (ptr (fn int ())) $"fp" %2)
-  (let %3 (ptr (fn int ())) (load (ptr (fn int ())) $"fp"))
-  (nonnull %3)
-  (let %4 int (call int %3))
+  (nonnull %2)
+  (let %3 int (call int %2))
+  (let %4 bool (ne int %3 (const int 7)))
+  (let %5 bool (const bool 1))
+  (if %4
+    (then)
+    (else
+      (nonnull @"one")
+      (let %6 (ptr void) (load (ptr void) @"one"))
+      (let %7 (ptr (fn int ())) (bitcast (ptr (fn int ())) %6))
+      (nonnull %7)
+      (let %8 int (call int %7))
+      (nonnull @"one")
+      (let %9 (ptr int) (offset @"one" 8))
+      (let %10 int (load int %9))
+      (let %11 int (wadd int %8 %10))
+      (let %12 bool (ne int %11 (const int 9)))
+      (set %5 %12)))
+  (if %5
+    (then
+      (block
+        (return (const int 2)))))
   (nonnull @"rows")
-  (let %5 (ptr int) (offset @"rows" 8))
-  (let %6 int (load int %5))
-  (let %7 int (wadd int %4 %6))
-  (let %8 (ptr (const (struct "Row"))) (offset @"rows" 16))
-  (nonnull %8)
-  (let %9 (ptr int) (offset %8 8))
-  (let %10 int (load int %9))
-  (let %11 int (wadd int %7 %10))
-  (let %12 int (wsub int %11 (const int 10)))
-  (return %12))
+  (let %13 (ptr void) (load (ptr void) @"rows"))
+  (let %14 (ptr (fn int ())) (bitcast (ptr (fn int ())) %13))
+  (store (ptr (fn int ())) $"fp" %14)
+  (let %15 (ptr (fn int ())) (load (ptr (fn int ())) $"fp"))
+  (nonnull %15)
+  (let %16 int (call int %15))
+  (nonnull @"rows")
+  (let %17 (ptr int) (offset @"rows" 8))
+  (let %18 int (load int %17))
+  (let %19 int (wadd int %16 %18))
+  (let %20 (ptr (const (struct "Row"))) (offset @"rows" 16))
+  (nonnull %20)
+  (let %21 (ptr int) (offset %20 8))
+  (let %22 int (load int %21))
+  (let %23 int (wadd int %19 %22))
+  (let %24 int (wsub int %23 (const int 10)))
+  (return %24))
 
 (function "_ZN6HandleC1EPK3Row"
   (ret void)

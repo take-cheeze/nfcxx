@@ -11,6 +11,10 @@ module CiScope
   # the general compiler suites enabled; Markdown under docs is isolated too.
   ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/ tools/cext2mrbgem/ tests/cext2mrbgem/
                          tools/ocamlbc/ tests/ocamlbc/].freeze
+  # Inside the isolated trees, what nfcpoly's Ruby engine (scripts/setup-poly-rb.rb) is built from or runs at run time: the
+  # lowerer, the runtime with its mruby C API layer, and mrbc_rb. The poly, ffi and uop-poly suites of the general jobs read
+  # them, so a change there keeps the general suites enabled.
+  SHARED_PREFIXES = %w[tools/mrbbc/ tests/mrbbc/runtime/ bc2cpp/tools/mrbc_rb/].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
@@ -41,7 +45,8 @@ module CiScope
 
   def select(event, paths)
     full = event != 'pull_request' || paths.empty? || paths.any? do |path|
-      !path.start_with?(*ISOLATED_PREFIXES) && !(path.start_with?('docs/') && path.end_with?('.md'))
+      path.start_with?(*SHARED_PREFIXES) ||
+        (!path.start_with?(*ISOLATED_PREFIXES) && !(path.start_with?('docs/') && path.end_with?('.md')))
     end
     { 'full_ci' => full.to_s,
       'changed' => (paths.empty? || paths.any? { |path| PATHB.match?(path) }).to_s }

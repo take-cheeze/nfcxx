@@ -137,6 +137,33 @@ EOT
   check "a target name gcc does not know is an error" sh -c "! '$nfcxx' -c '$tmp/src/badtgt.cpp' -o '$tmp/badtgt.o' 2>/dev/null"
 fi
 
+# A program with one object of the gcc backend (what the default backend's fallback makes of a file Path B refuses): a throw
+# within the Path B objects is still caught. The gcc object's throw.o (libC.a) pulled libC.a's typeinfo.o, whose RTTI vtables
+# then replaced libstdc++'s for the whole program (scripts/pathb-ldrt.rb, libnfcxxedgrt.a).
+if [ -e "$root/build/pathb/cmake/bin/eh-tables" ]; then
+  cat > "$tmp/src/mixa.cpp" <<'EOT'
+#include <stdexcept>
+int other(int);
+struct Base { virtual ~Base() {} virtual int f() { return 1; } };
+struct D : Base { int f() override { return 2; } };
+int main(int argc, char**) {
+  int r = 0;
+  try { if (argc > 0) throw std::runtime_error("x"); } catch (const std::exception& e) { r += 1; }
+  try { throw D(); } catch (Base& b) { r += b.f(); }
+  return r == 3 && other(2) == 4 ? 0 : 1;
+}
+EOT
+  cat > "$tmp/src/mixb.cpp" <<'EOT'
+#include <stdexcept>
+int other(int n) {
+  try { if (n < 0) throw std::invalid_argument("negative"); } catch (const std::logic_error&) { return -1; }
+  return n * 2;
+}
+EOT
+  check "a throw in Path B code with an object of the gcc backend in the program" sh -c \
+    "'$nfcxx' --backend=pathb -c '$tmp/src/mixa.cpp' -o '$tmp/mixa.o' && '$nfcxx' --backend=gcc -c '$tmp/src/mixb.cpp' -o '$tmp/mixb.o' && '$nfcxx' --backend=pathb '$tmp/mixa.o' '$tmp/mixb.o' -o '$tmp/mix' && '$tmp/mix'"
+fi
+
 # 3. -MD -MT -MF: a dependency file that names the object and the source
 check "-MD -MT -MF writes a dependency file" \
   "$nfcxx" -c "$tmp/src/a.cpp" -o "$tmp/d.o" -MD -MT d.o -MF "$tmp/d.d"

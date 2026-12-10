@@ -216,9 +216,26 @@ In order of the expected gain on the programs above:
    Blocks: **done** for blocks that only a builtin iterator yields (see "Blocks that do not escape" in `mrbbc-pathb.md`):
    a literal block of `each`, `map`, `times`, `upto` or `downto` runs in a loop in its maker with a direct call of the
    block's function, with no closure, and the maker's frame stays on the stack when every closure it makes is such a block
-   (the blocks benchmark: 466 M to 198 M instructions). Not done: stack allocation and scalar replacement of objects,
-   blocks given to a program method that only yields them, blocks made by blocks, pooled lambdas, `*args` that a block
-   builtin such as `each` walks.
+   (the blocks benchmark: 466 M to 198 M instructions). **Done** too for blocks made by blocks (nested loops, at any
+   depth, with the creator's frames and disp handed to the direct call) and for `each_with_index`, `select`, `reject`,
+   `inject`, `sum`, `count`, `any?`, `all?`, `each_with_object`, `step`, Hash#each, `each_key`, `each_value` and
+   Range#each (see "Nested blocks and more builtin iterators" in `mrbbc-pathb.md`; a micro-benchmark of these: 960 M to
+   468 M instructions). Literal blocks given to a program method that only yields them, calls them through `&b`, or
+   passes `&b` on to a builtin iterator: **done** (see "Blocks given to program methods" in `mrbbc-pathb.md`): the
+   closure is a record in the caller's C frame, and the method's second entry calls the block's function directly (a
+   custom `each` and `my_times` micro-benchmark: 341 M to 192 M instructions, no closures); the caller's frame stays on
+   the heap, since in the open world a later definition may keep the block. Literal arrays passed by a call with a
+   receiver (`obj.dist([i, 1], [2, i])`, `Geo.dist(...)`) and a parameter that a method passes on whole to another
+   method that only indexes it: **done** (see "Array arguments passed on and calls with a receiver" in
+   `mrbbc-pathb.md`; 191 M to 155 M instructions on its micro-benchmark). Pooled lambdas: **done** as reuse per site
+   (see "Lambdas reused in a loop" there): a `LAMBDA` whose Proc only `call`, `arity`, `lambda?` and `parameters` read
+   is remade in place when the site runs again (81 M to 69 M instructions on its micro-benchmark). Floats that would
+   escape into a box: **done** for those that cross calls and indexes, a method's Float return read by an operator, and
+   Float instance variables set from an operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates
+   1 Float instead of 220,001, nn 60,004 instead of 260,004. Not done: Float items of an Array, stack
+   allocation and scalar replacement of objects, the frame of a `map`, `select` or `reject` site on the stack, `BLOCK`
+   values reused, `*args` that a block builtin such as `each` walks or that is passed whole to a method that only
+   indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

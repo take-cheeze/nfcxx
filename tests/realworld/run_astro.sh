@@ -37,6 +37,8 @@ have_ruby=1; command -v ruby >/dev/null || have_ruby=0
 if [ "${ASTRO_GEN:-ruby}" = mruby ]; then
   gen_mruby=1
   [ -x "$root/build/mruby-tool/bin/mruby" ] || "$root/scripts/setup-mruby.sh" >/dev/null || { echo "SKIP astro: no mruby"; exit 0; }
+  # scripts/mrb.rb runs CRuby (or an mrbbc build) unless MRB names the interpreter: point it at the reference mruby.
+  export MRB=${MRB:-$root/build/mruby-tool/bin/mruby}
 else
   gen_mruby=0
   [ $have_ruby = 1 ] || { echo "SKIP astro: no ruby (ASTroGen is a Ruby program; ASTRO_GEN=mruby uses the repo's mruby)"; exit 0; }
