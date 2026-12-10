@@ -5853,8 +5853,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22) && word_layout() && g_enter_inline &&
         ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req < n && n <= kEnterInlineMax) {
       // ENTER_INLINE: mrbbc_method_enter_bind's common case in place, the frame's size known here. In a word layout nil
-      // is the zero word, so after self and the arguments each register is one store; mrbbc_frame_link registers the
-      // frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
+      // is one word (4, CRuby's; the zero word is false), so after self and the arguments each register is one store of
+      // it; mrbbc_frame_link registers the frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
       const std::string w = wty();
       const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
       out << "  (let " << c.enter_given << " long (const long 0))\n";
@@ -5871,7 +5871,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           out << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n";
           out << "    (store " << w << " " << dp << " " << v << ")\n";
         } else {
-          out << "    (store " << w << " " << dp << " (const " << w << " 0))\n";
+          out << "    (store " << w << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
         }
       }
       out << "    (eval (call void &\"mrbbc_frame_link\" $\"gcf\" $\"frame\" (const long " << n << ")))\n";
