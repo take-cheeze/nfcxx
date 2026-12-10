@@ -16,13 +16,18 @@
    - QBE's blit is inline loads then stores up to 64 bytes, a call of memmove above.
    - exceptions: every function's code gets an .eh_frame entry, and a function with exception tables an LSDA, both
      registered with the unwinder when MIR makes the code (see "exceptions" below);
-   Refused with a message: env parameters, thread-local symbols, 4-byte data references. */
+   - thread-local data is a block per thread and context, made from a template on the thread's first use and found
+     through a helper call once per function; env arguments pass through a cell of this thread (see "thread-local data");
+   - a data reference narrower than 8 bytes is written at link time, and refused there when the address does not fit.
+   Refused with a message: a thread-local symbol no IL unit of the context defines (native TLS). */
 
 #include <ctype.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <unwind.h>
 
@@ -95,6 +100,10 @@ mirerr(MIR_error_type_t type, const char *fmt, ...)
 }
 
 /* ---- the context ---- */
+/* a context's thread-local data as its code's qbemir.tls.base calls see it: each thread's block is a copy of tmpl (see
+   "thread-local data") */
+typedef struct QTls { size_t id; unsigned char *tmpl; size_t size, align; } QTls;
+
 struct QbeMir {
 	MIR_context_t ctx;
 	int opt;
@@ -115,8 +124,20 @@ struct QbeMir {
 	   after linking from MIR ref data items that hold the same references */
 	void **mem;
 	size_t nmem;
-	struct Patch { unsigned char *at; MIR_item_t ref; } *pat;
+	/* a pointer copied in after linking: to at, or into the data item in (a reference narrower than 8 bytes, w, is
+	   checked to fit then; what names it for the message) */
+	struct Patch { unsigned char *at; MIR_item_t ref, in; int w; char *what; } *pat;
 	size_t npat;
+	/* data that narrow references reach (see qbemir_add_il): in the low 2 GiB (MAP_32BIT), in pieces of lowmem */
+	struct LowMem { unsigned char *p; size_t n, used; } *low;
+	size_t nlow;
+	/* thread-local data: the template, every thread-local datum's place in it, the pointers copied into it after
+	   linking (at is an offset in the template) */
+	QTls tls;
+	struct TlsSym { char *name; size_t off; int export; } *tsym;
+	size_t ntsym;
+	struct Patch *tpat;
+	size_t ntpat;
 	/* exceptions: the functions with exception tables (by item, hashed), and the unwind tables registered */
 	struct EhInfo *eh[256];
 	void **frames, **lsdas;
@@ -251,6 +272,77 @@ pers_gcc(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exce
 	return landat(gccpers, v, a, c, ue, uc);
 }
 
+/* ---- thread-local data ----
+   MIR's code cannot address thread-local storage (no %fs), so the `thread` data of a context's IL units is laid out
+   in one template (QbeMir.tls: a 16-byte header, then each datum at its alignment, in the order of the units), and each
+   thread gets its own copy of it, a block, on its first use. A function that refers to thread-local data asks for this
+   thread's block once on entry (qbemir.tls.base, given the context's QTls); a thread-local symbol is then the block
+   plus its offset: a constant for the unit's own data, an import that resolve answers with the offset for another
+   unit's. tlsv, this thread's blocks by context id, is reached with initial-exec TLS, so the common path of the call is
+   a load and a test. A pthread key's destructor frees the blocks when the thread exits, which is after the C++
+   thread_local destructors (__cxa_thread_atexit) have run on them; the main thread's live until the process ends.
+
+   The header's first word points at this thread's env cell, tlsv.env: QBE's env argument goes in rax, which MIR's
+   calls cannot set or read, so a call with an env argument stores it in the cell just before the call, and a function
+   with an env parameter reads the cell on entry, before anything can call other IL code. One cell for all contexts,
+   so a call between two contexts' code passes it as well. */
+static __thread struct TlsVec { void **b; size_t n; int64_t env; } tlsv __attribute__((tls_model("initial-exec")));
+static pthread_key_t tlskey;
+static pthread_once_t tlsonce = PTHREAD_ONCE_INIT;
+static size_t tlsids;   /* the contexts made so far: each has its own id, never used again */
+#define TLS_HEADER 16
+
+static void
+tlsexit(void *p)
+{
+	(void)p;
+	for (size_t n = 0; n < tlsv.n; n++)
+		free(tlsv.b[n]);
+	free(tlsv.b);
+	tlsv.b = 0;
+	tlsv.n = 0;   /* a later key destructor that uses the data again gets new blocks, freed on the next round */
+}
+
+static void
+tlskeyinit(void)
+{
+	if (pthread_key_create(&tlskey, tlsexit) != 0)
+		abort();
+}
+
+static void *
+tlsnew(QTls *t)
+{
+	unsigned char *p;
+	size_t sz = (t->size + t->align - 1) / t->align * t->align;
+
+	if (t->id >= tlsv.n) {
+		size_t n = t->id + 1 > 2 * tlsv.n ? t->id + 1 : 2 * tlsv.n;
+		void **b = realloc(tlsv.b, n * sizeof *b);
+		if (!b)
+			abort();
+		memset(b + tlsv.n, 0, (n - tlsv.n) * sizeof *b);
+		tlsv.b = b;
+		tlsv.n = n;
+	}
+	if (!(p = aligned_alloc(t->align, sz)))
+		abort();
+	memcpy(p, t->tmpl, t->size);
+	*(int64_t **)p = &tlsv.env;
+	pthread_once(&tlsonce, tlskeyinit);
+	pthread_setspecific(tlskey, &tlsv);   /* not null: tlsexit runs when the thread exits */
+	tlsv.b[t->id] = p;
+	return p;
+}
+
+static void *
+rt_tls_base(QTls *t)
+{
+	if (t->id < tlsv.n && tlsv.b[t->id])
+		return tlsv.b[t->id];
+	return tlsnew(t);
+}
+
 /* the linker's __dso_handle (a module's identity for __cxa_atexit, which C++ static destructors register with): one for
    all the code MIR makes */
 static char dso_handle;
@@ -261,6 +353,7 @@ static struct { const char *name; void *addr; } rtsyms[] = {
 	{"qbemir.eh.flag", (void *)rt_eh_flag},
 	{"qbemir.eh.take", (void *)rt_eh_take},
 	{"qbemir.eh.sel", (void *)rt_eh_sel},
+	{"qbemir.tls.base", (void *)rt_tls_base},
 	{"__pathb_barrier", (void *)pb_nop},
 	{"__pathb_escape", (void *)pb_nop},
 	{"__pathb_vasink_w", (void *)pb_nop},
@@ -282,14 +375,29 @@ static void *findsym(QbeMir *, const char *);
    module's definition itself (see struct QbeMir); a C unit's import has the plain name */
 #define IMPORT_PREFIX "qbemir.ext."
 
+/* another unit's thread-local symbol: an import whose address is the symbol's offset in the block (never 0: the
+   header comes first) */
+#define TLSOFF_PREFIX "qbemir.tlsoff."
+
+static struct TlsSym *tlsfind(QbeMir *, const char *, int);
+
 static void *
 resolve(const char *name)
 {
 	void *p;
+	struct TlsSym *t;
 	if (strncmp(name, MEM_PREFIX, strlen(MEM_PREFIX)) == 0)
 		return (void *)(uintptr_t)strtoull(name + strlen(MEM_PREFIX), 0, 16);
+	if (strncmp(name, TLSOFF_PREFIX, strlen(TLSOFF_PREFIX)) == 0) {
+		if (!linking || !(t = tlsfind(linking, name + strlen(TLSOFF_PREFIX), 1)))
+			fail("thread-local $%s is not defined by an IL unit (thread-local data of native code is not supported)",
+			     name + strlen(TLSOFF_PREFIX));
+		return (void *)(uintptr_t)t->off;
+	}
 	if (strncmp(name, IMPORT_PREFIX, strlen(IMPORT_PREFIX)) == 0)
 		name += strlen(IMPORT_PREFIX);
+	if (linking && strcmp(name, "qbemir.tls.desc") == 0)
+		return &linking->tls;
 	if (linking && (p = findsym(linking, name)))
 		return p;
 	for (size_t n = 0; n < sizeof rtsyms / sizeof rtsyms[0]; n++)
@@ -986,7 +1094,7 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 }
 
 /* ---- the unit being collected (QBE's parser calls back with each definition) ---- */
-typedef struct { size_t off; char *sym; int64_t add; } Rel;
+typedef struct { size_t off; char *sym; int64_t add; int w; } Rel;   /* w: the reference's width, 8, 4, 2 or 1 */
 typedef struct {
 	char *name;
 	Lnk lnk;
@@ -994,7 +1102,8 @@ typedef struct {
 	size_t n, cap;
 	Rel *rel;
 	size_t nrel;
-	unsigned char *big;   /* an over-aligned datum's memory (bigalloc) */
+	unsigned char *big;   /* an over-aligned datum's memory (bigalloc), or one in low memory */
+	int low;              /* a narrow reference of the unit refers to it: placed in the low 2 GiB */
 } DatRec;
 
 static DatRec *dats;
@@ -1117,11 +1226,10 @@ ondata(Dat *d)
 			fail("$%s: a string in a data item wider than b", r->name);
 		datstr(r, d->u.str);
 	} else if (d->isref) {
-		if (w != 8)
-			fail("$%s: a %zu-byte reference (only l references are supported)", r->name, w);
+		/* a narrower one is the address truncated (R_X86_64_32 and the like): written at link, if it fits */
 		r->rel = xrealloc(r->rel, (r->nrel+1) * sizeof r->rel[0]);
-		r->rel[r->nrel++] = (Rel){r->n, symname(d->u.ref.name), d->u.ref.off};
-		datput(r, 0, 8);
+		r->rel[r->nrel++] = (Rel){r->n, symname(d->u.ref.name), d->u.ref.off, (int)w};
+		datput(r, 0, w);
 	} else {
 		v = d->u.num;   /* floats are stored through the same union: their bits */
 		datput(r, &v, w);   /* little endian */
@@ -1263,7 +1371,10 @@ blktype(AClass *a, int *gp, int *fp)
 
 /* ---- the module being written ---- */
 static MIR_context_t ctx;
-typedef struct Sym1 { char *name; MIR_item_t item; Fn *fn; struct Sym1 *next; } Sym1;
+/* tls: -1, or a thread-local symbol: its offset in the block (the unit's own datum, no item), TLS_IMPORT (another
+   unit's: item is the import resolved to its offset) */
+typedef struct Sym1 { char *name; MIR_item_t item; Fn *fn; int64_t tls; struct Sym1 *next; } Sym1;
+#define TLS_IMPORT (-2)
 static Sym1 *symtab[1024];
 static int nproto;
 
@@ -1295,6 +1406,7 @@ symset(const char *name, MIR_item_t item)
 		s = xrealloc(0, sizeof *s);
 		s->name = strdup(name);
 		s->fn = 0;
+		s->tls = -1;
 		h = shash(name);
 		s->next = symtab[h];
 		symtab[h] = s;
@@ -1325,6 +1437,8 @@ itemof(const char *name)
 
 	char *pre;
 
+	if (s && s->tls != -1)
+		fail("$%s is thread-local data, referred to without thread", name);
 	if (s)
 		return s->item;
 	pre = xrealloc(0, strlen(IMPORT_PREFIX) + strlen(name) + 1);
@@ -1345,6 +1459,7 @@ static MIR_insn_t anchor;
 static MIR_reg_t scratch;
 static int nreg;
 static Ref *cxaddr, *cxexp;   /* cmpxchg0's address and expected value, by the pair's temporary */
+static MIR_reg_t tlsb;        /* this thread's block of thread-local data, asked for on entry (see "thread-local data") */
 
 /* the function's exception tables (see "exceptions"): ehkind 1 for the C++ tables (ehtype, ehpad, ehunwind, ...), 2 for
    a cleanup landing pad (eh.lp); the pads by index (padof: by block id, -1), each with its dispatch label; the call
@@ -1438,14 +1553,49 @@ conof(Ref r)
 	return &fn->con[r.val];
 }
 
+/* a thread-local symbol (`thread $x`, or `extern thread`: the same here): the unit's own, or an import of another
+   unit's offset made on its first use */
+static Sym1 *
+tlssym(Con *c)
+{
+	char *nm = symname(str(c->sym.id)), *pre;
+	Sym1 *s = symfind(nm);
+
+	if (!s) {
+		pre = xrealloc(0, strlen(TLSOFF_PREFIX) + strlen(nm) + 1);
+		strcpy(pre, TLSOFF_PREFIX);
+		strcat(pre, nm);
+		symset(nm, MIR_new_import(ctx, pre));
+		free(pre);
+		s = symfind(nm);
+		s->tls = TLS_IMPORT;
+	} else if (s->tls == -1)
+		fail("@%s: $%s is referred to as thread-local data, and is not", fn->name, nm);
+	free(nm);
+	if (!tlsb)
+		fail("@%s: thread-local data without the block", fn->name);
+	return s;
+}
+
 static MIR_reg_t
 symaddr(Con *c)
 {
 	MIR_reg_t r;
 	char *nm;
 
-	if (c->sym.type & SThr)
-		fail("@%s: thread-local $%s is not supported", fn->name, str(c->sym.id));
+	if (c->sym.type & SThr) {   /* the block plus the offset */
+		Sym1 *s = tlssym(c);
+		r = newreg(MIR_T_I64);
+		if (s->tls >= 0)
+			EMIT(MIR_ADD, RG(r), RG(tlsb), IM(s->tls + c->bits.i));
+		else {
+			EMIT(MIR_MOV, RG(r), MIR_new_ref_op(ctx, s->item));
+			EMIT(MIR_ADD, RG(r), RG(r), RG(tlsb));
+			if (c->bits.i)
+				EMIT(MIR_ADD, RG(r), RG(r), IM(c->bits.i));
+		}
+		return r;
+	}
 	nm = symname(str(c->sym.id));
 	r = newreg(MIR_T_I64);
 	EMIT(MIR_MOV, RG(r), MIR_new_ref_op(ctx, itemof(nm)));
@@ -1521,6 +1671,9 @@ memat(MIR_type_t t, Ref r)
 		if (c->type == CAddr) {
 			Con c1 = *c;
 			int64_t off = c1.bits.i;
+			Sym1 *s;
+			if ((c->sym.type & SThr) && (s = tlssym(c))->tls >= 0)   /* the unit's own: a displacement from the block */
+				return MM(t, s->tls + off, tlsb);
 			c1.bits.i = 0;
 			return MM(t, off, symaddr(&c1));
 		}
@@ -1690,9 +1843,10 @@ call(Ins *i, Ins *a0, Ins *a1)
 	MIR_var_t *vars;
 	MIR_op_t *ops;
 	MIR_reg_t res[2], buf = 0;
+	MIR_op_t env;
 	AClass ac;
 	Ins *a;
-	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0;
+	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0, hasenv = 0;
 	char nm[32];
 	Fn *cf;
 
@@ -1735,8 +1889,10 @@ call(Ins *i, Ins *a0, Ins *a1)
 		case Oargv:
 			vararg = 1;
 			continue;
-		case Oarge:
-			fail("@%s: env arguments are not supported", fn->name);
+		case Oarge:   /* to this thread's env cell, just before the call (see "thread-local data") */
+			env = opnd(a->arg[0], Kl);
+			hasenv = 1;
+			continue;
 		case Oargc:
 			typclass(&ac, a->arg[0].val);
 			t = blktype(&ac, &gp, &fp);
@@ -1780,6 +1936,11 @@ call(Ins *i, Ins *a0, Ins *a1)
 		MIR_reg_t fr = newreg(MIR_T_I64);
 		EMIT(MIR_MOV, RG(fr), ops[1]);
 		ops[1] = RG(fr);
+	}
+	if (hasenv) {
+		MIR_reg_t cell = newreg(MIR_T_I64);
+		EMIT(MIR_MOV, RG(cell), MM(MIR_T_I64, 0, tlsb));
+		EMIT(MIR_MOV, MM(MIR_T_I64, 0, cell), env);
 	}
 	emit_(MIR_CALL, nop, ops);
 	if (st) {
@@ -2275,6 +2436,21 @@ reachable(Fn *f)
 	return r;
 }
 
+/* whether a function needs this thread's block: a thread-local symbol among its constants, an env parameter or
+   argument */
+static int
+needtls(Fn *f)
+{
+	for (int n = 0; n < f->ncon; n++)
+		if (f->con[n].type == CAddr && (f->con[n].sym.type & SThr))
+			return 1;
+	for (Blk *b = f->start; b; b = b->link)
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			if (i->op == Opare || i->op == Oarge)
+				return 1;
+	return 0;
+}
+
 static MIR_item_t
 function(Fn *f)
 {
@@ -2308,8 +2484,8 @@ function(Fn *f)
 	for (i = f->start->ins; i < &f->start->ins[npar]; i++) {
 		snprintf(pname[i - f->start->ins], 16, "a%d", (int)(i - f->start->ins));
 		MIR_var_t v = {0, pname[i - f->start->ins], 0};
-		if (i->op == Opare)
-			fail("@%s: env parameters are not supported", name);
+		if (i->op == Opare)   /* not a MIR parameter: read from this thread's env cell on entry */
+			continue;
 		if (i->op == Oparc) {
 			AClass pc;
 			typclass(&pc, i->arg[0].val);
@@ -2342,10 +2518,26 @@ function(Fn *f)
 		for (Phi *p = b->phi; p; p = p->link)
 			p->visit = (int)newreg(kty(p->cls));
 	}
+	/* this thread's block of thread-local data, for the function's thread-local symbols and its env parameter or
+	   arguments, once on entry (see "thread-local data") */
+	tlsb = 0;
+	if (needtls(f)) {
+		MIR_type_t rt = MIR_T_P;
+		MIR_var_t arg = {MIR_T_P, "t", 0};
+		tlsb = newreg(MIR_T_I64);
+		EMIT(MIR_CALL, MIR_new_ref_op(ctx, proto(0, 1, &rt, 1, &arg)), MIR_new_ref_op(ctx, itemof("qbemir.tls.base")),
+		     RG(tlsb), MIR_new_ref_op(ctx, itemof("qbemir.tls.desc")));
+	}
 	/* the parameters into their temporaries */
 	parreg = 0;
 	(void)parreg;
 	for (i = f->start->ins; i < &f->start->ins[npar]; i++) {
+		if (i->op == Opare) {
+			MIR_reg_t cell = newreg(MIR_T_I64);
+			EMIT(MIR_MOV, RG(cell), MM(MIR_T_I64, 0, tlsb));
+			EMIT(MIR_MOV, RG(tmpreg(i->to.val)), MM(MIR_T_I64, 0, cell));
+			continue;
+		}
 		MIR_reg_t a = MIR_reg(ctx, pname[i - f->start->ins], fitem->u.func);
 		EMIT(i->op == Opar ? movk(i->cls) : MIR_MOV, RG(tmpreg(i->to.val)), RG(a));
 	}
@@ -2427,7 +2619,35 @@ function(Fn *f)
 static int
 isbig(DatRec *d)
 {
-	return d->lnk.align > 16 && !d->lnk.thread;
+	return (d->lnk.align > 16 || d->low) && !d->lnk.thread;
+}
+
+/* memory in the low 2 GiB, for the data that narrow references reach (as a non-PIE program's data would be): pieces
+   of 64 KiB or more, freed with the context */
+static unsigned char *
+lowalloc(QbeMir *q, DatRec *d, size_t al, size_t sz)
+{
+	struct LowMem *m = q->nlow ? &q->low[q->nlow - 1] : 0;
+	size_t at = 0;
+
+	if (m)
+		at = (((uintptr_t)m->p + m->used + al - 1) & -(uintptr_t)al) - (uintptr_t)m->p;
+	if (!m || at + sz > m->n) {
+		size_t n = sz + al > 65536 ? (sz + al + 4095) & -(size_t)4096 : 65536;
+		int fl = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_32BIT
+		fl |= MAP_32BIT;
+#endif
+		void *p = mmap(0, n, PROT_READ | PROT_WRITE, fl, -1, 0);
+		if (p == MAP_FAILED)
+			fail("$%s: no memory in the low 2 GiB", d->name);
+		q->low = xrealloc(q->low, (q->nlow + 1) * sizeof *q->low);
+		m = &q->low[q->nlow++];
+		*m = (struct LowMem){p, n, 0};
+		at = (((uintptr_t)p + al - 1) & -(uintptr_t)al) - (uintptr_t)p;
+	}
+	m->used = at + sz;
+	return m->p + at;
 }
 
 static MIR_item_t
@@ -2441,26 +2661,58 @@ bigalloc(DatRec *d)
 		fail("$%s: alignment %zu is not a power of two", d->name, al);
 	if (!sz)
 		sz = al;
-	d->big = aligned_alloc(al, sz);
-	if (!d->big)
-		fail("$%s: out of memory", d->name);
-	q->mem = xrealloc(q->mem, (q->nmem + 1) * sizeof *q->mem);
-	q->mem[q->nmem++] = d->big;
+	if (d->low)
+		d->big = lowalloc(q, d, al, sz);
+	else {
+		d->big = aligned_alloc(al, sz);
+		if (!d->big)
+			fail("$%s: out of memory", d->name);
+		q->mem = xrealloc(q->mem, (q->nmem + 1) * sizeof *q->mem);
+		q->mem[q->nmem++] = d->big;
+	}
 	memset(d->big, 0, sz);
 	memcpy(d->big, d->b, d->n);
 	snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)d->big);
 	return MIR_new_import(ctx, nm);
 }
 
+/* a reference of datum d (rel r) to copy in after linking: to at, or into the data item in; tls, into the template */
+static void
+addpatch(DatRec *d, size_t r, unsigned char *at, MIR_item_t in, int tls)
+{
+	QbeMir *q = adding;
+	struct Patch **pp = tls ? &q->tpat : &q->pat;
+	size_t *np = tls ? &q->ntpat : &q->npat;
+	Rel *x = &d->rel[r];
+	char *what = 0;
+
+	if (x->w < 8) {
+		what = xrealloc(0, strlen(d->name) + strlen(x->sym) + 16);
+		sprintf(what, "$%s (to $%s)", d->name, x->sym);
+	}
+	*pp = xrealloc(*pp, (*np + 1) * sizeof **pp);
+	(*pp)[(*np)++] = (struct Patch){at, MIR_new_ref_data(ctx, NULL, itemof(x->sym), x->add), in, x->w, what};
+}
+
 static void
 bigfill(DatRec *d)
 {
-	QbeMir *q = adding;
-	for (size_t r = 0; r < d->nrel; r++) {
-		q->pat = xrealloc(q->pat, (q->npat + 1) * sizeof *q->pat);
-		q->pat[q->npat++] = (struct Patch){d->big + d->rel[r].off,
-			MIR_new_ref_data(ctx, NULL, itemof(d->rel[r].sym), d->rel[r].add)};
-	}
+	for (size_t r = 0; r < d->nrel; r++)
+		addpatch(d, r, d->big + d->rel[r].off, 0, 0);
+}
+
+/* a reference copied into place after linking; a narrow one only when the address fits, as a linker checks
+   R_X86_64_32 (unsigned) and R_X86_64_16 and _8 (either) */
+static void
+patchat(struct Patch *p, unsigned char *at)
+{
+	uint64_t v;
+	int bits = 8 * p->w;
+
+	memcpy(&v, p->ref->addr, 8);
+	if (p->w < 8 && (v >> bits) != 0 && (p->w == 4 || (int64_t)v >> (bits - 1) != -1))
+		fail("%s: a %d-byte reference to an address that does not fit (%#jx)", p->what, p->w, (uintmax_t)v);
+	memcpy(at, &v, (size_t)p->w);   /* the low bytes: little endian */
 }
 
 static MIR_item_t
@@ -2468,10 +2720,8 @@ datum(DatRec *d)
 {
 	size_t at = 0;
 	int first = 1;
-	MIR_item_t it = 0, x;
+	MIR_item_t it = 0, x, *narrow = 0;
 
-	if (d->lnk.thread)
-		fail("$%s: thread-local data is not supported", d->name);
 	if (d->nrel == 0) {
 		size_t z;
 		for (z = 0; z < d->n && d->b[z] == 0; z++)
@@ -2492,16 +2742,67 @@ datum(DatRec *d)
 			first = 0;
 		}
 		if (r < d->nrel) {
-			x = MIR_new_ref_data(ctx, first ? d->name : NULL, itemof(d->rel[r].sym), d->rel[r].add);
+			if (d->rel[r].w == 8)
+				x = MIR_new_ref_data(ctx, first ? d->name : NULL, itemof(d->rel[r].sym), d->rel[r].add);
+			else {   /* zeros until linked (patchat): the ref data items it is copied from come after the datum */
+				x = MIR_new_data(ctx, first ? d->name : NULL, MIR_T_U8, (size_t)d->rel[r].w, d->b + end);
+				narrow = xrealloc(narrow, d->nrel * sizeof *narrow);
+				narrow[r] = x;
+			}
 			if (first)
 				it = x;
 			first = 0;
-			at = end + 8;
+			at = end + (size_t)d->rel[r].w;
 		}
 	}
 	if (first)   /* empty */
 		it = MIR_new_bss(ctx, d->name, 1);
+	for (size_t r = 0; narrow && r < d->nrel; r++)
+		if (d->rel[r].w < 8)
+			addpatch(d, r, 0, narrow[r], 0);
+	free(narrow);
 	return it;
+}
+
+/* a thread-local datum's place in the context's template (see "thread-local data"): its offset, at its alignment,
+   and its bytes; the references in it are copied in after linking (tlsrefs) */
+static void
+tlsplace(QbeMir *q, DatRec *d)
+{
+	QTls *t = &q->tls;
+	size_t al = d->lnk.align > 0 ? (size_t)d->lnk.align : 1, off, n = d->n ? d->n : 1;
+
+	if (al & (al - 1))
+		fail("$%s: alignment %zu is not a power of two", d->name, al);
+	off = (t->size + al - 1) / al * al;
+	t->tmpl = xrealloc(t->tmpl, off + n);
+	memset(t->tmpl + t->size, 0, off + n - t->size);
+	memcpy(t->tmpl + off, d->b, d->n);
+	t->size = off + n;
+	if (al > t->align)
+		t->align = al;
+	symset(d->name, 0);
+	symfind(d->name)->tls = (int64_t)off;
+	q->tsym = xrealloc(q->tsym, (q->ntsym + 1) * sizeof *q->tsym);
+	q->tsym[q->ntsym++] = (struct TlsSym){strdup(d->name), off, d->lnk.export};
+}
+
+static void
+tlsrefs(DatRec *d)
+{
+	size_t off = (size_t)symfind(d->name)->tls;
+	for (size_t r = 0; r < d->nrel; r++)
+		addpatch(d, r, (unsigned char *)(uintptr_t)(off + d->rel[r].off), 0, 1);
+}
+
+/* a thread-local symbol of the context by name: an exported one, or (exported 0) any, the last unit's first */
+static struct TlsSym *
+tlsfind(QbeMir *q, const char *name, int exported)
+{
+	for (size_t n = q->ntsym; n-- > 0;)
+		if ((q->tsym[n].export || !exported) && strcmp(q->tsym[n].name, name) == 0)
+			return &q->tsym[n];
+	return 0;
 }
 
 static void
@@ -2544,6 +2845,9 @@ qbemir_new(int opt)
 	}
 	MIR_set_error_func(q->ctx, mirerr);
 	q->opt = opt;
+	q->tls.id = __atomic_fetch_add(&tlsids, 1, __ATOMIC_RELAXED);
+	q->tls.size = q->tls.align = TLS_HEADER;
+	q->tls.tmpl = calloc(1, TLS_HEADER);
 	return q;
 }
 
@@ -2670,9 +2974,19 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	parsemsg = 0;
 	inmodule = 1;
 	MIR_module_t m = MIR_new_module(ctx, uname);
-	/* every definition is known by name before its first reference */
+	/* the unit's data that its narrow references reach: in low memory, where the addresses fit */
 	for (size_t n = 0; n < ndat; n++)
-		symset(dats[n].name, isbig(&dats[n]) ? bigalloc(&dats[n]) : MIR_new_forward(ctx, dats[n].name));
+		for (size_t r = 0; r < dats[n].nrel; r++)
+			if (dats[n].rel[r].w < 8)
+				for (size_t k = 0; k < ndat; k++)
+					if (!dats[k].lnk.thread && strcmp(dats[k].name, dats[n].rel[r].sym) == 0)
+						dats[k].low = 1;
+	/* every definition is known by name before its first reference; thread-local data has a place in the template */
+	for (size_t n = 0; n < ndat; n++)
+		if (dats[n].lnk.thread)
+			tlsplace(q, &dats[n]);
+		else
+			symset(dats[n].name, isbig(&dats[n]) ? bigalloc(&dats[n]) : MIR_new_forward(ctx, dats[n].name));
 	for (size_t n = 0; n < nfn; n++) {
 		char *s = symname(fns[n]->name);
 		symset(s, MIR_new_forward(ctx, s));
@@ -2680,6 +2994,10 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		free(s);
 	}
 	for (size_t n = 0; n < ndat; n++) {
+		if (dats[n].lnk.thread) {
+			tlsrefs(&dats[n]);
+			continue;
+		}
 		if (isbig(&dats[n])) {
 			bigfill(&dats[n]);
 			if (dats[n].lnk.export)
@@ -2788,7 +3106,9 @@ qbemir_link(QbeMir *q, int lazy)
 		}
 	}
 	for (size_t n = 0; n < q->npat; n++)
-		memcpy(q->pat[n].at, q->pat[n].ref->addr, 8);
+		patchat(&q->pat[n], q->pat[n].at ? q->pat[n].at : (unsigned char *)q->pat[n].in->addr);
+	for (size_t n = 0; n < q->ntpat; n++)   /* the template is complete before any code runs */
+		patchat(&q->tpat[n], q->tls.tmpl + (uintptr_t)q->tpat[n].at);
 	q->linked = 1;
 	failjb = old;
 	return 0;
@@ -2829,9 +3149,15 @@ findsym(QbeMir *q, const char *name)
 	return lookup(q, name, 1);
 }
 
+/* a thread-local symbol is the calling thread's (as dlsym gives it) */
 void *
 qbemir_sym(QbeMir *q, const char *name)
 {
+	struct TlsSym *t = q->linked ? tlsfind(q, name, 1) : 0;
+	if (!t && q->linked)
+		t = tlsfind(q, name, 0);
+	if (t)
+		return (unsigned char *)rt_tls_base(&q->tls) + t->off;
 	return lookup(q, name, 2);
 }
 
@@ -2906,6 +3232,22 @@ qbemir_free(QbeMir *q)
 	for (size_t n = 0; n < q->nmem; n++)
 		free(q->mem[n]);
 	free(q->mem);
+	for (size_t n = 0; n < q->npat; n++)
+		free(q->pat[n].what);
 	free(q->pat);
+	for (size_t n = 0; n < q->ntpat; n++)
+		free(q->tpat[n].what);
+	free(q->tpat);
+	for (size_t n = 0; n < q->nlow; n++)
+		munmap(q->low[n].p, q->low[n].n);
+	free(q->low);
+	for (size_t n = 0; n < q->ntsym; n++)
+		free(q->tsym[n].name);
+	free(q->tsym);
+	if (q->tls.id < tlsv.n) {   /* this thread's block (other threads free theirs when they exit) */
+		free(tlsv.b[q->tls.id]);
+		tlsv.b[q->tls.id] = 0;
+	}
+	free(q->tls.tmpl);
 	free(q);
 }

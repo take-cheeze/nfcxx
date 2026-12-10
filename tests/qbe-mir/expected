@@ -2,6 +2,4 @@
 #   refused  the translator refuses the IL (status 3, with its message)
 #   driver   the C driver, compiled by MIR's c2mir, is wrong; the IL is checked against a gcc-built host instead
 #            (tests/qbe-mir/NAME-host.c, the same calls)
-env.ssa    refused  env parameters (QBE's closure environment register): MIR's calls have no such register
-tls.ssa    refused  thread-local symbols: MIR has no TLS addressing
 abi10.ssa  driver   c2mir passes and returns 128-byte-aligned structs differently from gcc (gcc's own note: that ABI changed in GCC 4.6)

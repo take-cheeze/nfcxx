@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # qbemir's code cache (qbemir-run --cache DIR; docs/notes/qbe-mir.md): each of QBE's tests (3rd/qbe/test/*.ssa, with
-# its C driver) runs once to fill an empty cache and again from it. The second run must take every function from the
+# its C driver; and tests/qbe-mir/il/*.ssa) runs once to fill an empty cache and again from it. The second run must take every function from the
 # cache (none compiled), and print and return what the first did; then the cache files are corrupted and the run must
 # still give the same (a file that does not read is not used).
 #   tests/qbe-mir/cache.sh [TEST.ssa...]      build first: scripts/setup-qbe-mir.sh
@@ -17,7 +17,7 @@ extract() {
 }
 
 skip=$(awk '!/^#/ {print $1}' "$root/tests/qbe-mir/expected")   # refused, or a driver c2mir gets wrong
-if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa); fi
+if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa); fi
 pass=0 fail=0 loaded=0
 for t in "${tests[@]}"; do
   n=$(basename "$t")
