@@ -219,6 +219,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
 #define MRBBC_NATIVE_ID_BASE 16384
+/* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
+#define MRBBC_FILE_IO_ID_BASE (1 << 28)
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
@@ -870,6 +872,12 @@ int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+/* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
+ * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
+void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
+ * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
+void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus
@@ -939,6 +947,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_int_times_ary(MV *dst, const MV *recv);
 /* The builtin iterators run as a loop in the caller (iter_inline): see mrbbc_it_begin. The kinds of a site; each of a Hash
  * or a Range runs as HASH_EACH or RANGE_EACH, and PAIRS2 marks a block of exactly two parameters (Hash#each yields it two). */
 enum {
@@ -1098,6 +1107,15 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* The world image (docs/notes/mrbbc-world-image.md): the world itself at the entry's start, to be restored. The host reports
+ * the start with the call's arguments (mrbbc_world_enter_call: the method body's argv, blk, argc and kw); with
+ * mrbbc_world_image_setup(path) the image is written then. mrbbc_world_restore runs a program from an image (restored, then
+ * the entry called), and mrbbc_world_start is driver.c's start: 1 when the program ran from an image (MRBBC_WORLD_RESTORE=FILE
+ * or one linked into the program), 0 when the caller runs mrb_irep_0. */
+void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, long kw);
+void mrbbc_world_image_setup(const char *path);
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret);
+int mrbbc_world_start(MV *ret);
 /* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
  * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
  * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */

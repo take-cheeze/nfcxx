@@ -59,6 +59,10 @@ struct LowerOptions {
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
   bool prune_uncalled = false;
   bool prune_strict = false;
+  // --world-enter: each method body mrb_mN reports its start, with its call, to the runtime (mrbbc_world_enter_call) first,
+  // so that a compiled program can take the world image (docs/notes/mrbbc-world-image.md) at its entry, as nfcast-rb's
+  // interpreter does for any program. The method and block numbers are those of the program lowered without it.
+  bool world_enter = false;
   std::vector<std::string> keep_names;
   // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
   // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at

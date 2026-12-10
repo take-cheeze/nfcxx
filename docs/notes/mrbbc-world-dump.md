@@ -8,7 +8,8 @@ method starts (the method its host calls, such as `Game#main_loop`), and at that
 model as JSON. A compiler can then compile against that world, starting from the entry.
 
 The dump is a description, not an image: nothing restores it. The compiled program still runs its boot. The dump only
-tells the compiler what that boot builds.
+tells the compiler what that boot builds. The [world image](mrbbc-world-image.md) is the restorable form. It is taken at
+the same point, and the program starts from it without running its boot.
 
 ## Layers
 

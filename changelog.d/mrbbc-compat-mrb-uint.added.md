@@ -1,0 +1,1 @@
+- mruby_compat: `mrb_uint`, `MRB_PRESYM_MAX`, `mrb_get_args`'s `d` (and `d!`) specifier, `mrb_cptr` giving back the pointer `mrb_cptr_value` stored, and `gen_presym.rb` reading the symbols a macro's body names; rpg-maker-clone's native gems need them.

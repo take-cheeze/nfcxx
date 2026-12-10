@@ -20,3 +20,6 @@ tools/*/.ninja_deps
 
 # RBS imported from Gemfile.lock by tools/rbs-import for any gem (regenerated, not committed)
 /bc2cpp/sig/imported/
+
+# Pulsar2 fixtures, fetched by tools/axera/fetch_fixtures.sh
+/tools/axera/fixtures/
