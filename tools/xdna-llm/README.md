@@ -357,6 +357,10 @@ against 370 in the other columns). Giving every core about the same work (o and 
 slower, 941.5 vs 928.6-930.5 us: the launch follows the NPU's total DDR bandwidth (+1.4%, not the +15% of a fixed
 per-column rate), and the waits did not shrink.
 
+What does shorten a gather is the cores' own work in it: the residual update ran 60 cycles a 32-lane step, latency-bound;
+two independent 32-lane chains an iteration take 64 cycles for 64 (+160 B of program), and a mid launch drops
+from 930.2-930.6 to 928.0-928.1 us (step 24.84 -> 24.77 ms), `--check` the same.
+
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips

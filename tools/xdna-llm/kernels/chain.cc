@@ -196,15 +196,21 @@ void res_c(const float *__restrict p, float *__restrict h1, float *__restrict st
   }
   sp32 r = split(aie::broadcast<float, 32>(st[S_R]));
   float *d = h1 + idx * (PIECE / 2);
-  a32 a = aie::zeros<accfloat, 32>();
-  for (int i = 0; i < PIECE / 2; i += 32) {
+  a32 a = aie::zeros<accfloat, 32>(), a2 = aie::zeros<accfloat, 32>();
+  for (int i = 0; i < PIECE / 2; i += 64) {  // two independent 32-lane chains: the loop is latency-bound
     v32 t = mul3(split(aie::load_v<32>(p + i)), r).to_vector<float>();
-    a32 h;
+    v32 t2 = mul3(split(aie::load_v<32>(p + i + 32)), r).to_vector<float>();
+    a32 h, h2;
     h.from_vector(aie::load_v<32>(d + i));
+    h2.from_vector(aie::load_v<32>(d + i + 32));
     v32 hv = aie::add(mul3(split(t), split(aie::load_v<32>(p + PIECE / 2 + i))), h).to_vector<float>();
+    v32 hv2 = aie::add(mul3(split(t2), split(aie::load_v<32>(p + PIECE / 2 + i + 32))), h2).to_vector<float>();
     aie::store_v(d + i, hv);
+    aie::store_v(d + i + 32, hv2);
     a = sq3(a, split(hv));
+    a2 = sq3(a2, split(hv2));
   }
+  a = aie::add(a, a2);
   st[S_SS2] += sum32(a);
 }
 #endif
