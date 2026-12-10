@@ -23,9 +23,10 @@ require_relative 'world_root'
 # (docs/notes/profile-ir.md), run it with NFCXX_PROFILE_IR=file.cg, and give scripts/bc2cpp/cold_list_from_ir.rb the
 # file and the generated sources it was built from. A method none of whose instructions retired is cold: the
 # instructions of its own functions (`_impl`, wrapper, lambdas in them), and, for a body nfcxx inlined elsewhere, those
-# on the lines of its `// Owner#name (compiled from irep` header's region. With --max-calls N it also lists methods with
-# at most N `calls=` records into their `_impl`; a call through the VM's function pointer, or one nfcxx inlined, has
-# none, so such a method is never cold by count. Unlike COLD_PROFILE it puts no counter in the generated code,
+# on the lines of its `// Owner#name (compiled from irep` header's region. With --max-calls N it also lists methods called
+# at most N times, by the `calls=` records into their `_impl` and the entries through their cfunc wrapper; a method
+# reached only by calls nfcxx inlined has no count and stays hot (--max-ir N lists it when it retired at most N).
+# On optcarrot the never-ran list is COLD_PROFILE's (BC2CPP_COLD_PROFILE, COLD_MAX_CALLS=0) exactly, method for method. Unlike COLD_PROFILE it puts no counter in the generated code,
 # so any build of it (compacted or not) can be profiled.
 module ColdCompact
   LIST_KEY = 'BC2CPP_COLD_LIST'

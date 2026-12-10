@@ -65,13 +65,17 @@ File.write(gen, <<~CPP)
   mrb_value X_few_impl(mrb_state* M, mrb_value self) {
     return self;
   }
+  // X#deep (compiled from irep 5, 3 insns)
+  mrb_value X_deep_impl(mrb_state* M, mrb_value self) {
+    return self;
+  }
 CPP
 cg = File.join(work, 'x.cg')
 # unrelated_helper (line 17) is outside every method's region: its cost must not make X#never run, nor may the first
 # cost line of another function (line 14: nfcxx gives a function's first instructions the line of the code before
 # it). X#inlined runs only inlined into that function (line 10), so it has no call record. The calls carry inclusive
 # costs on line 14, which are not self cost. A cost in X_hot_impl's lambda is X#hot's, and a call to that lambda is
-# not a call to X_hot_impl.
+# not a call to X_hot_impl. X#deep runs only inlined into X_hot_impl (line 25, not its first cost line).
 File.write(cg, <<~CG)
   # callgrind format
   version: 1
@@ -97,6 +101,7 @@ File.write(cg, <<~CG)
   fl=(1)
   fn=(2)
   3 30
+  +22 6
   fn=(5)
   14 2
 
@@ -119,7 +124,7 @@ check.call('--max-calls 2 adds the method called twice, not the one with no call
            ok && listed.call(out) == Set['X#never', 'X#few'])
 ok, = convert.call(out, cg, [gen], '--max-calls', '10', '--max-ir', '12')
 check.call('--max-ir 12 adds the inlined method that retired 12 instructions',
-           ok && listed.call(out) == Set['X#never', 'X#few', 'X#hot', 'X#inlined'])
+           ok && listed.call(out) == Set['X#never', 'X#few', 'X#hot', 'X#inlined', 'X#deep'])
 ok, log = convert.call(out, cg, [File.join(work, 'x.cg')])
 check.call('sources with no method header are refused', !ok && log.include?('no `// Owner#name'))
 
@@ -233,11 +238,11 @@ closed = File.join(work, 'closed-layout', 'closed', 'mrbgems', 'fixture')
 FileUtils.mkdir_p(closed)
 FileUtils.cp(File.join(prof_dir, 'fixture_gen.cpp'), closed)
 # ColdIr#hot's own body never runs: bc2cpp inlines it into ColdIr#run (CALL_INLINE), so neither its counter nor
-# --profile-ir counts it. At 3 calls: #run is called once, but only by the VM through its cfunc wrapper, into which nfcxx
-# inlines ColdIr_run_impl, so there is no call record for it and --profile-ir leaves it hot; COLD_PROFILE lists it.
+# --profile-ir counts it. At 3 calls: #run is called once, by the VM through its cfunc wrapper, into which nfcxx inlines
+# ColdIr_run_impl; the wrapper's call to its argument helper counts the entry.
 NEVER = Set['ColdIr#hot', 'ColdIr#never', 'ColdIr#never_too'].freeze
-FEW = (NEVER | Set['ColdIr#warm', 'ColdIr#once', 'ColdIr#initialize']).freeze
-{ 0 => [NEVER, NEVER], 3 => [FEW, FEW | Set['ColdIr#run']] }
+FEW = (NEVER | Set['ColdIr#warm', 'ColdIr#once', 'ColdIr#initialize', 'ColdIr#run']).freeze
+{ 0 => [NEVER, NEVER], 3 => [FEW, FEW] }
   .each do |max, (expected, expected_counter)|
     ir_list = File.join(work, "ir-#{max}.txt")
     counter_list = File.join(work, "counter-#{max}.txt")

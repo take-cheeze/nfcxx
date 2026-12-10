@@ -4,7 +4,7 @@
 # COLD_COMPACT's cold method list (tools/bc2cpp/cold_compact.rb) from an `nfcxx --profile-ir` run of the compiled code,
 # instead of COLD_PROFILE's own call counters (scripts/bc2cpp/cold_profile.rb).
 #
-# Usage: ruby scripts/bc2cpp/cold_list_from_ir.rb [--max-calls N] [--max-ir N] OUT CG SOURCE...
+# Usage: ruby scripts/bc2cpp/cold_list_from_ir.rb [--max-calls N] [--max-ir N] [--why KEY] OUT CG SOURCE...
 #   OUT     the list to write (the world's sig/bc2cpp/cold_methods.txt, or a file for BC2CPP_COLD_LIST).
 #   CG      the callgrind-format file the profiled program wrote (NFCXX_PROFILE_IR=...); several runs: give the CG
 #           files comma-separated and their counts add up.
@@ -13,6 +13,7 @@
 #           line in the CG at all, is cold too.
 #   --max-calls N  a method entered and called at most N times is cold too (default 0: only a method that never ran).
 #   --max-ir N     a method whose body retired at most N instructions in all is cold too (default: not used).
+#   --why KEY      print to stderr each cost the method KEY (`Owner#name`) is given, with its function, file and line.
 #
 # What a method is: each `// Owner#name (compiled from irep ...)` header bc2cpp prints opens a method's region, which
 # runs over the functions that follow it whose names carry the method's C++ name (its `_impl`, the specialized entry,
@@ -20,13 +21,19 @@
 # list's key (COLD_PROFILE's and COLD_COMPACT's).
 #
 # What the CG says about a method:
-# - ran: some instruction of one of its functions retired, or, in any other function, some instruction on a line of
-#   its region (nfcxx inlines: a body inlined into its caller has no `fn=` of its own, but its instructions keep their
-#   lines). The first cost line of a function is not read for its line: nfcxx gives a function's first instructions
-#   the line of the code before it, which can be another method's.
-# - calls: the `calls=` records whose callee is its `_impl`. A call through a function pointer (the VM's dispatch to a
-#   cfunc) has no record, nor has a call that was inlined, so a method that ran with no call record has calls
-#   "unknown" and is never cold by --max-calls (only by --max-ir).
+# - ran: some instruction on a line of its region retired, in whatever function (nfcxx inlines: a body inlined into
+#   another method's `_impl` has no `fn=` of its own, but its instructions keep their lines). A function's first cost
+#   line is not read for its line, since nfcxx gives a function's first instructions the line of the code before it,
+#   which can be another method's; that line, and lines in no region (a runtime helper inlined into it), count for
+#   the method whose function (`_impl`, wrapper, a lambda in them) it is. Nor are lines read in a lambda that takes
+#   parameters, or lines that open or close a function or lambda (SHAPE): nfcxx gives such code the line of the
+#   first like it in the unit.
+# - calls: the `calls=` records whose callee is its `_impl`, from callers other than its cfunc wrapper, plus its
+#   entries through the wrapper. The VM calls the wrapper through a function pointer, which has no record, so an entry
+#   is counted by the wrapper's own call to its argument helper or bc2cpp_cfunc_result (once per entry, also when
+#   nfcxx inlined the `_impl` into the wrapper), or its call to the `_impl` if that is more. A call from compiled code
+#   that nfcxx inlined has no record either: a method that ran with no count at all has calls "unknown" and is never
+#   cold by --max-calls (only by --max-ir); the summary says how many.
 # The counts of an object built without --profile-ir (mruby, libc) are not in the CG; that does not matter here, the
 # candidates are all in the generated code.
 
@@ -34,15 +41,20 @@ require 'set'
 
 max_calls = 0
 max_ir = nil
+why = nil
 args = ARGV.dup
-while (flag = args.first&.then { |a| a[/\A--(max-calls|max-ir)(?:=(.*))?\z/] && a })
+while (flag = args.first&.then { |a| a[/\A--(max-calls|max-ir|why)(?:=(.*))?\z/] && a })
   args.shift
   name, value = flag.delete_prefix('--').split('=', 2)
   value ||= args.shift
-  name == 'max-calls' ? max_calls = Integer(value) : max_ir = Integer(value)
+  case name
+  when 'max-calls' then max_calls = Integer(value)
+  when 'max-ir' then max_ir = Integer(value)
+  else why = value
+  end
 end
 out, cg_arg, *sources = args
-abort 'usage: cold_list_from_ir.rb [--max-calls N] [--max-ir N] OUT CG SOURCE...' if out.nil? || cg_arg.nil? || sources.empty?
+abort 'usage: cold_list_from_ir.rb [--max-calls N] [--max-ir N] [--why KEY] OUT CG SOURCE...' if out.nil? || cg_arg.nil? || sources.empty?
 
 module ColdListFromIr
   HEADER = %r{\A// (?:ENTRY_SPECIALIZED )?([^\s#]+#\S+) \(compiled from irep }
@@ -57,7 +69,13 @@ module ColdListFromIr
     "#{owner}_#{name}".gsub(/[^a-zA-Z0-9_]/) { |c| ':.'.include?(c) ? '_' : format('$%02x', c.ord) }
   end
 
-  # { path => { line => key } } and { function name => key } for the generated `files`.
+  # Lines that open or close a function or a lambda (`X_impl(...) {`, `int bc2cpp_ai = ...`, `[&]() ... {`, `};`):
+  # nfcxx can give instructions of the same shape elsewhere such a line (a lambda's or a template's code takes the line
+  # of the first like it), so in another function they do not say whose body runs.
+  SHAPE = /\[&\]|\bbc2cpp_ai = |\A\s*\}[\s;)]*\z/
+
+  # { path => { line => key } } and { function name => key } for the generated `files`; a SHAPE or DEF line maps to
+  # [key] (the method's only in its own functions).
   def regions(files)
     lines_of = {}
     functions = {}
@@ -77,7 +95,7 @@ module ColdListFromIr
             key = nil
           end
         end
-        map[n] = key if key
+        map[n] = SHAPE.match?(line) || DEF.match?(line) ? [key] : key if key
       end
       lines_of[path] = map
     end
@@ -120,7 +138,7 @@ module ColdListFromIr
       when /\Acob=(.*)/, /\Aob=(.*)/ then resolve.call(:ob, Regexp.last_match(1))
       when /\Acfn=(.*)/ then callee = resolve.call(:fn, Regexp.last_match(1))
       when /\Acalls=(\d+)/
-        yield [:call, callee, Integer(Regexp.last_match(1))]
+        yield [:call, callee, Integer(Regexp.last_match(1)), nil, fn]
         in_call = true
       when /\A([+-]?\d+|\*)\s+(\d+)/
         pos = Regexp.last_match(1)
@@ -139,6 +157,9 @@ module ColdListFromIr
       end
     end
   end
+
+  # What a cfunc wrapper calls once per entry: its argument helper and the result wrapper.
+  ENTRY_HELPERS = /\A(?:mrb_get_args|bc2cpp_args_\w+|bc2cpp_cfunc_result)\z/
 
   # [name, nested] for a function name as the CG prints it (demangled): `ns::X_impl(mrb_state*, ...)` is X_impl, and
   # nested when it is a lambda or local class inside X_impl (`X_impl(...)::{lambda()#1}::operator()() const`).
@@ -167,9 +188,12 @@ abort "cold_list_from_ir: no `// Owner#name (compiled from irep` header in #{sou
 lines_of, functions = ColdListFromIr.regions(files)
 by_base = files.group_by { |f| File.basename(f) }
 impl_key = keys.to_h { |k| ["#{ColdListFromIr.cpp_name(k)}_impl", k] }
+wrapper_key = keys.to_h { |k| [ColdListFromIr.cpp_name(k), k] }
 
 ir = Hash.new(0)
 calls = Hash.new(0)
+from_wrapper = Hash.new(0)
+entries = Hash.new { |h, k| h[k] = Hash.new(0) }
 unmatched_ir = Hash.new(0)
 source_of = {}
 cgs = cg_arg.split(',')
@@ -177,28 +201,38 @@ cgs.each do |cg|
   ColdListFromIr.each_record(cg) do |kind, a, b, c, fn, first|
     if kind == :call
       name, nested = ColdListFromIr.function_name(a)
-      key = impl_key[name] unless nested
-      calls[key] += b if key
+      caller, caller_nested = ColdListFromIr.function_name(fn)
+      wrapper = !caller_nested && wrapper_key[caller]
+      if wrapper && ColdListFromIr::ENTRY_HELPERS.match?(name)
+        entries[wrapper][name] += b
+      elsif (key = !nested && impl_key[name])
+        wrapper == key ? from_wrapper[key] += b : calls[key] += b
+      end
       next
     end
-    # A cost in a method's own function (its `_impl`, wrapper, a lambda in it) is that method's, whatever line it
-    # carries: the first instructions of a function can carry the line of the code before it.
+    # The line says whose body an instruction is (nfcxx inlines one method's `_impl` into another's), but not on a
+    # function's first cost line: nfcxx gives a function's first instructions the line of the code before it. That
+    # line, and a line in no method's region (a runtime helper inlined into the method), go to the method whose
+    # function (its `_impl`, wrapper, a lambda in it) it is, if any. So does every line of a lambda that takes
+    # parameters (`::{lambda(RArray*)#1}`, from a macro such as BC2CPP_OWNERS): nfcxx gives its code the line of the
+    # first lambda like it in the unit, which can be in another method.
     owner = functions[ColdListFromIr.function_name(fn).first]
-    if owner
-      ir[owner] += c
-      next
-    end
-    # In any other function, the line says whose inlined body it is; not the function's first cost line (the same
-    # stale line).
     src = source_of.fetch(a) { source_of[a] = ColdListFromIr.match_source(a, by_base) }
-    if src.nil?
-      unmatched_ir[a] += c
-    elsif !first && (key = lines_of[src][b])
-      ir[key] += c
-    end
+    unmatched_ir[a] += c if src.nil?
+    key = src && !first && !fn.to_s.match?(/::\{lambda\([^)]/) ? lines_of[src][b] : nil
+    key = key.first == owner ? owner : nil if key.is_a?(Array)
+    key ||= owner
+    ir[key] += c if key
+    warn "why #{why}: #{fn} #{a}:#{b} #{c}#{first ? ' (first line)' : ''}" if why && key == why
   end
 end
 abort "cold_list_from_ir: #{cg_arg} counts no line of #{sources.join(' ')}; is it the profile of these sources?" if ir.empty?
+
+# The VM enters a method through its cfunc wrapper by a function pointer (no record), but the wrapper's own call to
+# its argument helper or bc2cpp_cfunc_result is recorded, once per entry, even when nfcxx inlined the `_impl` into it.
+keys.each { |k| calls[k] += [from_wrapper[k], *entries[k].values].max }
+
+warn "why #{why}: Ir #{ir[why]}, calls #{calls[why]} (#{from_wrapper[why]} from its wrapper, entries #{entries[why]})" if why
 
 total_ir = ir.values.sum
 ran = keys.select { |k| ir[k].positive? }
