@@ -250,6 +250,55 @@ and a transpose). The weights are only rearranged, so onnxruntime gives the orig
 ~/venv-tinygrad/bin/python compile_knobs.py ~/models/resnet50_qdq_inet_s2d.onnx default -n 2000
 ```
 
+## The stem's input, and layer1's first block
+
+The int8 space-to-depth model's task trace (`prof.sh`-style flow below; one inference at the slow clock, span 1925)
+spends its first 145 units before layer1 on: the input's PermuteQuantize (NCHW fp16 to NHWC uint8) and an
+expansion of its 12 channels to 16, 19 units of DPU; the stem conv, 102 (on 16 channels, the DPU's input lanes half
+used); the max pool, 16. Two rewrites of the input side (`stem_rewrite.py`, on a `first_conv_s2d.py` model) and one
+of layer1.0 (`block_fuse.py`):
+
+- `--u8`: the graph input is the quantized image (uint8, the input QuantizeLinear moved to the host). The NPU then
+  only reorders it to NHWC (11 units). Exact.
+- `--unfold`: the stem's 4 kernel columns go into the channels: a 48-channel input (channel kx*12 + c is the s2d
+  input's channel c at column x + kx, padded on the host) and a 4x1 conv. The weights are only rearranged, so it is
+  exact. The conv drops from 102 to 43 units; with fp16 input the 48-channel PermuteQuantize costs more than that
+  saves, with `--u8` the 48-channel reorder costs 43.
+- `--nhwc` (`compile_tool -il NHWC -iml NCHW`, the model unchanged): with fp16 input the compiler fuses the input's
+  transpose into its quantization and tiles the stem conv with the max pool. With uint8 input it does not work: the
+  compiler then converts the input to fp16 on SHAVE and runs the stem in fp16; so does a Transpose in the graph.
+- `block_fuse.py`: a downsample block's Add(conv3(h), downsample(x)) as one 1x1 conv over Concat(h, x), the two
+  weight matrices side by side (the same MACs, no Add, one 256-channel tensor fewer on chip). Concat needs one scale,
+  so h is requantized at x's (2.2 times coarser in layer1.0): approximate.
+
+Throughput, two async requests, 2000 inferences a round, 8 rounds alternating, holding `~/cache/npu.lock` (other jobs
+on the NPU made unlocked runs drop to 60-180 images/s); top-1 on the 3925 Imagenette validation images:
+
+| model | images/s (8 rounds) | median | latency | NPU top-1 | onnxruntime top-1 |
+| --- | --- | --- | --- | --- | --- |
+| s2d (before) | 872-893 | 882 | 1.26-1.31 ms | 84.54% | 84.64% |
+| s2d, `--u8` | 901-931 | 917 (+4.0%) | 1.21-1.25 ms | 84.54% | 84.64% |
+| s2d, `--unfold --u8` | 914-937 | 925 (+4.9%) | 1.24-1.29 ms | 84.54% | 84.64% |
+| s2d, layer1.0 fused | 919-946 | 930 (+5.4%) | 1.20-1.25 ms | 84.33% | 84.87% |
+| s2d, `--u8`, layer1.0 fused | 901-926 | 911 | | | |
+| s2d, `--unfold --u8`, layer1.0 fused | 907-936 | 920 | | | |
+
+(Four rounds earlier the same day: `--unfold --nhwc` 910, every downsample block fused 893.)
+
+- **`--unfold --u8` is the one to use**: +4.9%, bit-exact against onnxruntime of the source model. The host does the
+  quantization and the unfold: 0.22 ms an image in numpy (quantized first, unfolded in uint8 padded with the zero
+  point), against 0.04 ms for the s2d layout alone. `stem_rewrite.prepare()` makes the input; the model records what
+  it needs in its metadata, and `eval_imagenette.py` and `bench_stem.py` follow it.
+- **Fusing layer1.0 gains as much, but the gains do not add**, and it is not exact (-0.2 points on the NPU, +0.2 on
+  onnxruntime: noise of the requantization). Fusing all four downsample blocks gains nothing.
+
+```sh
+python first_conv_s2d.py ~/models/resnet50_qdq_inet.onnx s2d.onnx
+python stem_rewrite.py s2d.onnx unfu8.onnx --unfold --u8 --check ~/models/resnet50_qdq_inet.onnx
+flock ~/cache/npu.lock python bench_stem.py s2d.onnx unfu8.onnx --rounds 8
+python block_fuse.py s2d.onnx f1.onnx --blocks layer1.0 --check
+```
+
 ## Utilization and overlap
 
 The device reports 15.6 int8 TOPS and 7.8 FP16 TFLOPS (`DEVICE_GOPS`), one tile. ResNet50 is 4.09 G MACs, so
@@ -344,6 +393,7 @@ of the compiler's single blob.
 - Less weight traffic in layer4, the one transfer-bound stage: its weights stream faster than it computes, and
   1.5 MB of CMX leaves no room to prefetch them earlier (see "Utilization and overlap"). Weight compression is
   compiled out of the release compiler, and int4 or pruning cost accuracy so far.
-- The stem: still about half the efficiency of the later stages after space-to-depth.
+- The stem: `stem_rewrite.py --unfold --u8` (above) brings its conv from 102 to 43 trace units; the 48-channel
+  input's NHWC reorder (43 units) is now the stem's cost, and NHWC input loses the int8 path.
 - Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.

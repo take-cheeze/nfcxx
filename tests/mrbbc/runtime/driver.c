@@ -9,7 +9,7 @@
 extern void mrb_irep_0(MV *ret);
 
 int main(int argc, char **argv) {
-  MV ret = {0}; /* nil in every layout */
+  MV ret = MRBBC_NIL_INIT;
   if (argc < 1) return 2;
   mrbbc_progname = argv[0];
   mrbbc_set_args(argc, argv);

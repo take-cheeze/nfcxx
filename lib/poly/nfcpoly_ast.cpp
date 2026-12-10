@@ -243,6 +243,10 @@ struct AstLang : Lang {
           const ProtoMessage* m = static_cast<const ProtoMessage*>(v.ptr());
           if (m->is_root()) S->host_bytes(o, m->size());
         }
+        if (v.ci()->key == type_key<FlatTable>()) {  // likewise a FlatBuffers buffer, counted by its root table
+          const FlatTable* t = static_cast<const FlatTable*>(v.ptr());
+          if (t->is_root()) S->host_bytes(o, t->size());
+        }
         return Value::host(o);
       }
       case Var::Script: {

@@ -158,10 +158,10 @@ static MClass *class_registry = NULL;
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
 static char **host_argv;
-static MV host_args, host_streams[3];
-static MV host_env; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
-static MV thread_current_v, thread_locals_v; /* Thread.current and its fiber-local variables (sys_send0) */
-static MV child_status_v; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
+static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
+static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
+static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
+static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
 static int status_obj(const MV *v);
 static void status_text(Buf *b, const MV *v, int inspect);
 static int64_t status_raw(const MV *v);
@@ -698,6 +698,18 @@ int mrbbc_str_view(const MV *value, const char **data, long *size) {
   if (tag_of(value) != MRBBC_STR) return 0;
   *data = str_of(value)->p; *size = str_of(value)->len; return 1;
 }
+int mrbbc_str_enc(const MV *value) { return tag_of(value) == MRBBC_STR ? str_of(value)->enc : -1; }
+void mrbbc_str_set_enc(MV *value, int enc) {
+  if (tag_of(value) != MRBBC_STR || enc < MRBBC_ENC_UTF8 || enc > MRBBC_ENC_USASCII) return;
+  str_of(value)->enc = (unsigned char)enc;
+  str_of(value)->ascii_len = 0;
+}
+void mrbbc_superclass(MV *dst, const MV *cls) {
+  MClass *c = tag_of(cls) == MRBBC_CLS ? cls_of(cls) : NULL;
+  if (c == NULL || c->is_module || c->super == NULL) *dst = nil_value();
+  else *dst = ptr_value(MRBBC_CLS, c->super);
+}
+int mrbbc_is_module(const MV *cls) { return tag_of(cls) == MRBBC_CLS && cls_of(cls)->is_module; }
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *)) {
   mrbbc_foreign_new_marked(dst, domain, data, release, NULL);
 }
@@ -3415,7 +3427,7 @@ void mrbbc_setglobal(const char *name, const MV *val) {
 
 /* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
  * takes it as R(0); the program's top-level defs are Object's methods, so a self call finds them. */
-static MV main_value;
+static MV main_value = MRBBC_NIL_INIT;
 
 void mrbbc_main_object(MV *dst) {
   if (tag_of(&main_value) != MRBBC_OBJ) {
@@ -3699,7 +3711,7 @@ MV *mrbbc_blk_home(const MV *blk) {
 RT_STATE(int unwind_pending, 0);
 RT_STATE(int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
 RT_STATE(MV *unwind_home, NULL);
-static MV unwind_value;
+static MV unwind_value = MRBBC_NIL_INIT;
 
 void mrbbc_return_block(const MV *value, MV *home) {
   unwind_pending = 1;
@@ -3998,14 +4010,14 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
  * when it starts (mrbbc_errinfo_push) and pops it when it leaves (mrbbc_errinfo_pop, emitted by the lowering on each exit
  * edge of the clause); a raise that leaves the clause is undone by mrbbc_protect, which restores the depth it recorded. The
  * stack and the current value are rooted by mark_roots. */
-static MV errinfo_cur;
+static MV errinfo_cur = MRBBC_NIL_INIT;
 static int errinfo_ready;
 /* catch and throw (mrbbc_catch, mrbbc_throw): the innermost catch of the running context (a CatchRec on its C stack; each
  * fiber has its own, saved in its ExecCtx), and a throw's target and value while the throw unwinds to it */
 #define THROW_KIND "#<throw>"
 static void *catch_top;
 static void *throw_target;
-static MV throw_value;
+static MV throw_value = MRBBC_NIL_INIT;
 static int throw_ready;
 static MV *errinfo_stack;
 static long errinfo_n, errinfo_cap;
@@ -4040,7 +4052,7 @@ void mrbbc_errinfo_pop(void) {
 static int ivar_defined(const MV *self, const char *key);
 static int stat_obj_p(const MV *v);
 static int stat_read(MV *dst, const MV *recv, const char *name);
-static MV explicit_cause;
+static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
 static void raise_new(const char *cls, const char *message, const MV *exception) {
@@ -7295,7 +7307,7 @@ static MV new_match_shared(const MV *s, const OnigRegion *region) {
 }
 
 /* The last match ($~): a MatchData or nil (last_match_ready 0 is nil too). A root of the collector (mark_roots). */
-static MV last_match_v;
+static MV last_match_v = MRBBC_NIL_INIT;
 static int last_match_ready = 0;
 static void set_last_match(const MV *m) {
   last_match_v = *m;
@@ -8307,7 +8319,7 @@ static MV ancestors_of(const MV *recv) {
 
 /* Encoding objects: one per encoding (ASCII_8BIT is BINARY too), each an instance of Encoding with its name in @name. They are
  * the values of the Encoding constants, so the class roots them. */
-static MV enc_objects[3];
+static MV enc_objects[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
 static void init_encodings(MClass *c) {
   static const char *const names[3] = {"UTF-8", "ASCII-8BIT", "US-ASCII"};
   static const char *const consts[3] = {"UTF_8", "ASCII_8BIT", "US_ASCII"};
@@ -10981,7 +10993,32 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
  * the count (and the visibility for mrbbc_find_send) as the lookup does; anything else takes the finder. */
 /* argc1 and kw: the count (+ 1; 0 for none) and the keyword flag of the call the cell's method was last checked for, under its
  * epoch: a hit of the same count needs no arity check (a site's count is constant except with a splat). */
-typedef struct SendIC { MClass *cls; MDef *def; unsigned long epoch; MV recv; int argc1, kw; } SendIC;
+/* SEND_IC_INLINE (mrb_lower.cpp emit_send_ic_hit): eptr (the method epoch's address), aptr (pending_alias_owner's) and fast
+ * and fid (1 and the method's number, else 0) let a site with a constant count and no keywords take a hit in place: fast is set only
+ * for a method whose call sets none of the pending values (def_plain), checked for the site's count, and the site compares
+ * *eptr with epoch and its receiver's word with recv's, then clears *aptr as def_pending would. */
+typedef struct SendIC {
+  const unsigned long *eptr;
+  MClass **aptr;
+  int fast, fid;
+  int argc1, kw;
+  MClass *cls;
+  MDef *def;
+  unsigned long epoch;
+  MV recv;
+} SendIC;
+/* a method whose call needs nothing of def_pending but a cleared alias owner: no alias, and not a run-time accessor or a
+ * define_method body (the only readers of the other pending values, each of which its own lookup sets) */
+static int def_plain(const MDef *d) {
+  return d->alias_owner == NULL && d->ivar == NULL && !d->has_proc && !d->kd;
+}
+/* the fast fields once a fill or a hit has checked the cell's method for a count (argc1, kw) */
+static void ic_fast(SendIC *ic, int finder) {
+  ic->eptr = &meth_epoch;
+  ic->aptr = &pending_alias_owner;
+  ic->fast = finder != 1 && ic->def != NULL && ic->argc1 != 0 && ic->kw == 0 && def_plain(ic->def);
+  ic->fid = ic->def != NULL ? ic->def->id : 0;
+}
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
 
 /* a hit of the cell's method: the visibility for finder 1, the count unless the cell has checked it already */
@@ -10992,6 +11029,7 @@ static inline int ic_hit(SendIC *ic, int finder, const MV *caller, const MV *rec
   id = check_arity(ic->def, argc, kw);
   ic->argc1 = (int)argc + 1;
   ic->kw = (int)kw;
+  ic_fast(ic, finder);
   return id;
 }
 
@@ -11025,6 +11063,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       /* the finder checked the count (and the visibility) of the method it found, which is d */
       ic->argc1 = d->id == id ? (int)argc + 1 : 0;
       ic->kw = (int)kw;
+      ic_fast(ic, finder);
     }
   }
   if (prim && id < 0) {
@@ -11037,6 +11076,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->def = NULL;
       ic->epoch = meth_epoch;
       ic->recv = nil_value();
+      ic->fast = 0;
     }
   }
   return id;
@@ -13352,7 +13392,7 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
  * name it defined and the owner's kind) is the frame just below the body's own (with the home's frame between them):
  * mrbbc_dm_super finds it from the body's frame. */
 enum { DM_ROOTS = 5 };
-static MV block_param_next;
+static MV block_param_next = MRBBC_NIL_INIT;
 static long dm_marker_sym = -1;
 static MV dm_marker(void) {
   if (dm_marker_sym < 0) dm_marker_sym = intern("\001mrbbc define_method call");
@@ -13544,7 +13584,7 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
-static MV respond_all;
+static MV respond_all = MRBBC_NIL_INIT;
 static int respond_all_on;
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
@@ -13723,6 +13763,7 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+MrbbcNativeHook mrbbc_native_hook_get(void) { return native_hook; }
 #if MRBBC_LIBUV
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 #endif
@@ -13772,7 +13813,7 @@ static int frame_live(const MV *home);
 /* The block a call of a block value hands to it (`pr.call(args) { ... }`, mrbbc_call_any_blk): taken by the next yield, which
  * leaves it in block_param_next for the block's prologue (mrbbc_blk_param: its &b parameter). Every block function is entered
  * through mrbbc_yield, which sets block_param_next (nil when the call gave no block) just before it. */
-static MV yield_given;
+static MV yield_given = MRBBC_NIL_INIT;
 static int yield_given_on = 0;
 static MV block_param_next;
 
@@ -17937,6 +17978,12 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
   c->smembers[c->nsmembers++] = ivar;
 }
 
+/* FILE_SKIP (see file_skip): rewind resets it in every build */
+static void file_set_skip(const MV *io, long n) {
+  MV v = int_value(n);
+  mrbbc_setiv(io, "file_skip", &v);
+}
+
 #if MRBBC_LIBUV
 /* ---- a File open on its descriptor: File.open with a writing mode ("w", "a", "r+", ... with "b" or "t"), open(2)'s flags
  * (File::CREAT | File::RDWR) or a third argument (the permission bits of a created file). Its ivars: file_fd (the
@@ -18166,9 +18213,10 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   roots[0] = args[0];
   roots[1] = *blk;
   host_read(&roots[2], fd, 1);
+  /* before the object's allocation: defining the methods allocates, and the object is not a root until set_obj */
+  file_io_define(host_class("File"));
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
-  file_io_define(o->cls);
   o->ivars = NULL;
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
@@ -18221,14 +18269,33 @@ static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   return 1;
 }
 
+/* FILE_SKIP: the bytes at the front of file_data already read. The byte reads and seek move it instead of copying the rest
+ * into a new file_data, which made reading a file byte by byte quadratic; file_rest is the rest for a reader that wants it. */
+static long file_skip(const MV *io) {
+  MV v;
+  if (!ivar_defined(io, "file_skip")) return 0;
+  mrbbc_getiv(&v, io, "file_skip");
+  return tag_of(&v) == MRBBC_INT ? (long)int_of(&v) : 0;
+}
+static void file_rest(MV *dst, const MV *io) {
+  long skip = file_skip(io);
+  mrbbc_getiv(dst, io, "file_data");
+  if (skip == 0 || tag_of(dst) != MRBBC_STR) return;
+  *dst = new_str_enc(str_of(dst)->enc, str_of(dst)->p + skip, str_of(dst)->len - skip);
+  mrbbc_setiv(io, "file_data", dst);
+  file_set_skip(io, 0);
+}
+
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
 static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
+  long skip;
   mrbbc_getiv(&closed, io, "file_closed");
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
   /* a File read whole is open for reading only */
   if ((strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0)) mrbbc_raise("IOError", "not opened for writing");
   mrbbc_getiv(&data, io, "file_data");
+  skip = file_skip(io);
   if ((strcmp(name, "stat") == 0 || strcmp(name, "lstat") == 0) && argc == 0) {
     MV p;
     mrbbc_getiv(&p, io, "@path");
@@ -18236,22 +18303,21 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
     return;
   }
-  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data, the rest, leaves
-   * of file_whole */
+  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data past FILE_SKIP, the
+   * rest, leaves of file_whole */
   if ((strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) && argc == 0) {
     const MStr *s = str_of(&data);
-    if (s->len == 0) {
+    if (s->len - skip <= 0) {
       if (name[0] == 'r') mrbbc_raise("EOFError", "end of file reached");
       *dst = nil_value();
       return;
     }
-    *dst = int_value((unsigned char)s->p[0]);
-    empty = new_str_enc(s->enc, s->p + 1, s->len - 1);
-    mrbbc_setiv(io, "file_data", &empty);
+    *dst = int_value((unsigned char)s->p[skip]);
+    file_set_skip(io, skip + 1);
     return;
   }
   if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
-    *dst = bool_value(str_of(&data)->len == 0);
+    *dst = bool_value(str_of(&data)->len - skip <= 0);
     return;
   }
   if ((strcmp(name, "pos") == 0 || strcmp(name, "tell") == 0 || strcmp(name, "size") == 0 || strcmp(name, "seek") == 0 ||
@@ -18265,7 +18331,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       return;
     }
     if (argc == 0 && (name[0] == 'p' || name[0] == 't')) {
-      *dst = int_value(len - str_of(&data)->len);
+      *dst = int_value(len - (str_of(&data)->len - skip));
       return;
     }
     if (argc == 1 && (name[0] == 'p' || strcmp(name, "seek") == 0)) {
@@ -18274,8 +18340,8 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       at = (long)int_of(arg);
       if (at < 0) mrbbc_raise("Errno::EINVAL", "Invalid argument");
       if (at > len) at = len;
-      empty = new_str_enc(str_of(&whole)->enc, str_of(&whole)->p + at, len - at);
-      mrbbc_setiv(io, "file_data", &empty);
+      mrbbc_setiv(io, "file_data", &whole);
+      file_set_skip(io, at);
       *dst = name[0] == 's' ? int_value(0) : *arg;
       return;
     }
@@ -18283,18 +18349,12 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
   if (strcmp(name, "readline") == 0 && argc == 0) {
     /* the next line (with its "\n"), the rest left to read; EOFError at the end */
     const MStr *s = str_of(&data);
-    const char *nl = memchr(s->p, '\n', (size_t)s->len);
-    long len = nl != NULL ? (long)(nl - s->p) + 1 : s->len;
-    MV line;
-    if (s->len == 0) mrbbc_raise("EOFError", "end of file reached");
-    line = new_str_enc(s->enc, s->p, len);
-    {
-      int mark = gc_protect(&line);
-      empty = new_str_enc(str_of(&data)->enc, str_of(&data)->p + len, str_of(&data)->len - len);
-      gc_unprotect(mark);
-    }
-    mrbbc_setiv(io, "file_data", &empty);
-    *dst = line;
+    long rest = s->len - skip;
+    const char *nl = rest > 0 ? memchr(s->p + skip, '\n', (size_t)rest) : NULL;
+    long len = nl != NULL ? (long)(nl - (s->p + skip)) + 1 : rest;
+    if (rest <= 0) mrbbc_raise("EOFError", "end of file reached");
+    *dst = new_str_enc(str_of(&data)->enc, str_of(&data)->p + skip, len);
+    file_set_skip(io, skip + len);
     return;
   }
   if (strcmp(name, "read") == 0 && argc == 2 && tag_of(&arg[1]) == MRBBC_STR) {
@@ -18320,7 +18380,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     /* io.read(length): at most length bytes (a binary String), "" for 0, and nil at the end of the content for a positive
      * length, as CRuby's and mruby-io's; the rest stays to read */
     int64_t want;
-    long len = str_of(&data)->len;
+    long len = str_of(&data)->len - skip;
     if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
     want = int_of(arg);
     if (want < 0) {
@@ -18333,16 +18393,15 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       return;
     }
     if (want > len) want = len;
-    *dst = new_str_value(str_of(&data)->p, (long)want);
+    *dst = new_str_value(str_of(&data)->p + skip, (long)want);
     str_of(dst)->enc = MRBBC_ENC_BINARY;
-    empty = new_str_value(str_of(&data)->p + want, len - (long)want);
-    str_of(&empty)->enc = str_of(&data)->enc;
-    mrbbc_setiv(io, "file_data", &empty);
+    file_set_skip(io, skip + (long)want);
     return;
   }
-  *dst = new_str_value(str_of(&data)->p, str_of(&data)->len);
+  *dst = new_str_value(str_of(&data)->p + skip, str_of(&data)->len - skip);
   empty = new_str_value("", 0);
   mrbbc_setiv(io, "file_data", &empty);
+  file_set_skip(io, 0);
 }
 #else
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
@@ -19767,6 +19826,7 @@ static void host_close(MV *dst, const MV *io, const char *name) {
     if (!ivar_defined(io, "file_whole")) mrbbc_raise("NotImplementedError", "rewind of a writing File is not lowered yet");
     mrbbc_getiv(&state, io, "file_whole");
     mrbbc_setiv(io, "file_data", &state);
+    file_set_skip(io, 0);
     *dst = int_value(0);
   } else if (closing) {
     MV closed = bool_value(1);
@@ -20491,6 +20551,21 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     return 0;
   }
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
+}
+
+/* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
+ * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
+void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
+  f->prev = gc_top;
+  f->base = frame;
+  f->n = n;
+  f->pin = NULL;
+  f->alias_owner = pending_alias_owner;
+  pending_alias_owner = NULL;
+  f->own = NULL;
+  f->clo = NULL;
+  f->error = f->saved_error = NULL;
+  gc_top = f;
 }
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
@@ -21406,7 +21481,7 @@ void mrbbc_gc_set_threshold(long bytes) {
 static long esc_epoch = 1;
 static int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
-static MV esc_cell;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
+static MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */
 static int esc_cell_set;
 
 long mrbbc_esc_epoch(void) { return esc_epoch; }
@@ -22612,9 +22687,9 @@ uintptr_t mrbbc_obj_identity(const MV *v) {
 #if MRBBC_VALUE == 16
   /* the int64 of nil, false and true is never written (a tag-only store), so only the tag identifies them, as the
    * word layout's words do */
-  if (tag_of(v) == MRBBC_NIL) return 0;
-  if (tag_of(v) == MRBBC_FALSE) return 4;
-  if (tag_of(v) == MRBBC_TRUE) return 12;
+  if (tag_of(v) == MRBBC_NIL) return 4; /* CRuby's words (MRBBC_W_* of the word layouts) */
+  if (tag_of(v) == MRBBC_FALSE) return 0;
+  if (tag_of(v) == MRBBC_TRUE) return 20;
   return (uintptr_t)((uint64_t)v->i ^ ((uint64_t)v->tag << 56));
 #else
   return (uintptr_t)v->w;
@@ -26585,7 +26660,7 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     MV closed, empty;
     mrbbc_getiv(&closed, &r[0], "file_closed");
     if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
-    mrbbc_getiv(&r[2], &r[0], "file_data");
+    file_rest(&r[2], &r[0]);
     if (tag_of(&r[2]) != MRBBC_STR) mrbbc_raise("IOError", "not opened for reading");
     empty = new_str_value("", 0);
     mrbbc_setiv(&r[0], "file_data", &empty);
