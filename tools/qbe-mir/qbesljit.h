@@ -15,6 +15,7 @@
 typedef struct QbeSljit QbeSljit;
 typedef struct Fn Fn;
 typedef struct Blk Blk;
+typedef struct { uint64_t start, len, lp, act; } QmslSite;
 
 QbeSljit *qbesljit_new(void);
 void qbesljit_free(QbeSljit *);
@@ -52,6 +53,51 @@ void qbesljit_gdb(QbeSljit *, int on);
    table GDB gets (a label at each), as MIR's marks do for MIR's code */
 void qbesljit_srcfile(QbeSljit *, const char *file);
 
+/* ---- the code cache (qbemir-cache.c): a function's code saved, and loaded in another process ----
+   A function's code and the places in it that hold an address: a symbol's (a patched constant or call, the symbol's
+   MIR item plus off; a thread-local one's offset in the block, item 0 or the import resolved to another unit's
+   offset), a call cell's (QSL_CELL: the symbol's address, made the callee's stub's word or a cell of the reference),
+   an LSDA typeinfo's (tyid: only bound), or qbesljit's own (QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN: the count, its SHot and
+   the out-of-line helper, which qbesljit_put makes anew; QSL_DYNALLOC, QSL_DYNFREE: the dynamic allocs' helpers;
+   QSL_EHTLS: the 4-byte offset of this thread's EH flag from fs, which another process may have elsewhere). The exception tables' static parts are those
+   qbesljit_link made the LSDA of. */
+enum { QSL_SYM, QSL_CALL, QSL_TYPE, QSL_CELL, QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN, QSL_DYNALLOC, QSL_DYNFREE, QSL_EHTLS };
+typedef struct {
+	size_t at;          /* offset in the code of the place sljit_set_const / sljit_set_jump_addr patch */
+	int kind, tyid;
+	int64_t off;
+	void *item;         /* (a MIR_item_t; 0 for none) */
+} QslRef;
+typedef struct {
+	const char *name;
+	const unsigned char *code;
+	size_t len;
+	int hot;            /* the code counts for tiering (and its entry is a stub) */
+	int dyn;            /* dynamic allocs: their area's slot at dynoff from the CFA (the FDE's personality is dynpers) */
+	int64_t dynoff;
+	QslRef *ref;
+	size_t nref;
+	int ehkind;         /* 0: no exception tables */
+	QmslSite *site;     /* (offsets in the code) */
+	size_t nsite;
+	const unsigned char *act, *spec;
+	size_t nact, nspec;
+	int types, nty;
+} QslFn;
+/* the number of functions, and function n (its ref is allocated: free it); 0 when it is not linked */
+size_t qbesljit_count(QbeSljit *);
+int qbesljit_get(QbeSljit *, size_t n, QslFn *);
+void *qbesljit_entry(QbeSljit *, size_t n);
+/* Load a function saved by qbesljit_get: its code copied into executable memory and, when f->hot, a stub and a count
+   made (with qbesljit_tier's count and hot()). Returns its index; qbesljit_entry gives its entry (the stub) at once.
+   Then qbesljit_putlink patches its references with val[r] (each ref's value: a symbol's address plus off, a
+   typeinfo's address for QSL_TYPE; ignored for tiering's own) and registers its unwind tables; qbesljit_putdone
+   ends the load (GDB's JIT interface: the functions in one object), or qbesljit_drop forgets them all. -1 on
+   failure. */
+long qbesljit_put(QbeSljit *, const QslFn *f);
+void qbesljit_putlink(QbeSljit *, size_t n, const uint64_t *val);
+void qbesljit_putdone(QbeSljit *);
+
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
 /* the C ABI class of aggregate type ty (qbemir-arch.h's AClass: on x86-64 QBE's amd64/sysv.c): in memory, or ncls
    parts, part n of class cls[n] at offset off[n] */
@@ -64,7 +110,6 @@ void *qmsl_personality(int kind);
 long *qmsl_ehflag(void);
 int qmsl_ehshared(void);
 /* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
-typedef struct { uint64_t start, len, lp, act; } QmslSite;
 void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,
                  size_t *nspec, int *types, int *nty);
 unsigned char *qmsl_lsda(QmslSite *v, size_t nv, const unsigned char *act, size_t nact, int types, const uint64_t *ty,

@@ -35,8 +35,19 @@ r=$(QBEMIR_SLJIT_FORCE=1 QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests
 echo "--sljit, all functions sljit's (QBEMIR_SLJIT_FORCE): $(tail -1 <<<"$r")"
 grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep -A2 FAIL <<<"$r"; fail=1; }
 
+# frame records across the tiers: some of frame_chain.ssa's functions sent to MIR (QBEMIR_SLJIT_MIR)
+for m in up1,top up2,ra mid top,ra,mid up1,up2,ra,mid; do
+  r=$(QBEMIR_SLJIT_MIR=$m QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" "$root/tests/qbe-mir/il/frame_chain.ssa" 2>&1)
+  grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { echo "frame_chain.ssa with $m MIR's: FAIL"; grep FAIL <<<"$r"; fail=1; }
+done
+echo "frame_chain.ssa with some functions MIR's: done"
+
 ${CXX:-g++} -O2 -I "$root/tools/qbe-mir" "$d/eh-host.cpp" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/eh-host" || exit 1
 if "${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit; then echo "exceptions through sljit's frames: ok"; else echo "exceptions through sljit's frames: FAIL"; fail=1; fi
+mkdir "$tmp/ehc"   # the same from qbemir's code cache: filled, then the whole image loaded
+if "${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc" >/dev/null && r=$("${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc") &&
+   grep -q "from the cache's image" <<<"$r"; then echo "exceptions through sljit's frames, from the code cache: ok"
+else echo "exceptions through sljit's frames, from the code cache: FAIL: $r"; fail=1; fi
 
 ${CC:-cc} -O2 -I "$root/tools/qbe-mir" "$d/bench.c" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/bench" || exit 1
 for fa in "kdot 50" "kmatmul 2" "kcollatz 5" "kfib 20"; do

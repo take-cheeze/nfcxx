@@ -328,18 +328,44 @@ qsl_tpoff(void *addr, int32_t *off)
 	return 1;
 }
 
-/* the word at tp + off into a0 (SLJIT_R0: free after a call, its result stored), and a jump when not 0:
-   ld a0, off(tp), or lui a0, hi; add a0, a0, tp; ld a0, lo(a0) */
-struct sljit_jump *
-qsl_tptest(struct sljit_compiler *C, int32_t off)
+/* the word at tp + off into a0 (SLJIT_R0: free after a call, its result stored), always in the form that takes any
+   offset, so that the code cache can set another (qsl_tpset): lui a0, hi; add a0, a0, tp; ld a0, lo(a0); then a jump
+   when a0 is not 0 */
+const size_t qsl_tplen = 12;
+
+static void
+tpimm(uint32_t w[3], int32_t off)
 {
-	if (off >= -2048 && off < 2048)
-		ins(C, (uint32_t)(off & 0xfff) << 20 | 4 << 15 | 3 << 12 | 10 << 7 | 0x03);
-	else {
-		int32_t hi = (int32_t)(((int64_t)off + 0x800) >> 12), lo = off - (int32_t)((uint32_t)hi << 12);
-		ins(C, ((uint32_t)hi & 0xfffff) << 12 | 10 << 7 | 0x37);
-		ins(C, 4 << 20 | 10 << 15 | 10 << 7 | 0x33);
-		ins(C, (uint32_t)(lo & 0xfff) << 20 | 10 << 15 | 3 << 12 | 10 << 7 | 0x03);
-	}
+	int32_t hi = (int32_t)(((int64_t)off + 0x800) >> 12), lo = off - (int32_t)((uint32_t)hi << 12);
+	w[0] = ((uint32_t)hi & 0xfffff) << 12 | 10 << 7 | 0x37;
+	w[1] = 4 << 20 | 10 << 15 | 10 << 7 | 0x33;
+	w[2] = (uint32_t)(lo & 0xfff) << 20 | 10 << 15 | 3 << 12 | 10 << 7 | 0x03;
+}
+
+void
+qsl_tpload(struct sljit_compiler *C, int32_t off)
+{
+	uint32_t w[3];
+	tpimm(w, off);
+	for (int n = 0; n < 3; n++)
+		ins(C, w[n]);
+}
+
+struct sljit_jump *
+qsl_tpjump(struct sljit_compiler *C)
+{
 	return sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
 }
+
+void
+qsl_tpset(unsigned char *p, int32_t off)
+{
+	uint32_t w[3];
+	tpimm(w, off);
+	memcpy(p, w, 12);
+}
+
+/* the frame record (qbesljit.c, pbframe): in s0, MIR's frame pointer, which is sljit's SLJIT_S0 (so the function's
+   parameters come from the argument registers, and the register allocator keeps no temporary in a saved register);
+   sljit's prologue stores ra at CFA - 8 */
+const int qsl_fprec = 0;

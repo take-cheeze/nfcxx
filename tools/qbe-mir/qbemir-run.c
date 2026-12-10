@@ -7,7 +7,8 @@
    (QBE's tests keep their C drivers this way). After linking, main(argc, argv) of any unit runs and its value is the
    exit status. --eager compiles every function at link time (the default compiles each on its first call); --dump
    prints the MIR of every unit on standard error; --time prints the time of each step on standard error (with --cache
-   also, at exit, how many functions came from the cache and how many were compiled); --cache DIR keeps the machine
+   also, at exit, how many functions came from the cache, how many were compiled and how many units were parsed);
+   --cache DIR keeps the machine
    code in DIR for the next run of the same units (qbemir_cache); --sljit compiles each function sljit can take with
    sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same), and hot ones again with
    MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none); -l loads a shared library (-lstdc++, or a path) whose
@@ -74,9 +75,12 @@ savecache(void)
 	size_t ld, mk;
 	if (qbemir_cache_save(theq))
 		fprintf(stderr, "qbemir-run: the cache could not be written\n");
+	size_t parsed, tiered;
+	int whole = qbemir_cache_whole(theq, &parsed, &tiered);
 	qbemir_cache_stats(theq, &ld, &mk);
 	if (timing)
-		fprintf(stderr, "qbemir-run: %zu functions from the cache, %zu compiled\n", ld, mk);
+		fprintf(stderr, "qbemir-run: %zu functions from the cache, %zu compiled, %zu units parsed%s%s\n", ld, mk, parsed,
+		        whole ? " (the whole image)" : "", tiered ? " (tiered code from the cache)" : "");
 }
 
 int

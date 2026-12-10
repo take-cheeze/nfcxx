@@ -276,12 +276,29 @@ qsl_tpoff(void *addr, int32_t *off)
 	return 1;
 }
 
-/* cmp qword fs:[off], 0, and a jump when not 0 */
-struct sljit_jump *
-qsl_tptest(struct sljit_compiler *C, int32_t off)
+/* cmp qword fs:[off], 0 (10 bytes, the offset in the last 4 but one byte: 64 48 83 3c 25 off32 00), then a jump on
+   the flags */
+const size_t qsl_tplen = 10;
+
+void
+qsl_tpload(struct sljit_compiler *C, int32_t off)
 {
 	unsigned char b[10] = {0x64, 0x48, 0x83, 0x3c, 0x25, 0, 0, 0, 0, 0};
 	memcpy(b + 5, &off, 4);
 	sljit_emit_op_custom(C, b, 10);
+}
+
+struct sljit_jump *
+qsl_tpjump(struct sljit_compiler *C)
+{
 	return sljit_emit_jump(C, SLJIT_NOT_EQUAL);
 }
+
+void
+qsl_tpset(unsigned char *p, int32_t off)
+{
+	memcpy(p + 5, &off, 4);
+}
+
+/* the frame record (qbesljit.c, pbframe): rbp is sljit's SLJIT_S4 */
+const int qsl_fprec = 4;

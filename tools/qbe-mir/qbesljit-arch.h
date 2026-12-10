@@ -7,7 +7,9 @@
                             qsl_classify, qsl_argreg, qsl_retreg, qsl_vasave, qsl_callreg, qsl_callpre, qsl_call
      code size              qsl_codesize
      unwinding              QslPrologue, qsl_prologue
-     exceptions             qsl_tpoff, qsl_tptest (0 from qsl_tpoff: the flag through its address instead)
+     exceptions             qsl_tpoff, qsl_tplen, qsl_tpload, qsl_tpjump, qsl_tpset (0 from qsl_tpoff: the flag
+                            through its address instead)
+     frame records          qsl_fprec (-1: none, a function that reads its frame pointer is MIR's)
      tiering                qsl_stubsize, qsl_stubto, qsl_stubinit, qsl_hotcall
    A target with qsl_abi 0 leaves to MIR what sljit's own calls cannot do; its qsl_classify ... qsl_call are then not
    called (they may abort). */
@@ -72,10 +74,23 @@ int qsl_prologue(const unsigned char *p, size_t len, QslPrologue *g);
 /* ---- exceptions ----
    The test after a call with a landing pad, of this thread's flag of a landed exception (an initial-exec
    thread-local, qbemir.c's eh_has) at a fixed offset from the thread pointer: qsl_tpoff, whether addr (the flag as
-   this thread sees it) is at one the test can reach, and that offset; qsl_tptest, the test, a jump taken when the
-   word at the thread pointer + off is not 0 (it may use SLJIT_R0 and the flags) */
+   this thread sees it) is at one the test can reach, and that offset. The test: qsl_tpload, raw instructions of
+   qsl_tplen bytes that read the word at the thread pointer + off (they may set SLJIT_R0 and the flags), then
+   qsl_tpjump, a jump taken when it is not 0. qsl_tpset puts another offset into qsl_tpload's instructions at p (the
+   code cache, loading code another process made; the instructions take any offset qsl_tpoff accepts). */
 int qsl_tpoff(void *addr, int32_t *off);
-struct sljit_jump *qsl_tptest(struct sljit_compiler *c, int32_t off);
+extern const size_t qsl_tplen;
+void qsl_tpload(struct sljit_compiler *c, int32_t off);
+struct sljit_jump *qsl_tpjump(struct sljit_compiler *c);
+void qsl_tpset(unsigned char *p, int32_t off);
+
+/* ---- frame records ----
+   A function that calls __pathb_retaddr or __pathb_frameaddr keeps a frame record (qbesljit.c, pbframe) in the
+   register MIR's frames use as the frame pointer, which must be sljit's SLJIT_S(qsl_fprec): the register allocator
+   then uses S0..S(qsl_fprec - 1) (below 4, the parameters are read from the argument registers, as for qsl_abi's
+   calls), and the return address must be at CFA - 8 (sljit's prologue). -1: no such register, the function is
+   MIR's. */
+extern const int qsl_fprec;
 
 /* ---- tiering ----
    a function's tier-up stub: qsl_stubsize bytes, the code qsl_stubinit writes, which jumps to the 8-byte target at

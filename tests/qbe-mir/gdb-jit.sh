@@ -90,14 +90,14 @@ export function w \$main() {
 }
 EOF
 
-# the sljit tier: mirmid and mirleaf are MIR's (an env parameter), the others sljit's
+# the sljit tier: mirmid and mirleaf are MIR's (QBEMIR_SLJIT_MIR names them), the others sljit's
 cat > "$d/slmir.ssa" <<'EOF'
 export function w $slleaf(l %p) {
 @s
 	%v =w loadw %p
 	ret %v
 }
-export function w $mirmid(env %e, l %p, l %n) {
+export function w $mirmid(l %p, l %n) {
 @s
 	%b =l alloc8 %n
 	storel %p, %b
@@ -113,7 +113,7 @@ export function w $main() {
 }
 EOF
 cat > "$d/mirsl.ssa" <<'EOF'
-export function w $mirleaf(env %e, l %p, l %n) {
+export function w $mirleaf(l %p, l %n) {
 @s
 	%b =l alloc8 %n
 	storel %p, %b
@@ -204,19 +204,25 @@ sl() {   # sl NAME OUT FUNCTION...: each FUNCTION was sljit's in the run
     grep -q "qbemir sljit: \\\$$f: [0-9]* bytes" "$out" || { echo "FAIL $name: \$$f is not sljit's"; fail=$((fail+1)); return 1; }
   done
 }
-QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl1" run bt -- --sljit slmir.ssa
-sl "sljit called from MIR" "$d/sl1" slleaf main && \
+mir() {   # mir NAME OUT FUNCTION...: each FUNCTION was MIR's in the run
+  local name=$1 out=$2 f; shift 2
+  for f in "$@"; do
+    grep -q "qbemir sljit: \\\$$f: MIR's" "$out" || { echo "FAIL $name: \$$f is not MIR's"; fail=$((fail+1)); return 1; }
+  done
+}
+QBEMIR_SLJIT_MIR=mirmid,mirleaf QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl1" run bt -- --sljit slmir.ssa
+sl "sljit called from MIR" "$d/sl1" slleaf main && mir "sljit called from MIR" "$d/sl1" mirmid && \
   check "crash in sljit code called from MIR's" "$d/sl1" "#0 .* in slleaf \(\)" "#1 .* in mirmid \(\)" "#2 .* in main \(\)" \
     "main \(.*qbemir-run\.c"
-QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl2" run bt -- --sljit --eager mirsl.ssa
-sl "MIR called from sljit" "$d/sl2" slmid main && \
+QBEMIR_SLJIT_MIR=mirmid,mirleaf QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl2" run bt -- --sljit --eager mirsl.ssa
+sl "MIR called from sljit" "$d/sl2" slmid main && mir "MIR called from sljit" "$d/sl2" mirleaf && \
   check "crash in MIR's code called from sljit's" "$d/sl2" "#0 .* in mirleaf \(\)" "#1 .* in slmid \(\)" "#2 .* in main \(\)" \
     "main \(.*qbemir-run\.c"
 QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl3" "break middle" run bt -- --sljit leaf.ssa middle.ssa main.ssa
 sl "sljit breakpoint" "$d/sl3" leaf middle main && \
   check "breakpoint by name, sljit" "$d/sl3" "#0 .* in middle \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
 # (sljit's callers jump through the stub's target word, so the stub runs for calls from the host and MIR)
-gdbrun "$d/sl4" "break 'main [entry]'" run bt -- --sljit mirsl.ssa
+QBEMIR_SLJIT_MIR=mirmid,mirleaf gdbrun "$d/sl4" "break 'main [entry]'" run bt -- --sljit mirsl.ssa
 check "breakpoint on a tier-up stub" "$d/sl4" "#0 .* in main \[entry\] \(\)" "#1 .* main \(.*qbemir-run\.c"
 QBEMIR_TIERUP=1 gdbrun "$d/sl5" "break tleaf" run bt continue bt continue bt "info breakpoints" -- --sljit tier.ssa
 # (riscv64: GDB's prologue analysis takes the load of MIR's tleaf, its first instruction, for prologue and puts the
