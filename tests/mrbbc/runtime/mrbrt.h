@@ -330,6 +330,19 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second);
  * parameters the call gave, which the body's jumps choose the defaults by. Nothing is checked here: the count is checked by
  * mrbbc_find. */
 long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape);
+/* Rest parameters that do not escape (mrbrt.c): mrbbc_vrest_bind is mrbbc_bind of a method (strict) that leaves the count of
+ * the rest arguments in R(rest) and copies them to ext[1..n] (or makes the Array past MRBBC_VREST_MAX).
+ * R(rest), and a copy of it, then holds the count or the Array: force makes the Array, getidx, getidx0 and send0 (size
+ * or length 0, empty? 1, first 2, last 3) read either, and arycat, argv, argv_kw and argc pass it on to a splat call. */
+long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long shape);
+void mrbbc_vrest_force(MV *rest, const MV *ext);
+void mrbbc_vrest_getidx(MV *dst, const MV *recv, const MV *idx, MV *rest, const MV *ext);
+void mrbbc_vrest_getidx0(MV *dst, const MV *rest, const MV *ext);
+void mrbbc_vrest_send0(MV *dst, const MV *recv, const MV *ext, long code);
+void mrbbc_vrest_arycat(MV *dst, MV *src);
+MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext);
+MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw);
+long mrbbc_vrest_argc(const MV *rx);
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 
 /* Keyword parameters (vm.c's KEY_P, KARG and KEYEND) on the kdict of a method: whether it has the key, its value (the key is
@@ -350,6 +363,8 @@ void mrbbc_hash_cat(MV *hash, const MV *src);
 /* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
 void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
+/* the flag of a splat call's `**h` (n = 15): 1 when the hash has a key, else 0 (a packed call is off ENTER's fast path) */
+long mrbbc_kw_flag_splat(const MV *h);
 /* OP_AREF (`a, b = x`): an array's element i, or for a value that is not an array, the value at 0 and nil otherwise. */
 void mrbbc_aref(MV *dst, const MV *v, long i);
 void mrbbc_apost_elt(MV *dst, const MV *src, long pre, long post, long k);
@@ -590,8 +605,21 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 void mrbbc_vals_sum(MV *dst, const MV *src, long n);
 void mrbbc_mret_ask(void);
 long mrbbc_mret_take(void);
+/* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
+ * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
+ * epoch; an owned instance that died; and the owned value a method returns to its caller. */
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table);
+long mrbbc_esc_epoch(void);
+void mrbbc_esc_bump(void);
+void mrbbc_obj_dead(const MV *v, long e0);
+void mrbbc_esc_ret(const MV *v, long own, long e0);
+int mrbbc_esc_take(const MV *v);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
+void mrbbc_vargs_ask(long pos, const MV *items, long n);
+long mrbbc_vargs_take(void);
+void mrbbc_vargs_fill(MV *dst, long pos, long cap);
+void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
@@ -875,6 +903,13 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+/* The builtin iterators run as a loop in the caller (iter_inline): Array#each and map, Integer#times, upto and downto */
+enum { MRBBC_IT_EACH = 0, MRBBC_IT_MAP = 1, MRBBC_IT_TIMES = 2, MRBBC_IT_UPTO = 3, MRBBC_IT_DOWNTO = 4, MRBBC_IT_SLOTS = 7 };
+int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind);
+int mrbbc_it_ary(MV *st);
+int mrbbc_it_next(MV *st, int kind);
+void mrbbc_it_push(MV *st);
+void mrbbc_it_end(MV *dst, MV *st, int kind);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */

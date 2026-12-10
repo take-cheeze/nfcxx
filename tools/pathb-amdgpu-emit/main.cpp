@@ -1044,7 +1044,7 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
       {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
       {"__nfcxx_fmaxf", {"llvm.maxnum.f32", 2}}, {"__nfcxx_fminf", {"llvm.minnum.f32", 2}},
       {"__nfcxx_sin_approx", {"llvm.sin.f32", 1}}, {"__nfcxx_cos_approx", {"llvm.cos.f32", 1}},
-      {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
+      {"__nfcxx_exp2_approx", {"llvm.exp2.f32", 1}}, {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
   auto fcall = [&](const std::string &fn, const std::vector<std::string> &as) {
     std::string sig, list;
     for (size_t i = 0; i < as.size(); i++) {
@@ -1092,6 +1092,21 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     std::string t = tmp();
     ins(t + " = fmul float " + operand(*args[0]).text + ", 0x3FF7154760000000");  // log2(e)
     return Val{fcall("llvm.exp2.f32", {t}), kF32};
+  }
+  if (name == "__nfcxx_tanh_approx") {
+    // -use_fast_math's tanhf: 1 - 2 / (2^(2|x| log2(e)) + 1) with the sign of x (the PTX path's tanh.approx.f32)
+    nargs(1);
+    value();
+    const std::string x = operand(*args[0]).text;
+    std::string a = fcall("llvm.fabs.f32", {x});
+    std::string t = tmp();
+    ins(t + " = fmul afn float " + a + ", 0x4007154760000000");  // 2 log2(e)
+    std::string e = fcall("llvm.exp2.f32", {t});
+    std::string p = tmp(), q = tmp(), r = tmp();
+    ins(p + " = fadd afn float " + e + ", 1.0");
+    ins(q + " = fdiv afn float 2.0, " + p);
+    ins(r + " = fsub afn float 1.0, " + q);
+    return Val{fcall("llvm.copysign.f32", {r, x}), kF32};
   }
   if (name == "__nfcxx_logf") {
     nargs(1);

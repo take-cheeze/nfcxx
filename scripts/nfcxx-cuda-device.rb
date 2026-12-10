@@ -503,6 +503,9 @@ class CudaDevicePlan
     inl << "--fast-math" if fast_math == "1"
     inl << "--checks=off" if device_checks == "0"
     inl << "--check-merge=off" if check_merge == "0"
+    inl << "--assume-sink=off" if assume_sink == "0"
+    inl << "--hoist-parts=on" if hoist_parts == "1"
+    inl << "--dead-frame=off" if dead_frame == "0"
     inl << "--check-prove=off" if check_prove == "0"
     inl << "--nc=off" if read_only_cache == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
@@ -534,7 +537,9 @@ class CudaDevicePlan
           status = group(soft: true) do
             emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", default_jobs)])
             names.each do |g|
-              run_cmd(@ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
+              # through scripts/ptxas-occupancy.rb (NFCXX_CUDA_OCCUPANCY=0: ptxas alone)
+              pre = occupancy == "1" ? [env("RUBY", "ruby"), "#{@root}/scripts/ptxas-occupancy.rb"] : []
+              run_cmd(*pre, @ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
             end
           end
           raise CudaStop.new(status) unless status.zero?
@@ -562,6 +567,18 @@ class CudaDevicePlan
   # NFCXX_CUDA_CHECK_MERGE=0: each check traps where it is. On by default: the checks of a run of loads and arithmetic
   # share one trap before the run's next store, call or branch (pathb-ptx-emit --check-merge), so the loads issue together
   def check_merge = env("NFCXX_CUDA_CHECK_MERGE", "1")
+  # NFCXX_CUDA_ASSUME_SINK=0: a __builtin_assume's trap stays where the assume is. On by default: with the check merging, it
+  # is placed at the end of the straight code after it, so the loads there issue before it (pathb-ptx-emit --assume-sink)
+  def assume_sink = env("NFCXX_CUDA_ASSUME_SINK", "1")
+  # NFCXX_CUDA_HOIST_PARTS=1: an element address's 64-bit parts made inside an if move up before the if when their
+  # operands are the same there, and the next if's address reuses them (pathb-ptx-emit --hoist-parts; a pointer read
+  # from a slot in registers is that register while no store changes it). Off by default: flash_attn_ext_vec's SASS gets
+  # smaller but the kernel slower (docs/notes/gpu.md)
+  def hoist_parts = env("NFCXX_CUDA_HOIST_PARTS", "0")
+  # NFCXX_CUDA_DEAD_FRAME=0: a function keeps its local depot when nothing reads it. On by default: a frame whose pointer
+  # only feeds dead address computations (slots of inlined helpers that all became registers) goes, with those lines;
+  # ptxas drops the dead adds but keeps the stack (pathb-ptx-emit --dead-frame)
+  def dead_frame = env("NFCXX_CUDA_DEAD_FRAME", "1")
   # NFCXX_CUDA_CHECK_PROVE=0: every check stays. On by default: a check that a range analysis of the function's registers
   # shows can never fail is dropped, the ranges bounded by .maxntid and by the __builtin_assume checks (pathb-ptx-emit
   # --check-prove, tools/pathb-ptx-emit/check_prove.cpp)
@@ -587,6 +604,10 @@ class CudaDevicePlan
   # index plus a constant becomes a load offset, (i + c) * n a 64-bit row base plus c * n), as nvcc assumes too. nvcc has
   # no -fwrapv for device code. The PTX path only: the AMD path's IR is not marked.
   def nsw = env("NFCXX_CUDA_NSW", "1")
+  # NFCXX_CUDA_OCCUPANCY=0: ptxas alone. On by default: a kernel with __launch_bounds__ whose register count misses one
+  # more block per SM by one allocation step (8 registers a thread) is compiled again with that cap, kept when nothing
+  # spills (scripts/ptxas-occupancy.rb)
+  def occupancy = env("NFCXX_CUDA_OCCUPANCY", "1")
   def nsw_opts = nsw == "1" && !amd? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
@@ -691,8 +712,12 @@ class CudaDevicePlan
     text << "group-lines #{env("NFCXX_CUDA_GROUP_LINES")}\n" if env("NFCXX_CUDA_GROUP_LINES")
     text << "runtime-unroll #{runtime_unroll}\n" unless runtime_unroll == "1"
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
+    text << "assume-sink #{assume_sink}\n" unless assume_sink == "1"
+    text << "hoist-parts #{hoist_parts}\n" unless hoist_parts == "0"
+    text << "dead-frame #{dead_frame}\n" unless dead_frame == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
     text << "nsw #{nsw}\n" unless nsw == "1"
+    text << (occupancy == "1" ? sha_line(File.join(@root, "scripts", "ptxas-occupancy.rb")) : "occupancy #{occupancy}\n")
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")
