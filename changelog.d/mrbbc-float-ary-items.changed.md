@@ -1,0 +1,1 @@
+- mrbbc: an Array literal keeps the Float items that operators store into it unboxed (doubles beside the items) until the runtime first reads it; the inline index gives them to Float operators, so the perceptron benchmark allocates 7 Floats instead of 60,004.

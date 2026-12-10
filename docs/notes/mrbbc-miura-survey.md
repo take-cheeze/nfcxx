@@ -232,7 +232,9 @@ In order of the expected gain on the programs above:
    is remade in place when the site runs again (81 M to 69 M instructions on its micro-benchmark). Floats that would
    escape into a box: **done** for those that cross calls and indexes, a method's Float return read by an operator, and
    Float instance variables set from an operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates
-   1 Float instead of 220,001, nn 60,004 instead of 260,004. Not done: Float items of an Array, stack
+   1 Float instead of 220,001, nn 60,004 instead of 260,004. Float items of an Array: **done** for the stores of an
+   operator's result into a literal Array that the runtime has not read (see "Float items of Arrays" in
+   `mrbbc-pathb.md`): nn allocates 7 Floats instead of 60,004 (38.3 M to 33.4 M instructions). Not done: stack
    allocation and scalar replacement of objects, the frame of a `map`, `select` or `reject` site on the stack, `BLOCK`
    values reused, `*args` that a block builtin such as `each` walks or that is passed whole to a method that only
    indexes it.

@@ -2585,10 +2585,76 @@ Valgrind instruction counts, layout 8, QBE. Mandelbrot allocates nothing now, bu
 worse once the locals no longer need boxing at the return. Of the other benchmarks, arrays goes from 74.4 M to 72.3 M and
 strings from 118.4 M to 118.0 M; blocks from 197.7 M to 202.5 M: `s += x * x` in a block now keeps the product unboxed
 across its SETUPVAR, and on Integers that costs the unboxed operator's flag tests. Not done: Float items of an Array (nn's remaining 60,000 are
-`w[j] += ...` stores), a Float returned by a method with a catch table or through a block, a double given out of an
+`w[j] += ...` stores; done, see "Float items of Arrays" below), a Float returned by a method with a catch table or through a block, a double given out of an
 instance variable to a local (that would need the variable's box to be made later, or its identity to be its bits), a
 free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where
 the lowered code does not read Floats.
+
+#### Float items of Arrays
+
+After "Floats across calls", nn's 60,004 remaining boxes were its `w[j] += 0.01 * err * row[j]` stores: a Float that an
+operator computed in a double was boxed only to be put in an Array, and read back by the next operator. An Array may now
+keep such an item unboxed, in the layouts where the lowered code reads Floats (`flt_inline`: a value word as wide as a
+pointer).
+
+- **The representation.** `MAry` has a fourth field, `fd`, the doubles of the unboxed items (NULL until the first one). An
+  unboxed item is the word 8 (`MRBBC_W_FLTIV`, as for instance variables: an immediate the collector skips, never a
+  value) and its double is `fd[i]`. Only an Array whose header has the new `fitems` bit (bit 4 of the byte after the
+  kind) holds such items.
+- **Who sees them: no runtime code.** `mrbbc_ary_lit`, the literal arrays of the lowered code, sets `fitems` on the
+  Array it hands back. `ary_of`, through which the runtime reads every Array (about 490 places, the gems and the
+  compatibility layer's `RARRAY_PTR` included), clears it: when the bit is set it calls `ary_flt_seen`, which boxes the
+  unboxed items into their slots, frees `fd` and clears the bit for good (it is never set again). So an Array has unboxed
+  items only while no runtime code has read it since it was made, and no runtime code can hold its items across a call
+  back into the lowered code (an `each` that yields to a block storing into the same Array has read it first). Every
+  runtime path (each, map, sort, dup, inspect, ==, hash, Marshal, pack, a nested Array's inspect, ...) sees boxed
+  values, unchanged. `ary_flt_seen` runs inside `ary_of`, where a caller may hold new objects in C locals only, so it
+  allocates its boxes without collecting (the next allocation collects). The collector skips the word 8, and
+  `free_object` frees `fd`.
+- **Stores** (`fset_at`, `fset_move`, `emit_ary_set_flt`). A SETIDX whose value is an operator's (`+ - * /`) unboxed
+  result, directly (`a[i] = x * y`) or through a MOVE into the value register (`w[j] += ...`, across instructions that do
+  not touch it), stores the double when the receiver is an Array with `fitems` and not frozen and the index is in range:
+  the item becomes 8 and `fd[i]` the double (`mrbbc_ary_fd` makes `fd`, one double per item of room, at the first such
+  store; the length cannot change while the bit is set, as only the runtime changes it). Neither the value register nor
+  R[a], where SETIDX leaves its value, may be read after it. Otherwise (a Hash, a frozen Array, an index past the end,
+  an Array the runtime has read or made) the Float is boxed into the value register and the ordinary paths run. Only an
+  operator's result is stored so: it has no box yet. A local's Float may have one (`x = a * b; v[0] = x; v[0].equal?(x)`),
+  so a MOVE from an unboxed local boxes as before.
+- **Reads** (`fidx_site`, `emit_ary_fitem`). The inline GETIDX (`emit_ary_get`) tests the item for 8. When its result is
+  read by a Float operator (`unboxed_reader`, operators only, as for an instance variable), it gives the double to that
+  operator and leaves the register. Any other read boxes the item into its slot first (`mrbbc_ary_fbox`), so this read
+  and every later one, the runtime's included, give the same object (`a[0].equal?(a[0])`, a stable `object_id`).
+- **Only where a store can happen** (`fitem_scan`). A program none of whose functions has both a SETIDX and a `+ - * /`
+  never makes an unboxed item, and its GETIDX neither tests for one nor gives a double (which would cost an Integer
+  operand of the reader a flag test: the pairs-and-minimums benchmark lost 3% with it). A module of the open world
+  (`--module`) always tests, as another module may store one.
+- **The iterators.** `mrbbc_it_begin` reads an Array receiver through `ary_of`, so the steps of the inline iterators
+  (`it_ary_step`, `mrbbc_it_next`) read it without the test.
+
+The identity of an item stays as it was: a double given out goes only to a Float operator, and an item's box is made once,
+by the first read that needs a value, and kept in the slot. `x = a[0]; a[0] += 1.0; x` keeps the old Float (a store makes
+a new item, as before). `float_ary_items.rb` covers the perceptron, value reads before and after a store, the runtime's
+readers (each, map, sort, dup, ==, hash, join, include?, index, first, last, reverse, min, max, to_s, inspect), stores
+after the runtime read the Array, an Array nested in another and in a Hash, a store past the end, a Hash and an
+`Array.new` receiver, Integer and `nil` items, negative indices, more items than the inline ones, a literal made in a loop
+(run it with `MRBBC_GC_THRESHOLD=1` too); `rterr/float_ary_items_frozen.rb` a frozen Array with unboxed items.
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| nn (a perceptron, 5,000 epochs) | 60,004 | 7 | 38.3 M | 33.4 M |
+| vec | 1 | 1 | 95.3 M | 95.3 M |
+| mandel | 0 | 0 | 137.5 M | 137.5 M |
+| arrays | 0 | 0 | 72.3 M | 72.3 M |
+| blocks | 0 | 0 | 202.7 M | 202.7 M |
+| strings | 0 | 0 | 118.4 M | 118.8 M |
+| iters | 0 | 0 | 475.4 M | 476.3 M |
+
+Valgrind instruction counts, layout 8, QBE. The test in `ary_of` costs strings and iters a little (+0.35% and +0.2%):
+GCC saves more registers in `mrbbc_send0` and `mrbbc_it_next`, which read Arrays on paths these programs do not take.
+Not done: the items of an Array the runtime made (`Array.new(n, 0.0)`, `map`'s result, `dup`) or that it has read once
+(an Array passed to a method that only indexes it is still read inline; one given to `each` is not), a literal whose
+items are operator results (`[x * 2.0, y]` boxes them, then they are kept boxed), a Float method result or local stored
+into an Array, and a Float item of an Array read by a value read and then by an operator (it is boxed in its slot).
 
 ### Opcodes
 

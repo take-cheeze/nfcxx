@@ -364,6 +364,7 @@ struct Shared {
   std::map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
                                                  // method, main program or class body its chain of blocks starts in)
   std::set<std::string> defined;                 // the names a TDEF of the program defines
+  bool fitems = false;  // some function may store an operator's Float in an Array unboxed (Float items of Arrays: fitem_scan)
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
   std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils, Process, Open3) the send's receiver is, or ""
@@ -1077,7 +1078,8 @@ std::string open_if_index(Ctx &c, const std::string &addr, int &opened) {
 // The address of element i of the Array p when i is in range: a negative i counts from the end (i + len), as Array#[]
 // and Array#[]= take it. Opens an `if` block that runs when it is in range, adding it to `opened`. `idx_const` is set for
 // a constant index i >= 0 (GETIDX0's), which needs no adjustment.
-std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, bool idx_const, int &opened) {
+std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, bool idx_const, int &opened,
+                            std::string *off_out = nullptr) {
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh(), j = i, in = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -1100,6 +1102,7 @@ std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, 
   c.line("(let " + items + " (ptr unsigned_char) (load (ptr unsigned_char) " + ipp + "))");
   c.line("(let " + off + " " + it + " (wmul " + it + " " + j + " (const " + it + " " + vsize() + ")))");
   c.line("(let " + e + " (ptr unsigned_char) (offset " + items + " " + off + "))");
+  if (off_out != nullptr) *off_out = off;
   return e;
 }
 
@@ -1109,14 +1112,20 @@ void close_ifs(Ctx &c, int opened) {
   c.line(s);
 }
 
+struct Unboxed;
+void emit_ary_fitem(Ctx &c, const std::string &p, const std::string &e, const std::string &off, const Unboxed *give,
+                    const std::string &done);
+
 // dst = recv[idx] when recv is an Array and idx an Integer (in range: an index out of it gives nil, on the slow path),
 // then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0).
 void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
-                  const std::string &done) {
+                  const std::string &done, const Unboxed *give = nullptr, bool fitems = false) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   const std::string i = idx.empty() ? "(const " + ary_ity() + " " + num(idx_const) + ")" : open_if_index(c, idx, opened);
-  const std::string e = open_if_element(c, p, i, idx.empty(), opened);
+  std::string off;
+  const std::string e = open_if_element(c, p, i, idx.empty(), opened, &off);
+  if (fitems && flt_inline()) emit_ary_fitem(c, p, e, off, give, done);  // (Float items of Arrays)
   c.line("(copy " + vsize() + " " + dst + " " + e + ")");
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
@@ -1160,6 +1169,84 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 struct Unboxed {
   std::string d, flag;
 };
+
+// Float items of Arrays (docs/notes/mrbbc-pathb.md): an Array that a literal of the lowered code made and the runtime has not
+// read since (the header's fitems bit, bit 4 of the byte after the kind; mrbrt.c's ary_flt_seen) may keep a Float item
+// unboxed: the item is the word 8 (MRBBC_W_FLTIV) and its double is in MAry.fd, the field after items. The byte offset off
+// of the item counts value words; a double is 8 bytes.
+std::string ary_fd_addr(Ctx &c, const std::string &p, const std::string &off) {
+  const std::string it = ary_ity(), fdp = c.fresh(), fd = c.fresh(), dp = c.fresh();
+  std::string fo = off;
+  if (g_value_bytes != 8) {
+    fo = c.fresh();
+    c.line("(let " + fo + " " + it + " (wmul " + it + " " + off + " (const " + it + " " + num(8 / g_value_bytes) + ")))");
+  }
+  c.line("(let " + fdp + " (ptr (ptr unsigned_char)) (offset " + p + " " + num(3 * g_pointer_bytes) + "))");
+  c.line("(let " + fd + " (ptr unsigned_char) (load (ptr unsigned_char) " + fdp + "))");
+  c.line("(let " + dp + " (ptr double) (offset " + fd + " " + fo + "))");
+  return dp;
+}
+
+// Before the inline GETIDX copies the item at e of the Array p: an unboxed item is given to the reader when give is set (a
+// Float operator reads the result: lower_irep's fidx_site), its double in give's pair with the flag set and dst left as it
+// is, then a jump to done; otherwise it is boxed into its slot (mrbbc_ary_fbox), so this read and every later one give the
+// same object.
+void emit_ary_fitem(Ctx &c, const std::string &p, const std::string &e, const std::string &off, const Unboxed *give,
+                    const std::string &done) {
+  const std::string w = load_word(c, e), isf = c.fresh();
+  c.line("(let " + isf + " bool (eq " + wty() + " " + w + " " + wconst(8) + "))");
+  if (give == nullptr) {
+    c.line("(if " + isf + " (then (eval (call void &\"mrbbc_ary_fbox\" " + p + " " + e + "))))");
+    return;
+  }
+  c.line("(if " + isf + " (then");
+  const std::string dp = ary_fd_addr(c, p, off), d = c.fresh();
+  c.line("(let " + d + " double (load double " + dp + "))");
+  c.line("(set " + give->d + " " + d + ") (set " + give->flag + " (const bool 1))");
+  c.line("(goto " + done + ")))");
+}
+
+// recv[idx] = the Float an operator left unboxed in u (lower_irep's fset_site) when its flag is set, recv is an Array with
+// the fitems bit and not the frozen one, and idx an Integer in range: the item becomes the word 8 and the double goes to
+// MAry.fd (made by mrbbc_ary_fd at the first such store), then a jump to done. Otherwise the Float is boxed into val, the
+// register the ordinary paths after this read.
+void emit_ary_set_flt(Ctx &c, const std::string &recv, const std::string &idx, const std::string &val, const Unboxed &u,
+                      const std::string &done) {
+  c.line("(if " + u.flag + " (then");
+  int opened = 0;
+  const std::string p = open_if_ary(c, recv, opened);
+  std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), ok = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 18)))");
+  c.line("(let " + ok + " bool (eq unsigned_char " + fm + " (const unsigned_char 16)))");
+  c.line("(if " + ok + " (then");
+  ++opened;
+  const std::string i = open_if_index(c, idx, opened);
+  std::string off;
+  const std::string e = open_if_element(c, p, i, false, opened, &off);
+  const std::string wt = wty(), fwp = c.fresh(), fw = c.fresh(), none = c.fresh(), made = c.fresh();
+  c.line("(let " + fwp + " (ptr " + wt + ") (offset " + p + " " + num(3 * g_pointer_bytes) + "))");
+  c.line("(let " + fw + " " + wt + " (load " + wt + " " + fwp + "))");
+  c.line("(let " + none + " bool (eq " + wt + " " + fw + " " + wconst(0) + "))");
+  c.line("(if " + none + " (then (let " + made + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_ary_fd\" " + p +
+         "))))");
+  const std::string dp = ary_fd_addr(c, p, off), ep = c.fresh();
+  c.line("(store double " + dp + " " + u.d + ")");
+  c.line("(let " + ep + " (ptr " + wt + ") (offset " + e + " 0))");
+  c.line("(store " + wt + " " + ep + " " + wconst(8) + ")");
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+  c.line("(eval (call void &\"mrbbc_flt_box\" " + val + " " + u.d + "))))");
+}
+
+// a fresh pair for a register's unboxed Float: the double and its flag, clear
+Unboxed unboxed_pair(Ctx &c) {
+  const Unboxed u{c.fresh(), c.fresh()};
+  c.line("(let " + u.d + " double (i2f double (const " + wty() + " 0)))");
+  c.line("(let " + u.flag + " bool (const bool 0))");
+  return u;
+}
 
 // Floats returned unboxed (flt_ret): a RETURN's operand u that a Float operator left in a double is given to the caller
 // when it asked (fret, the request taken on entry), else boxed into its register reg, as the return then reads it.
@@ -2872,6 +2959,18 @@ bool alias_method_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &ins
 // is the main program.
 // `method` is the method body that this irep is made in (for a block: the method its chain of blocks starts in; nullptr
 // for the main program and a class body). A block child records it, so that a SUPER in the block finds the method's owner.
+// Float items of Arrays (docs/notes/mrbbc-pathb.md): only a function with a SETIDX and a + - * or / stores a Float item
+// unboxed (lower_irep's fset_at). In a program with none no item is ever unboxed, and the inline GETIDX neither tests for one
+// nor gives its double to a Float operator (which would cost an Integer operand a flag test).
+void fitem_scan(Shared &sh, const std::vector<mrb::Insn> &insns) {
+  bool set = false, arith = false;
+  for (const mrb::Insn &in : insns) {
+    set = set || in.op == mrb::OP_SETIDX;
+    arith = arith || in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+  }
+  if ((set && arith) || g_module_mode) sh.fitems = true;  // (another module may store one)
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -2882,6 +2981,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   const mrb::Irep *own = kind == Kind::Method ? &irep : method;  // the method the blocks of this irep are made in
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  fitem_scan(sh, insns);
   // singleton: a def obj.name (SDEF), a method of the receiver's singleton class, dispatched like a name of a class body
   // and never a top-level method
   auto add_def = [&](std::uint32_t child, std::uint32_t sym, std::size_t pc, bool singleton) {
@@ -9846,12 +9946,50 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
            sh.defined.count("new") == 0 && sh.struct_sites.count({&irep, in.pc}) == 0 && esc_has_sinit(sh, n) &&
            in.pc != pend_leave;
   };
+  // Float items of Arrays (docs/notes/mrbbc-pathb.md): the SETIDX at k may store an operator's unboxed result R[a+2] as an
+  // unboxed item (emit_ary_set_flt) when the inline path runs (ary_index_inline, no []= of the program) and neither R[a+2] nor
+  // R[a] (where SETIDX leaves its value) is read after it before it is written; fset_move: the MOVE at j copies an operator's
+  // result into a temporary T that only such a SETIDX reads next, as `w[j] += x` does, across instructions that neither read
+  // nor write T. Only an operator's result: it has no box, so the item's box, made when a read needs a value, is its only
+  // one (a local's Float may have one already).
+  auto fset_at = [&](std::size_t k) {
+    const mrb::Insn &in = insns[k];
+    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_inline() || sh.defined.count("[]=") != 0 ||
+        sh.native_names.count("[]=") != 0)
+      return false;
+    const unsigned a = in.args.at(0);
+    return a >= irep.nlocals && dead_from(in.pc, k + 1, a) && dead_from(in.pc, k + 1, a + 2);
+  };
+  auto fset_move = [&](std::size_t j) {
+    const mrb::Insn &mv = insns[j];
+    if (mv.op != mrb::OP_MOVE || mv.args.at(0) < irep.nlocals || mv.args.at(0) == mv.args.at(1)) return false;
+    const unsigned T = mv.args.at(0);
+    for (std::size_t k = j + 1; k < insns.size(); ++k) {
+      const mrb::Insn &in = insns[k];
+      if (!plain_pc(mv.pc, in.pc) || ext_prefix(in)) return false;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (in.op == mrb::OP_SETIDX && a + 2 == T) return fset_at(k);
+      if (in.op == mrb::OP_MOVE) {
+        if (a == T || in.args.at(1) == T) return false;
+      } else if (loads(in.op)) {
+        if (a == T) return false;
+      } else if (flt_window_op(in)) {
+        const RegUse u = flt_reg_use(in);
+        if (reg_in(u.use, T) || reg_in(u.def, T)) return false;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
   // The index of the instruction after insns[idx] that reads its register R (the operator's result, or the temporary a MOVE
   // wrote), when that reader may take R unboxed: a Float operator in the same straight-line code, after which R is written
   // before it is read again, or (to_local) a MOVE of R into a local that unbox_local allows, with the same condition after
   // it. SIZE_MAX otherwise.
   auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
     const mrb::Insn &p = insns[idx];
+    const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
+                                         p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
       const mrb::Insn &in = insns[j];
       if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
@@ -9863,11 +10001,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (a == R) return SIZE_MAX;
       } else if (in.op == mrb::OP_MOVE) {
         if (to_local && in.args.at(1) == R && a != R && unbox_local(a)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+        if (fset_prod && in.args.at(1) == R && fset_move(j)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
         if (a == R || in.args.at(1) == R) return SIZE_MAX;
       } else if (loads(in.op)) {
         if (a == R) return SIZE_MAX;
       } else if (in.op == mrb::OP_SETIV && a == R && !g_no_ic && !ops_only) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Floats across calls)
+      } else if (fset_prod && in.op == mrb::OP_SETIDX && a + 2 == R && fset_at(j)) {
+        return j;  // (Float items of Arrays)
       } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (flt_window_op(in)) {
@@ -9914,6 +10055,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return in.op == mrb::OP_GETIV && flt_inline() && !g_no_ic && in.args.at(0) >= irep.nlocals &&
            unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
   };
+  // Float items of Arrays: a GETIDX or GETIDX0 into a temporary whose reader is a Float operator takes the double of an
+  // unboxed item (emit_ary_fitem's give), only to such an operator, as for an instance variable
+  auto fidx_site = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_inline() &&
+           sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0 && in.args.at(0) >= irep.nlocals &&
+           unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
+  };
   // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag
   std::set<std::uint32_t> flt_locals;
   for (std::size_t i = 0; local_unbox && i < insns.size(); ++i) {
@@ -9921,7 +10070,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const bool arith = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
     if (arith ? !float_unbox(i) : (fret_site(i) & kFretMeth) == 0) continue;
     const std::size_t j = unboxed_reader(i, in.args.at(0), true);
-    if (insns[j].op == mrb::OP_MOVE) flt_locals.insert(insns[j].args.at(0));
+    if (insns[j].op == mrb::OP_MOVE && unbox_local(insns[j].args.at(0))) flt_locals.insert(insns[j].args.at(0));
   }
   for (bool more = !flt_locals.empty(); more;) {
     more = false;
@@ -10382,6 +10531,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + u.flag + " bool (const bool 0))");
           c.line("(set " + u.d + " " + from->second.d + ") (set " + u.flag + " " + from->second.flag + ")");
           unboxed[x[0]] = u;
+        } else if (tmp != unboxed.end() && fset_move(idx)) {
+          unboxed[x[0]] = tmp->second;  // to a SETIDX that stores it unboxed (Float items of Arrays)
         } else if (tmp != unboxed.end()) {
           c.line("(if " + tmp->second.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(x[0]) + " " +
                  tmp->second.d + "))))");
@@ -10702,6 +10853,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
         // only keeps the inline path to the plain programs).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
+        const bool fgive = fidx_site(idx);  // (Float items of Arrays: the pair first, as every path after it reads it)
+        const Unboxed give = fgive ? unboxed_pair(c) : Unboxed{};
         // an item of a parameter its caller passed as values (vargs_body): the slot's, then past this code
         const std::string vdone = emit_vargs_getidx(c, sh, irep, in);
         // a far GETIDX of a literal array that is not made (ary_fuse) reads its items' slot
@@ -10716,20 +10869,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         std::string done;
         if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
           done = done_label(c);
-          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
+                       fgive ? &give : nullptr, sh.fitems);
         }
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
         if (!done.empty()) c.line("(label " + done + ")");
         if (!vdone.empty()) c.line("(label " + vdone + ")");
+        if (fgive) unboxed[x[0]] = give;
         break;
       }
       case mrb::OP_SETIDX: {
         // R[a][R[a+1]] = R[a+2]; the value of the assignment is left in R[a] (vm.c). An Array that is not frozen with an
         // Integer index in range is written inline (emit_ary_set), unless the program defines a []= (as for GETIDX).
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+        if (const auto fu = unboxed.find(x[0] + 2); fu != unboxed.end()) {  // (Float items of Arrays: fset_at)
           done = done_label(c);
+          emit_ary_set_flt(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), fu->second, done);
+          unboxed.erase(fu);
+        }
+        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+          if (done.empty()) done = done_label(c);
           emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
