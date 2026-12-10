@@ -270,6 +270,30 @@ VALUE rb_big2str(VALUE x, int base);
 long rb_big2long(VALUE x);
 unsigned long rb_big2ulong(VALUE x);
 double rb_big2dbl(VALUE x);
+long long rb_big2ll(VALUE x);
+unsigned long long rb_big2ull(VALUE x);
+int rb_big_sign(VALUE x);
+#define RBIGNUM_SIGN(b) rb_big_sign(b)
+#define RBIGNUM_POSITIVE_P(b) (rb_big_sign(b) != 0)
+#define RBIGNUM_NEGATIVE_P(b) (rb_big_sign(b) == 0)
+#define BIGNUM_SIGN(b) rb_big_sign(b)
+size_t rb_absint_size(VALUE val, int *nlz_bits_ret);
+int rb_absint_singlebit_p(VALUE val);
+VALUE rb_big_cmp(VALUE x, VALUE y);
+VALUE rb_big_plus(VALUE x, VALUE y);
+VALUE rb_big_minus(VALUE x, VALUE y);
+VALUE rb_big_mul(VALUE x, VALUE y);
+VALUE rb_big_eq(VALUE x, VALUE y);
+VALUE rb_int_plus(VALUE x, VALUE y);
+VALUE rb_int_minus(VALUE x, VALUE y);
+VALUE rb_int_mul(VALUE x, VALUE y);
+VALUE rb_int_lshift(VALUE x, VALUE y);
+VALUE rb_int_cmp(VALUE x, VALUE y);
+VALUE rb_int_equal(VALUE x, VALUE y);
+VALUE rb_int_idiv(VALUE x, VALUE y);
+VALUE rb_int_modulo(VALUE x, VALUE y);
+VALUE rb_int_and(VALUE x, VALUE y);
+VALUE rb_int_positive_p(VALUE x);
 #define INT2NUM(i) rb_int2inum((intptr_t)(i))
 #define UINT2NUM(i) rb_uint2inum((uintptr_t)(i))
 #define LONG2NUM(i) rb_int2inum((intptr_t)(i))
@@ -313,7 +337,7 @@ extern VALUE rb_eException, rb_eStandardError, rb_eRuntimeError, rb_eArgError, r
     rb_eNoMemError, rb_eFrozenError, rb_eZeroDivError, rb_eFloatDomainError, rb_eEncodingError, rb_eEncCompatError,
     rb_eStopIteration, rb_eScriptError, rb_eSyntaxError, rb_eLoadError, rb_eSystemCallError, rb_eLocalJumpError,
     rb_eSecurityError, rb_eInterrupt, rb_eSignal, rb_eFatal, rb_eSystemExit, rb_eRegexpError, rb_eThreadError,
-    rb_eMathDomainError;
+    rb_eMathDomainError, rb_eSysStackError;
 
 VALUE rb_define_class(const char *name, VALUE super);
 VALUE rb_define_class_under(VALUE outer, const char *name, VALUE super);
@@ -404,6 +428,8 @@ void rb_check_frozen(VALUE obj);
 void rb_error_frozen_object(VALUE obj) __attribute__((noreturn));
 #define rb_check_frozen_inline(o) rb_check_frozen(o)
 #define OBJ_FROZEN(o) RTEST(rb_obj_frozen_p((VALUE)(o)))
+#define OBJ_FROZEN_RAW(o) OBJ_FROZEN(o)
+#define RB_OBJ_FROZEN_RAW(o) OBJ_FROZEN(o)
 #define RB_OBJ_FROZEN(o) OBJ_FROZEN(o)
 #define OBJ_FREEZE(o) ((void)rb_obj_freeze((VALUE)(o)))
 #define RB_OBJ_FREEZE(o) OBJ_FREEZE(o)
@@ -460,6 +486,7 @@ VALUE rb_obj_is_method(VALUE v);
 typedef VALUE rb_block_call_func(RB_BLOCK_CALL_FUNC_ARGLIST(yielded_arg, callback_arg));
 typedef rb_block_call_func *rb_block_call_func_t;
 VALUE rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func_t bl_proc, VALUE data2);
+VALUE rb_block_call_kw(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func_t bl_proc, VALUE data2, int kw_splat);
 VALUE rb_iterate(VALUE (*it_proc)(VALUE), VALUE data1, rb_block_call_func_t bl_proc, VALUE data2);
 VALUE rb_each(VALUE obj);
 VALUE rb_proc_new(rb_block_call_func_t func, VALUE val);
@@ -484,9 +511,11 @@ int rb_scan_args_kw(int kw_splat, int argc, const VALUE *argv, const char *fmt, 
 int rb_get_kwargs(VALUE keyword_hash, const ID *table, int required, int optional, VALUE *values);
 VALUE rb_extract_keywords(VALUE *orighash);
 void rb_error_arity(int argc, int min, int max) __attribute__((noreturn));
-#define rb_check_arity(argc, min, max) \
-  do { int cx_a = (argc), cx_mn = (min), cx_mx = (max); \
-       if (cx_a < cx_mn || (cx_mx != -1 && cx_a > cx_mx)) rb_error_arity(cx_a, cx_mn, cx_mx); } while (0)
+/* an expression, as CRuby's inline function: the count */
+static inline int rb_check_arity(int argc, int min, int max) {
+  if (argc < min || (max != -1 && argc > max)) rb_error_arity(argc, min, max);
+  return argc;
+}
 #define UNLIMITED_ARGUMENTS (-1)
 int rb_keyword_given_p(void);
 #define RB_PASS_KEYWORDS 1
@@ -628,6 +657,13 @@ VALUE rb_f_sprintf(int argc, const VALUE *argv);
 VALUE rb_str_ellipsize(VALUE str, long len);
 VALUE rb_str_scrub(VALUE str, VALUE repl);
 VALUE rb_str_succ(VALUE str);
+VALUE rb_str_replace(VALUE str, VALUE str2);
+VALUE rb_interned_str(const char *ptr, long len);
+VALUE rb_interned_str_cstr(const char *ptr);
+VALUE rb_str_to_interned_str(VALUE str);
+VALUE rb_str_uminus(VALUE str);
+VALUE rb_str_buf_cat_byte(VALUE str, unsigned char byte);
+VALUE rb_str_drop_bytes(VALUE str, long len);
 int rb_str_comparable(VALUE a, VALUE b);
 char *ruby_strdup(const char *s);
 int ruby_snprintf(char *buf, size_t n, const char *fmt, ...);
@@ -729,6 +765,14 @@ VALUE rb_struct_define(const char *name, ...);
 VALUE rb_struct_aref(VALUE s, VALUE idx);
 VALUE rb_struct_aset(VALUE s, VALUE idx, VALUE val);
 VALUE rb_struct_getmember(VALUE s, ID id);
+VALUE rb_struct_define_under(VALUE outer, const char *name, ...);
+VALUE rb_struct_alloc(VALUE klass, VALUE values);
+VALUE rb_struct_members(VALUE s);
+VALUE rb_struct_s_members(VALUE klass);
+VALUE rb_struct_size(VALUE s);
+#define RSTRUCT_LEN(s) NUM2LONG(rb_struct_size(s))
+#define RSTRUCT_GET(s, i) rb_struct_aref((s), LONG2NUM(i))
+#define RSTRUCT_SET(s, i, v) rb_struct_aset((s), LONG2NUM(i), (v))
 VALUE rb_time_new(time_t sec, long usec);
 VALUE rb_time_nano_new(time_t sec, long nsec);
 VALUE rb_time_num_new(VALUE timev, VALUE off);
@@ -740,6 +784,8 @@ struct timespec rb_time_timespec(VALUE time);
 typedef void (*RUBY_DATA_FUNC)(void *);
 #define RUBY_DEFAULT_FREE ((RUBY_DATA_FUNC)-1)
 #define RUBY_NEVER_FREE ((RUBY_DATA_FUNC)0)
+#define RUBY_TYPED_DEFAULT_FREE RUBY_DEFAULT_FREE
+#define RUBY_TYPED_NEVER_FREE RUBY_NEVER_FREE
 #define RUBY_UNTYPED_DATA_FUNC(f) ((RUBY_DATA_FUNC)(f))
 typedef struct rb_data_type_struct rb_data_type_t;
 struct rb_data_type_struct {
@@ -842,6 +888,23 @@ VALUE *rb_cx_debug(void);
 #define ALWAYS_INLINE(x) __attribute__((always_inline)) x
 #define PRINTF_ARGS(decl, s, f) decl __attribute__((format(printf, s, f)))
 #define RUBY_EXTERN extern
+#define InitVM(ext) { void InitVM_##ext(void); InitVM_##ext(); }
+#define STRINGIZE0(expr) #expr
+#define STRINGIZE(expr) STRINGIZE0(expr)
+#define TOKEN_PASTE(x, y) x##y
+#define numberof(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define RUBY_ALIAS_FUNCTION(prot, name, args) prot { return name args; }
+#define RUBY_FUNC_NONNULL(n, x) x
+#define RBIMPL_ATTR_NORETURN() __attribute__((noreturn))
+#define RBIMPL_ATTR_MAYBE_UNUSED() __attribute__((unused))
+#define MAYBE_UNUSED(x) __attribute__((unused)) x
+#define RUBY_UNREACHABLE_RETURN(val) return (val)
+#define UNREACHABLE __builtin_unreachable()
+#define UNREACHABLE_RETURN(val) __builtin_unreachable()
+#define RB_DEBUG_COUNTER_INC(x) ((void)0)
+#define STATIC_ASSERT(name, expr) _Static_assert((expr), #name)
+#define RUBY_ASSERT(expr) ((void)0)
+#define RUBY_ASSERT_ALWAYS(expr) ((void)0)
 #define RUBY_FUNC_EXPORTED
 #define RUBY_SYMBOL_EXPORT_BEGIN
 #define RUBY_SYMBOL_EXPORT_END

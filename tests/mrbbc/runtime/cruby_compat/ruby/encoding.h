@@ -16,6 +16,9 @@ typedef struct rb_cx_encoding {
   int max_len;  /* the longest */
 } rb_encoding;
 typedef rb_encoding OnigEncodingType;
+typedef unsigned int OnigCodePoint;
+typedef unsigned char OnigUChar;
+typedef OnigEncodingType *OnigEncoding;
 
 #define RUBY_ENCINDEX_ASCII_8BIT 0
 #define RUBY_ENCINDEX_UTF_8 1
@@ -43,6 +46,9 @@ rb_encoding *rb_to_encoding(VALUE enc);
 int rb_to_encoding_index(VALUE enc);
 VALUE rb_enc_from_encoding(rb_encoding *enc);
 rb_encoding *rb_enc_get(VALUE obj);
+VALUE rb_enc_interned_str(const char *ptr, long len, rb_encoding *enc);
+VALUE rb_enc_interned_str_cstr(const char *ptr, rb_encoding *enc);
+VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts);
 int rb_enc_get_index(VALUE obj);
 VALUE rb_enc_associate(VALUE obj, rb_encoding *enc);
 VALUE rb_enc_associate_index(VALUE obj, int idx);
@@ -100,6 +106,11 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define RUBY_ENC_CODERANGE_BROKEN ENC_CODERANGE_BROKEN
 #define ENC_CODERANGE(obj) rb_enc_str_coderange(obj)
 #define ENC_CODERANGE_7BIT_P(cr) ((cr) == ENC_CODERANGE_7BIT)
+#define ENC_CODERANGE_ASCIIONLY(obj) (ENC_CODERANGE(obj) == ENC_CODERANGE_7BIT)
+#define ENC_CODERANGE_CLEAN_P(cr) ((cr) == ENC_CODERANGE_7BIT || (cr) == ENC_CODERANGE_VALID)
+#define RB_ENC_CODERANGE_CLEAN_P(cr) ENC_CODERANGE_CLEAN_P(cr)
+#define ENC_CODERANGE_AND(a, b) ((a) == ENC_CODERANGE_7BIT ? (b) : (a) != ENC_CODERANGE_VALID ? ENC_CODERANGE_UNKNOWN : (b) == ENC_CODERANGE_7BIT ? ENC_CODERANGE_VALID : (b))
+#define ENC_CODERANGE_SET_IF_KNOWN(obj, cr) ((void)(obj), (void)(cr))
 #define ENC_CODERANGE_CLEAR(obj) ((void)(obj))
 #define ENC_CODERANGE_SET(obj, cr) ((void)(obj), (void)(cr))
 #define ENCODING_GET(obj) rb_enc_get_index(obj)

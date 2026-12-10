@@ -255,6 +255,12 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
+/* A block value whose body is a C function: a yield of it (mrbbc_yield: yield, call, a block given to a method) calls
+ * fn(ret, blk, argv, argc, passed) with the values in argv[1..argc] and passed the block given to the yield (nil for none).
+ * data is kept (marked) with the block; mrbbc_cblock_data reads it. lambda makes it a lambda (Proc#lambda?), of any arity. */
+typedef void (*MrbbcCBlockFn)(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed);
+void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda);
+void mrbbc_cblock_data(MV *dst, const MV *blk);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 /* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
  * receiver and the body the lookup found (a program method, private ones included, or one of the few builtins the runtime
@@ -620,6 +626,8 @@ void *mrbbc_foreign_data(const MV *value, const void *domain);
 /* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
 void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
 void mrbbc_gc_mark(const MV *v);
+/* the word marked when it is the address of an object (the conservative collector's test; nothing under precise roots) */
+void mrbbc_gc_mark_maybe(uintptr_t w);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
@@ -1006,8 +1014,9 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
 void mrbbc_format(MV *dst, const MV *fmt, const MV *arg);
 void mrbbc_format_argv(MV *dst, const MV *argv, long argc);
-/* Array#first(n): the first n elements (n of 0 or more; more than the length gives all of them) */
+/* Array#first(n) and last(n): the first or last n elements (n of 0 or more; more than the length gives all of them) */
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count);
+void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count);
 /* Hash#key(value): the first key (in insertion order) whose value is == value; nil when none is */
 void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 /* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */

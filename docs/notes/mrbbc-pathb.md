@@ -184,9 +184,15 @@ A CRuby C extension compiles unmodified against `tests/mrbbc/runtime/cruby_compa
 - `gen_send.rb` writes the dispatcher through which `rb_funcall` reaches builtins by name. It probes the argument counts
   the lowerer takes, using `--report-all`.
 - A `break` out of a block that a C function yields to ends that C function, as under CRuby.
+- Blocks made of C functions (`rb_block_call`, `rb_iterate`, `rb_proc_new`) are runtime blocks whose body is a C
+  function (`mrbbc_cblock`); `rb_iter_break`, `rb_catch` and `rb_throw` use the runtime's catch and throw.
+- `rb_singleton_class` and `CLASS_OF` of a class are a proxy of the layer's (the runtime has no singleton class value), and
+  `rb_struct_define` makes a class of the layer's.
 
 `tests/mrbbc/runtime/cruby_compat/test/run.sh` builds each test extension with CRuby's mkmf and against the layer, and
-compares the two programs' output: a test extension of the API, and erb's `escape.c` (erb 6.0.2, unmodified).
+compares the two programs' output: a test extension of the API, erb's `escape.c` (erb 6.0.2, unmodified), and the C
+extensions of released gems, fetched at pinned versions (`test/gems.txt`): fast_blank, cgi/escape, puma's HTTP parser,
+redcarpet and msgpack.
 The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
 will replace it once it covers the extensions the converter converts.
 

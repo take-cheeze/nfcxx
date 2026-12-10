@@ -238,6 +238,77 @@ static VALUE cx_churn(VALUE self, VALUE n) {
   return LONG2NUM(RARRAY_LEN(a));
 }
 
+/* blocks made of C functions */
+static VALUE sum_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, data)) {
+  long *acc = (long *)data;
+  *acc += NUM2LONG(x);
+  return Qnil;
+}
+static VALUE cx_block_sum(VALUE self, VALUE ary) {
+  long acc = 0;
+  rb_block_call(ary, rb_intern("each"), 0, NULL, sum_i, (VALUE)&acc);
+  return LONG2NUM(acc);
+}
+static VALUE find_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, want)) {
+  if (rb_equal(x, want)) rb_iter_break_value(rb_sprintf("found %" PRIsVALUE, x));
+  return Qnil;
+}
+static VALUE cx_block_find(VALUE self, VALUE ary, VALUE want) {
+  return rb_block_call(ary, rb_intern("each"), 0, NULL, find_i, want);
+}
+static VALUE twice_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, data)) { return rb_funcall(x, rb_intern("*"), 1, INT2FIX(2)); }
+static VALUE cx_block_map(VALUE self, VALUE ary) { return rb_block_call(ary, rb_intern("map"), 0, NULL, twice_i, Qnil); }
+static VALUE pair_i(RB_BLOCK_CALL_FUNC_ARGLIST(kv, out)) {
+  rb_ary_push(out, rb_sprintf("%" PRIsVALUE "=%d", rb_ary_entry(kv, 0), argc));
+  return Qnil;
+}
+static VALUE cx_block_pairs(VALUE self, VALUE hash) {
+  VALUE out = rb_ary_new();
+  rb_block_call(hash, rb_intern("each"), 0, NULL, pair_i, out);
+  return out;
+}
+static VALUE wrap_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, data)) { return rb_yield(rb_funcall(x, rb_intern("*"), 1, INT2FIX(10))); }
+static VALUE cx_block_wrap(VALUE self, VALUE ary) {
+  VALUE r = rb_block_call(ary, rb_intern("each"), 0, NULL, wrap_i, Qnil);
+  return rb_ary_new_from_args(2, ID2SYM(rb_intern("done")), r);
+}
+static VALUE raise_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, data)) {
+  if (FIX2LONG(x) == 2) rb_raise(rb_eArgError, "two is not allowed");
+  return Qnil;
+}
+static VALUE cx_block_raise(VALUE self, VALUE ary) { return rb_block_call(ary, rb_intern("each"), 0, NULL, raise_i, Qnil); }
+static VALUE collect_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, out)) { return rb_ary_push(out, x); }
+static VALUE cx_iterate(VALUE self, VALUE obj) {
+  VALUE out = rb_ary_new();
+  rb_iterate(rb_each, obj, collect_i, out);
+  return out;
+}
+static VALUE adder_i(RB_BLOCK_CALL_FUNC_ARGLIST(x, n)) {
+  return argc == 0 ? n : rb_funcall(x, rb_intern("+"), 1, n);
+}
+static VALUE cx_make_proc(VALUE self, VALUE n) { return rb_proc_new(adder_i, n); }
+static VALUE catch_i(RB_BLOCK_CALL_FUNC_ARGLIST(tag, n)) {
+  if (RTEST(n)) rb_throw("done", n);
+  return ID2SYM(rb_intern("not_thrown"));
+}
+static VALUE cx_catch_it(VALUE self, VALUE n) { return rb_catch("done", catch_i, n); }
+static VALUE cx_throw_it(VALUE self, VALUE tag, VALUE v) { rb_throw_obj(tag, v); return Qnil; }
+static VALUE cx_gc_words(VALUE self) {
+  VALUE *words = ALLOC_N(VALUE, 4);
+  words[0] = rb_str_new_cstr("first");
+  words[1] = INT2FIX(5);
+  words[2] = (VALUE)words;
+  words[3] = rb_str_new_cstr("last");
+  rb_gc_register_address(&words[0]);
+  rb_gc_register_address(&words[3]);
+  rb_gc();
+  VALUE r = rb_ary_new_from_args(2, words[0], words[3]);
+  rb_gc_unregister_address(&words[0]);
+  rb_gc_unregister_address(&words[3]);
+  xfree(words);
+  return r;
+}
+
 void Init_cxtest(void) {
   id_call = rb_intern("call");
   id_to_s = rb_intern("to_s");
@@ -272,6 +343,17 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "kept", cx_kept, 0);
   rb_define_module_function(mCx, "churn", cx_churn, 1);
   rb_gc_register_address(&kept);
+  rb_define_module_function(mCx, "block_sum", cx_block_sum, 1);
+  rb_define_module_function(mCx, "block_find", cx_block_find, 2);
+  rb_define_module_function(mCx, "block_map", cx_block_map, 1);
+  rb_define_module_function(mCx, "block_pairs", cx_block_pairs, 1);
+  rb_define_module_function(mCx, "block_wrap", cx_block_wrap, 1);
+  rb_define_module_function(mCx, "block_raise", cx_block_raise, 1);
+  rb_define_module_function(mCx, "iterate", cx_iterate, 1);
+  rb_define_module_function(mCx, "make_proc", cx_make_proc, 1);
+  rb_define_module_function(mCx, "catch_it", cx_catch_it, 1);
+  rb_define_module_function(mCx, "throw_it", cx_throw_it, 2);
+  rb_define_module_function(mCx, "gc_words", cx_gc_words, 0);
 
   cCounter = rb_define_class_under(mCx, "Counter", rb_cObject);
   rb_define_alloc_func(cCounter, counter_alloc);

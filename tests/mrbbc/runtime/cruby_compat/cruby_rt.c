@@ -21,6 +21,9 @@
 #include "../mrbrt.h"
 #include "ruby/ruby.h"
 #include "ruby/encoding.h"
+#include "ruby/util.h"
+#include "ruby/re.h"
+#include "ruby/io.h"
 
 #if !MRBBC_GC_CONSERVATIVE
 #error "the CRuby layer needs the conservative collector (-DMRBBC_GC_CONSERVATIVE=1): extensions keep VALUEs in C locals"
@@ -142,12 +145,16 @@ static void cx_data_attach(VALUE obj, void *ptr, const rb_data_type_t *type, RUB
   MV o = mv(obj), box;
   cx_data *d = malloc(sizeof *d);
   if (d == NULL) rb_memerror();
-  d->ptr = ptr;
+  /* the data is the box's only once the box is in place: making the box and the ivar may collect, and a mark then would
+   * read a struct the extension has not filled yet (TypedData_Make_Struct fills it after the wrap; CRuby allocates nothing
+   * in between) */
+  d->ptr = NULL;
   d->type = type;
   d->dmark = dmark;
   d->dfree = dfree;
   mrbbc_foreign_new_marked(&box, &cx_data_domain, d, cx_data_release, cx_data_mark);
   mrbbc_setiv(&o, cx_data_ivar, &box);
+  d->ptr = ptr;
 }
 
 /* the allocator functions (rb_define_alloc_func), by class */
@@ -282,7 +289,7 @@ VALUE rb_eException, rb_eStandardError, rb_eRuntimeError, rb_eArgError, rb_eType
     rb_eIndexError, rb_eKeyError, rb_eRangeError, rb_eIOError, rb_eEOFError, rb_eNotImpError, rb_eNoMemError,
     rb_eFrozenError, rb_eZeroDivError, rb_eFloatDomainError, rb_eEncodingError, rb_eEncCompatError, rb_eStopIteration,
     rb_eScriptError, rb_eSyntaxError, rb_eLoadError, rb_eSystemCallError, rb_eLocalJumpError, rb_eSecurityError,
-    rb_eInterrupt, rb_eSignal, rb_eFatal, rb_eSystemExit, rb_eRegexpError, rb_eThreadError, rb_eMathDomainError;
+    rb_eInterrupt, rb_eSignal, rb_eFatal, rb_eSystemExit, rb_eRegexpError, rb_eThreadError, rb_eMathDomainError, rb_eSysStackError;
 VALUE rb_stdout, rb_stderr, rb_stdin, rb_fs, rb_output_fs, rb_rs, rb_default_rs, rb_output_rs;
 
 static VALUE cx_const_or_nil(const char *name) {
@@ -347,6 +354,7 @@ void rb_cx_init(void) {
   CXC(rb_eSecurityError, "SecurityError"); CXC(rb_eInterrupt, "Interrupt"); CXC(rb_eSignal, "SignalException");
   CXC(rb_eFatal, "fatal"); CXC(rb_eSystemExit, "SystemExit"); CXC(rb_eRegexpError, "RegexpError");
   CXC(rb_eThreadError, "ThreadError"); CXC(rb_eMathDomainError, "Math::DomainError");
+  CXC(rb_eSysStackError, "SystemStackError");
 #undef CXC
   if (NIL_P(rb_eNotImpError)) rb_eNotImpError = rb_eRuntimeError;
   /* the standard streams are values of the runtime's host I/O only under MRBBC_LIBUV=1; without it they stay nil */
@@ -360,6 +368,7 @@ void rb_cx_init(void) {
 }
 
 /* ---- types ---- */
+static VALUE cx_attached(VALUE k);
 int rb_type(VALUE v) {
   if (FIXNUM_P(v)) return T_FIXNUM;
   if (v == Qnil) return T_NIL;
@@ -379,7 +388,8 @@ int rb_type(VALUE v) {
     case MRBBC_CPX: return T_COMPLEX;
     case MRBBC_TIME: case MRBBC_BLK: case MRBBC_FOREIGN: return T_DATA;
     case MRBBC_CLS: { MV c = mv(v); return mrbbc_is_module(&c) ? T_MODULE : T_CLASS; }
-    case MRBBC_OBJ: return cx_data_of(v) != NULL || (cx_alloc_n > 0 && rb_get_alloc_func(rb_obj_class(v)) != NULL) ? T_DATA : T_OBJECT;
+    case MRBBC_OBJ: if (cx_attached(v) != Qundef) return T_CLASS;
+      return cx_data_of(v) != NULL || (cx_alloc_n > 0 && rb_get_alloc_func(rb_obj_class(v)) != NULL) ? T_DATA : T_OBJECT;
     default: return T_NONE;
   }
 }
@@ -492,10 +502,11 @@ void rb_gc_mark(VALUE v) {
 void rb_gc_mark_movable(VALUE v) { rb_gc_mark(v); }
 /* a word that may be a VALUE: the conservative collector's own scan decides, so only a value this layer can tell is one
  * (an immediate or the address of a live object) would be marked; the words are on a stack or in C data it scans anyway */
-void rb_gc_mark_maybe(VALUE v) { (void)v; }
+void rb_gc_mark_maybe(VALUE v) {
+  if (!SPECIAL_CONST_P(v)) mrbbc_gc_mark_maybe((uintptr_t)v);
+}
 void rb_gc_mark_locations(const VALUE *start, const VALUE *end) {
-  (void)start;
-  (void)end;
+  for (const VALUE *p = start; p < end; p++) rb_gc_mark_maybe(*p);
 }
 VALUE rb_gc_location(VALUE v) { return v; }
 void rb_gc(void) { mrbbc_gc_collect(); }
@@ -800,12 +811,19 @@ VALUE rb_class_new(VALUE super) {
   return val(dst);
 }
 static void cx_include(VALUE klass, VALUE module, int which) {
-  MV dst, recv = mv(klass), arg = mv(module);
-  mrbbc_include(&dst, &recv, &arg, 1, which);
+  MV dst, recv = mv(klass), argv[2];
+  argv[0] = recv;  /* the runtime's argv: the receiver, then the modules */
+  argv[1] = mv(module);
+  mrbbc_include(&dst, &recv, argv, 1, which);
 }
-void rb_include_module(VALUE klass, VALUE module) { cx_include(klass, module, 0); }
+void rb_include_module(VALUE klass, VALUE module) {
+  VALUE att = cx_attached(klass);
+  if (att != Qundef) cx_include(att, module, 1);  /* include into a singleton class: extend */
+  else cx_include(klass, module, 0);
+}
 void rb_extend_object(VALUE obj, VALUE module) {
-  if (tag(obj) != MRBBC_CLS) rb_raise(rb_eNotImpError, "extend of an object other than a class or module is not supported");
+  if (tag(obj) != MRBBC_CLS && tag(obj) != MRBBC_OBJ)
+    rb_raise(rb_eNotImpError, "extend of a value other than a class, a module or an object is not supported");
   cx_include(obj, module, 1);
 }
 void rb_prepend_module(VALUE klass, VALUE module) {
@@ -815,8 +833,43 @@ void rb_prepend_module(VALUE klass, VALUE module) {
   mrbbc_prepend(&d, &argv[0], argv, 1);
 }
 
+/* A singleton class (rb_singleton_class, and CLASS_OF of a class or a module): the runtime has none as a value, so the layer
+ * makes a proxy, an object of a hidden class that keeps the object it belongs to (__cx_attached, and the object keeps its
+ * proxy in __cx_singleton). The definitions that take a class (methods, aliases, attributes, includes, class variables)
+ * act on that object's singleton methods for a proxy. */
+static VALUE cx_cSingleton = Qnil;
+static VALUE cx_attached(VALUE k) {
+  if (NIL_P(cx_cSingleton) || tag(k) != MRBBC_OBJ) return Qundef;
+  MV o = mv(k), c, a;
+  mrbbc_obj_class(&c, &o);
+  if (val(c) != cx_cSingleton) return Qundef;
+  mrbbc_getiv(&a, &o, "__cx_attached");
+  return val(a);
+}
+VALUE rb_singleton_class(VALUE obj) {
+  if (cx_attached(obj) != Qundef) rb_raise(rb_eNotImpError, "the singleton class of a singleton class is not supported");
+  if (tag(obj) != MRBBC_OBJ && tag(obj) != MRBBC_CLS) rb_raise(rb_eTypeError, "can't define singleton");
+  MV o = mv(obj), p;
+  mrbbc_getiv(&p, &o, "__cx_singleton");
+  if (tag(val(p)) == MRBBC_OBJ) return val(p);
+  if (NIL_P(cx_cSingleton)) {
+    cx_cSingleton = rb_class_new(rb_cObject);
+    rb_gc_register_address(&cx_cSingleton);
+  }
+  VALUE proxy = rb_obj_alloc(cx_cSingleton);
+  MV pr = mv(proxy);
+  mrbbc_setiv(&pr, "__cx_attached", &o);
+  mrbbc_setiv(&o, "__cx_singleton", &pr);
+  return proxy;
+}
 static void cx_def(VALUE target, int singleton, const char *name, VALUE (*fn)(void), int arity, int kind, const char *ivar) {
   long min = arity < 0 ? 0 : arity, max = arity < 0 ? -1 : arity;
+  VALUE att = cx_attached(target);
+  if (att != Qundef) {
+    if (singleton) rb_raise(rb_eNotImpError, "a singleton method of a singleton class is not supported");
+    target = att;
+    singleton = 1;
+  }
   if (arity < -2 || arity > 8) rb_raise(rb_eArgError, "arity out of range: %d for -2..8", arity);
   int id = cx_method_add(fn, arity, kind, rb_intern(name), ivar);
   MV t = mv(target);
@@ -866,8 +919,10 @@ void rb_define_method_id(VALUE klass, ID mid, VALUE (*func)(void), int argc) {
   rb_define_method(klass, rb_id2name(mid), func, argc);
 }
 void rb_define_alias(VALUE klass, const char *name, const char *orig) {
-  MV t = mv(klass);
-  mrbbc_alias(&t, cx_persist(name), cx_persist(orig));
+  VALUE att = cx_attached(klass);
+  MV t = mv(att != Qundef ? att : klass);
+  if (att != Qundef) mrbbc_alias_singleton(&t, cx_persist(name), cx_persist(orig));
+  else mrbbc_alias(&t, cx_persist(name), cx_persist(orig));
 }
 void rb_alias(VALUE klass, ID name, ID orig) { rb_define_alias(klass, rb_id2name(name), rb_id2name(orig)); }
 void rb_undef_method(VALUE klass, const char *name) {
@@ -937,14 +992,27 @@ VALUE rb_gv_set(const char *name, VALUE v) {
   mrbbc_setglobal(cx_persist(name), &m);
   return v;
 }
+/* a class variable of a singleton class is its class's (CRuby looks them up on the object a metaclass is attached to) */
+static VALUE cx_cvar_base(VALUE klass) {
+  VALUE att = cx_attached(klass);
+  return att != Qundef && tag(att) == MRBBC_CLS ? att : klass;
+}
 VALUE rb_cvar_get(VALUE klass, ID id) {
+  klass = cx_cvar_base(klass);
   MV dst, k = mv(klass);
   mrbbc_getcv(&dst, &k, rb_id2name(id));
   return val(dst);
 }
 void rb_cvar_set(VALUE klass, ID id, VALUE v) {
+  klass = cx_cvar_base(klass);
   MV k = mv(klass), m = mv(v);
   mrbbc_setcv(&k, rb_id2name(id), &m);
+}
+int rb_cvar_defined(VALUE klass, ID id) {
+  klass = cx_cvar_base(klass);
+  MV dst, k = mv(klass), name = mv(rb_id2sym(id));
+  mrbbc_cvar_defined(&dst, &k, &name);
+  return RTEST(val(dst));
 }
 VALUE rb_cv_get(VALUE klass, const char *name) { return rb_cvar_get(klass, rb_intern(name)); }
 void rb_cv_set(VALUE klass, const char *name, VALUE v) { rb_cvar_set(klass, rb_intern(name), v); }
@@ -959,18 +1027,27 @@ VALUE rb_obj_class(VALUE obj) {
   }
   return cx_send0(obj, MRBBC_M_CLASS);
 }
-VALUE rb_class_of(VALUE obj) { return rb_obj_class(obj); }
-VALUE rb_class_real(VALUE klass) { return klass; }
+/* CLASS_OF: a class's or a module's is its singleton class (CRuby's metaclass), any other value's its class */
+VALUE rb_class_of(VALUE obj) { return tag(obj) == MRBBC_CLS ? rb_singleton_class(obj) : rb_obj_class(obj); }
+VALUE rb_class_real(VALUE klass) {
+  VALUE att = cx_attached(klass);
+  return att == Qundef ? klass : rb_obj_class(att);
+}
 VALUE rb_class_superclass(VALUE klass) {
   MV dst, c = mv(klass);
   mrbbc_superclass(&dst, &c);
   return val(dst);
 }
-VALUE rb_singleton_class(VALUE obj) { return obj; }
 VALUE rb_class_name(VALUE klass) { return rb_str_new_cstr(rb_class2name(klass)); }
 VALUE rb_class_path(VALUE klass) { return rb_class_name(klass); }
 VALUE rb_mod_name(VALUE mod) { return rb_class_name(mod); }
 const char *rb_class2name(VALUE klass) {
+  if (cx_attached(klass) != Qundef) {
+    VALUE att = cx_attached(klass);
+    VALUE s = rb_sprintf("#<Class:%" PRIsVALUE ">", tag(att) == MRBBC_CLS ? rb_class_name(att) : rb_inspect(att));
+    rb_gc_register_mark_object(s);
+    return RSTRING_PTR(s);
+  }
   MV c = mv(klass);
   if (tag(klass) != MRBBC_CLS) rb_raise(rb_eTypeError, "%s is not a class/module", mrbbc_type_name(&c));
   const char *n = mrbbc_class_name(&c);
@@ -1257,8 +1334,17 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
 
 /* the call: a program or native method of the receiver, else a builtin this layer reaches by name (cx_builtin), else the
  * program's dispatcher __nfcx_cruby_send (gen_send.rb writes it for the names an extension calls), else NoMethodError */
+/* rb_iterate's block, for the first call its function makes; cx_pass_sp is rb_iterate's frame: a block left there by a
+ * function that raised before its call is dropped by the next call outside that frame */
+static VALUE cx_pass_blk = Qnil;
+static void *cx_pass_sp;
 static VALUE cx_call(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE blk) {
   const char *name = rb_id2name(mid);
+  if (!NIL_P(cx_pass_blk)) {
+    char here;
+    if (NIL_P(blk) && &here < (char *)cx_pass_sp) blk = cx_pass_blk;
+    cx_pass_blk = Qnil;
+  }
   int depth = cx_frame_n;
   MV r = mv(recv), ret, b = mv(blk);
   int id = mrbbc_find_any(&r, name, argc, 0);
@@ -1313,7 +1399,9 @@ VALUE rb_funcall_with_block(VALUE recv, ID mid, int argc, const VALUE *argv, VAL
 }
 VALUE rb_funcall_passing_block(VALUE recv, ID mid, int argc, const VALUE *argv) {
   cx_frame *f = cx_top();
-  return cx_call(recv, mid, argc, argv, f ? f->blk : Qnil);
+  /* rb_iterate's block first: rb_iterate(rb_each, obj, ...) passes it on this way */
+  char here;
+  return cx_call(recv, mid, argc, argv, !NIL_P(cx_pass_blk) && &here < (char *)cx_pass_sp ? Qnil : f ? f->blk : Qnil);
 }
 VALUE rb_call_super(int argc, const VALUE *argv) {
   (void)argc;
@@ -1381,23 +1469,126 @@ VALUE rb_proc_call(VALUE proc, VALUE args) {
   return cx_yield_to(proc, (int)RARRAY_LEN(args), RARRAY_CONST_PTR(args));
 }
 VALUE rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed) {
-  if (!NIL_P(passed)) rb_raise(rb_eNotImpError, "a block passed to a Proc's call from C is not supported");
+  if (!NIL_P(passed)) return cx_call(proc, rb_intern("call"), argc, argv, passed);
   return cx_yield_to(proc, argc, argv);
 }
 VALUE rb_obj_is_proc(VALUE v) { return tag(v) == MRBBC_BLK ? Qtrue : Qfalse; }
 VALUE rb_obj_is_method(VALUE v) { return RTEST(rb_obj_is_kind_of(v, rb_cMethod)) ? Qtrue : Qfalse; }
+/* Blocks made of C functions (rb_proc_new, rb_block_call, rb_iterate): a runtime block (mrbbc_cblock) whose value is a
+ * foreign box of the function and its data. The data is often not a VALUE (a C pointer cast to one), so the box marks it
+ * only when it is the address of an object (rb_gc_mark_maybe). */
+typedef struct cx_cfn {
+  rb_block_call_func_t fn;
+  VALUE data;
+} cx_cfn;
+static const char cx_cfn_domain = 0;
+static void cx_cfn_mark(void *p) { rb_gc_mark_maybe(((cx_cfn *)p)->data); }
+static void cx_cblock_fn(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  MV box;
+  mrbbc_cblock_data(&box, blk);
+  cx_cfn *c = mrbbc_foreign_data(&box, &cx_cfn_domain);
+  VALUE *args = alloca(sizeof(VALUE) * (size_t)(argc + 1));
+  for (long i = 0; i < argc; i++) args[i] = val(argv[i + 1]);
+  /* the function's own boundary: a pending break out of a Ruby block it yields to ends the function here, and the runtime's
+   * caller (the iterator that yielded) sees the unwind still pending */
+  char here;
+  cx_prune(&here + 1);
+  int depth = cx_frame_n, jdepth = cx_jump_n;
+  jmp_buf jb;
+  volatile VALUE r = Qnil;
+  cx_jump_push(&jb, &here);
+  if (setjmp(jb) == 0) r = c->fn(argc > 0 ? args[0] : Qnil, c->data, (int)argc, args, val(*passed));
+  cx_jump_n = jdepth;
+  cx_frame_n = depth;
+  *ret = mv(r);
+}
+static VALUE cx_cblock_new(rb_block_call_func_t fn, VALUE data, int lambda) {
+  cx_cfn *c = malloc(sizeof *c);
+  if (c == NULL) rb_memerror();
+  c->fn = fn;
+  c->data = data;
+  MV box, blk;
+  mrbbc_foreign_new_marked(&box, &cx_cfn_domain, c, free, cx_cfn_mark);
+  mrbbc_cblock(&blk, cx_cblock_fn, &box, lambda);
+  return val(blk);
+}
+VALUE rb_proc_new(rb_block_call_func_t func, VALUE v) { return cx_cblock_new(func, v, 0); }
+
+/* rb_iter_break: a throw to the catch of the innermost rb_block_call (a new Object as the tag, as the runtime's catch takes
+ * any value); the tags are dropped as the frames of the stack that pushed them are left (by address, as cx_prune) */
+typedef struct cx_iter { VALUE tag; void *sp; } cx_iter;
+static cx_iter cx_iters[256];
+static int cx_iter_n;
+typedef struct cx_bcall {
+  VALUE obj, blk;
+  ID mid;
+  int argc;
+  const VALUE *argv;
+} cx_bcall;
+static VALUE cx_bcall_body(RB_BLOCK_CALL_FUNC_ARGLIST(tag, data)) {
+  (void)tag; (void)argc; (void)argv; (void)blockarg;
+  cx_bcall *b = (cx_bcall *)data;
+  return cx_call(b->obj, b->mid, b->argc, b->argv, b->blk);
+}
 VALUE rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func_t bl_proc, VALUE data2) {
-  (void)obj; (void)mid; (void)argc; (void)argv; (void)bl_proc; (void)data2;
-  rb_raise(rb_eNotImpError, "a block made of a C function (rb_block_call) is not supported by the mrbbc CRuby layer");
+  if (bl_proc == NULL) return rb_funcall_passing_block(obj, mid, argc, argv);
+  volatile VALUE blk = cx_cblock_new(bl_proc, data2, 0);
+  cx_bcall b = {obj, blk, mid, argc, argv};
+  volatile VALUE body = cx_cblock_new(cx_bcall_body, (VALUE)&b, 0);
+  volatile VALUE tag = rb_obj_alloc(rb_cObject);
+  char here;
+  while (cx_iter_n > 0 && (char *)cx_iters[cx_iter_n - 1].sp < &here) cx_iter_n--;
+  if (cx_iter_n >= (int)(sizeof cx_iters / sizeof cx_iters[0])) rb_raise(rb_eSysStackError, "C iterations nested too deeply");
+  int depth = cx_iter_n;
+  cx_iters[cx_iter_n].tag = tag;
+  cx_iters[cx_iter_n].sp = &here;
+  cx_iter_n++;
+  MV dst, t = mv(tag), bd = mv(body);
+  mrbbc_catch(&dst, &t, 1, &bd);
+  cx_iter_n = depth;
+  cx_check_unwind();
+  RB_GC_GUARD(blk);
+  return val(dst);
+}
+VALUE rb_block_call_kw(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func_t bl_proc, VALUE data2, int kw_splat) {
+  (void)kw_splat;
+  return rb_block_call(obj, mid, argc, argv, bl_proc, data2);
 }
 VALUE rb_iterate(VALUE (*it_proc)(VALUE), VALUE data1, rb_block_call_func_t bl_proc, VALUE data2) {
-  (void)it_proc; (void)data1; (void)bl_proc; (void)data2;
-  rb_raise(rb_eNotImpError, "a block made of a C function (rb_iterate) is not supported by the mrbbc CRuby layer");
+  volatile VALUE blk = cx_cblock_new(bl_proc, data2, 0);
+  char here;
+  cx_pass_blk = blk;
+  cx_pass_sp = &here;
+  VALUE r = it_proc(data1);
+  cx_pass_blk = Qnil;
+  RB_GC_GUARD(blk);
+  return r;
 }
-VALUE rb_proc_new(rb_block_call_func_t func, VALUE v) {
-  (void)func; (void)v;
-  rb_raise(rb_eNotImpError, "a Proc made of a C function (rb_proc_new) is not supported by the mrbbc CRuby layer");
+void rb_iter_break_value(VALUE v) {
+  char here;
+  while (cx_iter_n > 0 && (char *)cx_iters[cx_iter_n - 1].sp < &here) cx_iter_n--;
+  if (cx_iter_n == 0) rb_raise(rb_eLocalJumpError, "break from proc-closure");
+  MV t = mv(cx_iters[cx_iter_n - 1].tag), v2 = mv(v);
+  mrbbc_throw(&t, 2, &v2);
+  abort();
 }
+void rb_iter_break(void) { rb_iter_break_value(Qnil); }
+
+/* catch and throw: the runtime's (a block made of the C function is the catch's block) */
+VALUE rb_catch_obj(VALUE tag, rb_block_call_func_t func, VALUE data) {
+  volatile VALUE body = cx_cblock_new(func, data, 0);
+  MV dst, t = mv(tag), bd = mv(body);
+  mrbbc_catch(&dst, &t, 1, &bd);
+  cx_check_unwind();
+  return val(dst);
+}
+VALUE rb_catch(const char *tag, rb_block_call_func_t func, VALUE data) { return rb_catch_obj(rb_id2sym(rb_intern(tag)), func, data); }
+void rb_throw_obj(VALUE tag, VALUE v) {
+  MV t = mv(tag), v2 = mv(v);
+  mrbbc_throw(&t, 2, &v2);
+  abort();
+}
+void rb_throw(const char *tag, VALUE v) { rb_throw_obj(rb_id2sym(rb_intern(tag)), v); }
 VALUE rb_each(VALUE obj) { return rb_funcall_passing_block(obj, rb_intern("each"), 0, NULL); }
 VALUE rb_eval_string(const char *src) {
   (void)src;
@@ -2614,4 +2805,321 @@ VALUE rb_enc_sprintf(rb_encoding *enc, const char *fmt, ...) {
   VALUE s = rb_vsprintf(fmt, ap);
   va_end(ap);
   return rb_enc_associate(s, enc);
+}
+
+/* ---- more numbers ---- */
+long long rb_big2ll(VALUE x) { return rb_num2ll(x); }
+unsigned long long rb_big2ull(VALUE x) { return rb_num2ull(x); }
+static VALUE cx_binop(int op, VALUE a, VALUE b) {
+  MV d, x = mv(a), y = mv(b);
+  mrbbc_binop(op, &d, &x, &y);
+  return val(d);
+}
+/* 1 for a non-negative Integer, 0 for a negative one (CRuby's sign bit of a Bignum) */
+int rb_big_sign(VALUE x) { return RTEST(cx_binop(MRBBC_OP_GE, x, INT2FIX(0))) ? 1 : 0; }
+size_t rb_absint_size(VALUE v, int *nlz_bits_ret) {
+  /* the bits from the hex digits (the runtime has no bit_length of a Bignum) */
+  VALUE hex = rb_funcall(cx_send0(v, MRBBC_M_ABS), rb_intern("to_s"), 1, INT2FIX(16));
+  long n = RSTRING_LEN(hex), bits = 0;
+  if (!(n == 1 && RSTRING_PTR(hex)[0] == '0')) {
+    int top = ruby_digit36_to_number_table[(unsigned char)RSTRING_PTR(hex)[0]];
+    bits = 4 * (n - 1);
+    while (top) { bits++; top >>= 1; }
+  }
+  size_t bytes = (size_t)(bits + 7) / 8;
+  if (nlz_bits_ret) *nlz_bits_ret = (int)(bytes * 8 - (size_t)bits);
+  return bytes;
+}
+int rb_absint_singlebit_p(VALUE v) {
+  VALUE a = cx_send0(v, MRBBC_M_ABS);
+  if (a == INT2FIX(0)) return 0;
+  return RTEST(cx_binop(MRBBC_OP_EQ, cx_binop(MRBBC_OP_AND, a, cx_binop(MRBBC_OP_SUB, a, INT2FIX(1))), INT2FIX(0)));
+}
+VALUE rb_big_cmp(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_CMP, x, y); }
+VALUE rb_big_plus(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_ADD, x, y); }
+VALUE rb_big_minus(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_SUB, x, y); }
+VALUE rb_big_mul(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_MUL, x, y); }
+VALUE rb_big_eq(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_EQ, x, y); }
+VALUE rb_int_plus(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_ADD, x, y); }
+VALUE rb_int_minus(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_SUB, x, y); }
+VALUE rb_int_mul(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_MUL, x, y); }
+VALUE rb_int_lshift(VALUE x, VALUE y) { return rb_funcall(x, rb_intern("<<"), 1, y); }
+VALUE rb_int_cmp(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_CMP, x, y); }
+VALUE rb_int_equal(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_EQ, x, y); }
+VALUE rb_int_idiv(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_DIV, x, y); }
+VALUE rb_int_modulo(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_MOD, x, y); }
+VALUE rb_int_and(VALUE x, VALUE y) { return cx_binop(MRBBC_OP_AND, x, y); }
+VALUE rb_int_positive_p(VALUE x) { return cx_binop(MRBBC_OP_GT, x, INT2FIX(0)); }
+const char ruby_hexdigits[] = "0123456789abcdef0123456789ABCDEF";
+const signed char ruby_digit36_to_number_table[] = {
+#define N (-1)
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, N, N, N, N, N, N,
+  N, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, N, N, N, N, N,
+  N, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, N, N, N, N, N,
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+  N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+#undef N
+};
+unsigned long ruby_scan_digits(const char *str, ssize_t len, int base, size_t *retlen, int *overflow) {
+  const char *p = str;
+  unsigned long r = 0;
+  *overflow = 0;
+  if (!len) {
+    *retlen = 0;
+    return 0;
+  }
+  do {
+    int d = ruby_digit36_to_number_table[(unsigned char)*p];
+    if (d == -1 || d >= base) break;
+    unsigned long x = r * (unsigned long)base;
+    if (r != 0 && x / (unsigned long)base != r) *overflow = 1;
+    r = x + (unsigned long)d;
+    if (r < x) *overflow = 1;
+    p++;
+  } while (len < 0 ? *p != '\0' : --len > 0);
+  *retlen = (size_t)(p - str);
+  return r;
+}
+unsigned long ruby_scan_oct(const char *s, size_t len, size_t *retlen) {
+  const char *p = s;
+  unsigned long r = 0;
+  while (len-- && *p >= '0' && *p <= '7') r = (r << 3) | (unsigned long)(*p++ - '0');
+  if (retlen) *retlen = (size_t)(p - s);
+  return r;
+}
+
+/* ---- more strings ---- */
+VALUE rb_str_replace(VALUE str, VALUE str2) {
+  StringValue(str2);
+  if (str == str2) return str;
+  rb_str_resize(str, 0);
+  rb_str_cat(str, RSTRING_PTR(str2), RSTRING_LEN(str2));
+  rb_enc_associate_index(str, rb_enc_get_index(str2));
+  return str;
+}
+VALUE rb_str_buf_cat_byte(VALUE str, unsigned char byte) { return rb_str_cat(str, (const char *)&byte, 1); }
+VALUE rb_str_drop_bytes(VALUE str, long len) {
+  long n = RSTRING_LEN(str);
+  if (len > n) len = n;
+  memmove(RSTRING_PTR(str), RSTRING_PTR(str) + len, (size_t)(n - len));
+  rb_str_set_len(str, n - len);
+  return str;
+}
+/* interned strings: a frozen copy (the runtime has no table of them, so equal contents are not the same object) */
+VALUE rb_enc_interned_str(const char *ptr, long len, rb_encoding *enc) {
+  return rb_str_freeze(rb_enc_str_new(ptr, len, enc ? enc : rb_utf8_encoding()));
+}
+VALUE rb_enc_interned_str_cstr(const char *ptr, rb_encoding *enc) { return rb_enc_interned_str(ptr, (long)strlen(ptr), enc); }
+VALUE rb_interned_str(const char *ptr, long len) { return rb_enc_interned_str(ptr, len, rb_usascii_encoding()); }
+VALUE rb_interned_str_cstr(const char *ptr) { return rb_interned_str(ptr, (long)strlen(ptr)); }
+VALUE rb_str_to_interned_str(VALUE str) {
+  if (OBJ_FROZEN(str)) return str;
+  return rb_str_new_frozen(str);
+}
+VALUE rb_str_uminus(VALUE str) { return rb_str_to_interned_str(str); }
+VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts) {
+  (void)ecflags;
+  MV d, s = mv(str), t = mv(to), from, opts = mv(ecopts);
+  mrbbc_set_nil(&from);
+  mrbbc_str_encode2(&d, &s, &t, &from, &opts, 0);
+  return val(d);
+}
+
+/* ---- enumerators ---- */
+VALUE rb_enumeratorize(VALUE obj, VALUE meth, int argc, const VALUE *argv) {
+  MV ret, *vec = alloca(sizeof(MV) * (size_t)(argc + 2));
+  vec[0] = mv(obj);
+  vec[1] = mv(meth);
+  for (int i = 0; i < argc; i++) vec[i + 2] = mv(argv[i]);
+  mrbbc_to_enum(&ret, vec, argc + 1);
+  return val(ret);
+}
+VALUE rb_enumeratorize_with_size(VALUE obj, VALUE meth, int argc, const VALUE *argv, void *size_fn) {
+  (void)size_fn;
+  return rb_enumeratorize(obj, meth, argc, argv);
+}
+
+/* ---- regular expressions and match data (ruby/re.h): their Ruby methods ---- */
+VALUE rb_reg_new_str(VALUE src, int opts) { return rb_funcall(rb_cRegexp, rb_intern("new"), 2, src, INT2FIX(opts)); }
+VALUE rb_reg_new(const char *src, long len, int opts) { return rb_reg_new_str(rb_str_new(src, len), opts); }
+VALUE rb_reg_regcomp(VALUE str) { return rb_reg_new_str(str, 0); }
+VALUE rb_reg_match(VALUE re, VALUE str) { return rb_funcall(re, rb_intern("=~"), 1, str); }
+VALUE rb_backref_get(void) { return rb_gv_get("$~"); }
+void rb_backref_set(VALUE match) { rb_gv_set("$~", match); }
+VALUE rb_reg_match2(VALUE re) { return rb_reg_match(re, rb_gv_get("$_")); }
+VALUE rb_reg_nth_match(int nth, VALUE match) {
+  if (NIL_P(match)) return Qnil;
+  return rb_funcall(match, rb_intern("[]"), 1, INT2FIX(nth));
+}
+VALUE rb_reg_last_match(VALUE match) { return rb_reg_nth_match(0, match); }
+VALUE rb_reg_match_pre(VALUE match) { return NIL_P(match) ? Qnil : rb_funcall(match, rb_intern("pre_match"), 0); }
+VALUE rb_reg_match_post(VALUE match) { return NIL_P(match) ? Qnil : rb_funcall(match, rb_intern("post_match"), 0); }
+VALUE rb_reg_quote(VALUE str) { return rb_funcall(rb_cRegexp, rb_intern("escape"), 1, str); }
+int rb_reg_options(VALUE re) { return (int)NUM2LONG(rb_funcall(re, rb_intern("options"), 0)); }
+
+/* ---- IO (ruby/io.h): its Ruby methods ---- */
+void rb_eof_error(void) { rb_raise(rb_eEOFError, "end of file reached"); }
+VALUE rb_io_getbyte(VALUE io) { return rb_funcall(io, rb_intern("getbyte"), 0); }
+VALUE rb_io_gets(VALUE io) { return rb_funcall(io, rb_intern("gets"), 0); }
+VALUE rb_io_close(VALUE io) { return rb_funcall(io, rb_intern("close"), 0); }
+VALUE rb_io_flush(VALUE io) { return rb_funcall(io, rb_intern("flush"), 0); }
+VALUE rb_io_print(int argc, const VALUE *argv, VALUE out) { return rb_funcallv(out, rb_intern("print"), argc, argv); }
+
+/* ---- structs (rb_struct_define): a class of this layer's, not the runtime's Struct (whose members are lowered accessors).
+ * The members are the class's hidden ivar __cx_members (an Array of Symbols, looked up the superclass chain), the values
+ * an instance's hidden ivar __cx_values (an Array in member order). Its methods are C functions of this file. ---- */
+static VALUE cx_struct_members_of(VALUE klass) {
+  for (VALUE k = klass; tag(k) == MRBBC_CLS;) {
+    MV c = mv(k), m, s;
+    mrbbc_getiv(&m, &c, "__cx_members");
+    if (tag(val(m)) == MRBBC_ARY) return val(m);
+    mrbbc_superclass(&s, &c);
+    k = val(s);
+  }
+  rb_raise(rb_eTypeError, "uninitialized struct");
+}
+static VALUE cx_struct_values(VALUE self) {
+  MV o = mv(self), v;
+  mrbbc_getiv(&v, &o, "__cx_values");
+  if (tag(val(v)) == MRBBC_ARY) return val(v);
+  long n = RARRAY_LEN(cx_struct_members_of(rb_obj_class(self)));
+  VALUE a = rb_ary_new_capa(n);
+  for (long i = 0; i < n; i++) rb_ary_push(a, Qnil);
+  v = mv(a);
+  mrbbc_setiv(&o, "__cx_values", &v);
+  return a;
+}
+static long cx_struct_index(VALUE self, VALUE idx) {
+  VALUE members = cx_struct_members_of(rb_obj_class(self));
+  long n = RARRAY_LEN(members);
+  if (FIXNUM_P(idx)) {
+    long i = FIX2LONG(idx);
+    if (i < 0) i += n;
+    if (i < 0 || i >= n)
+      rb_raise(rb_eIndexError, "offset %ld too %s for struct(size:%ld)", FIX2LONG(idx), FIX2LONG(idx) < 0 ? "small" : "large", n);
+    return i;
+  }
+  VALUE sym = tag(idx) == MRBBC_STR ? rb_str_intern(idx) : idx;
+  for (long i = 0; i < n; i++)
+    if (RARRAY_AREF(members, i) == sym) return i;
+  if (SYMBOL_P(sym)) rb_raise(rb_eNameError, "no member '%" PRIsVALUE "' in struct", rb_sym2str(sym));
+  rb_raise(rb_eTypeError, "no implicit conversion of %s into Integer", rb_obj_classname(idx));
+}
+static VALUE cx_struct_init(int argc, VALUE *argv, VALUE self) {
+  long n = RARRAY_LEN(cx_struct_members_of(rb_obj_class(self)));
+  if (argc > n) rb_raise(rb_eArgError, "struct size differs");
+  VALUE v = cx_struct_values(self);
+  for (long i = 0; i < n; i++) rb_ary_store(v, i, i < argc ? argv[i] : Qnil);
+  return Qnil;
+}
+VALUE rb_struct_aref(VALUE s, VALUE idx) { return rb_ary_entry(cx_struct_values(s), cx_struct_index(s, idx)); }
+VALUE rb_struct_aset(VALUE s, VALUE idx, VALUE v) {
+  rb_check_frozen(s);
+  rb_ary_store(cx_struct_values(s), cx_struct_index(s, idx), v);
+  return v;
+}
+VALUE rb_struct_getmember(VALUE s, ID id) { return rb_struct_aref(s, rb_id2sym(id)); }
+VALUE rb_struct_s_members(VALUE klass) { return rb_ary_dup(cx_struct_members_of(klass)); }
+VALUE rb_struct_members(VALUE s) { return rb_struct_s_members(rb_obj_class(s)); }
+VALUE rb_struct_size(VALUE s) { return LONG2NUM(RARRAY_LEN(cx_struct_members_of(rb_obj_class(s)))); }
+static VALUE cx_struct_to_a(VALUE self) { return rb_ary_dup(cx_struct_values(self)); }
+static VALUE cx_struct_to_h(VALUE self) {
+  VALUE members = cx_struct_members_of(rb_obj_class(self)), v = cx_struct_values(self), h = rb_hash_new();
+  for (long i = 0; i < RARRAY_LEN(members); i++) rb_hash_aset(h, RARRAY_AREF(members, i), RARRAY_AREF(v, i));
+  return h;
+}
+static VALUE cx_struct_eq(VALUE self, VALUE other) {
+  if (self == other) return Qtrue;
+  if (rb_obj_class(self) != rb_obj_class(other)) return Qfalse;
+  return rb_equal(cx_struct_values(self), cx_struct_values(other)) ? Qtrue : Qfalse;
+}
+static VALUE cx_struct_inspect(VALUE self) {
+  VALUE members = cx_struct_members_of(rb_obj_class(self)), v = cx_struct_values(self);
+  VALUE name = rb_class_name(rb_obj_class(self));
+  VALUE out = rb_str_new_cstr("#<struct ");
+  if (!NIL_P(name)) {
+    rb_str_append(out, name);
+    rb_str_cat_cstr(out, " ");
+  }
+  for (long i = 0; i < RARRAY_LEN(members); i++) {
+    if (i > 0) rb_str_cat_cstr(out, ", ");
+    rb_str_append(out, rb_sym2str(RARRAY_AREF(members, i)));
+    rb_str_cat_cstr(out, "=");
+    rb_str_append(out, rb_inspect(RARRAY_AREF(v, i)));
+  }
+  rb_str_cat_cstr(out, ">");
+  return out;
+}
+static VALUE cx_struct_get(VALUE self) {
+  cx_frame *f = cx_top();
+  return rb_struct_getmember(self, f->mid);
+}
+static VALUE cx_struct_set(VALUE self, VALUE v) {
+  cx_frame *f = cx_top();
+  const char *name = rb_id2name(f->mid);
+  return rb_struct_aset(self, rb_id2sym(rb_intern2(name, (long)strlen(name) - 1)), v);
+}
+static VALUE cx_struct_s_members(VALUE klass) { return rb_struct_s_members(klass); }
+/* a C function as a method's (the cast through void * keeps -Wcast-function-type quiet, as CRuby's own cast does) */
+#define CX_M(f) ((VALUE (*)(void))(void *)(f))
+static VALUE cx_struct_class(VALUE outer, const char *name, va_list ap) {
+  VALUE members = rb_ary_new();
+  for (const char *m; (m = va_arg(ap, const char *)) != NULL;) rb_ary_push(members, rb_id2sym(rb_intern(m)));
+  VALUE klass = name == NULL ? rb_class_new(rb_cObject)
+                : NIL_P(outer) ? rb_define_class(name, rb_cObject)
+                               : rb_define_class_under(outer, name, rb_cObject);
+  MV k = mv(klass), mm = mv(rb_ary_freeze(members));
+  mrbbc_setiv(&k, "__cx_members", &mm);
+  rb_define_method(klass, "initialize", CX_M(cx_struct_init), -1);
+  rb_define_method(klass, "to_a", CX_M(cx_struct_to_a), 0);
+  rb_define_method(klass, "deconstruct", CX_M(cx_struct_to_a), 0);
+  rb_define_method(klass, "values", CX_M(cx_struct_to_a), 0);
+  rb_define_method(klass, "to_h", CX_M(cx_struct_to_h), 0);
+  rb_define_method(klass, "members", CX_M(rb_struct_members), 0);
+  rb_define_method(klass, "size", CX_M(rb_struct_size), 0);
+  rb_define_method(klass, "length", CX_M(rb_struct_size), 0);
+  rb_define_method(klass, "==", CX_M(cx_struct_eq), 1);
+  rb_define_method(klass, "[]", CX_M(rb_struct_aref), 1);
+  rb_define_method(klass, "[]=", CX_M(rb_struct_aset), 2);
+  rb_define_method(klass, "inspect", CX_M(cx_struct_inspect), 0);
+  rb_define_method(klass, "to_s", CX_M(cx_struct_inspect), 0);
+  rb_define_singleton_method(klass, "members", CX_M(cx_struct_s_members), 0);
+  for (long i = 0; i < RARRAY_LEN(members); i++) {
+    const char *m = rb_id2name(rb_sym2id(RARRAY_AREF(members, i)));
+    char setter[256];
+    snprintf(setter, sizeof setter, "%s=", m);
+    rb_define_method(klass, m, CX_M(cx_struct_get), 0);
+    rb_define_method(klass, setter, CX_M(cx_struct_set), 1);
+  }
+  return klass;
+}
+VALUE rb_struct_define(const char *name, ...) {
+  va_list ap;
+  va_start(ap, name);
+  VALUE k = cx_struct_class(Qnil, name, ap);
+  va_end(ap);
+  return k;
+}
+VALUE rb_struct_define_under(VALUE outer, const char *name, ...) {
+  va_list ap;
+  va_start(ap, name);
+  VALUE k = cx_struct_class(outer, name, ap);
+  va_end(ap);
+  return k;
+}
+VALUE rb_struct_alloc(VALUE klass, VALUE values) {
+  values = rb_ary_to_ary(values);
+  return rb_class_new_instance((int)RARRAY_LEN(values), RARRAY_CONST_PTR(values), klass);
+}
+VALUE rb_struct_new(VALUE klass, ...) {
+  long n = RARRAY_LEN(cx_struct_members_of(klass));
+  VALUE *args = alloca(sizeof(VALUE) * (size_t)(n > 0 ? n : 1));
+  va_list ap;
+  va_start(ap, klass);
+  for (long i = 0; i < n; i++) args[i] = va_arg(ap, VALUE);
+  va_end(ap);
+  return rb_class_new_instance((int)n, args, klass);
 }

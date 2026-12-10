@@ -3450,6 +3450,9 @@ typedef struct Clo {
   long spread;
   /* A record of the caller's C frame (mrbbc_block_rec), not an object of the heap: mrbbc_blk_promote copies it to one */
   long stack;
+  /* A block made of a C function (mrbbc_cblock): a yield calls cfun with the yielded values, and cdata is its value */
+  MrbbcCBlockFn cfun;
+  MV cdata;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -3485,6 +3488,30 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
   if (keep != NULL) *keep = *dst;
+}
+
+/* A block whose body is a C function (mrbbc.h): no frame, id -1 (no parameter shape: Proc#arity is -1) */
+void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda) {
+  MV keep;
+  MrbbcGCFrame frame;
+  Clo *c;
+  mrbbc_gc_enter(&frame, &keep, 1);
+  keep = *data;
+  c = gc_alloc(GC_CLO, sizeof(Clo));
+  c->id = -1;
+  c->self = nil_value();
+  c->cfun = fn;
+  c->cdata = keep;
+  c->lambda = lambda;
+  c->lam_min = 0;
+  c->lam_max = -1;
+  set_obj(dst, MRBBC_BLK, c);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_cblock_data(MV *dst, const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->cfun == NULL) mrbbc_raise("TypeError", "not a block made of a C function");
+  *dst = clo_of(blk)->cdata;
 }
 
 /* The record of a block given to a program method that does not let it escape (mrbbc.h): a header and a Clo in the caller's
@@ -11880,6 +11907,10 @@ static void wi_record(WImg *w, WBuf *out, long k) {
       }
       case GC_CLO: {
         const Clo *c = p;
+        if (c->cfun != NULL) {
+          wi_refuse(w, "a block made of a C function (mrbbc_cblock)");
+          break;
+        }
         kind = WI_K_CLO;
         wb_byte(&b, flags);
         wb_sv(&b, c->id);
@@ -13756,6 +13787,12 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_gc_leave(&frame);
       return;
     }
+    if (clo_of(&roots[0])->cfun != NULL) {
+      /* a block made of a C function: the function takes the values and the block given to the yield */
+      clo_of(&roots[0])->cfun(ret, &roots[0], argv, argc, &roots[1]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
       method_invoke(ret, &roots[0], argv, argc);
@@ -14126,6 +14163,10 @@ void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, c
         mrbbc_raise("NotImplementedError", "Method#parameters of this method is not lowered yet");
       }
     }
+  } else if (c->cfun != NULL) {
+    /* a block made of a C function (CRuby's rb_proc_new and rb_block_call blocks): arity -1, [[:rest]] */
+    lambda = (int)c->lambda;
+    rest = 1;
   } else {
     line = shape_line(bshapes, c->id);
     if (line == NULL || line[0] == 'U') {
@@ -16811,6 +16852,31 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   roots[0] = *recv;
   roots[1] = new_ary_value(0);
   for (i = 0; i < n && i < ary_of(&roots[0])->len; i++) {
+    roots[2] = ary_of(&roots[0])->items[i];
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#last(n): a new Array of the last n elements (all of them when n is past the length) */
+void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int64_t n, i, len;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_last(dst, set_ary_, count));
+    return;
+  }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "last");
+  if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#last with a count of this kind is not lowered yet");
+  n = int_of(count);
+  if (n < 0) mrbbc_raise("ArgumentError", "negative array size");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  len = ary_of(&roots[0])->len;
+  for (i = n < len ? len - n : 0; i < ary_of(&roots[0])->len; i++) {
     roots[2] = ary_of(&roots[0])->items[i];
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
@@ -20768,6 +20834,7 @@ static void traverse(const void *p) {
       mark_obj(c->mowner);
       if (c->mhas_proc) mark_value(&c->mproc);
       mark_obj(c->mdm_owner);
+      if (c->cfun != NULL) mark_value(&c->cdata);
       break;
     }
     case GC_FOREIGN: {
@@ -20847,6 +20914,17 @@ static void scan_frames(const MrbbcGCFrame *top, const MV *const *prot, int prot
 static void fiber_mark_contexts(void);
 
 void mrbbc_gc_mark(const MV *v) { mark_value(v); }
+
+/* A word that may be an object's address (a C extension's word in its own memory: CRuby's rb_gc_mark_maybe), marked when it
+ * is one, as the conservative scan marks the words of the stack; under precise roots there is no set of addresses to ask,
+ * and the word is left. */
+void mrbbc_gc_mark_maybe(uintptr_t w) {
+#if MRBBC_GC_CONSERVATIVE
+  if (w != 0 && set_has((const void *)w)) mark_obj((const void *)w);
+#else
+  (void)w;
+#endif
+}
 
 static void mark_error_roots(const MrbbcGCFrame *top) {
   const MrbbcGCFrame *f;
