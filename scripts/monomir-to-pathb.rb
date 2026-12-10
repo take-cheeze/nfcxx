@@ -2397,6 +2397,7 @@ abort "usage: #{$0} [--borrow [--hir FILE] [--ast FILE]] INPUT.mir [OUTPUT.ir]" 
 input = argv[0]
 outpath = argv[1]
 src = File.read(input)
+$dump_src = src
 $mir_src = src
 require_relative "monomir-std" if $borrow
 
@@ -4650,6 +4651,18 @@ typeids = {}
 lines.map! do |l|
   next l unless l.include?("A7type_id0g")
   l.gsub(/"ZRI(\w+?)A7type_id0g"/) { typeids["__typeid_ZRT#{$1}"] = true; "\"__typeid_ZRT#{$1}\"" }
+end
+# A name over 128 characters is cut and ends in `$<hash of the whole>`, so the `#type_id` suffix is gone and the C name
+# (hashed from another string) cannot be derived: a cut `ZRI` name the dump neither defines nor declares is taken to be
+# one, and is its own weak object. Its TypeId then differs from the C route's, which only matters if a gcc-built object
+# compares TypeIds of such a type with this one.
+known = nil
+lines.each do |l|
+  next unless l.include?("__DOLLAR__") && l.include?("&\"ZRI")
+  l.scan(/&"(ZRI\w*?__DOLLAR__[0-9a-f]+)"/).flatten.each do |n|
+    known ||= $dump_src.scan(/^(?:fn|static) ([^\s(:]+)/).flatten.map { |k| pb_sym(k) }.to_h { |k| [k, true] }
+    typeids[n] = true unless known[n]
+  end
 end
 typeids.each_key { |n| lines << "(global #{n.inspect} unsigned_char 1 1 (weak) (init (zero 0 1)))" }
 
