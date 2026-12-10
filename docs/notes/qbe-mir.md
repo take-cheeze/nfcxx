@@ -354,21 +354,81 @@ snippet (the IL is translated again before the cached code is used) against 0.1-
 `qbemir_sljit(q, 1)` (`qbemir-run --sljit`, or `QBEMIR_TIER=sljit`) compiles each eligible function straight from
 QBE's parsed IL with [sljit](https://github.com/zherczeg/sljit) (`3rd/sljit`, a submodule), in `qbemir_add_il`, before
 the MIR module is built. Every other function goes to MIR as before. The code is in `tools/qbe-mir/qbesljit.c`; qbemir.c
-only gains the hook, the imports and the patching. Without the option nothing changes (the cache key differs too).
+only gains the hook, the imports and the patching, and lends it what it keeps (`qmsl_*` in `qbesljit.h`: the
+aggregate types' classification, the personality wrappers, the LSDA's making). Without the option nothing changes
+(the cache key differs too).
 
 **Eligible.** A function is refused, and goes to MIR, when any of these hold:
-- the function is variadic, returns an aggregate, has eh tables, or takes an aggregate or env parameter or more than 4
-  parameters (sljit's limit);
-- a call is variadic, passes an aggregate or env argument, passes more than 4 arguments, or returns an aggregate;
-- it uses a thread-local symbol, an `alloc` that is not a constant in the start block, `xadd`/`cmpxchg`, `vastart`/
-  `vaarg`, or any other op the translator does not handle;
-- its frame would be over 1 MB.
+- it has an `alloc` whose size is not a constant, or that sits in a block on a loop (a block between a jump back, in the
+  IL's order of blocks, and its target: every cycle is covered). Other allocs are slots of the frame, whatever block
+  they are in;
+- a landing pad has phis, or the process has no personality for its exception tables (libstdc++ not loaded);
+- any op the translator does not handle, or a frame over 1 MB.
 
-Of the 227 IL functions in QBE's tests, 159 (70%) are eligible. 72 tests have at least one sljit function, and 67 are
-all sljit. Refusals: variadic 18, aggregate or env parameter 12, more than 4 parameters 7, aggregate result 7,
-thread-local 6, `cmpxchg` 5, a call with an aggregate, env or variadic argument 5, a call returning an aggregate 4, a
-call with more than 4 arguments 2, `xadd` 1, an `alloc` of unknown size 1. `QBEMIR_SLJIT_DEBUG=1` prints each function's
-decision and reason; `=2` also dumps the code.
+That is all on x86-64 SysV. On another target, sljit's own call and entry are all there is: at most 4 scalar parameters
+and arguments, no aggregates, nothing variadic, no `env`, no exception tables (the FDE is read from x86-64 code).
+
+**Coverage.** `QBEMIR_SLJIT_DEBUG=1` prints each function's decision and reason; `=2` also dumps the code.
+`QBEMIR_SLJIT_FORCE=1` makes a refusal an error of `qbemir_add_il` (`@f: the sljit tier refuses it`), so a test can
+check that every function was sljit's.
+
+| | functions sljit takes, before | after |
+|---|---|---|
+| QBE's tests (`3rd/qbe/test`, `tests/qbe-mir/il`) | 160 of 233 | 233 of 233 |
+| Path B's cases (`cases.sh`: 83 programs) | 143 of 501 | 499 of 501 |
+| `eh_libstdcxx_throw` | 1 of 83 | 83 of 83 |
+
+Path B's refusals were exception tables 317 (eh tables are on most C++ functions with a call), allocs outside the start
+block 14 (the inline asm operand blocks), aggregates by value 19, more than 4 parameters or arguments 3 (24 once eh is
+not counted first), thread-local data 3, atomics 2. The two left are `main` of `inline_asm_goto` and
+`inline_asm_kernel_alt`, with an alloc on a loop (QBE allocates it again on each iteration: a fixed slot would not do,
+and a moving rsp would break the frame's one CFA rule and the stack arguments' area).
+
+**Calls and parameters beyond sljit's** (x86-64 SysV). sljit's call and entry take at most 4 scalar arguments. A call
+with more, or with an aggregate by value, an `env` or variadic argument, or an aggregate result, is classified as QBE's
+`amd64/sysv.c` does (`qmsl_typclass` gives qbemir.c's classification of the type). Its arguments are written to an area
+at the bottom of the frame: the stack arguments at rsp, where the callee finds them (16-aligned for an aggregate aligned
+on 16 or more, as gcc), then a slot for each of the 14 argument registers. Then raw instructions
+(`sljit_emit_op_custom`) load the registers used from their slots, set al to the SSE registers used for a variadic call,
+and `call r11`, the callee's address loaded by sljit before. An aggregate result in registers is stored from rax, rdx,
+xmm0 and xmm1 into a buffer of the frame (aligned at run time when its type is aligned beyond 16), whose address is the
+result; one in memory gets the buffer as the hidden first argument. sljit keeps no value in a scratch register across
+an instruction, so the raw code only has to leave the saved registers alone; the float temporaries in registers are
+saved around the call as before. A function with more than 4 parameters, an aggregate or `env` parameter, an aggregate
+result or variadic declares no parameters to sljit, and its first instructions store the argument registers used into
+the same area. A parameter is then read from its register's slot, or from the stack above the CFA: rsp plus a constant
+(`sljit_emit_const`) patched once the code is made and its prologue read (8 + 8 per push + the frame). An aggregate
+parameter in registers is copied into a buffer of the frame; one in memory is its address in the caller's frame. The
+function's own aggregate result is copied to the hidden pointer (which is returned in rax), or loaded into rax, rdx,
+xmm0 and xmm1 just before an sljit return, which leaves those registers alone. A variadic function also stores all of
+them in a register save area of va_list's layout (6 integer registers, 8 SSE ones of 16 bytes), and keeps its CFA;
+`vastart` fills the va_list from it (the named parameters' registers and stack size) and `vaarg` is inline (the next
+register of the save area, or the next stack argument). The stack arguments' area is part of the fixed frame, so rsp
+does not move after the prologue and the unwinding rule below still holds.
+
+**Exceptions** (x86-64 SysV). The same landing as MIR's code (see "Exceptions"): the FDE of a function with exception
+tables names qbemir's personality wrapper (`qmsl_personality`) and an LSDA, the wrapper lands at the call's return
+address as if the call had returned, the stack and the saved registers restored by the unwinder (sljit's saved
+registers are the callee-saved ones, and its scratch registers hold nothing across a call). After each call with a
+landing pad, the code tests qbemir's count of landed exceptions (`qbemir.eh.pending`: a constant address, a load and
+a branch) and on that rare path goes to a stub after the function's blocks. The stub calls `qbemir.eh.take`: none means
+the count was another thread's, and it goes back after the call; otherwise the exception and then the selector
+(`qbemir.eh.sel`) go to two frame slots, which `ehptr` and `ehsel` read, and it jumps to the pad. The float temporaries
+in registers are reloaded from their slots after the call and after the stub's calls. The LSDA's call sites are the
+labels around each call instruction the tables list (qbemir.c's call site rules: `ehnothrow` callees, `EhTerm` blocks,
+`ehnoexcept`), with their pads' action chains; its static parts come from qbemir.c (`qmsl_ehacts`, the code
+`ehrecord` used, now shared) and it is assembled by the same function as MIR's (`qmsl_lsda`). As the typeinfos are
+symbols bound like any other reference, the LSDA and the FDE of such a function are made and registered in
+`qbesljit_link`, once they have addresses.
+
+**Thread-local data and `env`.** A function with thread-local symbols, or an `env` parameter or argument, calls
+`qbemir.tls.base` with the context's descriptor on entry (as MIR's code does) and keeps this thread's block in a frame
+slot. A thread-local symbol's address is the block plus its offset: a constant patched at link, which
+`qbesljit_bind`'s `tlsoff` callback gives (the unit's own datum's offset, or the `qbemir.tlsoff.*` import resolved to
+another unit's). `env` goes through this thread's env cell, as in MIR's code: stored just before the call, read on
+entry.
+
+**Atomics.** `xadd` and `cmpxchg` call qbemir's helpers (`qbemir.xadd.w`, `qbemir.cas.l`, ...), as MIR's code does.
 
 **Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot. The heaviest
 integer temporaries, by use counts weighted 10x per loop, live in sljit's saved registers instead. A loop is a back
@@ -387,17 +447,21 @@ finds it.
 
 **Unwinding.** sljit makes no unwind info, so qbesljit decodes its own prologue (pushes, register moves, `sub rsp`)
 and registers a CIE and FDE with `__register_frame`: the CFA is rsp + 8 + 8*pushes + frame, with each pushed register at
-its slot. An exception thrown in native or MIR code passes through sljit frames. The translator never handles one
-there: functions with eh tables go to MIR. `tests/qbe-mir/sljit/eh.ssa` with `eh-host.cpp` throws from a g++ function
-through two sljit frames, 1000 times. This is x86-64 SysV only. On another target the prologue does not decode, no FDE
-is made, and exceptions must not pass through sljit code.
+its slot. An exception thrown in native or MIR code passes through sljit frames, and lands in one that has a pad for
+it (above). `tests/qbe-mir/sljit/eh.ssa` with `eh-host.cpp` throws from a g++ function through two sljit frames, 1000
+times; Path B's exception cases catch in sljit code. This is x86-64 SysV only. On another target the prologue does
+not decode, no FDE is made, and exceptions must not pass through sljit code.
 
-**Tests.** `tests/qbe-mir/sljit.sh` runs QBE's tests with `--sljit` and `--sljit --eager` (91 pass, 2 refused, the
-same as MIR), the exception test, and the kernels in `tests/qbe-mir/sljit/kernels.ssa` against `-O2`'s results.
-`--bench` adds the numbers below. `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at `-O3
---eager`. `cache.sh` with `--sljit` gives the same output. A unit that is all sljit has nothing in the MIR cache, so
-6 tests there report 0 functions from it, as expected. Path B's cases (`cases.sh`) were not run with `--sljit`, as EDG
-was not built in that tree.
+**Tests.** `tests/qbe-mir/sljit.sh` runs QBE's tests with `--sljit` and `--sljit --eager` (94 pass, the same as MIR),
+and with `QBEMIR_SLJIT_FORCE=1` (every function sljit's), the exception test, and the kernels in
+`tests/qbe-mir/sljit/kernels.ssa` against `-O2`'s results; `--cases` adds Path B's cases with `--sljit`, lazily and
+eagerly (`QBE_MIR_FLAGS=--sljit tests/qbe-mir/cases.sh`: 83 ok, the same as MIR; 5 more fail at the nfcxx step in this
+tree, as without `--sljit`). QBE's ABI tests (`abi1` to `abi10`, `vararg1`, `vararg2`, `env`, `tls`, ...) are all
+sljit's, so they test the calls and parameters above against c2mir's drivers (and `abi10` against gcc's:
+`QBEMIR_TIER=sljit` with its host). `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at
+`-O3 --eager`; the cases also with `QBEMIR_EHSHARED=0`. `cache.sh` with `--sljit` gives the same output; a unit that is
+all sljit has nothing in the MIR cache (only the C drivers' functions are), which it accepts when qbemir-run says MIR
+took none. `eh-host.sh` passes with `QBEMIR_TIER=sljit`: the exception from sljit code is caught by g++'s caller.
 
 **Numbers** (4-core VM, `tests/qbe-mir/sljit/bench.c`, eager, best of 10). The compile test has 500 small functions
 (loops, calls, phis, float):
@@ -427,10 +491,32 @@ Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to
 sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `-O2` on loops. Before registers it was
 2-4x slower than `-O0`.
 
+Path B's C++ (the 83 cases, the sums of qbemir-run's `--time` over them; the inline asm cases' assembler is about 90 ms
+of each link):
+
+| mode | translate | link (and compile) | run | total |
+|---|---|---|---|---|
+| MIR -O2, lazy (the default) | 106 ms | 114 ms | 1345 ms | 1565 ms |
+| MIR -O2, eager | 103 ms | 1299 ms | 223 ms | 1625 ms |
+| MIR -O0, eager | 104 ms | 422 ms | 248 ms | 774 ms |
+| `--sljit` before (143 functions sljit's) | 114 ms | 108 ms | 1380 ms | 1602 ms |
+| `--sljit` (499 functions) | 108 ms | 104 ms | 265 ms | 477 ms |
+| `--sljit --eager` | 96 ms | 94 ms | 214 ms | 404 ms |
+
+sljit's code generation for the 499 functions is 27-30 ms of the translate (the rest is QBE's parser and the MIR side
+of the units, which the MIR modes pay too). `eh_libstdcxx_throw` (83 functions, a `main` of 8.8k lines of IL): sljit
+makes all of it in about 9.5 ms, the link takes 0.6 ms and the run 34 ms; MIR -O2 takes 240-290 ms to compile it and
+runs it in 20 ms, -O0 70 ms and 33 ms.
+
 **Limits.**
-- x86-64 only for unwinding (above). Elsewhere it builds, but nothing has been run.
-- At most 4 parameters and call arguments. Nothing variadic, no aggregates by value, no TLS, no atomics.
+- x86-64 SysV only for unwinding, exceptions and the calls beyond sljit's (above). Elsewhere it builds, but nothing
+  has been run.
+- An alloc on a loop, or of a size not constant, sends its function to MIR.
+- The test after a call with a landing pad reads the count of every thread's landed exceptions; while another thread
+  has one in flight, each such call goes through the stub (a call of `qbemir.eh.take`). MIR's code switches to this
+  thread's own flag for functions with many such calls; sljit's always uses the count.
 - Code is not in the code cache. A cached run still compiles sljit functions, which is cheap.
+- GDB's JIT interface (`qbemir_gdb`) lists MIR's functions only.
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
 
@@ -438,9 +524,8 @@ sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `
 - Tiering: count calls or back edges in sljit code, and hand hot functions to MIR (`-O2`). The sljit code stays as the
   entry until MIR's is ready, and the import is patched to point at it.
 - QBE's parser now dominates the sljit route. Clearing only the tables it uses, not all of them, would help.
-- Helpers for `xadd`/`cmpxchg` and calls with more than 4 arguments, through a stack area, would make most remaining
-  refusals eligible.
-- Run Path B's cases with `--sljit`.
+- Allocs on a loop: a second, growing area addressed through a frame slot (rsp must stay put for the unwind rule and
+  the stack arguments).
 
 ## Next
 

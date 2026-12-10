@@ -108,15 +108,17 @@ struct QbeSljit {
 	size_t nfn, nbound;
 	size_t made, refused;
 	double ms;
-	int debug;
+	int debug, force, lastref;   /* QBEMIR_SLJIT_DEBUG, QBEMIR_SLJIT_FORCE; the last function refused */
 };
 
 QbeSljit *
 qbesljit_new(void)
 {
 	QbeSljit *s = calloc(1, sizeof *s);
-	if (s)
+	if (s) {
 		s->debug = getenv("QBEMIR_SLJIT_DEBUG") ? atoi(getenv("QBEMIR_SLJIT_DEBUG")) : 0;
+		s->force = getenv("QBEMIR_SLJIT_FORCE") && *getenv("QBEMIR_SLJIT_FORCE");
+	}
 	return s;
 }
 
@@ -1653,7 +1655,9 @@ tlsbase(void)
 {
 	Con c = namecon("qbemir.tls.desc");
 	symreg(&c, SLJIT_R0);
+	fsave(0);
 	named("qbemir.tls.base", SLJIT_ARGS1(P, P));
+	fsave(1);
 	sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tlsslot, SLJIT_R0, 0);
 }
 
@@ -1949,6 +1953,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	sljit_uw cfaat = 0;
 
 	fn = f;
+	s->lastref = 0;
 	memset(&sf, 0, sizeof sf);
 	cur = &sf;
 	loops(f);
@@ -1962,6 +1967,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		free(padof);
 		free(pads);
 		s->refused++;
+		s->lastref = 1;
 		s->ms += now() - t0;
 		if (s->debug)
 			fprintf(stderr, "qbemir sljit: $%s: MIR's: %s\n", f->name, why);
@@ -2137,6 +2143,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	if (!ok) {
 		fnfree(&sf);
 		s->refused++;
+		s->lastref = 1;
 		s->ms += now() - t0;
 		if (s->debug)
 			fprintf(stderr, "qbemir sljit: $%s: MIR's: %s\n", f->name, why);
@@ -2238,6 +2245,12 @@ qbesljit_sym(QbeSljit *s, const char *name)
 		if (strcmp(s->fn[n].name, name) == 0)
 			return s->fn[n].code;
 	return 0;
+}
+
+const char *
+qbesljit_forced(QbeSljit *s)
+{
+	return s->force && s->lastref ? why : 0;
 }
 
 void

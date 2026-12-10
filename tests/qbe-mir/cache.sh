@@ -36,7 +36,9 @@ for t in "${tests[@]}"; do
   stat=$(grep -o '[0-9]* functions from the cache, [0-9]* compiled' "$tmp/err2")
   if ! cmp -s "$tmp/out1" "$tmp/out2" || ! cmp -s "$tmp/out1" "$tmp/out3"; then
     fail=$((fail+1)); echo "FAIL $n: the runs differ"; diff "$tmp/out1" "$tmp/out2" | head -5; diff "$tmp/out1" "$tmp/out3" | head -5
-  elif ! grep -q '^[1-9][0-9]* functions from the cache, 0 compiled$' <<<"$stat"; then
+  elif ! grep -q '^[1-9][0-9]* functions from the cache, 0 compiled$' <<<"$stat" &&
+       ! { [ "$stat" = "0 functions from the cache, 0 compiled" ] && grep -q '^qbemir-run: sljit compiled [0-9]* functions (MIR 0)' "$tmp/err2"; }; then
+    # (with --sljit, a unit whose functions are all sljit's has nothing in the cache)
     fail=$((fail+1)); echo "FAIL $n: the second run: ${stat:-no cache statistics}"; head -3 "$tmp/err2"
   else
     pass=$((pass+1)); loaded=$((loaded+${stat%% *}))

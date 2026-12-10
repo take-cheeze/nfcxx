@@ -30,6 +30,9 @@ void qbesljit_drop(QbeSljit *);
 void qbesljit_link(QbeSljit *);
 /* A function by name (the IL's spelling, without $), or 0. */
 void *qbesljit_sym(QbeSljit *, const char *name);
+/* With QBEMIR_SLJIT_FORCE in the environment (a test of the tier's coverage), why the last qbesljit_fn refused its
+   function, which the caller makes an error; 0 otherwise. */
+const char *qbesljit_forced(QbeSljit *);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 

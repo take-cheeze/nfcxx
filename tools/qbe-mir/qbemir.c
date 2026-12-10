@@ -1805,10 +1805,8 @@ conof(Ref r)
 	return &fn->con[r.val];
 }
 
-/* a thread-local symbol (`thread $x`, or `extern thread`: the same here): the unit's own, or an import of another
-   unit's offset made on its first use */
-/* a thread-local symbol as the IL spells it: the unit's own (tls, its offset), or another unit's (an import resolved
-   to its offset) */
+/* a thread-local symbol (`thread $x`, or `extern thread`: the same here) as the IL spells it: the unit's own (tls, its
+   offset), or an import of another unit's offset made on its first use */
 static Sym1 *
 tlslook(const char *raw, const char *fname)
 {
@@ -3360,8 +3358,12 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	parsemsg = 0;
 	if (q->sl) {   /* the functions sljit takes: compiled now, so that MIR's code can import them by address */
 		slcode = xrealloc(0, (nfn + 1) * sizeof *slcode);
-		for (size_t n = 0; n < nfn; n++)
+		for (size_t n = 0; n < nfn; n++) {
+			const char *why;
 			slcode[n] = qbesljit_fn(q->sl, fns[n]);
+			if (!slcode[n] && (why = qbesljit_forced(q->sl)))
+				fail("@%s: the sljit tier refuses it (QBEMIR_SLJIT_FORCE): %s", fns[n]->name, why);
+		}
 	}
 	inmodule = 1;
 	MIR_module_t m = MIR_new_module(ctx, uname);
