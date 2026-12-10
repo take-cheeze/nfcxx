@@ -12,6 +12,9 @@
 //   run_compiled(id, tensors)        ONNX inputs in graph order -> ONNX outputs in graph order (in their program.txt dtypes)
 //                                    a recurrent-state input (program.txt "state") sent empty takes the previous run's output,
 //                                    and that output comes back empty: after the first call the state stays on the phone
+//   run_compiled(id, tensors, n)     n (an extra last input, int64 or float) runs of the whole program in one call, the recurrent
+//                                    state looped back on the DSP after each: the non-state outputs come back with a leading
+//                                    dimension n, the state outputs empty (capabilities "run_iterations": the most n)
 //   run_compiled("a+b+...", tensors) a chain: runs a, then b, ... in one request. Each program gets the request's inputs, except
 //                                    that input 0 is the previous program's output 0 (so the programs must agree on that
 //                                    tensor's dtype and size). Returns the last program's outputs and every program's profile
@@ -57,6 +60,8 @@ namespace {
 
 struct InputSpec { int onnx_index = 0; uint32_t dtype = 0; uint64_t bytes = 0; int slot = -1; };
 struct OutputSpec { uint8_t dtype = 1; uint64_t elements = 0; std::vector<int64_t> shape; };
+constexpr int kMaxIterations = 128;  // runs of a program in one run_compiled (tg_graph_run flags bits 24-30)
+
 struct Program {
   int ncalls = 0, threads = 1;
   uint64_t output_bytes = 0, output_align = 1;  // each output starts at a multiple of output_align bytes
@@ -311,7 +316,7 @@ Response execute(const Request& request) {
         "\"graph_execution\":false,\"supported_ops\":[\"load_compiled\",\"run_compiled\"],"
         "\"supported_dtypes\":[\"FLOAT\",\"UINT8\"],\"profiling\":true,"
         "\"artifact\":{\"format\":\"tghx-v65\",\"formats\":[\"tghx-v65\",\"tghx-v68\",\"tghx-v69\",\"tghx-v73\",\"tghx-v75\"],"
-        "\"abi\":\"tg_graph-idl-1\"}}";
+        "\"abi\":\"tg_graph-idl-1\"},\"run_iterations\":" + std::to_string(kMaxIterations) + "}";
     return response;
   }
   if (request.op != "load_compiled" && request.op != "run_compiled") {
@@ -327,7 +332,24 @@ Response execute(const Request& request) {
   auto it = g_programs.find(request.artifact_id);
   if (it == g_programs.end()) { response.error = "compiled artifact is not attached: " + request.artifact_id; return response; }
   Program& p = *it->second;
-  if (request.inputs.size() != p.inputs.size()) { response.error = "input count differs from the compiled model"; return response; }
+  // run_compiled with one input more than the program has: the last is an iteration count n (int64 or float, one element):
+  // the skel runs the whole program n times in this call (tg_graph_run flags bits 24-30 = n - 1), looping the recurrent state
+  // back after each run; the reply has every non-state output with a leading dimension n (run order), the state outputs empty
+  int iterations = 1;
+  if (request.inputs.size() == p.inputs.size() + 1) {
+    const Tensor& c = request.inputs.back();
+    double v = -1;
+    if (c.dtype == 1 && c.data.size() == 1) v = c.data[0];
+    else if (c.dtype == 7 && c.raw_data.size() == 8) { int64_t x; std::memcpy(&x, c.raw_data.data(), 8); v = static_cast<double>(x); }
+    if (!(v >= 1 && v <= kMaxIterations) || v != static_cast<double>(static_cast<int>(v))) {
+      response.error = "iteration count (the extra last input) must be one int64 or float in 1.." + std::to_string(kMaxIterations);
+      return response;
+    }
+    iterations = static_cast<int>(v);
+  } else if (request.inputs.size() != p.inputs.size()) {
+    response.error = "input count differs from the compiled model";
+    return response;
+  }
   // the program's input buffer: its used inputs in program slot order, each 128-byte aligned
   std::vector<const InputSpec*> by_slot;
   for (const auto& s : p.inputs) if (s.slot >= 0) by_slot.push_back(&s);
@@ -363,8 +385,14 @@ Response execute(const Request& request) {
   std::vector<bool> omit(p.outputs.size(), false);
   size_t out_bytes = 0;
   for (size_t k = 0; k < p.states.size(); ++k)
-    if (from_resident[static_cast<size_t>(p.states[k].second)]) omit[static_cast<size_t>(p.states[k].first)] = true;
+    if (from_resident[static_cast<size_t>(p.states[k].second)] || iterations > 1) {
+      omit[static_cast<size_t>(p.states[k].first)] = true;
+      flags |= 1 << (16 + k);
+    }
+  if (iterations > 1) flags |= (iterations - 1) << 24;
   for (size_t k = 0; k < p.outputs.size(); ++k) if (!omit[k]) out_bytes += slot(p.outputs[k]);
+  const size_t run_bytes = out_bytes;  // one run's outputs
+  out_bytes *= static_cast<size_t>(iterations);
   std::vector<uint8_t> out_heap;
   uint8_t* out = rpc_buffer(p.out_buf, p.out_cap, out_bytes);
   if (!out) { out_heap.resize(out_bytes); out = out_heap.data(); }
@@ -411,11 +439,12 @@ Response execute(const Request& request) {
     const size_t n = o.elements * dtype_bytes(o.dtype);
     if (omit[k]) {
       t.shape = {0};
-    } else if (o.dtype == 1) {
-      t.data.resize(o.elements);
-      std::memcpy(t.data.data(), out + offsets[k], n);
     } else {
-      t.raw_data.assign(out + offsets[k], out + offsets[k] + n);
+      if (iterations > 1) t.shape.insert(t.shape.begin(), iterations);
+      if (o.dtype == 1) t.data.resize(o.elements * static_cast<size_t>(iterations));
+      else t.raw_data.resize(n * static_cast<size_t>(iterations));
+      uint8_t* dst = o.dtype == 1 ? reinterpret_cast<uint8_t*>(t.data.data()) : t.raw_data.data();
+      for (int r = 0; r < iterations; ++r) std::memcpy(dst + static_cast<size_t>(r) * n, out + static_cast<size_t>(r) * run_bytes + offsets[k], n);
     }
     response.outputs.push_back(std::move(t));
   }
