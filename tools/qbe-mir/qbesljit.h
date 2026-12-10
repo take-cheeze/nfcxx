@@ -40,6 +40,9 @@ const char *qbesljit_forced(QbeSljit *);
    is then a stub that jumps to the function's current code. Frames already running keep running the sljit code,
    which is never freed before qbesljit_free (nor its unwind tables). */
 void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry), void *arg);
+/* Every later entry of the function whose entry (stub) is entry runs code (hot() having returned 0 for it: tiering in
+   the background). */
+void qbesljit_retarget(QbeSljit *, void *entry, void *code);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,

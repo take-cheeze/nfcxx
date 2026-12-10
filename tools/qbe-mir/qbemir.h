@@ -66,7 +66,12 @@ void qbemir_sljit_stats(QbeMir *, size_t *made, size_t *refused, double *ms);
    thread that runs it, and every later call runs MIR's code. 0: no tiering (sljit's code only). The default is
    QBEMIR_TIERUP from the environment at qbemir_new, or 100000. 0 on success. */
 int qbemir_tierup(QbeMir *, long count);
-/* How many functions tiering compiled with MIR so far, and its time (ms). */
+/* Tiering in the background, set before any unit is added: on (1), a hot function is compiled by a helper thread of
+   the context while the thread that ran it goes on in sljit's code, and calls run MIR's code once it is made (the
+   thread is stopped by qbemir_free). The default is QBEMIR_TIERBG from the environment at qbemir_new, or off. 0 on
+   success. */
+int qbemir_tierbg(QbeMir *, int on);
+/* How many functions tiering compiled with MIR so far (in the background: those finished), and its time (ms). */
 void qbemir_tier_stats(QbeMir *, size_t *tiered, double *ms);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);

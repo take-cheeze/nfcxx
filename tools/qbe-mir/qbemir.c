@@ -184,6 +184,14 @@ struct QbeMir {
 	size_t ntier, ntiered;
 	int tierbroken;
 	double tierms;
+	/* tiering in the background (qbemir_tierbg): the helper thread, the hot functions it has to make (their entries,
+	   in order), and its lock and wake-up */
+	int tierbg, bgstarted, bgstop;
+	pthread_t bgthread;
+	pthread_mutex_t bglock;
+	pthread_cond_t bgcond;
+	void **bgq;
+	size_t nbgq, bgat;
 	char err[1024];
 };
 
@@ -3299,6 +3307,7 @@ qbemir_new(int opt)
 	q->tierup = getenv("QBEMIR_TIERUP") && *getenv("QBEMIR_TIERUP") ? atol(getenv("QBEMIR_TIERUP")) : TIERUP;
 	if (q->tierup < 0)
 		q->tierup = 0;
+	q->tierbg = getenv("QBEMIR_TIERBG") && atoi(getenv("QBEMIR_TIERBG")) > 0;
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
@@ -3310,6 +3319,15 @@ qbemir_tierup(QbeMir *q, long count)
 	if (q->linked || q->nunit || count < 0)
 		return -1;
 	q->tierup = count;
+	return 0;
+}
+
+int
+qbemir_tierbg(QbeMir *q, int on)
+{
+	if (q->linked || q->nunit)
+		return -1;
+	q->tierbg = on;
 	return 0;
 }
 
@@ -3768,7 +3786,10 @@ tiermake(QbeMir *q, struct Tier *t)
 	return code;
 }
 
-/* an sljit function is hot (qbesljit_tier): its MIR code, made now unless it was */
+static int tierbgadd(QbeMir *, void *);
+
+/* an sljit function is hot (qbesljit_tier): its MIR code, made now unless it was (or queued for the helper thread:
+   0 for now) */
 static void *
 tierhot(void *arg, void *entry)
 {
@@ -3776,6 +3797,8 @@ tierhot(void *arg, void *entry)
 	struct Tier *t = 0;
 	void *code;
 
+	if (q->tierbg && tierbgadd(q, entry))
+		return 0;
 	pthread_mutex_lock(&qlock);
 	for (size_t n = 0; n < q->ntier && !t; n++)
 		if (q->tier[n].entry == entry)
@@ -3787,6 +3810,75 @@ tierhot(void *arg, void *entry)
 	code = t ? t->code : 0;
 	pthread_mutex_unlock(&qlock);
 	return code;
+}
+
+/* Tiering in the background (qbemir_tierbg): tierhot queues the function's entry under the queue's own lock and
+   returns at once, its thread going on in sljit's code (it does not wait for qlock, which a tier-up in progress holds
+   for as long as MIR takes). The context's helper thread takes the queue in order and makes each function's MIR code
+   under qlock as tierhot would (serialized as before with every unit added, link, lazy generation and other
+   tier-up), then points the function's stub at it (qbesljit_retarget). qbemir_free stops the thread, after the
+   function it is making, if any (the others stay sljit's). */
+static void *
+tierbgrun(void *arg)
+{
+	QbeMir *q = arg;
+
+	for (;;) {
+		pthread_mutex_lock(&q->bglock);
+		while (q->bgat == q->nbgq && !q->bgstop)
+			pthread_cond_wait(&q->bgcond, &q->bglock);
+		void *entry = q->bgstop ? 0 : q->bgq[q->bgat++];
+		pthread_mutex_unlock(&q->bglock);
+		if (!entry)
+			return 0;
+		pthread_mutex_lock(&qlock);
+		for (size_t n = 0; n < q->ntier; n++) {
+			struct Tier *t = &q->tier[n];
+			if (t->entry != entry)
+				continue;
+			if (!t->tried && !q->tierbroken) {
+				t->tried = 1;
+				if ((t->code = tiermake(q, t)))
+					qbesljit_retarget(q->sl, t->entry, t->code);
+			}
+			break;
+		}
+		pthread_mutex_unlock(&qlock);
+	}
+}
+
+/* entry queued for the helper thread, started on the first; 0 when it cannot start (tierhot makes it then) */
+static int
+tierbgadd(QbeMir *q, void *entry)
+{
+	static pthread_mutex_t start = PTHREAD_MUTEX_INITIALIZER;
+	int ok = 1;
+
+	pthread_mutex_lock(&start);
+	if (!__atomic_load_n(&q->bgstarted, __ATOMIC_ACQUIRE)) {
+		ok = 0;
+		if (!pthread_mutex_init(&q->bglock, 0)) {
+			if (!pthread_cond_init(&q->bgcond, 0)) {
+				if (!pthread_create(&q->bgthread, 0, tierbgrun, q))
+					ok = 1;
+				else
+					pthread_cond_destroy(&q->bgcond);
+			}
+			if (!ok)
+				pthread_mutex_destroy(&q->bglock);
+		}
+		if (ok)
+			__atomic_store_n(&q->bgstarted, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&start);
+	if (!ok)
+		return 0;
+	pthread_mutex_lock(&q->bglock);
+	q->bgq = xrealloc(q->bgq, (q->nbgq + 1) * sizeof *q->bgq);
+	q->bgq[q->nbgq++] = entry;
+	pthread_cond_signal(&q->bgcond);
+	pthread_mutex_unlock(&q->bglock);
+	return 1;
 }
 
 static int addil(QbeMir *, const char *, const char *, size_t);
@@ -4123,6 +4215,16 @@ qbemir_free(QbeMir *q)
 {
 	if (!q)
 		return;
+	if (q->bgstarted) {   /* the helper thread of tiering in the background: stopped first */
+		pthread_mutex_lock(&q->bglock);
+		q->bgstop = 1;
+		pthread_cond_signal(&q->bgcond);
+		pthread_mutex_unlock(&q->bglock);
+		pthread_join(q->bgthread, 0);
+		pthread_cond_destroy(&q->bgcond);
+		pthread_mutex_destroy(&q->bglock);
+	}
+	free(q->bgq);
 	for (size_t n = 0; n < q->ngdbobj; n++)   /* before the code goes */
 		qbemir_gdb_remove(q->gdbobj[n]);
 	free(q->gdbobj);

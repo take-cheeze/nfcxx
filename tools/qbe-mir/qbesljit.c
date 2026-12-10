@@ -260,6 +260,13 @@ isstub(QbeSljit *s, sljit_uw v)
 	return 0;
 }
 
+void
+qbesljit_retarget(QbeSljit *s, void *entry, void *code)
+{
+	if (code && isstub(s, (sljit_uw)(uintptr_t)entry))
+		__atomic_store_n((void **)((unsigned char *)entry + 8), code, __ATOMIC_RELEASE);
+}
+
 static void
 tierhot(SHot *h)
 {
