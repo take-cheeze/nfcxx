@@ -146,6 +146,22 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     out << lines
     $stdout.write(out.inspect)
   RUBY
+  # A file read byte by byte and seeked (FILE_SKIP): each read moves a position, so 4 MiB take a moment, not a copy of
+  # the rest per byte (run under a timeout)
+  byte_io_scan = fixture.call('byte_io_scan', <<~'RUBY')
+    io = File.open(ARGV[0], "rb")
+    n = 0
+    sum = 0
+    while (b = io.getbyte)
+      n += 1
+      sum += b
+    end
+    io.seek(io.size / 2)
+    half = 0
+    half += 1 while io.getbyte
+    io.seek(io.size - 3)
+    $stdout.write([n, sum, half, io.pos, io.read(2).bytes, io.readbyte, io.eof?].inspect)
+  RUBY
   # The same reads in a program with no native gem that has its own methods of those names (pathb-cil-emit's read, an
   # alias each_line): the call dispatches, and a File's misses every program branch, so the runtime's File answers it
   own_read = fixture.call('own_read', <<~'RUBY')
@@ -263,6 +279,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     $stdout.write([rom.encoding.to_s, rom.bytesize, rom.bytes.last, n, File.readable?(ARGV[2]), IO.read(ARGV[1]).bytesize,
                    File.binread(ARGV[1]) == rom + "sav"].inspect)
   RUBY
+  big_file = File.join(dir, 'big.bin')
+  File.binwrite(big_file, (0..255).map(&:chr).join.b * 16_384)
   rom_file = File.join(dir, 'rom.nes')
   File.binwrite(rom_file, "NES\x1a".b + (0..255).map(&:chr).join.b * 3)
   plain = File.join(dir, 'plain')
@@ -406,13 +424,15 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
      [byte_io, "byte_io#{value}", [rom_file, lines_file]],
+     [byte_io_scan, "byte_io_scan#{value}", [big_file]],
      [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
       exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
-      actual, err, result = Open3.capture3(exe, *args2, stdin_data: "input\x00bytes")
+      actual, err, result = Open3.capture3(*(name.start_with?('byte_io_scan') ? ['timeout', '20'] : []), exe, *args2,
+                                           stdin_data: "input\x00bytes")
       check.call("#{name} differs: #{[actual, err, result.exitstatus].inspect} != #{[expected, expected_err, expected_status.exitstatus].inspect}",
                  expected_status.success? && result.success? && actual == expected && err == expected_err)
     end
