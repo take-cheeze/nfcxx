@@ -32,7 +32,9 @@ class ElementReadRoots < RegisterFlow
     'bc2cpp_keep_removed', 'bc2cpp_keep', 'bc2cpp_iv_set', 'bc2cpp_gv_set',
     'bc2cpp_mrb_ary_pop', 'bc2cpp_mrb_ary_shift',
     'mrb_ary_pop', 'mrb_ary_shift', 'mrb_ary_set', 'mrb_ary_splice', 'mrb_ary_clear', 'mrb_ary_replace',
-    'mrb_ary_push'
+    'mrb_ary_push',
+    # BRANCH_PROFILE's counting probes (branch_profile.rb): empty functions.
+    'bc2cpp_br_t', 'bc2cpp_br_n'
   ].freeze
 
   # PURE_CALLS: names that run no Ruby code and store into no existing slot, beyond SAFE_CALLS: macros, symbol

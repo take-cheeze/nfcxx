@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'set'
+require_relative 'branch_profile'
 
 # SHARD_COLOCATE (BC2CPP_SHARD_COLOCATE=0 turns it off): a generated function (a compiled `_impl`, a guard wrapper's
 # body) with one direct call site gets a copy with internal linkage, defined in the caller's translation unit, and
@@ -107,7 +108,7 @@ module ShardColocate
       names.each do |n|
         rows << [n, root[:name], defs[n][:unit] == root[:unit] ? 'same-unit' : 'other-unit', @dropped[n] || 0]
         # The split's affinity (ShardOutput.colocate_affinity): bytes of copies per original owner.
-        (unit[:colo_owners] ||= Hash.new(0))[units[defs[n][:unit]][:owner]] += defs[n][:raw].sum(&:bytesize)
+        (unit[:colo_owners] ||= Hash.new(0))[units[defs[n][:unit]][:owner]] += defs[n][:raw].sum { |l| BranchProfile.plain_bytesize(l) }
       end
     end
     roots.each_key { |root| rename!(units[root[:unit]][:lines], hits[root[:key]]) }

@@ -2,6 +2,7 @@
 
 require_relative 'int_box_outline'
 require_relative 'branch_hints'
+require_relative 'branch_profile'
 require_relative 'reg_name'
 require_relative 'tagged_fixnum'
 require_relative 'cmp_num_outline'
@@ -649,19 +650,19 @@ class CodeGen
       reg = insn.reg
       target = ensure_remapped_jump_target(irep, insn.uint_operand.to_i)
       decided_branch_code(insn, decided_branch_outcome(insn, irep, owner_def, idx, reg_offset), "L#{target}") ||
-        "  if (!mrb_test(#{RegName[reg]})) goto L#{target};\n"
+        BranchProfile.branch(irep, insn, "!mrb_test(#{RegName[reg]})", "L#{target}")
     when :JMPIF
       reg = insn.reg
       target = ensure_remapped_jump_target(irep, insn.uint_operand.to_i)
       decided_branch_code(insn, decided_branch_outcome(insn, irep, owner_def, idx, reg_offset), "L#{target}") ||
-        "  if (mrb_test(#{RegName[reg]})) goto L#{target};\n"
+        BranchProfile.branch(irep, insn, "mrb_test(#{RegName[reg]})", "L#{target}")
     when :JMPNIL
       # "JMPNIL R3 024": jump if exactly nil (vm.c), for nil-specific tests like
       # `x.nil? ? a : b`.
       reg = insn.reg
       target = ensure_remapped_jump_target(irep, insn.uint_operand.to_i)
       decided_branch_code(insn, decided_branch_outcome(insn, irep, owner_def, idx, reg_offset), "L#{target}") ||
-        "  if (mrb_nil_p(#{RegName[reg]})) goto L#{target};\n"
+        BranchProfile.branch(irep, insn, "mrb_nil_p(#{RegName[reg]})", "L#{target}")
     when :GETCONST
       # "GETCONST R4 Integer": the VM resolves against the lexical scope chain
       # (mrb_vm_const_get), which compiled code does not have. A single lookup from

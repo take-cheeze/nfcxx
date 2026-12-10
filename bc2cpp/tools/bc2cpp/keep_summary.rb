@@ -43,6 +43,7 @@ module KeepSummary
     'mrb_write_barrier', 'mrb_ary_new', 'mrb_ary_new_capa', 'mrb_ary_new_from_values', 'mrb_str_new',
     'mrb_str_new_cstr', 'mrb_str_new_static', 'mrb_str_new_lit', 'mrb_hash_new', 'mrb_hash_new_capa', 'mrb_int_value',
     'mrb_gc_arena_save', 'bc2cpp_keep', 'bc2cpp_root', 'mrb_gc_protect', 'BC2CPP_FIXNUM_PAIR_P', 'BC2CPP_FIXNUM_WORD',
+    'bc2cpp_br_t', 'bc2cpp_br_n', # BRANCH_PROFILE's counting probes (branch_profile.rb): empty functions
     'BC2CPP_SAME_WORD', '__builtin_add_overflow', '__builtin_sub_overflow', '__builtin_mul_overflow',
     'mrb_int_add_overflow',
     'mrb_int_sub_overflow', 'mrb_int_mul_overflow', 'FIXABLE',

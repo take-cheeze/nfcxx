@@ -42,6 +42,7 @@ ruby scripts/bc2cpp/array_times_result_check.rb
 ruby scripts/bc2cpp/class_object_args_check.rb
 ruby scripts/bc2cpp/struct_class_decls_check.rb
 ruby scripts/bc2cpp/branch_hints_check.rb
+ruby scripts/bc2cpp/branch_profile_check.rb
 ruby scripts/bc2cpp/embed_family_check.rb
 ruby scripts/bc2cpp/proc_spec_lazy_check.rb
 ruby scripts/bc2cpp/send_arg_facts_check.rb
