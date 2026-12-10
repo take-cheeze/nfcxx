@@ -1650,6 +1650,75 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
   std::ostringstream saved;
   std::swap(body_, saved);
   const std::vector<const UOp*>& group = rowfuse_.at(n);
+  // The row value most passes read (S + mask under a softmax, the loaded dP of its gradient) is loaded once into registers
+  // (L / 16 a lane, the loops unrolled so the array stays in registers) when at least two passes read it: every pass read
+  // the whole row from memory again (the rows of a sub-group each do not stay in cache).
+  const UOp* cx = nullptr;
+  const int64_t C = L / 16;
+  if (L % 16 == 0 && C <= 128 && !std::getenv("NFCUOP_OPENCL_NO_ROWCACHE")) {
+    std::vector<const UOp*> cand;
+    std::unordered_map<const UOp*, int> passes;
+    auto loads = [&](const UOp* x) {
+      std::vector<const UOp*> st{x};
+      std::unordered_set<const UOp*> seen;
+      while (!st.empty()) {
+        const UOp* y = st.back();
+        st.pop_back();
+        if (!seen.insert(y).second || y->op == Op::Const) continue;
+        if (real_.count(y) || y->op == Op::Var) return true;
+        st.insert(st.end(), y->src.begin(), y->src.end());
+      }
+      return false;
+    };
+    auto squeeze = [](const std::vector<int64_t>& sh) {
+      std::vector<int64_t> o;
+      for (int64_t d : sh)
+        if (d != 1) o.push_back(d);
+      return o;
+    };
+    auto walk = [&](const UOp* root) {
+      std::unordered_set<const UOp*> seen;
+      std::vector<const UOp*> st{root};
+      while (!st.empty()) {
+        const UOp* y = st.back();
+        st.pop_back();
+        if (!seen.insert(y).second || y->dtype != DType::Float32 || y->op == Op::Const) continue;
+        if (y->shape != n->shape) {   // a reshape adding or dropping axes of 1 keeps the element (and the row loop's lane)
+          if (y->op == Op::Reshape && !real_.count(y) && squeeze(y->shape) == squeeze(n->shape) && squeeze(y->src[0]->shape) == squeeze(n->shape))
+            st.push_back(y->src[0]);
+          continue;
+        }
+        if (!passes.count(y)) cand.push_back(y);
+        passes[y]++;
+        if (is_alu(y->op) && (y == root || !real_.count(y)))
+          for (auto it = y->src.rbegin(); it != y->src.rend(); ++it) st.push_back(*it);
+      }
+    };
+    for (const UOp* r : group) walk(r->src[0]);
+    walk(n);
+    int best = 1;
+    for (const UOp* y : cand)
+      if (passes[y] > best && y != n && loads(y)) best = passes[y], cx = y;
+  }
+  const bool cache = cx != nullptr;
+  const std::string unroll = "  __attribute__((opencl_unroll_hint))\n";
+  auto row_loop = [&](const std::string& var, const std::string& pad) {
+    if (cache)
+      return unroll + pad + "for (int c = 0; c < " + std::to_string(C) + "; c++) {\n" + pad + "  const " + ix_ + " " + var + " = (" + ix_ +
+             ")get_sub_group_local_id() + c * 16;\n";
+    return pad + "for (" + ix_ + " " + var + " = (" + ix_ + ")get_sub_group_local_id(); " + var + " < " + std::to_string(L) + "; " + var +
+           " += 16) {\n";
+  };
+  if (cache) {
+    Idx cidx = idx;
+    cidx[R - 1] = "i" + std::to_string(R - 1);
+    KGen g = kgen();
+    const std::string v = elem(cx, cidx, g);
+    body_ << "  float xc[" << C << "];\n" << row_loop(cidx[R - 1], "  ");
+    for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
+    body_ << "    xc[c] = " << v << ";\n  }\n";
+    local_[cx] = "xc[c]";
+  }
   for (size_t j = 0; j < group.size(); j++) {
     const UOp* r = group[j];
     def_[r] = cur_kernel_;
@@ -1665,7 +1734,8 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
     KGen g = kgen();
     const std::string v = elem(r->src[0], sidx, g);
     body_ << "  float " << acc << " = " << (sum ? "0.0f" : "NAN") << ";\n";
-    body_ << "  for (" << ix_ << " " << rv << " = (" << ix_ << ")get_sub_group_local_id(); " << rv << " < " << ds[ax].val << "; " << rv << " += 16) {\n";
+    if (ds[ax].val != L) throw Error("render_opencl: a row reduction over another length");
+    body_ << row_loop(rv, "  ");
     for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
     body_ << "    const float v = " << v << ";\n";
     body_ << "    " << acc << " = " << (sum ? acc + " + v" : "fmax(" + acc + ", v)") << ";\n  }\n";
@@ -1677,18 +1747,19 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
     local_[r] = acc;
   }
   idx[R - 1] = "i" + std::to_string(R - 1);
-  body_ << "  for (" << ix_ << " " << idx[R - 1] << " = (" << ix_ << ")get_sub_group_local_id(); " << idx[R - 1] << " < " << L << "; " << idx[R - 1]
-        << " += 16) {\n";
+  body_ << row_loop(idx[R - 1], "  ");
   point(n, out, idx, dn, 2);
   body_ << "  }\n";
   for (const UOp* r : group) local_.erase(r);
+  if (cache) local_.erase(cx);
   std::swap(body_, saved);
   OpenCLKernel k;
   k.name = kname;
-  k.label = label + " [row " + std::to_string(group.size()) + "]";
+  k.label = label + " [row " + std::to_string(group.size()) + (cache ? " cached" : "") + "]";
+  k.grf256 = cache && C > 32;
   std::string decls;
   const std::string params = cl_params(&k, &decls);
-  cl_src_ << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
+  (k.grf256 ? cl_src256_ : cl_src_) << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
           << decls << "  const " << ix_ << " gid = (" << ix_ << ")get_group_id(0);\n" << head.str() << saved.str() << "}\n\n";
   k.global[0] = rows * 16;
   k.local[0] = 16;

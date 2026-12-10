@@ -44,6 +44,11 @@ Two differences from render_c:
   `O += p @ V`; O is divided by the sums at the end. This is not the unfused kernels' bits: the division moves to the end
   and the sums run in blocks (`NFCUOP_OPENCL_NO_FLASH=1` keeps the unfused kernels). The forward attention of a layer went
   from 2.4 ms (the scores product, the softmax row and the product with V) to 1.4 ms.
+- A row kernel keeps the row value most of its passes read (the scores plus the mask under a softmax, the loaded dP of
+  its gradient) in registers when at least two passes read it: it is loaded once into a private array of L / 16 a lane,
+  the loops unrolled over it (256 registers past 32). Each pass read the whole row from memory again: the softmax of
+  the backward over [2, 6, 2048, 2048] went from 1.94 to 1.24 ms and its gradient's row from 1.68 to 1.15 ms
+  (`NFCUOP_OPENCL_NO_ROWCACHE=1` turns it off).
 - A 16-bit A contiguous along M (`a^T @ b`, the weight and attention gradients) is read with the transposed 32-bit
   block read: each 32-bit element is a pair of rows, so one read gives two A tiles. Before, such an operand stayed in
   Float32 and was converted per tile.
@@ -136,8 +141,8 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 
 | | forward | backward | relative L2 error vs OpenVINO (max over outputs) |
 |---|---|---|---|
-| nfcuop OpenCL, XMX fp16 | 8.1 ms | 22.2 ms | 4.7e-4 / 1.1e-3 |
-| nfcuop OpenCL, XMX bf16 | 7.8 ms | 22.2 ms | 3.7e-3 / 8.4e-3 |
+| nfcuop OpenCL, XMX fp16 | 8.0 ms | 20.8 ms | 4.7e-4 / 1.1e-3 |
+| nfcuop OpenCL, XMX bf16 | 7.8 ms | 20.8 ms | 3.7e-3 / 8.4e-3 |
 | nfcuop OpenCL, XMX tf32 | 14.4 ms | 38.0 ms | 1.95e-3 / 6.1e-3 |
 | nfcuop OpenCL, no XMX | 1284 ms | 4387 ms | 1.4e-6 / 4.1e-6 |
 | OpenVINO GPU, fp32 | 23.0 ms | 63.6 ms | |
@@ -146,7 +151,7 @@ with reference files (`dir/in/<input>.bin`, `dir/ref/<output>.bin`, raw). `BENCH
 The program build (with the driver's cache cold) takes about 2 s forward and 9 s backward for the 16-bit precisions. The
 slowest products left are the attention gradients `P^T @ dO` (19-21 TFLOPS with 16 bits, with 2 x 4 tiles in 4 x 1
 sub-groups for an A read transposed). The backward still stores the attention probabilities (its products read them):
-the softmax row (1.7 ms) and its gradient's row (1.8 ms) over [2, 6, 2048, 2048]. A Gather of constant indices in steps
+the softmax row (1.2 ms) and its gradient's row (1.15 ms) over [2, 6, 2048, 2048]. A Gather of constant indices in steps
 (RoPE's rotate-half) is a strided slice, not a one-hot sum.
 
 ## Device selection

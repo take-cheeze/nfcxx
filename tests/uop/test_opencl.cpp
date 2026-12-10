@@ -259,6 +259,14 @@ int main() {
                {"x", random_array({256, c.n}, 33)}}},
              dpas, false, tf32, 3);
   }
+  {  // softmax rows of 2048 and 1040: the row value read by every pass stays in registers (2048 / 16 a lane, 256 registers)
+    ut::Session s;
+    for (int64_t L : {2048, 1040}) {
+      auto x = s.placeholder("x" + std::to_string(L), {6, L});
+      run_case({"softmax rows of " + std::to_string(L), {(x * 3.0).softmax(1).uop()}, {{"x" + std::to_string(L), random_array({6, L}, 60)}}},
+               dpas, false, tf32);
+    }
+  }
   {  // 16-bit A contiguous along M (a^T @ b): one operand only products read (stored in 16 bits), one also read by an
      // elementwise output (a 16-bit copy beside it), M with a tail
     ut::Session s;
