@@ -136,12 +136,18 @@ if compile && !csrc.empty? && File.file?(csrc) && !obj.empty?
   #    every COMDAT function weak. gcc compiles a copy of the C without the COMDAT groups' __weak__ on function
   #    definitions (the object's symbols stay as weak as before, see weak-symbols). NFCXX_WEAK_INLINE=0 compiles the C
   #    as EDG wrote it. Only Linux: on Mach-O the weak attribute is what ld64 coalesces by.
+  #    gcc then takes those definitions for the ones the program runs, but the link keeps one copy of each COMDAT
+  #    function, maybe another unit's, compiled from other C (another -std, other macros): so no -fipa-ra, by which a
+  #    caller keeps values in the registers its unit's copy leaves alone (a C++17 unit's std::find called a C++23 unit's
+  #    copy, which writes %rsi, and compared its result with a stale %rsi), nor -fipa-stack-alignment.
+  wflags = []
   if ENV["NFCXX_WEAK_INLINE"] != "0" && host == "Linux" && File.binread(csrc).include?("__weak__)) /* COMDAT group:")
     gsrc = File.join(tmp, "inline.c")
     text = File.binread(csrc).gsub(%r{__attribute__\(\(__weak__\)\) /\* COMDAT group: (\w+) \*/([^;{}]*?)(?<!\w)\1\(}) do
       "/* COMDAT group: #{$1} */#{$2}#{$1}("
     end
     File.binwrite(gsrc, text)
+    wflags = ["-fno-ipa-ra", "-fno-ipa-stack-alignment"] unless clang
   end
   build = []
   skip = false
@@ -159,7 +165,7 @@ if compile && !csrc.empty? && File.file?(csrc) && !obj.empty?
       build << (a == csrc ? gsrc : a)
     end
   end
-  run!(*ccbin, *build)
+  run!(*ccbin, *build, *wflags)
   run!(File.join(ROOT, "scripts", "weak-symbols.rb"), csrc, asmf)
   run_and_exit(ENV["NFCXX_AS"] || "as", "-o", obj, asmf)
 end
