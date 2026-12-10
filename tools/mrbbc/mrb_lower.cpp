@@ -495,6 +495,14 @@ constexpr long kMaxDepth = 16;
 constexpr std::size_t kGcFrameBytes = 72;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
+// Float arguments passed unboxed (spec_farg_*): an argument R[a+pos] of the call being lowered that an operator or a MOVE of
+// an unboxed Float local left in the double d (set when flag holds); src is that local (-1: none) and its pair.
+struct SpecFarg {
+  unsigned pos = 0, reg = 0;
+  std::string d, flag;
+  int src = -1;
+  std::string src_d, src_flag;
+};
 
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
@@ -556,6 +564,12 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
+  // that takes Float parameters unboxed, what its leave hands back to the caller (spec_farg_take)
+  std::vector<SpecFarg> spec_fargs;
+  bool spec_fargs_taken = false;
+  std::map<unsigned, std::string> spec_leave;
+  std::set<unsigned> spec_boxed;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
@@ -1366,13 +1380,23 @@ void emit_unboxed_use(Ctx &c, int op, unsigned a, const Unboxed *ua, const Unbox
   c.line("(let " + y + " double (i2f double (const " + wt + " 0)))");
   c.line("(let " + okx + " bool (const bool 0))");
   c.line("(let " + oky + " bool (const bool 0))");
+  // (a Float or a small integer that the type facts prove is read with no test)
+  auto boxed = [&](unsigned r, const std::string &v, const std::string &ok) {
+    const int ty = r == a ? c.ty_a : c.ty_b;
+    if (ty == kTyFlt || (ty == kTySmall && word_layout())) {
+      const std::string d = ty == kTyFlt ? flt_load(c, c.reg(r)) : int_to_double(c, load_word(c, c.reg(r)));
+      c.line("(set " + v + " " + d + ") (set " + ok + " (const bool 1))");
+      return;
+    }
+    flt_operand(c, c.reg(r), v, ok);
+  };
   auto operand = [&](const Unboxed *u, unsigned r, const std::string &v, const std::string &ok) {
     if (u == nullptr) {
-      flt_operand(c, c.reg(r), v, ok);
+      boxed(r, v, ok);
       return;
     }
     c.line("(if " + u->flag + " (then (set " + v + " " + u->d + ") (set " + ok + " (const bool 1))) (else");
-    flt_operand(c, c.reg(r), v, ok);
+    boxed(r, v, ok);
     c.line("))");
   };
   operand(ua, a, x, okx);
@@ -1847,7 +1871,8 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
     return;
   }
   const long P = 8, W = g_value_bytes;
-  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 8 + 2 * P, recv_off = (epoch_off + P + W - 1) / W * W;
+  const long fast_off = 2 * P, fid_off = 2 * P + 4, epoch_off = 2 * P + 16 + 2 * P,  // (after argc1 and kw)
+             recv_off = (epoch_off + P + W - 1) / W * W;
   const std::string w = wty();
   const std::string hit = c.fresh(), fp = c.fresh(), f = c.fresh(), nz = c.fresh();
   c.line("(let " + id + " int (const int -1))");
@@ -3746,6 +3771,8 @@ bool fret_target(Shared &sh, int m) {
          sh.pruned.count(sh.methods[m]) == 0 && flt_ret(sh, *sh.methods[m]);
 }
 
+void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, const std::string &argv,
+                       const std::vector<int> &ids);
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
                           const std::set<int> *mret = nullptr, const std::string &spread = "",
@@ -3765,6 +3792,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
   const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
   if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
+  if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -5939,6 +5967,8 @@ std::size_t slot_values(const Ctx &c) {
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
 // jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
+std::string spec_farg_leave(const Ctx &c);
+bool spec_bind(const Ctx &c);
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
   std::map<std::string, std::size_t> where;  // a slot's name, as the body names it ($"name"), and its offset in the frame
   std::size_t off = kV() * frame_regs;
@@ -5984,9 +6014,13 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       const std::string w = wty();
       const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
       out << "  (let " << c.enter_given << " long (const long 0))\n";
+      if (spec_bind(c)) {
+        out << "  (let " << ok << " bool (const bool 1))\n";  // (an entry's calls give the count, no keywords)
+      } else {
       out << "  (let " << ok << " bool (const bool 0))\n";
       out << "  (let " << kz << " bool (eq long %4 (const long 0)))\n";
       out << "  (if " << kz << " (then (let " << same << " bool (eq long %3 (const long " << req << "))) (set " << ok << " " << same << ")))\n";
+      }
       out << "  (if " << ok << " (then\n";
       for (unsigned long i = 0; i < n; ++i) {
         const std::string dp = c.fresh();
@@ -6053,6 +6087,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << line << "\n";
   }
   out << "  (label \"gc_leave\")\n";
+  if (region_data.empty()) out << spec_farg_leave(c);  // (Float arguments passed unboxed)
   if (!region_data.empty()) {
     {
       // Hold pending exits before mrbbc_protect restores its caller's unwind state.
@@ -11202,7 +11237,7 @@ const std::vector<std::pair<std::size_t, std::size_t>> &spec_loops(Shared &sh, c
 
 // Whether a call of body at pc of the function being lowered is worth an entry: the call is in a loop of its function or
 // in a block (which an iterator may call many times), or body has a loop or calls its own name (recursion).
-bool spec_hot(Ctx &c, const mrb::Irep &body) {
+bool spec_hot(Ctx &c, const mrb::Irep &body, std::size_t pc) {
   if (c.kind == Kind::Block || &c.irep == &body || !spec_loops(c.sh, body).empty()) return true;
   const auto name = c.sh.method_names.find(&body);
   for (const mrb::Insn &in : mrb::decode_iseq(body)) {
@@ -11211,7 +11246,7 @@ bool spec_hot(Ctx &c, const mrb::Irep &body) {
       return true;
   }
   for (const auto &l : spec_loops(c.sh, c.irep)) {
-    if (l.first <= c.pc && c.pc <= l.second) return true;
+    if (l.first <= pc && pc <= l.second) return true;
   }
   return false;
 }
@@ -11288,16 +11323,27 @@ void spec_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &
   else c.spec_tys.clear();
 }
 
+int spec_pick(Ctx &c, int m, const std::vector<int> &t, std::size_t pc);
+std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::string call);
 // The call of method m in its branch of the site being lowered (spec_site): an entry of m whose facts the arguments have
 // (one of the same facts, made on first use while m has fewer than kSpecMaxVariants and the facts prove more in its body,
 // else one whose facts are weaker: none, or an Integer for a small integer), or call. args are the call's IR arguments.
 std::string spec_call(Ctx &c, int m, const std::string &name, const std::string &argc, const std::string &args,
                       std::string call) {
-  Shared &sh = c.sh;
   if (c.spec_name != name || c.spec_tys.empty()) return call;
-  const long req = spec_body(sh, m);
+  const long req = spec_body(c.sh, m);
   if (req != static_cast<long>(c.spec_tys.size()) || argc != "(const long " + num(req) + ")") return call;
-  const std::vector<int> t = c.spec_tys;
+  if (args.size() < 15 || args.compare(args.size() - 15, 15, " (const long 0)") != 0) return call;  // (no keywords: spec_bind)
+  const int pick = spec_pick(c, m, c.spec_tys, c.pc);
+  if (pick < 0) return call;
+  call = "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(pick) + "\" " + args + "))";
+  return spec_farg_call(c, m, pick, args, call);  // (Float arguments passed unboxed)
+}
+
+// The entry of method m (spec_body's count of parameters, that of tys) for the facts t of a call at pc of the function being
+// lowered: one of the same facts, made on first use (spec_call's conditions), else one whose facts are weaker; -1 for none.
+int spec_pick(Ctx &c, int m, const std::vector<int> &t, std::size_t pc) {
+  Shared &sh = c.sh;
   std::vector<std::vector<int>> &vs = sh.spec.variants[m];
   int pick = -1;
   for (std::size_t k = 0; k < vs.size() && pick < 0; ++k) {
@@ -11305,7 +11351,7 @@ std::string spec_call(Ctx &c, int m, const std::string &name, const std::string 
   }
   const mrb::Irep &body = *method_body(sh, m);
   const std::size_t size = mrb::decode_iseq(body).size();
-  if (pick < 0 && vs.size() < kSpecMaxVariants && sh.spec.insns + size <= kSpecBudget && spec_hot(c, body) &&
+  if (pick < 0 && vs.size() < kSpecMaxVariants && sh.spec.insns + size <= kSpecBudget && spec_hot(c, body, pc) &&
       spec_useful(sh, body, t)) {
     sh.spec.insns += size;
     vs.push_back(t);
@@ -11327,9 +11373,301 @@ std::string spec_call(Ctx &c, int m, const std::string &name, const std::string 
       alt = static_cast<int>(k);
     }
   }
-  if (pick < 0) pick = alt;
-  if (pick < 0) return call;
-  return "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(pick) + "\" " + args + "))";
+  return pick < 0 ? alt : pick;
+}
+
+// Float arguments passed unboxed (docs/notes/mrbbc-pathb.md, "Float arguments passed unboxed"). An entry whose fact for a
+// parameter is a Float, and that may take it so (spec_farg_param), takes the double from its caller: only spec_call calls an
+// entry, so every call passes it, in a slot of the caller's frame given as the block (spec_farg_call), and the entry loads
+// it on entry into the parameter's unboxed local (flt_local in lower_irep; spec_farg_take). No state is shared through the
+// IR's globals or the runtime, so both tiers of nfcast-rb see the same thing.
+//
+// Whether parameter i (1 ..) of body may be taken so: a register that no nested irep reads or sets (unbox_local) and that no
+// instruction of the body writes. Its slot then holds, at the entry's leave, the parameter's own box if a read boxed it,
+// which the leave hands back to the caller's argument vector (spec_farg_take) so that the caller's local, if the argument
+// was one, gets the same box (one Float, one object, as when the caller boxed it).
+bool spec_farg_param(const mrb::Irep &body, unsigned i) {
+  if (!flt_inline() || i == 0 || i >= body.nlocals || !body.catches.empty()) return false;
+  bool ok = true;
+  std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
+    for (const mrb::Irep &child : ir.reps) {
+      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == i) ok = false;
+      }
+      scan(child);
+    }
+  };
+  scan(body);
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (in.op == mrb::OP_ENTER || ext_prefix(in)) continue;
+    const RegUse u = reg_use(in);
+    if (u.all || reg_in(u.def, i)) ok = false;
+  }
+  return ok;
+}
+
+// Whether parameter i of body is only read by Float operators: each read is a MOVE into a temporary whose next reader, in the
+// straight-line code after it, is a + - * / or an ordering (which consume it). A box such a parameter gets in the entry
+// (spec_farg_materialize) then reaches nothing else, so the caller needs none of it back (spec_farg_call).
+bool spec_farg_pure(const mrb::Irep &body, unsigned i) {
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  auto opr = [](int op) {
+    return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
+           op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
+  };
+  for (std::size_t j = 0; j < insns.size(); ++j) {
+    const mrb::Insn &in = insns[j];
+    if (in.op == mrb::OP_ENTER || ext_prefix(in)) continue;
+    const RegUse u = reg_use(in);
+    if (u.all) return false;
+    if (!reg_in(u.use, i)) continue;
+    if (in.op != mrb::OP_MOVE || in.args.at(0) < body.nlocals) return false;
+    const unsigned t = in.args.at(0);
+    bool ok = false;
+    for (std::size_t k = j + 1; k < insns.size(); ++k) {
+      const mrb::Insn &nx = insns[k];
+      if (ext_prefix(nx)) return false;
+      const RegUse v = reg_use(nx);
+      if (opr(nx.op) && (nx.args.at(0) == t || nx.args.at(0) + 1 == t)) {
+        ok = true;
+        break;
+      }
+      if (v.all || reg_in(v.use, t) || reg_in(v.def, t) || nx.op == mrb::OP_JMP || nx.op == mrb::OP_JMPIF ||
+          nx.op == mrb::OP_JMPNOT || nx.op == mrb::OP_JMPNIL || nx.op == mrb::OP_RETURN)
+        return false;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// Whether entry k of method m takes its parameter pos (1 ..) unboxed
+bool spec_farg_takes(Shared &sh, int m, int k, unsigned pos) {
+  const auto it = sh.spec.variants.find(m);
+  if (k < 0 || it == sh.spec.variants.end() || static_cast<std::size_t>(k) >= it->second.size()) return false;
+  const std::vector<int> &t = it->second[static_cast<std::size_t>(k)];
+  return pos >= 1 && pos <= t.size() && t[pos - 1] == kTyFlt && spec_farg_param(*method_body(sh, m), pos);
+}
+
+// The parameters the entry being lowered takes unboxed (lower_irep: the body of sh.spec.seed_irep, its facts seeded)
+std::vector<unsigned> spec_farg_params(Shared &sh, const mrb::Irep &irep, Kind kind) {
+  std::vector<unsigned> out;
+  if (kind != Kind::Method || sh.spec.seed_irep != &irep) return out;
+  for (const auto &f : sh.spec.seed) {
+    if (f.second == kTyFlt && spec_farg_param(irep, f.first)) out.push_back(f.first);
+  }
+  return out;
+}
+
+// The facts of the arguments of a call (spec_site's), or none
+std::vector<int> spec_arg_tys(const mrb::Irep &irep, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  std::vector<int> t;
+  if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) return t;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n == 0 || n >= 15 || k != 0 || in.args.at(1) >= irep.syms.size()) return t;
+  bool any = false;
+  for (unsigned i = 1; i <= n; ++i) {
+    const auto it = facts.find(in.args.at(0) + i);
+    t.push_back(it == facts.end() ? static_cast<int>(kTyNone) : it->second);
+    any = any || t.back() != kTyNone;
+  }
+  if (!any) t.clear();
+  return t;
+}
+
+// Whether the call in (a blockless SEND or SSEND; facts are its facts) may pass R unboxed: R is one of its arguments, a
+// Float, and some method of the name has an entry for the call's facts that takes that parameter unboxed (spec_pick, which
+// makes the entry as the call's branch would)
+bool spec_farg_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts, unsigned R) {
+  if (!flt_inline() || g_shared_dispatch) return false;
+  const std::vector<int> t = spec_arg_tys(c.irep, in, facts);
+  const unsigned a = in.args.empty() ? 0 : in.args[0];
+  if (t.empty() || R <= a || R > a + t.size() || t[R - a - 1] != kTyFlt) return false;
+  const auto named = c.sh.methods_named.find(sym_at(c.irep, in.args.at(1), in.pc));
+  if (named == c.sh.methods_named.end()) return false;
+  for (int m : named->second) {
+    if (spec_body(c.sh, m) != static_cast<long>(t.size())) continue;
+    if (spec_farg_takes(c.sh, m, spec_pick(c, m, t, in.pc), R - a)) return true;
+  }
+  return false;
+}
+
+// The value word of src copied to dst, as one statement (spec_farg_*: a word layout; a copy inside a line would be a memmove)
+std::string spec_word_copy(Ctx &c, const std::string &dst, const std::string &src) {
+  const std::string w = wty(), p = c.fresh(), v = c.fresh(), q = c.fresh();
+  return "(let " + p + " (ptr " + w + ") (offset " + src + " 0)) (let " + v + " " + w + " (load " + w + " " + p + ")) (let " +
+         q + " (ptr " + w + ") (offset " + dst + " 0)) (store " + w + " " + q + " " + v + ")";
+}
+
+// The double of f boxed into its register (a frame slot, a root); the local it came from, when it still holds the same bits
+// unboxed, takes that box too (as when the MOVE of that local boxed it)
+std::string spec_farg_box(Ctx &c, const SpecFarg &f) {
+  std::string out = "(eval (call void &\"mrbbc_flt_box\" " + c.reg(f.reg) + " " + f.d + "))";
+  if (f.src < 0) return out;
+  const std::string same = c.fresh(), yes = c.fresh();
+  return out + " (if " + f.src_flag + " (then (let " + same + " long (call long &\"mrbbc_flt_same\" " + f.d + " " +
+         f.src_d + ")) (let " + yes + " bool (ne long " + same + " (const long 0))) (if " + yes + " (then " +
+         spec_word_copy(c, c.reg(static_cast<unsigned>(f.src)), c.reg(f.reg)) + " (set " + f.src_flag +
+         " (const bool 0))))))";
+}
+
+// Before the branches of the call (emit_method_branches): each unboxed argument is boxed into its register and its place in
+// the vector argv unless the id is a method whose entry for the call takes it unboxed (spec_farg_call)
+void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, const std::string &argv,
+                       const std::vector<int> &ids) {
+  if (c.spec_fargs.empty() || c.spec_fargs_taken || c.spec_name != name) return;
+  c.spec_fargs_taken = true;
+  for (const SpecFarg &f : c.spec_fargs) {
+    const std::string hit = c.fresh(), p = c.fresh();
+    c.line("(let " + hit + " bool (const bool 0))");
+    for (int m : ids) {
+      if (spec_body(c.sh, m) != static_cast<long>(c.spec_tys.size())) continue;
+      if (!spec_farg_takes(c.sh, m, spec_pick(c, m, c.spec_tys, c.pc), f.pos)) continue;
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then (set " + hit + " (const bool 1))))");
+    }
+    c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + spec_farg_box(c, f) + " (let " + p +
+           " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * f.pos)) + ")) " +
+           spec_word_copy(c, p, c.reg(f.reg)) + " (set " + f.flag + " (const bool 0))))))");
+  }
+}
+
+// The branch's call of entry k of method m (spec_call; args its IR arguments: ret, argv, blk, argc, kw). An entry that takes
+// parameters unboxed (spec_farg_params) is passed, as its block, a slot of the caller's that the collector does not read:
+// nil's word (the block of a blockless call), then the double of each such position p at 8 p. An argument the caller holds
+// unboxed (c.spec_fargs, its flag set) gives its double and its place in the vector is zeroed; any other gives the double
+// of the Float its place holds (the facts prove it one), and the place keeps that box. After the call, a place the entry's
+// leave filled with the parameter's box (spec_farg_take) gives that box to the local the argument came from, when it still
+// holds the same bits unboxed.
+std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::string call) {
+  const std::vector<int> &t = c.sh.spec.variants.at(m).at(static_cast<std::size_t>(k));
+  std::string ret, argv, blk;
+  std::istringstream is(args);
+  is >> ret >> argv >> blk;
+  std::string pre, post;
+  const std::string slot = "farg" + std::to_string(c.pc) + "_" + std::to_string(m);
+  const std::string fs = "$\"" + slot + "\"";
+  for (unsigned pos = 1; pos <= t.size(); ++pos) {
+    if (!spec_farg_takes(c.sh, m, k, pos)) continue;
+    const SpecFarg *f = nullptr;
+    for (const SpecFarg &g : c.spec_fargs) {
+      if (g.pos == pos && c.spec_fargs_taken) f = &g;
+    }
+    const std::string p = c.fresh(), dp = c.fresh(), bp = c.fresh(), b = c.fresh(), bdp = c.fresh(), d = c.fresh();
+    pre += "(let " + p + " (ptr " + wty() + ") (offset " + argv + " " + num(static_cast<long long>(kV() * pos)) + ")) (let " +
+           dp + " (ptr double) (offset " + fs + " " + num(8LL * pos) + ")) ";
+    const std::string boxed = "(let " + bp + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b +
+                              " (ptr unsigned_char) (load (ptr unsigned_char) " + bp + ")) (let " + bdp +
+                              " (ptr double) (offset " + b + " 0)) (let " + d + " double (load double " + bdp +
+                              ")) (store double " + dp + " " + d + ")";
+    if (f == nullptr) {
+      pre += boxed + " ";
+      continue;
+    }
+    pre += "(if " + f->flag + " (then (store double " + dp + " " + f->d + ") (store " + wty() + " " + p + " " + wconst(0) +
+           ")) (else " + boxed + ")) ";
+    if (f->src < 0 || spec_farg_pure(*method_body(c.sh, m), pos)) continue;
+    const std::string w = c.fresh(), nz = c.fresh(), bp2 = c.fresh(), b2 = c.fresh(), bdp2 = c.fresh(), d2 = c.fresh(),
+                      same = c.fresh(), yes = c.fresh(), q = c.fresh();
+    post += " (if " + f->src_flag + " (then (let " + w + " " + wty() + " (load " + wty() + " " + p + ")) (let " + nz +
+            " bool (ne " + wty() + " " + w + " " + wconst(0) + ")) (if " + nz + " (then (let " + bp2 +
+            " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b2 + " (ptr unsigned_char) (load (ptr unsigned_char) " +
+            bp2 + ")) (let " + bdp2 + " (ptr double) (offset " + b2 + " 0)) (let " + d2 + " double (load double " + bdp2 +
+            ")) (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
+            " bool (ne long " + same + " (const long 0))) (if " + yes + " (then (let " + q + " (ptr " + wty() + ") (offset " +
+            c.reg(static_cast<unsigned>(f->src)) + " 0)) (store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
+            " (const bool 0))))))))";
+  }
+  if (pre.empty()) return call;
+  if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == slot; }) == c.raw_slots.end())
+    c.raw_slots.emplace_back(slot, 8 * (t.size() + 1));
+  const std::string np = c.fresh();
+  const std::size_t at = call.find(" " + blk + " ");
+  if (at == std::string::npos) throw std::runtime_error("internal: the block operand of a specialized call");
+  call.replace(at + 1, blk.size(), fs);
+  return pre + "(let " + np + " (ptr " + wty() + ") (offset " + fs + " 0)) (store " + wty() + " " + np + " " +
+         wconst(word_of_tag(kTagNil)) + ") " + call + post;
+}
+
+// After the lowering of a call that held unboxed arguments (lower_irep): when no emit_method_branches took them (another
+// path lowered the call), they are boxed into their registers before the call's code, as the reads of any call box them
+void spec_farg_fallback(Ctx &c, std::streamoff mark) {
+  if (!c.spec_fargs.empty() && !c.spec_fargs_taken) {
+    std::string add;
+    for (const SpecFarg &f : c.spec_fargs) add += "  (if " + f.flag + " (then " + spec_farg_box(c, f) + "))\n";
+    std::string s = c.body.str();
+    s.insert(static_cast<std::size_t>(mark), add);
+    c.body.str("");
+    c.body << s;
+  }
+  c.spec_fargs.clear();
+  c.spec_fargs_taken = false;
+}
+
+// The start of an entry that takes the parameters params unboxed (spec_farg_params; flt_local their unboxed locals): each
+// one's double, from the slot its caller passed as the block (spec_farg_call), always there, so its flag is the constant
+// true (nothing sets it: the parameter is not written, it has no partners, and its reads that need a value use
+// spec_farg_materialize). Its slot holds the argument's box, or 0 when the caller had none, until such a read boxes the
+// double there. The entry's leave (root_frame, c.spec_leave) puts the slot in the caller's vector.
+std::string spec_farg_take(Ctx &c, std::map<std::uint32_t, Unboxed> &flt_local, const std::vector<unsigned> &params) {
+  std::string out;
+  for (unsigned i : params) {
+    Unboxed &u = flt_local.at(i);
+    const std::string dp = c.fresh(), d = c.fresh(), p = c.fresh();
+    u.flag = c.fresh();
+    out += "  (let " + u.flag + " bool (const bool 1))\n";
+    out += "  (let " + dp + " (ptr double) (offset %2 " + num(8 * static_cast<long long>(i)) + "))\n";
+    out += "  (let " + d + " double (load double " + dp + "))\n";
+    out += "  (set " + u.d + " " + d + ")\n";
+    c.spec_leave[i] = "  (let " + p + " (ptr unsigned_char) (offset %1 " + num(static_cast<long long>(kV() * i)) + ")) " +
+                      spec_word_copy(c, p, c.reg(i)) + "\n";
+  }
+  return out;
+}
+
+// A read of such a parameter that needs a value (lower_irep's materialize): its box is the argument's, or one made now
+std::string spec_farg_materialize(Ctx &c, unsigned i, const Unboxed &u) {
+  c.spec_boxed.insert(i);
+  const std::string wp = c.fresh(), w = c.fresh(), z = c.fresh();
+  return "(let " + wp + " (ptr " + wty() + ") (offset " + c.reg(i) + " 0)) (let " + w + " " + wty() + " (load " + wty() + " " +
+         wp + ")) (let " + z + " bool (eq " + wty() + " " + w + " " + wconst(0) + ")) (if " + z +
+         " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(i) + " " + u.d + "))))";
+}
+
+// Whether the function being lowered is an entry of a method specialized by argument types (spec_lower_entries): only
+// spec_call calls one, in the branch of a send whose argument count is the method's (spec_body: required parameters only)
+// and that gives no keywords, so its ENTER binds without checking them (root_frame).
+bool spec_bind(const Ctx &c) {
+  return c.kind == Kind::Method && c.sh.spec.seed_irep == &c.irep;
+}
+
+// The leave of such an entry: the slot of each parameter a read may have boxed (spec_farg_materialize), in the caller's vector
+std::string spec_farg_leave(const Ctx &c) {
+  std::string out;
+  for (const auto &e : c.spec_leave) {
+    if (c.spec_boxed.count(e.first) != 0 && !spec_farg_pure(c.irep, e.first)) out += e.second;
+  }
+  return out;
+}
+
+// Whether an instruction that boxes the unboxed locals it may read (lower_irep) leaves such a parameter L alone: one that
+// reg_use says it does not read
+bool spec_farg_unread(const std::vector<unsigned> &params, const mrb::Insn &in, unsigned L) {
+  if (!reg_in(params, L)) return false;
+  const RegUse u = reg_use(in);
+  return !u.all && !reg_in(u.use, L);
+}
+
+// The partners of the unboxed locals (flt_local_partners) without such parameters
+std::map<std::uint32_t, std::vector<std::uint32_t>> spec_farg_partners(std::map<std::uint32_t, std::vector<std::uint32_t>> p,
+                                                                       const std::vector<unsigned> &params) {
+  for (unsigned i : params) p.erase(i);
+  for (auto &e : p) {
+    e.second.erase(std::remove_if(e.second.begin(), e.second.end(), [&](std::uint32_t r) { return reg_in(params, r); }),
+                   e.second.end());
+  }
+  return p;
 }
 
 // The identity of unboxed Float locals (flt_local in lower_irep): a MOVE from one such local to another copies the double, and
@@ -12511,6 +12849,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // none of them reading R, with no jump landing there and no protected region starting there. R keeps its old value until
   // then, so the collector sees a valid value in it.
   std::map<unsigned, Unboxed> unboxed;
+  std::map<std::string, unsigned> farg_src;  // an unboxed temporary's double -> the local a MOVE copied it from
   auto float_operator = [](int op) {
     return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
            op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
@@ -12746,6 +13085,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     emit_return(c, SIZE_MAX, c.reg(r - 1));
     return true;
   };
+  // Float arguments passed unboxed (spec_farg_site): the call at j may pass its argument R as a double
+  auto farg_at = [&](std::size_t j, unsigned R) {
+    return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
+  };
   auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
     const mrb::Insn &p = insns[idx];
     const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
@@ -12778,6 +13121,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const bool ret = j + 1 < insns.size() && insns[j + 1].op == mrb::OP_RETURN && insns[j + 1].args.at(0) == R &&
                          plain_pc(p.pc, insns[j + 1].pc);
         return ret || dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+      } else if (!ops_only && farg_at(j, R)) {
+        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Float arguments passed unboxed)
       } else if (flt_window_op(in)) {
         const RegUse u = flt_reg_use(in);
         if (reg_in(u.use, R) || reg_in(u.def, R)) return SIZE_MAX;
@@ -12845,6 +13190,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const bool fpin = kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
   if (fpin && !unbox_local(1)) throw std::runtime_error("internal: the accumulator of " + fname + " is not an unboxed local");
   if (fpin) flt_locals.insert(1);
+  const std::vector<unsigned> fparams = spec_farg_params(sh, irep, kind);  // (Float arguments passed unboxed)
+  for (unsigned i : fparams) {
+    if (!unbox_local(i)) throw std::runtime_error("internal: parameter " + std::to_string(i) + " of " + fname + " is not unboxed");
+    flt_locals.insert(i);
+  }
   for (bool more = !flt_locals.empty(); more;) {
     more = false;
     for (const mrb::Insn &in : insns) {
@@ -12863,6 +13213,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     flt_local[L] = u;
   }
   if (fpin) pairs += flt_fpin_take(oc, flt_local.at(1));
+  pairs += spec_farg_take(oc, flt_local, fparams);
   if (!pairs.empty()) {
     const std::string prologue = oc.body.str();
     oc.body.str(std::string());
@@ -12895,11 +13246,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return in.op == mrb::OP_MOVE && flt_local.count(in.args.at(1)) != 0 && in.args.at(0) >= irep.nlocals &&
            unboxed_reader(idx, in.args.at(0), false) != SIZE_MAX;
   };
-  const std::map<std::uint32_t, std::vector<std::uint32_t>> flt_partners = flt_local_partners(insns, flt_local);
+  const std::map<std::uint32_t, std::vector<std::uint32_t>> flt_partners =
+      spec_farg_partners(flt_local_partners(insns, flt_local), fparams);
   // boxes the Float of a local whose flag is set into its slot
   auto materialize = [&](Ctx &c, std::uint32_t L) {
     const auto it = flt_local.find(L);
     if (it == flt_local.end()) return;
+    if (reg_in(fparams, L)) return c.line(spec_farg_materialize(c, L, it->second));  // (Float arguments passed unboxed)
     c.line("(if " + it->second.flag + " (then " + flt_local_box(c, L, it->second.d, flt_partners) + " (set " +
            it->second.flag + " (const bool 0))");
     flt_local_share(c, L, it->second.d, flt_partners, flt_local);
@@ -13213,7 +13566,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         materialize(c, x[0]);
         if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) materialize(c, x[1]);
         else if (in.op != mrb::OP_ADDI && in.op != mrb::OP_SUBI) materialize(c, x[0] + 1);
-      } else if (!skipped && in.op == mrb::OP_RETURN && !oc.fret.empty() && flt_local.count(x[0]) != 0 && &c == &oc) {
+      } else if (!skipped && in.op == mrb::OP_RETURN && !oc.fret.empty() && flt_local.count(x[0]) != 0 && &c == &oc &&
+                 !reg_in(fparams, x[0])) {
         emit_fret_give(c, oc.fret, c.reg(x[0]), flt_local.at(x[0]));
       } else if (!skipped && (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL ||
                               in.op == mrb::OP_RETURN)) {
@@ -13221,9 +13575,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       } else if (!skipped && (in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
                               in.op == mrb::OP_RETSELF)) {
         // the locals die here (no block reads them)
-      } else if (!skipped && fpin && in.op == mrb::OP_ENTER) {
+      } else if (!skipped && (fpin || !fparams.empty()) && in.op == mrb::OP_ENTER) {
         for (const auto &e : flt_local) {
-          if (e.first != 1) materialize(c, e.first);  // (R1 keeps the staged accumulator: its slot gets an older value)
+          // (R1 keeps the staged accumulator: its slot gets an older value; so do the parameters taken unboxed)
+          if ((!fpin || e.first != 1) && !reg_in(fparams, e.first)) materialize(c, e.first);
         }
       } else if (!skipped && flt_window_op(in)) {
         const RegUse u = flt_reg_use(in);
@@ -13233,7 +13588,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (it != flt_local.end()) c.line("(set " + it->second.flag + " (const bool 0))");
         }
       } else {
-        for (const auto &e : flt_local) materialize(c, e.first);
+        for (const auto &e : flt_local) {
+          if (!spec_farg_unread(fparams, in, e.first)) materialize(c, e.first);  // (Float arguments passed unboxed)
+        }
       }
     }
     if (pvf_own != nullptr && idx >= def_run_end) pvf_expose_reads(c, in, *pvf_own);  // (Float upvars)
@@ -13253,6 +13610,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (!fargs.empty()) fnew_done = emit_fnew_fast(c, x[0], x[2] & 0x0f, fargs);
       for (const auto &f : fargs) unboxed.erase(f.first);
+    }
+    if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) {  // (Float arguments passed unboxed: spec_farg_prelude)
+      for (unsigned r = x[0] + 1; r <= x[0] + (x[2] & 0x0f) && r < frame_regs; ++r) {
+        const auto u = unboxed.find(r);
+        if (u == unboxed.end() || !farg_at(idx, r)) continue;
+        SpecFarg f;
+        f.pos = r - x[0];
+        f.reg = r;
+        f.d = u->second.d;
+        f.flag = u->second.flag;
+        if (const auto s = farg_src.find(f.d); s != farg_src.end()) {
+          f.src = static_cast<int>(s->second);
+          f.src_d = flt_local.at(s->second).d;
+          f.src_flag = flt_local.at(s->second).flag;
+        }
+        c.spec_fargs.push_back(f);
+        unboxed.erase(u);
+      }
     }
     auto jump_to = [&](std::size_t target) {
       if (!starts.count(target) && !ends.count(target)) {
@@ -13423,6 +13798,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + u.flag + " bool (const bool 0))");
           c.line("(set " + u.d + " " + from->second.d + ") (set " + u.flag + " " + from->second.flag + ")");
           unboxed[x[0]] = u;
+          farg_src[u.d] = x[1];  // (Float arguments passed unboxed: the local an argument came from)
         } else if (tmp != unboxed.end() && fset_move(idx)) {
           unboxed[x[0]] = tmp->second;  // to a SETIDX that stores it unboxed (Float items of Arrays)
         } else if (tmp != unboxed.end()) {
@@ -13573,6 +13949,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         std::string done_u;
         if (ua != nullptr || ub != nullptr) {
           done_u = done_label(c);
+          const TyScope facts(c, ty_of(idx, x[0]), ty_of(idx, x[0] + 1));  // (an operand a fact proves needs no test)
           emit_unboxed_use(c, op, x[0], ua, ub, cmp, done_u);
         }
         {
@@ -15801,6 +16178,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     if (!fnew_done.empty()) c.line("(label " + fnew_done + ")");
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
+    spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)
     pblk_fallback(c, vmark);  // and a site's call (pblk_sites)
     stk_post(c, in.pc, vmark);  // and a call that may be passed a stack object (stk_plan)
     if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
