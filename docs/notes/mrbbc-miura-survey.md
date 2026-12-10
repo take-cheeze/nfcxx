@@ -239,8 +239,9 @@ In order of the expected gain on the programs above:
    closures or heap frames). Stack allocation of objects: **done** for an instance a method makes and passes only to
    accessors and to bodies that only read it (see "Objects kept on the stack" in `mrbbc-pathb.md`): it is made in a slot
    of the C frame and moves to the heap before any call the lookup resolves to another method, and before any store or
-   return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M instructions). Not done: Float items of an Array,
-   an instance a callee returns into the caller's slot, scalar replacement of objects, the frame of a block with a
+   return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M instructions). Float items of an Array: **done** for the
+   stores of an operator's result into a literal Array that the runtime has not read (see "Float items of Arrays" in
+   `mrbbc-pathb.md`): nn allocates 7 Floats instead of 60,004 (38.3 M to 33.4 M instructions). Not done: an instance a callee returns into the caller's slot, scalar replacement of objects, the frame of a block with a
    `map`, `select` or `reject` site on the stack, `BLOCK` values reused, `*args` that a block builtin such as `each`
    walks or that is passed whole to a method that only
    indexes it.

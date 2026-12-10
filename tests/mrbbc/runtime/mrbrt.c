@@ -473,6 +473,8 @@ typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
  * rterr/ary_index_inline_frozen checks it) */
 typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
 typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
+/* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
+typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
@@ -4734,7 +4736,54 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
   }
   if (n > 0) memcpy(a->items, src, (size_t)n * sizeof(MV));
   a->len = n;
+#if MRBBC_VALUE != 16
+  /* the lowered code may keep Float items of it unboxed until the runtime reads it (ary_flt_seen); only where it reads
+   * Floats itself, a value word as wide as a pointer (mrb_lower.cpp's flt_inline) */
+  if (sizeof(MV) == sizeof(void *)) HDR(a)->fitems = 1;
+#endif
   *dst = v;
+}
+
+/* Float items of Arrays (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt, "Float items of Arrays" in mrbbc-pathb.md). An
+ * Array whose header has fitems set was made by a literal of the lowered code, and no runtime code has read it since: every
+ * runtime read goes through ary_of, which calls ary_flt_seen, and the runtime makes such an Array only in mrbbc_ary_lit, which
+ * hands it straight to the lowered code. So no runtime code holds its items while it has the bit, and the lowered code may
+ * keep a Float item there unboxed: the item is the word MRBBC_W_FLTIV (an immediate the collector skips, never a value) and
+ * its double is fd[i]. ary_flt_seen boxes those items, frees fd and clears the bit for good. It runs inside ary_of, where a
+ * caller may hold new objects in C locals only, so it allocates without collecting (the next allocation collects). */
+static int gc_busy;
+RT_SHARED void ary_flt_seen(MAry *a) {
+  HDR(a)->fitems = 0;
+#if MRBBC_VALUE != 16
+  if (a->fd != NULL) {
+    const int busy = gc_busy;
+    long k;
+    gc_busy = 1;
+    for (k = 0; k < a->len; k++) {
+      if (a->items[k].w == MRBBC_W_FLTIV) a->items[k] = flt_value(a->fd[k]);
+    }
+    gc_busy = busy;
+    free(a->fd);
+    a->fd = NULL;
+  }
+#endif
+}
+/* the doubles of the Array p's unboxed items (the lowered code's first unboxed store): one per item it has room for (its
+ * length cannot change while fitems is set, as only the runtime changes it) */
+double *mrbbc_ary_fd(void *p) {
+  MAry *a = p;
+  if (a->fd == NULL) {
+    a->fd = calloc(a->cap > 0 ? (size_t)a->cap : 1, sizeof(double));
+    if (a->fd == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
+  return a->fd;
+}
+/* boxes the unboxed item at e of the Array p (a read that needs a value), so every later read gives the same object */
+void mrbbc_ary_fbox(void *p, void *e) {
+  MAry *a = p;
+  const long k = (long)((MV *)e - a->items);
+  const double d = a->fd[k];
+  a->items[k] = flt_value(d);
 }
 
 /* The post-splat of `a, *b, c = x` (vm.c's OP_APOST): the source is an array, or the one value itself (nil is [nil]). With
@@ -13771,6 +13820,7 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
   if (kind == MRBBC_IT_INJECT_INIT && tag_of(&args[0]) == MRBBC_SYM) return 0;
   if (tag == MRBBC_ARY) {
     if (!it_ary_kind(kind) || HDR(ptr_of(recv))->multi) return 0;
+    (void)ary_of(recv);  /* (its items boxed for good: it_ary_step reads them without ary_of) */
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
     dyn = MRBBC_IT_HASH_EACH;
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_RANGE) {
@@ -13872,7 +13922,7 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
 
 /* The next item of an Array into st[4], 0 when the loop is done (the index is below the Array's length, a small Integer) */
 static inline int it_ary_step(MV *st) {
-  const MAry *a = ary_of(&st[0]);
+  const MAry *a = ptr_of(&st[0]);  /* mrbbc_it_begin read it through ary_of, and its fitems bit never comes back */
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
   st[4] = a->items[i];
@@ -13929,7 +13979,7 @@ int mrbbc_it_next(MV *st) {
     case MRBBC_IT_EACH_WITH_OBJECT:
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT: {
-      const MAry *a = ary_of(&st[0]);
+      const MAry *a = ptr_of(&st[0]);  /* (read through ary_of by mrbbc_it_begin, as for it_ary_step) */
       if (i >= a->len) return 0;
       if (kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT) {
         st[4] = st[7];
@@ -13961,15 +14011,15 @@ int mrbbc_it_next(MV *st) {
       return 1;
     }
     case MRBBC_IT_HASH_EACH: {
-      const MAry *p = ary_of(&st[1]);
+      const MAry *p = ptr_of(&st[1]);  /* (the runtime made it: never a literal of the lowered code) */
       if (2 * i >= p->len) return 0;
       if (int_of(&st[8])) {
         st[4] = p->items[2 * i];
         st[5] = p->items[2 * i + 1];
       } else {
         st[4] = new_ary_value(2);
-        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i]);
-        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i + 1]);
+        mrbbc_ary_push(&st[4], &p->items[2 * i]);
+        mrbbc_ary_push(&st[4], &p->items[2 * i + 1]);
       }
       st[2] = int_value(i + 1);
       return 1;
@@ -18881,7 +18931,10 @@ static void free_object(GCHdr *h) {
       break;
     }
     case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf) free(((MStr *)p)->p); break;
-    case GC_ARY: if (!ary_inline(p)) free(((MAry *)p)->items); break;
+    case GC_ARY:
+      if (!ary_inline(p)) free(((MAry *)p)->items);
+      free(((MAry *)p)->fd);
+      break;
     case GC_HASH:
       free(((MHash *)p)->keys);
       free(((MHash *)p)->vals);

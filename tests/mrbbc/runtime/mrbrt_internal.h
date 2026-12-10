@@ -112,6 +112,10 @@ typedef struct GCHdr {
    * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
    * enum_multi_block */
   uint8_t multi : 2;
+  /* An Array made by a literal of the lowered code (mrbbc_ary_lit) that no runtime code has read since (ary_of clears it):
+   * the lowered code may keep Float items unboxed in it (MAry.fd, ary_flt_seen; "Float items of Arrays" in
+   * docs/notes/mrbbc-pathb.md). Bit 4 of the byte after the kind. */
+  uint8_t fitems : 1;
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
@@ -188,6 +192,9 @@ enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_E
 typedef struct MAry {
   long len, cap;
   MV *items;
+  /* the doubles of the items the lowered code keeps unboxed (an item is then the word MRBBC_W_FLTIV), while the header's
+   * fitems bit is set; NULL until the first such item (mrbbc_ary_fd), freed when the runtime first reads the Array */
+  double *fd;
 } MAry;
 
 /* A hash of the program: pairs of keys and values in order (a key set again keeps its place). */
@@ -442,7 +449,14 @@ static inline double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? f
 
 static inline MStr *str_of(const MV *v) { return (MStr *)ptr_of(v); }
 
-static inline MAry *ary_of(const MV *v) { return (MAry *)ptr_of(v); }
+RT_SHARED void ary_flt_seen(MAry *a) __attribute__((noinline, cold));
+/* The runtime reads every Array through here: one whose items the lowered code may keep unboxed gets them boxed first, and
+ * from then on keeps them boxed (ary_flt_seen), so the runtime never sees an unboxed item. */
+static inline MAry *ary_of(const MV *v) {
+  MAry *a = (MAry *)ptr_of(v);
+  if (__builtin_expect(HDR(a)->fitems, 0)) ary_flt_seen(a);
+  return a;
+}
 
 static inline void set_obj(MV *dst, int tag, const void *p) { *dst = ptr_value(tag, p); }
 
