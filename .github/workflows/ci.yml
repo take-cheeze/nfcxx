@@ -252,6 +252,19 @@ jobs:
           path: build/libclang-edg
           key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
 
+      # Emscripten (pinned by scripts/setup-emsdk.rb), for the wasm build of nfcast-py (tests/nfcast-py/run_wasm.sh).
+      - name: Restore Emscripten
+        if: matrix.emsdk
+        id: emsdk
+        uses: actions/cache@v6
+        with:
+          path: build/emsdk
+          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
+
+      - name: Install Emscripten
+        if: matrix.emsdk && steps.emsdk.outputs.cache-hit != 'true'
+        run: scripts/setup-emsdk.sh
+
       - name: Restore AngelScript
         if: matrix.angelscript
         uses: actions/cache@v6

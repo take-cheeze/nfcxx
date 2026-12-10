@@ -157,6 +157,14 @@ struct State {
   Result eval(std::string_view src, std::string_view filename = "<string>");
   // Calls a callable.
   Result call(Value fn, const std::vector<Value>& args);
+  // Compiles a block of statements to a bytecode image: the same bytes on every target, loadable by any State of this
+  // version. Empty, with ERROR (when given) set to the SyntaxError, when SRC does not compile.
+  std::vector<std::uint8_t> compile_to_bytes(std::string_view src, std::string_view filename = "<string>", Result* error = nullptr);
+  // Runs an image like exec. One from another version, damaged (its checksum) or malformed is an Error (ValueError) and
+  // nothing runs. The checks are for damage: an image is trusted as much as source, like a .pyc.
+  Result exec_bytes(const std::uint8_t* data, std::size_t size);
+  // The checks of exec_bytes without running: Done or that Error.
+  Result check_bytes(const std::uint8_t* data, std::size_t size);
   // Continues a suspended task: the suspended native call returns V.
   Result resume(Task* t, Value v);
   // Continues a suspended task by raising an exception of the built-in class EXC_TYPE (or a class in globals) at the call.
@@ -225,9 +233,13 @@ struct State {
   std::function<void(std::string_view)> err;   // warnings ("Exception ignored in ..."); default stderr
   int max_depth = 1000;                        // Python frames per task (RecursionError)
   bool gc_stress = false;                      // collect at every safe point
+  // Heap limit in bytes (0: none). The heap is estimated (objects and their payloads); past the limit after a collection,
+  // the running Python gets a MemoryError, and so does an operation asking for more than is left (a repetition, a join...).
+  std::size_t heap_limit = 0;
 
   struct Stats {
     std::uint64_t collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
+    std::uint64_t heap_bytes = 0, memory_errors = 0;  // heap_bytes: the estimate as of the last safe point
   } stats;
 
   StateImpl* I;

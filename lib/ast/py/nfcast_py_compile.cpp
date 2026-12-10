@@ -3143,11 +3143,13 @@ static void disassemble(StateImpl* I, Code* c) {
   char b[256];
   for (std::size_t k = 0; k < c->code.size(); k++) {
     const Instr& in = c->code[k];
-    snprintf(b, sizeof b, "  %4zu %4d %-20s %d\n", k, c->lines[k], in.op < NUM_OPS ? kOpNames[in.op] : "?", in.arg);
+    snprintf(b, sizeof b, "  %4zu %4d %-20s %d\n", k, static_cast<int>(c->lines[k]), in.op < NUM_OPS ? kOpNames[in.op] : "?",
+             static_cast<int>(in.arg));
     out += b;
   }
   for (const ExcEntry& e : c->excs) {
-    snprintf(b, sizeof b, "  exc [%d, %d) -> %d depth %d\n", e.start, e.end, e.handler, e.depth);
+    snprintf(b, sizeof b, "  exc [%d, %d) -> %d depth %d\n", static_cast<int>(e.start), static_cast<int>(e.end),
+             static_cast<int>(e.handler), static_cast<int>(e.depth));
     out += b;
   }
   I->S->err(out);
