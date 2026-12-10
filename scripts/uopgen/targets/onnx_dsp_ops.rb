@@ -476,8 +476,14 @@ module UopGen
     end
 
     # ***** Cast float -> int64 (toward zero) *****
+    # v68's qf32 add / subtract and the conversion back to IEEE are not exact: x + 0 comes back a unit in the last place off
+    # (-1 -> -0.9999999, 1 -> 1.0000001), and truncation would then turn -1 (a padding row's position) into 0 and a token id
+    # 59581 into 59580. So a value within 8 units in the last place of an integer is that integer; others truncate.
     def self.cast_f32_i64(n)
-      kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, "data0_#{n}[u] = (long long)data1_#{n}[u];")
+      kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, <<~C.chomp)
+        const float x = data1_#{n}[u], r = __builtin_rintf(x);
+        data0_#{n}[u] = (long long)(__builtin_fabsf(x - r) <= 8.0f * 1.1920929e-7f * __builtin_fabsf(r) + 1e-30f ? r : x);
+      C
     end
 
     # ***** Cast int64 -> float *****
