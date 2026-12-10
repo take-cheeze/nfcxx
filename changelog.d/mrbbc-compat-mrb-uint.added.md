@@ -1,1 +1,1 @@
-- mruby_compat defines `mrb_uint`, the unsigned `mrb_int`, which native code such as rpg-maker-clone's LCF ROM schema tables uses.
+- mruby_compat defines `mrb_uint` and `MRB_PRESYM_MAX`, and `gen_presym.rb` reads the symbols a macro's body names (`#define X MRB_SYM(name)`); rpg-maker-clone's LCF ROM schema tables need all three.
