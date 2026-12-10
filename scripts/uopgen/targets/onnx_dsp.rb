@@ -16,6 +16,7 @@
 require_relative "onnx_model"
 require_relative "hmx_q4"
 require_relative "dsp_graph"
+require_relative "onnx_dsp_ops"
 
 module UopGen
   module OnnxDSP
@@ -136,6 +137,16 @@ module UopGen
       [out, sc.pack("v*")]
     end
 
+    # binary16 bits -> Float
+    def self.f16_value(b)
+      e, m = (b >> 10) & 31, b & 1023
+      v = if e.zero? then m * 2.0**-24
+          elsif e == 31 then m.zero? ? Float::INFINITY : Float::NAN
+          else (1 + m / 1024.0) * 2.0**(e - 15)
+          end
+      b[15] == 1 ? -v : v
+    end
+
     # HMX halfword of byte j's low nibble (hmx_q4.h: 128 (j / 128) + (b odd ? 64 : 0) + b / 2, b = j % 128)
     def self.lo_h(j)
       b = j % 128
@@ -144,34 +155,144 @@ module UopGen
 
     # ***** the graph *****
 
+    Val = Struct.new(:reg, :off, :dtype, :dims) do # dtype :f32 / :f16 / :i64; a view of a region
+      def n = dims.reduce(1, :*)
+      def bytes = n * { f32: 4, f16: 2, i64: 8 }.fetch(dtype)
+      def arg = [reg, off, bytes]
+    end
+    OPS = OnnxDSPOps
+    EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div }.freeze
+    VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
+
     # model (OnnxModel::Model) -> [DSPGraph::Capture, program lines]
     def self.capture(model, arch: "v68")
       g = model.graph
       regions = []
       calls = []
-      vals = {} # name -> [region, dtype (:f32 / :f16), dims]
+      vals = {} # name -> Val (the f16 copy of an f32 value under "name@f16", the f32 copy of an f16 one under "name@f32")
       add_region = ->(nbytes, data = nil) { regions << DG::Region.new(nbytes, data); regions.size - 1 }
       input_regions = {}
+      in_dtype = { OM::FLOAT => :f32, OM::INT64 => :i64 }
       g.inputs.each do |x|
-        raise Error, "input #{x.name}: only float32 inputs (got data type #{x.dtype})" unless x.dtype == OM::FLOAT
+        raise Error, "input #{x.name}: only float32 and int64 inputs (got data type #{x.dtype})" unless in_dtype.key?(x.dtype)
         raise Error, "input #{x.name}: dynamic shape #{x.dims.inspect}" unless x.dims.all? { |d| d.is_a?(Integer) && d.positive? }
       end
       in_by_name = g.inputs.to_h { |x| [x.name, x] }
-      # an fp16 copy of a value, made on first use (a graph input is converted on the device)
-      f16 = lambda do |name|
-        if (v = vals[name]) then next v if v[1] == :f16
-        end
-        x = in_by_name[name] or raise Error, "value #{name}: not a graph input or a supported op's output"
-        n = x.dims.reduce(1, :*)
-        out = add_region.call(n * 2)
-        src = (input_regions[name] ||= add_region.call(n * 4))
-        nm, code, t = convert_kernel(n, true)
-        calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, n * 2], [src, 0, n * 4]], [0], t)
-        vals[name] = [out, :f16, x.dims]
-      end
+      in_index = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
+      inits = g.initializers
+      call = ->(name, src, args, t = 0) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, [0], t) }
 
-      g.nodes.each do |node|
-        case [node.domain, node.op_type]
+      # readers of each value (node positions), for in-place state writes
+      readers = Hash.new { |h, k| h[k] = [] }
+      g.nodes.each_with_index { |nd, i| nd.inputs.each { |x| readers[x] << i unless x.empty? } }
+      # a graph output reached through Identity nodes: the value that computes it -> the output's name
+      out_names = g.outputs.map(&:name)
+      alias_of = {}
+      out_names.each do |o|
+        v = o
+        loop do
+          prod = g.nodes.find { |nd| nd.outputs.include?(v) }
+          break unless prod&.op_type == "Identity"
+
+          v = prod.inputs[0]
+        end
+        alias_of[v] ||= o
+      end
+      state_in = {} # output name -> input name (next_X <- X)
+      out_names.each { |o| state_in[o] = o.delete_prefix("next_") if o.start_with?("next_") && in_by_name.key?(o.delete_prefix("next_")) }
+
+      # the output region: every graph output back to back, float32; made on first use (after the calls in a graph whose
+      # outputs come last, as the fork orders its regions)
+      out_off = {}
+      total = 0
+      g.outputs.each do |y|
+        raise Error, "output #{y.name}: only float32 outputs" unless y.dtype == OM::FLOAT
+        raise Error, "output #{y.name}: dynamic shape" unless y.dims.all? { |d| d.is_a?(Integer) && d.positive? }
+
+        out_off[y.name] = total
+        total += y.dims.reduce(1, :*) * 4
+      end
+      out_reg = nil
+      out_region = -> { out_reg ||= add_region.call(total) }
+      inplace = {}
+      # where a node's f32 output goes: its graph output's slice; for a state output, the state input's region when every
+      # reader of the input comes before node i (the program then loops nothing back); else a new region
+      dest = lambda do |name, dims, i|
+        nbytes = dims.reduce(1, :*) * 4
+        o = alias_of[name]
+        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i } && in_by_name[sin].dims.reduce(1, :*) * 4 == nbytes
+          inplace[o] = true
+          next Val.new(input_regions[sin] ||= add_region.call(nbytes), 0, :f32, dims)
+        end
+        next Val.new(out_region.call, out_off[o], :f32, dims) if o && !state_in[o]
+
+        Val.new(add_region.call(nbytes), 0, :f32, dims)
+      end
+      graph_input = lambda do |name|
+        x = in_by_name[name] or return nil
+        dt = in_dtype.fetch(x.dtype)
+        n = x.dims.reduce(1, :*)
+        Val.new(input_regions[name] ||= add_region.call(n * (dt == :i64 ? 8 : 4)), 0, dt, x.dims)
+      end
+      const_val = lambda do |name|
+        t = inits[name] or return nil
+        data = case t.dtype
+               when OM::FLOAT then t.data
+               when OM::DOUBLE then t.data.unpack("E*").pack("e*")
+               when OM::FLOAT16 then t.data.unpack("v*").map { |b| f16_value(b) }.pack("e*")
+               else raise Error, "initializer #{name}: data type #{t.dtype} as a kernel operand"
+               end
+        vals[name] = Val.new(add_region.call(data.bytesize, data), 0, :f32, t.dims.empty? ? [1] : t.dims)
+      end
+      ints = lambda do |name|
+        t = inits[name] or raise Error, "#{name}: not a constant (shapes, axes and splits must be)"
+        t.dtype == OM::INT64 ? t.data.unpack("q<*") : t.data.unpack("l<*")
+      end
+      scalar = lambda do |name|
+        t = inits[name]
+        next nil unless t && t.dims.reduce(1, :*) == 1
+
+        case t.dtype
+        when OM::FLOAT then t.data.unpack1("e")
+        when OM::DOUBLE then t.data.unpack1("E")
+        end
+      end
+      # an f16 copy of a value, made on first use (a graph input or an f32 value converted on the device)
+      f16 = lambda do |name|
+        v = vals[name]
+        next v if v && v.dtype == :f16
+        next vals["#{name}@f16"] if vals["#{name}@f16"]
+
+        x = in_by_name[name]
+        raise Error, "value #{name}: not a graph input or a supported op's output" unless v || x
+
+        out = add_region.call((v ? v.n : x.dims.reduce(1, :*)) * 2) # (before a new input's region, as the fork numbers them)
+        src = v || graph_input.call(name)
+        raise Error, "value #{name}: #{src.dtype} where fp16 is needed" unless src.dtype == :f32
+
+        n = src.n
+        nm, code, t = convert_kernel(n, true)
+        calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, n * 2], src.arg], [0], t)
+        vals["#{name}@f16"] = Val.new(out, 0, :f16, src.dims)
+      end
+      # the value as float32 (an fp16 value converted on the device; an initializer as a weight region)
+      f32 = lambda do |name|
+        v = vals[name] || graph_input.call(name) || const_val.call(name)
+        raise Error, "value #{name}: not computed" unless v
+        next v if %i[f32 i64].include?(v.dtype)
+        next vals["#{name}@f32"] if vals["#{name}@f32"]
+
+        out = add_region.call(v.n * 4)
+        nm, code, t = convert_kernel(v.n, false)
+        calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, v.n * 4], v.arg], [0], t)
+        vals["#{name}@f32"] = Val.new(out, 0, :f32, v.dims)
+      end
+      dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
+
+      g.nodes.each_with_index do |node, ni|
+        op = node.op_type
+        oname = node.outputs[0]
+        case [node.domain, op]
         when ["com.microsoft", "MatMulNBits"]
           k, n = node["K"], node["N"]
           raise Error, "#{node.name}: MatMulNBits bits #{node["bits"]}, block_size #{node["block_size"]}: only 4 and 128" \
@@ -184,9 +305,9 @@ module UopGen
           raise Error, "#{node.name}: MatMulNBits bias / g_idx inputs" if node.inputs[4..]&.any? { |s| !s.empty? }
 
           a = f16.call(node.inputs[0])
-          raise Error, "#{node.name}: A's last dimension #{a[2].last} is not K = #{k}" unless a[2].last == k
+          raise Error, "#{node.name}: A's last dimension #{a.dims.last} is not K = #{k}" unless a.dims.last == k
 
-          m = a[2].reduce(1, :*) / k
+          m = a.n / k
           raise Error, "#{node.name}: #{m} rows; the HMX int4 GEMM takes at most 32" if m > 32
 
           w = g.initializers[node.inputs[1]] or raise Error, "#{node.name}: non-constant codes"
@@ -199,32 +320,206 @@ module UopGen
           sr = add_region.call(sc.bytesize, sc)
           nm, code, t = q4_kernel(m, k, n)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT,
-                                [[out, 0, m * n * 2], [a[0], 0, m * k * 2], [cr, 0, codes.bytesize], [sr, 0, sc.bytesize]], [0], t)
-          vals[node.outputs[0]] = [out, :f16, a[2][0..-2] + [n]]
+                                [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, codes.bytesize], [sr, 0, sc.bytesize]], [0], t)
+          vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
+        when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
+          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
+          d = x.dims
+          nd = case op
+               when "Identity" then d
+               when "Reshape"
+                 sh = ints.call(node.inputs[1])
+                 sh = sh.each_with_index.map { |v, i| v.zero? ? d[i] : v }
+                 if (j = sh.index(-1))
+                   sh[j] = x.n / sh.each_with_index.reject { |_, i| i == j }.map(&:first).reduce(1, :*)
+                 end
+                 sh
+               when "Unsqueeze"
+                 axes = node.inputs[1] ? ints.call(node.inputs[1]) : node["axes"]
+                 r = d.size + axes.size
+                 axes = axes.map { |a| a.negative? ? a + r : a }.sort
+                 out = d.dup
+                 axes.each { |a| out.insert(a, 1) }
+                 out
+               when "Squeeze"
+                 axes = node.inputs[1] ? ints.call(node.inputs[1]) : node["axes"]
+                 axes = (axes || d.each_index.select { |i| d[i] == 1 }).map { |a| a.negative? ? a + d.size : a }
+                 d.each_index.reject { |i| axes.include?(i) }.map { |i| d[i] }
+               when "Flatten"
+                 ax = node["axis"] || 1
+                 ax += d.size if ax.negative?
+                 [d[0...ax].reduce(1, :*), d[ax..].reduce(1, :*)]
+               end
+          raise Error, "#{node.name}: #{op} #{d.inspect} -> #{nd.inspect}" unless nd.reduce(1, :*) == x.n
+
+          vals[oname] = Val.new(x.reg, x.off, x.dtype, nd)
+        when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"]
+          ins = []
+          terms = node.inputs.map do |x|
+            if (c = scalar.call(x)) then [:const, c]
+            else
+              ins << f32.call(x)
+              [:in, ins.size - 1]
+            end
+          end
+          expr = case op
+                 when "Neg" then [:neg, terms[0]]
+                 when "Sigmoid" then [:sigmoid, terms[0]]
+                 else [EW.fetch(op), terms[0], terms[1]]
+                 end
+          shapes = node.inputs.map { |x| scalar.call(x) ? [] : dims_of.call(x) }
+          od = OPS.broadcast(*shapes)
+          raise Error, "#{node.name}: no tensor operand" if ins.empty?
+
+          y = dest.call(oname, od, ni)
+          nm, src = OPS.elementwise(ins.map(&:dims), od, expr)
+          call.call(nm, src, [y.arg, *ins.map(&:arg)])
+          vals[oname] = y
+        when ["", "RMSNormalization"]
+          x = f32.call(node.inputs[0])
+          ax = node["axis"] || -1
+          raise Error, "#{node.name}: RMSNormalization over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
+
+          len = x.dims.last
+          sc = f32.call(node.inputs[1])
+          raise Error, "#{node.name}: scale of #{sc.n} elements, not #{len}" unless sc.n == len
+
+          y = dest.call(oname, x.dims, ni)
+          nm, src = OPS.rms_norm(x.n / len, len, node["epsilon"] || 1e-5)
+          call.call(nm, src, [y.arg, x.arg, sc.arg])
+          vals[oname] = y
+        when ["", "RotaryEmbedding"]
+          x = f32.call(node.inputs[0])
+          raise Error, "#{node.name}: RotaryEmbedding of a #{x.dims.size}-d input: only [B, H, S, D]" unless x.dims.size == 4
+          raise Error, "#{node.name}: interleaved RotaryEmbedding" if node["interleaved"].to_i != 0
+          raise Error, "#{node.name}: partial rotary_embedding_dim" if node["rotary_embedding_dim"].to_i.positive? && node["rotary_embedding_dim"] != x.dims[3]
+
+          cs, sn = f32.call(node.inputs[1]), f32.call(node.inputs[2])
+          pos = vals[node.inputs[3]] || graph_input.call(node.inputs[3]) or raise Error, "#{node.name}: position_ids needed"
+          raise Error, "#{node.name}: position_ids #{pos.dtype}, not int64" unless pos.dtype == :i64
+
+          b, h, sq, d = x.dims
+          raise Error, "#{node.name}: position_ids #{pos.dims.inspect}, not [#{b}, #{sq}]" unless pos.n == b * sq
+          raise Error, "#{node.name}: cos cache #{cs.dims.inspect}" unless cs.dims.last == d / 2 && cs.n == sn.n
+
+          y = dest.call(oname, x.dims, ni)
+          nm, src = OPS.rotary(b, h, sq, d, cs.n / (d / 2))
+          call.call(nm, src, [y.arg, x.arg, cs.arg, sn.arg, pos.arg])
+          vals[oname] = y
+        when ["", "Softmax"]
+          x = f32.call(node.inputs[0])
+          ax = node["axis"] || -1
+          raise Error, "#{node.name}: Softmax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
+
+          y = dest.call(oname, x.dims, ni)
+          nm, src = OPS.softmax(x.n / x.dims.last, x.dims.last)
+          call.call(nm, src, [y.arg, x.arg])
+          vals[oname] = y
+        when ["", "MatMul"]
+          a, b = f32.call(node.inputs[0]), f32.call(node.inputs[1])
+          nm, src, od = OPS.matmul(a.dims, b.dims)
+          od = a.dims.size == 1 ? od[0..-3] + [od[-1]] : od
+          y = dest.call(oname, od, ni)
+          call.call(nm, src, [y.arg, a.arg, b.arg])
+          vals[oname] = y
+        when ["", "Transpose"]
+          x = f32.call(node.inputs[0])
+          perm = node["perm"] || (0...x.dims.size).to_a.reverse
+          st = OPS.strides(x.dims)
+          od = perm.map { |p| x.dims[p] }
+          y = dest.call(oname, od, ni)
+          nm, src = OPS.copy(od, perm.map { |p| st[p] }, 0, x.n, "nx_transpose")
+          call.call(nm, src, [y.arg, x.arg])
+          vals[oname] = y
+        when ["", "Split"]
+          x = f32.call(node.inputs[0])
+          ax = node["axis"] || 0
+          ax += x.dims.size if ax.negative?
+          sizes = if node.inputs[1] && !node.inputs[1].empty? then ints.call(node.inputs[1])
+                  elsif node["split"] then node["split"]
+                  else
+                    k = node["num_outputs"] || node.outputs.size
+                    Array.new(k) { |i| (x.dims[ax] + k - 1) / k - (i == k - 1 ? (x.dims[ax] + k - 1) / k * k - x.dims[ax] : 0) }
+                  end
+          st = OPS.strides(x.dims)
+          start = 0
+          node.outputs.each_with_index do |o, i|
+            od = x.dims.dup
+            od[ax] = sizes[i]
+            y = dest.call(o, od, ni)
+            nm, src = OPS.copy(od, st, start * st[ax], x.n, "nx_split")
+            call.call(nm, src, [y.arg, x.arg])
+            vals[o] = y
+            start += sizes[i]
+          end
+        when ["", "ArgMax"]
+          x = f32.call(node.inputs[0])
+          ax = node["axis"] || 0
+          raise Error, "#{node.name}: ArgMax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
+          raise Error, "#{node.name}: select_last_index" if node["select_last_index"].to_i != 0
+
+          od = node["keepdims"].to_i.zero? && !node["keepdims"].nil? ? x.dims[0..-2] : x.dims[0..-2] + [1]
+          rows = x.n / x.dims.last
+          out = add_region.call(rows * 8)
+          nm, src = OPS.argmax(rows, x.dims.last, false)
+          call.call(nm, src, [[out, 0, rows * 8], x.arg])
+          vals[oname] = Val.new(out, 0, :i64, od)
+        when ["", "Cast"]
+          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
+          raise Error, "#{node.name}: Cast to #{node["to"]}: only to float" unless node["to"] == OM::FLOAT
+
+          if x.dtype == :i64
+            y = dest.call(oname, x.dims, ni)
+            nm, src = OPS.cast_i64_f32(x.n)
+            call.call(nm, src, [y.arg, x.arg])
+            vals[oname] = y
+          else
+            vals[oname] = f32.call(node.inputs[0])
+          end
         else
-          raise Error, "op #{node.domain.empty? ? "" : "#{node.domain}::"}#{node.op_type} (#{node.name}) is not supported yet"
+          raise Error, "op #{node.domain.empty? ? "" : "#{node.domain}::"}#{op} (#{node.name}) is not supported yet"
         end
       end
 
-      raise Error, "#{g.outputs.size} outputs: one supported so far" unless g.outputs.size == 1
+      # each output in its slice: copied there (or converted from fp16) unless its kernel wrote it in place
+      state = []
+      g.outputs.each_with_index do |y, oi|
+        n = y.dims.reduce(1, :*)
+        if inplace[y.name]
+          state << [in_index[state_in[y.name]], out_off[y.name], n * 4, 1]
+          next
+        end
+        v = vals[y.name] or raise Error, "output #{y.name}: not computed"
+        state << [in_index[state_in[y.name]], out_off[y.name], n * 4, 0] if state_in[y.name]
+        next if v.reg == out_reg && !out_reg.nil? && v.off == out_off[y.name]
 
-      y = g.outputs[0]
-      v = vals[y.name] or raise Error, "output #{y.name}: not computed"
-      raise Error, "output #{y.name}: only float32 outputs" unless y.dtype == OM::FLOAT
+        o = out_region.call
+        if v.dtype == :f16
+          nm, code, t = convert_kernel(n, false)
+          calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[o, out_off[y.name], n * 4], v.arg], [0], t)
+        else
+          raise Error, "output #{y.name}: #{v.dtype}" unless v.dtype == :f32
 
-      n = v[2].reduce(1, :*)
-      out = add_region.call(n * 4)
-      nm, code, t = convert_kernel(n, false)
-      calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, n * 4], [v[0], 0, n * 2]], [0], t)
+          nm, src = OPS.copy([n], [1], 0, n, "nx_out")
+          call.call(nm, src, [[o, out_off[y.name], n * 4], v.arg])
+        end
+        _ = oi
+      end
+      state.sort_by! { |s| s[1] }
 
       env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - HMX_VTCM_KB - 72).to_s, "HMX_VTCM_KB" => HMX_VTCM_KB.to_s }
       inputs = g.inputs.map { |x| input_regions.fetch(x.name) { raise Error, "input #{x.name} is not used" } }
-      cap = DG::Capture.new(regions, calls, inputs, [out, 0, n * 4], [], env, (0...calls.size).to_a, arch)
-      lines = ["ncalls #{calls.size}", "threads #{POOL}", "output_bytes #{n * 4}"]
-      g.inputs.each_with_index { |x, i| lines << "input #{i} #{x.dtype} #{x.dims.reduce(1, :*) * 4} #{i}" }
+      cap = DG::Capture.new(regions, calls, inputs, [out_region.call, 0, total], state, env, (0...calls.size).to_a, arch)
+      lines = ["ncalls #{calls.size}", "threads #{POOL}", "output_bytes #{total}"]
+      g.inputs.each_with_index do |x, i|
+        lines << "input #{i} #{x.dtype} #{x.dims.reduce(1, :*) * OM::ELEM_BYTES.fetch(x.dtype)} #{i}"
+      end
       calls.each_with_index { |c, i| lines << "name #{i} #{c.name}" }
-      dims = y.dims.map { |d| d.is_a?(Integer) && d.positive? ? d : 1 }
-      lines << "output 1 #{dims.reduce(1, :*)} #{dims.join(" ")}"
+      g.outputs.each do |y|
+        dims = y.dims.map { |d| d.is_a?(Integer) && d.positive? ? d : 1 }
+        lines << "output 1 #{dims.reduce(1, :*)} #{dims.join(" ")}"
+      end
+      state.each { |s| lines << "state #{out_names.index { |o| out_off[o] == s[1] }} #{s[0]}" }
       [cap, lines]
     end
 
