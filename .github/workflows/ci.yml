@@ -596,6 +596,7 @@ jobs:
             - "tools/mrbbc/**"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
+            - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
             - "Gemfile"
             - "Gemfile.lock"
