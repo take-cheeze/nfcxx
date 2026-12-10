@@ -377,10 +377,25 @@ that a bound function throws reaches the host as itself, like any host exception
 - In the ast backend, the wrapper of a document's root reports the document's `memory()` to nfcast's collector
   (`State::host_bytes`), so a script that parses many documents and drops them collects as often as that memory needs.
 
+**JSON5 and JSON Lines.** The same parser reads two more forms into the same document:
+
+- `Json::parse_json5(text)` reads [JSON5](https://spec.json5.org): comments, unquoted (ECMAScript identifier) and single-quoted
+  keys, single-quoted strings, the extra escapes (`\x41`, `\v`, `\0`, a line continuation, any other character for itself),
+  trailing commas, hexadecimal integers, a leading `+`, a leading or trailing `.`, `Infinity` and `NaN`, and the Unicode spaces.
+  A leading zero (`01`) is an error, as in JSON5. `encode5()` writes JSON5 back: keys that are identifiers without quotes, and
+  NaN and the infinities as themselves, where `encode()` refuses them ("cannot be encoded (JSON5 can: encode5)").
+- `Json::parse_lines(text)` reads [JSON Lines](https://jsonlines.org): one JSON value on each line (`\n` or `\r\n`), blank lines
+  skipped, into one array document; a value cannot span lines, and an error names its line.
+- The free functions are `json5_decode` / `json5_encode` and `json_lines_decode` (an array of plain values) /
+  `json_lines_encode` (an array, one compact line each, every line ending with `\n`).
+
+In scripts the `json` module has `decode5`, `parse5` and `encode5`, and `decode_lines`, `parse_lines` and `encode_lines` (Go:
+`json.Decode5`, `json.DecodeLines`, ...; PHP: `$json->decode_lines($s)`). Plain `decode` and `parse` stay strict RFC 8259.
+
 Tests: `tests/poly/json.cpp`, built and run by `tests/poly/run.sh` with `host.cpp` and `ops.cpp`. It checks the document from C++
 (numbers, escapes, errors with positions, the depth limit, repeated keys, shared keys), and in each of the seven languages: a
-script map to the host and back, a host map in the script, `json.encode` and `json.decode`, `json.parse` read lazily, and a host
-document shared with the script. It also passes one document and one map through Lua, ast, Python, Ruby and JavaScript.
+script map to the host and back, a host map in the script, `json.encode` and `json.decode`, `json.parse` read lazily, a host
+document shared with the script, and the JSON5 and JSON Lines functions (the example of the JSON5 home page from C++). It also passes one document and one map through Lua, ast, Python, Ruby and JavaScript.
 
 ## ffi
 
@@ -484,6 +499,66 @@ packing, unknown fields and groups, maps with integer and boolean keys, scope re
 lazy messages and views, oneof, merged message fields, proto2 defaults, the well-known types' JSON forms, and the errors. In each of the seven languages it encodes a script value to the host's bytes, decodes the
 host's bytes in the script and encodes them again, declares a type from the script, and (not astro) reads a lazy message, its
 repeated message field and a host message.
+
+## FlatBuffers
+
+`Context::enable_flatbuffers(schema)` binds `flatbuffers`, a module object over a `nfcpoly::FlatSchema`: FlatBuffers with no
+flatc and no generated code. A schema reads `.fbs` text at run time (`FlatSchema::add`): `namespace`, `table` and `struct`, `enum`
+(with an underlying type, and `bit_flags`) and `union` (members `Name: Type` too), scalars of every width, `string`, vectors
+(`[T]`), fixed arrays in structs (`[int:3]`), defaults (enum values by name, `nan`, `inf`), optional scalars (`= null`),
+`root_type` and `file_identifier`, and the attributes `id`, `deprecated`, `required` and `force_align`. `include`,
+`native_include`, `attribute`, `file_extension` and `rpc_service` are read and skipped. Names resolve in the current namespace,
+then the enclosing ones, when they are first used, so files can come in any order. As in flatc, `id`s are 0 to n-1 (a union field
+takes two: its `_type` field is the id before it), and the fields are in id order from then on. A file that does not parse adds
+nothing (`FlatError` with the line). A `FlatSchema` is a handle that the context and the host share.
+
+| | Ruby, Python, JavaScript | Lua, ast, astro | Go |
+| --- | --- | --- | --- |
+| declare types | `flatbuffers.add(text)`, `has(type)`, `types()`, `root_type()` | the same | `flatbuffers.Add(...)` |
+| value to a buffer | `flatbuffers.encode("ns.T", v)` (`""`: the root type) | the same | `flatbuffers.Encode(...)` |
+| buffer to plain values | `flatbuffers.decode("", buf)` | the same | `flatbuffers.Decode(...)` |
+| buffer to a table read in place | `t = flatbuffers.parse("", buf)`, `t.get("f")` | `t:get("f")` | `t.Get("f")` |
+| flatc's JSON | `flatbuffers.to_json(type, buf)`, `flatbuffers.from_json(type, text)` | the same | `flatbuffers.ToJson(...)` |
+| the file_identifier | `flatbuffers.identifier(buf)` | the same | `flatbuffers.Identifier(...)` |
+
+In PHP: `$flatbuffers->encode('', [...])`, `$t = $flatbuffers->parse('', $buf)`, `$t->get('f')`.
+
+**Values.** A table or a struct is a map of field names; a scalar is an integer, float or boolean; an enum is its value's name
+(a number is taken too, and comes back as a number when the enum does not name it); `bit_flags` are names joined by spaces
+(`"Fly Run"`; `"Fly|Run"` and a number are taken too); a vector is an array, and a `[ubyte]` or `[byte]` also takes a string of
+the raw bytes; a union is two fields, `f_type` (the member's name) and `f` (its table). A table value can also be a `FlatTable` or
+a `Json` object. `from_json` reads JSON5, which is what flatc's own JSON parser accepts (unquoted names, trailing commas,
+comments); a 64-bit integer may be written as decimal text, so that one past 2^53 survives a JSON reader. `to_json` writes what
+`flatc --json --strict-json` writes: fields in declaration order (id order when the schema gives ids), defaults left out, enums by name, a float as the shortest
+decimal that is the same float, a whole double with `.0`.
+
+**Buffers.** `encode` builds a finished buffer: the root offset, the `file_identifier` when the type is the root type and the
+schema declares one, then each table with its vtable before it and its strings, vectors and subtables after it. A scalar equal to
+its default is left out (an optional scalar is written whenever it is set), as flatc's builders do; identical vtables are shared;
+fields are laid out largest first; the length is padded to the largest alignment. The buffers pass flatc's verifier
+(`flatbuffers::Verifier`) and read back through flatc unchanged. A required field that is missing, a deprecated field that is
+set, a value out of its type's range, a union value without its `_type`, and a struct with a field missing are `FlatError`s.
+
+**Tables read in place.** `FlatTable` is one table of an immutable, shared buffer: `parse` copies the buffer once and checks the
+root, and `get(field)` follows that field's vtable entry alone. An absent scalar reads as its default (an optional scalar as
+nil), any other absent field as nil; `has(f)` says whether it is in the buffer. A table or union field comes back as another
+`FlatTable` over the same bytes (a vector of tables as an array of them); `table(f)` is the same in C++, `value()` converts the
+whole table. The other methods are `keys`, `bytes` (the buffer of a root table; a table inside is encoded on its own), `json`,
+`type` and `size`. Every read is bounds-checked: a bad offset, a vtable or a vector past the end, or nesting past 64 levels is
+"a bad buffer", never a read outside it (the test flips every bit of a buffer under ASan). In the ast backend, the wrapper of a
+root table reports its buffer to nfcast's collector (`State::host_bytes`).
+
+Buffers are strings, as wire bytes are for protobuf: Python `bytes` and a JavaScript `Uint8Array` when they are not UTF-8 text,
+and the module takes a `Uint8Array` too. Errors are `FlatError`, a host exception. astro gets everything but `parse`. Not done:
+vectors of unions, `nested_flatbuffer`, FlexBuffers, size-prefixed buffers, `key` lookups and the other attributes; a `ulong`
+past `INT64_MAX` reads as its bits as a negative integer (so `to_json` writes it negative).
+
+Test: `tests/poly/flatbuffers.cpp`, built and run by `tests/poly/run.sh`. It embeds a buffer that flatc 2.0.8 built from a schema
+with every supported feature, and checks that decoding it gives flatc's own JSON, that a buffer built here gives the same JSON
+and the same bytes from plain values, flatc's exact bytes for a small table, lazy reads, defaults, optional and deprecated
+fields, unions with aliases, `id`s, namespaces, and the schema, value and buffer errors. In each of the seven languages it encodes
+a script value to the host's bytes, decodes flatc's buffer in the script and encodes it again, declares a type from the script,
+and (not astro) reads tables in place, a vector of tables, a union, and a host table.
 
 ## Optional arguments, computed properties and operators
 

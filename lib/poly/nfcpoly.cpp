@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -446,11 +447,13 @@ namespace {
 constexpr int kJsonMaxDepth = 1000;
 
 struct JsonParser {
+  enum Mode { Plain, Five, Lines };  // RFC 8259; JSON5; JSON Lines (no line break inside a value)
   std::string_view in;
   std::size_t p = 0;
   JsonDoc* doc;
   std::unordered_map<std::string, std::uint32_t> keys;  // object keys, stored once in doc->bytes
   std::string tmp;
+  Mode mode = Plain;
 
   [[noreturn]] void fail(const std::string& what, std::size_t at) {
     std::size_t line = 1, col = 1;
@@ -471,7 +474,48 @@ struct JsonParser {
     fail("unexpected " + shown, p);
   }
   void ws() {
-    while (p < in.size() && (in[p] == ' ' || in[p] == '\t' || in[p] == '\n' || in[p] == '\r')) ++p;
+    for (;;) {
+      while (p < in.size() && (in[p] == ' ' || in[p] == '\t' || in[p] == '\r' || (in[p] == '\n' && mode != Lines))) ++p;
+      if (mode != Five || p >= in.size()) return;
+      std::size_t n = five_space(p);
+      if (n) {
+        p += n;
+        continue;
+      }
+      if (in[p] == '/' && p + 1 < in.size() && in[p + 1] == '/') {  // a comment to the end of the line
+        while (p < in.size() && in[p] != '\n' && five_line_end(p) == 0) ++p;
+        continue;
+      }
+      if (in[p] == '/' && p + 1 < in.size() && in[p + 1] == '*') {
+        std::size_t e = in.find("*/", p + 2);
+        if (e == std::string_view::npos) fail("unterminated comment", p);
+        p = e + 2;
+        continue;
+      }
+      return;
+    }
+  }
+  // JSON5's other white space at q: \v, \f, and Unicode's (U+00A0, U+FEFF, U+1680, U+2000..U+200A, U+2028, U+2029,
+  // U+202F, U+205F, U+3000). The length in bytes, or 0.
+  std::size_t five_space(std::size_t q) const {
+    auto at = [&](std::size_t k) { return k < in.size() ? static_cast<unsigned char>(in[k]) : 0u; };
+    unsigned a = at(q), b = at(q + 1), c = at(q + 2);
+    if (a == '\v' || a == '\f') return 1;
+    if (a == 0xc2 && b == 0xa0) return 2;
+    if (a == 0xef && b == 0xbb && c == 0xbf) return 3;
+    if (a == 0xe1 && b == 0x9a && c == 0x80) return 3;
+    if (a == 0xe2 && b == 0x80 && ((c >= 0x80 && c <= 0x8a) || c == 0xa8 || c == 0xa9 || c == 0xaf)) return 3;
+    if (a == 0xe2 && b == 0x81 && c == 0x9f) return 3;
+    if (a == 0xe3 && b == 0x80 && c == 0x80) return 3;
+    return 0;
+  }
+  // A line terminator at q other than \n: \r, U+2028, U+2029. The length, or 0.
+  std::size_t five_line_end(std::size_t q) const {
+    if (in[q] == '\r') return 1;
+    if (q + 2 < in.size() && static_cast<unsigned char>(in[q]) == 0xe2 && static_cast<unsigned char>(in[q + 1]) == 0x80 &&
+        (static_cast<unsigned char>(in[q + 2]) == 0xa8 || static_cast<unsigned char>(in[q + 2]) == 0xa9))
+      return 3;
+    return 0;
   }
   std::uint32_t push(std::uint8_t t) {
     if (doc->nodes.size() >= 0xffffffffu) fail("document too large", p);
@@ -529,21 +573,27 @@ struct JsonParser {
     if ((n == 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff))) return 0;
     return n;
   }
-  // The string at p (on the '"'), decoded into tmp.
+  // The string at p (on the '"', or in JSON5 also a '\''), decoded into tmp.
   void string_body() {
+    char q = in[p];
     std::size_t start = p++;
     tmp.clear();
     for (;;) {
       std::size_t run = p;  // copy plain runs in one go
-      while (p < in.size() && in[p] != '"' && in[p] != '\\' && static_cast<unsigned char>(in[p]) >= 0x20 &&
+      while (p < in.size() && in[p] != q && in[p] != '\\' && static_cast<unsigned char>(in[p]) >= 0x20 &&
              static_cast<unsigned char>(in[p]) < 0x80)
         ++p;
       tmp.append(in.data() + run, p - run);
       if (p >= in.size()) fail("unterminated string", start);
       unsigned char c = static_cast<unsigned char>(in[p]);
-      if (c == '"') {
+      if (c == static_cast<unsigned char>(q)) {
         ++p;
         return;
+      }
+      if (c < 0x20 && mode == Five && c != '\n' && c != '\r') {  // JSON5: only line terminators must be escaped
+        tmp += static_cast<char>(c);
+        ++p;
+        continue;
       }
       if (c < 0x20) fail("control character in a string", p);
       if (c >= 0x80) {
@@ -566,6 +616,10 @@ struct JsonParser {
         case 'n': tmp += '\n'; break;
         case 'r': tmp += '\r'; break;
         case 't': tmp += '\t'; break;
+        case '\'':
+          if (mode != Five) fail("bad escape '\\''", p - 2);
+          tmp += '\'';
+          break;
         case 'u': {
           unsigned cp = static_cast<unsigned>(hex4(p));
           p += 4;
@@ -580,12 +634,75 @@ struct JsonParser {
           put_utf8(tmp, cp);
           break;
         }
-        default: fail(std::string("bad escape '\\") + e + "'", p - 2);
+        default:
+          if (mode != Five) fail(std::string("bad escape '\\") + e + "'", p - 2);
+          five_escape(e);
       }
     }
   }
+  // JSON5's escapes beyond JSON's, after the backslash and E (p is past E): \v, \0, \xHH, a line continuation, and any
+  // other character standing for itself (but not a digit 1-9).
+  void five_escape(char e) {
+    std::size_t at = p - 2;
+    unsigned char u = static_cast<unsigned char>(e);
+    if (e == 'v') {
+      tmp += '\v';
+    } else if (e == '0') {
+      if (p < in.size() && std::isdigit(static_cast<unsigned char>(in[p]))) fail("bad escape '\\0' before a digit", at);
+      tmp += '\0';
+    } else if (e == 'x') {
+      int v = 0;
+      for (int k = 0; k < 2; ++k, ++p) {
+        char c = p < in.size() ? in[p] : 0;
+        int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) fail("bad \\x escape", at);
+        v = v * 16 + d;
+      }
+      put_utf8(tmp, static_cast<unsigned>(v));
+    } else if (e == '\n') {
+    } else if (e == '\r') {
+      if (p < in.size() && in[p] == '\n') ++p;
+    } else if (e >= '1' && e <= '9') {
+      fail(std::string("bad escape '\\") + e + "'", at);
+    } else if (u >= 0x80) {  // a character of several bytes: U+2028 and U+2029 continue the line, others stand for themselves
+      --p;
+      int n = utf8_len(in, p);
+      if (!n) fail("invalid UTF-8 in a string", p);
+      if (five_line_end(p) != 3) tmp.append(in.data() + p, static_cast<std::size_t>(n));
+      p += static_cast<std::size_t>(n);
+    } else {
+      tmp += e;
+    }
+  }
+  // A JSON5 member name without quotes: an ECMAScript IdentifierName (letters, digits, $, _, \uXXXX escapes and any
+  // character beyond ASCII), decoded into tmp.
+  void identifier() {
+    std::size_t start = p;
+    tmp.clear();
+    while (p < in.size()) {
+      unsigned char c = static_cast<unsigned char>(in[p]);
+      if (std::isalpha(c) || c == '$' || c == '_' || (p > start && std::isdigit(c))) {
+        tmp += static_cast<char>(c);
+        ++p;
+      } else if (c == '\\' && p + 1 < in.size() && in[p + 1] == 'u') {
+        put_utf8(tmp, static_cast<unsigned>(hex4(p + 2)));
+        p += 6;
+      } else if (c >= 0x80 && !five_space(p)) {
+        int n = utf8_len(in, p);
+        if (!n) fail("invalid UTF-8 in a name", p);
+        tmp.append(in.data() + p, static_cast<std::size_t>(n));
+        p += static_cast<std::size_t>(n);
+      } else {
+        break;
+      }
+    }
+    if (p == start) unexpected();
+  }
   void string_node(bool key) {
     string_body();
+    tmp_node(key);
+  }
+  void tmp_node(bool key) {  // a string node holding tmp
     std::uint32_t n = push(Json::Str);
     std::uint32_t off;
     if (key) {
@@ -606,6 +723,7 @@ struct JsonParser {
     doc->nodes[n].u.s.len = static_cast<std::uint32_t>(tmp.size());
   }
   void number() {
+    if (mode == Five) return number5();
     std::size_t start = p;
     bool real = false;
     if (in[p] == '-') ++p;
@@ -642,6 +760,74 @@ struct JsonParser {
     std::uint32_t n = push(Json::Num);
     doc->nodes[n].u.d = std::strtod(text.c_str(), nullptr);
   }
+  // A JSON5 number: a sign (+ too), Infinity, NaN, hexadecimal 0x..., a decimal point with no digits before or after it.
+  void number5() {
+    std::size_t start = p;
+    bool neg = false;
+    if (in[p] == '+' || in[p] == '-') neg = in[p++] == '-';
+    auto word = [&](const char* w) {
+      std::size_t n = std::strlen(w);
+      if (in.substr(p, n) != w) return false;
+      p += n;
+      return true;
+    };
+    if (word("Infinity")) {
+      doc->nodes[push(Json::Num)].u.d = neg ? -HUGE_VAL : HUGE_VAL;
+      return;
+    }
+    if (word("NaN")) {
+      doc->nodes[push(Json::Num)].u.d = std::nan("");
+      return;
+    }
+    if (p + 1 < in.size() && in[p] == '0' && (in[p + 1] == 'x' || in[p + 1] == 'X')) {
+      p += 2;
+      std::size_t d0 = p;
+      while (p < in.size() && std::isxdigit(static_cast<unsigned char>(in[p]))) ++p;
+      if (p == d0) fail("bad number", start);
+      std::string digits(in.data() + d0, p - d0);
+      errno = 0;
+      unsigned long long u = std::strtoull(digits.c_str(), nullptr, 16);
+      bool fits = errno == 0 && (neg ? u <= 0x8000000000000000ull : u <= 0x7fffffffffffffffull);
+      if (fits) {
+        doc->nodes[push(Json::Int)].u.i = neg ? static_cast<long long>(0 - u) : static_cast<long long>(u);
+      } else {
+        double d = std::strtod(("0x" + digits).c_str(), nullptr);
+        doc->nodes[push(Json::Num)].u.d = neg ? -d : d;
+      }
+      return;
+    }
+    std::size_t d0 = p;
+    bool real = false;
+    while (p < in.size() && std::isdigit(static_cast<unsigned char>(in[p]))) ++p;
+    std::size_t whole = p - d0;
+    if (whole > 1 && in[d0] == '0') fail("bad number (a leading zero)", start);
+    std::size_t frac = 0;
+    if (p < in.size() && in[p] == '.') {
+      real = true;
+      ++p;
+      std::size_t f0 = p;
+      while (p < in.size() && std::isdigit(static_cast<unsigned char>(in[p]))) ++p;
+      frac = p - f0;
+    }
+    if (whole + frac == 0) fail("bad number", start);
+    if (p < in.size() && (in[p] == 'e' || in[p] == 'E')) {
+      real = true;
+      ++p;
+      if (p < in.size() && (in[p] == '+' || in[p] == '-')) ++p;
+      if (p >= in.size() || !std::isdigit(static_cast<unsigned char>(in[p]))) fail("bad number", start);
+      while (p < in.size() && std::isdigit(static_cast<unsigned char>(in[p]))) ++p;
+    }
+    std::string text = (neg ? "-" : "") + std::string(in.data() + d0, p - d0);
+    if (!real) {
+      errno = 0;
+      long long v = std::strtoll(text.c_str(), nullptr, 10);
+      if (errno == 0) {
+        doc->nodes[push(Json::Int)].u.i = v;
+        return;
+      }
+    }
+    doc->nodes[push(Json::Num)].u.d = std::strtod(text.c_str(), nullptr);
+  }
   void literal(const char* word, std::uint8_t t) {
     std::size_t len = std::strlen(word);
     if (in.substr(p, len) != word) unexpected();
@@ -665,8 +851,14 @@ struct JsonParser {
         for (;;) {
           if (obj) {
             ws();
-            if (p >= in.size() || in[p] != '"') unexpected();
-            string_node(true);
+            if (p < in.size() && (in[p] == '"' || (mode == Five && in[p] == '\''))) {
+              string_node(true);
+            } else if (mode == Five) {
+              identifier();
+              tmp_node(true);
+            } else {
+              unexpected();
+            }
             ws();
             if (p >= in.size() || in[p] != ':') unexpected();
             ++p;
@@ -676,6 +868,13 @@ struct JsonParser {
           ws();
           if (p < in.size() && in[p] == ',') {
             ++p;
+            if (mode == Five) {  // a trailing comma
+              ws();
+              if (p < in.size() && in[p] == (obj ? '}' : ']')) {
+                ++p;
+                break;
+              }
+            }
             continue;
           }
           if (p < in.size() && in[p] == (obj ? '}' : ']')) {
@@ -687,9 +886,9 @@ struct JsonParser {
       }
       doc->nodes[self].u.n = count;
       doc->nodes[self].end = static_cast<std::uint32_t>(doc->nodes.size());
-    } else if (c == '"') {
+    } else if (c == '"' || (mode == Five && c == '\'')) {
       string_node(false);
-    } else if (c == '-' || (c >= '0' && c <= '9')) {
+    } else if (c == '-' || (c >= '0' && c <= '9') || (mode == Five && (c == '+' || c == '.' || c == 'I' || c == 'N'))) {
       number();
     } else if (c == 't') {
       literal("true", Json::True);
@@ -730,8 +929,13 @@ void json_quote(std::string& out, std::string_view s) {
   out += '"';
 }
 
-void json_number(std::string& out, double d) {
-  if (!std::isfinite(d)) throw JsonError("JSON: " + std::string(std::isnan(d) ? "NaN" : "an infinity") + " cannot be encoded");
+void json_number(std::string& out, double d, bool five = false) {
+  if (!std::isfinite(d) && five) {
+    out += std::isnan(d) ? "NaN" : d < 0 ? "-Infinity" : "Infinity";
+    return;
+  }
+  if (!std::isfinite(d))
+    throw JsonError("JSON: " + std::string(std::isnan(d) ? "NaN" : "an infinity") + " cannot be encoded (JSON5 can: encode5)");
   char buf[32];
   std::snprintf(buf, sizeof buf, "%.17g", d);
   // the shortest of %.15g..%.17g that reads back the same
@@ -747,19 +951,30 @@ void json_number(std::string& out, double d) {
   if (!std::strpbrk(buf, ".eEn")) out += ".0";  // stays a float when read back
 }
 
+// A member name in JSON5: bare when it is an identifier of ASCII letters, digits, $ and _ (not starting with a digit).
+void json_key(std::string& out, std::string_view k, bool five) {
+  bool bare = five && !k.empty() && !std::isdigit(static_cast<unsigned char>(k[0]));
+  for (std::size_t i = 0; bare && i < k.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(k[i]);
+    bare = c < 0x80 && (std::isalnum(c) || c == '$' || c == '_');
+  }
+  if (bare) out += k;
+  else json_quote(out, k);
+}
+
 std::uint32_t json_skip(const JsonDoc* d, std::uint32_t n) {
   const JNode& x = d->nodes[n];
   return x.t == Json::Arr || x.t == Json::Obj ? x.end : n + 1;
 }
 
-void json_encode_node(std::string& out, const JsonDoc* d, std::uint32_t n) {
+void json_encode_node(std::string& out, const JsonDoc* d, std::uint32_t n, bool five = false) {
   const JNode& x = d->nodes[n];
   switch (x.t) {
     case Json::Null: out += "null"; break;
     case Json::False: out += "false"; break;
     case Json::True: out += "true"; break;
     case Json::Int: out += std::to_string(x.u.i); break;
-    case Json::Num: json_number(out, x.u.d); break;
+    case Json::Num: json_number(out, x.u.d, five); break;
     case Json::Str: json_quote(out, std::string_view(d->bytes.data() + x.u.s.off, x.u.s.len)); break;
     case Json::Arr:
     case Json::Obj: {
@@ -769,10 +984,11 @@ void json_encode_node(std::string& out, const JsonDoc* d, std::uint32_t n) {
       for (std::uint64_t k = 0; k < x.u.n; ++k) {
         if (k) out += ',';
         if (obj) {
-          json_encode_node(out, d, c++);
+          const JNode& k = d->nodes[c++];
+          json_key(out, std::string_view(d->bytes.data() + k.u.s.off, k.u.s.len), five);
           out += ':';
         }
-        json_encode_node(out, d, c);
+        json_encode_node(out, d, c, five);
         c = json_skip(d, c);
       }
       out += obj ? '}' : ']';
@@ -813,20 +1029,20 @@ Var json_var(const JsonDoc* d, std::uint32_t n) {
   return Var();
 }
 
-void json_encode_var(std::string& out, const Var& v0, int depth) {
+void json_encode_var(std::string& out, const Var& v0, int depth, bool five = false) {
   if (depth > kJsonMaxDepth) throw JsonError("JSON: value nested too deeply (or cyclic)");
   Var v = deep(v0);
   switch (v.kind()) {
     case Var::Nil: out += "null"; return;
     case Var::Bool: out += v.b() ? "true" : "false"; return;
     case Var::Int: out += std::to_string(v.i()); return;
-    case Var::Float: json_number(out, v.d()); return;
+    case Var::Float: json_number(out, v.d(), five); return;
     case Var::Str: json_quote(out, v.s()); return;
     case Var::Arr:
       out += '[';
       for (std::size_t k = 0; k < v.a().size(); ++k) {
         if (k) out += ',';
-        json_encode_var(out, v.a()[k], depth + 1);
+        json_encode_var(out, v.a()[k], depth + 1, five);
       }
       out += ']';
       return;
@@ -834,15 +1050,16 @@ void json_encode_var(std::string& out, const Var& v0, int depth) {
       out += '{';
       for (std::size_t k = 0; k < v.a().size(); ++k) {
         if (k) out += ',';
-        json_quote(out, v.keys()[k]);
+        json_key(out, v.keys()[k], five);
         out += ':';
-        json_encode_var(out, v.a()[k], depth + 1);
+        json_encode_var(out, v.a()[k], depth + 1, five);
       }
       out += '}';
       return;
     case Var::Obj:
       if (v.ci()->key == type_key<Json>()) {
-        out += static_cast<const Json*>(v.ptr())->encode();
+        const Json* j = static_cast<const Json*>(v.ptr());
+        out += five ? j->encode5() : j->encode();
         return;
       }
       throw JsonError("JSON: a " + v.ci()->name + " object cannot be encoded");
@@ -855,24 +1072,51 @@ void json_encode_var(std::string& out, const Var& v0, int depth) {
 
 Json::Json(detail::JsonDoc* d, std::uint32_t n) : doc_(d), node_(n) { detail::json_ref(d); }
 
-Json Json::parse(std::string_view text) {
-  detail::JsonDoc* d = new detail::JsonDoc;
+namespace detail {
+namespace {
+Json json_parse(std::string_view text, JsonParser::Mode mode) {
+  JsonDoc* d = new JsonDoc;
   try {
-    detail::JsonParser ps{text, 0, d, {}, {}};
+    JsonParser ps{text, 0, d, {}, {}, mode};
     d->nodes.reserve(text.size() / 8 + 1);
-    ps.value(0);
-    ps.ws();
-    if (ps.p != text.size()) ps.unexpected();
+    if (mode == JsonParser::Lines) {  // one array: a value per line that is not blank
+      std::uint32_t root = ps.push(Json::Arr);
+      std::uint64_t count = 0;
+      for (;;) {
+        ps.ws();
+        if (ps.p >= text.size()) break;
+        if (text[ps.p] == '\n') {
+          ++ps.p;
+          continue;
+        }
+        ps.value(1);
+        ++count;
+        ps.ws();
+        if (ps.p < text.size() && text[ps.p] != '\n') ps.unexpected();
+      }
+      d->nodes[root].u.n = count;
+      d->nodes[root].end = static_cast<std::uint32_t>(d->nodes.size());
+    } else {
+      ps.value(0);
+      ps.ws();
+      if (ps.p != text.size()) ps.unexpected();
+    }
     d->nodes.shrink_to_fit();
     d->bytes.shrink_to_fit();
   } catch (...) {
     delete d;
     throw;
   }
-  Json j(d, 0);
-  detail::json_unref(d);  // j holds the only reference
+  Json j = JsonDoc::make(d, 0);
+  json_unref(d);  // j holds the only reference
   return j;
 }
+}  // namespace
+}  // namespace detail
+
+Json Json::parse(std::string_view text) { return detail::json_parse(text, detail::JsonParser::Plain); }
+Json Json::parse_json5(std::string_view text) { return detail::json_parse(text, detail::JsonParser::Five); }
+Json Json::parse_lines(std::string_view text) { return detail::json_parse(text, detail::JsonParser::Lines); }
 
 Json::Type Json::type() const { return doc_ ? static_cast<Type>(doc_->nodes[node_].t) : Null; }
 
@@ -1010,6 +1254,13 @@ std::string Json::encode() const {
   return out;
 }
 
+std::string Json::encode5() const {
+  if (!doc_) return "null";
+  std::string out;
+  detail::json_encode_node(out, doc_, node_, true);
+  return out;
+}
+
 Value Json::value() const { return doc_ ? Value(detail::json_var(doc_, node_)) : Value(); }
 
 std::size_t Json::memory() const {
@@ -1023,6 +1274,34 @@ std::string json_encode(const Value& value) {
 }
 
 Value json_decode(std::string_view text) { return Json::parse(text).value(); }
+
+std::string json5_encode(const Value& value) {
+  std::string out;
+  detail::json_encode_var(out, value.var(), 0, true);
+  return out;
+}
+
+Value json5_decode(std::string_view text) { return Json::parse_json5(text).value(); }
+
+std::string json_lines_encode(const Value& values) {
+  using detail::Var;
+  Var v = detail::deep(values.var());
+  std::string out;
+  if (v.kind() == Var::Obj && v.ci()->key == detail::type_key<Json>()) {
+    const Json* j = static_cast<const Json*>(v.ptr());
+    if (j->type() != Json::Arr) throw JsonError("JSON Lines: a " + std::string(j->type_name()) + " is no array of values");
+    for (std::size_t k = 0; k < j->size(); ++k) out += j->at(k).encode() + "\n";
+    return out;
+  }
+  if (v.kind() != Var::Arr) throw JsonError("JSON Lines: a " + detail::type_name_of(v) + " is no array of values");
+  for (const Var& e : v.a()) {
+    detail::json_encode_var(out, e, 1);
+    out += '\n';
+  }
+  return out;
+}
+
+Value json_lines_decode(std::string_view text) { return Json::parse_lines(text).value(); }
 
 namespace detail {
 // The object bound as `json` (Context::enable_json).
@@ -1059,7 +1338,13 @@ Context& Context::enable_json() {
   def_class<detail::JsonModule>("JsonModule")
       .method_fn("decode", [](detail::JsonModule&, std::string s) { return json_decode(s); })
       .method_fn("parse", [](detail::JsonModule&, std::string s) { return Json::parse(s); })
-      .method_fn("encode", [](detail::JsonModule&, Value v) { return json_encode(v); });
+      .method_fn("encode", [](detail::JsonModule&, Value v) { return json_encode(v); })
+      .method_fn("decode5", [](detail::JsonModule&, std::string s) { return json5_decode(s); })
+      .method_fn("parse5", [](detail::JsonModule&, std::string s) { return Json::parse_json5(s); })
+      .method_fn("encode5", [](detail::JsonModule&, Value v) { return json5_encode(v); })
+      .method_fn("decode_lines", [](detail::JsonModule&, std::string s) { return json_lines_decode(s); })
+      .method_fn("parse_lines", [](detail::JsonModule&, std::string s) { return Json::parse_lines(s); })
+      .method_fn("encode_lines", [](detail::JsonModule&, Value v) { return json_lines_encode(v); });
   detail::find_class(im, detail::type_key<detail::JsonModule>())->module = true;
   static detail::JsonModule the_module;  // stateless: one object serves every context
   bind("json", the_module);
@@ -2965,6 +3250,1205 @@ Context& Context::enable_protobuf(ProtoSchema schema) {
   mod->schema = std::move(schema);
   im->keep.push_back(mod);
   bind("protobuf", *mod);
+  return *this;
+}
+
+
+// ---- FlatBuffers -----------------------------------------------------------------------------------------------------
+// The schema language and the binary format of google/flatbuffers (docs/notes/poly.md, "FlatBuffers"), with no flatc. A
+// buffer is built front to back: a table's vtable, then the table, then what its offsets point to, so every uoffset_t
+// points forward as the format requires; identical vtables are shared. Reading checks every offset against the buffer.
+namespace detail {
+
+enum FK : unsigned char { FBool, FI8, FU8, FI16, FU16, FI32, FU32, FI64, FU64, FF32, FF64, FString, FStruct, FTable, FUnion };
+constexpr unsigned kFlatSize[] = {1, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+constexpr const char* kFlatName[] = {"bool", "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong", "float",
+                                     "double", "string", "struct", "table", "union"};
+inline bool flat_scalar(FK k) { return k <= FF64; }
+
+struct FType {
+  FK k = FI32;
+  std::string ref, ns;  // a struct, table, union or enum by name as written, and the namespace it was written in
+  int obj = -1;         // a struct or a table
+  int en = -1;          // an enum (of a scalar) or a union
+  bool utype = false;   // the type field of a union
+};
+
+struct FField {
+  std::string name;
+  FType t;  // the field's type, or for a vector or an array the element's
+  bool vec = false;
+  std::uint32_t len = 0;  // a fixed array [T:N] (in a struct)
+  int id = -1, slot = 0;
+  bool deprecated = false, required = false, optional = false;
+  bool has_def = false, def_float = false;
+  long long di = 0;
+  double dd = 0;
+  std::string def_name;    // an enum value's name, or true / false
+  std::uint32_t off = 0;   // in a struct
+  int type_field = -1;     // a union value: the index of its _type field
+};
+
+struct FObject {
+  std::string name, ns;
+  bool is_struct = false;
+  std::vector<FField> decl;    // as declared
+  std::vector<FField> fields;  // ready: types resolved, a union split into its _type field and its value, slots set
+  std::map<std::string, int> by_name;
+  std::uint32_t force_align = 0, size = 0, align = 1;
+  int state = 0;  // 0: as declared, 1: being made ready, 2: ready
+};
+
+struct FEnum {
+  std::string name, ns;
+  FK under = FI32;
+  bool is_union = false, bit_flags = false;
+  std::vector<std::string> names;
+  std::vector<long long> vals;
+  std::vector<FType> members;  // a union: the table of each value (0: NONE)
+};
+
+struct FlatPool {
+  std::vector<FObject> objs;
+  std::vector<FEnum> enums;
+  std::map<std::string, int> obj_index, enum_index;
+  FType root;  // root_type
+  std::string ident;
+
+  static FlatTable make(const std::shared_ptr<FlatPool>& p, const std::shared_ptr<const std::string>& b, std::uint32_t pos,
+                        int obj, bool root) {
+    FlatTable t;
+    t.pool_ = p;
+    t.buf_ = b;
+    t.pos_ = pos;
+    t.obj_ = obj;
+    t.root_ = root;
+    return t;
+  }
+  static const std::shared_ptr<FlatPool>& pool_of(const FlatTable& t) { return t.pool_; }
+  static const std::shared_ptr<const std::string>& buf_of(const FlatTable& t) { return t.buf_; }
+  static std::uint32_t pos_of(const FlatTable& t) { return t.pos_; }
+  static int obj_of(const FlatTable& t) { return t.obj_; }
+};
+
+namespace {
+
+[[noreturn]] void flat_fail(const std::string& m) { throw FlatError("flatbuffers: " + m); }
+
+bool flat_resolve(FlatPool& P, FType& t) {
+  if (t.ref.empty() || t.obj >= 0 || t.en >= 0) return true;
+  std::string ns = t.ns;
+  for (;;) {
+    std::string full = ns.empty() ? t.ref : ns + "." + t.ref;
+    auto o = P.obj_index.find(full);
+    if (o != P.obj_index.end()) {
+      if (t.utype) flat_fail("the type of a union field is no union: " + t.ref);
+      t.obj = o->second;
+      t.k = P.objs[static_cast<std::size_t>(t.obj)].is_struct ? FStruct : FTable;
+      return true;
+    }
+    auto e = P.enum_index.find(full);
+    if (e != P.enum_index.end()) {
+      t.en = e->second;
+      const FEnum& en = P.enums[static_cast<std::size_t>(t.en)];
+      t.k = t.utype ? FU8 : en.is_union ? FUnion : en.under;
+      return true;
+    }
+    if (ns.empty()) return false;
+    std::size_t dot = ns.rfind('.');
+    ns = dot == std::string::npos ? "" : ns.substr(0, dot);
+  }
+}
+
+void flat_need(FlatPool& P, FType& t) {
+  if (!flat_resolve(P, t)) flat_fail("unknown type " + t.ref);
+}
+
+void flat_ready(FlatPool& P, int oi);
+
+// The size and alignment of an element of type T inline (in a struct, a vector, or a table).
+void flat_elem(FlatPool& P, const FType& t, std::uint32_t& size, std::uint32_t& align) {
+  if (flat_scalar(t.k)) {
+    size = align = kFlatSize[t.k];
+  } else if (t.k == FStruct) {
+    flat_ready(P, t.obj);
+    size = P.objs[static_cast<std::size_t>(t.obj)].size;
+    align = P.objs[static_cast<std::size_t>(t.obj)].align;
+  } else {
+    size = align = 4;  // an offset
+  }
+}
+
+std::uint32_t align_up(std::uint32_t v, std::uint32_t a) { return (v + a - 1) / a * a; }
+
+void flat_ready(FlatPool& P, int oi) {
+  FObject& o = P.objs[static_cast<std::size_t>(oi)];
+  if (o.state == 2) return;
+  if (o.state == 1) flat_fail("struct " + o.name + " contains itself");
+  o.state = 1;
+  std::vector<FField> out;
+  bool ids = false;
+  for (const FField& f : o.decl) ids = ids || f.id >= 0;
+  int next = 0;
+  for (FField f : o.decl) {
+    flat_need(P, f.t);
+    if (ids && f.id < 0) flat_fail(o.name + "." + f.name + " needs an id: the other fields have one");
+    if (o.is_struct && !flat_scalar(f.t.k) && f.t.k != FStruct) flat_fail("a struct holds scalars and structs: " + o.name + "." + f.name);
+    if (!o.is_struct && f.len) flat_fail("a fixed array is for structs: " + o.name + "." + f.name);
+    if (f.t.k == FUnion) {
+      if (f.vec) flat_fail("vectors of unions are not supported: " + o.name + "." + f.name);
+      FField ty;
+      ty.name = f.name + "_type";
+      ty.t = f.t;
+      ty.t.utype = true;
+      ty.t.k = FU8;
+      ty.deprecated = f.deprecated;
+      ty.slot = ids ? f.id - 1 : next++;
+      if (ty.slot < 0) flat_fail("the id of a union field is at least 1: " + o.name + "." + f.name);
+      out.push_back(ty);
+      f.type_field = static_cast<int>(out.size()) - 1;
+    }
+    f.slot = ids ? f.id : next++;
+    out.push_back(f);
+  }
+  if (!o.is_struct) {
+    std::set<int> seen;
+    for (const FField& f : out)
+      if (!seen.insert(f.slot).second) flat_fail("two fields of " + o.name + " have the id " + std::to_string(f.slot));
+    if (ids) {  // flatc's rule: the ids are 0 to n-1, and the fields are in id order from then on
+      if (!out.empty() && *seen.rbegin() != static_cast<int>(out.size()) - 1)
+        flat_fail("the ids of " + o.name + " are not 0 to " + std::to_string(out.size() - 1) + " (a union takes two)");
+      std::vector<int> at(out.size());
+      for (std::size_t k = 0; k < out.size(); ++k) at[static_cast<std::size_t>(out[k].slot)] = static_cast<int>(k);
+      std::vector<FField> sorted;
+      for (int k : at) sorted.push_back(out[static_cast<std::size_t>(k)]);
+      for (FField& f : sorted)
+        if (f.type_field >= 0) f.type_field = out[static_cast<std::size_t>(f.type_field)].slot;
+      out = std::move(sorted);
+    }
+  } else {
+    std::uint32_t cur = 0, al = 1;
+    for (FField& f : out) {
+      std::uint32_t sz, a;
+      flat_elem(P, f.t, sz, a);
+      cur = align_up(cur, a);
+      f.off = cur;
+      cur += sz * (f.len ? f.len : 1);
+      al = std::max(al, a);
+    }
+    al = std::max(al, o.force_align);
+    if (out.empty()) flat_fail("struct " + o.name + " has no fields");
+    o.align = al;
+    o.size = align_up(cur, al);
+  }
+  o.fields = std::move(out);
+  o.by_name.clear();
+  for (std::size_t k = 0; k < o.fields.size(); ++k) o.by_name[o.fields[k].name] = static_cast<int>(k);
+  o.state = 2;
+}
+
+// ---- the schema text ----
+struct FlatParser {
+  std::string_view in;
+  FlatPool& P;
+  std::size_t p = 0;
+  int line = 1;
+  std::string ns;
+
+  [[noreturn]] void fail(const std::string& m) { flat_fail(m + " at line " + std::to_string(line)); }
+  void ws() {
+    for (;;) {
+      while (p < in.size() && std::isspace(static_cast<unsigned char>(in[p]))) line += in[p++] == '\n';
+      if (p + 1 < in.size() && in[p] == '/' && in[p + 1] == '/') {
+        while (p < in.size() && in[p] != '\n') ++p;
+      } else if (p + 1 < in.size() && in[p] == '/' && in[p + 1] == '*') {
+        std::size_t e = in.find("*/", p + 2);
+        if (e == std::string_view::npos) fail("unterminated comment");
+        for (; p < e + 2; ++p) line += in[p] == '\n';
+      } else {
+        return;
+      }
+    }
+  }
+  bool peek(char c) {
+    ws();
+    return p < in.size() && in[p] == c;
+  }
+  bool eat(char c) {
+    if (!peek(c)) return false;
+    ++p;
+    return true;
+  }
+  void expect(char c) {
+    if (!eat(c)) fail(std::string("expected '") + c + "'");
+  }
+  std::string ident() {
+    ws();
+    std::size_t s = p;
+    while (p < in.size() && (std::isalnum(static_cast<unsigned char>(in[p])) || in[p] == '_')) ++p;
+    if (p == s || std::isdigit(static_cast<unsigned char>(in[s]))) fail("expected a name");
+    return std::string(in.substr(s, p - s));
+  }
+  std::string qname() {
+    std::string n = ident();
+    while (peek('.')) {
+      ++p;
+      n += "." + ident();
+    }
+    return n;
+  }
+  std::string str() {
+    ws();
+    if (p >= in.size() || in[p] != '"') fail("expected a string");
+    std::size_t s = ++p;
+    while (p < in.size() && in[p] != '"' && in[p] != '\n') ++p;
+    if (p >= in.size() || in[p] != '"') fail("unterminated string");
+    return std::string(in.substr(s, p++ - s));
+  }
+  // a constant: a number, a name (true, an enum value, nan, inf), or a string
+  std::string constant() {
+    ws();
+    if (peek('"')) return str();
+    std::size_t s = p;
+    while (p < in.size() && (std::isalnum(static_cast<unsigned char>(in[p])) || std::strchr("_.+-", in[p]))) ++p;
+    if (p == s) fail("expected a value");
+    return std::string(in.substr(s, p - s));
+  }
+  std::string full(const std::string& name) const { return ns.empty() ? name : ns + "." + name; }
+  std::map<std::string, std::string> attributes() {
+    std::map<std::string, std::string> a;
+    if (!eat('(')) return a;
+    if (eat(')')) return a;
+    do {
+      std::string k = peek('"') ? str() : ident();
+      a[k] = eat(':') ? constant() : "";
+    } while (eat(','));
+    expect(')');
+    return a;
+  }
+  static bool scalar_name(const std::string& n, FK& k) {
+    static const std::pair<const char*, FK> names[] = {
+        {"bool", FBool},   {"byte", FI8},     {"ubyte", FU8},     {"short", FI16},  {"ushort", FU16},   {"int", FI32},
+        {"uint", FU32},    {"long", FI64},    {"ulong", FU64},    {"float", FF32},  {"double", FF64},   {"int8", FI8},
+        {"uint8", FU8},    {"int16", FI16},   {"uint16", FU16},   {"int32", FI32},  {"uint32", FU32},   {"int64", FI64},
+        {"uint64", FU64},  {"float32", FF32}, {"float64", FF64},  {"string", FString}};
+    for (auto& x : names)
+      if (n == x.first) {
+        k = x.second;
+        return true;
+      }
+    return false;
+  }
+  void type(FField& f) {
+    bool bracket = eat('[');
+    std::string n = qname();
+    if (!scalar_name(n, f.t.k)) {
+      f.t.ref = n;
+      f.t.ns = ns;
+    }
+    if (bracket) {
+      if (eat(':')) {
+        std::string c = constant();
+        long long v = std::strtoll(c.c_str(), nullptr, 0);
+        if (v <= 0 || v > 0xffff) fail("bad array length " + c);
+        f.len = static_cast<std::uint32_t>(v);
+      } else {
+        f.vec = true;
+      }
+      expect(']');
+    }
+  }
+  void number_default(FField& f, const std::string& c) {
+    f.has_def = true;
+    if (c == "true" || c == "false") {
+      f.di = c == "true";
+      return;
+    }
+    char* e = nullptr;
+    errno = 0;
+    long long v = std::strtoll(c.c_str(), &e, 0);
+    if (errno == 0 && e && *e == 0) {
+      f.di = v;
+      f.dd = static_cast<double>(v);
+      return;
+    }
+    if (c[0] == '-' || c[0] == '+' || c[0] == '.' || std::isdigit(static_cast<unsigned char>(c[0])) || c == "nan" ||
+        c == "inf" || c == "infinity") {
+      e = nullptr;
+      double d = std::strtod(c.c_str(), &e);
+      if (e && *e == 0) {
+        f.def_float = true;
+        f.dd = d;
+        return;
+      }
+      fail("bad default value " + c);
+    }
+    f.def_name = c;  // an enum value, resolved when the field is used
+  }
+  void object(bool is_struct) {
+    FObject o;
+    o.name = full(ident());
+    o.ns = ns;
+    o.is_struct = is_struct;
+    if (P.obj_index.count(o.name) || P.enum_index.count(o.name)) fail("redefinition of " + o.name);
+    auto a = attributes();
+    if (a.count("force_align")) o.force_align = static_cast<std::uint32_t>(std::strtoul(a["force_align"].c_str(), nullptr, 0));
+    expect('{');
+    std::set<std::string> names;
+    while (!eat('}')) {
+      FField f;
+      f.name = ident();
+      if (!names.insert(f.name).second) fail("field " + f.name + " declared twice");
+      expect(':');
+      type(f);
+      if (eat('=')) {
+        std::string c = constant();
+        if (c == "null") f.optional = true;
+        else number_default(f, c);
+      }
+      auto fa = attributes();
+      if (fa.count("id")) f.id = static_cast<int>(std::strtol(fa["id"].c_str(), nullptr, 0));
+      f.deprecated = fa.count("deprecated") != 0;
+      f.required = fa.count("required") != 0;
+      expect(';');
+      o.decl.push_back(std::move(f));
+    }
+    P.obj_index[o.name] = static_cast<int>(P.objs.size());
+    P.objs.push_back(std::move(o));
+  }
+  void enumeration(bool is_union) {
+    FEnum e;
+    e.name = full(ident());
+    e.ns = ns;
+    e.is_union = is_union;
+    if (P.obj_index.count(e.name) || P.enum_index.count(e.name)) fail("redefinition of " + e.name);
+    if (is_union) {
+      e.under = FU8;
+      e.names.push_back("NONE");
+      e.vals.push_back(0);
+      e.members.emplace_back();
+    } else {
+      expect(':');
+      std::string u = qname();
+      if (!scalar_name(u, e.under) || e.under == FString || e.under == FF32 || e.under == FF64 || e.under == FBool)
+        fail("an enum's type is an integer type: " + u);
+    }
+    auto a = attributes();
+    e.bit_flags = a.count("bit_flags") != 0;
+    expect('{');
+    long long next = is_union ? 1 : 0;  // a union's 0 is NONE
+    while (!eat('}')) {
+      std::string n = qname();
+      FType m;
+      if (is_union) {
+        if (eat(':')) {  // alias: Type
+          m.ref = qname();
+        } else {
+          m.ref = n;
+          std::size_t dot = n.rfind('.');
+          if (dot != std::string::npos) n = n.substr(dot + 1);
+        }
+        m.ns = ns;
+      }
+      long long v = next;
+      if (eat('=')) {
+        std::string c = constant();
+        errno = 0;
+        char* end = nullptr;
+        v = std::strtoll(c.c_str(), &end, 0);
+        if (errno || !end || *end) fail("bad enum value " + c);
+      }
+      for (const std::string& x : e.names)
+        if (x == n) fail("enum value " + n + " declared twice");
+      e.names.push_back(n);
+      e.vals.push_back(e.bit_flags ? (v >= 0 && v < 64 ? static_cast<long long>(1ull << v) : (fail("bad bit"), 0)) : v);
+      if (is_union) e.members.push_back(m);
+      next = v + 1;
+      if (!eat(',')) {
+        expect('}');
+        break;
+      }
+    }
+    P.enum_index[e.name] = static_cast<int>(P.enums.size());
+    P.enums.push_back(std::move(e));
+  }
+  void skip_block() {
+    expect('{');
+    int depth = 1;
+    while (p < in.size() && depth) {
+      if (in[p] == '{') ++depth;
+      else if (in[p] == '}') --depth;
+      line += in[p++] == '\n';
+    }
+  }
+  void file() {
+    for (;;) {
+      ws();
+      if (p >= in.size()) return;
+      std::string w = ident();
+      if (w == "namespace") {
+        ns = peek(';') ? "" : qname();
+        expect(';');
+      } else if (w == "include" || w == "native_include" || w == "file_extension") {
+        str();
+        expect(';');
+      } else if (w == "attribute") {
+        if (peek('"')) str();
+        else ident();
+        expect(';');
+      } else if (w == "root_type") {
+        P.root = FType();
+        P.root.ref = qname();
+        P.root.ns = ns;
+        expect(';');
+      } else if (w == "file_identifier") {
+        std::string s = str();
+        if (s.size() != 4) fail("a file_identifier is 4 characters");
+        P.ident = s;
+        expect(';');
+      } else if (w == "table" || w == "struct") {
+        object(w == "struct");
+      } else if (w == "enum" || w == "union") {
+        enumeration(w == "union");
+      } else if (w == "rpc_service") {
+        ident();
+        skip_block();
+      } else {
+        fail("unexpected " + w);
+      }
+    }
+  }
+};
+
+int flat_type(FlatPool& P, std::string_view type, bool table_only = true) {
+  int oi = -1;
+  if (type.empty()) {
+    if (P.root.ref.empty()) flat_fail("the schema has no root_type");
+    flat_need(P, P.root);
+    oi = P.root.obj;
+  } else {
+    if (type[0] == '.') type.remove_prefix(1);
+    auto it = P.obj_index.find(std::string(type));
+    if (it == P.obj_index.end()) flat_fail("unknown type " + std::string(type));
+    oi = it->second;
+  }
+  if (oi < 0 || (table_only && P.objs[static_cast<std::size_t>(oi)].is_struct))
+    flat_fail(std::string(type.empty() ? P.root.ref : std::string(type)) + " is no table");
+  flat_ready(P, oi);
+  return oi;
+}
+
+const FEnum* flat_enum(const FlatPool& P, const FType& t) { return t.en >= 0 ? &P.enums[static_cast<std::size_t>(t.en)] : nullptr; }
+
+Var flat_plain(const Var& v0) {  // a value to encode: a Json or FlatTable object as plain values
+  Var v = deep(v0);
+  if (v.kind() == Var::Obj && v.ci()->key == type_key<Json>()) return static_cast<const Json*>(v.ptr())->value().var();
+  if (v.kind() == Var::Obj && v.ci()->key == type_key<FlatTable>()) return static_cast<const FlatTable*>(v.ptr())->value().var();
+  return v;
+}
+
+const Var* flat_member(const Var& map, const std::string& key) {
+  for (std::size_t k = 0; k < map.keys().size(); ++k)
+    if (map.keys()[k] == key) {
+      const Var* x = &map.a()[k];
+      return deep(*x).kind() == Var::Nil ? nullptr : x;
+    }
+  return nullptr;
+}
+
+long long flat_int_text(const std::string& s, bool is_unsigned, const std::string& what) {
+  std::size_t k = 0;
+  bool neg = !s.empty() && s[0] == '-' && !is_unsigned;
+  if (neg) ++k;
+  if (k == s.size()) flat_fail(what + ": expected a number, got a string");
+  unsigned long long u = 0;
+  const unsigned long long cap = neg ? 9223372036854775808ULL : is_unsigned ? ~0ULL : 9223372036854775807ULL;
+  for (; k < s.size(); ++k) {
+    if (s[k] < '0' || s[k] > '9') flat_fail(what + ": expected a number, got a string");
+    unsigned d = static_cast<unsigned>(s[k] - '0');
+    if (u > (cap - d) / 10) flat_fail(what + ": " + s + " is out of range for " + (is_unsigned ? "ulong" : "long"));
+    u = u * 10 + d;
+  }
+  return neg ? static_cast<long long>(0 - u) : static_cast<long long>(u);
+}
+
+// ---- building ----
+struct FlatEncoder {
+  FlatPool& P;
+  std::string out;
+  std::map<std::string, std::size_t> vtables;
+  int depth = 0;
+  std::size_t minalign = 4;  // the largest alignment used: the buffer's length is padded to it, as flatc pads it
+
+  void pad(std::size_t a) {
+    if (a > minalign) minalign = a;
+    while (out.size() % a) out += '\0';
+  }
+  void put(std::size_t at, const void* src, std::size_t n) { std::memcpy(&out[at], src, n); }
+  void put_u32(std::size_t at, std::uint32_t v) { put(at, &v, 4); }
+  void put_offset(std::size_t at, std::size_t target) {
+    if (target - at > 0x7fffffffu) flat_fail("the buffer is larger than 2 GiB");
+    put_u32(at, static_cast<std::uint32_t>(target - at));
+  }
+
+  long long enum_value(const FEnum& e, const std::string& s, const std::string& what) {
+    if (e.bit_flags) {  // "A B" or "A|B"
+      long long v = 0;
+      std::size_t i = 0;
+      while (i < s.size()) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '|')) ++i;
+        std::size_t j = i;
+        while (j < s.size() && s[j] != ' ' && s[j] != '|') ++j;
+        if (j > i) v |= enum_value_1(e, s.substr(i, j - i), what);
+        i = j;
+      }
+      return v;
+    }
+    return enum_value_1(e, s, what);
+  }
+  long long enum_value_1(const FEnum& e, const std::string& s, const std::string& what) {
+    std::string n = s;
+    std::size_t dot = n.rfind('.');  // Color.Red
+    if (dot != std::string::npos && n.compare(0, dot, e.name.substr(e.name.rfind('.') + 1)) == 0) n = n.substr(dot + 1);
+    for (std::size_t k = 0; k < e.names.size(); ++k)
+      if (e.names[k] == n) return e.vals[k];
+    flat_fail(what + ": " + e.name + " has no value " + s);
+  }
+  // The scalar V of type T into DST (8 bytes at most), little-endian.
+  void scalar(const FType& t, const Var& v0, char* dst, const std::string& what) {
+    Var v = deep(v0);
+    const FEnum* e = flat_enum(P, t);
+    long long i = 0;
+    double d = 0;
+    bool real = false;
+    switch (v.kind()) {
+      case Var::Bool: i = v.b(); break;
+      case Var::Int: i = v.i(); break;
+      case Var::Float:
+        d = v.d();
+        real = true;
+        break;
+      case Var::Str:
+        if (!e && (t.k == FI64 || t.k == FU64)) {  // a 64-bit integer as decimal text, as protobuf's JSON writes one
+          i = flat_int_text(v.s(), t.k == FU64, what);
+          break;
+        }
+        if (!e) flat_fail(what + ": expected a number, got a string");
+        i = enum_value(*e, v.s(), what);
+        break;
+      default: flat_fail(what + ": expected a number, got " + type_name_of(v));
+    }
+    if (t.k == FF32 || t.k == FF64) {
+      if (!real) d = static_cast<double>(i);
+      if (t.k == FF32) {
+        float f = static_cast<float>(d);
+        std::memcpy(dst, &f, 4);
+      } else {
+        std::memcpy(dst, &d, 8);
+      }
+      return;
+    }
+    if (real) {
+      if (d != std::floor(d) || !(d >= -9223372036854775808.0 && d < 18446744073709551616.0))
+        flat_fail(what + ": expected an integer, got " + std::to_string(d));
+      i = d >= 9223372036854775808.0 ? static_cast<long long>(static_cast<unsigned long long>(d)) : static_cast<long long>(d);
+    }
+    static const long long lo[] = {0, -128, 0, -32768, 0, -2147483648LL, 0, LLONG_MIN, LLONG_MIN};
+    static const long long hi[] = {1, 127, 255, 32767, 65535, 2147483647LL, 4294967295LL, LLONG_MAX, LLONG_MAX};
+    if (t.k != FU64 && t.k != FI64 && (i < lo[t.k] || i > hi[t.k]))
+      flat_fail(what + ": " + std::to_string(i) + " is out of range for " + kFlatName[t.k]);
+    if (t.k == FBool) i = i != 0;
+    std::uint64_t u = static_cast<std::uint64_t>(i);
+    std::memcpy(dst, &u, kFlatSize[t.k]);  // little-endian
+  }
+  void default_bytes(const FField& f, char* dst) {
+    std::memset(dst, 0, 8);
+    if (!f.has_def) return;
+    Var v = !f.def_name.empty() ? Var::string(f.def_name) : f.def_float ? Var::real(f.dd) : Var::integer(f.di);
+    scalar(f.t, v, dst, "the default of " + f.name);
+  }
+
+  void structure(int oi, const Var& v0, std::size_t at, const std::string& what) {
+    const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+    Var v = flat_plain(v0);
+    if (v.kind() != Var::Map) flat_fail(what + ": struct " + o.name + " needs a map, got " + type_name_of(v));
+    for (const std::string& k : v.keys())
+      if (!o.by_name.count(k)) flat_fail(what + ": " + o.name + " has no field " + k);
+    for (const FField& f : o.fields) {
+      const Var* x = flat_member(v, f.name);
+      std::string w = what + "." + f.name;
+      if (!x) flat_fail(w + " is missing (a struct has every field)");
+      std::uint32_t es, ea;
+      flat_elem(P, f.t, es, ea);
+      if (!f.len) {
+        element(f.t, *x, at + f.off, w);
+        continue;
+      }
+      Var a = flat_plain(*x);
+      if (a.kind() != Var::Arr || a.a().size() != f.len) flat_fail(w + ": expected an array of " + std::to_string(f.len));
+      for (std::uint32_t k = 0; k < f.len; ++k) element(f.t, a.a()[k], at + f.off + k * es, w + "[" + std::to_string(k) + "]");
+    }
+  }
+  void element(const FType& t, const Var& v, std::size_t at, const std::string& what) {  // a scalar or a struct, inline
+    if (t.k == FStruct) {
+      structure(t.obj, v, at, what);
+    } else {
+      char b[8];
+      scalar(t, v, b, what);
+      put(at, b, kFlatSize[t.k]);
+    }
+  }
+
+  std::size_t string(const Var& v0, const std::string& what) {
+    Var v = deep(v0);
+    std::string s;
+    if (v.kind() == Var::Str) s = v.s();
+    else if (!bytes_value(v, s)) flat_fail(what + ": expected a string, got " + type_name_of(v));
+    pad(4);
+    std::size_t at = out.size();
+    std::uint32_t n = static_cast<std::uint32_t>(s.size());
+    out.append(reinterpret_cast<const char*>(&n), 4);
+    out += s;
+    out += '\0';
+    return at;
+  }
+
+  std::size_t vector(const FType& t, const Var& v0, const std::string& what) {
+    Var v = flat_plain(v0);
+    std::string raw;
+    if ((t.k == FU8 || t.k == FI8) && !flat_enum(P, t) && (v.kind() == Var::Str || (v.kind() == Var::Script && bytes_value(v, raw)))) {
+      if (v.kind() == Var::Str) raw = v.s();
+      pad(4);
+      std::size_t at = out.size();
+      std::uint32_t n = static_cast<std::uint32_t>(raw.size());
+      out.append(reinterpret_cast<const char*>(&n), 4);
+      out += raw;
+      return at;
+    }
+    if (v.kind() != Var::Arr) flat_fail(what + ": expected an array, got " + type_name_of(v));
+    std::uint32_t es, ea;
+    flat_elem(P, t, es, ea);
+    std::uint32_t al = std::max(ea, 4u);
+    pad(4);
+    while ((out.size() + 4) % al) out.append(4, '\0');
+    std::size_t at = out.size();
+    std::uint32_t n = static_cast<std::uint32_t>(v.a().size());
+    out.append(reinterpret_cast<const char*>(&n), 4);
+    out.append(static_cast<std::size_t>(n) * es, '\0');
+    for (std::uint32_t k = 0; k < n; ++k) {
+      std::size_t ep = at + 4 + static_cast<std::size_t>(k) * es;
+      std::string w = what + "[" + std::to_string(k) + "]";
+      if (t.k == FString) put_offset(ep, string(v.a()[k], w));
+      else if (t.k == FTable) put_offset(ep, table(t.obj, v.a()[k], w));
+      else element(t, v.a()[k], ep, w);
+    }
+    return at;
+  }
+
+  std::size_t table(int oi, const Var& v0, const std::string& what) {
+    if (++depth > 64) flat_fail(what + ": nested too deeply");
+    flat_ready(P, oi);
+    const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+    Var v = flat_plain(v0);
+    if (v.kind() != Var::Map) flat_fail(what + ": table " + o.name + " needs a map, got " + type_name_of(v));
+    for (const std::string& k : v.keys())
+      if (!o.by_name.count(k)) flat_fail(what + ": " + o.name + " has no field " + k);
+    struct Item {
+      const FField* f;
+      const Var* v;
+      std::uint32_t size, align, off;
+      int member;  // a union value: the table
+      char b[8];
+    };
+    std::vector<Item> items;
+    for (const FField& f : o.fields) {
+      const Var* x = flat_member(v, f.name);
+      std::string w = what + "." + f.name;
+      if (!x) {
+        if (f.required) flat_fail(w + " is required");
+        continue;
+      }
+      if (f.deprecated) flat_fail(w + " is deprecated");
+      Item it{&f, x, 4, 4, 0, -1, {}};
+      if (f.vec || f.t.k == FString || f.t.k == FTable) {
+      } else if (f.t.k == FUnion) {
+        const FField& tf = o.fields[static_cast<std::size_t>(f.type_field)];
+        const Var* tv = flat_member(v, tf.name);
+        if (!tv) flat_fail(w + " needs " + tf.name + ", the member's type");
+        char b[8] = {};
+        scalar(tf.t, *tv, b, what + "." + tf.name);
+        unsigned m = static_cast<unsigned char>(b[0]);
+        const FEnum& e = P.enums[static_cast<std::size_t>(f.t.en)];
+        std::size_t mi = 0;
+        while (mi < e.vals.size() && e.vals[mi] != static_cast<long long>(m)) ++mi;
+        if (mi == 0 || mi >= e.vals.size()) flat_fail(w + ": no member of " + e.name + " has the value " + std::to_string(m));
+        FType mt = e.members[mi];
+        flat_need(P, mt);
+        if (mt.k != FTable) flat_fail(w + ": a union member is a table: " + mt.ref);
+        it.member = mt.obj;
+      } else if (f.t.k == FStruct) {
+        flat_ready(P, f.t.obj);
+        it.size = P.objs[static_cast<std::size_t>(f.t.obj)].size;
+        it.align = P.objs[static_cast<std::size_t>(f.t.obj)].align;
+      } else {
+        scalar(f.t, *x, it.b, w);
+        char d[8];
+        default_bytes(f, d);
+        if (!f.optional && std::memcmp(it.b, d, kFlatSize[f.t.k]) == 0) continue;  // the default: left out
+        it.size = it.align = kFlatSize[f.t.k];
+      }
+      items.push_back(it);
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.size > b.size; });
+    std::uint32_t cur = 4, al = 4;
+    int slots = 0;
+    for (Item& it : items) {
+      cur = align_up(cur, it.align);
+      it.off = cur;
+      cur += it.size;
+      al = std::max(al, it.align);
+      slots = std::max(slots, it.f->slot + 1);
+    }
+    if (cur > 0xffff) flat_fail(what + ": table " + o.name + " is larger than 64 KiB inline");
+    std::string vt(4 + 2 * static_cast<std::size_t>(slots), '\0');
+    auto put16 = [&](std::size_t at, std::uint32_t x) {
+      std::uint16_t h = static_cast<std::uint16_t>(x);
+      std::memcpy(&vt[at], &h, 2);
+    };
+    put16(0, static_cast<std::uint32_t>(vt.size()));
+    put16(2, cur);
+    for (const Item& it : items) put16(4 + 2 * static_cast<std::size_t>(it.f->slot), it.off);
+    std::size_t vpos;
+    auto found = vtables.find(vt);
+    if (found != vtables.end()) {
+      vpos = found->second;
+    } else {
+      pad(2);
+      vpos = out.size();
+      out += vt;
+      vtables.emplace(vt, vpos);
+    }
+    pad(al);
+    std::size_t t = out.size();
+    out.append(cur, '\0');
+    std::int32_t so = static_cast<std::int32_t>(t - vpos);
+    put(t, &so, 4);
+    for (const Item& it : items) {
+      const FField& f = *it.f;
+      if (!f.vec && flat_scalar(f.t.k)) put(t + it.off, it.b, it.size);
+      else if (!f.vec && f.t.k == FStruct) structure(f.t.obj, *it.v, t + it.off, what + "." + f.name);
+    }
+    for (const Item& it : items) {
+      const FField& f = *it.f;
+      std::string w = what + "." + f.name;
+      std::size_t at = t + it.off;
+      if (f.vec) put_offset(at, vector(f.t, *it.v, w));
+      else if (f.t.k == FString) put_offset(at, string(*it.v, w));
+      else if (f.t.k == FTable) put_offset(at, table(f.t.obj, *it.v, w));
+      else if (f.t.k == FUnion) put_offset(at, table(it.member, *it.v, w));
+    }
+    --depth;
+    return t;
+  }
+};
+
+// ---- reading ----
+struct FlatReader {
+  FlatPool& P;
+  std::string_view b;
+  Impl* wrap = nullptr;  // set: tables become FlatTable objects over the same bytes
+  const std::shared_ptr<FlatPool>* pool_sp = nullptr;
+  const std::shared_ptr<const std::string>* buf_sp = nullptr;
+  int depth = 0;
+
+  [[noreturn]] static void bad(const char* what) { flat_fail(std::string("a bad buffer (") + what + ")"); }
+  template <class T>
+  T rd(std::size_t at) const {
+    if (at > b.size() || b.size() - at < sizeof(T)) bad("an offset past the end");
+    T v;
+    std::memcpy(&v, b.data() + at, sizeof v);
+    return v;
+  }
+  std::size_t deref(std::size_t at) const {
+    std::size_t r = at + rd<std::uint32_t>(at);
+    if (r >= b.size()) bad("an offset past the end");
+    return r;
+  }
+  std::size_t root() const {
+    if (b.size() < 8) bad("shorter than a root offset and a table");
+    return deref(0);
+  }
+  // the position of SLOT in the table at T, or 0 when the field is absent
+  std::size_t field(std::size_t t, int slot) const {
+    long long vt = static_cast<long long>(t) - rd<std::int32_t>(t);
+    if (vt < 0 || static_cast<std::size_t>(vt) + 4 > b.size()) bad("a vtable outside the buffer");
+    std::size_t v = static_cast<std::size_t>(vt);
+    std::uint16_t vs = rd<std::uint16_t>(v), ts = rd<std::uint16_t>(v + 2);
+    if (vs < 4 || (vs & 1) || v + vs > b.size()) bad("a vtable outside the buffer");
+    if (4 + 2 * static_cast<std::size_t>(slot) + 2 > vs) return 0;
+    std::uint16_t off = rd<std::uint16_t>(v + 4 + 2 * static_cast<std::size_t>(slot));
+    if (!off) return 0;
+    if (off >= ts || t + ts > b.size()) bad("a field outside its table");
+    return t + off;
+  }
+
+  Var scalar(const FType& t, std::size_t at) const {
+    long long i = 0;
+    switch (t.k) {
+      case FBool: return Var::boolean(rd<std::uint8_t>(at) != 0);
+      case FI8: i = rd<std::int8_t>(at); break;
+      case FU8: i = rd<std::uint8_t>(at); break;
+      case FI16: i = rd<std::int16_t>(at); break;
+      case FU16: i = rd<std::uint16_t>(at); break;
+      case FI32: i = rd<std::int32_t>(at); break;
+      case FU32: i = rd<std::uint32_t>(at); break;
+      case FI64: i = rd<std::int64_t>(at); break;
+      case FU64: i = static_cast<long long>(rd<std::uint64_t>(at)); break;  // past 2^63: wraps, as in Lua
+      case FF32: return Var::real(pb_float_value(rd<float>(at)));  // 0.1, not 0.10000000149011612, as flatc writes it
+      case FF64: return Var::real(rd<double>(at));
+      default: bad("a scalar of no scalar type");
+    }
+    return enum_var(t, i);
+  }
+  Var enum_var(const FType& t, long long i) const {
+    const FEnum* e = flat_enum(P, t);
+    if (!e) return Var::integer(i);
+    for (std::size_t k = 0; k < e->vals.size(); ++k)
+      if (e->vals[k] == i) return Var::string(e->names[k]);
+    if (e->bit_flags && i) {
+      std::string s;
+      unsigned long long rest = static_cast<unsigned long long>(i);
+      for (std::size_t k = 0; k < e->vals.size(); ++k) {
+        unsigned long long bit = static_cast<unsigned long long>(e->vals[k]);
+        if (bit && (rest & bit) == bit) {
+          s += (s.empty() ? "" : " ") + e->names[k];
+          rest &= ~bit;
+        }
+      }
+      if (!rest) return Var::string(s);
+    }
+    return Var::integer(i);
+  }
+  Var structure(int oi, std::size_t at) {
+    flat_ready(P, oi);
+    const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+    if (at + o.size > b.size()) bad("a struct past the end");
+    std::vector<std::string> keys;
+    std::vector<Var> vals;
+    for (const FField& f : o.fields) {
+      keys.push_back(f.name);
+      if (!f.len) {
+        vals.push_back(element(f.t, at + f.off));
+        continue;
+      }
+      std::uint32_t es, ea;
+      flat_elem(P, f.t, es, ea);
+      std::vector<Var> a;
+      for (std::uint32_t k = 0; k < f.len; ++k) a.push_back(element(f.t, at + f.off + k * es));
+      vals.push_back(Var::array(std::move(a)));
+    }
+    return Var::map(std::move(keys), std::move(vals));
+  }
+  Var element(const FType& t, std::size_t at) { return t.k == FStruct ? structure(t.obj, at) : scalar(t, at); }
+  Var string(std::size_t at) const {
+    std::size_t s = deref(at);
+    std::uint32_t n = rd<std::uint32_t>(s);
+    if (b.size() - s - 4 < n) bad("a string past the end");
+    return Var::string(std::string(b.substr(s + 4, n)));
+  }
+  Var table_var(int oi, std::size_t t) {
+    flat_ready(P, oi);
+    if (wrap) return wrap_new<FlatTable>(wrap, new FlatTable(FlatPool::make(*pool_sp, *buf_sp, static_cast<std::uint32_t>(t), oi, false)));
+    return table(oi, t);
+  }
+  Var vector(const FType& t, std::size_t at) {
+    std::size_t v = deref(at);
+    std::uint32_t n = rd<std::uint32_t>(v);
+    std::uint32_t es, ea;
+    flat_elem(P, t, es, ea);
+    if ((b.size() - v - 4) / es < n) bad("a vector past the end");
+    std::vector<Var> out;
+    out.reserve(n);
+    for (std::uint32_t k = 0; k < n; ++k) {
+      std::size_t ep = v + 4 + static_cast<std::size_t>(k) * es;
+      if (t.k == FString) out.push_back(string(ep));
+      else if (t.k == FTable) out.push_back(table_var(t.obj, deref(ep)));
+      else out.push_back(element(t, ep));
+    }
+    return Var::array(std::move(out));
+  }
+  // field FI of the table OI at T, present at POS
+  Var value(int oi, std::size_t t, int fi, std::size_t pos) {
+    if (++depth > 64) bad("nested too deeply");
+    const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+    const FField& f = o.fields[static_cast<std::size_t>(fi)];
+    Var r;
+    if (f.vec) {
+      r = vector(f.t, pos);
+    } else if (f.t.k == FString) {
+      r = string(pos);
+    } else if (f.t.k == FTable) {
+      r = table_var(f.t.obj, deref(pos));
+    } else if (f.t.k == FUnion) {
+      const FField& tf = o.fields[static_cast<std::size_t>(f.type_field)];
+      std::size_t tp = field(t, tf.slot);
+      long long m = tp ? rd<std::uint8_t>(tp) : 0;
+      const FEnum& e = P.enums[static_cast<std::size_t>(f.t.en)];
+      std::size_t mi = 0;
+      while (mi < e.vals.size() && e.vals[mi] != m) ++mi;
+      if (mi == 0 || mi >= e.vals.size()) {
+        r = Var();
+      } else {
+        FType mt = e.members[mi];
+        flat_need(P, mt);
+        r = table_var(mt.obj, deref(pos));
+      }
+    } else {
+      r = element(f.t, pos);
+    }
+    --depth;
+    return r;
+  }
+  Var absent(const FField& f) {
+    if (f.vec || f.t.k == FString || f.t.k == FTable || f.t.k == FUnion || f.t.k == FStruct || f.optional) return Var();
+    if (!f.has_def) return f.t.k == FBool ? Var::boolean(false) : f.t.k == FF32 || f.t.k == FF64 ? Var::real(0) : enum_var(f.t, 0);
+    if (!f.def_name.empty()) {  // an enum value's name: through its bytes
+      FlatEncoder e{P, {}, {}, 0};
+      char d[8] = {};
+      e.default_bytes(f, d);
+      FlatReader r{P, std::string_view(d, 8), nullptr, nullptr, nullptr, 0};
+      return r.scalar(f.t, 0);
+    }
+    if (f.t.k == FBool) return Var::boolean(f.di != 0);
+    if (f.t.k == FF32 || f.t.k == FF64) {
+      double d = f.def_float ? f.dd : static_cast<double>(f.di);
+      return Var::real(f.t.k == FF32 ? pb_float_value(static_cast<float>(d)) : d);
+    }
+    return enum_var(f.t, f.di);
+  }
+  Var table(int oi, std::size_t t) {
+    if (++depth > 64) bad("nested too deeply");
+    flat_ready(P, oi);
+    const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+    std::vector<std::string> keys;
+    std::vector<Var> vals;
+    for (std::size_t k = 0; k < o.fields.size(); ++k) {
+      const FField& f = o.fields[k];
+      std::size_t pos = field(t, f.slot);
+      if (!pos) continue;
+      keys.push_back(f.name);
+      vals.push_back(value(oi, t, static_cast<int>(k), pos));
+    }
+    --depth;
+    return Var::map(std::move(keys), std::move(vals));
+  }
+};
+
+std::string flat_bytes_arg(const Value& v) {  // a buffer from a script: a string, or bytes (a JavaScript Uint8Array)
+  std::string out;
+  if (!bytes_value(v.var(), out))
+    flat_fail("expected a buffer (a string), got " +
+              (v.var().kind() == Var::Script ? type_name_of(v.var()) : std::string(v.var().kind_name())));
+  return out;
+}
+
+}  // namespace
+
+// A field of a FlatTable: absent reads as its default. WRAP set: tables become FlatTable objects.
+Var flat_get(const FlatTable& t, std::string_view name, Impl* wrap, bool* has) {
+  int oi = FlatPool::obj_of(t);
+  if (oi < 0) flat_fail("an empty FlatTable");
+  const std::shared_ptr<FlatPool>& pool = FlatPool::pool_of(t);
+  const std::shared_ptr<const std::string>& buf = FlatPool::buf_of(t);
+  FlatPool& P = *pool;
+  const FObject& o = P.objs[static_cast<std::size_t>(oi)];
+  auto it = o.by_name.find(std::string(name));
+  if (it == o.by_name.end()) flat_fail(o.name + " has no field " + std::string(name));
+  const FField& f = o.fields[static_cast<std::size_t>(it->second)];
+  FlatReader r{P, *buf, wrap, &pool, &buf, 0};
+  std::size_t pos = r.field(FlatPool::pos_of(t), f.slot);
+  if (has) *has = pos != 0;
+  return pos ? r.value(oi, FlatPool::pos_of(t), it->second, pos) : r.absent(f);
+}
+
+struct FlatModule {
+  FlatSchema schema;
+};
+
+}  // namespace detail
+
+FlatSchema::FlatSchema() : pool_(std::make_shared<detail::FlatPool>()) {}
+
+FlatSchema& FlatSchema::add(std::string_view text) {
+  detail::FlatPool tmp = *pool_;  // all or nothing
+  detail::FlatParser ps{text, tmp, 0, 1, {}};
+  ps.file();
+  *pool_ = std::move(tmp);
+  return *this;
+}
+
+bool FlatSchema::has(std::string_view type) const {
+  if (!type.empty() && type[0] == '.') type.remove_prefix(1);
+  return pool_->obj_index.count(std::string(type)) != 0;
+}
+
+std::vector<std::string> FlatSchema::types() const {
+  std::vector<std::string> out;
+  for (const auto& o : pool_->objs) out.push_back(o.name);
+  return out;
+}
+
+std::string FlatSchema::root_type() const {
+  detail::FlatPool& P = *pool_;
+  if (P.root.ref.empty()) return "";
+  if (detail::flat_resolve(P, P.root) && P.root.obj >= 0) return P.objs[static_cast<std::size_t>(P.root.obj)].name;
+  return P.root.ref;
+}
+
+std::string FlatSchema::encode(std::string_view type, const Value& value) const {
+  detail::FlatPool& P = *pool_;
+  int oi = detail::flat_type(P, type);
+  bool root = !P.ident.empty() && !P.root.ref.empty() && detail::flat_resolve(P, P.root) && P.root.obj == oi;
+  detail::FlatEncoder e{P, {}, {}, 0};
+  e.out.append(root ? 8 : 4, '\0');
+  if (root) std::memcpy(&e.out[4], P.ident.data(), 4);
+  std::size_t t = e.table(oi, value.var(), P.objs[static_cast<std::size_t>(oi)].name);
+  e.put_offset(0, t);
+  e.pad(e.minalign);
+  return std::move(e.out);
+}
+
+Value FlatSchema::decode(std::string_view type, std::string_view bytes) const {
+  detail::FlatPool& P = *pool_;
+  int oi = detail::flat_type(P, type);
+  detail::FlatReader r{P, bytes, nullptr, nullptr, nullptr, 0};
+  return Value(r.table(oi, r.root()));
+}
+
+FlatTable FlatSchema::parse(std::string_view type, std::string bytes) const {
+  detail::FlatPool& P = *pool_;
+  int oi = detail::flat_type(P, type);
+  auto buf = std::make_shared<const std::string>(std::move(bytes));
+  detail::FlatReader r{P, *buf, nullptr, nullptr, nullptr, 0};
+  std::size_t t = r.root();
+  r.field(t, 0);  // the vtable is in the buffer
+  return detail::FlatPool::make(pool_, buf, static_cast<std::uint32_t>(t), oi, true);
+}
+
+std::string FlatSchema::to_json(std::string_view type, std::string_view bytes) const { return json_encode(decode(type, bytes)); }
+
+std::string FlatSchema::from_json(std::string_view type, std::string_view json_text) const {
+  return encode(type, json5_decode(json_text));
+}
+
+std::string FlatSchema::identifier(std::string_view bytes) const {
+  return bytes.size() >= 8 ? std::string(bytes.substr(4, 4)) : std::string();
+}
+
+const std::string& FlatTable::type() const {
+  static const std::string none;
+  return obj_ < 0 ? none : pool_->objs[static_cast<std::size_t>(obj_)].name;
+}
+
+bool FlatTable::has(std::string_view field) const {
+  bool h = false;
+  detail::flat_get(*this, field, nullptr, &h);
+  return h;
+}
+
+Value FlatTable::get(std::string_view field) const { return Value(detail::flat_get(*this, field, nullptr, nullptr)); }
+
+std::optional<FlatTable> FlatTable::table(std::string_view field) const {
+  if (obj_ < 0) detail::flat_fail("an empty FlatTable");
+  detail::FlatPool& P = *pool_;
+  const detail::FObject& o = P.objs[static_cast<std::size_t>(obj_)];
+  auto it = o.by_name.find(std::string(field));
+  if (it == o.by_name.end()) detail::flat_fail(o.name + " has no field " + std::string(field));
+  const detail::FField& f = o.fields[static_cast<std::size_t>(it->second)];
+  if (f.vec || (f.t.k != detail::FTable && f.t.k != detail::FUnion)) detail::flat_fail(o.name + "." + f.name + " is no table");
+  detail::FlatReader r{P, *buf_, nullptr, nullptr, nullptr, 0};
+  std::size_t pos = r.field(pos_, f.slot);
+  if (!pos) return std::nullopt;
+  int mi = f.t.obj;
+  if (f.t.k == detail::FUnion) {
+    const detail::FField& tf = o.fields[static_cast<std::size_t>(f.type_field)];
+    std::size_t tp = r.field(pos_, tf.slot);
+    long long m = tp ? r.rd<std::uint8_t>(tp) : 0;
+    const detail::FEnum& e = P.enums[static_cast<std::size_t>(f.t.en)];
+    std::size_t k = 0;
+    while (k < e.vals.size() && e.vals[k] != m) ++k;
+    if (k == 0 || k >= e.vals.size()) return std::nullopt;
+    detail::FType mt = e.members[k];
+    detail::flat_need(P, mt);
+    mi = mt.obj;
+  }
+  detail::flat_ready(P, mi);
+  return detail::FlatPool::make(pool_, buf_, static_cast<std::uint32_t>(r.deref(pos)), mi, false);
+}
+
+std::vector<std::string> FlatTable::keys() const {
+  if (obj_ < 0) return {};
+  detail::FlatPool& P = *pool_;
+  detail::FlatReader r{P, *buf_, nullptr, nullptr, nullptr, 0};
+  std::vector<std::string> out;
+  for (const detail::FField& f : P.objs[static_cast<std::size_t>(obj_)].fields)
+    if (r.field(pos_, f.slot)) out.push_back(f.name);
+  return out;
+}
+
+Value FlatTable::value() const {
+  if (obj_ < 0) detail::flat_fail("an empty FlatTable");
+  detail::FlatReader r{*pool_, *buf_, nullptr, nullptr, nullptr, 0};
+  return Value(r.table(obj_, pos_));
+}
+
+std::string FlatTable::bytes() const {
+  if (obj_ < 0) detail::flat_fail("an empty FlatTable");
+  if (root_) return *buf_;
+  return schema().encode(type(), value());
+}
+
+std::string FlatTable::json() const { return json_encode(value()); }
+
+std::size_t FlatTable::size() const { return buf_ ? buf_->size() : 0; }
+
+FlatSchema FlatTable::schema() const {
+  FlatSchema s;
+  if (pool_) s.pool_ = pool_;
+  return s;
+}
+
+Context& Context::enable_flatbuffers(FlatSchema schema) {
+  detail::Impl* im = impl();
+  if (detail::find_class(im, detail::type_key<detail::FlatModule>())) return *this;
+  using detail::FlatModule;
+  def_class<FlatTable>("FlatTable")
+      .method_fn("get", [im](const FlatTable& t, std::string f) -> Value {  // a table field as another FlatTable
+        return Value(detail::flat_get(t, f, im, nullptr));
+      })
+      .method_fn("has", [](const FlatTable& t, std::string f) { return t.has(f); })
+      .method_fn("keys", [](const FlatTable& t) { return t.keys(); })
+      .method_fn("value", [](const FlatTable& t) { return t.value(); })
+      .method_fn("bytes", [](const FlatTable& t) { return t.bytes(); })
+      .method_fn("json", [](const FlatTable& t) { return t.json(); })
+      .method_fn("type", [](const FlatTable& t) { return t.type(); })
+      .method_fn("size", [](const FlatTable& t) { return static_cast<long long>(t.size()); });
+  def_class<FlatModule>("FlatModule")
+      .method_fn("add", [](FlatModule& m, std::string text) { m.schema.add(text); })
+      .method_fn("has", [](FlatModule& m, std::string type) { return m.schema.has(type); })
+      .method_fn("types", [](FlatModule& m) { return m.schema.types(); })
+      .method_fn("root_type", [](FlatModule& m) { return m.schema.root_type(); })
+      .method_fn("encode", [](FlatModule& m, std::string type, Value v) { return m.schema.encode(type, v); })
+      .method_fn("decode", [](FlatModule& m, std::string type, Value b) { return m.schema.decode(type, detail::flat_bytes_arg(b)); })
+      .method_fn("parse", [](FlatModule& m, std::string type, Value b) { return m.schema.parse(type, detail::flat_bytes_arg(b)); })
+      .method_fn("to_json", [](FlatModule& m, std::string type, Value b) { return m.schema.to_json(type, detail::flat_bytes_arg(b)); })
+      .method_fn("from_json", [](FlatModule& m, std::string type, std::string text) { return m.schema.from_json(type, text); })
+      .method_fn("identifier", [](FlatModule& m, Value b) { return m.schema.identifier(detail::flat_bytes_arg(b)); });
+  detail::find_class(im, detail::type_key<FlatModule>())->module = true;
+  auto mod = std::make_shared<FlatModule>();
+  mod->schema = std::move(schema);
+  im->keep.push_back(mod);
+  bind("flatbuffers", *mod);
   return *this;
 }
 

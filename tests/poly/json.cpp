@@ -1,6 +1,8 @@
 // nfcpoly: maps (a Ruby Hash, a Lua table, a Python dict, a JavaScript object, a Go map[string]any) crossing between the host
-// and every language, and the JSON document (nfcpoly::Json, Context::enable_json: json.decode / json.parse / json.encode).
+// and every language, and the JSON document (nfcpoly::Json, Context::enable_json: json.decode / json.parse / json.encode, and the JSON5 and JSON Lines
+// forms: decode5 / parse5 / encode5, decode_lines / parse_lines / encode_lines).
 // Built by tests/poly/run.sh next to host.cpp with the same TEST_* macros; exit status 0 when every check passes.
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -131,6 +133,54 @@ static void host_checks() {
   CHECK(nfcpoly::json_encode(Value(nfcpoly::detail::Conv<decltype(m)>::to(nullptr, m))) == "{\"a\":[1.0,0.5],\"b\":[]}");
   CHECK(throws([] { nfcpoly::json_encode(Value(nfcpoly::detail::Var::real(NAN))); }, "NaN cannot be encoded"));
   CHECK(nfcpoly::json_decode("[1, \"x\"]").as<std::vector<Value>>()[1].as<std::string>() == "x");
+
+  // JSON5 (https://spec.json5.org): the example of its home page, and more
+  const char* t5 = R"(// a comment
+{
+  unquoted: 'and you can quote me on that',
+  singleQuotes: 'I can use "double quotes" here',
+  lineBreaks: "Look, Mom! \
+No \\n's!",
+  hexadecimal: 0xdecaf,
+  leadingDecimalPoint: .8675309, andTrailing: 8675309.,
+  positiveSign: +1,
+  trailingComma: 'in objects', andIn: ['arrays',],
+  "backwardsCompatible": "with JSON",
+  /* block */ inf: -Infinity, nan: NaN, esc: '\x41\v\0\'', $_a1: 1,
+}
+)";
+  Json j5 = Json::parse_json5(t5);
+  CHECK(j5.get("unquoted").string() == "and you can quote me on that");
+  CHECK(j5.get("singleQuotes").string() == "I can use \"double quotes\" here");
+  CHECK(j5.get("lineBreaks").string() == "Look, Mom! No \\n's!");
+  CHECK(j5.get("hexadecimal").integer() == 0xdecaf);
+  CHECK(j5.get("leadingDecimalPoint").number() == .8675309);
+  CHECK(j5.get("andTrailing").number() == 8675309.0 && j5.get("andTrailing").type() == Json::Num);
+  CHECK(j5.get("positiveSign").integer() == 1 && j5.get("andIn").size() == 1);
+  CHECK(std::isinf(j5.get("inf").number()) && j5.get("inf").number() < 0 && std::isnan(j5.get("nan").number()));
+  CHECK(j5.get("esc").string() == std::string("A\v\0'", 4) && j5.get("$_a1").integer() == 1);
+  std::string e5 = j5.encode5();  // names as identifiers where they can be; NaN and Infinity as themselves
+  CHECK(e5.find("unquoted:\"and you") != std::string::npos && e5.find("inf:-Infinity,nan:NaN") != std::string::npos);
+  CHECK(Json::parse_json5(e5).encode5() == e5);
+  CHECK(throws([&] { j5.encode(); }, "cannot be encoded (JSON5 can: encode5)"));
+  CHECK(throws([] { Json::parse_json5("{a:1,,}"); }, "unexpected ','"));
+  CHECK(throws([] { Json::parse_json5("01"); }, "leading zero"));
+  CHECK(throws([] { Json::parse_json5("'\\1'"); }, "bad escape"));
+  CHECK(throws([] { Json::parse_json5("/* x"); }, "unterminated comment"));
+  CHECK(throws([] { Json::parse("{a:1}"); }, "unexpected 'a'"));  // plain JSON stays strict
+  CHECK(throws([] { Json::parse("[1,]"); }, "unexpected ']'"));
+  CHECK(Json::parse_json5("-0x10").integer() == -16 && Json::parse_json5("0xffffffffffffffff").number() == 18446744073709551615.0);
+  CHECK(nfcpoly::json5_encode(nfcpoly::json5_decode("{a: [1, 'x', null], 'b c': true}")) == "{a:[1,\"x\",null],\"b c\":true}");
+
+  // JSON Lines (https://jsonlines.org): one value a line, blank lines skipped, an array of them
+  Json lines = Json::parse_lines("{\"a\":1}\r\n\n[1,2]\n  \"s\"  \n");
+  CHECK(lines.type() == Json::Arr && lines.size() == 3 && lines.at(0).get("a").integer() == 1 && lines.at(2).string() == "s");
+  CHECK(nfcpoly::json_lines_encode(lines.value()) == "{\"a\":1}\n[1,2]\n\"s\"\n");
+  CHECK(Json::parse_lines("").size() == 0 && Json::parse_lines("\n\n").size() == 0);
+  CHECK(throws([] { Json::parse_lines("1\n[1,\n2]\n"); }, "line 2"));  // a value does not span lines
+  CHECK(throws([] { Json::parse_lines("1 2\n"); }, "unexpected '2' at line 1"));
+  CHECK(nfcpoly::json_lines_encode(nfcpoly::json_lines_decode("1\n2\n")) == "1\n2\n");
+  CHECK(throws([] { nfcpoly::json_lines_encode(nfcpoly::json_decode("{}")); }, "no array"));
 }
 
 // ---- every language ------------------------------------------------------------------------------------------------
@@ -170,9 +220,19 @@ static void run_lang(const Lg& lg) {
   ctx.enable_json();
   ctx.enable_json();  // twice is fine
   const char* id = lg.id;
-  auto m = [&](std::string name) {  // a method or module function name
-    if (lg.go) name[0] = static_cast<char>(name[0] - 'a' + 'A');
-    return name;
+  auto m = [&](const std::string& name) {  // a method or module function name (Go: decode_lines -> DecodeLines)
+    if (!lg.go) return name;
+    std::string out;
+    bool up = true;
+    for (char c : name) {
+      if (c == '_') {
+        up = true;
+        continue;
+      }
+      out += up ? static_cast<char>(std::toupper(static_cast<unsigned char>(c))) : c;
+      up = false;
+    }
+    return out;
   };
   auto jsfn = [&](const std::string& f, const std::string& arg) { return "json." + m(f) + "(" + arg + ")"; };
   auto meth = [&](const std::string& obj, const std::string& f, const std::string& args) {
@@ -206,7 +266,22 @@ static void run_lang(const Lg& lg) {
   // a JsonError from the bound function reaches the host as itself
   CHECK(throws([&] { ctx.eval_void(id, jsfn("decode", str("[1,"))); }, "JSON: unexpected end of input"));
 
+  // JSON5 and JSON Lines
+  let("d5", jsfn("decode5", str("{y: {z: 3,}, // c\n}")));
+  CHECK(ctx.eval<int>(id, fmt(lg.yz, "", "").replace(0, 1, "d5")) == 3);
+  CHECK(ctx.eval<std::string>(id, jsfn("encode5", jsfn("decode5", str("{a: [1, +2, .5], 'b c': 0x10}")))) == "{a:[1,2,0.5],\"b c\":16}");
+  ctx.set("jl", std::string("{\"y\": {\"z\": 3}}\n\n[1]\n"));
+  let("ls", jsfn("decode_lines", "jl"));
+  CHECK(ctx.eval_value(id, "ls").as<std::vector<Value>>().size() == 2);
+  CHECK(ctx.eval<std::string>(id, jsfn("encode_lines", "ls")) == "{\"y\":{\"z\":3}}\n[1]\n");
+  CHECK(throws([&] { ctx.eval_void(id, jsfn("decode5", str("{a: 01}"))); }, "leading zero"));
+
   if (!lg.objects) return;
+  let("doc5", jsfn("parse5", str("{k: [1, 2,],}")));
+  CHECK(ctx.eval<long long>(id, meth(node(meth("doc5", "get", "\"k\"")), "size", "")) == 2);
+  let("docl", jsfn("parse_lines", "jl"));
+  CHECK(ctx.eval<long long>(id, meth("docl", "size", "")) == 2);
+  CHECK(ctx.eval<int>(id, meth("docl", "pointer", "\"/0/y/z\"")) == 3);
   // json.parse: a document read lazily, in the script
   let("doc", jsfn("parse", str("{\"items\": [{\"id\": 1}, {\"id\": 2}], \"name\": \"x\", \"t\": true}")));
   CHECK(ctx.eval<std::string>(id, meth("doc", "type", "")) == "object");
@@ -302,6 +377,13 @@ static void php_checks() {
   CHECK(ctx.eval<int>("php", "return $doc->pointer('/items/0/id');") == 1);
   CHECK(&ctx.eval_value("php", "return $doc;").as<Json&>() == &ctx.eval_value("php", "return $doc;").as<Json&>());  // the same object
   CHECK(throws([&] { ctx.eval_void("php", "$json->decode('[1,');"); }, "JSON: unexpected end of input"));
+  // JSON5 and JSON Lines
+  CHECK(ctx.eval<int>("php", "$d5 = $json->decode5('{y: {z: 3,},}'); return $d5['y']['z'];") == 3);
+  CHECK(ctx.eval<std::string>("php", "return $json->encode5(['a' => [1, 0.5], 'b c' => NAN === 1]);") == "{a:[1,0.5],\"b c\":false}");
+  CHECK(ctx.eval<int>("php", "$ls = $json->decode_lines(\"1\\n\\n{\\\"a\\\": 2}\\n\"); return $ls[1]['a'];") == 2);
+  CHECK(ctx.eval<std::string>("php", "return $json->encode_lines($ls);") == "1\n{\"a\":2}\n");
+  CHECK(ctx.eval<int>("php", "return $json->parse_lines(\"[1]\\n[2, 3]\\n\")->pointer('/1/1');") == 3);
+  CHECK(ctx.eval<int>("php", "return $json->parse5('{k: [1, 2,],}')->get('k')->size();") == 2);
 }
 #endif
 
