@@ -8,7 +8,7 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 # times both (and CRuby) on the benchmark arguments.
 #
 #   ruby compiled_run.rb --script SCRIPT --tail TEXT --entry EXPR --cases FILE --bench ARGS [--bench ARGS ...]
-#     --backend cpp|mrbbc (default cpp, or SCRIPT_WORLD_BACKEND): mrbbc builds a native program and checks against CRuby
+#     --backend cpp|mrbbc (default mrbbc, or SCRIPT_WORLD_BACKEND): mrbbc builds a native program and checks against CRuby
 #     --source PATH (mrbbc, repeatable): dependencies supplied before the program
 #     --reference-script PATH (mrbbc): original Ruby entry when --script is a separate compiled entry
 #     --cases-format shell|base64-json (mrbbc): base64-json is a JSON array of base64 argv strings per line
@@ -34,7 +34,7 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 
-options = { bench: [], repeat: 3, bench_status: 0, sources: [], cases_format: 'shell', backend: ENV.fetch('SCRIPT_WORLD_BACKEND', 'cpp') }
+options = { bench: [], repeat: 3, bench_status: 0, sources: [], cases_format: 'shell', backend: ENV.fetch('SCRIPT_WORLD_BACKEND', 'mrbbc') }
 OptionParser.new do |o|
   o.on('--backend NAME', %w[cpp mrbbc]) { |v| options[:backend] = v }
   o.on('--source PATH') { |v| options[:sources] << File.expand_path(v) }
@@ -56,7 +56,7 @@ if options[:backend] == 'mrbbc'
   require_relative 'mrbbc_run'
   exit ScriptWorldMrbbcRun.run(options)
 end
-abort '--source, --reference-script and --cases-format require --backend=mrbbc' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
+abort '--source, --reference-script and --cases-format require the mrbbc backend' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
 
 ROOT = BC2CPP_WORLD_ROOT
 MRUBY = File.join(ROOT, '3rd/mruby')

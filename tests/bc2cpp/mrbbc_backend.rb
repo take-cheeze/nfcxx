@@ -80,7 +80,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   second = File.join(dir, 'use.rb')
   File.write(first, "class Counter\n  def initialize(n); @n = n; end\n  def step(x); @n = @n + x; end\nend\ndef visit\n  yield 1\n  yield 2\n  yield 3\nend\n")
   File.write(second, "c = Counter.new(4)\ntotal = 0\nvisit { |x| total = total + c.step(x) }\n[total, c.step(0)]\n")
-  output, error, status = run.call(['--backend', 'mrbbc', '--mrbbc-value', '8', first, second])
+  output, error, status = run.call(['--mrbbc-value', '8', first, second])
   check.call("multi-file lowering failed: #{error}", status.success?)
   check.call('multi-file class/block/GC result differs', build_and_run.call(output, '8', 'classes') == "[22, 10]\n")
 
@@ -108,7 +108,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   scenario = File.read(harness)
   expected = inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(driver_source) + "\n" + scenario))
   %w[8 4 16].each do |value|
-    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", driver_source, harness])
+    output, error, status = run.call(["--mrbbc-value=#{value}", driver_source, harness])
     check.call("real nfcxx-state lowering failed: #{error}", status.success?)
     check.call("real nfcxx-state runtime differs for layout #{value}",
                build_and_run.call(output, value, "state#{value}") == expected)
@@ -123,7 +123,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     reference = fixture == 'iter_each_char' ? File.binread(path.sub(/\.rb\z/, '.want')) :
       inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
     %w[8 4 16].each do |value|
-      output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", path])
+      output, error, status = run.call(["--mrbbc-value=#{value}", path])
       check.call("collection lowering failed for #{fixture}: #{error}", status.success?)
       actual = build_and_run.call(output, value, "#{fixture}#{value}")
       check.call("collection runtime differs for #{fixture}, layout #{value}: #{actual.inspect} != #{reference.inspect}",
@@ -134,26 +134,26 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   frozen_source = File.join(dir, 'frozen.rb')
   %w[8 4 16].each do |value|
     File.write(frozen_source, "# frozen_string_literal: true\ns = 'no thawing'\n[s.frozen?, (s + '!').frozen?]\n")
-    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", frozen_source])
+    output, error, status = run.call(["--mrbbc-value=#{value}", frozen_source])
     check.call("FSTRING lowering failed: #{error}", status.success?)
     check.call('FSTRING lost frozen state', build_and_run.call(output, value, "frozen#{value}") == "[true, false]\n")
     File.write(frozen_source, "# frozen_string_literal: true\ns = 'no thawing'\ns << '!'\n")
-    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", frozen_source])
+    output, error, status = run.call(["--mrbbc-value=#{value}", frozen_source])
     check.call("FSTRING mutation lowering failed: #{error}", status.success?)
     errors = build_and_run.call(output, value, "frozen_error#{value}", 1)
     check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String (FrozenError)"))
   end
   refused = File.join(dir, 'refused.rb')
   File.write(refused, "binding\n")
-  output, error, status = run.call(['--backend=mrbbc', refused])
+  output, error, status = run.call([refused])
   check.call('unsupported code did not refuse atomically', status.exitstatus == 3 && output.empty? && error.start_with?('refused:'))
 
-  c_out, error, status = run.call(['--backend=mrbbc', '--mrbbc-value=4', '--mrbbc-pointer=4', '--mrbbc-emit=c', source])
+  c_out, error, status = run.call(['--mrbbc-value=4', '--mrbbc-pointer=4', '--mrbbc-emit=c', source])
   check.call("C99 emission failed: #{error}", status.success? && c_out.include?('mrb_irep_0(') && c_out.include?('sizeof(void *) == 4'))
 
   native_src = File.join(dir, 'native_call.rb')
   File.write(native_src, "foo(1)\n")
-  output, error, status = run.call(['--backend=mrbbc', '--mrbbc-native=foo', native_src])
+  output, error, status = run.call(['--mrbbc-native=foo', native_src])
   check.call("native-method flag failed: #{error}", status.success? && output.start_with?('(ir-module '))
 
   bad_args = [[], ['--mrbbc-value=7', source], ['--mrbbc-value=8', '--mrbbc-value=4', source],
@@ -162,37 +162,37 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
               ['--mrbbc-native=', source],
               ['--annotated', source], ['--units', 'plan.json', source]]
   bad_args.each do |args|
-    output, error, status = run.call(['--backend=mrbbc', *args])
+    output, error, status = run.call(args)
     check.call("invalid mrbbc arguments accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end
   [['--backend=unknown', source], ['--backend'], ['--backend=cpp', source],
-   ['--backend=mrbbc', '--backend=mrbbc', source]].each do |args|
+   ['--backend=mrbbc', source]].each do |args|
     output, error, status = run.call(args)
     check.call("invalid backend selector accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end
   %w[BC2CPP_BUILD_GEMS NATIVE_SRCS FOREIGN_RUBY_SRCS BC2CPP_LINKED_NATIVE_SRCS BC2CPP_LINKED_RUBY_SRCS
      ONLY_OWNERS OTHER_OWNERS BC2CPP_TYPE_FACTS BC2CPP_TYPE_CHECK_ONLY BC2CPP_SELF_REGISTERING].each do |key|
     value = %w[BC2CPP_TYPE_CHECK_ONLY BC2CPP_SELF_REGISTERING].include?(key) ? '1' : 'unhandled'
-    output, error, status = run.call(['--backend=mrbbc', source], key => value)
+    output, error, status = run.call([source], key => value)
     check.call("C++ build input #{key} was ignored", status.exitstatus == 2 && output.empty? && error.include?(key))
   end
-  output, error, status = run.call(['--backend=mrbbc', source], 'BC2CPP_MRBBC_LOWER' => File.join(dir, 'missing-lower'))
+  output, error, status = run.call([source], 'BC2CPP_MRBBC_LOWER' => File.join(dir, 'missing-lower'))
   check.call('missing lowerer not diagnosed', status.exitstatus == 1 && output.empty? && error.include?('setup-mrbbc.sh'))
-  output, error, status = run.call(['--backend=mrbbc', File.join(dir, 'missing.rb')])
+  output, error, status = run.call([File.join(dir, 'missing.rb')])
   check.call('missing source not diagnosed', status.exitstatus == 1 && output.empty? && error.include?('missing.rb'))
   syntax = File.join(dir, 'syntax.rb')
   File.write(syntax, "def broken(\n")
-  output, error, status = run.call(['--backend=mrbbc', syntax])
+  output, error, status = run.call([syntax])
   check.call('invalid Ruby leaked output or succeeded', status.exitstatus == 1 && output.empty? && !error.empty?)
 
   partial = File.join(dir, 'partial lower')
   File.write(partial, "#!/bin/sh\nprintf 'partial IR'\nprintf 'refused: test refusal\\n' >&2\nexit 3\n")
   FileUtils.chmod(0o755, partial)
-  output, error, status = run.call(['--backend=mrbbc', source], 'BC2CPP_MRBBC_LOWER' => partial)
+  output, error, status = run.call([source], 'BC2CPP_MRBBC_LOWER' => partial)
   check.call('failed lowerer leaked partial IR or lost its status',
              status.exitstatus == 3 && output.empty? && error == "refused: test refusal\n")
   File.write(partial, "#!/bin/sh\nexit 0\n")
-  output, error, status = run.call(['--backend=mrbbc', source], 'BC2CPP_MRBBC_LOWER' => partial)
+  output, error, status = run.call([source], 'BC2CPP_MRBBC_LOWER' => partial)
   check.call('empty successful lowering accepted', status.exitstatus == 1 && output.empty? && error.include?('no IR'))
 end
 puts "bc2cpp mrbbc backend: #{checks} checks passed"

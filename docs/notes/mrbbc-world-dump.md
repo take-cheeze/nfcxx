@@ -128,7 +128,7 @@ A dump without an entry, or whose entry was never reached, is refused.
   world. Take the dump with the input the compiled program will see.
 - It covers what the runtime keeps in its class registry. An object's singleton methods (`def obj.x` on a non-class)
   and class-level instance variables are not listed.
-- The mrbbc backend (`bc2cpp --backend=mrbbc`) lowers every irep of the program and doesn't read the dump yet.
+- The mrbbc backend (`bc2cpp`) lowers every irep of the program and doesn't read the dump yet.
 
 ## Tests
 

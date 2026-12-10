@@ -1278,10 +1278,10 @@ jobs:
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 3/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 0/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 1/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 2/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 3/4
           CMDS
 
   # mrbc-snapshot: the oracle-free verification. bc2cpp/tools/mrbc_rb/snapshot.txt (and snapshot_world.txt for the inputs of the pinned

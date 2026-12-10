@@ -61,8 +61,7 @@ build/ruby-app/app
 The command writes Path B IR to stdout and keeps `app.mrb` in `OUT_DIR`. With no `OUT_DIR` or `OUT_SYMBOL`, these
 default to the first input's directory and its sanitized basename. Pass multiple Ruby files in load order to compile
 one complete program. The runtime driver prints the program's final value. `--emit=c` emits C99 for Ruby source or
-RITE input. Existing mrbbc invocations can still use `--backend=mrbbc` and `--mrbbc-emit=c`. The closed-world C++
-compiler and its self-hosted runners are available through `scripts/bc2cpp-legacy`.
+RITE input. The closed-world C++ compiler and its self-hosted runners are available through `scripts/bc2cpp-legacy`.
 
 `--mrbbc-value=8|4|16` selects the value layout (default 8); compile `mrbrt.c` and `driver.c` with the matching
 `MRBBC_VALUE`. `BC2CPP_MRBBC_LOWER` selects a lowerer executable path instead of `build/mrbbc/mrbbc_lower`.
@@ -112,7 +111,7 @@ The unmodified `scripts/nfcxx-state.rb` can be compiled with a separate entry ha
 ```sh
 mkdir -p build/driver-state
 OUT_DIR=build/driver-state OUT_SYMBOL=state \
-  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc \
+  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \
   scripts/nfcxx-state.rb tests/mrbbc/nfcxx/state_entry.rb > build/driver-state/state.ir
 ```
 
@@ -188,7 +187,7 @@ build/mrbbc/mrbbc_lower --gems=enumerator --list-gems                           
 `--without-gem=GEM` takes a gem out, and with it every gem that depends on it (`--without-gem=fiber` also removes
 mruby-enumerator, mruby-enum-lazy, mruby-enum-chain and mruby-stringio). Both may be given; the `mruby-` prefix is
 optional; an unknown gem is a usage error (exit 2). `--list-gems` prints the gems, a removed one with a leading `-`. With
-neither option, or when nothing is removed, the output is the same as before. For bc2cpp's `--backend=mrbbc`,
+neither option, or when nothing is removed, the output is the same as before. For bc2cpp,
 `BC2CPP_MRBBC_GEMS=gem,...` (set, even empty) and `BC2CPP_MRBBC_WITHOUT_GEMS=gem,...` pass them on.
 
 A removed gem's builtins and classes are gone for the program, as in mruby built without it:
@@ -541,7 +540,7 @@ compiled, 183 without a refusal; 15156 refusals in 5153 of 15662 functions: 2 ow
 forms, 1024 mruby core, 2570 CRuby core, 9203 Discourse, 2370 external (mrbbc's own: 1024). add_path_to_archive now stops
 at the archive's `add_directory`, `add_file` and Set#add; translate_accelerator.rb has no refusal of mrbbc's own.
 Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
-compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
+compile through bc2cpp (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
 option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
 block `{ _1 }`; the lowering needed nothing new. The default emitter output, verified against the fork's mrbc, is unchanged.
 `tests/bc2cpp/mrbbc_it_param.rb` compares `it` programs with CRuby (a map, nested blocks, a local or a method named it,
@@ -918,7 +917,7 @@ writes records to the file named by its first argument, copies them to stdout, a
 # Install libuv's development files and pkg-config (Ubuntu: libuv1-dev pkg-config).
 mkdir -p build/driver-state-io
 OUT_DIR=build/driver-state-io OUT_SYMBOL=state \
-  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc \
+  bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \
   scripts/nfcxx-state.rb tests/mrbbc/nfcxx/state_io_entry.rb > build/driver-state-io/state.ir
 bundle exec ruby scripts/pathb-qbe-emit.rb build/driver-state-io/state.ir > build/driver-state-io/state.ssa
 build/qbe/qbe build/driver-state-io/state.ssa > build/driver-state-io/state.s
@@ -944,7 +943,7 @@ in byte mode, for all three layouts with GC stress; it also checks I/O errors an
 
 ### Native driver tokenizer method world
 
-`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_driver_tokens` runs the unchanged
+`bundle exec ruby tests/bc2cpp/run_worlds.rb nfcxx_driver_tokens` runs the unchanged
 `split_response_text` from `scripts/response-file.rb` and `split_wp_fields` from `scripts/driver-options.rb` as
 native methods. Prism extracts the exact definitions and response-tokenizer constants from this checkout; the
 same generated source is the CRuby oracle. The complete response fixture-file contents plus quoting, comma,
@@ -1089,7 +1088,7 @@ custom construction and formatting hooks.
 
 ### Native SSA tokenizer and integer Range slices
 
-`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_tokenizer` compiles the unchanged
+`bundle exec ruby tests/bc2cpp/run_worlds.rb pathb_ssa_tokenizer` compiles the unchanged
 `space_char?`, `quoted_end` and `tokenize` bodies from `scripts/pathb-ssa-structurize.rb`. Its 84 binary-input cases
 include three real IR files, sigil/quoted names, whitespace, malformed quotes, UTF-8/NUL/all-byte data and seeded
 random bytes (504 comparisons across layouts 8/4/16 with normal/stress GC). Token boundaries and token bytes are
@@ -1109,7 +1108,7 @@ Range.new/subclassing, enumeration and the broader Range API remain outside this
 
 ### Native SSA quoted-string scanner
 
-`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_quote_scan` compiles the unchanged `quoted_end`
+`bundle exec ruby tests/bc2cpp/run_worlds.rb pathb_quote_scan` compiles the unchanged `quoted_end`
 method extracted from `scripts/pathb-ssa-structurize.rb`. The 336 cases give 2,016 comparisons across all value
 layouts with normal/stress GC: empty/unterminated strings, escaped quotes/backslashes, escaped newline rejection,
 sigil prefixes, offsets, NUL/all-byte inputs and deterministic malformed byte strings. Inputs are binary, as the
@@ -1124,7 +1123,7 @@ and singleton methods, nil/false/zero returns, and continued execution in caller
 existing home-return behavior; class/main `RETURN_BLK` contexts remain refused.
 ### Native SSA dominators
 
-`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_dominators` compiles the unchanged `dominators` and
+`bundle exec ruby tests/bc2cpp/run_worlds.rb pathb_ssa_dominators` compiles the unchanged `dominators` and
 `dominates?` methods from `scripts/pathb-ssa-structurize.rb` (Cooper, Harvey and Kennedy's iteration, with the
 `Hash.new { |h, k| h[k] = [] }` predecessor table). A driver reads a graph from stdin as comma-separated directives (`root`,
 `edge`, `query`), gives `dominators` a callable object as its successor function, and prints the immediate dominators and

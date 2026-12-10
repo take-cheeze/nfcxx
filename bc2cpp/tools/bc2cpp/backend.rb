@@ -36,11 +36,6 @@ module Bc2cppBackend
       opts.on('--emit=FORMAT', %w[ir c], 'Output Path B IR (default) or C (mruby inputs).') do |value|
         set_once(options, :emit, value, '--emit/--mrbbc-emit')
       end
-      opts.on('--backend=NAME', 'Compatibility option for mrbbc callers.') do |name|
-        raise Error, '--backend only accepts mrbbc' unless name == 'mrbbc'
-
-        set_once(options, :backend, name, '--backend')
-      end
       opts.on('--mrbbc-value=SIZE', %w[8 4 16]) { |value| set_once(mrbbc, :value, value, '--mrbbc-value') }
       opts.on('--mrbbc-pointer=SIZE', %w[8 4]) { |value| set_once(mrbbc, :pointer, value, '--mrbbc-pointer') }
       opts.on('--mrbbc-emit=FORMAT', %w[ir c]) do |value|
@@ -66,12 +61,10 @@ module Bc2cppBackend
     raise Error, parser.banner if sources.empty?
 
     input = options[:input] || FORMATS.key(File.extname(sources.first))
-    # Existing mrbbc callers can pass Ruby source with an arbitrary filename.
-    input ||= 'ruby' if options[:backend]
     raise Error, 'unknown input extension; use --input=FORMAT' unless input
 
     mruby = %w[ruby rite].include?(input)
-    if !mruby && (options[:backend] || !mrbbc.empty? || !exports.empty? || !natives.empty?)
+    if !mruby && (!mrbbc.empty? || !exports.empty? || !natives.empty?)
       raise Error, 'mrbbc options require Ruby source or RITE bytecode'
     end
     raise Error, '--emit=c requires Ruby source or RITE bytecode' if options[:emit] == 'c' && !mruby
@@ -79,7 +72,7 @@ module Bc2cppBackend
     if input != 'ruby' && sources.size != 1
       raise Error, "#{input} lowering requires exactly one bytecode file"
     end
-    if input == 'ruby' && !options[:input] && !options[:backend] && sources.any? { |path| File.extname(path) != '.rb' }
+    if input == 'ruby' && !options[:input] && sources.any? { |path| File.extname(path) != '.rb' }
       raise Error, 'all inputs must be Ruby source; use --input=ruby for other source extensions'
     end
 

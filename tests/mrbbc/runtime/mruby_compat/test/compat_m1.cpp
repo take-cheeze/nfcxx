@@ -1,5 +1,5 @@
 /* milestone 1 of the mruby compatibility layer: program classes and objects through the mruby names. The program (point.rb,
- * lowered by bc2cpp --backend=mrbbc) defines class Point. This test runs the program's top level, then makes a Point with
+ * lowered by bc2cpp) defines class Point. This test runs the program's top level, then makes a Point with
  * mrb_obj_alloc, calls its methods with mrb_funcall and reads and writes its instance variables. */
 #include <stdio.h>
 #include "../mruby.h"

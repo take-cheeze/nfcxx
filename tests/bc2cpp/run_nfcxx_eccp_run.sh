@@ -59,7 +59,7 @@ cases = [
 ]
 File.write('cases', cases.join("\n") + "\n")
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-eccp-run-main.rb --reference-script scripts/nfcxx-eccp-run.rb \
   --source scripts/nfcxx-eccp-run.rb --tail 'nfcxx_eccp_run_main(ARGV)\n' --entry 'nfcxx_eccp_run_main(ARGV)' \
   --cases "$work/cases" --bench '-- true' --repeat "${PATHB_BENCH_REPEAT:-3}" --chdir "$work"

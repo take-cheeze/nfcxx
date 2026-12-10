@@ -138,21 +138,21 @@ The second world is one of nfcxx's own mruby scripts ([mruby-scripting.md](mruby
 
 ### Native mrbbc worlds
 
-There is a separate native route for script worlds:
+The world runner defaults to mrbbc. Pass `--backend cpp` to run the legacy suite.
 
 ```sh
 scripts/setup-mrbbc.sh
 scripts/setup-qbe.sh
-bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
+bundle exec ruby tests/bc2cpp/run_worlds.rb
 # Selection and sharding use the same runner:
-bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/2
-bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_emit_hip
+bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 0/2
+bundle exec ruby tests/bc2cpp/run_worlds.rb nfcxx_emit_hip
 ```
 
 `worlds-mrbbc.list` holds the native worlds: nfcxx's own driver scripts (`nfcxx_state_records`, `nfcxx_emit_hip`,
 `nfcxx_sanitize` and the others), and 15 of the 20 C++ worlds moved over whole (`response_file`, `driver_options`,
 `cpp_feature_report`, `cpp_feature_checklist`, `sycl_rewrite` and the ten below). Each compiles its implementation
-and CLI entry through bc2cpp's `--backend=mrbbc`, Path B and QBE, then checks stdout bytes, stderr bytes and process
+and CLI entry through bc2cpp, Path B and QBE, then checks stdout bytes, stderr bytes and process
 status against CRuby for the entire world corpus. The tests include empty inputs, binary/newline arguments, larger
 lists and nonzero usage statuses. The runner reports build-to-executable time, executable size and benchmark time.
 CI runs this native list independently of the existing C++ shards. Missing prerequisites and skipped native worlds
@@ -167,7 +167,7 @@ malformed UTF-8 raises CRuby encoding exceptions and is outside this world's cor
 (`split` with a limit, Array `include?` and zero-argument `pop`) have separate differential tests in every value
 layout and with GC stress, including mutation and nonlocal returns from an element's equality method.
 
-`compiled_run.rb --backend=mrbbc` accepts the same `--script`, `--tail`, `--entry`, `--cases`, `--chdir` and benchmark
+`compiled_run.rb` accepts the same `--script`, `--tail`, `--entry`, `--cases`, `--chdir` and benchmark
 options. It validates the exact tail, replaces it with the entry expression, and returns that expression's Integer
 as the executable's status. Repeated `--source PATH` supplies dependencies explicitly before the program, and
 `--reference-script PATH` selects the original Ruby loader when compilation uses a separate entry file. Dynamic
@@ -181,11 +181,9 @@ rejection of skipped worlds (`tests/bc2cpp/mrbbc_world_runner.rb`).
 
 #### The C++ script worlds on the native route
 
-Each `tests/bc2cpp/run_<world>.sh` of a script world takes `SCRIPT_WORLD_BACKEND=mrbbc` (which `run_worlds.rb --backend
-mrbbc` sets): its cases and inputs come from one `world_cases` function both routes share, and the native route runs the
-unchanged script, compiled by mrbbc, against CRuby on every case (`compiled_run.rb --backend mrbbc`), with no world
-checkout, rake or interpreter. These Path B worlds pass their whole corpus that way and are in `worlds-mrbbc.list` (the
-notes say what each needed of the runtime):
+The script worlds default to mrbbc. Both routes share cases and inputs through `world_cases`. The native route
+uses `compiled_run.rb` to compare the compiled script with CRuby for every case and runs without a world checkout,
+rake or mruby. These Path B worlds pass their whole corpus and are listed in `worlds-mrbbc.list`.
 
 | World | Cases | Notes |
 | --- | --- | --- |
@@ -206,7 +204,7 @@ notes say what each needed of the runtime):
 
 The bundle worlds (a script with the scripts it loads) are bundled by `tests/bc2cpp/bundle_script.rb` on both routes.
 They stay in `worlds.list` for the legacy C++ compiler. `optcarrot` is in
-`worlds-mrbbc.list` as well: its native route is `SCRIPT_WORLD_BACKEND=mrbbc tests/bc2cpp/run_optcarrot.sh` (a closed
+`worlds-mrbbc.list` as well: its native route is `tests/bc2cpp/run_optcarrot.sh` (a closed
 native bundle, built by mrbbc with the libuv runtime, that must give CRuby's checksum, 59662, for the 180 frames; see
 "Optcarrot's native route" in `mrbbc-pathb.md`). It takes about half a minute. Every world of `worlds.list` now has a
 native route on that list. A world that stops compiling, or disagrees with CRuby, fails its shard; it is never skipped.

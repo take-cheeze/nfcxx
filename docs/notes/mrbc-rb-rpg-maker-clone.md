@@ -154,7 +154,7 @@ CRuby's rules: a local variable named `it` (the block's own or an enclosing scop
 `it` in a `def` stay calls, and `it` beside ordinary parameters is a syntax error; an `ItLocalVariableReadNode` always reads
 the innermost block's own parameter. `it_param_test.rb` checks the option on and off (no oracle needed).
 
-It is on for bc2cpp's `--backend=mrbbc` (`backend.rb`, so `script_world/mrbbc_build.rb`, the `tests/bc2cpp/mrbbc_*.rb`
+It is on for bc2cpp (`backend.rb`, so `script_world/mrbbc_build.rb`, the `tests/bc2cpp/mrbbc_*.rb`
 programs and the Discourse tests) and for the Discourse census (which runs `MrbcRb::Cli` in process). It is never on for
 the C++ route, in the `verify` and `snapshot` modes below (they compare with what the fork's mrbc writes), nor for
 `tests/mrbbc/lower/run.sh`, whose reference is the pinned mruby. `--it-param` hands nothing to the real mrbc (`MRBC_FALLBACK`),
@@ -171,7 +171,7 @@ alone stays). The interpolation is `MrbcRb.with_options(embedded_vars: true)` an
 mruby 4.1.0's mrbc compiles each of those literals to the same bytes as its `#{...}` form. The RITE format (`RITE0400`) and
 the opcodes did not change in 4.1, so the emitter's `.mrb` runs on mruby 4.1. `embedded_vars_test.rb` checks the option on
 and off (no oracle needed); with `MRUBY41=<bin dir of a 4.1 build>` it also runs each program's `.mrb` there and compares
-with that mruby running the source. Where it is on and off is as for `it_param` (on for `--backend=mrbbc` and the Discourse
+with that mruby running the source. Where it is on and off is as for `it_param` (on for bc2cpp and the Discourse
 census; `tests/bc2cpp/mrbbc_embedded_vars.rb` compares programs with CRuby), and `--mruby41` has no fallback either.
 
 `--mruby41` also applies the codegen fixes of 4.1 that change what a program does (`MrbcRb.with_options(mruby41: true)`,
@@ -186,7 +186,7 @@ subject's write stays (no peephole after it); mruby 4.1 running such a source ha
 programs against their expected values.
 The bytes stay the fork's codegen otherwise; mruby 4.1's own registers differ, so the check is by behaviour:
 `mruby41_test.rb` checks the option on and off, and with `MRUBY41=<bin dir>` runs each program's `.mrb` on mruby 4.1 against
-that mruby running the source. bc2cpp's `--backend=mrbbc` compiles with `mruby41: true`.
+that mruby running the source. bc2cpp compiles with `mruby41: true`.
 
 ## Verification modes and the CI policy (`BC2CPP_MRBC_RB`)
 

@@ -34,7 +34,7 @@ Dir.mktmpdir('mrbbc-call') do |dir|
   env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => File.join(dir, 'no-world'), 'OUT_DIR' => dir,
              'OUT_SYMBOL' => 'library', 'BC2CPP_MRBBC_LOWER' => lower)
   %w[8 4 16].each do |value|
-    ir = run.call(env, RbConfig.ruby, entry, '--backend=mrbbc', "--mrbbc-value=#{value}",
+    ir = run.call(env, RbConfig.ruby, entry, "--mrbbc-value=#{value}",
                   *exports.map { |name| "--mrbbc-export-i64=#{name}" }, source)
     path = File.join(dir, "library#{value}")
     File.write("#{path}.ir", ir)
@@ -68,15 +68,15 @@ Dir.mktmpdir('mrbbc-call') do |dir|
   }.each do |name, text|
     input = File.join(dir, "#{name}.rb")
     File.write(input, text)
-    out, err, result = Open3.capture3(env, RbConfig.ruby, entry, '--backend=mrbbc', '--mrbbc-export-i64=sum', input)
+    out, err, result = Open3.capture3(env, RbConfig.ruby, entry, '--mrbbc-export-i64=sum', input)
     check.call(result.exitstatus == 3 && out.empty? && err.include?('refused: i64 export'), "export refusal #{name}: #{err}")
   end
   [['--mrbbc-export-i64=bad!'], ['--mrbbc-export-i64'], ['--mrbbc-export-i64=sum', '--mrbbc-export-i64=sum']].each do |flags|
-    out, err, result = Open3.capture3(env, RbConfig.ruby, entry, '--backend=mrbbc', source, *flags)
+    out, err, result = Open3.capture3(env, RbConfig.ruby, entry, source, *flags)
     check.call(result.exitstatus == 2 && out.empty? && err.start_with?('bc2cpp:'), "invalid export flags: #{err}")
   end
   out, err, result = Open3.capture3(env, RbConfig.ruby, entry, '--backend=cpp', '--mrbbc-export-i64=sum', source)
-  check.call(result.exitstatus == 2 && out.empty? && err.include?('require --backend=mrbbc'), "C++ export isolation: #{err}")
+  check.call(result.exitstatus == 2 && out.empty? && err.include?('invalid option: --backend=cpp'), "removed C++ selector: #{err}")
   # The common interface is usable from C++ without a language runtime or libuv.
   cpp = File.join(dir, 'native.cpp')
   File.write(cpp, <<~CPP)

@@ -38,7 +38,7 @@ Dir.mktmpdir('mrbbc-sanitizer') do |dir|
     %w[array_pop_count].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, error, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                        '--backend=mrbbc', "--mrbbc-value=#{value}",
+                                        "--mrbbc-value=#{value}",
                                         File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
       raise "#{name} layout=#{value} must refuse: #{out} #{error}" unless status.exitstatus == 3 && out.empty? && error.include?('refused:')
       checks += 1

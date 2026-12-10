@@ -35,7 +35,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
              'OUT_SYMBOL' => 'host', 'BC2CPP_MRBBC_LOWER' => lower)
   build = lambda do |value, name, sources, hosted = true|
     ir, err, result = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                  '--backend=mrbbc', "--mrbbc-value=#{value}", *sources)
+                                  "--mrbbc-value=#{value}", *sources)
     check.call("lower #{name}: #{err}", result.success?)
     ir_path = File.join(dir, "#{name}.ir")
     File.binwrite(ir_path, ir)
