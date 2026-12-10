@@ -2000,13 +2000,15 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
   if (tag_of(obj) == MRBBC_STR) {
-    long given = argc + (kw == 1);
-    if (given > 1) {
+    /* String.new(str = "", encoding: nil, capacity: nil): CRuby's result is ASCII-8BIT without str, str's encoding with
+     * it, and encoding: over both; capacity: is only a size hint */
+    unsigned char enc = MRBBC_ENC_BINARY;
+    if (argc > 1) {
       char msg[128];
-      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", argc);
       mrbbc_raise("ArgumentError", msg);
     }
-    if (given == 1) {
+    if (argc == 1) {
       const MV *src = &obj[1];
       MStr *out = str_of(obj);
       if (tag_of(src) != MRBBC_STR) {
@@ -2017,8 +2019,32 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
       MV target = *obj;
       mrbbc_str_resize(&target, str_of(src)->len);
       memcpy(out->p, str_of(src)->p, (size_t)out->len);
-      out->enc = str_of(src)->enc;
+      enc = str_of(src)->enc;
     }
+    if (kw == 1) {
+      const MHash *h = hash_of(&obj[argc + 1]);
+      long i;
+      for (i = 0; i < h->len; i++) {
+        const MV *key = &h->keys[i], *val = &h->vals[i];
+        if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "encoding") == 0) {
+          if (tag_of(val) != MRBBC_NIL) enc = encoding_arg(val);
+        } else if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "capacity") == 0) {
+          if (tag_of(val) != MRBBC_NIL && tag_of(val) != MRBBC_INT) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(val));
+            mrbbc_raise("TypeError", msg);
+          }
+        } else {
+          char msg[160];
+          Buf b = BUF_INIT;
+          inspect_value(&b, key);
+          snprintf(msg, sizeof msg, "unknown keyword: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+          buf_release(&b);
+          mrbbc_raise("ArgumentError", msg);
+        }
+      }
+    }
+    str_of(obj)->enc = enc;
     return -1;
   }
   if (tag_of(obj) == MRBBC_REGEXP) {
