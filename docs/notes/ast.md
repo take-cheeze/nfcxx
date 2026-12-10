@@ -82,7 +82,10 @@ pushing it on the stack (`Pushed`), and the arguments of a call are evaluated st
 Allocation never collects, which is why a native function can build a result without rooting every piece. The strings the
 nodes refer to are constants of their function (and of the functions nested in it, whether or not a closure of the inner one
 exists yet), marked through the closures. `NFCAST_GC_STRESS=1` (or `State::gc_stress`) collects at every safe point; the
-tests run every program that way.
+tests run every program that way. The next collection starts at `State::gc_pause` percent (200; `collectgarbage("setpause")`) of
+what the last left. Memory the collector does not allocate counts too when the host reports it (`State::adjust_bytes`,
+`State::host_bytes` for a host object's buffers). `State::memory_limit` (`NFCAST_MEMORY_LIMIT`) is a ceiling: above it, a safe point
+collects and raises "not enough memory" if that was not enough (see [luajit.md](luajit.md), "Garbage collection").
 
 A host object is a `HostObject` the host subclasses (its class key, its members, how it prints and compares) and the collector
 deletes when it is unreachable. A `HostMember` is a property or a method. The nodes cache the member of the last class they saw.

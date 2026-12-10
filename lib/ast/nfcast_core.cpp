@@ -94,7 +94,13 @@ void Rets::grow() {
 }
 
 // ---- allocation -----------------------------------------------------------------------------------------------------------
+// The ceiling of one allocation under State::memory_limit (the safe points keep the heap under the limit itself).
+static inline void check_limit(State& S, std::size_t size) {
+  if (S.memory_limit && S.bytes + size > S.memory_limit + S.memory_limit / 2) S.out_of_memory();
+}
+
 static GCObject* gc_alloc(State& S, std::size_t size, GCType t) {
+  check_limit(S, size);
   void* p = std::malloc(size);
   if (!p) throw std::bad_alloc();
   GCObject* o = static_cast<GCObject*>(p);
@@ -268,6 +274,7 @@ void Table::reserve_array(State& S, std::uint32_t n) {
   if (n <= acap) return;
   std::uint32_t ncap = acap ? acap : 4;
   while (ncap < n) ncap *= 2;
+  check_limit(S, static_cast<std::size_t>(ncap - acap) * sizeof(Value));
   Value* na = static_cast<Value*>(std::realloc(arr, static_cast<std::size_t>(ncap) * sizeof(Value)));
   if (!na) throw std::bad_alloc();
   S.bytes += static_cast<std::size_t>(ncap - acap) * sizeof(Value);
@@ -281,6 +288,7 @@ static void rehash(State& S, Table* t, std::uint32_t extra) {
     if (!t->nodes[i].val.is_nil()) ++live;
   std::uint32_t cap = 4;
   while (cap * 3 < live * 4 + 3) cap *= 2;
+  check_limit(S, static_cast<std::size_t>(cap) * sizeof(TNode));
   TNode* nn = static_cast<TNode*>(std::calloc(cap, sizeof(TNode)));
   if (!nn) throw std::bad_alloc();
   std::uint32_t mask = cap - 1, used = 0;
@@ -429,6 +437,14 @@ State::State() : impl(new Impl) {
   if (const char* e = std::getenv("NFCAST_INLINE")) inlining = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_EXT")) ext_syntax = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_BIND")) bind_globals = e[0] == '1';
+  if (const char* e = std::getenv("NFCAST_MEMORY_LIMIT")) {
+    char* end = nullptr;
+    unsigned long long n = std::strtoull(e, &end, 10);
+    if (end && (*end == 'k' || *end == 'K')) n <<= 10;
+    else if (end && (*end == 'm' || *end == 'M')) n <<= 20;
+    else if (end && (*end == 'g' || *end == 'G')) n <<= 30;
+    memory_limit = static_cast<std::size_t>(n);
+  }
   if (const char* e = std::getenv("NFCAST_INLINE_WARM")) inline_warm = static_cast<unsigned>(std::atoi(e));
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = nullptr;
   for (int i = 0; i < TM_N; ++i) impl->tmname[i] = str(tm_name(static_cast<TM>(i)));
@@ -562,7 +578,7 @@ static void free_object(State& S, GCObject* o) {
     case G_NATIVE: S.bytes -= sizeof(Native); std::free(o); break;
     case G_CELL: S.bytes -= sizeof(Cell); std::free(o); break;
     case G_HOST: {
-      S.bytes -= 64;
+      S.bytes -= 64 + static_cast<HostObject*>(o)->gc_extra;
       delete static_cast<HostObject*>(o);
       break;
     }
@@ -602,8 +618,37 @@ void State::collect() {
       free_object(*this, o);
     }
   }
-  gc_threshold = bytes * 2 > (1u << 20) ? bytes * 2 : (1u << 20);
+  std::size_t next = bytes / 100 * static_cast<std::size_t>(gc_pause > 100 ? gc_pause : 100);
+  if (next < (1u << 20)) next = 1u << 20;
+  if (memory_limit && next > memory_limit) next = memory_limit;
+  gc_threshold = next;
   I->collecting = false;
+}
+
+void State::adjust_bytes(std::ptrdiff_t delta) {
+  if (delta < 0 && static_cast<std::size_t>(-delta) > bytes) bytes = 0;
+  else bytes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(bytes) + delta);
+}
+
+void State::host_bytes(HostObject* h, std::size_t n) {
+  adjust_bytes(static_cast<std::ptrdiff_t>(n) - static_cast<std::ptrdiff_t>(h->gc_extra));
+  h->gc_extra = n;
+}
+
+// "not enough memory", as Lua raises it: a plain string, no position. The message is allocated with the limit off.
+void State::out_of_memory() {
+  std::size_t lim = memory_limit;
+  memory_limit = 0;
+  Value msg;
+  try {
+    msg = strv("not enough memory");
+  } catch (...) {
+    memory_limit = lim;
+    throw;
+  }
+  memory_limit = lim;
+  ++stats.gc_oom;
+  error(msg);
 }
 
 // ---- errors ---------------------------------------------------------------------------------------------------------------

@@ -212,7 +212,10 @@ bool str_equal(const String* a, const String* b);
 Closure* new_closure(State& S, Proto* p, std::uint32_t nup);
 Cell* new_cell(State& S, const Value& v);
 inline void safepoint(State& S) {
-  if (S.bytes > S.gc_threshold || S.gc_stress) S.collect();
+  if (S.bytes > S.gc_threshold || S.gc_stress || (S.memory_limit && S.bytes > S.memory_limit)) {
+    S.collect();
+    if (S.memory_limit && S.bytes > S.memory_limit) S.out_of_memory();
+  }
 }
 // The end of a loop iteration: a safe point, and a count for the tier.
 inline void loop_edge(Frame& f) {

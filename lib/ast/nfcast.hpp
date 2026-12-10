@@ -220,6 +220,7 @@ struct HostObject : GCObject {
   virtual HostMember* member(State& S, String* name) = 0;
   virtual std::string describe() const { return "userdata"; }
   virtual bool same_as(const HostObject* other) const { return this == other; }  // for ==
+  std::size_t gc_extra = 0;  // the bytes it keeps besides itself (State::host_bytes), counted in the heap until it is collected
 };
 
 // ---- errors -----------------------------------------------------------------------------------------------------
@@ -235,6 +236,7 @@ struct Stats {
   std::uint64_t deopts = 0;         // of those, rewrites away from a specialized node after a guard failed
   std::uint64_t generic_ops = 0;    // operations that took a slow path (arithmetic, comparison, index, call, concat)
   std::uint64_t gc_cycles = 0;
+  std::uint64_t gc_oom = 0;  // "not enough memory" errors raised under State::memory_limit
   std::uint64_t inlined_sites = 0;   // call sites that were rewritten into an inlined call (docs/notes/ast.md, "Inlining")
   std::uint64_t inlined_calls = 0;   // calls run as inlined bodies
   std::uint64_t inline_declined = 0; // call sites that were looked at and left as calls (callee too big, recursive, ...)
@@ -351,6 +353,20 @@ struct State {
   std::size_t gc_bytes() const { return bytes; }
   std::size_t gc_threshold = 1 << 20;
   bool gc_stress = false;  // collect at every safe point (a function entry, a loop iteration), for tests; NFCAST_GC_STRESS=1
+  // The next collection starts when the heap has grown to gc_pause percent of what the last one left (at least 1 MB, and never
+  // past memory_limit). `collectgarbage("setpause", n)` sets it, as in Lua.
+  int gc_pause = 200;
+  // A ceiling on the heap, in bytes, 0 for none (NFCAST_MEMORY_LIMIT, with an optional K, M or G). A safe point that finds the
+  // heap above it collects, and raises "not enough memory" (catchable by pcall, no position) when the heap is still above it; one
+  // allocation that would take the heap past one and a half times the limit raises it at once, before the memory is taken.
+  // LuaJIT 3.0's planned "public API to set allocator limits" (docs/notes/luajit.md, "Garbage collection").
+  std::size_t memory_limit = 0;
+  // Memory that the collector does not allocate but that the scripts keep alive (LuaJIT 3.0's "auxiliary memory in GC pacing"):
+  // DELTA bytes more (or fewer) count towards the heap, so that the collection runs as often as that memory needs. A host object
+  // that owns a buffer reports it with host_bytes, and gets it subtracted when it is collected.
+  void adjust_bytes(std::ptrdiff_t delta);
+  void host_bytes(HostObject* h, std::size_t n);  // H keeps N bytes besides itself (replaces what it reported before)
+  [[noreturn]] void out_of_memory();
 
   // ---- syntax ----
   // The syntax extensions of LuaJIT 3.0 (docs/notes/luajit.md): `?:`, `?.`, `??`, `!` `&&` `||` `!=`, `~>>`, compound assignment,

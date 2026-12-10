@@ -89,6 +89,13 @@ static void native_make_probe(State& S, Args a, Rets& r, nfcast::Native&) {
   r.push(Value::host(S.new_host<Probe>(a.n ? static_cast<int>(a.v[0].i) : 0)));
 }
 
+// make_big(n): a Probe that reports N bytes it keeps outside the heap (State::host_bytes).
+static void native_make_big(State& S, Args a, Rets& r, nfcast::Native&) {
+  Probe* p = S.new_host<Probe>(0);
+  S.host_bytes(p, static_cast<std::size_t>(a.v[0].i));
+  r.push(Value::host(p));
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   State S;
@@ -299,6 +306,47 @@ int main() {
     CHECK(err.find("read-only") != std::string::npos);
     CHECK(run(S, "return make_probe(3) == make_probe(3)").t == nfcast::T_FALSE);   // different objects
     // objects still referenced when the State goes away are deleted
+  }
+
+  // docs/notes/luajit.md, "Garbage collection": memory outside the heap counts (host_bytes, adjust_bytes), a ceiling on the
+  // heap (memory_limit) raises "not enough memory" that pcall catches, and the pause sets the next collection.
+  std::printf("-- memory accounting and limits\n");
+  {
+    State M;
+    M.open_libs();
+    M.globals->set_str(M, M.str("make_big"), Value::function(M.new_native(native_make_big, "make_big")));
+    M.collect();
+    int base = Probe::live;
+    std::uint64_t cycles = M.stats.gc_cycles;
+    // 200 objects that each keep 1 MB: the heap counts them, so the safe points of the loop collect along the way
+    run(M, "for i = 1, 200 do local b = make_big(1 << 20) end");
+    CHECK(M.stats.gc_cycles > cycles + 10);
+    CHECK(Probe::live - base < 50);
+    M.collect();
+    CHECK(Probe::live == base && M.gc_bytes() < (8u << 20));
+    std::size_t before = M.gc_bytes();
+    M.adjust_bytes(1000);
+    CHECK(M.gc_bytes() == before + 1000);
+    M.adjust_bytes(-1000);
+    CHECK(M.gc_bytes() == before);
+    // the limit: an error a script catches, and the State goes on
+    M.memory_limit = 4u << 20;
+    std::string err;
+    CHECK(run(M, "local ok, e = pcall(function() local t = {} for i = 1, 1e7 do t[i] = {i} end end) return e").t == nfcast::T_STR);
+    CHECK(run(M, "local ok, e = pcall(function() local t = {} for i = 1, 1e7 do t[i] = {i} end end) return e").s()->view() == "not enough memory");
+    CHECK(run(M, "return select(2, pcall(string.rep, 'x', 1 << 26))").s()->view() == "not enough memory");
+    run(M, "local t = {} for i = 1, 1e7 do t[i] = i end", &err);
+    CHECK(err == "not enough memory");
+    CHECK(M.stats.gc_oom >= 4);
+    CHECK(run_int(M, "local s = 0 for i = 1, 1000 do s = s + #tostring(i) end return s") == 2893);
+    M.collect();
+    CHECK(M.gc_bytes() < M.memory_limit);
+    CHECK(M.depth == 0 && M.top == M.stack && M.pcall_depth == 0);
+    M.memory_limit = 0;
+    CHECK(run_int(M, "local old = collectgarbage('setpause', 400) return old * 1000 + collectgarbage('setpause', old)") == 200400);
+    M.gc_pause = 400;
+    M.collect();
+    CHECK(M.gc_threshold >= (1u << 20) && M.gc_threshold >= M.gc_bytes() * 4 - 16);
   }
 
   std::printf("-- errors\n");

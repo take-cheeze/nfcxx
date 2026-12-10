@@ -167,7 +167,82 @@ sign bit, or a negation. Without the binding, a kernel or loop that reads `math.
 `tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this. `tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted
 and with the tier. Other library functions bound this way are still calls that the tiers refuse.
 
+## Garbage collection
+
+### LuaJIT's plan
+
+Issue #38 ("New Garbage Collector", 2015, labelled 3.0) says the 2.x collector "is essentially the same as the Lua 5.1 GC" and
+points to a design on the old wiki, which describes "an arena-based, quad-color incremental, generational, non-copying,
+high-speed, cache-optimized garbage collector". The wiki itself (wiki.luajit.org) is gone, and the Internet Archive was not reachable from
+here. The design below comes from a mirror of the wiki (chrisfls.github.io/luajit-wiki, revision d4492a7, last edited by Mike
+Pall on 2015-12-12). The page calls itself "very much a work in progress"; its sections on allocation, sweeping, strings, weak
+tables and finalizers are headings without text.
+
+- **Goals.** Fast, with high throughput. Incremental (not realtime) with low latency. Non-copying, because of the Lua/C API. Not
+  concurrent, because Lua states are independent. An automatic generational mode. Allocator and collector integrated, with no
+  plain linked lists. Metadata, huge objects and objects without pointers kept apart from the rest. Memory taken from and given
+  back to the OS in big blocks.
+- **Arenas.** Every arena has the same size, a power of two between 64 KB and 1 MB, and is aligned to it, so an interior pointer
+  finds its arena's metadata by masking. 1/64 of each arena is metadata (1.5%). The data area is cut into 16-byte cells, and a
+  block (an object) is one or more cells.
+- **Bitmaps.** One block bit and one mark bit per cell, in two separate bitmaps. Block 1 / mark 0 is a white block, 1/1 a black
+  block, 0/1 a free block and 0/0 the extent of the block before it. Allocating sets a block bit and marking sets a mark bit.
+  Sweeping reads and writes only the bitmaps, so it brings no object back into the cache.
+- **Huge blocks.** These sit outside the arenas, in multiples of the arena size. Their size and mark bits are kept in a hash
+  table keyed by address.
+- **Allocation.** A bump allocator that turns into a segregated-fit, best-fit allocator with bounded search when fragmentation
+  grows (no details given).
+- **Quad colour.** The gray state is split in two. A new object is light gray (gray bit set, mark bit clear), so storing into it
+  needs no barrier. Marking makes it dark gray, which pushes it on a gray stack; traversal makes it black. A survivor turns white
+  after the sweep, and a later store makes it light gray again by setting one bit, with no push. Objects without pointers go
+  from white to black directly in the mark bitmap.
+- **Write barrier.** It checks only the gray bit of the object stored into, "2 or 3 machine instructions", and the JIT can drop
+  most barriers. A barrier that fires records the block in a small sequential store buffer. When the buffer overflows, it is
+  emptied into per-arena gray stacks, and a priority queue of arenas, largest gray stack first, drives the marking.
+- **Generational mode.** A minor collection traverses only new blocks and blocks that were written to. The sweep leaves black
+  objects black before a minor collection, so old objects keep their marks. The collector switches into this mode when young
+  objects die at a high rate, and back out when that stops being true.
+
+The 3.0 roadmap (issue #1092) adds a public API for allocator limits, allocator hardening, counting auxiliary memory in GC pacing
+(with a possible size parameter for `ffi.gc`), and a memory profiler. So far these are titles only. A 2023 branch by another
+developer (achaulk/LuaJIT `ngc`, from #38's comments) uses "a type-segregated two-level dense bitmap arena allocator", bump
+allocation for data that holds no pointers, and `mremap` for huge blocks.
+
+### nfcast's collector, and what it took over
+
+nfcast's collector is stop-the-world mark and sweep at safe points ([ast.md](ast.md), "Values and the heap"). Every object is
+its own `malloc`, chained in one list, with a mark byte in its header. Three of LuaJIT's items cost little here and are done:
+
+- **Auxiliary memory.** `State::adjust_bytes(delta)` counts memory the collector did not allocate. `State::host_bytes(h, n)`
+  says that host object `h` keeps `n` bytes besides itself; they are subtracted when `h` is collected
+  (`HostObject::gc_extra`). The pacing sees that memory, so a loop that drops host objects holding large buffers collects along
+  the way instead of growing (`tests/ast/engine.cpp`, "memory accounting and limits": 200 objects of 1 MB each).
+- **A memory limit.** `State::memory_limit` (`NFCAST_MEMORY_LIMIT=64M`) is a ceiling on the heap.
+  - A safe point that finds the heap above it collects. If the heap is still above the limit afterwards, it raises
+    "not enough memory", as Lua does: a plain string with no position, which `pcall` catches.
+  - A single allocation that would take the heap past 1.5 times the limit raises the same error before taking the memory
+    (`string.rep("x", 1 << 26)`).
+  - The message itself is allocated with the limit off.
+  - The collection threshold never goes past the limit.
+  - `Stats::gc_oom` counts these errors.
+- **The pause.** `State::gc_pause`, and `collectgarbage("setpause", n)`, which returns the previous value as Lua does. The next
+  collection starts at `n` percent of what the last one left, 200 by default and at least 1 MB.
+
+Table arrays already grew with `realloc`, which in glibc takes `mremap` for large blocks: the fix achaulk's branch needed for huge
+blocks.
+
+The arena design is the bigger step. It is worth doing, but it touches nfcast's whole heap:
+
+- Size-segregated arenas with block and mark bitmaps would replace the per-object `malloc`, the 8-byte list link and the mark
+  byte, and the sweep would become word operations on bitmaps instead of a walk over a linked list. This change can stay inside
+  `nfcast_core.cpp`, as long as the layout of `Table`, which the C tier and the JIT read, does not change.
+- Incremental and generational collection both need a write barrier on every store into a table, a cell or an upvalue. In nfcast
+  those stores happen in the interpreter's nodes and also in the code that the C tier and the JIT generate. The quad-color
+  scheme keeps the barrier cheap (newly allocated objects need none), but it still has to be added to all three.
+
 ## Not done, and possible next steps
+
+- The arena allocator with bitmaps, then generational collection (above).
 
 - `??`, safe navigation, keyed compound assignment and `...name` reads in the C tier and the JIT, which means lowering BindNode,
   TempNode and VaIndexNode. In the JIT the first two would be a store and a load of a frame slot.

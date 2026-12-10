@@ -395,7 +395,14 @@ void b_collectgarbage(State& S, Args a, Rets& r, Native&) {
     r.push(Value::boolean(true));
   } else if (opt == "incremental" || opt == "generational") {
     r.push(S.strv("incremental"));
-  } else if (opt == "stop" || opt == "restart" || opt == "setpause" || opt == "setstepmul") {
+  } else if (opt == "setpause") {  // the pause in percent (State::gc_pause); returns the previous one
+    int prev = S.gc_pause;
+    if (a.n >= 2 && a.v[1].is_number()) {
+      double p = a.v[1].t == T_INT ? static_cast<double>(a.v[1].i) : a.v[1].d;
+      S.gc_pause = p < 100 ? 100 : p > 1000000 ? 1000000 : static_cast<int>(p);
+    }
+    r.push(Value::integer(prev));
+  } else if (opt == "stop" || opt == "restart" || opt == "setstepmul") {
     r.push(Value::integer(0));
   } else {
     S.arg_error(1, "collectgarbage", "invalid option '" + opt + "'");
