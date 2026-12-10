@@ -21159,7 +21159,7 @@ static uint64_t mmtk_now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-void mrbbc_mmtk_sweep(void) {
+int mrbbc_mmtk_weak(MmtkVisit visit, void *ctx) {
   uint64_t t0 = mmtk_now_ns();
   long total = 0;
   int k;
@@ -21182,6 +21182,9 @@ void mrbbc_mmtk_sweep(void) {
   if (!gc_forced) gc_threshold = auto_threshold();
   gc_allocated = 0;
   gc_busy = 0;
+  (void)visit;
+  (void)ctx;
+  return 0;   /* no weak references: one call, the sweep */
 }
 
 /* The fields of obj (traverse) and the roots (mark_roots), each object given to visit: tools/mmtk-mrbbc's scans. */
