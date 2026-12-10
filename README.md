@@ -72,6 +72,8 @@ tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
 ./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
+scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR, no assembler or linker (docs/notes/qbe-mir.md)
+tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".
