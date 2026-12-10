@@ -2191,7 +2191,125 @@ Not done:
 - blocks and bodies with a catch table;
 - reuse across a collection;
 - stack allocation proper, and scalar replacement (the instance variables in registers). Both need the object never to
-  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined.
+  be seen by a call the lowering cannot resolve, and in the open world any call can be redefined. Stack allocation: done,
+  with a move to the heap where a call might keep it; see "Objects kept on the stack" below.
+
+#### Objects kept on the stack
+
+The pools of "Objects that do not escape" reuse a dead instance, but each `C.new` still goes through the runtime's
+`new_simple` and gives an instance at a new address each time, so the inline caches of the instance variables and of the
+sends (keyed by the object's address) miss at nearly every read. A `new` whose instance does not leave the method is now
+made in a slot of the method's C frame (MMC's stack allocation), and it moves to the heap at the first use that might keep
+it. The code is in `mrb_lower.cpp` (`stk_sealed_of`, `stk_safe`, `stk_prepare`, `stk_plan`, `stk_pre`, `stk_send_hook`,
+`stk_post`, `stk_new_rec`) and in `mrbrt.c` (`mrbbc_new_stack`, `mrbbc_new_stack_flt`, `mrbbc_stk_escape`,
+`mrbbc_stk_fix`, `mrbbc_stk_counter`).
+
+**The object.** A slot of `MRBBC_OBJ_REC_BYTES` (512) that the collector does not read (`Ctx::raw_slots`, as the block
+records of "Blocks given to program methods") holds a forward pointer, a collector header with the new `stack` bit, and an
+`MObj` with its inline ivar slots (as many as the class's `ivar_slots`, at most 8). `mrbbc_new_stack` does what the simple
+new does (the site's cell, a plain class, an `initialize` of the program's simple ones) and fills the slot instead of taking
+a pooled or new instance; it answers 0 otherwise, and the site's usual code runs. The object is on no list of the
+collector, so no sweep frees it. `mark_obj` leaves its mark bit clear, so each reach traverses it: its instance variables,
+the heap nodes of the ones added past the slots, and its forward. The reaches are only the frames' registers and slots,
+because nothing of the heap ever refers to one (below), so the traversal ends. The pools never take one (`mrbbc_obj_dead`),
+and a producer never hands one back (`mrbbc_esc_ret`). Under `MRBBC_GC_CONSERVATIVE` (nfcast-rb) the slot is on the C stack
+(QBE's `alloc`, the C backend's locals, the interpreter's `alloca`), whose scan finds the same values.
+
+**Who may see it** (`stk_sealed_of`, `stk_safe`). The instance may go only to:
+
+- an accessor of the program (`attr_reader`, `attr_writer`, `attr_accessor`) whose receiver it is (not a writer's argument);
+- a method body whose parameter at that position is *sealed*: the body is one `esc_flow` analyzes, and the registers that may
+  hold the parameter are read only by a `MOVE`, a conditional jump, `GETIV`/`SETIV` of self (the parameter is self), and as
+  the receiver (self, for a self send) of a send whose name some accessor of the program has. A store, a return (`RETSELF`
+  included), an operator, an index, an array literal, an argument of any call and a `super` make it not sealed.
+
+At each send of such a body that has a sealed parameter as its receiver, the body tests the number the lookup found against
+the accessors of the name. Any other method (the accessor redefined by `def`, `define_method`, `method_missing`) gets every
+register of the body that may hold one of its sealed parameters escaped first, since two parameters may be the same object.
+
+**The sites** (`stk_prepare`, before the lowering). A `new` that `esc_flow` gives a source bit (a simple initializer of its
+arity exists) in a method body `esc_flow` analyzes is a site when:
+
+- no register live after it, other than the one it writes, may hold the instance it made the time before (the slot is filled
+  again, and a register that still held the old one would see the new one);
+- some send that may be passed the instance has a method that keeps it (an accessor or a body sealed at those positions);
+- no such send is in a loop the site is not in (a site before the loop would save one allocation and pay the checks below at
+  every step: vec's `acc` and `d` are not sites);
+- the program names nothing that can reach a frame's registers or every object: `eval`, `binding`, `instance_eval`,
+  `local_variables` and the like, `ObjectSpace`, `each_object`, `count_objects`.
+
+A 4-byte value of a 64-bit target cannot hold a stack address, so that layout has no sites, as for the block records.
+
+**The plan of a body** (`stk_plan`). The stack objects of a body are the instances of its sites and, when some site may pass
+an object to the body, its sealed parameters. From `esc_flow`'s sources and liveness:
+
+- before an instruction that may let a value out (`esc_leaks`, a `RETURN`, an array literal, which may do a later call's
+  work), every register that may hold one of the objects it reads is escaped (`stk_pre`, `mrbbc_stk_escape`);
+- at a send that may be passed one, the hook after the lookup (`stk_send_hook`, next to `esc_send_hook`) jumps past the
+  escapes when the number is a method that keeps it (the accessors when it is only the receiver, and, for the site's own
+  objects, the bodies sealed at those positions); any other number (a method defined later, a builtin, `send`, a native
+  method, the negative number of lower_send's builtin path) escapes every register that may hold them, and copies them
+  again into the argument vector, which was made before the lookup;
+- a send that another path lowers (a builtin such as `dup`, `freeze`, `instance_variable_get`, the shared dispatcher)
+  never runs the hook: its escapes go at the start of the instruction's code (`stk_post`, as `pblk_fallback`);
+- after a send that called a body, the count of moves (`mrbbc_stk_counter`, a runtime word whose address the prologue reads
+  once) is compared with its value before the call; when a callee moved something, every register of the frame that may
+  hold one of the site objects takes the copy (`mrbbc_stk_fix`).
+
+**Escaping.** `mrbbc_stk_escape` leaves any value that is not a stack object. The first escape of an object copies it to a
+heap object with the same class and instance variables (in the same order, Floats kept unboxed), stores the copy in the
+slot's forward and counts a move; every later escape or fix of the same object gives that copy. The forward is marked through
+the slot, so the copy lives while any register still holds the old address. A body escapes only its own registers, so its
+caller replaces its own after the call. The objects reach a body only from a site's frame (every other path escapes them
+first), so one level of callees is all there is to fix.
+
+**The caches.** An ivar cache and a send cache name an object by its address. The pool's reuse keeps that right because a
+reused instance keeps its nodes; a slot is filled again with a new object, possibly of another class, possibly by another
+method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries) keeps the class and the
+initializer's names of what was made there last. Any difference (another class, another `initialize`, an entry another
+address took, an object that gained an instance variable since, which `ivar_new_node` records) bumps the ivar and method
+epochs before the object is made. In a loop the address and the layout stay the same, so the caches hit from the second step
+on: that is most of the gain.
+
+**The open world.** A redefinition of an accessor or of a sealed body is a new method number, so the next call escapes.
+`initialize` redefined changes the cell (the simple new no longer applies, and the site makes a heap object, which every
+escape and fix leaves alone). `object_id`, `dup`, `freeze`, `equal?`, `==`, `inspect`, `send`, `instance_variable_get`
+and `method_missing` are calls the hook does not keep or builtins it never sees, so they get the heap copy, and so does
+everything after them in the frame. An object can be the receiver of an inlined accessor writer that adds an instance
+variable, or of a sealed body that sets one, so the layout entry is dropped then.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| Vec2 (`a.dot(b) + a.len2 + b.x` of two new instances, and `acc = acc.add(Vec2.new(...))`, 200,000 steps each) | 1,328.5 M | 999.1 M | obj 400,001 (and 400,001 reused) to 200,001, with 600,000 on the stack |
+| vec | 95.32 M | 95.40 M | unchanged (its instances come from producers) |
+| nn, arrays, blocks, strings, mandel, iters | | within 0.001% | unchanged (no program objects) |
+
+Valgrind instruction counts, layout 8, QBE. Of the Vec2 gain, the instance variable reads that hit their cache are most of
+it (`mrbbc_getiv_ic_give`, `mrbbc_getiv_ic` and `ivar_node` fall from 320.6 M to 60.4 M); `mrbbc_new_stack` itself costs about what the pool's
+reuse did. vec gains nothing: its loop's instances are made by `add` and `scale` and returned, and its two own `new`s are
+before the loop.
+
+`obj_stack.rb` covers instances read by accessors and by sealed bodies (with both operands the same object), an accessor
+writer, a body that writes self's instance variables and one that adds an instance variable on odd steps (read back as nil
+on the even ones), a global, an array, a return and an ivar that keep one, `dup`, `freeze`, `object_id`, `equal?` and
+`to_s`, two classes with their instance variables in opposite orders made at one site, two methods whose slots share an
+address called in turn, Strings and Arrays held only by the object (run it with `MRBBC_GC_THRESHOLD=1` too), Float
+instance variables (`mrbbc_new_stack_flt`), recursion, an accessor redefined at run time to keep self (a sealed callee moves
+the object, and its caller then holds the copy: `equal?` and a later write agree), sealed bodies redefined to keep their
+arguments, `method_missing`, and a Fiber.
+
+Not done:
+
+- An instance a callee makes and returns (vec's `add`, `scale`): it would need a slot of the caller passed down, a return
+  into it, and a caller that knows which slot its result is in.
+- Scalar replacement (the instance variables in registers): every read of them is a send whose method the lookup decides,
+  so the object would have to be made at any send that does not find the accessor, and the inlined accessor would read the
+  register; with the sealed bodies the object is passed whole anyway.
+- Callees two levels down: a sealed body may pass a parameter only to an accessor. Passing it on to another sealed body would
+  need that body's caller to fix its registers too.
+- Blocks, the main program, bodies with a catch table or a heap frame, and any opcode `esc_flow` does not model (as for the
+  pools), and `new` with keywords, a splat, a block or an `initialize` that is not a simple one.
+- The 4-byte value of a 64-bit target.
 
 #### Array indexing inline
 
@@ -2455,10 +2573,95 @@ define_method body and a Fiber, and Strings made in the blocks.
 Not done:
 
 - A frame with a `map`, `select` or `reject` site stays on the heap, and so a block with one is not inlined: the other
-  path would have to keep a Lazy's block (a closure that owns a heap copy of the frame).
+  path would have to keep a Lazy's block (a closure that owns a heap copy of the frame). Done for a method's and the main
+  program's frame, see "Map frames on the stack, Hash and Range loops" below; a block's is not.
 - Hash#select, reject, map, count, inject and each_with_index, and Range's methods other than each, run through the yield
-  path (the runtime makes their pairs or values first).
+  path (the runtime makes their pairs or values first). Done but Hash#count (the runtime has none), see below.
 - A site in a block with a catch table, at depth 3 or more or making blocks, uses the closure.
+
+#### Map frames on the stack, Hash and Range loops
+
+Two gaps of "Nested blocks and more builtin iterators" are closed (`iter_open_frame`, `emit_iter_closure` in
+`mrb_lower.cpp`; `mrbbc_clo_open`, `mrbbc_gc_leave_open`, `frame_close`, `it_src_begin`, `it_src_next` and `it_keep` in
+`mrbrt.c`).
+
+**Map frames on the stack** (`iter_open_frame`). A method or the main program whose only closures are the blocks of
+iter_inline sites had its frame on the heap as soon as one site was a `map`, `select` or `reject`: when the receiver is not
+one the loop takes, the other path makes the closure and calls the runtime, and a Lazy's `map` keeps the block in its
+Enumerator (an object's Enumerable `map` gives it to the program's `each`, which may keep it too), so the closure had to own
+a heap frame. Such a frame now stays on the stack when the function has no catch table and the blocks of those sites make
+no closure of their own (their closure's frames are then the function's frame alone, as frame and home). The closure is
+handled as Lua handles upvalues:
+
+- **Open.** The other path makes the closure on the stack frame as before, then calls `mrbbc_clo_open(blk, recv)`. A
+  receiver whose builtin runs the block during the call or raises (an Array, a Hash, a Range, an Integer, nil, true,
+  false) leaves it there. Any other receiver gets the closure listed on the frame's record: the outermost record whose base
+  is the closure's frame takes, in its `clo` (free on a record of a stack frame), an Array of its opened closures, which the
+  collector marks. While the function runs, the closure reads and writes the frame itself, so a Lazy forced in the method
+  sees the method's later assignments and the method sees the block's.
+- **Close.** The function's exit calls `mrbbc_gc_leave_open` instead of `mrbbc_gc_leave` (root_frame, `Ctx::open_frame`).
+  When the record lists closures (`frame_close`) the frame is copied to a heap frame, and each listed closure's frame, home
+  and disp entries that pointed at the stack frame take the copy and own it (`frame_o`, `home_o`, `disp_o`), as
+  `mrbbc_clo_own_top` makes a closure of a heap frame. A raise past the frame (`raise_record`, before its `longjmp`) closes
+  the records between the top and the guard's (`RuntimeGuard::gc`, `frames_close_to`); `open_frames` counts the records
+  with a list, so a raise walks nothing in the common case. A closure run after the method returned reads the values the
+  frame had at its exit, as it would read the heap frame; its `return` and `break` find no live home, as before.
+
+The record stays a stack record for every receiver the loops take, so the common path costs one more call only on the
+other path. A block with a `map`, `select` or `reject` site still has a heap frame (its closure's home and disp are frames
+of other records, or of a closure that owns them, which the runtime cannot always find), so it is still not inlined.
+
+**Hash and Range loops** (`it_src_begin`). The Array kinds of a site now also take a Hash for `map`/`collect`,
+`select`/`filter`, `reject`, `sum`, `inject`/`reduce` with and without a value, `each_with_index`, `each_with_object`,
+`any?` and `all?`, and a Range of Integers (fewer than 2**20 values, as mrbbc_iter) for those and `count`. The receiver's
+kind (st[9]) is the site's with `IT_SRC_HASH` or `IT_SRC_RANGE`:
+
+- A Hash's methods walk the pairs it had at the start: st[1] holds its keys and values in turn (mruby's Hash#each, which
+  its Enumerable methods and select and reject call, walks keys and values taken first), so a pair added, changed or
+  deleted in the block does not change the walk. Each step makes the `[key, value]` pair (one argument, which a block of
+  `|k, v|` spreads), or, for map, select, reject, sum, count, any? and all? with a block of exactly two required
+  parameters, passes the key and the value as two arguments (`IT_SRC_PAIR2`, the site's `pairs2`), which binds the same.
+  inject passes the accumulator and the pair, each_with_index the pair and the index, each_with_object the pair and the
+  object. `select` and `reject` build a Hash of the kept pairs of the start (`it_keep`); the other results are the Array
+  methods' (map an Array, inject the accumulator, each_with_index the receiver). The runtime's own Hash#select and reject
+  (`hash_filter`) walk the pairs of the start too now; they read the live Hash, which mruby does not.
+- A Range's values are its Integers from st[2] up to st[1] (st[8] is the first, for each_with_index's index), made one
+  at a time: no Array of the values. The last value lowers the bound instead of stepping past it (no overflow at the
+  largest Integer).
+- `sum` adds Integers inline and takes the values' `+` (`mrbbc_binop`) for anything else, a Float, an overflow or a
+  program's `+`, as the runtime's `sum` with a block does (the Array loop raised NotImplementedError there). `inject(sym)
+  { }` is left to the runtime (mruby takes the Symbol as the operator).
+- `mrbbc_it_ary`, the step of the one-item kinds, takes an Array's item while st[1] is nil (a Hash and a Range set it)
+  and goes to `mrbbc_it_next` otherwise; `mrbbc_it_post` and `mrbbc_it_end` dispatch on the kind's low bits.
+- The runtime's Range#sum and count with a block, each_with_index and each_with_object were NoMethodError; they run on
+  the Range's values now (`RANGE_AS_ARRAY`), so the other path and the loop agree. Hash#count is still not a method of the
+  runtime, and a site leaves it to the runtime.
+
+On a micro-benchmark of Hash#map, select, reject, sum and inject over 10 pairs and Range#map, select, reject and inject
+over 20 values (3,000 rounds; valgrind, layout 8, QBE) the count falls from 424.2 M to 235.5 M instructions, and the
+allocations from 30,000 closures, 6,000 heap frames and 186,000 Arrays to no closures, no heap frames and 57,000 Arrays
+(the results, the pairs of the start, the pairs of an `inject` block that takes `(k, v)`). With Range#sum in place of
+reject (which the runtime could not run before) it is 234.6 M. A method that runs `map`, `select` and `reject` on an
+Array 20,000 times keeps its frame on the stack: 193.7 M to 192.9 M instructions and 16.3 MB to 8.8 MB allocated (20,000
+heap frames fewer). On bench2, iters loses its 3,000 heap frames but goes from 475.4 M to 477.0 M (the steps' kind
+checks), blocks from 202.7 M to 203.0 M, nn loses its one heap frame (38.32 M to 38.34 M); arrays, vec and mandel do not
+change.
+
+`blocks_iter_hash_range.rb` covers the Hash methods with blocks of one, two, three and a rest parameter and a pattern,
+empty receivers, break, next, a return from the block, a raise across the loop, mutation in the block (select, reject,
+map, sum, each_with_index), floats and big integers in sum, the Range methods with exclusive, empty and negative ranges,
+nested loops of both, Strings made in the blocks, and a lambda's body that runs the runtime's methods (Range#sum, count,
+each_with_index, each_with_object, Hash#select and reject with mutation). `blocks_iter_open_frame.rb` (CRuby's run)
+covers a Lazy's map, select and reject kept past the method, assignments after the site seen by the forced Lazy, a
+counter in the frame updated after the method returned, a raise out of the method that closes the frame, recursion with
+an open frame at each level, and Strings in the copied frame.
+
+Not done:
+
+- A block's frame with a `map`, `select` or `reject` site (see above), and a site whose block makes closures.
+- A frame with a catch table, whose regions have records of the same frame.
+- Hash#count (no runtime method), Range#step, a Range of other bounds, and the pairs of an `inject` or
+  `each_with_index` block of a Hash, which are still made one per step.
 
 #### Blocks given to program methods
 
@@ -2627,10 +2830,180 @@ Valgrind instruction counts, layout 8, QBE. Mandelbrot allocates nothing now, bu
 worse once the locals no longer need boxing at the return. Of the other benchmarks, arrays goes from 74.4 M to 72.3 M and
 strings from 118.4 M to 118.0 M; blocks from 197.7 M to 202.5 M: `s += x * x` in a block now keeps the product unboxed
 across its SETUPVAR, and on Integers that costs the unboxed operator's flag tests. Not done: Float items of an Array (nn's remaining 60,000 are
-`w[j] += ...` stores), a Float returned by a method with a catch table or through a block, a double given out of an
+`w[j] += ...` stores; done, see "Float items of Arrays" below), a Float returned by a method with a catch table or through a block, a double given out of an
 instance variable to a local (that would need the variable's box to be made later, or its identity to be its bits), a
 free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where
 the lowered code does not read Floats.
+
+#### Float items of Arrays
+
+After "Floats across calls", nn's 60,004 remaining boxes were its `w[j] += 0.01 * err * row[j]` stores: a Float that an
+operator computed in a double was boxed only to be put in an Array, and read back by the next operator. An Array may now
+keep such an item unboxed, in the layouts where the lowered code reads Floats (`flt_inline`: a value word as wide as a
+pointer).
+
+- **The representation.** `MAry` has a fourth field, `fd`, the doubles of the unboxed items (NULL until the first one). An
+  unboxed item is the word 8 (`MRBBC_W_FLTIV`, as for instance variables: an immediate the collector skips, never a
+  value) and its double is `fd[i]`. Only an Array whose header has the new `fitems` bit (bit 4 of the byte after the
+  kind) holds such items.
+- **Who sees them: no runtime code.** `mrbbc_ary_lit`, the literal arrays of the lowered code, sets `fitems` on the
+  Array it hands back. `ary_of`, through which the runtime reads every Array (about 490 places, the gems and the
+  compatibility layer's `RARRAY_PTR` included), clears it: when the bit is set it calls `ary_flt_seen`, which boxes the
+  unboxed items into their slots, frees `fd` and clears the bit for good (it is never set again). So an Array has unboxed
+  items only while no runtime code has read it since it was made, and no runtime code can hold its items across a call
+  back into the lowered code (an `each` that yields to a block storing into the same Array has read it first). Every
+  runtime path (each, map, sort, dup, inspect, ==, hash, Marshal, pack, a nested Array's inspect, ...) sees boxed
+  values, unchanged. `ary_flt_seen` runs inside `ary_of`, where a caller may hold new objects in C locals only, so it
+  allocates its boxes without collecting (the next allocation collects). The collector skips the word 8, and
+  `free_object` frees `fd`.
+- **Stores** (`fset_at`, `fset_move`, `emit_ary_set_flt`). A SETIDX whose value is an operator's (`+ - * /`) unboxed
+  result, directly (`a[i] = x * y`) or through a MOVE into the value register (`w[j] += ...`, across instructions that do
+  not touch it), stores the double when the receiver is an Array with `fitems` and not frozen and the index is in range:
+  the item becomes 8 and `fd[i]` the double (`mrbbc_ary_fd` makes `fd`, one double per item of room, at the first such
+  store; the length cannot change while the bit is set, as only the runtime changes it). Neither the value register nor
+  R[a], where SETIDX leaves its value, may be read after it. Otherwise (a Hash, a frozen Array, an index past the end,
+  an Array the runtime has read or made) the Float is boxed into the value register and the ordinary paths run. Only an
+  operator's result is stored so: it has no box yet. A local's Float may have one (`x = a * b; v[0] = x; v[0].equal?(x)`),
+  so a MOVE from an unboxed local boxes as before.
+- **Reads** (`fidx_site`, `emit_ary_fitem`). The inline GETIDX (`emit_ary_get`) tests the item for 8. When its result is
+  read by a Float operator (`unboxed_reader`, operators only, as for an instance variable), it gives the double to that
+  operator and leaves the register. Any other read boxes the item into its slot first (`mrbbc_ary_fbox`), so this read
+  and every later one, the runtime's included, give the same object (`a[0].equal?(a[0])`, a stable `object_id`).
+- **Only where a store can happen** (`fitem_scan`). A program none of whose functions has both a SETIDX and a `+ - * /`
+  never makes an unboxed item, and its GETIDX neither tests for one nor gives a double (which would cost an Integer
+  operand of the reader a flag test: the pairs-and-minimums benchmark lost 3% with it). A module of the open world
+  (`--module`) always tests, as another module may store one.
+- **The iterators.** `mrbbc_it_begin` reads an Array receiver through `ary_of`, so the steps of the inline iterators
+  (`it_ary_step`, `mrbbc_it_next`) read it without the test.
+
+The identity of an item stays as it was: a double given out goes only to a Float operator, and an item's box is made once,
+by the first read that needs a value, and kept in the slot. `x = a[0]; a[0] += 1.0; x` keeps the old Float (a store makes
+a new item, as before). `float_ary_items.rb` covers the perceptron, value reads before and after a store, the runtime's
+readers (each, map, sort, dup, ==, hash, join, include?, index, first, last, reverse, min, max, to_s, inspect), stores
+after the runtime read the Array, an Array nested in another and in a Hash, a store past the end, a Hash and an
+`Array.new` receiver, Integer and `nil` items, negative indices, more items than the inline ones, a literal made in a loop
+(run it with `MRBBC_GC_THRESHOLD=1` too); `rterr/float_ary_items_frozen.rb` a frozen Array with unboxed items.
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| nn (a perceptron, 5,000 epochs) | 60,004 | 7 | 38.3 M | 33.4 M |
+| vec | 1 | 1 | 95.3 M | 95.3 M |
+| mandel | 0 | 0 | 137.5 M | 137.5 M |
+| arrays | 0 | 0 | 72.3 M | 72.3 M |
+| blocks | 0 | 0 | 202.7 M | 202.7 M |
+| strings | 0 | 0 | 118.4 M | 118.8 M |
+| iters | 0 | 0 | 475.4 M | 476.3 M |
+
+Valgrind instruction counts, layout 8, QBE. The test in `ary_of` costs strings and iters a little (+0.35% and +0.2%):
+GCC saves more registers in `mrbbc_send0` and `mrbbc_it_next`, which read Arrays on paths these programs do not take.
+Not done: the items of an Array the runtime made (`Array.new(n, 0.0)`, `map`'s result, `dup`) or that it has read once
+(an Array passed to a method that only indexes it is still read inline; one given to `each` is not), a literal whose
+items are operator results (`[x * 2.0, y]` boxes them, then they are kept boxed), a Float method result or local stored
+into an Array, and a Float item of an Array read by a value read and then by an operator (it is boxed in its slot).
+
+#### Wider Float returns, and rest parameters walked by a block builtin
+
+##### Wider Float returns
+
+"Floats across calls" gave a method's unboxed Float to a caller only from a RETURN that came right after the operator,
+in a body without a catch table. `flt_ret_wide` (`mrb_lower.cpp`) takes three more shapes, and `flt_ret` asks it when its
+own pass finds none:
+
+- **Joins.** `if c then x * 2.0 + y else y * 2.0 + x end`, a ternary or a `case` as the method's value compile to a
+  RETURN that a jump lands on, with an operator's result reaching it on each path. The body is taken when the RETURN's
+  fallthrough or a `JMP` to it comes right after a `+ - * /` of its register. The lowering folds the jump into the
+  return (`FretFold`): a `JMP` to a RETURN of a temporary that holds an unboxed result there is lowered as that RETURN
+  (`emit_fret_give`, then the return), and so is the end of the instruction that falls into it (`fret_fold_emit`).
+  `unboxed_reader` takes such a jump or fallthrough as the value's reader, so an operator's result or a call's given
+  double stays unboxed up to it. Each path gives its own double; a path whose value is not unboxed (a literal, an
+  Integer, a String) jumps to the RETURN as before and returns its value. A RETURN with code of `esc_plan`'s around it is
+  not folded, and only a body without a catch table folds.
+- **Returns of another method's value.** `def fwd(x) = pick(x, 1.0)`: a RETURN right after a blockless call of its
+  register to a name some body of which may give its Float (`fret_target`), or a RETURN of a local such a call's value is
+  moved into. The call asks (it is a `fret_site`, whose reader is the RETURN), and the RETURN gives what it got. The
+  answer for a body is set to no while it is being decided, so mutual recursion ends; the first body asked keeps the
+  answer it got then (`odd_even` and `even_odd` in the test).
+- **Bodies with a catch table** whose handlers are all rescues (`flt_ret_catches_ok`): their RETURNs outside every
+  protected region are in the method's own function, which took the request, so `def f(s); y = begin ... rescue ... end;
+  y * 0.5; end` gives its double. `unboxed_reader` takes a RETURN as the reader only outside the regions (a region's
+  function has no request), and an ensure clause's returns, held through `retpend`, are not taken.
+
+`flt_reg_use` no longer counts R[a] as read by a self call (`SSEND`, `SSEND0`): the call writes self into its own
+vector, and R[a] only takes the value. `s += a(f); s += b(f)` read R[a] of the second call as live after the first one's
+value, so the first call's value was not unboxed for its `+`.
+
+The protocol is unchanged: the caller asks only in the branch that calls the body's function directly, the request and
+the given double are the runtime's (`mrbbc_fret_ask`, `_take`, `_give`, `_got`), and every other path (a redefinition, a
+body that gives nothing, `method_missing`, `__send__`, a native method) returns a value. `float_ret_wide.rb` covers
+if/else, ternaries, `case`, a literal on one path, Integer and String values on others, forwarding through two methods,
+a local from a call, mutual recursion, a rescue in the middle and around the body, readers in locals, comparisons and
+arrays, `method_missing`, `__send__`, and redefinitions of the callees at run time.
+
+Not done:
+
+- A RETURN in a protected region (the `a / b` of `def f(a, b) = a / b rescue 0.0` is in the region's function, which has
+  no request): the request would have to be kept in the frame for the region's functions, and a JMP out of a region to
+  the RETURN folded into the region's own return.
+- A `return` from a block (RETURN_BLK unwinds to the method through `mrbbc_unwinding`): the method's request would have
+  to be read by the block, which is a function of its own, and the double held across the unwind.
+- A method that returns an instance variable it reads (`def x = @x` without `attr_reader`): giving the double out of the
+  variable keeps its identity only when the caller's reader is an operator (`kFretAcc`'s rule), so such bodies would need
+  a second kind of target whose callers ask only then.
+- Float block results. A block's value goes to `mrbbc_it_post` (inject's accumulator, map's Array, sum's total) or to
+  the block's caller as a value, and the accumulator is the next step's block argument; keeping it unboxed would need the
+  block function to take and give doubles across its own entry, and map's would need Float items of an Array. `sum` with
+  a block, and the blockless `sum`, take Integers only (`vals_sum`, `MRBBC_IT_SUM`), as before.
+- Calls whose callee returns an Integer still ask (the reader is a Float operator, which may get either); the request
+  costs a store and a load on each such call, and a call of a body that may give now asks where it did not before:
+  iters goes from 475.4 M to 476.0 M instructions.
+
+Found on the way and not changed: `c = 1.5 * 3.0; d = c; c.equal?(d)` is false (mruby: true), already before this
+change. A MOVE of an unboxed local into another copies the double, and each local makes its own box when a reader
+needs a value.
+
+##### Rest parameters walked by a block builtin
+
+"Rest parameters that do not escape" made the Array for `xs.each { }`. `vrest_iter_site` adds one more use that keeps the
+count: a `MOVE d R(rest)` whose temporary is, a few instructions later (its arguments and its `BLOCK`, which must leave
+`d` and R(rest) alone), the receiver of an `iter_inline_sites` site of an Array's builtin: each, map, select, reject,
+inject with and without a value, sum, count, any?, all?, each_with_index or each_with_object. The site's loop
+(`emit_iter_inline`) begins with `mrbbc_it_vbegin` and steps with `mrbbc_it_vstep`, which pass the extra registers. For
+the count, the loop's slot is set up as for an Array, with the count in `st[0]` and a mark in `st[8]` (which the Array
+kinds do not use), and each step reads `ext[1 + i]`. For an Array (more than eight elements, or one that an earlier use
+made) they are `mrbbc_it_begin` and `mrbbc_it_next`. The block cannot reach R(rest) (`vrest_tree_clean` rejects a
+block that reads it), so nothing changes the elements under the loop.
+
+The value of each and each_with_index is the receiver. When a straight path from the call may read the call's register
+before writing it (or leaves through a jump), the Array is made after the loop (`mrbbc_vrest_make`), and R(rest) holds it
+from then on when it still holds the count, so `e = xs.each { }; e.equal?(xs)` is true. The loop's other path (a
+receiver the builtin does not take) makes the Array first too, though a rest's receiver is always one the loop takes. A
+map, select or reject site of a rest copy no longer puts the frame on the heap (`vrest_stack_sites`): its receiver is
+never a Lazy, so its other path does not keep the block.
+
+The blockless `xs.sum` is one of the `SEND0`s that keep the count too (code 4 of `mrbbc_vrest_send0`, `vals_sum` of the
+registers, so `def sum3(*xs) = xs.sum` makes no Array).
+
+`vrest_iter.rb` checks each kind with 0 to 10 arguments: each's value returned, compared with `equal?` and followed by a
+mutation, break, next and return in the block, sizes and indexes before the loop, a mutation that makes the Array before
+it, a raise across it, Strings made in the block, keyword and optional parameters around the rest, and a forwarding call
+after a loop.
+
+Not done: `*args` passed whole to a method that only indexes it (the parameter side of "Arrays that do not escape"); a
+site in a block (the rest is a method's, and a block that reads it keeps the Array); and Hash and Range kinds, which a
+rest never is.
+
+| Program | Before | After | Allocations before | after |
+| --- | --- | --- | --- | --- |
+| fret | 659.8 M | 610.4 M | 1,001,002 Floats | 600,001 |
+| vrest_it | 2,019.4 M | 1,185.4 M | 1,200,000 Arrays, 200,000 heap frames | 200,000 Arrays |
+
+Valgrind instruction counts, layout 8, QBE. `fret` calls five methods 200,000 times (`clamp` with two early returns,
+`pick` with an if/else, `norm2` returning a local, `safe_div` with a rescue, `lerp` with an early return of a local); its
+remaining Floats are the boxed arguments (`f`, `f - 0.5`) and `safe_div`'s quotient, made in its protected region.
+`vrest_it` calls `sum3(*xs) = xs.sum`, an each, a count, an inject with a value and a map over `*xs` 200,000 times; its
+remaining Arrays are map's results. On the other
+benchmarks: arrays 72.3 M (72.3 M before), blocks 202.9 M (202.7 M), strings 118.4 M (118.4 M), vec 95.3 M (95.3 M), nn
+38.3 M (38.3 M), mandel 137.5 M (137.5 M) and iters 476.0 M (475.4 M), with the same allocations.
 
 ### Opcodes
 
