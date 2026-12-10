@@ -880,6 +880,8 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v);
 /* classes and modules: a module (MODULE), a constant of a class by path (Foo::X), and constants set in a body or at the top level */
 void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
+/* mrbbc_getmcnst for a name that may not outlive the call (it skips the constant cache) */
+void mrbbc_getmcnst_dyn(MV *dst, const MV *cbase, const char *name);
 void mrbbc_setconst(const MV *target, const char *name, const MV *val);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
