@@ -984,7 +984,14 @@ module UopGen
           if (i < n) memcpy(d + i, s + i, n - i);
         }
 
-        typedef struct { int start, count, threads, rc; uint64* t; int tLen; int flags; const uint8* in; int inLen; } job_t;
+        typedef struct { int start, count, threads, rc; uint64* t; int tLen; int flags; const uint8* in; int inLen; int iters; } job_t;
+        #define G_ITERS_MAX 128
+        static unsigned char* g_iter_out;
+        static int g_nonstate_bytes(void) {
+          int n = G_OUT_BYTES;
+          for (int k = 0; k < G_NSTATE; k++) n -= G_ST_LEN[k];
+          return n;
+        }
         #define GRAPH_STACK (256 * 1024)
         static char g_gstack[GRAPH_STACK] __attribute__((aligned(128)));
 
@@ -1003,17 +1010,31 @@ module UopGen
               off += (G_IN_BYTES[i] + 127) & ~127u;
             }
           }
-          if (j->rc == 0) {
-            unsigned long long t0 = HAP_perf_get_time_us(), last = t0;
+          /* flags bits 24-30: a whole-program run repeated that many more times (G_ITERS_MAX in all), the recurrent state looped back
+           * after each; the outputs other than the state are kept per run (g_iter_out), and returned one run after another */
+          const int iters = j->start == 0 && j->count == G_NCALLS ? ((j->flags >> 24) & 0x7f) + 1 : 1;
+          if (j->rc == 0 && iters > 1 && !g_iter_out && !(g_iter_out = (unsigned char*)malloc((size_t)G_ITERS_MAX * g_nonstate_bytes() + 128)))
+            j->rc = AEE_ENOMEMORY;
+          unsigned long long t0 = HAP_perf_get_time_us();
+          for (int it = 0; j->rc == 0 && it < iters; it++) {
+            unsigned long long last = HAP_perf_get_time_us();
             for (int i = 0; i < j->count; i++) {
               g_call(j->start + i, g_R);
-              if (1 + i < j->tLen) { unsigned long long now = HAP_perf_get_time_us(); j->t[1 + i] = now - last; last = now; }
+              if (it == 0 && 1 + i < j->tLen) { unsigned long long now = HAP_perf_get_time_us(); j->t[1 + i] = now - last; last = now; }
             }
-            j->t[0] = HAP_perf_get_time_us() - t0;
             if (j->start + j->count == G_NCALLS)
               for (int k = 0; k < G_NSTATE; k++)  /* state loop-back (an in-place state was written into its input by its last kernel) */
                 if (!G_ST_INPLACE[k]) g_copy(g_R[G_IN_REG[G_ST_IN[k]]], g_R[G_OUT_REG] + G_OUT_OFF + G_ST_OFF[k], G_IN_BYTES[G_ST_IN[k]]);
+            if (iters > 1) {  /* this run's outputs other than the state */
+              const unsigned char* o = g_R[G_OUT_REG] + G_OUT_OFF;
+              unsigned char* d = g_iter_out + (size_t)it * g_nonstate_bytes();
+              int cur = 0;
+              for (int k = 0; k < G_NSTATE; k++) { memcpy(d, o + cur, G_ST_OFF[k] - cur); d += G_ST_OFF[k] - cur; cur = G_ST_OFF[k] + G_ST_LEN[k]; }
+              memcpy(d, o + cur, G_OUT_BYTES - cur);
+            }
           }
+          j->t[0] = HAP_perf_get_time_us() - t0;
+          j->iters = iters;
           qurt_hvx_unlock();
           qurt_thread_exit(0);
         }
@@ -1057,7 +1078,7 @@ module UopGen
           for (int i = 0; i < G_NREG; i++) if (G_REG_VTCM[i] >= 0) g_R[i] = gv + G_REG_VTCM[i];
         #endif
           memset(t, 0, tLen * sizeof(uint64));
-          job_t j = {start, count, threads, 0, t, tLen, flags, in, inLen};
+          job_t j = {start, count, threads, 0, t, tLen, flags, in, inLen, 1};
           qurt_thread_attr_t ta; qurt_thread_attr_init(&ta);
           qurt_thread_attr_set_stack_addr(&ta, g_gstack); qurt_thread_attr_set_stack_size(&ta, GRAPH_STACK);
           qurt_thread_attr_set_priority(&ta, qurt_thread_get_priority(qurt_thread_get_id()));
@@ -1068,7 +1089,10 @@ module UopGen
           hmx_rt_release(&g_hmx_rt);
         #endif
           if (created || j.rc) return AEE_EFAILED;
-          if (start + count == G_NCALLS) {
+          if (j.iters > 1) {  /* the runs' outputs other than the state, one run after another */
+            const int n = j.iters * g_nonstate_bytes();
+            memcpy(out, g_iter_out, n < outLen ? n : outLen);
+          } else if (start + count == G_NCALLS) {
             const unsigned char* o = g_R[G_OUT_REG] + G_OUT_OFF;
             if (outLen > 0) {
               /* the output without the state slices the caller left out; G_ST_OFF is ascending */

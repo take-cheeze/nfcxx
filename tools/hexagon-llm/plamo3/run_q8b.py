@@ -72,6 +72,41 @@ def slot_mask(mask, wsel, wmask):
     return out
 
 
+def generate_loop(call, prompt, rows, cache_len, max_new, steps, eos=()):
+    """One sequence on a --loop program (export_q8b.py --loop): call(tokens, positions, iterations) runs it and returns token_out
+    per run ([iterations, rows]); tokens / positions None = the device's own (its next_tokens / next_position_ids state).
+    The prompt goes in blocks of `rows` (padding rows at position -1); then each call decodes `steps` tokens from row 0, the
+    device feeding each token back. Tokens after a stop token are dropped (a call may run past one). -> (tokens, calls)"""
+    out, calls, p = [], 0, 0
+    tok = None
+    for s in range(0, len(prompt), rows):
+        blk = prompt[s: s + rows]
+        t = np.zeros(rows, np.float32)
+        t[: len(blk)] = blk
+        pos = np.full(rows, -1, np.int64)
+        pos[: len(blk)] = np.arange(s, s + len(blk))
+        tok = int(call(t, pos, 1)[0][len(blk) - 1])
+        calls += 1
+    p = len(prompt)
+    out.append(tok)
+    t = np.zeros(rows, np.float32)
+    t[0] = tok
+    pos = np.full(rows, -1, np.int64)
+    pos[0] = p
+    first = True
+    while out[-1] not in eos and len(out) < max_new and p + 1 < cache_len:
+        n = min(steps, max_new - len(out), cache_len - 1 - p)
+        got = call(t if first else None, pos if first else None, n)
+        calls += 1
+        first = False
+        for x in got[:, 0]:
+            out.append(int(x))
+            p += 1
+            if out[-1] in eos or len(out) >= max_new:
+                break
+    return out, calls
+
+
 def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
     """Greedy decoding of several prompts, batch of them at a time, over step(spec) -> the greedy token after each row
     (spec as batch_inputs takes it). Each pass gives every decoding sequence one row first, then fills the rest with
@@ -166,6 +201,9 @@ def main() -> int:
                     help="programs exported with --split-scores or --concat-attn: the mask as [rows, cache + rows] (the cache "
                          "before the pass, then the block's rows) instead of over the cache slots after the pass's writes")
     ap.add_argument("--batch-file", help="--batch: one text per line (default: --text)")
+    ap.add_argument("--loop", type=int, default=0,
+                    help="programs exported with --loop (one program): decode this many tokens per call on the device, the "
+                         "texts one at a time (--batch 1)")
     ap.add_argument("--out-ids", help="--batch: write each sequence's output token ids here (JSON)")
     ap.add_argument("--sim-head-terms", type=int, default=0, help="host LM head quantized like export_q8b's int4 head")
     a = ap.parse_args()
@@ -253,6 +291,49 @@ def main() -> int:
             lg = np.zeros((len(toks), head_T.shape[1]), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
             lg[np.arange(len(toks)), toks] = 1.0
         return lg
+
+    if a.loop:
+        texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
+            else [a.text]
+        prompts = [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts]
+        (name, _, _), = groups
+        nst = 2 * L  # the caches' state inputs
+        cold = [name not in ran]
+
+        def call(tokens, positions, iters):
+            inputs = [tokens if tokens is not None else np.zeros((0,), np.float32),
+                      positions if positions is not None else np.zeros((0,), np.int64)]
+            inputs += [np.zeros((0,) if not cold[0] else (nkv, C_, hd), np.float32)] * nst
+            cold[0] = False
+            if iters > 1:
+                inputs.append(np.array([iters], np.int64))
+            tr = time.time()
+            resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
+            tm["rpc"] += time.time() - tr
+            for e in resp.profile:
+                if e.name == "hexagon_run":
+                    tm["device"] += e.duration_us / 1e6
+            return np.asarray(resp.outputs[0]).reshape(iters, RW)
+
+        t0 = time.time()
+        outs, calls = [], 0
+        for pr in prompts:
+            # each text starts on a fresh cache: its prompt's positions overwrite the slots, and the mask hides the rest
+            o, c = generate_loop(call, pr, RW, C_, a.max_new, a.loop, set(STOP))
+            outs.append(o)
+            calls += c
+        dt = time.time() - t0
+        n_tok = sum(len(o) for o in outs)
+        for t, o in zip(texts, outs):
+            try:
+                print(f"{t} -> {tokenizer_call(a.checkpoint, 'decode', o)}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"{t} -> {o} (decode failed: {e})", flush=True)
+        if a.out_ids:
+            json.dump(outs, open(a.out_ids, "w"))
+        print(f"{len(prompts)} sequences, {a.loop} tokens a call: {n_tok} tokens in {dt:.2f}s ({n_tok / dt:.2f} tokens/s), "
+              f"{calls} calls; rpc {tm['rpc']:.2f}s (device {tm['device']:.2f})", flush=True)
+        return 0
 
     if a.batch:
         texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
