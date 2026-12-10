@@ -1081,6 +1081,65 @@ void Fn::compile() {
   if (g_addr_space && g_device_checks) drop_frame_null_checks();
   if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_merge) merge_check_traps();
+  if (g_dead_frame) drop_dead_frame();
+}
+
+void Fn::drop_dead_frame() {
+  if (!sp_set_ || sp.empty() || spl.empty()) return;
+  // the %registers of a line, in order
+  auto regs_of = [](const std::string &l) {
+    std::vector<std::string> r;
+    for (size_t k = l.find('%'); k != std::string::npos; k = l.find('%', k + 1)) {
+      size_t e = k + 1;
+      while (e < l.size() && (isalnum(static_cast<unsigned char>(l[e])) || l[e] == '_' || l[e] == '.')) e++;
+      while (e > k + 1 && l[e - 1] == '.') e--;
+      r.push_back(l.substr(k, e - k));
+    }
+    return r;
+  };
+  // the frame pointer's two definitions (mov of the depot, cvta.local), then the registers made from it by an unguarded
+  // add of a constant or a copy, in the prologue and the body; any other mention of them (a load, a store, a call's
+  // argument, a guarded line) keeps the frame
+  std::unordered_set<std::string> frame = {sp, spl};
+  auto derives = [&](const std::string &l) {
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l[i] == '@') return false;
+    const bool add = l.compare(i, 8, "add.u64 ") == 0 || l.compare(i, 8, "add.s64 ") == 0;
+    const bool mov = l.compare(i, 8, "mov.u64 ") == 0 || l.compare(i, 8, "mov.b64 ") == 0;
+    if (!add && !mov) return false;
+    const std::vector<std::string> rs = regs_of(l);
+    if (rs.size() != 2 || !frame.count(rs[1])) return false;
+    if (add && l.substr(l.rfind(',') + 1).find('%') != std::string::npos) return false;
+    frame.insert(rs[0]);
+    return true;
+  };
+  std::vector<bool> pro_drop(prologue_.size(), false), drop(lines.size(), false);
+  for (size_t k = 0; k < prologue_.size(); k++) {
+    const std::vector<std::string> rs = regs_of(prologue_[k]);
+    if (!rs.empty() && (rs[0] == sp || rs[0] == spl) && (rs.size() == 1 || frame.count(rs[1]))) pro_drop[k] = true;
+    else pro_drop[k] = derives(prologue_[k]);
+  }
+  for (size_t k = 0; k < lines.size(); k++) drop[k] = derives(lines[k]);
+  auto used = [&](const std::vector<std::string> &v, const std::vector<bool> &d) {
+    for (size_t k = 0; k < v.size(); k++) {
+      if (d[k]) continue;
+      for (const std::string &r : regs_of(v[k]))
+        if (frame.count(r)) return true;
+    }
+    return false;
+  };
+  if (used(prologue_, pro_drop) || used(lines, drop)) return;
+  auto keep = [](std::vector<std::string> &v, const std::vector<bool> &d) {
+    std::vector<std::string> out;
+    out.reserve(v.size());
+    for (size_t k = 0; k < v.size(); k++)
+      if (!d[k]) out.push_back(std::move(v[k]));
+    v = std::move(out);
+  };
+  keep(prologue_, pro_drop);
+  keep(lines, drop);
+  sp_set_ = false;
+  frame_ = 0;
 }
 
 void Fn::merge_check_traps() {
@@ -1140,10 +1199,43 @@ void Fn::merge_check_traps() {
     }
     return r;
   };
-  for (const std::string &l : lines) {
+  // An assume's warp trap (activemask, vote.sync.any, @W trap: Fn::call_site) is held and placed at the end of the straight
+  // code it starts, with the run's own trap, as a check's trap is: the loads after it may then be issued before it. A
+  // branch before the trap keeps ptxas from moving a load above it, and llama.cpp's flash_attn_ext_vec tests its
+  // assume just before it reads Q: the Q loads waited for the whole prologue (nvcc's are among its first instructions).
+  // The held trap also passes griddepcontrol.wait (a wait, which writes nothing and moves no load).
+  std::vector<std::string> warp;
+  auto flush_warp = [&]() {
+    for (std::string &w : warp) out.push_back(std::move(w));
+    warp.clear();
+  };
+  auto stripped = [](const std::string &t) {
+    const size_t a = t.find_first_not_of(" \t");
+    return a == std::string::npos ? std::string() : t.substr(a);
+  };
+  auto warp_trap_at = [&](size_t k) {
+    if (k + 2 >= lines.size()) return false;
+    const std::string a = stripped(lines[k]), v = stripped(lines[k + 1]), t = stripped(lines[k + 2]);
+    if (a.compare(0, 15, "activemask.b32 ") != 0 || a.back() != ';') return false;
+    const std::string m = a.substr(15, a.size() - 16);
+    if (v.compare(0, 19, "vote.sync.any.pred ") != 0) return false;
+    const size_t c1 = v.find(',');
+    if (c1 == std::string::npos || v.size() < m.size() + 2 || v.compare(v.size() - m.size() - 1, m.size() + 1, m + ";") != 0)
+      return false;
+    const std::string w = v.substr(19, c1 - 19);
+    return t == "@" + w + " trap;";
+  };
+  for (size_t li = 0; li < lines.size(); li++) {
+    const std::string &l = lines[li];
     const size_t i = l.find_first_not_of(" \t");
     if (i == std::string::npos || l.compare(i, 2, "//") == 0) {
       out.push_back(l);
+      continue;
+    }
+    if (g_assume_sink && warp_trap_at(li)) {
+      flush_warp();
+      warp = {lines[li], lines[li + 1], lines[li + 2]};
+      li += 2;
       continue;
     }
     // a check's trap: @%pN trap;
@@ -1229,10 +1321,12 @@ void Fn::merge_check_traps() {
     if (!keeps) {
       flush();
       forget();
+      if (o == std::string::npos || l.compare(o, 20, "griddepcontrol.wait;") != 0) flush_warp();
     }
     out.push_back(l);
   }
   flush();
+  flush_warp();
   lines = std::move(out);
 }
 
@@ -1642,6 +1736,7 @@ void Fn::stmt(const Node &s) {
     }
     std::string lab_else = new_label();
     std::string lab_end = new_label();
+    const size_t bra_at = lines.size();
     emit("@!" + c.text + " bra " + lab_else + ";");
     const int outer = branch_id_;
     branch_id_ = ++branch_seq_;
@@ -1651,9 +1746,12 @@ void Fn::stmt(const Node &s) {
     std::vector<std::tuple<std::string, Lin, unsigned>> slot_facts;
     for (const std::string &r : add_slot_regs)
       if (const Lin *a = lin_get(r)) slot_facts.emplace_back(r, *a, slot_stores[r]);
-    const auto memo0 = wide_memo;
+    auto memo0 = wide_memo;
     const auto steps0 = row_steps;
     const unsigned epoch0 = label_epoch;
+    // an address part made in a branch may move up before this if (FnCtx::hoist_part) when no label lets another path in
+    const bool plain_if = !defines_label(then_f) && !(else_f && defines_label(else_f));
+    if_heads.push_back({bra_at, plain_if ? &memo0 : nullptr});
     auto keep_slot_facts = [&](bool all) {
       for (const auto &[r, l, n] : slot_facts)
         if (all || slot_stores[r] == n) {
@@ -1675,6 +1773,7 @@ void Fn::stmt(const Node &s) {
     branch_id_ = outer;
     slot_consts = meet(after_then, slot_consts);
     label(lab_end);
+    if_heads.pop_back();
     if (!defines_label(then_f) && !(else_f && defines_label(else_f))) keep_slot_facts(false);
   } else if (h == "loop") {
     // repeat { body; L_cont: step }: break leaves to L_end, continue goes to L_cont (the step), as pathb-stage2 says
@@ -1692,6 +1791,7 @@ void Fn::stmt(const Node &s) {
     std::string lab_end = new_label();
     label(top);
     loops_.push_back({lab_cont, lab_end});
+    if_heads.push_back({lines.size(), nullptr});  // nothing moves out of a loop
     const int outer = branch_id_;
     branch_id_ = ++branch_seq_;
     // the head is reached from the entry and the back edge, the step from each continue, the end from each break: at
@@ -1706,6 +1806,7 @@ void Fn::stmt(const Node &s) {
     branch_id_ = outer;
     loops_.pop_back();
     for (const Node *c : hoisted) hoisted_checks_.erase(hoisted_checks_.find(c));
+    if_heads.pop_back();
     emit("bra " + top + ";");
     label(lab_end);
   } else if (h == "switch") {
@@ -1767,6 +1868,7 @@ void Fn::stmt(const Node &s) {
     }
     emit("bra " + (default_lab.empty() ? lab_end : default_lab) + ";");
     loops_.push_back({"", lab_end});
+    if_heads.push_back({lines.size(), nullptr});
     const int outer = branch_id_;
     branch_id_ = ++branch_seq_;
     // each arm is reached from the dispatch and by fallthrough, the end by each break: the entry's constants that the
@@ -1788,6 +1890,7 @@ void Fn::stmt(const Node &s) {
     slot_consts = arms_in;
     branch_id_ = outer;
     loops_.pop_back();
+    if_heads.pop_back();
     label(lab_end);
   } else if (h == "label") {
     // code a goto reaches: a set before it is not a register's value on each path to what follows, nor a store's
@@ -2046,6 +2149,7 @@ void Fn::float_builtin(const std::string &name, const Node &x, const std::string
     else if (op == "rsqrt.approx.f32") op = "rsqrt.approx.ftz.f32";
     else if (op == "div.approx.f32") op = "div.approx.ftz.f32";
     else if (op == "lg2.approx.f32") op = "lg2.approx.ftz.f32";
+    else if (op == "ex2.approx.f32") op = "ex2.approx.ftz.f32";
   }
   if (e->is_symbol && op == "exp") {
     std::string t = fresh("f");
