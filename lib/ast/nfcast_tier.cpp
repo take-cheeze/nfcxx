@@ -191,7 +191,26 @@ struct MProto {
   int fvbase;
   std::vector<MFree> fvs;
   std::vector<MDep> deps;
+  // TierOptions::profile: the function's site in the profile (tier_site) and the name the host gives it (name_tier_sites), since a
+  // hashed site has no symbol for the runtime's dladdr: "nfcast_tier:<chunk>:<line>:<function>", or for the loop a unit starts at
+  // (on-stack replacement) "nfcast_tier:<chunk>:<loop line>:loop in <function>".
+  std::uint32_t site = 0;
+  std::string pname;
 };
+
+// The site of the function numbered P in a unit, of serial SERIAL (its identity in the tier, unique to the function within a run;
+// 0 for the loop of an on-stack replacement), in the profile: a 32-bit FNV-1a hash of the two. Stable within a run; a site of
+// another run, or of another unit that has the same serial, is not told apart by the profile.
+std::uint32_t tier_site(std::uint64_t serial, int p) {
+  const std::uint64_t parts[2] = {serial, static_cast<std::uint64_t>(p)};
+  std::uint32_t h = 2166136261u;
+  for (std::uint64_t x : parts)
+    for (int b = 0; b < 8; ++b) {
+      h ^= static_cast<std::uint32_t>((x >> (8 * b)) & 0xff);
+      h *= 16777619u;
+    }
+  return h;
+}
 struct UnitMeta {
   std::vector<MProto> protos;  // [0] is the function that was asked for
   int nfv = 0;
@@ -211,6 +230,7 @@ struct Version {
   enum St { Building, Ready, Rejected, Failed, Dead } st = Building;
   std::vector<Ty> sig;
   Ty ret = Y_V;
+  bool prof_named = false;  // TierOptions::profile: its functions' sites have been named (name_tier_sites)
   UnitMeta meta;
   std::string why;
   std::string so, tmp, cpp, log;
@@ -1376,19 +1396,8 @@ struct Gen {
   Ty ty(const IExpr* e) { return inst().ety[static_cast<std::size_t>(e->id)]; }
   static std::string vname(int v) { return "v" + num(v); }
 
-  // The site of the function (the profile's number for it): a 32-bit FNV-1a hash of the proto's serial (its identity in the tier,
-  // unique to the function within a run; 0 when the proto has none) and its number in the unit. Stable within a run; a site of
-  // another run, or of another unit that has the same serial, is not told apart by the profile.
-  std::uint32_t site_of(int p) const {
-    const std::uint64_t parts[2] = {U.protos[static_cast<std::size_t>(p)]->serial, static_cast<std::uint64_t>(p)};
-    std::uint32_t h = 2166136261u;
-    for (std::uint64_t x : parts)
-      for (int b = 0; b < 8; ++b) {
-        h ^= static_cast<std::uint32_t>((x >> (8 * b)) & 0xff);
-        h *= 16777619u;
-      }
-    return h;
-  }
+  // The site of the function (the profile's number for it, tier_site).
+  std::uint32_t site_of(int p) const { return tier_site(U.protos[static_cast<std::size_t>(p)]->serial, p); }
   // The profiler calls around the function being written (empty when the tier does not profile).
   std::string enter() { return prof ? "nfct_penter(cx, " + num(site_of(inst().proto)) + "u);\n" : ""; }
   std::string leave() { return prof ? "nfct_pexit(" + num(site_of(inst().proto)) + "u);\n" : ""; }
@@ -2419,9 +2428,19 @@ Version* find_version(TierProto* tp, const std::vector<Ty>& sig) {
 
 UnitMeta make_meta(const Unit& U) {
   UnitMeta m;
-  for (const std::unique_ptr<ProtoIR>& p : U.protos) {
+  for (std::size_t i = 0; i < U.protos.size(); ++i) {
+    const std::unique_ptr<ProtoIR>& p = U.protos[i];
     MProto mp;
     mp.serial = p->serial;
+    mp.site = tier_site(p->serial, static_cast<int>(i));
+    if (i < U.closures.size() && U.closures[i] && U.closures[i]->proto) {
+      const Proto* pr = U.closures[i]->proto;
+      std::string fn = pr->name.empty() ? std::string("function") : pr->name;
+      if (i == 0 && U.osr_loop)
+        mp.pname = "nfcast_tier:" + pr->chunk + ":" + std::to_string(U.osr_loop->line) + ":loop in " + fn;
+      else
+        mp.pname = "nfcast_tier:" + pr->chunk + ":" + std::to_string(pr->linedefined) + ":" + fn;
+    }
     mp.nslots = p->nslots;
     mp.fvbase = p->fvbase;
     for (const FreeVar& f : p->fvs) mp.fvs.push_back(MFree{f.kind, f.idx, f.name, f.ty, f.written, f.ty});
@@ -2623,6 +2642,16 @@ bool stack_room(State& S, const UnitMeta& m) {
   return levels * (m.max_nslots + 8) + 700 <= avail;
 }
 
+// TierOptions::profile: names the sites of V's functions in the profile (MProto::pname), once per version, the first time it runs (its
+// shared object, and so the runtime, is loaded by then). Without the runtime's __nfcxx_prof_name the sites keep what dladdr gives.
+void name_tier_sites(TierState* T, Version* v) {
+  if (!T->opt.profile || v->prof_named) return;
+  v->prof_named = true;
+  if (!prof_bind(T) || !T->prof_name) return;
+  for (const MProto& mp : v->meta.protos)
+    if (!mp.pname.empty()) T->prof_name(mp.site, mp.pname.c_str());
+}
+
 bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& out) {
   TierState* T = S.tier;
   if (S.depth >= S.max_depth || !stack_room(S, v->meta)) {
@@ -2635,6 +2664,7 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
     ++S.stats.tier_guard_misses;
     return false;
   }
+  name_tier_sites(T, v);
   nfcr_Ctx cx;
   cx.rtag = 0;
   cx.jb = nullptr;
@@ -2812,6 +2842,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
     note(T, "loop: a guard failed: %s", std::string(why));
     return 0;
   }
+  name_tier_sites(T, v);
   nfcr_W argv[kMaxLive + 3];
   nfcr_W out[2 * kMaxLive + 2];
   for (std::size_t k = 0; k < n; ++k) {
