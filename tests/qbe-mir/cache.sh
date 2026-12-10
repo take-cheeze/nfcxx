@@ -5,12 +5,11 @@
 # still give the same (a file that does not read is not used).
 #   tests/qbe-mir/cache.sh [TEST.ssa...]      build first: scripts/setup-qbe-mir.sh
 #   QBE_MIR_FLAGS="-O0 --eager" tests/qbe-mir/cache.sh   other qbemir-run options
-#   QBEMIR_ARCH=aarch64 tests/qbe-mir/cache.sh            another target's build, under qemu (tests/qbe-mir/arch.sh)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/qbe-mir/arch.sh"
-run=$qmdir/qbemir-run
-[ -x "$run" ] || { echo "qbe-mir cache: ${qmdir#$root/}/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
+run=("${qmexec[@]}" "$qmdir/qbemir-run")
+[ -x "$qmdir/qbemir-run" ] || { echo "qbe-mir cache: ${qmdir#$root/}/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -18,21 +17,19 @@ extract() {
   awk "/^# >>> $1/ { p = 1; next } /^# <<</ { p = 0 } p" "$2" | sed -e 's/# //' -e 's/#$//'
 }
 
-exp=$root/tests/qbe-mir/expected
-[ -f "$exp-$qmarch" ] && exp=$exp-$qmarch
-skip=$(awk '!/^#/ {print $1}' "$exp")   # refused, or a driver c2mir gets wrong
+skip=$(awk '!/^#/ {print $1}' "$qmexp")   # refused, or a driver c2mir gets wrong
 if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa); fi
 pass=0 fail=0 loaded=0
 for t in "${tests[@]}"; do
   n=$(basename "$t")
-  if sed -e 1q "$t" | grep -q "skip.* $qmqbe\( .*\)\?$"; then continue; fi
+  qmskip "$t" && continue
   grep -qx "$n" <<<"$skip" && continue
   extract driver "$t" > "$tmp/drv.c"
   args=()
   [ -s "$tmp/drv.c" ] && args=(--driver "$tmp/drv.c")
   rm -rf "$tmp/c"; mkdir "$tmp/c"
   # shellcheck disable=SC2086
-  go() { "${qmemu[@]}" "$run" ${QBE_MIR_FLAGS:-} --time --cache "$tmp/c" "$t" "${args[@]}" -- a b c > "$tmp/out$1" 2> "$tmp/err$1"
+  go() { "${run[@]}" ${QBE_MIR_FLAGS:-} --time --cache "$tmp/c" "$t" "${args[@]}" -- a b c > "$tmp/out$1" 2> "$tmp/err$1"
          echo "$?" >> "$tmp/out$1"; }
   go 1; go 2
   for f in "$tmp"/c/*.qmc; do [ -f "$f" ] && printf 'garbage' | dd of="$f" bs=1 seek=$(( $(stat -c %s "$f") / 2 )) conv=notrunc 2>/dev/null; done

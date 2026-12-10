@@ -30,4 +30,38 @@ AsmObj *asmobj_load(const char *text, size_t len, const char *cachedir, void *(*
 void *asmobj_sym(AsmObj *, const char *name);
 void asmobj_free(AsmObj *);
 
+/* ---- per target (qbemir-<arch>.c, qbemir-arch.h) ---- */
+#include <elf.h>
+extern const unsigned qarch_elf_machine;   /* e_machine of the debugger's objects and of the assembler's */
+extern const char qarch_elf_name[];        /* for messages */
+/* MIR's prologue at code: its length, or 0 when the code does not start with it (GDB's rules start after it) */
+size_t qarch_prologue(const uint8_t *code);
+/* the CIE (after its length and id) of the FDEs that describe a function without unwind tables as a leaf */
+extern const unsigned char qarch_leafcie[];
+extern const size_t qarch_leafcielen;
+/* the inline asm object: the bytes of a stub for a far call, the assembler's own options (in a shell command line) */
+extern const size_t qarch_asm_stubsize;
+extern const char qarch_asm_cc[];
+/* the stubs and GOT slots a relocation of this type may need; whether it reaches an (undefined, not function)
+   symbol by a 32-bit displacement from the code, so the mapping is asked for near it; the bytes it changes */
+void qarch_asm_count(unsigned type, size_t *nstub, size_t *ngot);
+int qarch_asm_near(unsigned type);
+size_t qarch_asm_relsize(unsigned type);
+/* one relocation applied, rel[r] of a section loaded at base: S its symbol's address, func whether the symbol is a
+   function. 0, or -1 with a message in err */
+typedef struct AsmRel {
+	unsigned char *mem;   /* the mapping: the stubs at mem + stubs, the GOT slots at mem + got */
+	size_t stubs, got, nst, ngt;
+	Elf64_Rela *rel;      /* the section's relocations */
+	size_t nrel;
+	unsigned char *base;  /* the section they apply to */
+	uintptr_t *addr;      /* each symbol's address */
+	size_t nsym;
+	int64_t *val;         /* by relocation, a value the target keeps (riscv64: a HI20's, for its LO12), when has[r] */
+	char *has;
+	char *err;
+	size_t nerr;
+} AsmRel;
+int qarch_asm_reloc(AsmRel *c, size_t r, int64_t S, const char *nm, int func);
+
 #endif

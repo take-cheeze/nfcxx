@@ -10,9 +10,10 @@
 # (tests/qbe-mir/cases.sh, which needs a Path B nfcxx) with --sljit, lazily and eagerly.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-. "$root/tests/qbe-mir/arch.sh"   # QBEMIR_ARCH: another target, its programs run under qemu
+. "$root/tests/qbe-mir/arch.sh"
 lib=$qmdir/libqbemir.a
-[ -f "$lib" ] || { echo "qbe-mir sljit: $lib is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
+[ -f "$lib" ] || { echo "qbe-mir sljit: ${lib#$root/} is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
+x=("${qmexec[@]}")   # runs the programs built here
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 d=$root/tests/qbe-mir/sljit
@@ -23,27 +24,26 @@ for flags in "--sljit" "--sljit --eager"; do
   echo "$flags: $(tail -1 <<<"$r")"
   grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep FAIL <<<"$r"; fail=1; }
 done
-r=$(QBEMIR_SLJIT_FORCE=1 QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" 2>&1)
-echo "--sljit, all functions sljit's (QBEMIR_SLJIT_FORCE): $(tail -1 <<<"$r")"
-if [ "$qmarch" = x86_64 ]; then
-  grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep -A2 FAIL <<<"$r"; fail=1; }
-else
-  # another target: calls and parameters beyond sljit's own (more than 4, aggregates, variadic, env) are MIR's, so
-  # QBEMIR_SLJIT_FORCE refuses those tests; any other failure counts
-  nf=$(grep -c '^FAIL' <<<"$r") nr=$(grep -c 'the sljit tier refuses it' <<<"$r")
-  echo "  ($nr of the $nf failures are refusals of calls or parameters beyond sljit's own on $qmarch)"
-  [ "$nf" -eq "$nr" ] || { grep -A2 FAIL <<<"$r" | grep -v 'refuses it'; fail=1; }
+# (tests/qbe-mir/sljit/refused-<arch>: the tests with a function the target's sljit tier leaves to MIR by design)
+sel=()
+if [ -f "$d/refused-$qmarch" ]; then
+  for t in "$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
+    grep -qx "$(basename "$t")" "$d/refused-$qmarch" || sel+=("$t")
+  done
 fi
+r=$(QBEMIR_SLJIT_FORCE=1 QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" "${sel[@]}" 2>&1)
+echo "--sljit, all functions sljit's (QBEMIR_SLJIT_FORCE): $(tail -1 <<<"$r")"
+grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep -A2 FAIL <<<"$r"; fail=1; }
 
 ${CXX:-g++} -O2 -I "$root/tools/qbe-mir" "$d/eh-host.cpp" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/eh-host" || exit 1
-if "${qmemu[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit; then echo "exceptions through sljit's frames: ok"; else echo "exceptions through sljit's frames: FAIL"; fail=1; fi
+if "${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit; then echo "exceptions through sljit's frames: ok"; else echo "exceptions through sljit's frames: FAIL"; fail=1; fi
 
 ${CC:-cc} -O2 -I "$root/tools/qbe-mir" "$d/bench.c" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/bench" || exit 1
 for fa in "kdot 50" "kmatmul 2" "kcollatz 5" "kfib 20"; do
   # shellcheck disable=SC2086
-  a=$("${qmemu[@]}" "$tmp/bench" sljit 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
+  a=$("${x[@]}" "$tmp/bench" sljit 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
   # shellcheck disable=SC2086
-  b=$("${qmemu[@]}" "$tmp/bench" O2 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
+  b=$("${x[@]}" "$tmp/bench" O2 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
   if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "${fa% *}: $a (sljit and MIR agree)"; else echo "${fa% *}: FAIL (sljit $a, MIR $b)"; fail=1; fi
 done
 
@@ -60,11 +60,11 @@ if [[ " $* " == *" --bench "* ]]; then
     sed "s/\\\$\\(kdot\\|kmatmul\\|kcollatz\\|kfib\\|fib\\)\\b/\$\\1_$n/g" "$d/kernels.ssa"
   done > "$tmp/big.ssa"
   echo "the code of 500 functions (100 copies of kernels.ssa), best of 10:"
-  for m in sljit O0 O1 O2; do "${qmemu[@]}" "$tmp/bench" $m 10 "$tmp/big.ssa"; done
+  for m in sljit O0 O1 O2; do "${x[@]}" "$tmp/bench" $m 10 "$tmp/big.ssa"; done
   echo "the kernels (best of 3 runs):"
   for fa in "kdot 20000" "kmatmul 100" "kcollatz 300" "kfib 32"; do
     # shellcheck disable=SC2086
-    for m in sljit O0 O1 O2; do "${qmemu[@]}" "$tmp/bench" $m 5 "$d/kernels.ssa" -- $fa; done
+    for m in sljit O0 O1 O2; do "${x[@]}" "$tmp/bench" $m 5 "$d/kernels.ssa" -- $fa; done
   done
 fi
 [ $fail -eq 0 ]

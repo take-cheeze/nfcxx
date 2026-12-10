@@ -47,8 +47,9 @@ void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 void qbesljit_gdb(QbeSljit *, int on);
 
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
-/* the System V class of aggregate type ty (QBE's amd64/sysv.c): in memory, or ncls eightbytes of class Kl or Kd */
-void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_t *align);
+/* the C ABI class of aggregate type ty (qbemir-arch.h's AClass: on x86-64 QBE's amd64/sysv.c): in memory, or ncls
+   parts, part n of class cls[n] at offset off[n] */
+void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[4], int off[4], uint64_t *size, uint64_t *align);
 /* the personality for exception tables of kind 1 (C++: ehtype, ehpad, ...) or 2 (an eh.lp cleanup pad), which lands
    at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
 void *qmsl_personality(int kind);

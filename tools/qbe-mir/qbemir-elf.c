@@ -28,33 +28,6 @@
 
 #include "qbemir-elf.h"
 
-static int fits32(int64_t v) { return v == (int32_t)v; }
-
-/* where the relocations of an object put their stubs (16 bytes each) and GOT slots (8; got0 is the first) */
-typedef struct { unsigned char *stub, *got0, *got; } QeArea;
-
-/* the target's part (docs/notes/qbe-mir.md, "Targets"): the ELF machine, MIR's prologue and a leaf's CIE for GDB, and
-   the assembler's relocations. Each defines:
-     QE_EM, QE_NAME                 the ELF machine and its name for messages
-     qe_leafcie[]                   a CIE (from its version byte) whose rules hold all along in a function without a
-                                    frame: the return address where a call left it
-     qe_prologue(code)              the length of MIR's prologue at code (0 if it is not one): the FDE's rules are
-                                    moved after it for GDB
-     qe_relsize(type)               the bytes a relocation type writes (0: not supported)
-     qe_relcount(type, &stub, &got) how many stubs (16 bytes) and GOT slots (8) a relocation may need
-     qe_neardata(type, func)        whether the relocation reaches its symbol by a displacement the mapping must be
-                                    near (data only: calls go through a stub)
-     qe_nearok(d)                   whether a displacement d from the mapping is within that reach
-     qe_reloc(type, p, S, A, func, area)   the relocation applied at p (its stubs and GOT slots taken from area): 0,
-                                    or a message with one %s (the symbol's name) */
-#if defined(__x86_64__)
-#include "qbemir-elf-x86_64.c"
-#elif defined(__aarch64__)
-#include "qbemir-elf-aarch64.c"
-#else
-#error "qbemir: no target part for this machine (tools/qbe-mir/qbemir-elf-ARCH.c)"
-#endif
-
 /* ---- GDB's JIT interface ---- */
 
 /* the names and layout are the interface: GDB looks them up by name, and reads the descriptor when the breakpoint it
@@ -154,17 +127,17 @@ static void u64(Buf *x, uint64_t v) { put(x, &v, 8); }
 /* a function's entries from qbemir's unwind tables, for GDB. Those give the frame pointer's rules from the function's
    first byte, which holds at every call (all the C++ unwinder needs) but not in MIR's prologue: GDB stopped at a
    function's entry (a breakpoint by name) would take the caller's frame pointer for this one's and skip the caller.
-   So when the code starts with MIR's prologue, the FDE's rules start after it, and the CIE's (the return address
-   where the call left it) hold before. */
+   So when the code starts with MIR's prologue (qarch_prologue), the FDE's rules start after it, and the CIE's (the
+   rule at a function's entry: CFA = rsp + 8 on x86-64) hold before. */
 static void
 putframe(Buf *ehf, const unsigned char *x, const uint8_t *code)
 {
 	uint32_t cie, flen, nl;
-	size_t fde, ins, at, plen = qe_prologue(code);
+	size_t fde, ins, at, pro = qarch_prologue(code);
 
 	memcpy(&cie, x, 4);
 	fde = 4 + cie;
-	if (!plen) {
+	if (!pro) {
 		put(ehf, x, framelen(x));
 		return;
 	}
@@ -174,12 +147,11 @@ putframe(Buf *ehf, const unsigned char *x, const uint8_t *code)
 	put(ehf, x, fde);
 	at = ehf->n;
 	put(ehf, x + fde, ins - fde);
-	if (plen < 64) {   /* DW_CFA_advance_loc (qbemir's code alignment factor is 1) */
-		unsigned char a = (unsigned char)(0x40 | plen);
-		put(ehf, &a, 1);
-	} else {   /* DW_CFA_advance_loc1 */
-		unsigned char a[2] = {0x02, (unsigned char)plen};
-		put(ehf, a, 2);
+	if (pro < 64)
+		put(ehf, &(unsigned char){0x40 | (unsigned char)pro}, 1);   /* DW_CFA_advance_loc */
+	else {
+		put(ehf, "\x02", 1);   /* DW_CFA_advance_loc1 */
+		put(ehf, &(unsigned char){(unsigned char)pro}, 1);
 	}
 	put(ehf, x + ins, fde + 4 + flen - ins);
 	align(ehf, 8);   /* (zeros: DW_CFA_nop) */
@@ -244,18 +216,18 @@ qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const si
 	                            .sh_addralign = 1};
 	put(&o, shstr, sizeof shstr);
 	/* .eh_frame: each function's entries as qbemir registered them (their addresses are absolute, so the section's own
-	   place does not matter), and for a function without, an FDE of a CIE whose rules hold all along (qe_leafcie) */
+	   place does not matter), and for a function without, an FDE of a CIE that describes a leaf (qarch_leafcie: on
+	   x86-64, CFA = rsp + 8 all along) */
 	for (size_t i = 0; i < n; i++)
 		if (frame && frame[i])
 			putframe(&ehf, frame[i], code[i]);
 		else if (frame)
 			hasleaf = 1;
 	if (hasleaf) {
-		const unsigned char *cie = qe_leafcie;
 		size_t leafcie = ehf.n;
-		u32(&ehf, 4 + sizeof qe_leafcie);
+		u32(&ehf, 4 + qarch_leafcielen);
 		u32(&ehf, 0);
-		put(&ehf, cie, sizeof qe_leafcie);
+		put(&ehf, qarch_leafcie, qarch_leafcielen);
 		for (size_t i = 0; i < n; i++) {
 			if (frame && frame[i])
 				continue;
@@ -278,7 +250,7 @@ qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const si
 	eh.e_ident[EI_DATA] = ELFDATA2LSB;
 	eh.e_ident[EI_VERSION] = EV_CURRENT;
 	eh.e_type = ET_REL;
-	eh.e_machine = QE_EM;
+	eh.e_machine = qarch_elf_machine;
 	eh.e_version = EV_CURRENT;
 	eh.e_ehsize = sizeof eh;
 	eh.e_shentsize = sizeof sh[0];
@@ -422,7 +394,9 @@ assemble(const char *text, size_t len, const char *cachedir, uint64_t h, size_t 
 		close(pfd[0]);
 		close(pfd[1]);
 		/* $CC may be several words (ccache cc) */
-		execl("/bin/sh", "sh", "-c", "exec ${CC:-cc} -c -x assembler -o \"$1\" \"$2\"", "sh", obj, src, (char *)0);
+		char cmd[256];
+		snprintf(cmd, sizeof cmd, "exec ${CC:-cc} %s -c -x assembler -o \"$1\" \"$2\"", qarch_asm_cc);
+		execl("/bin/sh", "sh", "-c", cmd, "sh", obj, src, (char *)0);
 		_exit(127);
 	}
 	close(pfd[1]);
@@ -450,6 +424,8 @@ assemble(const char *text, size_t len, const char *cachedir, uint64_t h, size_t 
 	return b;
 }
 
+static int fits32(int64_t v) { return v == (int32_t)v; }
+
 AsmObj *
 asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(void *, const char *), void *arg,
             int gdb, char *err, size_t nerr)
@@ -461,6 +437,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	Elf64_Shdr *sh, *symsh = 0;
 	size_t *at = 0;   /* each section's offset in the mapping, or (size_t)-1: not loaded */
 	AsmObj *o = 0;
+	AsmRel c = {0};
 	int ok = 0;
 
 	for (size_t i = 0; i < len; i++)
@@ -469,8 +446,9 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		return 0;
 	eh = (Elf64_Ehdr *)f;
 	if (n < sizeof *eh || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64
-	    || eh->e_type != ET_REL || eh->e_machine != QE_EM || eh->e_shoff + (size_t)eh->e_shnum * sizeof *sh > n) {
-		seterr(err, nerr, "inline asm: the assembler's object is not an %s ELF relocatable", QE_NAME);
+	    || eh->e_type != ET_REL || eh->e_machine != qarch_elf_machine
+	    || eh->e_shoff + (size_t)eh->e_shnum * sizeof *sh > n) {
+		seterr(err, nerr, "inline asm: the assembler's object is not an %s ELF relocatable", qarch_elf_name);
 		goto out;
 	}
 	sh = (Elf64_Shdr *)(f + eh->e_shoff);
@@ -485,15 +463,14 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 			symsh = &sh[i];
 		if (sh[i].sh_type == SHT_RELA)
 			for (size_t r = 0; r < sh[i].sh_size / sizeof(Elf64_Rela); r++)
-				qe_relcount((unsigned)ELF64_R_TYPE(((Elf64_Rela *)(f + sh[i].sh_offset))[r].r_info), &nstub, &ngot);
+				qarch_asm_count((unsigned)ELF64_R_TYPE(((Elf64_Rela *)(f + sh[i].sh_offset))[r].r_info), &nstub, &ngot);
 	}
 	for (int pass = 0; pass < 2; pass++)
 		for (size_t i = 0; i < eh->e_shnum; i++) {
 			Elf64_Shdr *s = &sh[i];
 			size_t a = s->sh_addralign ? s->sh_addralign : 1, *end = pass ? &rw : &ro;
 			/* .eh_frame (x86-64's SHT_X86_64_UNWIND) and notes are not needed to run the code */
-			if (!(s->sh_flags & SHF_ALLOC) || s->sh_type == SHT_NOTE || s->sh_type == SHT_X86_64_UNWIND
-			    || strcmp((char *)f + sh[eh->e_shstrndx].sh_offset + s->sh_name, ".eh_frame") == 0)
+			if (!(s->sh_flags & SHF_ALLOC) || s->sh_type == SHT_NOTE || s->sh_type == SHT_X86_64_UNWIND)
 				continue;
 			if (s->sh_type == SHT_INIT_ARRAY || s->sh_type == SHT_FINI_ARRAY || s->sh_type == SHT_PREINIT_ARRAY
 			    || (s->sh_flags & SHF_TLS)) {
@@ -521,7 +498,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	memcpy(o->sym, f + symsh->sh_offset, o->nsym * sizeof *o->sym);
 	memcpy(o->str, f + sh[symsh->sh_link].sh_offset, sh[symsh->sh_link].sh_size);
 	o->str[sh[symsh->sh_link].sh_size] = 0;
-	size_t stubs = (ro + 15) / 16 * 16, got = stubs + nstub * 16, rwat = (got + ngot * 8 + pg - 1) / pg * pg;
+	size_t stubs = (ro + 15) / 16 * 16, got = stubs + nstub * qarch_asm_stubsize, rwat = (got + ngot * 8 + pg - 1) / pg * pg;
 	o->len = rwat + (rw + pg - 1) / pg * pg;
 	if (!o->len)
 		o->len = pg;
@@ -544,24 +521,23 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 			goto out;
 		}
 	}
-	/* the mapping: near the data the code reaches by a displacement (x86-64: 32 bits, aarch64: adrp's 4 GB), if any (a
-	   call's target may be anywhere: a far one goes through a stub) */
+	/* the mapping: near the data the code reaches by a 32-bit displacement, if any (a call's target may be anywhere:
+	   a far one goes through a stub) */
 	uintptr_t near = 0;
 	for (size_t i = 0; i < eh->e_shnum && !near; i++)
 		if (sh[i].sh_type == SHT_RELA && sh[i].sh_info < eh->e_shnum && at[sh[i].sh_info] != (size_t)-1)
 			for (size_t r = 0; r < sh[i].sh_size / sizeof(Elf64_Rela) && !near; r++) {
 				Elf64_Rela *x = (Elf64_Rela *)(f + sh[i].sh_offset) + r;
 				size_t s = ELF64_R_SYM(x->r_info);
-				if (s < o->nsym && o->sym[s].st_shndx == SHN_UNDEF
-				    && qe_neardata((unsigned)ELF64_R_TYPE(x->r_info), ELF64_ST_TYPE(o->sym[s].st_info) == STT_FUNC))
+				if (qarch_asm_near((unsigned)ELF64_R_TYPE(x->r_info)) && s < o->nsym && o->sym[s].st_shndx == SHN_UNDEF
+				    && ELF64_ST_TYPE(o->sym[s].st_info) != STT_FUNC)
 					near = o->addr[s];
 			}
 	o->mem = MAP_FAILED;
 	for (int t = 0; near && t < 2 && o->mem == MAP_FAILED; t++) {
 		uintptr_t hint = (near & ~(uintptr_t)(pg - 1)) + (t ? -((uintptr_t)1 << 30) : (uintptr_t)1 << 30);
 		o->mem = mmap((void *)hint, o->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (o->mem != MAP_FAILED && (!qe_nearok((int64_t)((uintptr_t)o->mem - near))
-		                             || !qe_nearok((int64_t)((uintptr_t)o->mem + o->len - near)))) {
+		if (o->mem != MAP_FAILED && !fits32((int64_t)((uintptr_t)o->mem - near))) {
 			munmap(o->mem, o->len);
 			o->mem = MAP_FAILED;
 		}
@@ -583,23 +559,32 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		else if (y->st_shndx != SHN_UNDEF && y->st_shndx < eh->e_shnum && at[y->st_shndx] != (size_t)-1)
 			o->addr[i] = (uintptr_t)o->mem + at[y->st_shndx] + y->st_value;
 	}
-	/* the relocations of the sections loaded */
-	QeArea ar = {o->mem + stubs, o->mem + got, o->mem + got};
+	/* the relocations of the sections loaded (qarch_asm_reloc) */
+	c.mem = o->mem;
+	c.stubs = stubs;
+	c.got = got;
+	c.addr = o->addr;
+	c.nsym = o->nsym;
+	c.err = err;
+	c.nerr = nerr;
 	for (size_t i = 0; i < eh->e_shnum; i++) {
 		if (sh[i].sh_type != SHT_RELA || sh[i].sh_info >= eh->e_shnum || at[sh[i].sh_info] == (size_t)-1)
 			continue;
-		unsigned char *base = o->mem + at[sh[i].sh_info];
-		for (size_t r = 0; r < sh[i].sh_size / sizeof(Elf64_Rela); r++) {
-			Elf64_Rela *x = (Elf64_Rela *)(f + sh[i].sh_offset) + r;
+		c.base = o->mem + at[sh[i].sh_info];
+		c.rel = (Elf64_Rela *)(f + sh[i].sh_offset);
+		c.nrel = sh[i].sh_size / sizeof(Elf64_Rela);
+		free(c.val);
+		free(c.has);
+		c.val = calloc(c.nrel + 1, sizeof *c.val);
+		c.has = calloc(c.nrel + 1, 1);
+		if (!c.val || !c.has)
+			goto out;
+		for (size_t r = 0; r < c.nrel; r++) {
+			Elf64_Rela *x = &c.rel[r];
 			size_t s = ELF64_R_SYM(x->r_info);
 			unsigned t = (unsigned)ELF64_R_TYPE(x->r_info);
-			unsigned char *p = base + x->r_offset;
-			if (s >= o->nsym || !qe_relsize(t) || x->r_offset + qe_relsize(t) > sh[sh[i].sh_info].sh_size) {
-				if (s < o->nsym && !qe_relsize(t))
-					seterr(err, nerr, "inline asm: relocation type %u (of %s) is not supported", t,
-					       o->str + o->sym[s].st_name);
-				else
-					seterr(err, nerr, "inline asm: a bad relocation");
+			if (s >= o->nsym || x->r_offset + qarch_asm_relsize(t) > sh[sh[i].sh_info].sh_size) {
+				seterr(err, nerr, "inline asm: a bad relocation");
 				goto out;
 			}
 			const char *nm = o->str + o->sym[s].st_name;
@@ -609,12 +594,8 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 				       (char *)f + sh[eh->e_shstrndx].sh_offset + (sx < eh->e_shnum ? sh[sx].sh_name : 0));
 				goto out;
 			}
-			const char *msg = qe_reloc(t, p, (int64_t)o->addr[s], x->r_addend,
-			                           ELF64_ST_TYPE(o->sym[s].st_info) == STT_FUNC, &ar);
-			if (msg) {
-				seterr(err, nerr, msg, nm);
+			if (qarch_asm_reloc(&c, r, (int64_t)o->addr[s], nm, ELF64_ST_TYPE(o->sym[s].st_info) == STT_FUNC) != 0)
 				goto out;
-			}
 		}
 	}
 	for (size_t i = 0; i < eh->e_shnum; i++) {
@@ -632,8 +613,6 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		seterr(err, nerr, "inline asm: cannot make the code executable");
 		goto out;
 	}
-	if (rwat)
-		__builtin___clear_cache((char *)o->mem, (char *)o->mem + rwat);
 	if (gdb) {   /* the helpers' names; their prologue (x86-64: push %rbp; mov %rsp,%rbp) is one GDB analyses itself */
 		const char **nm = calloc(o->nsym + 1, sizeof *nm);
 		uint8_t **code = calloc(o->nsym + 1, sizeof *code);
@@ -653,6 +632,8 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	}
 	ok = 1;
 out:
+	free(c.val);
+	free(c.has);
 	free(f);
 	free(at);
 	if (!ok) {
