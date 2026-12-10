@@ -7,11 +7,13 @@ require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 root = File.expand_path('../..', __dir__)
 fixtures = %w[string_split string_split_empty string_split_limit string_split_limit_space array_include array_pop array_include_mutation]
+  .to_h { |name| [name, File.read(File.join(root, "tests/mrbbc/lower/#{name}.rb"))] }
+# The counted pop (once refused) has no tests/mrbbc/lower fixture of its own: mruby, which that suite compares with, lacks it.
+fixtures['array_pop_count'] = "a = [1, 2, 3, 4, 5]\n[a.pop(2), a.pop(0), a.pop(9), a, [].pop(1)]\n"
 checks = 0
 Dir.mktmpdir('mrbbc-sanitizer') do |dir|
-  fixtures.each do |name|
-    source = File.join(root, "tests/mrbbc/lower/#{name}.rb")
-    reference = "#{File.read(source)}\n"
+  fixtures.each do |name, text|
+    reference = "#{text}\n"
     # Wrap the final expression once so the native CLI and CRuby both print its value.
     program = File.join(dir, "#{name}.rb")
     File.write(program, "$stdout.write((begin\n#{reference}\nend).inspect)\n0\n")
@@ -35,14 +37,6 @@ Dir.mktmpdir('mrbbc-sanitizer') do |dir|
       raise "#{name} layout=#{value}: #{out} #{error}" unless !status.success? && out.empty? && error.include?("(#{error_class})")
       checks += 1
     end
-    %w[array_pop_count].each do |name|
-      env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
-      out, error, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                        "--mrbbc-value=#{value}",
-                                        File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
-      raise "#{name} layout=#{value} must refuse: #{out} #{error}" unless status.exitstatus == 3 && out.empty? && error.include?('refused:')
-      checks += 1
-    end
   end
 end
-puts "sanitizer builtins: #{checks} differential/error/refusal checks passed"
+puts "sanitizer builtins: #{checks} differential/error checks passed"

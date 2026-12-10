@@ -134,6 +134,8 @@ module Bc2cppBackend
     # their dependencies), BC2CPP_MRBBC_WITHOUT_GEMS=gem,gem the gems taken out (the lowerer's --gems and --without-gem)
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
+    # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
+    lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
     lower_and_emit(lower, lower_args + [bytecode], emit)
   end
 

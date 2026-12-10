@@ -370,6 +370,170 @@ static void test_sinks_and_limits() {
   CHECK(r.ok() && repr_global(S, "deep") == "True", "deep recursion on heap frames: %s", err_of(r).c_str());
 }
 
+// State::heap_limit: past it, Python gets a MemoryError (caught or not), and the heap is usable again once the values go.
+static void test_memory_limit() {
+  State S;
+  Host h;
+  setup(S, h);
+  S.collect();
+  std::size_t base = static_cast<std::size_t>(S.stats.heap_bytes);
+  CHECK(base > 0, "the heap estimate counts the built-ins");
+  // a step may pass the limit by what it makes (a dict doubling its table); the next safe point raises
+  // under GC stress every safe point is a full collection: a smaller margin keeps it quick
+  std::size_t room = S.gc_stress ? 256 * 1024 : 2 * 1024 * 1024;
+  S.heap_limit = base + room;
+  const char* growers[] = {
+      "x = []\nwhile True:\n    x.append(len(x))\n",
+      "x = {}\nwhile True:\n    x[len(x)] = 1\n",
+      "x = ''\nwhile True:\n    x += 'ab' * 100\n",
+      "x = []\nwhile True:\n    x.append(str(len(x)) * 3)\n",
+      "x = [[i] for i in range(10**9)]\n",
+  };
+  for (const char* src : growers) {
+    Result r = S.exec(src, "<grow>");
+    CHECK(r.status == Result::Error && r.exc_type == "MemoryError", "%s-> %s", src, err_of(r).c_str());
+    CHECK(S.stats.heap_bytes <= base + 2 * room + 512 * 1024, "%s stopped near the limit: %llu", src,
+          static_cast<unsigned long long>(S.stats.heap_bytes - base));
+    r = S.exec("x = None\n");
+    S.collect();
+    CHECK(r.ok() && S.stats.heap_bytes < base + room / 2, "%s: memory back after dropping it: %llu", src,
+          static_cast<unsigned long long>(S.stats.heap_bytes - base));
+  }
+  // one request past the limit is refused before anything is allocated
+  const char* big[] = {"'a' * 10**8", "[0] * 10**8", "list(range(10**8))", "'{:200000000}'.format(1)", "'x'.ljust(10**8)",
+                       "'%*d' % (10**8, 1)", "','.join(['a' * 1000] * 100000)"};
+  for (const char* src : big) {
+    Result r = S.eval(src);
+    CHECK(r.status == Result::Error && r.exc_type == "MemoryError", "%s -> %s", src, err_of(r).c_str());
+  }
+  // caught in Python: the handler runs and the program goes on
+  Result r = S.exec(R"PY(
+def fill():
+    keep = []
+    while True:
+        keep.append([0] * 50)
+try:
+    fill()
+except MemoryError as e:
+    caught = type(e).__name__
+after = sum(range(100))
+)PY", "<caught>");
+  CHECK(r.ok() && repr_global(S, "caught") == "'MemoryError'" && repr_global(S, "after") == "4950", "caught: %s %s",
+        err_of(r).c_str(), repr_global(S, "caught").c_str());
+  // garbage under the limit is collected, never an error
+  S.set_global("n", Value::integer(S.gc_stress ? 300 : 100000));
+  r = S.exec("for i in range(n):\n    t = [i] * 200\n    u = str(i) * 50\nok = True\n", "<churn>");
+  CHECK(r.ok() && repr_global(S, "ok") == "True", "garbage under the limit: %s", err_of(r).c_str());
+  CHECK(S.stats.memory_errors >= 5, "memory errors counted: %llu", static_cast<unsigned long long>(S.stats.memory_errors));
+  // a suspended task holding the memory: abandoning it frees it
+  S.heap_limit = 0;
+  r = S.exec("def hold():\n    big = [0] * 100000\n    pause(len(big))\nhold()\n", "<hold>");
+  CHECK(r.status == Result::Suspended, "hold suspends: %s", err_of(r).c_str());
+  S.abandon(r.task);
+  S.collect();
+  CHECK(S.stats.heap_bytes < base + 100000, "abandoned task's memory freed: %llu", static_cast<unsigned long long>(S.stats.heap_bytes - base));
+}
+
+// The FNV-1a 64 checksum of an image's payload, to forge one after a mutation (nfcast_py_bytes.cpp: header of 20 bytes,
+// the checksum at 12).
+static void reseal(std::vector<std::uint8_t>& img) {
+  std::uint64_t h = 0xcbf29ce484222325ull;
+  for (std::size_t k = 20; k < img.size(); k++) {
+    h ^= img[k];
+    h *= 0x100000001b3ull;
+  }
+  for (int k = 0; k < 8; k++) img[12 + k] = static_cast<std::uint8_t>(h >> (8 * k));
+}
+
+// Bytecode images: compiled by one State, run (and suspended) in another; damaged or forged ones are refused, never run.
+static void test_bytes() {
+  const char* src = R"PY(
+def gen(n):
+    for i in range(n):
+        try:
+            yield pause(i) * 2
+        finally:
+            log.append(("fin", i))
+log = []
+class P:
+    def __init__(self, x, *, scale=1.5):
+        self.v = x * scale
+    def __repr__(self):
+        return f"P({self.v!r})"
+total = sum(gen(3))
+items = [P(k, scale=2) for k in (1, 2)] + [P(-0.0)]
+s = {'a': 1, **{'b': 2}}
+)PY";
+  std::vector<std::uint8_t> img;
+  {
+    State C;
+    Result err;
+    img = C.compile_to_bytes(src, "<image>", &err);
+    CHECK(!img.empty() && err.ok(), "compile_to_bytes: %s", err_of(err).c_str());
+    std::vector<std::uint8_t> bad = C.compile_to_bytes("def f(:\n", "<bad>", &err);
+    CHECK(bad.empty() && err.status == Result::Error && err.exc_type == "SyntaxError", "syntax error: %s", err_of(err).c_str());
+  }
+  {
+    State S;
+    Host h;
+    setup(S, h);
+    Result r = S.exec_bytes(img.data(), img.size());
+    while (r.status == Result::Suspended) r = S.resume(r.task, Value::integer(10));
+    CHECK(r.ok() && repr_global(S, "total") == "60" && repr_global(S, "items") == "[P(2), P(4), P(-0.0)]" &&
+              repr_global(S, "s") == "{'a': 1, 'b': 2}" && repr_global(S, "log") == "[('fin', 0), ('fin', 1), ('fin', 2)]",
+          "image ran: %s %s %s", err_of(r).c_str(), repr_global(S, "items").c_str(), repr_global(S, "log").c_str());
+    CHECK(h.paused.size() == 3, "image suspended 3 times: %zu", h.paused.size());
+    // the same image again in the same State
+    r = S.exec_bytes(img.data(), img.size());
+    while (r.status == Result::Suspended) r = S.resume(r.task, Value::integer(1));
+    CHECK(r.ok() && repr_global(S, "total") == "6", "image ran twice: %s", err_of(r).c_str());
+  }
+  State S;
+  Host h;
+  setup(S, h);
+  S.set_global("ran", Value::integer(0));
+  auto refused = [&](const std::vector<std::uint8_t>& b) {
+    Result r = S.exec_bytes(b.data(), b.size());
+    return r.status == Result::Error && r.exc_type == "ValueError" && r.message.rfind("bad bytecode image: ", 0) == 0;
+  };
+  CHECK(refused({}), "empty image refused");
+  std::vector<std::uint8_t> b = img;
+  b[4]++;
+  CHECK(refused(b), "another version refused");
+  int flips = 0, cuts = 0;
+  for (std::size_t k = 0; k < img.size(); k += (S.gc_stress ? 7 : 1)) {
+    b = img;
+    b[k] ^= static_cast<std::uint8_t>(1u << (k % 8));
+    flips += refused(b);
+    b.assign(img.begin(), img.begin() + k);
+    cuts += refused(b);
+  }
+  std::size_t tried = (img.size() + (S.gc_stress ? 6 : 0)) / (S.gc_stress ? 7 : 1);
+  CHECK(flips == static_cast<int>(tried) && cuts == static_cast<int>(tried), "every flipped bit and cut refused: %d %d of %zu", flips,
+        cuts, tried);
+  CHECK(repr_global(S, "total") == "<unset>", "nothing of a refused image ran");
+  // forged: mutated, then resealed. The structural checks must hold without crashing (not run: an image is trusted once
+  // well-formed); most mutations are refused.
+  std::uint32_t seed = 12345;
+  int forged = 0, refused_forged = 0;
+  for (int k = 0; k < (S.gc_stress ? 200 : 20000); k++) {
+    b = img;
+    for (int m = 0; m < 1 + k % 3; m++) {
+      seed = seed * 1103515245u + 12345u;
+      std::size_t at = 20 + (seed >> 8) % (img.size() - 20);
+      seed = seed * 1103515245u + 12345u;
+      b[at] = static_cast<std::uint8_t>(seed >> 16);
+    }
+    reseal(b);
+    forged++;
+    Result r = S.check_bytes(b.data(), b.size());
+    refused_forged += r.status == Result::Error;
+  }
+  CHECK(refused_forged > forged / 2, "forged images mostly refused: %d of %d", refused_forged, forged);
+  S.collect();
+  CHECK(S.check_bytes(img.data(), img.size()).ok(), "the intact image checks");
+}
+
 int main() {
   test_resume();
   test_throw_and_abandon();
@@ -377,6 +541,8 @@ int main() {
   test_host_objects();
   test_roots();
   test_sinks_and_limits();
+  test_memory_limit();
+  test_bytes();
   if (failures) {
     fprintf(stderr, "%d of %d host checks failed\n", failures, checks);
     return 1;

@@ -31,6 +31,8 @@ on:
       - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
+      - "tools/onnx-remote-workers/**"
+      - "3rd/onnx-remote-transport/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -55,6 +57,8 @@ on:
       - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
       - "tests/uop/hmx/**"
+      - "tools/onnx-remote-workers/**"
+      - "3rd/onnx-remote-transport/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -166,6 +170,12 @@ jobs:
       # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
       - name: Hexagon graph program emitter (tests/uop/hexagon_graph)
         run: CLANG=clang-19 tests/uop/hexagon_graph/run.sh
+
+      # The onnx-remote device workers (tools/onnx-remote-workers) without their SDKs: they compile against the declaration
+      # stubs, the Hexagon stub covers every method of the IDL dsp_graph.rb emits, and the vendored transport is the pinned
+      # onnxsim commit's
+      - name: onnx-remote workers (tools/onnx-remote-workers)
+        run: tools/onnx-remote-workers/check.sh
 
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh

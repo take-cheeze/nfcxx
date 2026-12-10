@@ -8,6 +8,7 @@
 
 #include <map>
 #include <set>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -107,9 +108,25 @@ extern bool g_check_prove;
 // before the body can leave its straight code, is tested once before the loop when the loop's entry test holds
 // (Fn::hoist_loop_checks): a trap inside the loop cost llama.cpp's fused mul_mat_vec_q 16 registers.
 extern bool g_check_hoist;
+// --check-branch-facts=off: check_prove uses no branch conditions. On by default: a check in a block entered only from one
+// branch may use what the branch's predicate says of its registers (`if (tid < D) ... KQ[... + tid]`), where no write of
+// the register lies between the test and the check.
+extern bool g_check_branch_facts;
+// --check-vote=off: each check that stays traps in its own thread. On by default: in a kernel, a check (sm_70+) whose
+// trap follows a barrier (or the kernel's entry) in straight code outside any loop, with a warp shuffle or vote after it,
+// traps the warp when any of its active threads fails (activemask, vote.sync.any), as an assume does: a thread's own trap
+// makes ptxas guard each later shuffle with a divergence test and WARPSYNC copies.
+extern bool g_check_vote;
+// --range-fold=off: no folding by the intervals. On by default: an integer instruction the range analysis of check_prove.cpp
+// shows always gives one value becomes a mov of it (fold_ranges: the sign fixup of a signed division of a non-negative
+// value, as llama.cpp's mul_mat_vec_q's tid / 2).
+extern bool g_range_fold;
+void fold_ranges(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 // Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
-// kernel's .maxntid (0: none, or not a kernel).
-void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
+// kernel's .maxntid (0: none, or not a kernel), KERNEL whether the function is a kernel, FRESH a new register of a class
+// ("r", "p").
+void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid, bool kernel,
+                  const std::function<std::string(const std::string &)> &fresh);
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
