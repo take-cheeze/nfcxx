@@ -72,10 +72,12 @@ What it took, besides `cargo vendor`:
   an associated type's lifetime from an argument's borrow instead of its trait's `'static`, and fails on rustc-valid
   code (mmtk hits it twice); with the switch a failed bound is a warning. It is not in the pinned fork yet: apply it
   to `build/mrustc/src` and rebuild `bin/mrustc` (patches/README.md).
-- **Two fixes to nfcc's Path B** for mrustc's C: a function the unit defines under a `__builtin_` name (mrustc's
+- **Fixes to nfcc's Path B** for mrustc's C (each with a `tests/c` test), among them: a function the unit defines under a `__builtin_` name (mrustc's
   `__builtin_ctz64`, `__builtin_clz64`) was called as the library's `ctz64` (`be/nfcxx_ir.c`,
   `tests/c/builtin_name_defined.c`), and a `$` in an external name (mrustc's closures and generics) was escaped to
   `_x24_`, so Path B's objects did not link with gcc's (`scripts/pathb-ssa-qbe.rb`, `tests/c/dollar_ident.c`).
+- **One fix to QBE** (`tools/mmtk-mrbbc/qbe`): its loop rotation could leave a compare of two constants, which
+  instruction selection asserts on. Not in the take-cheeze/qbe pin yet.
 - The mrustc std calls libatomic for 128-bit compare-and-swap: link with `-latomic`.
 
 Status of the C compiler: with gcc as `MRBBC_MMTK_CC` the archive builds and passes the runtime checks above. With
