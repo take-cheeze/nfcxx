@@ -2304,6 +2304,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
   if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
   if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
+  if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
+  if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -7782,7 +7784,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError", "RegexpError"};
+                                                "NoMatchingPatternError", "RegexpError", "IOError", "EOFError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7800,6 +7802,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   /* a Regexp that does not compile (Regexp.new of a bad pattern) */
   if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
+  if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_EOF_ERROR) sup = builtin_cls(BC_IO_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
@@ -11418,9 +11423,15 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+#if MRBBC_LIBUV
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+#endif
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
   if (id < MRBBC_NATIVE_ID_BASE) return;
+#if MRBBC_LIBUV
+  if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
+#endif
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
@@ -15150,6 +15161,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
 /* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
  * content (io.read, once: a second read is ""). The block's value is the result. The IO is closed when the block returns, so a
  * read after it raises IOError, as CRuby does. */
+static void file_io_define(MClass *file); /* FILE_READ_IO, below */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
   MV roots[6];
   MrbbcGCFrame frame;
@@ -15176,6 +15188,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   host_read(&roots[2], fd, 1);
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
+  file_io_define(o->cls);
   o->ivars = NULL;
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
@@ -15197,6 +15210,37 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   mrbbc_gc_leave(&frame);
 }
 
+static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc);
+
+/* FILE_READ_IO: the reads a File that File.open read whole answers by name (host_file_read), as methods of File with the
+ * ids MRBBC_FILE_IO_ID_BASE + their index, so that a call the lowering dispatches like a native gem's (StringIO's getbyte,
+ * seek, ...) finds them; mrbbc_native_user_call serves those ids. */
+static const struct { const char *name; long min, max; } file_io_methods[] = {
+    {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
+    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
+static void file_io_define(MClass *file) {
+  static MClass *done = NULL;
+  size_t i;
+  if (done == file) return;
+  done = file;
+  for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
+    if (find_def(file->defs, file_io_methods[i].name) == NULL)
+      add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
+              file_io_methods[i].max, 2);
+  }
+}
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
+  if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
+  if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
+  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+  if (strcmp(file_io_methods[k].name, "each_line") == 0)
+    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
+  else
+    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  return 1;
+}
+
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
 static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
@@ -15211,6 +15255,50 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     if (tag_of(&p) != MRBBC_STR) mrbbc_raise("IOError", "no path for stream");
     file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
     return;
+  }
+  /* the byte reads and the position of a File read whole (FILE_READ_IO): the position is what file_data, the rest, leaves
+   * of file_whole */
+  if ((strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) && argc == 0) {
+    const MStr *s = str_of(&data);
+    if (s->len == 0) {
+      if (name[0] == 'r') mrbbc_raise("EOFError", "end of file reached");
+      *dst = nil_value();
+      return;
+    }
+    *dst = int_value((unsigned char)s->p[0]);
+    empty = new_str_enc(s->enc, s->p + 1, s->len - 1);
+    mrbbc_setiv(io, "file_data", &empty);
+    return;
+  }
+  if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
+    *dst = bool_value(str_of(&data)->len == 0);
+    return;
+  }
+  if ((strcmp(name, "pos") == 0 || strcmp(name, "tell") == 0 || strcmp(name, "size") == 0 || strcmp(name, "seek") == 0 ||
+       strcmp(name, "pos=") == 0) && ivar_defined(io, "file_whole")) {
+    MV whole;
+    long len, at;
+    mrbbc_getiv(&whole, io, "file_whole");
+    len = str_of(&whole)->len;
+    if (argc == 0 && name[0] == 's' && name[1] == 'i') {
+      *dst = int_value(len);
+      return;
+    }
+    if (argc == 0 && (name[0] == 'p' || name[0] == 't')) {
+      *dst = int_value(len - str_of(&data)->len);
+      return;
+    }
+    if (argc == 1 && (name[0] == 'p' || strcmp(name, "seek") == 0)) {
+      /* seek(offset) from the start (whence IO::SEEK_SET, the only one here); a position past the end reads nothing */
+      if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+      at = (long)int_of(arg);
+      if (at < 0) mrbbc_raise("Errno::EINVAL", "Invalid argument");
+      if (at > len) at = len;
+      empty = new_str_enc(str_of(&whole)->enc, str_of(&whole)->p + at, len - at);
+      mrbbc_setiv(io, "file_data", &empty);
+      *dst = name[0] == 's' ? int_value(0) : *arg;
+      return;
+    }
   }
   if (strcmp(name, "readline") == 0 && argc == 0) {
     /* the next line (with its "\n"), the rest left to read; EOFError at the end */
@@ -15227,6 +15315,20 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     }
     mrbbc_setiv(io, "file_data", &empty);
     *dst = line;
+    return;
+  }
+  if (strcmp(name, "read") == 0 && argc == 2 && tag_of(&arg[1]) == MRBBC_STR) {
+    /* io.read(length, outbuf): outbuf's content becomes what read(length) gives ("" at the end), and outbuf is returned
+     * (nil at the end for a positive length), as CRuby's; arg[1] follows the length in the argument vector */
+    MV got;
+    int mark;
+    host_file_read(&got, io, arg, name, 1);
+    mark = gc_protect(&got);
+    check_mutable(&arg[1]);
+    mrbbc_str_resize((MV *)&arg[1], 0);
+    if (tag_of(&got) == MRBBC_STR) mrbbc_str_append((MV *)&arg[1], str_of(&got)->p, str_of(&got)->len);
+    gc_unprotect(mark);
+    *dst = tag_of(&got) == MRBBC_NIL ? got : arg[1];
     return;
   }
   if (strcmp(name, "read") != 0 || argc > 1) {
