@@ -72,6 +72,21 @@ def slot_mask(mask, wsel, wmask):
     return out
 
 
+def scatter_inputs(hidden, pos, mask, wsel):
+    """The inputs of export_q8b.py --scatter programs from block_inputs' / batch_inputs' (mask as slot_mask gives it): each
+    row's cache slot, wslot, instead of wsel / wmask. The rows that write come first; a padding row after them repeats the
+    last of them (hidden state, position, mask and slot), so it computes the same keys and values for the same slot."""
+    slots, rows = np.nonzero(wsel)
+    n = len(rows)
+    assert n and sorted(rows) == list(range(n)), "the writing rows must be rows 0 .. n-1"
+    wslot = np.zeros(wsel.shape[1], np.int64)
+    wslot[rows] = slots
+    hidden, pos, mask = hidden.copy(), pos.copy(), mask.copy()
+    for x in (hidden, pos, mask, wslot):
+        x[n:] = x[n - 1]
+    return hidden, pos, mask, wslot
+
+
 def generate_loop(call, prompt, rows, cache_len, max_new, steps, eos=()):
     """One sequence on a --loop program (export_q8b.py --loop): call(tokens, positions, iterations) runs it and returns token_out
     per run ([iterations, rows]); tokens / positions None = the device's own (its next_tokens / next_position_ids state).
@@ -205,6 +220,7 @@ def main() -> int:
                     help="programs exported with --loop (one program): decode this many tokens per call on the device, the "
                          "texts one at a time (--batch 1)")
     ap.add_argument("--out-ids", help="--batch: write each sequence's output token ids here (JSON)")
+    ap.add_argument("--scatter", action="store_true", help="programs exported with export_q8b.py --scatter (wslot inputs)")
     ap.add_argument("--sim-head-terms", type=int, default=0, help="host LM head quantized like export_q8b's int4 head")
     a = ap.parse_args()
 
@@ -271,9 +287,13 @@ def main() -> int:
         hidden, pos, mask, wsel, wmask = feeds
         if not a.block_mask:
             mask = slot_mask(mask, wsel, wmask)
+        sel = [wsel, wmask]
+        if a.scatter:
+            hidden, pos, mask, wslot = scatter_inputs(hidden, pos, mask, wsel)
+            sel = [wslot]
         last_events.clear()  # this pass's events, every request's (--no-chain sends one per program)
         for name, lo, hi in groups:
-            inputs = [hidden, pos, mask, wsel, wmask]
+            inputs = [hidden, pos, mask, *sel]
             for _ in range(lo, hi + 1):
                 inputs += [np.zeros((0,) if name in ran else (nkv, C_, hd), np.float32)] * 2
             ran.add(name)
