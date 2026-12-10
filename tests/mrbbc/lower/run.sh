@@ -21,7 +21,8 @@
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
 # MRBBC_LOWER_FLAGS goes to the lowering of each value and runtime-error program (for example "--no-ic --sym-ids", the
 # Wio firmware's forms).
-# MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
+# MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress) in the programs under test (not in the emitters, which
+# scripts/mrb.rb may run as mrbbc-compiled programs too); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address; -DMRBBC_SEPARATE_GEMS=1 compiles the gem parts apart).
 # RT_LIBS goes to the end of each program's link (for -DMRBBC_GC_MMTK=1: tools/mmtk-mrbbc's archive -lpthread -ldl; or
 # tests/mrbbc/mmtk/run.sh, which builds the archive and sets both).
@@ -149,7 +150,7 @@ qbe_emit() {
   if [ -n "$qbe_emit_exe" ]; then
     env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
   else
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
   fi
 }
 # The C emitter of MRBBC_BACKEND=c, the same way: its native build (--script=pathb-c-emit) when built and fresh, else
@@ -159,7 +160,7 @@ c_emit() {
   if [ -n "$c_emit_exe" ]; then
     env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
   else
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
   fi
 }
 VALUE=${MRBBC_VALUE:-8}

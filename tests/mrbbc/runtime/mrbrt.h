@@ -726,7 +726,8 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
                        MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS, MRBBC_S1_HASH_DEFAULT_EQ,
                        MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET,
-                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND };
+                       MRBBC_S1_ANY_P, MRBBC_S1_NONE_P, MRBBC_S1_ALL_P, MRBBC_S1_DIV, MRBBC_S1_POP_N, MRBBC_S1_FIND,
+                       MRBBC_S1_HASH_DEFAULT_PROC_EQ };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
@@ -917,6 +918,8 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
+void mrbbc_new_blk_check(const MV *cls);
 /* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
@@ -1115,7 +1118,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
-                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH };
+                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
+                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

@@ -949,9 +949,18 @@ Unicode case mapping in general and Enumerators remain outside. Of the Rails-dep
 `Enum` (a subclass of Hash), `NotificationLevels` and `TrustLevel` are compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb`
 with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`). An instance of a program's subclass of Hash is a Hash
 value carrying its class (`MHash.cls`), so Hash's builtins apply and the subclass's methods take precedence.
-24 of the site-setting validators (`lib/validators`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
+30 of the site-setting validators (`lib/validators`), two of them with `it` blocks, are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
 `TopMenu`, `ThemeMetadata`, `Acl::Permissions`, `Onebox::DomainChecker`, `MarkdownEndpoint::EmojiConverter` and
-`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`.
+`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`, and 26 files of `JsonApiKit`
+(the `Name` kinds and the `VersionChange` declarations and converters) by `tests/bc2cpp/mrbbc_discourse_json_api_kit.rb`.
+`Wizard::Field`, `NavigationDestination`, `DiscourseEvent` and seven more small files are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_app.rb`, and `ThemeSettingsManager` with eight of its setting types by
+`tests/bc2cpp/mrbbc_discourse_theme_settings.rb`. 20 more `JsonApiKit` files (the error classes, request parameter names and
+fieldsets, anchoring and URLs) are compiled whole by `tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb`, and twelve more small files (`DiskSpace`, two
+middlewares, `EnsureMagic` and others) by `tests/bc2cpp/mrbbc_discourse_app_more.rb`. 26 more (the `JsonApiKit` request
+contracts and inputs, `VaryMiddleware`, `DiscourseLograge` and other small files) are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_site_more.rb`; for them a Symbol block (`reject(&:blank?)`) finds the program's methods on
+core values.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
