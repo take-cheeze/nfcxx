@@ -5,6 +5,7 @@
 // number the code uses, is made by the interpreter's own call path through a helper; the callee's error leaves the loop as the
 // interpreter's does, and a result of another kind than the code expects finishes the statement in the interpreter.
 // Off unless TierOptions::jit is set (the test driver takes --jit); off altogether on any host but x86-64 Linux.
+// The compiled loops can be profiled by a sampling profiler built in (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"), opt-in.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +74,21 @@ struct Code {
     std::vector<int> bail_slots, bail_regs;
   };
   std::vector<Site> sites;
+
+  // ---- what the readers of the machine code get (the sampling profiler, nfcast_jitprof.hpp; docs/notes/ast.md, "JIT profile") ----
+  // None of this is read by run(): it describes the code for a report. The encoder fills it as it emits; compile() copies it here.
+  std::string name;              // "for loop at test:3 in main chunk": the loop's kind, chunk and line, and the function it is in
+  std::size_t code_bytes = 0;    // the bytes of code written at MEM (SIZE is that rounded up to whole pages)
+  std::vector<std::uint32_t> insn_starts;  // the offset of every instruction the encoder emitted, ascending (the code has no data)
+  // The source line of the code from each offset on: PC_LINES[k] covers the bytes from its pc to the next entry's pc (the last one to
+  // the end). The line is the one of the statement, condition or loop header being encoded (Node::line), so a hot instruction can be
+  // named by the Lua line it does the work of; the prologue, the exits and the deopt stubs carry the loop's own line.
+  struct PcLine {
+    std::uint32_t pc;
+    int line;
+  };
+  std::vector<PcLine> pc_lines;
+  void* prof = nullptr;  // the profiler's record of this code while it is registered (nfcast_jitprof.cpp), else null
 };
 
 // The code of the loop LOOP, which is a `while`, `repeat` or numeric `for` (KIND: the TierLoopState::Kind it is entered with). The

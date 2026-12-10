@@ -1,24 +1,30 @@
 // A command-line driver for the nfcast engine: runs a Lua file the way `lua file.lua` does (the chunk name is the path as
-// given, so error messages carry the same "path:line:"). With --stats it prints the engine's counters to stderr.
+// given, so error messages carry the same "path:line:"). With --stats it prints the engine's counters to stderr. With --jit-profile
+// (which implies --jit) the machine code of the compiled loops is sampled while the program runs and the profile is written at the end
+// (nfcast_jitprof.hpp: to stderr, or to the file NFCAST_JIT_PROFILE_OUT names; NFCAST_JIT_PROFILE=<hz> sets the rate).
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 
 #include "nfcast.hpp"
+#include "nfcast_jitprof.hpp"
 
 int main(int argc, char** argv) {
   bool stats = false;
   bool jit = false;
+  bool jit_profile = false;
   const char* path = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--stats") == 0) stats = true;
     else if (std::strcmp(argv[i], "--jit") == 0) jit = true;
+    else if (std::strcmp(argv[i], "--jit-profile") == 0) jit = jit_profile = true;
     else path = argv[i];
   }
   if (!path) {
-    std::fprintf(stderr, "usage: nfcast_run [--stats] [--jit] file.lua\n");
+    std::fprintf(stderr, "usage: nfcast_run [--stats] [--jit] [--jit-profile] file.lua\n");
     return 2;
   }
   std::ifstream in(path, std::ios::binary);
@@ -41,6 +47,12 @@ int main(int argc, char** argv) {
     }
     o.jit = true;
     S.enable_tier(o);
+  }
+  if (jit_profile) {
+    const char* hz = std::getenv("NFCAST_JIT_PROFILE");
+    int rate = hz ? std::atoi(hz) : 0;
+    if (!nfcast::jit::prof::start(rate >= 2 ? rate : nfcast::jit::prof::kDefaultHz))
+      std::fprintf(stderr, "nfcast_run: --jit-profile: the profiler is not available here (x86-64 Linux only)\n");
   }
   std::string err;
   nfcast::Closure* cl = S.load(code, path, &err);
@@ -87,5 +99,6 @@ int main(int argc, char** argv) {
                    static_cast<unsigned long long>(st.jit_refused));
     }
   }
+  if (jit_profile) nfcast::jit::prof::write_report();  // stops the sampling first
   return rc;
 }

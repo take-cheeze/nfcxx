@@ -1,8 +1,11 @@
 // Checks of the machine-code tier for loops (docs/notes/ast.md, "JIT") through the C++ API: for each loop of the test programs the
 // JIT's result is the interpreter's, the counters say what the JIT did (compiled, entered, refused, a guard that failed), and a set of
-// generated integer loops (with wraparound, nested loops, breaks, and conditions) agree with the interpreter. The JIT runs on any host
+// generated integer loops (with wraparound, nested loops, breaks, and conditions) agree with the interpreter. Last, the sampling
+// profiler of the compiled loops (profile_section). The JIT runs on any host
 // as far as these checks go; on a host that is not x86-64 Linux it refuses every loop, and the checks say so and pass.
 // Exit status 0 when every check passes.
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +14,7 @@
 
 #include "nfcast.hpp"
 #include "nfcast_jit.hpp"
+#include "nfcast_jitprof.hpp"
 
 using nfcast::Rets;
 using nfcast::State;
@@ -1177,6 +1181,127 @@ static void generated_table_section(bool avail) {
               fails ? "FAIL" : "ok  ", kPrograms, compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
 }
 
+#if defined(__linux__)
+static int prof_foreign_hits = 0;
+static void prof_foreign_handler(int) { ++prof_foreign_hits; }
+#endif
+
+// The sampling profiler of the machine code (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"). A hot loop runs with the profiler
+// on until its code has samples (the timer counts the CPU time of this thread, so a busy machine slows the test, not the count);
+// then the State is gone, its code unmapped, and the report must still name the loop, its line, and the line of its body. The
+// counts are not compared with numbers: only that samples landed in the loop. With objdump on the PATH, the encoder's instruction
+// starts (Code::insn_starts) are checked against objdump's decoding of every loop of the explicit cases, the table cases and a
+// generated batch. The profiler must put back the SIGPROF handler it found.
+static void profile_section() {
+  namespace prof = nfcast::jit::prof;
+  std::printf("-- profile\n");
+  if (!prof::available()) {
+    CHECK(!prof::start());
+    CHECK(prof::report(prof::ReportOptions()).find("not available") != std::string::npos);
+    std::printf("ok   the profiler is not available on this host\n");
+    return;
+  }
+#if defined(__linux__)
+  struct sigaction mine, before, after;
+  std::memset(&mine, 0, sizeof mine);
+  mine.sa_handler = prof_foreign_handler;
+  sigemptyset(&mine.sa_mask);
+  sigaction(SIGPROF, &mine, &before);
+#endif
+  prof::reset();
+  CHECK(prof::start(997));
+  CHECK(prof::running());
+  const char* name = "for loop at test:2 in main chunk";
+  std::uint64_t got = 0;
+  std::string result;
+  long n = 10000000;
+  for (int round = 0; round < 8 && got < 20; ++round, n *= 2) {
+    State S;
+    S.open_libs();
+    jit_on(S);
+    result = eval(S,
+                  "local s = 0\n"
+                  "for i = 1, " + std::to_string(n) + " do\n"
+                  "  s = s + i * 3\n"
+                  "  if s > 1000000 then s = s - 999999 end\n"
+                  "end\n"
+                  "return s");
+    CHECK(S.stats.jit_compiled == 1 && S.stats.jit_entries == 1);
+    got = prof::samples_of(name);
+  }  // each State frees its loop's code here: the samples stay with the profiler
+#if defined(__linux__)
+  raise(SIGPROF);  // not the profiler's: goes on to the handler it found
+  CHECK(prof_foreign_hits == 1);
+#endif
+  prof::stop();
+  CHECK(!prof::running());
+#if defined(__linux__)
+  sigaction(SIGPROF, nullptr, &after);
+  CHECK(after.sa_handler == prof_foreign_handler);
+  sigaction(SIGPROF, &before, nullptr);
+#endif
+  prof::Totals t = prof::totals();
+  CHECK(got > 0);
+  CHECK(t.in_jit >= got && t.total == t.in_jit + t.outside);
+  prof::ReportOptions o;
+  std::string rep = prof::report(o);
+  CHECK(rep.find(name) != std::string::npos);
+  CHECK(rep.find("code freed") != std::string::npos);
+  CHECK(rep.find("by line: line ") != std::string::npos);
+  // Lines 2 (the loop's step and test), 3 and 4 (the body) are the only ones the loop's code has: whichever has samples is named.
+  CHECK(rep.find("line 3 ") != std::string::npos || rep.find("line 4 ") != std::string::npos || rep.find("line 2 ") != std::string::npos);
+  CHECK(rep.find("line 1 ") == std::string::npos && rep.find("line 5 ") == std::string::npos);
+  std::printf("ok   a hot loop: %llu of %llu samples in its code (%s)\n", static_cast<unsigned long long>(got),
+              static_cast<unsigned long long>(t.total), result.c_str());
+  if (std::getenv("NFCAST_JIT_PROFILE_SHOW")) std::printf("%s", rep.c_str());
+
+  // The instruction starts against objdump: every loop compiled while the profiler runs is registered, with or without samples.
+  bool have_objdump = std::system("objdump --version > /dev/null 2>&1") == 0;
+  if (!have_objdump) {
+    std::printf("skip the instruction starts against objdump: no objdump on the PATH\n");
+  } else {
+    prof::reset();
+    CHECK(prof::start(997));
+    int loops = 0;
+    auto run = [&loops](const std::string& code, bool tables) {
+      State S;
+      S.open_libs();
+      if (tables) jit_on_tables(S);
+      else jit_on(S);
+      eval(S, code);
+      loops += static_cast<int>(S.stats.jit_compiled);
+    };
+    for (const Case& c : cases) run(c.code, false);
+    for (const TabCase& c : tab_cases) run(c.code, true);
+    Rng r{0x0123456789ABCDEFULL};
+    for (int k = 0; k < 40; ++k) {
+      gen_bits = k % 4 == 1;
+      gen_float = k % 4 == 2;
+      gen_mixed = k % 4 == 3;
+      run(gen_mixed ? gen_mixed_program(r) : gen_float ? gen_float_program(r) : gen_program(r), false);
+    }
+    gen_bits = gen_float = gen_mixed = false;
+    prof::stop();
+    prof::ReportOptions all;
+    all.all = true;
+    all.disasm = true;
+    all.context = -1;
+    std::string full = prof::report(all);
+    bool agree = full.find("disagrees") == std::string::npos && full.find("no disassembly") == std::string::npos;
+    CHECK(agree);
+    CHECK(loops >= 100);
+    if (!agree) {
+      for (std::size_t p = full.find("disagrees"); p != std::string::npos; p = full.find("disagrees", p + 1)) {
+        std::size_t h = full.rfind("\n[", p);
+        std::printf("  %s\n", full.substr(h + 1, full.find('\n', h + 1) - h - 1).c_str());
+      }
+    }
+    std::printf("%s the encoder's instruction starts of %d loops are objdump's\n", agree ? "ok  " : "FAIL", loops);
+  }
+  prof::reset();
+  CHECK(prof::totals().total == 0);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   // The default is off: no tier, no counters.
@@ -1490,6 +1615,8 @@ int main() {
   gen_mixed = false;
   gen_call = false;
   CHECK(gen_fail == 0);
+
+  profile_section();
 
   if (failures) std::printf("%d of %d check(s) failed\n", failures, checks);
   else std::printf("all %d checks passed\n", checks);

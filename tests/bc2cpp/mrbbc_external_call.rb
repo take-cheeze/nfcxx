@@ -55,7 +55,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
   qt_sources = []
   ast_objects = []
   if selected.include?('nfcast')
-    sources = %w[nfcast_core nfcast_ops nfcast_parse nfcast_nodes nfcast_lib nfcast_tier nfcast_jit nfcast_bytecode]
+    sources = %w[nfcast_core nfcast_ops nfcast_parse nfcast_nodes nfcast_lib nfcast_tier nfcast_jit nfcast_jitprof nfcast_bytecode]
                 .map { |name| File.join(root, "lib/ast/#{name}.cpp") }
     sources << File.join(root, 'tools/lua54bc/lua54_chunk.cpp')
     sources.each_with_index do |source, i|
