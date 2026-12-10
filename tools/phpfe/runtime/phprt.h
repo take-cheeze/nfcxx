@@ -122,6 +122,8 @@ char *phprt_getcwd(char *buf, size_t size);
 void phprt_fs_check(const char *entry); /* a note on stderr when ENTRY is not where the build left it */
 void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PClass *scope);
 void phprt_run_main(const char *path);
+/* PATH (registered) run in the global scope; RET gets its return value (lib/poly's eval) */
+void phprt_run_file(PV *ret, const char *path);
 void phprt_run_prelude(PFn fn);
 void phprt_unset_global(const PV *key);
 /* Reflection: the serialized array of a function, a method or a class (php_lower.cpp's reflect_fn, reflect_class). */

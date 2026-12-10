@@ -5,6 +5,11 @@
 // runs and then tail-calls the statement after it. A function's statements are linked: an `if` is a branch to the first
 // statement of one block or the other, a goto a link to its label's statement (Builder, "control flow").
 //
+// The interpreter runs any producer's IR of this shape, not only mrbbc's: tools/phpfe's PHP runs on it too (lib/poly's
+// "php", docs/notes/poly.md). A process may load several modules (each eval of a script is one); each function runs in
+// its own module. A `(let %r int (call int &"_setjmp" BUF))` (phpfe's try) arms BUF from a C frame that stays live while
+// the call runs (setjmp_at, "setjmp" below), so that a longjmp to BUF comes back into the interpreted function.
+//
 // A raise in the runtime longjmps past the interpreter's frames (mrbrt.c's runtime_guard). The interpreter holds nothing
 // that needs a destructor while it runs: a call's registers and slots are on the C stack (alloca), the arguments of a call
 // in a fixed array, and the tree is built before the program starts.
@@ -195,11 +200,15 @@ static unsigned bits_of(Rep r) {
 
 struct Fn;
 struct Module;
+struct SetjmpStmt;
+struct SjCtx;
 
 struct Frame {
   u64* regs;
   unsigned char* slots;
   u64 ret = 0;
+  SetjmpStmt* sj_pending = nullptr;  // the _setjmp statement that handed control back to run_from
+  SjCtx* sj = nullptr;               // the live C frames that armed this call's jmp_bufs, innermost first
 };
 
 struct Expr {
@@ -221,6 +230,7 @@ struct Stmt {
 };
 
 struct Fn {
+  Module* mod = nullptr;  // the module the function belongs to (its statistics and hooks)
   std::string name;
   Ty ret;
   std::vector<Ty> params;
@@ -252,7 +262,6 @@ struct Module {
   void* so = nullptr;
 };
 
-static Module* g_module = nullptr;  // the module the trampolines run (one per process)
 
 // ---- calls ----
 
@@ -274,12 +283,28 @@ static u64 call_native(void* p, const u64* a, int n) {
 
 // The loop that runs a function's statements: a chain of them runs until a backward goto (a Goto node, the one place a
 // loop goes round) returns its target, or the function returns (null). Every other transfer is a link that Builder set.
-static void exec_top(Fn* fn, Frame& f) {
-  for (Stmt* s = fn->entry; s;) s = s->exec(f);
+// A _setjmp statement returns kSetjmp with itself in f.sj_pending: the rest of the call runs from setjmp_at.
+static void setjmp_at(Frame& f, SetjmpStmt* st);
+struct Marker final : Stmt {
+  Stmt* exec(Frame&) override { return nullptr; }
+};
+static Marker g_setjmp_marker;
+static Stmt* const kSetjmp = &g_setjmp_marker;
+
+static void run_from(Frame& f, Stmt* s) {
+  while (s) {
+    s = s->exec(f);
+    if (s == kSetjmp) {
+      setjmp_at(f, f.sj_pending);
+      return;
+    }
+  }
 }
 
+static void exec_top(Fn* fn, Frame& f) { run_from(f, fn->entry); }
+
 static u64 call_fn(Fn* fn, const u64* a, int n) {
-  Module* m = g_module;
+  Module* m = fn->mod;
   if (fn->compiled) {
     ++m->stats.compiled_calls;
     return norm(fn->ret.rep, call_native(fn->compiled, a, n));
@@ -384,6 +409,14 @@ struct Dyn final : Expr {
   std::unique_ptr<Expr> x;
   explicit Dyn(std::unique_ptr<Expr> e) : x(std::move(e)) {}
   u64 eval(Frame& f) override { return x->eval(f); }
+};
+
+// (iconv T A): A's value normalized for T
+struct Conv final : Expr {
+  Rep r;
+  std::unique_ptr<Expr> a;
+  Conv(Rep rep, std::unique_ptr<Expr> x) : r(rep), a(std::move(x)) {}
+  u64 eval(Frame& f) override { return norm(r, a->eval(f)); }
 };
 
 static u64 load_rep(Rep r, const void* p) {
@@ -619,7 +652,7 @@ struct LowBitRR final : Expr {  // (eq (and (and %a %b) 1) 1): both operands of 
 // The Floats of the word layouts (mrb_lower.cpp's flt_inline): doubles, which the IR converts from integers (i2f), adds,
 // subtracts, multiplies, divides and compares (lt.f, le.f), loads from a Float object and passes to the runtime
 // (mrbbc_flt_box).
-enum class FOp : std::uint8_t { Add, Sub, Mul, Div, Lt, Le };
+enum class FOp : std::uint8_t { Add, Sub, Mul, Div, Lt, Le, Eq, Ne };  // Eq, Ne: phpfe's float paths
 template <FOp O>
 struct FBin final : Expr {
   std::unique_ptr<Expr> a, b;
@@ -631,6 +664,8 @@ struct FBin final : Expr {
     else if constexpr (O == FOp::Mul) return bits_of_f64(x * y);
     else if constexpr (O == FOp::Div) return bits_of_f64(x / y);
     else if constexpr (O == FOp::Lt) return x < y;
+    else if constexpr (O == FOp::Eq) return x == y;
+    else if constexpr (O == FOp::Ne) return x != y;
     else return x <= y;
   }
 };
@@ -823,6 +858,65 @@ struct Return final : Stmt {
   }
 };
 
+// ---- setjmp ----
+//
+// (let %r int (call int &"_setjmp" BUF)): setjmp must run in a C frame that is live when the runtime longjmps to BUF, so
+// the statement does not call it. It returns to run_from (kSetjmp), and setjmp_at arms BUF in a frame of its own
+// (sj_frame), which then runs the rest of the call: %r is 0 there at first, and the value passed to longjmp when the
+// runtime jumps back. One such frame owns each buffer of the call. A buffer armed again (a try in a loop, or phprt's
+// handler of the same depth, whose jmp_bufs are an array by depth) is armed again in its owner frame, reached by a
+// longjmp to the frame's own `rearm`: the frames above it are dropped (their buffers belong to handlers deeper than this
+// one, which are popped by now), so a loop around a try does not grow the C stack. The interpreter's frames hold nothing
+// that needs a destructor, so a longjmp may drop them.
+struct SetjmpStmt final : Stmt {
+  unsigned reg = 0;
+  std::unique_ptr<Expr> buf;
+  Stmt* exec(Frame& f) override {
+    f.sj_pending = this;
+    return kSetjmp;
+  }
+};
+
+// _setjmp and _longjmp on a buffer of words, declared here and not through <setjmp.h>: nfcxx's gcc back end declares
+// _setjmp so itself (EDG's exceptions run on it) in the C it makes, which glibc's declaration would contradict. A
+// jmp_buf is 200 bytes on x86-64 and 312 on AArch64.
+extern "C" {
+__attribute__((returns_twice)) int _setjmp(long* env);
+[[noreturn]] void _longjmp(long* env, int val);
+}
+
+struct SjCtx {
+  void* buf;
+  SjCtx* outer;
+  SetjmpStmt* volatile cur;  // the statement whose _setjmp armed buf last (read again after a longjmp)
+  alignas(16) long rearm[48];
+};
+
+[[gnu::noinline]] static void sj_frame(Frame& f, SetjmpStmt* st, void* buf) {
+  SjCtx c;
+  c.buf = buf;
+  c.outer = f.sj;
+  c.cur = st;
+  f.sj = &c;
+  _setjmp(c.rearm);  // a later _setjmp of the same buffer comes back here (c.cur is its statement)
+  f.sj = &c;        // the frames above this one are gone (a longjmp to rearm or to buf dropped them)
+  int r = _setjmp(static_cast<long*>(c.buf));
+  f.sj = &c;
+  SetjmpStmt* cur = c.cur;
+  f.regs[cur->reg] = norm(Rep::S32, static_cast<u64>(static_cast<i64>(r)));
+  run_from(f, cur->next);
+}
+
+static void setjmp_at(Frame& f, SetjmpStmt* st) {
+  void* buf = reinterpret_cast<void*>(st->buf->eval(f));
+  for (SjCtx* c = f.sj; c; c = c->outer)
+    if (c->buf == buf) {
+      c->cur = st;
+      _longjmp(c->rearm, 1);
+    }
+  sj_frame(f, st, buf);
+}
+
 // The expression types a statement template is made for: the statement takes the expression node out of the tree into
 // itself when it is one of them (special), and wraps it in Dyn otherwise.
 template <class... T>
@@ -845,34 +939,44 @@ using TestExpr = Types<LowBitR, LowBitRR, NFCAST_RB_OPS(BinRK), NFCAST_RB_OPS(Bi
 #undef NFCAST_RB_CALLS
 #undef NFCAST_RB_CALLS_OF
 
-template <template <class> class S, class T, class... Ts, class... A>
-static std::unique_ptr<Stmt> special(Types<T, Ts...>, std::unique_ptr<Expr>& e, A... a) {
+// The dispatch over a list of node types is a fold that stops at the first match, not a recursion over the list: a
+// list has some 70 types, past the instantiation depth some compilers allow (EDG's, when nfcxx builds the interpreter
+// for lib/poly's PHP backend).
+template <template <class> class S, class T, class... A>
+static std::unique_ptr<Stmt> special_one(std::unique_ptr<Expr>& e, A... a) {
   if (auto* p = dynamic_cast<T*>(e.get())) return std::make_unique<S<T>>(std::move(*p), a...);
-  if constexpr (sizeof...(Ts) > 0) {
-    return special<S>(Types<Ts...>{}, e, a...);
-  } else {
-    return std::make_unique<S<Dyn>>(Dyn(std::move(e)), a...);
-  }
+  return nullptr;
+}
+template <template <class> class S, class... Ts, class... A>
+static std::unique_ptr<Stmt> special(Types<Ts...>, std::unique_ptr<Expr>& e, A... a) {
+  std::unique_ptr<Stmt> r;
+  (void)(... || static_cast<bool>(r = special_one<S, Ts>(e, a...)));
+  if (!r) r = std::make_unique<S<Dyn>>(Dyn(std::move(e)), a...);
+  return r;
 }
 
 // the statement S<E, C> when E and C are of the types listed, or null (and E and C untouched)
-template <template <class, class> class S, class E, class C, class... Cs, class... A>
-static std::unique_ptr<Stmt> special_c(Types<C, Cs...>, E& e, std::unique_ptr<Expr>& c, A... a) {
+template <template <class, class> class S, class E, class C, class... A>
+static std::unique_ptr<Stmt> special_c_one(E& e, std::unique_ptr<Expr>& c, A... a) {
   if (auto* p = dynamic_cast<C*>(c.get())) return std::make_unique<S<E, C>>(std::move(e), std::move(*p), a...);
-  if constexpr (sizeof...(Cs) > 0) {
-    return special_c<S>(Types<Cs...>{}, e, c, a...);
-  } else {
-    return nullptr;
-  }
+  return nullptr;
 }
-template <template <class, class> class S, class T, class... Ts, class CL, class... A>
-static std::unique_ptr<Stmt> special2(Types<T, Ts...>, CL cl, std::unique_ptr<Expr>& e, std::unique_ptr<Expr>& c, A... a) {
+template <template <class, class> class S, class E, class... Cs, class... A>
+static std::unique_ptr<Stmt> special_c(Types<Cs...>, E& e, std::unique_ptr<Expr>& c, A... a) {
+  std::unique_ptr<Stmt> r;
+  (void)(... || static_cast<bool>(r = special_c_one<S, E, Cs>(e, c, a...)));
+  return r;
+}
+template <template <class, class> class S, class T, class CL, class... A>
+static std::unique_ptr<Stmt> special2_one(CL cl, std::unique_ptr<Expr>& e, std::unique_ptr<Expr>& c, A... a) {
   if (auto* p = dynamic_cast<T*>(e.get())) return special_c<S, T>(cl, *p, c, a...);
-  if constexpr (sizeof...(Ts) > 0) {
-    return special2<S>(Types<Ts...>{}, cl, e, c, a...);
-  } else {
-    return nullptr;
-  }
+  return nullptr;
+}
+template <template <class, class> class S, class... Ts, class CL, class... A>
+static std::unique_ptr<Stmt> special2(Types<Ts...>, CL cl, std::unique_ptr<Expr>& e, std::unique_ptr<Expr>& c, A... a) {
+  std::unique_ptr<Stmt> r;
+  (void)(... || static_cast<bool>(r = special2_one<S, Ts>(cl, e, c, a...)));
+  return r;
 }
 
 // ---- building the tree ----
@@ -1041,6 +1145,18 @@ struct Builder {
     for (const Sx& k : x.kids) n += occurrences(k, r);
     return n;
   }
+  // (call T &"_setjmp" ...) (or setjmp): armed by SetjmpStmt, never called as a function
+  static bool is_setjmp_call(const Sx& x) {
+    return x.kind == Sx::List && x.head() == "call" && x.kids.size() == 4 && x.kids[2].kind == Sx::Str &&
+           x.kids[2].prefix == '&' && (x.kids[2].text == "_setjmp" || x.kids[2].text == "setjmp");
+  }
+  static bool calls_setjmp(const Sx& x) {
+    if (is_setjmp_call(x)) return true;
+    if (x.kind != Sx::List) return false;
+    for (const Sx& k : x.kids)
+      if (calls_setjmp(k)) return true;
+    return false;
+  }
   static bool has_head(const Sx& x, const char* h) {
     if (x.kind != Sx::List) return false;
     if (x.head() == h) return true;
@@ -1097,6 +1213,7 @@ struct Builder {
   bool substitute_at(std::vector<Sx>& xs, std::size_t i) {
     const Sx& x = xs[i];
     if (x.head() != "let" || x.kids.size() != 4 || !is_reg(x.kids[1])) return false;
+    if (calls_setjmp(x.kids[3])) return false;  // a _setjmp stays a statement of its own (SetjmpStmt)
     const std::string& r = x.kids[1].text;
     if (defs[r] != 1 || uses[r] != 1) return false;
     const Sx& e = x.kids[3];
@@ -1144,8 +1261,12 @@ struct Builder {
       }
       if (x.prefix == '@') {
         auto it = m.globals.find(x.text);
-        if (it == m.globals.end()) fail("unknown global " + x.text);
-        return std::make_unique<Const>(reinterpret_cast<u64>(it->second));
+        if (it != m.globals.end()) return std::make_unique<Const>(reinterpret_cast<u64>(it->second));
+        // a global the module does not declare is the host's (an undeclared extern, as the emitter takes it)
+        void* p = dlsym(RTLD_DEFAULT, x.text.c_str());
+        if (!p) fail("unknown global " + x.text);
+        m.globals[x.text] = p;
+        return std::make_unique<Const>(reinterpret_cast<u64>(p));
       }
       if (x.prefix == '&') {
         if (Fn* f = module_fn(x.text)) return std::make_unique<FnAddr>(f);
@@ -1199,6 +1320,15 @@ struct Builder {
       }
       return std::make_unique<Load>(t.rep, expr(a));
     }
+    // integer conversions: the operand is normalized for its own type (zero- or sign-extended), so the conversion is the
+    // normalization for the new type; a pointer and an integer, and a 64-bit bitcast, are the same bits
+    if ((h == "iconv" || h == "p2i" || h == "i2p" || h == "bitcast") && x.kids.size() == 3) {
+      Ty t = type(x.kids[1]);
+      if (h == "bitcast" && t.size != 8) fail("a bitcast to a type of " + std::to_string(t.size) + " bytes");
+      auto a = expr(x.kids[2]);
+      if (t.rep == Rep::W64 || t.rep == Rep::F64) return a;
+      return std::make_unique<Conv>(t.rep, std::move(a));
+    }
     if (h == "i2f" && x.kids.size() == 3) {
       if (type(x.kids[1]).rep != Rep::F64) fail("i2f into a type other than double");
       auto e = expr(x.kids[2]);
@@ -1231,7 +1361,12 @@ struct Builder {
     if (it != ops.end() && x.kids.size() == 4) {
       Ty t = type(x.kids[1]);
       Op op = it->second.first;
-      if (t.rep == Rep::F64) fail(h + " of a double");
+      if (t.rep == Rep::F64) {  // eq and ne of doubles (NaN is unequal to itself); the other integer operators are refused
+        if (op != Op::Eq && op != Op::Ne) fail(h + " of a double");
+        auto a = expr(x.kids[2]), b = expr(x.kids[3]);
+        if (op == Op::Eq) return std::make_unique<FBin<FOp::Eq>>(std::move(a), std::move(b));
+        return std::make_unique<FBin<FOp::Ne>>(std::move(a), std::move(b));
+      }
       bool sgn = it->second.second == 1 || (it->second.second == 0 && is_signed(t.rep));
       // the small-integer test: (eq long (and long X (const long 1)) (const long 1))
       if (op == Op::Eq && t.rep == Rep::W64 && x.kids[2].head() == "and" && x.kids[2].kids.size() == 4) {
@@ -1494,7 +1629,7 @@ struct Builder {
       }
       // (let %r E) (if C ...) where C reads %r: one statement when it can
       if (((h == "let" && x.kids.size() == 4) || (h == "set" && x.kids.size() == 3)) && i + 1 < xs.size() &&
-          xs[i + 1].head() == "if" && xs[i + 1].kids.size() >= 3 && occurrences(xs[i + 1].kids[1], x.kids[1].text) > 0) {
+          !calls_setjmp(x.kids.back()) && xs[i + 1].head() == "if" && xs[i + 1].kids.size() >= 3 && occurrences(xs[i + 1].kids[1], x.kids[1].text) > 0) {
         set_and_branch(x, xs[i + 1]);
         ++i;
         continue;
@@ -1556,13 +1691,23 @@ struct Builder {
 
   void stmt(const Sx& x) {
     const std::string& h = x.head();
+    if (((h == "let" && x.kids.size() == 4) || (h == "set" && x.kids.size() == 3)) && is_setjmp_call(x.kids.back())) {
+      if (module_fn(x.kids.back().kids[2].text)) fail("a module function named " + x.kids.back().kids[2].text);
+      auto s = std::make_unique<SetjmpStmt>();
+      s->reg = reg_index(x.kids[1]);
+      s->buf = expr(x.kids.back().kids[3]);
+      emit(std::move(s));
+      return;
+    }
     if ((h == "let" && x.kids.size() == 4) || (h == "set" && x.kids.size() == 3)) {
+      if (calls_setjmp(x.kids.back())) fail("a _setjmp that is not a statement's whole value");
       unsigned r = reg_index(x.kids[1]);
       auto e = expr(x.kids.back());
       emit(special<SetRegT>(AnyExpr{}, e, r));
       return;
     }
     if (h == "eval" && x.kids.size() == 2) {
+      if (calls_setjmp(x.kids[1])) fail("a _setjmp whose value is not kept");
       auto e = expr(x.kids[1]);
       emit(special<EvalT>(CallExpr{}, e));
       return;
@@ -1639,8 +1784,10 @@ struct Builder {
     }
     f->slots_size = off;
     std::size_t body_from = 2;
-    while (body_from < src.kids.size() && (src.kids[body_from].head() == "ret" || src.kids[body_from].head() == "params"))
-      ++body_from;
+    // the header: (ret T) (params ...), then the linkage markers (static), (weak), (weak attr), which the interpreter
+    // needs not: the module's functions are found by name in the module, the others by dlsym
+    auto header = [](const std::string& h) { return h == "ret" || h == "params" || h == "static" || h == "weak"; };
+    while (body_from < src.kids.size() && header(src.kids[body_from].head())) ++body_from;
     for (std::size_t i = 2; i < body_from; ++i)
       if (src.kids[i].head() == "params")
         for (std::size_t k = 1; k < src.kids[i].kids.size(); ++k) reg_index(src.kids[i].kids[k].kids[1]);
@@ -1739,6 +1886,14 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
         std::size_t size = 0;
         std::string bytes;
         if (h == "global") {
+          bool is_extern = false;
+          for (const Sx& k : x.kids) is_extern = is_extern || k.head() == "extern";
+          if (is_extern) {  // a declaration: the object is the host's
+            void* p = dlsym(RTLD_DEFAULT, name.c_str());
+            if (!p) throw ParseError{"unresolved global " + name};
+            m->globals[name] = p;
+            continue;
+          }
           size = std::strtoull(x.kids[3].text.c_str(), nullptr, 10);
           for (const Sx& k : x.kids)
             if (k.head() == "init") inits.push_back({name, &k, size});
@@ -1755,6 +1910,7 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
         m->storage.push_back(std::move(mem));
       } else if (h == "function") {
         auto f = std::make_unique<Fn>();
+        f->mod = m.get();
         f->name = x.kids[1].text;
         for (const Sx& k : x.kids) {
           if (k.head() == "ret" && k.kids.size() == 2) f->ret = b.type(k.kids[1]);
@@ -1789,7 +1945,6 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
 Module* load(const std::string& text, std::string* err) {
   std::unique_ptr<Module> m = build(text, err, nullptr);
   if (!m) return nullptr;
-  g_module = m.get();
   return m.release();
 }
 

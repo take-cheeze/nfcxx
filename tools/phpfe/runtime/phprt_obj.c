@@ -645,6 +645,15 @@ void phprt_run_main(const char *path) {
   phprt_include(&r, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
 }
 
+/* Runs the registered file PATH in the global scope, as the entry file runs, and gives the value it returns (its
+ * top-level `return`, else 1): lib/poly's PHP backend runs each eval so. */
+void phprt_run_file(PV *ret, const char *path) {
+  PV p = {0};
+  set_pstr(&p, cstr(path));
+  cur_symtab = globals_table();
+  phprt_include(ret, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
+}
+
 /* Runs a prelude file (runtime/spl.php) for its declarations, in a scope of its own. */
 void phprt_run_prelude(PFn fn) {
   PArr *save_tab = cur_symtab;
