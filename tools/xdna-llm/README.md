@@ -314,8 +314,14 @@ carries, the rest the three in-launch gathers. **A whole step in one launch does
 running the first launch and all 24 layers back to back (312 KB, the cache parameters patched for local and full
 layers, every layer's weight stream queued one layer ahead; the core programs unchanged) gave bit-identical logits
 and the same time (25.06 vs 25.12 ms at position 45, 27.77 vs 27.65 at 1000). The launch boundaries cost the device
-next to nothing; the time goes to the stalls inside a layer, where the weight stream waits on attention and the
-gathers with only two chunks a core buffered.
+next to nothing. **Nor does deeper weight buffering**: memtile objects of 5 chunks a core (`consumer_obj_type`: the
+memtile side sends them on to the core one 4160 B chunk at a time, so neither the BD count (a memtile's even channels
+share 24 BD IDs and are full: a plain depth 3 does not build) nor the cores change; the stream packed in 5-step
+groups) buffer up to 12 chunks a core instead of 4, ~28 us of the whole stream, and change nothing: 24 queued mid
+launches 931.6 vs 930.4 us each, the step 24.88 vs 24.79 ms, `--check` the same. So the weight stream is not held
+up behind attention and the gathers in a way a buffer absorbs; what the ~66 us are (the cores' own pace on the
+2-GEMV-core columns after a stall, the instruction stream's processing, the head and tail of a launch) would take a
+trace of the cores to tell.
 
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
