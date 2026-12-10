@@ -125,6 +125,13 @@ static mrb_value box_payload(mrb_state *m, mrb_value self) {
   return mrb_fixnum_value(*p);
 }
 
+/* Box#plus(other, maybe = nil): its int plus the other Box's ("d") and the optional one's ("d!", 0 for nil) */
+static mrb_value box_plus(mrb_state *m, mrb_value self) {
+  int *other = NULL, *maybe = NULL;
+  mrb_get_args(m, "d|d!", &other, &box_type, &maybe, &box_type);
+  return mrb_fixnum_value(*(int *)mrb_data_get_ptr(m, self, &box_type) + *other + (maybe != NULL ? *maybe : 0));
+}
+
 /* a method table (the shape of the fork's MRB_MT_ENTRY rows): Gauge#width, Gauge#width=, Gauge#full? */
 static mrb_value gauge_width(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@width")); }
 static mrb_value gauge_set_width(mrb_state *m, mrb_value self) {
@@ -186,6 +193,7 @@ static void define_natives(void) {
   box_cls = mrb_define_class(&M, "Box", M.object_class);
   mrb_define_class_method(&M, box_cls, "make", box_make, MRB_ARGS_REQ(1));
   mrb_define_method(&M, box_cls, "payload", box_payload, MRB_ARGS_NONE());
+  mrb_define_method(&M, box_cls, "plus", box_plus, MRB_ARGS_ARG(1, 1));
 }
 
 static mrb_value protect_ok(mrb_state *mrb, void *ud) {
@@ -329,6 +337,13 @@ static void entry(MV *ret) {
   box = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(9));
   check(mrb_type(box) == MRB_TT_OBJECT, "Box.make(9) is an object of the native class");
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
+  {
+    mrb_value two = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(2));
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 1, two)) == 11, "mrb_get_args \"d\" reads another Box's data (9 + 2)");
+    check(mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, two)) == 13 &&
+              mrb_fixnum(mrb_funcall(&M, box, "plus", 2, two, mrb_nil_value())) == 11,
+          "mrb_get_args \"d!\" takes a Box or nil (NULL)");
+  }
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
   {
