@@ -589,6 +589,69 @@ Each database has its own nfcast `State`, separate from the `ast` language's. A 
 - It runs the ledger example, `tests/poly/sql/ledger.{rb,lua,py,js,go}`, in every language; Lua's file serves for `lua` and `ast`. The example covers a trigger, an SQL function in the language, parameters, statements run twice, counters, a NULL, an SQL error and a closed database. Its output must equal `tests/poly/sql/ledger.out`, one text for all languages.
 - Then one database shared by all the languages of one context. Each language registers an SQL function and runs a statement that calls every function so far, each in its own language. An error raised by the first language's function is the error of a statement the last one runs.
 
+## System calls and the Win32 API
+
+A script has no files, processes or system calls of its own (no `io`/`os` in Lua, no `syscall` package in Go, ...).
+`lib/poly/nfcpoly_sys.cpp` gives them back on request: `nfcpoly::bind_sys(ctx)` binds raw Linux system calls, calls into native
+libraries (the Win32 API on Windows, any shared object on POSIX) and native memory, in every language of the `Context`. It is built
+only on `bind_fn` and `def_class`, so no backend knows about it. Without the call a script has none of it (checked for Lua and
+Python). With it there is no sandbox at all: the script can do anything the process can, and a wrong pointer crashes the process.
+
+| | |
+| --- | --- |
+| `syscall(nr [, a1 .. a6])` | Linux: the raw system call `nr`; the result is the kernel's, `-errno` on failure |
+| `syscall_nr(name)` | Linux: the number of a system call on this architecture (`"write"`, `"pipe2"`, ...), 164 names in `nfcpoly_sys_linux.inc` (all 164 on x86-64; fewer where the architecture lacks a call, such as `open` on AArch64); an error for an unknown name |
+| `native_call(lib, sym, ret [, a1 .. a12])` | calls the function `sym` of the library `lib` (`dlopen` / `LoadLibraryA`, kept open; nil: the program itself). `ret` is the C return type: `"void"`, `"i8"` .. `"u64"`, `"ptr"`, `"bool"` (an `int`, Win32's `BOOL`), `"str"` (a `char*` read as a string, nil for NULL), `"wstr"` (a UTF-16 `wchar_t*` of Windows, returned as UTF-8) |
+| `native_error()` | `errno` (POSIX) or `GetLastError()` (Windows) captured right after the last `native_call` or `syscall`: the interpreter's own work in between would change them |
+| `strerror(code)` | `strerror` (POSIX) or `FormatMessageA` (Windows) |
+| `win32_call(dll, sym, ret, ...)`, `win32_last_error()` | Windows: the same two under their Win32 names |
+| `Mem.new(size)` | zero-filled native memory the script owns (Go: `NewMem`), freed with its wrapper |
+| `m.addr()`, `m.size()` | its address, to store in a structure or pass as an integer, and its size |
+| `m.read(off, len)`, `m.write(off, s)` | bytes as a string |
+| `m.get(off, type)`, `m.set(off, type, v)` | one value: `"i8"` .. `"u64"`, `"ptr"`, `"f32"`, `"f64"`, native byte order |
+| `m.cstr(off)`, `m.wstr(off)` | the NUL-terminated string at `off` (`wstr`: UTF-16, returned as UTF-8) |
+| `mem_str(s)`, `mem_wstr(s)` | a `Mem` holding `s` and a NUL: bytes, or UTF-16 for the `W` functions of Win32 |
+| `mem_read(addr, len)`, `mem_cstr(addr)`, `mem_wcstr(addr)` | reads at a raw address (a returned pointer): not checked |
+
+The arguments of the three call functions are integer-class: nil is 0 (NULL), `false`/`true` 0/1, an integer is passed as it is,
+a `Mem` (or any registered object) is its address, and a string is the address of a NUL-terminated copy that lives for the call; a
+callee that writes there writes into the copy, so an output buffer is a `Mem`. A float argument is an error (`argument 1 is a float`),
+since the call passes only integer registers; so are variadic functions (`printf`), which must not be called this way. Every access
+of a `Mem` is bounds checked (`outside the 8 bytes`); the raw readers are not. A `Mem` must stay referenced while its address is in
+use: `mem_wcstr(mem_wstr("ab").addr())` reads freed memory in Python, which frees the temporary at once.
+
+```ruby
+m = Mem.new(8)                                               # Ruby: a pipe of the script's own
+syscall(syscall_nr("pipe2"), m, 0)
+syscall(syscall_nr("write"), m.get(4, "i32"), "xyz", 3)
+```
+```python
+buf = Mem(64)                                                # Python on Windows
+win32_call("kernel32", "GetEnvironmentVariableW", "u32", mem_wstr("PATH"), buf, 32)
+buf.wstr(0)
+```
+
+How a call is made: the function pointer is called as a function of twelve machine words. On x86-64 (System V and Windows x64) and
+AArch64 the caller removes the arguments and a callee reads only those it takes, so this is right for any non-variadic function of
+up to twelve integer or pointer parameters. On 32-bit x86 Windows, WINAPI is `__stdcall` (the callee pops its arguments), so the call
+is made through a `__stdcall` pointer of exactly as many words as were given (trailing nils do not count: pass 0 for a trailing NULL);
+a `__cdecl` function of the C library is then called wrongly. The result is the integer register, narrowed by `ret` (a `BOOL` or
+`DWORD` leaves garbage in the upper half of `rax`, which is why `ret` is required).
+
+**Tests.** `tests/poly/sys.cpp` is part of `tests/poly/run.sh` (`POLY_PROGRAMS` default `host ops sys`) and runs in every language;
+astro gets the functions only (no classes, so no `Mem`). On Linux it checks the system calls against the kernel (`getpid`, a
+`write` to a pipe the host reads, a `read` into a `Mem`, `pipe2` filling a `Mem` and the script's own pipe, `-EBADF` and
+`native_error()` for a bad descriptor), `native_call` into `libc.so.6` and the program itself (`strlen`, `getenv` as `"str"` and as a
+pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bit `labs`), the errors (a float argument, an unknown
+return type, function or library), and `Mem` (every type, bounds, UTF-16 with a surrogate pair). `tests/poly/win32.sh` is the Windows
+half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
+and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
+`ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
+`SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
+9.0 aborted in `__wine_main` (`free(): invalid pointer`) with the environment of this session's shell, so the script runs Wine with a
+minimal one. Not detected by the tests: calling a `__stdcall` function on i686 through the twelve-word `__cdecl` path instead
+(tried: all 38 checks still pass, because the caller restores its stack pointer from its frame after the call).
+
 ## Lifetime
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
