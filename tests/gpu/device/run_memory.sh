@@ -191,4 +191,36 @@ if "$out/launch_dominated" "$out/dominated.cubin" $k 4; then echo "run dominated
 st=0; "$out/launch_dominated" "$out/dominated.cubin" $k 5 >/dev/null 2>&1 || st=$?
 if [ $st = 3 ]; then echo "run dominated, y - 1 == 3 traps: ok"; else echo "run dominated, y - 1 == 3 traps: FAIL ($st)"; fail=1; fi
 
+# 7. branch facts (pathb-ptx-emit --check-branch-facts, on by default): branch_facts.cpp's acc[j] after `if (j >= 1)
+# break;`, tile[t] under `if (t < 64)`, red[tid] under `if (tid < 32)`, acc[tid] under `n != 1 && tid < 1` and
+# tile[tid] under `if (tid < 64)` lose their checks; with --check-branch-facts=off all five stay. red[x] after the
+# barrier keeps its check as the warp's trap (--check-vote, on by default; =off a thread's own). 32 x 4 threads give the
+# results; 64 x 2 read red[x] with x >= 32 and must trap. Mutants: a bound one larger (t < 65, j >= 2, tid < 2) and a
+# write of t between its test and tile[t] keep their checks, and the 32 x 4 block then traps at them.
+gcc -O2 -Wall -I"$cuda/include" -L"$cuda/lib64" launch_bfacts.c -o "$out/launch_bfacts" -lcudart
+k=_Z6bfactsPKfPfi
+lower_sm branch_facts.cpp "$out/bf" && lower_sm branch_facts.cpp "$out/nobf" --check-branch-facts=off \
+  && lower_sm branch_facts.cpp "$out/novote" --check-vote=off || fail=1
+if [ "$(grep -c 'setp.ge.u32' "$out/bf.ptx")" = 1 ] && [ "$(grep -c 'setp.ge.u32' "$out/nobf.ptx")" = 6 ] \
+   && [ "$(grep -c 'vote.sync.any.pred' "$out/bf.ptx")" = 1 ] && [ "$(grep -c 'vote.sync.any.pred' "$out/novote.ptx")" = 0 ]; then
+  echo "branch facts: ok"
+else
+  echo "branch facts: FAIL"; fail=1
+fi
+if "$out/launch_bfacts" "$out/bf.cubin" $k 32 4; then echo "run branch facts: ok"; else echo "run branch facts: FAIL"; fail=1; fi
+st=0; "$out/launch_bfacts" "$out/bf.cubin" $k 64 2 >/dev/null 2>&1 || st=$?
+if [ $st = 3 ]; then echo "run branch facts, x >= 32 traps the warp: ok"; else echo "run branch facts, x >= 32 traps the warp: FAIL ($st)"; fail=1; fi
+bf_mutant() { # bf_mutant NAME SED: the mutant keeps one more check, and the 32 x 4 block traps
+  sed "$2" branch_facts.cpp > "$out/$1.cpp"
+  if cmp -s branch_facts.cpp "$out/$1.cpp"; then echo "mutant $1: FAIL (no change)"; fail=1; return; fi
+  lower_sm "$out/$1.cpp" "$out/$1" || { fail=1; return; }
+  local s=0; "$out/launch_bfacts" "$out/$1.cubin" $k 32 4 >/dev/null 2>&1 || s=$?
+  if [ "$(grep -c 'setp.ge.u32' "$out/$1.ptx")" = 2 ] && [ $s = 3 ]; then echo "mutant $1: caught"
+  else echo "mutant $1: FAIL (status $s, $(grep -c 'setp.ge.u32' "$out/$1.ptx") checks)"; fail=1; fi
+}
+bf_mutant bf_bound 's/if (t < 64) tile\[t\] = in\[t\];/if (t < 65) tile[t] = in[t \& 63];/'
+bf_mutant bf_break 's/if (j >= 1) break;/if (j >= 2) break;/'
+bf_mutant bf_and 's/if (n != 1 \&\& tid < 1)/if (n != 1 \&\& tid < 2)/'
+bf_mutant bf_write 's/if (t < 64) tile\[t\] = in\[t\];/if (t < 64) { if (n == 2) t = t + 1; tile[t] = in[t - 1]; }/'
+
 exit $fail
