@@ -454,7 +454,7 @@ static void run_lang(const Lg& lg) {
   CHECK(child.as<FlatTable&>().get("name").as<std::string>() == "Kid");
   auto ws = ctx.eval<std::vector<Value>>(id, meth("t", "get", "\"weapons\""));
   CHECK(ws.size() == 2 && ws[1].as<FlatTable&>().get("damage").as<int>() == 5 && ws[0].as<FlatTable&>().get("damage").as<int>() == 3);
-  let("eq", meth("t", "get", "\"equipped\""));
+  let("eq", meth("t", "get", "\"equipped\"") + (lg.go ? ".(*FlatTable)" : ""));  // Go: get() gives `any`
   CHECK(ctx.eval<std::string>(id, meth("eq", "type", "")) == "game.sample.Weapon");
   CHECK(ctx.eval<std::string>(id, meth("eq", "get", "\"name\"")) == "Bow");
   // the plain values of a table
