@@ -1,0 +1,31 @@
+--- a/licm.c
++++ b/licm.c
+@@ -953,6 +953,28 @@
+ 		if (a == n)
+ 			return 0;
+ 	}
++	/* the latch's copy of the test takes the phis' latch values: when both become constants (a loop that runs
++	   once, i = phi(0, 1) and i <u 1) the copy would compare two constants, which isel does not select; such a
++	   loop is left as it is */
++	{
++		int nconst = 0;
++		for (a=0; a<2; a++) {
++			r = cmp->arg[a];
++			for (p=h->phi; p; p=p->link)
++				if (req(r, p->to)) {
++					uint q;
++					for (q=0; q<p->narg; q++)
++						if (p->blk[q] == L)
++							break;
++					r = p->arg[q];
++					break;
++				}
++			if (rtype(r) == RCon)
++				nconst++;
++		}
++		if (nconst == 2)
++			return 0;
++	}
+ 
+ 	/* the header's phis: a phi used in the body or in the loop gets a phi at the body; one used after the loop gets
+ 	   a phi at the exit; both take the header's value on entry and the latch's value on the back edge */

@@ -4430,6 +4430,23 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   collection.
 - A method lookup that misses on a pointer comparison hashes the name for its interned id once per walk of a class
   chain, on the first non-empty method list, not once per class.
+- The PPU makes about 350,000 sends a frame, nearly all of them hits of a send site's cell on the same receiver. A cell
+  also keeps the count and keyword flag its method was last checked for, so a hit of the same count (a site's count is
+  constant except with a splat) checks none: `mrbbc_find_ic` tests that hit itself and calls the full lookup
+  (`find_ic_from`) for anything else, so the hit saves no registers.
+- `mrbbc_method_enter_bind` takes the common case (only required parameters, as many arguments, no keywords) in place:
+  self and the arguments written once, the other registers made nil with stores rather than a `memset` call, and the
+  frame registered. Anything else is `method_enter_bind_full`, out of line.
+- In the word layouts an `@ivar` write checks its cell in the lowered code too (`emit_setiv`) and stores the value's word
+  in the node. The hit needs no frozen check: only `mrbbc_setiv_ic` fills a write site's cell, after its own check, and
+  freezing an object that has instance variables (`freeze_object`: `Object#freeze`, a Data instance) bumps the ivar
+  epoch. `setiv_frozen_cached.rb`.
+- `mrbbc_getidx` takes `Integer#[]` of an Integer (a bit, 5 million a 40-frame run) before the full function, and
+  `mrbbc_ary_push` appends to a mutable Array with room without `check_mutable` and `ary_reserve`.
+
+  Together they take a 40-frame run (callgrind) from 10.58 to 8.94 billion instructions (15%): the cell's hit from about 90
+  instructions to 40, a method's entry from about 86 to 74, an ivar write from a call of 29 to a few inline. `send_ic_counts.rb`
+  checks one site's splats of other counts, a `define_method` body, an alias and an accessor called from cached sites.
 
 #### The hot-path figure and the collector
 

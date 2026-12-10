@@ -49,6 +49,10 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     with four, exp is 2^n times a degree-7 polynomial. These run in qf32 with IEEE operands at every multiply: v68's qf32
     `vmpy` loses precision on the unnormalized result of a qf32 add or subtract (a sigmoid came out 0.81 for 0.74 before).
     The relative error is about 3e-6 against float32.
+  - A qf32 add or subtract is not exact even on integers: `x + 0 * 1` comes back -0.9999999 for -1 and 1.0000001 for 1
+    (measured on the Q8B). `Cast` float -> int64 therefore takes a value within 8 units in the last place of an integer as
+    that integer and truncates the rest; plain truncation turned the `--loop` graph's padding position -1 into 0 (its rows
+    then wrote cache slot 0) and could turn a token id into its neighbour.
 
 Any other op stops the compile with the op's name.
 

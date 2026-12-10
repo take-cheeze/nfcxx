@@ -94,7 +94,7 @@ CASES=(
   "pathb-plan | --time-log=l.txt a.cpp -o prog"
   "pathb-plan | --trace=t.json -c bad.cpp"
   "bash | --cache=cachedir -c a.cpp"
-  "bash | -shared a.cpp -o lib.so"
+  "pathb-plan | -shared a.cpp -o lib.so"
   "bash | --backend=gcc -c a.cpp"
 )
 

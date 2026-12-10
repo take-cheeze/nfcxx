@@ -162,6 +162,21 @@ with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. 
 (`-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt`). `NFCUOP_OPENCL_SPILL=1` prints the bytes each kernel spills
 (Intel's `CL_KERNEL_SPILL_MEM_SIZE_INTEL`).
 
+## Device buffers and the C API (training loops)
+
+`OpenCLContext` is one device, context and in-order queue for several modules and the caller's buffers: a training loop keeps
+its weights, activations and accumulators on the card and runs graphs on them. `OpenCLModule::build(program, ctx)` allocates
+nothing; `run_buffers(in, out)` binds the caller's `cl_mem`s each run, and every module on the context uses one arena, the
+context's `scratch`, grown to the largest (they run one at a time on the queue). An output may be given an input's buffer when
+each element is computed from the same element of that input only (an accumulator `acc + g`).
+
+`lib/uop/nfcuop_capi.cpp` is the same as a C API (`nfc_ctx_open`, `nfc_alloc` / `nfc_write` / `nfc_read` / `nfc_zero`,
+`nfc_model_new(ctx, onnx, len, "fp16")`, `nfc_model_info` as JSON, `nfc_model_run`), built as a shared library by
+`tools/nfcuop-capi.sh`; an ONNX initializer is uploaded once and bound by the model. onnxsim's layer-wise trainer
+(`--backend nfcuop`) loads it through ctypes. Its gradients are computed unnormalized there: a Dr. GRPO loss divided by
+rollouts x max tokens (384000) puts them near 1e-12, below fp16's range, so the head's normalizer is 1 and the optimizer
+divides the accumulated gradients.
+
 ## Not yet
 
 - The weights' 16-bit copies are made on every run (about 0.8 ms of the backward); a training step could keep them.
