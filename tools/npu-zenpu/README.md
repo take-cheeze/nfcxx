@@ -3,6 +3,7 @@
 This directory was onnxsim's `scripts/npu` (moved here 2026-12-10); PR numbers in its notes are onnxsim's, and
 `onnxsim` in the notes means that repository (its quantizer made the ResNet50 QDQ model). The PLaMo 3 graph builders
 are shared with `../hexagon-llm/common`.
+Host-side tests (no device): `python -m pytest tests` (numpy, onnx, pytest; they were onnxsim's `tests/test_npu_*.py`).
 
 Everything under this directory compiles and runs on the Intel NPU through the NPU's Level Zero driver alone: the
 `intel-level-zero-npu` and `intel-driver-compiler-npu` packages (with `libze_loader.so.1`). OpenVINO is not needed.
