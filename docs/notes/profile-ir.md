@@ -72,6 +72,21 @@ container (4-vCPU Xeon VM at 2.1 GHz; run-to-run noise is about 5%):
 | k_branchy (5 blocks an iteration) | 0.553 | 0.939 | 0.916 | 0.723 | 1.564 | 0.630 | 0.834 | 0.813 | 0.618 |
 | k_calls (fib, short blocks) | 0.195 | 0.318 | 0.241 | 0.202 | 0.445 | 0.206 | 0.242 | 0.217 | 0.189 |
 
+Against callgrind on the same kernels (the program's own TIME for its kernel; the uninstrumented build under
+`valgrind --tool=callgrind`):
+
+| kernel | no counters | --profile-ir, counting | callgrind | callgrind / --profile-ir |
+| --- | ---: | ---: | ---: | ---: |
+| k_int | 0.548 | 0.559 | 4.37 | 7.8x |
+| k_float | 0.074 | 0.198 | 3.13 | 16x |
+| k_branchy | 0.553 | 0.834 | 16.1 | 19x |
+| k_calls | 0.195 | 0.242 | 8.03 | 33x |
+
+The counts on these runs (0.98 to 9.7 billion Ir) agree with callgrind's but for the alignment padding: one `nop` per call of
+`crcish`, `saxpy` and `step` (3,000, 40,000 and 20,000 Ir of 4.3, 0.98 and 9.7 billion), where the call falls through into its
+aligned loop head; `fib` agrees exactly. Callgrind still counts what `--profile-ir` cannot: libc and every other uncompiled
+object, exact inclusive costs, and cache or branch simulation when asked.
+
 The modes (`--profile-ir=MODE`):
 
 - **always**: the update alone; it counts whether a file is written or not. 1.0x to 2.5x. The cost is the update's

@@ -198,9 +198,22 @@ static void estimate(void) {
 
 static const char *demangled(const char *raw, char **owned) {
   *owned = NULL;
-  if (__cxa_demangle && raw[0] == '_' && raw[1] == 'Z') {
+  /* libstdc++'s demangler: linked in, or else loaded now (a C++ program that needs nothing else of libstdc++ is linked
+   * without it under --as-needed, so the weak reference stays null) */
+  typedef char *(*demangle_fn)(const char *, char *, size_t *, int *);
+  static demangle_fn dm;
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    dm = __cxa_demangle;
+    if (!dm) {
+      void *h = dlopen("libstdc++.so.6", RTLD_LAZY);
+      if (h) dm = (demangle_fn)dlsym(h, "__cxa_demangle");
+    }
+  }
+  if (dm && raw[0] == '_' && raw[1] == 'Z') {
     int st = 0;
-    char *d = __cxa_demangle(raw, NULL, NULL, &st);
+    char *d = dm(raw, NULL, NULL, &st);
     if (d && st == 0) return *owned = d;
     free(d);
   }

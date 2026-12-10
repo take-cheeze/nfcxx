@@ -106,6 +106,12 @@ $chk calls "$out/eh.cg" "$mid" "$leaf" 10
 agree "$out/eh.cg" "$out/eh_g" eh.cpp 18 "$leaf" "$mid" "$top"
 echo "  --profile-ir: eh.cpp agrees with nfcgrind$([ "$have_vg" = 1 ] && echo " and callgrind")"
 
+# C++ without libstdc++ in the link: names are demangled all the same
+build "$out/plain" --profile-ir tests/profile-ir/plain.cpp
+NFCXX_PROFILE_IR="$PWD/$out/plain.cg" "$out/plain" | grep -qx 20
+grep -q "^c\?fn=([0-9]*) calc::twice(int)$" "$out/plain.cg"
+$chk calls "$out/plain.cg" main "calc::twice(int)" 5
+
 # separate compilation: the counted object links with --profile-ir (the runtime), or without it (its counters stay off)
 ./nfcxx --profile-ir -c tests/nfcgrind/prog.c -o "$out/sep.o" > "$out/sep.log" 2>&1
 ./nfcxx --profile-ir -pthread "$out/sep.o" -o "$out/sep" >> "$out/sep.log" 2>&1
