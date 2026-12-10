@@ -1560,7 +1560,7 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
 
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. The
  * modules a class extends (mrbbc_include) follow its own singleton methods, the last extended first. */
-static MDef *find_sdef_chain(MClass *c, const char *name) {
+static MDef *find_sdef_chain_walk(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {
     MDef *d = find_def(c->sdefs, name);
     long i;
@@ -1573,6 +1573,23 @@ static MDef *find_sdef_chain(MClass *c, const char *name) {
     }
   }
   return NULL;
+}
+
+/* find_sdef_chain_walk through the method cache (see "lookup caches"), keyed by &c->sdefs: no class is at that address, so
+ * the singleton side of c has entries apart from its instance side, in the same table */
+static MDef *find_sdef_chain(MClass *c, const char *name) {
+  MethCache *e = &meth_cache[lookup_slot(&c->sdefs, name, METH_CACHE_SIZE)];
+  MDef *d;
+  if (e->cls == &c->sdefs && e->name == name && e->epoch == meth_epoch) return e->def;
+  d = find_sdef_chain_walk(c, name);
+  if (d != NULL && d->name == name) {
+    e->cls = &c->sdefs;
+    e->name = name;
+    e->def = d;
+    e->where = NULL;
+    e->epoch = meth_epoch;
+  }
+  return d;
 }
 
 /* alias (ALIAS) and alias_method (of two literal names) in a `class << obj` body (target is obj): the singleton method old of
