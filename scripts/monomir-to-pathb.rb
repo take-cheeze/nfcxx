@@ -243,27 +243,35 @@ def parse_place(expr)
   {root: s, derefs: nderef, wrappers: pre_deref + post_deref, inner: pre_deref, outer: post_deref, ops: ops}
 end
 
+# The element type and the count of an array type "[T; N]" ([T, nil] for a slice "[T]"), nested brackets allowed;
+# nil for any other type.
+def array_parts(ty)
+  ty = ty.strip
+  return nil unless ty.start_with?("[") && ty.end_with?("]")
+  body = ty[1...-1]
+  depth = 0; semi = nil
+  body.each_char.with_index do |c, i|
+    depth += 1 if "[(<".include?(c)
+    depth -= 1 if "])>".include?(c)
+    semi = i if c == ";" && depth == 0
+  end
+  semi ? [body[0...semi].strip, body[semi + 1..].strip] : [body.strip, nil]
+end
+
 def type_deref_once(ty, types)
   ty = ty.strip
   m = ty.match(/^(?:&mut\s+|&move\s+|&\s*|\*const\s+|\*mut\s+|\*move\s+)(.+)$/)
   if m
     rest = m[1].strip
     if fat_rest?(rest, types)
-      if rest.start_with?("[")
-        inner = rest[1...-1].strip
-        return [inner, :slice_elem] unless inner.include?(";")
-      end
+      ap = array_parts(rest)
+      return [ap[0], :slice_elem] if ap && ap[1].nil?
       return [nil, :fat]
     end
     return [rest, nil]
   end
-  if ty.start_with?("[") && ty.include?(";")
-    inner, _ = ty[1...-1].split(";", 2).map(&:strip)
-    return [inner, :array_elem]
-  end
-  if ty.start_with?("[") && ty.end_with?("]")
-    return [ty[1...-1].strip, :slice_elem]
-  end
+  ap = array_parts(ty)
+  return [ap[0], ap[1] ? :array_elem : :slice_elem] if ap
   [nil, nil]
 end
 
@@ -274,13 +282,11 @@ def field_offset_and_type(ty, idx, types)
     return [f[:off], f[:type]] if f
     return [idx * 8, nil]
   end
-  if ty.start_with?("[") && ty.include?(";")
-    inner, _ = ty[1...-1].split(";", 2).map(&:strip)
+  if (ap = array_parts(ty))
+    # An array or a slice: field N is element N (a constant index).
+    inner = ap[0]
     es, _ = type_size_align(inner, types)
     return [idx * es, inner]
-  end
-  if ty.start_with?("[") && ty.end_with?("]")
-    return [0, nil]
   end
   [idx * 8, nil]
 end
@@ -404,6 +410,7 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
   addr = base
   addr_ty = cur_ty
   slice_elem = false
+  elem_base = false
   # --borrow: a Box<T> of a scalar holds its value in its own place (scripts/monomir-std.rb). mrustc
   # derefs a Box as `(*b.0 .0 .0)`, its pointer field, which is then the Box's own address.
   boxed = $borrow && MonomirStd.box_scalar(cur_ty, types) ? [addr, MonomirStd.box_scalar(cur_ty, types)] : nil
@@ -441,11 +448,20 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
     elsif slice_elem && w[:k] == :index
       # --borrow: a slice's elements are modelled by its first (scripts/monomir-std.rb, KEPT).
       slice_elem = false
+    elsif elem_base && w[:k] == :field
+      # A constant index into the slice or array the deref gave (a slice pattern's `(*s).1`): element N.
+      es, _ = type_size_align(cur_ty, types)
+      if w[:idx] * es != 0
+        r = regi; regi += 1
+        stmts << "(let %#{r} (ptr #{rust_type_to_pathb(cur_ty, types)}) (offset #{addr} #{w[:idx] * es}))"
+        addr = "%#{r}"
+      end
     else
       addr, cur_ty, regi = apply_wrapper_addr(addr, cur_ty, w, types, locals, params, stmts, regi)
       addr_ty = cur_ty
     end
     slice_elem = false unless w[:k] == :deref
+    elem_base = w[:k] == :deref && (kind == :slice_elem || kind == :array_elem)
     next if boxed && w[:k] == :field && w[:idx] == 0
     inner = $borrow && MonomirStd.box_scalar(cur_ty, types)
     boxed = inner ? [addr, inner] : nil
@@ -545,10 +561,9 @@ def unescape_mir(s)
             end
             i = j + 1; next
           end
-        elsif e >= "0" && e <= "7"
-          # octal up to 3 digits
-          oct = s[i+1,3].match(/^[0-7]+/)&.to_s || ""
-          out << oct.to_i(8); i += 1 + oct.length; next
+        elsif e == "0"
+          # mrustc writes a NUL as \0 and the digits after it as themselves (no octal escapes).
+          out << 0; i += 2; next
         end
       end
       out << c.ord; i += 1
@@ -763,8 +778,16 @@ def pb_const_for_rust(ty, val, types)
     if pt == "float"
       f = [f].pack("f").unpack("f")[0]
     end
+    orig = val
     val = f.to_s
     val += ".0" if val.match?(/\A-?\d+\z/)
+    # mrustc writes an infinity as 0x1.0p1024 (p128 for f32) and a NaN with a mantissa (0x1.8p1024); Path B reads
+    # 1e999 and nan.
+    if f.infinite? || f.nan?
+      m = orig.match(/\.([0-9a-fA-F]*)p\+?(?:1024|128)\z/)
+      nan = f.nan? || (m && !m[1].delete("0").empty?)
+      val = nan ? "nan" : (f.positive? ? "1e999" : "-1e999")
+    end
   end
   "(const #{pt} #{val})"
 end
@@ -861,6 +884,12 @@ def coerce_to(ty, v, vpt, stmts, regi)
     stmts << "(let %#{r} #{ty} (iconv #{ty} #{v}))"
   end
   ["%#{r}", regi]
+end
+
+# The abi-type of a zero-sized type of alignment ALIGN: mrustc's C struct of one char, aligned (its size is the alignment).
+def zst_abi(align)
+  a = [align.to_i, 1].max
+  [a, [a, 8].min, "(leaf 0 b)"]
 end
 
 def const_int_value(expr)
@@ -1028,6 +1057,8 @@ def eval_binop(op, l, r, types, locals, params, param_reg, stmts, regi, hint_ty 
       ty = rust_type_to_pathb(lc[1], types)
     elsif rc
       ty = rust_type_to_pathb(rc[1], types)
+    elsif (fm = "#{l}\n#{r}".match(/^\S+\s+(f32|f64)$/))
+      ty = rust_type_to_pathb(fm[1], types)   # a float literal operand
     else
       lt2 = place_type(l, types, locals, params)
       ty = rust_type_to_pathb(lt2, types) unless lt2.nil?
@@ -1055,10 +1086,10 @@ def eval_binop(op, l, r, types, locals, params, param_reg, stmts, regi, hint_ty 
   when ">>" then "(cshr #{ty} #{lt} #{rt})"
   when "==" then "(eq #{ty} #{lt} #{rt})"
   when "!=" then "(ne #{ty} #{lt} #{rt})"
-  when "<" then "(#{unsigned ? "lt.u" : "lt.s"} #{ty} #{lt} #{rt})"
-  when "<=" then "(#{unsigned ? "le.u" : "le.s"} #{ty} #{lt} #{rt})"
-  when ">" then "(#{unsigned ? "lt.u" : "lt.s"} #{ty} #{rt} #{lt})"
-  when ">=" then "(#{unsigned ? "le.u" : "le.s"} #{ty} #{rt} #{lt})"
+  when "<" then "(#{is_float ? "lt.f" : (unsigned ? "lt.u" : "lt.s")} #{ty} #{lt} #{rt})"
+  when "<=" then "(#{is_float ? "le.f" : (unsigned ? "le.u" : "le.s")} #{ty} #{lt} #{rt})"
+  when ">" then "(#{is_float ? "lt.f" : (unsigned ? "lt.u" : "lt.s")} #{ty} #{rt} #{lt})"
+  when ">=" then "(#{is_float ? "le.f" : (unsigned ? "le.u" : "le.s")} #{ty} #{rt} #{lt})"
   end
   [code, ty, regi]
 end
@@ -1094,6 +1125,15 @@ def eval_rvalue_operand(expr, types, locals, params, param_reg, stmts, regi, lin
     vt, regi = load_operand(v, types, locals, params, param_reg, stmts, regi)
     pt = place_type(v, types, locals, params)
     ty = pt ? rust_type_to_pathb(pt, types) : "int"
+    if ty == "(struct \"i128\")" || ty == "(struct \"u128\")"
+      # 128-bit: !x is x ^ all ones, -x is 0 - x (the binop's 128-bit path; the result is a slot).
+      sg = ty.include?("i128")
+      ones = sg ? "-1 i128" : "#{(1 << 128) - 1} u128"
+      zero = sg ? "0 i128" : "0 u128"
+      out, _, regi = op == "!" ? eval_binop128("^", vt, "", v, ones, sg, types, locals, params, param_reg, stmts, regi) :
+                                 eval_binop128("-", "", vt, zero, v, sg, types, locals, params, param_reg, stmts, regi)
+      return [out, regi]
+    end
     ty = "int" if ty.start_with?("(")
     if op == "!"
       return ["(not #{ty} #{vt})", regi]
@@ -2360,11 +2400,9 @@ types.each do |tname, tinfo|
   al = 1 if al < 1
   form = abi_form(tname, types)
   next if form.nil?
-  # mrustc's C gives a zero-sized struct one char (`struct { char _d; }`), which is passed in a register: the same
-  # here, so that arguments after it line up with the gcc-built crates.
-  if sz == 0
-    sz = 1; al = 1; form = "(leaf 0 b)"
-  end
+  # mrustc's C gives a zero-sized struct one char (`struct { char _d; }`, aligned as the type), which is passed in a
+  # register: the same here, so that arguments after it line up with the gcc-built crates.
+  sz, al, form = zst_abi(tinfo[:align]) if sz == 0
   lines << "(abi-type #{tname.inspect} #{sz} #{al} #{form})"
 end
 
@@ -2423,7 +2461,8 @@ statics.each do |st|
     if target.start_with?('"')
       tname = target.gsub(/^"|"$/, '')
       str_data = "#{sname}_str#{off}"
-      lines << "(data #{str_data.inspect} (array #{tname.bytesize + 1} (const char)) (string \"#{tname}\"))"
+      tb = unescape_mir(tname)
+      lines << "(data #{str_data.inspect} (array #{tb.size + 1} (const char)) (string \"#{encode_pb_str(tb)}\"))"
       items << "(addr #{off} (ptr (const char)) @\"#{str_data}\" 0)"
     else
       items << "(addr #{off} (ptr (const char)) &\"#{pb_sym(target)}\" 0)"
@@ -3434,24 +3473,19 @@ functions.each do |fn|
               end
             end
           when "write_bytes"
+            # write_bytes(dst, byte, count): count values of the type set to the byte.
             if arg_vals.size >= 3
               cnt = const_int_value(raw_args[2])
-              ety = iparams[0] || "u8"
-              es, _ = type_size_align(ety, types)
-              if cnt
-                total = cnt[0].to_i * es
-                stmts << "(zero-fill #{total} #{arg_vals[0][0]})" if arg_vals[0][0] =~ /0/
-                unless arg_vals[0][0] =~ /0/
-                  r = regi; regi += 1
-                  stmts << "(let %#{r} unsigned_char #{arg_vals[1][0]})"
-                  stmts << "(eval (call void &\"memset\" #{arg_vals[0][0]} %#{r} (const unsigned_long #{total})))"
-                else
-                  stmts << "(zero-fill #{total} #{arg_vals[0][0]})"
-                end
+              es, _ = type_size_align(iparams[0] || "u8", types)
+              bv = const_int_value(raw_args[1])
+              if cnt && bv && bv[0].to_i == 0
+                stmts << "(zero-fill #{cnt[0].to_i * es} #{arg_vals[0][0]})"
               else
                 r = regi; regi += 1
                 stmts << "(let %#{r} unsigned_long (wmul unsigned_long #{arg_vals[2][0]} (const unsigned_long #{es})))"
-                stmts << "(eval (call void &\"memset\" #{arg_vals[0][0]} #{arg_vals[1][0]} %#{r}))"
+                b = regi; regi += 1
+                stmts << "(let %#{b} int (iconv int #{arg_vals[1][0]}))"
+                stmts << "(eval (call void &\"memset\" #{arg_vals[0][0]} %#{b} %#{r}))"
               end
             end
           when "ptr_offset_from_unsigned", "ptr_offset_from"
@@ -3508,6 +3542,145 @@ functions.each do |fn|
             sz, al = type_size_align(t, types)
             v = iname == "size_of" ? sz : al
             store_dest.call("(const #{ty} #{v})")
+          when "copy"
+            # memmove: the ranges may overlap (copy(src, dst, count)).
+            if arg_vals.size >= 3
+              es, _ = type_size_align(iparams[0] || "u8", types)
+              r = regi; regi += 1
+              stmts << "(let %#{r} unsigned_long (wmul unsigned_long #{arg_vals[2][0]} (const unsigned_long #{es})))"
+              stmts << "(eval (call void &\"memmove\" #{arg_vals[1][0]} #{arg_vals[0][0]} %#{r}))"
+            end
+          when "abort"
+            stmts << "(eval (call void &\"abort\"))"
+          when "assert_zero_valid", "assert_mem_uninitialized_valid", "cold_path"
+            # No code: mrustc has checked these.
+          when "is_val_statically_known", "ub_checks"
+            ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "bool"
+            store_dest.call("(const #{ty} 0)")
+          when "volatile_load", "unaligned_volatile_load"
+            if arg_vals.size >= 1 && dest_ty
+              dpt = rust_type_to_pathb(dest_ty, types)
+              if dest_agg
+                dsz, _ = type_size_align(dest_ty, types)
+                stmts << "(copy #{dsz} #{dest_addr} #{arg_vals[0][0]})"
+              else
+                r = regi; regi += 1
+                stmts << "(let %#{r} #{dpt} (load #{dpt} #{arg_vals[0][0]}))"
+                store_dest.call("%#{r}")
+              end
+            end
+          when "volatile_store", "unaligned_volatile_store"
+            if arg_vals.size >= 2
+              vt = arg_vals[1][1] || iparams[0]
+              vpt = vt ? rust_type_to_pathb(vt, types) : "unsigned_long"
+              if (m = arg_vals[1][0].match(/^\(byval .+ (\S+)\)$/))
+                vsz, _ = type_size_align(vt, types)
+                stmts << "(copy #{vsz} #{arg_vals[0][0]} #{m[1]})"
+              else
+                stmts << "(store #{vpt} #{arg_vals[0][0]} #{arg_vals[1][0]})"
+              end
+            end
+          when "raw_eq"
+            # The bytes of two values of the type, compared.
+            if arg_vals.size >= 2
+              sz, _ = type_size_align(iparams[0] || "u8", types)
+              ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "bool"
+              r = regi; regi += 1
+              stmts << "(let %#{r} int (call int &\"memcmp\" #{arg_vals[0][0]} #{arg_vals[1][0]} (const unsigned_long #{sz})))"
+              r2 = regi; regi += 1
+              stmts << "(let %#{r2} bool (eq int %#{r} (const int 0)))"
+              store_dest.call("(iconv #{ty} %#{r2})")
+            end
+          when "forget"
+            # No code: the value is not dropped.
+          when "minnumf32", "minnumf64", "maxnumf32", "maxnumf64", "copysignf32", "copysignf64"
+            # libm's fmin, fmax and copysign (f suffix for f32).
+            if arg_vals.size >= 2
+              fty = iname.end_with?("32") ? "float" : "double"
+              fn = { "minnum" => "fmin", "maxnum" => "fmax", "copysign" => "copysign" }[iname[0...-3]]
+              fn += "f" if fty == "float"
+              r = regi; regi += 1
+              stmts << "(let %#{r} #{fty} (call #{fty} &\"#{fn}\" #{arg_vals[0][0]} #{arg_vals[1][0]}))"
+              store_dest.call("%#{r}")
+            end
+          when "float_to_int_unchecked"
+            if arg_vals.size >= 1 && dest_ty
+              ity = rust_type_to_pathb(dest_ty, types)
+              store_dest.call("(cf2i #{ity} #{arg_vals[0][0]})")
+            end
+          when "rotate_left", "rotate_right", "bswap", "bitreverse"
+            t = iparams[0] || "u64"
+            ty = rust_type_to_pathb(t, types)
+            # The bytes (bswap) or the bits (bitreverse) of a 64-bit register reversed; returns the register.
+            rev64 = lambda do |v|
+              steps = [[0x00ff00ff00ff00ff, 8], [0x0000ffff0000ffff, 16], [0x00000000ffffffff, 32]]
+              steps = [[0x5555555555555555, 1], [0x3333333333333333, 2], [0x0f0f0f0f0f0f0f0f, 4]] + steps if iname == "bitreverse"
+              steps.each do |mask, sh|
+                a = regi; b = regi + 1; c = regi + 2; d = regi + 3; e = regi + 4; regi += 5
+                stmts << "(let %#{a} unsigned_long (cshr unsigned_long #{v} (const unsigned_long #{sh})))"
+                stmts << "(let %#{b} unsigned_long (and unsigned_long %#{a} (const unsigned_long #{mask})))"
+                stmts << "(let %#{c} unsigned_long (and unsigned_long #{v} (const unsigned_long #{mask})))"
+                stmts << "(let %#{d} unsigned_long (cshl unsigned_long %#{c} (const unsigned_long #{sh})))"
+                stmts << "(let %#{e} unsigned_long (or unsigned_long %#{b} %#{d}))"
+                v = "%#{e}"
+              end
+              v
+            end
+            if arg_vals.size >= 1 && (t == "u128" || t == "i128") && dest_addr
+              # 128-bit: the halves swapped and each reversed; a rotation is two shifts (of at most 127) and an or.
+              src = (m = arg_vals[0][0].match(/^\(byval .+ (\S+)\)$/)) ? m[1] : arg_vals[0][0]
+              sg = t == "i128"
+              if iname.start_with?("rotate")
+                s = regi; s2 = regi + 1; regi += 2
+                stmts << "(let %#{s} unsigned_int (and unsigned_int (iconv unsigned_int #{arg_vals[1][0]}) (const unsigned_int 127)))"
+                stmts << "(let %#{s2} unsigned_int (wsub unsigned_int (const unsigned_int 127) %#{s}))"
+                # rotate_left: (x << s) | ((x >> 1) >> (127 - s)); rotate_right with the shifts the other way. Unsigned
+                # shifts: the value is taken as u128.
+                near, far = iname == "rotate_left" ? ["<<", ">>"] : [">>", "<<"]
+                a, _, regi = eval_binop128(near, src, "%#{s}", "", "0 u32", false, types, locals, params, param_reg, stmts, regi)
+                b, _, regi = eval_binop128(far, src, "(const unsigned_int 1)", "", "0 u32", false, types, locals, params, param_reg, stmts, regi)
+                c, _, regi = eval_binop128(far, b, "%#{s2}", "", "0 u32", false, types, locals, params, param_reg, stmts, regi)
+                out, _, regi = eval_binop128("|", a, c, "", "0 u32", sg, types, locals, params, param_reg, stmts, regi)
+                stmts << "(copy 16 #{dest_addr} #{out})"
+              else
+                lo = regi; hp = regi + 1; hi = regi + 2; regi += 3
+                stmts << "(let %#{lo} unsigned_long (load unsigned_long #{src}))"
+                stmts << "(let %#{hp} (ptr unsigned_long) (offset #{src} 8))"
+                stmts << "(let %#{hi} unsigned_long (load unsigned_long %#{hp}))"
+                nlo = rev64.("%#{hi}")
+                nhi = rev64.("%#{lo}")
+                dp = regi; regi += 1
+                stmts << "(store unsigned_long #{dest_addr} #{nlo})"
+                stmts << "(let %#{dp} (ptr unsigned_long) (offset #{dest_addr} 8))"
+                stmts << "(store unsigned_long %#{dp} #{nhi})"
+              end
+            elsif arg_vals.size >= 1 && !ty.start_with?("(")
+              bits = type_size_align(t, types)[0] * 8
+              ut = { 8 => "unsigned_char", 16 => "unsigned_short", 32 => "unsigned_int", 64 => "unsigned_long" }[bits]
+              x = regi; regi += 1
+              stmts << "(let %#{x} #{ut} (iconv #{ut} #{arg_vals[0][0]}))"
+              res = regi; regi += 1
+              if iname.start_with?("rotate")
+                s = regi; s2 = regi + 1; a = regi + 2; b = regi + 3; regi += 4
+                stmts << "(let %#{s} #{ut} (and #{ut} (iconv #{ut} #{arg_vals[1][0]}) (const #{ut} #{bits - 1})))"
+                stmts << "(let %#{s2} #{ut} (and #{ut} (wsub #{ut} (const #{ut} 0) %#{s}) (const #{ut} #{bits - 1})))"
+                l, rr = iname == "rotate_left" ? [s, s2] : [s2, s]
+                stmts << "(let %#{a} #{ut} (cshl #{ut} %#{x} %#{l}))"
+                stmts << "(let %#{b} #{ut} (cshr #{ut} %#{x} %#{rr}))"
+                stmts << "(let %#{res} #{ut} (or #{ut} %#{a} %#{b}))"
+              else
+                # In 64 bits, then shifted down to the type's width.
+                v = regi; regi += 1
+                stmts << "(let %#{v} unsigned_long (iconv unsigned_long %#{x}))"
+                rv = rev64.("%#{v}")
+                w = regi; regi += 1
+                stmts << "(let %#{w} unsigned_long (cshr unsigned_long #{rv} (const unsigned_long #{64 - bits})))"
+                stmts << "(let %#{res} #{ut} (iconv #{ut} %#{w}))"
+              end
+              store_dest.call("(iconv #{ty} %#{res})")
+            else
+              ($unknown_intrinsics ||= {})["#{iname}<#{t}>"] = true
+            end
           when "cttz", "cttz_nonzero", "ctlz", "ctlz_nonzero", "ctpop", "compare_bytes"
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
             if iname == "compare_bytes" && arg_vals.size >= 3
@@ -3855,6 +4028,12 @@ functions.each do |fn|
           stmts.concat(low)
           store_dest.call(kept_ptr) if kept_ptr && !ret_void
           stmts << "(goto #{retblk.inspect})"
+        elsif $extern_map && $extern_map[pb_sym(fexpr)].to_s.start_with?("llvm.")
+          # An LLVM intrinsic core::arch declares as an extern (mrustc's C backend lowers each): spin-loop pause is a
+          # no-op here; the others are listed as not translated.
+          llvm = $extern_map[pb_sym(fexpr)]
+          ($unknown_intrinsics ||= {})[llvm] = true unless llvm == "llvm.x86.sse2.pause"
+          stmts << "(goto #{retblk.inspect})"
         else
           fname = fexpr
           if $extern_map && $extern_map[pb_sym(fname)]
@@ -3946,6 +4125,47 @@ functions.each do |fn|
             stmts << "(if #{cv} (then (goto #{tb.inspect})) (else (goto #{fb.inspect})))"
           end
         end
+      elsif ln.start_with?("SWITCHVALUE") && ln =~ /\{ "/
+        # A match on a &str: each arm compares the length, then the bytes (memcmp).
+        m = ln.match(/^SWITCHVALUE (.+?) \{ (.*) \}$/)
+        abort "invalid SWITCHVALUE: #{ln}" unless m
+        saddr, regi = place_addr(m[1].strip, types, locals, params, param_reg, stmts, regi)
+        sp = regi; lp = regi + 1; sl = regi + 2; regi += 3
+        stmts << "(let %#{sp} (ptr unsigned_char) (load (ptr unsigned_char) #{saddr}))"
+        stmts << "(let %#{lp} (ptr unsigned_long) (offset #{saddr} 8))"
+        stmts << "(let %#{sl} unsigned_long (load unsigned_long %#{lp}))"
+        cases = split_top(m[2]).map do |entry|
+          arm = entry.strip.match(/\A("(?:\\.|[^"\\])*"|_)\s*=\s*(\d+)\z/)
+          abort "unsupported SWITCHVALUE arm: #{entry}" unless arm
+          [arm[1], arm[2]]
+        end
+        fallback = cases.find { |value, _| value == "_" }
+        branch = fallback ? "(goto #{fallback[1].inspect})" : "(unreachable)"
+        # Tested in order; each test is its own block so that the memcmp runs only when the lengths are equal.
+        tests = cases.reject { |value, _| value == "_" }
+        labels = tests.each_index.map { |i| "sv#{regi}_#{i}" }
+        regi += 1
+        stmts << "(goto #{labels[0].inspect})" unless tests.empty?
+        tests.each_with_index do |(value, target), i|
+          bytes = unescape_mir(value[1...-1])
+          nxt = i + 1 < tests.size ? "(goto #{labels[i + 1].inspect})" : branch
+          cmp = "#{labels[i]}c"
+          stmts << "(label #{labels[i].inspect})"
+          le = regi; regi += 1
+          stmts << "(let %#{le} bool (eq unsigned_long %#{sl} (const unsigned_long #{bytes.size})))"
+          if bytes.empty?
+            stmts << "(if %#{le} (then (goto #{target.inspect})) (else #{nxt}))"
+            next
+          end
+          stmts << "(if %#{le} (then (goto #{cmp.inspect})) (else #{nxt}))"
+          stmts << "(label #{cmp.inspect})"
+          lit, regi = materialize_bytes(bytes, stmts, regi, lines)
+          mc = regi; eqr = regi + 1; regi += 2
+          stmts << "(let %#{mc} int (call int &\"memcmp\" %#{sp} #{lit} (const unsigned_long #{bytes.size})))"
+          stmts << "(let %#{eqr} bool (eq int %#{mc} (const int 0)))"
+          stmts << "(if %#{eqr} (then (goto #{target.inspect})) (else #{nxt}))"
+        end
+        stmts << branch if tests.empty?
       elsif ln.start_with?("SWITCHVALUE")
         m = ln.match(/^SWITCHVALUE (.+) \{ (.*) \}$/)
         abort "invalid SWITCHVALUE: #{ln}" unless m
@@ -4207,7 +4427,11 @@ $array_types.each_key do |at|
   key = at.inspect[1...-1]
   next if declared[key]
   sz, al = type_size_align(at, types)
-  next if sz <= 0
+  if sz <= 0
+    sz, al, form = zst_abi(al)   # a zero-length array: as a zero-sized struct
+    lines.insert(1, "(abi-type #{at.inspect} #{sz} #{al} #{form})")
+    next
+  end
   form = abi_form(at, types)
   lines.insert(1, "(abi-type #{at.inspect} #{sz} #{[[al, 8].min, 1].max} #{form})") if form
 end
