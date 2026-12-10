@@ -173,6 +173,31 @@ class CardGemm:
                         np.zeros((self.cores, P * self.rows, N // self.cores // 64, 64), np.float16))
         return b
 
+    def swiglu(self, i, xq, lo, sx):
+        """silu(x Wg sg) * (x Wu su) of layer i on the card (`swiglu_kernel.py`): xq / lo [rows, K] int8 parts of x,
+        sx [rows] its row scales. Returns [rows, I] float."""
+        K, N2 = self.meta["shapes"]["gu"]
+        R, C, I = self.rows, self.cores, N2 // 2
+        b = getattr(self.local, "sw", None)
+        if b is None:
+            raw = np.zeros(2 * R * K + R * 64 * 4, np.uint8)  # the graph's input: x rows, then the row scales
+            b = self.local.sw = (raw, raw[:2 * R * K].view(np.int8).reshape(2 * R, K),
+                                 raw[2 * R * K:].view(np.float32).reshape(R, 64),
+                                 np.zeros((C, R, I // C), np.float16))
+        raw, x, sxb, o = b
+        xq, lo = (t.numpy() if hasattr(t, "numpy") else t for t in (xq, lo))
+        sx = sx.numpy() if hasattr(sx, "numpy") else sx
+        out = torch.empty((xq.shape[0], I))
+        for a in range(0, xq.shape[0], R):
+            n = min(R, xq.shape[0] - a)
+            x[0:2 * n:2], x[1:2 * n:2], x[2 * n:] = xq[a:a + n], lo[a:a + n], 0
+            sxb[:n], sxb[n:] = sx[a:a + n].reshape(n, 1), 0
+            with self.lock:
+                self.inst._run_graph(graph=f"l{i}_gu", inputs=[raw], outputs=[o])
+                self.calls += 1
+            out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2).reshape(n, I)
+        return out
+
     def __call__(self, i, m, xq, lo=None):
         """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
         [rows, K], and the result is the dot of (xq + lo / SPLIT_LO)."""
@@ -204,6 +229,12 @@ class CardGemm:
         return out
 
 
+def f18(x, bits=11):
+    """Round to the DPU's float18 (sign, exponent, `bits` mantissa bits) as float32."""
+    mant, ex = torch.frexp(x)
+    return torch.ldexp(torch.round(mant * 2.0**(bits + 1)) / 2.0**(bits + 1), ex)
+
+
 def rms(x, g):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * g
 
@@ -217,6 +248,8 @@ class Hybrid:
     def __init__(self, packed, gemm, ctx=512, split=True):
         self.p, self.gemm, self.ctx, self.split = packed, gemm, ctx, split
         self.gemm_time = 0.0
+        self.silu_luts = 0
+        self.l2_down = False  # sim: down's input quantized as an on-card MLP would (`_down_l2`)
         self.prof = {}  # host time by section of forward
         c = packed.c
         self.H, self.I, self.nh, self.nkv, self.hd = (c["hidden_size"], c["intermediate_size"],
@@ -243,6 +276,30 @@ class Hybrid:
                                torch.from_numpy((np.sin(emb) * conc).astype(np.float32)))
         self.full = [(i + 1) % c["sliding_window_pattern"] == 0 for i in range(packed.L)]
 
+    def mlp_act(self, i, x):
+        """silu(gate) * up of the MLP input x [rows, H]: on the card when its model has the swiglu kernel."""
+        if getattr(self.gemm, "meta", {}).get("swiglu"):
+            t = time.perf_counter()
+            sx = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
+            y = x / sx
+            hi = torch.round(y)
+            lo = y.sub_(hi).mul_(LO).round_()
+            act = self.gemm.swiglu(i, hi.to(torch.int8), lo.to(torch.int8), sx.reshape(-1))
+            self.gemm_time += time.perf_counter() - t
+            return act
+        return self.swiglu(self.linear(i, "gu", x))
+
+    def swiglu(self, gu):
+        """silu(gate) * up; with silu_luts > 0 SiLU is the card DPU's chained piecewise-linear table (the SDK's
+        fit over [-6, 6], float18 rounding), to check an on-card MLP's accuracy on the host."""
+        g, u = gu[:, :self.I], gu[:, self.I:]
+        if not self.silu_luts:
+            return torch.nn.functional.silu(g) * u
+        sys.path.insert(0, os.path.expanduser("~/voyager-sdk/model_axscript"))
+        from llm.luts import apply_chained_lut
+
+        return apply_chained_lut(g, "silu", -6.0, 6.0, self.silu_luts) * u
+
     def _t(self, name, t0):
         t = time.perf_counter()
         self.prof[name] = self.prof.get(name, 0.0) + t - t0
@@ -260,6 +317,8 @@ class Hybrid:
         t0 = time.perf_counter()
         if isinstance(self.gemm, FloatGemm):
             return x @ self.gemm.weight(i, m)
+        if m == "down" and self.l2_down and isinstance(self.gemm, SimGemm):
+            return self._down_l2(i, x)
         sx = x.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
         y = x / sx  # |y| <= 127, so the rounded parts need no clamping
         hi = torch.round(y)
@@ -281,6 +340,23 @@ class Hybrid:
             n = x.shape[0]
             y = y[:n] + y[n:] / LO
         return y * (sx / OUT_SCALE) * self.s[i, m]
+
+    def _down_l2(self, i, x, parts=4):
+        """down as an on-card MLP would run it (simulated): each core's K part of the SwiGLU output quantized
+        per row with the scale sqrt(sum x^2) / 127 (no clipping since max |x| <= the L2 norm; one DPU add-reduce,
+        no max), two int8 parts, after rounding x to float18 (the DPU's format)."""
+        x = f18(x)
+        W = self.gemm.w[i, "down"]
+        K = x.shape[1] // parts
+        y = 0
+        for p in range(parts):
+            xp = x[:, p * K:(p + 1) * K]
+            sp = xp.pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-30) / 127.0
+            v = xp / sp
+            hi = torch.round(v)
+            lo = torch.round((v - hi) * LO)
+            y = y + ((hi + lo / LO).double() @ W[p * K:(p + 1) * K]) * sp.double()
+        return y.float() * self.s[i, "down"]
 
     def forward(self, ids, pos, kv, lens):
         """One step for B sequences: ids [B, T] at positions pos [B, T]; kv[i] = (K, V) [B, nkv, ctx, hd]; lens [B]
@@ -334,9 +410,8 @@ class Hybrid:
             h = h + rms(o, self.n[i, "n_post_attn"])
             x = rms(h, self.n[i, "n_mlp"])
             t0 = self._t("norm", t0)
-            gu = self.linear(i, "gu", x)
             t0 = time.perf_counter()
-            act = torch.nn.functional.silu(gu[:, :self.I]) * gu[:, self.I:]
+            act = self.mlp_act(i, x)
             t0 = self._t("silu", t0)
             d = self.linear(i, "down", act)
             t0 = time.perf_counter()
@@ -374,8 +449,7 @@ class Hybrid:
                 sc = qq @ K[b, :, None, :T].transpose(-1, -2) / math.sqrt(self.hd) + mask
                 att[a:e] = (torch.softmax(sc, -1) @ V[b, :, None, :T]).permute(2, 0, 1, 3).reshape(T, qd)
             h = h + rms(self.linear(i, "o", att), self.n[i, "n_post_attn"])
-            gu = self.linear(i, "gu", rms(h, self.n[i, "n_mlp"]))
-            h = h + rms(self.linear(i, "down", torch.nn.functional.silu(gu[:, :self.I]) * gu[:, self.I:]),
+            h = h + rms(self.linear(i, "down", self.mlp_act(i, rms(h, self.n[i, "n_mlp"]))),
                         self.n[i, "n_post_mlp"])
         return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
 
@@ -436,10 +510,9 @@ class Hybrid:
                 att[r0:r0 + n] = (torch.softmax(sc, -1) @ V[b, :, None, :a0 + n]).permute(2, 0, 1, 3).reshape(n, qd)
             t0 = self._t("attention", t0)
             h = h + rms(self.linear(i, "o", att), self.n[i, "n_post_attn"])
-            gu = self.linear(i, "gu", rms(h, self.n[i, "n_mlp"]))
             t0 = time.perf_counter()
-            act = torch.nn.functional.silu(gu[:, :self.I]) * gu[:, self.I:]
-            t0 = self._t("silu", t0)
+            act = self.mlp_act(i, rms(h, self.n[i, "n_mlp"]))
+            t0 = self._t("mlp act", t0)
             h = h + rms(self.linear(i, "down", act), self.n[i, "n_post_mlp"])
         return self.linear(None, "head", rms(h[torch.as_tensor(starts[1:] - 1)], self.norm))
 
@@ -558,7 +631,8 @@ def report(data, outs, dt, model, label):
           f"{ntok} tokens in {dt:.1f}s ({ntok / dt:.1f} tok/s, GEMMs {model.gemm_time:.1f}s)", flush=True)
 
 
-def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None, rows=0, groups=1, ctx=512):
+def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None, rows=0, groups=1, ctx=512,
+        silu_luts=0, l2_down=False):
     """batch: sequences decoded together; rows: continuous batching (`Hybrid.serve`) with this many rows a pass
     (0: batches of `batch` prompts, each prefilled then decoded to its longest reference)."""
     p = Packed(packed_dir)
@@ -567,6 +641,8 @@ def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_b
     else:
         gemm = SimGemm(p, mant_bits) if mode.startswith("w8a") else FloatGemm(p, mode, ckpt)
     model = Hybrid(p, gemm, ctx=ctx, split=mode != "w8a8")
+    model.silu_luts = silu_luts
+    model.l2_down = l2_down
     data = [json.loads(line) for line in open(eval_path)]
     t = time.time()
     if rows:
@@ -596,6 +672,8 @@ def main():
     ap.add_argument("--mant-bits", type=int, help="sim: round GEMM outputs to this many mantissa bits")
     ap.add_argument("--rows", type=int, default=0,
                     help="continuous batching, this many rows a pass (the card model's rows), --batch sequences")
+    ap.add_argument("--silu-luts", type=int, default=0, help="sim: SiLU as the card's chained LUT of this many tables")
+    ap.add_argument("--l2-down", action="store_true", help="sim: down's input quantized as on the card (L2 scale)")
     ap.add_argument("--ctx", type=int, default=512, help="KV cache positions a sequence")
     ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
     a = ap.parse_args()
@@ -605,7 +683,8 @@ def main():
         pack_gptq(a.a, a.gptq, a.b)
     else:
         sim(a.a, a.b, a.batch, a.mode, a.checkpoint, a.card if a.cmd == "run" else None, a.mant_bits,
-            a.rows, a.groups, a.ctx)
+            a.rows, a.groups, a.ctx, a.silu_luts,
+            a.l2_down)
 
 
 if __name__ == "__main__":

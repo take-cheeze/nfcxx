@@ -96,7 +96,11 @@ def merge_sharded(out, kernels, graphs, cores):
         m = json.loads(z.read("model.json"))
         (k,) = m["kernels"]
         mp = {p["name"]: p for p in m["memory_pools"]}
-        (inp,), (outp,) = m["inputs"], m["outputs"]
+        (outp,) = m["outputs"]
+        # several inputs (one DDR input pool, at offsets): the graph takes them as one flat byte buffer
+        ins = m["inputs"]
+        inp = ins[0] if len(ins) == 1 else {"size": mp["ddr_input"]["size"], "shape": [mp["ddr_input"]["size"]],
+                                             "dtype": "int8"}
         const = z.read(mp["ddr_constant"]["blob_file"])
         info[shape] = (k["arguments"], const, inp, outp)
         sources.append(z.read(k["source_file"]).decode().replace(k["name"], shape).replace(k["name"].upper(),
@@ -118,7 +122,8 @@ def merge_sharded(out, kernels, graphs, cores):
             cname = f"{g}_c{c}"
             pools.append({"name": cname, "size": csize, "alignment": 64, "memory": "ddr", "depth": 1,
                           "blob_file": f"bin/{cname}.bin"})
-            # the weights are the pool's first bytes; the rest is the kernel's own constants (the DPU scale literal)
+            # the weights are the pool's first bytes; the rest is the kernel's own constants (the DPU scale literal),
+            # unless the blob is the whole pool (a kernel with per-graph constants after the weights)
             blobs[f"bin/{cname}.bin"] = blob + const[len(blob):]
             args = {"ddr_constant": (cname, 0, csize), "ddr_input": ("input_pool", 0, inp["size"]),
                     "ddr_output": ("output_pool", c * osz, osz)}

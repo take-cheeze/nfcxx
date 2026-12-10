@@ -18,6 +18,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | continuous batching (`--rows 64`) | 222/256 | 8987/9876 (91%) | 38.4 tok/s |
 | continuous, two groups of 32 in threads (`--groups 2`) | 226/256 | 9157/9876 (93%) | 43.5 tok/s |
 | the same, weight prefetch and `down` summed on the card | 225/256 | 9135/9876 (92%) | 46.0 tok/s |
+| the same, silu(gate) * up on the card (`--swiglu`) | 223/256 | 9010/9876 (91%) | 49.8 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -101,6 +102,15 @@ translations at once:
   its output to send. A row's hi and lo parts are adjacent input rows: an IFD loop stride must stay under 128
   rows. 128 rows a pass compile and run, but cost almost twice 64 (transfers scale with rows), and decode fills
   them only with many sequences in flight: slower here (40 tok/s).
+- **SwiGLU on the card** (`swiglu_kernel.py`, `card_build.py --swiglu`): core c takes intermediate columns
+  [c I/4, (c + 1) I/4) of both gate and up, so it returns its quarter of silu(gate) * up (half the gate_up output).
+  The DPU needs the true values: the row scales come as a second input (the graph takes both inputs as one byte
+  buffer), the column scales are per-graph constants after the weights (found in a compiled placeholder by a
+  marker value), SiLU is the SDK's chained piecewise-linear table (`llm.luts`, 2 x 16 bins over [-6, 6]: 89% in
+  simulation, as exact SiLU). DPU traps: the units of a datapath go IFD 0, MVM, IFD 1, DPU, ODR; IFD 1 fed from
+  two buffers misaligns; a buffer the DPU reads directly must be 1-D and indexed by a loop inside the DPU block,
+  and too many such values fail register allocation. So the GEMM datapaths apply the row scale (IFD 1, one
+  buffer) and write g and u side by side; one elementwise datapath then streams (g, u) and their column scales.
 - **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
   decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
@@ -114,6 +124,6 @@ plamo3_hybrid.py pack CHECKPOINT PACKED                      # int8 per channel 
 plamo3_gptq.py CHECKPOINT GPTQ --bits 8 --group 0 --ids CAL_IDS.npy
 plamo3_hybrid.py pack-gptq PACKED PACKED_GPTQ --gptq GPTQ
 plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arithmetic on the host
-card_build.py PACKED_GPTQ card64p.axm --rows 64              # 97 graphs, 2.6 GB
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64p.axm --batch 64 --rows 64 --groups 2   # on the card host
+card_build.py PACKED_GPTQ card64sw.axm --rows 64 --swiglu    # 97 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64sw.axm --batch 64 --rows 64 --groups 2   # on the card host
 ```
