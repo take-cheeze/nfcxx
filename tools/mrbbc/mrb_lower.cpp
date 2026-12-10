@@ -3895,6 +3895,14 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
          num((singleton ? 1 : 0) | (kd ? 2 : 0)) + ") " + vis + " " + shadow + "))");
 }
 
+// FILE_READ_IO: the runtime's methods of a File that File.open read whole (mrbrt.c's file_io_methods). Their ids are no program
+// method's, so a call of one that dispatches hands its id to mrbbc_native_user_call, as a native method's does.
+bool file_io_read(const std::string &name) {
+  static const std::set<std::string> names = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
+                                              "pos=",    "seek",     "size", "read", "readline", "each_line"};
+  return names.count(name) != 0;
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
@@ -4485,7 +4493,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       esc_send_hook(c, id, name, a, n);
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-      if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if ((native || file_io_read(name)) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else {
@@ -7892,15 +7900,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Main) {
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
-    // FILE_READ_IO: the File reads (mrbrt.c's file_io_methods, in its order) whose calls here go to mrbbc_native_user_call
-    {
-      static const char *const file_io[] = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
-                                            "pos=",    "seek",     "size", "read", "readline", "each_line"};
-      long mask = 0;
-      for (size_t i = 0; i < sizeof file_io / sizeof file_io[0]; i++)
-        if (sh.native_names.count(file_io[i]) != 0) mask |= 1L << i;
-      if (mask != 0) c.line("(eval (call void &\"mrbbc_file_io_natives\" (const long " + std::to_string(mask) + ")))");
-    }
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
     // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
     // by name, handed to the runtime in one call (mrbbc_gem_tables)
