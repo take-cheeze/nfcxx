@@ -3243,10 +3243,24 @@ static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
 /* The block mrbbc_blk_enter set for the block function it is about to call (consumed by mrbbc_gc_enter_block). */
 static Clo *entering_clo = NULL;
 
+/* A lambda site whose last Proc is dead when it runs again (mrb_lower.cpp's clo_reuse_sites): the site's slot of its frame
+ * keeps the Proc it made last, and the next mrbbc_block (of mrbbc_lambda too) remakes that Clo in place instead of
+ * allocating one. Only that site wrote the Clo, and its uses (call, arity, lambda?, parameters) change no field, so the
+ * fields mrbbc_block does not set are already the site's. */
+static MV *clo_recycle_slot = NULL;
+void mrbbc_clo_recycle(MV *slot) { clo_recycle_slot = slot; }
+
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
-  Clo *c = gc_alloc(GC_CLO, sizeof(Clo));
+  MV *keep = clo_recycle_slot;
+  Clo *c;
   long k;
   (void)clo;
+  clo_recycle_slot = NULL;
+  if (keep != NULL && tag_of(keep) == MRBBC_BLK) {
+    c = clo_of(keep);
+  } else {
+    c = gc_alloc(GC_CLO, sizeof(Clo));
+  }
   c->id = id;
   c->self = *self;
   c->frame = frame;
@@ -3256,6 +3270,7 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
+  if (keep != NULL) *keep = *dst;
 }
 
 /* A heap frame of n values (n >= 1), nil-filled: a GC_VEC object whose data are the frame. The object is its owner (the value
@@ -7962,6 +7977,15 @@ void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
   long i;
   dst[0] = int_value(n);
   for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+}
+/* A fused parameter passed on whole to a call (vargs_pass): when the mask has its bit, the callee is asked with the
+ * length and items of its slot (mrbbc_vargs_fill's), or the array is made of them for a callee that is not asked
+ * (mrbbc_vargs_make). With the bit clear the caller was passed an array, which the call passes as usual. */
+void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit) {
+  if ((mask & bit) != 0) mrbbc_vargs_ask(pos, slot + 1, (long)int_of(&slot[0]));
+}
+void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit) {
+  if ((mask & bit) != 0) mrbbc_ary_lit(dst, slot + 1, (long)int_of(&slot[0]));
 }
 /* `param[idx]` of a fused parameter's slot (mrbbc_vargs_fill): mrbbc_vals_aref of its items */
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx) {

@@ -216,9 +216,14 @@ In order of the expected gain on the programs above:
    Blocks: **done** for blocks that only a builtin iterator yields (see "Blocks that do not escape" in `mrbbc-pathb.md`):
    a literal block of `each`, `map`, `times`, `upto` or `downto` runs in a loop in its maker with a direct call of the
    block's function, with no closure, and the maker's frame stays on the stack when every closure it makes is such a block
-   (the blocks benchmark: 466 M to 198 M instructions). Not done: stack allocation and scalar replacement of objects,
-   blocks given to a program method that only yields them, blocks made by blocks, pooled lambdas, `*args` that a block
-   builtin such as `each` walks.
+   (the blocks benchmark: 466 M to 198 M instructions). Literal arrays passed by a call with a receiver (`obj.dist([i,
+   1], [2, i])`, `Geo.dist(...)`) and a parameter that a method passes on whole to another method that only indexes it:
+   **done** (see "Array arguments passed on and calls with a receiver" in `mrbbc-pathb.md`; 191 M to 155 M instructions
+   on its micro-benchmark). Pooled lambdas: **done** as reuse per site (see "Lambdas reused in a loop" there): a `LAMBDA`
+   whose Proc only `call`, `arity`, `lambda?` and `parameters` read is remade in place when the site runs again (81 M to
+   69 M instructions on its micro-benchmark). Not done: stack allocation and scalar replacement of objects, blocks given
+   to a program method that only yields them, blocks made by blocks, `BLOCK` values reused, `*args` that a block builtin
+   such as `each` walks or that is passed whole to a method that only indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

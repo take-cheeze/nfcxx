@@ -380,6 +380,7 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
 #define MRBBC_MAX_DEPTH 16
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
+void mrbbc_clo_recycle(MV *slot);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
                         long nd);
 MV *mrbbc_blk_disp(const MV *blk);
@@ -620,6 +621,8 @@ void mrbbc_vargs_ask(long pos, const MV *items, long n);
 long mrbbc_vargs_take(void);
 void mrbbc_vargs_fill(MV *dst, long pos, long cap);
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
+void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit);
+void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
