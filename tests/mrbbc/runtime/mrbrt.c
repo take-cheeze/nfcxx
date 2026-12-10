@@ -10407,6 +10407,27 @@ static unsigned char *world_entered;  /* by method number: entered before the en
 static long world_nentered;
 static long *world_order;  /* the method numbers in the order of their first entry */
 static long world_norder, world_caporder;
+/* MRBBC_WORLD_DUMP_UNTIL=exit: the world is written when the entry starts, as without it, but the program runs on to its end
+ * and the reflective sites are traced (and written, world_file) until then */
+static int world_until_exit;
+static FILE *world_file;
+
+/* The reflective sites (mrbbc_world_site; the lowering's --trace-reflection): each call site of send, public_send, method,
+ * respond_to? and the others with a name argument, in a method body, and the names it was called with while the dump traced
+ * (the boot, and after the entry under MRBBC_WORLD_DUMP_UNTIL=exit). A site is its body's method number, the path from the
+ * body's irep to the call's and the call's pc. A site keeps at most WORLD_SITE_NAMES names: one with more, or called with a
+ * name that is no Symbol or String (or one too long to keep), is incomplete. */
+#define WORLD_SITE_NAMES 64
+typedef struct WorldSite {
+  int id;
+  const char *path, *sym;
+  long pc, calls;
+  char **names;
+  long nnames;
+  int incomplete;
+} WorldSite;
+static WorldSite *world_sites;
+static long world_nsites, world_capsites;
 
 static void world_str(FILE *f, const char *s) {
   const unsigned char *p = (const unsigned char *)s;
@@ -10575,7 +10596,109 @@ static void world_method(FILE *f, WorldSet *s, int id) {
   fprintf(f, ",\"singleton\":%s}", kind == OWNER_INSTANCE ? "false" : "true");
 }
 
-/* Write the dump to path (stdout for "-"). 0 when it could not be written. */
+/* The report of a reflective site before its call (the lowering's --trace-reflection): the name it calls (name; splat: the
+ * Array of its arguments, whose first element is the name), recorded while the dump traces. */
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat) {
+  WorldSite *site = NULL;
+  const char *key = NULL;
+  MV first;
+  long i, n = 0;
+  if (world_path == NULL || (world_done && world_file == NULL)) return;
+  for (i = 0; i < world_nsites; i++) {
+    if (world_sites[i].id == id && world_sites[i].pc == pc && strcmp(world_sites[i].path, path) == 0) {
+      site = &world_sites[i];
+      break;
+    }
+  }
+  if (site == NULL) {
+    if (world_nsites == world_capsites) {
+      long cap = world_capsites ? 2 * world_capsites : 16;
+      WorldSite *v = realloc(world_sites, (size_t)cap * sizeof *v);
+      if (v == NULL) return;
+      world_sites = v;
+      world_capsites = cap;
+    }
+    site = &world_sites[world_nsites++];
+    memset(site, 0, sizeof *site);
+    site->id = id;
+    site->path = path;
+    site->pc = pc;
+    site->sym = sym;
+  }
+  site->calls++;
+  if (splat) {
+    if (tag_of(name) != MRBBC_ARY || ary_of(name)->len == 0) {
+      site->incomplete = 1;
+      return;
+    }
+    first = ary_of(name)->items[0];
+    name = &first;
+  }
+  if (tag_of(name) == MRBBC_SYM) {
+    key = sym_of(name);
+    n = (long)strlen(key);
+  } else if (tag_of(name) == MRBBC_STR && str_of(name)->len < 256 &&
+             (str_of(name)->len == 0 || memchr(str_of(name)->p, '\0', (size_t)str_of(name)->len) == NULL)) {
+    key = str_of(name)->p;
+    n = str_of(name)->len;
+  } else {
+    site->incomplete = 1; /* a name that is no Symbol or String: the call raises, or calls what the trace cannot name */
+    return;
+  }
+  for (i = 0; i < site->nnames; i++) {
+    if ((long)strlen(site->names[i]) == n && (n == 0 || memcmp(site->names[i], key, (size_t)n) == 0)) return;
+  }
+  if (site->nnames == WORLD_SITE_NAMES) {
+    site->incomplete = 1;
+    return;
+  }
+  if (site->names == NULL) site->names = calloc(WORLD_SITE_NAMES, sizeof *site->names);
+  if (site->names == NULL || (site->names[site->nnames] = malloc((size_t)n + 1)) == NULL) {
+    site->incomplete = 1;
+    return;
+  }
+  if (n > 0) memcpy(site->names[site->nnames], key, (size_t)n);
+  site->names[site->nnames++][n] = '\0';
+}
+
+/* how far the reflective sites were traced ("entry": the boot; "exit": the whole run) and the sites, closing the dump */
+static void world_sites_out(FILE *f, const char *until) {
+  long i, j;
+  fputs(",\n\"trace\":", f);
+  world_str(f, until);
+  fputs(",\n\"reflective_sites\":[", f);
+  for (i = 0; i < world_nsites; i++) {
+    const WorldSite *site = &world_sites[i];
+    MClass *owner;
+    int kind;
+    const char *name = world_def_name(site->id, &owner, &kind);
+    if (i) fputs(",\n  ", f);
+    fprintf(f, "{\"id\":%d,\"owner\":", site->id);
+    /* (an anonymous class's site: no compiler names its body, null) */
+    world_str(f, owner != NULL && !owner->anon ? owner->name : NULL);
+    fputs(",\"method\":", f);
+    world_str(f, name);
+    fprintf(f, ",\"singleton\":%s,\"path\":", kind == OWNER_INSTANCE ? "false" : "true");
+    world_str(f, site->path);
+    fprintf(f, ",\"pc\":%ld,\"sym\":", site->pc);
+    world_str(f, site->sym);
+    fprintf(f, ",\"calls\":%ld,\"complete\":%s,\"names\":[", site->calls, site->incomplete ? "false" : "true");
+    for (j = 0; j < site->nnames; j++) {
+      if (j) fputc(',', f);
+      world_str(f, site->names[j]);
+    }
+    fputs("]}", f);
+  }
+  fputs("]}\n", f);
+}
+
+static void world_close(FILE *f) {
+  if (f == stdout) fflush(f);
+  else fclose(f);
+}
+
+/* Write the dump to path (stdout for "-"). 0 when it could not be written. At the entry under MRBBC_WORLD_DUMP_UNTIL=exit, the
+ * reflective sites are left for the program's end (world_file, world_at_exit). */
 int mrbbc_world_dump(const char *path) {
   FILE *f = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
   WorldSet s = {NULL, 0, 0};
@@ -10657,14 +10780,26 @@ int mrbbc_world_dump(const char *path) {
     world_consts(f, &s, m->sconsts);
     fputc('}', f);
   }
-  fputs("]}\n", f);
+  fputc(']', f);
   free(s.v);
-  if (f == stdout) fflush(f);
-  else fclose(f);
+  if (world_until_exit && world_at != NULL && world_done) {
+    fflush(f);
+    world_file = f;
+    return 1;
+  }
+  world_sites_out(f, world_at != NULL && world_done ? "entry" : "exit");
+  world_close(f);
   return 1;
 }
 
 static void world_at_exit(void) {
+  if (world_file != NULL) {
+    FILE *f = world_file;
+    world_file = NULL;
+    world_sites_out(f, "exit");
+    world_close(f);
+    return;
+  }
   if (world_done || world_path == NULL) return;
   world_done = world_at == NULL;
   if (!mrbbc_world_dump(world_path)) fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
@@ -10674,6 +10809,8 @@ static void world_at_exit(void) {
 /* Dump the world to path when the method at (Owner#name, Owner.name, or name: a method of Object) starts, or when the program
  * exits (at NULL or "exit"). The host reports each method's start with mrbbc_world_enter. */
 void mrbbc_world_dump_setup(const char *path, const char *at) {
+  const char *until = getenv("MRBBC_WORLD_DUMP_UNTIL");
+  world_until_exit = until != NULL && strcmp(until, "exit") == 0;
   world_path = path;
   world_at = at != NULL && *at != '\0' && strcmp(at, "exit") != 0 ? at : NULL;
   world_entry_id = world_at != NULL ? -2 : -1;
@@ -10716,7 +10853,8 @@ void mrbbc_world_enter(int id) {
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
-      exit(0);
+      if (world_file == NULL) exit(0);
+      return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
   }
   if (id >= world_nentered) {
