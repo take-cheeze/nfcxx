@@ -596,6 +596,7 @@ jobs:
             - "tools/mrbbc/**"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
+            - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
             - "Gemfile"
             - "Gemfile.lock"
@@ -1072,6 +1073,31 @@ jobs:
       - name: Build QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
+
+      # The native build of scripts/pathb-qbe-emit.rb, which tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb
+      # --which): about 8 ms against 300 ms under CRuby with Bundler. Restored from the build job's cache of the driver's
+      # compiled helpers when that has been saved (same key; restore only, the build job saves it), else built here.
+      - name: Cache key of the driver's compiled helpers
+        id: mrbbc-key
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the driver's compiled helpers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
+            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
+
+      - name: Native QBE emitter
+        run: |
+          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit --check || {
+            sudo apt-get install -y -qq libuv1-dev pkg-config
+            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit
+          }
+          test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
 
       - name: Install Arm cross compilers and emulators
         if: matrix.arm
