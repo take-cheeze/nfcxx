@@ -44,7 +44,7 @@ NFCXX_BACKEND=gcc | --freestanding -c a.cpp -o a.o
 | --instantiate=bogus -c a.cpp -o a.o
 | -E a.cpp
 | -M a.cpp
-| -shared -fPIC a.cpp -o lib.so
+NFCXX_BACKEND=gcc | -shared -fPIC a.cpp -o lib.so
 | -c a.c -o a.o
 | a.c -o a
 | --dialect=clang -c a.cpp -o a.o

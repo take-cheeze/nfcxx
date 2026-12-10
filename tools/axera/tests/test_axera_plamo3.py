@@ -505,9 +505,11 @@ def test_gptq_torch_matches_numpy():
         np.testing.assert_allclose(a[1], b[1], rtol=1e-6)
 
 
+@pytest.mark.parametrize("kv_split", [False, True])
 @pytest.mark.parametrize("layer", [0, 1])  # 0: plain RoPE, 1: YaRN full attention
-def test_split_layer_graph_matches_reference(model, tmp_path, layer):
-    """The split-residual layer (ordinary channels + one massive channel) equals the reference."""
+def test_split_layer_graph_matches_reference(model, tmp_path, layer, kv_split):
+    """The split-residual layer (ordinary channels + one massive channel) equals the reference; with
+    ``kv_split`` the caches and the new K / V slot are one tensor per KV head."""
     massive = (
         3  # the random test model has 32 channels; the real model uses MASSIVE_CHANNEL
     )
@@ -522,6 +524,7 @@ def test_split_layer_graph_matches_reference(model, tmp_path, layer):
         str(tmp_path / f"split{layer}.onnx"),
         cache_len=16,
         massive=massive,
+        kv_split=kv_split,
     )
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     nkv, hd = CFG["num_key_value_heads"], CFG["head_dim"]
@@ -529,29 +532,34 @@ def test_split_layer_graph_matches_reference(model, tmp_path, layer):
     pk = np.zeros((nkv, 16, hd), np.float32)
     pv = np.zeros((nkv, 16, hd), np.float32)
     outs = []
+    names = [o.name for o in sess.get_outputs()]
     for pos in range(len(IDS)):
         mask = np.full((1, 17), -1000.0, np.float32)
         mask[0, :pos] = 0.0
         mask[0, 16] = 0.0
         hin = h_in[pos : pos + 1]
-        res = sess.run(
-            None,
-            {
-                "hidden_m": hin[:, keep].copy(),
-                "hidden_c": hin[:, massive : massive + 1].copy(),
-                "position_ids": np.array([pos], np.int64),
-                "past_k": pk,
-                "past_v": pv,
-                "attn_mask": mask,
-            },
-        )
-        full = np.concatenate([res[0][0, :massive], res[1][0], res[0][0, massive:]])
+        feed = {
+            "hidden_m": hin[:, keep].copy(),
+            "hidden_c": hin[:, massive : massive + 1].copy(),
+            "position_ids": np.array([pos], np.int64),
+            "attn_mask": mask,
+        }
+        if kv_split:
+            for j in range(nkv):
+                feed[f"past_k_{j}"], feed[f"past_v_{j}"] = pk[j : j + 1].copy(), pv[j : j + 1].copy()
+        else:
+            feed["past_k"], feed["past_v"] = pk, pv
+        res = dict(zip(names, sess.run(None, feed)))
+        if kv_split:
+            kn = np.concatenate([res[f"k_new_{j}"] for j in range(nkv)], axis=0)
+            vn = np.concatenate([res[f"v_new_{j}"] for j in range(nkv)], axis=0)
+        else:
+            kn, vn = res["k_new"], res["v_new"]
+        full = np.concatenate([res["hidden_m_out"][0, :massive], res["hidden_c_out"][0], res["hidden_m_out"][0, massive:]])
         outs.append(full)
-        np.testing.assert_allclose(
-            res[2][:, 0, :], cap["k"][:, pos, :], rtol=1e-4, atol=1e-4
-        )
-        pk[:, pos, :] = res[2][:, 0, :]
-        pv[:, pos, :] = res[3][:, 0, :]
+        np.testing.assert_allclose(kn[:, 0, :], cap["k"][:, pos, :], rtol=1e-4, atol=1e-4)
+        pk[:, pos, :] = kn[:, 0, :]
+        pv[:, pos, :] = vn[:, 0, :]
     np.testing.assert_allclose(np.stack(outs), ref_out, rtol=1e-4, atol=1e-4)
 
 

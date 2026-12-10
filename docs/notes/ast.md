@@ -82,7 +82,10 @@ pushing it on the stack (`Pushed`), and the arguments of a call are evaluated st
 Allocation never collects, which is why a native function can build a result without rooting every piece. The strings the
 nodes refer to are constants of their function (and of the functions nested in it, whether or not a closure of the inner one
 exists yet), marked through the closures. `NFCAST_GC_STRESS=1` (or `State::gc_stress`) collects at every safe point; the
-tests run every program that way.
+tests run every program that way. The next collection starts at `State::gc_pause` percent (200; `collectgarbage("setpause")`) of
+what the last left. Memory the collector does not allocate counts too when the host reports it (`State::adjust_bytes`,
+`State::host_bytes` for a host object's buffers). `State::memory_limit` (`NFCAST_MEMORY_LIMIT`) is a ceiling: above it, a safe point
+collects and raises "not enough memory" if that was not enough (see [luajit.md](luajit.md), "Garbage collection").
 
 A host object is a `HostObject` the host subclasses (its class key, its members, how it prints and compares) and the collector
 deletes when it is unreachable. A `HostMember` is a property or a method. The nodes cache the member of the last class they saw.
@@ -322,6 +325,13 @@ a fresh local per loop iteration, varargs, multiple results, metatables (`__inde
 `__name`), `<const>`, `pcall`, `xpcall`, `error` with levels, `load` of a string. The libraries are base, string (`len sub upper
 lower reverse rep byte char find match gmatch gsub format`), table (`insert remove concat unpack pack move sort`) and math
 (`random` is Lua's xoshiro256**, so a seeded sequence equals Lua's).
+
+On top of 5.4, the parser takes the LuaJIT 3.0 syntax (`c ? a : b`, `a?.b`, `a ?? b`, `! && || !=`, `~>>`, compound assignment,
+`continue`, `const`, short functions `|a| -> e`, `...name`, underscores in numbers, `# line` directives), and `bit`, `table.new`
+and `table.clear` are there as in LuaJIT. `NFCAST_EXT=0` (or `State::ext_syntax = false`) turns both off. The 3.0-only parts are
+there too: compound assignment calls its metamethod with a third argument `true`, and `...name` is not built as a table when it is
+only indexed. `NFCAST_BIND=1` (`State::bind_globals`) binds library fields such as `math.sqrt` at load, which the tier and the JIT
+then compile. See [luajit.md](luajit.md).
 
 Not there: coroutines, `goto` and labels, to-be-closed variables (`<close>`), `__gc`, `__close` and weak tables (`__mode` is
 ignored), `utf8`, `string.pack` / `unpack`, `io`, `os`, `package`, `debug`, `dofile`, `loadfile`, a custom environment for

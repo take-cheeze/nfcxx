@@ -299,6 +299,15 @@ struct RubyLang : Lang {
         }
         return out;
       }
+      case Var::Map: {  // a Hash with String keys
+        mrbbc_hash_new(&out, static_cast<long>(v.a().size()));
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          mrb_value key, val = encode(v.a()[k]);
+          mrbbc_str_new(&key, v.keys()[k].data(), static_cast<long>(v.keys()[k].size()));
+          mrbbc_hash_set(&out, &key, &val);
+        }
+        return out;
+      }
       case Var::Obj: {
         auto it = classes.find(v.ci());
         if (it == classes.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in ruby");
@@ -445,6 +454,22 @@ struct RubyLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || !v.handle()->lang || std::strcmp(v.handle()->lang->name(), "ruby") != 0) return v;
     mrb_value rv = static_cast<MHandle*>(v.handle())->v;
+    if (hash_is_map(rv)) {
+      if (depth > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
+      long n = mrbbc_hash_size(&rv);
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      for (long k = 0; k < n; ++k) {
+        mrb_value key, val;
+        mrbbc_hash_key(&key, &rv, k);
+        mrbbc_hash_val(&val, &rv, k);
+        keys.push_back(mrbbc_tag(&key) == MRBBC_SYM ? std::string(mrbbc_sym_name(mrbbc_sym_index(&key))) : str_of(key));
+        vals.push_back(deep_var(decode(val), depth + 1));
+      }
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     if (mrbbc_tag(&rv) != MRBBC_ARY) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
     std::vector<Var> out;
@@ -496,6 +521,21 @@ struct RubyLang : Lang {
     } catch (const nfcx_cxx_raise&) {
     }
     return mrb_obj_classname(mrb, x);
+  }
+  // A Hash whose keys are all Strings or Symbols ({"a" => 1}, {a: 1}).
+  static bool hash_is_map(mrb_value h) {
+    if (mrbbc_tag(&h) != MRBBC_HASH) return false;
+    long n = mrbbc_hash_size(&h);
+    for (long k = 0; k < n; ++k) {
+      mrb_value key;
+      mrbbc_hash_key(&key, &h, k);
+      if (mrbbc_tag(&key) != MRBBC_STR && mrbbc_tag(&key) != MRBBC_SYM) return false;
+    }
+    return true;
+  }
+  bool is_map(const Var& v) override {
+    if (v.kind() != Var::Script || !v.handle()->lang || std::strcmp(v.handle()->lang->name(), "ruby") != 0) return false;
+    return hash_is_map(static_cast<MHandle*>(v.handle())->v);
   }
   bool is_array(const Var& v) override {
     if (v.kind() != Var::Script || !v.handle()->lang || std::strcmp(v.handle()->lang->name(), "ruby") != 0) return false;

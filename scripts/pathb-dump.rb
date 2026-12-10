@@ -92,7 +92,9 @@ while i < args.size
   when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"
     v = need.("-include needs a file")
-    user_opts.push("--preinclude", HostSys.abs_path(v))
+    # gcc looks for FILE in the working directory first, then along the include path (-I, -isystem): a name that is not
+    # there is left as it is for the front end to search
+    user_opts.push("--preinclude", File.exist?(v) ? HostSys.abs_path(v) : v)
   when /\A--gnu[-_]version=/ then user_gnu = ["--gnu_version=#{arg.sub(/\A--gnu[-_]version=/, "")}"]
   when "-Wno-narrowing" then user_opts.push("--diag_warning=narrowing_conversion")
   when "--dialect=g++" then fe_dialect = "g++"

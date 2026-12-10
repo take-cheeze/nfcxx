@@ -1,0 +1,58 @@
+--- a/mmtk/src/util/address.rs
++++ b/mmtk/src/util/address.rs
+@@ -19,8 +19,8 @@
+ /// mark some operations as unsafe. This type needs to be zero overhead
+ /// (memory wise and time wise). The idea is from the paper
+ /// High-level Low-level Programming (VEE09) and JikesRVM.
+-#[repr(transparent)]
+ #[derive(Copy, Clone, Eq, Hash, PartialOrd, Ord, PartialEq, NoUninit)]
++#[repr(transparent)]
+ pub struct Address(usize);
+ 
+ /// Address + ByteSize (positive)
+@@ -573,8 +573,8 @@
+ /// [JikesRVM]: https://www.jikesrvm.org/
+ /// [`ObjectModel`]: crate::vm::ObjectModel
+ /// [NPO]: https://doc.rust-lang.org/std/option/index.html#representation
+-#[repr(transparent)]
+ #[derive(Copy, Clone, Eq, Hash, PartialOrd, Ord, PartialEq, NoUninit)]
++#[repr(transparent)]
+ pub struct ObjectReference(NonZeroUsize);
+ 
+ impl ObjectReference {
+--- a/mmtk/src/util/os/memory.rs
++++ b/mmtk/src/util/os/memory.rs
+@@ -311,8 +311,8 @@
+ }
+ 
+ /// Support for huge pages
+-#[repr(u8)]
+ #[derive(Debug, Copy, Clone, NoUninit)]
++#[repr(u8)]
+ pub enum HugePageSupport {
+     /// No support for huge page
+     No,
+--- a/mmtk/src/util/heap/layout/mmapper/csm/mod.rs
++++ b/mmtk/src/util/heap/layout/mmapper/csm/mod.rs
+@@ -299,8 +299,8 @@
+ }
+ 
+ /// The mmap state of a mmap chunk.
+-#[repr(u8)]
+ #[derive(Copy, Clone, PartialEq, Eq, Debug, NoUninit)]
++#[repr(u8)]
+ enum MapState {
+     /// The chunk is unmapped and not managed by MMTk.
+     Unmapped,
+--- a/mmtk/src/plan/concurrent/mod.rs
++++ b/mmtk/src/plan/concurrent/mod.rs
+@@ -9,8 +9,8 @@
+ /// The pause type for a concurrent GC phase.
+ // TODO: This is probably not be general enough for all the concurrent plans.
+ // TODO: We could consider moving this to specific plans later.
+-#[repr(u8)]
+ #[derive(Debug, PartialEq, Eq, Copy, Clone, NoUninit, Default)]
++#[repr(u8)]
+ pub enum Pause {
+     /// A whole GC (including root scanning, closure, releasing, etc.) happening in a single pause.
+     ///

@@ -445,6 +445,14 @@ func (in *Interp) decodeDyn(r *reader) any {
 			out = append(out, in.decodeDyn(r))
 		}
 		return out
+	case tMap:
+		n := int(r.u32())
+		out := make(map[string]any, n)
+		for i := 0; i < n && !r.bad; i++ {
+			k := r.str()
+			out[k] = in.decodeDyn(r)
+		}
+		return out
 	case tObj:
 		id := r.u64()
 		return in.wrapObj(id, r.u32())
@@ -629,6 +637,8 @@ func tagName(tag byte) string {
 		return "a string"
 	case tArr:
 		return "an array"
+	case tMap:
+		return "a map"
 	case tObj:
 		return "a host object"
 	}

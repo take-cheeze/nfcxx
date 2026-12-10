@@ -1,0 +1,27 @@
+diff --git a/src/hir_expand/lifetime_infer.cpp b/src/hir_expand/lifetime_infer.cpp
+index f7ca6d4d..3eb41d23 100644
+--- a/src/hir_expand/lifetime_infer.cpp
++++ b/src/hir_expand/lifetime_infer.cpp
+@@ -9,6 +9,7 @@
+ #include <hir/expr.hpp>
+ #include <hir_typeck/static.hpp>
+ #include <algorithm>
++#include <cstdlib>
+ #include <hir/expr_state.hpp>
+ #include "main_bindings.hpp"
+ 
+@@ -429,6 +430,14 @@ namespace {
+                     WARNING(sp, W0000, "IGNORE (in constant context) : Lifetime bound " << rhs << ": " << lhs << " failed - [" << failed_bounds << "]");
+                     return ;
+                 }
++                // MRUSTC_LIFETIME_WARN=1: report a failed bound as a warning, for crates rustc has checked already
++                // (an opaque type such as `<T as Trace>::VM` gets an argument's borrow lifetime, not the 'static of its
++                // trait's supertraits, so `Box<dyn Tr>` coercions of it fail here)
++                static const bool lifetime_warn = getenv("MRUSTC_LIFETIME_WARN") && *getenv("MRUSTC_LIFETIME_WARN") == '1';
++                if( lifetime_warn ) {
++                    WARNING(sp, W0000, "IGNORE (MRUSTC_LIFETIME_WARN) : Lifetime bound " << rhs << ": " << lhs << " failed - [" << failed_bounds << "]");
++                    return ;
++                }
+                 ERROR(sp, E0000, "Lifetime bound " << rhs << ": " << lhs << " failed - [" << failed_bounds << "]");
+             }
+         }
