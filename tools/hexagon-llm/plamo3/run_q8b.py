@@ -209,19 +209,33 @@ def main() -> int:
     a = ap.parse_args()
 
     ref = R.Plamo3Reference.from_checkpoint(a.checkpoint)
-    emb = ref.w("model.embed_tokens.weight")
-    gain = ref.w("model.norm.weight")
-    head_T = np.ascontiguousarray(ref.w("lm_head.weight").T)
-    if a.sim_head_terms:
-        sys.path.insert(0, os.path.join(HERE, "..", "qwen3"))
-        from export_blocks import dequant_g128, quant_g128
-        Wr, Wq = head_T.copy(), np.zeros_like(head_T)
-        for _ in range(a.sim_head_terms):
-            q, s = quant_g128(Wr)
-            d = dequant_g128(q, s)
-            Wq += d
-            Wr -= d
-        head_T = Wq
+    vocab = int(R.load_config(a.checkpoint)["vocab_size"])
+    lazy = {}
+
+    # the float32 embedding (~1 GB) and host LM head (~2 GB) only when used: --loop programs and programs that end in the
+    # head do those on the device, and loading them anyway put this process past a memory cap
+
+    def emb():
+        if "emb" not in lazy:
+            lazy["emb"] = ref.w("model.embed_tokens.weight")
+        return lazy["emb"]
+
+    def head_T():
+        if "head" not in lazy:
+            h = np.ascontiguousarray(ref.w("lm_head.weight").T)
+            ref._cache.pop("lm_head.weight", None)
+            if a.sim_head_terms:
+                sys.path.insert(0, os.path.join(HERE, "..", "qwen3"))
+                from export_blocks import dequant_g128, quant_g128
+                Wr, Wq = h.copy(), np.zeros_like(h)
+                for _ in range(a.sim_head_terms):
+                    q, s = quant_g128(Wr)
+                    d = dequant_g128(q, s)
+                    Wq += d
+                    Wr -= d
+                h = Wq
+            lazy["head"] = h
+        return lazy["head"]
     nkv, hd, H, L, RW, C_ = ref.nkv, ref.hd, ref.H, ref.L, a.rows, a.cache_len
 
     progs, blobs = [], {}
@@ -280,15 +294,15 @@ def main() -> int:
                 return None, out0.reshape(RW).astype(np.int64)[:n]
             hidden = out0.reshape(RW, H).astype(np.float32)
         th = time.time()
-        lg = R.Plamo3Reference.rms(hidden[:n], gain, 1.0) @ head_T
+        lg = R.Plamo3Reference.rms(hidden[:n], ref.w("model.norm.weight"), 1.0) @ head_T()
         tm["head"] += time.time() - th
         return lg, lg.argmax(-1)
 
     def block(tokens, p0):
-        lg, toks = run(block_inputs(emb[np.asarray(tokens)], p0, RW, C_), len(tokens))
+        lg, toks = run(block_inputs(emb()[np.asarray(tokens)], p0, RW, C_), len(tokens))
         all_logits.append((p0, list(tokens), lg))
         if lg is None:
-            lg = np.zeros((len(toks), head_T.shape[1]), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
+            lg = np.zeros((len(toks), vocab), np.float32)  # one-hot: argmax(lg[i]) == toks[i]
             lg[np.arange(len(toks)), toks] = 1.0
         return lg
 
@@ -342,7 +356,7 @@ def main() -> int:
         span = C_ // a.batch
 
         def step(spec):
-            return run(batch_inputs(emb, spec, RW, C_, span), len(spec))[1]
+            return run(batch_inputs(emb(), spec, RW, C_, span), len(spec))[1]
 
         t0 = time.time()
         outs, passes, rows_used = generate_batch(step, prompts, a.batch, RW, span, a.max_new, set(STOP))
