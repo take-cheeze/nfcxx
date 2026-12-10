@@ -632,3 +632,41 @@ it:
 - `String#unpack` and `unpack1` of `H` and `h` (hex digits, either nibble first) (`lower/unpack_hex.rb`).
 
 Not covered: `post_action_result.rb`, whose `require "has_errors"` the CRuby reference would have to resolve.
+
+## Whole files with Rails dependencies: JsonApiKit request contracts and inputs, VaryMiddleware and more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_site_more.rb` compiles 26 pinned files whole and unchanged:
+
+- `JsonApiKit`: `request/collection.rb`, `request/individual.rb`, `request/family/other.rb`, the contracts
+  `request/contract/{collection,individual,relationship,related_resource,to_one_relationship}.rb`, the inputs
+  `request/input/{collection,individual,related_resource,relationship,to_one_relationship}.rb`,
+  `declarations/relationship/to_one.rb` and `default_sorts.rb`.
+- `discourse_id.rb`, `discourse_lograge.rb`, `tag_localization_creator.rb`, `vendored_assets.rb`, `flag_query.rb`,
+  `smtp_provider_overrides.rb` and `dsa/appeal_instructions.rb`.
+- `markdown_endpoint/vary_middleware.rb`, `sidekiq/suppress_user_email_errors.rb`, `gc_stat_instrumenter.rb` and
+  `request_tracker/rate_limiters/user.rb`.
+
+What they call outside themselves comes from `site_more_fixtures.rb`:
+
+- `JsonApiKit::Request` with `Contract` (its five concerns as marker modules, an `errors` list and a base
+  `check_filter_name`), `Input` (`with_defaults`, `contract_parameters`), `Family`, `Linkage::ToOne`, `Document` classes,
+  `Declarations::Relationship` and `DefaultSorts::History`.
+- `SiteSetting`, `GlobalSetting`, `Rails.root`, `Discourse::NotFound`, `Guardian`, `TagLocalization.create!`,
+  `RequestConstraint`, `Jobs`, `GC.stat` (two canned readings) and `RequestTracker::RateLimiters::Base`.
+
+`site_more_entry.rb` runs three groups:
+
+- kit: which concerns each contract includes, `Contract::Individual#check_filter_name` on local and nested paths, each
+  input's contract class and parameters (`Input::Collection` and `Input::Relationship` add the default sort only when none
+  is given, and memoize it per resource class), `Family::Other`, `Request::Individual#id` and `Relationship::ToOne`'s
+  linkage and documents.
+- site: `DiscourseId.provider_url` with a blank and a set URL, `Dsa::AppealInstructions`, the SMTP overrides,
+  `VendoredAssets.path`, `FlagQuery`'s registry, `DiscourseLograge.custom_payload` (with `**extras.compact`) and
+  `TagLocalizationCreator.create` with a missing tag and a refused user.
+- rack: `VaryMiddleware` with and without the vary flag and an existing `Vary` header in any case, `SuppressUserEmailErrors`
+  by retry count and worker class, `GCStatInstrumenter.instrument` and the user rate limiter by cookie.
+
+3 groups in three layouts with default/stress GC (18 comparisons). The runtime gained a Symbol block that names a method
+the program defines on a core class or on Object (`reject(&:blank?)` on Strings) (`lower/sym_proc_core_reopen.rb`).
+
+Errors whose message differs between mruby and CRuby (calling a private method, a missing keyword) print only their class.
