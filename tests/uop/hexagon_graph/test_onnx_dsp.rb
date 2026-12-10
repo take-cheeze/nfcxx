@@ -8,6 +8,7 @@
 # Base64 through unpack1("m"): the base64 gem is not a default gem from Ruby 3.4
 require "digest"
 require "json"
+require "tmpdir"
 require "zlib"
 require_relative "../../../scripts/uopgen/targets/onnx_dsp"
 
@@ -61,7 +62,7 @@ fix.each do |name, f0|
   check(cap.regions.size == f["regions"].size, "#{name}: #{cap.regions.size} regions, the fork #{f["regions"].size}")
   cap.regions.zip(f["regions"]).each_with_index do |(a, b), i|
     check(a.nbytes == b["nbytes"], "#{name}: region #{i} has #{a.nbytes} bytes, the fork's #{b["nbytes"]}")
-    check((a.data && Digest::SHA256.hexdigest(a.data)) == b["sha256"], "#{name}: region #{i}'s bytes differ from the fork's")
+    check((a.data && Digest::SHA256.hexdigest(a.bytes)) == b["sha256"], "#{name}: region #{i}'s bytes differ from the fork's")
   end
   check(cap.inputs == f["inputs"] && cap.output == f["output"] && cap.env == f["env"] && cap.order == f["order"] && cap.arch == "v68",
         "#{name}: inputs, output, env, order")
@@ -98,6 +99,36 @@ check(w.dtype == OM::UINT8 && w.dims == [96, 2, 64] && w.data.bytesize == 96 * 1
 check(m.graph.inputs.map { |x| [x.name, x.dtype, x.dims] } == [["x", OM::FLOAT, [1, 4, 256]]], "graph input")
 check(m.graph.outputs.map { |x| [x.name, x.dims] } == [["y", [1, 4, 96]]], "graph output")
 check(m.opsets["com.microsoft"] == 1 && m.opsets[""] == 21, "opset imports")
+
+# external data: a tensor from OnnxModel::EXTERNAL_LAZY_BYTES on is read from its file when used, a smaller one at load; a capture
+# over lazily read weights packs the same regions (DSPGraph.emit makes them as it writes the blob)
+pbv = ->(v) { s = +"".b; loop { b = v & 127; v >>= 7; s << (v.zero? ? b : b | 128).chr; break if v.zero? }; s }
+pbf = ->(f, bytes) { pbv.((f << 3) | 2) + pbv.(bytes.bytesize) + bytes.b }
+ext_tensor = lambda do |name, dims, off, len|
+  kv = ->(k, v) { pbf.(13, pbf.(1, k) + pbf.(2, v)) }
+  dims.map { |d| pbv.(8) + pbv.(d) }.join + pbv.(16) + pbv.(OM::UINT8) + pbf.(8, name) +
+    kv.("location", "w.bin") + kv.("offset", off.to_s) + kv.("length", len.to_s) + pbv.(14 << 3) + pbv.(1)
+end
+Dir.mktmpdir do |d|
+  big = Random.new(3).bytes(OM::EXTERNAL_LAZY_BYTES)
+  File.binwrite(File.join(d, "w.bin"), "abcd" + big)
+  small = OM.parse_tensor(ext_tensor.("s", [4], 0, 4), d)
+  lazy = OM.parse_tensor(ext_tensor.("b", [big.bytesize], 4, big.bytesize), d)
+  check(small[:data] == "abcd" && small.data == "abcd", "a small external tensor is read at load")
+  check(lazy[:data].nil? && lazy.data == big && lazy.nbytes == big.bytesize && lazy.dims == [big.bytesize], "a large one when used")
+
+  eager = OM.parse(fix["q4_1x4x256x96"]["model"].unpack1("m"))
+  late = OM.parse(fix["q4_1x4x256x96"]["model"].unpack1("m"))
+  late.graph.initializers.each_value do |t|
+    path = File.join(d, t.name)
+    File.binwrite(path, t.data)
+    t.external = [path, 0, t.data.bytesize]
+    t.data = nil
+  end
+  a, b = OD.capture(eager)[0], OD.capture(late)[0]
+  check(a.regions.size == b.regions.size && a.regions.zip(b.regions).all? { |x, y| x.nbytes == y.nbytes && x.bytes == y.bytes } &&
+        b.regions.any? { |r| r.data.respond_to?(:call) }, "lazily read weights: the same regions, packed when written")
+end
 
 # 4. what is not supported yet is refused by name
 def refused(model, what)
