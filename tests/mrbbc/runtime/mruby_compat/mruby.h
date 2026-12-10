@@ -380,8 +380,12 @@ static inline void mrb_check_type(mrb_state *M, mrb_value v, int t) {
   if (mrb_type(v) != t) mrbbc_raise("TypeError", "wrong argument type");
   (void)M;
 }
-/* pointers: the object's identity as a pointer (the runtime's objects are not mruby structs) */
-static inline void *mrb_cptr(mrb_value v) { return (void *)(uintptr_t)mrbbc_obj_identity(&v); }
+/* pointers: a C pointer mrb_cptr_value made (an Integer) as that pointer, else the object's identity as a pointer (the
+ * runtime's objects are not mruby structs) */
+static inline void *mrb_cptr(mrb_value v) {
+  if (mrbbc_tag(&v) == MRBBC_INT) return (void *)(intptr_t)mrbbc_int_require(&v);
+  return (void *)(uintptr_t)mrbbc_obj_identity(&v);
+}
 static inline RBasic *mrb_basic_ptr(mrb_value v) { RBasic *b = (RBasic *)calloc(1, sizeof *b); b->v = v; b->c = mrb_class(NULL, v); return b; }
 static inline RObject *mrb_obj_ptr(mrb_value v) { return nfcx_robject(v); }
 static inline RClass *mrb_class_ptr(mrb_value v) { return nfcx_class_of_value(v); }

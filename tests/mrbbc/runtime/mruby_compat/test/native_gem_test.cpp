@@ -395,6 +395,11 @@ static void entry(MV *ret) {
     mrbbc_getglobal(&gv_out, "$compat_gv");
     check(mrb_fixnum(gv_out) == 77, "mrb_gv_set sets runtime global");
     check(MRB_INT_MIN < 0 && MRB_INT_MIN < MRB_INT_MAX, "MRB_INT_MIN is defined and less than MRB_INT_MAX");
+  {
+    /* a C pointer kept in a value (RGSS::_display) reads back as that pointer */
+    static int target;
+    check(mrb_cptr(mrb_cptr_value(&M, &target)) == &target, "mrb_cptr of mrb_cptr_value is the pointer");
+  }
 
     mrb_method_t sort_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "sort!"));
     check(MRB_METHOD_FUNC_P(sort_m), "mrb_method_search finds Array#sort! as a C function");
