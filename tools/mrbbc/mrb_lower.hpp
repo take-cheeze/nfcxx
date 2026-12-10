@@ -60,6 +60,15 @@ struct LowerOptions {
   bool prune_uncalled = false;
   bool prune_strict = false;
   std::vector<std::string> keep_names;
+  // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
+  // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
+  // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it
+  // does not define is looked up at run time (another module's or a native method, or NoMethodError) instead of refused;
+  // `initialize` is always looked up so; and a method the lookup finds outside the module's own numbers is run by the
+  // runtime's dispatch (mrbbc_native_user_call, which hands it to the module that has it). The names other modules define
+  // are given as native_methods. Off (the default), the output is the closed program's, unchanged.
+  bool module_mode = false;
+  int method_base = 0, block_base = 0;
   // --trace-reflection: each reflective call site of a method body (a send, __send__, public_send, method, ... with a name
   // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
   // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
@@ -76,7 +85,8 @@ std::size_t kernel_calls_as_self_calls(mrb::Module &module);
 // The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
 // gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is
 // the same without them. Empty, with *why set, when the program may name any method (it makes Symbols at run time and
-// calls methods by name). --unused-gems prints them; --without-unused-gems takes them out (docs/notes/mrbbc-pathb.md).
+// calls methods by name, or it is one --module of several). --unused-gems prints them; --without-unused-gems takes them
+// out (docs/notes/mrbbc-pathb.md).
 std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options = {}, std::string *why = nullptr);
 
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.

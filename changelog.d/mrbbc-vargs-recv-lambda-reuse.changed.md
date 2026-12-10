@@ -1,0 +1,1 @@
+- mrbbc: literal array arguments of a call with a receiver (`obj.dist([i, 1], [2, i])`, `Geo.dist(...)`) and a parameter a method passes on whole to another method that only indexes it are no longer allocated, and a lambda made in a loop whose last Proc only `call`, `arity`, `lambda?` or `parameters` read is remade in place instead of allocated.

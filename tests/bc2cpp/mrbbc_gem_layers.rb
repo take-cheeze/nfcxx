@@ -14,7 +14,7 @@
 # gem's (each part is named after a gem of --list-gems). The gems a program can leave out (mrbbc_lower --unused-gems):
 # app.rb built with BC2CPP_MRBBC_UNUSED_GEMS=1 prints what the full build does with no gem guard in its IR, and links
 # without the parts of the gems it leaves out; a program that makes Symbols at run time and sends them keeps every gem,
-# and one that names a gem's method or class keeps that gem.
+# one that names a gem's method or class keeps that gem, and an open-world module (--module) keeps every gem.
 require 'open3'
 require 'rbconfig'
 require 'shellwords'
@@ -93,11 +93,11 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
   }
   gem_args['own_math'] = gem_args['without']
   # --unused-gems: what a program names keeps its gem; a Symbol made at run time and sent keeps every gem
-  unused_of = lambda do |source|
+  unused_of = lambda do |source, *args|
     rb = File.join(work, 'probe.rb')
     File.write(rb, source)
     run.call(RbConfig.ruby, File.join(root, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb'), '-o', "#{rb}.mrb", rb)
-    out, err, status = Open3.capture3(lower, '--unused-gems', "#{rb}.mrb")
+    out, err, status = Open3.capture3(lower, *args, '--unused-gems', "#{rb}.mrb")
     check.call(status.success?, "--unused-gems: #{err}")
     [out.lines.map(&:chomp), err]
   end
@@ -109,6 +109,8 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
              "a program leaves out a gem it names: #{(%w[mruby-sprintf mruby-math mruby-string-ext mruby-time] & named)}")
   dynamic, why = unused_of.call("puts 1.send(gets.to_s.chomp.to_sym)\n")
   check.call(dynamic.empty? && why.include?('every gem kept'), "a sent Symbol made at run time leaves out #{dynamic}: #{why}")
+  open_world, why = unused_of.call("puts [1, 2].size\n", '--module=0,0')
+  check.call(open_world.empty? && why.include?('--module'), "an open-world module leaves out #{open_world}: #{why}")
   removed = gem_args.transform_values { |args| MrbbcRuntimeCache.removed_gems(lower, args) }
   check.call((MrbbcRuntimeCache::GEM_PARTS.keys - removed['print_only']).empty?,
              "--gems=print keeps a gem part of the runtime: #{removed['print_only'].inspect}")
