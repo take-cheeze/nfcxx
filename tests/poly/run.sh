@@ -13,16 +13,16 @@
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend> and DIR/ops-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
-#   POLY_PROGRAMS="host ops capi sql" the test programs (default: host ops capi json ffi protobuf). capi is tests/poly/capi.c: the C API
-#                                  (lib/poly/nfcpoly.h) from C, compiled by nfcc; json is tests/poly/json.cpp, maps and JSON; ffi is
-#                                  tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp. sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#   POLY_PROGRAMS="host ops json ffi sql"   the test programs (default: host ops json ffi protobuf capi; json is tests/poly/json.cpp,
+#                                  maps and JSON; ffi is tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp;
+#                                  capi is tests/poly/capi.c: the C API (lib/poly/nfcpoly.h) from C, compiled by nfcc). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 langs=${POLY_LANGS:-"ruby lua python ast js go astro php"}
-programs=${POLY_PROGRAMS:-"host ops capi json ffi protobuf"}
+programs=${POLY_PROGRAMS:-"host ops json ffi protobuf capi"}
 # Ruby: the mruby C API layer over the runtime (tests/mrbbc/runtime/mruby_compat) and the engine library (scripts/setup-poly-rb.sh)
 rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb)
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
@@ -100,10 +100,10 @@ for be in $backends; do
     for f in "${all_srcs[@]}"; do
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-      # A failure leaves a marker: `wait PID` cannot be trusted for the status, because `jobs` above may already have reaped the job.
       drv=./nfcxx std=(); case $f in *.c) drv=./nfcc ;; esac
       # nfcast's IR interpreter (php): EDG's default C++ mode crashes on it, C++17 builds it
       case $f in lib/ast/rb/*) std=(-std=c++17) ;; esac
+      # A failure leaves a marker: `wait PID` cannot be trusted for the status, because `jobs` above may already have reaped the job.
       (NFCXX_BACKEND=$be $drv -c "${std[@]}" "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || touch "$obj.failed") &
       pids+=($!)
     done
