@@ -108,6 +108,9 @@ first crates needed; the rest of the crates had not all been compiled through it
 
 - **The owned buffers.** The sweep walks every object that owns a malloc'd buffer; allocating an Array's items and
   a Hash's tables in MMTk too (mmtk-ruby's route) would remove both the walk and the malloc'd buffers.
+- **Objects in a C frame's slot** (`mrbbc_new_stack`, the instances the lowered code keeps when they do not escape) are
+  off under MMTk: `new_stack` declines, so the instance is made on the heap. MMTk's tracer takes only its own cells; the
+  workers would have to traverse such an object in place, as the runtime's own `mark_obj` does.
 - **Moving and generational plans** (moving Immix, GenImmix, StickyImmix) need the C helpers' raw pointers pinned or
   re-read after an allocation, and write barriers in the runtime and in the code `mrb_lower.cpp` emits.
 - **The forced collections** of `MRBBC_GC_THRESHOLD=1` cost a hand-off to the GC workers each (about 1.1-1.4 ms with
