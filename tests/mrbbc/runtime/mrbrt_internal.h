@@ -315,7 +315,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
-       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR, BC_COUNT };
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
+       BC_IO_ERROR, BC_EOF_ERROR, BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -452,6 +453,9 @@ extern RT_SHARED int unwind_break;
 extern RT_SHARED MV *unwind_home;
 extern RT_SHARED int unwind_pending;
 #endif
+RT_SHARED void *alloc(size_t n);
+RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
+RT_SHARED void ary_reserve(MAry *a, long need);
 RT_SHARED int big_cmp_mv(const MV *a, const MV *b);
 RT_SHARED double big_double_mv(const MV *v);
 RT_SHARED char *big_text_of(const MV *v);
@@ -460,17 +464,29 @@ RT_SHARED void buf_put(Buf *b, const char *s, size_t n);
 RT_SHARED void buf_release(Buf *b);
 RT_SHARED void buf_str(Buf *b, const char *s);
 RT_SHARED MClass *builtin_cls(int k);
+RT_SHARED void bytes_dump(char *dst, size_t cap, const char *s, long len);
 RT_SHARED void check_mutable(const MV *v);
 RT_SHARED const char *class_name(const MV *v);
 RT_SHARED void cmp_fail(const MV *a, const MV *b);
 RT_SHARED int compare_result(int op, int c);
+RT_SHARED void count_set(unsigned char table[256], const MStr *set);
 RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
 RT_SHARED int cpx_eq(const MV *a, const MV *b);
 RT_SHARED void cpx_format(Buf *b, const MV *v);
 RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m);
+RT_SHARED const char *enc_conv_name(unsigned char enc);
+RT_SHARED unsigned char encoding_arg(const MV *arg);
 RT_SHARED void flo_format(char *out, double f);
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
+RT_SHARED long hash_index(const MHash *h, const MV *key);
+RT_SHARED void hash_invert(MV *dst, const MV *recv);
+RT_SHARED void hash_transform_keys(MV *dst, const MV *recv, const MV *blk);
+RT_SHARED void hash_transform_values(MV *dst, const MV *recv, const MV *blk);
+RT_SHARED void int_of_u64(MV *dst, uint64_t w);
+RT_SHARED long intern_lookup(const char *name);
+RT_SHARED void kernel_float(MV *dst, const MV *v, int exc);
+RT_SHARED void kernel_integer_str(MV *dst, const MV *str, long base, int exc);
 RT_SHARED MObj *obj_new(MClass *c);
 RT_SHARED int gc_protect(const MV *v);
 RT_SHARED void gc_unprotect(int mark);
@@ -489,7 +505,12 @@ RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noretu
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED long str_char_span(const MStr *s, long i);
+RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);
+RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang);
 RT_SHARED const char *sym_of(const MV *v);
+RT_SHARED int sys_is(const MV *recv, const char *name);
 RT_SHARED void time_alloc(MV *dst);
 #if MRBBC_LIBUV
 RT_SHARED double time_arg_seconds(const MV *v);
@@ -508,6 +529,10 @@ RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
 RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
 RT_SHARED MV to_s_string(const MV *v);
 RT_SHARED const char *type_text(const MV *v);
+RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
+RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
+RT_SHARED int utf8_encode(unsigned char *out, int64_t cp);
+RT_SHARED long utf8_span(const char *p, long len);
 RT_SHARED int value_eq(const MV *a, const MV *b);
 
 #endif /* MRBRT_INTERNAL_H */
