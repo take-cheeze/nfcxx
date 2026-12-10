@@ -305,6 +305,18 @@ from the previous one, so the round trip of each of its 25 launches (~0.4 ms her
 What remains between the queued prompt and the 2.6 ms a token of weight stream is the device's own cost per launch:
 205 ms is 4.6 ms a token, 96 launches a pass.
 
+**Where decode's last 1.6 ms goes now** (position 40, load ~10-40, launch kinds queued back to back in one process):
+the host's share of a step is ~0.2 ms (patching, syncs, logits, argmax; submitting the 25 launches 0.17 ms, behind
+the device), and the 25 queued launches take 24.8-24.9 ms. Fitting queued time against weight bytes (mid 49.3 MB 931
+us, last 184 MB 3294 us, first 5.3 MB 120 us) gives 56.9 GB/s and 23.2 ms of pure stream a token; a mid launch spends
+~66 us beyond its stream: ~18 us is attention (mid vs midh at this position), ~26 us what even the first launch
+carries, the rest the three in-launch gathers. **A whole step in one launch does not help**: an instruction stream
+running the first launch and all 24 layers back to back (312 KB, the cache parameters patched for local and full
+layers, every layer's weight stream queued one layer ahead; the core programs unchanged) gave bit-identical logits
+and the same time (25.06 vs 25.12 ms at position 45, 27.77 vs 27.65 at 1000). The launch boundaries cost the device
+next to nothing; the time goes to the stalls inside a layer, where the weight stream waits on attention and the
+gathers with only two chunks a core buffered.
+
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips
