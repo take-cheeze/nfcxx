@@ -44,7 +44,10 @@ scripts/setup-poly-js.sh  # QuickJS-NG (plain C) for lib/poly
 scripts/setup-poly-go.sh  # yaegi, a Go interpreter, in a cgo shared library for lib/poly (needs Go >= 1.24 and the Go module proxy; one library for both back ends)
 tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary (Path B and gcc; docs/notes/poly.md)
 tests/poly/run.sh         # also tests/poly/sys.cpp: nfcpoly::bind_sys gives scripts raw Linux system calls, native library calls and native memory (docs/notes/poly.md, "System calls and the Win32 API")
-tests/poly/win32.sh       # the Win32 half (win32_call): cross-compiled by MinGW-w64, run under Wine (x86_64 and i686)
+tests/poly/win32.sh       # the Win32 half (win32_call; win32/win32_const with the metadata table): cross-compiled by MinGW-w64, run under Wine (x86_64 and i686)
+tests/poly/linux-sys-check.sh   # regenerates the Linux tables of scripts/gen-poly-linux-sys.rb and checks them against the kernel's syscall_64.tbl
+scripts/setup-poly-win32meta.sh # downloads Microsoft's Win32 metadata (pinned, sha256) and generates the table of win32/win32_const/win32_fn
+tests/poly/win32meta-check.sh   # checks that table against MinGW-w64's headers and import libraries
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4 (both backends; docs/notes/ast.md)
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)

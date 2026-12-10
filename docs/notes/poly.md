@@ -607,6 +607,8 @@ Python). With it there is no sandbox at all: the script can do anything the proc
 | `native_error()` | `errno` (POSIX) or `GetLastError()` (Windows) captured right after the last `native_call` or `syscall`: the interpreter's own work in between would change them |
 | `strerror(code)` | `strerror` (POSIX) or `FormatMessageA` (Windows) |
 | `win32_call(dll, sym, ret, ...)`, `win32_last_error()` | Windows: the same two under their Win32 names |
+| `win32(name [, a1 .. a12])` | Windows, with the Win32 metadata table: calls the API function `name` (`"MessageBoxW"`) with the DLL, parameter count, return type and calling convention of Microsoft's metadata; a string given to a `PWSTR` parameter is passed as UTF-16. More arguments than parameters, a float or a structure passed by value is an error |
+| `win32_const(name)`, `win32_fn(name)` | Windows, with the table: an integer constant of the Win32 API (`MB_OK`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`; about 147,000), and the signature `win32` uses, as text (`"USER32.dll MessageBoxW(ptr, pwstr, pwstr, u32) -> i32"`) |
 | `Mem.new(size)` | zero-filled native memory the script owns (Go: `NewMem`), freed with its wrapper |
 | `m.addr()`, `m.size()` | its address, to store in a structure or pass as an integer, and its size |
 | `m.read(off, len)`, `m.write(off, s)` | bytes as a string |
@@ -651,6 +653,23 @@ packages); each file says so in its first lines. On another architecture the tab
 and `64` agree, and the table has nothing else. Changing `getpid` to 40 and `O_CREAT` to 65 in the tree was caught by both parts. The
 generator is deterministic (two runs, the same bytes) and takes about 1.5 s for the three architectures.
 
+**The Win32 metadata table.** On Windows the names come from Microsoft's own description of the API, the
+`Windows.Win32.winmd` of the NuGet package `Microsoft.Windows.SDK.Win32Metadata` (what the Rust `windows` crate and CsWin32 are
+generated from). `scripts/setup-poly-win32meta.sh` downloads version 71.0.45-preview, checks its sha256 and runs
+`scripts/gen-poly-win32meta.rb` (Ruby's standard library and its own ECMA-335 metadata reader) to write
+`build/poly-win32meta/nfcpoly_win32_meta.c` (about 6 MB, in the format of `lib/poly/nfcpoly_win32_meta.h`: 147,195 integer constants, 18,335
+functions with their DLL, parameter and return types, `SetLastError` and calling convention, and the architectures they exist on). The
+table is not in the tree because of its size; a host built with `-DNFCPOLY_SYS_WIN32_META` and that file gets `win32`, `win32_const`
+and `win32_fn`. Left out: string, float and GUID constants, members of C++ `enum class` enums, and inline functions; 39 constants with a
+different value per architecture keep the x64 one. Variadic functions (56) are listed with their fixed parameters only, so `win32`
+refuses their extra arguments. On 32-bit x86 a call uses the exact parameter count of the metadata, so a trailing NULL can be nil.
+`tests/poly/win32meta-check.sh` compares the table with MinGW-w64's headers and import libraries (x64 and i686), compiling them
+together: of 88,150 constants MinGW declares, 442 differ, every one with a known cause (a newer SDK, MinGW choosing another variant,
+renumbered `DISPID`s, ...); of 10,477 functions, parameter counts agree but one, and 17 parameter types really differ (MinGW header
+errors, `LARGE_INTEGER` by value); the i686 import names agree with the stdcall byte counts but for 83 explained entries (41 are wrong
+in MinGW's `.def` files); and 4,429 functions of 11 DLLs link. Not checked: the ARM64 entries, and what MinGW does not declare (58,808
+constants, 7,596 functions).
+
 How a call is made: the function pointer is called as a function of twelve machine words. On x86-64 (System V and Windows x64) and
 AArch64 the caller removes the arguments and a callee reads only those it takes, so this is right for any non-variadic function of
 up to twelve integer or pointer parameters. On 32-bit x86 Windows, WINAPI is `__stdcall` (the callee pops its arguments), so the call
@@ -673,7 +692,12 @@ and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVar
 `SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
 9.0 aborted in `__wine_main` (`free(): invalid pointer`) with the environment of this session's shell, so the script runs Wine with a
 minimal one. Not detected by the tests: calling a `__stdcall` function on i686 through the twelve-word `__cdecl` path instead
-(tried: all 38 checks still pass, because the caller restores its stack pointer from its frame after the call).
+(tried: all 38 checks still pass, because the caller restores its stack pointer from its frame after the call). When
+`scripts/setup-poly-win32meta.sh` can download the package, `win32.sh` links the table too and adds checks of `win32_const`
+(`MB_OK`, `MB_ICONERROR`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`, `GENERIC_READ`), `win32` (`GetCurrentProcessId`, `lstrlenA`, `lstrlenW`
+with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariableW` into a `Mem`, `GetSystemTimeAsFileTime`), `win32_fn`
+(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
+the download.
 
 ## Lifetime
 

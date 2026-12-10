@@ -24,6 +24,11 @@
 // Windows only (the same functions under their Win32 names)
 //   win32_call(dll, sym, ret [, a1 .. a12])   native_call; on 32-bit x86 the function is __stdcall (WINAPI)
 //   win32_last_error()                native_error
+// Windows, built with -DNFCPOLY_SYS_WIN32_META and the table of scripts/setup-poly-win32meta.sh (Microsoft's win32metadata)
+//   win32(name [, a1 .. a12])         calls the API function name with the DLL, arity, return type and calling convention of the
+//                                     metadata; a string for a PWSTR parameter is passed as UTF-16
+//   win32_const(name)                 an integer constant of the Win32 API (MB_OK, ERROR_INVALID_HANDLE, ...)
+//   win32_fn(name)                    the signature win32 uses, as text
 //
 // Arguments of syscall, native_call and win32_call are integer-class only (no float or double parameter): nil is 0 (NULL),
 // false / true are 0 / 1, an integer is passed as it is (a negative one as its two's complement), a Mem is its address, and a
