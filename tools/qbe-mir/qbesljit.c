@@ -1,19 +1,30 @@
 /* qbesljit: the sljit baseline tier of qbemir (docs/notes/qbe-mir.md, "sljit tier"; the interface is qbesljit.h).
 
-   A function of QBE's parsed IL is compiled by sljit (3rd/sljit) when it is one sljit takes as it is:
-   - at most 4 parameters and calls of at most 4 arguments (sljit's limit, integer and floating point together), none
-     an aggregate, an env value or variadic; no aggregate result; the function itself not variadic;
-   - no exception tables (ehtype, ehpad, ehnoexcept, ... or an eh.lp pad): sljit's code has no landing pads;
+   A function of QBE's parsed IL is compiled by sljit (3rd/sljit) when it is one this file takes:
+   - not variadic, no env parameter or argument (env goes through qbemir's thread-local cell), no thread-local symbol;
    - integer and floating point arithmetic, comparisons, conversions, loads, stores, copies, casts, blit, jumps,
-     jnz, jtab (a chain of compares), returns, hlt, and calls; alloc only in the start block, of a constant size
-     (a slot of the frame); no thread-local symbols, va_start/va_arg, xadd or cmpxchg.
-   Anything else is MIR's (qbemir.c), function by function.
+     jnz, jtab (a chain of compares), returns, hlt, calls, xadd and cmpxchg (qbemir's helpers), ehptr and ehsel;
+     alloc of a constant size (at most 16-aligned) in a block on no loop (a slot of the frame);
+   - exception tables (ehtype, ehpad, ..., or an eh.lp pad) when no landing pad has phis.
+   Anything else is MIR's (qbemir.c), function by function. On another target than x86-64 SysV only what sljit's own
+   calls take: at most 4 scalar parameters and arguments, nothing variadic, no aggregates, no exception tables.
 
-   The code: every temporary has a stack slot (8 bytes; a w value is the lower half, as in qbemir.c), and each
-   instruction reads its operands from the slots, through sljit's memory operands or R0..R2/FR0..FR1, and writes the
-   result's slot. A phi has a staging slot that each predecessor writes before its jump (qbemir.c's scheme). A compare
-   followed by a jnz of its result branches on the flags. No register allocation and no optimization: the point is
-   the compile time.
+   The code: every temporary has a stack slot (8 bytes; a w value is the lower half, as in qbemir.c), or a register
+   (regalloc), and each instruction reads its operands from them, through sljit's memory operands or R0..R2/FR0..FR1,
+   and writes the result's. A phi has a staging slot that each predecessor writes before its jump (qbemir.c's
+   scheme). A compare followed by a jnz of its result branches on the flags. No optimization: the point is the
+   compile time.
+
+   Calls and parameters (x86-64 SysV): sljit's own call and entry take at most 4 scalar arguments. A call beyond that
+   (more arguments, an aggregate by value, variadic, an aggregate result) is classified as QBE's amd64/sysv.c does:
+   its arguments are written to an area at the bottom of the frame (the stack arguments at rsp, where the callee finds
+   them, then one slot for each argument register), and a few raw instructions (sljit_emit_op_custom) load the
+   registers from it, set al for a variadic call and call through r11. A function beyond sljit's entry declares no
+   parameters to sljit and stores its argument registers in that area first; its stack arguments are read from the
+   CFA, rsp plus a constant patched once the code is made (8 + the prologue's pushes + its frame). An aggregate result
+   in registers is stored from rax, rdx, xmm0 and xmm1 into a buffer of the frame; one in memory gets the buffer's
+   address as the hidden first argument. A function's own aggregate result is loaded into those registers before an
+   sljit return that does not touch them, or copied to the hidden pointer.
 
    Symbols: the address of a symbol is a patchable constant (sljit_emit_const), a direct call a rewritable call
    (SLJIT_REWRITABLE_JUMP); both are patched by qbesljit_link with the address MIR_link gives the symbol's MIR item.
@@ -22,10 +33,17 @@
 
    Unwinding: sljit writes no unwind information, so this file does, like qbemir.c for MIR's code. On x86-64 SysV,
    sljit's prologue pushes the callee-saved registers it uses and then subtracts the frame's size from rsp, and rsp
-   then stays put until the epilogue (calls of at most 4 arguments pass them all in registers). The prologue is read
+   then stays put until the epilogue (stack arguments are written into the frame, not pushed). The prologue is read
    back from the code, and the FDE says, from the end of the prologue: CFA = rsp + 8 + 8 * pushes + frame size, each
-   pushed register in its slot. An exception thrown below an sljit function goes through it to a handler above (no
-   handler in it: such functions have no exception tables). */
+   pushed register in its slot.
+
+   Exceptions: as in MIR's code (qbemir.c, "exceptions"), the personality is qbemir's wrapper, which lands at the
+   call's own return address as if the call had returned, the stack and the callee-saved registers restored by the
+   unwinder. A call with a landing pad tests qbemir's count of landed exceptions after it, and on that rare path goes
+   to an out-of-line stub that takes this thread's exception (qbemir.eh.take: none when the count was another
+   thread's, and back after the call) and its selector into two frame slots, which ehptr and ehsel read, then jumps
+   to the pad. The LSDA (qbemir.c's qmsl_ehacts and qmsl_lsda) lists each call site by the labels around its call
+   instruction; it and the FDE with the personality are made in qbesljit_link, when the typeinfos have addresses. */
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -41,16 +59,37 @@
 extern void __register_frame(void *);
 extern void __deregister_frame(void *);
 
-/* a symbol the code refers to: a constant (an address) or a rewritable call, patched by qbesljit_link */
+/* x86-64 SysV: calls and parameters beyond sljit's (raw instructions), exception tables (the FDE is read from the
+   prologue) */
+#if (defined SLJIT_CONFIG_X86_64 && SLJIT_CONFIG_X86_64) && !defined _WIN64
+#define SYSV 1
+#else
+#define SYSV 0
+#endif
+
+/* a symbol the code refers to: a constant (an address; a thread-local symbol's offset in the block when tls) or a
+   rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound */
 typedef struct {
 	char *name;
 	int64_t off;
 	MIR_item_t item;
-	int call;
+	int call, tyid, tls;
 	struct sljit_const *k;   /* (while compiling) */
 	struct sljit_jump *j;
 	sljit_uw at;
 } SRef;
+
+/* a function's exception tables, made into an LSDA by qbesljit_link */
+typedef struct {
+	int kind;
+	void *pers;
+	QmslSite *site;   /* (offsets in the code) */
+	size_t nsite;
+	unsigned char *act, *spec;
+	size_t nact, nspec;
+	int types, nty;
+	unsigned char *lsda;
+} SEh;
 
 typedef struct {
 	char *name;
@@ -59,6 +98,7 @@ typedef struct {
 	sljit_sw xoff;   /* sljit's executable offset (0 unless its allocator maps code twice) */
 	SRef *ref;
 	size_t nref;
+	SEh *eh;
 	unsigned char *frame;   /* the FDE registered (__register_frame) */
 	int bound, linked;
 } SFn;
@@ -92,6 +132,13 @@ fnfree(SFn *f)
 	for (size_t r = 0; r < f->nref; r++)
 		free(f->ref[r].name);
 	free(f->ref);
+	if (f->eh) {
+		free(f->eh->site);
+		free(f->eh->act);
+		free(f->eh->spec);
+		free(f->eh->lsda);
+		free(f->eh);
+	}
 	free(f->name);
 }
 
@@ -104,6 +151,15 @@ qbesljit_free(QbeSljit *s)
 		fnfree(&s->fn[n]);
 	free(s->fn);
 	free(s);
+}
+
+static void *
+xalloc(size_t n)
+{
+	void *p = calloc(1, n ? n : 1);
+	if (!p)
+		abort();
+	return p;
 }
 
 /* ---- which functions ---- */
@@ -130,33 +186,271 @@ refuse(const char *fmt, const char *a)
 	return 0;
 }
 
-/* the frame's layout: each temporary's slot (8 bytes from 0), each phi's staging slot, the allocs, a blit buffer */
-static sljit_sw phibase, allocbase, blitbuf, framesize;
-static sljit_sw *allocoff;   /* by temporary: an alloc's place, or -1 */
+/* The frame, from rsp up: the stack arguments of calls (outstk bytes), the argument registers' area (argarea: 6
+   integer, then 8 SSE, 8 bytes each), each temporary's slot (8 bytes from tbase), each phi's staging slot, the allocs,
+   the aggregate buffers (xbase: aggregate parameters passed in registers, aggregate results of calls), the exception
+   and the selector a landing pad reads, the hidden result pointer, this thread's block of thread-local data, a
+   variadic function's CFA and register save area (va_list's: 6 integer registers, then 8 SSE ones of 16 bytes), a
+   blit buffer. */
+static sljit_sw outstk, argarea, tbase, phibase, allocbase, xbase, ehslot, retslot, tlsslot, cfaslot, rsa, blitbuf,
+                framesize;
+static sljit_sw *allocs, xat;   /* each alloc's place, in the order of the code; the aggregate buffers' next */
+static size_t nalloc, atalloc;
+static int abipar;   /* the parameters (or the result) are beyond sljit's entry: read from the argument registers */
+static int needtls;  /* thread-local symbols or env: this thread's block (qbemir.tls.base) on entry */
+
+/* exception tables: their kind (qbemir.c's ehkind: 1 C++, 2 eh.lp), the pads by index (padof: by block id, -1) */
+static int ehkind, npads, *padof;
+static Blk **pads;
+
+#define A_INT 0      /* argument register index: 0..5 rdi rsi rdx rcx r8 r9, 6..13 xmm0..xmm7 */
+#define A_SSE 6
+#define NAREG 14
+
+/* where an argument or a parameter goes (x86-64 SysV): registers (an aggregate's eightbytes each in reg[n]), or the
+   stack at off */
+typedef struct {
+	int stk, reg[2], agg, ncls, cls[2];
+	sljit_sw off;
+	uint64_t size, align;
+} Loc;
+
+static void
+aggclass(Loc *l, int ty)
+{
+	qmsl_typclass(ty, &(int){0}, &l->ncls, l->cls, &l->size, &l->align);
+	l->agg = 1;
+}
+
+/* the places of a call's arguments (a0..a1) or a function's parameters, as QBE's amd64/sysv.c argsclass: the hidden
+   result pointer first when retmem; *stk the stack arguments' size (a multiple of 16), *nsse the SSE registers used,
+   *va whether variadic. An env argument or parameter has none (stk -1). Also clsgp, the integer registers used, and
+   clsstk, the stack arguments' size before its rounding (a variadic function's va_start). */
+static int clsgp;
+static sljit_sw clsstk;
+
+static int
+classify(Ins *a0, Ins *a1, int retmem, Loc *loc, sljit_sw *stk, int *nsse, int *va)
+{
+	int gp = retmem, fp = 0;
+	sljit_sw off = 0;
+
+	*va = 0;
+	for (Ins *a = a0; a < a1; a++) {
+		Loc *l = &loc[a - a0];
+		int op = ispar(a->op) ? a->op - Opar + Oarg : a->op;
+		memset(l, 0, sizeof *l);
+		switch (op) {
+		case Oargv:
+			*va = 1;
+			l->stk = -1;   /* (nothing) */
+			continue;
+		case Oarge:   /* (through this thread's env cell) */
+			l->stk = -1;
+			continue;
+		case Oargc: {
+			int inmem, ng = 0, nf = 0;
+			qmsl_typclass(a->arg[0].val, &inmem, &l->ncls, l->cls, &l->size, &l->align);
+			l->agg = 1;
+			if (!inmem) {
+				for (int n = 0; n < l->ncls; n++)
+					l->cls[n] == Kd ? nf++ : ng++;
+				if (gp + ng <= 6 && fp + nf <= 8) {
+					for (int n = 0; n < l->ncls; n++)
+						l->reg[n] = l->cls[n] == Kd ? A_SSE + fp++ : A_INT + gp++;
+					continue;
+				}
+			}
+			l->stk = 1;
+			if (l->align >= 16)
+				off = (off + 15) & -16;
+			l->off = off;
+			off += (sljit_sw)((l->size + (l->align > 8 ? l->align : 8) - 1) & -(l->align > 8 ? l->align : 8));
+			continue;
+		}
+		default:
+			l->ncls = 1;
+			l->cls[0] = a->cls;
+			if (a->cls == Ks || a->cls == Kd ? fp < 8 : gp < 6) {
+				l->reg[0] = a->cls == Ks || a->cls == Kd ? A_SSE + fp++ : A_INT + gp++;
+				continue;
+			}
+			l->stk = 1;
+			l->off = off;
+			off += 8;
+		}
+	}
+	*stk = (off + 15) & -16;
+	*nsse = fp;
+	clsgp = gp;
+	clsstk = off;
+	return 0;
+}
+
+/* the size of a call's aggregate result buffer (aligned beyond the frame's 16: room to align its address, bufat) */
+static sljit_sw
+aggbuf(int ty, Loc *l)
+{
+	aggclass(l, ty);
+	return (sljit_sw)((l->size + 15) & -16) + (l->align > 16 ? (sljit_sw)l->align : 0);
+}
+
+/* by block: on a loop (between a jump back, in the IL's order of blocks, and its target; any cycle is covered) */
+static char *loopblk;
+static int *bpos;
+
+static void
+loops(Fn *f)
+{
+	int nb = 0;
+	Blk *b;
+
+	loopblk = xalloc(f->nblk + 1);
+	bpos = xalloc((f->nblk + 1) * sizeof *bpos);
+	for (b = f->start; b; b = b->link)
+		bpos[b->id] = nb++;
+	for (b = f->start; b; b = b->link) {
+		Blk *s[2] = {b->s1, b->s2};
+		for (int k = 0; k < 2; k++)
+			if (s[k] && bpos[s[k]->id] <= bpos[b->id])
+				for (Blk *c = s[k]; c && c != b->link; c = c->link)
+					loopblk[c->id] = 1;
+		for (uint n = 0; n < b->ntab; n++)
+			if (bpos[b->tab[n]->id] <= bpos[b->id])
+				for (Blk *c = b->tab[n]; c && c != b->link; c = c->link)
+					loopblk[c->id] = 1;
+	}
+}
+
+/* the exception tables' kind and pads (qbemir.c's ehsetup) */
+static void
+ehsetup(Fn *f)
+{
+	ehkind = npads = 0;
+	padof = xalloc((f->nblk + 1) * sizeof *padof);
+	for (uint n = 0; n < f->nblk; n++)
+		padof[n] = -1;
+	pads = xalloc((f->nehpad + 2) * sizeof *pads);
+	if (f->ehtab && (f->nehpad || f->ehnoexc || f->nehspec)) {
+		ehkind = 1;
+		for (uint k = 0; k < f->nehpad; k++) {
+			pads[npads] = f->ehpads[k];
+			padof[f->ehpads[k]->id] = npads++;
+		}
+	} else if (f->eh_lp) {
+		ehkind = 2;
+		pads[0] = f->eh_lp;
+		padof[f->eh_lp->id] = 0;
+		npads = 1;
+	}
+}
+
+/* a direct call of a callee the function lists with ehnothrow (QBE's emit.c ehnothrowcall) */
+static int
+nothrowcall(Ins *i)
+{
+	Con *c;
+
+	if (!fn->nehnothrow || rtype(i->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[i->arg[0].val];
+	if (c->type != CAddr || c->bits.i != 0)
+		return 0;
+	for (uint k = 0; k < fn->nehnothrow; k++)
+		if (fn->ehnothrow[k] == c->sym.id)
+			return 1;
+	return 0;
+}
+
+/* the call site of a call of block b (qbemir.c's callsite, QBE's emit.c ehcsbegin): *entry when the LSDA lists it;
+   the landing pad's index, or -1 */
+static int
+callsite(Blk *b, Ins *i, int *entry)
+{
+	*entry = 0;
+	if (ehkind == 2) {
+		*entry = b != fn->eh_lp;
+		return *entry ? 0 : -1;
+	}
+	if (ehkind != 1 || nothrowcall(i))
+		return -1;
+	switch (b->ehmode) {
+	case EhPad:
+		*entry = 1;
+		return padof[b->ehlp->id];
+	case EhTerm:
+		return -1;
+	default:
+		*entry = !fn->ehnoexc;
+		return -1;
+	}
+}
 
 static int
 eligible(Fn *f)
 {
 	Blk *b;
 	Ins *i, *a;
-	int npar = 0, rk = -1;
-	sljit_sw nphi = 0, asz = 0;
+	int npar = 0, rk = -1, retmem = 0;
+	sljit_sw nphi = 0, asz = 0, xsz = 0;
+	Loc l;
 
-	if (f->vararg)
-		return refuse("variadic%s", "");
-	if (f->retty >= 0)
-		return refuse("aggregate result%s", "");
-	if (haseh(f))
-		return refuse("exception tables%s", "");
+	outstk = 0;
+	abipar = 0;
+	needtls = 0;
+	nalloc = 0;
+	if (f->vararg) {
+		if (!SYSV)
+			return refuse("variadic%s", "");
+		abipar = 1;
+	}
+	if (f->retty >= 0) {
+		if (!SYSV)
+			return refuse("aggregate result%s", "");
+		qmsl_typclass(f->retty, &retmem, &l.ncls, l.cls, &l.size, &l.align);
+		abipar = 1;
+	}
+	if (haseh(f)) {
+		if (!SYSV)
+			return refuse("exception tables%s", "");
+		if (!qmsl_personality(ehkind))
+			return refuse("exception tables without their personality in the process%s", "");
+		for (int k = 0; k < npads; k++)
+			if (pads[k]->phi)
+				return refuse("a landing pad with phis%s", "");
+	}
 	for (int c = 0; c < f->ncon; c++)
 		if (f->con[c].type == CAddr && (f->con[c].sym.type & SThr))
-			return refuse("thread-local $%s", str(f->con[c].sym.id));
+			needtls = 1;
+	for (i = f->start->ins; i < &f->start->ins[f->start->nins] && ispar(i->op); i++) {
+		if ((i->op == Oparc || i->op == Opare) && !SYSV)
+			return refuse("an aggregate or env parameter%s", "");
+		npar++;
+		if (i->op == Oparc || i->op == Opare)
+			abipar = 1;
+		needtls |= i->op == Opare;
+	}
+	if (npar > 4) {
+		if (!SYSV)
+			return refuse("more than 4 parameters%s", "");
+		abipar = 1;
+	}
+	if (abipar) {   /* the aggregate parameters passed in registers: a buffer each */
+		Loc *pl = xalloc((npar + 1) * sizeof *pl);
+		sljit_sw stk;
+		int ns, va;
+		classify(f->start->ins, f->start->ins + npar, retmem, pl, &stk, &ns, &va);
+		for (int n = 0; n < npar; n++)
+			if (pl[n].agg && !pl[n].stk)
+				xsz += 16;
+		free(pl);
+	}
 	for (b = f->start; b; b = b->link) {
 		for (Phi *p = b->phi; p; p = p->link)
 			nphi++;
-		if (b->jmp.type == Jretc)
-			return refuse("aggregate result%s", "");
-		if (isret(b->jmp.type) && b->jmp.type != Jret0) {
+		if (b->jmp.type == Jretc && f->retty < 0)
+			return refuse("an aggregate return in a function of no aggregate result%s", "");
+		if (isret(b->jmp.type) && b->jmp.type != Jret0 && b->jmp.type != Jretc) {
 			if (rk >= 0 && rk != b->jmp.type)
 				return refuse("returns of different types%s", "");
 			rk = b->jmp.type;
@@ -166,30 +460,51 @@ eligible(Fn *f)
 			return refuse("a jump of kind %s", "?");
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
 			if (ispar(i->op)) {
-				if (b != f->start)
+				if (b != f->start || i >= f->start->ins + npar)
 					return refuse("a parameter after the start%s", "");
-				if (i->op == Oparc || i->op == Opare)
-					return refuse("an aggregate or env parameter%s", "");
-				if (++npar > 4)
-					return refuse("more than 4 parameters%s", "");
 				continue;
 			}
-			if (isarg(i->op)) {
-				int n = 0;
+			if (isarg(i->op) || i->op == Ocall) {
+				int n = 0, cplx = 0;
+				Ins *a0 = i;
 				for (a = i; a < &b->ins[b->nins] && a->op != Ocall; a++) {
-					if (a->op == Oargc || a->op == Oarge || a->op == Oargv)
-						return refuse("a call with an aggregate, env or variadic argument%s", "");
-					n++;
+					if (!isarg(a->op))
+						return refuse("arguments mixed with instruction %s", optab[a->op].name);
+					if (a->op == Oarge)
+						needtls = 1;
+					if (a->op == Oargc || a->op == Oargv || a->op == Oarge)
+						cplx = 1;
+					else
+						n++;
 				}
 				if (a == &b->ins[b->nins])
 					return refuse("arguments without a call%s", "");
+				if (rtype(a->arg[1]) == RType)
+					cplx = 1;
 				if (n > 4)
-					return refuse("a call of more than 4 arguments%s", "");
+					cplx = 1;
+				if (cplx && !SYSV)
+					return refuse("a call beyond sljit's (more than 4 arguments, aggregates, env or variadic)%s", "");
+				if (cplx) {
+					Loc *al = xalloc((a - a0 + 1) * sizeof *al);
+					sljit_sw stk, sz;
+					int ns, va, rm = 0;
+					if (rtype(a->arg[1]) == RType) {
+						if ((sz = aggbuf(a->arg[1].val, &l)) > (1 << 20)) {
+							free(al);
+							return refuse("a call's aggregate result beyond 1 MB%s", "");
+						}
+						int inmem;
+						qmsl_typclass(a->arg[1].val, &inmem, &l.ncls, l.cls, &l.size, &l.align);
+						rm = inmem;
+						xsz += sz;
+					}
+					classify(a0, a, rm, al, &stk, &ns, &va);
+					free(al);
+					if (stk > outstk)
+						outstk = stk;
+				}
 				i = a;
-			}
-			if (i->op == Ocall) {
-				if (rtype(i->arg[1]) == RType)
-					return refuse("a call with an aggregate result%s", "");
 				continue;
 			}
 			if (iscmpop(i->op))
@@ -202,7 +517,23 @@ eligible(Fn *f)
 			case Oextsb: case Oextub: case Oextsh: case Oextuh: case Oextsw: case Oextuw:
 			case Oexts: case Otruncd: case Ostosi: case Ostoui: case Odtosi: case Odtoui:
 			case Oswtof: case Ouwtof: case Osltof: case Oultof: case Ocast: case Ocopy:
-			case Odbgloc: case Onop:
+			case Odbgloc: case Onop: case Oxadd: case Ocmpxchg0:
+				continue;
+			case Ocmpxchg1:
+				if (rtype(i->arg[0]) != RTmp)
+					return refuse("cmpxchg1 without its pair%s", "");
+				continue;
+			case Ovaarg:
+				if (!SYSV)
+					return refuse("vaarg%s", "");
+				continue;
+			case Ovastart:
+				if (!f->vararg)
+					return refuse("vastart in a function not variadic%s", "");
+				continue;
+			case Oehptr: case Oehsel:
+				if (!ehkind)
+					return refuse("ehptr or ehsel without exception tables%s", "");
 				continue;
 			case Oblit0:
 				if (i+1 == &b->ins[b->nins] || i[1].op != Oblit1)
@@ -211,11 +542,16 @@ eligible(Fn *f)
 				continue;
 			case Oalloc4: case Oalloc8: case Oalloc16: {
 				Con *c;
-				if (b != f->start || rtype(i->to) != RTmp || rtype(i->arg[0]) != RCon
+				if (rtype(i->to) != RTmp || rtype(i->arg[0]) != RCon
 				|| (c = &f->con[i->arg[0].val])->type != CBits || c->bits.i < 0 || c->bits.i > (1 << 18))
 					return refuse("an alloc of a size not known%s", "");
+				if (b != f->start && loopblk[b->id])
+					return refuse("an alloc on a loop%s", "");
 				asz = (asz + 15) & -16;
-				allocoff[i->to.val] = asz;
+				allocs = realloc(allocs, (nalloc + 1) * sizeof *allocs);
+				if (!allocs)
+					abort();
+				allocs[nalloc++] = asz;
 				asz += c->bits.i;
 				continue;
 			}
@@ -224,9 +560,17 @@ eligible(Fn *f)
 			}
 		}
 	}
-	phibase = (sljit_sw)f->ntmp * 8;
+	argarea = outstk;
+	tbase = SYSV ? argarea + NAREG * 8 : 0;
+	phibase = tbase + (sljit_sw)f->ntmp * 8;
 	allocbase = (phibase + nphi * 8 + 15) & -16;
-	blitbuf = (allocbase + asz + 15) & -16;
+	xbase = (allocbase + asz + 15) & -16;
+	ehslot = xbase + xsz;
+	retslot = ehslot + 16;
+	tlsslot = retslot + 8;
+	cfaslot = tlsslot + 8;
+	rsa = (cfaslot + 8 + 15) & -16;
+	blitbuf = rsa + (f->vararg ? 176 : 0);
 	framesize = blitbuf + 64;
 	if (framesize > SLJIT_MAX_LOCAL_SIZE)
 		return refuse("a frame beyond sljit's %s", "1 MB");
@@ -241,19 +585,20 @@ static struct sljit_label **lbl;
 static struct { struct sljit_jump *j; Blk *to; } *jmps;
 static size_t njmps;
 static int retop;   /* the function's result: SLJIT_MOV, SLJIT_MOV32, SLJIT_MOV_F64 or SLJIT_MOV_F32; 0 for none */
+static Blk *curblk;
+static Ref *cxaddr, *cxexp;   /* by temporary: a cmpxchg0's address and expected value, for its cmpxchg1 */
+
+/* the exception tables' call sites (the labels around each call) and the stubs to the pads */
+typedef struct { struct sljit_label *a, *b; int pad; } CSite;
+static CSite *csites;
+static size_t ncsite;
+typedef struct { struct sljit_jump *j; struct sljit_label *back; int pad; } Stub;
+static Stub *stubs;
+static size_t nstub;
 
 typedef struct { sljit_s32 a; sljit_sw w; } Opd;
 
 #define SP(off) ((Opd){SLJIT_MEM1(SLJIT_SP), (off)})
-
-static void *
-xalloc(size_t n)
-{
-	void *p = calloc(1, n ? n : 1);
-	if (!p)
-		abort();
-	return p;
-}
 
 /* a temporary's home: its register (treg), or its slot; the floating point ones in registers (fltmp) */
 static sljit_s32 *treg;
@@ -264,7 +609,7 @@ slot(Ref r)
 {
 	if (treg[r.val])
 		return (Opd){treg[r.val], 0};
-	return SP((sljit_sw)r.val * 8);
+	return SP(tbase + (sljit_sw)r.val * 8);
 }
 
 /* Registers for the temporaries used most (no allocation: a temporary has its register for the whole function). The
@@ -311,7 +656,7 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 				USE(p->arg[a], bw[pos[p->blk[a]->id]]);
 		}
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
-			if (i->op == Ocall || (i->op == Oblit1 && rsval(i->arg[0]) > 64))
+			if (i->op == Ocall || i->op == Oxadd || i->op == Ocmpxchg1 || (i->op == Oblit1 && rsval(i->arg[0]) > 64))
 				callw += bw[n];
 			if (i->op == Ocast) {
 				if (rtype(i->arg[0]) == RTmp)
@@ -350,8 +695,8 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 	free(pos);
 }
 
-static void
-addref(Con *c, int call, struct sljit_const *k, struct sljit_jump *j)
+static SRef *
+newref(const char *name)
 {
 	SRef *r;
 	cur->ref = realloc(cur->ref, (cur->nref + 1) * sizeof *cur->ref);
@@ -359,7 +704,14 @@ addref(Con *c, int call, struct sljit_const *k, struct sljit_jump *j)
 		abort();
 	r = &cur->ref[cur->nref++];
 	memset(r, 0, sizeof *r);
-	r->name = strdup(str(c->sym.id));
+	r->name = strdup(name);
+	return r;
+}
+
+static void
+addref(Con *c, int call, struct sljit_const *k, struct sljit_jump *j)
+{
+	SRef *r = newref(str(c->sym.id));
 	r->off = call ? 0 : c->bits.i;
 	r->call = call;
 	r->k = k;
@@ -368,12 +720,27 @@ addref(Con *c, int call, struct sljit_const *k, struct sljit_jump *j)
 		sljit_set_target(j, (sljit_uw)(uintptr_t)abort);
 }
 
-/* a symbol's address in register reg */
+/* a symbol's address in register reg: a thread-local one is this thread's block plus its offset */
 static Opd
 symreg(Con *c, sljit_s32 reg)
 {
 	addref(c, 0, sljit_emit_const(C, SLJIT_MOV, reg, 0, 0), 0);
+	if (c->sym.type & SThr) {
+		cur->ref[cur->nref - 1].tls = 1;
+		sljit_emit_op2(C, SLJIT_ADD, reg, 0, reg, 0, SLJIT_MEM1(SLJIT_SP), tlsslot);
+	}
 	return (Opd){reg, 0};
+}
+
+/* a symbol by name, as a constant of the IL */
+static Con
+namecon(const char *name)
+{
+	Con c;
+	memset(&c, 0, sizeof c);
+	c.type = CAddr;
+	c.sym.id = intern((char *)name);
+	return c;
 }
 
 /* an integer operand: a temporary's slot, an immediate, or a symbol's address in reg */
@@ -394,6 +761,15 @@ iop(Ref r, sljit_s32 reg)
 		return (Opd){SLJIT_IMM, (sljit_sw)u};
 	}
 	return (Opd){SLJIT_IMM, (sljit_sw)c->bits.i};
+}
+
+/* an integer operand in register reg */
+static void
+inreg(Ref r, sljit_s32 reg)
+{
+	Opd a = iop(r, reg);
+	if (a.a != reg)
+		sljit_emit_op1(C, SLJIT_MOV, reg, 0, a.a, a.w);
 }
 
 /* a floating point operand of class k: a temporary's slot, or a constant in freg */
@@ -523,12 +899,173 @@ fsave(int back)
 		int t = fltmp[n];
 		sljit_s32 op = movop(fn->tmp[t].cls);
 		if (back)
-			sljit_emit_fop1(C, op, treg[t], 0, SLJIT_MEM1(SLJIT_SP), (sljit_sw)t * 8);
+			sljit_emit_fop1(C, op, treg[t], 0, SLJIT_MEM1(SLJIT_SP), tbase + (sljit_sw)t * 8);
 		else
-			sljit_emit_fop1(C, op, SLJIT_MEM1(SLJIT_SP), (sljit_sw)t * 8, treg[t], 0);
+			sljit_emit_fop1(C, op, SLJIT_MEM1(SLJIT_SP), tbase + (sljit_sw)t * 8, treg[t], 0);
 	}
 }
 
+static void
+named(const char *name, sljit_s32 types)
+{
+	Con c = namecon(name);
+	addref(&c, 1, 0, sljit_emit_call(C, SLJIT_CALL | SLJIT_REWRITABLE_JUMP, types));
+}
+
+/* n bytes from [sb + soff] to [db + doff] (db: R0 or SP, sb: R1 or SP; the regions do not overlap), through R2, or
+   memmove above 64 */
+static void
+copyb(sljit_s32 db, sljit_sw doff, sljit_s32 sb, sljit_sw soff, int64_t n)
+{
+	static const struct { int w; sljit_s32 op; } ch[] = {{8, SLJIT_MOV}, {4, SLJIT_MOV32}, {2, SLJIT_MOV_U16},
+	                                                     {1, SLJIT_MOV_U8}};
+	if (n > 64) {
+		if (sb == SLJIT_SP)
+			sljit_get_local_base(C, SLJIT_R1, 0, soff);
+		else if (soff)
+			sljit_emit_op2(C, SLJIT_ADD, SLJIT_R1, 0, sb, 0, SLJIT_IMM, soff);
+		if (db == SLJIT_SP)
+			sljit_get_local_base(C, SLJIT_R0, 0, doff);
+		else if (doff)
+			sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, db, 0, SLJIT_IMM, doff);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, n);
+		fsave(0);
+		named("memmove", SLJIT_ARGS3(P, P, P, W));
+		fsave(1);
+		return;
+	}
+	int64_t o = 0;
+	for (int k = 0; k < 4; k++)
+		for (; n - o >= ch[k].w; o += ch[k].w) {
+			sljit_emit_op1(C, ch[k].op, SLJIT_R2, 0, SLJIT_MEM1(sb), soff + o);
+			sljit_emit_op1(C, ch[k].op, SLJIT_MEM1(db), doff + o, SLJIT_R2, 0);
+		}
+}
+
+/* ---- raw x86-64 instructions (SYSV): the argument registers to and from the frame, al, the call ---- */
+
+static const unsigned char areg[6] = {7, 6, 2, 1, 8, 9};   /* rdi rsi rdx rcx r8 r9 */
+
+/* mov [rsp + off], r64 (load: mov r64, [rsp + off]); r a machine register */
+static void
+xmov(int load, int r, sljit_sw off)
+{
+	unsigned char b[8] = {0x48 | (r >= 8 ? 4 : 0), load ? 0x8b : 0x89, 0x84 | (r & 7) << 3, 0x24};
+	int32_t d = (int32_t)off;
+	memcpy(b + 4, &d, 4);
+	sljit_emit_op_custom(C, b, 8);
+}
+
+/* movsd [rsp + off], xmm (load: movsd xmm, [rsp + off]) */
+static void
+xmovsd(int load, int x, sljit_sw off)
+{
+	unsigned char b[9];
+	int n = 0;
+	int32_t d = (int32_t)off;
+	b[n++] = 0xf2;
+	if (x >= 8)
+		b[n++] = 0x44;
+	b[n++] = 0x0f;
+	b[n++] = load ? 0x10 : 0x11;
+	b[n++] = 0x84 | (x & 7) << 3;
+	b[n++] = 0x24;
+	memcpy(b + n, &d, 4);
+	sljit_emit_op_custom(C, b, n + 4);
+}
+
+/* argument register a (A_INT.., A_SSE..) from or to its slot of the area */
+static void
+xarg(int load, int a)
+{
+	if (a >= A_SSE)
+		xmovsd(load, a - A_SSE, argarea + 8 * a);
+	else
+		xmov(load, areg[a], argarea + 8 * a);
+}
+
+/* ---- calls ---- */
+
+/* an argument's or a parameter's integer value of op (arg, argsb, ...) into reg, its extension done */
+static sljit_s32
+argext(int op, int k)
+{
+	switch (op) {
+	case Oargsb: case Oparsb: return SLJIT_MOV32_S8;
+	case Oargub: case Oparub: return SLJIT_MOV32_U8;
+	case Oargsh: case Oparsh: return SLJIT_MOV32_S16;
+	case Oarguh: case Oparuh: return SLJIT_MOV32_U16;
+	default: return movop(k);
+	}
+}
+
+/* exceptions: the labels around a call (a before it, b after it) when the LSDA lists it, and the test after it when
+   it has a landing pad: an exception landed (qbemir.eh.pending, any thread's) goes to the stub (ehstubs) */
+static int csentry, cspad;
+static int vagp, vafp;      /* a variadic function's named parameters: the registers they use, their stack size */
+static sljit_sw vastk;
+static struct sljit_label *csa;
+
+static void
+ehbefore(Ins *i)
+{
+	csentry = 0;
+	cspad = -1;
+	if (!ehkind)
+		return;
+	cspad = callsite(curblk, i, &csentry);
+	if (csentry)
+		csa = sljit_emit_label(C);
+}
+
+static void
+ehafter(void)
+{
+	if (!csentry)
+		return;
+	csites = realloc(csites, (ncsite + 1) * sizeof *csites);
+	if (!csites)
+		abort();
+	csites[ncsite++] = (CSite){csa, sljit_emit_label(C), cspad};
+}
+
+static void
+ehtest(void)
+{
+	Con c;
+	if (!csentry || cspad < 0)
+		return;
+	c = namecon("qbemir.eh.pending");
+	symreg(&c, SLJIT_R0);
+	stubs = realloc(stubs, (nstub + 1) * sizeof *stubs);
+	if (!stubs)
+		abort();
+	stubs[nstub].j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
+	stubs[nstub].back = sljit_emit_label(C);
+	stubs[nstub++].pad = cspad;
+}
+
+/* after the blocks: each stub takes this thread's exception (none: another thread's, back after the call) and its
+   selector, then goes to the pad */
+static void jumpto(Blk *, struct sljit_jump *);
+
+static void
+ehstubs(void)
+{
+	for (size_t n = 0; n < nstub; n++) {
+		sljit_set_label(stubs[n].j, sljit_emit_label(C));
+		named("qbemir.eh.take", SLJIT_ARGS0(P));
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot, SLJIT_R0, 0);
+		fsave(1);
+		sljit_set_label(sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), stubs[n].back);
+		named("qbemir.eh.sel", SLJIT_ARGS0(W));
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot + 8, SLJIT_R0, 0);
+		fsave(1);
+		jumpto(pads[stubs[n].pad], sljit_emit_jump(C, SLJIT_JUMP));
+	}
+}
+
+/* a call sljit's own call takes: at most 4 scalar arguments, a scalar result */
 static void
 callop(Ins *i, Ins *a0, Ins *a1)
 {
@@ -549,27 +1086,22 @@ callop(Ins *i, Ins *a0, Ins *a1)
 				sljit_emit_fop1(C, movop(a->cls), fr, 0, s.a, s.w);
 			types |= SLJIT_ARG_VALUE(a->cls == Ks ? SLJIT_ARG_TYPE_F32 : SLJIT_ARG_TYPE_F64, n);
 		} else {
-			sljit_s32 r = SLJIT_R(ni++), op;
+			sljit_s32 r = SLJIT_R(ni++), op = argext(a->op, a->cls);
 			Opd s = iop(a->arg[0], r);
-			switch (a->op) {
-			case Oargsb: op = SLJIT_MOV32_S8; break;
-			case Oargub: op = SLJIT_MOV32_U8; break;
-			case Oargsh: op = SLJIT_MOV32_S16; break;
-			case Oarguh: op = SLJIT_MOV32_U16; break;
-			default: op = movop(a->cls);
-			}
 			if (s.a != r || op != movop(a->cls))
 				sljit_emit_op1(C, op, r, 0, s.a, s.w);
 			types |= SLJIT_ARG_VALUE(a->cls == Kl ? SLJIT_ARG_TYPE_W : SLJIT_ARG_TYPE_32, n);
 		}
 	}
 	fsave(0);
+	ehbefore(i);
 	if (rtype(f) == RCon && (c = &fn->con[f.val])->type == CAddr && c->bits.i == 0)
 		addref(c, 1, 0, sljit_emit_call(C, SLJIT_CALL | SLJIT_REWRITABLE_JUMP, types));
 	else {
 		Opd t = iop(f, SLJIT_R4);
 		sljit_emit_icall(C, SLJIT_CALL, types, t.a, t.w);
 	}
+	ehafter();
 	fsave(1);
 	if (!req(i->to, R)) {
 		Opd d = slot(i->to);
@@ -578,16 +1110,142 @@ callop(Ins *i, Ins *a0, Ins *a1)
 		else
 			sljit_emit_op1(C, movop(i->cls), d.a, d.w, SLJIT_RETURN_REG, 0);
 	}
+	ehtest();
 }
 
+/* a buffer's address in reg, aligned to al */
 static void
-named(const char *name, sljit_s32 types)
+bufat(sljit_s32 reg, sljit_sw buf, uint64_t al)
 {
-	Con c;
-	memset(&c, 0, sizeof c);
-	c.type = CAddr;
-	c.sym.id = intern((char *)name);
-	addref(&c, 1, 0, sljit_emit_call(C, SLJIT_CALL | SLJIT_REWRITABLE_JUMP, types));
+	sljit_get_local_base(C, reg, 0, buf);
+	if (al > 16) {
+		sljit_emit_op2(C, SLJIT_ADD, reg, 0, reg, 0, SLJIT_IMM, (sljit_sw)al - 1);
+		sljit_emit_op2(C, SLJIT_AND, reg, 0, reg, 0, SLJIT_IMM, -(sljit_sw)al);
+	}
+}
+
+/* Any other call (x86-64 SysV, see the top): the arguments into the frame's area (the stack ones at rsp), then the
+   registers loaded from it, al for a variadic call, and a call through r11; an aggregate result in a buffer of the
+   frame (xbase), whose address is the result. */
+static void
+abicall(Ins *i, Ins *a0, Ins *a1)
+{
+	Loc *loc = xalloc((a1 - a0 + 1) * sizeof *loc), rl;
+	sljit_sw stk, buf = 0;
+	int nsse, va, retagg = rtype(i->arg[1]) == RType, retmem = 0, used[NAREG] = {0};
+	unsigned char b[5];
+
+	if (retagg) {
+		int inmem;
+		sljit_sw sz = aggbuf(i->arg[1].val, &rl);
+		qmsl_typclass(i->arg[1].val, &inmem, &rl.ncls, rl.cls, &rl.size, &rl.align);
+		retmem = inmem;
+		buf = xbase + xat;
+		xat += sz;
+	}
+	classify(a0, a1, retmem, loc, &stk, &nsse, &va);
+	if (retmem) {   /* the hidden pointer: the buffer */
+		bufat(SLJIT_R0, buf, rl.align);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), argarea + 8 * A_INT, SLJIT_R0, 0);
+		used[A_INT] = 1;
+	}
+	for (Ins *a = a0; a < a1; a++) {
+		Loc *l = &loc[a - a0];
+		if (l->stk < 0)
+			continue;
+		if (l->agg) {
+			inreg(a->arg[1], SLJIT_R1);
+			if (l->stk)
+				copyb(SLJIT_SP, l->off, SLJIT_R1, 0, (int64_t)l->size);
+			else
+				for (int n = 0; n < l->ncls; n++) {
+					int64_t w = (int64_t)l->size - 8 * n;
+					copyb(SLJIT_SP, argarea + 8 * l->reg[n], SLJIT_R1, 8 * n, w > 8 ? 8 : w);
+					used[l->reg[n]] = 1;
+				}
+			continue;
+		}
+		sljit_sw at = l->stk ? l->off : argarea + 8 * l->reg[0];
+		if (!l->stk)
+			used[l->reg[0]] = 1;
+		if (a->cls == Ks || a->cls == Kd)
+			mov(a->cls, SP(at), a->arg[0]);
+		else {
+			Opd s = iop(a->arg[0], SLJIT_R0);
+			sljit_s32 op = argext(a->op, a->cls);
+			if (op != movop(a->cls) || s.a == SLJIT_IMM) {
+				sljit_emit_op1(C, op, SLJIT_R0, 0, s.a, s.w);
+				s = (Opd){SLJIT_R0, 0};
+			}
+			sljit_emit_op1(C, a->cls == Kl ? SLJIT_MOV : SLJIT_MOV32, SLJIT_MEM1(SLJIT_SP), at, s.a, s.w);
+		}
+	}
+	for (Ins *a = a0; a < a1; a++)
+		if (a->op == Oarge) {   /* to this thread's env cell (qbemir.c, "env"), just before the call */
+			Opd v = iop(a->arg[0], SLJIT_R1);
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), tlsslot);
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), 0);
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, v.a, v.w);
+		}
+	fsave(0);
+	inreg(i->arg[0], SLJIT_R5);   /* r11 */
+	ehbefore(i);
+	for (int r = 0; r < NAREG; r++)
+		if (used[r])
+			xarg(1, r);
+	if (va) {   /* mov eax, the SSE registers used */
+		int32_t v = nsse;
+		b[0] = 0xb8;
+		memcpy(b + 1, &v, 4);
+		sljit_emit_op_custom(C, b, 5);
+	}
+	b[0] = 0x41, b[1] = 0xff, b[2] = 0xd3;   /* call r11 */
+	sljit_emit_op_custom(C, b, 3);
+	ehafter();
+	if (retagg && !retmem) {   /* rax, rdx, xmm0, xmm1 into the buffer */
+		int ni = 0, nf = 0;
+		for (int n = 0; n < rl.ncls; n++)
+			if (rl.cls[n] == Kd)
+				xmovsd(0, nf++, buf + 8 * n);
+			else
+				xmov(0, ni++ ? 2 : 0, buf + 8 * n);
+	}
+	fsave(1);
+	if (!req(i->to, R)) {
+		Opd d = slot(i->to);
+		if (retagg) {
+			bufat(SLJIT_R0, buf, rl.align);
+			sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_R0, 0);
+		}
+		else if (i->cls == Ks || i->cls == Kd)
+			sljit_emit_fop1(C, movop(i->cls), d.a, d.w, SLJIT_RETURN_FREG, 0);
+		else
+			sljit_emit_op1(C, movop(i->cls), d.a, d.w, SLJIT_RETURN_REG, 0);
+	}
+	ehtest();
+	free(loc);
+}
+
+/* a helper of qbemir.c (xadd, cmpxchg): its result to i's */
+static void
+helper(Ins *i, const char *name, int n, Ref *a)
+{
+	int k = i->cls;
+	sljit_s32 t = k == Kw ? SLJIT_ARG_TYPE_32 : SLJIT_ARG_TYPE_W;
+	inreg(a[0], SLJIT_R0);
+	for (int m = 1; m < n; m++) {
+		Opd s = iop(a[m], SLJIT_R(m));
+		if (s.a != SLJIT_R(m))
+			sljit_emit_op1(C, movop(k), SLJIT_R(m), 0, s.a, s.w);
+	}
+	fsave(0);
+	named(name, SLJIT_ARG_RETURN(t) | SLJIT_ARG_VALUE(SLJIT_ARG_TYPE_P, 1) | SLJIT_ARG_VALUE(t, 2)
+	            | (n == 3 ? SLJIT_ARG_VALUE(t, 3) : 0));
+	fsave(1);
+	if (!req(i->to, R)) {
+		Opd d = slot(i->to);
+		sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_RETURN_REG, 0);
+	}
 }
 
 static void
@@ -602,10 +1260,7 @@ blit(Ref src, Ref dst, int64_t n)
 	if (s.a != SLJIT_R1)
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, s.a, s.w);
 	if (n > 64) {
-		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, n);
-		fsave(0);
-		named("memmove", SLJIT_ARGS3(P, P, P, W));
-		fsave(1);
+		copyb(SLJIT_R0, 0, SLJIT_R1, 0, n);
 		return;
 	}
 	/* through the frame's buffer: the regions may overlap */
@@ -800,8 +1455,58 @@ instr(Ins *i)
 		sljit_emit_fop1(C, op | (k == Ks ? SLJIT_32 : 0), d.a, d.w, a.a, a.w);
 		return;
 	case Oalloc4: case Oalloc8: case Oalloc16:
-		sljit_get_local_base(C, d.a, d.w, allocbase + allocoff[i->to.val]);
+		sljit_get_local_base(C, d.a, d.w, allocbase + allocs[atalloc++]);
 		return;
+	case Oxadd: {
+		Ref r[2] = {i->arg[0], i->arg[1]};
+		helper(i, k == Kw ? "qbemir.xadd.w" : "qbemir.xadd.l", 2, r);
+		return;
+	}
+	case Ocmpxchg0:
+		cxaddr[i->to.val] = i->arg[0];
+		cxexp[i->to.val] = i->arg[1];
+		return;
+	case Ocmpxchg1: {
+		Ref r[3] = {cxaddr[i->arg[0].val], cxexp[i->arg[0].val], i->arg[1]};
+		helper(i, k == Kw ? "qbemir.cas.w" : "qbemir.cas.l", 3, r);
+		return;
+	}
+	case Oehptr:
+	case Oehsel:
+		sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_MEM1(SLJIT_SP), ehslot + (i->op == Oehsel ? 8 : 0));
+		return;
+	case Ovastart:   /* va_list: gp_offset, fp_offset, overflow_arg_area, reg_save_area (x86-64 SysV) */
+		inreg(i->arg[0], SLJIT_R1);
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_IMM, 8 * vagp);
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R1), 4, SLJIT_IMM, 48 + 16 * vafp);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), cfaslot, SLJIT_IMM, vastk);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 8, SLJIT_R0, 0);
+		sljit_get_local_base(C, SLJIT_R0, 0, rsa);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 16, SLJIT_R0, 0);
+		return;
+	case Ovaarg: {   /* the next register of the save area, or the next stack argument; then its value */
+		int fl = k == Ks || k == Kd;
+		struct sljit_jump *stk, *done;
+		inreg(i->arg[0], SLJIT_R1);
+		sljit_emit_op1(C, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), fl ? 4 : 0);
+		stk = sljit_emit_cmp(C, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, fl ? 176 : 48);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1), 16);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R0, 0);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, fl ? 16 : 8);
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R1), fl ? 4 : 0, SLJIT_R0, 0);
+		done = sljit_emit_jump(C, SLJIT_JUMP);
+		sljit_set_label(stk, sljit_emit_label(C));
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1), 8);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R2, 0, SLJIT_IMM, 8);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 8, SLJIT_R0, 0);
+		sljit_set_label(done, sljit_emit_label(C));
+		if (fl) {
+			sljit_emit_fop1(C, movop(k), SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_R2), 0);
+			sljit_emit_fop1(C, movop(k), d.a, d.w, SLJIT_FR0, 0);
+		} else
+			sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_MEM1(SLJIT_R2), 0);
+		return;
+	}
 	case Odbgloc:
 	case Onop:
 		return;
@@ -827,6 +1532,31 @@ phicopies(Blk *b, Blk *s)
 {
 	for (Phi *p = s->phi; p; p = p->link)
 		mov(p->cls, direct[s->id] ? slot(p->to) : SP((sljit_sw)p->visit), phiarg(p, b));
+}
+
+/* the function's aggregate result (x86-64 SysV): copied to the hidden pointer and that returned, or its eightbytes
+   in rax, rdx, xmm0 and xmm1 (from the argument area) for an sljit return that leaves them */
+static void
+retaggr(Ref r)
+{
+	Loc l;
+	int inmem;
+
+	qmsl_typclass(fn->retty, &inmem, &l.ncls, l.cls, &l.size, &l.align);
+	inreg(r, SLJIT_R1);
+	if (inmem) {
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), retslot);
+		copyb(SLJIT_R0, 0, SLJIT_R1, 0, (int64_t)l.size);
+		sljit_emit_return(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), retslot);
+		return;
+	}
+	copyb(SLJIT_SP, argarea, SLJIT_R1, 0, (int64_t)l.size);
+	for (int n = 0, ni = 0, nf = 0; n < l.ncls; n++)
+		if (l.cls[n] == Kd)
+			xmovsd(1, nf++, argarea + 8 * n);
+		else
+			xmov(1, ni++ ? 2 : 0, argarea + 8 * n);
+	sljit_emit_return_void(C);
 }
 
 static void
@@ -895,6 +1625,9 @@ jump(Blk *b)
 		else
 			sljit_emit_return_void(C);
 		return;
+	case Jretc:
+		retaggr(b->jmp.arg);
+		return;
 	default: {
 		static const int rk[] = {Kw, Kl, Ks, Kd, Kw, Kw, Kw, Kw};
 		static const sljit_s32 ext[] = {SLJIT_MOV32_S8, SLJIT_MOV32_U8, SLJIT_MOV32_S16, SLJIT_MOV32_U16};
@@ -912,6 +1645,101 @@ jump(Blk *b)
 		}
 	}
 	}
+}
+
+/* this thread's block of thread-local data (qbemir.c, "thread-local data"), once on entry */
+static void
+tlsbase(void)
+{
+	Con c = namecon("qbemir.tls.desc");
+	symreg(&c, SLJIT_R0);
+	named("qbemir.tls.base", SLJIT_ARGS1(P, P));
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tlsslot, SLJIT_R0, 0);
+}
+
+/* The parameters beyond sljit's entry (abipar; x86-64 SysV, see the top): the argument registers into the area
+   first, then each parameter from its register's slot or from the stack above the CFA, whose offset from rsp is a
+   constant patched once the prologue is known (*cfa); an aggregate passed in registers into a buffer (xbase). */
+static struct sljit_const *
+abiparams(Fn *f, int npar)
+{
+	Loc *loc = xalloc((npar + 1) * sizeof *loc);
+	sljit_sw stk;
+	int nsse, va, retmem = 0, used[NAREG] = {0}, anystk = 0;
+	struct sljit_const *cfa = 0;
+	Ins *i0 = f->start->ins;
+
+	if (f->retty >= 0) {
+		Loc l;
+		qmsl_typclass(f->retty, &retmem, &l.ncls, l.cls, &l.size, &l.align);
+	}
+	classify(i0, i0 + npar, retmem, loc, &stk, &nsse, &va);
+	vagp = clsgp;
+	vafp = nsse;
+	vastk = clsstk;
+	used[A_INT] = retmem;
+	for (int n = 0; n < npar; n++) {
+		anystk |= loc[n].stk > 0;
+		if (!loc[n].stk)
+			for (int c = 0; c < loc[n].ncls; c++)
+				used[loc[n].reg[c]] = 1;
+	}
+	for (int r = 0; r < NAREG; r++)
+		if (used[r])
+			xarg(0, r);
+	if (f->vararg) {   /* the register save area: all of them */
+		for (int r = 0; r < 6; r++)
+			xmov(0, areg[r], rsa + 8 * r);
+		for (int x = 0; x < 8; x++)
+			xmovsd(0, x, rsa + 48 + 16 * x);
+	}
+	if (retmem) {
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), argarea + 8 * A_INT);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), retslot, SLJIT_R0, 0);
+	}
+	if (needtls)   /* (the argument registers are in the area: a call may come) */
+		tlsbase();
+	if (anystk || f->vararg) {   /* R1: the CFA, where the stack arguments start */
+		cfa = sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, 0);
+		sljit_emit_op2(C, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_SP, 0);
+		if (f->vararg)
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), cfaslot, SLJIT_R1, 0);
+	}
+	for (int n = 0; n < npar; n++) {
+		Ins *i = &i0[n];
+		Loc *l = &loc[n];
+		Opd d = slot(i->to);
+		if (i->op == Opare) {   /* from this thread's env cell */
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), tlsslot);
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), 0);
+			sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_MEM1(SLJIT_R0), 0);
+			continue;
+		}
+		if (l->agg) {
+			if (l->stk)
+				sljit_emit_op2(C, SLJIT_ADD, d.a, d.w, SLJIT_R1, 0, SLJIT_IMM, l->off);
+			else {
+				sljit_sw buf = xbase + xat;
+				xat += 16;
+				for (int c = 0; c < l->ncls; c++) {
+					sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), argarea + 8 * l->reg[c]);
+					sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), buf + 8 * c, SLJIT_R0, 0);
+				}
+				sljit_get_local_base(C, d.a, d.w, buf);
+			}
+			continue;
+		}
+		Opd s = l->stk ? (Opd){SLJIT_MEM1(SLJIT_R1), l->off} : SP(argarea + 8 * l->reg[0]);
+		if (i->cls == Ks || i->cls == Kd) {
+			sljit_emit_fop1(C, movop(i->cls), SLJIT_FR0, 0, s.a, s.w);
+			sljit_emit_fop1(C, movop(i->cls), d.a, d.w, SLJIT_FR0, 0);
+		} else {
+			sljit_emit_op1(C, argext(i->op, i->cls), SLJIT_R0, 0, s.a, s.w);
+			sljit_emit_op1(C, movop(i->cls), d.a, d.w, SLJIT_R0, 0);
+		}
+	}
+	free(loc);
+	return cfa;
 }
 
 /* ---- unwinding ---- */
@@ -947,24 +1775,25 @@ buleb(Bytes *x, uint64_t v)
 	} while (v);
 }
 
-/* the FDE of an sljit function from its prologue (see the top): 0 when the prologue is not one this reads */
-static unsigned char *
-frame(const unsigned char *p, size_t len)
-{
-	int reg[16], npush = 0;
-	size_t i = 0, cie, fde;
-	uint32_t n32;
-	int64_t sub = 0;
-	Bytes x = {0};
+/* an sljit prologue (see the top): its length, the registers pushed (reg[0..npush)) and the frame below them; 0 when
+   it is not one this reads */
+typedef struct { size_t len; int reg[16], npush; int64_t sub; } Prologue;
 
+static int
+prologue(const unsigned char *p, size_t len, Prologue *g)
+{
+	size_t i = 0;
+
+	g->npush = 0;
+	g->sub = 0;
 	if (len >= 4 && memcmp(p, "\xf3\x0f\x1e\xfa", 4) == 0)   /* endbr64 */
 		i = 4;
-	for (; i + 1 < len && npush < 16; npush++) {
+	for (; i + 1 < len && g->npush < 16; g->npush++) {
 		if (p[i] == 0x41 && (p[i+1] & 0xf8) == 0x50) {
-			reg[npush] = 8 + (p[i+1] & 7);
+			g->reg[g->npush] = 8 + (p[i+1] & 7);
 			i += 2;
 		} else if ((p[i] & 0xf8) == 0x50) {
-			reg[npush] = p[i] & 7;
+			g->reg[g->npush] = p[i] & 7;
 			i += 1;
 		} else
 			break;
@@ -978,27 +1807,52 @@ frame(const unsigned char *p, size_t len)
 			break;
 	}
 	if (i + 4 <= len && p[i] == 0x48 && p[i+1] == 0x83 && p[i+2] == 0xec) {
-		sub = (int8_t)p[i+3];
+		g->sub = (int8_t)p[i+3];
 		i += 4;
 	} else if (i + 7 <= len && p[i] == 0x48 && p[i+1] == 0x81 && p[i+2] == 0xec) {
 		int32_t v;
 		memcpy(&v, p + i + 3, 4);
-		sub = v;
+		g->sub = v;
 		i += 7;
 	}
-	if (sub <= 0 || i >= 64)   /* (the frame is never empty: there is always a sub) */
-		return 0;
+	g->len = i;
+	return g->sub > 0 && i < 64;   /* (the frame is never empty: there is always a sub) */
+}
+
+/* the CFA's offset from rsp after the prologue */
+static int64_t
+cfaoff(const Prologue *g)
+{
+	return 8 + 8 * (int64_t)g->npush + g->sub;
+}
+
+/* the FDE of an sljit function (and its CIE), with a personality and an LSDA when pers is not 0 */
+static unsigned char *
+frame(const unsigned char *p, size_t len, const Prologue *g, void *pers, void *lsda)
+{
+	size_t cie, fde;
+	uint32_t n32;
+	Bytes x = {0};
+
 	/* the CIE: CFA = rsp + 8, the return address at CFA - 8 */
 	cie = x.n;
 	bu32(&x, 0);
 	bu32(&x, 0);
 	bbyte(&x, 1);
-	bput(&x, "zR", 3);
+	bput(&x, pers ? "zPLR" : "zR", pers ? 5 : 3);
 	buleb(&x, 1);
 	bbyte(&x, 0x78);   /* data alignment -8 (sleb) */
 	bbyte(&x, 16);
-	buleb(&x, 1);
-	bbyte(&x, 0x00);   /* the FDE's addresses: absolute */
+	if (pers) {
+		buleb(&x, 11);
+		bbyte(&x, 0x00);   /* the personality: an absolute pointer */
+		bu64(&x, (uint64_t)(uintptr_t)pers);
+		bbyte(&x, 0x00);   /* the LSDA pointers: absolute */
+		bbyte(&x, 0x00);   /* the FDE's addresses: absolute */
+	} else {
+		buleb(&x, 1);
+		bbyte(&x, 0x00);   /* the FDE's addresses: absolute */
+	}
 	bbyte(&x, 0x0c); bbyte(&x, 7); buleb(&x, 8);
 	bbyte(&x, 0x80 | 16); buleb(&x, 1);
 	while ((x.n - cie) % 8)
@@ -1011,11 +1865,15 @@ frame(const unsigned char *p, size_t len)
 	bu32(&x, (uint32_t)(x.n - cie));
 	bu64(&x, (uint64_t)(uintptr_t)p);
 	bu64(&x, len);
-	buleb(&x, 0);
-	bbyte(&x, 0x40 | (unsigned)i);   /* advance_loc */
-	bbyte(&x, 0x0e); buleb(&x, (uint64_t)(8 + 8 * npush + sub));   /* def_cfa_offset */
-	for (int r = 0; r < npush; r++) {
-		bbyte(&x, 0x80 | dwreg[reg[r]]);
+	if (pers) {
+		buleb(&x, 8);
+		bu64(&x, (uint64_t)(uintptr_t)lsda);
+	} else
+		buleb(&x, 0);
+	bbyte(&x, 0x40 | (unsigned)g->len);   /* advance_loc */
+	bbyte(&x, 0x0e); buleb(&x, (uint64_t)cfaoff(g));   /* def_cfa_offset */
+	for (int r = 0; r < g->npush; r++) {
+		bbyte(&x, 0x80 | dwreg[g->reg[r]]);
 		buleb(&x, (uint64_t)(2 + r));
 	}
 	while ((x.n - fde) % 8)
@@ -1051,46 +1909,89 @@ plainname(const char *s)
 	return r;
 }
 
+/* the function's exception tables, once its code is made: the call sites by their labels' offsets, the LSDA's static
+   parts, and a reference to each typeinfo (bound, not patched) */
+static SEh *
+ehtables(Fn *f, void *code)
+{
+	SEh *e = xalloc(sizeof *e);
+	int *padact = xalloc((npads + 1) * sizeof *padact);
+
+	e->kind = ehkind;
+	e->pers = qmsl_personality(ehkind);
+	if (ehkind == 1)
+		qmsl_ehacts(f, pads, npads, padact, &e->act, &e->nact, &e->spec, &e->nspec, &e->types, &e->nty);
+	e->site = xalloc((ncsite + 1) * sizeof *e->site);
+	for (size_t n = 0; n < ncsite; n++) {
+		CSite *c = &csites[n];
+		uint64_t a = sljit_get_label_addr(c->a) - (sljit_uw)code, b = sljit_get_label_addr(c->b) - (sljit_uw)code;
+		e->site[n] = (QmslSite){a, b - a, c->pad >= 0 ? b : 0, c->pad >= 0 ? (uint64_t)padact[c->pad] : 0};
+	}
+	e->nsite = ncsite;
+	for (int t = 1; t < e->nty; t++)
+		if (f->ehty[t])
+			newref(f->ehty[t])->tyid = t;
+	free(padact);
+	return e;
+}
+
 void *
 qbesljit_fn(QbeSljit *s, Fn *f)
 {
 	double t0 = now();
-	Ins *i, *a0;
+	Ins *i;
 	Blk *b;
 	int npar = 0, nint = 0, nsaved = 0, nfloat = 0, ok;
 	sljit_s32 types;
 	SFn sf;
+	Prologue g;
+	struct sljit_const *cfa = 0;
+	sljit_uw cfaat = 0;
 
 	fn = f;
-	allocoff = xalloc((f->ntmp + 1) * sizeof *allocoff);
+	memset(&sf, 0, sizeof sf);
+	cur = &sf;
+	loops(f);
+	ehsetup(f);
 	ok = eligible(f);
 	if (!ok) {
-		free(allocoff);
+		free(allocs);
+		allocs = 0;
+		free(loopblk);
+		free(bpos);
+		free(padof);
+		free(pads);
 		s->refused++;
 		s->ms += now() - t0;
 		if (s->debug)
 			fprintf(stderr, "qbemir sljit: $%s: MIR's: %s\n", f->name, why);
 		return 0;
 	}
-	memset(&sf, 0, sizeof sf);
-	cur = &sf;
 	C = sljit_create_compiler(NULL);
 	if (!C)
 		abort();
 	/* the result and the parameters */
 	retop = 0;
 	for (b = f->start; b; b = b->link)
-		if (isret(b->jmp.type) && b->jmp.type != Jret0) {
+		if (isret(b->jmp.type) && b->jmp.type != Jret0 && b->jmp.type != Jretc) {
 			static const sljit_s32 ro[] = {SLJIT_MOV32, SLJIT_MOV, SLJIT_MOV_F32, SLJIT_MOV_F64,
 			                               SLJIT_MOV32, SLJIT_MOV32, SLJIT_MOV32, SLJIT_MOV32};
 			retop = ro[b->jmp.type - Jretw];
 			break;
 		}
+	if (f->retty >= 0) {   /* in memory: the hidden pointer is the result; in registers: loaded by retaggr */
+		Loc l;
+		int inmem;
+		qmsl_typclass(f->retty, &inmem, &l.ncls, l.cls, &l.size, &l.align);
+		retop = inmem ? SLJIT_MOV : 0;
+	}
 	types = SLJIT_ARG_RETURN(retop == SLJIT_MOV32 ? SLJIT_ARG_TYPE_32 : retop == SLJIT_MOV ? SLJIT_ARG_TYPE_W
 	                         : retop == SLJIT_MOV_F32 ? SLJIT_ARG_TYPE_F32 : retop == SLJIT_MOV_F64 ? SLJIT_ARG_TYPE_F64
 	                         : SLJIT_ARG_TYPE_RET_VOID);
 	for (i = f->start->ins; i < &f->start->ins[f->start->nins] && ispar(i->op); i++) {
 		npar++;
+		if (abipar)
+			continue;
 		if (i->cls == Ks || i->cls == Kd)
 			types |= SLJIT_ARG_VALUE(i->cls == Ks ? SLJIT_ARG_TYPE_F32 : SLJIT_ARG_TYPE_F64, npar);
 		else {
@@ -1099,23 +2000,30 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		}
 	}
 	treg = xalloc((f->ntmp + 1) * sizeof *treg);
+	cxaddr = xalloc((f->ntmp + 1) * sizeof *cxaddr);
+	cxexp = xalloc((f->ntmp + 1) * sizeof *cxexp);
 	nfltmp = 0;
+	xat = 0;
+	atalloc = 0;
+	ncsite = nstub = 0;
 	if (!getenv("QBEMIR_SLJIT_NOREG"))
 		regalloc(f, nint, &nsaved, &nfloat);
-	sljit_emit_enter(C, 0, types, 5 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
-	{   /* the parameters into their slots */
+	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
+	if (abipar)
+		cfa = abiparams(f, npar);
+	else {   /* the parameters into their slots */
 		int ni = 0, nf = 0;
 		for (i = f->start->ins; i < &f->start->ins[npar]; i++) {
 			Opd d = slot(i->to);
 			if (i->cls == Ks || i->cls == Kd)
 				sljit_emit_fop1(C, movop(i->cls), d.a, d.w, SLJIT_FR(nf++), 0);
 			else {
-				static const sljit_s32 ext[] = {SLJIT_MOV32_S8, SLJIT_MOV32_U8, SLJIT_MOV32_S16, SLJIT_MOV32_U16};
-				sljit_s32 op = isparbh(i->op) ? ext[i->op - Oparsb] : movop(i->cls);
-				sljit_emit_op1(C, op, SLJIT_R0, 0, SLJIT_S(ni++), 0);
+				sljit_emit_op1(C, argext(i->op, i->cls), SLJIT_R0, 0, SLJIT_S(ni++), 0);
 				sljit_emit_op1(C, movop(i->cls), d.a, d.w, SLJIT_R0, 0);
 			}
 		}
+		if (needtls)   /* (after the parameters: the call keeps no float register) */
+			tlsbase();
 	}
 	lbl = xalloc(f->nblk * sizeof *lbl);
 	njmps = 0;
@@ -1146,6 +2054,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		}
 	for (b = f->start; b; b = b->link) {
 		lbl[b->id] = sljit_emit_label(C);
+		curblk = b;
 		lastcmp = -1;
 		for (Phi *p = direct[b->id] ? 0 : b->phi; p; p = p->link) {
 			Opd d = slot(p->to);
@@ -1159,15 +2068,18 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		if (b == f->start)
 			i += npar;
 		for (; i < &b->ins[b->nins]; i++) {
-			if (isarg(i->op)) {
-				for (a0 = i; i->op != Ocall; i++)
-					;
-				callop(i, a0, i);
-				lastcmp = -1;
-				continue;
-			}
-			if (i->op == Ocall) {
-				callop(i, i, i);
+			if (isarg(i->op) || i->op == Ocall) {
+				Ins *a0 = i;
+				int n = 0, cplx = 0;
+				for (; i->op != Ocall; i++)
+					if (i->op == Oargc || i->op == Oargv || i->op == Oarge)
+						cplx = 1;
+					else
+						n++;
+				if (cplx || n > 4 || rtype(i->arg[1]) == RType)
+					abicall(i, a0, i);
+				else
+					callop(i, a0, i);
 				lastcmp = -1;
 				continue;
 			}
@@ -1181,6 +2093,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		}
 		jump(b);
 	}
+	ehstubs();
 	for (size_t n = 0; n < njmps; n++)
 		sljit_set_label(jmps[n].j, lbl[jmps[n].to->id]);
 	ok = sljit_get_compiler_error(C);
@@ -1193,14 +2106,31 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sf.xoff = sljit_get_executable_offset(C);
 		for (size_t r = 0; r < sf.nref; r++)
 			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
+		if (cfa)
+			cfaat = sljit_get_const_addr(cfa);
+		if (ehkind)
+			sf.eh = ehtables(f, sf.code);
 	}
 	sljit_free_compiler(C);
 	C = 0;
 	free(lbl);
-	free(allocoff);
+	free(allocs);
+	allocs = 0;
 	free(treg);
+	free(cxaddr);
+	free(cxexp);
 	free(direct);
-	if (ok && !(sf.frame = frame(sf.code, sf.len))) {
+	free(loopblk);
+	free(bpos);
+	free(padof);
+	free(pads);
+	free(csites);
+	csites = 0;
+	free(stubs);
+	stubs = 0;
+	free(jmps);
+	jmps = 0;
+	if (ok && !prologue(sf.code, sf.len, &g)) {
 		snprintf(why, sizeof why, "a prologue this file does not read");
 		ok = 0;
 	}
@@ -1212,7 +2142,12 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			fprintf(stderr, "qbemir sljit: $%s: MIR's: %s\n", f->name, why);
 		return 0;
 	}
-	__register_frame(sf.frame);
+	if (cfaat)   /* where the stack arguments are */
+		sljit_set_const(cfaat, SLJIT_MOV, (sljit_sw)cfaoff(&g), sf.xoff);
+	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
+		sf.frame = frame(sf.code, sf.len, &g, 0, 0);
+		__register_frame(sf.frame);
+	}
 	sf.name = plainname(f->name);
 	s->fn = realloc(s->fn, (s->nfn + 1) * sizeof *s->fn);
 	if (!s->fn)
@@ -1229,12 +2164,19 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 }
 
 void
-qbesljit_bind(QbeSljit *s, void *(*item)(const char *))
+qbesljit_bind(QbeSljit *s, void *(*item)(const char *), int64_t (*tlsoff)(const char *, void **))
 {
 	for (size_t n = s->nbound; n < s->nfn; n++) {
 		SFn *f = &s->fn[n];
-		for (size_t r = 0; r < f->nref; r++)
-			f->ref[r].item = item(f->ref[r].name);
+		for (size_t r = 0; r < f->nref; r++) {
+			SRef *x = &f->ref[r];
+			if (x->tls) {   /* the offset in the block: a constant, or an item's address */
+				void *it;
+				x->off += tlsoff(x->name, &it);
+				x->item = it;
+			} else
+				x->item = item(x->name);
+		}
 		f->bound = 1;
 	}
 	s->nbound = s->nfn;
@@ -1248,6 +2190,24 @@ qbesljit_drop(QbeSljit *s)
 	s->nfn = s->nbound;
 }
 
+/* a function's LSDA and its FDE with the personality, now that the typeinfos have addresses */
+static void
+ehlink(SFn *f)
+{
+	SEh *e = f->eh;
+	uint64_t *ty = xalloc(((size_t)e->nty + 1) * sizeof *ty);
+	Prologue g;
+
+	for (size_t r = 0; r < f->nref; r++)
+		if (f->ref[r].tyid)
+			ty[f->ref[r].tyid] = (uint64_t)(uintptr_t)f->ref[r].item->addr;
+	e->lsda = qmsl_lsda(e->site, e->nsite, e->act, e->nact, e->types, ty, e->nty, e->spec, e->nspec);
+	free(ty);
+	prologue(f->code, f->len, &g);
+	f->frame = frame(f->code, f->len, &g, e->pers, e->lsda);
+	__register_frame(f->frame);
+}
+
 void
 qbesljit_link(QbeSljit *s)
 {
@@ -1257,12 +2217,16 @@ qbesljit_link(QbeSljit *s)
 			continue;
 		for (size_t r = 0; r < f->nref; r++) {
 			SRef *x = &f->ref[r];
-			sljit_uw v = (sljit_uw)(uintptr_t)x->item->addr + (sljit_uw)x->off;
+			sljit_uw v = (x->item ? (sljit_uw)(uintptr_t)x->item->addr : 0) + (sljit_uw)x->off;
+			if (x->tyid)
+				continue;
 			if (x->call)
 				sljit_set_jump_addr(x->at, v, f->xoff);
 			else
 				sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, f->xoff);
 		}
+		if (f->eh)
+			ehlink(f);
 		f->linked = 1;
 	}
 }

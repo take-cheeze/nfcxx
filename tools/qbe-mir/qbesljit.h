@@ -9,17 +9,21 @@
 #define QBESLJIT_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct QbeSljit QbeSljit;
 typedef struct Fn Fn;
+typedef struct Blk Blk;
 
 QbeSljit *qbesljit_new(void);
 void qbesljit_free(QbeSljit *);
 /* f's machine code, or 0 when sljit does not take f (QBEMIR_SLJIT_DEBUG in the environment prints why) */
 void *qbesljit_fn(QbeSljit *, Fn *f);
 /* The symbols the functions compiled since the last bind refer to: item(name) is the MIR item of each name as the IL
-   spells it (a MIR_item_t; an import, or a forward of a definition of the unit). */
-void qbesljit_bind(QbeSljit *, void *(*item)(const char *name));
+   spells it (a MIR_item_t; an import, or a forward of a definition of the unit); tlsoff(name, &item) the offset of a
+   thread-local symbol in qbemir's block of thread-local data (qbemir.tls.base), or 0 and an item whose address is the
+   offset. */
+void qbesljit_bind(QbeSljit *, void *(*item)(const char *name), int64_t (*tlsoff)(const char *name, void **item));
 /* Forget the functions compiled since the last bind (their unit failed). */
 void qbesljit_drop(QbeSljit *);
 /* After MIR_link: each reference patched with its item's address. */
@@ -28,5 +32,18 @@ void qbesljit_link(QbeSljit *);
 void *qbesljit_sym(QbeSljit *, const char *name);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
+
+/* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
+/* the System V class of aggregate type ty (QBE's amd64/sysv.c): in memory, or ncls eightbytes of class Kl or Kd */
+void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_t *align);
+/* the personality for exception tables of kind 1 (C++: ehtype, ehpad, ...) or 2 (an eh.lp cleanup pad), which lands
+   at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
+void *qmsl_personality(int kind);
+/* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
+typedef struct { uint64_t start, len, lp, act; } QmslSite;
+void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,
+                 size_t *nspec, int *types, int *nty);
+unsigned char *qmsl_lsda(QmslSite *v, size_t nv, const unsigned char *act, size_t nact, int types, const uint64_t *ty,
+                         int nty, const unsigned char *spec, size_t nspec);
 
 #endif

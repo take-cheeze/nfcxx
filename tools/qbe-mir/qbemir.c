@@ -286,6 +286,16 @@ pers_gcc(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exce
 	return landat(gccpers, v, a, c, ue, uc);
 }
 
+/* the personality of a function with exception tables of kind 1 (C++) or 2 (eh.lp), for qbesljit.c's unwind tables
+   (the same landing as MIR's code): 0 when the process has no such personality */
+void *
+qmsl_personality(int kind)
+{
+	if (kind == 1)
+		return gxxpers || (gxxpers = (Pers)dlsym(RTLD_DEFAULT, "__gxx_personality_v0")) ? (void *)pers_gxx : 0;
+	return gccpers || (gccpers = (Pers)dlsym(RTLD_DEFAULT, "__gcc_personality_v0")) ? (void *)pers_gcc : 0;
+}
+
 /* ---- thread-local data ----
    MIR's code cannot address thread-local storage (no %fs), so the `thread` data of a context's IL units is laid out
    in one template (QbeMir.tls: a 16-byte header, then each datum at its alignment, in the order of the units), and each
@@ -500,13 +510,47 @@ ehslot(QbeMir *q, MIR_item_t f)
 	return e;
 }
 
-typedef struct { uint64_t start, len, lp, act; } CallSite;
+typedef QmslSite CallSite;
 
 static int
 cscmp(const void *a, const void *b)
 {
 	const CallSite *x = a, *y = b;
 	return x->start < y->start ? -1 : x->start > y->start;
+}
+
+/* an LSDA from its parts: the call sites (sorted here), the action table, the typeinfos' addresses by type id
+   (1..nty-1) when the LSDA has a types table, and the specification lists after it. Shared with qbesljit.c. */
+unsigned char *
+qmsl_lsda(QmslSite *v, size_t nv, const unsigned char *act, size_t nact, int types, const uint64_t *ty, int nty,
+          const unsigned char *spec, size_t nspec)
+{
+	Bytes cs = {0}, l = {0};
+
+	qsort(v, nv, sizeof *v, cscmp);
+	for (size_t n = 0; n < nv; n++) {
+		buleb(&cs, v[n].start);
+		buleb(&cs, v[n].len);
+		buleb(&cs, v[n].lp);
+		buleb(&cs, v[n].act);
+	}
+	bbyte(&l, 0xff);   /* no LPStart: the pads are offsets from the function */
+	if (types) {
+		bbyte(&l, 0x00);   /* types: absolute pointers */
+		buleb(&l, 1 + ulebsize(cs.n) + cs.n + nact + 8 * (size_t)(nty - 1));
+	} else
+		bbyte(&l, 0xff);
+	bbyte(&l, 0x01);   /* call sites: uleb128 */
+	buleb(&l, cs.n);
+	bput(&l, cs.b, cs.n);
+	bput(&l, act, nact);
+	if (types) {
+		for (int t = nty - 1; t >= 1; t--)   /* type id t is the t-th entry before the types' base */
+			bu64(&l, ty[t]);
+		bput(&l, spec, nspec);
+	}
+	free(cs.b);
+	return l.b;
 }
 
 static int
@@ -521,7 +565,6 @@ escmp(const void *a, const void *b)
 static unsigned char *
 mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_frame_t *fr)
 {
-	Bytes cs = {0}, l = {0};
 	CallSite *v = calloc(fr->ncalls + 1, sizeof *v);
 	size_t nv = 0;
 
@@ -538,13 +581,6 @@ mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_fram
 		v[nv].act = st->pad >= 0 ? (uint64_t)e->padact[st->pad] : 0;
 		nv++;
 	}
-	qsort(v, nv, sizeof *v, cscmp);
-	for (size_t n = 0; n < nv; n++) {
-		buleb(&cs, v[n].start);
-		buleb(&cs, v[n].len);
-		buleb(&cs, v[n].lp);
-		buleb(&cs, v[n].act);
-	}
 	if (getenv("QBEMIR_EHDEBUG")) {
 		fprintf(stderr, "qbemir eh: %s at %p+%zu, %zu sites, %zu calls listed\n", MIR_item_name(c, e->func),
 		        (void *)code, len, e->nsite, nv);
@@ -555,24 +591,13 @@ mklsda(MIR_context_t c, EhInfo *e, uint8_t *code, size_t len, const MIR_gen_fram
 			fprintf(stderr, "  type %d %p %s\n", t, a, di.dli_sname ? di.dli_sname : "?");
 		}
 	}
+	uint64_t *ty = calloc((size_t)e->nty + 1, sizeof *ty);
+	for (int t = 1; t < e->nty; t++)
+		ty[t] = e->ty[t] ? *(uint64_t *)e->ty[t]->addr : 0;
+	unsigned char *l = qmsl_lsda(v, nv, e->act, e->nact, e->types, ty, e->nty, e->spec, e->nspec);
+	free(ty);
 	free(v);
-	bbyte(&l, 0xff);   /* no LPStart: the pads are offsets from the function */
-	if (e->types) {
-		bbyte(&l, 0x00);   /* types: absolute pointers */
-		buleb(&l, 1 + ulebsize(cs.n) + cs.n + e->nact + 8 * (size_t)(e->nty - 1));
-	} else
-		bbyte(&l, 0xff);
-	bbyte(&l, 0x01);   /* call sites: uleb128 */
-	buleb(&l, cs.n);
-	bput(&l, cs.b, cs.n);
-	bput(&l, e->act, e->nact);
-	if (e->types) {
-		for (int t = e->nty - 1; t >= 1; t--)   /* type id t is the t-th entry before the types' base */
-			bu64(&l, e->ty[t] ? *(uint64_t *)e->ty[t]->addr : 0);
-		bput(&l, e->spec, e->nspec);
-	}
-	free(cs.b);
-	return l.b;
+	return l;
 }
 
 /* DWARF register numbers of MIR's x86-64 hard registers (rax rcx rdx rbx rsp rbp rsi rdi r8..r15) */
@@ -1561,6 +1586,20 @@ typclass(AClass *a, int ty)
 			a->cls[n] = Kl;
 }
 
+/* the class of aggregate type ty, for qbesljit.c (its parser's types are gone by then: this file keeps them) */
+void
+qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, uint64_t *align)
+{
+	AClass a;
+	typclass(&a, ty);
+	*inmem = a.inmem;
+	*ncls = a.ncls;
+	cls[0] = a.cls[0];
+	cls[1] = a.cls[1];
+	*size = a.size;
+	*align = a.align;
+}
+
 /* MIR's block case for an aggregate argument; gp and fp count the argument registers used so far */
 static MIR_type_t
 blktype(AClass *a, int *gp, int *fp)
@@ -1768,10 +1807,12 @@ conof(Ref r)
 
 /* a thread-local symbol (`thread $x`, or `extern thread`: the same here): the unit's own, or an import of another
    unit's offset made on its first use */
+/* a thread-local symbol as the IL spells it: the unit's own (tls, its offset), or another unit's (an import resolved
+   to its offset) */
 static Sym1 *
-tlssym(Con *c)
+tlslook(const char *raw, const char *fname)
 {
-	char *nm = symname(str(c->sym.id)), *pre;
+	char *nm = symname((char *)raw), *pre;
 	Sym1 *s = symfind(nm);
 
 	if (!s) {
@@ -1783,8 +1824,15 @@ tlssym(Con *c)
 		s = symfind(nm);
 		s->tls = TLS_IMPORT;
 	} else if (s->tls == -1)
-		fail("@%s: $%s is referred to as thread-local data, and is not", fn->name, nm);
+		fail("@%s: $%s is referred to as thread-local data, and is not", fname, nm);
 	free(nm);
+	return s;
+}
+
+static Sym1 *
+tlssym(Con *c)
+{
+	Sym1 *s = tlslook(str(c->sym.id), fn->name);
 	if (!tlsb)
 		fail("@%s: thread-local data without the block", fn->name);
 	return s;
@@ -2527,14 +2575,78 @@ ehdispatch(void)
 	}
 }
 
+/* the static parts of the LSDA of f, a function with C++ exception tables, for its pads[0..npads) (QBE's emit.c
+   ehtabend): padact[k] is 1 + the offset of pad k's action chain, 0 for none (a cleanup); the action table, the
+   specification lists (after the types), whether the LSDA has a types table and its count of type ids (+1). Shared
+   with qbesljit.c. */
+void
+qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **acts, size_t *nacts, unsigned char **specs,
+            size_t *nspecs, int *types, int *nty)
+{
+	Bytes act = {0}, spec = {0};
+	size_t **specoff;
+	int anyspec = f->nehspec != 0;
+	/* the specification lists after the types' base: the function's at 0, then each pad's own */
+	specoff = calloc(npads + 1, sizeof *specoff);
+	if (f->nehspec) {
+		for (uint t = 0; t < f->nehspec; t++)
+			buleb(&spec, (uint64_t)f->ehspec[t]);
+		buleb(&spec, 0);
+	}
+	for (int k = 0; k < npads; k++) {
+		Blk *lp = pads[k];
+		anyspec |= lp->nehspecs != 0;
+		specoff[k] = calloc(lp->nehspecs + 1, sizeof **specoff);
+		for (uint j = 0; j < lp->nehspecs; j++) {
+			specoff[k][j] = spec.n;
+			for (uint t = 0; t < lp->ehspecs[j].n; t++)
+				buleb(&spec, (uint64_t)lp->ehspecs[j].ids[t]);
+			buleb(&spec, 0);
+		}
+	}
+	/* the action chains: the clauses (type ids, or a filter: the negative of its list's offset, less 1), the
+	   function's filter when the pad has no list of its own, then the cleanup; each record's next is 1 when
+	   another follows */
+	for (int k = 0; k < npads; k++) {
+		Blk *lp = pads[k];
+		int nrec, rec = 0;
+		if (!lp->nehact && !(lp->nehspecs || f->nehspec))
+			continue;
+		padact[k] = (int)act.n + 1;
+		nrec = (int)lp->nehact + (lp->nehspecs == 0 && f->nehspec ? 1 : 0) + (lp->ehclean ? 1 : 0);
+		for (uint t = 0; t < lp->nehact; t++) {
+			if (lp->ehact[t] < 0)
+				bsleb(&act, -(int64_t)specoff[k][-lp->ehact[t] - 1] - 1);
+			else
+				bsleb(&act, lp->ehact[t]);
+			bsleb(&act, ++rec < nrec ? 1 : 0);
+		}
+		if (lp->nehspecs == 0 && f->nehspec) {
+			bsleb(&act, -1);
+			bsleb(&act, ++rec < nrec ? 1 : 0);
+		}
+		if (lp->ehclean) {
+			bsleb(&act, 0);
+			bsleb(&act, 0);
+		}
+	}
+	for (int k = 0; k < npads; k++)
+		free(specoff[k]);
+	free(specoff);
+	*types = f->nehty > 1 || anyspec;
+	*nty = f->nehty > 1 ? (int)f->nehty : 1;
+	*acts = act.b;
+	*nacts = act.n;
+	*specs = spec.b;
+	*nspecs = spec.n;
+}
+
 /* the function's EhInfo, for codehook: the call sites' labels as lref data, and the LSDA's static parts (QBE's emit.c
    ehtabend: the action chains, the typeinfos, the specification lists) */
 static void
 ehrecord(Fn *f)
 {
 	EhInfo *e;
-	Bytes act = {0}, spec = {0};
-	size_t **specoff;
 
 	if (!ehkind)
 		return;
@@ -2551,56 +2663,7 @@ ehrecord(Fn *f)
 	e->nsite = nsites;
 	e->padact = calloc(npads + 1, sizeof *e->padact);
 	if (ehkind == 1) {
-		int anyspec = f->nehspec != 0;
-		/* the specification lists after the types' base: the function's at 0, then each pad's own */
-		specoff = calloc(npads + 1, sizeof *specoff);
-		if (f->nehspec) {
-			for (uint t = 0; t < f->nehspec; t++)
-				buleb(&spec, (uint64_t)f->ehspec[t]);
-			buleb(&spec, 0);
-		}
-		for (int k = 0; k < npads; k++) {
-			Blk *lp = pads[k];
-			anyspec |= lp->nehspecs != 0;
-			specoff[k] = calloc(lp->nehspecs + 1, sizeof **specoff);
-			for (uint j = 0; j < lp->nehspecs; j++) {
-				specoff[k][j] = spec.n;
-				for (uint t = 0; t < lp->ehspecs[j].n; t++)
-					buleb(&spec, (uint64_t)lp->ehspecs[j].ids[t]);
-				buleb(&spec, 0);
-			}
-		}
-		/* the action chains: the clauses (type ids, or a filter: the negative of its list's offset, less 1), the
-		   function's filter when the pad has no list of its own, then the cleanup; each record's next is 1 when
-		   another follows */
-		for (int k = 0; k < npads; k++) {
-			Blk *lp = pads[k];
-			int nrec, rec = 0;
-			if (!lp->nehact && !(lp->nehspecs || f->nehspec))
-				continue;
-			e->padact[k] = (int)act.n + 1;
-			nrec = (int)lp->nehact + (lp->nehspecs == 0 && f->nehspec ? 1 : 0) + (lp->ehclean ? 1 : 0);
-			for (uint t = 0; t < lp->nehact; t++) {
-				if (lp->ehact[t] < 0)
-					bsleb(&act, -(int64_t)specoff[k][-lp->ehact[t] - 1] - 1);
-				else
-					bsleb(&act, lp->ehact[t]);
-				bsleb(&act, ++rec < nrec ? 1 : 0);
-			}
-			if (lp->nehspecs == 0 && f->nehspec) {
-				bsleb(&act, -1);
-				bsleb(&act, ++rec < nrec ? 1 : 0);
-			}
-			if (lp->ehclean) {
-				bsleb(&act, 0);
-				bsleb(&act, 0);
-			}
-		}
-		for (int k = 0; k < npads; k++)
-			free(specoff[k]);
-		free(specoff);
-		e->types = f->nehty > 1 || anyspec;
-		e->nty = f->nehty > 1 ? (int)f->nehty : 1;
+		qmsl_ehacts(f, pads, npads, e->padact, &e->act, &e->nact, &e->spec, &e->nspec, &e->types, &e->nty);
 		e->ty = calloc((size_t)e->nty + 1, sizeof *e->ty);
 		for (int t = 1; t < e->nty; t++)
 			if (f->ehty[t]) {
@@ -2609,10 +2672,6 @@ ehrecord(Fn *f)
 				free(s);
 			}
 	}
-	e->act = act.b;
-	e->nact = act.n;
-	e->spec = spec.b;
-	e->nspec = spec.n;
 	EhInfo **slot = ehslot(adding, fitem);
 	e->next = *slot;
 	*slot = e;
@@ -3241,6 +3300,15 @@ slitem(const char *raw)
 	return it;
 }
 
+/* the sljit tier: the offset of a thread-local symbol in the block, or 0 and *item, an import resolved to it */
+static int64_t
+sltls(const char *raw, void **item)
+{
+	Sym1 *s = tlslook(raw, "sljit");
+	*item = s->tls >= 0 ? 0 : s->item;
+	return s->tls >= 0 ? s->tls : 0;
+}
+
 int
 qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 {
@@ -3335,7 +3403,7 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 			addexport(q, strdup(dats[n].name), it, 0);
 	}
 	if (q->sl)
-		qbesljit_bind(q->sl, slitem);
+		qbesljit_bind(q->sl, slitem, sltls);
 	MIR_item_t *fit = xrealloc(0, (nfn + 1) * sizeof *fit);
 	for (size_t n = 0; n < nfn; n++) {
 		void *sl = slcode ? slcode[n] : 0;
