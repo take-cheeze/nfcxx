@@ -281,6 +281,11 @@ typedef struct MClass {
   int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   int ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
                          * OBJ_SLOTS_MAX */
+  /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
+   * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
+  struct MObj *esc_pool[4];
+  long esc_gen;
+  int esc_n;
 } MClass;
 
 /* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
