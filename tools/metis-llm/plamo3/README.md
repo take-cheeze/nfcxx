@@ -128,6 +128,9 @@ translations at once:
   two groups of sequences from two threads: while one group's GEMM is on the card the other does its host work
   (norms, attention, quantization: ~150 ms a pass on h8, which the card otherwise waits for). Past that, h8's
   five threads are the limit (2 x 64 sequences or 3 groups: no faster).
+- Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
+  model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
+  level gave and the traps.
 - h8 is shared: another session's NPU jobs take `~/cache/npu.lock`; run under `flock ~/cache/npu.lock` to time.
 
 ```sh
