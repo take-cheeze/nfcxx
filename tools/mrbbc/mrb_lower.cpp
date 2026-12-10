@@ -6225,46 +6225,6 @@ unsigned multi_ret(Shared &sh, const mrb::Irep &body) {
   return n;
 }
 
-// Floats returned unboxed (docs/notes/mrbbc-pathb.md, "Floats across calls"): a method body that may return a Float an
-// operator left in a double. Its RETURN of R[r] comes right after the + - * or / that writes R[r] (a temporary), or returns
-// a local that such an operator's result is moved into, with no jump landing on the RETURN; the body has no catch table,
-// gives no instance it owns (esc's producer) and no values (multi_ret). The function takes the caller's request on entry
-// (mrbbc_fret_take, in root_frame). Asked, such a RETURN whose operand is unboxed gives the double to the runtime
-// (mrbbc_fret_give) and not a box; else it boxes as before. A call whose value a Float operator reads (lower_irep's
-// fret_site) asks in the branch that calls the body's function (emit_method_branches, mrbbc_fret_ask), and after the call
-// takes the double when one was given (mrbbc_fret_got, mrbbc_fret_val), so its reader works on it. Any other path of the
-// call (a method defined later, method_missing, send, a native method) asks nothing and gives a value as before.
-bool flt_ret(Shared &sh, const mrb::Irep &body) {
-  auto it = sh.flt_ret.find(&body);
-  if (it != sh.flt_ret.end()) return it->second;
-  bool ok = flt_inline() && body.catches.empty() && sh.pruned.count(&body) == 0 && multi_ret(sh, body) == 0;
-  const auto e = sh.esc.find(&body);
-  if (e != sh.esc.end() && e->second.producer) ok = false;
-  bool any = false;
-  if (ok) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
-    const std::set<std::size_t> landing = landing_pcs(body, insns);
-    auto arith = [](const mrb::Insn &m) {
-      return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
-    };
-    std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
-    for (std::size_t i = 1; i < insns.size(); ++i) {
-      const mrb::Insn &in = insns[i];
-      if (in.op == mrb::OP_MOVE && arith(insns[i - 1]) && insns[i - 1].args.at(0) == in.args.at(1) &&
-          in.args.at(0) >= 1 && in.args.at(0) < body.nlocals)
-        locals.insert(in.args.at(0));
-    }
-    for (std::size_t i = 1; i < insns.size(); ++i) {
-      const mrb::Insn &in = insns[i];
-      if (in.op != mrb::OP_RETURN || landing.count(in.pc) != 0) continue;
-      const std::uint32_t r = in.args.at(0);
-      if ((arith(insns[i - 1]) && insns[i - 1].args.at(0) == r && r >= body.nlocals) || locals.count(r) != 0) any = true;
-    }
-  }
-  sh.flt_ret[&body] = ok && any;
-  return ok && any;
-}
-
 // Live roots (docs/notes/mrbbc-pathb.md, "Live roots"; MMC's gctab): the collector marks every register of every frame, so a
 // register whose value the function never reads again keeps that value alive until the register is written. The lowering
 // stores nil into such dead registers at a few points of the control flow, so a collection after them does not keep their
@@ -6420,6 +6380,57 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 
 // whether r is among the registers of list
 bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+
+// Floats returned unboxed (docs/notes/mrbbc-pathb.md, "Floats across calls"): a method body that may return a Float an
+// operator left in a double. Its RETURN of R[r] comes right after the + - * or / that writes R[r] (a temporary), or returns
+// a local that such an operator's result is moved into, with no jump landing on the RETURN; the body has no catch table,
+// gives no instance it owns (esc's producer) and no values (multi_ret). The function takes the caller's request on entry
+// (mrbbc_fret_take, in root_frame). Asked, such a RETURN whose operand is unboxed gives the double to the runtime
+// (mrbbc_fret_give) and not a box; else it boxes as before. A call whose value a Float operator reads (lower_irep's
+// fret_site) asks in the branch that calls the body's function (emit_method_branches, mrbbc_fret_ask), and after the call
+// takes the double when one was given (mrbbc_fret_got, mrbbc_fret_val), so its reader works on it. Any other path of the
+// call (a method defined later, method_missing, send, a native method) asks nothing and gives a value as before.
+bool flt_ret(Shared &sh, const mrb::Irep &body) {
+  auto it = sh.flt_ret.find(&body);
+  if (it != sh.flt_ret.end()) return it->second;
+  bool ok = flt_inline() && body.catches.empty() && sh.pruned.count(&body) == 0 && multi_ret(sh, body) == 0;
+  const auto e = sh.esc.find(&body);
+  if (e != sh.esc.end() && e->second.producer) ok = false;
+  bool any = false;
+  if (ok) {
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    const std::set<std::size_t> landing = landing_pcs(body, insns);
+    auto arith = [](const mrb::Insn &m) {
+      return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
+    };
+    std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
+    for (std::size_t i = 1; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_MOVE && arith(insns[i - 1]) && insns[i - 1].args.at(0) == in.args.at(1) &&
+          in.args.at(0) >= 1 && in.args.at(0) < body.nlocals)
+        locals.insert(in.args.at(0));
+    }
+    for (std::size_t i = 1; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_RETURN || landing.count(in.pc) != 0) continue;
+      const std::uint32_t r = in.args.at(0);
+      if (locals.count(r) != 0) any = true;
+      if (!arith(insns[i - 1]) || insns[i - 1].args.at(0) != r || r < body.nlocals) continue;
+      // (not a sum of Strings or Arrays: the last write of its left operand before it makes no such value)
+      bool other = false;
+      for (std::size_t k = i - 1; k-- > 0;) {
+        const mrb::Insn &w = insns[k];
+        if (ext_prefix(w) || !reg_in(reg_use(w).def, r)) continue;
+        other = w.op == mrb::OP_STRING || w.op == mrb::OP_STRCAT || w.op == mrb::OP_ARRAY || w.op == mrb::OP_ARRAY2 ||
+                w.op == mrb::OP_HASH || w.op == mrb::OP_LOADSYM;
+        break;
+      }
+      if (!other) any = true;
+    }
+  }
+  sh.flt_ret[&body] = ok && any;
+  return ok && any;
+}
 
 // Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape"; the JIT's varargs
 // in miura1729's survey). A method's `*a` is an Array made at every call (mrbbc_bind). When the body only indexes it, asks

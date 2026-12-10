@@ -216,7 +216,10 @@ In order of the expected gain on the programs above:
    Blocks: **done** for blocks that only a builtin iterator yields (see "Blocks that do not escape" in `mrbbc-pathb.md`):
    a literal block of `each`, `map`, `times`, `upto` or `downto` runs in a loop in its maker with a direct call of the
    block's function, with no closure, and the maker's frame stays on the stack when every closure it makes is such a block
-   (the blocks benchmark: 466 M to 198 M instructions). Not done: stack allocation and scalar replacement of objects,
+   (the blocks benchmark: 466 M to 198 M instructions). Floats that would escape into a box: **done** for those that
+   cross calls and indexes, a method's Float return read by an operator, and Float instance variables set from an
+   operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates 1 Float instead of 220,001, nn
+   60,004 instead of 260,004. Not done: Float items of an Array. Not done: stack allocation and scalar replacement of objects,
    blocks given to a program method that only yields them, blocks made by blocks, pooled lambdas, `*args` that a block
    builtin such as `each` walks.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another

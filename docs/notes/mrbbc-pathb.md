@@ -2215,6 +2215,72 @@ Not done:
 - The block's own frame setup (`mrbbc_gc_enter`, which clears the frame with `memset`) and its bind are a third of what
   remains per step; an entry of the block function that takes the item in a register would remove the bind.
 
+#### Floats across calls
+
+Which layouts box a Float: layout 16 never does (the tag byte says Float and the int64 holds the double's bits, so a Float
+is an immediate value there). Layouts 8 and 4 box every Float: a value word is a small integer, a symbol, nil, false,
+true or the address of an object, and no bit pattern is left for a double. mruby 4.0's word boxing loses two bits of the
+double instead; mrbbc keeps Floats exact, so a Float is a `GC_FLT` object. The lowered code works on the doubles itself
+only where a value word is as wide as a pointer (`flt_inline`: layout 8 on a 64-bit host, layout 4 on a 32-bit one), and
+everything below is limited to those.
+
+The unboxed temporaries and locals of "Floats in the lowered code" stopped at the first call, index or instance variable.
+On vec (`V.new(@x + o.x, ...)`, `@x * o.x + ...`) and nn (`w[j] * row[j]` in a block) that left 220,001 and 260,004 boxes.
+Five changes keep them in doubles:
+
+- **Across calls and indexes** (`flt_window_op`, `flt_reg_use`). The instructions whose reads and writes of the frame are
+  all in `reg_use` (GETIDX, SETIDX, GETIV, SETIV, GETUPVAR, a blockless SEND, ARRAY, STRING, ...) may sit between an
+  unboxed temporary's producer and its reader when they do not touch it, and box only the unboxed locals they read (they
+  used to box all of them). A callee never sees the caller's registers, no block reads such a local, and the slot keeps a
+  valid older value for the collector. A blockless call passes nil as its block, so its block register is not read. The
+  liveness of the temporaries takes these reads and writes too, and RETNIL, RETTRUE, RETFALSE and RETSELF box nothing.
+- **Float returns** (`flt_ret`, `fret_site`). A method body whose RETURN comes right after a `+ - * /` (or returns a local
+  such a result is moved into; not a sum whose left operand was last written by a String, Array, Hash or Symbol
+  literal or STRCAT, which is no Float), with no catch table, that is not a producer of owned instances (`esc`) and gives no
+  multiple values, takes a request on entry (`mrbbc_fret_take`, like multi_ret's). A blockless call whose value a Float
+  operator, a Float local or such a return reads asks in the branch that calls the body's function directly
+  (`mrbbc_fret_ask`, in `emit_method_branches`). Asked, the RETURN of an unboxed result gives the double to the runtime
+  (`mrbbc_fret_give`); after the call the caller takes it (`mrbbc_fret_got`, `mrbbc_fret_slot`) as an unboxed result,
+  or reads the register as after any call. Every other path (another method of the name, a redefinition, `send`,
+  `method_missing`, a native method) asks nothing and gets a value. The state is the runtime's, so both tiers of
+  nfcast-rb see it.
+- **Float instance variables** (`MIvar.d`, `MRBBC_W_FLTIV`). An instance variable node can hold a Float unboxed: `val` is
+  the word 8 (below `true`, so the collector skips it, and never a valid value) and the double is in `d`, at four pointers
+  into the node. A SETIV of an operator's unboxed result stores it so (`mrbbc_setiv_flt`). The runtime's readers box it
+  on the first read that needs a value and keep the box in `val` (`ivar_val`: `mrbbc_getiv`, the inline cache's runtime
+  path, `instance_variable_get`, `remove_instance_variable`, `dup` and `clone`, the compatibility layer), so every later
+  read gives the same object. The inline GETIV, and an `attr_reader` inlined at its call site, read the double directly
+  when the reader is a Float operator (`emit_getiv`'s give, `getiv_site`, `mrbbc_getiv_ic_give`); any other reader goes
+  to the runtime, which boxes.
+- **Float arguments of a simple new** (`fnew_site`, `emit_fnew_fast`). The `new` of a class whose `initialize` only sets
+  instance variables from its parameters (`esc_new_fast`'s simple new) takes arguments that operators left unboxed: they
+  are staged as doubles (`mrbbc_flt_stage`) and `mrbbc_new_simple_flt` makes or reuses the instance with those
+  instance variables holding them unboxed. When the simple new does not apply (another class, a redefined `initialize`),
+  the arguments are boxed into their registers and the call's own lowering runs.
+
+Identity stays as it was: a double given out of an instance variable goes only to a Float operator (never to a local, a
+return or another store), so the variable's own box, made when a read needs a value, is the only box of that Float; `dup`
+boxes before it copies, so the copy shares it. The values stored unboxed (an operator's or a method's result) had no box
+yet. `float_across_calls.rb` covers temporaries across sends and indexes, unboxed returns to operators, locals,
+comparisons and arrays, instance variables set by `new` and by SETIV and read by readers, `dup`, `clone` and `freeze`,
+`equal?` and `object_id` of a read twice, Integer, String and mixed values, and redefined `dot` and `Float#+` (mruby's
+`+` opcode ignores the latter, as mrbbc does). `float_ivar_reflect.rb` reads such variables with
+`instance_variable_get`, `instance_variable_set` and `remove_instance_variable` (CRuby's result: the pinned mruby has no
+mruby-metaprog).
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| vec (a 3D vector class, 20,000 steps) | 220,001 | 1 | 113.8 M | 95.1 M |
+| nn (a perceptron, 5,000 epochs) | 260,004 | 60,004 | 73.3 M | 38.1 M |
+| mandel | 5 | 0 | 135.0 M | 137.5 M |
+
+Valgrind instruction counts, layout 8, QBE. Mandelbrot allocates nothing now, but QBE allocates its registers a little
+worse once the locals no longer need boxing at the return. Not done: Float items of an Array (nn's remaining 60,000 are
+`w[j] += ...` stores), a Float returned by a method with a catch table or through a block, a double given out of an
+instance variable to a local (that would need the variable's box to be made later, or its identity to be its bits), a
+free list of dead boxes, and the layouts whose value word is not a pointer (layout 4 on a 64-bit host, layout 8 on a 32-bit one), where
+the lowered code does not read Floats.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
