@@ -1,0 +1,1 @@
+- mrbbc: a top-level constant read (`File`, `::File`) no longer takes a nested class of that name (`LCF::File`), and a top-level read finds the constants and classes of the modules Object includes (`class Object; include RGSS; end`).
