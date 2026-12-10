@@ -85,6 +85,9 @@ Ways to make it faster, not done: `PTRACE_SINGLEBLOCK` (a trap per taken branch,
 count the block), or running code without a line table at full speed between a call and its return (which loses the
 callbacks it makes, `qsort`'s comparator say).
 
+For counts at native speed, `./nfcxx --profile-ir` compiles the counters into the program instead
+(`docs/notes/profile-ir.md`); nfcgrind is its reference in `tests/profile-ir/run.sh`.
+
 ## Limits
 
 - x86-64 Linux only.

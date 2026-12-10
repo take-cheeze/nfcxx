@@ -125,6 +125,7 @@ timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TI
 timeout_given = !ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty?   # an explicit limit is kept for every stage (see the SSA route)
 dump_opts = []
 debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's dbgloc lines)
+ir_count = nil # --profile-ir[=gated|always|nop]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
 
 args = ARGV.dup
 while !args.empty?
@@ -133,6 +134,8 @@ while !args.empty?
   when "-o" then out = args.shift.to_s
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
+  when "--profile-ir" then ir_count = "clone"
+  when /\A--profile-ir=(clone|cold|gated|always|nop)\z/ then ir_count = Regexp.last_match(1)
   when "--profile" then prof_on = 1   # the profiler hooks (docs/notes/profiler.md, "Path B")
   when "-g", /\A-g[0-3]\z/, "-ggdb", /\A-ggdb[0-3]\z/ then debug_on = x != "-g0" && x != "-ggdb0" ? 1 : 0
   when "--no-pie" then nopie = ["--no-pie"]
@@ -215,6 +218,7 @@ if asan_on == 1
   dump_opts.push("--ir-loc", "--ir-scopes")
 end
 die("pathb-cc: --asan and --safe-pointers both replace malloc; use one") unless asan.empty? || safe.empty?
+debug_on = 1 if ir_count # the counters' lines come from the line table
 debug = []
 if debug_on == 1
   debug = ["--debug-lines"]
@@ -387,6 +391,12 @@ if emitter == "mruby"
     end
     exit rc
   end
+end
+
+if ir_count
+  counted = File.join(tmp, "#{n}.ir.s")
+  run!(File.join(ROOT, "scripts", "pathb-ircount.rb"), "--mode=#{ir_count}", s_path, counted)
+  FileUtils.mv(counted, s_path)
 end
 
 unless keep.empty?

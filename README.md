@@ -26,6 +26,8 @@ tests/hs/run.sh           # Haskell inputs: modules, the FFI, packages, nfcxx wi
 ./nfcxx --trace=t.json x.cpp # Chrome/Perfetto trace of the driver steps (docs/notes/tracing.md)
 build/nfcgrind/nfcgrind --collect-from=main --annotate ./x # callgrind-style Ir per function and source line from -g debug info, no valgrind (tools/prof/nfcgrind.c, docs/notes/nfcgrind.md)
 tests/nfcgrind/run.sh     # nfcgrind against callgrind, gcc and Path B -g builds
+./nfcxx --profile-ir x.cpp -o x; NFCXX_PROFILE_IR=x.cg ./x # block counters: callgrind-style Ir per line at native speed, switched at start-up (docs/notes/profile-ir.md)
+tests/profile-ir/run.sh   # --profile-ir against nfcgrind and callgrind, every counter mode, exceptions, -c
 ./nfcc -c x.c -o x.o         # drop-in cc for C, for make/rake/autoconf (docs/notes/realworld.md)
 tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit code>); C++17 evaluation order: docs/notes/eval-order.md
 ./nfcxx x.cpp # GNU extended inline asm (__asm__) on the qbe backend: lowered to out-of-line thunks, x86_64 (docs/notes/inline-asm.md); tests/c/inline_asm_*.c

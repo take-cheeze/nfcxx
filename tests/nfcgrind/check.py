@@ -1,7 +1,7 @@
 """Reads callgrind-format files (nfcgrind's and callgrind's) for tests/nfcgrind/run.sh.
 
   check.py summary OUT                       totals, the self Ir of the program's functions, checks of the file's form
-  check.py compare SRC NFCGRIND CALLGRIND FN...  the self Ir of each FN and of each line of SRC must agree
+  check.py compare [--skip-line=N]... SRC A B FN...  the self Ir of each FN and of each line of SRC (but N) must agree
   check.py calls OUT CALLER CALLEE N         CALLER calls CALLEE N times in all
   check.py fn OUT FN                         prints the self Ir of FN (callgrind's FN'2 and deeper levels summed into FN)
 """
@@ -95,7 +95,10 @@ def main():
         assert p["totals"] == p["total"], f"totals {p['totals']} != sum of cost lines {p['total']}"
         print(f"total={p['total']}")
     elif cmd == "compare":
-        src, a, b, fns = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+        argv = sys.argv[2:]
+        skip = {x.split("=", 1)[1] for x in argv if x.startswith("--skip-line=")}
+        argv = [x for x in argv if not x.startswith("--skip-line=")]
+        src, a, b, fns = argv[0], argv[1], argv[2], argv[3:]
         pa, pb = parse(a), parse(b)
         ok = True
         fa = {fn: v for (ob, fn), v in pa["fn"].items() if fn in fns}
@@ -106,7 +109,7 @@ def main():
             print(f"  {mark:4} fn   {fn:40} nfcgrind={fa.get(fn)} callgrind={fb.get(fn)}")
         la = {l: v for (fl, l), v in pa["line"].items() if fl.endswith(src)}
         lb = {l: v for (fl, l), v in pb["line"].items() if fl.endswith(src)}
-        for l in sorted(set(la) | set(lb), key=int):
+        for l in sorted((set(la) | set(lb)) - skip, key=int):
             mark = "ok" if la.get(l) == lb.get(l) else "DIFF"
             ok &= mark == "ok"
             print(f"  {mark:4} line {src}:{l:<6} nfcgrind={la.get(l)} callgrind={lb.get(l)}")
