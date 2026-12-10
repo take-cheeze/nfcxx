@@ -2,11 +2,12 @@
 
 `tools/qbe-mir` compiles QBE IL (what Path B, and any other front end of `3rd/qbe`, writes) to machine code in memory,
 in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is no `.s` file, assembler, linker,
-`dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: today `lib/eval`, `lib/ffi` and
-the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the result.
+`dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` can use it (opt-in, see
+"nfceval" below); `lib/ffi` and the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the
+result.
 
 ```
-scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
+scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
 tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test) through qbemir
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
@@ -196,6 +197,20 @@ about 0.45 ms and links and compiles all of it (eager) in about 1.2 ms, against 
 **MIR issues worked around:**
 - `MIR_get_global_item` crashes on anonymous items.
 - MIR's GVN crashes on a memory operand without a base register, so constant addresses are loaded into a register.
+
+## nfceval
+
+`lib/eval`'s qbemir route (`NFCEVAL_JIT=qbemir` or `Engine::set_route`; `eval.md`, "In process through qbemir") runs a
+snippet in process through qbemir: the driver, still in a child process, writes the snippet's IL
+(`NFCXX_PATHB_IL=1 nfcxx -c`, i.e. `pathb-ssa-build --il=OUT --il-only`: no QBE, no assembler), and the host compiles it
+with a lazily linked context, `qbemir_init`, and `qbemir_sym("nfceval_entry")`. The IL is cached next to nfceval's
+shared objects and the machine code in `<cache>/qbemir` (`qbemir_cache`; `qbemir_cache_save` after each call), so a warm
+run starts no driver and compiles nothing. Contexts are never freed (exit handlers and pointers into the code). Hosts
+`dlopen` `build/qbe-mir/libqbemir.so`, which `scripts/setup-qbe-mir.sh` links from the same objects as `libqbemir.a`
+with a version script exporting only `qbemir_*`, so a host needs no MIR to build (or links `libqbemir.a` with
+`-DNFCEVAL_QBEMIR_STATIC`). `tests/eval/run.sh` runs nfceval's host test this way (Path B). Cold, it saves the back end's
+tail (QBE, assembler, link: about 0.5 s of 3-4 s, the rest is the front end); warm, it takes 1-6 ms per distinct
+snippet (the IL is translated again before the cached code is used) against 0.1-0.2 ms for `dlopen`.
 
 ## Next
 

@@ -138,7 +138,9 @@ inline void take_status(Child& c) {
   c.status_fd = -1;
 }
 
-inline bool spawn(Child& c, const std::vector<std::string>& args, const std::string& logfile) {
+// ENV: "NAME=VALUE" settings added to the driver's environment (null: none).
+inline bool spawn(Child& c, const std::vector<std::string>& args, const std::string& logfile,
+                  const std::vector<std::string>* env = nullptr) {
   std::vector<char*> argv;
   for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
   argv.push_back(nullptr);
@@ -169,6 +171,8 @@ inline bool spawn(Child& c, const std::vector<std::string>& args, const std::str
     // A host that ignores SIGCHLD passes SIG_IGN across exec, and then the driver's own children are reaped on their own: their exit
     // status is lost. The driver gets the default disposition.
     ::signal(SIGCHLD, SIG_DFL);
+    if (env)
+      for (const std::string& kv : *env) ::putenv(const_cast<char*>(kv.c_str()));  // the strings live on in this copy of memory
     // The driver runs in a grandchild, so that this process can wait for it and pass its exit code on through the pipe, whatever
     // the host did with SIGCHLD. This process is in the same process group, so a timeout kills it and the driver together.
     pid_t gc = ::fork();
@@ -247,9 +251,10 @@ inline void abandon(Child& c) {
 }
 
 // Runs the driver and waits; returns its output, sets STATUS (exit code, -1 killed by the timeout, -2 spawn failed).
-inline std::string run_driver(const std::vector<std::string>& args, const std::string& logfile, unsigned timeout_s, int& status) {
+inline std::string run_driver(const std::vector<std::string>& args, const std::string& logfile, unsigned timeout_s, int& status,
+                              const std::vector<std::string>* env = nullptr) {
   Child c;
-  if (!spawn(c, args, logfile)) {
+  if (!spawn(c, args, logfile, env)) {
     status = -2;
     return std::string("fork failed: ") + std::strerror(errno);
   }
