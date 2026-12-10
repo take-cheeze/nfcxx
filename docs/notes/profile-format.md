@@ -128,6 +128,12 @@ Rules:
 
 `prof2sql` stores the rows in `sites(allocs, alloc_bytes, frees)`; the `(outside)` and `(overflow)` rows have calls 0.
 
+## Names and caller chunks (prototype, format version 1)
+
+The string table (tid 0) holds names from `dladdr`, or the name a caller gave with `__nfcxx_prof_name` (the nfcast JIT's loops,
+`docs/notes/profiler.md`, "nfcast JIT"), which wins. `__nfcxx_prof_chunk(tid, data, bytes)` writes `{ tid, count = bytes }` and the
+bytes, under the file's lock, at the time of the call; the reserved tids a caller may use are listed here as they are taken.
+
 ## Open items
 
 - Confirm the record layout and size buckets (the size-to-cost fit in the design discussion) before writing the binary

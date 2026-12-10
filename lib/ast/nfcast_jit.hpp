@@ -35,6 +35,7 @@ struct Code {
   // deopt site k's unit (see Site). Returns 0 when the loop ran to its end, else the number of the site it stopped at.
   int (*fn)(std::int64_t* regs, int entry) = nullptr;
   int kind = 0;              // the TierLoopState::Kind it was made for
+  std::string name;          // "nfcast_jit:<chunk>:<line>:<while|repeat|for>": its name for perf and the profiler
   int nregs = 0;             // registers REGS has
   std::vector<char> reg_float;  // per register: 1 when it holds a float (its IEEE double bits), 0 an integer
   std::vector<char> reg_tab;    // per register: 1 when it holds a table (its Table* word): a live-in table, never assigned by the loop

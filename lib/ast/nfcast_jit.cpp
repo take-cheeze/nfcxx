@@ -2142,9 +2142,9 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
   {
     static const char* const kinds[] = {"while", "repeat", "for", "for"};
-    std::string name = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
-                       std::to_string(loop->line) + ":" + (kind >= 0 && kind < 4 ? kinds[kind] : "loop");
-    perf_note(*code, bytes, name);
+    code->name = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
+                 std::to_string(loop->line) + ":" + (kind >= 0 && kind < 4 ? kinds[kind] : "loop");
+    perf_note(*code, bytes, code->name);
   }
   return code;
 #else

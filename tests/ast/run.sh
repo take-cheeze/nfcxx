@@ -110,10 +110,18 @@ for be in $backends; do
      ! grep -qx "55" "$out/two.out" || ! grep -qx "6765" "$out/two.out" || ! "$out/check_any" "$out/two.prof" | grep -q "sites=2 pairs=21902 threads=1"; then
     echo "FAIL $be ast profile two units"; cat "$out/two.out"; head -5 "$out/two.err"; "$out/check_any" "$out/two.prof" 2>&1 | head -3; prof_ok=0; fail=1
   fi
+  # The JIT's loops (docs/notes/profiler.md, "nfcast JIT"): the host calls the runtime around each run of a loop's machine code, and
+  # names the loop's site; how many runs there are depends on when each loop is taken over, so the check is the names and the pairing.
+  rm -f "$out/jit.prof"
+  if ! (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_PROFILE=1 NFCXX_PROFILE="$out/jit.prof" "$out/driver" --jit jit.lua > "$out/jit.out" 2> "$out/jit.err") ||
+     ! grep -q "^25000250000" "$out/jit.out" || ! "$out/check_any" "$out/jit.prof" > /dev/null ||
+     ! grep -qa "nfcast_jit:jit.lua:7:for" "$out/jit.prof" || ! grep -qa "nfcast_jit:jit.lua:11:while" "$out/jit.prof"; then
+    echo "FAIL $be ast profile jit"; cat "$out/jit.out"; head -5 "$out/jit.err"; "$out/check_any" "$out/jit.prof" 2>&1 | head -3; prof_ok=0; fail=1
+  fi
   rm -f "$out/plain.prof"
   (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCXX_PROFILE="$out/plain.prof" "$out/driver" fib.lua > "$out/plain.out") && grep -qx "6765" "$out/plain.out" && test ! -e "$out/plain.prof" ||
     { echo "FAIL $be ast profile: a profile written without NFCAST_TIER_PROFILE"; fail=1; prof_ok=0; }
-  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile, and no profile without NFCAST_TIER_PROFILE"
+  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile, the JIT's loops are named sites, and no profile without NFCAST_TIER_PROFILE"
   # The compute count (docs/notes/profiler.md, "Next steps", item 3): State::stats.node_evals counts the interpreter's node evaluations
   # only in a build with -DNFCAST_COUNT_NODES (the default build compiles the counter out, so its count is 0). This block builds the
   # whole engine and the driver once more with that define, into $out/count, and runs tests/ast/counts/loop.lua there: it makes exactly
