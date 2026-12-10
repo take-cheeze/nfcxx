@@ -168,6 +168,10 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
     'BC2CPP_SELF_REGISTERING' => '1',
     # sig/bc2cpp describes RPG engine classes that the optcarrot program does not define (RBS_SIGNATURES would abort).
     'BC2CPP_SIG_DIRS' => '',
+    # COLD_COMPACT (cold_compact.rb): BC2CPP_COLD_LIST reaches bc2cpp through the inherited environment. Unset, bc2cpp
+    # reads the world's sig/bc2cpp/cold_methods.txt, profiled on the RPG engine's sweep, not on optcarrot; an
+    # optcarrot list comes from scripts/bc2cpp/cold_list_from_ir.rb over a run of the generated code built with
+    # `nfcxx --profile-ir`, or BC2CPP_COLD_PROFILE's counters.
     'BC2CPP_SHARDS' => PROBE_SHARDS.to_s
   }
   base_env.merge!(OptcarrotSealedBuild.environment(sealed_gems))

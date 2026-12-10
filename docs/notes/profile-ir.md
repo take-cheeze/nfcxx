@@ -16,6 +16,13 @@ callgrind_annotate --inclusive=yes prog.1234.cg    # or KCachegrind
 with its counters off (the runtime is a weak reference). The gcc backend has no counters: `--backend=gcc --profile-ir` is
 refused, and so is the gcc fallback of a default build whose Path B compile failed.
 
+bc2cpp reads these files for its cold method list: `bc2cpp/scripts/bc2cpp/cold_list_from_ir.rb` lists the compiled methods
+of the generated sources that a profiled run never entered (or entered at most N times), for COLD_COMPACT
+(`bc2cpp/tools/bc2cpp/cold_compact.rb`). It reads lines, not only `fn=` names, because Path B inlines one method's body into
+another's, and it skips the line-table artifacts it met: a function's first instructions carry the line of the code before
+it, and the code of a lambda with parameters (or of a line that opens or closes a function or lambda) the line of the first
+like it in the unit.
+
 ## How
 
 `scripts/pathb-cc.rb --profile-ir` turns the line table on (as `-g` does) and passes QBE's assembly through
