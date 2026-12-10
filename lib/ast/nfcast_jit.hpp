@@ -5,9 +5,11 @@
 // number the code uses, is made by the interpreter's own call path through a helper; the callee's error leaves the loop as the
 // interpreter's does, and a result of another kind than the code expects finishes the statement in the interpreter.
 // Off unless TierOptions::jit is set (the test driver takes --jit); off altogether on any host but x86-64 Linux.
-// The compiled loops can be profiled by a sampling profiler built in (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"), opt-in.
+// The compiled loops can be profiled by a sampling profiler built in (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"), opt-in,
+// and counted exactly, instruction by instruction (Code::counts, "JIT counts"), opt-in too.
 #pragma once
 #include <cstddef>
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -90,12 +92,49 @@ struct Code {
   };
   std::vector<PcLine> pc_lines;
   void* prof = nullptr;  // the profiler's record of this code while it is registered (nfcast_jitprof.cpp), else null
+
+  // ---- exact counts (nfcast_jitprof.hpp, "count"; docs/notes/ast.md, "JIT counts") ----
+  // When counting is on, compile() cuts the code into segments (straight runs entered only at their first instruction: at the entry,
+  // at every jump target, after every conditional jump, jump and return) and puts a counter update before each, so that each
+  // instruction of the loop ran as often as its segment's counter says. The counters are in the mapping, after the code (COUNTS, one
+  // word per segment, NSEG of them). The instructions and the lines above (insn_starts, pc_lines, code_bytes) are those of the code
+  // with the updates in it; COUNT_INSNS names the loop's own instructions in it (not the updates'), with their segment and line.
+  std::uint64_t* counts = nullptr;
+  std::uint32_t nseg = 0;
+  struct CountInsn {
+    std::uint32_t offset;  // in the code as mapped
+    std::uint32_t seg;
+    int line;
+  };
+  std::vector<CountInsn> count_insns;
+  struct CountCall {  // a call the code makes (`mov rax, imm64; call rax`): to the interpreter's helpers
+    std::uint32_t seg;
+    int line;
+    std::uintptr_t callee;
+    const char* callee_name;  // the helper's name (jit_pow, jit_call_helper, ...), or null
+  };
+  std::vector<CountCall> count_calls;
+  std::uint32_t count_flag_safe = 0;  // the updates made without touching the flags (where they are live: see compile)
+  void* count_rec = nullptr;          // the counting runtime's record of this code while it is registered, else null
+
+  // ---- tier-up (docs/notes/ast.md, "JIT tier-up") ----
+  // When compile() is given a threshold, the code counts the iterations of the loop it took over in word TIERUP_WORD of REGS, and at
+  // the top of an iteration where the count has reached the threshold it leaves (the site kTierUpSite): run() writes the live-ins back
+  // and returns kRunTierUp with ST the state of the iteration about to run, so the interpreter goes on and the tier asks the C tier for
+  // the loop. TIERUP_COUNT carries the count from one run to the next (run() loads it into the word and stores it back); the tier sets
+  // it back to 0 to wait another threshold, or to kTierUpNever.
+  int tierup_word = -1;
+  mutable std::int64_t tierup_count = 0;
 };
+
+constexpr int kTierUpSite = 0x7FFFFFFF;  // what the code returns when it leaves for the tier-up
+constexpr std::int64_t kTierUpNever = INT64_MIN;  // a count that never reaches a threshold
 
 // The code of the loop LOOP, which is a `while`, `repeat` or numeric `for` (KIND: the TierLoopState::Kind it is entered with). The
 // types of its live-ins are the types of their values in the frame F, now (the loop is compiled for them). Null with WHY set when the
 // loop is not in the subset (docs/notes/ast.md, "JIT" lists it).
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why);
+// TIERUP > 0: the code counts its iterations and leaves after that many (see Code::tierup_word); 0: it never does.
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup = 0);
 
 // The entry guard: every live-in holds a value of its type (an integer, a float, or a table). Checked at every takeover; nothing runs
 // unless it holds.
@@ -106,6 +145,10 @@ bool entry_ok(const Frame& f, const Code& c);
 // kRunStop: the loop ended there, a break or the end of a repeat). A callee's error is raised from run() by the exception.
 constexpr int kRunGo = -1;
 constexpr int kRunStop = -2;
+// What run() returns when the iterations counted for the tier-up reached the threshold: the code left at the top of an iteration, the
+// live-ins are in the frame, ST is the state of the iteration about to run, and the loop goes on in the interpreter from there (as
+// kRunGo).
+constexpr int kRunTierUp = -3;
 
 // Runs the code from the state ST (the state of a FOR_INT loop at the top of an iteration, see TierLoopState) with the guard holding.
 // Returns 0 when the loop ran to its end, and writes the live-ins that the loop assigns back to the frame: the interpreter goes on
