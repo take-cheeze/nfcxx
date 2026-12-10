@@ -15,7 +15,7 @@ int __nfcxx_smul64_ovf(long a, long b) {
 
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
  * precise roots (MRBBC_GC_CONSERVATIVE 0, the default), see "the collector". */
-static MrbbcGCFrame *gc_top = NULL;
+MrbbcGCFrame *gc_top = NULL; /* (mrbbc_rt_gc_top: the lowered code links and unlinks its frames itself, RT_DIRECT) */
 #define PROTECT_MAX 64
 static const MV *protected_root[PROTECT_MAX];
 /* the protected values of the context that runs: the root context's array, or a fiber's own (see "Fiber") */
@@ -189,7 +189,7 @@ static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name);
 
 /* The class each method body is defined on, by the method's number (the TDEF's class; Object for a top-level def). A SUPER
  * looks from the superclass of that class. */
-static MClass *pending_alias_owner = NULL;
+MClass *pending_alias_owner = NULL; /* (mrbbc_rt_alias_owner, RT_DIRECT) */
 /* the instance variable of the run-time accessor (MDef.ivar) a lookup has just found, for mrbbc_dyn_attr_call */
 static const char *pending_dyn_ivar = NULL;
 /* the block of the define_method entry (MDef.proc) a lookup has just found, for mrbbc_dm_call; NULL for any other entry */
@@ -903,7 +903,7 @@ RT_SHARED const char *class_name(const MV *v);
  * cached), so a name buffer that changes under the same pointer never hits an entry made for another name. Each cache has an
  * epoch that its entries must match: a collection (it may free an object, its ivar nodes, or a class) bumps both, and a
  * change of any method table, include list or superclass bumps the method cache's. */
-static unsigned long ivar_epoch = 1, meth_epoch = 1;
+unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_rt_meth_epoch, RT_DIRECT) */
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
 typedef struct MethCache { const void *cls; const char *name; MDef *def; struct MClass *where; unsigned long epoch; } MethCache;
 /* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables), 64 on a microcontroller, whose SRAM
@@ -3730,7 +3730,7 @@ MV *mrbbc_blk_home(const MV *blk) {
 /* A return out of a block. The value is pending for home: every call on the way returns at once (mrbbc_unwinding is
  * checked after each call of a method or a block) until the function whose frame is home takes it (mrbbc_unwind_take),
  * and that function returns the value. */
-RT_STATE(int unwind_pending, 0);
+int unwind_pending = 0; /* (mrbbc_rt_unwind_pending, RT_DIRECT) */
 RT_STATE(int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
 RT_STATE(MV *unwind_home, NULL);
 static MV unwind_value = MRBBC_NIL_INIT;
@@ -8548,8 +8548,8 @@ long mrbbc_mret_take(void) {
  * the method's function, which takes the request on entry, before anything can raise or call. Asked, a return of a Float
  * the method holds in a double gives the double here and not a box; the caller takes it right after the call. Like
  * mrbbc_mret_req, the state is the runtime's, so both tiers of nfcast-rb see it. */
-static long mrbbc_fret_req, mrbbc_fret_given;
-static double mrbbc_fret_d;
+long mrbbc_fret_req, mrbbc_fret_given; /* (mrbbc_rt_fret_req, mrbbc_rt_fret_given and mrbbc_rt_fret_d, RT_DIRECT) */
+double mrbbc_fret_d;
 void mrbbc_fret_ask(void) {
   mrbbc_fret_req = 1;
   mrbbc_fret_given = 0;
@@ -20628,6 +20628,16 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
 
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
  * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
+/* RT_DIRECT (mrb_lower.cpp's frame_link_ir) writes a record in place: a pointer-sized word a field, n a long as wide */
+typedef char gc_frame_words[offsetof(MrbbcGCFrame, base) == sizeof(void *) && offsetof(MrbbcGCFrame, n) == 2 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, pin) == 3 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, alias_owner) == 4 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, own) == 5 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, clo) == 6 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, error) == 7 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrame, saved_error) == 8 * sizeof(void *) && sizeof(long) == sizeof(void *)
+                                ? 1
+                                : -1];
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
   f->base = frame;

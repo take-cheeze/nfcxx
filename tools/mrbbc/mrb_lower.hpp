@@ -52,8 +52,11 @@ struct LowerOptions {
   // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
-  bool no_enter_inline = false;
-  bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic  // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
+  bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
+  bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
+  // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
+  bool no_rt_direct = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
