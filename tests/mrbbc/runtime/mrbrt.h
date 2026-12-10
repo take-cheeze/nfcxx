@@ -182,6 +182,9 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
 void mrbbc_clo_open(const MV *blk, const MV *recv);
+/* The same for a closure a block makes (its frame, home and nd disp frames): listed on the record of each of those frames
+ * that is on the stack, and owning each that is on the heap. */
+void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd);
 void mrbbc_gc_leave_open(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
@@ -712,6 +715,7 @@ void mrbbc_vargs_fill(MV *dst, long pos, long cap);
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
 void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit);
 void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit);
+void mrbbc_vrest_ask(long pos, const MV *arg, const MV *ext);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);

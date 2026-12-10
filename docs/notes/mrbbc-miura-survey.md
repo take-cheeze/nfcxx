@@ -262,9 +262,14 @@ In order of the expected gain on the programs above:
    locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
    Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Not done: an instance returned two levels up or
    made by an operator method (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a
-   catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values reused, a Float
+   catch table, `BLOCK` values reused, a Float
    returned from a protected region or by a block to a loop other than sum, inject and map, Float locals of a function
-   with a catch table or that a block reads or sets, `*args` passed whole to a method that only indexes it.
+   with a catch table or that a block reads or sets. `*args` passed whole to a method that only indexes it, the frame
+   of a block with a `map`, `select` or `reject` site and a frame with a catch table on the stack, and a native mark
+   callback that reads an Array with unboxed Float items: **done** (see "Rest parameters passed to a method that
+   indexes them, map frames of blocks and of protected bodies" in `mrbbc-pathb.md`; 1,216 M to 861 M instructions and
+   900,000 Arrays to none on its micro-benchmark, and 1,355 M to 1,127 M, 500,000 heap frames and 100,000 closures to
+   none on the map-in-a-block one).
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

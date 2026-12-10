@@ -3389,6 +3389,102 @@ Not done:
 - A reader of more than `GETIV; RETURN` (`def x = @x * 1.0`, `def x; @x; end` with a line of code before), and readers
   with parameters.
 
+#### Rest parameters passed to a method that indexes them, map frames of blocks and of protected bodies
+
+Three items left over by "Rest parameters that do not escape", "Array arguments passed on and calls with a receiver",
+"Map frames on the stack, Hash and Range loops" and "Float items of Arrays".
+
+**A rest parameter passed whole** (`vrest_pass_site`, `vrest_pass_sites`, `vrest_pass_ask`, `vrest_pass_make` in
+`mrb_lower.cpp`; `mrbbc_vrest_ask` in `mrbrt.c`). `def f(*a) = dist(a)`, where `dist` only indexes its parameter
+(`vargs_body`), made the Array at the `MOVE` of R(rest) (a `force` of `vrest_plan`). That `MOVE d R(rest)` is now one
+more use that keeps the count: d is argument pos of a blockless `SEND` or `SSEND` of 1 to 14 positional arguments and no
+keywords, a few instructions later (no jump lands on them, they leave d alone and do not read R(rest)), and some method
+of the call's name takes pos as values (`vargs_method`). The call becomes a site of the kind `vargs_sites` makes (a third
+kind of `VargsArg`, beside a literal and a parameter passed on): `vrest_pass_sites` adds it to the site of the call, or
+makes one, and keeps as asked only the methods that take every fused position.
+
+- An asked branch calls `mrbbc_vrest_ask(pos, d, ext)`: while d holds the count, the callee is asked with the frame's
+  extra registers `ext[1..n]` as the items (`mrbbc_vargs_ask`), which it copies into its own slot at its entry
+  (`mrbbc_vargs_fill`), before anything can run. When d holds an Array (more than eight arguments, or one an earlier use
+  made), nothing is asked and the callee gets the Array.
+- Every other path makes the Array (`mrbbc_vrest_make`): the prelude of an id that is not asked (a method defined later,
+  another class's method of the name, `method_missing`, a native method), and `emit_vargs_fallback` when another
+  lowering of the call runs (a builtin of the name, the shared dispatcher). R(rest) keeps that Array from then on when
+  it still holds the count, so a callee that keeps or changes the Array shares it with the caller's later reads (a
+  redefinition to `def pick(p, i) = (p << :more; p[i])` and the caller's `a.size` after it agree). The ask reads d, not
+  R(rest), which may be dead and cleared (`live_clears`).
+
+`f(*a)` to a method whose own rest only is indexed was already done by the forwarding splat call ("Rest parameters
+that do not escape"): the callee binds the vector of the frame's registers with `mrbbc_vrest_bind`.
+
+**Map frames of blocks** (`iter_open_chain`, `iter_open_block`, `iter_open_whole`, `iter_open_below` in
+`mrb_lower.cpp`; `mrbbc_clo_open_nested`, `frame_record`, `clo_open_frame` in `mrbrt.c`). A block with a `map`,
+`select` or `reject` site had its frame on the heap, and so was never run directly by its creator's loop. Its frame now
+stays on the stack under the conditions of a method's (`iter_open_frame`: every closure it makes is a site's block, and
+the blocks of those three kinds make no closure), when the block is made in a method or the main program at any depth
+(`iter_open_chain`: not in a class body, whose frame is the class's, and lambdas and `define_method` bodies have no
+sites). Such a block may also be run directly by its creator's loop (`iter_block_ok` takes `iter_open_whole`), so a
+method whose `each` block maps keeps its own frame on the stack too.
+
+The closure the other path opens refers to the block's frame, its home and its disp: the frames of the block's
+lexical ancestors. `mrbbc_clo_open_nested(blk, recv, nd)` resolves each of them as `frame_live` searches the frames
+(this stack's chain of records, then the chains of the contexts that resumed this fiber):
+
+- a frame on the stack (a record whose `own` is NULL): the closure is listed on its outermost record, as
+  `mrbbc_clo_open` lists a method's closure, and that record's exit or a raise past it copies the frame to the heap and
+  gives the copy to the listed closures (`frame_close`);
+- a frame on the heap with a running record: the closure keeps its owner (`own`), as `mrbbc_clo_own_nested` makes it;
+- a frame on the heap with no record (a frame that a running closure keeps): the closure keeps the frame itself, which
+  is its own owner (`mrbbc_frame_alloc`).
+
+Every lexical ancestor of such a block that keeps its frame on the stack must then close it at its exit, though it
+opens nothing itself: `iter_open_below` sets `Ctx::open_frame` (`mrbbc_gc_leave_open`, which costs a test when nothing
+was listed) on a method, the main program or a block that has such a block below it at any depth.
+
+**Frames with a catch table.** `iter_open_frame` no longer leaves out a function with a catch table. Its regions run in
+functions of their own with records of the same frame, pushed after the function's own record; the closure is listed
+on the outermost record of the frame, the function's own, which lives as long as the frame. A raise that a region of
+the function rescues closes the records above the guard's (`frames_close_to`), which hold no list; one that leaves the
+function closes its record as before.
+
+**A native mark callback reading an Array with unboxed Float items** (`foreign_marking` in `mrbrt.c`). A gem's mark
+callback (`mrbbc_foreign_new_marked`, a CRuby extension's `dmark`) may read an Array through the runtime's accessors in
+the middle of a collection. `ary_of` then boxed its unboxed items (`ary_flt_seen`): when the collector had traced the
+Array already (its unboxed items are words it skips), nothing marked the new boxes and the sweep freed them, so the
+Array's items pointed at freed Floats after the collection. The traversal of a foreign object now counts the callback
+(`foreign_marking`), and `ary_flt_seen` marks each box it makes while it runs. Under MMTk, where a scan may not
+allocate, the items stay unboxed instead (words that `mrbbc_gc_mark` skips), and the next read outside the collection
+boxes them. `native_program` (`run_native_program.sh`) checks it: a native `Holder` whose mark callback reads the
+items of a literal Array the program filled with Floats, and marks only the Array, across two collections.
+
+Callgrind instruction counts, layout 8, QBE (`MRBBC_GC_STATS=2` for the allocations):
+
+| Program | Before | After | Allocations before | after |
+| --- | --- | --- | --- | --- |
+| vpass: `f(*a) = dist(a) + 1`, `g(*a) = pick(a, 1) + pick(a, -1)`, `o.via(*a) = norm(a)`, 300,000 rounds | 1,216.2 M | 861.4 M | 900,000 Arrays | none |
+| mapblk: `m.each { \|row\| t += row.map { }.size + row.select { }.size }` and a `map` in a `begin`/`rescue`, 100,000 rounds | 1,355.5 M | 1,127.3 M | 500,000 heap frames, 100,000 closures | none |
+| vrest_it (previous section) | 1,155.0 M | 1,155.0 M | 200,000 Arrays | 200,000 Arrays |
+
+The bench2 programs do not change (arrays 58.18 M, blocks 197.20 M, iters 473.11 M, mandel 106.13 M, nn 33.75 M,
+strings 92.89 M, vec 80.13 M, before and after; the same allocations).
+
+`vrest_pass.rb` covers 0 to 10 arguments through constant, negative, register and Range indexes, a literal beside the
+rest, optional and post parameters, a rest made before the pass, a pass in a loop, Strings, calls with a receiver, a
+class method, a parameter passed on again, `method_missing`, another class's method that keeps its argument,
+`__send__`, and redefinitions of the callee at run time. `blocks_iter_open_block.rb` (CRuby's run) covers a Lazy's
+map, select and reject made in an `each` block and in nested blocks, kept past the method and forced after it, a
+counter of the method updated by the block after it returned, a raise out of the block, a block run as a closure by a
+program method, a block in a Fiber, a method and a block with a rescue and with an ensure, and Strings in the copied
+frames.
+
+Not done:
+
+- A rest passed whole to a call with a block, keywords or a splat, and a block's rest parameter (`vrest_plan` takes
+  methods only).
+- An opened closure whose block makes closures of its own (its closures' frames would need the same resolution), and
+  blocks in class bodies.
+- A native mark callback under MMTk sees the unboxed words, not Floats.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):

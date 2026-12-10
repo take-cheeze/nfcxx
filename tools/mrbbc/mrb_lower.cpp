@@ -210,6 +210,8 @@ struct VargsArg {
   std::size_t array_idx = 0;
   std::string slot;
   int param = -1;  // a parameter of the caller passed on (vargs_pass): its slot "vargs" param, fused when its bit is set
+  int vrest = -1;  // a rest parameter that is not made (vrest_pass_sites): R(rest), and the frame's first extra register
+  unsigned vext = 0;
 };
 struct VargsCall {
   std::vector<VargsArg> args;
@@ -3628,8 +3630,22 @@ std::string method_call(Shared &sh, int m, const std::string &argv, const std::s
 
 // The array of a fused argument (vargs_sites) made in dst: a literal's from its items' slot, and a parameter passed on
 // (vargs_pass) from its slot when its caller fused it (mrbbc_vargs_make; else dst holds the array already).
+// A rest parameter that is not made, passed on whole (vrest_pass_sites): the ask of an asked branch (mrbbc_vrest_ask, with
+// the argument's register, a copy of R(rest), and the frame's extra registers), and the Array made in dst for any other
+// path (mrbbc_vrest_make, which R(rest) keeps from then on). The names are the registers' (Ctx::reg's).
+std::string vrest_pass_ask(const VargsArg &a) {
+  auto r = [](unsigned i) { return "%" + std::to_string(kFirstReg + static_cast<int>(i)); };
+  return "(eval (call void &\"mrbbc_vrest_ask\" (const long " + num(a.pos) + ") " + r(a.reg) + " " + r(a.vext) + "))";
+}
+std::string vrest_pass_make(const VargsArg &a, const std::string &dst) {
+  auto r = [](unsigned i) { return "%" + std::to_string(kFirstReg + static_cast<int>(i)); };
+  return "(eval (call void &\"mrbbc_vrest_make\" " + dst + " " + r(static_cast<unsigned>(a.vrest)) + " " + r(a.vext) + "))";
+}
+
 void emit_vargs_make(Ctx &c, const VargsArg &a, const std::string &dst) {
-  if (a.param < 0) {
+  if (a.vrest >= 0) {
+    c.line(vrest_pass_make(a, dst));
+  } else if (a.param < 0) {
     c.line("(eval (call void &\"mrbbc_ary_lit\" " + dst + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
   } else {
     c.line("(eval (call void &\"mrbbc_vargs_make\" " + dst + " $\"" + a.slot + "\" " + c.vmask + " (const long " +
@@ -3665,6 +3681,10 @@ void emit_vargs_prelude(Ctx &c, const VargsCall &va, const std::string &id, cons
 std::string vargs_asks(const VargsCall &va, const std::string &vmask) {
   std::string out;
   for (const VargsArg &a : va.args) {
+    if (a.vrest >= 0) {
+      out += vrest_pass_ask(a) + " ";
+      continue;
+    }
     if (a.param >= 0) {
       out += "(eval (call void &\"mrbbc_vargs_pass\" (const long " + num(a.pos) + ") $\"" + a.slot + "\" " + vmask +
              " (const long " + num(1LL << a.param) + "))) ";
@@ -6369,6 +6389,7 @@ bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSit
   return any;
 }
 
+bool iter_open_whole(const Shared &sh, const mrb::Irep &body);
 // mrbbc_yield does no more for the block than the direct call: it has no &b (mrbbc_blk_param reads the yield's handed block)
 // and no keyword parameters (mrbbc_dm_kw), and is not a lambda's or a define_method's body. Its frame is on the stack (a heap
 // block takes its closure from mrbbc_blk_enter): it makes no closure, or only blocks of its own sites that keep its frame on the
@@ -6377,7 +6398,8 @@ bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
   if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
   const auto d = sh.depth.find(&body);
   if (d == sh.depth.end() || d->second < 1 || d->second > kMaxDepth) return false;
-  if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)))
+  if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) &&
+      !iter_open_whole(sh, body))
     return false;
   const std::vector<mrb::Insn> b = mrb::decode_iseq(body);
   if (!b.empty() && b[0].op == mrb::OP_ENTER) {
@@ -6701,12 +6723,61 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
     c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
            " $\"frame\" %4 %3 %5 (const long " + nd + ")))");
     if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(dst) + " (const long " + nd + ")))");
+    if (s.open)  // (map frames of blocks: its frame, home and disp, nd + 1 frames)
+      c.line("(eval (call void &\"mrbbc_clo_open_nested\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + " (const long " +
+             num(sh.depth.at(&c.irep)) + ")))");
     return;
   }
   c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
          " $\"frame\" $\"frame\"))");
   if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
   if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
+}
+
+// Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Map frames of blocks and of protected bodies"): a block's
+// frame may be opened as a method's is (iter_open_frame) when the block is made in a method or the main program at any depth
+// (not in a class body, whose frame never closes; lambdas and define_method bodies have no sites). A closure the block's
+// map, select or reject site opens refers to the block's frame, its home and its disp, the frames of its lexical
+// ancestors: mrbbc_clo_open_nested lists it on the record of each of those frames that is on the stack, and takes the
+// owner of each that is on the heap. So each ancestor whose frame is on the stack closes it when it goes
+// (iter_open_below: mrbbc_gc_leave_open).
+bool iter_open_chain(const Shared &sh, const mrb::Irep &irep) {
+  return sh.block_ids.count(&irep) != 0 && (sh.block_method.count(&irep) != 0 || sh.main_blocks.count(&irep) != 0);
+}
+// Whether a block may open a closure on its frame (the static half of iter_open_frame): a map, select or reject site of the
+// block whose own block makes no closure. Every BLOCK of the block being a site is checked by iter_open_frame.
+bool iter_open_block(const Shared &sh, const mrb::Irep &body) {
+  if (!iter_open_chain(sh, body)) return false;
+  for (const auto &e : iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) {
+    const int kind = e.second.kind;
+    if ((kind == kItMap || kind == kItSelect || kind == kItReject) && !makes_frame_closure(*e.second.body)) return true;
+  }
+  return false;
+}
+// Whether iter_open_frame keeps a block's frame on the stack: every closure it makes is a site's block, and some are the
+// opened blocks of map, select or reject sites, which make no closure. Such a block may be run directly (iter_block_ok).
+bool iter_open_whole(const Shared &sh, const mrb::Irep &body) {
+  if (!iter_open_block(sh, body)) return false;
+  std::map<std::size_t, const IterSite *> at;
+  const std::map<std::size_t, IterSite> sites = iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block);
+  for (const auto &e : sites) at[e.second.block_pc] = &e.second;
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
+    if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(body, in.args[1], in.pc))) continue;
+    const auto k = at.find(in.pc);
+    if (in.op != mrb::OP_BLOCK || k == at.end()) return false;
+    const int kind = k->second->kind;
+    if ((kind == kItMap || kind == kItSelect || kind == kItReject) && makes_frame_closure(*k->second->body)) return false;
+  }
+  return true;
+}
+// Whether a block below irep (at any depth) may open a closure that refers to irep's frame (iter_open_block): irep's exit
+// then closes its frame (mrbbc_gc_leave_open), which costs nothing when nothing was opened.
+bool iter_open_below(const Shared &sh, const mrb::Irep &irep) {
+  for (const mrb::Irep &child : irep.reps) {
+    if (iter_open_block(sh, child) || iter_open_below(sh, child)) return true;
+  }
+  return false;
 }
 
 // A method's or the main program's frame stays on the stack also when some of its closures are the blocks of map, select or
@@ -6718,7 +6789,7 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
 // when the frame goes (mrbbc_gc_leave_open, or a raise past it) the frame is copied to the heap and the closures it lists
 // take the copy, as Lua closes its upvalues. Until then the closure reads and writes the frame itself, as the code does.
 bool iter_open_frame(Ctx &c, const mrb::Irep &irep, std::map<std::size_t, IterSite> &sites) {
-  if ((c.kind != Kind::Method && c.kind != Kind::Main) || !irep.catches.empty()) return false;
+  if (c.kind != Kind::Method && c.kind != Kind::Main && !(c.kind == Kind::Block && iter_open_chain(c.sh, irep))) return false;
   std::map<std::size_t, IterSite *> at;
   for (auto &e : sites) at[e.second.block_pc] = &e.second;
   std::vector<IterSite *> open;
@@ -7822,6 +7893,7 @@ struct VrestPlan {
   std::set<std::size_t> arycat;                  // `LOADNIL x; MOVE x+1 R(rest); ARYCAT x` of a forwarding splat
   std::map<std::size_t, unsigned> splat_send;    // the call of that splat (pc -> x)
   std::map<std::size_t, bool> iter;              // the SENDB of an iter_inline loop over a copy (vrest_iter_site) -> value read
+  std::map<std::size_t, std::map<unsigned, unsigned>> pass;  // a call passing a copy whole (vrest_pass_site): pc -> pos -> reg
 };
 
 // The calls that may see a method's locals by name: such a method keeps its Array.
@@ -7949,7 +8021,77 @@ std::map<std::size_t, IterSite> vrest_stack_sites(const std::map<std::size_t, It
   return out;
 }
 
-VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const Params &p) {
+const VargsBody *vargs_method(Shared &sh, int m);
+
+// Rest parameters passed whole to a method that only indexes them (docs/notes/mrbbc-pathb.md, "Rest parameters passed to
+// a method that indexes them"): insns[idx] is a MOVE d R(rest) of a temporary d, and d is argument pos of a blockless
+// SEND or SSEND of 1 to 14 positional arguments and no keywords, a few quiet instructions later (no jump lands on them,
+// they leave d alone and do not read R(rest)), where some method of the call's name takes pos as values (vargs_method).
+// The call is then a site of vargs_sites's kind (vrest_pass_sites): its asked branches hand the callee the extra
+// registers (mrbbc_vrest_ask), and every other path makes the Array (mrbbc_vrest_make).
+bool vrest_pass_site(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
+                     const std::set<std::size_t> &targets, const std::function<bool(const mrb::Insn &, unsigned)> &quiet,
+                     VrestPlan &v) {
+  const unsigned d = insns[idx].args.at(0);
+  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 17; ++j) {
+    const mrb::Insn &m = insns[j];
+    if (targets.count(m.pc) != 0) return false;
+    if ((m.op == mrb::OP_SEND || m.op == mrb::OP_SSEND) && m.args.size() >= 3 && !ext_prefix(m)) {
+      const unsigned a = m.args[0], n = m.args[2] & 0x0f, k = m.args[2] >> 4;
+      if (k != 0 || n == 0 || n > 14 || d <= a || d > a + n) return false;
+      const auto named = sh.methods_named.find(sym_at(irep, m.args[1], m.pc));
+      if (named == sh.methods_named.end()) return false;
+      bool takes = false;
+      for (int id : named->second) {
+        const VargsBody *vb = vargs_method(sh, id);
+        takes = takes || (vb != nullptr && vb->caps.count(d - a) != 0);
+      }
+      if (!takes) return false;
+      v.pass[m.pc][d - a] = d;
+      return true;
+    }
+    if (!quiet(m, d)) return false;
+  }
+  return false;
+}
+
+// The calls of a method whose rest parameter is passed on whole (vrest_pass_site), added to vsites: each passed copy is an
+// argument the call's asked branches take as values; the methods asked are those that take every argument of the site.
+void vrest_pass_sites(Shared &sh, const VrestPlan &v, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                      VargsSites &vs) {
+  if (!v.on || v.pass.empty()) return;
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const auto it = v.pass.find(insns[idx].pc);
+    if (it == v.pass.end()) continue;
+    const mrb::Insn &in = insns[idx];
+    auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
+    if (named == sh.methods_named.end()) continue;
+    auto at = vs.calls.find(idx);
+    if (at == vs.calls.end()) {
+      VargsCall call;
+      call.recv = in.op == mrb::OP_SEND;
+      for (int m : named->second) {
+        if (vargs_method(sh, m) != nullptr) call.ids.insert(m);
+      }
+      at = vs.calls.emplace(idx, call).first;
+    }
+    for (const auto &pp : it->second) {
+      VargsArg arg;
+      arg.pos = pp.first;
+      arg.reg = pp.second;
+      arg.array_idx = SIZE_MAX;
+      arg.vrest = static_cast<int>(v.reg);
+      arg.vext = v.ext;
+      at->second.args.push_back(arg);
+      for (auto id = at->second.ids.begin(); id != at->second.ids.end();) {
+        const VargsBody *vb = vargs_method(sh, *id);
+        if (vb == nullptr || vb->caps.count(pp.first) == 0) id = at->second.ids.erase(id); else ++id;
+      }
+    }
+  }
+}
+
+VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params &p) {
   VrestPlan v;
   if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
   const unsigned R = static_cast<unsigned>(1 + p.req + p.opt);
@@ -8032,12 +8174,13 @@ VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const P
         }
       }
       if (!done) done = vrest_iter_site(sh, irep, insns, idx, kind, targets, quiet, v, claimed);
+      if (!done) done = vrest_pass_site(sh, irep, insns, idx, targets, quiet, v);
       if (done) continue;
     }
     v.force.insert(in.pc);
   }
   // worth it only when some use keeps the count
-  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty() || !v.iter.empty();
+  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty() || !v.iter.empty() || !v.pass.empty();
   v.reg = R;
   return v;
 }
@@ -8465,6 +8608,10 @@ void emit_vargs_fallback(Ctx &c, const VargsSites &vs, std::size_t idx, std::str
   if (it == vs.calls.end() || taken) return;
   std::string add;
   for (const VargsArg &a : it->second.args) {
+    if (a.vrest >= 0) {
+      add += "  " + vrest_pass_make(a, c.reg(a.reg)) + "\n";
+      continue;
+    }
     if (a.param >= 0) {
       add += "  (eval (call void &\"mrbbc_vargs_make\" " + c.reg(a.reg) + " $\"" + a.slot + "\" " + c.vmask +
              " (const long " + num(1LL << a.param) + ")))\n";
@@ -10736,6 +10883,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
   c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
            !iter_open_frame(c, irep, iter_sites);
+  if (!c.heap && !c.open_frame && kind != Kind::Class && iter_open_below(sh, irep)) c.open_frame = true;  // (map frames of blocks)
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
@@ -11664,9 +11812,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return true;
   };
   // self calls that pass literal arrays as runs of values (vargs_sites)
-  const VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
+  VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
     return plain_pc(from, pc) && pc != pend_leave;
   }, kind == Kind::Method);
+  vrest_pass_sites(sh, vrest, irep, insns, vsites);  // and the calls that pass a rest parameter on (vrest_pass_site)
   // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
   // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
   // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register

@@ -41,3 +41,25 @@ class Pair
 end
 puts Pair.new(1).nil?
 puts Counter.new(7).value
+# Holder (driver.cpp) marks an Array by reading it in its mark callback: an Array whose Float items the lowered code
+# stored unboxed keeps them unboxed through the collection, and they read the same after it
+def fill(n)
+  a = [0.0, 0.0, 0.0, 7]
+  i = 0
+  while i < 3
+    a[i] = n * 1.5
+    n += 1.0
+    i += 1
+  end
+  a
+end
+h = nil
+held = fill(2.0)
+h = Holder.new(held)
+h.collect
+junk = []
+40.times { |i| junk << "s#{i}" * 4 << [i * 0.5] }
+h.collect
+puts h.marked
+puts held[0] + held[1] + held[2]
+puts held.inspect
