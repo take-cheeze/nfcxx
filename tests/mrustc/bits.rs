@@ -12,6 +12,11 @@ fn pat(s: &mut [u32]) -> u32 {
     }
 }
 
+// An array's IntoIter folds through a struct with an unsized last field (PolymorphicIter<[T]>).
+fn owned<I: IntoIterator<Item = S>, S: AsRef<str>>(p: I) -> Vec<String> {
+    p.into_iter().map(|s| s.as_ref().to_string()).collect()
+}
+
 fn main() {
     let x: u32 = black_box(0x1234_5678);
     let y: u64 = black_box(0x0123_4567_89ab_cdef);
@@ -40,4 +45,5 @@ fn main() {
     // TypeId: the address of mrustc's __typeid_ object of each type.
     let any: Vec<Box<dyn std::any::Any>> = vec![Box::new(5u32), Box::new(String::from("x"))];
     println!("{} {} {} {}", any[0].is::<u32>(), any[0].is::<i32>(), any[1].is::<String>(), any[1].downcast_ref::<String>().unwrap());
+    println!("{:?} {:?}", owned(black_box(["ab"])), owned(["x", "yz", "w"]));
 }

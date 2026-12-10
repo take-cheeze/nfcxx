@@ -272,6 +272,8 @@ def type_deref_once(ty, types)
     if fat_rest?(rest, types)
       ap = array_parts(rest)
       return [ap[0], :slice_elem] if ap && ap[1].nil?
+      # A struct whose last field is unsized (`&mut PolymorphicIter<[T]>`): the place is the struct, at the data pointer.
+      return [rest, nil] if !$borrow && types[rest] && !types[rest][:fields].empty?
       return [nil, :fat]
     end
     return [rest, nil]
@@ -2797,7 +2799,12 @@ functions.each do |fn|
         place = m[1].strip
         rhs = m[2].strip
         from = stmts.size
-        regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+        # A zero-sized value stored through a pointer (Box::new of a ZST: `(*p) = =v`, p dangling) writes nothing;
+        # its local slots have a byte (the C ABI's), which a store through the pointer must not touch.
+        unless !$borrow && place.include?("*") && rhs.start_with?("=") &&
+               is_zst_ty((place_type(place, types, locals, params) rescue nil), types)
+          regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+        end
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
           # The value is complete: the obligations inside the place are owed from here.
@@ -3190,7 +3197,8 @@ functions.each do |fn|
           when "transmute", "transmute_unchecked"
             if arg_vals.size >= 1 && !ret_void   # a zero-sized result has nothing to store
               v, at = arg_vals[0]
-              if dest_agg && v.start_with?("%")
+              if dest_agg && (v.start_with?("%") || v.start_with?("(const "))
+                # A scalar (a register or a constant, `transmute::<usize, Alignment>(8)`) into an aggregate: stored.
                 spt = at ? rust_type_to_pathb(at, types) : "unsigned_long"
                 spt = "unsigned_long" if spt.start_with?("(") && !spt.start_with?("(ptr")
                 stmts << "(store #{spt} #{dest_addr} #{v})"
@@ -4043,7 +4051,65 @@ functions.each do |fn|
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
             t = iparams[0] || "u8"
             t = t.sub(/^(?:&|&mut\s+|&move\s+|\*const\s+|\*mut\s+|\*move\s+)/, "")
-            if (t.start_with?("[") && t.end_with?("]") && !t.include?(";")) || t == "str" || t.start_with?("dyn")
+            # The unsized tail: a struct whose last field is unsized (ArcInner<[u8]>) has a fixed head before it.
+            head = 0; head_al = 1
+            while types[t] && types[t][:size] == 18446744073709551615 && !types[t][:fields].empty?
+              last = types[t][:fields].max_by { |f| f[:off] }
+              head += last[:off]; head_al = [head_al, types[t][:align]].max
+              t = last[:type].strip
+            end
+            if (head > 0 || head_al > 1 || t.start_with?("dyn")) && arg_vals.size >= 1 && fat_rest?(t, types)
+              # size = head + tail size rounded up to the alignment (the larger of the head's and the tail's); a dyn
+              # tail's size and alignment are in its vtable (drop, size, align), a slice's from its length.
+              mp = regi; meta = regi + 1; regi += 2
+              stmts << "(let %#{mp} (ptr unsigned_long) (offset #{arg_vals[0][0]} 8))"
+              mt = t.start_with?("dyn") ? "(ptr unsigned_long)" : "unsigned_long"
+              stmts << "(let %#{meta} #{mt} (load #{mt} %#{mp}))"
+              if t.start_with?("dyn")
+                p1 = regi; ts = regi + 1; p2 = regi + 2; ta = regi + 3; regi += 4
+                stmts << "(let %#{p1} (ptr unsigned_long) (offset %#{meta} 8))"
+                stmts << "(let %#{ts} unsigned_long (load unsigned_long %#{p1}))"
+                stmts << "(let %#{p2} (ptr unsigned_long) (offset %#{meta} 16))"
+                stmts << "(let %#{ta} unsigned_long (load unsigned_long %#{p2}))"
+                ts = "%#{ts}"; ta = "%#{ta}"
+              else
+                es, ea = type_size_align(t == "str" ? "u8" : t[1...-1].strip, types)
+                r = regi; regi += 1
+                stmts << "(let %#{r} unsigned_long (wmul unsigned_long %#{meta} (const unsigned_long #{[es, 1].max})))"
+                ts = "%#{r}"; ta = "(const unsigned_long #{[ea, 1].max})"
+              end
+              # al = max(head_al, ta): c * head_al + (1 - c) * ta, c = (ta < head_al).
+              c = regi; cl = regi + 1; nc = regi + 2; a1 = regi + 3; a2 = regi + 4; al = regi + 5; regi += 6
+              stmts << "(let %#{c} bool (lt.u unsigned_long #{ta} (const unsigned_long #{head_al})))"
+              stmts << "(let %#{cl} unsigned_long (iconv unsigned_long %#{c}))"
+              stmts << "(let %#{nc} unsigned_long (wsub unsigned_long (const unsigned_long 1) %#{cl}))"
+              stmts << "(let %#{a1} unsigned_long (wmul unsigned_long %#{cl} (const unsigned_long #{head_al})))"
+              stmts << "(let %#{a2} unsigned_long (wmul unsigned_long %#{nc} #{ta}))"
+              stmts << "(let %#{al} unsigned_long (wadd unsigned_long %#{a1} %#{a2}))"
+              if iname == "align_of_val"
+                v = "%#{al}"
+              else
+                # A dyn tail starts at the head rounded up to its alignment.
+                round = ->(x) do
+                  m = regi; s = regi + 1; nm = regi + 2; o = regi + 3; regi += 4
+                  stmts << "(let %#{m} unsigned_long (wsub unsigned_long %#{al} (const unsigned_long 1)))"
+                  stmts << "(let %#{s} unsigned_long (wadd unsigned_long #{x} %#{m}))"
+                  stmts << "(let %#{nm} unsigned_long (not unsigned_long %#{m}))"
+                  stmts << "(let %#{o} unsigned_long (and unsigned_long %#{s} %#{nm}))"
+                  "%#{o}"
+                end
+                start = t.start_with?("dyn") ? round.("(const unsigned_long #{head})") : "(const unsigned_long #{head})"
+                e = regi; regi += 1
+                stmts << "(let %#{e} unsigned_long (wadd unsigned_long #{start} #{ts}))"
+                v = round.("%#{e}")
+              end
+              if ty != "unsigned_long"
+                r = regi; regi += 1
+                stmts << "(let %#{r} #{ty} (iconv #{ty} #{v}))"
+                v = "%#{r}"
+              end
+              store_dest.call(v)
+            elsif (t.start_with?("[") && t.end_with?("]") && !t.include?(";")) || t == "str" || t.start_with?("dyn")
               inner = t == "str" ? "u8" : (t.start_with?("dyn") ? "u8" : t[1...-1].strip)
               es, ea = type_size_align(inner, types)
               ea = 1 if ea == 0
@@ -4057,7 +4123,7 @@ functions.each do |fn|
                   r3 = regi; regi += 1
                   stmts << "(let %#{r3} #{ty} (wmul #{ty} %#{r2} (const #{ty} #{es})))"
                   store_dest.call("%#{r3}")
-                elsif iname == "align_of_val" && ea != 1
+                elsif iname == "align_of_val"
                   store_dest.call("(const #{ty} #{ea})")
                 else
                   r3 = regi; regi += 1
