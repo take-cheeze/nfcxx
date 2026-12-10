@@ -2431,7 +2431,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	if (ndyn)   /* the dynamic allocs' area: none yet */
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), dynslot, SLJIT_IMM, 0);
 	sf.dyn = ndyn > 0;
-	sf.dynoff = dynslot;
+	sf.dynoff = dynslot + SLJIT_LOCALS_OFFSET;   /* (from sp: SLJIT_MEM1(SLJIT_SP) is that much above) */
 	curhot = 0;
 	if (s->tier) {   /* tiering: count the entry; loopend[b] when b jumps back (a loop's last block) */
 		curhot = xalloc(sizeof *curhot);

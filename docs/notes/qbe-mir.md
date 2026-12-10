@@ -86,7 +86,7 @@ in process:
 **Frame and return addresses.** Path B lowers `__builtin_return_address(0)`, `__builtin_frame_address(0)` and a global
 register variable on `%rsp` to calls of `__pathb_retaddr`, `__pathb_frameaddr` and `__pathb_sp`, helpers that read
 QBE's frame (rbp-based) from inside the call. qbemir defines them the same way, per target (`qarch_pbframe`; x86-64
-asm: `8(%rbp)`, `%rbp`, the caller's `%rsp`; riscv64: `8(s0)`, `s0`, `sp`): the code hook makes MIR keep the frame pointer in every function with a frame, and MIR's
+asm: `8(%rbp)`, `%rbp`, the caller's `%rsp`; riscv64: `8(s0)`, `s0`, `sp`; aarch64: `[x29, 8]`, `x29`, `sp`): the code hook makes MIR keep the frame pointer in every function with a frame, and MIR's
 prologue (`mov %rbp,-8(%rsp); lea -8(%rsp),%rbp`) leaves the same frame record as `push %rbp; mov %rsp,%rbp`. A
 function that calls one is never inlined into its callers (MIR would read its caller's frame): `call()` makes such a
 call a real one, as for functions with exception tables. Two things differ from native code and the tests allow for
@@ -861,8 +861,8 @@ each, behind a small interface:
 
 | file | interface | what it holds |
 |---|---|---|
-| `tools/qbe-mir/qbemir-<arch>.c` | `qbemir-arch.h` | QBE's `Target` for the parser; the C ABI class of an aggregate (`AClass`: in memory, or one or two parts of a class at an offset) and how MIR passes it (`qarch_blktype`: a block type, or `MIR_T_UNDEF` for its parts as scalars); the unwind rules of MIR's frame (CIE and FDE instructions from the code hook's `MIR_gen_frame_t`); the code cache's call relocations; the cycle counter; Path B's frame helpers (`qarch_pbframe`); and for `qbemir-elf.c` (`qbemir-elf.h`) the ELF machine, GDB's view of MIR's prologue and the inline asm object's relocations |
-| `tools/qbe-mir/qbesljit-<arch>.c` | `qbesljit-arch.h` | the sljit tier's calls and parameters beyond sljit's own (the classification, raw instructions that load and store the argument registers and call), the prologue sljit writes (read back for the FDE), the test of this thread's exception flag off the thread pointer (`qsl_tpoff`, `qsl_tptest`), the tier-up stub (its target word, which calls through the stub's cell read too), and tierhot with the floating point scratch registers kept |
+| `tools/qbe-mir/qbemir-<arch>.c` | `qbemir-arch.h` | QBE's `Target` for the parser; the C ABI class of an aggregate (`AClass`: in memory, or up to `QARCH_MAXCLS` parts, each of a class at an offset: AArch64's HFAs have four) and how MIR passes it (`qarch_blktype`: a block type, or `MIR_T_UNDEF` for its parts as scalars); the unwind rules of MIR's frame (CIE and FDE instructions from the code hook's `MIR_gen_frame_t`); the code cache's call relocations; the cycle counter; Path B's frame helpers (`qarch_pbframe`); and for `qbemir-elf.c` (`qbemir-elf.h`) the ELF machine, GDB's view of MIR's prologue and the inline asm object's relocations |
+| `tools/qbe-mir/qbesljit-<arch>.c` | `qbesljit-arch.h` | the sljit tier's calls and parameters beyond sljit's own (the classification, raw instructions that load and store the argument registers and call), the prologue sljit writes (read back for the FDE), sp's move below a call's stack arguments where sljit keeps its own saves at sp (`qsl_spadj`, AArch64), the test of this thread's exception flag off the thread pointer (`qsl_tpoff`, `qsl_tptest`), the tier-up stub (its target word, which calls through the stub's cell read too), and tierhot with the floating point scratch registers kept |
 
 Each header lists its interface at the top; a new target defines all of it. Everything else in qbemir.c, qbemir-elf.c
 and qbesljit.c is the same for every target (the dynamic allocs, the loop counters in registers, calls through the
@@ -1014,6 +1014,8 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 - **Path B's markers:** an AArch64 nfcxx marks functions returning through x8 (`# pathb-hidden-entry`, `-thunk`,
   `-ind`); `qarch_markerasm` turns them into the asm entries and thunks.
 - **TLS, env, atomics:** as on x86-64 (portable).
+- **Path B's frame helpers** (`qarch_pbframe`): `__pathb_retaddr` reads [x29, 8], `__pathb_frameaddr` is x29,
+  `__pathb_sp` is sp (MIR keeps the frame record at x29).
 
 **sljit tier** (`qbesljit-aarch64.c`):
 - **Calls and parameters** beyond sljit's own as AAPCS64 has them (the classification above; x8 for the hidden
@@ -1025,20 +1027,22 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 - **Unwinding:** sljit's prologue is read back (`stp x29, x30, [sp, -N]!`, or `sub sp` and `stp` for a larger frame,
   the stores of the saved x and d registers, `mov x29, sp`, and qbesljit's own `sub sp` after it), with a row after
   each instruction (`QslPrologue`'s `at`, `spat`), so that GDB stopped inside the prologue unwinds too.
+- **Exceptions:** the test after a call with a landing pad reads this thread's flag off `tpidr_el0` (`mrs x0,
+  tpidr_el0; ldr x0, [x0, off]`, an `add` of the high part past 4 KiB: `qsl_tpoff`, `qsl_tptest`).
 - **Tiering:** the stub is `ldr x16, 8; br x16` and the 8-byte target (16 bytes); tierhot keeps q0-q7 and q16-q31.
 
 **Tests** (qemu-aarch64, `QBEMIR_ARCH=aarch64`):
 
 | test | result |
 |---|---|
-| `run.sh` | 94 passed, 0 failed (x86-64's 95 but `dark.ssa`, which QBE skips on arm64; `abi10`, `conaddr` and `abi_cc` with gcc-built hosts, `expected-aarch64`) |
-| `cache.sh` | 91 passed (318 functions from the cache), 0 failed |
+| `run.sh` | 95 passed, 0 failed (x86-64's 96 but `dark.ssa`, which QBE skips on arm64; `abi10`, `conaddr` and `abi_cc` with gcc-built hosts, `expected-aarch64`) |
+| `cache.sh` | 92 passed (325 functions from the cache), 0 failed |
 | `cache-trim.sh` | 109 passed, 0 failed |
 | `eh-host.sh` (arm64 IL from Path B on the host, the host program by `aarch64-linux-gnu-g++`) | ok |
-| `gdb-jit.sh` (`gdb-multiarch` against `qemu-aarch64 -g`) | 14 ok, 0 failed |
-| `sljit.sh --cases` | 94 and 94 (`--eager`) passed; 92 with every function sljit's (`vararg1`, `vararg2` left to MIR: `tests/qbe-mir/sljit/refused-aarch64`); exceptions ok; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
-| `tierup.sh` | ok (kernels, exceptions, landing pads; 1, 5 and 100 threads) |
-| `cases.sh` (Path B's arm64 IL) | 66 ok, 7 failed, 1 skipped, 1 x86-only (`cpu_supports`): x86-64's 5 known failures (nfcxx's step), `eh_exception_ptr` and `eval_order_calls` (below) |
+| `gdb-jit.sh` (`gdb-multiarch` against `qemu-aarch64 -g`) | 18 ok, 0 failed (line numbers and the `.cfi`-only asm helper included) |
+| `sljit.sh --cases` | 95 and 95 (`--eager`) passed; 93 with every function sljit's (`vararg1`, `vararg2` left to MIR: `tests/qbe-mir/sljit/refused-aarch64`); exceptions (and dynamic allocs) ok; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
+| `tierup.sh` | ok (QBE's tests at 1 and 2, kernels, exceptions, landing pads; 1, 5 and 100 threads; in the background too) |
+| `cases.sh` (Path B's arm64 IL) | 70 ok, 7 failed, 1 skipped, 1 x86-only (`cpu_supports`): x86-64's 5 known failures (nfcxx's step), `eh_exception_ptr` and `eval_order_calls` (below); the frame and return address cases pass |
 
 **Not done:**
 - Path B's front end is the host's: its IR's ABI decisions are x86-64's. A function returning a class through a
