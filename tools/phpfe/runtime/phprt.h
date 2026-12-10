@@ -125,6 +125,10 @@ void phprt_run_main(const char *path);
 /* PATH (registered) run in the global scope; RET gets its return value (lib/poly's eval) */
 void phprt_run_file(PV *ret, const char *path);
 void phprt_run_prelude(PFn fn);
+/* lib/poly: a context's own declarations, forgotten when it ends (phprt_obj.c); the class NAME or NULL */
+void phprt_world_mark(int64_t mark[4]);
+void phprt_world_reset(const int64_t mark[4]);
+PClass *phprt_class_lookup(const char *name);
 void phprt_unset_global(const PV *key);
 /* Reflection: the serialized array of a function, a method or a class (php_lower.cpp's reflect_fn, reflect_class). */
 void phprt_fn_reflect(PFn fn, const char *refl);

@@ -1,5 +1,5 @@
 // nfcpoly host test: exit status 0 when every check passes. Run by tests/poly/run.sh, which builds it with nfcxx together
-// with lib/poly/nfcpoly.cpp and the language backends it defines TEST_RUBY / TEST_LUA / TEST_PYTHON / TEST_AST / TEST_JS / TEST_GO / TEST_ASTRO for.
+// with lib/poly/nfcpoly.cpp and the language backends it defines TEST_RUBY / TEST_LUA / TEST_PYTHON / TEST_AST / TEST_JS / TEST_GO / TEST_ASTRO / TEST_PHP for.
 //
 // The checks that every language must pass are written once and run per language through the snippet builders of Lg;
 // what only one language can express follows, then the checks that share one Context between languages.
@@ -2304,6 +2304,181 @@ static int go_child(const std::string& mode) {
 }
 #endif
 
+#ifdef TEST_PHP
+// PHP (lib/poly/nfcpoly_php.cpp): tools/phpfe's lowering run by nfcast's IR interpreter. Not in `langs`: PHP code is
+// statements (`return` gives the value) over $variables, which the shared snippets do not write.
+static void php_tests() {
+  g_lang = "php";
+  std::printf("-- [php] values, arrays, bound functions, variables and classes, errors, contexts one after another\n");
+  {  // values and arrays
+    Context ctx;
+    CHECK(ctx.eval<int>("php", "return 1 + 2;") == 3);
+    CHECK(ctx.eval<int>("php", "<?php return 6 * 7;") == 42);  // with or without the open tag
+    CHECK(ctx.eval<double>("php", "return 7 / 2;") == 3.5);
+    CHECK(ctx.eval<std::string>("php", "return 'ab' . str_repeat('c', 2);") == "abcc");
+    CHECK(ctx.eval<std::string>("php", "return \"a\\0b\";").size() == 3);
+    CHECK(ctx.eval<bool>("php", "return 1 < 2;"));
+    CHECK(ctx.eval<long long>("php", "return 2 ** 40;") == (1LL << 40));
+    CHECK(ctx.eval_value("php", "return null;").is_nil());
+    CHECK(ctx.eval<int>("php", "return 1;") == 1);
+    CHECK(ctx.eval<int>("php", "$x = 5;") == 1);              // no return: include's 1
+    CHECK(ctx.eval<int>("php", "return $x * 2;") == 10);      // the top level's variables are globals and persist
+    CHECK((ctx.eval<std::vector<int>>("php", "return [3, 1, 2];") == std::vector<int>{3, 1, 2}));
+    CHECK((ctx.eval<std::vector<std::vector<int>>>("php", "return [[1, 2], [3]];") == std::vector<std::vector<int>>{{1, 2}, {3}}));
+    CHECK(ctx.eval_value("php", "return [];").is_array());
+    CHECK(!ctx.eval_value("php", "return ['a' => 1];").is_array());  // a map is a script value
+    CHECK(throws<nfcpoly::ConversionError>([&] { ctx.eval<std::vector<int>>("php", "return ['a' => 1];"); }));
+    CHECK(throws<nfcpoly::ConversionError>([&] { ctx.eval<int>("php", "return 'x';"); }));
+    CHECK(ctx.eval_value("php", "return 2;").class_name() == "int" && ctx.eval_value("php", "return 2.0;").class_name() == "float");
+    CHECK(ctx.eval_value("php", "return [];").class_name() == "array");
+    CHECK(ctx.eval_value("php", "return new stdClass;").class_name() == "stdClass");
+    CHECK(ctx.eval_value("php", "return ['a' => 1];").inspect().find("'a' => 1") != std::string::npos);
+    CHECK(ctx.eval<std::string>("php", "return sprintf('%03d-%s', 7, strtoupper('x'));") == "007-X");
+    ctx.set("answer", 42).set("greeting", std::string("hi")).set("nums", std::vector<int>{1, 2, 3});
+    CHECK(ctx.eval<int>("php", "return $answer + count($nums) + $nums[2];") == 48);  // bound values are globals
+    CHECK(ctx.eval<int>("php", "function g() { global $answer; return $answer; } return g();") == 42);
+    CHECK(ctx.eval<std::string>("php", "return $GLOBALS['greeting'] . '!';") == "hi!");
+  }
+  {  // functions, closures, handles, calling back
+    Context ctx;
+    ctx.eval_void("php", "function twice($a) { return 2 * $a; }");
+    CHECK(ctx.eval<int>("php", "return twice(21);") == 42);  // declarations persist across evals
+    Value f = ctx.eval_value("php", "return function ($a, $b) { return $a * 10 + $b; };");
+    CHECK(f.class_name() == "Closure" && f.execute(4, 2).as<int>() == 42);
+    Value named = ctx.eval_value("php", "return 'twice';");
+    CHECK(named.execute(5).as<int>() == 10);  // a callable string
+    Value o = ctx.eval_value("php", "class Acc { public $n = 5; function add($k) { return $this->n + $k; } } return new Acc;");
+    CHECK(o.call("add", 10).as<int>() == 15);
+    CHECK(throws<nfcpoly::ScriptError>([&] { o.call("nope"); }));
+    CHECK(ctx.eval_value("php", "return 'abc';").call("strtoupper").as<std::string>() == "ABC");  // a function, value first
+    Value g = ctx.eval_value("php", "return fn($h, $x) => $h($x, $x);");
+    CHECK(g.execute(f, 3).as<int>() == 33);  // a Value goes back into PHP as an argument
+    Value m = ctx.eval_value("php", "return ['k' => [1, 2]];");
+    CHECK(ctx.eval_value("php", "return fn($m) => count($m['k']);").execute(m).as<int>() == 2);
+  }
+  {  // bound functions, variables and classes: the shared host objects (register_all's, less its names that are PHP
+     // builtins, is_null and pos: binding one is refused, "the name is taken")
+    State st;
+    Context ctx;
+    CHECK(throws<nfcpoly::Error>([&] {
+      Context c;
+      c.bind_fn("strlen", [] { return 0; });
+      c.eval_void("php", "return 1;");
+    }));
+    ctx.def_class<Vec3>("Vec3")
+        .ctor<double, double, double>()
+        .field("x", &Vec3::x)
+        .field("y", &Vec3::y)
+        .field("z", &Vec3::z)
+        .method("len2", &Vec3::len2)
+        .method("dot", &Vec3::dot)
+        .method("plus", &Vec3::plus)
+        .method_fn("to_s", [](const Vec3& v) { return "(" + std::to_string(static_cast<int>(v.x)) + ")"; });
+    ctx.def_class<Person>("Person").ctor<std::string, int>().field("name", &Person::name).field("age", &Person::age).method("greet", &Person::greet);
+    ctx.bind("counter", st.counter).bind("limit", st.limit).bind("where", st.pos);
+    ctx.bind_fn("twice_c", +[](int a) { return 2 * a; });
+    ctx.bind_fn("scale_fn", &scale_fn);
+    ctx.bind_fn("shout", &shout);
+    ctx.bind_fn("total", &total);
+    ctx.bind_fn("half", &half);
+    ctx.bind_fn("length_of", &length_of);
+    ctx.bind_fn("hit", [&st](int by) { st.hits += by; });
+    ctx.bind_fn("big", [&st]() -> std::vector<int> { return st.big; });
+    ctx.bind_fn("vadd", [](const Vec3& a, const Vec3& b) { return a.plus(b); });
+    ctx.bind_fn("self_ref", [&st]() -> Vec3& { return st.pos; });
+    ctx.bind_fn("is_nullp", [](const Vec3* p) { return p == nullptr; });
+    ctx.bind_fn("thrower", []() -> int { throw std::runtime_error("host boom"); });
+    ctx.bind_fn("fail7", []() -> int { throw HostFail("seven", 7); });
+    ctx.bind_fn("with_guard", [](Value f) -> int {
+      Guard g;
+      f.execute();
+      return 1;
+    });
+    st.big.assign(10000, 1);
+    CHECK(ctx.eval<int>("php", "return twice_c(21);") == 42);
+    CHECK(ctx.eval<double>("php", "return scale_fn(2.5);") == 25.0);
+    CHECK(ctx.eval<std::string>("php", "return shout('hey');") == "hey!");
+    CHECK(ctx.eval<int>("php", "return total([1, 2, 3, 4]);") == 10);
+    CHECK(ctx.eval<int>("php", "return half(8);") == 4 && ctx.eval_value("php", "return half(7);").is_nil());
+    CHECK(ctx.eval<int>("php", "return length_of('abcde');") == 5);
+    ctx.eval_void("php", "hit(3); hit(4);");
+    CHECK(st.hits == 7);
+    CHECK(ctx.eval<int>("php", "return count(big());") == 10000);
+    CHECK(ctx.eval<std::string>("php", "try { twice_c(); } catch (ArgumentCountError $e) { return get_class($e); }") == "ArgumentCountError");
+    CHECK(ctx.eval<std::string>("php", "try { twice_c('x'); } catch (TypeError $e) { return get_class($e); }") == "TypeError");
+    // variables: name() reads, name($v) writes
+    CHECK(ctx.eval<int>("php", "return counter() + 1;") == 6);
+    ctx.eval_void("php", "counter(9);");
+    CHECK(st.counter == 9);
+    CHECK(ctx.eval<int>("php", "return limit();") == 10);
+    CHECK(ctx.eval<std::string>("php", "try { limit(11); } catch (Error $e) { return $e->getMessage(); }").find("read-only") != std::string::npos);
+    // classes
+    CHECK(ctx.eval<double>("php", "$v = new Vec3(1, 2, 3); return $v->len2();") == 14.0);
+    CHECK(ctx.eval<double>("php", "$v->x = 10; return $v->x + $v->dot(new Vec3(1, 0, 0));") == 20.0);
+    CHECK(ctx.eval<double>("php", "$w = $v->plus(new Vec3(1, 1, 1)); return $w->x;") == 11.0);
+    CHECK(ctx.eval<std::string>("php", "return get_class($v) . ' ' . ($v instanceof Vec3 ? 'y' : 'n');") == "Vec3 y");
+    CHECK(ctx.eval<std::string>("php", "return $v->to_s();") == "(10)");
+    CHECK(ctx.eval<std::string>("php", "$p = new Person('ann', 4); return $p->greet('bob') . $p->age;") == "hello bob, I am ann4");
+    CHECK(ctx.eval<int>("php", "return $GLOBALS['where']->y;") == 2);  // a bound object is a global, shared with the host
+    ctx.eval_void("php", "$GLOBALS['where']->z = 30;");
+    CHECK(st.pos.z == 30);
+    CHECK(ctx.eval<bool>("php", "return self_ref() === $GLOBALS['where'];"));  // one PHP object per C++ object
+    CHECK(ctx.eval<double>("php", "return vadd($GLOBALS['where'], new Vec3(1, 1, 1))->z;") == 31.0);
+    CHECK(ctx.eval<bool>("php", "return is_nullp(null);"));
+    CHECK(ctx.eval<std::string>("php", "try { return $GLOBALS['where']->nope; } catch (Error $e) { return $e->getMessage(); }").find("Undefined property") != std::string::npos);
+    Value v = ctx.eval_value("php", "return new Vec3(3, 4, 0);");
+    CHECK(v.as<Vec3&>().len2() == 25.0 && v.call("len2").as<double>() == 25.0);
+    CHECK(v.class_name() == "Vec3");
+    // errors: the script's, the host's, through and back
+    try {
+      ctx.eval_void("php", "throw new InvalidArgumentException('boom');");
+      CHECK(false);
+    } catch (const nfcpoly::ScriptError& e) {
+      CHECK(e.class_name() == "InvalidArgumentException" && e.message() == "boom");
+    }
+    CHECK(throws<nfcpoly::SyntaxError>([&] { ctx.eval_void("php", "return 1 +;"); }));
+    CHECK(ctx.eval<std::string>("php", "try { thrower(); } catch (Exception $e) { return get_class($e) . ': ' . $e->getMessage(); }") ==
+          "NfcPoly\\HostError: host boom");
+    try {
+      ctx.eval_void("php", "fail7();");
+      CHECK(false);
+    } catch (const HostFail& f) {
+      CHECK(f.code == 7);  // the same C++ exception, through the script
+    }
+    CHECK(throws<HostFail>([&] { ctx.eval_void("php", "try { fail7(); } finally { $fin = 1; }"); }));
+    CHECK(ctx.eval<int>("php", "return $fin;") == 1);
+    int destroyed = Guard::destroyed;
+    try {
+      ctx.eval_void("php", "with_guard(function () { throw new LogicException('deep'); });");
+      CHECK(false);
+    } catch (const nfcpoly::ScriptError& e) {
+      CHECK(e.class_name() == "LogicException" && e.message() == "deep");  // the very exception, through C++
+    }
+    CHECK(Guard::destroyed == destroyed + 1 && Guard::alive == 0);  // the C++ frame was unwound
+    CHECK(ctx.eval<std::string>("php", "try { with_guard(fn() => throw new LogicException('in')); } catch (LogicException $e) { return $e->getMessage(); }") == "in");
+    CHECK(ctx.eval<int>("php", "for ($i = 0, $n = 0; $i < 50; $i++) { try { thrower(); } catch (Exception $e) { $n++; } } return $n;") == 50);
+  }
+  {  // contexts one after another: each starts afresh; two at once are refused
+    int before = Vec3::live;
+    {
+      Context a;
+      a.def_class<Vec3>("Vec3").ctor<double, double, double>().method("len2", &Vec3::len2);
+      a.bind_fn("k", [] { return 1; });
+      CHECK(a.eval<double>("php", "function f() { return 1; } $keep = new Vec3(1, 1, 1); return $keep->len2();") == 3.0);
+      CHECK(Vec3::live == before + 1);
+      Context b;
+      CHECK(throws<nfcpoly::Error>([&] { b.eval_void("php", "return 1;"); }));
+    }
+    CHECK(Vec3::live == before);  // released with the context
+    Context c;
+    c.def_class<Vec3>("Vec3").ctor<double, double, double>();
+    c.bind_fn("k", [] { return 2; });
+    CHECK(c.eval<int>("php", "function f() { return 3; } return f() + k();") == 5);  // the same names again
+    CHECK(c.eval<bool>("php", "return !isset($keep);"));
+  }
+}
+#endif
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef TEST_GO
@@ -2354,6 +2529,9 @@ int main(int argc, char** argv) {
 #endif
 #ifdef TEST_GO
     go_tests();
+#endif
+#ifdef TEST_PHP
+    php_tests();
 #endif
     if (langs.size() > 1) cross_tests(langs);
   } catch (const std::exception& e) {
