@@ -2142,3 +2142,12 @@ checks:
   scripts/bc2cpp/specialize_plan_check.rb:
     tier: fast
     capabilities: []
+  scripts/bc2cpp/cold_list_from_ir_check.rb:
+    tier: fast
+    capabilities: []
+    fixture_capabilities:
+    - mrbc
+    - full_library
+    - cxx
+    fixture_gate: false
+    reason: The host half reads a hand-written profile; the fixture half also needs a built nfcxx (--profile-ir), which no runner capability names, and is skipped without it.
