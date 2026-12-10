@@ -146,6 +146,25 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     out << lines
     $stdout.write(out.inspect)
   RUBY
+  # The same reads in a program with no native gem that has its own methods of those names (pathb-cil-emit's read, an
+  # alias each_line): the call dispatches, and a File's misses every program branch, so the runtime's File answers it
+  own_read = fixture.call('own_read', <<~'RUBY')
+    class Chunk
+      def initialize(s) = @s = s
+      def read = @s
+      def getbyte = 7
+      def each = yield(@s)
+      alias each_line each
+    end
+    out = [Chunk.new("own").read, Chunk.new("x").getbyte]
+    Chunk.new("one").each_line { |l| out << l }
+    out << File.open(ARGV[0], "rb") { |f| f.read }.bytesize
+    out << File.open(ARGV[0], "rb") { |f| [f.getbyte, f.getbyte] }
+    lines = []
+    File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
+    out << lines
+    $stdout.write(out.inspect)
+  RUBY
   # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
   # second close is nil, rewind reads the content again, and a read or a rewind after close is IOError (the cases below)
   close_io = fixture.call('close_io', <<~'RUBY')
@@ -387,6 +406,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
      [byte_io, "byte_io#{value}", [rom_file, lines_file]],
+     [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
       exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])

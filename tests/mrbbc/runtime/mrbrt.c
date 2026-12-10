@@ -15214,21 +15214,17 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
 
 /* FILE_READ_IO: the reads a File that File.open read whole answers by name (host_file_read), as methods of File with the
  * ids MRBBC_FILE_IO_ID_BASE + their index, so that a call the lowering dispatches like a native gem's (StringIO's getbyte,
- * seek, ...) finds them; mrbbc_native_user_call serves those ids. */
+ * seek, ...) finds them; mrbbc_native_user_call serves those ids. The lowering's file_io_read names the same methods. */
 static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
     {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
-/* the names of file_io_methods whose calls the lowering hands to mrbbc_native_user_call (a bit by index, mrbbc_file_io_natives):
- * a File method of another name would be found by the lookup and served by nothing, where a miss runs the builtin read */
-static unsigned long file_io_native_mask = 0;
-void mrbbc_file_io_natives(long mask) { file_io_native_mask = (unsigned long)mask; }
 static void file_io_define(MClass *file) {
   static MClass *done = NULL;
   size_t i;
   if (done == file) return;
   done = file;
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
-    if (((file_io_native_mask >> i) & 1) != 0 && find_def(file->defs, file_io_methods[i].name) == NULL)
+    if (find_def(file->defs, file_io_methods[i].name) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
               file_io_methods[i].max, 2);
   }
@@ -15369,7 +15365,6 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
   mrbbc_setiv(io, "file_data", &empty);
 }
 #else
-void mrbbc_file_io_natives(long mask) { (void)mask; }
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
   (void)dst; (void)recv; (void)args; (void)n; (void)blk;
   mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
