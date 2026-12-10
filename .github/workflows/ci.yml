@@ -229,7 +229,8 @@ jobs:
       # stamps name: the entry's tests then run the driver with them, not with its Ruby fallback. The key is a digest of every
       # file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the QBE revision; on a miss the leg builds them
       # (2-3 min) and saves them. The --check verifies each stamp against this checkout and refreshes the restored times, so a key
-      # that missed an input fails there instead of testing a stale helper.
+      # that missed an input fails there instead of testing a stale helper. The lowerer's stamp (scripts/setup-mrbbc.sh: the
+      # digest of its build) comes with it, so a job that runs setup-mrbbc.sh on the restored lowerer does not compile it again.
       - name: Cache key of the driver's compiled helpers
         if: matrix.mrbbc
         id: mrbbc-key
@@ -243,6 +244,7 @@ jobs:
           path: |
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
             build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
             build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
           key: ${{ steps.mrbbc-key.outputs.key }}
@@ -1040,6 +1042,7 @@ jobs:
           path: |
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
             build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
             build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
           key: ${{ steps.mrbbc-key.outputs.key }}
