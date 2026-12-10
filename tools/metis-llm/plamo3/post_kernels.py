@@ -118,7 +118,7 @@ def gmax_source(M, NB, GB, MC):
     return "\n".join(L) + "\n"
 
 
-def _compile(src, out_dir, consts=None):
+def _compile(src, out_dir, consts=None, cls="Post"):
     import axelera.compiler.alto.script as A
     from axelera.compiler.alto import axol
     from axelera.compiler.alto.compiler.config.config import AltoConfig
@@ -130,7 +130,7 @@ def _compile(src, out_dir, consts=None):
     (out_dir / "module_src.py").write_text(src)
     ns = {"A": A, "axol": axol, **(consts or {})}
     exec(compile(src, str(out_dir / "module_src.py"), "exec"), ns)
-    return alto_compile(ns["Post"], AltoConfig(output_dir=out_dir / "build", clean_output_dir=True,
+    return alto_compile(ns[cls], AltoConfig(output_dir=out_dir / "build", clean_output_dir=True,
                                                generation=HardwareGeneration.OMEGA, num_cores=1,
                                                enable_llm_support=bool(consts)))
 
@@ -180,7 +180,7 @@ def _run(axm, inputs, out):
     ctx = Context()
     conn = ctx.device_connect(None, num_sub_devices=1)
     inst = conn.load_model_instance(ctx.load_model(str(axm)), num_sub_devices=1, aipu_cores=1)
-    inst.run(inputs, [out])
+    inst.run(inputs, out if isinstance(out, list) else [out])
     return out
 
 

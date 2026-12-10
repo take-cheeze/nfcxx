@@ -178,6 +178,86 @@ def merge_sharded(out, kernels, graphs, cores, post=None):
                         "graphs": gjson, "memory_pools": pools, "source_file": "model.c"}, sources, blobs)
 
 
+def kernel_info(path):
+    """A 1-core default-type program: (its argument names, its constant pool bytes, {pool: size}, inputs, outputs)."""
+    z = zipfile.ZipFile(path)
+    m = json.loads(z.read("model.json"))
+    (k,) = m["kernels"]
+    mp = {p["name"]: p for p in m["memory_pools"]}
+    const = z.read(mp["ddr_constant"]["blob_file"]) if "ddr_constant" in mp else b""
+    return {"args": k["arguments"], "const": const, "sizes": {n: p["size"] for n, p in mp.items()},
+            "inputs": m["inputs"], "outputs": m["outputs"], "model": m, "zip": z, "kernel": k}
+
+
+def merge_chain(out, kernels, graphs, consts, barrier=()):
+    """The general form: graphs whose cores each run a chain of kernels, every argument placed explicitly.
+
+    kernels: {name: 1-core default-type .axm}; barrier: kernel names that start with a barrier over the cores
+    (`post_kernels.add_barrier`). consts: {pool name: bytes}, constant pools (a pool may serve several graphs); a
+    kernel's constant pool is the pool's bytes followed by the rest of its own compiled constants.
+    graphs: {graph: {"inputs" / "outputs": [(name, pool, offset, size, shape, dtype)],
+                     "calls": [[(kernel, {"ddr_input": (pool, offset), "ddr_output": (pool, offset),
+                                          "ddr_constant": const pool name}), ...] for each core]}}.
+    The other pools (any names) get the size their furthest use needs."""
+    import post_kernels
+
+    info = {n: kernel_info(p) for n, p in kernels.items()}
+    cores = max(len(g["calls"]) for g in graphs.values())
+    sources = []
+    for n, k in info.items():
+        src = k["zip"].read(k["kernel"]["source_file"]).decode()
+        src = src.replace(k["kernel"]["name"], n).replace(k["kernel"]["name"].upper(), n.upper())
+        if n in barrier:
+            src = post_kernels.add_barrier(src, n, cores)
+        sources.append(src)
+    generation = next(iter(info.values()))["model"]["generation"]
+    ends, bufs = {}, {}
+    pools, blobs, cpools, gjson = [], {}, {}, {}
+    for g, spec in graphs.items():
+        calls = []
+        for chain in spec["calls"]:
+            calls.append([])
+            for kname, args in chain:
+                k = info[kname]
+                arglist = []
+                for a in k["args"]:
+                    size = k["sizes"][a]
+                    if a == "ddr_constant":
+                        cname = args[a]
+                        blob = consts[cname] + k["const"][len(consts[cname]):]
+                        if cname in cpools:
+                            assert cpools[cname] == len(blob), (g, cname)
+                        else:
+                            cpools[cname] = len(blob)
+                            pools.append({"name": cname, "size": len(blob), "alignment": 64, "memory": "ddr",
+                                          "depth": 1, "blob_file": f"bin/{cname}.bin"})
+                            blobs[f"bin/{cname}.bin"] = blob
+                        arglist.append({"name": a, "pool": cname, "offset": 0, "size": len(blob)})
+                    else:
+                        pool, off = args[a]
+                        assert off % 64 == 0, (g, kname, a, off)
+                        ends[pool] = max(ends.get(pool, 0), off + size)
+                        arglist.append({"name": a, "pool": pool, "offset": off, "size": size})
+                calls[-1].append({"kernel": kname, "arguments": arglist})
+        io = {}
+        for kind in ("inputs", "outputs"):
+            io[kind] = []
+            for name, pool, off, size, shape, dtype in spec[kind]:
+                ends[pool] = max(ends.get(pool, 0), off + size)
+                io[kind].append({"name": name, "pool": pool, "offset": off, "size": size, "shape": list(shape),
+                                 "dtype": dtype})
+                bufs.setdefault(pool, []).append({"name": name, "size": size, "offset": off, "graph": g})
+        gjson[g] = {**io, "call_graphs": calls}
+    for pool, end in ends.items():
+        if end:
+            p = {"name": pool, "size": end, "alignment": 64, "memory": "ddr", "depth": 1}
+            if bufs.get(pool):
+                p["buffers"] = bufs[pool]
+            pools.append(p)
+    return _write(out, {"type": "graph", "version": "5.0", "generation": generation, "name": "gemms",
+                        "graphs": gjson, "memory_pools": pools, "source_file": "model.c"}, sources, blobs)
+
+
 def streams_to_ddr(src):
     """Every kernel's packed task stream in DDR (.dea_memory), as alto places streams over 32 KB, not in the code
     memory: a core's 64 KB holds the one model.elf of all kernels, and at ~63.6 KB (6 kernels) the qkv graphs all

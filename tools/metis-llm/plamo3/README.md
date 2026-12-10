@@ -1,8 +1,8 @@
 # PLaMo 3 Translate 2B on the Axelera Metis 113m
 
 Two paths: the Voyager SDK's LLM compiler (`plamo3_ax.py`, `build.py`, `run_metis.py`), and our own int8 GEMM
-programs on the card with the rest of the model on the host (`plamo3_hybrid.py`, `card_build.py`, `metis_gemm.py`,
-`axm_graph.py`). On 24 held-out translate prompts (`make_eval.py`: float greedy references), on h8 (Core 3 304, 6 GB):
+programs on the card with the rest of the model on the host (`plamo3_hybrid.py`, `card_build.py` / `fused_build.py`,
+`metis_gemm.py`, `axm_graph.py`). On 24 held-out translate prompts (`make_eval.py`: float greedy references), on h8 (Core 3 304, 6 GB):
 
 | path | rows identical | reference tokens before the first difference | throughput |
 |---|---|---|---|
@@ -22,6 +22,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, the whole MLP on the card (`--mlp`) | 225/256 | 9071/9876 (92%) | 64.1 tok/s |
 | the same, the cores' MLP partials summed on the card | 225/256 | 9016/9876 (91%) | 66.9 tok/s |
 | the same, the head's logits reduced on the card (`--head-gmax 42`) | 226/256 | 9074/9876 (92%) | 70.1 tok/s |
+| one graph a layer, the residual stream on the card (`fused_build.py`) | 225/256 | 9055/9876 (92%) | 89.6 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -137,6 +138,20 @@ translations at once:
   groups, 64] fp16, 0.33 MB. The host takes a row's best entries (up to 4, those within 0.4% of the best: the card
   rounds through fp16), recomputes their 42 columns each from the float hidden row and the head's int8 weights
   stored transposed (`head.qT.npy`, made on first use) and takes the argmax: 25.4 -> 15.3 ms a pass.
+- **One graph a layer, the residual stream on the card** (`fused_build.py`, `layer_kernels.py` nq,
+  `axm_graph.merge_chain`): a layer's graph runs, on every core, o -> nq -> the MLP -> nq -> the next layer's qkv
+  (the last layer: the head and its gmax). nq is the work between the GEMMs, on the DPU over whole rows: the
+  post-norm (`dpu_reduce` add over the 64 lanes; 1/sqrt is the SDK's chained inv-sqrt table, ~35% off over
+  [1e-8, 1e8], then four Newton steps: Omega has no RSQRT or RECIP op), the residual add, the next norm, and the
+  quantization of the next GEMM's input to hi/lo int8 with a per-row scale (`max_reduce`; 1/max as rsqrt^2). The
+  cores compute it alike and write it to one place, so the cores' GEMM outputs meet with one barrier per nq. The
+  residual stream stays on the card in fp16 (a slot per group of sequences; the graphs are per group, sharing the
+  weight pools); the host sends att and gets qkv and its row scales: 3 calls and ~2.4 MB a layer become 1 call
+  and ~0.9 MB, and the host no longer does norms, quantization or the residual. Float18 for the residual stream
+  costs nothing measurable (`sim --resid card`: 55/64 against 56/64 for float32). Per layer on the card: o 0.3,
+  nq 0.4, MLP 4.1, nq 0.6, qkv 0.6 ms. Traps: two `add_reduce`-then-multiply-add sequences with different constant
+  registers failed a DPU lowering assertion (one eps for both); an AxScript program's DDR outputs lie in their
+  declaration order.
 - **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
   decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
@@ -156,4 +171,7 @@ plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arith
 plamo3_hybrid.py calib PACKED_GPTQ CAL_IDS.npy --out ACT_SCALES.json   # the MLP act's per-layer scales
 card_build.py PACKED_GPTQ card64h.axm --rows 64 --mlp ACT_SCALES.json --head-gmax 42   # 73 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows 64 --groups 2   # on the card host
+fused_build.py PACKED_GPTQ fused64.axm --act ACT_SCALES.json --rows 64 --groups 2   # 50 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused64.axm --batch 64 --rows 64 --groups 2
+layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```

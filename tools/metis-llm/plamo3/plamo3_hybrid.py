@@ -130,16 +130,17 @@ class FloatGemm:
 
 
 class SimGemm:
-    """The card's arithmetic on the host: int8 x int8 -> exact int dot -> fp16 of dot * OUT_SCALE."""
+    """The card's arithmetic on the host: int8 x int8 -> int dot -> fp16 of dot * OUT_SCALE (float32 weights: half the
+    memory of float64; a dot's float32 rounding, ~1e-6 relative, is far under the fp16 output's)."""
 
     def __init__(self, packed, mant_bits=None):
         self.mant_bits = mant_bits  # round each output to this many mantissa bits (the card's DPU: float18)
-        self.w = {(i, m): torch.from_numpy(np.array(packed.np(f"l{i}.{m}.q"))).double()
+        self.w = {(i, m): torch.from_numpy(np.array(packed.np(f"l{i}.{m}.q"))).float()
                   for i in range(packed.L) for m in MATS}
-        self.w[None, "head"] = torch.from_numpy(np.array(packed.np("head.q"))).double()
+        self.w[None, "head"] = torch.from_numpy(np.array(packed.np("head.q"))).float()
 
     def __call__(self, i, m, xq):
-        y = xq.double() @ self.w[i, m]
+        y = xq.float() @ self.w[i, m]
         if self.mant_bits:
             mant, ex = torch.frexp(y)
             y = torch.ldexp(torch.round(mant * 2.0**self.mant_bits) / 2.0**self.mant_bits, ex)
@@ -250,6 +251,57 @@ class CardGemm:
             out[a:a + n] = torch.from_numpy(o[:, :n]).permute(1, 0, 2, 3)
         return out
 
+    # the fused model (`fused_build.py`): a graph a layer, the residual stream on the card, a stream per group
+    def _fused(self):
+        b = getattr(self.local, "fu", None)
+        if b is None:
+            with self.lock:
+                g = self.groups_used = getattr(self, "groups_used", -1) + 1
+            assert g < self.meta["groups"], "more serving threads than the fused model has groups"
+            R, C, H = self.rows, self.cores, self.meta["shapes"]["o"][1]
+            Nq, Nh = self.meta["shapes"]["qkv"][1], self.meta["shapes"]["head"][1]
+            b = self.local.fu = {
+                "g": g, "h": np.zeros((C, R, H // C // 64, 64), np.float16),
+                "att": np.zeros((2 * R, self.meta["shapes"]["o"][0] // 64, 64), np.int8),
+                "qkv": np.zeros((C, R, Nq // C // 64, 64), np.float16), "sx": np.zeros((R, 64), np.float32),
+                "gmax": np.zeros((C, R, Nh // C // 64 // self.meta["head_gmax"], 64), np.float16)}
+        return b
+
+    def _qkv(self, b, n):
+        qkv = torch.from_numpy(b["qkv"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float()
+        return qkv, torch.from_numpy(b["sx"][:n, 0].copy())
+
+    def start(self, h):
+        """Fused model: the embeddings h [n <= rows, H] into this thread's residual stream on the card, and layer
+        0's qkv. Returns (qkv [n, Nqkv]: dot products times OUT_SCALE, before the row scales sx [n])."""
+        b, n, C = self._fused(), h.shape[0], self.cores
+        assert n <= self.rows, n
+        b["h"][:] = 0
+        b["h"][:, :n] = h.reshape(n, C, -1, 64).permute(1, 0, 2, 3).numpy()
+        with self.lock:
+            self.inst._run_graph(graph=f"start_g{b['g']}", inputs=[b["h"]], outputs=[b["qkv"], b["sx"]])
+            self.calls += 1
+        return self._qkv(b, n)
+
+    def layer(self, i, hi, lo):
+        """Fused model: layer i from its attention output (hi / lo [n, K] int8 parts, its row scale irrelevant) to
+        the next layer's qkv, as `start` returns it; the last layer's graph returns (the head's gmax [n, C, G, 64]
+        as `head_gmax`, the final residual stream h [n, H])."""
+        b, n, C = self._fused(), hi.shape[0], self.cores
+        x = b["att"]
+        x[0:2 * n:2] = hi.reshape(n, -1, 64).numpy()
+        x[1:2 * n:2] = lo.reshape(n, -1, 64).numpy()
+        x[2 * n:] = 0
+        last = i + 1 == self.meta["layers"]
+        outs = [b["gmax"], b["sx"], b["h"]] if last else [b["qkv"], b["sx"]]
+        with self.lock:
+            self.inst._run_graph(graph=f"l{i}_g{b['g']}", inputs=[x], outputs=outs)
+            self.calls += 1
+        if last:
+            return (torch.from_numpy(b["gmax"][:, :n]).permute(1, 0, 2, 3).float(),
+                    torch.from_numpy(b["h"][:, :n]).permute(1, 0, 2, 3).reshape(n, -1).float())
+        return self._qkv(b, n)
+
     def __call__(self, i, m, xq, lo=None):
         """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
         [rows, K], and the result is the dot of (xq + lo / SPLIT_LO)."""
@@ -292,6 +344,7 @@ class Hybrid:
         self.silu_luts = 0
         self.down_scale = None  # sim: down's input with these fixed per-layer scales (`_down_static`)
         self.l2_down = False  # sim: down's input quantized as an on-card MLP would (`_down_l2`)
+        self.resid = None  # sim: the residual stream at the card DPU's float18 precision (`_resid`)
         self.prof = {}  # host time by section of forward
         c = packed.c
         self.H, self.I, self.nh, self.nkv, self.hd = (c["hidden_size"], c["intermediate_size"],
@@ -413,7 +466,7 @@ class Hybrid:
             v = xp / sp
             hi = torch.round(v)
             lo = torch.round((v - hi) * LO)
-            y = y + ((hi + lo / LO).double() @ W[p * K:(p + 1) * K]) * sp.double()
+            y = y + ((hi + lo / LO).double() @ W[p * K:(p + 1) * K].double()) * sp.double()
         return y.float() * self.s[i, "down"]
 
     def _down_static(self, i, x, parts=3):
@@ -427,7 +480,7 @@ class Hybrid:
             q = torch.round(v).clamp(-128, 127)
             acc += q.double() / LO**k
             v = f18((v - q) * LO)
-        return ((acc @ self.gemm.w[i, "down"]) * s).float() * self.s[i, "down"]
+        return ((acc @ self.gemm.w[i, "down"].double()) * s).float() * self.s[i, "down"]
 
     def forward(self, ids, pos, kv, lens):
         """One step for B sequences: ids [B, T] at positions pos [B, T]; kv[i] = (K, V) [B, nkv, ctx, hd]; lens [B]
@@ -547,9 +600,19 @@ class Hybrid:
             lim[slots1] = at1
             mask1 = torch.where(torch.arange(S1)[None] <= lim[:, None], 0.0, -math.inf)[:, None, None]
             mask1[lim < 0] = 0.0  # idle slots: anything finite
+        fused = isinstance(self.gemm, CardGemm) and self.gemm.meta.get("fused")
+        if fused:
+            t0 = time.perf_counter()
+            raw, sx = self.gemm.start(h)
+            self.gemm_time += time.perf_counter() - t0
+        hc = f18(h)  # with resid: the card's view of h (`_resid`)
         for i in range(self.p.L):
             t0 = time.perf_counter()
-            qkv = self.linear(i, "qkv", rms(h, self.n[i, "n_attn"]))
+            if fused:  # the card's qkv (raw dot products) of the residual stream it keeps
+                qkv = raw.mul_((sx / OUT_SCALE)[:, None]).mul_(self.s[i, "qkv"])
+            else:
+                hc = hc if self.resid else h
+                qkv = self.linear(i, "qkv", rms(hc, self.n[i, "n_attn"]))
             t0 = time.perf_counter()
             q = rms(qkv[:, :qd].reshape(R, self.nh, self.hd), self.n[i, "n_q"])
             k = rms(qkv[:, qd:qd + kd].reshape(R, self.nkv, self.hd), self.n[i, "n_k"])
@@ -577,13 +640,45 @@ class Hybrid:
                 sc = qq @ K[b, :, None, :a0 + n].transpose(-1, -2) / math.sqrt(self.hd) + mask
                 att[r0:r0 + n] = (torch.softmax(sc, -1) @ V[b, :, None, :a0 + n]).permute(2, 0, 1, 3).reshape(n, qd)
             t0 = self._t("attention", t0)
+            if fused:  # o, the norms, the MLP and the next qkv (or the head) on the card
+                sa = att.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
+                y = att / sa
+                hi = torch.round(y)
+                lo = y.sub_(hi).mul_(LO).round_()
+                t0 = self._t("quantize", t0)
+                out = self.gemm.layer(i, hi.to(torch.int8), lo.to(torch.int8))
+                self.gemm_time += time.perf_counter() - t0
+                self._t("card", t0)
+                if i + 1 < self.p.L:
+                    raw, sx = out
+                continue
+            if self.resid:
+                h, hc = self._resid(i, h, hc, att)
+                continue
             h = h + rms(self.linear(i, "o", att), self.n[i, "n_post_attn"])
             t0 = time.perf_counter()
             d = self.mlp_out(i, rms(h, self.n[i, "n_mlp"]))
             t0 = self._t("mlp", t0)
             h = h + rms(d, self.n[i, "n_post_mlp"])
-        last = rms(h[torch.as_tensor(starts[1:] - 1)], self.norm)
+        lr = torch.as_tensor(starts[1:] - 1)
+        if fused:
+            gm, h = out
+            assert as_ids, "the fused model returns the head's gmax only"
+            return self.head_pick(gm[lr], rms(h[lr], self.norm))
+        last = rms(h[lr], self.norm)
         return self.head_ids(last) if as_ids else self.linear(None, "head", last)
+
+    def _resid(self, i, h, hc, att):
+        """o, both norms and residual adds and the MLP of layer i as one fused card call would run them (simulated):
+        the card adds in float18 (its sums, the norms' outputs). resid "card": the residual stream lives on the card
+        (h is float18 throughout); "host": the host keeps h exact, sends it as float16 each call and adds the card's
+        two (float16) deltas. Returns the host's h and the card's view of it (the next qkv's input)."""
+        hc = f18(h) if self.resid == "host" else hc
+        da = f18(rms(self.linear(i, "o", att), self.n[i, "n_post_attn"]))
+        x = f18(hc + da)
+        dm = f18(rms(self.mlp_out(i, f18(rms(x, self.n[i, "n_mlp"]))), self.n[i, "n_post_mlp"]))
+        x = f18(x + dm)
+        return (x, x) if self.resid == "card" else (h + da + dm, x)
 
     def head_ids(self, x):
         """Greedy next ids of the final hidden rows x [n, H]: the argmax of the LM head's logits."""
@@ -614,6 +709,10 @@ class Hybrid:
         t0 = self._t("quantize", t)
         gm = self.gemm.head_gmax(hi.to(torch.int8), lo.to(torch.int8))
         self.gemm_time += time.perf_counter() - t0
+        return self.head_pick(gm, x, tol, most)
+
+    def head_pick(self, gm, x, tol=4e-3, most=4):
+        """The argmax of x's logits from the card's gmax (`head_argmax`)."""
         t0 = time.perf_counter()
         n, C, G, _ = gm.shape
         GB = self.gemm.meta["head_gmax"]
@@ -773,7 +872,7 @@ def report(data, outs, dt, model, label):
 
 
 def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None, rows=0, groups=1, ctx=512,
-        silu_luts=0, l2_down=False, down_scale=None):
+        silu_luts=0, l2_down=False, down_scale=None, resid=None):
     """batch: sequences decoded together; rows: continuous batching (`Hybrid.serve`) with this many rows a pass
     (0: batches of `batch` prompts, each prefilled then decoded to its longest reference)."""
     p = Packed(packed_dir)
@@ -784,6 +883,7 @@ def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_b
     model = Hybrid(p, gemm, ctx=ctx, split=mode != "w8a8")
     model.silu_luts = silu_luts
     model.l2_down = l2_down
+    model.resid = resid
     if down_scale:
         model.down_scale = json.load(open(down_scale))
     data = [json.loads(line) for line in open(eval_path)]
@@ -819,6 +919,7 @@ def main():
     ap.add_argument("--silu-luts", type=int, default=0, help="sim: SiLU as the card's chained LUT of this many tables")
     ap.add_argument("--l2-down", action="store_true", help="sim: down's input quantized as on the card (L2 scale)")
     ap.add_argument("--down-scale", help="sim: down's input at fixed per-layer scales (json list, `calib`)")
+    ap.add_argument("--resid", choices=["card", "host"], help="sim: the residual stream as a fused card layer has it")
     ap.add_argument("--ctx", type=int, default=512, help="KV cache positions a sequence")
     ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
     a = ap.parse_args()
@@ -831,7 +932,7 @@ def main():
     else:
         sim(a.a, a.b, a.batch, a.mode, a.checkpoint, a.card if a.cmd == "run" else None, a.mant_bits,
             a.rows, a.groups, a.ctx, a.silu_luts,
-            a.l2_down, a.down_scale)
+            a.l2_down, a.down_scale, a.resid)
 
 
 if __name__ == "__main__":
