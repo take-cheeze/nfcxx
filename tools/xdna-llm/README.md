@@ -351,6 +351,12 @@ within noise. A trap on the way: with only one-piece acquires IRON gives the cor
 between 2 is a select, and LLVM then unrolls every piece loop of the core program (+2.7 KB, it no longer links);
 `vin.cons(depth=4)` keeps the 4-way lookup and the loops.
 
+Nor are the 2-GEMV-core columns what the gathers wait for, though their cores are ~91% busy (740 chunks a mid launch
+against 370 in the other columns). Giving every core about the same work (o and down 6 vs 4 groups, gate_up 46 vs
+44: 426 vs 404 chunks; the 4-core columns stream 15% more bytes) keeps `--check` the same and makes a mid launch
+slower, 941.5 vs 928.6-930.5 us: the launch follows the NPU's total DDR bandwidth (+1.4%, not the +15% of a fixed
+per-column rate), and the waits did not shrink.
+
 Before attention moved onto the NPU, what was left of decode's 3 ms: 25 launches at ~75-90 us each, of which
 submitting is 15-35 us and the rest completion (polling the run state instead of a blocking wait changes nothing:
 107 vs 105 us for an empty launch), ~2 ms; the host's attention and syncs ~0.9 ms. Queued, the launches' round trips
