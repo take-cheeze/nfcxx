@@ -202,7 +202,7 @@ $ gdb -batch -ex 'break eh_frames.cpp:15' -ex run -ex bt --args build/qbe-mir/qb
 function; a breakpoint by name on a function not compiled yet; an inline asm helper, and one with only `.cfi_*` and no
 frame pointer; `QBEMIR_GDB=0`; a C++ throw), and skips when gdb is not installed. With `--sljit` it checks a crash in
 sljit code called from MIR's code and the reverse, a breakpoint by name on an sljit function and one on a stub (`break
-'slmid [entry]'`), a function before and after its tier-up (`QBEMIR_TIERUP=1`: a breakpoint with a location in each
+'main [entry]'`: sljit's callers jump through the stub's target word, so a stub stops calls from the host and from MIR's code), a function before and after its tier-up (`QBEMIR_TIERUP=1`: a breakpoint with a location in each
 version, stopped in both, then a crash in MIR's), `QBEMIR_GDB=0`, and the C++ throw through sljit frames (`catch
 throw`, `bt`); and line numbers: `break eh_frames.cpp:15` and each frame's `file:line`, lazily, eagerly and with
 `--sljit`: 18 checks.
@@ -465,11 +465,22 @@ aggregate types' classification, the personality wrappers, the LSDA's making). W
 Hot sljit functions are compiled again by MIR as the program runs (see "Tiering" below).
 
 **Eligible.** A function is refused, and goes to MIR, when any of these hold:
-- it has an `alloc` whose size is not a constant, or that sits in a block on a loop (a block between a jump back, in the
-  IL's order of blocks, and its target: every cycle is covered). Other allocs are slots of the frame, whatever block
-  they are in;
 - a landing pad has phis, or the process has no personality for its exception tables (libstdc++ not loaded);
 - any op the translator does not handle, or a frame over 1 MB.
+
+**Allocs.** An `alloc` in the start block, or in a block on no loop with a constant size of at most 256 KB, is a slot of
+the frame (a block on a loop: between a jump back, in the IL's order of blocks, and its target; every cycle is
+covered). Any other is dynamic: QBE's alloc on a loop is a new one on each iteration, all freed at the return. rsp
+cannot move for them (the FDE's one CFA rule, and the stack arguments' area at rsp), so they come from a growing area
+off the stack: blocks of `malloc` (a 16-byte header, the data 16-aligned) chained from a frame slot, 0 on entry
+(`dynalloc`). Every return frees the chain (`dynfree`). An exception that unwinds the frame without landing in it frees
+it too: the FDE of such a function names `dynpers` as its personality, which calls the function's own (qbemir's
+wrapper when it has exception tables) and, on the cleanup phase, when that one lets the exception pass, frees the chain
+whose head it finds at `_Unwind_GetCFA` (in a personality: the frame's rsp at the call) plus the slot's offset, looked
+up by the function's start under a mutex (only unwinding pays it). A `longjmp` over such a frame leaks its area, as C
+allows for a VLA. `sljit/eh.ssa`'s `$dynloop` allocates 4 KB and more on each of 1000 iterations, links them, throws
+through the frame 1000 times; `eh-host` checks the result and that the heap does not grow (`mallinfo2`: 0-32 bytes;
+41 MB with the frees taken out).
 
 That is all on x86-64 SysV. On another target, sljit's own call and entry are all there is: at most 4 scalar parameters
 and arguments, no aggregates, nothing variadic, no `env`, no exception tables (the FDE is read from x86-64 code).
@@ -481,14 +492,14 @@ check that every function was sljit's.
 | | functions sljit takes, before | after |
 |---|---|---|
 | QBE's tests (`3rd/qbe/test`, `tests/qbe-mir/il`) | 160 of 233 | 233 of 233 |
-| Path B's cases (`cases.sh`: 83 programs) | 143 of 501 | 499 of 501 |
+| Path B's cases (`cases.sh`: 83 programs) | 143 of 501 | 501 of 501 |
 | `eh_libstdcxx_throw` | 1 of 83 | 83 of 83 |
 
 Path B's refusals were exception tables 317 (eh tables are on most C++ functions with a call), allocs outside the start
 block 14 (the inline asm operand blocks), aggregates by value 19, more than 4 parameters or arguments 3 (24 once eh is
-not counted first), thread-local data 3, atomics 2. The two left are `main` of `inline_asm_goto` and
-`inline_asm_kernel_alt`, with an alloc on a loop (QBE allocates it again on each iteration: a fixed slot would not do,
-and a moving rsp would break the frame's one CFA rule and the stack arguments' area).
+not counted first), thread-local data 3, atomics 2. The last two were `main` of `inline_asm_goto` and
+`inline_asm_kernel_alt`, with an alloc on a loop, now dynamic (above): `QBE_MIR_FLAGS=--sljit QBEMIR_SLJIT_FORCE=1
+tests/qbe-mir/cases.sh` passes (83 ok).
 
 **Calls and parameters beyond sljit's** (x86-64 SysV). sljit's call and entry take at most 4 scalar arguments. A call
 with more, or with an aggregate by value, an `env` or variadic argument, or an aggregate result, is classified as QBE's
@@ -516,11 +527,27 @@ does not move after the prologue and the unwinding rule below still holds.
 tables names qbemir's personality wrapper (`qmsl_personality`) and an LSDA, the wrapper lands at the call's return
 address as if the call had returned, the stack and the saved registers restored by the unwinder (sljit's saved
 registers are the callee-saved ones, and its scratch registers hold nothing across a call). After each call with a
-landing pad, the code tests qbemir's count of landed exceptions (`qbemir.eh.pending`: a constant address, a load and
-a branch) and on that rare path goes to a stub after the function's blocks. The stub calls `qbemir.eh.take`: none means
-the count was another thread's, and it goes back after the call; otherwise the exception and then the selector
-(`qbemir.eh.sel`) go to two frame slots, which `ehptr` and `ehsel` read, and it jumps to the pad. The float temporaries
-in registers are reloaded from their slots after the call and after the stub's calls. The LSDA's call sites are the
+landing pad, the code tests for a landed exception and on that rare path goes to a stub after the function's blocks,
+which calls `qbemir.eh.take`; the exception and then the selector (`qbemir.eh.sel`) go to two frame slots, which `ehptr`
+and `ehsel` read, and it jumps to the pad. The test is one of three (`ehmode`):
+- On x86-64, this thread's flag (qbemir.c's `eh_has`, initial-exec TLS) at its fixed offset from the thread pointer,
+  found once per context (`qmsl_ehflag` against `%fs:0`): `cmp qword fs:[off], 0` and a branch, two instructions and
+  no call on entry. It is exact, so every call of one pad goes to one dispatch of that pad. The default;
+  `QBEMIR_SLJIT_EHTLS=0` turns it off.
+- Otherwise MIR's hybrid (see "Exceptions"): in a function with `QBEMIR_EHSHARED` (16) or more such calls, the flag's
+  address from `qbemir.eh.flag` on entry, kept in a frame slot, a load through it and a branch;
+- in one with fewer, qbemir's count of every thread's landed exceptions (`qbemir.eh.pending`: a constant address, a
+  load and a branch), with a stub per call that goes back after the call when `qbemir.eh.take` finds none (the count
+  was another thread's).
+The float temporaries in registers are reloaded from their slots after the call and after the stub's calls (and saved
+before `qbemir.eh.take`, as the stub may go back with a float result still in xmm0).
+
+The count's cost is under another thread's exceptions: a benchmark (2*10^7 calls of a function with 2 calls with pads,
+while 2 other threads throw and catch in a loop) took 4.1-7.5 million trips through the stub with the count, 348-805
+ms against 190-242 ms alone (MIR's code with the count: 3.95 million, 318 against 224 ms). With the TLS test there are
+none: 252-308 ms against 204-294 ms alone (the VM was loaded: the throwing threads take cores). MIR's flag mode costs
+its entry call: 355-450 ms alone. `eh_threads` and `eh_libstdcxx_throw` run in the same time in all three modes
+(within noise: 148-175 and 31-32 ms best). The LSDA's call sites are the
 labels around each call instruction the tables list (qbemir.c's call site rules: `ehnothrow` callees, `EhTerm` blocks,
 `ehnoexcept`), with their pads' action chains; its static parts come from qbemir.c (`qmsl_ehacts`, the code
 `ehrecord` used, now shared) and it is assembled by the same function as MIR's (`qmsl_lsda`). As the typeinfos are
@@ -546,7 +573,8 @@ other's targets goes through staging slots. `jtab` is a compare chain. Aggregate
 or `memmove` above that.
 
 **Linking.** MIR imports each sljit function as `qbemir.mem.<address>`, which `resolve()` answers. sljit code refers to
-a symbol through a rewritable jump (calls) or a patchable constant (addresses). These are bound to MIR items by name
+a symbol through a rewritable jump (calls) or a patchable constant (addresses); with tiering, a call by name loads a
+cell's address and calls through it (see "Tiering"). These are bound to MIR items by name
 after the module's data is made, and patched once `MIR_link` has given the items addresses. So sljit and MIR code call
 each other in both directions. An exported sljit function is entered in the export table directly, and `qbemir_sym`
 finds it. With tiering, the address of an sljit function is its stub's, everywhere ("Tiering").
@@ -567,7 +595,8 @@ eagerly (`QBE_MIR_FLAGS=--sljit tests/qbe-mir/cases.sh`: 83 ok, the same as MIR;
 tree, as without `--sljit`). QBE's ABI tests (`abi1` to `abi10`, `vararg1`, `vararg2`, `env`, `tls`, ...) are all
 sljit's, so they test the calls and parameters above against c2mir's drivers (and `abi10` against gcc's:
 `QBEMIR_TIER=sljit` with its host). `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at
-`-O3 --eager`; the cases also with `QBEMIR_EHSHARED=0`. `cache.sh` with `--sljit` gives the same output; a unit that is
+`-O3 --eager`; the cases also with `QBEMIR_SLJIT_EHTLS=0` and `QBEMIR_EHSHARED` at 0 and 100000, and with
+`QBEMIR_SLJIT_FORCE=1`. `cache.sh` with `--sljit` gives the same output; a unit that is
 all sljit has nothing in the MIR cache (only the C drivers' functions are), which it accepts when qbemir-run says MIR
 took none. `eh-host.sh` passes with `QBEMIR_TIER=sljit`: the exception from sljit code is caught by g++'s caller.
 
@@ -632,12 +661,26 @@ the code calls out of line (on x86-64 through a small helper that keeps all xmm 
 in registers need no spill) to `tierhot`, which sets the count to `INT32_MAX` and asks qbemir for MIR's code. The
 decrement is not atomic. Two threads may lose a decrement, or both reach zero; the second one finds the work done.
 
-**Redirection.** Every entry of an sljit function goes through a stub, 16 bytes of sljit's executable memory:
-`jmp *[rip+2]`, two bytes of padding, then the target, aligned. The stub is the function's address everywhere: MIR's
-code imports it (`qbemir.mem.<stub>`), sljit's code calls it (the patched calls bind to that import), and the export
-table and `qbemir_sym` give it. The target is the sljit code at first. Tier-up stores MIR's code there with one aligned
-atomic 8-byte store, so a thread entering at that moment takes either version. No code is rewritten. A call of an sljit
-function costs one more indirect jump, which is predicted.
+A decrement in memory is a load and a store of one word, a chain of dependent accesses from one iteration (or call) to
+the next. When the loop ends weigh more than a temporary would (twice the blocks' weight, against the heaviest integer
+temporary left), the register allocator gives the count one of sljit's saved registers (`lcreg`): the entry decrements
+the memory word and loads it into the register, each loop end decrements the register (one instruction), and each
+return, and the reload after `tierhot`, keep the two in step. The store at the return may undo decrements made
+meanwhile by calls from this frame or by other threads; the count only has to run out some time.
+
+**Redirection.** Every sljit function has a stub, 16 bytes of sljit's executable memory: `jmp *[rip+2]`, two bytes of
+padding, then the target, aligned. The stub is the function's address everywhere: MIR's code imports it
+(`qbemir.mem.<stub>`), and the export table and `qbemir_sym` give it. The target is the sljit code at first. Tier-up
+stores MIR's code there with one aligned atomic 8-byte store, so a thread entering at that moment takes either
+version. No code is rewritten.
+
+sljit's own calls by name skip the stub's jump: the call loads a cell's address (a patched constant) and calls through
+it, `call [reg]`. For a function of the context, the cell is its stub's target word, so the call goes straight to the
+current code; for anything else it is a word of the reference holding the address. The stub's extra indirect jump was
+most of what tiering cost a call: `kfib(30)` (2.7 million calls) ran in 9.6 ms with counts and the stub, 9.1 ms with
+the stub alone, 7.8 ms with the counts alone and 7.7 ms with neither. A function compiled by MIR for a tier-up imports
+a function of its unit that is already tiered as its MIR code (`itemof`), and one that is not by its stub. A `break`
+on `NAME [entry]` in gdb so stops calls from the host and from MIR's code only.
 
 **Making MIR's code.** At start the sljit function gets no MIR function. Translating it to MIR and loading it would
 cost about 10 mprotect calls a function in MIR's thunks, and a lazily linked MIR copy of the 500-function test costs
@@ -663,6 +706,18 @@ MIR's generator has one state per context, so in a context with tiering, lazy ge
 interface (`lazyiface`: MIR's wrapper with a hook that calls `MIR_gen` under `qlock`), not MIR's, whose lock is
 private. So a tier-up and a lazy first call never generate at once. A function another thread tiered meanwhile is not
 made again.
+
+**In the background.** `QBEMIR_TIERBG=1` (or `qbemir_tierbg(q, 1)`) makes a tier-up a request instead: `tierhot` puts
+the stub on a queue (its own mutex, `bglock`, never `qlock`, so the hot thread only waits for a push) and returns, and
+the thread goes on in sljit's code. A worker thread, started at the first request, takes requests one by one and
+makes each under `qlock`, as `tierhot` does: everything that touches QBE's globals, the context's MIR state and its
+generator stays serialised by the same mutex, so it is as safe as a tier-up in the calling thread (MIR's context is
+used by one thread at a time). The result goes to the stub with the same atomic store (`qbesljit_retarget`).
+`qbemir_free` stops the worker and waits for the compile in progress. `qbemir_tier_stats` counts the tier-ups
+finished. It is off by default: with few hot functions a tier-up costs 0.1-1 ms once, and the worker adds a thread to
+the process. It pays when many functions get hot at once: `eh_libstdcxx_throw` at `QBEMIR_TIERUP=1` (63 tier-ups,
+325-456 ms of compiling) runs in 367-497 ms in the calling thread and 34-99 ms in the background (33-92 ms at the
+default count, where nothing tiers).
 
 **Code cache.** Tiered code is not saved. Its items are made after linking, so they have no number a later run would
 know (`cachesave1` already skips such functions). The MIR functions of the unit are saved and loaded as before, and the
@@ -695,14 +750,16 @@ So the default is 10^5. The tests use 1, 2, 5 and 100, so that nearly everything
   for catches and the others rethrow, so the exception lands in sljit's or MIR's version and passes through both; 412
   of 412 in four threads.
 
-`tier-host` also passed 160 runs in a loop at counts 1, 3, 7 and 50.
+`tier-host` also passed 160 runs in a loop at counts 1, 3, 7 and 50, and 160 more with `QBEMIR_TIERBG=1`.
+In the background (`QBEMIR_TIERBG=1`): `run.sh` with `--sljit` at 1 (93: `dark.ssa` is left out, as above), `kdot` and
+`kfib` at 100 tiered, `eh-host` at 500, `tier-host` at 1 and 5.
 
 Also:
 - `run.sh` passes with `--sljit -O0` and `QBEMIR_SLJIT_NOREG=1` at 1, and with `--sljit -O3 --eager` at 3.
 - `cache.sh` with `--sljit` at 1 gives the same output as before. The same 6 all-sljit tests report 0 functions from
   the cache.
 - Path B's cases (`cases.sh`) with `--sljit` at 1: 83 ok, none refused, including `eh_frames`, `eh_threads` and
-  `tls_threads`, with 392 tier-ups and none failed (499 of their 501 functions are sljit's: their exception tables,
+  `tls_threads`, with 392 tier-ups and none failed (all 501 of their functions are sljit's now: their exception tables,
   aggregates and thread-local data tier too). 5 fail in the front end (`nfcxx` itself fails, before qbemir runs: the EDG build
   linked in from the main checkout does not match this tree's tests).
 - The default route is unchanged: `run.sh` (94), `cache.sh` (93), `eh-host.sh`, `gdb-jit.sh`.
@@ -726,44 +783,70 @@ code making (2-2.7 ms of `-O2` code making for MIR alone):
 
 After the first call, a tiered kernel runs at `-O2`'s speed. The first call is sljit's, since its loops got hot
 inside it. `kfib` is all calls, and MIR's code for it is no faster than sljit's (the table above has the same without
-tiering: 28 against 27 ms). Tiering it costs about 20%.
+tiering: 28 against 27 ms). Tiering it cost about 20%: the stub's extra jump on each recursive call of
+the sljit code before the tier-up, and the counts. With the cells (above) tiered `kfib(30)` takes 7.31-7.65 ms, sljit alone
+7.66-7.70 ms and MIR `-O2` alone 8.44-8.46 ms (MIR's prologue keeps a frame pointer and saves 3 registers, and it calls
+through a register loaded with `movabs`). Its recursion calls its own MIR item; a call to another function of the
+unit that is already tiered imports that function's MIR code (`itemof`), so it too skips the stub.
+
+In a later run with the VM at a load of 10 (`tierup.sh --bench`, best of 5 calls): `kdot(20000)` 72 ms sljit alone,
+16.7 ms tiered, 31 ms MIR alone; `kmatmul(100)` 48, 9.1, 15 ms; `kcollatz(300)` 154, 128, 100 ms; `kfib(32)` 35, 25,
+33 ms. The 500-function compile test: 15.7 ms sljit alone, 11.9 ms with tiering, 263 ms MIR `-O2` (all noise above
+the ordering).
 
 The counts themselves cost something until the tier-up. The measurement used sljit with counts but a count never
 reached (`QBEMIR_TIERUP=2000000000`), against `QBEMIR_TIERUP=0`, best of 5 runs:
 
-| kernel          | without counts | with counts |
-|-----------------|----------------|-------------|
-| `kdot(5000)`    | 12.95 ms       | 13.0 ms     |
-| `kcollatz(100)` | 37.0 ms        | 40.5 ms (+9%) |
-| `kfib(30)`      | 7.7 ms         | 9.65 ms (+25%) |
+| kernel          | without counts | with counts, before | with counts now (cells, `lcreg`) |
+|-----------------|----------------|---------------------|----------------------------------|
+| `kdot(5000)`    | 12.77-12.95 ms | 13.0 ms             | 12.81 ms                         |
+| `kmatmul(30)`   | 8.40 ms        |                     | 8.41 ms                          |
+| `kcollatz(100)` | 36.2-37.0 ms   | 40.5-41.3 ms (+9-14%) | 35.5 ms                        |
+| `kfib(30)`      | 7.66-7.7 ms    | 9.63 ms (+25%)      | 7.13-7.81 ms                     |
 
-`kfib` makes 2.7 million calls, and each one decrements the same memory word, a chain of dependent stores and loads.
-Only code that is not yet tiered pays this, and frames that were already running when their function was tiered.
+`kfib`'s +25% was not the count (7.82 ms with counts and no stub) but the stub's jump on each of its 2.7 million calls
+(9.08 ms with the stub and no counts): the cells took it away. `kcollatz`'s was the count in memory on its inner loop
+(a frame slot instead: 40.9 ms), which the count register took away. Only code that is not yet tiered pays the
+rest, and frames that were already running when their function was tiered.
 
 **Limits.**
 - x86-64 SysV only for unwinding, exceptions and the calls beyond sljit's (above). Elsewhere it builds, but nothing
   has been run.
-- An alloc on a loop, or of a size not constant, sends its function to MIR.
-- The test after a call with a landing pad reads the count of every thread's landed exceptions; while another thread
-  has one in flight, each such call goes through the stub (a call of `qbemir.eh.take`). MIR's code switches to this
-  thread's own flag for functions with many such calls; sljit's always uses the count.
+- Dynamic allocs are `malloc` blocks: a `longjmp` over the frame leaks them, and an exception unwinding such a frame
+  looks the function up under a mutex.
+- Off x86-64 the test after a call with a landing pad is MIR's hybrid: in a function with few such calls, the count
+  of every thread's landed exceptions, so while another thread has one in flight each such call goes through the stub.
 - Code is not in the code cache. A cached run still compiles sljit functions, which is cheap, and tiers hot
   functions again (see "Tiering").
 - In GDB's JIT interface (see "Debuggers") an sljit function and its MIR version have the same name.
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
 - Tiering: no on-stack replacement. One count for calls and loop iterations. A tier-up compiles in the calling thread,
-  which waits (0.1-1 ms for a kernel). A failed tier-up (none seen) leaves the function in sljit. A failure inside
-  MIR's module or link stops tiering for the context.
+  which waits (0.1-1 ms for a kernel), unless `QBEMIR_TIERBG=1`; in the background one worker compiles one function at
+  a time, and `qbemir_free` waits for the compile in progress. A failed tier-up (none seen) leaves the function in
+  sljit. A failure inside MIR's module or link stops tiering for the context.
+- MIR's code calls a function of its unit through a register (`movabs`, `call *r`): a self-recursive function tiered
+  is no faster than sljit's (`kfib`, above), and MIR does not inline within the unit.
 
 **Next.**
-- Tiering: compile in a background thread and keep running sljit meanwhile. Save tiered code in the cache, keyed by
-  the function's text. Weigh loop iterations below calls, or add on-stack replacement at loop headers, so that a
-  function called once does not tier for nothing.
+- Tiering: save tiered code in the cache, keyed by the function's text. Weigh loop iterations below calls, or add
+  on-stack replacement, so that a function called once does not tier for nothing.
+- On-stack replacement at loop headers (a design, not done). The count at a loop end already knows the loop: when it
+  runs out there, the tier-up would make, besides the normal function, an entry of MIR's version at that header,
+  taking a pointer to the sljit frame. It would load each temporary live at the header from where sljit keeps it
+  (its frame slot at `tbase + 8*t`, or the saved register regalloc gave it, which the entry would read from a
+  spill area the out-of-line call fills), the frame-slot allocs (copied to MIR's own allocas, or, simpler, left in the
+  sljit frame and addressed through the pointer, which needs MIR's code to read every alloc through one base), the
+  dynamic area's head, the exception slots and the TLS block, then jump to the header's label. The sljit frame cannot
+  simply be dropped (MIR's frame has another layout and its callers' return addresses point into sljit's code), so the
+  OSR entry would be called from the loop end and return the function's result, the sljit frame returning it at once:
+  the stack keeps one dead sljit frame, which the FDE and the personality already describe. QBE's IL is not in SSA
+  form at the header for the MIR side (phis are translated to copies), so the live set is the temporaries read before
+  written from the header, which QBE's liveness (`filllive`) gives. Costs: a second MIR function per hot loop, and a
+  translation that keeps the sljit frame's layout; gains only a function called once with a long loop (the kernels'
+  first calls above).
 - QBE's parser no longer dominates the sljit route (see "Translation cost"); sljit's code generation and qbesljit's
   saving of float registers around calls (`fsave`) are the larger part now.
-- Allocs on a loop: a second, growing area addressed through a frame slot (rsp must stay put for the unwind rule and
-  the stack arguments).
 
 ## Next
 

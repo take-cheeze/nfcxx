@@ -77,14 +77,14 @@ export function w \$main() {
 }
 EOF
 
-# the sljit tier: mirmid and mirleaf are MIR's (an alloc of a size not constant), the others sljit's
+# the sljit tier: mirmid and mirleaf are MIR's (an env parameter), the others sljit's
 cat > "$d/slmir.ssa" <<'EOF'
 export function w $slleaf(l %p) {
 @s
 	%v =w loadw %p
 	ret %v
 }
-export function w $mirmid(l %p, l %n) {
+export function w $mirmid(env %e, l %p, l %n) {
 @s
 	%b =l alloc8 %n
 	storel %p, %b
@@ -100,7 +100,7 @@ export function w $main() {
 }
 EOF
 cat > "$d/mirsl.ssa" <<'EOF'
-export function w $mirleaf(l %p, l %n) {
+export function w $mirleaf(env %e, l %p, l %n) {
 @s
 	%b =l alloc8 %n
 	storel %p, %b
@@ -194,8 +194,9 @@ sl "MIR called from sljit" "$d/sl2" slmid main && \
 QBEMIR_SLJIT_DEBUG=1 gdbrun "$d/sl3" "break middle" run bt -- --sljit leaf.ssa middle.ssa main.ssa
 sl "sljit breakpoint" "$d/sl3" leaf middle main && \
   check "breakpoint by name, sljit" "$d/sl3" "#0 .* in middle \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
-gdbrun "$d/sl4" "break 'slmid [entry]'" run bt -- --sljit mirsl.ssa
-check "breakpoint on a tier-up stub" "$d/sl4" "#0 .* in slmid \[entry\] \(\)" "#1 .* in main \(\)" "#2 .* main \(.*qbemir-run\.c"
+# (sljit's callers jump through the stub's target word, so the stub runs for calls from the host and MIR)
+gdbrun "$d/sl4" "break 'main [entry]'" run bt -- --sljit mirsl.ssa
+check "breakpoint on a tier-up stub" "$d/sl4" "#0 .* in main \[entry\] \(\)" "#1 .* main \(.*qbemir-run\.c"
 QBEMIR_TIERUP=1 gdbrun "$d/sl5" "break tleaf" run bt continue bt continue bt "info breakpoints" -- --sljit tier.ssa
 if grep -Eq '^1\.2 ' "$d/sl5"; then
   check "before and after tier-up" "$d/sl5" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" "#0 .* in tleaf \(\)" "#1 .* in main \(\)" \

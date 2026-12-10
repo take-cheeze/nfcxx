@@ -2,6 +2,7 @@
 // (tests/qbe-mir/sljit.sh; docs/notes/qbe-mir.md, "sljit tier"): eh-host IL.ssa [sljit]
 #include <cstdio>
 #include <fstream>
+#include <malloc.h>
 #include <sstream>
 #include <string>
 #include "qbemir.h"
@@ -41,6 +42,21 @@ int main(int argc, char **argv)
 		} catch (int e) {
 			caught += e == 101 + n;
 		}
-	printf("sljit %zu, MIR %zu; result %ld; caught %d of 1000\n", made, refused, r0, caught);
-	return !(r0 == 8 && caught == 1000 && made == (sl ? 2u : 0u));
+	// dynamic allocs (10 blocks of 4 KB a call): freed at the return, and when an exception unwinds the frame
+	auto dynloop = (long (*)(long, long))qbemir_sym(q, "dynloop");
+	long r1 = dynloop(10, 1);   // (45 + 1) * 2 + 1
+	int dcaught = 0;
+	size_t used0 = mallinfo2().uordblks;
+	for (int n = 0; n < 1000; n++) {
+		r1 += dynloop(10, 1) - 93;
+		try {
+			dynloop(10, 100 + n);
+		} catch (int e) {
+			dcaught += e == 145 + n;
+		}
+	}
+	long grew = (long)(mallinfo2().uordblks - used0);
+	printf("sljit %zu, MIR %zu; result %ld; caught %d of 1000; dynamic allocs %ld, caught %d of 1000, malloc grew %ld\n",
+	       made, refused, r0, caught, r1, dcaught, grew);
+	return !(r0 == 8 && caught == 1000 && made == (sl ? 3u : 0u) && r1 == 93 && dcaught == 1000 && grew < 100000);
 }
