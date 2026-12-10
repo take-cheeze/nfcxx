@@ -8,6 +8,11 @@
 # backtrace: compiled code has no line table). Prints the best-of-N wall time of the interpreter, the compiled build and
 # CRuby on the benchmark input, and the speedup of the compiled build.
 #   LLVM_PATHB_BENCH_REPEAT=N    runs per runtime, best kept (default 3)
+#   LLVM_PATHB_WORLD_DUMP=1      compile from the entry (docs/notes/mrbbc-world-dump.md): the runner takes the world dump of the
+#                                script's boot (scripts/mrbbc-world-dump.rb, in nfcast-rb, up to ScriptWorld.run) and bc2cpp
+#                                compiles only what the entry and the boot reach (BC2CPP_WORLD_DUMP). Also fails unless main-root
+#                                reachability then retains fewer instruction sequences than there are, keeping no "retain all".
+#                                nfcast-rb, which runs the boot, needs libuv (pkg-config libuv)
 #   SCRIPT_WORLD_MIN_SPEEDUP=X   also fail when the compiled build is under X times the interpreter
 #   BC2CPP_RPG_DIR=dir           an existing rpg-maker-clone checkout instead of the pinned one
 #   CLANG=clang-18               the clang that compiles the cases to .ll (default clang-18)
@@ -117,9 +122,21 @@ world_cases > "$cases"
 log=build/bc2cpp/llvm_to_pathb.log
 (env -u LD ruby "$tree/tools/script_world/compiled_run.rb" --script scripts/llvm-to-pathb.rb \
   --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" --bench "$dir/bench.ll" \
-  --repeat "${LLVM_PATHB_BENCH_REPEAT:-3}" --bench-status 0 --chdir "$root") 2>&1 | tee "$log"
+  --repeat "${LLVM_PATHB_BENCH_REPEAT:-3}" --bench-status 0 --chdir "$root" ${LLVM_PATHB_WORLD_DUMP:+--world-dump}) 2>&1 | tee "$log"
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "FAIL bc2cpp llvm-to-pathb: the runner failed"; exit 1; }
 grep -q -E '^cases: ([0-9]+)/\1 ' "$log" || { echo "FAIL bc2cpp llvm-to-pathb: the cases differ"; exit 1; }
+if [ -n "${LLVM_PATHB_WORLD_DUMP:-}" ]; then
+  reach=$(sed -nE 's/^== main-root reachability: ([0-9]+)\/([0-9]+) .*/\1 \2/p' "$log")
+  read -r kept total <<< "$reach"
+  [ -n "$kept" ] || { echo "FAIL bc2cpp llvm-to-pathb: no main-root reachability with the world dump"; exit 1; }
+  ! grep -q '^  retain all:' "$log" || { echo "FAIL bc2cpp llvm-to-pathb: the world dump's roots retain every body"; exit 1; }
+  [ "$kept" -lt "$total" ] || { echo "FAIL bc2cpp llvm-to-pathb: the world dump pruned nothing ($kept/$total)"; exit 1; }
+  echo "bc2cpp llvm-to-pathb: compiled from the entry, $kept/$total instruction sequences retained"
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] && {
+    echo "llvm-to-pathb.rb compiled from the entry (world dump): **$kept/$total** instruction sequences retained"
+    sed -nE '/^(bc2cpp installed|sealed executable)/p' "$log" | sed 's/^/- /'
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
 
 speedup=$(sed -nE 's/^bc2cpp speedup over the mruby interpreter: ([0-9.]+)x.*/\1/p' "$log" | head -1)
 if [ -n "$speedup" ]; then

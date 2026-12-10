@@ -21,6 +21,9 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 #                match without its backtrace (compiled code has no line table, so mruby prints (unknown):0 there)
 #     --bench    arguments of a timed run (repeatable); --repeat N runs each N times (default 3) and keeps the best;
 #                --bench-status N is the exit status a timed run must give (default 0)
+#     --world-dump (cpp) compile from the entry: take the world dump of the program's boot (nfcxx's
+#                scripts/mrbbc-world-dump.rb, docs/notes/mrbbc-world-dump.md; ScriptSealedBuild.dump_program) and give it to
+#                bc2cpp as BC2CPP_WORLD_DUMP, so main-root reachability keeps only what ScriptWorld.run and the boot reach
 #   The roots: BC2CPP_TREE_ROOT (this tree) and BC2CPP_WORLD_ROOT (the world with the mruby fork), as for the
 #   optcarrot probe. SCRIPT_WORLD_COMPILED_FLAGS adds compiler flags to the compiled build.
 #   BC2CPP_SCRIPT_WORLD_ONIG=1 adds mruby-onig-regexp (Regexp, from 3rd/mruby-onig-regexp next to 3rd/mruby) to both the
@@ -28,6 +31,7 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 require_relative '../bc2cpp/world_root'
 require 'etc'
 require 'fileutils'
+require 'json'
 require 'open3'
 require 'optparse'
 require 'rbconfig'
@@ -48,10 +52,12 @@ OptionParser.new do |o|
   o.on('--repeat N', Integer) { |v| options[:repeat] = v }
   o.on('--bench-status N', Integer) { |v| options[:bench_status] = v }
   o.on('--chdir DIR') { |v| options[:chdir] = File.expand_path(v) }
+  o.on('--world-dump') { options[:world_dump] = true }
 end.parse!
 %i[script tail entry cases].each { |key| abort "--#{key} is required" unless options[key] }
 options[:tail] = options[:tail].gsub('\n', "\n")
 abort '--backend must be cpp or mrbbc' unless %w[cpp mrbbc].include?(options[:backend])
+abort '--world-dump requires --backend=cpp' if options[:world_dump] && options[:backend] != 'cpp'
 if options[:backend] == 'mrbbc'
   require_relative 'mrbbc_run'
   exit ScriptWorldMrbbcRun.run(options)
@@ -80,6 +86,24 @@ def run_bc2cpp(sources, env)
   [stdout, stderr]
 end
 
+# --world-dump: the world.json of the program's boot, run in nfcast-rb until ScriptWorld.run starts. The tools are nfcxx's
+# (this tree's parent): mrbc_rb, mrbbc_lower and nfcast-rb (MRBBC_LOWER, NFCAST_RB and MRBBC_WORLD_CACHE as the script takes them).
+def world_dump(options, temp)
+  nfcxx = File.dirname(BC2CPP_TREE_ROOT)
+  program = File.join(temp, 'world_dump_program.rb')
+  dir = File.join(temp, 'world')
+  File.write(program, ScriptSealedBuild.dump_program(File.read(options[:script]), tail: options[:tail], entry: options[:entry]))
+  command = [RbConfig.ruby, File.join(nfcxx, 'scripts/mrbbc-world-dump.rb'), program, '-o', dir, '--entry', 'ScriptWorld.run']
+  output, status = Open3.capture2e({ 'MRBC' => File.join(nfcxx, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb') }, *command)
+  raise "the world dump failed (#{status.exitstatus}):\n#{output[-4000..] || output}" unless status.success?
+
+  path = File.join(dir, 'world.json')
+  data = JSON.parse(File.read(path))
+  puts "world dump: entry #{data['at']} #{data['entry_reached'] ? 'reached' : 'never reached'}, " \
+       "#{data.fetch('entered', []).size} methods run by the boot"
+  path
+end
+
 def build_compiled(options, temp)
   scan_dir = File.join(temp, 'scan')
   output_dir = File.join(temp, 'gem', 'src')
@@ -96,12 +120,15 @@ def build_compiled(options, temp)
     'FOREIGN_RUBY_SRCS' => Shellwords.join(foreign), 'SKIP_UNSUPPORTED' => '1', 'BC2CPP_SELF_REGISTERING' => '1',
     'BC2CPP_SIG_DIRS' => '', 'BC2CPP_SHARDS' => SHARDS.to_s
   }.merge(ScriptSealedBuild.environment(gems))
+  env['BC2CPP_WORLD_DUMP'] = world_dump(options, temp) if options[:world_dump]
   sources = core_sources + [program]
   _cpp, scan = run_bc2cpp(sources, env.merge('OUT_DIR' => scan_dir))
   lines = scan.lines
   header = lines.index { |line| line.start_with?('== closed world (') }
   puts lines[header, 2] if header
   puts lines.grep(/\A== closed world (fallbacks|guard violations|nil receivers|nomethod sites|proven-class miss sites)/)
+  # BC2CPP_WORLD_DUMP / BC2CPP_MAIN_AST (main_roots.rb): the bodies main-root reachability keeps, and why it keeps them all.
+  puts lines.grep(/\A(== main-root reachability|  retain all:)/)
   owners = section_lines(scan, 'compiled entry points').filter_map { |line| line[/\(([^#]+)#/, 1] }.uniq
   owners |= BC2CPP_CORE_OWNERS
   cpp, diagnostics = run_bc2cpp(sources, env.merge('OUT_DIR' => temp, 'ONLY_OWNERS' => owners.join(',')))
@@ -164,6 +191,15 @@ def mruby_config(temp, gems, flags)
   config
 end
 
+# The .text of the linked executable (`size -A`), or nil off ELF or without binutils.
+def text_size(binary)
+  output, status = Open3.capture2e('size', '-A', binary)
+  line = status.success? && output.lines.find { |l| l.start_with?('.text') }
+  line ? line.split[1].to_i : nil
+rescue Errno::ENOENT
+  nil
+end
+
 # A leading `<FILE` word of a case or benchmark line is not an argument: the file (relative to the working directory) is
 # the run's stdin. Returns [arguments, stdin bytes].
 def split_stdin(args, chdir)
@@ -219,6 +255,7 @@ Dir.mktmpdir('script-world-') do |temp|
   compiled = File.join(MRUBY, 'build/scriptcompiled/bin/script')
   interpreted = File.join(MRUBY, 'build/scriptinterpreted/bin/mruby')
   puts "bc2cpp installed #{count} compiled methods"
+  puts "sealed executable: #{File.size(compiled)} bytes, .text #{text_size(compiled) || 'n/a'} bytes"
   runtimes = {
     'mruby interpreter' => ->(args) { [interpreted, options[:script], *args] },
     'mruby + bc2cpp (sealed)' => ->(args) { [compiled, *args] },
