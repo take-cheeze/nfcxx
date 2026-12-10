@@ -99,6 +99,7 @@ typedef NRes (*NativeFn)(State& S, const CallArgs& a, void* data);
 
 // A host class: attribute and call hooks for objects the host makes with State::host_object. Hooks run inside the
 // evaluator; they may allocate values and raise (State::error), and call() may suspend.
+// It must outlive the State (finalize runs for every object left when the State goes).
 struct HostClass {
   const char* name = "host";
   virtual ~HostClass() {}

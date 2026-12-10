@@ -285,10 +285,10 @@ struct Character : HostClass {
 };
 
 static void test_host_objects() {
+  Character cls;  // a host class outlives the State that holds objects of it
   State S;
   Host h;
   setup(S, h);
-  Character cls;
   S.set_global("e", S.host_object(&cls, new std::string("Eileen")));
   Value store = S.dict();
   S.dict_set(store, S.str("points"), Value::integer(3));
@@ -331,8 +331,9 @@ static void test_roots() {
   CHECK(repr_global(S, "closed") == "[1]", "unpinned generator closed by the collection: %s", repr_global(S, "closed").c_str());
   CHECK(S.stats.finalized_gens >= 1 && S.stats.collections >= 2, "stats counted");
   // many allocations across collections, with values kept by the script only
-  Result r = S.exec("acc = []\nfor i in range(20000):\n    acc.append(str(i) * 2)\nn = len(acc)\nlast = acc[-1]\n", "<churn>");
-  CHECK(r.ok() && repr_global(S, "last") == "'1999919999'", "churn: %s %s", err_of(r).c_str(), repr_global(S, "last").c_str());
+  S.set_global("count", Value::integer(S.gc_stress ? 300 : 20000));
+  Result r = S.exec("acc = []\nfor i in range(count):\n    acc.append(str(i) * 2)\nlast = acc[-1] == str(count - 1) * 2\n", "<churn>");
+  CHECK(r.ok() && repr_global(S, "last") == "True", "churn: %s %s", err_of(r).c_str(), repr_global(S, "last").c_str());
   CHECK(S.stats.collections > 2, "allocation triggered collections");
   // quickening: an integer loop specializes its additions and comparisons
   std::uint64_t q0 = S.stats.quickened;
@@ -362,9 +363,11 @@ static void test_sinks_and_limits() {
   CHECK(warned.find("Exception ignored in: <generator object bad>") != std::string::npos && warned.find("ZeroDivisionError") != std::string::npos,
         "warned: %s", warned.c_str());
   // the recursion limit is a frame count, not the C stack
+  // (a shallower one under GC stress: every instruction there marks every frame)
   S.max_depth = 50000;
-  r = S.exec("def down(n):\n    return 0 if n == 0 else 1 + down(n - 1)\ndeep = down(40000)\n", "<deep>");
-  CHECK(r.ok() && repr_global(S, "deep") == "40000", "deep recursion on heap frames: %s", err_of(r).c_str());
+  S.set_global("depth", Value::integer(S.gc_stress ? 500 : 40000));
+  r = S.exec("def down(n):\n    return 0 if n == 0 else 1 + down(n - 1)\ndeep = down(depth) == depth\n", "<deep>");
+  CHECK(r.ok() && repr_global(S, "deep") == "True", "deep recursion on heap frames: %s", err_of(r).c_str());
 }
 
 int main() {
