@@ -455,6 +455,8 @@ struct Shared {
   // Return slots past the last act (sret_more): the news of each body in sret_news whose value is used before the RETURN
   // gives it (the body's plan keeps them on the stack and does not move them at that RETURN)
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_late;
+  // Stack objects in blocks (stk_blocks): the block bodies whose news may be stack sites
+  std::set<const mrb::Irep *> stk_blocks;
   std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
   // Operator methods (opsend_prepare): the names of + - * / that a method body of the program defines with one parameter;
   // ADD .. DIV of those count as guarded calls of the name in esc_flow, and the lowered operator's slow path dispatches
@@ -9003,6 +9005,7 @@ bool esc_modeled(int op) {
     case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
     case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_AREF: case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_STRCAT:
     case mrb::OP_HASH: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC: case mrb::OP_FSTRING:
+    case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:  // (a block's: stk_blocks)
       return true;
     default:
       return false;
@@ -9772,6 +9775,7 @@ void stk_deep_callees(Shared &sh) {
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
 void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies);
 
 void stk_prepare(Shared &sh, const mrb::Irep &root) {
   if (g_module_mode || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;  // (a 4-byte value holds no stack address)
@@ -9792,9 +9796,10 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   sret_prepare(sh, bodies);
   stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
   sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
-  for (const mrb::Irep *b : bodies) {
+  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies);  // (and the blocks' news: stk_blocks)
+  for (const mrb::Irep *b : all) {
     const auto e = sh.esc.find(b);
-    if (e == sh.esc.end() || !e->second.ok) continue;
+    if ((e == sh.esc.end() || !e->second.ok) && sh.stk_blocks.count(b) == 0) continue;
     const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
     if (!f.ok) continue;
     std::vector<std::pair<std::size_t, std::size_t>> loops;  // the instructions from a back edge's target to its source
@@ -9864,7 +9869,8 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   const auto sr = sh.stk_srets.find(&irep);
   const auto lt = sh.sret_late.find(&irep);  // (news in the caller's slot used before their return: sret_more)
   if (nw == sh.stk_news.end() && !callee && sr == sh.stk_srets.end() && lt == sh.sret_late.end()) return plan;
-  if (oc.heap || oc.kind != Kind::Method) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
+  if (oc.kind == Kind::Block && (oc.heap || sh.stk_blocks.count(&irep) == 0)) return plan;  // (stk_blocks)
+  if (oc.heap || (oc.kind != Kind::Method && oc.kind != Kind::Block)) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
   const EscFlow f = esc_flow(sh, irep, esc_param_bits(irep));
   if (!f.ok) throw std::runtime_error("internal: a body of objects kept on the stack is not analyzed");
   std::uint64_t sb = 0, cb = 0, late = 0;
@@ -10152,12 +10158,31 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
   }
 }
 
+// Stack objects in blocks (docs/notes/mrbbc-pathb.md, "Stack objects in blocks"). A block body's news are stack sites
+// under the tests of a method's (stk_prepare): the block's function has a frame of its own on the C stack (it makes no
+// closure), and its plan escapes the objects before any use that might keep them, a store into an upvar (SETUPVAR), a
+// return to its yielder (`next`) and a call that does not keep them included. A block is analyzed when it has no nested
+// block and no catch table (esc_flow), and is not a class body's, a define_method's body or a Class.new block.
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+  std::set<const mrb::Irep *> all = bodies;
+  for (const auto &bl : sh.block_ids) {
+    const mrb::Irep *b = bl.first;
+    if (b == nullptr || !b->reps.empty() || !b->catches.empty() || sh.class_blocks.count(b) != 0 ||
+        sh.dm_bodies.count(b) != 0 || sh.pruned.count(b) != 0 || all.count(b) != 0)
+      continue;
+    if (!esc_flow(sh, *b, esc_param_bits(*b)).ok) continue;
+    sh.stk_blocks.insert(b);
+    all.insert(b);
+  }
+  return all;
+}
+
 // Before the operator at the instruction being lowered (opsend_esc_call's): when the plans have a site there, its slow path
 // becomes the call (opsend_call); its other paths pass nothing, so the pools' site is safe and the count of moves is read.
 void opsend_begin(Ctx &c, const mrb::Insn &in) {
   c.op_send = 0;
   const char *name = opsend_name(in.op);
-  if (name == nullptr || c.sh.op_sends.count(name) == 0 || c.kind != Kind::Method) return;
+  if (name == nullptr || c.sh.op_sends.count(name) == 0 || (c.kind != Kind::Method && c.kind != Kind::Block)) return;
   bool site = false;
   if (c.esc != nullptr) {
     const auto it = c.esc->sites.find(c.pc);
