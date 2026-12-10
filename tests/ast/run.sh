@@ -18,6 +18,8 @@
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
 #                            its hot loop
+#   - tests/ast/profile/jit_count.lua  the counters of the JIT's loops (NFCAST_JIT_COUNT): a callgrind file, whose counts agree with
+#                            callgrind's instruction by instruction when valgrind is installed (tests/ast/jitcount_check.py)
 #   NFCAST_TIER_CACHE=dir   where the tier keeps the code it compiles (default: the library's, under $TMPDIR; a rerun reuses it)
 #   LUA   a Lua 5.4.9 interpreter (optional). When set, the programs of tests/ast/cases and tests/ast/bytecode/cases are dumped with
 #         string.dump and each dump is run (plain, with forced collection, and with the tier at threshold 1); the dump must print what
@@ -150,6 +152,33 @@ for be in $backends; do
       echo "FAIL $be ast jit perf"; cat "$out/perfdump.out" "$out/perfdump.check" 2>/dev/null | head -8; fail=1
     fi
     rm -f "/tmp/perf-${pid:-none}.map"
+    # The counters of the JIT's loops (docs/notes/ast.md, "JIT counts"): tests/ast/jit.cpp once more with every loop counted (its
+    # results, and the objdump check of the instruction starts, over the code with its counters), and jit_count.lua through the driver:
+    # the same output, a callgrind file with its four loops, and with valgrind on the PATH the count of every instruction of every loop
+    # equal to callgrind's (tests/ast/jitcount_check.py).
+    jc_ok=1
+    NFCAST_TIER_CACHE="$out/tcache/jit" NFCXX_BACKEND=$be NFCAST_JIT_COUNT="$out/jitall.cg" "$out/jit" > "$out/jitcount.log" 2>&1 ||
+      { echo "FAIL $be ast jit counts: tests/ast/jit.cpp with every loop counted"; tail -20 "$out/jitcount.log"; jc_ok=0; fail=1; }
+    rm -f "$out"/jitcount.cg*
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 "$out/driver" --jit jit_count.lua > "$out/jitcount0.out" &&
+        env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_JIT_COUNT="$out/jitcount.%p.cg" "$out/driver" --jit jit_count.lua > "$out/jitcount.out") &&
+       cmp -s "$out/jitcount0.out" "$out/jitcount.out" && f=$(ls "$out"/jitcount.[0-9]*.cg) &&
+       for l in 5:for 9:for 15:while 21:repeat; do grep -qx "fn=nfcast_jit:jit_count.lua:$l" "$f" || exit 1; done &&
+       grep -qx "cfn=nfcast::jit::jit_pow" "$f"; then :; else
+      echo "FAIL $be ast jit counts: jit_count.lua"; cat "$out/jitcount.out"; head -20 "$out"/jitcount.*.cg 2>/dev/null; jc_ok=0; fail=1
+    fi
+    vg_note="no valgrind: not set against callgrind"
+    if [ $jc_ok = 1 ] && command -v valgrind > /dev/null 2>&1; then
+      if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_JIT_COUNT="$out/jitcount_i.cg" NFCAST_JIT_COUNT_INSTR=1 \
+            valgrind --tool=callgrind --dump-instr=yes --compress-pos=no --compress-strings=no --callgrind-out-file="$out/jitcount.vg" \
+            "$out/driver" --jit jit_count.lua > /dev/null 2>&1) &&
+         python3 tests/ast/jitcount_check.py "$out/jitcount_i.cg" "$out/jitcount.vg" > "$out/jitcount.cmp"; then
+        vg_note="every instruction's count is callgrind's ($(grep -c '^ok' "$out/jitcount.cmp") loops)"
+      else
+        echo "FAIL $be ast jit counts against callgrind"; cat "$out/jitcount.cmp" 2>/dev/null; jc_ok=0; fail=1
+      fi
+    fi
+    [ $jc_ok = 1 ] && echo "ok   $be ast jit counts: tests/ast/jit.cpp passes with every loop counted; jit_count.lua's loops in a callgrind file; $vg_note"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"

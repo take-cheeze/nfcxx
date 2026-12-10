@@ -71,6 +71,7 @@ bool available() { return NFCAST_JIT_X64 != 0; }
 Code::~Code() {
 #if NFCAST_JIT_X64
   prof_unregister(*this);  // the profiler keeps its samples of the code (and a copy of its bytes) for the report
+  count_unregister(*this);  // the counting runtime keeps the counts (they are in the mapping)
   if (mem) munmap(mem, size);
 #endif
 }
@@ -640,6 +641,14 @@ class Asm {
     for (std::size_t i = saved_.size(); i-- > 0;) pop_r(saved_[i]);
     bytes({0x5B});  // pop rbx
     bytes({0xC3});  // ret
+  }
+
+  // For the counters (add_counters): where each label is bound, and the rel32 fields with their labels.
+  const std::vector<long>& label_offsets() const { return labels_; }
+  std::vector<std::pair<std::size_t, int>> fix_list() const {
+    std::vector<std::pair<std::size_t, int>> v;
+    for (const Fix& f : fixes_) v.emplace_back(f.at, f.label);
+    return v;
   }
 
   // Patches the rel32 fields; false when a label was used and never bound.
@@ -2093,6 +2102,209 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   return g.ok;
 }
 
+// ---- the counters (Code::counts; docs/notes/ast.md, "JIT counts") ----
+//
+// The code is generated as it is without them; add_counters then lays it out again with an update before the first instruction of each
+// segment, and moves every jump (all are rel32 fields with a label, Asm::fix_list; the code has no other pc-relative operand and no
+// data) so that a jump to a segment's start lands on its update. The update is `add qword [rip + counter], 1` (8 bytes), which writes
+// the flags. Where the flags may be live (an instruction of the segment reads them before one writes them: a second conditional jump
+// on one comparison, `jp` then `jne` after ucomisd, is the usual case), it is `mov r11, [rip + c]; lea r11, [r11 + 1];
+// mov [rip + c], r11` instead, which leaves them alone (R11 is the one register the encoder never uses). The decision reads the bytes
+// (flags_live): an instruction it does not know counts as reading them.
+
+enum FlagUse { F_READ, F_WRITE, F_NEUTRAL, F_JMP, F_STOP, F_UNKNOWN };
+
+// What the instruction at P (LEN bytes) does with the flags; TARGET: a jump's destination, as an offset from P's end.
+static FlagUse flag_use(const std::uint8_t* p, std::size_t len, long& rel) {
+  std::size_t i = 0;
+  while (i < len && (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3)) ++i;
+  if (i < len && (p[i] & 0xF0) == 0x40) ++i;  // REX
+  if (i >= len) return F_UNKNOWN;
+  std::uint8_t op = p[i];
+  int reg = i + 1 < len ? (p[i + 1] >> 3) & 7 : -1;
+  if (op == 0x0F) {
+    if (i + 1 >= len) return F_UNKNOWN;
+    std::uint8_t o2 = p[i + 1];
+    int reg2 = i + 2 < len ? (p[i + 2] >> 3) & 7 : -1;
+    if ((o2 & 0xF0) == 0x80 || (o2 & 0xF0) == 0x90 || (o2 & 0xF0) == 0x40) return F_READ;  // jcc, setcc, cmovcc
+    if (o2 == 0x2E || o2 == 0x2F || o2 == 0xAF) return F_WRITE;                          // ucomisd, comisd, imul
+    if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF || o2 == 0x6E || o2 == 0x7E || o2 == 0x2A || o2 == 0x2C ||
+        o2 == 0x2D || o2 == 0x10 || o2 == 0x11 || o2 == 0x28 || o2 == 0x29 || (o2 >= 0x51 && o2 <= 0x5F))
+      return F_NEUTRAL;  // movzx/movsx, movq, conversions, moves and arithmetic of SSE
+    if (o2 == 0xBA && reg2 >= 4) return F_NEUTRAL;  // bt/bts/btr/btc: CF only (a later reader of the others reads older ones)
+    if (o2 == 0x0B) return F_STOP;                   // ud2
+    return F_UNKNOWN;
+  }
+  if ((op & 0xF0) == 0x70) return F_READ;
+  if (op < 0x40 && (op & 7) < 6) return ((op >> 3) == 2 || (op >> 3) == 3) ? F_READ : F_WRITE;  // adc, sbb; add or and sub xor cmp
+  if (op == 0x80 || op == 0x81 || op == 0x83) return (reg == 2 || reg == 3) ? F_READ : F_WRITE;
+  if (op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9) return F_WRITE;  // test
+  if (op == 0xF6 || op == 0xF7) return reg == 2 ? F_NEUTRAL : F_WRITE;      // not; test neg mul imul div idiv
+  if (op == 0xD1) return (reg == 2 || reg == 3) ? F_READ : (reg >= 4 ? F_WRITE : F_NEUTRAL);
+  if (op == 0xC1) return (reg == 2 || reg == 3) ? F_READ : (reg >= 4 && (p[len - 1] & 63) ? F_WRITE : F_NEUTRAL);
+  if (op == 0xD3) return (reg == 2 || reg == 3) ? F_READ : F_NEUTRAL;  // by CL: a count of 0 leaves the flags
+  if ((op >= 0x88 && op <= 0x8B) || op == 0x8D || op == 0xC6 || op == 0xC7 || (op >= 0xB0 && op <= 0xBF) ||
+      (op >= 0x50 && op <= 0x5F) || op == 0x63 || op == 0x90 || op == 0x98 || op == 0x99)
+    return F_NEUTRAL;  // mov, lea, push, pop, movsxd, nop, cdqe, cqo
+  if (op == 0x9C || op == 0x9F) return F_READ;   // pushf, lahf
+  if (op == 0x9D || op == 0x9E) return F_WRITE;  // popf, sahf
+  if (op == 0xE8) return F_WRITE;                // call: the flags after it are the callee's
+  if (op == 0xFF) return reg == 2 ? F_WRITE : (reg == 0 || reg == 1 ? F_NEUTRAL : F_UNKNOWN);  // call r/m; inc, dec (not CF)
+  if (op == 0xE9 && len - i == 5) {
+    std::int32_t r;
+    std::memcpy(&r, p + i + 1, 4);
+    rel = r;
+    return F_JMP;
+  }
+  if (op == 0xC3) return F_STOP;  // ret: the flags are not part of what a function returns
+  return F_UNKNOWN;
+}
+
+// Whether the flags may be live at offset AT of CODE: an instruction reached from AT reads them before one writes them (a jump is
+// followed; an instruction flag_use does not know counts as a reader).
+static bool flags_live(const std::vector<std::uint8_t>& code, const std::vector<std::uint32_t>& starts, std::size_t at) {
+  std::set<std::size_t> seen;
+  while (at < code.size() && seen.insert(at).second) {
+    auto it = std::lower_bound(starts.begin(), starts.end(), static_cast<std::uint32_t>(at));
+    if (it == starts.end() || *it != at) return true;
+    std::size_t end = it + 1 == starts.end() ? code.size() : *(it + 1);
+    long rel = 0;
+    switch (flag_use(code.data() + at, end - at, rel)) {
+      case F_READ:
+      case F_UNKNOWN: return true;
+      case F_WRITE:
+      case F_STOP: return false;
+      case F_NEUTRAL: at = end; break;
+      case F_JMP: at = static_cast<std::size_t>(static_cast<long>(end) + rel); break;
+    }
+  }
+  return false;
+}
+
+// The name of a helper the code calls, for the counts' call records (the helpers are local to this file: no symbol names them).
+static const char* helper_name(std::uintptr_t fn) {
+  static const struct {
+    std::uintptr_t fn;
+    const char* name;
+  } helpers[] = {
+      {reinterpret_cast<std::uintptr_t>(&jit_call_helper), "nfcast::jit::jit_call_helper"},
+      {reinterpret_cast<std::uintptr_t>(&jit_pow), "nfcast::jit::jit_pow"},
+      {reinterpret_cast<std::uintptr_t>(&jit_fmod), "nfcast::jit::jit_fmod"},
+      {reinterpret_cast<std::uintptr_t>(&jit_fidiv), "nfcast::jit::jit_fidiv"},
+      {reinterpret_cast<std::uintptr_t>(&jit_lt_if), "nfcast::jit::jit_lt_if"},
+      {reinterpret_cast<std::uintptr_t>(&jit_lt_fi), "nfcast::jit::jit_lt_fi"},
+      {reinterpret_cast<std::uintptr_t>(&jit_le_if), "nfcast::jit::jit_le_if"},
+      {reinterpret_cast<std::uintptr_t>(&jit_le_fi), "nfcast::jit::jit_le_fi"},
+      {reinterpret_cast<std::uintptr_t>(&jit_eq), "nfcast::jit::jit_eq"},
+      {reinterpret_cast<std::uintptr_t>(&jit_forlimit), "nfcast::jit::jit_forlimit"},
+  };
+  for (const auto& h : helpers)
+    if (h.fn == fn) return h.name;
+  return nullptr;
+}
+
+struct Counted {
+  std::vector<std::uint8_t> b;
+  std::vector<std::uint32_t> starts;
+  std::vector<Code::PcLine> lines;
+  std::size_t counters_at = 0;  // the offset of the counters in the mapping (a page boundary after the code)
+  std::uint32_t nseg = 0, flag_safe = 0;
+  std::vector<Code::CountInsn> insns;
+  std::vector<Code::CountCall> calls;
+};
+
+// The code of A (finished: its rel32 fields patched) laid out again with a counter update before each segment (see above). PAGE: the
+// page size (the counters start at the first page boundary after the code).
+static void add_counters(const Asm& a, std::size_t page, Counted& out) {
+  const std::vector<std::uint8_t>& b = a.b;
+  const std::vector<std::uint32_t>& st = a.starts;
+  std::vector<std::pair<std::size_t, int>> fixes = a.fix_list();
+  const std::vector<long>& lab = a.label_offsets();
+  // The segment starts: the entry, every jump target, and the instruction after every jump (conditional or not) and return.
+  std::set<std::size_t> seg = {0};
+  for (const auto& f : fixes) seg.insert(static_cast<std::size_t>(lab[static_cast<std::size_t>(f.second)]));
+  for (std::size_t k = 0; k < st.size(); ++k) {
+    std::size_t at = st[k], end = k + 1 < st.size() ? st[k + 1] : b.size();
+    long rel = 0;
+    FlagUse u = flag_use(b.data() + at, end - at, rel);
+    bool jcc = b[at] == 0x0F && end - at >= 2 && (b[at + 1] & 0xF0) == 0x80;
+    if ((jcc || u == F_JMP || u == F_STOP) && end < b.size()) seg.insert(end);
+  }
+  std::vector<std::size_t> starts(seg.begin(), seg.end());
+  std::vector<int> form(starts.size());  // the bytes of each update: 8 (add) or 18 (through R11)
+  for (std::size_t i = 0; i < starts.size(); ++i) form[i] = flags_live(b, st, starts[i]) ? 18 : 8;
+  // NEW_AT(o, incl): the offset in the new code of the old offset O: before the update at O (a jump target), or after it (the instruction).
+  std::vector<std::size_t> before(starts.size() + 1, 0);
+  for (std::size_t i = 0; i < starts.size(); ++i) before[i + 1] = before[i] + static_cast<std::size_t>(form[i]);
+  auto new_at = [&](std::size_t o, bool incl) {
+    std::size_t n = static_cast<std::size_t>(std::lower_bound(starts.begin(), starts.end(), o) - starts.begin());
+    if (incl && n < starts.size() && starts[n] == o) ++n;
+    return o + before[n];
+  };
+  std::size_t total = b.size() + before[starts.size()];
+  out.counters_at = (total + page - 1) / page * page;
+  out.nseg = static_cast<std::uint32_t>(starts.size());
+  // The lines of the old code, to name each instruction.
+  auto line_at = [&](std::size_t o) {
+    int line = 0;
+    for (const Code::PcLine& pl : a.lines)
+      if (pl.pc <= o) line = pl.line;
+      else break;
+    return line;
+  };
+  std::size_t si = 0;
+  for (std::size_t k = 0; k < st.size(); ++k) {
+    std::size_t at = st[k], end = k + 1 < st.size() ? st[k + 1] : b.size();
+    if (si < starts.size() && starts[si] == at) {  // the update of segment SI
+      std::int64_t cnt = static_cast<std::int64_t>(out.counters_at + 8 * si);
+      auto rel_after = [&](std::size_t len) {  // the displacement of the counter from the end of an instruction of LEN bytes here
+        std::int32_t d = static_cast<std::int32_t>(cnt - static_cast<std::int64_t>(out.b.size() + len));
+        for (int q = 0; q < 4; ++q) out.b.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(d) >> (8 * q)) & 0xFF));
+      };
+      if (form[si] == 8) {
+        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
+        out.b.insert(out.b.end(), {0x48, 0x83, 0x05});  // add qword [rip + d], 1
+        rel_after(5);
+        out.b.push_back(1);
+      } else {
+        ++out.flag_safe;
+        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
+        out.b.insert(out.b.end(), {0x4C, 0x8B, 0x1D});  // mov r11, [rip + d]
+        rel_after(4);
+        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
+        out.b.insert(out.b.end(), {0x4D, 0x8D, 0x5B, 0x01});  // lea r11, [r11 + 1]
+        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
+        out.b.insert(out.b.end(), {0x4C, 0x89, 0x1D});  // mov [rip + d], r11
+        rel_after(4);
+      }
+      ++si;
+    }
+    std::uint32_t here = static_cast<std::uint32_t>(out.b.size());
+    out.starts.push_back(here);
+    int line = line_at(at);
+    out.insns.push_back(Code::CountInsn{here, static_cast<std::uint32_t>(si - 1), line});
+    // a call of an absolute address: `mov rax, imm64` (48 B8) right before `call rax` (FF D0)
+    if (end - at == 2 && b[at] == 0xFF && b[at + 1] == 0xD0 && k > 0 && at - st[k - 1] == 10 && b[st[k - 1]] == 0x48 &&
+        b[st[k - 1] + 1] == 0xB8) {
+      std::uint64_t fn;
+      std::memcpy(&fn, b.data() + st[k - 1] + 2, 8);
+      out.calls.push_back(Code::CountCall{static_cast<std::uint32_t>(si - 1), line, static_cast<std::uintptr_t>(fn),
+                                          helper_name(static_cast<std::uintptr_t>(fn))});
+    }
+    out.b.insert(out.b.end(), b.begin() + static_cast<long>(at), b.begin() + static_cast<long>(end));
+  }
+  // The jumps, to their labels' new places (a segment start: its update).
+  for (const auto& f : fixes) {
+    std::size_t at = new_at(f.first, true);  // inside an instruction: after the update before it
+    std::size_t target = new_at(static_cast<std::size_t>(lab[static_cast<std::size_t>(f.second)]), false);
+    std::int32_t rel = static_cast<std::int32_t>(static_cast<long>(target) - static_cast<long>(at + 4));
+    for (int q = 0; q < 4; ++q) out.b[at + static_cast<std::size_t>(q)] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(rel) >> (8 * q)) & 0xFF);
+  }
+  // The lines: a line that starts at a segment start covers its update too.
+  for (const Code::PcLine& pl : a.lines)
+    if (pl.pc < b.size()) out.lines.push_back(Code::PcLine{static_cast<std::uint32_t>(new_at(pl.pc, false)), pl.line});
+}
+
 // What the readers of the code get (Code::name, code_bytes, insn_starts, pc_lines): the encoder's marks of the BYTES it emitted.
 void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes) {
   const char* what = kind == TierLoopState::FOR_INT   ? "for loop"
@@ -2319,15 +2531,22 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   }
   long page = sysconf(_SC_PAGESIZE);
   if (page <= 0) page = 4096;
-  std::size_t bytes = g.a.b.size();
+  // Counting (count::enabled): the code laid out again with its counters, which follow it in the mapping and stay writable.
+  Counted cn;
+  bool counted = count::enabled();
+  if (counted) add_counters(g.a, static_cast<std::size_t>(page), cn);
+  const std::vector<std::uint8_t>& text = counted ? cn.b : g.a.b;
+  std::size_t bytes = text.size();
   std::size_t size = (bytes + static_cast<std::size_t>(page) - 1) / static_cast<std::size_t>(page) * static_cast<std::size_t>(page);
+  std::size_t text_size = size;
+  if (counted) size = cn.counters_at + (8 * cn.nseg + static_cast<std::size_t>(page) - 1) / static_cast<std::size_t>(page) * static_cast<std::size_t>(page);
   void* mem = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) {
     why = "mmap failed";
     return nullptr;
   }
-  std::memcpy(mem, g.a.b.data(), bytes);
-  if (mprotect(mem, size, PROT_READ | PROT_EXEC) != 0) {
+  std::memcpy(mem, text.data(), bytes);
+  if (mprotect(mem, text_size, PROT_READ | PROT_EXEC) != 0) {
     munmap(mem, size);
     why = "mprotect (read and execute) failed";
     return nullptr;
@@ -2336,6 +2555,15 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->size = size;
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
   describe(*code, g, loop, kind, f, bytes);
+  if (counted) {
+    code->insn_starts = cn.starts;
+    code->pc_lines = cn.lines;
+    code->counts = reinterpret_cast<std::uint64_t*>(static_cast<char*>(mem) + cn.counters_at);
+    code->nseg = cn.nseg;
+    code->count_insns = cn.insns;
+    code->count_calls = cn.calls;
+    code->count_flag_safe = cn.flag_safe;
+  }
   {
     static const char* const kinds[] = {"while", "repeat", "for", "for"};
     code->symbol = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
@@ -2343,6 +2571,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     perf_note(*code, bytes, code->symbol, f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?"));
   }
   prof_register(*code);  // a no-op unless the profiler is on (nfcast_jitprof.hpp)
+  if (counted) count_register(*code);
   return code;
 #else
   (void)loop;

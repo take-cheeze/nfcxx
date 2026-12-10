@@ -976,6 +976,61 @@ most 512 at a time (the report counts the others). A thread that compiles no loo
 time of the whole process is sampled and a sample may land on any thread. A program that has its own `SIGPROF` handler keeps it called
 for its own signals, but a signal that arrives while `stop()` puts it back may be lost.
 
+### JIT counts: exact instruction counts of the loops
+
+The sampler above says where the time goes, roughly; the counters say exactly how often every instruction of a compiled loop ran, and
+so the instructions retired (Ir) per Lua line, as callgrind counts them (`lib/ast/nfcast_jit.cpp`, `add_counters`; the runtime is in
+`lib/ast/nfcast_jitprof.cpp`, `count`). Opt-in, read when the first loop is compiled:
+
+- `NFCAST_JIT_COUNT=FILE` (`%p` in the name is the process id): the counts are written at exit in callgrind's format, a function per
+  loop (its `nfcast_jit:<chunk>:<line>:<kind>` symbol), its Lua lines, and its calls of the interpreter's helpers (`jit_pow`,
+  `jit_call_helper`, ...) with their counts. `callgrind_annotate` and KCachegrind read it. `NFCAST_JIT_COUNT_INSTR=1` writes it per
+  instruction instead (`positions: instr line`, the addresses the code was mapped at).
+- `NFCXX_PROFILE_IR=FILE` in a program built with `./nfcxx --profile-ir` (docs/notes/profile-ir.md): each loop is registered with that
+  runtime as an object of its own, so the file has the interpreter's C++ functions and the JIT's loops together, each by its Ir.
+  A call edge from a loop names the helper by the JIT's name for it (`nfcast::jit::jit_pow`), not by the compiled function's name
+  in that file (EDG's name of a function in an anonymous namespace), so the two are not joined.
+- From C++: `jit::count::enable(path)`, `enabled()`, `for_each(f)` (per loop: its Ir, its Ir per line, and every instruction's count,
+  offset and line; the loops whose code is gone are kept), `write(path)`, `reset()`.
+
+With it off, nothing changes: the code is the same bytes, and `compile` reads the variables once.
+
+**How.** The code is generated as before; then it is laid out again with an update before each segment, a straight run of the code
+entered only at its first instruction: the entry, every jump target, the instruction after every conditional jump, jump and return.
+Every jump of the code is a rel32 field the encoder recorded with its label (`Asm::fix_list`), and the code has no other pc-relative
+operand and no data, so moving the instructions is a matter of recomputing those fields; a jump to a segment lands on its update. The
+counters follow the code in the same mapping, on pages of their own that stay writable (the code's pages are made read and execute as
+before), so the update is RIP-relative: `add qword [rip + counter], 1`, 8 bytes. That writes the flags. Where they may be live at a
+segment start (an instruction reached from there reads them before one writes them: `jp` then `jne` on one `ucomisd`, a second
+conditional jump on one comparison), the update is `mov r11, [rip + c]; lea r11, [r11 + 1]; mov [rip + c], r11`, which leaves them
+alone; R11 is the one register the encoder never uses. The decision reads the bytes (`flag_use`, `flags_live`, following jumps); an
+instruction it does not know counts as reading the flags, so the flag-safe form is the default. Of the 2,627 segments of the 114
+programs `tests/ast/jit.cpp` runs with counters, 21 needed it. The instruction starts, the lines and the perf records describe the
+code with its updates (the update belongs to the line of the instruction after it); the counts are of the loop's own instructions.
+
+**Agreement with callgrind.** `tests/ast/profile/jit_count.lua` (integer and float `for` loops, a nested loop with `break`,
+`if`/`elseif`, `while` with float comparisons and a call of `jit_pow`, `repeat`, `//` and `%`) under
+`valgrind --tool=callgrind --dump-instr=yes`, with `NFCAST_JIT_COUNT_INSTR=1`: every instruction of the four loops ran as often in
+callgrind as its counter says (`tests/ast/jitcount_check.py`, run by `tests/ast/run.sh` when valgrind is installed). Unlike
+`--profile-ir` there is no alignment padding to differ by: the encoder emits none.
+
+**Cost.** The driver built with g++ -O2, best of five, the whole process (the loops are nearly all of it):
+
+| program | JIT | JIT with counters | |
+| --- | ---: | ---: | ---: |
+| `jit_hot.lua` (a three-line loop, 200 million iterations) | 0.337 s | 0.682 s | 2.0x |
+| a loop with `%` and an if/elseif chain (100 million) | 0.434 s | 0.680 s | 1.6x |
+| a float loop (50 million) | 0.197 s | 0.197 s | 1.0x |
+| a nested integer loop (100 million inner iterations) | 0.179 s | 0.246 s | 1.4x |
+
+The cost is the counter's read-modify-write of memory: in a short loop the loop head's counter is incremented every iteration, a
+dependency through memory, which bounds a loop that does little else; the float loop waits on its `addsd` chain, which hides it.
+It is the same cost, for the same reason, as `--profile-ir`'s (docs/notes/profile-ir.md, "Cost").
+
+**Limits.** The counters are plain adds, as the loops run on the thread that compiled them; two threads running one loop's code at
+once could lose an update. A loop compiled before counting was switched on has no counters. Only the loops are counted: the
+interpreter and the C tier are not (`--profile-ir` counts the interpreter when it is built with it).
+
 ## Bytecode
 
 A Lua 5.4 binary chunk (`string.dump`, `luac`) runs on the same stack. `State::load` takes a chunk that starts with `\x1bLua` as a

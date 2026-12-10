@@ -5,7 +5,8 @@
 // number the code uses, is made by the interpreter's own call path through a helper; the callee's error leaves the loop as the
 // interpreter's does, and a result of another kind than the code expects finishes the statement in the interpreter.
 // Off unless TierOptions::jit is set (the test driver takes --jit); off altogether on any host but x86-64 Linux.
-// The compiled loops can be profiled by a sampling profiler built in (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"), opt-in.
+// The compiled loops can be profiled by a sampling profiler built in (nfcast_jitprof.hpp, docs/notes/ast.md "JIT profile"), opt-in,
+// and counted exactly, instruction by instruction (Code::counts, "JIT counts"), opt-in too.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,30 @@ struct Code {
   };
   std::vector<PcLine> pc_lines;
   void* prof = nullptr;  // the profiler's record of this code while it is registered (nfcast_jitprof.cpp), else null
+
+  // ---- exact counts (nfcast_jitprof.hpp, "count"; docs/notes/ast.md, "JIT counts") ----
+  // When counting is on, compile() cuts the code into segments (straight runs entered only at their first instruction: at the entry,
+  // at every jump target, after every conditional jump, jump and return) and puts a counter update before each, so that each
+  // instruction of the loop ran as often as its segment's counter says. The counters are in the mapping, after the code (COUNTS, one
+  // word per segment, NSEG of them). The instructions and the lines above (insn_starts, pc_lines, code_bytes) are those of the code
+  // with the updates in it; COUNT_INSNS names the loop's own instructions in it (not the updates'), with their segment and line.
+  std::uint64_t* counts = nullptr;
+  std::uint32_t nseg = 0;
+  struct CountInsn {
+    std::uint32_t offset;  // in the code as mapped
+    std::uint32_t seg;
+    int line;
+  };
+  std::vector<CountInsn> count_insns;
+  struct CountCall {  // a call the code makes (`mov rax, imm64; call rax`): to the interpreter's helpers
+    std::uint32_t seg;
+    int line;
+    std::uintptr_t callee;
+    const char* callee_name;  // the helper's name (jit_pow, jit_call_helper, ...), or null
+  };
+  std::vector<CountCall> count_calls;
+  std::uint32_t count_flag_safe = 0;  // the updates made without touching the flags (where they are live: see compile)
+  void* count_rec = nullptr;          // the counting runtime's record of this code while it is registered, else null
 };
 
 // The code of the loop LOOP, which is a `while`, `repeat` or numeric `for` (KIND: the TierLoopState::Kind it is entered with). The
