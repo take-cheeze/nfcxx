@@ -366,6 +366,20 @@ ut::Tensor Lowerer::lower_one(int id) {
       }
       if (!range) out = gather(s_, data, arg(1), ax);
     }
+    else if (op == "OneHot") {   // values[1] where the index (negative from the end) is the position along the new axis, else values[0]
+      const int64_t depth = g_.const_ints(n.inputs[1]).at(0);
+      ut::Tensor ix = arg(0).astype(DType::Int64);
+      ix = ut::where(ix < 0, ix + depth, ix);
+      const Shape I = ix.shape();
+      int64_t ax = n.attr_int("axis", -1);
+      if (ax < 0) ax += static_cast<int64_t>(I.size()) + 1;
+      Shape ishape(I), ashape(I.size() + 1, 1), one(I.size() + 1, 1);
+      ishape.insert(ishape.begin() + ax, 1);
+      ashape[static_cast<size_t>(ax)] = depth;
+      ut::Tensor hit = ix.reshape(ishape) == s_.arange(depth, DType::Int64).reshape(ashape);
+      ut::Tensor v = arg(2).reshape({2});
+      out = ut::where(hit, v.slice(0, true, 1, true, 2, 1).reshape(one), v.slice(0, true, 0, true, 1, 1).reshape(one));
+    }
     else if (op == "Gemm") {
       ut::Tensor a = arg(0), b = arg(1);
       if (n.attr_int("transA", 0)) a = a.transpose();
