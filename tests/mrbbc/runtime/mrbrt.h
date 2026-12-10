@@ -1101,6 +1101,15 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* The world image (docs/notes/mrbbc-world-image.md): the world itself at the entry's start, to be restored. The host reports
+ * the start with the call's arguments (mrbbc_world_enter_call: the method body's argv, blk, argc and kw); with
+ * mrbbc_world_image_setup(path) the image is written then. mrbbc_world_restore runs a program from an image (restored, then
+ * the entry called), and mrbbc_world_start is driver.c's start: 1 when the program ran from an image (MRBBC_WORLD_RESTORE=FILE
+ * or one linked into the program), 0 when the caller runs mrb_irep_0. */
+void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, long kw);
+void mrbbc_world_image_setup(const char *path);
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret);
+int mrbbc_world_start(MV *ret);
 /* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
  * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
  * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */

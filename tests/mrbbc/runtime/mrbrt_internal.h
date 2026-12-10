@@ -521,6 +521,7 @@ RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noretu
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
 RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);
