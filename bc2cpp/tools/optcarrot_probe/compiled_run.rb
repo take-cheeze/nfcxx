@@ -43,12 +43,17 @@ require File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/compiled_gems')
 require_relative 'sealed_build'
 require_relative 'cruby_runs'
 require_relative 'register_emit'
+require_relative 'profile_ir_build'
 require File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/shard_output')
 
 extend OptcarrotRegister
 
 # BC2CPP_SHARDS (docs/bc2cpp-shards.md): the generated code in this many translation units, compiled in parallel.
 PROBE_SHARDS = ShardOutput.count(ENV.to_h.merge('BC2CPP_SHARDS' => ENV.fetch('BC2CPP_SHARDS', '4')))
+# OPTCARROT_PROFILE_IR=FILE (profile_ir_build.rb, docs/notes/bc2cpp-profile-specialize.md): also build the compiled gem by
+# `nfcxx --profile-ir` and run the benchmark once more with its counters on, writing the counts to FILE (callgrind format).
+PROFILE_IR_FILE = ENV['OPTCARROT_PROFILE_IR'].to_s.empty? ? nil : File.expand_path(ENV['OPTCARROT_PROFILE_IR'])
+PROFILE_IR_NFCXX = PROFILE_IR_FILE && OptcarrotProfileIr.nfcxx(BC2CPP_TREE_ROOT)
 
 def run_bc2cpp(sources, env, extra = [])
   # BC2CPP_MRUBY_RUNNER (opt-in): the bc2cpp executable (host-libs/mruby-bc2cpp-runner) generates the code instead of
@@ -314,6 +319,22 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
         build = MRuby.targets.fetch(#{compiled_target.dump})
         build.linker.run File.join(build.build_dir, 'bin/optcarrot'), build.libraries, *build.gems.linker_attrs
       end
+      # OPTCARROT_PROFILE_IR: the compiled gem's compile flags, and a second link with its nfcxx --profile-ir objects
+      # first (they define every symbol of the gem's archive members, so none is pulled). -no-pie: Path B's objects have
+      # absolute relocations; the exported symbols are the ones nfcxx's own --profile-ir link exports.
+      task :optcarrot_gem_cxx_flags do
+        gem = MRuby.targets.fetch(#{compiled_target.dump}).gems.find { |g| g.name == 'optcarrot-compiled' }
+        File.write(ENV.fetch('OPTCARROT_GEM_FLAGS_FILE'), gem.cxx.all_flags)
+      end
+      task :link_optcarrot_profile_ir do
+        build = MRuby.targets.fetch(#{compiled_target.dump})
+        libs, paths, flags, before, after = build.gems.linker_attrs
+        flags = [*flags, '-no-pie', '-Wl,--export-dynamic-symbol=__nfcxx_ir_state',
+                 '-Wl,--export-dynamic-symbol=pthread_create']
+        build.linker.run ENV.fetch('OPTCARROT_PROFILE_IR_BINARY'),
+                         [*ENV.fetch('OPTCARROT_PROFILE_IR_OBJS').split(File::PATH_SEPARATOR), *build.libraries],
+                         [*libs, 'dl'], paths, flags, before, after
+      end
     VERIFY
   RUBY
   # The generated C++ depends on this repo's own mruby patches (M->errinfo for
@@ -347,6 +368,11 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
   end.merge('MRUBY_CONFIG' => config)
   rake_env['LD'] = rake_env['CC'] || 'cc'
   tasks = %w[verify_optcarrot_world link_optcarrot]
+  gem_flags_file = File.join(temp, 'optcarrot_gem_cxx_flags.txt')
+  if PROFILE_IR_FILE
+    tasks << 'optcarrot_gem_cxx_flags'
+    rake_env['OPTCARROT_GEM_FLAGS_FILE'] = gem_flags_file
+  end
   # -m: without it rake runs every file task one after another and -j has nothing to schedule.
   build_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   output, status = Open3.capture2e(rake_env, 'rake', '-m', *tasks, "-j#{Etc.nprocessors}", chdir: MRUBY)
@@ -357,6 +383,17 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
   puts format('sealed build (rake, -j%d): %.2f s', Etc.nprocessors, build_seconds)
 
   compiled_binary = File.join(MRUBY, "build/#{compiled_target}/bin/optcarrot")
+  if PROFILE_IR_FILE
+    prof_dir = File.join(temp, 'profile_ir')
+    sources = Dir[File.join(output_dir, '*.{cxx,cpp}')].sort
+    objs = OptcarrotProfileIr.compile(PROFILE_IR_NFCXX, sources, OptcarrotProfileIr.compile_flags(gem_flags_file), prof_dir)
+    objs << OptcarrotProfileIr.runtime(PROFILE_IR_NFCXX, prof_dir)
+    profile_ir_binary = File.join(prof_dir, 'optcarrot')
+    output, status = Open3.capture2e(rake_env.merge('OPTCARROT_PROFILE_IR_OBJS' => objs.join(File::PATH_SEPARATOR),
+                                                    'OPTCARROT_PROFILE_IR_BINARY' => profile_ir_binary),
+                                     'rake', 'link_optcarrot_profile_ir', chdir: MRUBY)
+    raise "profile-ir link failed (#{status.exitstatus}):\n#{output[-6000..] || output}" unless status.success?
+  end
 
   bundle = File.join(temp, 'optcarrot.rb')
   cruby_bundle = File.join(temp, 'optcarrot_cruby.rb')
@@ -400,6 +437,16 @@ Dir.mktmpdir('optcarrot-bc2cpp-') do |temp|
     puts "nullable @opcode .text: #{bytes ? format('%d bytes', bytes) : 'unavailable'}" \
          " (binary #{File.size(compiled_binary)} bytes)"
     compiled_result[:text_bytes] = bytes
+  end
+  if PROFILE_IR_FILE
+    FileUtils.rm_f(PROFILE_IR_FILE)
+    FileUtils.mkdir_p(File.dirname(PROFILE_IR_FILE))
+    # Counting on (the clone mode's counted copies): the wall time is not a benchmark figure.
+    benchmarks << run_benchmark('mruby + bc2cpp (nfcxx --profile-ir, counting)', [profile_ir_binary, ROM, FRAMES.to_s],
+                                env: { 'NFCXX_PROFILE_IR' => PROFILE_IR_FILE })
+    raise "profile-ir run wrote no #{PROFILE_IR_FILE}" unless File.file?(PROFILE_IR_FILE)
+
+    puts "profile-ir: #{OptcarrotProfileIr.total_ir(PROFILE_IR_FILE)} Ir in the generated code -> #{PROFILE_IR_FILE}"
   end
   checksums = benchmarks.map { |result| result[:checksum] }.uniq
   raise "benchmark checksums differ: #{benchmarks.map { |result| "#{result[:label]}=#{result[:checksum]}" }.join(', ')}" unless checksums.size == 1
