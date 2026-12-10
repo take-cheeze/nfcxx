@@ -45,6 +45,17 @@ TOKENIZER_PYTHON=... run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --text "ä¼
 run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --warm --eval-ids prompt_and_fp32_output.npy --eval-from PROMPT_LEN   # teacher-forced
 ```
 
+Without the tinygrad fork, nfcxx compiles the same programs from standard ONNX ops (`docs/notes/uop-onnx-dsp.md`):
+
+```sh
+export_q8b.py CHECKPOINT blkstd --chunk 6 --rows 8 --head 1 --std   # int4 DequantizeLinear, RMSNormalization, RotaryEmbedding, ...
+python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f; onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2])' \
+  blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx                       # each chunk: int4 DequantizeLinear + MatMul -> MatMulNBits
+../common/compile_nfcxx.rb nb/chunk_00_05.onnx tghx/chunk_00_05.tghx   # HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN
+```
+
+The programs have the same inputs and outputs, so `run_q8b.py` runs them as it runs the fork's.
+
 `TOKENIZER_PYTHON` names a Python with the checkpoint's tokenizer dependencies (numba, transformers). The programs are 314,
 318, 318 and 464 MB, under the worker's 512 MB cap. The first run in a worker sends the empty caches in full (25 MB); later runs
 pass `--warm` to send none (the old slots stay masked).
