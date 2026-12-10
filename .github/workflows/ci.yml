@@ -606,6 +606,7 @@ jobs:
             - "tests/nfcast-rb/**"
             - "scripts/nfcast-rb-build.rb"
             - "scripts/mrbbc-world-dump.rb"
+            - "scripts/mrbbc-world-image.rb"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
             - "scripts/world-overlay.sh"
