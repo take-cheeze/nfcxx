@@ -1661,6 +1661,89 @@ loop, a local made a String or `nil` in one branch, a block (called by `each`, l
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
 
+#### Methods specialized by argument types
+
+MMC generates each method once per tuple of argument types. mrbbc lowered each method once (`mrb_m<n>`), so inside the
+body nothing was known of a parameter: every operator on one tested for a small integer and a Float at run time, and
+Mandelbrot's `2.0 * x / size` was not proved a Float because `size` is a parameter. Now a method can also have
+specialized entries, `mrb_m<n>_t<k>`. Each is the same body lowered again, with the type facts of its parameters seeded.
+A call site whose arguments' facts are proved calls the matching entry. The code is in `mrb_lower.cpp` (`spec_site`,
+`spec_call`, `spec_body`, `spec_hot`, `spec_useful`, `spec_loops`, `spec_lower_entries`, and the `seed` of
+`type_facts`).
+
+**The facts.** At a `SEND` or `SSEND` with 1 to 14 positional arguments and no keywords, the type facts give the kinds of
+`R[a+1] .. R[a+n]` (a small integer, an Integer or a Float; `spec_site`). An entry seeds them as the facts of `R1 .. Rn`
+after the body's `ENTER`. `type_facts` then runs as usual, so a parameter loses its fact where the dataflow says: when it
+is written (`x = x.to_s`, a multiple assignment), or where program code may run and a nested block sets it (`SETUPVAR`). The
+operators keep every path that the facts allow. An Integer parameter is any Integer, so `+`, `-` and `*` still test for
+overflow and box the result, or make a Bignum, as the generic body does. A small integer parameter skips only the tag
+test.
+
+**The call.** The lookup is unchanged (`mrbbc_find_ic` and the others). In `emit_method_branches`, the branch of method m
+calls `mrb_m<n>_t<k>` instead of `mrb_m<n>` (`spec_call`, one line at the branch). The argument vector, the block, the count
+and the keyword flag are the same, and so is the rest of the call: `multi_ret`'s and `flt_ret`'s requests are taken by
+the entry's `root_frame` as they are by the generic one. The arguments stay boxed values, so the caller and the entry share
+no state, and the nfcast-rb tiers need nothing. Every other path calls `mrb_m<n>`: another id (a redefinition, a
+`define_method`, a subclass's method), `method_missing`, `send` and `__send__`, the shared dispatcher (`--shared-dispatch`
+with several methods of the name), `super`, a call with a block (`pblk_*`) or with fused array arguments (`vargs_*`), a
+splat, keywords and a count that differs from the body's.
+
+**Which methods** (`spec_body`): a program body with required parameters only (a `&b` is allowed), no catch table, and at
+most 200 instructions with a loop or 60 without one. It cannot be an accessor, a `define_method` body, a run-time accessor
+or a pruned body. An entry is made on the first call that asks for it (`spec_call`), when four conditions hold:
+
+- the method has fewer than 4 entries;
+- the entries of the module stay within 4,000 instructions;
+- the site is hot (`spec_hot`): it is in a loop of its function or in a block, or the body has a loop of its own or
+  calls its own name;
+- the seeded facts prove more than the body's own facts at one of its operators or at one of the arguments of its calls
+  (`spec_useful`).
+
+Otherwise the site takes an existing entry whose facts are weaker: no fact, or an Integer for a small integer. If there is
+none, it calls the generic entry. An entry's own calls can ask for entries too. `fib(n - 1)` in the `(small integer)`
+entry of `fib` asks for the `(Integer)` one, which calls itself. `spec_lower_entries` lowers them after the blocks, until
+none is pending.
+
+**Unboxed Float arguments.** They are not passed. A Float argument arrives boxed, and its fact only drops the header test.
+Passing the double would need a request held by the runtime, as `mrbbc_fret_*` does for returns. The entry would also need
+the parameter as an unboxed local (`flt_local`), boxed on any other read. On the micro-benchmark below, the Float calls
+make 100,000 boxes, about 10 M of its 157.6 M instructions (`gc_alloc` and `raw_alloc`). The calls themselves cost more:
+the lookup (`find_ic_from`, 20 M), `mrbbc_method_enter_bind` and `mrbbc_bind` (29 M), `check_arity` (10 M) and the frame's
+clear. So only the facts are done.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel (`mandel(120)`) | 137.5 M | 110.1 M |
+| vec | 95.3 M | 93.7 M |
+| arrays | 72.3 M | 72.2 M |
+| nn | 38.3 M | 38.3 M |
+| `dot`, `clamp`, `lerp` with Integers and with Floats, 50,000 calls each; `fib(22)` | 171.8 M | 157.6 M |
+
+Valgrind instruction counts, layout 8, QBE; the outputs are the same. In Mandelbrot `size` is a small integer, so `ci` and
+`cr` are proved Floats. Their operators lose their tests, and `zr * zr + zi * zi < 4.0` can use the unboxed paths without
+a header test. On the micro-benchmark the bodies of `dot`, `lerp` and `clamp` fall from 17.7 M, 15.8 M and 9.4 M
+instructions to 11.2 M, 12.4 M and 5.3 M. The rest is the calls. Text grows by 11.5 KB for Mandelbrot's entry and by
+17.6 KB for the micro-benchmark's ten entries. `spec_arg_types.rb` covers several cases:
+
+- Integer and Float entries, with overflow into boxed Integers and Bignums at the edges of the layouts' small ranges;
+- NaN and the infinities, floor division and its remainder, and division by zero;
+- recursion, and more argument kinds than entries (String and Array arguments too);
+- a parameter retyped in the body, by a block and by a multiple assignment;
+- a `&b` method with and without a block, and a wrong count;
+- a subclass's override with `super`, `method_missing` and `__send__`;
+- a redefinition by `define_method` while the caller's loop runs, then by `def`.
+
+`rterr/spec_arg_types_raise.rb` covers an uncaught error raised in an entry.
+
+Not done:
+
+- facts of `self`'s class;
+- an entry for a call with a block, a splat or keywords, or for a method with optional parameters;
+- facts other than the three numeric kinds (a String, an Array, an instance of a program class);
+- Float arguments passed unboxed (see above);
+- entries chosen by a guard at run time, where the caller has no fact: that would need the facts of a passed guard (branch
+  refinement).
+
 #### Accessors at their call sites
 
 miura1729's catalog of the JIT's optimizations ("mrubyのJITの最適化事典", <https://qiita.com/miura1729/items/391e6d86dec94f4322cc>,

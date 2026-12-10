@@ -261,6 +261,18 @@ struct PblkState {
   int entry = -1;                       // the method whose second entry (mrb_m<n>_y) is being lowered
 };
 constexpr std::size_t kBlkRecBytes = 640;  // a record's slot (the runtime's MRBBC_BLK_REC_BYTES)
+// Methods specialized by argument types (spec_call, spec_lower_entries; docs/notes/mrbbc-pathb.md, "Methods specialized by
+// argument types"): a method's entries mrb_m<n>_t<k>, each its body lowered with the type facts (TyK) of its parameters
+// seeded, made for the facts a call site proves of its arguments.
+struct SpecState {
+  std::map<const mrb::Irep *, long> bodies;              // spec_body's answers: the required parameters, or -1
+  std::map<int, std::vector<std::vector<int>>> variants;  // a method -> its entries' facts, by k
+  std::vector<std::pair<int, int>> pending;               // the entries (method, k) to lower
+  const mrb::Irep *seed_irep = nullptr;                   // the body being lowered as an entry, and its parameters' facts
+  std::map<std::uint32_t, int> seed;
+  std::map<const mrb::Irep *, std::vector<std::pair<std::size_t, std::size_t>>> loops;  // spec_loops' answers
+  std::size_t insns = 0;                                  // the instructions of the entries made so far
+};
 
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
@@ -282,6 +294,7 @@ struct Shared {
   std::map<const mrb::Irep *, bool> flt_ret;        // flt_ret's answers
   std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   PblkState pb;                                  // blocks given to program methods (pblk_prepare)
+  SpecState spec;                                // methods specialized by argument types (spec_call)
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -496,6 +509,9 @@ struct Ctx {
   const PblkSite *pb_site = nullptr;
   bool pb_taken = false;
   std::string pb_frame, pb_id;
+  // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
+  std::string spec_name;
+  std::vector<int> spec_tys;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
@@ -536,6 +552,9 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 const PblkSite *pblk_take(Ctx &c, const std::string &name);
 void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<int> ids, bool asked);
 std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::string call);
+// Methods specialized by argument types: the call of method m's entry for the site's facts, or call (spec_call).
+std::string spec_call(Ctx &c, int m, const std::string &name, const std::string &argc, const std::string &args,
+                      std::string call);
 
 // The value layout (LowerOptions::value_bytes, the runtime's MRBBC_VALUE; see mrbrt.h). 16: the tag byte at offset 0 and
 // an int64 at offset 8. 8 or 4: a word, with small integers as (i << 1) | 1, nil, false and true as 0, 4 and 12, and the
@@ -3422,6 +3441,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
@@ -6249,7 +6269,10 @@ KnownInts known_ints(const std::vector<mrb::Insn> &insns, const std::set<std::si
 //   picks, a JMPUW target (the ensure clause runs on the way), and a jump into or out of a protected range (an ensure
 //   clause may run on the way, see pend_targets). These start with nothing proved, as does the function's entry.
 using TypeFacts = std::vector<std::map<std::uint32_t, int>>;
-TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex) {
+// seed: the facts of the parameters after the ENTER of a body with required parameters only (a specialized entry, spec_call):
+// that ENTER's next instruction is then reached from it alone.
+TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
+                     const std::map<std::uint32_t, int> *seed = nullptr) {
   using Facts = std::map<std::uint32_t, int>;
   const std::size_t n = insns.size();
   TypeFacts out(n);
@@ -6277,7 +6300,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_JMPUW) top.insert(jump_target(in, s16(in.args.at(0))));
-    if (in.op == mrb::OP_ENTER) {
+    if (in.op == mrb::OP_ENTER && seed == nullptr) {
       for (std::size_t j = i + 1; j < n; ++j) {
         top.insert(insns[j].pc);
         if (insns[j].op != mrb::OP_JMP) break;
@@ -6413,6 +6436,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
                in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP) {
       ends = true;
+    } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
+      f = *seed;
     } else {
       f.clear();
     }
@@ -8577,6 +8602,172 @@ std::string emit_fnew_fast(Ctx &c, unsigned a, unsigned n, const std::vector<std
   return done;
 }
 
+// Methods specialized by argument types (docs/notes/mrbbc-pathb.md, "Methods specialized by argument types"). A call site
+// whose arguments' kinds (TyK) the type facts prove calls, in the branch of a method the lookup found, an entry of that method
+// lowered with those facts seeded for its parameters (mrb_m<n>_t<k>), so that its operators on them need no tag tests. The
+// argument vector and every other part of the call are as for mrb_m<n>; only the facts differ, so the entry is right for any
+// caller whose arguments have them, and the open world is the lookup's: any other id, send, the shared dispatcher, super and
+// method_missing call mrb_m<n>.
+constexpr std::size_t kSpecMaxInsns = 200;  // the largest body specialized (instructions), when it has a loop
+constexpr std::size_t kSpecMaxFlat = 60;    // and when it has none
+constexpr std::size_t kSpecMaxVariants = 4;  // the most entries of one method
+constexpr std::size_t kSpecBudget = 4000;   // the most instructions of all the entries of a module
+
+// Whether a build without mruby-complex (no Complex value; type_facts' no_complex).
+bool spec_no_complex(const Shared &sh) {
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+  return no_complex;
+}
+
+// The loops of irep: the [target, jump] pc ranges of its backward jumps.
+const std::vector<std::pair<std::size_t, std::size_t>> &spec_loops(Shared &sh, const mrb::Irep &irep) {
+  const auto it = sh.spec.loops.find(&irep);
+  if (it != sh.spec.loops.end()) return it->second;
+  std::vector<std::pair<std::size_t, std::size_t>> out;
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    std::size_t t = SIZE_MAX;
+    if (in.op == mrb::OP_JMP) t = jump_target(in, s16(in.args.at(0)));
+    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) t = jump_target(in, s16(in.args.at(1)));
+    if (t <= in.pc) out.emplace_back(t, in.pc);
+  }
+  return sh.spec.loops[&irep] = std::move(out);
+}
+
+// Whether a call of body at pc of the function being lowered is worth an entry: the call is in a loop of its function or
+// in a block (which an iterator may call many times), or body has a loop or calls its own name (recursion).
+bool spec_hot(Ctx &c, const mrb::Irep &body) {
+  if (c.kind == Kind::Block || &c.irep == &body || !spec_loops(c.sh, body).empty()) return true;
+  const auto name = c.sh.method_names.find(&body);
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && name != c.sh.method_names.end() &&
+        in.args.at(1) < body.syms.size() && sym_at(body, in.args.at(1), in.pc) == name->second)
+      return true;
+  }
+  for (const auto &l : spec_loops(c.sh, c.irep)) {
+    if (l.first <= c.pc && c.pc <= l.second) return true;
+  }
+  return false;
+}
+
+// The number of required parameters of method m when it may have specialized entries, else -1: a program body (not an
+// accessor, a define_method or run-time accessor body, a pruned one) of required parameters only (and maybe &b), with no
+// catch table, of at most kSpecMaxInsns instructions with a loop or kSpecMaxFlat without.
+long spec_body(Shared &sh, int m) {
+  if (m < g_method_base || m >= method_end(sh) || m == sh.dm_id || m == sh.dyn_reader || m == sh.dyn_writer ||
+      sh.accessors.count(m) != 0)
+    return -1;
+  const mrb::Irep *body = method_body(sh, m);
+  if (body == nullptr || sh.pruned.count(body) != 0) return -1;
+  const auto it = sh.spec.bodies.find(body);
+  if (it != sh.spec.bodies.end()) return it->second;
+  long r = -1;
+  Params pr;
+  const std::size_t size = mrb::decode_iseq(*body).size();
+  if (body->catches.empty() && body_params(*body, pr) && pr.opt == 0 && pr.rest == 0 && pr.post == 0 && pr.kd == 0 &&
+      !pr.kdict && !pr.noblock && pr.req > 0 && pr.req < 15 &&
+      size <= (spec_loops(sh, *body).empty() ? kSpecMaxFlat : kSpecMaxInsns))
+    r = pr.req;
+  sh.spec.bodies[body] = r;
+  return r;
+}
+
+// Whether the facts tys of the parameters prove something more at one of body's operators (an operand) or calls (an
+// argument, for the entries of the methods it calls) than the body's own facts.
+bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys) {
+  std::map<std::uint32_t, int> seed;
+  for (std::size_t i = 0; i < tys.size(); ++i) {
+    if (tys[i] != kTyNone) seed[static_cast<std::uint32_t>(i + 1)] = tys[i];
+  }
+  if (seed.empty()) return false;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const bool nc = spec_no_complex(sh);
+  const TypeFacts plain = type_facts(body, insns, nc), with = type_facts(body, insns, nc, &seed);
+  auto kind = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
+    const auto it = f.find(r);
+    return it == f.end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    std::vector<std::uint32_t> regs;
+    if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV || comparison_op(in.op)) {
+      regs = {in.args.at(0), in.args.at(0) + 1};
+    } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
+      regs = {in.args.at(0)};
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && (in.args.at(2) & 0x0f) < 15) {
+      for (std::uint32_t r = 1; r <= (in.args.at(2) & 0x0f); ++r) regs.push_back(in.args.at(0) + r);
+    }
+    for (std::uint32_t r : regs) {
+      if (kind(plain[i], r) != kind(with[i], r)) return true;
+    }
+  }
+  return false;
+}
+
+// The call site being lowered (each instruction): a SEND or SSEND of 1 to 14 positional arguments and no keywords, some of
+// whose arguments have facts, gives emit_method_branches its name and those facts (spec_call).
+void spec_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.spec_name.clear();
+  c.spec_tys.clear();
+  if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n == 0 || n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  bool any = false;
+  for (unsigned i = 1; i <= n; ++i) {
+    const auto it = facts.find(in.args.at(0) + i);
+    c.spec_tys.push_back(it == facts.end() ? static_cast<int>(kTyNone) : it->second);
+    any = any || c.spec_tys.back() != kTyNone;
+  }
+  if (any) c.spec_name = sym_at(c.irep, in.args.at(1), in.pc);
+  else c.spec_tys.clear();
+}
+
+// The call of method m in its branch of the site being lowered (spec_site): an entry of m whose facts the arguments have
+// (one of the same facts, made on first use while m has fewer than kSpecMaxVariants and the facts prove more in its body,
+// else one whose facts are weaker: none, or an Integer for a small integer), or call. args are the call's IR arguments.
+std::string spec_call(Ctx &c, int m, const std::string &name, const std::string &argc, const std::string &args,
+                      std::string call) {
+  Shared &sh = c.sh;
+  if (c.spec_name != name || c.spec_tys.empty()) return call;
+  const long req = spec_body(sh, m);
+  if (req != static_cast<long>(c.spec_tys.size()) || argc != "(const long " + num(req) + ")") return call;
+  const std::vector<int> t = c.spec_tys;
+  std::vector<std::vector<int>> &vs = sh.spec.variants[m];
+  int pick = -1;
+  for (std::size_t k = 0; k < vs.size() && pick < 0; ++k) {
+    if (vs[k] == t) pick = static_cast<int>(k);
+  }
+  const mrb::Irep &body = *method_body(sh, m);
+  const std::size_t size = mrb::decode_iseq(body).size();
+  if (pick < 0 && vs.size() < kSpecMaxVariants && sh.spec.insns + size <= kSpecBudget && spec_hot(c, body) &&
+      spec_useful(sh, body, t)) {
+    sh.spec.insns += size;
+    vs.push_back(t);
+    pick = static_cast<int>(vs.size() - 1);
+    sh.spec.pending.emplace_back(m, pick);
+  }
+  std::size_t best = 0;
+  int alt = -1;
+  for (std::size_t k = 0; pick < 0 && k < vs.size(); ++k) {
+    std::size_t facts = 0;
+    bool covers = true;
+    for (std::size_t i = 0; i < t.size(); ++i) {
+      const int v = vs[k][i];
+      covers = covers && (v == kTyNone || v == t[i] || (v == kTyInt && t[i] == kTySmall));
+      facts += v != kTyNone ? 1 : 0;
+    }
+    if (covers && facts > best) {
+      best = facts;
+      alt = static_cast<int>(k);
+    }
+  }
+  if (pick < 0) pick = alt;
+  if (pick < 0) return call;
+  return "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(pick) + "\" " + args + "))";
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -9669,7 +9860,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
-  const TypeFacts tyf = type_facts(irep, insns, no_complex);
+  const TypeFacts tyf = type_facts(irep, insns, no_complex, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr);
   auto ty_of = [&](std::size_t idx, std::uint32_t r) {
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
@@ -10204,6 +10395,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_name = fret_kind != 0 ? sym_at(irep, x[1], in.pc) : std::string();
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
+    spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -13723,6 +13915,22 @@ void pblk_lower_entries(Shared &sh) {
   sh.pb.entry = -1;
 }
 
+// The entries of methods specialized by argument types that call sites asked for (spec_call), each its body lowered again as
+// mrb_m<n>_t<k> with its parameters' facts seeded (type_facts); an entry's own calls may ask for more.
+void spec_lower_entries(Shared &sh) {
+  for (std::size_t i = 0; i < sh.spec.pending.size(); ++i) {
+    const auto [m, k] = sh.spec.pending[i];
+    const std::vector<int> t = sh.spec.variants[m][static_cast<std::size_t>(k)];
+    sh.spec.seed.clear();
+    for (std::size_t j = 0; j < t.size(); ++j) {
+      if (t[j] != kTyNone) sh.spec.seed[static_cast<std::uint32_t>(j + 1)] = t[j];
+    }
+    sh.spec.seed_irep = method_body(sh, m);
+    lower_irep(sh, *method_body(sh, m), "mrb_m" + std::to_string(m) + "_t" + std::to_string(k), Kind::Method);
+    sh.spec.seed_irep = nullptr;
+  }
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -13799,6 +14007,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) {
     lower_irep(sh, *sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
   }
+  spec_lower_entries(sh);  // the entries of methods specialized by argument types (spec_call)
   // mrbbc_user_call(id, ret, argv, blk, argc): the runtime calls the program's method number id (an operator, to_s or inspect
   // of an instance of a program class, found on the receiver's class by mrbbc_find_send's rule). One branch per method.
   {
