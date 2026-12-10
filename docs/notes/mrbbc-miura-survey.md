@@ -89,7 +89,7 @@ not overflow. Its main ideas:
 | Idea | How MMC does it | mrbbc |
 | --- | --- | --- |
 | SSA from RITE | `saa.rb`, `irep.rb` | mrbbc lowers instruction by instruction to Path B IR; QBE or the C compiler builds SSA from the memory slots it can prove local |
-| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **later**: mrbbc compiles one body per method; specialization would need a guarded dispatch, since mrbbc keeps an open world |
+| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **done** for the numeric kinds the type facts prove at a call site (see "Methods specialized by argument types" in `mrbbc-pathb.md`): the lookup's branch of the method calls an entry lowered with its parameters' facts, so the open world keeps the generic entry for every other path |
 | branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | partly: small loops of arithmetic are versioned on their operands' types, with one guard per loop entry (`ver_loops`) |
 | unboxed numbers | `mrb_int` and `mrb_float2` locals in the C code | **next** for Float temporaries (below) |
 | escape analysis ("place" sets) | objects, Arrays and Procs that do not escape are `alloca`ed; objects returned one or two levels up are bump-allocated in the caller's area | **later**: the largest win on allocation-bound programs (vec, nn below), and the base for the `LAMBDA` and varargs ideas |
@@ -238,7 +238,10 @@ In order of the expected gain on the programs above:
    Float instance variables set from an operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates
    1 Float instead of 220,001, nn 60,004 instead of 260,004; **done** too for a method whose branches join at its
    return, one that returns another such method's value, and a return after a rescue (see "Wider Float returns, and
-   rest parameters walked by a block builtin" there). `*args` that a block builtin such as `each`, `map`, `inject` or
+   rest parameters walked by a block builtin" there). Floats and Integers passed to a program method: **done** as facts,
+   not as unboxed doubles (see "Methods specialized by argument types" in `mrbbc-pathb.md`): a call site whose arguments
+   are proved numbers calls an entry of the method lowered with those facts (Mandelbrot 137.5 M to 110.1 M
+   instructions); the arguments stay boxed. `*args` that a block builtin such as `each`, `map`, `inject` or
    `sum` walks as an inlined loop, and a blockless `sum` of it: **done** there too (the loop reads the frame's
    registers; the Array is made only for each's value when it is read). The frame of a method or the main program with
    a `map`, `select` or `reject` site on the stack, and the loops of Hash and Range receivers (`map`, `select`,
