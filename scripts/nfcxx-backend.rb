@@ -50,7 +50,7 @@ module NfcxxBackend
       backend = "gcc"
       fs_ok = !flag.("freestanding") || pb_fs == 1
       if !flag.("backend_explicit") && fs_ok && !flag.("cosmo") && !flag.("emit_c") &&
-         opts.fetch("target", "").empty? && !flag.("preprocess") && !flag.("shared")
+         opts.fetch("target", "").empty? && !flag.("preprocess")
         backend = "pathb"
         default_backend = 1
       end
@@ -77,7 +77,7 @@ module NfcxxBackend
     if backend.empty?
       backend = "gcc"
       fs_ok = !freestanding || pb_fs == 1
-      if !backend_explicit && fs_ok && !cosmo && !emit_c && target.empty? && !preprocess && !shared
+      if !backend_explicit && fs_ok && !cosmo && !emit_c && target.empty? && !preprocess
         backend = "pathb"
         default_backend = 1
       end

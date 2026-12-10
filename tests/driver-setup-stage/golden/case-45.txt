@@ -1,4 +1,4 @@
-== case 45:  -shared -fPIC a.cpp -o lib.so
+== case 45: NFCXX_BACKEND=gcc   -shared -fPIC a.cpp -o lib.so
 -- status: 1
 -- stdout
 -- stderr

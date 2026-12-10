@@ -58,8 +58,8 @@ NFCXX_TIME_LOG=time.log | --backend=gcc --freestanding -c a.cpp -o a.o
 | -fsanitize=address --backend=gcc --instantiate=used -c a.cpp -o a.o
 | -fsanitize=address --instantiate=bogus -c a.cpp -o a.o
 | --backend=bogus -fsanitize=address --cosmo -c a.cpp -o a.o
-| -shared a.cpp -o a.so
-| -shared --freestanding a.cpp -o a.so
+NFCXX_BACKEND=gcc | -shared a.cpp -o a.so
+NFCXX_BACKEND=gcc | -shared --freestanding a.cpp -o a.so
 | -c a.c -o a.o
 | -c a.c -o a.o --freestanding
 NFCXX_COSMOCC=@WORK@/stub/bin/cosmocc NFCXX_TIME_LOG=time.log | --cosmo --backend=gcc -c a.cpp -o a.o

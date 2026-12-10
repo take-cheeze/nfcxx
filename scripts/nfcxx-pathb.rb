@@ -66,13 +66,13 @@
 # Modelled, with the bash's order of the lines: C sources (-c, and a link with C++ or alone), -E (exec g++ -E), -fsyntax-only,
 # -fsanitize=address (--asan on the compile, the ASan link options, the VLA runtime), -fsanitize=CHECKS (--sanitize=CHECKS
 # on each compile; the names the bash implements), -fsafe-pointers (--safe-pointers, the runtime ahead of the objects),
-# -shared (--pic and -shared on the link; the default backend takes gcc for it), and the depfile options -MP, -MF, -MT and
+# -shared (--pic and -shared on the link), and the depfile options -MP, -MF, -MT and
 # -MQ (read; they matter only with -MD or -MMD, whose compiles are the driver body's: it writes the dependency file after
 # the Path B compile). --cache and --cache-log have no plan line of their own (the
 # cache and the Path B paths return before the cache). --keep-intermediates, --pathb-c and --obfuscate-kernels have none
 # either: the bash reads them on the EDG and CUDA paths only.
 #
-# Not covered (exit 3): the gcc backend (the default with -shared, and the --backend=gcc choice); -MD and -MMD (the driver
+# Not covered (exit 3): the gcc backend (the --backend=gcc choice); -MD and -MMD (the driver
 # body writes their dependency file); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
 # CUDA options; C++ modules; SYCL (a -I directory with the oneAPI kernel header); --cosmo, --emit-c,
 # --emit-hip, --bundle-libs, --cuda-driver, --keep-intermediates, and any other --option (--instantiate=auto|used,
@@ -518,10 +518,10 @@ class Plan
     @cflags = NfcxxIsaMacros.options(@isa) + @cflags unless @isa.empty?
   end
 
-  # The backend choice of the bash: default (Path B unless -shared is asked for), or pathb. -fsafe-pointers takes
+  # The backend choice of the bash: default (Path B), or pathb. -fsafe-pointers takes
   # Path B whatever the choice. A default-selected build may fall back to gcc on a failure; the other Path B builds may not.
   def default_selected?
-    @choice == "default" && !@shared && @target.to_s.empty?
+    @choice == "default" && @target.to_s.empty?
   end
 
   # The --target block of the bash (after the backend choice, before the link): --target=linux_k1om needs --freestanding and
@@ -558,7 +558,7 @@ class Plan
     unported("-c with no C++ or C source (the bash links the objects with -c ignored)") if @compile_only && @ncpp.zero? && @cfiles.empty?
     target_checks
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
-    unported("the gcc backend: the default is gcc for -shared (scripts/nfcxx-gcc-plan.rb)") unless
+    unported("the gcc backend (--target=: scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
     @default_backend = @choice == "default" && default_selected?
     # each check is named as the bash names it (sanitize=, split on commas; a trailing comma is no check)
