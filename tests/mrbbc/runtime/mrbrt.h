@@ -973,6 +973,9 @@ void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);
 void mrbbc_it_end(MV *dst, MV *st);
 void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd);
+long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, const MV *ext);
+int mrbbc_it_vstep(MV *st, const MV *ext);
+void mrbbc_vrest_make(MV *dst, MV *rest, const MV *ext);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */

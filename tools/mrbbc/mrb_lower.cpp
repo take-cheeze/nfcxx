@@ -6001,6 +6001,10 @@ struct IterSite {
   bool pairs2 = false;  // the block has exactly two required parameters: Hash#each passes the key and the value as two
   bool disp = false;    // the block reads a disp (iter_needs_disp): the site fills one in a slot of the creator
   bool open = false;    // the other path's closure is opened (mrbbc_clo_open) on a frame on the stack (iter_open_frame)
+  // the receiver is a copy of a rest parameter that is not made (vrest_iter_site): the IR names of its extra registers and
+  // of R(rest), and whether the call's value (each's receiver) is read
+  std::string vext, vrest;
+  bool vval = false;
 };
 
 // The kind of a builtin iterator call of n arguments with a block, -1 for none.
@@ -6138,7 +6142,7 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     }
     const mrb::Irep &body = child_at(irep, prev.args[1], prev.pc);
     if (!iter_block_ok(sh, body)) continue;
-    IterSite s{prev.pc, ik, &body, n, false, false};
+    IterSite s{prev.pc, ik, &body, n, false, false, false, {}, {}, false};
     if (kind == Kind::Block && iter_needs_disp(sh, body)) {
       // the disp is a slot of the function's own (not of a protected region's)
       if (!irep.catches.empty()) continue;
@@ -6166,8 +6170,8 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
   const std::string argc = c.fresh(), no = c.fresh();
-  c.line("(let " + argc + " long (call long &\"mrbbc_it_begin\" " + st + " " + c.reg(a) + " " + args + " " + c.reg(0) + " " +
-         kind + "))");
+  c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
+         c.reg(a) + " " + args + " " + c.reg(0) + " " + kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
   c.line("(let " + no + " bool (eq long " + argc + " (const long 0)))");
   c.line("(if " + no + " (then (goto " + l_slow + ")))");
   // the frames the closure would give the block: this frame, and the home (a method's or the main program's frame, or the
@@ -6191,6 +6195,8 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
                     s.kind == kItCount || s.kind == kItAny || s.kind == kItAll;
   if (s.kind == kItTimes || s.kind == kItUpto || s.kind == kItDownto) {
     c.line("(let " + more + " int (call int &\"mrbbc_it_int\" " + st + " " + kind + "))");
+  } else if (!s.vext.empty()) {
+    c.line("(let " + more + " int (call int &\"mrbbc_it_vstep\" " + st + " " + s.vext + "))");  // (vrest_iter_site)
   } else {
     const std::string step = ary1 ? "mrbbc_it_ary" : s.kind == kItEach ? "mrbbc_it_each" : "mrbbc_it_next";
     c.line("(let " + more + " int (call int &\"" + step + "\" " + st + "))");
@@ -6220,8 +6226,12 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.line("(goto " + l_loop + ")");
   c.line("(label " + l_end + ")");
   c.line("(eval (call void &\"mrbbc_it_end\" " + c.reg(a) + " " + st + "))");
+  const std::string vmake = s.vext.empty() ? std::string()
+                                           : "(eval (call void &\"mrbbc_vrest_make\" " + c.reg(a) + " " + s.vrest + " " + s.vext + "))";
+  if (s.vval) c.line(vmake);  // each's value, the receiver: the Array (vrest_iter_site)
   c.line("(goto " + l_site + ")");
   c.line("(label " + l_slow + ")");
+  if (!vmake.empty()) c.line(vmake);
   slow();
   c.line("(goto " + l_after + ")");
   c.line("(label " + l_site + ")");
@@ -6776,6 +6786,9 @@ RegUse flt_reg_use(const mrb::Insn &in) {
     const unsigned n = c & 0x0f, k = c >> 4;
     const unsigned blk = in.args.at(0) + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k) + 1;
     u.use.erase(std::remove(u.use.begin(), u.use.end(), blk), u.use.end());
+    // (a self call's receiver is self: R[a] only takes it, as vm.c's OP_SSEND writes it, and the value; flt_ret_wide)
+    if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0)
+      u.use.erase(std::remove(u.use.begin(), u.use.end(), in.args.at(0)), u.use.end());
   }
   return u;
 }
@@ -6792,10 +6805,13 @@ bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(li
 // fret_site) asks in the branch that calls the body's function (emit_method_branches, mrbbc_fret_ask), and after the call
 // takes the double when one was given (mrbbc_fret_got, mrbbc_fret_val), so its reader works on it. Any other path of the
 // call (a method defined later, method_missing, send, a native method) asks nothing and gives a value as before.
+bool flt_ret_wide(Shared &sh, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing);
+bool flt_ret_catches_ok(const mrb::Irep &body);
 bool flt_ret(Shared &sh, const mrb::Irep &body) {
   auto it = sh.flt_ret.find(&body);
   if (it != sh.flt_ret.end()) return it->second;
-  bool ok = flt_inline() && body.catches.empty() && sh.pruned.count(&body) == 0 && multi_ret(sh, body) == 0;
+  sh.flt_ret[&body] = false;  // (while it is decided: a body that returns its own call's value, flt_ret_wide)
+  bool ok = flt_inline() && flt_ret_catches_ok(body) && sh.pruned.count(&body) == 0 && multi_ret(sh, body) == 0;
   const auto e = sh.esc.find(&body);
   if (e != sh.esc.end() && e->second.producer) ok = false;
   bool any = false;
@@ -6829,9 +6845,88 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
       }
       if (!other) any = true;
     }
+    if (!body.catches.empty()) any = false;  // (only flt_ret_wide's returns, outside the protected regions)
+    if (!any) any = flt_ret_wide(sh, body, insns, landing);
   }
   sh.flt_ret[&body] = ok && any;
   return ok && any;
+}
+
+// Wider Float returns (docs/notes/mrbbc-pathb.md, "Wider Float returns"): a body with a catch table may give a Float from a
+// RETURN outside every protected region (such a RETURN is in the method's own function, which took the request; a region's
+// function has none), when every handler is a rescue (an ensure clause's returns are held through retpend).
+bool flt_ret_catches_ok(const mrb::Irep &body) {
+  for (const mrb::Catch &h : body.catches) {
+    if (h.type != 0) return false;  // (MRB_CATCH_RESCUE)
+  }
+  return true;
+}
+
+// The returns flt_ret's first pass does not take: a RETURN of R (a temporary) that a jump lands on, whose fallthrough or a
+// JMP to it comes right after a + - * / of R (lower_irep folds such a jump into the return, fret_jump); a RETURN right
+// after a blockless call of R to a name some body of which may give its Float (a body that returns another's value: the
+// call asks, and the return gives what it got); a RETURN of a local that such a call's value is moved into; and, in a body
+// with a catch table (flt_ret_catches_ok), those and flt_ret's own outside every protected region.
+bool flt_ret_wide(Shared &sh, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing) {
+  auto arith = [](const mrb::Insn &m) {
+    return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
+  };
+  auto fcall = [&](const mrb::Insn &m) {
+    if (m.op != mrb::OP_SEND && m.op != mrb::OP_SSEND && m.op != mrb::OP_SEND0 && m.op != mrb::OP_SSEND0) return false;
+    if (m.args.at(1) >= body.syms.size()) return false;
+    const auto named = sh.methods_named.find(sym_at(body, m.args.at(1), m.pc));
+    if (named == sh.methods_named.end() || named->first == "initialize") return false;
+    for (int k : named->second) {
+      if (fret_target(sh, k)) return true;
+    }
+    return false;
+  };
+  auto protected_pc = [&](std::size_t pc) {
+    for (const mrb::Catch &h : body.catches) {
+      if (pc >= h.begin && pc < h.end) return true;
+    }
+    return false;
+  };
+  // R's value at insns[q] is an operator's or such a call's (q is the instruction before the return or the jump)
+  auto gives = [&](std::size_t q, std::uint32_t R) {
+    const mrb::Insn &m = insns[q];
+    if (ext_prefix(m) || m.args.empty() || m.args.at(0) != R || protected_pc(m.pc)) return false;
+    if (fcall(m)) return true;
+    if (!arith(m)) return false;
+    // (not a sum of Strings or Arrays, as flt_ret's: the last write of its left operand before it makes no such value)
+    for (std::size_t k = q; k-- > 0;) {
+      const mrb::Insn &w = insns[k];
+      if (ext_prefix(w) || !reg_in(reg_use(w).def, R)) continue;
+      return !(w.op == mrb::OP_STRING || w.op == mrb::OP_STRCAT || w.op == mrb::OP_ARRAY || w.op == mrb::OP_ARRAY2 ||
+               w.op == mrb::OP_HASH || w.op == mrb::OP_LOADSYM);
+    }
+    return true;
+  };
+  std::map<std::size_t, std::size_t> at;
+  for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+  std::set<std::uint32_t> locals;  // the locals an operator's result or such a call's is moved into right after it
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_MOVE && in.args.at(0) >= 1 && in.args.at(0) < body.nlocals && landing.count(in.pc) == 0 &&
+        gives(i - 1, in.args.at(1)))
+      locals.insert(in.args.at(0));
+  }
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op != mrb::OP_RETURN || protected_pc(in.pc)) continue;
+    const std::uint32_t r = in.args.at(0);
+    if (r < body.nlocals) {
+      if (body.catches.empty() && locals.count(r) != 0) return true;
+      continue;
+    }
+    if (gives(i - 1, r) && (landing.count(in.pc) == 0 || body.catches.empty())) return true;
+    if (!body.catches.empty() || landing.count(in.pc) == 0) continue;
+    for (std::size_t j = 1; j < insns.size(); ++j) {
+      const mrb::Insn &m = insns[j];
+      if (m.op == mrb::OP_JMP && jump_target(m, s16(m.args.at(0))) == in.pc && gives(j - 1, r)) return true;
+    }
+  }
+  return false;
 }
 
 // Rest parameters that do not escape (docs/notes/mrbbc-pathb.md, "Rest parameters that do not escape"; the JIT's varargs
@@ -6853,6 +6948,7 @@ struct VrestPlan {
   std::map<std::size_t, long> send0;             // SEND0 of a copy of R(rest): size/length 0, empty? 1, first 2, last 3
   std::set<std::size_t> arycat;                  // `LOADNIL x; MOVE x+1 R(rest); ARYCAT x` of a forwarding splat
   std::map<std::size_t, unsigned> splat_send;    // the call of that splat (pc -> x)
+  std::map<std::size_t, bool> iter;              // the SENDB of an iter_inline loop over a copy (vrest_iter_site) -> value read
 };
 
 // The calls that may see a method's locals by name: such a method keeps its Array.
@@ -6912,6 +7008,74 @@ bool vrest_reads(const mrb::Insn &in, unsigned r) {
   return u.all || std::find(u.use.begin(), u.use.end(), r) != u.use.end();
 }
 
+// Rest parameters walked by a block builtin (docs/notes/mrbbc-pathb.md, "Rest parameters walked by a block builtin"):
+// insns[idx] is a MOVE d R(rest) of a temporary d, and d is the receiver of an iter_inline site of an Array's builtin (each,
+// map, select, reject, inject, sum, count, any?, all?, each_with_index, each_with_object) a few quiet instructions later (its
+// arguments and its BLOCK). The loop walks the extra registers (mrbbc_it_vbegin, mrbbc_it_vstep): the block cannot reach
+// R(rest) (vrest_tree_clean), so nothing changes them under it. The value of each and each_with_index is the receiver: when
+// a later instruction may read it, the Array is made there (mrbbc_vrest_make, which R(rest) keeps from then on).
+bool vrest_iter_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, Kind kind,
+                     const std::set<std::size_t> &targets, const std::function<bool(const mrb::Insn &, unsigned)> &quiet,
+                     VrestPlan &v, std::set<std::size_t> &claimed) {
+  const unsigned d = insns[idx].args.at(0);
+  const std::map<std::size_t, IterSite> sites = iter_inline_sites(sh, irep, insns, kind);
+  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 6; ++j) {
+    const mrb::Insn &m = insns[j];
+    if (m.op == mrb::OP_SENDB && m.args.at(0) == d && targets.count(m.pc) == 0) {
+      const auto s = sites.find(m.pc);
+      if (s == sites.end()) return false;
+      const int k = s->second.kind;
+      if (k != kItEach && k != kItMap && k != kItSelect && k != kItReject && k != kItInject && k != kItInjectInit &&
+          k != kItSum && k != kItCount && k != kItAny && k != kItAll && k != kItEachWithIndex && k != kItEachWithObject)
+        return false;
+      // whether the call's value may be read: a straight path from it reads d before it writes it, or leaves through a jump
+      bool read = false;
+      if (k == kItEach || k == kItEachWithIndex) {
+        read = true;
+        for (std::size_t q = j + 1; q < insns.size(); ++q) {
+          const mrb::Insn &w = insns[q];
+          if (ext_prefix(w)) continue;
+          const RegUse u = reg_use(w);
+          if (u.all || std::find(u.use.begin(), u.use.end(), d) != u.use.end() || is_jump_op(w.op)) break;
+          if (w.op == mrb::OP_RETNIL || w.op == mrb::OP_RETSELF || w.op == mrb::OP_RETTRUE || w.op == mrb::OP_RETFALSE ||
+              w.op == mrb::OP_RETURN || vrest_writes(w, d) || std::find(u.def.begin(), u.def.end(), d) != u.def.end()) {
+            read = false;
+            break;
+          }
+        }
+      }
+      v.iter[m.pc] = read;
+      claimed.insert(j);
+      return true;
+    }
+    if (m.op != mrb::OP_BLOCK && !quiet(m, d)) return false;
+    if (m.op == mrb::OP_BLOCK && (targets.count(m.pc) != 0 || m.args.at(0) == d)) return false;
+  }
+  return false;
+}
+
+// the site s at pc, with the extra registers of the rest parameter it walks (vrest_iter_site)
+IterSite vrest_iter(const Ctx &c, const VrestPlan &v, const IterSite &s, std::size_t pc) {
+  IterSite out = s;
+  const auto it = v.iter.find(pc);
+  if (!v.on || it == v.iter.end()) return out;
+  out.vext = c.reg(v.ext);
+  out.vrest = c.reg(v.reg);
+  out.vval = it->second;
+  return out;
+}
+
+// The sites as iter_stack_frame sees them: a map, select or reject of a rest parameter's copy (vrest_iter_site) keeps its block
+// no longer than the call, as each does. Its receiver is the count or the rest's Array, never a Lazy, so the other path is
+// Array#map, which yields during the call.
+std::map<std::size_t, IterSite> vrest_stack_sites(const std::map<std::size_t, IterSite> &sites, const VrestPlan &v) {
+  std::map<std::size_t, IterSite> out = sites;
+  for (auto &e : out) {
+    if (v.on && v.iter.count(e.first) != 0) e.second.kind = kItEach;
+  }
+  return out;
+}
+
 VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const Params &p) {
   VrestPlan v;
   if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
@@ -6955,7 +7119,8 @@ VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const P
       // `a.size`, `a.length`, `a.empty?`, `a.first`, `a.last` of the builtin
       if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_SEND0 && insns[idx + 1].args.at(0) == d &&
           targets.count(insns[idx + 1].pc) == 0) {
-        static const std::map<std::string, long> codes = {{"size", 0}, {"length", 0}, {"empty?", 1}, {"first", 2}, {"last", 3}};
+        static const std::map<std::string, long> codes = {{"size", 0}, {"length", 0}, {"empty?", 1}, {"first", 2}, {"last", 3},
+                                                          {"sum", 4}};
         const std::string name = sym_at(irep, insns[idx + 1].args.at(1), insns[idx + 1].pc);
         const auto it = codes.find(name);
         if (it != codes.end() && builtin(name)) {
@@ -6993,12 +7158,13 @@ VrestPlan vrest_plan(const Shared &sh, const mrb::Irep &irep, Kind kind, const P
           if (!quiet(m, x)) break;
         }
       }
+      if (!done) done = vrest_iter_site(sh, irep, insns, idx, kind, targets, quiet, v, claimed);
       if (done) continue;
     }
     v.force.insert(in.pc);
   }
   // worth it only when some use keeps the count
-  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty();
+  v.on = !v.getidx.empty() || !v.send0.empty() || !v.splat_send.empty() || !v.iter.empty();
   v.reg = R;
   return v;
 }
@@ -8166,6 +8332,43 @@ struct EscPlan {
   std::map<std::size_t, EscSite> sites;           // by pc
 };
 
+// Wider Float returns (docs/notes/mrbbc-pathb.md, "Wider Float returns"; flt_ret_wide): in a method that may give its Float
+// (flt_ret) and has no catch table, a RETURN of a temporary that a jump lands on is lowered in place at the JMPs to it and at
+// the end of the instruction that falls into it, when an unboxed value reaches them, so each path gives its own double. A
+// RETURN with code of esc_plan's around it is not folded.
+struct FretFold {
+  const std::vector<mrb::Insn> &insns;
+  const mrb::Irep &irep;
+  const std::set<std::size_t> &landing;
+  bool on;
+  std::map<std::size_t, std::size_t> at;  // the index of a pc
+  FretFold(const std::vector<mrb::Insn> &i, const mrb::Irep &ir, const std::set<std::size_t> &l, bool o)
+      : insns(i), irep(ir), landing(l), on(o && ir.catches.empty()) {
+    for (std::size_t k = 0; on && k < insns.size(); ++k) at[insns[k].pc] = k;
+  }
+  // the RETURN's register + 1 when insns[k] is a RETURN of a temporary that may be folded, else 0
+  unsigned ret(std::size_t k, const EscPlan *esc) const {
+    if (!on || k >= insns.size() || insns[k].op != mrb::OP_RETURN || insns[k].args.at(0) < irep.nlocals) return 0;
+    if (esc != nullptr && (esc->pre.count(k) != 0 || esc->post.count(k) != 0)) return 0;
+    return insns[k].args.at(0) + 1;
+  }
+  // insns[j] is a JMP to such a RETURN
+  unsigned jump(std::size_t j, const EscPlan *esc) const {
+    if (!on || j >= insns.size() || insns[j].op != mrb::OP_JMP || insns[j].ext != 0) return 0;
+    const auto t = at.find(jump_target(insns[j], s16(insns[j].args.at(0))));
+    return t == at.end() ? 0 : ret(t->second, esc);
+  }
+  // insns[j] is such a RETURN that a jump lands on, and insns[j - 1] falls into it
+  unsigned fall(std::size_t j, const EscPlan *esc) const {
+    if (!on || j == 0 || j >= insns.size() || landing.count(insns[j].pc) == 0) return 0;
+    const int op = insns[j - 1].op;
+    if (is_jump_op(op) || op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
+        op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP || ext_prefix(insns[j - 1]))
+      return 0;
+    return ret(j, esc);
+  }
+};
+
 std::string esc_set(const std::string &var, bool v) { return "(set " + var + " (const bool " + (v ? "1" : "0") + "))"; }
 
 // The plan of a method body (empty when it is not analyzed or there is nothing to do). Slots and IR names come from oc.
@@ -9278,7 +9481,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::set<std::size_t> iter_blocks;
   for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
   const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
-  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, iter_sites) && !iter_open_frame(c, irep, iter_sites);
+  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
+           !iter_open_frame(c, irep, iter_sites);
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
@@ -10384,12 +10588,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // wrote), when that reader may take R unboxed: a Float operator in the same straight-line code, after which R is written
   // before it is read again, or (to_local) a MOVE of R into a local that unbox_local allows, with the same condition after
   // it. SIZE_MAX otherwise.
+  // Wider Float returns (flt_ret_wide): a JMP to a RETURN of a temporary, and the fallthrough into such a RETURN that a jump
+  // lands on, are the return itself (fret_fold) where an unboxed value reaches them
+  const FretFold fret_fold(insns, irep, landing, kind == Kind::Method && !oc.fret.empty());
+  // A RETURN of R[r - 1] folded into a jump or a fallthrough (FretFold): given when the value is unboxed there
+  auto fret_fold_emit = [&](Ctx &c, unsigned r) {
+    if (r == 0 || &c != &oc) return false;
+    const auto u = unboxed.find(r - 1);
+    if (u == unboxed.end()) return false;
+    emit_fret_give(c, oc.fret, c.reg(r - 1), u->second);
+    unboxed.erase(u);
+    emit_return(c, SIZE_MAX, c.reg(r - 1));
+    return true;
+  };
   auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
     const mrb::Insn &p = insns[idx];
     const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
                                          p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
       const mrb::Insn &in = insns[j];
+      if (!ops_only && fret_fold.fall(j, oc.esc) == R + 1) return j;  // (flt_ret_wide)
       if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
       const unsigned a = in.args.empty() ? 0 : in.args[0];
       if (float_operator(in.op)) {
@@ -10412,8 +10630,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       } else if (flt_window_op(in)) {
         const RegUse u = flt_reg_use(in);
         if (reg_in(u.use, R) || reg_in(u.def, R)) return SIZE_MAX;
-      } else if (in.op == mrb::OP_RETURN && !oc.fret.empty() && a == R && !ops_only) {
+      } else if (in.op == mrb::OP_RETURN && !oc.fret.empty() && a == R && !ops_only && region_at(in.pc) == nullptr) {
         return j;  // a method that gives its Float unboxed when asked (flt_ret)
+      } else if (!ops_only && fret_fold.jump(j, oc.esc) == R + 1) {
+        return j;  // (flt_ret_wide)
       } else {
         return SIZE_MAX;
       }
@@ -12749,7 +12969,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
-          emit_iter_inline(c, sh, it->second, x[0], in.pc + in.len, [&] {
+          emit_iter_inline(c, sh, vrest_iter(c, vrest, it->second, in.pc), x[0], in.pc + in.len, [&] {
             emit_iter_closure(c, sh, it->second, block_reg(x[0], n, k));
             lower_send(c, sh, in, name, x[0], n, k, true, self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect);
           });
@@ -13001,6 +13221,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         break;
       case mrb::OP_JMP:
       case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
+        if (fret_fold_emit(c, fret_fold.jump(idx, oc.esc))) break;  // (flt_ret_wide)
         emit_pops(c, pops(in.pc, jump_target(in, s16(x[0]))));
         if (auto lv = live_nil.taken.find(in.pc); lv != live_nil.taken.end()) c.body << nil_stores(c, lv->second) << "\n";
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
@@ -13228,6 +13449,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       c.fret_name.clear();
       unboxed[x[0]] = emit_fret_got(c);
     }
+    fret_fold_emit(c, fret_fold.fall(idx + 1, oc.esc));  // the RETURN this falls into (flt_ret_wide)
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
     if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK &&
         in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE && in.op != mrb::OP_RETTRUE &&

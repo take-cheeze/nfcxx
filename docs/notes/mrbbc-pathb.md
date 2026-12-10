@@ -2859,6 +2859,110 @@ Not done: the items of an Array the runtime made (`Array.new(n, 0.0)`, `map`'s r
 items are operator results (`[x * 2.0, y]` boxes them, then they are kept boxed), a Float method result or local stored
 into an Array, and a Float item of an Array read by a value read and then by an operator (it is boxed in its slot).
 
+#### Wider Float returns, and rest parameters walked by a block builtin
+
+##### Wider Float returns
+
+"Floats across calls" gave a method's unboxed Float to a caller only from a RETURN that came right after the operator,
+in a body without a catch table. `flt_ret_wide` (`mrb_lower.cpp`) takes three more shapes, and `flt_ret` asks it when its
+own pass finds none:
+
+- **Joins.** `if c then x * 2.0 + y else y * 2.0 + x end`, a ternary or a `case` as the method's value compile to a
+  RETURN that a jump lands on, with an operator's result reaching it on each path. The body is taken when the RETURN's
+  fallthrough or a `JMP` to it comes right after a `+ - * /` of its register. The lowering folds the jump into the
+  return (`FretFold`): a `JMP` to a RETURN of a temporary that holds an unboxed result there is lowered as that RETURN
+  (`emit_fret_give`, then the return), and so is the end of the instruction that falls into it (`fret_fold_emit`).
+  `unboxed_reader` takes such a jump or fallthrough as the value's reader, so an operator's result or a call's given
+  double stays unboxed up to it. Each path gives its own double; a path whose value is not unboxed (a literal, an
+  Integer, a String) jumps to the RETURN as before and returns its value. A RETURN with code of `esc_plan`'s around it is
+  not folded, and only a body without a catch table folds.
+- **Returns of another method's value.** `def fwd(x) = pick(x, 1.0)`: a RETURN right after a blockless call of its
+  register to a name some body of which may give its Float (`fret_target`), or a RETURN of a local such a call's value is
+  moved into. The call asks (it is a `fret_site`, whose reader is the RETURN), and the RETURN gives what it got. The
+  answer for a body is set to no while it is being decided, so mutual recursion ends; the first body asked keeps the
+  answer it got then (`odd_even` and `even_odd` in the test).
+- **Bodies with a catch table** whose handlers are all rescues (`flt_ret_catches_ok`): their RETURNs outside every
+  protected region are in the method's own function, which took the request, so `def f(s); y = begin ... rescue ... end;
+  y * 0.5; end` gives its double. `unboxed_reader` takes a RETURN as the reader only outside the regions (a region's
+  function has no request), and an ensure clause's returns, held through `retpend`, are not taken.
+
+`flt_reg_use` no longer counts R[a] as read by a self call (`SSEND`, `SSEND0`): the call writes self into its own
+vector, and R[a] only takes the value. `s += a(f); s += b(f)` read R[a] of the second call as live after the first one's
+value, so the first call's value was not unboxed for its `+`.
+
+The protocol is unchanged: the caller asks only in the branch that calls the body's function directly, the request and
+the given double are the runtime's (`mrbbc_fret_ask`, `_take`, `_give`, `_got`), and every other path (a redefinition, a
+body that gives nothing, `method_missing`, `__send__`, a native method) returns a value. `float_ret_wide.rb` covers
+if/else, ternaries, `case`, a literal on one path, Integer and String values on others, forwarding through two methods,
+a local from a call, mutual recursion, a rescue in the middle and around the body, readers in locals, comparisons and
+arrays, `method_missing`, `__send__`, and redefinitions of the callees at run time.
+
+Not done:
+
+- A RETURN in a protected region (the `a / b` of `def f(a, b) = a / b rescue 0.0` is in the region's function, which has
+  no request): the request would have to be kept in the frame for the region's functions, and a JMP out of a region to
+  the RETURN folded into the region's own return.
+- A `return` from a block (RETURN_BLK unwinds to the method through `mrbbc_unwinding`): the method's request would have
+  to be read by the block, which is a function of its own, and the double held across the unwind.
+- A method that returns an instance variable it reads (`def x = @x` without `attr_reader`): giving the double out of the
+  variable keeps its identity only when the caller's reader is an operator (`kFretAcc`'s rule), so such bodies would need
+  a second kind of target whose callers ask only then.
+- Float block results. A block's value goes to `mrbbc_it_post` (inject's accumulator, map's Array, sum's total) or to
+  the block's caller as a value, and the accumulator is the next step's block argument; keeping it unboxed would need the
+  block function to take and give doubles across its own entry, and map's would need Float items of an Array. `sum` with
+  a block, and the blockless `sum`, take Integers only (`vals_sum`, `MRBBC_IT_SUM`), as before.
+- Calls whose callee returns an Integer still ask (the reader is a Float operator, which may get either); the request
+  costs a store and a load on each such call, and a call of a body that may give now asks where it did not before:
+  iters goes from 475.4 M to 476.0 M instructions.
+
+Found on the way and not changed: `c = 1.5 * 3.0; d = c; c.equal?(d)` is false (mruby: true), already before this
+change. A MOVE of an unboxed local into another copies the double, and each local makes its own box when a reader
+needs a value.
+
+##### Rest parameters walked by a block builtin
+
+"Rest parameters that do not escape" made the Array for `xs.each { }`. `vrest_iter_site` adds one more use that keeps the
+count: a `MOVE d R(rest)` whose temporary is, a few instructions later (its arguments and its `BLOCK`, which must leave
+`d` and R(rest) alone), the receiver of an `iter_inline_sites` site of an Array's builtin: each, map, select, reject,
+inject with and without a value, sum, count, any?, all?, each_with_index or each_with_object. The site's loop
+(`emit_iter_inline`) begins with `mrbbc_it_vbegin` and steps with `mrbbc_it_vstep`, which pass the extra registers. For
+the count, the loop's slot is set up as for an Array, with the count in `st[0]` and a mark in `st[8]` (which the Array
+kinds do not use), and each step reads `ext[1 + i]`. For an Array (more than eight elements, or one that an earlier use
+made) they are `mrbbc_it_begin` and `mrbbc_it_next`. The block cannot reach R(rest) (`vrest_tree_clean` rejects a
+block that reads it), so nothing changes the elements under the loop.
+
+The value of each and each_with_index is the receiver. When a straight path from the call may read the call's register
+before writing it (or leaves through a jump), the Array is made after the loop (`mrbbc_vrest_make`), and R(rest) holds it
+from then on when it still holds the count, so `e = xs.each { }; e.equal?(xs)` is true. The loop's other path (a
+receiver the builtin does not take) makes the Array first too, though a rest's receiver is always one the loop takes. A
+map, select or reject site of a rest copy no longer puts the frame on the heap (`vrest_stack_sites`): its receiver is
+never a Lazy, so its other path does not keep the block.
+
+The blockless `xs.sum` is one of the `SEND0`s that keep the count too (code 4 of `mrbbc_vrest_send0`, `vals_sum` of the
+registers, so `def sum3(*xs) = xs.sum` makes no Array).
+
+`vrest_iter.rb` checks each kind with 0 to 10 arguments: each's value returned, compared with `equal?` and followed by a
+mutation, break, next and return in the block, sizes and indexes before the loop, a mutation that makes the Array before
+it, a raise across it, Strings made in the block, keyword and optional parameters around the rest, and a forwarding call
+after a loop.
+
+Not done: `*args` passed whole to a method that only indexes it (the parameter side of "Arrays that do not escape"); a
+site in a block (the rest is a method's, and a block that reads it keeps the Array); and Hash and Range kinds, which a
+rest never is.
+
+| Program | Before | After | Allocations before | after |
+| --- | --- | --- | --- | --- |
+| fret | 659.8 M | 610.4 M | 1,001,002 Floats | 600,001 |
+| vrest_it | 2,019.4 M | 1,185.4 M | 1,200,000 Arrays, 200,000 heap frames | 200,000 Arrays |
+
+Valgrind instruction counts, layout 8, QBE. `fret` calls five methods 200,000 times (`clamp` with two early returns,
+`pick` with an if/else, `norm2` returning a local, `safe_div` with a rescue, `lerp` with an early return of a local); its
+remaining Floats are the boxed arguments (`f`, `f - 0.5`) and `safe_div`'s quotient, made in its protected region.
+`vrest_it` calls `sum3(*xs) = xs.sum`, an each, a count, an inject with a value and a map over `*xs` 200,000 times; its
+remaining Arrays are map's results. On the other
+benchmarks: arrays 72.3 M (72.3 M before), blocks 202.9 M (202.7 M), strings 118.4 M (118.4 M), vec 95.3 M (95.3 M), nn
+38.3 M (38.3 M), mandel 137.5 M (137.5 M) and iters 476.0 M (475.4 M), with the same allocations.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
