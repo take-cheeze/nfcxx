@@ -18,6 +18,7 @@ require "tmpdir"
 require "rbconfig"
 require_relative "host-sys"
 require_relative "nfcxx-mrbbc"
+require_relative "pathb-vec-helpers"
 
 ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
 RUBY = ENV["RUBY"].to_s.empty? ? RbConfig.ruby : ENV["RUBY"]
@@ -229,11 +230,26 @@ def tmo_status(timeout_s, *cmd, **io)
   end
 end
 
+# The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
+vec_list = File.join(tmp, "#{n}.vh")
+ENV["NFCXX_IR_VEC_HELPERS"] = vec_list
+vec_obj = nil
 if ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   frc = tmo_status(timeout_s, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", *dump_opts, *opts, src, out: ir)
   warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
   exit frc unless frc == 0
+  if File.size?(vec_list)
+    vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp)
+    if vec_why
+      warn("pathb-cc: #{src}: #{vec_why}")
+      unless keep.empty?
+        FileUtils.mkdir_p(keep)
+        FileUtils.cp([vec_list, File.join(tmp, "vh.cc")].select { |f| File.file?(f) }, keep)
+      end
+      exit 3
+    end
+  end
 else
   FileUtils.cp(ENV["PATHB_IR"], ir)   # a given IR file (tests run the emitters without the harness)
 end
@@ -386,4 +402,12 @@ if !ENV["NFCXX_GCC"].to_s.empty?
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
   run!("cc", *cc32, "-c", *asw, "-o", out, s_path)
+end
+
+# the vector helpers join the object (a relocatable link)
+if vec_obj
+  joined = File.join(tmp, "#{n}.joined.o")
+  run!("ld", "-r", "-o", joined, out, vec_obj)
+  FileUtils.mv(joined, out)
+  FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end

@@ -23,7 +23,10 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 #                --bench-status N is the exit status a timed run must give (default 0)
 #     --world-dump (cpp) compile from the entry: take the world dump of the program's boot (nfcxx's
 #                scripts/mrbbc-world-dump.rb, docs/notes/mrbbc-world-dump.md; ScriptSealedBuild.dump_program) and give it to
-#                bc2cpp as BC2CPP_WORLD_DUMP, so main-root reachability keeps only what ScriptWorld.run and the boot reach
+#                bc2cpp as BC2CPP_WORLD_DUMP, so main-root reachability keeps only what ScriptWorld.run and the boot reach.
+#                The dump's run goes on to the program's exit with the first --bench arguments (--until exit), so its trace
+#                of the reflective sites covers that run: in this build, which keeps the bytecode, the names a site was
+#                called with are compiled and anything else it may call stays interpreted (MainReachability)
 #   The roots: BC2CPP_TREE_ROOT (this tree) and BC2CPP_WORLD_ROOT (the world with the mruby fork), as for the
 #   optcarrot probe. SCRIPT_WORLD_COMPILED_FLAGS adds compiler flags to the compiled build.
 #   BC2CPP_SCRIPT_WORLD_ONIG=1 adds mruby-onig-regexp (Regexp, from 3rd/mruby-onig-regexp next to 3rd/mruby) to both the
@@ -86,21 +89,29 @@ def run_bc2cpp(sources, env)
   [stdout, stderr]
 end
 
-# --world-dump: the world.json of the program's boot, run in nfcast-rb until ScriptWorld.run starts. The tools are nfcxx's
-# (this tree's parent): mrbc_rb, mrbbc_lower and nfcast-rb (MRBBC_LOWER, NFCAST_RB and MRBBC_WORLD_CACHE as the script takes them).
+# --world-dump: the world.json of the program's boot, run in nfcast-rb until ScriptWorld.run starts, and on to its exit with
+# the first --bench arguments (and stdin; in the --chdir directory), which the reflective sites' trace covers. The tools
+# are nfcxx's (this tree's parent): mrbc_rb, mrbbc_lower and nfcast-rb (MRBBC_LOWER, NFCAST_RB and MRBBC_WORLD_CACHE as the
+# script takes them).
 def world_dump(options, temp)
   nfcxx = File.dirname(BC2CPP_TREE_ROOT)
   program = File.join(temp, 'world_dump_program.rb')
   dir = File.join(temp, 'world')
   File.write(program, ScriptSealedBuild.dump_program(File.read(options[:script]), tail: options[:tail], entry: options[:entry]))
-  command = [RbConfig.ruby, File.join(nfcxx, 'scripts/mrbbc-world-dump.rb'), program, '-o', dir, '--entry', 'ScriptWorld.run']
-  output, status = Open3.capture2e({ 'MRBC' => File.join(nfcxx, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb') }, *command)
+  chdir = options[:chdir] || Dir.pwd
+  argv, stdin = options[:bench].empty? ? [[], ''] : split_stdin(Shellwords.split(options[:bench].first), chdir)
+  command = [RbConfig.ruby, File.join(nfcxx, 'scripts/mrbbc-world-dump.rb'), program, '-o', dir, '--entry', 'ScriptWorld.run',
+             '--until', 'exit', '--', *argv]
+  output, status = Open3.capture2e({ 'MRBC' => File.join(nfcxx, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb') }, *command,
+                                   stdin_data: stdin, chdir: chdir)
   raise "the world dump failed (#{status.exitstatus}):\n#{output[-4000..] || output}" unless status.success?
 
   path = File.join(dir, 'world.json')
   data = JSON.parse(File.read(path))
+  sites = data.fetch('reflective_sites', [])
   puts "world dump: entry #{data['at']} #{data['entry_reached'] ? 'reached' : 'never reached'}, " \
-       "#{data.fetch('entered', []).size} methods run by the boot"
+       "#{data.fetch('entered', []).size} methods run by the boot, trace to #{data['trace']}: " \
+       "#{sites.size} reflective sites, #{sites.sum { |s| s.fetch('names', []).size }} names"
   path
 end
 

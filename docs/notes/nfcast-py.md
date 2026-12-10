@@ -35,6 +35,7 @@ while (r.status == nfcast::py::Result::Suspended)
 | `nfcast_py_vm.cpp` | the evaluator: calls, returns, yields and exceptions between heap frames; operators, subscripts, attributes; tasks |
 | `nfcast_py_obj.cpp` | strings, dicts, hashing and equality, `repr`/`str`, format specs and `%`, number parsing, the collector, the value API |
 | `nfcast_py_lib.cpp` | the built-in types, functions and methods, the prelude (helpers written in Python), `State` setup |
+| `nfcast_py_bytes.cpp` | bytecode images: writing and checking them |
 
 Tests: `tests/nfcast-py/run.sh` (below). `NFCAST_PY_DIS=1` prints the bytecode of every compiled code object on stderr.
 
@@ -119,6 +120,17 @@ either. Roots: the globals, builtins, modules and prelude dicts, the built-in ty
 chain of its frames), pinned values (`State::pin`, `Ref`), what `HostClass::trace` marks, and the generators waiting to be
 closed. `NFCAST_PY_GC_STRESS=1` (`State::gc_stress`) collects at every safe point.
 
+### Heap size and the limit
+
+The heap is also counted in bytes (`obj_size`: the object and its payload, an estimate), exact after a collection, plus the
+objects made since (the safe point walks the young end of the heap list) and what older lists and dicts grew by. A collection
+runs when the bytes double (or reach the limit) as well as when the object count does. With `State::heap_limit` set, a heap
+still past the limit after a collection makes the next instruction raise `MemoryError`; an operation whose size comes from
+the program (repetition, concatenation, `join`, padding and format widths, materializing a range) reserves first and raises
+before allocating. One step may pass the limit by what it makes (a dict doubling its table). After a `MemoryError` the handler
+gets some room (the traceback keeps the frames that hold the memory alive) until a collection finds the heap well under the
+limit. A nested run (Python called from C) cannot collect, so its garbage counts until it returns.
+
 ### Closing dropped generators in CPython's order
 
 A suspended generator whose pause point is inside a `try` (or `with`) is listed (`fin_gens`). A **drop event** is anything that
@@ -152,8 +164,26 @@ All in `nfcast_py.hpp`:
   `truthy`, `equal`, `dict_set`/`dict_get`/`dict_del` without running Python.
 - **Roots**: a `Value` the host keeps across a run must be pinned: `Ref r(S, v)` (or `pin`/`unpin`). A `Result::value` is
   valid until the next run, resume or collection.
-- **Sinks**: `out` (print), `err` (warnings); `max_depth`, `gc_stress`; `stats` (collections, frees, finalized generators,
-  quickened instructions, deopts).
+- **Sinks**: `out` (print), `err` (warnings); `max_depth`, `gc_stress`, `heap_limit`; `stats` (collections, frees, finalized
+  generators, quickened instructions, deopts, heap bytes, memory errors).
+- **Bytecode images**: `compile_to_bytes(src, filename)` and `exec_bytes(data, size)` (below); `check_bytes` checks without
+  running.
+
+## Bytecode images
+
+An image is a header (`NFPY`, the format version, the opcode count, the payload size, an FNV-1a 64 checksum) and the module's
+code object with its nested ones, little-endian and fixed width: 32- and 64-bit builds write the same bytes, and any State of
+the same version runs it. Quickening state is not written. Loading bounds every count by the bytes left and checks every
+operand index, jump target and exception-table entry, so a damaged image (a flipped bit, a cut, another version) is a
+`ValueError` and nothing runs. Operand types and stack depths are not verified: a well-formed image is trusted like source
+(as CPython trusts a `.pyc`), not a sandbox against crafted bytecode.
+
+## Targets
+
+Plain C++17 without exceptions or RTTI (`-fno-exceptions -fno-rtti` builds). Tested: the host (64-bit), `-m32`
+(`NFCAST_PY_FLAGS=-m32 tests/nfcast-py/run.sh`), and wasm under node (`tests/nfcast-py/run_wasm.sh`, emscripten); compiled
+for the PSP (`psp-g++`) and the Wio Terminal (`arm-none-eabi-g++ -mcpu=cortex-m4`) by `tests/nfcast-py/cross_check.sh`.
+Python ints are 64-bit on every target.
 
 ## The subset (slice 1)
 
@@ -205,7 +235,11 @@ nfcast's numeric kernels, with the frame as the entry and exit state, so a suspe
   `try`/`finally` and a sort key; `throw_into` caught by the script; `abandon` running `finally` blocks in a function and in a
   generator, `with` exits that cannot suppress it, a generator held only by the abandoned task closed; suspension refused in
   a nested call; a host `Character` object (attributes, called as a function that suspends); walking the globals after a run;
-  pinned values across collections; quickening counters. Plain and under GC stress.
+  pinned values across collections; quickening counters; the heap limit (growing lists, dicts and strings, one-shot
+  requests, a caught `MemoryError`, garbage under the limit); bytecode images (run and suspended in another State, every
+  flipped bit and cut refused, forged ones checked without crashing). Plain and under GC stress.
+- Each case also runs from a bytecode image compiled by another State. CI also runs the `-m32` and wasm builds and the
+  Cortex-M4 compile (`.github/ci-test-matrix.yml`, the nfcast leg).
 
 ## Next
 
@@ -213,7 +247,7 @@ nfcast's numeric kernels, with the frame as the entry and exit state, so a suspe
    called from built-ins run as frames (tail calls) instead of nested tasks, so `print(obj)` with a waiting `__str__` suspends.
 2. **Bigints**: an arbitrary-precision int behind the `int` tag's overflow paths (the overflow checks are where they go).
 3. **Specialization** as above, then the tier.
-4. **Building with nfcxx** (`NFCXX_BACKEND`, as `tests/ast/run.sh` does) and on the cross targets.
+4. **Building with nfcxx** (`NFCXX_BACKEND`, as `tests/ast/run.sh` does); running on the PSP and the Wio, not only compiling.
 5. **The mruby-renpy binding**: an mrbgem that owns a `State` per game; the store becomes the globals dict (or a host object
    over the Ruby store while both interpreters coexist); `renpy.pause`, `renpy.input`, `renpy.call`, `renpy.say` and `Character`
    become natives and host classes that return `NRes::suspend()` where `python_hook` returns a waiting lambda today, and a

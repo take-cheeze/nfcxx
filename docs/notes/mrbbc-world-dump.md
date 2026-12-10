@@ -186,6 +186,17 @@ NoMethodError (or a refusal), not at compile time. The opt-in is for a build who
 it will run, such as a scripted play-through to the end with `--until exit`. Without the opt-in, the build stays sound:
 anything not observed is retained, and the report only shows what the trace would let the pass prune.
 
+### The trace in a build that keeps the bytecode
+
+A build that keeps every method's bytecode (`BC2CPP_BYTECODE_KEPT=1`, the script world) needs neither the opt-in nor a
+trace to prune. A body the pass leaves out still runs there, interpreted, so pruning never removes a method; it only
+decides what is compiled. A reflective site in a method body is a note, not a "retain all", traced or not. When the dump
+traced the site, the names it was called with become roots, whatever the trace ("entry" or "exit", complete or not), and
+the bodies they reach are compiled. A name the trace missed then costs speed, not correctness: its body runs
+interpreted. The note says which:
+`... requires named-call roots (bytecode kept: what it calls stays callable, interpreted; the world dump's trace compiles
+on_up on_down)`.
+
 A dump without an entry, or whose entry was never reached, is refused.
 `bc2cpp/scripts/bc2cpp/world_dump_check.rb` checks:
 - the roots;
@@ -194,7 +205,9 @@ A dump without an entry, or whose entry was never reached, is refused.
 - that a `send` in a method body does not;
 - that a traced `send` in a method body is pruned with `BC2CPP_WORLD_TRUST_TRACE=1`, keeps every body without it (and
   reports `would_prune`), and is not trusted when the trace stopped at the entry, is incomplete, saw a reflective name,
-  or does not match the bytecode.
+  or does not match the bytecode;
+- that in a build that keeps the bytecode a `send` in a method body is a note, its traced names are roots without the
+  opt-in (from a trace that stopped at the entry too), and an untraced one leaves what it may call interpreted.
 
 ### A real build: llvm-to-pathb.rb
 
@@ -202,7 +215,10 @@ A dump without an entry, or whose entry was never reached, is refused.
 1. It writes the program as the dump runs it (`ScriptSealedBuild.dump_program`). This is the script-world program,
    whose last statements are moved into `ScriptWorld.run`, with Ruby stand-ins for the native `ScriptWorldProbe` and a
    call of `ScriptWorld.run`, which the C main makes in the compiled build.
-2. It takes the dump with `--entry ScriptWorld.run`.
+2. It takes the dump with `--entry ScriptWorld.run --until exit`, with the first `--bench` arguments (and stdin) as the
+   program's: the world is the one at the entry, and the trace of the reflective sites covers the whole run, which the
+   build uses as described above. The runner prints how many sites and names the trace has. llvm-to-pathb makes no
+   reflective call, so its trace is empty; the run to its end costs about 1.5 s.
 3. It gives `world.json` to both bc2cpp runs as `BC2CPP_WORLD_DUMP`.
 
 The runner prints the main-root reachability line, the compiled methods it installs and the size of the executable.
