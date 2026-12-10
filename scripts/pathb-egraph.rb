@@ -113,9 +113,32 @@ module PathbEgraph
     lines.join("\n")
   end
 
+  # The same function as a form: the tokens of render's text, before the reader's own work (as Converter#render_form in
+  # pathb-ssa.rb, for scripts/pathb-ssa-build). Keep the two in step (PATHB_SSA_REFORM_CHECK=1 compares them).
+  def self.render_form(fn)
+    form = ["ssa-function", fn.name] + fn.header
+    fn.blocks.keys.sort.each do |b|
+      blk = fn.blocks[b]
+      bb = ["bb", b]
+      blk[:phis].each { |ph| bb << ["phi", ph.name, ph.type] + ph.inc.keys.sort.map { |p| [p, ph.inc[p]] } }
+      blk[:instrs].each { |i| bb << i }
+      t = blk[:term]
+      bb << (t[0] == "switch" ? ["switch", t[1]] + t[2].map { |v, c| ["case", v, c] } + [["default", t[3]]] : t)
+      form << bb
+    end
+    form
+  end
+
   def self.atoms(x, out = [])
     case x
-    when Array then x.each { |y| atoms(y, out) }
+    when Array
+      x.each do |y|
+        if y.is_a?(String)
+          out << y if y.start_with?("%")
+        elsif y.is_a?(Array)
+          atoms(y, out)
+        end
+      end
     when String then out << x if reg?(x)
     end
     out
@@ -209,12 +232,20 @@ module PathbEgraph
     end
     rpo.each do |b|
       blk = fn.blocks[b]
+      sorted_preds = nil
       blk[:phis].each do |ph|
-        unless ph.inc.keys.sort == preds[b].sort
+        sorted_preds ||= preds[b].sort
+        unless ph.inc.keys.sort == sorted_preds
           raise Fail, "phi #{ph.name} in B#{b}: arguments from #{ph.inc.keys.sort}, predecessors #{preds[b].sort}"
         end
 
-        ph.inc.each { |p, v| atoms(v).each { |a| check.(a, p, INF) } }
+        ph.inc.each do |p, v|
+          if v.is_a?(String)
+            check.(v, p, INF) if v.start_with?("%")
+          else
+            atoms(v).each { |a| check.(a, p, INF) }
+          end
+        end
       end
       blk[:instrs].each_with_index do |i, k|
         atoms(head(i) == "let" ? i[2..] : i[1..]).each { |a| check.(a, b, k) }
@@ -455,7 +486,10 @@ module PathbEgraph
           blk[:phis].each do |ph|
             ph.inc.each do |p, v|
               lsub = @edge_local_subst[p]
-              ph.inc[p] = subst_with(v, lsub) if lsub && !lsub.empty?
+              next unless lsub && !lsub.empty?
+
+              nv = v.is_a?(String) ? lsub.fetch(v, v) : subst_with(v, lsub)
+              ph.inc[p] = nv unless nv.equal?(v)
             end
           end
         end
@@ -819,11 +853,24 @@ module PathbEgraph
       lsub
     end
 
+    # x with lsub applied; x itself (not a copy) when nothing in it is replaced.
     def subst_with(x, lsub)
       return x if lsub.empty?
 
       case x
-      when Array then x.map { |y| subst_with(y, lsub) }
+      when Array
+        y = nil
+        k = 0
+        while k < x.size
+          e = x[k]
+          m = subst_with(e, lsub)
+          unless m.equal?(e)
+            y ||= x.dup
+            y[k] = m
+          end
+          k += 1
+        end
+        y || x
       when String then lsub.fetch(x, x)
       else x
       end
@@ -1915,7 +1962,7 @@ module PathbEgraph
           else escape_in(i)
           end
         end
-        blk[:phis].each { |ph| ph.inc.each_value { |v| escape_in(v) } }
+        blk[:phis].each { |ph| ph.inc.each_value { |v| escape_in(v) unless v.is_a?(String) && !@roots.key?(v) } }
         escape_in(blk[:term])
       end
     end
@@ -1956,7 +2003,13 @@ module PathbEgraph
     # Marks the slots that escape through the operands of x, other than the operand `allowed` (identity).
     def escape_in(x, allowed = nil)
       case x
-      when Array then x.each { |y| escape_in(y, allowed) }
+      when Array
+        x.each do |y|
+          # a string that is not a derived address marks nothing (the String branch below)
+          next if y.is_a?(String) && !@roots.key?(y)
+
+          escape_in(y, allowed)
+        end
       when Ref
         k = slot_key(x)
         @escaping[k] = true if k && !x.equal?(allowed)
@@ -2353,9 +2406,29 @@ module PathbEgraph
 
     # ---- substitution and dead code --------------------------------------------------------------------------
 
+    # x with @subst applied; x itself (not a copy) when nothing in it is replaced (no pass changes a form in place).
     def subst_deep(x)
       case x
-      when Array then x.map { |y| subst_deep(y) }
+      when Array
+        y = nil
+        k = 0
+        n = x.size
+        while k < n
+          e = x[k]
+          m = if e.is_a?(String)
+                @subst.key?(e) ? subst_deep(e) : e
+              elsif e.is_a?(Array)
+                subst_deep(e)
+              else
+                e
+              end
+          unless m.equal?(e)
+            y ||= x.dup
+            y[k] = m
+          end
+          k += 1
+        end
+        y || x
       when String
         x = @subst[x] while x.is_a?(String) && @subst.key?(x)
         x
@@ -2365,7 +2438,14 @@ module PathbEgraph
 
     def count_regs(x, uses)
       case x
-      when Array then x.each { |y| count_regs(y, uses) }
+      when Array
+        x.each do |y|
+          if y.is_a?(String)
+            uses[y] += 1 if y.start_with?("%")
+          elsif y.is_a?(Array)
+            count_regs(y, uses)
+          end
+        end
       when String then uses[x] += 1 if reg?(x)
       end
     end
@@ -2396,7 +2476,12 @@ module PathbEgraph
     # Applies @subst (the replaced registers) to every phi argument, instruction and terminator.
     def apply_subst(out)
       out.each_value do |blk|
-        blk[:phis].each { |ph| ph.inc.transform_values! { |v| subst_deep(v) } }
+        blk[:phis].each do |ph|
+          ph.inc.each do |p, v|
+            nv = v.is_a?(String) && !@subst.key?(v) ? v : subst_deep(v)
+            ph.inc[p] = nv unless nv.equal?(v)
+          end
+        end
         blk[:instrs] = blk[:instrs].map { |i| head(i) == "let" ? ["let", i[1], i[2], subst_deep(i[3])] : subst_deep(i) }
         blk[:term] = subst_deep(blk[:term])
       end
@@ -2559,7 +2644,7 @@ module PathbEgraph
       out.each_value do |blk|
         blk[:phis].reject! do |ph|
           others = ph.inc.values.map { |v| subst_deep(v) }.reject { |v| v == ph.name }
-          next false if others.empty? || others.map { |v| sx(v) }.uniq.size != 1
+          next false if others.empty? || !one_operand?(others)
 
           @subst[ph.name] = others.first
           @stats[:phis_replaced] += 1
