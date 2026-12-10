@@ -62,7 +62,7 @@
 # meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
-# private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
