@@ -8277,8 +8277,9 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
 // least fixpoint: a body is one when a return may give an instance it made or a producer it called handed it).
 void esc_prepare(Shared &sh) {
   // a module (g_module_mode) sees neither the other modules' methods nor the overrides defined after it, and its method
-  // numbers start at g_method_base: no summaries, so every object escapes
-  if (g_module_mode) return;
+  // numbers start at g_method_base: no summaries, so every object escapes. --no-ic has none either: what they pay for is
+  // the simple new's reuse, and its per-site cells (128 bytes of static data each) are what --no-ic keeps out of RAM.
+  if (g_module_mode || g_no_ic) return;
   auto named = sh.methods_named.find("initialize");
   if (named != sh.methods_named.end()) {
     for (int m : named->second) {
