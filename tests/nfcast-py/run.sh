@@ -8,9 +8,11 @@
 #     try/finally, a key function), resume / throw_into / abandon, suspension refused in a nested call, host objects,
 #     walking the globals, pinned values; plain and with forced collection
 #   NFCAST_PY_SANITIZE=1   builds with -fsanitize=address,undefined
+#   NFCAST_PY_FLAGS="..."  extra compiler flags, e.g. -m32 (32-bit pointers and size_t; Python ints stay 64-bit)
 cd "$(dirname "$0")/../.."
 CXX=${CXX:-c++}
 flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/py)
+read -ra extra <<< "${NFCAST_PY_FLAGS:-}"; flags+=("${extra[@]}")
 [ "${NFCAST_PY_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 objs=(); pids=()
