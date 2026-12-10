@@ -4070,6 +4070,14 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
          num((singleton ? 1 : 0) | (kd ? 2 : 0)) + ") " + vis + " " + shadow + "))");
 }
 
+// FILE_READ_IO: the runtime's methods of a File that File.open read whole (mrbrt.c's file_io_methods). Their ids are no program
+// method's, so a call of one that dispatches hands its id to mrbbc_native_user_call, as a native method's does.
+bool file_io_read(const std::string &name) {
+  static const std::set<std::string> names = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
+                                              "pos=",    "seek",     "size", "read", "readline", "each_line"};
+  return names.count(name) != 0;
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
@@ -4673,7 +4681,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.vcall_taken = va != nullptr;
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-      if ((native || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else {
