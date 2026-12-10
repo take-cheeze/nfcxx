@@ -41,6 +41,7 @@ static void gc_collect(void);
 static void *gc_alloc_dirty(uint8_t kind, size_t size);
 RT_SHARED void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
+static void freeze_object(const MV *v);
 
 static void str_reserve(MStr *s, size_t need);
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
@@ -915,12 +916,9 @@ static void arity_error(const MDef *d, long argc, long kw, long count) {
   mrbbc_raise("ArgumentError", msg);
 }
 
-static int check_arity(const MDef *d, long argc, long kw) {
-  /* kw: 0 for no keyword argument, 1 for keywords, 2 for an empty `**h` splat (see mrbbc_kw_flag). Keywords count as a
-   * positional argument of a method without keyword parameters; an empty splat does so only for the fast path of ENTER. */
-  long count = argc + (kw == 1 && !d->kd ? 1 : 0);
-  if (kw == 2 && !d->kd && d->fast) count = argc + 1;
-  if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
+/* The method's entry state, which its body reads at its start (an alias's owner, a run-time accessor's ivar, a define_method
+ * body's block): set by every lookup that gives the method's number. */
+static inline int def_pending(const MDef *d) {
   pending_alias_owner = d->alias_owner;
   pending_dyn_ivar = d->ivar;
   pending_dm_proc = d->has_proc ? &d->proc : NULL;
@@ -929,6 +927,15 @@ static int check_arity(const MDef *d, long argc, long kw) {
   pending_dm_sym = d->dm_sym;
   pending_dm_kind = d->dm_kind;
   return d->id;
+}
+
+static int check_arity(const MDef *d, long argc, long kw) {
+  /* kw: 0 for no keyword argument, 1 for keywords, 2 for an empty `**h` splat (see mrbbc_kw_flag). Keywords count as a
+   * positional argument of a method without keyword parameters; an empty splat does so only for the fast path of ENTER. */
+  long count = argc + (kw == 1 && !d->kd ? 1 : 0);
+  if (kw == 2 && !d->kd && d->fast) count = argc + 1;
+  if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
+  return def_pending(d);
 }
 
 
@@ -1908,7 +1915,7 @@ static void data_init(const MV *obj, long argc, long kw) {
     mrbbc_raise("ArgumentError", msg);
   }
   free(set);
-  HDR(ptr_of(obj))->frozen = 1;
+  freeze_object(obj);
 }
 
 /* A subclass of a Struct or Data class (class P < Data.define(:x)) has its superclass's members: the members are read from
@@ -3035,6 +3042,15 @@ static MIvar **ivars_of(const MV *self) {
   if (tag_of(self) == MRBBC_OBJ) return &obj_of(self)->ivars;
   if (tag_of(self) == MRBBC_CLS) return &cls_of(self)->ivars;
   return NULL;
+}
+
+/* Freezes an object that may already exist (Object#freeze, a Data instance). An object with instance variables bumps the
+ * ivar epoch: a SETIV site's cell is filled only after its check that self is mutable (mrbbc_setiv_ic), and the lowering
+ * writes a hit with no further check (mrb_lower.cpp's emit_setiv), so no cell may keep a frozen object. */
+static void freeze_object(const MV *v) {
+  MIvar **head = ivars_of(v);
+  HDR(ptr_of(v))->frozen = 1;
+  if (head != NULL && *head != NULL) ivar_epoch++;
 }
 
 /* A node for a new ivar of self (an object or a class, rooted by the caller), not yet on its list: an object's next free
@@ -4853,8 +4869,13 @@ void mrbbc_ary_push(MV *ary, const MV *v) {
   MAry *a;
   MV item = *v;
   if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
-  check_mutable(ary);
   a = ary_of(ary);
+  /* the common case: a mutable Array with room (check_mutable's answer for an Array is its frozen bit) */
+  if (!HDR(ptr_of(ary))->frozen && a->len < a->cap) {
+    a->items[a->len++] = item;
+    return;
+  }
+  check_mutable(ary);
   ary_reserve(a, a->len + 1);
   a->items[a->len++] = item;
 }
@@ -7758,6 +7779,13 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
     return;
   }
+  if (tag_of(recv) == MRBBC_INT && tag_of(idx) == MRBBC_INT) {
+    /* getidx_full's Integer#[](n), a bit (an emulator's flags): the bit n of the two's complement (0 below bit 0, the sign
+     * bit past the 64 bits) */
+    int64_t x = int_of(recv), n = int_of(idx);
+    *dst = int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1));
+    return;
+  }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
     return;
@@ -8387,7 +8415,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = bool_value(value_frozen(recv));
       break;
     case MRBBC_M_FREEZE:
-      if (!value_frozen(recv)) HDR(ptr_of(recv))->frozen = 1;
+      if (!value_frozen(recv)) freeze_object(recv);
       r = *recv;
       break;
     case MRBBC_M_TO_S:
@@ -10610,29 +10638,39 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
  * finds the method of its class (find_chain), whichever the finder, so the site keeps that class and the method under the
  * method epoch (bumped by every change of a method list, include list or superclass, and by a collection). A hit checks
  * the count (and the visibility for mrbbc_find_send) as the lookup does; anything else takes the finder. */
-typedef struct SendIC { MClass *cls; MDef *def; unsigned long epoch; MV recv; } SendIC;
+/* argc1 and kw: the count (+ 1; 0 for none) and the keyword flag of the call the cell's method was last checked for, under its
+ * epoch: a hit of the same count needs no arity check (a site's count is constant except with a splat). */
+typedef struct SendIC { MClass *cls; MDef *def; unsigned long epoch; MV recv; int argc1, kw; } SendIC;
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
+
+/* a hit of the cell's method: the visibility for finder 1, the count unless the cell has checked it already */
+static inline int ic_hit(SendIC *ic, int finder, const MV *caller, const MV *recv, const char *name, long argc, long kw) {
+  int id;
+  if (finder == 1) return visible_arity_from(ic->def, caller, recv, name, argc, kw);
+  if (ic->argc1 == argc + 1 && ic->kw == kw) return def_pending(ic->def);
+  id = check_arity(ic->def, argc, kw);
+  ic->argc1 = (int)argc + 1;
+  ic->kw = (int)kw;
+  return id;
+}
 
 /* (the receiver the cell was filled for is checked first, by its value: in the same method epoch neither its class, nor its
  * singleton methods, nor its extended modules have changed, since a def or an extend bumps the epoch) */
 /* mrbbc_find_ic, with the caller's self for finder 1 (NULL: none) */
-static int find_ic_from(int finder, const MV *caller, const MV *recv, const char *name, long argc, long kw, void *cell) {
+static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, const MV *recv, const char *name, long argc,
+                                                  long kw, void *cell) {
   SendIC *ic = cell;
-  int plain, id, prim = tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_CLS && tag_of(recv) != MRBBC_FOREIGN;
+  int plain, id, prim;
+  if (ic->epoch == meth_epoch && ic->def != NULL && same_value(&ic->recv, recv))
+    return ic_hit(ic, finder, caller, recv, name, argc, kw);
+  prim = tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_CLS && tag_of(recv) != MRBBC_FOREIGN;
+  plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
   if (ic->epoch == meth_epoch && ic->def == NULL) {
     /* a value of a core class (a String, an Array, a Hash...) whose class has no program method of the name: its builtin */
     if (prim && ic->cls == class_of_value(recv)) return -1;
-    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
-  } else if (ic->epoch == meth_epoch) {
-    if (same_value(&ic->recv, recv))
-      return finder == 1 ? visible_arity_from(ic->def, caller, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
-    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
-    if (plain && ic->cls == obj_of(recv)->cls) {
-      ic->recv = *recv;
-      return finder == 1 ? visible_arity_from(ic->def, caller, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
-    }
-  } else {
-    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
+  } else if (ic->epoch == meth_epoch && plain && ic->cls == obj_of(recv)->cls) {
+    ic->recv = *recv;
+    return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
   id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
                                                      : mrbbc_find_any(recv, name, argc, kw);
@@ -10643,6 +10681,9 @@ static int find_ic_from(int finder, const MV *caller, const MV *recv, const char
       ic->def = d;
       ic->epoch = meth_epoch;
       ic->recv = *recv;
+      /* the finder checked the count (and the visibility) of the method it found, which is d */
+      ic->argc1 = d->id == id ? (int)argc + 1 : 0;
+      ic->kw = (int)kw;
     }
   }
   if (prim && id < 0) {
@@ -10660,7 +10701,13 @@ static int find_ic_from(int finder, const MV *caller, const MV *recv, const char
   return id;
 }
 
+/* A send's hot path: the cell's receiver again, with the count the cell has checked (and no visibility to check). It needs no
+ * registers saved, so it is apart from find_ic_from, which it calls for anything else. */
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
+  SendIC *ic = cell;
+  if (ic->epoch == meth_epoch && ic->def != NULL && same_value(&ic->recv, recv) && ic->argc1 == argc + 1 && ic->kw == kw &&
+      finder != 1)
+    return def_pending(ic->def);
   return find_ic_from(finder, NULL, recv, name, argc, kw, cell);
 }
 
@@ -19664,10 +19711,43 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
   frame[0] = argv[0];
 }
 
-long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+/* the general case of mrbbc_method_enter_bind, out of line so that the common case saves no registers */
+static __attribute__((noinline)) long method_enter_bind_full(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw,
+                                                             long desc) {
   unsigned long ud = (unsigned long)desc;
   mrbbc_method_enter(f, frame, (long)(ud >> 22), argv);
   return mrbbc_bind(frame + 1, argv, argc, kw, (long)(ud & 0x3fffffUL));
+}
+
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+  unsigned long ud = (unsigned long)desc;
+  long n = (long)(ud >> 22);
+  /* the common case (mrbbc_bind's): only required parameters, as many as the call gave, and no keywords. Self and the
+   * arguments are written once, the other registers made nil, and the frame registered as mrbbc_method_enter does. */
+  if (((ud >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(ud & 0x3fUL) && argc < n) {
+    long k;
+    frame[0] = argv[0];
+    for (k = 1; k <= argc; k++) frame[k] = argv[k];
+    /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
+    for (; k + 1 < n; k += 2) {
+      __asm__("" : "+r"(k));
+      frame[k] = nil_value();
+      frame[k + 1] = nil_value();
+    }
+    if (k < n) frame[k] = nil_value();
+    f->prev = gc_top;
+    f->base = frame;
+    f->n = n;
+    f->pin = NULL;
+    f->alias_owner = pending_alias_owner;
+    pending_alias_owner = NULL;
+    f->own = NULL;
+    f->clo = NULL;
+    f->error = f->saved_error = NULL;
+    gc_top = f;
+    return 0;
+  }
+  return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {

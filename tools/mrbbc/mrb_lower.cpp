@@ -1734,6 +1734,48 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
   c.line("(if " + hit + " (then) (else " + call + "))");
 }
 
+// SETIV at a site with the inline-cache cell ic (mrbbc_setiv_ic). In the word layouts the cell's hit is written here, as
+// emit_getiv reads one: self's word at offset 0 and a nonzero epoch equal to the runtime's, and the value's word is stored in
+// the node's val. A hit needs no check that self is still mutable: only mrbbc_setiv_ic fills a SETIV site's cell, after its
+// check, and the runtime bumps the epoch when it freezes an object that has instance variables (freeze_object). Anything
+// else, and the 16-byte layout, calls.
+void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const std::string &sym, const std::string &val) {
+  const std::string call = "(eval (call void &\"mrbbc_setiv_ic\" " + self + " " + sym + " " + val + " " + ic + "))";
+  if (!word_layout()) {
+    c.line(call);
+    return;
+  }
+  const long P = g_pointer_bytes, W = g_value_bytes;
+  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = (P + W - 1) / W * W;
+  const std::string w = wty();
+  const std::string sw = load_word(c, self);
+  std::string cp = c.fresh(), cw = c.fresh(), same = c.fresh(), hit = c.fresh();
+  c.line("(let " + hit + " bool (const bool 0))");
+  c.line("(let " + cp + " (ptr " + w + ") (offset " + ic + " 0))");
+  c.line("(let " + cw + " " + w + " (load " + w + " " + cp + "))");
+  c.line("(let " + same + " bool (eq " + w + " " + sw + " " + cw + "))");
+  c.line("(if " + same + " (then");
+  std::string sp = c.fresh(), snap = c.fresh(), nz = c.fresh();
+  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
+  c.line("  (let " + snap + " long (load long " + sp + "))");
+  c.line("  (let " + nz + " bool (ne long " + snap + " (const long 0)))");
+  c.line("  (if " + nz + " (then");
+  std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), now = c.fresh();
+  c.line("    (let " + epp + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(eptr_off) + "))");
+  c.line("    (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  c.line("    (let " + cur + " long (load long " + ep + "))");
+  c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  c.line("    (if " + now + " (then");
+  const std::string vw = load_word(c, val);
+  std::string np = c.fresh(), node = c.fresh(), vp = c.fresh();
+  c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
+  c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
+  c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
+  c.line("      (store " + w + " " + vp + " " + vw + ")");
+  c.line("      (set " + hit + " (const bool 1))))))))");
+  c.line("(if " + hit + " (then) (else " + call + "))");
+}
+
 // A symbol that prints as :NAME with no quotes: an identifier, optionally ending in ?, ! or =.
 bool plain_symbol(const std::string &s) {
   auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; };
@@ -12343,7 +12385,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
                    c.reg(x[0]) + " " + ic + "))))");
             unboxed.erase(u);
           } else {
-            c.line("(eval (call void &\"mrbbc_setiv_ic\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))");
+            emit_setiv(c, ic, c.reg(0), sym, c.reg(x[0]));
           }
         }
         break;
