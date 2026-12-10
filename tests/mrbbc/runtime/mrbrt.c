@@ -478,6 +478,28 @@ typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) 
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { *dst = flt_value(d); }
+/* The box of an unboxed Float local of the lowered code (mrb_lower.cpp's materialize) that a MOVE may have copied from or to
+ * the locals p and q: when one of them holds a Float of the same bits, that object, so `c = x * y; d = c; c.equal?(d)` is
+ * true, as mruby's (whose word-boxed Float's identity is its bits). A partner that still holds its Float unboxed takes this
+ * box when its double has the same bits (mrbbc_flt_same), as its slot may be cleared before it is read (live_clears). */
+void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
+  const MV *o[2];
+  int k;
+  o[0] = p;
+  o[1] = q;
+  for (k = 0; k < 2; k++) {
+    if (tag_of(o[k]) == MRBBC_FLT) {
+      const double e = flt_of(o[k]);
+      if (memcmp(&e, &d, sizeof d) == 0) {
+        *dst = *o[k];
+        return;
+      }
+    }
+  }
+  *dst = flt_value(d);
+}
+/* whether two doubles have the same bits (mrb_lower.cpp's materialize: a partner whose Float is the same takes the box too) */
+long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
  * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
  * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).
@@ -4773,11 +4795,13 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
 
 /* Float items of Arrays (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt, "Float items of Arrays" in mrbbc-pathb.md). An
  * Array whose header has fitems set was made by a literal of the lowered code, and no runtime code has read it since: every
- * runtime read goes through ary_of, which calls ary_flt_seen, and the runtime makes such an Array only in mrbbc_ary_lit, which
- * hands it straight to the lowered code. So no runtime code holds its items while it has the bit, and the lowered code may
- * keep a Float item there unboxed: the item is the word MRBBC_W_FLTIV (an immediate the collector skips, never a value) and
- * its double is fd[i]. ary_flt_seen boxes those items, frees fd and clears the bit for good. It runs inside ary_of, where a
- * caller may hold new objects in C locals only, so it allocates without collecting (the next allocation collects). */
+ * runtime read goes through ary_of, which calls ary_flt_seen, and the runtime makes such an Array only in mrbbc_ary_lit and
+ * mrbbc_array_new (Array.new(n, a Float)), which hand it straight to the lowered code, and in mrbbc_it_push_flt (map's result
+ * in an inline loop, which nothing else reaches until the loop gives it out). So no runtime code holds its items while it
+ * has the bit, and the lowered code may keep a Float item there unboxed: the item is the word MRBBC_W_FLTIV (an immediate
+ * the collector skips, never a value) and its double is fd[i]. ary_flt_seen boxes those items, frees fd and clears the bit
+ * (mrbbc_it_push_flt alone sets it again, on its loop's own Array). It runs inside ary_of, where a caller may hold new
+ * objects in C locals only, so it allocates without collecting (the next allocation collects). */
 static int gc_busy;
 /* gc_busy as ary_flt_seen found it while it boxes, -1 otherwise: a NoMemoryError raised by a box (raise_record) gives it back
  * (flt_seen_abort). The Array keeps its fitems bit until every item is boxed, so the next ary_of boxes the rest. */
@@ -8226,6 +8250,19 @@ long mrbbc_fret_got(void) {
   return g;
 }
 double *mrbbc_fret_slot(void) { return &mrbbc_fret_d; }
+
+/* Float block results (mrb_lower.cpp's flt_blk, "Float block results and Float readers" in mrbbc-pathb.md): an inject loop
+ * that keeps its accumulator in a double asks for the block's Float with the accumulator staged (bit 2 of the request)
+ * right before it calls the block's function directly, and the block, whose first parameter is that accumulator, takes it
+ * with the request on entry (mrbbc_fret_take), before anything can raise or call, as its unboxed local. Any other entry of
+ * the block (a yield of the runtime, the loop's first step) finds nothing staged. */
+static double mrbbc_fpin_d;
+void mrbbc_fret_ask_fpin(double d) {
+  mrbbc_fret_req = 3;
+  mrbbc_fret_given = 0;
+  mrbbc_fpin_d = d;
+}
+double *mrbbc_fpin_slot(void) { return &mrbbc_fpin_d; }
 
 /* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
  * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
@@ -14080,6 +14117,28 @@ int mrbbc_it_next(MV *st) {
 /* map's step: the block's value joins the result. */
 void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[7], &st[6]); }
 
+/* map's step for a block that gave its Float unboxed (mrb_lower.cpp's flt_blk): the result is the loop's own Array (st[7],
+ * which nothing else can reach until mrbbc_it_end gives it out), so it may keep the item unboxed as a literal's (the fitems
+ * bit, "Float items of Arrays"): the word MRBBC_W_FLTIV and its double in fd, while it has room. Any read of the runtime
+ * goes through ary_of, which boxes such items first (ary_flt_seen). Otherwise the Float is boxed into st[6] and pushed. */
+void mrbbc_it_push_flt(MV *st, double d) {
+#if MRBBC_VALUE != 16
+  if (sizeof(MV) == sizeof(void *) && tag_of(&st[7]) == MRBBC_ARY) {
+    MAry *a = ptr_of(&st[7]);
+    if (a->len < a->cap) {
+      double *fd = mrbbc_ary_fd(a);
+      HDR(a)->fitems = 1;
+      fd[a->len] = d;
+      a->items[a->len].w = MRBBC_W_FLTIV;
+      a->len++;
+      return;
+    }
+  }
+#endif
+  st[6] = flt_value(d);
+  mrbbc_ary_push(&st[7], &st[6]);
+}
+
 /* The step after the block's value (st[6]) of the kinds that use it: 1 when the loop stops there (any? at a truthy value,
  * all? at a falsy one). */
 int mrbbc_it_post(MV *st) {
@@ -14336,6 +14395,11 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
     gc_unprotect(mark);
   }
   for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = v;
+#if MRBBC_VALUE != 16
+  /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
+   * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
+  if (sizeof(MV) == sizeof(void *) && tag_of(&v) == MRBBC_FLT) HDR(ary_of(&out))->fitems = 1;
+#endif
   *dst = out;
 }
 

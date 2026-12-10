@@ -257,10 +257,14 @@ In order of the expected gain on the programs above:
    1,557 M to 1,269 M). A sealed body that passes its parameters on to other sealed bodies, any levels down: **done** (see
    "Sealed bodies that pass their parameters on" there; 923 M to 813 M on its micro-benchmark). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
    the runtime has not read (see "Float items of Arrays" in `mrbbc-pathb.md`): nn allocates 7 Floats instead of
-   60,004 (38.3 M to 33.4 M instructions). Not done: an instance returned two levels up or made by an operator method
-   (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values
-   reused, a Float returned from a protected region or through a block, `*args` passed whole to a method that only
-   indexes it.
+   60,004 (38.3 M to 33.4 M instructions). Float block results of the inline `sum`, `inject` and `map` loops, map's
+   results and `Array.new(n, 0.0)` with unboxed Float items, Float readers `def x = @x`, and the identity of copied Float
+   locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
+   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Not done: an instance returned two levels up or
+   made by an operator method (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a
+   catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values reused, a Float
+   returned from a protected region or by a block to a loop other than sum, inject and map, Float locals of a function
+   with a catch table or that a block reads or sets, `*args` passed whole to a method that only indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay

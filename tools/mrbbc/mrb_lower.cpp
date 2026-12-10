@@ -234,6 +234,13 @@ struct EscPlan;
 struct StkPlan;  // objects kept on the stack (stk_plan)
 // Blocks given to program methods that do not let them escape (pblk_body, pblk_sites; docs/notes/mrbbc-pathb.md, "Blocks
 // given to program methods"). A method body that only yields its block or calls it through &b: its yields and calls by pc.
+// Float block results (flt_blk): the kind of the inline loop that runs a block (IterKind, -1: none of sum, inject or map),
+// whether the block takes the loop's request for its Float result, and whether it takes inject's accumulator unboxed as R1
+struct FltBlk {
+  int kind = -1;
+  bool ret = false, fpin = false;
+};
+
 struct PblkBody {
   bool done = false, ok = false;
   std::set<std::size_t> yields;  // the BLKCALLs (each right after a BLKPUSH of the method's block)
@@ -437,6 +444,7 @@ struct Shared {
   // (they fill the slot the caller asked for), and the call sites, by body, whose returned instance is made in their slot
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_news;
   std::map<const mrb::Irep *, std::set<std::size_t>> stk_srets;
+  std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
 };
 
 // An open-world module (LowerOptions::module_mode; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"): its
@@ -3018,6 +3026,22 @@ void fitem_scan(Shared &sh, const std::vector<mrb::Insn> &insns) {
   if ((set && arith) || g_module_mode) sh.fitems = true;  // (another module may store one)
 }
 
+// Float block results (flt_blk): a map whose block computes with + - * / may push its Floats as unboxed items of its result
+// (mrbbc_it_push_flt), which the lowered code's reads must then test for, as fitem_scan's stores
+void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns) {
+  for (std::size_t j = 1; j < insns.size() && !sh.fitems; ++j) {
+    const mrb::Insn &in = insns[j], &prev = insns[j - 1];
+    if (in.op != mrb::OP_SENDB || prev.op != mrb::OP_BLOCK || in.args.at(1) >= irep.syms.size() ||
+        prev.args.at(1) >= irep.reps.size())
+      continue;
+    const std::string &name = irep.syms[in.args.at(1)];
+    if (name != "map" && name != "collect") continue;
+    for (const mrb::Insn &b : mrb::decode_iseq(irep.reps[prev.args.at(1)])) {
+      if (b.op == mrb::OP_ADD || b.op == mrb::OP_SUB || b.op == mrb::OP_MUL || b.op == mrb::OP_DIV) sh.fitems = true;
+    }
+  }
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -3029,6 +3053,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
   fitem_scan(sh, insns);
+  fitem_map_scan(sh, irep, insns);  // (Float block results)
   // singleton: a def obj.name (SDEF), a method of the receiver's singleton class, dispatched like a name of a class body
   // and never a top-level method
   auto add_def = [&](std::uint32_t child, std::uint32_t sym, std::size_t pc, bool singleton) {
@@ -3524,6 +3549,40 @@ std::string vargs_asks(const VargsCall &va, const std::string &vmask) {
 // va: a call whose literal array arguments were not made (vargs_sites); the branches of va's ids ask for them as values.
 bool flt_ret(Shared &sh, const mrb::Irep &body);
 // whether the method numbered m is a program body that may return a Float unboxed (flt_ret)
+// Float readers (docs/notes/mrbbc-pathb.md, "Float block results and Float readers"): a method of no parameters whose body
+// only returns an instance variable (`def x = @x`, ENTER, GETIV, RETURN), as an attr_reader does. Such a body takes the
+// caller's request (root_frame) and, asked, gives the double of a variable that holds its Float unboxed (emit_getiv's give,
+// emit_reader_getiv) and leaves its return value alone. Its callers ask only when the call's value is read by a Float
+// operator (fret_site's kFretAcc), the attr_reader's rule, so the variable's own box, made when a read needs a value, stays
+// the only box of that Float.
+bool fret_reader_body(const mrb::Irep &body) {
+  if (!body.catches.empty() || !flt_inline() || g_no_ic) return false;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  std::size_t i = 0;
+  if (i < insns.size() && insns[i].op == mrb::OP_ENTER) {
+    if (insns[i].args.at(0) != 0) return false;
+    ++i;
+  }
+  return insns.size() == i + 2 && insns[i].op == mrb::OP_GETIV && insns[i + 1].op == mrb::OP_RETURN && insns[i].ext == 0 &&
+         insns[i + 1].args.at(0) == insns[i].args.at(0);
+}
+bool fret_reader(Shared &sh, int m) {
+  return m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() && sh.methods[m] != nullptr && sh.accessors.count(m) == 0 &&
+         sh.pruned.count(sh.methods[m]) == 0 && fret_reader_body(*sh.methods[m]);
+}
+// The GETIV of such a body when its function took a request (c.fret): asked, the double of an unboxed variable is given
+bool emit_reader_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std::string &sym) {
+  if (c.kind != Kind::Method || c.fret.empty() || !fret_reader_body(c.irep)) return false;
+  const std::string asked = c.fresh();
+  c.line("(let " + asked + " bool (ne long " + c.fret + " (const long 0)))");
+  c.line("(if " + asked + " (then");
+  emit_getiv(c, ic, dst, c.reg(0), sym, true);
+  c.line(") (else");
+  emit_getiv(c, ic, dst, c.reg(0), sym, false);
+  c.line("))");
+  return true;
+}
+
 bool fret_target(Shared &sh, int m) {
   return m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() && sh.methods[m] != nullptr && sh.accessors.count(m) == 0 &&
          sh.pruned.count(sh.methods[m]) == 0 && flt_ret(sh, *sh.methods[m]);
@@ -3575,6 +3634,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va, c.vmask) + call;
         if (c.fret_meth && c.fret_name == name && fret_target(sh, m)) call = "(eval (call void &\"mrbbc_fret_ask\")) " + call;
         call = sret_ask(c, m, name) + call;  // (objects a callee makes in its caller's slot)
+        if (c.fret_acc && c.fret_name == name && fret_reader(sh, m)) call = "(eval (call void &\"mrbbc_fret_ask\")) " + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
@@ -5705,7 +5765,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
   }
-  if (c.kind == Kind::Method && !c.fret.empty() && region_data.empty()) {
+  if ((c.kind == Kind::Method || c.kind == Kind::Block) && !c.fret.empty() && region_data.empty()) {
     out << "  (let " << c.fret << " long (call long &\"mrbbc_fret_take\"))\n";
   }
   if (c.kind == Kind::Method && !c.sret.empty() && region_data.empty()) {
@@ -6198,6 +6258,162 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
   return out;
 }
 
+// Float block results (docs/notes/mrbbc-pathb.md, "Float block results and Float readers"): a block that an inline loop of
+// sum, inject (with or without a value) or map runs (iter_inline_sites of its creator) and whose RETURN may come right after
+// a + - * / (or returns a local such a result is moved into) takes the loop's request on entry (root_frame, mrbbc_fret_take)
+// and gives its Float unboxed (the method protocol of flt_ret: emit_fret_give at its RETURN). An inject block of exactly two
+// required parameters, whose first (R1, the accumulator) no nested block reads or sets, also takes the accumulator the loop
+// staged (mrbbc_fret_ask_fpin; bit 2 of the request it takes) as an unboxed local. Blocks with a catch table are left alone.
+const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
+  const auto found = sh.flt_blk.find(&body);
+  if (found != sh.flt_blk.end()) return found->second;
+  FltBlk f;
+  bool int_start = false;  // (below)
+  auto int_load = [](int op) {
+    return op == mrb::OP_LOADI__1 || op == mrb::OP_LOADI8 || op == mrb::OP_LOADINEG || op == mrb::OP_LOADI16 ||
+           op == mrb::OP_LOADI32 || (op >= mrb::OP_LOADI_0 && op <= mrb::OP_LOADI_7);
+  };
+  const auto cr = sh.creator.find(&body);
+  if (flt_inline() && body.catches.empty() && cr != sh.creator.end() && sh.lambda_bodies.count(&body) == 0 &&
+      sh.dm_bodies.count(&body) == 0 && sh.class_blocks.count(&body) == 0 && sh.block_ids.count(&body) != 0) {
+    const mrb::Irep &cre = *cr->second;
+    const Kind k = sh.block_ids.count(&cre) != 0    ? Kind::Block
+                   : sh.method_ids.count(&cre) != 0 ? Kind::Method
+                   : sh.class_ids.count(&cre) != 0  ? Kind::Class
+                                                    : Kind::Main;
+    const std::vector<mrb::Insn> ci = mrb::decode_iseq(cre);
+    for (const auto &e : iter_inline_sites(sh, cre, ci, k)) {
+      const int ik = e.second.kind;
+      if (e.second.body != &body || (ik != kItSum && ik != kItInject && ik != kItInjectInit && ik != kItMap)) continue;
+      f.kind = ik;
+      // inject(0) { }: an Integer literal starts the accumulator (an Integer loop, unless the block has a Float literal)
+      for (std::size_t q = 1; q < ci.size(); ++q) {
+        if (ci[q].pc == e.second.block_pc && ik == kItInjectInit && int_load(ci[q - 1].op)) int_start = true;
+      }
+    }
+  }
+  if (f.kind >= 0) {
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    auto arith = [](const mrb::Insn &m) {
+      return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
+    };
+    std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
+    for (std::size_t i = 1; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_MOVE && arith(insns[i - 1]) && insns[i - 1].args.at(0) == in.args.at(1)) locals.insert(in.args.at(0));
+    }
+    for (std::size_t i = 1; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_RETURN) continue;
+      const std::uint32_t r = in.args.at(0);
+      if (locals.count(r) != 0 || (arith(insns[i - 1]) && insns[i - 1].args.at(0) == r)) f.ret = true;
+      // `x * 2`: an operator of an Integer literal is likely Integer arithmetic (below)
+      if (i >= 2 && arith(insns[i - 1]) && insns[i - 1].args.at(0) == r && int_load(insns[i - 2].op) &&
+          insns[i - 2].args.at(0) == r + 1)
+        int_start = true;
+    }
+    // A block with no Float literal whose value is likely an Integer (see above) is left alone: asking costs an Integer
+    // loop a request at each step, and the block a take.
+    bool flt_lit = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_LOADL && pool_at(body, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float) flt_lit = true;
+    }
+    if (int_start && !flt_lit) f.ret = false;
+    Params lp;
+    if (f.ret && (f.kind == kItInject || f.kind == kItInjectInit) && body.nlocals > 2 && body_params(body, lp) && lp.req == 2 &&
+        lp.opt == 0 && lp.rest == 0 && lp.post == 0 && lp.kd == 0 && !lp.kdict && !lp.blk && !lp.noblock &&
+        !insns.empty() && insns[0].op == mrb::OP_ENTER) {
+      bool upvar = false;
+      std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
+        for (const mrb::Irep &child : ir.reps) {
+          for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+            if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == 1) upvar = true;
+          }
+          scan(child);
+        }
+      };
+      scan(body);
+      f.fpin = !upvar;
+    }
+  }
+  return sh.flt_blk[&body] = f;
+}
+
+// The loop of a site whose block may give its Float result (flt_blk), run first, before the site's own loop (emit_iter_inline):
+// each call of the block asks for the Float (mrbbc_fret_ask; for an inject block that takes the accumulator unboxed,
+// flt_blk's fpin, mrbbc_fret_ask_fpin stages it with the request). While the block gives one, sum and inject keep the
+// accumulator in acc's double (st[7] then holds an older value, still valid for the collector) and map pushes it as an
+// unboxed item of its result (mrbbc_it_push_flt). At the first value the block does not give so (an Integer, a String, nil),
+// the accumulator is boxed into st[7], that value takes the site's own step and the site's own loop (l_loop) goes on with
+// the next item, so a loop of Integers pays one request. The end and a break box the accumulator and go to l_end.
+void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string &st, const std::string &kind,
+                        const std::string &argc, const std::string &home, const std::string &disp, const std::string &l_loop,
+                        const std::string &l_end) {
+  const FltBlk &b = flt_blk(sh, *s.body);
+  if (!b.ret || b.kind != s.kind) return;
+  // (an inject block that does not take the accumulator unboxed reads it from its argument, which must then be boxed)
+  const bool inject = s.kind == kItInject || s.kind == kItInjectInit, map = s.kind == kItMap;
+  if (inject && !b.fpin) return;
+  const Unboxed acc = map ? Unboxed{} : unboxed_pair(c);
+  const std::string l_f = done_label(c), l_fend = done_label(c);
+  c.line("(label " + l_f + ")");
+  const std::string more = c.fresh(), done = c.fresh();
+  if (!s.vext.empty()) {
+    c.line("(let " + more + " int (call int &\"mrbbc_it_vstep\" " + st + " " + s.vext + "))");  // (vrest_iter_site)
+  } else {
+    c.line("(let " + more + " int (call int &\"" + (inject ? "mrbbc_it_next" : "mrbbc_it_ary") + "\" " + st + "))");
+  }
+  c.line("(let " + done + " bool (eq int " + more + " (const int 0)))");
+  c.line("(if " + done + " (then (goto " + l_fend + ")))");
+  const std::string argv = c.fresh(), ret = c.fresh(), st6 = c.fresh(), st7 = c.fresh();
+  c.line("(let " + argv + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 3) + "))");
+  c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
+  c.line("(let " + st6 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
+  c.line("(let " + st7 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 7) + "))");
+  const std::string ask = "(eval (call void &\"mrbbc_fret_ask\"))";
+  if (b.fpin) {
+    c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_fret_ask_fpin\" " + acc.d + "))) (else " + ask + "))");
+  } else {
+    c.line(ask);
+  }
+  c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv + " " + argc +
+         " $\"frame\" " + home + " " + disp + "))");
+  const std::string pend = c.fresh(), go = c.fresh();
+  c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
+  c.line("(let " + go + " bool (eq int " + pend + " (const int 0)))");
+  c.line("(if " + go + " (then) (else (goto " + l_fend + ")))");
+  const Unboxed g = emit_fret_got(c);
+  if (map) {
+    c.line("(if " + g.flag + " (then (eval (call void &\"mrbbc_it_push_flt\" " + st + " " + g.d + ")) (goto " + l_f + ")))");
+    c.line("(eval (call void &\"mrbbc_it_push\" " + st + "))");
+    c.line("(goto " + l_loop + ")");
+  } else if (inject) {
+    c.line("(if " + g.flag + " (then (set " + acc.d + " " + g.d + ") (set " + acc.flag + " (const bool 1)) (goto " + l_f + ")))");
+    c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");  // (st[7] = st[6])
+    c.line("(goto " + l_loop + ")");
+  } else {
+    // sum: acc + the Float, or the Integer or Float total so far (st[7]) + the Float, as Integer#+ and Float#+ give it
+    c.line("(if " + g.flag + " (then");
+    const std::string sum = c.fresh();
+    c.line("(if " + acc.flag + " (then (let " + sum + " double (fadd double " + acc.d + " " + g.d + ")) (set " + acc.d + " " + sum +
+           ") (goto " + l_f + ")))");
+    const std::string x = c.fresh(), ok = c.fresh(), first = c.fresh();
+    c.line("(let " + x + " double (i2f double (const " + wty() + " 0)))");
+    c.line("(let " + ok + " bool (const bool 0))");
+    flt_operand(c, st7, x, ok);
+    c.line("(if " + ok + " (then (let " + first + " double (fadd double " + x + " " + g.d + ")) (set " + acc.d + " " + first +
+           ") (set " + acc.flag + " (const bool 1)) (goto " + l_f + ")))");
+    c.line("(eval (call void &\"mrbbc_flt_box\" " + st6 + " " + g.d + "))))");
+    c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+    c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");
+    c.line("(goto " + l_loop + ")");
+  }
+  c.line("(label " + l_fend + ")");
+  if (!map) c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+  c.line("(goto " + l_end + ")");
+  (void)kind;
+}
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -6226,6 +6442,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
+  emit_flt_iter_loop(c, sh, s, st, kind, argc, home, disp, l_loop, l_end);  // (Float block results)
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();
   // the step: an Array's item for the kinds that take one (mrbbc_it_ary), an Array's item or a Hash's pair or a Range's
@@ -10058,6 +10275,63 @@ std::string spec_call(Ctx &c, int m, const std::string &name, const std::string 
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(pick) + "\" " + args + "))";
 }
 
+// The identity of unboxed Float locals (flt_local in lower_irep): a MOVE from one such local to another copies the double, and
+// each would make its own box when a read needs a value, so `d = c; c.equal?(d)` was false. The partners of a local are the
+// (up to two) locals a MOVE copies it from or to; its box is a partner's when that holds a Float of the same bits
+// (mrbbc_flt_box_share), which mruby's identity of a Float, its bits, allows.
+std::map<std::uint32_t, std::vector<std::uint32_t>> flt_local_partners(const std::vector<mrb::Insn> &insns,
+                                                                       const std::map<std::uint32_t, Unboxed> &flt_local) {
+  std::map<std::uint32_t, std::vector<std::uint32_t>> out;
+  auto add = [&](std::uint32_t a, std::uint32_t b) {
+    std::vector<std::uint32_t> &v = out[a];
+    if (a != b && v.size() < 2 && std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
+  };
+  for (const mrb::Insn &in : insns) {
+    if (in.op != mrb::OP_MOVE || flt_local.count(in.args.at(0)) == 0 || flt_local.count(in.args.at(1)) == 0) continue;
+    add(in.args.at(0), in.args.at(1));
+    add(in.args.at(1), in.args.at(0));
+  }
+  return out;
+}
+// After L's box is made: a partner whose flag is set and whose double has the same bits takes it as its value too
+void flt_local_share(Ctx &c, std::uint32_t L, const std::string &d,
+                     const std::map<std::uint32_t, std::vector<std::uint32_t>> &partners,
+                     const std::map<std::uint32_t, Unboxed> &flt_local) {
+  const auto it = partners.find(L);
+  if (it == partners.end()) return;
+  for (std::uint32_t P : it->second) {
+    const Unboxed &u = flt_local.at(P);
+    const std::string same = c.fresh(), yes = c.fresh(), wp = c.fresh(), w = c.fresh(), dp = c.fresh();
+    c.line("(if " + u.flag + " (then (let " + same + " long (call long &\"mrbbc_flt_same\" " + d + " " + u.d + "))");
+    c.line("(let " + yes + " bool (ne long " + same + " (const long 0)))");
+    c.line("(if " + yes + " (then (let " + wp + " (ptr " + wty() + ") (offset " + c.reg(L) + " 0)) (let " + w + " " + wty() +
+           " (load " + wty() + " " + wp + ")) (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(P) + " 0)) (store " + wty() +
+           " " + dp + " " + w + ") (set " + u.flag + " (const bool 0))))))");
+  }
+}
+std::string flt_local_box(Ctx &c, std::uint32_t L, const std::string &d,
+                          const std::map<std::uint32_t, std::vector<std::uint32_t>> &partners) {
+  const auto it = partners.find(L);
+  if (it == partners.end() || it->second.empty()) return "(eval (call void &\"mrbbc_flt_box\" " + c.reg(L) + " " + d + "))";
+  const std::string p = c.reg(it->second[0]), q = c.reg(it->second.size() > 1 ? it->second[1] : it->second[0]);
+  return "(eval (call void &\"mrbbc_flt_box_share\" " + c.reg(L) + " " + d + " " + p + " " + q + "))";
+}
+
+// The start of an inject block that takes the accumulator unboxed (flt_blk's fpin): the staged double, when the loop staged
+// one, becomes R1's unboxed Float (u, made just before), so R1's slot, which the bind fills with an older value, is not read.
+std::string flt_fpin_take(Ctx &c, const Unboxed &u) {
+  const std::string t = c.fresh(), f = c.fresh(), sp = c.fresh(), dp = c.fresh(), d = c.fresh();
+  std::string out;
+  out += "  (let " + t + " long (and long " + c.fret + " (const long 2)))\n";
+  out += "  (let " + f + " bool (ne long " + t + " (const long 0)))\n";
+  out += "  (set " + u.flag + " " + f + ")\n";
+  out += "  (if " + f + " (then (let " + sp + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_fpin_slot\"))\n";
+  out += "  (let " + dp + " (ptr double) (offset " + sp + " 0))\n";
+  out += "  (let " + d + " double (load double " + dp + "))\n";
+  out += "  (set " + u.d + " " + d + ")))\n";
+  return out;
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -10254,6 +10528,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
   if (kind == Kind::Method && flt_ret(sh, irep)) c.fret = c.fresh();
   if (kind == Kind::Method) sret_setup(c, irep);  // (objects a callee makes in its caller's slot)
+  if (kind == Kind::Block && flt_blk(sh, irep).ret) c.fret = c.fresh();  // (Float block results)
+  if (kind == Kind::Method && c.fret.empty() && fret_reader_body(irep)) c.fret = c.fresh();  // (Float readers)
   emit_vargs_fill(c, sh, irep);
   // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
   // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
@@ -11445,6 +11721,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     for (int m : named->second) {
       const auto a = sh.accessors.find(m);
       meth = meth || fret_target(sh, m);
+      acc = acc || fret_reader(sh, m);  // (Float readers)
       acc = acc || (a != sh.accessors.end() && !a->second.second && !g_no_ic);
     }
     int out = 0;
@@ -11474,6 +11751,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const std::size_t j = unboxed_reader(i, in.args.at(0), true);
     if (insns[j].op == mrb::OP_MOVE && unbox_local(insns[j].args.at(0))) flt_locals.insert(insns[j].args.at(0));
   }
+  const bool fpin = kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
+  if (fpin && !unbox_local(1)) throw std::runtime_error("internal: the accumulator of " + fname + " is not an unboxed local");
+  if (fpin) flt_locals.insert(1);
   for (bool more = !flt_locals.empty(); more;) {
     more = false;
     for (const mrb::Insn &in : insns) {
@@ -11491,6 +11771,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     pairs += "  (let " + u.flag + " bool (const bool 0))\n";
     flt_local[L] = u;
   }
+  if (fpin) pairs += flt_fpin_take(oc, flt_local.at(1));
   if (!pairs.empty()) {
     const std::string prologue = oc.body.str();
     oc.body.str(std::string());
@@ -11517,12 +11798,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return in.op == mrb::OP_MOVE && flt_local.count(in.args.at(1)) != 0 && in.args.at(0) >= irep.nlocals &&
            unboxed_reader(idx, in.args.at(0), false) != SIZE_MAX;
   };
+  const std::map<std::uint32_t, std::vector<std::uint32_t>> flt_partners = flt_local_partners(insns, flt_local);
   // boxes the Float of a local whose flag is set into its slot
   auto materialize = [&](Ctx &c, std::uint32_t L) {
     const auto it = flt_local.find(L);
     if (it == flt_local.end()) return;
-    c.line("(if " + it->second.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + c.reg(L) + " " + it->second.d +
-           ")) (set " + it->second.flag + " (const bool 0))))");
+    c.line("(if " + it->second.flag + " (then " + flt_local_box(c, L, it->second.d, flt_partners) + " (set " +
+           it->second.flag + " (const bool 0))");
+    flt_local_share(c, L, it->second.d, flt_partners, flt_local);
+    c.line("))");
   };
   // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
   //  - send: a blockless zero-argument min, max, sum, first, last, size, length or empty? of R[a] right after it, which
@@ -11752,6 +12036,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       } else if (!skipped && (in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
                               in.op == mrb::OP_RETSELF)) {
         // the locals die here (no block reads them)
+      } else if (!skipped && fpin && in.op == mrb::OP_ENTER) {
+        for (const auto &e : flt_local) {
+          if (e.first != 1) materialize(c, e.first);  // (R1 keeps the staged accumulator: its slot gets an older value)
+        }
       } else if (!skipped && flt_window_op(in)) {
         const RegUse u = flt_reg_use(in);
         for (unsigned r : u.use) materialize(c, r);
@@ -13813,7 +14101,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         } else {
           const std::string ic = ivar_ic(sh);
           if (in.op == mrb::OP_GETIV) {
-            emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
+            if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
             c.line("(if " + u->second.flag + " (then (eval (call void &\"mrbbc_setiv_flt\" " + c.reg(0) + " " + sym + " " +

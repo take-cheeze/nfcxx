@@ -3249,6 +3249,91 @@ Not done:
 - Loops with a send, an index (`GETIDX`, nn's `w[j] * row[j]`) or a block, outer loops, and a second fast copy for the other
   guess (`sum_to(n, 0.5)`, whose sum is an Integer when the loop is entered).
 
+#### Float block results and Float readers
+
+Four of the gaps that "Floats across calls", "Float items of Arrays" and "Wider Float returns" left, in the layouts where
+the lowered code reads Floats (`flt_inline`). `float_blk_results.rb` covers them all.
+
+- **Float block results** (`flt_blk`, `emit_flt_iter_loop`, `mrb_lower.cpp`). A block that an inline loop of `sum`,
+  `inject` (with or without a value) or `map` runs (`iter_inline_sites` of its creator), with no catch table, whose RETURN
+  comes right after a `+ - * /` (or returns a local such a result is moved into) takes a request on entry, as a method of
+  `flt_ret` does (`root_frame`: `mrbbc_fret_take`), and gives its Float unboxed at that RETURN (`emit_fret_give`). The site
+  runs a loop of its own first: each call asks (`mrbbc_fret_ask`) and takes what the block gave (`emit_fret_got`). While
+  the block gives Floats, `sum` adds them in a double (the total so far starts from `st[7]`, an Integer or a Float, as
+  `Integer#+` and `Float#+` add), `inject` keeps the accumulator in a double, and `map` pushes each one as an unboxed item
+  of its result (`mrbbc_it_push_flt`: the word 8 and the double in `fd`, the representation of "Float items of Arrays",
+  while the loop's Array has room). The first value the block does not give so (an Integer, a String, `nil`) boxes the
+  accumulator into `st[7]`, takes the site's own step and goes on in the site's own loop, which is unchanged: a loop of
+  Integers pays one request. The end of the loop and a `break` box the accumulator before `mrbbc_it_end`. Any other caller
+  of the block (a yield of the runtime, the site's other path) asks nothing and gets a value.
+- **inject's accumulator** (flt_blk's `fpin`). The accumulator is the next step's first block argument (`st[4] = st[7]`),
+  so keeping it unboxed needs the block to take it unboxed too. An inject block of exactly two required parameters whose
+  first (R1) no nested block reads or sets makes R1 one of its unboxed Float locals (`flt_local`): the loop stages the
+  double with the request (`mrbbc_fret_ask_fpin`, bit 2 of the request), and the block's start sets R1's pair from it
+  (`flt_fpin_take`); its ENTER leaves R1's pair alone and fills the slot with an older value, still valid for the collector.
+  An inject block that does not take it is not asked (its argument must be a value).
+- **Map's results and `Array.new(n, 0.0)`**. `mrbbc_it_push_flt` sets the Array's `fitems` bit, which `ary_flt_seen` had
+  cleared "for good" until now: map's result is the loop's own Array, which nothing else reaches until `mrbbc_it_end` gives
+  it out, so no runtime code holds its items. `mrbbc_array_new` (whose only caller is the lowered code's `new`) sets the
+  bit on an Array of copies of a Float, so `w[j] += ...` stores into it unboxed as into a literal's. `fitem_map_scan`
+  turns `Shared::fitems` on for a program with a `map` whose block computes, so the inline GETIDX tests for the word 8.
+  Every runtime read still goes through `ary_of`, which boxes the items first.
+- **Float readers** (`fret_reader_body`, `fret_reader`, `emit_reader_getiv`). A method of no parameters whose body is only
+  `GETIV; RETURN` (`def x = @x`) takes a request on entry and, asked, gives the double of a variable that holds its Float
+  unboxed (`MRBBC_W_FLTIV`, emit_getiv's give) instead of a value. Its callers ask only when the call's value is read by a
+  Float operator (`fret_site`'s `kFretAcc`, the rule of an inlined `attr_reader`), so the variable's own box, made when
+  another read needs a value, stays the only box of that Float. It is not a `fret_target`, so a method that returns its
+  value (`def fwd = x`) is not given the double.
+- **The identity of copied locals** (`flt_local_partners`, `flt_local_box`, `flt_local_share`, `mrbbc_flt_box_share`,
+  `mrbbc_flt_same`). `c = a * b; d = c; c.equal?(d)` was false (mruby: true): a MOVE of an unboxed local into another
+  copied the double, and each local made its own box. The partners of a local are the (up to two) locals a MOVE copies it
+  from or to. When one is boxed, a partner that still holds the same bits unboxed takes the same box, and a partner whose
+  slot holds a Float of the same bits gives its box. mruby's word-boxed Float's identity is its bits, so sharing a box of
+  equal bits never makes `equal?` true where mruby says false. (A partner's slot may have been cleared by "Live roots"
+  before it is read, so the first rule is the one that matters.) An inject block's `a = s` copy of its unboxed accumulator
+  needs it too.
+
+The protocols are the runtime's state (`mrbbc_fret_req`, `mrbbc_fpin_d`), so both tiers of nfcast-rb see them. The block
+heuristic: a block with no Float literal whose value operator reads an Integer literal (`x * 2`), or whose inject starts
+from an Integer literal (`inject(0)`), is left alone, as its loop is likely one of Integers and the block's take would cost
+it. `float_blk_results.rb` covers sum, inject and map of Floats, Integers, Strings, `nil` and mixes, Hash and Range
+receivers, `next` and `break` with values, a raise in the block, a Bignum total, an accumulator read by a nested block, by
+`<<` and copied into a local and compared with `equal?`, map's results read by index, by the runtime's readers and
+mutated, `Array.new` of Floats and of Integers, frozen, readers of Floats, Integers and Strings, a reader redefined at run
+time, and copied locals compared with `equal?`.
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| sum (`xs.sum { \|x\| x * 1.5 }`, 100 items, 2,000 times) | 402,100 | 4,100 | 113.7 M | 50.6 M |
+| inject (`xs.inject(0.0) { \|s, x\| s + x * 1.5 }`) | 202,100 | 4,100 | 89.6 M | 66.5 M |
+| map (`xs.map { \|x\| x * 2.0 + 1.0 }`, two items read) | 202,100 | 4,100 | 90.4 M | 65.4 M |
+| sum, inject, inject without a value and map together | 1,000,100 | 10,100 | 389.4 M | 239.6 M |
+| a reader `def x = @x` read by operators, 200,000 times | 400,001 | 200,001 | 320.3 M | 307.9 M |
+| `w = Array.new(8, 0.0)`, `w[j] += 0.001 * j`, 400,000 stores | 400,001 | 1 | 129.1 M | 67.9 M |
+
+Valgrind instruction counts, layout 8, QBE. The reader benchmark's other 200,000 Floats are the value of its `step`
+method, a SETIV's Float that the method returns. On the other benchmarks: nn 33.5 M (33.5 M before), vec 95.4 M (95.4 M),
+mandel 137.5 M (137.5 M), arrays 72.3 M (72.3 M), blocks 203.6 M (203.6 M), strings 118.8 M (118.8 M) and iters 479.5 M
+(479.5 M), with the same allocations.
+
+Not done:
+
+- Float locals of a function with a catch table. Its protected regions are functions of their own (`Region`,
+  `mrbbc_protect`), and a raise leaves a region by a long jump, so a double kept in a region function's SSA value is lost
+  when the rescue clause reads the local's slot. Keeping them would need the pairs in memory the outer function can read
+  (the frame's registers hold values only, which the collector reads) and a materialize before every instruction of a
+  region that may raise, or the doubles boxed at every exit of a region and on its error path. A Float returned from inside
+  a region (`a / b rescue 0.0`) needs the request kept in the frame for the region's functions.
+- Float locals that a block reads or writes (upvars). The creator's slot is the only place both functions see, and it holds
+  values; a box mutated in place would need a proof that no other reference to it exists (a GETUPVAR into anything but an
+  operator would copy it), and a mark that the block runs from an inline loop, not from a closure that may outlive it.
+- A Float block result of the other loops (each_with_object, a `+=` of an upvar in `each`), an inject block whose
+  accumulator a nested block reads, and the blockless `sum` of Floats (the runtime's `vals_sum` takes Integers).
+- Map's unboxed items reach the runtime boxed: a `map` whose result goes to another inline loop (`ys.sum { }`, `ys.each`)
+  is read through `ary_of` by `mrbbc_it_begin`, which boxes them all; only reads by index keep them unboxed.
+- A reader of more than `GETIV; RETURN` (`def x = @x * 1.0`, `def x; @x; end` with a line of code before), and readers
+  with parameters.
+
 ### Opcodes
 
 Lowered (`mrb_lower.cpp`):
