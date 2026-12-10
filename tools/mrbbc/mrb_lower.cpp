@@ -6557,11 +6557,16 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
   if (!flt_inline()) return sh.pvf;
   std::set<std::pair<const mrb::Irep *, std::uint32_t>> cand, bad;
   std::set<const mrb::Irep *> bad_owner;
+  std::set<std::pair<const mrb::Irep *, std::uint32_t>> floaty;
   for (const auto &e : sh.creator) {
     const mrb::Irep &b = *e.first;
     const auto dt = sh.depth.find(&b);
     const unsigned d = dt != sh.depth.end() && dt->second > 0 ? static_cast<unsigned>(dt->second) : 0;
     const std::vector<mrb::Insn> insns = mrb::decode_iseq(b);
+    bool flt_lit = false;
+    for (const mrb::Insn &in : insns) {
+      flt_lit = flt_lit || (in.op == mrb::OP_LOADL && pool_at(b, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float);
+    }
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (in.op == mrb::OP_ARGARY) {
@@ -6573,13 +6578,24 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
       if (!(lv == 0 || (d == 2 && lv == 1))) bad.insert(key);
       const bool arith = i > 0 && (insns[i - 1].op == mrb::OP_ADD || insns[i - 1].op == mrb::OP_SUB ||
                                    insns[i - 1].op == mrb::OP_MUL || insns[i - 1].op == mrb::OP_DIV);
-      if (in.op == mrb::OP_SETUPVAR && arith && insns[i - 1].args.at(0) == in.args.at(0)) cand.insert(key);
+      if (in.op == mrb::OP_SETUPVAR && arith && insns[i - 1].args.at(0) == in.args.at(0)) {
+        cand.insert(key);
+        if (flt_lit) floaty.insert(key);
+      }
     }
   }
   for (const auto &k : cand) {
     if (bad.count(k) != 0 || bad_owner.count(k.first) != 0 || sh.class_ids.count(k.first) != 0 || k.second < 1 ||
         k.second >= k.first->nlocals)
       continue;
+    // (a local of Integers is left alone: its block pays the tests for nothing. A Float is likely when the body loads a
+    // Float literal into it or a block that sets it has a Float literal.)
+    bool lit = floaty.count(k) != 0;
+    for (const mrb::Insn &in : mrb::decode_iseq(*k.first)) {
+      lit = lit || (in.op == mrb::OP_LOADL && in.args.at(0) == k.second &&
+                    pool_at(*k.first, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float);
+    }
+    if (!lit) continue;
     sh.pvf[k.first].insert(k.second);
   }
   return sh.pvf;

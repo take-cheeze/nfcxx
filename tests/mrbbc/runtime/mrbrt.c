@@ -8544,18 +8544,39 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max) {
   *dst = r;
 }
 
-/* The blockless Array#sum (no argument) of n values, as the builtin computes it: Integers only (another element, or a sum
- * past 64 bits, is NotImplementedError). It runs no program code. */
-static MV vals_sum(const MV *items, long n) {
+/* The blockless Array#sum (no argument) of n values, as mruby's Enumerable#sum computes it (0, then + each in order):
+ * Integers, and from the first Float on a Float (Integer#+ and Float#+ of a Float); another element, or an Integer sum past
+ * 64 bits, is NotImplementedError. It runs no program code. fd: the doubles of an Array's unboxed items (an item is then
+ * the word MRBBC_W_FLTIV, "Float items of Arrays"), or NULL, so a sum of such an Array boxes none of them. */
+static MV vals_sum_fd(const MV *items, const double *fd, long n) {
   int64_t total = 0;
+  double f = 0;
+  int flt = 0;
   long i;
+  (void)fd;
   for (i = 0; i < n; i++) {
     const MV *x = &items[i];
-    if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
-      mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+    double d;
+#if MRBBC_VALUE != 16
+    if (fd != NULL && x->w == MRBBC_W_FLTIV) {
+      d = fd[i];
+    } else
+#endif
+    if (tag_of(x) == MRBBC_FLT) {
+      d = flt_of(x);
+    } else if (tag_of(x) == MRBBC_INT && flt) {
+      d = (double)int_of(x);
+    } else {
+      if (tag_of(x) != MRBBC_INT || __builtin_add_overflow(total, int_of(x), &total))
+        mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+      continue;
+    }
+    if (!flt) f = (double)total, flt = 1;
+    f += d;
   }
-  return int_value(total);
+  return flt ? flt_value(f) : int_value(total);
 }
+static MV vals_sum(const MV *items, long n) { return vals_sum_fd(items, NULL, n); }
 
 /* `[src[0], ..., src[n-1]].sum` of a literal array that does not escape. dst may be one of the sources. */
 /* A call asks a multi_ret method (mrb_lower.cpp) for its values in place of the array; the method takes the request on
@@ -23064,7 +23085,9 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         return;
       }
       if (tag_of(recv) == MRBBC_ARY) {
-        *dst = vals_sum(ary_of(recv)->items, ary_of(recv)->len);
+        const MAry *a = (const MAry *)ptr_of(recv);
+        /* (the unboxed items of an Array that still has them are summed as doubles, and stay unboxed) */
+        *dst = HDR(a)->fitems ? vals_sum_fd(a->items, a->fd, a->len) : vals_sum(ary_of(recv)->items, ary_of(recv)->len);
         return;
       }
       no_method("sum", recv);

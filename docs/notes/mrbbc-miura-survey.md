@@ -260,11 +260,11 @@ In order of the expected gain on the programs above:
    60,004 (38.3 M to 33.4 M instructions). Float block results of the inline `sum`, `inject` and `map` loops, map's
    results and `Array.new(n, 0.0)` with unboxed Float items, Float readers `def x = @x`, and the identity of copied Float
    locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
-   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Not done: an instance returned two levels up or
+   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Float locals and a Float return in a function with one rescue, Float upvars that blocks set (a private box written in place), and the blockless `sum` of Floats: **done** (see "Floats across rescues and in blocks' upvars" in `mrbbc-pathb.md`; a Float loop with a rescue: 404,001 to 2,001 Floats, 41.4 M to 21.3 M instructions; `s += x * k` in each: 400,101 to 4,101 Floats). Not done: an instance returned two levels up or
    made by an operator method (`a + b`), scalar replacement of objects, stack objects in blocks and in bodies with a
    catch table, the frame of a block with a `map`, `select` or `reject` site on the stack, `BLOCK` values reused, a Float
-   returned from a protected region or by a block to a loop other than sum, inject and map, Float locals of a function
-   with a catch table or that a block reads or sets, `*args` passed whole to a method that only indexes it.
+   returned by a block to a loop other than sum, inject and map, Float locals of a function with an ensure or several
+   rescues, `*args` passed whole to a method that only indexes it.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
