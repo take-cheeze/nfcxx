@@ -8524,8 +8524,8 @@ long mrbbc_mret_take(void) {
  * the method's function, which takes the request on entry, before anything can raise or call. Asked, a return of a Float
  * the method holds in a double gives the double here and not a box; the caller takes it right after the call. Like
  * mrbbc_mret_req, the state is the runtime's, so both tiers of nfcast-rb see it. */
-static long mrbbc_fret_req, mrbbc_fret_given;
-static double mrbbc_fret_d;
+long mrbbc_fret_req, mrbbc_fret_given; /* (mrbbc_rt_fret_req, mrbbc_rt_fret_given and mrbbc_rt_fret_d, RT_DIRECT) */
+double mrbbc_fret_d;
 void mrbbc_fret_ask(void) {
   mrbbc_fret_req = 1;
   mrbbc_fret_given = 0;

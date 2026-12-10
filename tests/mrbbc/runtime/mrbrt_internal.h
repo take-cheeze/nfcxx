@@ -34,6 +34,9 @@
 #define unwind_pending mrbbc_rt_unwind_pending
 #define ivar_epoch mrbbc_rt_ivar_epoch
 #define meth_epoch mrbbc_rt_meth_epoch
+#define mrbbc_fret_req mrbbc_rt_fret_req
+#define mrbbc_fret_given mrbbc_rt_fret_given
+#define mrbbc_fret_d mrbbc_rt_fret_d
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
 #include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */

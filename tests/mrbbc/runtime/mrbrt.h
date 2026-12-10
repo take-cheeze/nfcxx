@@ -199,6 +199,9 @@ extern MrbbcGCFrame *mrbbc_rt_gc_top;
 extern struct MClass *mrbbc_rt_alias_owner;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
+extern long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
+extern double mrbbc_rt_fret_d;
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;

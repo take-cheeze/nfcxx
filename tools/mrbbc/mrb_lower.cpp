@@ -1279,13 +1279,29 @@ Unboxed unboxed_pair(Ctx &c) {
   return u;
 }
 
+// The steps of the unboxed Float return (mrbbc_fret_ask, _take, _give and _got) as IR: RT_DIRECT stores and loads the
+// runtime's state by name (mrbbc_rt_fret_*), else the calls.
+// (the address is the data name itself, an operand of the load or store: a register made of it QBE would compute once at
+// the function's entry and keep in a register throughout)
+std::string rt_sym(const char *name) { return std::string("@\"") + name + "\""; }
+std::string fret_ask_ir() {
+  if (!g_rt_direct) return "(eval (call void &\"mrbbc_fret_ask\"))";
+  const std::string rq = rt_sym("mrbbc_rt_fret_req"), gv = rt_sym("mrbbc_rt_fret_given");
+  return "(store long " + rq + " (const long 1)) (store long " + gv + " (const long 0))";
+}
+std::string fret_give_ir(const std::string &d) {
+  if (!g_rt_direct) return "(eval (call void &\"mrbbc_fret_give\" " + d + "))";
+  const std::string dp = rt_sym("mrbbc_rt_fret_d"), gv = rt_sym("mrbbc_rt_fret_given");
+  return "(store double " + dp + " " + d + ") (store long " + gv + " (const long 1))";
+}
+
 // Floats returned unboxed (flt_ret): a RETURN's operand u that a Float operator left in a double is given to the caller
 // when it asked (fret, the request taken on entry), else boxed into its register reg, as the return then reads it.
 void emit_fret_give(Ctx &c, const std::string &fret, const std::string &reg, const Unboxed &u) {
   const std::string asked = c.fresh();
   c.line("(let " + asked + " bool (ne long " + fret + " (const long 0)))");
-  c.line("(if " + u.flag + " (then (if " + asked + " (then (eval (call void &\"mrbbc_fret_give\" " + u.d +
-         "))) (else (eval (call void &\"mrbbc_flt_box\" " + reg + " " + u.d + "))))))");
+  c.line("(if " + u.flag + " (then (if " + asked + " (then " + fret_give_ir(u.d) + ") (else (eval (call void &\"mrbbc_flt_box\" " +
+         reg + " " + u.d + "))))))");
 }
 
 // after a call that asked for an unboxed Float (lower_irep's fret_site): the double and whether the callee gave one (else
@@ -1293,6 +1309,14 @@ void emit_fret_give(Ctx &c, const std::string &fret, const std::string &reg, con
 Unboxed emit_fret_got(Ctx &c) {
   const Unboxed u{c.fresh(), c.fresh()};
   const std::string g = c.fresh();
+  if (g_rt_direct) {
+    const std::string gv = rt_sym("mrbbc_rt_fret_given"), dp = rt_sym("mrbbc_rt_fret_d");
+    c.line("(let " + g + " long (load long " + gv + "))");
+    c.line("(store long " + gv + " (const long 0))");
+    c.line("(let " + u.flag + " bool (ne long " + g + " (const long 0)))");
+    c.line("(let " + u.d + " double (load double " + dp + "))");
+    return u;
+  }
   c.line("(let " + g + " long (call long &\"mrbbc_fret_got\"))");
   c.line("(let " + u.flag + " bool (ne long " + g + " (const long 0)))");
   const std::string sp = c.fresh(), dp = c.fresh();
@@ -1809,9 +1833,10 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
   c.line("(let " + f + " int (load int " + fp + "))");
   c.line("(let " + nz + " bool (ne int " + f + " (const int 0)))");
   c.line("(if " + nz + " (then");
-  const std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), sp = c.fresh(), snap = c.fresh(), now = c.fresh();
+  const std::string epp = c.fresh(), cur = c.fresh(), sp = c.fresh(), snap = c.fresh(), now = c.fresh();
+  std::string ep = c.fresh();
   if (g_rt_direct) {
-    c.line("  (let " + ep + " (ptr long) (offset @\"mrbbc_rt_meth_epoch\" 0))");
+    ep = "@\"mrbbc_rt_meth_epoch\"";
   } else {
     c.line("  (let " + epp + " (ptr (ptr long)) (offset " + ic + " 0))");
     c.line("  (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
@@ -1827,9 +1852,10 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
   const std::string vw = load_word(c, recv);
   c.line("    (let " + same + " bool (eq " + w + " " + rw + " " + vw + "))");
   c.line("    (if " + same + " (then");
-  const std::string app = c.fresh(), ap = c.fresh(), ip = c.fresh(), iv = c.fresh();
+  const std::string app = c.fresh(), ip = c.fresh(), iv = c.fresh();
+  std::string ap = c.fresh();
   if (g_rt_direct) {
-    c.line("      (let " + ap + " (ptr long) (offset @\"mrbbc_rt_alias_owner\" 0))");
+    ap = "@\"mrbbc_rt_alias_owner\"";
   } else {
     c.line("      (let " + app + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(P) + "))");
     c.line("      (let " + ap + " (ptr long) (load (ptr long) " + app + "))");
@@ -1863,9 +1889,7 @@ void emit_ivar_epoch_check(Ctx &c, const std::string &ic, long epoch_off, long e
   c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
   c.line("  (let " + snap + " long (load long " + sp + "))");
   if (g_rt_direct) {
-    const std::string ep = c.fresh();
-    c.line("    (let " + ep + " (ptr long) (offset @\"mrbbc_rt_ivar_epoch\" 0))");
-    c.line("    (let " + cur + " long (load long " + ep + "))");
+    c.line("    (let " + cur + " long (load long @\"mrbbc_rt_ivar_epoch\"))");
     c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
     return;
   }
@@ -1918,7 +1942,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
     if (give) {
       const std::string fp = c.fresh(), fd = c.fresh();
       c.line("      (if " + isf + " (then (let " + fp + " (ptr double) (offset " + node + " " + std::to_string(4 * P) + "))");
-      c.line("        (let " + fd + " double (load double " + fp + ")) (eval (call void &\"mrbbc_fret_give\" " + fd + "))");
+      c.line("        (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd));
       c.line("        (goto " + done + ")))");
     }
     c.line("      (if " + isf + " (then) (else");
@@ -3489,9 +3513,8 @@ void emit_unwind_check(Ctx &c) {
   std::string p = c.fresh();
   if (g_rt_direct) {
     // (mrbbc_unwinding's flag, read in place)
-    const std::string up = c.fresh(), u = c.fresh();
-    c.line("(let " + up + " (ptr int) (offset @\"mrbbc_rt_unwind_pending\" 0))");
-    c.line("(let " + u + " int (load int " + up + "))");
+    const std::string u = c.fresh();
+    c.line("(let " + u + " int (load int @\"mrbbc_rt_unwind_pending\"))");
     c.line("(let " + p + " bool (ne int " + u + " (const int 0)))");
   } else {
     c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
@@ -3704,7 +3727,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
         if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va, c.vmask) + call;
-        if (c.fret_meth && c.fret_name == name && fret_target(sh, m)) call = "(eval (call void &\"mrbbc_fret_ask\")) " + call;
+        if (c.fret_meth && c.fret_name == name && fret_target(sh, m)) call = fret_ask_ir() + " " + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
@@ -5858,10 +5881,8 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
     o << "    (let " << f << " (ptr long) (offset $\"gcf\" " << k * P << "))\n";
     return f;
   };
-  const std::string tp = c.fresh(), top = c.fresh(), ap = c.fresh(), ao = c.fresh();
-  o << "    (let " << tp << " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_gc_top\" 0))\n";
+  const std::string tp = "@\"mrbbc_rt_gc_top\"", ap = "@\"mrbbc_rt_alias_owner\"", top = c.fresh(), ao = c.fresh();
   o << "    (let " << top << " (ptr unsigned_char) (load (ptr unsigned_char) " << tp << "))\n";
-  o << "    (let " << ap << " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_alias_owner\" 0))\n";
   o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
   const std::string f0 = c.fresh(), f1 = c.fresh(), f4 = c.fresh();
   o << "    (let " << f0 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n";
@@ -5878,19 +5899,16 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
-  const std::string apl = c.fresh();
-  o << "    (let " << apl << " (ptr long) (offset @\"mrbbc_rt_alias_owner\" 0))\n";
-  o << "    (store long " << apl << " (const long 0))\n";
+  o << "    (store long " << ap << " (const long 0))\n";
   o << "    (store (ptr unsigned_char) " << tp << " $\"gcf\")\n";
   return o.str();
 }
 
 // RT_DIRECT: mrbbc_gc_leave in place, gc_top = the record's prev.
 std::string frame_unlink_ir(Ctx &c) {
-  const std::string f0 = c.fresh(), prev = c.fresh(), tp = c.fresh();
+  const std::string f0 = c.fresh(), prev = c.fresh();
   return "  (let " + f0 + " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n  (let " + prev + " (ptr unsigned_char) (load (ptr unsigned_char) " +
-         f0 + "))\n  (let " + tp + " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_gc_top\" 0))\n  (store (ptr unsigned_char) " + tp +
-         " " + prev + ")\n";
+         f0 + "))\n  (store (ptr unsigned_char) @\"mrbbc_rt_gc_top\" " + prev + ")\n";
 }
 
 // The collector's roots (mrbrt.h, mrbbc_gc_enter): the slots of the function are placed in its frame after the registers,
@@ -5910,7 +5928,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
   }
   if (c.kind == Kind::Method && !c.fret.empty() && region_data.empty()) {
-    out << "  (let " << c.fret << " long (call long &\"mrbbc_fret_take\"))\n";
+    if (g_rt_direct) {
+      const std::string rq = rt_sym("mrbbc_rt_fret_req");
+      out << "  (let " << c.fret << " long (load long " << rq << "))\n  (store long " << rq << " (const long 0))\n";
+    } else {
+      out << "  (let " << c.fret << " long (call long &\"mrbbc_fret_take\"))\n";
+    }
   }
   // so does a method whose array parameters a caller may pass as values (vargs_body); the body copies them (emit_vargs_fill)
   if (c.kind == Kind::Method && !c.vmask.empty() && region_data.empty()) {
@@ -6491,9 +6514,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
          " $\"frame\" " + home + " " + disp + "))");
   const std::string pend = c.fresh(), go = c.fresh();
   if (g_rt_direct) {
-    const std::string up = c.fresh();
-    c.line("(let " + up + " (ptr int) (offset @\"mrbbc_rt_unwind_pending\" 0))");
-    c.line("(let " + pend + " int (load int " + up + "))");
+    c.line("(let " + pend + " int (load int @\"mrbbc_rt_unwind_pending\"))");
   } else {
     c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
   }
