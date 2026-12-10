@@ -270,6 +270,9 @@ struct TierLoop {
   bool jit_refused = false, jit_blocked = false;
   bool jit_prof_named = false;  // TierOptions::profile: its site has been given its name (prof_bind)
   std::uint32_t jit_edges = 0;
+  // The tier-up (TierOptions::jit_tierup): the machine code's count of iterations reached the threshold, so the C tier was asked for the
+  // loop, and a version of it that is ready is run before the machine code is (see tier_loop).
+  bool jit_tierup = false;
 };
 
 struct TierProto {
@@ -2996,6 +2999,19 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
     T->prof_enter(pc.site);
   }
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
+  if (r == jit::kRunTierUp) {
+    // The counter reached the threshold: the C tier is asked for the loop at this edge (tier_loop's OSR path, which counts edges
+    // against next_try), and the interpreter runs the iteration ST names. Until a version is ready the machine code runs the loop, and
+    // leaves again after another threshold to look (an asynchronous compile is polled at the edges); a loop the C tier cannot
+    // compile is left to the machine code for good.
+    ++S.stats.jit_tierups;
+    // The first time only: the request is made once (a later exit finds it compiling, and only polls it; the OSR path counts the edges
+    // of a request the C tier turned down towards its next try, as it does for any loop).
+    if (!tl->jit_tierup && tl->edges < tl->next_try) tl->edges = tl->next_try - 1;  // the OSR path adds this edge
+    tl->jit_tierup = true;
+    tl->jit->tierup_count = 0;
+    return 3;
+  }
   if (r == jit::kRunGo || r == jit::kRunStop) return r == jit::kRunGo ? 3 : 1;
   ++S.stats.jit_entries;
   return 1;
@@ -3011,7 +3027,7 @@ int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& s
   if (tl->jit_refused || !edge) return 0;
   if (++tl->jit_edges < T->opt.loop_threshold) return 0;
   std::string why;
-  std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why);
+  std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr ? T->opt.jit_tierup : 0);
   if (!c) {
     tl->jit_refused = true;
     ++S.stats.jit_refused;
@@ -3022,6 +3038,8 @@ int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& s
   tl->jit = std::move(c);
   return jit_enter(S, f, tl, st);
 }
+
+int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bool edge);
 
 int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edge) {
   State& S = *f.S;
@@ -3036,8 +3054,32 @@ int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edg
     tl->next_try = T->opt.loop_threshold;
     tl->line = loop->line;
   }
-  if (T->opt.jit)
+  // The machine code first; after its tier-up (tl->jit_tierup), the C tier first, and the machine code while the C tier has nothing
+  // ready for this entry (still compiling, the guard of its versions failed, or the loop is not one it compiles).
+  if (T->opt.jit && !tl->jit_tierup)
     if (int r = jit_take_over(S, f, loop, tl, st, edge)) return r;
+  // After a tier-up the interpreter sees one edge per threshold of iterations, not every 16th: an asynchronous compile is polled at each.
+  if (tl->jit_tierup && edge && !T->pending.empty()) poll_pending(S);
+  if (int r = tier_osr(S, f, loop, tl, st, edge)) return r;
+  if (T->opt.jit && tl->jit_tierup) {
+    // The C tier will not have it (the loop cannot be lowered, or every version it built failed or was turned down, and a version is
+    // not built again for the same types): the machine code keeps the loop and stops counting.
+    bool gave_up = tl->dead;
+    if (!gave_up && !tl->vers.empty()) {
+      gave_up = true;
+      for (std::unique_ptr<Version>& v : tl->vers)
+        if (v->st == Version::Building || v->st == Version::Ready) gave_up = false;
+    }
+    if (gave_up && tl->jit) tl->jit->tierup_count = jit::kTierUpNever;
+    return jit_take_over(S, f, loop, tl, st, edge);
+  }
+  return 0;
+}
+
+// The C tier's on-stack replacement of LOOP (TierOptions::osr): counts the edge, asks for a compile when there are enough, and runs a
+// version that is ready for the frame's types. 0 when the interpreter goes on.
+int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bool edge) {
+  TierState* T = S.tier;
   if (!T->opt.osr || tl->dead) return 0;
   if (edge) {
     if (!T->pending.empty() && (++T->tick & 15) == 0) poll_pending(S);
@@ -3093,6 +3135,7 @@ void tier_init_from_env(State& S) {
   if (const char* r = std::getenv("NFCAST_TIER_OSR")) o.osr = !(r[0] == '0' && !r[1]);
   if (const char* sh = std::getenv("NFCAST_TIER_SHARE")) o.share = static_cast<unsigned>(std::atoi(sh));
   if (const char* p = std::getenv("NFCAST_TIER_PROFILE")) o.profile = !(p[0] == '0' && !p[1]);
+  if (const char* u = std::getenv("NFCAST_JIT_TIERUP")) o.jit_tierup = static_cast<unsigned>(std::atol(u));
   S.enable_tier(o);
 }
 

@@ -243,10 +243,30 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
   // The registers are the loop's state between the deopts: the interpreter's unit writes table elements and nothing else of the loop,
   // so REGS is still right after it, and the code goes on from the continuation with the words it had (the registers are reloaded from
   // REGS at every entry).
+  if (c.tierup_word >= 0) R[c.tierup_word] = c.tierup_count;
   int entry = 0;
   for (;;) {
     int site = c.fn(R, entry);
+    if (c.tierup_word >= 0) c.tierup_count = R[c.tierup_word];  // in memory always (never allocated), so REGS has it at every exit
     if (site == 0) break;
+    if (site == kTierUpSite) {
+      // The top of an iteration: the live-ins (but the tables, which the frame holds) go back to the frame, and ST is the state of the
+      // iteration about to run. The locals the loop declares are not in scope there.
+      for (std::size_t k = 0; k < c.in_slots.size(); ++k) {
+        std::size_t r = static_cast<std::size_t>(c.in_regs[k]);
+        if (!c.reg_tab[r]) f.base[c.in_slots[k]] = word_value(c.reg_float[r] != 0, R[c.in_regs[k]]);
+      }
+      if (c.kind == TierLoopState::FOR_INT) {
+        st.i = R[c.state_regs[0]];
+        st.count = static_cast<std::uint64_t>(R[c.state_regs[1]]);
+        st.step = R[c.state_regs[2]];
+      } else if (c.kind == TierLoopState::FOR_FLT) {
+        st.d = word_double(R[c.state_regs[0]]);
+        st.limit = word_double(R[c.state_regs[1]]);
+        st.dstep = word_double(R[c.state_regs[2]]);
+      }
+      return kRunTierUp;
+    }
     const Code::Site& s = c.sites[static_cast<std::size_t>(site - 1)];
     for (std::size_t k = 0; k < s.bail_slots.size(); ++k) {  // the locals of the site go back to the frame, as they are at the operation
       std::size_t r = static_cast<std::size_t>(s.bail_regs[k]);
@@ -643,6 +663,20 @@ class Asm {
     bytes({0xC3});  // ret
   }
 
+  // The tier-up counter, word K of REGS (in memory: it is never allocated, these do not count as references): add 1, and compare it
+  // with V (signed).
+  void add_word_1(int k) {
+    mark();
+    b.insert(b.end(), {0x48, 0x83, 0x83});  // add qword [rbx + 8k], 1
+    u32(static_cast<std::uint32_t>(8 * k));
+    b.push_back(1);
+  }
+  void cmp_word_imm32(int k, std::int32_t v) {
+    mark();
+    b.insert(b.end(), {0x48, 0x81, 0xBB});  // cmp qword [rbx + 8k], imm32
+    u32(static_cast<std::uint32_t>(8 * k));
+    u32(static_cast<std::uint32_t>(v));
+  }
   // For the counters (add_counters): where each label is bound, and the rel32 fields with their labels.
   const std::vector<long>& label_offsets() const { return labels_; }
   std::vector<std::pair<std::size_t, int>> fix_list() const {
@@ -823,6 +857,24 @@ struct Gen {
   int inner_loops = 0;          // loops entered inside the loop being compiled (their statements are not in the subset for calls)
   int args_depth = 0;           // the arguments of a call are generated (no call may be among them)
   int ctx_word = -1;            // the word that holds the address of the run's context (Code::ctx_reg), made by the first call
+  // The tier-up (Code::tierup_word): the threshold (0: none), the word, the label of its exit stub, and whether the check is emitted
+  // (once: at the top of the loop that is taken over, whose top is bound before any nested loop's).
+  std::int64_t tierup = 0;
+  int tierup_word = -1, tierup_stub = -1;
+  bool tierup_done = false;
+  // At the top of an iteration of the loop taken over: count it, and leave when the count reaches the threshold. The flags are dead
+  // here (the code of a loop's body sets them before it reads them), and nothing is pushed.
+  bool tierup_check() {
+    if (tierup <= 0 || tierup_done) return true;
+    tierup_done = true;
+    if (a.pushes() != 0) return fail("internal: values pushed at the top of the loop");
+    tierup_word = new_reg(false);
+    tierup_stub = a.label();
+    a.add_word_1(tierup_word);
+    a.cmp_word_imm32(tierup_word, static_cast<std::int32_t>(tierup < INT32_MAX ? tierup : INT32_MAX));
+    a.jcc(CC_GE, tierup_stub);
+    return true;
+  }
   std::set<int> callee_slots;   // the frame slots used as the function of a call: never a register
   static constexpr int WANT_DISCARD = 2;  // call_expr: the result is not used
 
@@ -1794,6 +1846,7 @@ struct Gen {
     int top = a.label(), exit = a.label();
     a.enter_loop();
     a.bind(top);
+    if (!tierup_check()) return false;
     if (!branch(v.cond, false, exit)) return false;
     breaks.push_back(exit);
     if (!stmt(v.blocks[0])) return false;
@@ -1808,6 +1861,7 @@ struct Gen {
     int top = a.label(), exit = a.label();
     a.enter_loop();
     a.bind(top);
+    if (!tierup_check()) return false;
     breaks.push_back(exit);
     if (!stmt(v.blocks[0])) return false;
     breaks.pop_back();
@@ -2031,6 +2085,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     int done = g.a.label(), top = g.a.label();
     g.a.enter_loop();
     g.a.bind(top);
+    if (!g.tierup_check()) return false;
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
@@ -2056,6 +2111,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.a.enter_loop();
     g.a.jmp(check);
     g.a.bind(top);
+    if (!g.tierup_check()) return false;
     g.a.load(RAX, hi);
     g.a.store(var, RAX);
     g.breaks.push_back(done);
@@ -2087,6 +2143,12 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   for (std::size_t k = 0; k < g.sites.size(); ++k) {
     g.a.bind(g.stubs[k]);
     for (int w = 0; w < g.nregs; ++w) g.a.spill(w);
+    g.a.restore_ret();
+  }
+  if (g.tierup_stub >= 0) {  // the tier-up: every word back to REGS (the for loop's state too), then leave with kTierUpSite
+    g.a.bind(g.tierup_stub);
+    for (int w = 0; w < g.nregs; ++w) g.a.spill(w);
+    g.a.mov_eax_imm(static_cast<std::uint32_t>(kTierUpSite));
     g.a.restore_ret();
   }
   for (const Gen::CondStub& cs : g.cond_stubs) {
@@ -2454,7 +2516,7 @@ static void perf_note(const Code& code, std::size_t bytes, const std::string& na
 }
 #endif
 
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why) {
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup) {
 #if NFCAST_JIT_X64
   if (!value_layout_ok()) {
     why = "the layout of a value is not the one the JIT reads (a tag byte, then the payload at 8)";
@@ -2467,6 +2529,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   const int kFirstAllocReg = 12, kAllocRegs = 4;  // R12..R15
   Gen g1;
   g1.fr = &f;
+  g1.tierup = tierup;
   Code c1;
   c1.kind = kind;
   if (!top_level(g1, loop, kind, c1) || !g1.a.finish()) {
@@ -2493,6 +2556,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   for (int attempt = 0; attempt < 2; ++attempt) {
     gp.reset(new Gen());
     gp->fr = &f;
+    gp->tierup = tierup;
     gp->a.set_phys(phys);
     if (attempt == 0) gp->a.set_targets(targets);
     code.reset(new Code());
@@ -2518,6 +2582,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   }
   code->nregs = g.nregs;
   code->ctx_reg = g.ctx_word;
+  code->tierup_word = g.tierup_word;
   code->reg_float = g.flt;
   code->reg_tab = g.tab;
   code->sites = g.sites;
@@ -2577,6 +2642,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   (void)loop;
   (void)kind;
   (void)f;
+  (void)tierup;
   why = "the JIT is not available on this host (it is written for x86-64 Linux)";
   return nullptr;
 #endif

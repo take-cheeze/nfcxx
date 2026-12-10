@@ -20,6 +20,7 @@
 #                            its hot loop
 #   - tests/ast/profile/jit_count.lua  the counters of the JIT's loops (NFCAST_JIT_COUNT): a callgrind file, whose counts agree with
 #                            callgrind's instruction by instruction when valgrind is installed (tests/ast/jitcount_check.py)
+#                            and the tier-up of the JIT's loops to the C tier (NFCAST_JIT_TIERUP=100, without a C tier, and 0)
 #   NFCAST_TIER_CACHE=dir   where the tier keeps the code it compiles (default: the library's, under $TMPDIR; a rerun reuses it)
 #   LUA   a Lua 5.4.9 interpreter (optional). When set, the programs of tests/ast/cases and tests/ast/bytecode/cases are dumped with
 #         string.dump and each dump is run (plain, with forced collection, and with the tier at threshold 1); the dump must print what
@@ -179,6 +180,20 @@ for be in $backends; do
       fi
     fi
     [ $jc_ok = 1 ] && echo "ok   $be ast jit counts: tests/ast/jit.cpp passes with every loop counted; jit_count.lua's loops in a callgrind file; $vg_note"
+    # The tier-up (docs/notes/ast.md, "JIT tier-up"): with NFCAST_JIT_TIERUP=100 the machine code of jit_count.lua's loops leaves after
+    # 100 iterations, and the C tier takes the three it compiles over (the inner for runs 3 iterations per entry, under the
+    # threshold); the output is the same. With a C tier that cannot compile (no driver), each loop leaves once and then stays in
+    # machine code; with NFCAST_JIT_TIERUP=0 none leaves.
+    tu_ok=1; rm -rf "$out/tcache/tierup-none"
+    tu() { (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/tierup" "$@" "$out/driver" --stats --jit jit_count.lua > "$out/tierup.out" 2> "$out/tierup.err") &&
+           cmp -s "$out/jitcount0.out" "$out/tierup.out"; }
+    tu NFCAST_JIT_TIERUP=100 && grep -q "jit_tierups=3$" "$out/tierup.err" && grep -q "^tier-osr: runs=3 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    tu NFCAST_JIT_TIERUP=100 NFCXX=/nonexistent/nfcxx NFCAST_TIER_CACHE="$out/tcache/tierup-none" && grep -q "jit_tierups=3$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up without a C tier"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    tu NFCAST_JIT_TIERUP=0 && grep -q "jit_tierups=0$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up off"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"

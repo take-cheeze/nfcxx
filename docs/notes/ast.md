@@ -1031,6 +1031,47 @@ It is the same cost, for the same reason, as `--profile-ir`'s (docs/notes/profil
 once could lose an update. A loop compiled before counting was switched on has no counters. Only the loops are counted: the
 interpreter and the C tier are not (`--profile-ir` counts the interpreter when it is built with it).
 
+### JIT tier-up: the loop's count asks the C tier for it
+
+The JIT compiles a hot loop at once and cheaply; the C tier compiles it through the driver, which takes about a second, and its code
+runs faster (1.3 to 3x on the loops below). With both on (`--jit` with the tier, and `TierOptions::osr`), the machine code counts its
+own iterations and hands the loop over when the count reaches `TierOptions::jit_tierup` (1,000,000 by default;
+`NFCAST_JIT_TIERUP=n`, 0 for never):
+
+- At the top of the loop the code does `add qword [rbx + 8k], 1; cmp qword [rbx + 8k], threshold; jge stub` on a word of the frame's
+  register file that the register allocator never takes. The count is kept on the `jit::Code` between entries, so a short inner loop
+  entered many times counts all its iterations.
+- The stub leaves like a guard miss, with the iteration about to run as the state: `jit::run` writes the live locals back and returns
+  `kRunTierUp`, and the interpreter runs that iteration (`Stats::jit_tierups`). At that edge `tier_loop` makes the C tier's OSR request
+  for the loop (once; it then counts the edges as it does for any loop).
+- From then on the C tier's version is run first: when it is ready for the frame's types, it takes the loop over at the next edge the
+  interpreter runs. Until then the machine code goes on running the loop and leaves once per threshold, where an asynchronous compile is
+  polled. A loop the C tier will not have (it cannot lower it, or its version failed) gets a count that never reaches the threshold,
+  and stays in machine code.
+
+**Numbers.** The driver built with g++ -O2, best of three, whole process, with the C tier's cache warm (its compile is a cache hit):
+
+| program | interpreter | C tier | JIT | JIT, then C (sync) | JIT, then C (async) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `jit_hot.lua`-like loop (200 million) | 8.16 s | 0.238 s | 0.311 s | 0.231 s | 0.234 s |
+| `%` and an if/elseif chain (100 million) | 6.08 s | 0.175 s | 0.448 s | 0.162 s | 0.166 s |
+| nested integer loop (100 million inner) | 2.42 s | 0.088 s | 0.125 s | 0.085 s | 0.081 s |
+| float loop (50 million) | 1.71 s | 0.061 s | 0.204 s | 0.065 s | 0.071 s |
+
+With the cache cold the compile itself is in the time (about 1.2 s here). Synchronous, the loop waits for it at the tier-up, as the C
+tier alone does at its own OSR request; asynchronous, the machine code runs the loop meanwhile, so a short program costs what the JIT
+alone does and a long one gains the C tier's speed:
+
+| program | C tier (sync) | C tier (async) | JIT | JIT, then C (sync) | JIT, then C (async) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `jit_hot.lua`-like loop (200 million) | 1.58 s | 1.55 s | 0.31 s | 1.57 s | 0.40 s |
+| `%` and an if/elseif chain (100 million) | 1.54 s | 1.55 s | 0.55 s | 1.72 s | 0.58 s |
+| float loop (50 million) | 1.47 s | 1.39 s | 0.19 s | 1.48 s | 0.21 s |
+| the first loop, 1.6 billion iterations | 3.20 s | 3.22 s | 3.30 s | 3.16 s | 2.64 s |
+
+`tests/ast/run.sh` runs `jit_count.lua` with `NFCAST_JIT_TIERUP=100` (three of its loops are taken over by the C tier, with the same
+output), without a C tier (each loop leaves once, then stays in machine code), and with `NFCAST_JIT_TIERUP=0`.
+
 ## Bytecode
 
 A Lua 5.4 binary chunk (`string.dump`, `luac`) runs on the same stack. `State::load` takes a chunk that starts with `\x1bLua` as a
