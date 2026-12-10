@@ -439,6 +439,11 @@ class Npu:
         if not hasattr(self, "chain"):  # the pass as one submit: each layer's hidden_out copied on the device
             import zenpu
             self.chain = zenpu.Sequence(self.dev)
+            first = self.layers[0]
+            for i, g in enumerate(self.layers[1:]):  # the mask and positions: written into layer 0, copied on the device
+                for name in ("attn_mask", "position_ids"):
+                    self.chain.copy(g.view(name, (-1,)).view(np.uint8), first.view(name, (-1,)).view(np.uint8),
+                                    barrier=i == 0 and name == "attn_mask")
             for i, g in enumerate(self.layers):
                 self.chain.execute(g)
                 if i + 1 < len(self.layers):
@@ -450,10 +455,8 @@ class Npu:
         hidden[:n] = self.embed[np.asarray([r[2] for r in rows])]
         position = np.zeros(R, np.int64)
         position[:n] = pos
-        mask = mask.astype(self.k[0].dtype)  # once, not in every layer's copy
-        for g in self.layers:
-            g.view("position_ids", (R,))[...] = position
-            g.view("attn_mask", (R, C + R))[...] = mask
+        self.layers[0].view("position_ids", (R,))[...] = position  # the chain copies them to the other layers
+        self.layers[0].view("attn_mask", (R, C + R))[...] = mask
         t = time.perf_counter()
         self.chain.run()
         self.layer_s[0] += time.perf_counter() - t

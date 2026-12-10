@@ -332,6 +332,27 @@ within 0.06.
   The host's argmax over the 32 fp32 rows takes 1.25 ms.
 - **fp16 logits**: the head runs in 3.6 ms instead of 5.3, but numpy's argmax over fp16 takes 21 ms.
 
+**Where a pass goes now** (int4, fp16 boundaries, 200 sentences, ms a pass):
+
+| step | ms |
+|---|---|
+| the 24 layers (one submit) | 47.9 |
+| the LM head; the cache writes (1.3) run alongside | 5.2 |
+| mask, embedding rows and inputs | 1.1 |
+| argmax and bookkeeping (`plamo_batch.py`) | 1.6 |
+
+Layer 0 now gets the mask and positions, and the chain copies them to the other 23 layers on the device
+(`Sequence.copy(..., barrier=False)`). Writing all 24 from the host took 2.2 ms a pass; now it takes 0.6.
+
+**Tried, no gain:**
+
+- **The head fed on the device.** This compiles the head with an fp16 input (copied from the last layer's output
+  in a Sequence) instead of having the host convert and write it. The head's run drops from 5.3 to 3.4-3.9 ms, but a
+  pass ends no sooner (56.0-56.3 ms against 56.8-59.3, within the noise).
+- **The head beside the next pass's layers.** Run concurrently from two threads, the NPU runs them one after the
+  other: 48 ms of layers plus 3.8 ms of head (int4) take 50-55 ms together; 48 plus 6.7 (int8 head) take 53-55. So
+  pipelining two batches can't hide the head.
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul

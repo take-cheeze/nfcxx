@@ -338,11 +338,13 @@ class Sequence:
         self._step()
         check(self.dev.g.AppendGraphExecute(self.list, graph.handle, None, None, 0, None), "zeAppendGraphExecute")
 
-    def copy(self, dst, src):
-        """Copy numpy array `src` into `dst` (both views of argument buffers, contiguous, the same number of bytes)."""
+    def copy(self, dst, src, barrier=True):
+        """Copy numpy array `src` into `dst` (both views of argument buffers, contiguous, the same number of bytes).
+        barrier=False: no barrier before it, so it may run alongside the step before (another copy, independent)."""
         if dst.nbytes != src.nbytes or not (dst.flags.c_contiguous and src.flags.c_contiguous):
             raise ValueError("copy: %d bytes into %d, or not contiguous" % (src.nbytes, dst.nbytes))
-        self._step()
+        if barrier:
+            self._step()
         check(self.dev.ze.zeCommandListAppendMemoryCopy(self.list, H(dst.ctypes.data), H(src.ctypes.data), src.nbytes,
                                                         None, 0, None), "zeCommandListAppendMemoryCopy")
 
