@@ -410,8 +410,8 @@ A **numeric kernel** is a function whose body has only:
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
 
-and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions (the math
-library included), method calls, function values used as values (as arguments, say), several results. A function with any of
+and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions without a tier
+signature (the math library included, but for `math.sqrt` and `math.abs` bound at load by `State::bind_globals`; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
 those simply stays interpreted. (A loop that is taken over in the middle of a call may also call a function that a local of the
 running function holds, and read and assign the locals that closures capture: see "Loops".)
 
@@ -433,8 +433,9 @@ limit may be one).
 
 ### Soundness
 
-The compiled code has **no side effects**: it reads its arguments and the values of the upvalues and globals it uses, and
-returns a number, a boolean or nothing. It allocates nothing, so it needs no safe point, and calls nothing that is not a kernel.
+The compiled code has **no side effects** of its own: it reads its arguments and the values of the upvalues and globals it uses,
+and returns a number, a boolean or nothing. It allocates nothing, so it needs no safe point, and calls nothing that is not a kernel,
+except natives that declare a tier signature, whose effects are recorded and replayed (see "Native calls" below).
 That is what lets every assumption that fails be handled by *abandoning the run and doing the whole call again in the
 interpreter*, with nothing to undo:
 
@@ -515,6 +516,43 @@ so they are conservative. Follow-up when an aarch64 host exists: refuse only for
 the generated code `-ffp-contract=off`, which would also change the C++ the gcc back end compiles), then run `tests/ast/run.sh`
 there with the float cases.
 
+### Native calls
+
+A native function may declare what it takes and returns with `Native::tier_sig`, a string such as `"ii>f"`: one letter per
+argument, `>`, one letter for the result. The letters are `i` (integer), `f` (float), `n` (a number of either kind), `b` (a boolean)
+and, for the result only, `v` (nothing). A native without one (`nullptr`, the default) still makes a function ineligible. A call of a
+native that has one, through an upvalue or a global, as an expression or a statement, with at most 12 arguments, is part of a kernel:
+the arguments are checked against the letters (`n` takes an integer, a float or a number of either kind; any other mismatch makes the
+function ineligible, `... to a native whose tier signature wants ...`), and the result has the type of its letter. The binding is an
+entry guard like that of a called script function: the upvalue or global must hold a native with the same `tier_sig` (it may be
+another native; it is called by what the binding holds at entry).
+
+The contract a native accepts by declaring one: it returns exactly one value of its result letter (none for `v`), and it does not read
+or assign the globals and upvalues of the calling script other than through its arguments. It may have any other effect (output,
+host state, allocation) and may call script functions; it may raise an error.
+
+Natives are the one thing a compiled run does that cannot be done twice. So every run of a unit that calls natives keeps a log: each
+call, with the results it gave (pinned against the collector) or the error it raised. When the run ends normally the log is dropped.
+When it is abandoned (any `nfct_bail`, a guard of a nested call, a result that does not fit the signature), the log goes to the front of
+a replay queue (`TierState::replay`), and the interpreter, redoing the call from the start, takes the call of a native with a tier
+signature from that queue instead of calling it (`tier_replay`, in `invoke_native`): the same results, the same error, in the same
+order. A compiled run nested inside the redo (a kernel the interpreter calls again) takes its natives' calls from the queue too. So each
+effect of a native happens once, whatever is abandoned:
+
+- **A result that does not fit**: the native returned a float for `i`, or two values, or none for `f`. The run is abandoned; the redo
+  gets the value the native really returned, and goes on with it as the interpreter would.
+- **An error a native raises** in a compiled run abandons it; the redo raises the same error value at the same point. As it was
+  created while the compiled code ran, its position and traceback are those of the frame that entered the compiled code, not the call
+  site of the native (natives are called with no call site). C++ exceptions are kept as an `exception_ptr` and rethrown the same way.
+- **Depth**: a native call where the recursion is at `State::max_depth` abandons the run without calling it; the redo calls it (or
+  raises the depth error) as the interpreter would.
+- A native may call script code, which may enter compiled code again; nested runs reuse the engine's buffers for arguments and free
+  variables, so a run of a unit with natives works on its own copies, and commits the upvalues it assigned from them.
+
+The generated code calls a native through `nfcr_Ctx::ncall` with its arguments as words (the value, then the kind: 0 integer, 1 float,
+2 boolean) and gets the result back the same way; a non-zero answer means abandon. `tier_native_calls` counts the calls compiled code
+made, `tier_replays` the calls answered from the queue.
+
 ### Loops: on-stack replacement
 
 A function that is called once and runs a hot loop is not helped by compiling the function: the call is over before the code is
@@ -581,7 +619,9 @@ interpreted.
 `State::stats` gets: `tier_compiled` (versions that became callable: compiled or loaded), `tier_compiles` (driver runs),
 `tier_cache_hits`, `tier_ineligible`, `tier_failed`, `tier_calls` (calls that ran as native code; a recursion inside one run is one
 call), `tier_bailouts` (calls of a function that has compiled code that nevertheless ran in the interpreter), of which
-`tier_guard_misses` (an argument or a binding the code did not assume) and `tier_aborts` (a run abandoned half way). For loops:
+`tier_guard_misses` (an argument or a binding the code did not assume) and `tier_aborts` (a run abandoned half way). `tier_native_calls`
+(natives with a tier signature that compiled code called) and `tier_replays` (native calls answered from the record of an
+abandoned run, see "Native calls"). For loops:
 `tier_osr_runs` (loops, or what remained of them, that native code ran to the end or to a `return`), `tier_osr_bailouts` (times a loop
 that has compiled code went on in the interpreter: a guard failed or a run was abandoned) and `tier_osr_ineligible` (loops that
 cannot be compiled, counted once). `TierOptions::osr` (default true; `NFCAST_TIER_OSR=0`) turns the loops off;
@@ -592,8 +632,8 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
 
 - On-stack replacement takes a loop over only at the top of an iteration and only for the shapes above; the list of what it does
   not cover is in "Loops". A hot loop whose body has a table access or a native call still runs entirely in the interpreter.
-- Only the shapes above. In particular calls of native functions (`math.sqrt`, `math.floor`), tables and function values stay
-  interpreted.
+- Only the shapes above. In particular calls of native functions without a tier signature (`math.floor`; `math.sqrt` unless bound at load), tables
+  and function values stay interpreted.
 - Types are static: a variable is an integer, a float, a boolean or a number of either kind for the whole function; one that is a
   boolean and a number, or a function called with a string or a table, is not compiled. A number of either kind carries its flag and
   tests it in every operation, so it is slower than a plain `double`. At most four versions
