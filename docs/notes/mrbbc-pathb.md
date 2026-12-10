@@ -4837,7 +4837,9 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
     cell fails that compare and needs no test of its own (its epoch pointer is null). A send cell's hit reads
     `mrbbc_rt_meth_epoch` and clears `mrbbc_rt_alias_owner` by name.
   - The C emitter takes an `mrbbc_rt_*` data name as the address of mrbrt.h's declaration (its output includes mrbrt.h);
-    nfcast-rb finds it with dlsym, as it finds the runtime's functions.
+    nfcast-rb finds it with dlsym, as it finds the runtime's functions. Its compiled tier is a shared object, which can
+    hold no PC-relative reference to a symbol it does not define: the tier emits with `--extern-data-got`, which sends a
+    data name the module does not declare through the GOT (`copy extern $x`).
   - A call that asks for an unboxed Float, the method's entry that takes the request, and a return or an ivar read that
     gives the double store and load the `mrbbc_rt_fret_*` data in place of `mrbbc_fret_ask`, `_take`, `_give` and `_got`.
   - The address is the data name itself, an operand of each load and store. A register made of it (`(offset @name 0)`)

@@ -13,3 +13,5 @@ Optcarrot over 180 frames: 30.36G to 26.20G instructions (−14%).
 - A hit of an ivar or send cell jumps to a label past the runtime call; it set a flag that was tested again.
 - The C emitter takes an `mrbbc_rt_*` name as mrbrt.h's declaration. `--no-rt-direct` keeps the calls and the cells'
   pointers.
+- nfcast-rb's compiled tier, a shared object, reaches the `mrbbc_rt_*` data through the GOT: pathb-qbe-emit's
+  `--extern-data-got`, which the tier now passes, takes a data name the module does not declare that way too.
