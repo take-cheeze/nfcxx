@@ -20,6 +20,18 @@ The library API is in `tools/qbe-mir/qbemir.h`:
 - `qbemir_init(q)` (static constructors and destructors)
 - `qbemir_sym(q, name)`
 
+## MIR's source
+
+`scripts/setup-qbe-mir.sh` fetches MIR from the fork [take-cheeze/mir](https://github.com/take-cheeze/mir) at a pinned
+commit. Each change qbemir needs in MIR is a branch there, on upstream's master:
+
+| branch | what it adds |
+|---|---|
+| `code-hook` | `MIR_gen_set_code_hook`: each function's code, frame and calls, for qbemir's unwind tables (see "Exceptions") |
+
+The pin is the tip of the branch qbemir needs; once there are several, a branch merging them. To update MIR, rebase
+the branches onto upstream, push them, and move the pin.
+
 ## How it works
 
 **The parser.** QBE's own parser (`parse.c`, `util.c`, `cfg.c` of `3rd/qbe`, unchanged) reads the IL. `parse.c`'s
@@ -73,8 +85,8 @@ C++ exceptions work through MIR's code: thrown in it or in native code, caught i
 destructors, rethrow, exception specifications and `noexcept` as Path B's IL describes them (QBE's `ehtype`, `ehpad`,
 `ehunwind`, `ehspec`, `ehspecpad`, `ehnoexcept`, `ehnothrow` directives, and the older `eh.lp` cleanup pad).
 
-**Unwind tables.** MIR writes none, so qbemir does, when MIR has made a function's code. `tools/qbe-mir/mir-codehook.patch`
-(applied by `scripts/setup-qbe-mir.sh` to the pinned MIR) adds `MIR_gen_set_code_hook`, which reports each function's code,
+**Unwind tables.** MIR writes none, so qbemir does, when MIR has made a function's code. The `code-hook` branch of the fork
+(see "MIR's source") adds `MIR_gen_set_code_hook`, which reports each function's code,
 its frame and the code range of each call insn. With a hook set, every function that has a frame keeps the frame pointer, so
 one CFI rule holds at every call: CFA = rbp + 16, rbp saved at CFA - 16, each callee-saved register where the prologue
 stored it. qbemir writes a CIE and an FDE per function into memory and registers them with `__register_frame`

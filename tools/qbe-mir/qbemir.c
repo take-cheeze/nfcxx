@@ -153,8 +153,8 @@ static uint64_t pb_rdtsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a
 
 /* ---- exceptions ----
    MIR writes no unwind information, so qbemir does, when MIR's generator has made a function (MIR_gen_set_code_hook,
-   tools/qbe-mir/mir-codehook.patch): an .eh_frame CIE and FDE for the function, registered with __register_frame. The
-   patch makes every function with a frame keep the frame pointer, so one rule holds at all its calls: CFA = rbp + 16,
+   the code-hook branch of take-cheeze/mir): an .eh_frame CIE and FDE for the function, registered with __register_frame. The
+   hook makes every function with a frame keep the frame pointer, so one rule holds at all its calls: CFA = rbp + 16,
    rbp at CFA - 16, and each callee-saved register where the prologue put it.
 
    A function with exception tables also gets an LSDA in the Itanium C++ ABI's format, as QBE's emitter writes it

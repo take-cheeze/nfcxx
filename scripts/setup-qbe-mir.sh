@@ -2,12 +2,15 @@
 # Build qbemir (tools/qbe-mir; docs/notes/qbe-mir.md): QBE IL compiled to machine code in memory by MIR, in process.
 #   build/qbe-mir/libqbemir.a   the library (qbemir.h): QBE's parser, the translator, MIR and c2mir
 #   build/qbe-mir/qbemir-run    runs IL (and C drivers through c2mir) in its own process
-# MIR is fetched at the pinned commit below into build/mir-src (network access to github.com, once). QBE's parse.c,
-# util.c and cfg.c come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return. MIR gets
-# one small patch (tools/qbe-mir/mir-codehook.patch).
+# MIR is fetched at the pinned commit below into build/mir-src (network access to github.com, once), from the fork
+# take-cheeze/mir, where each change to MIR is a branch on upstream (vnmakarov/mir):
+#   code-hook   MIR_gen_set_code_hook: each function's code, frame and calls, for qbemir's unwind tables
+# The pin is the tip of the branch qbemir needs (with several, a branch merging them). QBE's parse.c, util.c and cfg.c
+# come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-mir_pin=b1360f38e4e041b3f79a34e4ddee965214b5eace   # vnmakarov/mir master, 2026-12-02
+mir_repo=https://github.com/take-cheeze/mir.git
+mir_pin=ccaf16b660af31da584780af006cd448971b8a2d   # code-hook, on vnmakarov/mir master of 2026-12-02 (b1360f38)
 mir=$root/build/mir-src
 out=$root/build/qbe-mir
 cc=${CC:-cc}
@@ -18,13 +21,9 @@ if [ "$(git -C "$mir" rev-parse HEAD 2>/dev/null || true)" != "$mir_pin" ]; then
   rm -rf "$mir"
   mkdir -p "$mir"
   git -C "$mir" init -q
-  git -C "$mir" fetch -q --depth 1 https://github.com/vnmakarov/mir.git "$mir_pin"
+  git -C "$mir" fetch -q --depth 1 "$mir_repo" "$mir_pin"
   git -C "$mir" checkout -q FETCH_HEAD
 fi
-# tools/qbe-mir/mir-codehook.patch: MIR_gen_set_code_hook (each function's code and frame, for its unwind tables);
-# applied to a clean checkout each time, so editing the patch takes effect
-git -C "$mir" checkout -q -- .
-git -C "$mir" apply "$root/tools/qbe-mir/mir-codehook.patch"
 
 rm -rf "$out"
 mkdir -p "$out/o"
