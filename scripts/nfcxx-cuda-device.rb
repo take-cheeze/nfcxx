@@ -503,7 +503,13 @@ class CudaDevicePlan
     inl << "--fast-math" if fast_math == "1"
     inl << "--checks=off" if device_checks == "0"
     inl << "--check-merge=off" if check_merge == "0"
+    inl << "--assume-sink=off" if assume_sink == "0"
+    inl << "--hoist-parts=on" if hoist_parts == "1"
+    inl << "--dead-frame=off" if dead_frame == "0"
     inl << "--check-prove=off" if check_prove == "0"
+    inl << "--check-branch-facts=off" if check_branch_facts == "0"
+    inl << "--check-vote=off" if check_vote == "0"
+    inl << "--range-fold=off" if range_fold == "0"
     inl << "--nc=off" if read_only_cache == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
@@ -564,10 +570,33 @@ class CudaDevicePlan
   # NFCXX_CUDA_CHECK_MERGE=0: each check traps where it is. On by default: the checks of a run of loads and arithmetic
   # share one trap before the run's next store, call or branch (pathb-ptx-emit --check-merge), so the loads issue together
   def check_merge = env("NFCXX_CUDA_CHECK_MERGE", "1")
+  # NFCXX_CUDA_ASSUME_SINK=0: a __builtin_assume's trap stays where the assume is. On by default: with the check merging, it
+  # is placed at the end of the straight code after it, so the loads there issue before it (pathb-ptx-emit --assume-sink)
+  def assume_sink = env("NFCXX_CUDA_ASSUME_SINK", "1")
+  # NFCXX_CUDA_HOIST_PARTS=1: an element address's 64-bit parts made inside an if move up before the if when their
+  # operands are the same there, and the next if's address reuses them (pathb-ptx-emit --hoist-parts; a pointer read
+  # from a slot in registers is that register while no store changes it). Off by default: flash_attn_ext_vec's SASS gets
+  # smaller but the kernel slower (docs/notes/gpu.md)
+  def hoist_parts = env("NFCXX_CUDA_HOIST_PARTS", "0")
+  # NFCXX_CUDA_DEAD_FRAME=0: a function keeps its local depot when nothing reads it. On by default: a frame whose pointer
+  # only feeds dead address computations (slots of inlined helpers that all became registers) goes, with those lines;
+  # ptxas drops the dead adds but keeps the stack (pathb-ptx-emit --dead-frame)
+  def dead_frame = env("NFCXX_CUDA_DEAD_FRAME", "1")
   # NFCXX_CUDA_CHECK_PROVE=0: every check stays. On by default: a check that a range analysis of the function's registers
   # shows can never fail is dropped, the ranges bounded by .maxntid and by the __builtin_assume checks (pathb-ptx-emit
   # --check-prove, tools/pathb-ptx-emit/check_prove.cpp)
   def check_prove = env("NFCXX_CUDA_CHECK_PROVE", "1")
+  # NFCXX_CUDA_CHECK_BRANCH_FACTS=0: the check prover uses no branch conditions. On by default: a check in a block entered
+  # from one branch uses what the branch's test says of its registers (`if (tid < D) ... KQ[... + tid]`) where no write of
+  # them lies between (pathb-ptx-emit --check-branch-facts)
+  def check_branch_facts = env("NFCXX_CUDA_CHECK_BRANCH_FACTS", "1")
+  # NFCXX_CUDA_CHECK_VOTE=0: every check that stays traps in its own thread. On by default: one after a barrier (or the
+  # kernel's entry) in straight code outside loops, with a shuffle after it, traps the warp when any thread fails
+  # (activemask, vote.sync.any), so ptxas does not guard the later shuffles with divergence tests (pathb-ptx-emit --check-vote)
+  def check_vote = env("NFCXX_CUDA_CHECK_VOTE", "1")
+  # NFCXX_CUDA_RANGE_FOLD=0: no folding by value ranges. On by default: an integer instruction the range analysis shows
+  # always gives one value becomes a mov of it (the sign fixup of a signed tid / 2; pathb-ptx-emit --range-fold)
+  def range_fold = env("NFCXX_CUDA_RANGE_FOLD", "1")
   # NFCXX_CUDA_NC=0: loads through a kernel's `const T *__restrict__` parameters are plain ld.global, not ld.global.nc (the
   # read-only data cache, as nvcc's); on by default
   def read_only_cache = env("NFCXX_CUDA_NC", "1")
@@ -697,7 +726,13 @@ class CudaDevicePlan
     text << "group-lines #{env("NFCXX_CUDA_GROUP_LINES")}\n" if env("NFCXX_CUDA_GROUP_LINES")
     text << "runtime-unroll #{runtime_unroll}\n" unless runtime_unroll == "1"
     text << "check-merge #{check_merge}\n" unless check_merge == "1"
+    text << "assume-sink #{assume_sink}\n" unless assume_sink == "1"
+    text << "hoist-parts #{hoist_parts}\n" unless hoist_parts == "0"
+    text << "dead-frame #{dead_frame}\n" unless dead_frame == "1"
     text << "check-prove #{check_prove}\n" unless check_prove == "1"
+    text << "check-branch-facts #{check_branch_facts}\n" unless check_branch_facts == "1"
+    text << "check-vote #{check_vote}\n" unless check_vote == "1"
+    text << "range-fold #{range_fold}\n" unless range_fold == "1"
     text << "nsw #{nsw}\n" unless nsw == "1"
     text << (occupancy == "1" ? sha_line(File.join(@root, "scripts", "ptxas-occupancy.rb")) : "occupancy #{occupancy}\n")
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")

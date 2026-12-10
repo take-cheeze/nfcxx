@@ -115,7 +115,9 @@ MAX_MANIFEST_BYTES = 64 * 1024
 MAX_TENSORS = 32
 MAX_RANK = 8
 MAX_TENSOR_BYTES = 256 * 1024 * 1024
-MAX_MESSAGE_BYTES = 512 * 1024 * 1024
+# 2 GB, as onnx-remote's remote_transport.h (onnxsim/onnxsim tools/onnx-remote): a whole decoder (PLaMo 3: 24 layers and the
+# head in int4, ~1.4 GB) loads as one artifact. An older worker still refuses a message over its own 512 MB limit.
+MAX_MESSAGE_BYTES = 2048 * 1024 * 1024
 MAX_PROFILE_EVENTS = 256
 MAX_ERROR_BYTES = 4 * 512
 

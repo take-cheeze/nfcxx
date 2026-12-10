@@ -1,0 +1,100 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+# scripts/uopgen/targets/onnx_dsp.rb on a whole decoder layer: a tiny PLaMo 3 layer and LM head in the form
+# export_q8b.py --std writes, after onnxsim's MatMulNBits fusion (fixtures/plamo_layer_tiny.onnx, made by mk_layer_fixture.py).
+# Checks the lowering without a device: the kernels it picks, that every call reads only what is computed (inputs, weights,
+# earlier outputs), that the KV caches are written in place as recurrent state, the output layout and program lines, and
+# (with CLANG, e.g. clang-19) that every nfcxx kernel compiles for v68 HVX. The values are checked on the Q8B
+# (docs/notes/uop-onnx-dsp.md): HVX qf32 does not run under qemu.
+require "set"
+require "tmpdir"
+require_relative "../../../scripts/uopgen/targets/onnx_dsp"
+
+OD = UopGen::OnnxDSP
+OM = UopGen::OnnxModel
+DG = UopGen::DSPGraph
+$checks = 0
+
+def check(cond, msg = "assertion failed")
+  $checks += 1
+  abort "FAIL: #{msg}" unless cond
+end
+
+model = OM.load(File.join(__dir__, "fixtures", "plamo_layer_tiny.onnx"))
+g = model.graph
+ops = g.nodes.map { |n| (n.domain.empty? ? "" : "#{n.domain}::") + n.op_type }.uniq.sort
+check(ops.include?("RMSNormalization") && ops.include?("RotaryEmbedding") && ops.include?("Softmax") &&
+      ops.include?("com.microsoft::MatMulNBits") && ops.include?("ArgMax"), "fixture ops #{ops.inspect}")
+
+cap, lines = OD.capture(model)
+names = cap.calls.map(&:name)
+kind = ->(pre) { names.count { |n| n.start_with?(pre) } }
+check(kind.("hmx_q4_") == 5, "5 int4 GEMMs (qkv, o, gate_up, down, head): #{names.inspect}")
+check(kind.("nx_rms_") == 7, "7 RMS norms (4 in the layer, q and k heads, the final): #{kind.("nx_rms_")}")
+check(kind.("nx_rope_") == 2 && kind.("nx_softmax_") == 1 && kind.("nx_argmax_") == 1, "rope, softmax, argmax")
+# the cache writes (kept * keep + new @ wsel) and the scores (q @ k * scale + mask) are matmuls with a fused epilogue
+epi = cap.calls.select { |c| c.name.start_with?("nx_matmul_") && c.args.size > 3 }
+check(epi.size == 3, "3 matmuls with an epilogue (2 cache writes, the scores): #{epi.map(&:name)}")
+
+# dataflow: a call reads regions that are inputs, weights or written by an earlier call
+ready = Set.new(cap.inputs) | cap.regions.each_index.select { |r| cap.regions[r].data }.to_set
+cap.calls.each_with_index do |c, i|
+  c.args.each_with_index do |(r, off, n), j|
+    check(off + n <= cap.regions[r].nbytes, "call #{i} #{c.name} arg #{j}: #{off}+#{n} past region #{r} (#{cap.regions[r].nbytes})")
+    next if c.outs.include?(j)
+
+    check(ready.include?(r), "call #{i} #{c.name} reads region #{r} before anything writes it")
+  end
+  c.outs.each { |j| ready << c.args[j][0] }
+end
+
+# the caches: next_past_* written into past_*'s region by its last kernel (in place), never looped back
+in_idx = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
+check(cap.state.size == 2 && cap.state.all? { |s| s[3] == 1 }, "two in-place states: #{cap.state.inspect}")
+check(cap.state.map(&:first).sort == [in_idx["past_k_0"], in_idx["past_v_0"]].sort, "state inputs #{cap.state.inspect}")
+%w[past_k_0 past_v_0].each do |nm|
+  r = cap.inputs[in_idx[nm]]
+  writers = cap.calls.each_index.select { |i| cap.calls[i].outs.any? { |j| cap.calls[i].args[j][0] == r } }
+  readers = cap.calls.each_index.select { |i| cap.calls[i].args.each_with_index.any? { |a, j| a[0] == r && !cap.calls[i].outs.include?(j) } }
+  check(writers.size == 1, "#{nm}: one kernel writes it (#{writers.inspect})")
+  check(cap.calls[writers[0]].name.start_with?("nx_matmul_"), "#{nm}: the cache write is a matmul with its epilogue")
+end
+
+# outputs back to back: token ids (float), then the caches' slices (the caller reads them from the inputs)
+out_bytes = g.outputs.sum { |y| y.dims.reduce(1, :*) * 4 }
+check(cap.output[2] == out_bytes && cap.output[1].zero?, "output view #{cap.output.inspect}, #{out_bytes} bytes")
+check(lines.include?("output_bytes #{out_bytes}"), "output_bytes line")
+check(lines.grep(/^output 1 /).size == g.outputs.size, "an output line per output")
+check(lines.include?("input #{in_idx["position_ids"]} 7 64 #{in_idx["position_ids"]}"), "int64 position_ids input line")
+check(lines.grep(/^state /).sort == ["state 1 #{in_idx["past_k_0"]}", "state 2 #{in_idx["past_v_0"]}"].sort, lines.grep(/^state /).inspect)
+
+# threaded kernels take their core id after the buffers
+cap.calls.select { |c| c.nthreads.to_i.positive? && c.name.start_with?("nx_") }.each do |c|
+  check(DG.core_param(c.src, c.args.size) == c.args.size && c.src.include?("const int core"), "#{c.name}: core id parameter")
+end
+check(cap.calls.any? { |c| c.name.start_with?("nx_") && c.nthreads.to_i.positive? }, "some nfcxx kernels run on the pool")
+
+# every nfcxx kernel compiles for v68 HVX (the int4 GEMM's header needs the SDK's HMX headers: tests/uop/hmx)
+if (cc = ENV["CLANG"])
+  Dir.mktmpdir do |d|
+    cap.calls.map(&:src).uniq.select { |s| s.include?("void nx_") }.each_with_index do |src, i|
+      f = File.join(d, "k#{i}.c")
+      File.write(f, DG.body(src))
+      ok = system(cc, "--target=hexagon", "-mcpu=hexagonv68", "-mhvx=v68", "-mhvx-length=128b", "-O2", "-ffreestanding", "-Werror",
+                  "-Wno-unused-function", "-c", f, "-o", File.join(d, "k#{i}.o"))
+      check(ok, "kernel #{src[/void (nx_\w+)/, 1]} compiles with #{cc}")
+    end
+  end
+end
+
+# the refusals name the op
+bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Erf", "", "e", ["x"], ["y"], {})], {},
+                                                    [OM::Value.new("x", OM::FLOAT, [8, 128])], [OM::Value.new("y", OM::FLOAT, [8, 128])], {}))
+begin
+  OD.capture(bad)
+  check(false, "Erf should be refused")
+rescue OD::Error => e
+  check(e.message.include?("Erf"), "refusal names the op: #{e.message}")
+end
+
+puts "test_onnx_dsp_layer: #{$checks} checks passed#{ENV["CLANG"] ? "" : " (set CLANG to compile the kernels)"}"

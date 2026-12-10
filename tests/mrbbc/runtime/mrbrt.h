@@ -380,8 +380,17 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
 #define MRBBC_MAX_DEPTH 16
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
+void mrbbc_clo_recycle(MV *slot);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
                         long nd);
+/* Blocks given to program methods that do not let them escape (mrb_lower.cpp, pblk_sites): the closure is a record in the
+ * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
+ * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
+ * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
+#define MRBBC_BLK_REC_BYTES 640
+void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
+void mrbbc_blk_promote(MV *blk);
+int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);
 MV *mrbbc_blk_disp(const MV *blk);
 MV *mrbbc_upframe(const MV *disp, long k);
 long mrbbc_blk_id(const MV *blk);
@@ -605,6 +614,17 @@ void mrbbc_vals_minmax(MV *dst, const MV *src, long n, int max);
 void mrbbc_vals_sum(MV *dst, const MV *src, long n);
 void mrbbc_mret_ask(void);
 long mrbbc_mret_take(void);
+/* Floats returned unboxed (mrb_lower.cpp's flt_ret) */
+void mrbbc_fret_ask(void);
+long mrbbc_fret_take(void);
+void mrbbc_fret_give(double d);
+long mrbbc_fret_got(void);
+double *mrbbc_fret_slot(void);
+/* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
+void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
+void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
+void mrbbc_flt_stage(long i, double d);
+int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cell, const char *const *table, long fmask);
 /* Objects that do not escape (mrb_lower.cpp's esc_*, "Objects that do not escape" in mrbbc-pathb.md): the new of a class
  * whose initialize only sets instance variables from its parameters, with a dead instance of the class reused; the escape
  * epoch; an owned instance that died; and the owned value a method returns to its caller. */
@@ -620,6 +640,8 @@ void mrbbc_vargs_ask(long pos, const MV *items, long n);
 long mrbbc_vargs_take(void);
 void mrbbc_vargs_fill(MV *dst, long pos, long cap);
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
+void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit);
+void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
@@ -910,13 +932,24 @@ void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
 void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_int_times_ary(MV *dst, const MV *recv);
-/* The builtin iterators run as a loop in the caller (iter_inline): Array#each and map, Integer#times, upto and downto */
-enum { MRBBC_IT_EACH = 0, MRBBC_IT_MAP = 1, MRBBC_IT_TIMES = 2, MRBBC_IT_UPTO = 3, MRBBC_IT_DOWNTO = 4, MRBBC_IT_SLOTS = 7 };
-int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind);
+/* The builtin iterators run as a loop in the caller (iter_inline): see mrbbc_it_begin. The kinds of a site; each of a Hash
+ * or a Range runs as HASH_EACH or RANGE_EACH, and PAIRS2 marks a block of exactly two parameters (Hash#each yields it two). */
+enum {
+  MRBBC_IT_EACH = 0, MRBBC_IT_MAP = 1, MRBBC_IT_TIMES = 2, MRBBC_IT_UPTO = 3, MRBBC_IT_DOWNTO = 4, MRBBC_IT_EACH_WITH_INDEX = 5,
+  MRBBC_IT_SELECT = 6, MRBBC_IT_REJECT = 7, MRBBC_IT_INJECT_INIT = 8, MRBBC_IT_INJECT = 9, MRBBC_IT_SUM = 10, MRBBC_IT_COUNT = 11,
+  MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
+  MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
+  MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
+};
+long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
 int mrbbc_it_ary(MV *st);
-int mrbbc_it_next(MV *st, int kind);
+int mrbbc_it_next(MV *st);
+int mrbbc_it_each(MV *st);
+int mrbbc_it_int(MV *st, int kind);
 void mrbbc_it_push(MV *st);
-void mrbbc_it_end(MV *dst, MV *st, int kind);
+int mrbbc_it_post(MV *st);
+void mrbbc_it_end(MV *dst, MV *st);
+void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd);
 /* Array#concat(other) and String#concat(other) of one argument */
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
@@ -1057,4 +1090,8 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
 int mrbbc_world_dump(const char *path);
 void mrbbc_world_dump_setup(const char *path, const char *at);
 void mrbbc_world_enter(int id);
+/* A reflective call site of a method body (the lowering's --trace-reflection) before its call: the body's method number, the
+ * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
+ * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat);
 #endif /* MRBBC_MRBRT_H */

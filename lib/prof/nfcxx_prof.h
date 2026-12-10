@@ -23,6 +23,15 @@ void __nfcxx_prof_exit_addr(void *fn);
 /* 1 when a profile is being written, 0 otherwise. */
 int __nfcxx_prof_enabled(void);
 
+/* Names SITE in the string table, for a site that no symbol names (the nfcast tier's functions, the nfcast JIT's loops). A later
+ * name replaces an earlier one, and replaces the name dladdr would give. Nothing happens when no profile is being written. */
+void __nfcxx_prof_name(uint32_t site, const char *name);
+
+/* Writes BYTES bytes of DATA as one chunk with tid TID (a reserved tid, see docs/notes/profile-format.md), now, under the
+ * file's lock. A reader that does not know TID skips the chunk by its byte count. Nothing happens when no profile is being
+ * written. */
+void __nfcxx_prof_chunk(uint32_t tid, const void *data, uint32_t bytes);
+
 #ifdef __cplusplus
 }
 #endif

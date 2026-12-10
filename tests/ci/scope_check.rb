@@ -219,6 +219,8 @@ mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').f
 mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby-tool-config.rb scripts/mruby-ninja.rb
                                             3rd/mruby-onig-regexp 3rd/mruby-json],
                    'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe],
+                   # the bc2cpp world (tests/mrbbc/world_dump/run.sh checks bc2cpp's side of a trace when it is fetched)
+                   'build/bc2cpp' => %w[tests/bc2cpp/fetch.sh],
                    # the Onigmo cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
                    'build/mrbbc-onigmo-armhf' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp],
                    'build/mrbbc-onigmo-m4f' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp] }

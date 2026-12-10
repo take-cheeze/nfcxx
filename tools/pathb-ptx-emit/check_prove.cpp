@@ -22,17 +22,34 @@
 // for a null check, of the same pointer) cannot fail: the thread passed the earlier one. llama.cpp's mul_mat_vec_q
 // checks threadIdx.y - 1 < 3 at each of its eight shared stores and threadIdx.x < 32 in each row of its tail.
 //
+// Branch facts (--check-branch-facts). A check that stays may still be decided by the branches before it: a block entered
+// from one branch only is entered with the branch's predicate known, and what the predicate's definition says of a
+// register (tid < 64) bounds the register where no write of it lies between the test and the check (each_block_fact,
+// bound_at). llama.cpp's flash_attn_ext_vec tests `tid < D` before its KQ[... + tid] reads, `j >= ncols` (break) before
+// the sinks' KQ_max[j], and `tid < ncols` before dst_meta's KQ_max[tid].
+//
+// Warp traps (--check-vote). A check that stays traps in its own thread; ptxas then guards each later shuffle with a
+// divergence test and WARPSYNC copies. Where ptxas knows the warp is converged (straight code from a barrier or the
+// kernel's entry, past branches whose other way returns or whose predicate is the block's, and outside loops) and a
+// shuffle or vote follows, the trap becomes the warp's: activemask, vote.sync.any of the predicate, a trap on the vote.
+// A thread that fails takes part in the vote and the warp traps where it alone would have; the grid stops either way.
+//
+// fold_ranges (--range-fold) uses the same intervals to make an integer instruction that always gives one value a mov.
+//
 // Soundness. A dropped check is one that cannot fail: its register's interval holds every value the register can have in
 // any execution that reaches the check. All definitions of a register are joined, wherever they are; an instruction
 // whose result is not modelled makes its register unknown, as does a form whose registers the pass does not take apart
 // (a vector, a|b, a call's results), and a register written only under a guard (it may keep a value nothing wrote). A
 // register read before any write holds no value an instruction gave it: the emitter's registers are the IR's lets and
 // promoted slots, and such a read is the source's read of an uninitialized variable (undefined behavior). The predicate
-// of a dropped trap is the check's own setp (its one definition). No check is moved; only checks are removed, so a
-// failing access the analysis cannot bound still traps where it did. The cost is linear: a worklist evaluates a
-// definition again only when a register it reads changes, and a register widens to unknown after eight changes.
+// of a dropped trap is the check's own setp (its one definition). No check is moved; checks are removed or made the
+// warp's, so a failing access the analysis cannot bound still traps where it did. The intervals cost linear time: a
+// worklist evaluates a definition again only when a register it reads changes, and a register widens to unknown after
+// eight changes. The branch facts look at most 64 dominators up and 64 blocks back for a predicate's definition, and the
+// reach sets of their path test have a budget.
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -124,8 +141,9 @@ std::vector<std::string> split_dots(const std::string &op) {
 
 class Prover {
  public:
-  Prover(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid)
-      : body_(lines), npro_(prologue.size()) {
+  Prover(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid, bool kernel,
+         const std::function<std::string(const std::string &)> &fresh)
+      : body_(lines), npro_(prologue.size()), kernel_(kernel), fresh_(fresh) {
     all_.reserve(prologue.size() + lines.size());
     for (const std::string &l : prologue) all_.push_back(&l);
     for (const std::string &l : lines) all_.push_back(&l);
@@ -143,10 +161,33 @@ class Prover {
     }
   }
 
+  // fold_ranges: an integer instruction whose result the intervals show is one value c at each of its register's
+  // definitions becomes mov c. llama.cpp's mul_mat_vec_q divides tid by 2 as a signed int (the emitter's shr.s32 t, x, 31;
+  // shr.u32; add; shr.s32 sequence); tid is non-negative, so the sign's shift is 0 and ptxas folds the rest away (nvcc
+  // divides unsigned there).
+  void fold() {
+    parse();
+    const std::vector<Rng> r0 = fixpoint(spec0_);
+    static const std::unordered_set<std::string> ops = {"add", "sub", "mul", "mad", "shl", "shr", "and", "or",
+                                                       "xor", "rem", "div", "min", "max", "selp", "cvt"};
+    for (const Insn &in : insns_) {
+      if (in.guarded || in.line < npro_ || in.ops.empty() || !is_reg(in.ops[0]) || !ops.count(in.parts[0])) continue;
+      const int r = reg_id_.at(in.ops[0]);
+      const Rng v = r0[r];
+      if (v.st != 1 || v.lo != v.hi) continue;
+      int bits = in.parts[0] == "cvt" ? (in.parts.size() == 3 ? type_bits(in.parts[1]) : 0) : type_bits(in.parts.back());
+      if (in.parts.size() >= 2 && in.parts[1] == "wide") bits *= 2;
+      if (bits == 0) continue;
+      std::string &l = body_[in.line - npro_];
+      l = l.substr(0, l.find_first_not_of(" \t")) + "mov.b" + std::to_string(bits) + " " + in.ops[0] + ", " + std::to_string(v.lo) + ";";
+    }
+  }
+
   void run() {
     parse();
     if (checks_.empty() && facts_.empty()) return;
     std::vector<Rng> r0 = fixpoint(spec0_);
+    r0_ = r0;
     // the facts of the assume checks, each over the intervals without facts
     std::vector<std::unordered_map<std::string, Rng>> fact_spec;
     for (const Fact &f : facts_) {
@@ -224,6 +265,43 @@ class Prover {
           }
         }
     }
+    // a check the branches before it decide (each_block_fact)
+    if (g_check_branch_facts) {
+      if (!cfg_ok_) build_cfg();
+      if (cfg_ok_)
+        for (const Check &c : checks_) {
+          if (drop[c.trap_line] || c.null_check) continue;
+          const Insn *sd = single_def(c.pred);
+          if (!sd || sd->line != c.setp_line) continue;
+          const Rng v = bound_at(c.reg, c.setp_line, 0);
+          if (v.st != 1 || v.hi >= c.bound) continue;
+          drop[c.trap_line] = true;
+          dropped_preds.insert(c.pred);
+          if (c.setp_line >= npro_) setp_lines.emplace_back(c.pred, c.setp_line);
+        }
+    }
+    // the warp's trap for a check that stays where the warp is known converged (g_check_vote)
+    std::unordered_map<size_t, std::vector<std::string>> vote;
+    if (g_check_vote && kernel_ && fresh_ && g_sm_num >= 70 && !checks_.empty()) {
+      if (!cfg_ok_) build_cfg();
+      size_t last_collective = 0;
+      for (size_t li = npro_; li < all_.size(); li++) {
+        const std::string &l = *all_[li];
+        for (const char *w : {"shfl.sync", "vote.sync", "match.sync", "redux.sync", "bar.warp.sync"})
+          if (l.find(w) != std::string::npos) last_collective = li;
+      }
+      if (cfg_ok_)
+        for (const Check &c : checks_) {
+          if (drop[c.trap_line] || c.trap_line >= last_collective || !converged_at(c.trap_line, vote, drop)) continue;
+          const int b = block_of_[c.trap_line];
+          if (b < 0 || reach(b, true)[b]) continue;  // in a loop: a vote there costs more than the divergence test
+          const std::string &l = *all_[c.trap_line];
+          const std::string ind = l.substr(0, l.find_first_not_of(" \t"));
+          const std::string m = fresh_("r"), w = fresh_("p");
+          vote[c.trap_line] = {ind + "activemask.b32 " + m + ";", ind + "vote.sync.any.pred " + w + ", " + c.pred + ", " + m + ";",
+                               ind + "@" + w + " trap;"};
+        }
+    }
     // a dropped check's setp goes too when the trap was the only reader of its predicate
     if (!dropped_preds.empty()) {
       std::unordered_map<std::string, int> uses;
@@ -247,8 +325,13 @@ class Prover {
     }
     std::vector<std::string> out;
     out.reserve(body_.size());
-    for (size_t i = 0; i < body_.size(); i++)
-      if (!drop[npro_ + i]) out.push_back(std::move(body_[i]));
+    for (size_t i = 0; i < body_.size(); i++) {
+      if (drop[npro_ + i]) continue;
+      auto v = vote.find(npro_ + i);
+      if (v == vote.end()) out.push_back(std::move(body_[i]));
+      else
+        for (std::string &x : v->second) out.push_back(std::move(x));
+    }
     body_ = std::move(out);
   }
 
@@ -268,6 +351,8 @@ class Prover {
 
   std::vector<std::string> &body_;
   size_t npro_;
+  bool kernel_;
+  const std::function<std::string(const std::string &)> &fresh_;
   std::vector<const std::string *> all_;
   std::vector<Insn> insns_;
   std::unordered_map<std::string, int> reg_id_;
@@ -275,6 +360,7 @@ class Prover {
   std::vector<std::vector<size_t>> defs_;  // register => the instructions (insns_ indices) that define it
   std::vector<std::vector<size_t>> users_;  // register => the definitions (insns_ indices) that read it
   std::vector<int> dest_;                   // instruction => the register it defines, or -1
+  std::vector<int> insn_at_;                // line => its instruction (insns_ index), or -1
   std::vector<bool> opaque_;               // register => written by a form the pass does not read (a vector, a call)
   std::unordered_map<std::string, Rng> spec0_, spec_;
   bool changed_spec_ = false;
@@ -283,6 +369,16 @@ class Prover {
   // the control-flow graph: the block of each line, and the immediate dominators
   bool cfg_ok_ = false;
   std::vector<int> block_of_, idom_, rpo_index_;
+  struct Cond {
+    std::string pred;  // "" when the block does not end in a guarded branch
+    bool neg = false;  // @!P bra
+    size_t line = 0;   // the branch's line
+    int target = -1;   // the block it jumps to
+  };
+  std::vector<Cond> cond_;
+  int nblocks_ = 0;
+  std::vector<std::vector<int>> succ_, pred_;  // between reachable blocks
+  std::vector<size_t> block_begin_, block_end_;  // a block's first and last line
 
   int id(const std::string &r) {
     auto it = reg_id_.find(r);
@@ -306,6 +402,7 @@ class Prover {
   }
 
   void parse() {
+    insn_at_.assign(all_.size(), -1);
     std::unordered_map<std::string, size_t> setp_of;  // a check predicate => its setp (insns_ index)
     std::string pending_fact;
     size_t pending_marker = 0;
@@ -374,6 +471,7 @@ class Prover {
       }
       // the registers it writes
       const size_t k = insns_.size();
+      insn_at_[li] = static_cast<int>(k);
       dest_.push_back(-1);
       if (!writes_nothing(base) && !in.ops.empty()) {
         const std::string &d = in.ops[0];
@@ -430,12 +528,16 @@ class Prover {
 
   // what one definition can write, from the current intervals of its operands
   Rng eval(const Insn &in, const std::vector<Rng> &val, const std::unordered_map<std::string, Rng> &spec) const {
+    return eval_with(in, [&](const std::string &t) { return operand(t, val, spec); });
+  }
+  template <class Get>
+  Rng eval_with(const Insn &in, const Get &get) const {
     const std::vector<std::string> &p = in.parts;
     const std::string &base = p[0];
     // the width of the result: a cvt's is its first type
     const int bits = base == "cvt" ? (p.size() == 3 && type_bits(p[2]) != 0 ? type_bits(p[1]) : 0) : type_bits(p.back());
     if (bits == 0 || in.ops.empty()) return top();
-    auto opnd = [&](size_t k) { return k < in.ops.size() ? operand(in.ops[k], val, spec) : top(); };
+    auto opnd = [&](size_t k) { return k < in.ops.size() ? get(in.ops[k]) : top(); };
     std::vector<Rng> a;
     for (size_t k = 1; k < in.ops.size(); k++) a.push_back(opnd(k));
     for (const Rng &r : a)
@@ -724,6 +826,7 @@ class Prover {
 
   void build_cfg() {
     const size_t n = all_.size();
+    cond_.clear();
     block_of_.assign(n, -1);
     std::unordered_map<std::string, int> label_block;
     std::vector<std::pair<std::string, bool>> exits;  // per block: its branch target ("" none) and whether it falls through
@@ -772,6 +875,14 @@ class Prover {
         const size_t semi = l.rfind(';');
         target[cur] = trim(l.substr(e, semi - e));
         falls[cur] = guarded;
+        if (guarded) {
+          // @P bra or @!P bra: the predicate the block leaves on
+          const bool neg = t[1] == '!';
+          const size_t ps = neg ? 2 : 1;
+          const std::string pr = t.substr(ps, t.find_first_of(" \t") - ps);
+          if (cond_.size() <= static_cast<size_t>(cur)) cond_.resize(cur + 1);
+          cond_[cur] = Cond{pr, neg, li};
+        }
         need_new = true;
       } else if ((base == "ret" || base == "exit" || base == "trap") && !guarded) {
         falls[cur] = false;
@@ -780,16 +891,19 @@ class Prover {
     }
     const int nb = static_cast<int>(target.size());
     if (nb == 0) return;
+    cond_.resize(nb);
     std::vector<std::vector<int>> succ(nb), pred(nb);
     for (int b = 0; b < nb; b++) {
       if (!target[b].empty()) {
         auto it = label_block.find(target[b]);
         if (it == label_block.end()) return;
         succ[b].push_back(it->second);
+        cond_[b].target = it->second;
       }
       if (falls[b] && b + 1 < nb) succ[b].push_back(b + 1);
       for (int s : succ[b]) pred[s].push_back(b);
     }
+    nblocks_ = nb;
     // reverse post-order from block 0, then the immediate dominators (Cooper, Harvey and Kennedy)
     std::vector<int> order;
     std::vector<char> seen(nb, 0);
@@ -833,8 +947,411 @@ class Prover {
         }
       }
     }
+    // the edges of the blocks the entry reaches (an unreachable block's branch leads nowhere)
+    succ_.assign(nb, {});
+    pred_.assign(nb, {});
+    for (int b = 0; b < nb; b++)
+      if (rpo_index_[b] >= 0)
+        for (int s2 : succ[b]) {
+          succ_[b].push_back(s2);
+          pred_[s2].push_back(b);
+        }
+    block_end_.assign(nb, 0);
+    block_begin_.assign(nb, n);
+    for (size_t li = 0; li < n; li++)
+      if (block_of_[li] >= 0) {
+        block_end_[block_of_[li]] = li;
+        block_begin_[block_of_[li]] = std::min(block_begin_[block_of_[li]], li);
+      }
     cfg_ok_ = true;
   }
+
+  // Line LI is reached by the whole block's threads together, as far as ptxas knows: the code before it leads back to a
+  // barrier (bar.sync, barrier.sync, bar.red) or to the kernel's entry through no label but of a block entered from one
+  // other, no call, and no thread's own trap. A branch on the way counts when its other way only returns (llama.cpp's
+  // mul_mat_vec_q: __syncthreads(); if (threadIdx.y > 0) return;): ptxas knows that a thread that left is no part of a
+  // later shuffle; or when its predicate is the same in the whole block (uniform: mul_mat_vec_q's if (use_gate)). A trap of VOTE (already turned into the warp's), or a DROPped one, does not count against it.
+  bool converged_at(size_t li, const std::unordered_map<size_t, std::vector<std::string>> &vote,
+                    const std::vector<bool> &drop) {
+    int b = block_of_[li];
+    size_t k = li;
+    for (int steps = 0; b >= 0 && steps < 64; steps++) {
+      for (; k-- > 0 && block_of_[k] == b;) {
+        if (k < all_.size() && drop[k]) continue;
+        const int n = insn_at_[k];
+        if (n < 0) continue;  // a comment, a label, a directive
+        const Insn &in = insns_[n];
+        const std::string &base = in.parts[0];
+        if (base == "bra") continue;  // the block's own branch, toward the block the walk came from
+        if (base == "brx" || base == "call" || base == "ret" || base == "exit") return false;
+        if (base == "trap") {
+          if (vote.count(k) || (in.guarded && is_warp_trap(k))) continue;
+          return false;
+        }
+        if (!in.guarded && ((base == "bar" && in.parts.size() >= 2 && (in.parts[1] == "sync" || in.parts[1] == "red")) ||
+                            (base == "barrier" && in.parts.size() >= 2 && in.parts[1] == "sync")))
+          return true;
+      }
+      if (b == 0) return true;  // the kernel's entry
+      if (pred_[b].size() != 1) return false;
+      const int q = pred_[b][0];
+      const Cond &c = cond_[q];
+      if (!c.pred.empty()) {
+        const int fall = q + 1 < nblocks_ ? q + 1 : -1;
+        const int other = b == c.target ? fall : c.target;
+        if (other != b && !only_returns(other, 0) && !uniform(c.pred, 0)) return false;
+      }
+      b = q;
+      k = block_end_[q] + 1;
+    }
+    return false;
+  }
+  // T is the same in all the block's threads, as ptxas sees it: computed from immediates, kernel parameters and the
+  // block's (not the thread's) special registers by plain operations, at each of its definitions (a performance guess
+  // only: a warp's trap is sound wherever it is)
+  bool uniform(const std::string &t, int depth) {
+    i64 v = 0;
+    if (parse_imm(t, v)) return true;
+    if (spec0_.count(t)) return t.compare(0, 6, "%ctaid") == 0 || t.compare(0, 7, "%nctaid") == 0 || t.compare(0, 5, "%ntid") == 0;
+    if (!is_reg(t) || depth > 32) return false;
+    auto it = reg_id_.find(t);
+    if (it == reg_id_.end() || opaque_[it->second] || defs_[it->second].empty()) return false;
+    auto m = uniform_memo_.find(t);
+    if (m != uniform_memo_.end()) return m->second;
+    uniform_memo_[t] = true;  // (a cycle: a loop's counter of uniform steps)
+    static const std::unordered_set<std::string> pure = {"mov", "cvt", "add", "sub", "mul", "mad", "shl", "shr", "and", "or",
+                                                        "xor", "not", "div", "rem", "min", "max", "setp", "selp"};
+    bool u = true;
+    for (size_t k : defs_[it->second]) {
+      const Insn &d = insns_[k];
+      const std::string &base = d.parts[0];
+      if (d.guarded) u = false;
+      else if (base == "ld") u = d.parts.size() >= 2 && d.parts[1] == "param";
+      else if (!pure.count(base)) u = false;
+      else
+        for (size_t j = 1; j < d.ops.size() && u; j++) u = uniform(d.ops[j], depth + 1);
+      if (!u) break;
+    }
+    uniform_memo_[t] = u;
+    return u;
+  }
+  std::unordered_map<std::string, bool> uniform_memo_;
+
+  // block B (and what it leads to) only returns: ret or exit, after nothing but labels and comments
+  bool only_returns(int b, int depth) const {
+    if (b < 0 || b >= nblocks_ || depth > 8) return false;
+    for (size_t k = block_begin_[b]; k <= block_end_[b] && k < all_.size(); k++) {
+      if (block_of_[k] != b) continue;
+      const int n = insn_at_[k];
+      if (n < 0) continue;
+      const Insn &in = insns_[n];
+      if (in.guarded) return false;
+      if (in.parts[0] == "ret" || in.parts[0] == "exit") return true;
+      if (in.parts[0] == "bra") return cond_[b].target >= 0 && only_returns(cond_[b].target, depth + 1);
+      return false;
+    }
+    return succ_[b].size() == 1 && only_returns(succ_[b][0], depth + 1);  // an empty block falls through
+  }
+  // the trap of line K is on a vote.sync's predicate (an assume's warp trap)
+  bool is_warp_trap(size_t k) const {
+    const std::string &l = *all_[k];
+    const size_t a = l.find('@'), e = l.find(' ', a);
+    if (a == std::string::npos || e == std::string::npos || l[a + 1] == '!') return false;
+    const std::string p = l.substr(a + 1, e - a - 1);
+    const Insn *d = single_def(p);
+    return d && d->parts[0] == "vote";
+  }
+
+  // ---- branch facts
+  //
+  // A block entered only from one branch (its one reachable predecessor ends in @P bra, and the branch's two ways lead to
+  // different blocks) is entered with P known: true on the jump to the label, false on the fall-through, @!P the other way.
+  // What P's definition says of its registers then holds, each at the line that read it: a fact is (register R, R <= ub
+  // when line L executed). The facts at a block are those of its entry and of its dominators' entries (each execution
+  // reaching the block passed them all; the nearest 64 dominators are looked at). A fact of R at L applies to a read of R at U when no definition of R lies on any
+  // path from L to U (every write counts: guarded, or of a vector or a call's results): R then holds the value it had at
+  // L. llama.cpp's flash_attn_ext_vec: `if (j0 + nwarps > ncols && j >= ncols) break;` before the sinks' KQ_max[j],
+  // `if (nthreads <= D || tid < D)` around the KQ[... + tid] reads, `tid < ncols && ...` before dst_meta's KQ_max[tid].
+  //
+  // P's definition is the one the branch reads: the last write of P before it in its block, else the writes that end the
+  // paths into the block. A && or || of the source is a chain of such blocks (setp.ne P, 0, 0; @!Q bra; ...; mov.pred
+  // P, R), so the writes of a constant P that contradicts the known value are no path the execution took; when exactly
+  // one write is left, the execution passed it, so its block's facts apply as well.
+  struct BFact {
+    int reg;
+    i64 ub;
+    bool is_signed;  // R <= ub as a signed value (bounds R only where R is known non-negative)
+    size_t line;
+  };
+
+  // the value of a setp of two immediates, or -1
+  int const_setp(const Insn &d) const {
+    if (d.parts.size() != 3 || d.parts[0] != "setp" || d.ops.size() != 3) return -1;
+    i64 a = 0, b = 0;
+    if (!parse_imm(d.ops[1], a) || !parse_imm(d.ops[2], b)) return -1;
+    const std::string &c = d.parts[1];
+    if (c == "eq") return a == b;
+    if (c == "ne") return a != b;
+    if (a < 0 || b < 0) return -1;  // the signed and unsigned orders agree on non-negative values only
+    if (c == "lt" || c == "lo") return a < b;
+    if (c == "le" || c == "ls") return a <= b;
+    if (c == "gt" || c == "hi") return a > b;
+    if (c == "ge" || c == "hs") return a >= b;
+    return -1;
+  }
+
+  // the one write of predicate P that can be the last one before line AT when P is V there, or -1
+  int reaching_def(const std::string &p, size_t at, bool v) const {
+    auto it = reg_id_.find(p);
+    if (it == reg_id_.end() || opaque_[it->second] || !cfg_ok_) return -1;
+    const int r = it->second;
+    std::vector<int> found;
+    bool bad = false;
+    // the last write of P in block b at a line before END (exclusive); true when one is there
+    auto scan = [&](int b, size_t end) {
+      for (size_t li = end; li-- > 0;) {
+        if (block_of_[li] != b) break;
+        const int k = insn_at_[li];
+        if (k < 0 || dest_[k] != r) continue;
+        if (insns_[k].guarded) bad = true;
+        else found.push_back(k);
+        return true;
+      }
+      return false;
+    };
+    const int b0 = block_of_[at];
+    if (b0 < 0) return -1;
+    if (scan(b0, at)) return bad ? -1 : found[0];
+    std::vector<char> seen(nblocks_, 0);
+    std::vector<int> work(pred_[b0].begin(), pred_[b0].end());
+    if (b0 == 0) return -1;  // read before any write
+    int visited = 0;
+    while (!work.empty() && !bad) {
+      const int b = work.back();
+      work.pop_back();
+      if (seen[b]) continue;
+      seen[b] = 1;
+      if (++visited > 64) return -1;
+      if (scan(b, block_end_[b] + 1)) continue;
+      if (b == 0) return -1;
+      for (int q : pred_[b]) work.push_back(q);
+    }
+    if (bad) return -1;
+    int one = -1;
+    for (int k : found) {
+      const int c = const_setp(insns_[k]);
+      if (c >= 0 && (c == 1) != v) continue;  // a constant the branch contradicts: not the path taken
+      if (one >= 0 && one != k) return -1;
+      one = k;
+    }
+    return one;
+  }
+
+  // the facts that P == V at line AT gives
+  void pred_facts(const std::string &p, bool v, size_t at, int depth, std::vector<BFact> &out) {
+    if (depth > 12) return;
+    const int k = reaching_def(p, at, v);
+    if (k < 0) return;
+    const Insn &d = insns_[k];
+    const std::string &base = d.parts[0];
+    if (block_of_[d.line] != block_of_[at])
+      each_block_fact(block_of_[d.line], depth + 1, [&](const BFact &f) { out.push_back(f); });
+    if (base == "mov" && d.ops.size() == 2 && is_reg(d.ops[1])) return pred_facts(d.ops[1], v, d.line, depth + 1, out);
+    if (base == "not" && d.ops.size() == 2) return pred_facts(d.ops[1], !v, d.line, depth + 1, out);
+    if (base == "and" && d.ops.size() == 3 && v) {
+      pred_facts(d.ops[1], true, d.line, depth + 1, out);
+      pred_facts(d.ops[2], true, d.line, depth + 1, out);
+      return;
+    }
+    if (base == "or" && d.ops.size() == 3 && !v) {
+      pred_facts(d.ops[1], false, d.line, depth + 1, out);
+      pred_facts(d.ops[2], false, d.line, depth + 1, out);
+      return;
+    }
+    if (base != "setp" || d.parts.size() != 3 || d.ops.size() != 3 || type_bits(d.parts[2]) == 0) return;
+    std::string cmp = d.parts[1], x = d.ops[1], y = d.ops[2];
+    i64 c = 0;
+    // an immediate, or a register that only ever holds one value (the emitter's mov.s32 %r, 1 of a constant operand)
+    auto konst = [&](const std::string &t) {
+      if (parse_imm(t, c)) return true;
+      const Rng r = value_in(t, r0_);
+      if (!is_reg(t) || r.st != 1 || r.lo != r.hi) return false;
+      c = r.lo;
+      return true;
+    };
+    if (!konst(y)) {
+      if (!konst(x)) return;
+      std::swap(x, y);
+      static const std::unordered_map<std::string, std::string> flip = {{"lt", "gt"}, {"le", "ge"}, {"gt", "lt"},
+                                                                        {"ge", "le"}, {"lo", "hi"}, {"ls", "hs"},
+                                                                        {"hi", "lo"}, {"hs", "ls"}, {"eq", "eq"},
+                                                                        {"ne", "ne"}};
+      auto f = flip.find(cmp);
+      if (f == flip.end()) return;
+      cmp = f->second;
+    }
+    if (!v) {
+      static const std::unordered_map<std::string, std::string> neg = {{"lt", "ge"}, {"le", "gt"}, {"gt", "le"},
+                                                                       {"ge", "lt"}, {"lo", "hs"}, {"ls", "hi"},
+                                                                       {"hi", "ls"}, {"hs", "lo"}, {"eq", "ne"},
+                                                                       {"ne", "eq"}};
+      auto f = neg.find(cmp);
+      if (f == neg.end()) return;
+      cmp = f->second;
+    }
+    if (!is_reg(x)) return;
+    const bool sgn = d.parts[2][0] == 's' && cmp != "lo" && cmp != "ls";
+    i64 ub = 0;
+    if (cmp == "lt" || cmp == "lo") ub = c - 1;
+    else if (cmp == "le" || cmp == "ls" || (cmp == "eq" && c >= 0)) ub = c;
+    else return;
+    if (ub < 0) return;
+    add_fact(x, ub, sgn && cmp != "eq", d.line, depth + 1, out);
+  }
+
+  // R <= ub at line L, and what it says of the registers R is a copy of (or a constant more than)
+  void add_fact(const std::string &x, i64 ub, bool sgn, size_t line, int depth, std::vector<BFact> &out) {
+    auto it = reg_id_.find(x);
+    if (it == reg_id_.end() || depth > 24) return;
+    out.push_back(BFact{it->second, ub, sgn, line});
+    const Insn *d = single_def(x);
+    if (!d) return;
+    const std::string &base = d->parts[0];
+    const std::vector<std::string> &o = d->ops;
+    // X's value is the one its one definition wrote, from the operands it read there
+    if (base == "mov" && d->parts.size() == 2 && o.size() == 2 && is_reg(o[1])) return add_fact(o[1], ub, sgn, d->line, depth + 1, out);
+    // a cvt or an add of a constant keeps the value (plus the constant) when both sides are known non-negative and in range
+    const Rng xr = r0_[it->second];
+    if (xr.st != 1) return;
+    if (base == "cvt" && o.size() == 2 && is_reg(o[1]) && value_in(o[1], r0_).st == 1)
+      return add_fact(o[1], ub, false, d->line, depth + 1, out);
+    if (base == "add" && d->parts.size() == 2 && o.size() == 3) {
+      i64 c = 0;
+      std::string y;
+      if (parse_imm(o[2], c) && is_reg(o[1])) y = o[1];
+      else if (parse_imm(o[1], c) && is_reg(o[2])) y = o[2];
+      if (!y.empty() && value_in(y, r0_).st == 1 && ub - c >= 0) add_fact(y, ub - c, false, d->line, depth + 1, out);
+    }
+  }
+
+  // the facts of block B's entry edge (its one predecessor's branch), which every execution entering B has passed
+  const std::vector<BFact> &entry_facts(int b, int depth) {
+    static const std::vector<BFact> none;
+    if (b < 0 || b >= nblocks_ || depth > 12) return none;
+    if (bf_state_.empty()) {
+      bf_state_.assign(nblocks_, 0);
+      bf_.assign(nblocks_, {});
+    }
+    if (bf_state_[b] == 2) return bf_[b];
+    if (bf_state_[b] == 1) return none;  // (a cycle through a merge's writes)
+    bf_state_[b] = 1;
+    std::vector<BFact> f;
+    if (pred_[b].size() == 1) {
+      const int q = pred_[b][0];
+      const Cond &c = cond_[q];
+      const int fall = q + 1 < nblocks_ ? q + 1 : -1;
+      if (!c.pred.empty() && c.target >= 0 && c.target != fall && (b == c.target || b == fall))
+        pred_facts(c.pred, (b == c.target) != c.neg, c.line, depth + 1, f);
+    }
+    bf_[b] = std::move(f);
+    bf_state_[b] = 2;
+    return bf_[b];
+  }
+  // the facts of B's entry and of its dominators' entries (each execution reaching B passed them all), the nearest
+  // kChain dominators
+  static constexpr int kChain = 64;
+  template <class F>
+  void each_block_fact(int b, int depth, const F &f) {
+    for (int x = b, steps = 0; x >= 0 && steps < kChain; steps++) {
+      for (const BFact &bf : entry_facts(x, depth)) f(bf);
+      if (x == 0 || idom_[x] < 0 || idom_[x] == x) break;
+      x = idom_[x];
+    }
+  }
+  std::vector<int> bf_state_;  // 0 not yet, 1 in progress, 2 done
+  std::vector<std::vector<BFact>> bf_;
+
+  // the blocks reachable from B's successors (fwd) or reaching B's predecessors (!fwd)
+  const std::vector<char> &reach(int b, bool fwd) {
+    auto &memo = fwd ? fwd_memo_ : bwd_memo_;
+    auto m = memo.find(b);
+    if (m != memo.end()) return m->second;
+    reach_work_ += static_cast<size_t>(nblocks_);
+    std::vector<char> seen(nblocks_, 0);
+    std::vector<int> work(fwd ? succ_[b] : pred_[b]);
+    while (!work.empty()) {
+      const int x = work.back();
+      work.pop_back();
+      if (seen[x]) continue;
+      seen[x] = 1;
+      for (int y : fwd ? succ_[x] : pred_[x]) work.push_back(y);
+    }
+    return memo.emplace(b, std::move(seen)).first->second;
+  }
+  std::unordered_map<int, std::vector<char>> fwd_memo_, bwd_memo_;
+  size_t reach_work_ = 0;  // the blocks the reach sets have cost so far (a budget: llama.cpp's largest kernels have
+                           // about 10^6 lines)
+  static constexpr size_t kReachBudget = size_t(1) << 26;
+
+  // no write of register R lies on a path from line L to line U
+  bool no_def_between(int r, size_t l, size_t u) {
+    if (opaque_[r]) return false;
+    const int bl = block_of_[l], bu = block_of_[u];
+    if (bl < 0 || bu < 0) return false;
+    if (reach_work_ > kReachBudget && (!fwd_memo_.count(bl) || !bwd_memo_.count(bu))) return false;
+    const std::vector<char> &f = reach(bl, true), &bk = reach(bu, false);
+    for (size_t k : defs_[r]) {
+      const size_t ld = insns_[k].line;
+      const int b = block_of_[ld];
+      if (b < 0) return false;
+      if (f[b] && bk[b]) return false;  // a block inside a path from bl to bu (bl or bu itself when on a cycle)
+      if (bl == bu) {
+        if (l < u ? (ld > l && ld < u) : (ld > l || ld < u)) return false;
+      } else if ((b == bl && ld > l) || (b == bu && ld < u)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // an interval of register T's value when line U reads it: its interval everywhere (r0), narrowed by its one definition
+  // over the operands' values there, and by the branch facts of U's block
+  Rng bound_at(const std::string &t, size_t u, int depth) {
+    i64 iv = 0;
+    if (parse_imm(t, iv)) return range(iv, iv);
+    if (!is_reg(t)) return spec_value(t);
+    auto it = reg_id_.find(t);
+    if (it == reg_id_.end()) return top();
+    const int r = it->second;
+    const std::pair<int, size_t> key{r, u};
+    auto m = bound_memo_.find(key);
+    if (m != bound_memo_.end()) return m->second;
+    bound_memo_[key] = r0_[r];  // (a cycle of definitions: what holds everywhere)
+    const Rng v = bound_at_uncached(t, r, u, depth);
+    bound_memo_[key] = v;
+    return v;
+  }
+  struct PairHash {
+    size_t operator()(const std::pair<int, size_t> &p) const { return std::hash<size_t>()(p.second * 1000003u + p.first); }
+  };
+  std::unordered_map<std::pair<int, size_t>, Rng, PairHash> bound_memo_;
+  Rng bound_at_uncached(const std::string &t, int r, size_t u, int depth) {
+    Rng v = r0_[r];
+    auto meet = [&](const Rng &e) {
+      if (e.st != 1) return;
+      if (v.st != 1) v = e;
+      else v = range(std::max(v.lo, e.lo), std::max(std::max(v.lo, e.lo), std::min(v.hi, e.hi)));
+    };
+    const Insn *d = depth < 16 ? single_def(t) : nullptr;
+    if (d) meet(eval_with(*d, [&](const std::string &o) { return bound_at(o, d->line, depth + 1); }));
+    each_block_fact(block_of_[u], 0, [&](const BFact &f) {
+      if (f.reg != r || (f.is_signed && v.st != 1)) return;
+      if (!no_def_between(r, f.line, u)) return;
+      meet(range(0, f.ub));
+    });
+    return v;
+  }
+  std::vector<Rng> r0_;
 
   // the line a dominates line b: every path from the function's entry to b passes a
   bool dominates(size_t a, size_t b) const {
@@ -853,6 +1370,12 @@ class Prover {
 
 }  // namespace
 
-void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid) {
-  Prover(lines, prologue, maxntid).run();
+void fold_ranges(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid) {
+  static const std::function<std::string(const std::string &)> none;
+  Prover(lines, prologue, maxntid, false, none).fold();
+}
+
+void prove_checks(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid, bool kernel,
+                  const std::function<std::string(const std::string &)> &fresh) {
+  Prover(lines, prologue, maxntid, kernel, fresh).run();
 }

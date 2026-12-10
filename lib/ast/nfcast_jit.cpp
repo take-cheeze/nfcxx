@@ -46,10 +46,18 @@
 #include <set>
 
 #include "nfcast_impl.hpp"
+#include "nfcast_jitprof.hpp"
 
 #if defined(__x86_64__) && defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #define NFCAST_JIT_X64 1
 #else
 #define NFCAST_JIT_X64 0
@@ -62,6 +70,7 @@ bool available() { return NFCAST_JIT_X64 != 0; }
 
 Code::~Code() {
 #if NFCAST_JIT_X64
+  prof_unregister(*this);  // the profiler keeps its samples of the code (and a copy of its bytes) for the report
   if (mem) munmap(mem, size);
 #endif
 }
@@ -311,6 +320,24 @@ std::int64_t bits_of(double d) {
 class Asm {
  public:
   std::vector<std::uint8_t> b;
+  // For the readers of the code (Code::insn_starts and pc_lines, the profiler of nfcast_jitprof.cpp): the offset of every instruction
+  // emitted, and the source line of the code from each offset on. Every helper that begins an instruction calls mark() before its
+  // first byte (bytes() always takes one whole instruction, so the helpers made of several bytes() calls mark each), and a helper
+  // that calls another to begin its instruction marks the same offset twice, which counts once. The code holds no data, so the marks
+  // split it into instructions exactly; nothing else reads them, and the bytes are the same with or without them.
+  std::vector<std::uint32_t> starts;
+  std::vector<Code::PcLine> lines;
+  void mark() {
+    std::uint32_t at = static_cast<std::uint32_t>(b.size());
+    if (starts.empty() || starts.back() != at) starts.push_back(at);
+  }
+  void at_line(int line) {  // the code emitted from here on is LINE's
+    std::uint32_t at = static_cast<std::uint32_t>(b.size());
+    if (!lines.empty() && lines.back().line == line) return;
+    if (!lines.empty() && lines.back().pc == at) lines.back().line = line;
+    else lines.push_back(Code::PcLine{at, line});
+    if (lines.size() >= 2 && lines[lines.size() - 2].line == lines.back().line) lines.pop_back();
+  }
 
   int label() {
     labels_.push_back(-1);
@@ -318,23 +345,28 @@ class Asm {
   }
   void bind(int l) { labels_[static_cast<std::size_t>(l)] = static_cast<long>(b.size()); }
   void jmp(int l) {
+    mark();
     b.push_back(0xE9);
     rel32(l);
   }
   void jcc(int cc, int l) {
+    mark();
     b.push_back(0x0F);
     b.push_back(static_cast<std::uint8_t>(0x80 | cc));
     rel32(l);
   }
   void push_rax() {
+    mark();
     b.push_back(0x50);
     ++pushes_;
   }
   void pop_rax() {
+    mark();
     b.push_back(0x58);
     --pushes_;
   }
   void pop_rcx() {
+    mark();
     b.push_back(0x59);
     --pushes_;
   }
@@ -388,6 +420,7 @@ class Asm {
   const std::vector<long>& refs() const { return refs_; }
   // mov REG, V: the sign-extended imm32 form when V fits, else the imm64 one.
   void mov_imm(int reg, std::int64_t v) {
+    mark();
     std::uint8_t rex = static_cast<std::uint8_t>(0x48 | (reg >> 3));  // REX.W, and REX.B for R8-R15
     if (v >= INT32_MIN && v <= INT32_MAX) {
       b.push_back(rex);
@@ -415,6 +448,7 @@ class Asm {
     b.push_back(0);
   }
   void movzx_eax_mem8(int base) {  // movzx eax, byte [base] (base RCX or RDX)
+    mark();
     b.push_back(0x0F);
     b.push_back(0xB6);
     b.push_back(modrm(0, RAX, base));
@@ -424,22 +458,26 @@ class Asm {
   }
   void test_eax_eax() { bytes({0x85, 0xC0}); }
   void cmp_rr(int x, int y) {  // flags of X - Y (64-bit)
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | ((y >> 3) << 2) | (x >> 3)));
     b.push_back(0x39);
     b.push_back(modrm(3, y, x));
   }
   void add_rr(int dst, int src) {  // dst += src (64-bit)
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | ((src >> 3) << 2) | (dst >> 3)));
     b.push_back(0x01);
     b.push_back(modrm(3, src, dst));
   }
   void sub_r_imm8(int r, std::uint8_t v) {  // r -= imm8 (64-bit)
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | (r >> 3)));
     b.push_back(0x83);
     b.push_back(modrm(3, 5, r));
     b.push_back(v);
   }
   void shl_r_imm8(int r, std::uint8_t v) {  // r <<= imm8 (64-bit)
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | (r >> 3)));
     b.push_back(0xC1);
     b.push_back(modrm(3, 4, r));
@@ -498,6 +536,7 @@ class Asm {
   void mov_rdx_rax() { bytes({0x48, 0x89, 0xC2}); }
   void mov_rax_rdx() { bytes({0x48, 0x89, 0xD0}); }
   void mov_eax_imm(std::uint32_t v) {  // mov eax, imm32 (zero-extends)
+    mark();
     b.push_back(0xB8);
     u32(v);
   }
@@ -518,7 +557,8 @@ class Asm {
   void sub_rsp_8() { bytes({0x48, 0x83, 0xEC, 0x08}); }
   void add_rsp_8() { bytes({0x48, 0x83, 0xC4, 0x08}); }
   void prologue() {  // push rbx; mov rbx, rdi; push the registers in use; load every allocated word into its register
-    bytes({0x53, 0x48, 0x89, 0xFB});
+    bytes({0x53});              // push rbx
+    bytes({0x48, 0x89, 0xFB});  // mov rbx, rdi
     for (int r : saved_) push_r(r);
     for (std::size_t k = 0; k < phys_.size(); ++k)
       if (phys_[k] >= 0) mem_op(0x8B, phys_[k], static_cast<int>(k));
@@ -534,7 +574,8 @@ class Asm {
   }
   void restore_ret() {  // pop the registers in use; pop rbx; ret (EAX is the result: 0, or the deopt site)
     for (std::size_t i = saved_.size(); i-- > 0;) pop_r(saved_[i]);
-    bytes({0x5B, 0xC3});
+    bytes({0x5B});  // pop rbx
+    bytes({0xC3});  // ret
   }
 
   // Patches the rel32 fields; false when a label was used and never bound.
@@ -566,21 +607,27 @@ class Asm {
     refs_[static_cast<std::size_t>(k)] += 1L << (3 * depth_ < 40 ? 3 * depth_ : 40);
   }
   void push_r(int r) {
+    mark();
     if (r >= 8) b.push_back(0x41);
     b.push_back(static_cast<std::uint8_t>(0x50 | (r & 7)));
   }
   void pop_r(int r) {
+    mark();
     if (r >= 8) b.push_back(0x41);
     b.push_back(static_cast<std::uint8_t>(0x58 | (r & 7)));
   }
   // mov DST, SRC (64-bit, both registers; DST is RAX, RCX, RDX or R12-R15).
   void mov_rr(int dst, int src) {
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | ((src >> 3) << 2) | (dst >> 3)));
     b.push_back(0x89);
     b.push_back(static_cast<std::uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
   }
   static std::uint8_t modrm(int mod, int reg, int rm) { return static_cast<std::uint8_t>((mod << 6) | ((reg & 7) << 3) | (rm & 7)); }
-  void bytes(std::initializer_list<std::uint8_t> xs) { b.insert(b.end(), xs.begin(), xs.end()); }
+  void bytes(std::initializer_list<std::uint8_t> xs) {  // one whole instruction (see mark)
+    mark();
+    b.insert(b.end(), xs.begin(), xs.end());
+  }
   void op_rr(std::uint8_t opc, std::uint8_t modrm_byte) { bytes({0x48, opc, modrm_byte}); }
   void u32(std::uint32_t x) {
     for (int k = 0; k < 4; ++k) b.push_back(static_cast<std::uint8_t>((x >> (8 * k)) & 0xFF));
@@ -596,6 +643,7 @@ class Asm {
   // displacement. OPC 8B is a load into REG, 89 a store from REG.
   // OPC with REG and [BASE + DISP32] (BASE is not RSP or R12, nor RBP or R13 for a disp-less form: every operand here has one). W: REX.W.
   void mem_ext(bool w, std::uint8_t opc, int reg, int base, std::int32_t disp) {
+    mark();
     int rex = 0x40 | (w ? 8 : 0) | ((reg >> 3) << 2) | (base >> 3);
     if (rex != 0x40) b.push_back(static_cast<std::uint8_t>(rex));
     b.push_back(opc);
@@ -603,6 +651,7 @@ class Asm {
     u32(static_cast<std::uint32_t>(disp));
   }
   void mem_op(std::uint8_t opc, int reg, int k) {
+    mark();
     b.push_back(static_cast<std::uint8_t>(0x48 | ((reg >> 3) << 2)));
     b.push_back(opc);
     b.push_back(static_cast<std::uint8_t>(0x80 | ((reg & 7) << 3) | 0x03));
@@ -694,6 +743,24 @@ struct Gen {
   int ctx_word = -1;            // the word that holds the address of the run's context (Code::ctx_reg), made by the first call
   std::set<int> callee_slots;   // the frame slots used as the function of a call: never a register
   static constexpr int WANT_DISCARD = 2;  // call_expr: the result is not used
+
+  // The source lines (Asm::at_line, for Code::pc_lines): the line of the statement, condition or loop being encoded, innermost last.
+  // A node with no line (0) keeps the enclosing one, and leaving a node gives the code after it back to the enclosing line.
+  std::vector<int> line_stack;
+  struct AtLine {
+    Gen& g;
+    AtLine(Gen& gen, const Node* n) : g(gen) {
+      int line = n && n->line > 0 ? n->line : g.line_stack.empty() ? 0 : g.line_stack.back();
+      g.line_stack.push_back(line);
+      g.a.at_line(line);
+    }
+    ~AtLine() {
+      g.line_stack.pop_back();
+      g.a.at_line(g.line_stack.empty() ? 0 : g.line_stack.back());
+    }
+    AtLine(const AtLine&) = delete;
+    AtLine& operator=(const AtLine&) = delete;
+  };
 
   static Unit make_unit(Node* n, int kind) {
     Unit u;
@@ -1308,6 +1375,7 @@ struct Gen {
 
   // Jumps to TARGET when the condition N has the truth value JUMP_IF (Lua's: nil and false are false, everything else true).
   bool branch(Node* n, bool jump_if, int target) {
+    AtLine at(*this, n);
     Unit u = make_unit(n, U_COND);
     u.jump_if = jump_if ? 1 : 0;
     u.target = target;
@@ -1326,6 +1394,7 @@ struct Gen {
   // A numeric expression that is a unit of its own (the start and the limit of a for loop): its value is in RAX, its type is returned.
   // It raises its errors and reads no table element (a table element read is a deopt that goes on, which this unit cannot).
   int num_unit(Node* n) {
+    AtLine at(*this, n);
     units.push_back(make_unit(n, U_EXPR));
     bool saved = tab_ok;
     tab_ok = false;
@@ -1493,6 +1562,7 @@ struct Gen {
     if (!n) return fail("a statement that is missing");
     TierView v;
     tier_view(n, v);
+    AtLine at(*this, v.kind == TierView::K_BLOCK ? nullptr : n);  // a block has the lines of its statements
     switch (v.kind) {
       case TierView::K_BLOCK:
         levels.push_back(Level{&v.kids, 0, 0});
@@ -1859,6 +1929,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   TierView v;
   tier_view(loop, v);
   g.collect(loop);
+  Gen::AtLine at(g, loop);  // the prologue, the loop's own test and step, the exits and the stubs are the loop header's line
   g.a.prologue();
   // The entries (see Code::Site): the prologue jumps to the dispatch at the end of the code, which goes to the top of the loop (entry 0)
   // or to the continuation of the entry ESI holds.
@@ -1949,8 +2020,125 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   return g.ok;
 }
 
+// What the readers of the code get (Code::name, code_bytes, insn_starts, pc_lines): the encoder's marks of the BYTES it emitted.
+void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes) {
+  const char* what = kind == TierLoopState::FOR_INT   ? "for loop"
+                     : kind == TierLoopState::FOR_FLT ? "float for loop"
+                     : kind == TierLoopState::WHILE   ? "while loop"
+                                                      : "repeat loop";
+  const Proto* p = f.cl ? f.cl->proto : nullptr;
+  c.name = std::string(what) + " at " + (p ? p->chunk : std::string("?")) + ":" + std::to_string(loop->line);
+  if (p && !p->name.empty()) c.name += " in " + p->name;
+  c.code_bytes = bytes;
+  c.insn_starts = g.a.starts;
+  for (const Code::PcLine& pl : g.a.lines)
+    if (pl.pc < bytes) c.pc_lines.push_back(pl);
+}
+
 }  // namespace
 #endif  // NFCAST_JIT_X64
+
+#if NFCAST_JIT_X64
+// perf support (docs/notes/ast.md, "JIT", "perf"). NFCAST_JIT_PERF names what the JIT tells perf about each loop it maps:
+//  - "map" (or "1"): a line "START SIZE NAME" in /tmp/perf-<pid>.map, the file perf report reads to name addresses outside every
+//    mapped file. Samples in the code are then counted per loop, but perf cannot annotate them: it does not have the bytes.
+//  - "dump": a record in jit-<pid>.dump (in NFCAST_JIT_PERF_DIR, default /tmp), perf's jitdump format with the code bytes, which
+//    `perf inject --jit` turns into one ELF file per loop, so that perf report and perf annotate show the samples per instruction. The
+//    file is mapped once with PROT_EXEC, which is how perf record learns its name (it must run with `-k mono`: the records carry
+//    CLOCK_MONOTONIC times, which perf matches with its samples).
+// Anything else, or unset: nothing is written. A loop's code is never unmapped while its function lives; when it is, the map has no
+// way to say so (a later loop at the same address is listed again, and perf takes the last line), and the dump goes by the times.
+namespace {
+
+std::mutex perf_mu;
+int perf_mode = -1;  // -1 not read yet, 0 off, 1 map, 2 dump
+std::FILE* perf_map = nullptr;
+int perf_dump_fd = -1;
+std::uint64_t perf_index = 0;
+
+std::uint64_t perf_now() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000u + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+bool perf_write(const void* p, std::size_t n) {
+  const char* c = static_cast<const char*>(p);
+  while (n > 0) {
+    ssize_t w = write(perf_dump_fd, c, n);
+    if (w <= 0) return false;
+    c += w;
+    n -= static_cast<std::size_t>(w);
+  }
+  return true;
+}
+
+// Opens the file of the mode on first use. Called with perf_mu held.
+void perf_open() {
+  const char* e = std::getenv("NFCAST_JIT_PERF");
+  perf_mode = 0;
+  if (!e) return;
+  std::string v(e);
+  if (v == "map" || v == "1") {
+    char path[64];
+    std::snprintf(path, sizeof path, "/tmp/perf-%d.map", static_cast<int>(getpid()));
+    perf_map = std::fopen(path, "a");
+    if (perf_map) perf_mode = 1;
+  } else if (v == "dump") {
+    const char* dir = std::getenv("NFCAST_JIT_PERF_DIR");
+    std::string path = std::string(dir && *dir ? dir : "/tmp") + "/jit-" + std::to_string(getpid()) + ".dump";
+    perf_dump_fd = open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+    if (perf_dump_fd < 0) return;
+    // The marker perf record looks for: a mapping of the file with execute permission. It is kept for the life of the process.
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    if (mmap(nullptr, static_cast<std::size_t>(page), PROT_READ | PROT_EXEC, MAP_PRIVATE, perf_dump_fd, 0) == MAP_FAILED) {
+      close(perf_dump_fd);
+      perf_dump_fd = -1;
+      return;
+    }
+    struct {
+      std::uint32_t magic, version, total_size, elf_mach, pad1, pid;
+      std::uint64_t timestamp, flags;
+    } h = {0x4A695444u, 1, 40, 62 /* EM_X86_64 */, 0, static_cast<std::uint32_t>(getpid()), perf_now(), 0};
+    static_assert(sizeof h == 40, "jitdump header");
+    if (!perf_write(&h, sizeof h)) {
+      close(perf_dump_fd);
+      perf_dump_fd = -1;
+      return;
+    }
+    perf_mode = 2;
+  }
+}
+
+}  // namespace
+
+// Tells perf about the code of LOOP, now mapped at CODE.mem (BYTES long), under NAME.
+static void perf_note(const Code& code, std::size_t bytes, const std::string& name) {
+  std::lock_guard<std::mutex> lock(perf_mu);
+  if (perf_mode < 0) perf_open();
+  if (perf_mode == 1) {
+    std::fprintf(perf_map, "%llx %zx %s\n", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(code.mem)), bytes,
+                 name.c_str());
+    std::fflush(perf_map);
+  } else if (perf_mode == 2) {
+    // JIT_CODE_LOAD (id 0): the record header, pid, tid, vma, code_addr, code_size, code_index, the name with its NUL, the bytes.
+    std::uint64_t addr = reinterpret_cast<std::uintptr_t>(code.mem);
+    struct {
+      std::uint32_t id, total_size;
+      std::uint64_t timestamp;
+      std::uint32_t pid, tid;
+      std::uint64_t vma, code_addr, code_size, code_index;
+    } r = {0, 0, perf_now(), static_cast<std::uint32_t>(getpid()), static_cast<std::uint32_t>(syscall(SYS_gettid)), addr, addr,
+           bytes, perf_index++};
+    static_assert(sizeof r == 56, "jitdump code load record");
+    r.total_size = static_cast<std::uint32_t>(sizeof r + name.size() + 1 + bytes);
+    perf_write(&r, sizeof r);
+    perf_write(name.c_str(), name.size() + 1);
+    perf_write(code.mem, bytes);
+  }
+}
+#endif
 
 std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why) {
 #if NFCAST_JIT_X64
@@ -2031,6 +2219,14 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->mem = mem;
   code->size = size;
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
+  describe(*code, g, loop, kind, f, bytes);
+  {
+    static const char* const kinds[] = {"while", "repeat", "for", "for"};
+    code->symbol = "nfcast_jit:" + (f.cl && f.cl->proto ? f.cl->proto->chunk : std::string("?")) + ":" +
+                   std::to_string(loop->line) + ":" + (kind >= 0 && kind < 4 ? kinds[kind] : "loop");
+    perf_note(*code, bytes, code->symbol);
+  }
+  prof_register(*code);  // a no-op unless the profiler is on (nfcast_jitprof.hpp)
   return code;
 #else
   (void)loop;
