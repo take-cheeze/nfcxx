@@ -324,7 +324,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
-       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR, BC_COUNT };
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
+       BC_IO_ERROR, BC_EOF_ERROR, BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -521,6 +522,7 @@ RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noretu
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
 RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);

@@ -1,8 +1,8 @@
 # nfcpoly: scripts in other languages, embedded in a C++ program
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
-**JavaScript** (QuickJS-NG), **Go** (yaegi) and **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
-`ast.md`) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
+**JavaScript** (QuickJS-NG), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
+`ast.md`) and **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
 `nfceval` (`eval.md`) no compiler runs per snippet.
 
@@ -37,13 +37,18 @@ linked in), plus that language's library:
 | JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | `build/poly-js/<backend>/lib/libquickjs.a` | `scripts/setup-poly-js.sh` |
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
+| PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
-`tests/poly/run.sh` builds all seven for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
+A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
+`nfcpoly_lua.cpp`, `"lua"` runs on the ast backend ("Lua on nfcast").
+
+`tests/poly/run.sh` builds all eight for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
 with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>= 1.24, from `$GO`, `PATH` or
-`/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, and astro when `ruby` or GitHub is missing.
+`/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, astro when `ruby` or GitHub is missing, and PHP when the php CLI or its php-ast extension is missing.
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
-registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`.
+registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`. PHP is not either
+(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`.
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
@@ -714,6 +719,101 @@ with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariabl
 (`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
 the download.
 
+## The C API
+
+`nfcpoly.h` is the whole library for C: `lib/poly/nfcpoly_c.cpp` implements it over the C++ API, so a program links it with
+`nfcpoly.cpp` and the backends as before (the link is a C++ one). Every function returns an `nfcpoly_status` (`NFCPOLY_OK`, or
+the kind of the failure: `ERR_UNSUPPORTED`, `ERR_SYNTAX`, `ERR_SCRIPT`, `ERR_CONVERSION`, `ERR_HOST`, `ERR_ARGUMENT`,
+`ERR_OTHER`), and the details of the last failure are the thread's (`nfcpoly_error_class`, `nfcpoly_error_message`,
+`nfcpoly_error_backtrace_len/at`).
+
+```c
+nfcpoly_context* ctx = nfcpoly_context_new();
+nfcpoly_bind_fn(ctx, "twice", 1, 1, twice, NULL, NULL);      /* min and max arity, the callback, its data and its free */
+nfcpoly_value* v;
+if (nfcpoly_eval(ctx, "ruby", "twice(20) + 2", -1, &v) == NFCPOLY_OK) {
+  int64_t n;
+  nfcpoly_value_as_int(v, &n);                               /* 42 */
+  nfcpoly_value_free(v);
+}
+nfcpoly_context_free(ctx);
+```
+
+- Values are `nfcpoly_value*`, owned by the caller (`nfcpoly_value_free`): plain ones (`nfcpoly_value_int`, `_string`, `_array`,
+  ...), and script values (a handle, as a `Value`). `nfcpoly_value_call` / `_execute` call into the script; a string or
+  `inspect` result stays valid while the value lives.
+- A bound function is `nfcpoly_status (*)(void* ud, const nfcpoly_value* const* args, size_t n, nfcpoly_value** out)`. It
+  fails with `nfcpoly_raise(class, message)` (the script sees a `HostError` and the host, where the script did not rescue it,
+  `ERR_HOST` with that class), or by returning the status of a call that failed: a conversion failure is a `TypeError` in
+  the script, and a script error of a nested call is raised again as itself.
+- Classes: `nfcpoly_def_class(ctx, name, destroy, &cls)`, then `nfcpoly_class_ctor`, `_method`, `_property` (a getter and an
+  optional setter); `nfcpoly_value_object(cls, ptr, owned)` hands a C object to scripts (owned: `destroy` runs when the last
+  reference is gone) and `nfcpoly_value_as_object` takes it back. `nfcpoly_set` and `nfcpoly_bind_variable` are `set` and a
+  live variable.
+
+`tests/poly/capi.c` (compiled by nfcc, `POLY_PROGRAMS=capi`) runs the same checks in every language through per-language
+snippets: bound functions, strings, arrays, function values, a class with a constructor, methods and a property, the four kinds
+of errors (rescued in the script, a script error, a host error through, a syntax error), a script error through a nested call,
+variables, and the release of owned objects and of the callbacks' data.
+
+**Rust.** `lib/poly/rust` is a crate (`nfcpoly`) over `nfcpoly.h`: `Context::eval`, `bind_fn` with a closure,
+`def_class::<T>()` with closures for the constructor, methods and properties, `Value` (`Drop`, `Clone`, `From` the plain types),
+and `Result<_, Error>` where `Error` carries the kind, the class, the message and the backtrace. A panic in a closure is caught
+at the boundary and becomes a host error. `tests/poly/rust/run.sh` builds the crate with `rustc` as a static library and links
+it with the C++ side built by nfcxx (`NFCXX_BACKEND=pathb|gcc`).
+
+## Lua on nfcast
+
+`nfcpoly_ast.cpp` declares `LangFallback("lua", "ast")`: a program that links the ast backend and not `nfcpoly_lua.cpp` runs
+`"lua"` on nfcast (no PUC Lua is built or linked). The language reports itself as `ast` (`Lang::name()`, `Value::class_name`
+of its values), is listed by `Context::languages()`, and shares one interpreter with `"ast"` in a context. A program that
+links `nfcpoly_lua.cpp` gets PUC Lua for `"lua"` as before. `tests/poly/host.cpp`'s `lua_on_nfcast_tests()` (ast without
+`TEST_LUA`) runs the shared checks as `"lua"` and checks the sharing.
+
+## PHP
+
+`nfcpoly_php.cpp` runs PHP without php.net's interpreter: each `eval` writes the source to a temporary file (adding `<?php`
+when it has no open tag), runs tools/phpfe's lowering on it (`build/phpfe/php_lower`, or `$NFCPOLY_PHP_LOWER`; it parses
+with the php CLI's php-ast extension, `$PHPFE_AST_DUMP` naming `php_ast_dump.php`), loads the Path B IR into nfcast's IR
+interpreter (`lib/ast/rb/nfcast_rb.cpp`, `nfcast-rb.md`, "PHP on nfcast") and runs it against phpfe's runtime
+(`build/phpfe/phprt.o`) in the global scope: the value is that of the file's top-level `return` (1 without one, as
+`include` gives). So the PHP is phpfe's, with its coverage (`php-pathb.md`), and the same runtime as a compiled PHP program;
+the lowering costs a process and the php CLI's start per `eval` (about 25 ms for a short source here), and the code is
+interpreted.
+
+PHP idioms:
+
+| C++ | PHP |
+| --- | --- |
+| `bind_fn("f", ...)` | the function `f(...)` (too few or too many arguments: `ArgumentCountError`; a conversion: `TypeError`) |
+| `set("x", v)`, `bind("o", obj)` of a class object | the global `$x` (`$GLOBALS['x']`, `global $x`) |
+| `bind("n", var)` of a plain variable | the function `n()` reads it, `n($v)` writes it: PHP's globals cannot be hooked |
+| `def_class<T>("T")` | the class `T`: `new T(...)`, `$o->method(...)`, `$o->field` through `__get` / `__set` |
+| `Value::call(name)` | `$v->name(...)` on an object; on another value, the function `name($v, ...)` (`"abc"` `call("strtoupper")`) |
+| arrays | a list (keys 0..n-1 in order) converts to and from `std::vector`; a map stays a script value |
+
+A name that PHP already has (`strlen`, `is_null`, `pos`, ...) cannot be bound: the language does not start (`Error`, "the name
+is taken").
+
+**Exceptions.** A PHP exception is a `longjmp` (`phprt_throw`) to the innermost handler of `phprt_try_push`. So the C shim,
+`nfcpoly_php_shim.c`, makes every call into PHP code under a handler of its own (`protect`), and the host functions are its
+1000 C trampolines: each calls the backend, which catches whatever the C++ code throws and returns the exception to throw, and
+the trampoline throws it once the C++ frame has returned. The interpreter's frames hold nothing that needs a destructor, so
+the `longjmp`s that cross them are safe under EDG's exceptions too. A C++ exception inside a script is a
+`NfcPoly\HostError` (a `RuntimeException`, so `catch (Exception $e)` rescues it), the original C++ exception again where the
+script did not; a `ScriptError` from a nested `Value::call` is thrown again as that very PHP exception. `class_name()` of a
+`ScriptError` is the PHP class, its backtrace `getTraceAsString()`'s lines, and a source that does not parse is a
+`SyntaxError`.
+
+**One runtime per process.** phpfe's runtime keeps its state in globals: one `Context` at a time can use `"php"` (a second
+is refused with `Error` while the first lives). What a context declares, its scripts' functions, classes, constants and global
+variables and the host's bindings, is forgotten when it ends (`phprt_world_reset`), so the next context starts afresh and may
+declare the same names. The runtime frees no object (`phprt.h`): a registered C++ object that entered PHP is released when the
+context ends, not when the script drops it. Each `eval` keeps its interpreted module for the life of the process (the runtime
+holds its functions) and takes one of the interpreter's 2048 C trampolines, so a process can run about 2000 evaluations.
+
+`tests/poly/host.cpp`'s `php_tests()` (78 checks) and `capi.c`'s PHP snippets cover the above.
+
 ## Lifetime
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
@@ -821,6 +921,10 @@ None of these is covered by a test unless stated.
 - `setup-poly-lua.sh` and `setup-poly-js.sh` fetch Lua and QuickJS-NG from GitHub at their pins, like `run_lua.sh`;
   `setup-poly-rb.sh` downloads nothing (Onigmo is the runtime's, `tests/mrbbc/runtime/onigmo.sh`), and Ruby needs `ruby` with Prism
   1.9.0 whenever a script is compiled; `setup-poly-astro.sh` fetches ko1/astro and needs `ruby` for ASTroGen on every build.
+- PHP: one `Context` at a time; objects are released when the context ends; about 2000 evaluations a process; a host class
+  cannot be subclassed in PHP (untested); the runtime's PHP preludes (SPL's `ArrayIterator`, Reflection, DateTime, ...) are
+  not loaded, so only what phprt has in C is there; an uncaught `exit()` or a fatal error of the runtime (a class declared
+  twice in a script) ends the process, as in a compiled PHP program; output (`echo`) goes to the process's stdout.
 - astro: no registered classes, 63-bit integers, no `...` expansion, one `Context` at a time, no bound-function arity count; see
   "astro: ASTro's luastro". luastro is a young sample: besides the `pcall` crash above, `f(x) ~= nil` on a multiple-result call
   returned the call's count instead of a boolean until the shim stopped reading `ret_info` after a call (the shim now takes the

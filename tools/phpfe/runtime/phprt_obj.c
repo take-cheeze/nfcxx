@@ -645,6 +645,34 @@ void phprt_run_main(const char *path) {
   phprt_include(&r, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
 }
 
+/* Runs the registered file PATH in the global scope, as the entry file runs, and gives the value it returns (its
+ * top-level `return`, else 1): lib/poly's PHP backend runs each eval so. */
+void phprt_run_file(PV *ret, const char *path) {
+  PV p = {0};
+  set_pstr(&p, cstr(path));
+  cur_symtab = globals_table();
+  phprt_include(ret, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
+}
+
+/* lib/poly's PHP backend (lib/poly/nfcpoly_php.cpp) gives each nfcpoly::Context a world of its own in the one runtime
+ * of the process: phprt_world_mark notes how many functions, classes, constants and global variables there are when the
+ * context starts, and phprt_world_reset forgets those declared since (the script's and the host's), newest first, so
+ * that the next context starts from the runtime's own declarations and may declare the same names. */
+void phprt_world_mark(int64_t mark[4]) {
+  init_builtins();
+  if (!functions) functions = new_arr(16);
+  PArr *t[4] = {functions, classes, constants, globals_table()};
+  for (int i = 0; i < 4; i++) mark[i] = t[i] ? t[i]->n : 0;
+}
+void phprt_world_reset(const int64_t mark[4]) {
+  PArr *t[4] = {functions, classes, constants, globals_table()};
+  for (int i = 0; i < 4; i++)
+    while (t[i] && t[i]->n > mark[i]) arr_remove(t[i], t[i]->n - 1);
+  cur_symtab = globals_table();
+}
+/* The class NAME, or NULL when there is none (no error, no autoload). */
+PClass *phprt_class_lookup(const char *name) { return find_class(name, (int64_t)strlen(name)); }
+
 /* Runs a prelude file (runtime/spl.php) for its declarations, in a scope of its own. */
 void phprt_run_prelude(PFn fn) {
   PArr *save_tab = cur_symtab;
