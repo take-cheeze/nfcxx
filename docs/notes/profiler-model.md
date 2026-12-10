@@ -66,6 +66,8 @@ threads; the first version uses only Amdahl.
 What exists (`tools/prof/prof2sql.c`, test `tests/prof/sqlite.sh`):
 
 - `runs(run_id, source, imported_at, format_version, events, threads, open_calls)`
+- `jit_regions` and `jit_insns`: the nfcast JIT's per-instruction samples (schema version 3, `docs/notes/profile-format.md`,
+  "JIT instruction samples"), joined to `sites` on `(run_id, site)`.
 - `sites(run_id, site, name, calls, inclusive_ns, exclusive_ns, self_instructions)`, key `(run_id, site)`. The last column
   is the compute count of a C site: callgrind's self Ir of its function, NULL unless prof2sql is given a callgrind file
   (`docs/notes/profiler.md`, "Compute counts").

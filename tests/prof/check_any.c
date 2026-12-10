@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
       }
       continue;
     }
-    if (ch.tid == 0xFFFFFFFEu || ch.tid == 0xFFFFFFFDu || ch.tid == 0xFFFFFFFCu) { /* machine, counters, site counts: count bytes */
+    if (ch.tid == 0xFFFFFFFEu || ch.tid == 0xFFFFFFFDu || ch.tid == 0xFFFFFFFCu || ch.tid == 0xFFFFFFFBu) { /* machine, counters, site counts, JIT samples: count bytes */
       if (fseek(f, (long)ch.count, SEEK_CUR) != 0) return fail("truncated machine description");
       continue;
     }

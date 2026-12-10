@@ -109,6 +109,18 @@ if [ "$(grep -c 'trap;' "$out/proved.ptx")" = 1 ] && grep -q 'vote.sync.any.pred
 else
   echo "proved checks: FAIL"; fail=1
 fi
+# 4b. the assume's warp trap is held to the end of its straight run (--assume-sink, on by default): in[tid] is read
+# before it, the tile store still comes after it; with --assume-sink=off it stays before the load. The 16 x 8 run below
+# shows that the sunk trap still stops the kernel before anything is written.
+lower_sm proved.cpp "$out/unsunk" --assume-sink=off || fail=1
+line_of() { grep -n -m1 -E "$1" "$2" | cut -d: -f1; }
+ld=$(line_of 'ld\.global\.f32' "$out/proved.ptx"); tr=$(line_of 'trap;' "$out/proved.ptx"); st=$(line_of 'st\.shared' "$out/proved.ptx")
+uld=$(line_of 'ld\.global\.f32' "$out/unsunk.ptx"); utr=$(line_of 'trap;' "$out/unsunk.ptx")
+if [ -n "$ld" ] && [ -n "$tr" ] && [ -n "$st" ] && [ "$ld" -lt "$tr" ] && [ "$tr" -lt "$st" ] && [ "$utr" -lt "$uld" ]; then
+  echo "assume trap sunk past the load: ok"
+else
+  echo "assume trap sunk past the load: FAIL (load $ld trap $tr store $st; off: trap $utr load $uld)"; fail=1
+fi
 if "$out/launch_proved" "$out/proved.cubin" $k 32 4; then echo "run proved: ok"; else echo "run proved: FAIL"; fail=1; fi
 st=0; "$out/launch_proved" "$out/proved.cubin" $k 16 8 >/dev/null 2>&1 || st=$?
 if [ $st = 3 ]; then echo "run proved, false assume traps: ok"; else echo "run proved, false assume traps: FAIL ($st)"; fail=1; fi
