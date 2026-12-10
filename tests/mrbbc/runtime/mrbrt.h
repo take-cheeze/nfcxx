@@ -678,6 +678,12 @@ long mrbbc_fret_take(void);
 void mrbbc_fret_give(double d);
 long mrbbc_fret_got(void);
 double *mrbbc_fret_slot(void);
+/* Float block results (mrb_lower.cpp's flt_blk) */
+void mrbbc_fret_ask_fpin(double d);
+double *mrbbc_fpin_slot(void);
+void mrbbc_it_push_flt(MV *st, double d);
+void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q);
+long mrbbc_flt_same(double a, double b);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
@@ -706,6 +712,10 @@ int mrbbc_new_stack_flt(MV *dst, const MV *cls, const MV *args, long n, void *ce
 void mrbbc_stk_escape(MV *v);
 void mrbbc_stk_fix(MV *v);
 long *mrbbc_stk_counter(void);
+/* a caller's slot that the method it calls next makes its returned instance in (NULL: none; mrbbc_new_stack then makes a
+ * heap one) */
+void mrbbc_sret_ask(void *rec);
+void *mrbbc_sret_take(void);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);

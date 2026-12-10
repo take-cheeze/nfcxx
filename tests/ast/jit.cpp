@@ -1,7 +1,7 @@
 // Checks of the machine-code tier for loops (docs/notes/ast.md, "JIT") through the C++ API: for each loop of the test programs the
 // JIT's result is the interpreter's, the counters say what the JIT did (compiled, entered, refused, a guard that failed), and a set of
 // generated integer loops (with wraparound, nested loops, breaks, and conditions) agree with the interpreter. Last, the sampling
-// profiler of the compiled loops (profile_section). The JIT runs on any host
+// profiler of the compiled loops (profile_section), and their counters (count_section). The JIT runs on any host
 // as far as these checks go; on a host that is not x86-64 Linux it refuses every loop, and the checks say so and pass.
 // Exit status 0 when every check passes.
 #include <csignal>
@@ -1410,6 +1410,99 @@ static void profile_section() {
   CHECK(prof::totals().total == 0);
 }
 
+// The counters of the loops (nfcast_jitprof.hpp, "count"; docs/notes/ast.md, "JIT counts"). Last, because counting stays on for every loop
+// compiled after count::enable. A loop with a branch taken on every other iteration: the instructions of its condition run once per
+// iteration the code ran (the first one ran in the interpreter: loop_threshold 1), those of the branch half as often, and the counts of
+// a loop whose State is gone are kept. Every case, table case and generated program then runs again with its counters: same results
+// (run.sh also runs this whole test with NFCAST_JIT_COUNT, so the objdump check covers the code with its counters).
+static void count_section(bool avail) {
+  namespace count = nfcast::jit::count;
+  count::enable("");
+  CHECK(count::enabled());
+  count::reset();
+  std::string res;
+  {
+    State S;
+    S.open_libs();
+    jit_on(S);
+    res = eval(S,
+               "local s = 0\n"
+               "for i = 1, 1000 do\n"
+               "  if i % 2 == 0 then\n"
+               "    s = s + 1\n"
+               "  end\n"
+               "end\n"
+               "return s");
+  }
+  CHECK(res == "500");
+  if (!avail) {
+    std::printf("skip the JIT's counters: the JIT is not available on this host\n");
+    return;
+  }
+  int loops = 0;
+  bool cond_ok = true, branch_ok = true, freed = true;
+  std::uint64_t ir = 0;
+  // The code runs iterations 2 to 1000 (the first ran in the interpreter: loop_threshold 1). Every instruction of line 4 (the branch) runs
+  // on the 500 even ones; every one of line 3 (the condition) on all 999, or on the 499 odd ones (the way past the branch), or never
+  // (the deopt of `%` by zero).
+  count::for_each([&](const count::LoopCounts& lc) {
+    ++loops;
+    freed = freed && lc.freed;
+    ir = lc.ir;
+    int n3 = 0, n4 = 0;
+    std::uint64_t sum = 0;
+    for (std::size_t k = 0; k < lc.insn_counts.size(); ++k) {
+      std::uint64_t n = lc.insn_counts[k];
+      sum += n;
+      if (lc.insn_lines[k] == 3) {
+        ++n3;
+        if (n != 999 && n != 499 && n != 0) cond_ok = false;
+      }
+      if (lc.insn_lines[k] == 4) {
+        ++n4;
+        if (n != 500) branch_ok = false;
+      }
+    }
+    if (sum != lc.ir || n3 == 0) cond_ok = false;
+    if (n4 == 0) branch_ok = false;
+  });
+  CHECK(loops == 1 && freed && ir > 0 && cond_ok && branch_ok);
+  std::printf("%s the counters of a loop: %llu instructions retired, line 3 on every iteration (or the odd ones), line 4 on every other one, kept after the "
+              "State is gone\n", loops == 1 && freed && cond_ok && branch_ok ? "ok  " : "FAIL", static_cast<unsigned long long>(ir));
+  int same = 0, total = 0;
+  for (const Case& c : cases) {
+    State A, B;
+    A.open_libs();
+    B.open_libs();
+    jit_on(B);
+    ++total;
+    same += without_nan_sign(eval(A, c.code)) == without_nan_sign(eval(B, c.code));
+  }
+  Rng r{0xFEEDFACE12345678ULL};
+  for (int k = 0; k < 60; ++k) {
+    gen_bits = k % 4 == 1;
+    gen_float = k % 4 == 2;
+    gen_mixed = k % 4 == 3;
+    std::string code = gen_mixed ? gen_mixed_program(r) : gen_float ? gen_float_program(r) : gen_program(r);
+    State A, B;
+    A.open_libs();
+    B.open_libs();
+    jit_on(B);
+    ++total;
+    same += without_nan_sign(eval(A, code)) == without_nan_sign(eval(B, code));
+  }
+  gen_bits = gen_float = gen_mixed = false;
+  CHECK(same == total);
+  std::uint32_t segs = 0, safe = 0;
+  count::for_each([&](const count::LoopCounts& lc) {
+    segs += lc.nseg;
+    safe += lc.flag_safe;
+  });
+  std::printf("%s %d programs with the counters in their loops give the interpreter's results (%u segments, %u of them counted without "
+              "touching the flags)\n", same == total ? "ok  " : "FAIL", total, segs, safe);
+  count::reset();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   // The default is off: no tier, no counters.
@@ -1765,6 +1858,7 @@ int main() {
   CHECK(gen_fail == 0);
 
   profile_section();
+  count_section(nfcast::jit::available());
 
   if (failures) std::printf("%d of %d check(s) failed\n", failures, checks);
   else std::printf("all %d checks passed\n", checks);

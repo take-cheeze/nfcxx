@@ -1681,7 +1681,8 @@ The sources, each sound on its own:
 Not a source: a guard that passed. After `x + y` the fast path knows `x` was a small integer, but the runtime's path
 joins it at the same place, so on that join nothing is known of `x`. Keeping the fact would need the code after the
 operator twice (the JIT has its side exit instead). Loop counters (`i += 1`) are therefore Integers, not small integers:
-their `+` may overflow.
+their `+` may overflow. A small loop of arithmetic does get that code twice ("Loops versioned on their operands' types",
+below).
 
 What drops facts:
 
@@ -1713,6 +1714,89 @@ the counters' Float paths. `reginfo_types.rb` checks loops, joins of an Integer 
 loop, a local made a String or `nil` in one branch, a block (called by `each`, later, and by a program operator) that
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
+
+#### Methods specialized by argument types
+
+MMC generates each method once per tuple of argument types. mrbbc lowered each method once (`mrb_m<n>`), so inside the
+body nothing was known of a parameter: every operator on one tested for a small integer and a Float at run time, and
+Mandelbrot's `2.0 * x / size` was not proved a Float because `size` is a parameter. Now a method can also have
+specialized entries, `mrb_m<n>_t<k>`. Each is the same body lowered again, with the type facts of its parameters seeded.
+A call site whose arguments' facts are proved calls the matching entry. The code is in `mrb_lower.cpp` (`spec_site`,
+`spec_call`, `spec_body`, `spec_hot`, `spec_useful`, `spec_loops`, `spec_lower_entries`, and the `seed` of
+`type_facts`).
+
+**The facts.** At a `SEND` or `SSEND` with 1 to 14 positional arguments and no keywords, the type facts give the kinds of
+`R[a+1] .. R[a+n]` (a small integer, an Integer or a Float; `spec_site`). An entry seeds them as the facts of `R1 .. Rn`
+after the body's `ENTER`. `type_facts` then runs as usual, so a parameter loses its fact where the dataflow says: when it
+is written (`x = x.to_s`, a multiple assignment), or where program code may run and a nested block sets it (`SETUPVAR`). The
+operators keep every path that the facts allow. An Integer parameter is any Integer, so `+`, `-` and `*` still test for
+overflow and box the result, or make a Bignum, as the generic body does. A small integer parameter skips only the tag
+test.
+
+**The call.** The lookup is unchanged (`mrbbc_find_ic` and the others). In `emit_method_branches`, the branch of method m
+calls `mrb_m<n>_t<k>` instead of `mrb_m<n>` (`spec_call`, one line at the branch). The argument vector, the block, the count
+and the keyword flag are the same, and so is the rest of the call: `multi_ret`'s and `flt_ret`'s requests are taken by
+the entry's `root_frame` as they are by the generic one. The arguments stay boxed values, so the caller and the entry share
+no state, and the nfcast-rb tiers need nothing. Every other path calls `mrb_m<n>`: another id (a redefinition, a
+`define_method`, a subclass's method), `method_missing`, `send` and `__send__`, the shared dispatcher (`--shared-dispatch`
+with several methods of the name), `super`, a call with a block (`pblk_*`) or with fused array arguments (`vargs_*`), a
+splat, keywords and a count that differs from the body's.
+
+**Which methods** (`spec_body`): a program body with required parameters only (a `&b` is allowed), no catch table, and at
+most 200 instructions with a loop or 60 without one. It cannot be an accessor, a `define_method` body, a run-time accessor
+or a pruned body. An entry is made on the first call that asks for it (`spec_call`), when four conditions hold:
+
+- the method has fewer than 4 entries;
+- the entries of the module stay within 4,000 instructions;
+- the site is hot (`spec_hot`): it is in a loop of its function or in a block, or the body has a loop of its own or
+  calls its own name;
+- the seeded facts prove more than the body's own facts at one of its operators or at one of the arguments of its calls
+  (`spec_useful`).
+
+Otherwise the site takes an existing entry whose facts are weaker: no fact, or an Integer for a small integer. If there is
+none, it calls the generic entry. An entry's own calls can ask for entries too. `fib(n - 1)` in the `(small integer)`
+entry of `fib` asks for the `(Integer)` one, which calls itself. `spec_lower_entries` lowers them after the blocks, until
+none is pending.
+
+**Unboxed Float arguments.** They are not passed. A Float argument arrives boxed, and its fact only drops the header test.
+Passing the double would need a request held by the runtime, as `mrbbc_fret_*` does for returns. The entry would also need
+the parameter as an unboxed local (`flt_local`), boxed on any other read. On the micro-benchmark below, the Float calls
+make 100,000 boxes, about 10 M of its 157.6 M instructions (`gc_alloc` and `raw_alloc`). The calls themselves cost more:
+the lookup (`find_ic_from`, 20 M), `mrbbc_method_enter_bind` and `mrbbc_bind` (29 M), `check_arity` (10 M) and the frame's
+clear. So only the facts are done.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel (`mandel(120)`) | 137.5 M | 110.1 M |
+| vec | 95.3 M | 93.7 M |
+| arrays | 72.3 M | 72.2 M |
+| nn | 38.3 M | 38.3 M |
+| `dot`, `clamp`, `lerp` with Integers and with Floats, 50,000 calls each; `fib(22)` | 171.8 M | 157.6 M |
+
+Valgrind instruction counts, layout 8, QBE; the outputs are the same. In Mandelbrot `size` is a small integer, so `ci` and
+`cr` are proved Floats. Their operators lose their tests, and `zr * zr + zi * zi < 4.0` can use the unboxed paths without
+a header test. On the micro-benchmark the bodies of `dot`, `lerp` and `clamp` fall from 17.7 M, 15.8 M and 9.4 M
+instructions to 11.2 M, 12.4 M and 5.3 M. The rest is the calls. Text grows by 11.5 KB for Mandelbrot's entry and by
+17.6 KB for the micro-benchmark's ten entries. `spec_arg_types.rb` covers several cases:
+
+- Integer and Float entries, with overflow into boxed Integers and Bignums at the edges of the layouts' small ranges;
+- NaN and the infinities, floor division and its remainder, and division by zero;
+- recursion, and more argument kinds than entries (String and Array arguments too);
+- a parameter retyped in the body, by a block and by a multiple assignment;
+- a `&b` method with and without a block, and a wrong count;
+- a subclass's override with `super`, `method_missing` and `__send__`;
+- a redefinition by `define_method` while the caller's loop runs, then by `def`.
+
+`rterr/spec_arg_types_raise.rb` covers an uncaught error raised in an entry.
+
+Not done:
+
+- facts of `self`'s class;
+- an entry for a call with a block, a splat or keywords, or for a method with optional parameters;
+- facts other than the three numeric kinds (a String, an Array, an instance of a program class);
+- Float arguments passed unboxed (see above);
+- entries chosen by a guard at run time, where the caller has no fact: that would need the facts of a passed guard (branch
+  refinement).
 
 #### Accessors at their call sites
 
@@ -2353,16 +2437,102 @@ arguments, `method_missing`, and a Fiber.
 
 Not done:
 
-- An instance a callee makes and returns (vec's `add`, `scale`): it would need a slot of the caller passed down, a return
-  into it, and a caller that knows which slot its result is in.
+- An instance a callee makes and returns (vec's `add`, `scale`): done, see "Objects a callee makes in its caller's slot"
+  below.
 - Scalar replacement (the instance variables in registers): every read of them is a send whose method the lookup decides,
   so the object would have to be made at any send that does not find the accessor, and the inlined accessor would read the
   register; with the sealed bodies the object is passed whole anyway.
-- Callees two levels down: a sealed body may pass a parameter only to an accessor. Passing it on to another sealed body would
-  need that body's caller to fix its registers too.
+- Callees two levels down: done, see "Sealed bodies that pass their parameters on" below.
 - Blocks, the main program, bodies with a catch table or a heap frame, and any opcode `esc_flow` does not model (as for the
   pools), and `new` with keywords, a splat, a block or an `initialize` that is not a simple one.
 - The 4-byte value of a 64-bit target.
+
+#### Objects a callee makes in its caller's slot
+
+`def add(o) = V.new(@x + o.x, @y + o.y)` is the most common shape of vec: the instance is made by the callee and returned,
+so "Objects kept on the stack" could not keep it (its sites are news of the frame itself), and the pools reused it at a new
+address each time, so the inline caches missed. MMC bump-allocates such objects in the frame of the caller one or two levels
+up. mrbbc now lets the caller hand its slot down: the callee's last new fills the caller's slot. The code is in
+`mrb_lower.cpp` (`sret_body_news`, `sret_prepare`, `sret_target`, `sret_site`, `sret_setup`, `sret_ask`, and three lines in
+`stk_prepare`, `stk_plan` and `stk_new_rec`) and in `mrbrt.c` (`mrbbc_sret_ask`, `mrbbc_sret_take`, and
+`mrbbc_new_stack` with a NULL slot).
+
+**The callee** (`sret_body_news`). A body `esc_flow` analyzes (as for the pools: no block, no catch table, only modeled
+opcodes) whose new of a simple initializer's arity (not a self send) is followed only by `MOVE`s of its value and the
+`RETURN` of it. The new is the body's last act, so nothing of the callee reads its parameters after the slot was filled
+again, even when its receiver was the object the slot held before (`acc = acc.add(d)`). Such a body takes the request on
+entry (root_frame, before anything can raise or call, as `mrbbc_fret_take`): a pointer, NULL when its caller did not ask.
+Its new calls `mrbbc_new_stack` with that pointer (`stk_new_rec`), which makes the instance in the slot as for a stack site,
+or does the simple new on the heap when the pointer is NULL. So a call from `send`, a block, the main program, a body that
+did not ask, or a caller that raised before the call makes a heap object as before.
+
+**The caller** (`sret_site`, in `stk_prepare`). A guarded call some method of whose name is such a body, and to which
+`esc_flow` gives a source bit (a producer), is a stack site under the same tests as a new: no register live after it, other
+than the one it writes, may hold the instance it made the time before; some send passes the result to a method that keeps
+nothing of it; no such send is in a loop the site is not in; and the program names nothing that sees frames. `stk_plan`
+then treats the result like a site's instance (escapes before stores, returns, operators and calls that do not keep it,
+the fix after a body moved it). In `emit_method_branches`, the branch of each such method asks with the slot
+(`mrbbc_sret_ask`, `sret_ask`) right before it calls the method's function; any other method of the name (an accessor,
+a body whose new is not its last act, a redefinition) is not asked and returns a heap object, which every escape and fix
+leaves alone. The request is the runtime's, so both tiers of nfcast-rb see it.
+
+**What the callee returns.** The callee is a producer, so its `RETURN` reports the instance to `mrbbc_esc_ret`, and the
+caller takes ownership (`mrbbc_esc_take`). `mrbbc_esc_ret` no longer tests the stack bit: a body's own stack objects are
+moved to the heap before any `RETURN` (`stk_plan`), and one made in the caller's slot is the caller's, which
+`mrbbc_obj_dead` never pools (it tests the bit). That test cost vec about 80 k instructions.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| vec | 95.40 M | 87.75 M | obj 5 (and 39,998 reused) to 3, with 40,000 on the stack |
+| vret (`b = a.add(d); c = b.scale(3)` and `acc = acc.add(d.scale(0.001))`, 200,000 steps each) | 1,557.1 M | 1,268.6 M | obj 400,002 (and 400,002 reused) to 3, with 1,000,000 on the stack |
+| Vec2 (`acc = acc.add(Vec2.new(...))`) | 999.1 M | 861.4 M | obj 200,001 to 2, with 800,000 on the stack |
+
+Valgrind instruction counts, layout 8, QBE (the Vec2 row includes "Sealed bodies that pass their parameters on" below,
+which does not change it). In vec, `mrbbc_getiv_ic_give` and `ivar_node` (10 M) fall out: the instance is at the same
+address at each step, so the caches hit; `new_stack` costs about what `new_simple`'s reuse did.
+
+`obj_sret.rb` covers a callee's instance read by accessors and sealed bodies, a callee with two returns of a new, the slot's
+previous object as the receiver and another site's object as the argument, the previous result passed back in, a global,
+an array, an ivar and a return that keep one, a variable that keeps the previous result (the site makes heap objects), a
+recursive producer, `dup`, `freeze`, `object_id`, `equal?`, Strings and Arrays held only by the object (run it with
+`MRBBC_GC_THRESHOLD=1` too), callers that do not ask (the main program, a block), an exception in the callee after it took
+the request, `method_missing`, an accessor redefined to keep self, the callee redefined to keep its operands in the instance
+it makes and to keep what it made, a redefined `initialize` with another layout, and a Fiber.
+
+Not done:
+
+- `def +(o) = V.new(...)` called as an operator (`a + b`): `ADD` of objects is the runtime's path, which `esc_flow` counts
+  as a use that lets both operands out, so its result and operands stay on the heap.
+- A callee whose new is not its last act (`r = V.new(...); r.normalize!; r`), and a caller two levels up (a producer that
+  returns another producer's result moves it to the heap at its `RETURN`).
+- Scalar replacement, blocks and bodies with a catch table, as for "Objects kept on the stack".
+
+#### Sealed bodies that pass their parameters on
+
+A *sealed* body ("Objects kept on the stack") could pass a parameter only to an accessor; `def near?(o, r) = dist2(o) < r *
+r` with `def dist2(o) = dx(o) * dx(o) + ...` let it out, and its caller made heap objects. A sealed body may now pass a
+parameter on to a guarded call, at any position (self and the arguments), when some method of the call's name keeps it: an
+accessor when it is only the receiver, or a body sealed at every position the call passes one at. The code is in
+`mrb_lower.cpp` (`stk_deep_bad`, `stk_deep_sealed`, `stk_deep_callees`, and two lines of `stk_plan`).
+
+- The sealed positions are a greatest fixpoint (`stk_deep_sealed`): every analyzed body starts sealed at all its parameters,
+  and `stk_sealed_of` drops a position when a call passes it to a name no method of which keeps it (`stk_deep_bad`), until
+  nothing changes. Recursion keeps its positions.
+- The bodies a callee may pass them to are callees too (`stk_deep_callees`, to a fixpoint), so each has a plan.
+- In a callee's plan, a call that passes its parameters on checks the number the lookup found against the accessors and the
+  sealed bodies, and escapes every register that may hold one of them for any other method, as a site does. After a call of
+  a body it compares the count of moves and replaces its registers that may hold a moved object (`mrbbc_stk_fix`), its
+  parameters included; its own caller then does the same after it returns, so each level fixes its own registers.
+
+| Program | Before | After | Allocations |
+| --- | --- | --- | --- |
+| deep (`a.near?(b, 5)` of two new instances, near? to dist2 to dx and dy, 200,000 steps) | 922.7 M | 812.5 M | obj 200,002 (and 199,999 reused) to 1, with 400,000 on the stack |
+
+`obj_stack_deep.rb` covers parameters passed on two and three levels down at self and argument positions, the same object at
+two positions, mutual recursion, a body that writes its own and its parameter's instance variables, Strings held only by the
+objects (with `MRBBC_GC_THRESHOLD=1`), the deepest body redefined to keep its parameter (every level above then holds the
+copy: `equal?` and a later write agree), `method_missing` two levels down, an instance variable added two levels down, and
+a Fiber.
 
 #### Array indexing inline
 
@@ -3057,6 +3227,167 @@ remaining Floats are the boxed arguments (`f`, `f - 0.5`) and `safe_div`'s quoti
 remaining Arrays are map's results. On the other
 benchmarks: arrays 72.3 M (72.3 M before), blocks 202.9 M (202.7 M), strings 118.4 M (118.4 M), vec 95.3 M (95.3 M), nn
 38.3 M (38.3 M), mandel 137.5 M (137.5 M) and iters 476.0 M (475.4 M), with the same allocations.
+
+#### Loops versioned on their operands' types
+
+The type facts (above) take nothing from a guard that passed: the runtime's path of an operator joins its fast path right
+after it, so nothing more is known of its operands there. A loop whose operands are parameters, or locals computed from
+them, therefore tests them on every iteration, and its counter is an Integer, not a small integer, since its `+` may
+overflow. MMC narrows a variable's type on each branch of a test (branch refinement) and the JIT compiles a trace from the
+types it saw, with a side exit when a guard fails. mrbbc now does both for one shape of loop, once per loop entry
+(`ver_loops` in `mrb_lower.cpp`):
+
+- **The copies.** A qualifying loop gets two more copies of its instructions, appended to the function's past the end of
+  the iseq (new pcs, labels of their own). A jump of a copy out of the loop (its exit, a `break`) goes to the original code.
+  `next` and `break` are `JMPUW`s, plain jumps in a function with no catch table, and `JMP`s in the copies.
+- **The guard.** On the fall-through into the loop's header (not its back edge), the lowered code tests the guard's
+  registers, and jumps to the fast copy's header when each holds what the guard asks: a small integer (the low bit of its
+  word) or a Float (the header test of the Float fast paths). An unboxed Float local (see "Float locals across a loop's back
+  edge") is read through its flag: set, it is a Float and not a small integer, and it is not boxed for the test.
+- **The fast copy.** `type_facts` takes the guarded kinds as the facts at the fast copy's header (with what holds before the
+  loop), and joins them with its back edge as in any loop. In the fast copy, a `+ - *` (and `ADDI`, `SUBI`, `ADDILV`,
+  `SUBILV`) of two proved small integers leaves the copy when its fast path fails (an overflow; for `*`, also factors past
+  half the word): after the runtime's path it boxes the Floats that operators of the copy left unboxed for a later reader
+  (the slow copy reads registers), and jumps to the slow copy's next instruction. On the path that stays, its result is a
+  small integer, so the counter and a sum stay proved: `i < n` compares words, `i * step` and `s + ...` have no tag
+  tests, and with Floats no header tests.
+- **The slow copy.** It starts at those exits with the facts that hold there (the fast copy's before the operator, and an
+  Integer in its result); they are landing pcs, so no straight-line state of the fast copy (KnownInts, Fused, unboxed
+  temporaries) is assumed there. Its back edge and a `next` go to the original header. The original loop is untouched: its
+  own straight-line state, and its facts, are the same as without the copies (the copies' facts at a pc are at least the
+  original's, so their exits do not weaken a join).
+
+All three run the same bytecode, so a fact the original code has at a pc holds of any execution that reaches it through a
+copy. A copy has the same liveness as the original, pc for pc, so the analyses that do not see the guard's edge or the
+exits' (live roots, the liveness of the unboxed temporaries) stay right. Integer's and Float's operators are the runtime's
+own whatever the program defines (see "Type facts"), so the guard needs no method lookup.
+
+A loop qualifies when the layout is a word layout (8 or 4), the function has no catch table and ends in a return, and the
+loop is a `while` or `until` shape: a back `JMP` to an earlier header, innermost (no other jump inside goes back past the
+header), of at most 48 instructions, all of them loads of constants, `MOVE`, `NOP`, `+ - * / == < <= > >=`, their
+immediate forms and the jumps. Nothing in it runs program code, so no block of the frame runs in it. The guard's
+registers are those the loop reads before it writes them, whose fact at the header is not a small integer or a Float.
+What each is asked to be is a guess, which costs only the guard when it is wrong: what it is when the loop is entered
+(`zr = 0.0; i = 0` before the loop), else a small integer, or a Float when its value meets a Float in an operator of the
+body (`t = zr * zr - zi * zi + cr`). A guarded kind must survive the back edge of the fast copy (`s = s / 2.0 if ...`
+drops `s`), each guarded register must take out an operator's test, and there must be two such tests at least.
+`--no-ver-loops` turns it off.
+
+| Program | Before | After |
+| --- | --- | --- |
+| mandel | 137.5 M | 109.4 M |
+| `sum_to(100_000, 3)` 20 times | 210.4 M | 144.4 M |
+| `sum_to(100_000, 0.5)` 20 times | 182.4 M | 182.4 M |
+| both | 392.4 M | 326.4 M |
+| `fsum` (Float and Integer steps) and a triangular double loop | 282.9 M | 209.6 M |
+
+Valgrind instruction counts, layout 8, QBE. `sum_to(n, step)` is `s = 0; i = 0; while i < n; s += i * step; i += 1;
+end`; with a Float step its sum starts as the Integer 0 and turns into a Float, so the guess (a small integer `step`) fails
+and the original loop runs, as before. Mandelbrot's inner loop is versioned on `cr` and `ci` (Floats: they meet `zr * zr`)
+and its counter: its Float operators lose their header tests and its counter its overflow paths. nn, vec, arrays, iters,
+blocks and strings have no qualifying loop (their loops call methods, index Arrays or run blocks) and keep their counts
+(nn 33.5 M, vec 95.4 M, arrays 72.3 M, iters 479.5 M, blocks 203.6 M, strings 118.8 M). `ver_loops.rb` checks the
+guard's failures (Floats, Bignums and `nil` as operands), overflow in the middle of an iteration in layouts 4 and 8 (the
+exits), `break`, `next`, `until`, nested loops, a local that turns into a Float, unboxed Float locals at the entry, and
+loops of the main program and of a block.
+
+Not done:
+
+- Branch refinement on `is_a?`, `kind_of?`, `instance_of?`, `nil?` and `== nil`. In an open world the test's result says
+  nothing unless `is_a?` and the constant are the builtins, which only a run-time lookup tells; a fact on the taken branch
+  would then need that branch twice (one copy per outcome of the lookup), as the loops here have. The type facts know
+  only small integers, Integers and Floats, so `nil?` and truthiness would give nothing to the operators yet.
+- Facts from an operator's own test outside such a loop (the next `a * b` after `a + b` tests again): it needs the code
+  after the operator twice, which the copies give only inside a versioned loop.
+- Loops with a send, an index (`GETIDX`, nn's `w[j] * row[j]`) or a block, outer loops, and a second fast copy for the other
+  guess (`sum_to(n, 0.5)`, whose sum is an Integer when the loop is entered).
+
+#### Float block results and Float readers
+
+Four of the gaps that "Floats across calls", "Float items of Arrays" and "Wider Float returns" left, in the layouts where
+the lowered code reads Floats (`flt_inline`). `float_blk_results.rb` covers them all.
+
+- **Float block results** (`flt_blk`, `emit_flt_iter_loop`, `mrb_lower.cpp`). A block that an inline loop of `sum`,
+  `inject` (with or without a value) or `map` runs (`iter_inline_sites` of its creator), with no catch table, whose RETURN
+  comes right after a `+ - * /` (or returns a local such a result is moved into) takes a request on entry, as a method of
+  `flt_ret` does (`root_frame`: `mrbbc_fret_take`), and gives its Float unboxed at that RETURN (`emit_fret_give`). The site
+  runs a loop of its own first: each call asks (`mrbbc_fret_ask`) and takes what the block gave (`emit_fret_got`). While
+  the block gives Floats, `sum` adds them in a double (the total so far starts from `st[7]`, an Integer or a Float, as
+  `Integer#+` and `Float#+` add), `inject` keeps the accumulator in a double, and `map` pushes each one as an unboxed item
+  of its result (`mrbbc_it_push_flt`: the word 8 and the double in `fd`, the representation of "Float items of Arrays",
+  while the loop's Array has room). The first value the block does not give so (an Integer, a String, `nil`) boxes the
+  accumulator into `st[7]`, takes the site's own step and goes on in the site's own loop, which is unchanged: a loop of
+  Integers pays one request. The end of the loop and a `break` box the accumulator before `mrbbc_it_end`. Any other caller
+  of the block (a yield of the runtime, the site's other path) asks nothing and gets a value.
+- **inject's accumulator** (flt_blk's `fpin`). The accumulator is the next step's first block argument (`st[4] = st[7]`),
+  so keeping it unboxed needs the block to take it unboxed too. An inject block of exactly two required parameters whose
+  first (R1) no nested block reads or sets makes R1 one of its unboxed Float locals (`flt_local`): the loop stages the
+  double with the request (`mrbbc_fret_ask_fpin`, bit 2 of the request), and the block's start sets R1's pair from it
+  (`flt_fpin_take`); its ENTER leaves R1's pair alone and fills the slot with an older value, still valid for the collector.
+  An inject block that does not take it is not asked (its argument must be a value).
+- **Map's results and `Array.new(n, 0.0)`**. `mrbbc_it_push_flt` sets the Array's `fitems` bit, which `ary_flt_seen` had
+  cleared "for good" until now: map's result is the loop's own Array, which nothing else reaches until `mrbbc_it_end` gives
+  it out, so no runtime code holds its items. `mrbbc_array_new` (whose only caller is the lowered code's `new`) sets the
+  bit on an Array of copies of a Float, so `w[j] += ...` stores into it unboxed as into a literal's. `fitem_map_scan`
+  turns `Shared::fitems` on for a program with a `map` whose block computes, so the inline GETIDX tests for the word 8.
+  Every runtime read still goes through `ary_of`, which boxes the items first.
+- **Float readers** (`fret_reader_body`, `fret_reader`, `emit_reader_getiv`). A method of no parameters whose body is only
+  `GETIV; RETURN` (`def x = @x`) takes a request on entry and, asked, gives the double of a variable that holds its Float
+  unboxed (`MRBBC_W_FLTIV`, emit_getiv's give) instead of a value. Its callers ask only when the call's value is read by a
+  Float operator (`fret_site`'s `kFretAcc`, the rule of an inlined `attr_reader`), so the variable's own box, made when
+  another read needs a value, stays the only box of that Float. It is not a `fret_target`, so a method that returns its
+  value (`def fwd = x`) is not given the double.
+- **The identity of copied locals** (`flt_local_partners`, `flt_local_box`, `flt_local_share`, `mrbbc_flt_box_share`,
+  `mrbbc_flt_same`). `c = a * b; d = c; c.equal?(d)` was false (mruby: true): a MOVE of an unboxed local into another
+  copied the double, and each local made its own box. The partners of a local are the (up to two) locals a MOVE copies it
+  from or to. When one is boxed, a partner that still holds the same bits unboxed takes the same box, and a partner whose
+  slot holds a Float of the same bits gives its box. mruby's word-boxed Float's identity is its bits, so sharing a box of
+  equal bits never makes `equal?` true where mruby says false. (A partner's slot may have been cleared by "Live roots"
+  before it is read, so the first rule is the one that matters.) An inject block's `a = s` copy of its unboxed accumulator
+  needs it too.
+
+The protocols are the runtime's state (`mrbbc_fret_req`, `mrbbc_fpin_d`), so both tiers of nfcast-rb see them. The block
+heuristic: a block with no Float literal whose value operator reads an Integer literal (`x * 2`), or whose inject starts
+from an Integer literal (`inject(0)`), or whose receiver is a Range made right before it (`(1..n).map`: a Range walks
+Integers only), is left alone, as its loop is likely one of Integers and the block's take would cost it. Any other loop
+of Integers pays one request per run of the loop before it goes on in the site's own loop: a 2-item `*args` map called
+200,000 times costs 1% more instructions. `float_blk_results.rb` covers sum, inject and map of Floats, Integers, Strings, `nil` and mixes, Hash and Range
+receivers, `next` and `break` with values, a raise in the block, a Bignum total, an accumulator read by a nested block, by
+`<<` and copied into a local and compared with `equal?`, map's results read by index, by the runtime's readers and
+mutated, `Array.new` of Floats and of Integers, frozen, readers of Floats, Integers and Strings, a reader redefined at run
+time, and copied locals compared with `equal?`.
+
+| Program | flt before | flt after | Before | After |
+| --- | --- | --- | --- | --- |
+| sum (`xs.sum { \|x\| x * 1.5 }`, 100 items, 2,000 times) | 402,100 | 4,100 | 113.7 M | 50.6 M |
+| inject (`xs.inject(0.0) { \|s, x\| s + x * 1.5 }`) | 202,100 | 4,100 | 89.6 M | 66.5 M |
+| map (`xs.map { \|x\| x * 2.0 + 1.0 }`, two items read) | 202,100 | 4,100 | 90.4 M | 65.4 M |
+| sum, inject, inject without a value and map together | 1,000,100 | 10,100 | 389.4 M | 239.6 M |
+| a reader `def x = @x` read by operators, 200,000 times | 400,001 | 200,001 | 320.3 M | 307.9 M |
+| `w = Array.new(8, 0.0)`, `w[j] += 0.001 * j`, 400,000 stores | 400,001 | 1 | 129.1 M | 67.9 M |
+
+Valgrind instruction counts, layout 8, QBE. The reader benchmark's other 200,000 Floats are the value of its `step`
+method, a SETIV's Float that the method returns. On the other benchmarks: nn 33.5 M (33.5 M before), vec 95.4 M (95.4 M),
+mandel 137.5 M (137.5 M), arrays 72.3 M (72.3 M), blocks 203.6 M (203.6 M), strings 118.8 M (118.8 M) and iters 479.5 M
+(479.5 M), with the same allocations.
+
+Not done:
+
+- Float locals of a function with a catch table. Its protected regions are functions of their own (`Region`,
+  `mrbbc_protect`), and a raise leaves a region by a long jump, so a double kept in a region function's SSA value is lost
+  when the rescue clause reads the local's slot. Keeping them would need the pairs in memory the outer function can read
+  (the frame's registers hold values only, which the collector reads) and a materialize before every instruction of a
+  region that may raise, or the doubles boxed at every exit of a region and on its error path. A Float returned from inside
+  a region (`a / b rescue 0.0`) needs the request kept in the frame for the region's functions.
+- Float locals that a block reads or writes (upvars). The creator's slot is the only place both functions see, and it holds
+  values; a box mutated in place would need a proof that no other reference to it exists (a GETUPVAR into anything but an
+  operator would copy it), and a mark that the block runs from an inline loop, not from a closure that may outlive it.
+- A Float block result of the other loops (each_with_object, a `+=` of an upvar in `each`), an inject block whose
+  accumulator a nested block reads, and the blockless `sum` of Floats (the runtime's `vals_sum` takes Integers).
+- Map's unboxed items reach the runtime boxed: a `map` whose result goes to another inline loop (`ys.sum { }`, `ys.each`)
+  is read through `ary_of` by `mrbbc_it_begin`, which boxes them all; only reads by index keep them unboxed.
+- A reader of more than `GETIV; RETURN` (`def x = @x * 1.0`, `def x; @x; end` with a line of code before), and readers
+  with parameters.
 
 ### Opcodes
 
