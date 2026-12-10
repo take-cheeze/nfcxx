@@ -8,6 +8,7 @@ require 'shellwords'
 require 'tmpdir'
 require 'fileutils'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
+require_relative '../../bc2cpp/tools/script_world/reference_ruby'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -33,14 +34,16 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
            .to_h { |key| [key, nil] }
   env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => File.join(dir, 'no-world'), 'OUT_DIR' => dir,
              'OUT_SYMBOL' => 'host', 'BC2CPP_MRBBC_LOWER' => lower)
+  # the lowering and the emitter start without re-resolving the Gemfile (reference_ruby.rb: the same gems load)
+  ruby_env, ruby = ScriptWorldReferenceRuby.command
   build = lambda do |value, name, sources, hosted = true, natives: []|
     lower_env = natives.empty? ? env : env.merge('BC2CPP_MRBBC_NATIVE' => natives.join(','))
-    ir, err, result = Open3.capture3(lower_env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+    ir, err, result = Open3.capture3(ruby_env.merge(lower_env), *ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                   "--mrbbc-value=#{value}", *sources)
     check.call("lower #{name}: #{err}", result.success?)
     ir_path = File.join(dir, "#{name}.ir")
     File.binwrite(ir_path, ir)
-    ssa, err, result = Open3.capture3(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
+    ssa, err, result = Open3.capture3(ruby_env, *ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
     check.call("emit #{name}: #{err}", result.success?)
     ssa_path = File.join(dir, "#{name}.ssa")
     File.write(ssa_path, ssa)

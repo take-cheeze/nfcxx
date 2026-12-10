@@ -23,6 +23,8 @@ require "rbconfig"
 require_relative "nfcxx-setup"
 require_relative "nfcxx-cu-cpp2-args"
 require_relative "nfcxx-mrbbc"
+require_relative "nfcxx-loop"
+require_relative "nfcxx-sycl"
 
 module NfcxxSetupArgs
   module_function
@@ -45,13 +47,13 @@ module NfcxxSetupArgs
     @loop_states[argv] = loop_state_uncached(argv, env)
   end
 
+  # the loop's full state (`ruby scripts/nfcxx-loop.rb --nfcxx-env=... ARG...`), run in this process (loop_main_captured: the same
+  # output and status, without a Ruby process of its own)
   def loop_state_uncached(argv, env)
-    ruby = env["RUBY"] || RbConfig.ruby
     config = env.select { |k, _| k.start_with?("NFCXX_") || k == "CUDA_HOME" || k == "ROCM" }
                 .map { |k, v| "--nfcxx-env=#{k}=#{v}" }
-    out, status = Open3.capture2(ruby, File.join(ROOT, "scripts", "nfcxx-loop.rb"), *config,
-                                 "--nfcxx-uid=#{Process.uid}", "--nfcxx-tmpdir=#{env["TMPDIR"]}", *argv, err: File::NULL)
-    return nil unless status.success? && out.start_with?("std=")
+    out, _err, status = loop_main_captured([*config, "--nfcxx-uid=#{Process.uid}", "--nfcxx-tmpdir=#{env["TMPDIR"]}", *argv])
+    return nil unless status == 0 && out.start_with?("std=")
 
     scalars = {}
     arrays = Hash.new { |h, k| h[k] = [] }
@@ -203,13 +205,27 @@ module NfcxxSetupArgs
     edg = File.join(env["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : env["EDG_BUILD"], "bin")
     return true if (ncpp > 0 || s["emit_c"] == "1" || (nobj > 0 && cfiles.empty?)) && !File.executable?(File.join(edg, "eccp"))
 
-    ruby = env["RUBY"] || RbConfig.ruby
     # the SYCL check (scripts/nfcxx-sycl.rb check, exit 0: the bash runs the two passes instead). Anything a check writes to
     # stderr (a missing source, for the module scan) is the bash's to print, before its setup: such a command is deferred.
-    sycl_out, sycl_err, sycl_st = Open3.capture3(ruby, File.join(ROOT, "scripts", "nfcxx-sycl.rb"), "check", *argv)
-    return true if sycl_st.success? || !sycl_err.empty?
+    # The check runs in this process (NfcxxSycl.applies?, what the script's check exits with); an error, which would have
+    # ended the script with its message on stderr, defers too.
+    sycl_check(argv)
+  end
 
-    false
+  # true when `ruby scripts/nfcxx-sycl.rb check ARG...` exits 0 or writes to stderr
+  def sycl_check(argv)
+    require "stringio"
+    err = StringIO.new
+    saved = $stderr
+    $stderr = err
+    applies = begin
+      NfcxxSycl.applies?(argv)
+    rescue StandardError
+      return true
+    ensure
+      $stderr = saved
+    end
+    applies || !err.string.empty?
   end
 
   # the refusals before the oracle, as [input, setup]: input is the CUDA, .cpp2 and module refusals (scripts/nfcxx-cu-cpp2-args.rb,
