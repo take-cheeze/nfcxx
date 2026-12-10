@@ -2734,8 +2734,10 @@ functions.each do |fn|
 
   regi = 100
   stmts = []
+  # A flag starts at its `let dfN = V;` value (1 for a value that may be moved on some paths only).
+  dfinit = body.scan(/^\tlet df(\d+) = (\d+);/).to_h { |d, v| [d.to_i, v.to_i] }
   dfidx.each do |d|
-    stmts << "(store bool $\"df#{d}\" (const bool 0))"
+    stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
   locals.each do |n, t|
     sz, _ = type_size_align(t, types)

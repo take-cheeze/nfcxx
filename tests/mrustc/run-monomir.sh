@@ -44,6 +44,7 @@ check bits tests/mrustc/bits.rs $'34567812 81234567 f0123456789abcde fff7\n78563
 check strmatch tests/mrustc/strmatch.rs $'[1, 2, 3, 0, 0]\n[0, 49, 0, 49, 50] ["ςx", ""]'
 check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16 8 5\nzst 0'
 check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
+check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]
