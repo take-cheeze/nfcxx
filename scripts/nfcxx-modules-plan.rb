@@ -16,8 +16,10 @@
 #      --modules_directory DIR, and --create_module_interface DIR/NAME.eifc for an interface unit (scripts/nfcxx-modscan.rb
 #      decl-name).
 #
-# The scans and the build run as the same commands the bash ran (the child processes print their own messages on the
-# driver's streams), so their output and statuses are theirs. The state comes from the body as NUL-terminated records
+# The build runs as the same command the bash ran (the child process prints its own messages on the driver's streams), so
+# its output and status are its own. The scans are NfcxxModscan's (scripts/nfcxx-modscan-core.rb, which this file requires), made in
+# this process when ROOT is this checkout (no Ruby start per source); a source they cannot read (a system error) runs the
+# script, so its message and status are the script's. For another ROOT (a test's tree) every scan runs that tree's script. The state comes from the body as NUL-terminated records
 # (scripts/driver-state.rb, the bash's state_put); the groups are:
 #   root         the repository (nfcxx and its scripts are under it)
 #   out          the -o output
@@ -39,6 +41,7 @@
 require "open3"
 require "rbconfig"
 require_relative "driver-state"
+require_relative "nfcxx-modscan-core"
 
 OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17].freeze
 
@@ -65,6 +68,48 @@ def refuse(message)
   exit 2
 end
 
+# the repository this file is in: the scans of a ROOT that is this one are made in this process
+OWN_ROOT = File.expand_path("..", __dir__)
+
+# `RUBY SCAN is-module PATH` succeeds (OWN: in this process)
+def scan_module?(own, ruby, scan, path)
+  if own
+    begin
+      return NfcxxModscan.module_src?(path)
+    rescue SystemCallError
+      nil
+    end
+  end
+  run_status(ruby, scan, "is-module", path) == 0
+end
+
+# the status of `RUBY SCAN check PATH`, its message on stderr (OWN: in this process)
+def scan_check(own, ruby, scan, path)
+  if own
+    begin
+      rc, msg = NfcxxModscan.check_source(path)
+      warn msg unless rc.zero?
+      return rc
+    rescue SystemCallError
+      nil
+    end
+  end
+  run_status(ruby, scan, "check", path)
+end
+
+# [NAME, status] of `RUBY SCAN decl-name PATH` (its output without the newline; OWN: in this process)
+def scan_decl_name(own, ruby, scan, path)
+  if own
+    begin
+      return [NfcxxModscan.decl_name(path).to_s, 0]
+    rescue SystemCallError
+      nil
+    end
+  end
+  name, st = Open3.capture2(ruby, scan, "decl-name", path)
+  [name.sub(/\n+\z/, ""), st.success? ? 0 : status_of(st)]
+end
+
 def write_reply(path, groups)
   File.open(path, "wb") do |io|
     DriverState.write_groups(io, groups)
@@ -86,9 +131,10 @@ def main(state_path, reply_path)
   ruby = ENV.fetch("RUBY", "").empty? ? "ruby" : ENV["RUBY"]
   scan = File.join(root, "scripts", "nfcxx-modscan.rb")
   build = File.join(root, "scripts", "nfcxx-modules.rb")
+  own = File.expand_path(root) == OWN_ROOT
 
   # 1. the scan of every source (the bash read them all: is-module's status is the test, and a failure is its message)
-  flags = srcs.map { |s| run_status(ruby, scan, "is-module", s) == 0 }
+  flags = srcs.map { |s| scan_module?(own, ruby, scan, s) }
   modules = flags.any?
   unless modules
     write_reply(reply_path, [["modules", ["0"]], ["modopts", []]])
@@ -100,7 +146,7 @@ def main(state_path, reply_path)
   refuse("nfcxx: --emit-c does not support C++ modules yet (docs/notes/modules.md)") unless emit_c == "0"
   refuse("nfcxx: C sources cannot be built with C++ modules yet (docs/notes/modules.md)") unless cfiles.empty?
   srcs.each do |s|
-    st = run_status(ruby, scan, "check", s)
+    st = scan_check(own, ruby, scan, s)
     exit(st) unless st.zero?
   end
 
@@ -117,9 +163,8 @@ def main(state_path, reply_path)
   st = run_status("mkdir", "-p", dir)
   exit(st) unless st.zero?
   dir = File.realpath(dir)
-  name, decl_st = Open3.capture2(ruby, scan, "decl-name", srcs[0])
-  exit(status_of(decl_st)) unless decl_st.success?
-  name = name.sub(/\n+\z/, "")
+  name, decl_st = scan_decl_name(own, ruby, scan, srcs[0])
+  exit(decl_st) unless decl_st.zero?
   opts = ["--modules", "--modules_directory", dir]
   opts += ["--create_module_interface", "#{dir}/#{name}.eifc"] unless name.empty?
   write_reply(reply_path, [["modules", ["1"]], ["modopts", opts]])

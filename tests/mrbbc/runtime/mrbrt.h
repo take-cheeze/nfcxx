@@ -992,6 +992,8 @@ void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_exit(MV *dst, const MV *status);
 /* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
 void mrbbc_abort(MV *dst, const MV *msg, long argc);
+/* at_exit { ... }: the block runs when the program ends (see mrbbc_at_exit in mrbrt.c); dst is the block */
+void mrbbc_at_exit(MV *dst, const MV *blk);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */

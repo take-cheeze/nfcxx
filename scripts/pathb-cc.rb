@@ -14,14 +14,16 @@
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
+require "open3"
 require "tmpdir"
 require "rbconfig"
 require_relative "host-sys"
 require_relative "nfcxx-mrbbc"
 require_relative "pathb-vec-helpers"
 
-ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
-RUBY = ENV["RUBY"].to_s.empty? ? RbConfig.ruby : ENV["RUBY"]
+ROOT = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
+# (a compiled build, scripts/nfcxx-mrbbc.rb, has no RbConfig: the ruby on PATH)
+RUBY = ENV["RUBY"].to_s.empty? ? (defined?(RbConfig) ? RbConfig.ruby : "ruby") : ENV["RUBY"]
 
 def die(message, status = 2)
   warn message
@@ -67,6 +69,16 @@ def ir_opt_cmd(size)
   return ruby unless forced || size <= max
   exe = NfcxxMrbbc.exe("pathb-ir-opt")
   exe ? [exe] : ruby
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
+end
+
+# The command of scripts/pathb-dump.rb, the front end's stage: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-dump; the
+# same arguments, output and status) when it is built and fresh, else the script. NFCXX_PATHB_DUMP_BACKEND=ruby always runs
+# the script; =mrbbc always the helper (and refuses when it is not built and fresh).
+def dump_cmd
+  exe = NfcxxMrbbc.exe("pathb-dump")
+  exe ? [exe] : [File.join(ROOT, "scripts", "pathb-dump.rb")]
 rescue NfcxxMrbbc::Unavailable => e
   die(e.message)
 end
@@ -228,22 +240,24 @@ if debug_on == 1
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
 end
 
-# run a stage under --timeout (timeout(1) when it is there): its status
+# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
 def tmo_status(timeout_s, *cmd, **io)
+  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
   if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
-    status_of("timeout", "-k", "5", timeout_s, *cmd, **io)
+    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
   else
-    status_of(*cmd, **io)
+    status_of(*env, *cmd, **io)
   end
 end
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
 vec_list = File.join(tmp, "#{n}.vh")
-ENV["NFCXX_IR_VEC_HELPERS"] = vec_list
+# (the front end's environment, not ENV, which a compiled build cannot change: the front end is the one that reads it)
+vec_env = { "NFCXX_IR_VEC_HELPERS" => vec_list }
 vec_obj = nil
 if ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
-  frc = tmo_status(timeout_s, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", *dump_opts, *opts, src, out: ir)
+  frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
   warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
   exit frc unless frc == 0
   if File.size?(vec_list)
@@ -313,9 +327,11 @@ ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
+# the host's uname -s and -m, read once
+uname_s = Open3.capture2("uname", "-s")[0].chomp
+uname_m = Open3.capture2("uname", "-m")[0].chomp
 if vectorize.nil?
-  vectorize = emitter == "ssa" && IO.popen(["uname", "-s"], &:read).chomp == "Linux" &&
-              IO.popen(["uname", "-m"], &:read).chomp == "x86_64" ? 1 : 0
+  vectorize = emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" ? 1 : 0
 end
 ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
@@ -330,10 +346,8 @@ if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1
 end
 # The mruby emitter only: on Darwin and arm64 an extern data object is read through the GOT
 emitopt = []
-uname_s = IO.popen(["uname", "-s"], &:read).chomp
-uname_m = IO.popen(["uname", "-m"], &:read).chomp
 emitopt << "--extern-data-got" if uname_s == "Darwin" || %w[aarch64 arm64].include?(uname_m)
-x87 = ENV["PATHB_X87_TARGET"].to_s.empty? ? IO.popen(["uname", "-m"], &:read).chomp : ENV["PATHB_X87_TARGET"]
+x87 = ENV["PATHB_X87_TARGET"].to_s.empty? ? uname_m : ENV["PATHB_X87_TARGET"]
 emitopt << "--x87-target=#{x87}"
 unless %w[ssa mruby].include?(emitter)
   die("pathb-cc: --emitter (NFCXX_PATHB_EMITTER) must be ssa or mruby, not '#{emitter}'")

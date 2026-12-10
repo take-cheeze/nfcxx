@@ -231,6 +231,15 @@ module NfcxxBody
     File.join(ROOT, "scripts", name)
   end
 
+  # the command of the script NAME (a file under scripts/) that runs as a program of its own (its #! line): its compiled helper
+  # when one is registered for it (NfcxxMrbbc::HELPER_LIST, script:) and is built and fresh, else the script. The helper takes
+  # the same arguments and gives the same output and status.
+  def program_cmd(name)
+    helper = NfcxxMrbbc.for_script(name)
+    exe = helper && mrbbc_exe(helper.name)
+    exe ? [exe] : [script(name)]
+  end
+
   def flags_from(names)
     names.select { |n| flag?(n) }
   end
@@ -654,9 +663,9 @@ module NfcxxBody
         fail!("nfcxx: Path B (--backend=pathb) compiles freestanding programs on x86-64 and aarch64 Linux and arm64 macOS only", 2)
       end
       fail!("nfcxx: QBE not built; run scripts/setup-qbe.sh", 2) unless File.executable?(File.join(ROOT, "build", "qbe", "qbe"))
-      @env["NFCXX_CC"] = File.join(ROOT, "scripts", "gcc-cc.rb")
+      @env["NFCXX_CC"] = program_cmd("gcc-cc.rb")[0]
     when "gcc"
-      @env["NFCXX_CC"] = File.join(ROOT, "scripts", "gcc-cc.rb")
+      @env["NFCXX_CC"] = program_cmd("gcc-cc.rb")[0]
     else
       fail!("nfcxx: unknown backend '#{v("backend")}'", 2)
     end
@@ -706,7 +715,7 @@ module NfcxxBody
       s = ""
       pb_tables = v("backend") == "pathb" && File.file?(File.join(File.dirname(@env["PATHB_CPFE"] || File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe")), "eh-tables"))
       unless !flag?("eh_shim_on") || pb_tables
-        s, shim_err, _st = capture(File.join(ROOT, "scripts", "ehshim.rb"))
+        s, shim_err, _st = capture(*program_cmd("ehshim.rb"))
         $stderr.write(shim_err)
         s = s.chomp
       end
@@ -755,7 +764,7 @@ module NfcxxBody
   end
 
   def pathb_cc(args)
-    run_cmd(File.join(ROOT, "scripts", "pathb-cc.rb"), *args, env: @env)
+    run_cmd(*program_cmd("pathb-cc.rb"), *args, env: @env)
   end
 
   def c_inputs
@@ -802,7 +811,7 @@ module NfcxxBody
           end
           linkf << f
         end
-        ldrt, = capture(File.join(ROOT, "scripts", "pathb-ldrt.rb"))
+        ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
         cxx = RbConfig::CONFIG["host_os"] =~ /darwin/ ? ["-lc++"] : ["-lstdc++"]
         atomic = RbConfig::CONFIG["host_os"] =~ /darwin/ ? [] : ["-latomic"]
         st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *a("cobjs"), *linkf, *cvla, "-o", v("out"), ldrt.chomp,
@@ -966,12 +975,13 @@ module NfcxxBody
       jobs = [ptus.size, [(@env["NFCXX_JOBS"] || Etc.nprocessors).to_i, 1].max].min
       t = trace_start
       queue = ptus.dup
+      pb_cmd = program_cmd("pathb-cc.rb")
       running = {}
       statuses = {}
       while !queue.empty? || !running.empty?
         while running.size < jobs && !queue.empty?
           f, o = queue.shift
-          pid = Process.spawn(@env, File.join(ROOT, "scripts", "pathb-cc.rb"), *common_pb, f, "-o", o)
+          pid = Process.spawn(@env, *pb_cmd, *common_pb, f, "-o", o)
           running[pid] = f
         end
         pid, st = Process.wait2
@@ -985,7 +995,7 @@ module NfcxxBody
       end
     end
     t = trace_start
-    ldrt, = capture(File.join(ROOT, "scripts", "pathb-ldrt.rb"))
+    ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
     darwin = RbConfig::CONFIG["host_os"] =~ /darwin/
     cxx = darwin ? "-lc++" : "-lstdc++ -lgcc_s"
     atomic = darwin ? "" : "-latomic"

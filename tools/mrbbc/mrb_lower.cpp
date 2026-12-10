@@ -4167,12 +4167,13 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
              name == "mtime" ||
              name == "atime") && n == 1) ||
            (name == "utime" && n >= 2) ||
-           ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
+           ((name == "delete" || name == "unlink") && n != 0) || ((name == "rename" || name == "symlink") && n == 2) || (name == "chmod" && any && n != 1);
   }
   if (cls == "Dir") {
     return ((name == "entries" || name == "children" || name == "rmdir" || name == "delete" || name == "unlink" ||
              name == "empty?" || name == "glob") && n == 1) ||
-           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any);
+           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any) ||
+           (name == "mktmpdir" && n == 1);
   }
   if (cls == "FileUtils") {
     return ((name == "mkdir_p" || name == "makedirs" || name == "mkpath" || name == "rm_rf" || name == "rm_r" ||
@@ -4432,6 +4433,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // File.basename(path) and File.extname(path) on the constant File: the host's (mrbbc_send_more) also when the program
+  // defines a method of the name (a top-level basename, private on every object): File's singleton method comes first
+  if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
+      (name == "basename" || name == "extname"))
+    dispatch = false;
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
@@ -4794,7 +4800,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block, partition, sort_by!, max_by and min_by with a block, and Hash#each_pair (mrbbc_blk_misc)
-  const bool zip_fallback = name == "zip";
+  // zip, and String#lines, File.basename(path) and File.extname(path) without a block: also the builtin of a receiver the
+  // program's method of the name is not found on (a program's attr_reader :lines, or its own basename, beside a String's
+  // lines and File.basename)
+  const bool zip_fallback = name == "zip" || (!has_blk && ((n == 0 && name == "lines") ||
+                                                           (n == 1 && (name == "basename" || name == "extname"))));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || zip_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -13842,10 +13852,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
-        // Kernel#` (backticks and %x()), system and spawn of a program that defines none of them (mrbbc_process_send, the
-        // libuv runtime's child processes): their arguments are Strings (no program code runs), the keywords are options
+        // Kernel#` (backticks and %x()), system, spawn and exec of a program that defines none of them (mrbbc_process_send,
+        // the libuv runtime's child processes): their arguments are Strings (no program code runs), the keywords are options
         if (sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB &&
-            ((name == "`" && n == 1 && k == 0) || ((name == "system" || name == "spawn") && n >= 1))) {
+            ((name == "`" && n == 1 && k == 0) || ((name == "system" || name == "spawn" || name == "exec") && n >= 1))) {
           const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_process_send\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " + ca.kw +
                  " @\"" + symbol_data(sh, name) + "\"))");
@@ -13860,6 +13870,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "abort" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_abort\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + " (const long " +
                  num(n) + ")))");
+          break;
+        }
+        // at_exit { ... } of a program that does not define at_exit: mrbbc_at_exit keeps the literal block, which runs when the
+        // program ends (a break in it is refused, as for proc)
+        if (name == "at_exit" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          const unsigned breg = block_reg(x[0], n, k);
+          const std::size_t prev = before(insns, idx);
+          if (prev >= insns.size() || insns[prev].op != mrb::OP_BLOCK || insns[prev].args[0] != breg)
+            refuse_method(name, "with a block that is not a literal is not lowered yet");
+          for (const mrb::Insn &b : mrb::decode_iseq(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
+            if (b.op == mrb::OP_BREAK) refuse_method(name, "with a break in its body is not lowered yet");
+          }
+          c.line("(eval (call void &\"mrbbc_at_exit\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           break;
         }
         // exit! / exit!(status) of a program that does not define exit!: mrbbc_exit_bang (the status defaults to 1)

@@ -257,6 +257,8 @@ static MClass *owner_of(int id, int *kind) {
 }
 
 static void frames_close_to(MrbbcGCFrame *stop);
+static int at_exit_pending(void);
+static void run_at_exit(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void flt_seen_abort(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) {
@@ -269,6 +271,15 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
     frames_close_to(runtime_guard->gc);
     longjmp(runtime_guard->jump, 1);
+  }
+  /* the program's at_exit blocks run before the error is printed, as CRuby runs them */
+  if (at_exit_pending()) {
+    char cls_copy[160], message_copy[4096];
+    snprintf(cls_copy, sizeof cls_copy, "%s", cls);
+    snprintf(message_copy, sizeof message_copy, "%s", message);
+    run_at_exit();
+    cls = cls_copy;
+    message = message_copy;
   }
   fflush(stdout);
   /* An empty message prints as the class alone, as mruby's error printer does. */
@@ -17386,6 +17397,43 @@ static int run_status_depth = 0;
 static RuntimeGuard *run_status_guard = NULL;
 static int exit_pending = 0, exit_bang = 0, exit_code = 0;
 
+/* Kernel#at_exit { ... }: the blocks run when the hosted program ends (mrbbc_run's end, exit, abort, an uncaught error before
+ * it is printed), the last registered first, each once; exit! and exec skip them, as in CRuby. A block that raises ends the
+ * process there, with its error printed (CRuby prints it and goes on with the others). The blocks are GC roots. Under
+ * mrbbc_run_status (a sketch, which must not end the process) they are kept and never run. */
+static MV *at_exit_blocks = NULL;
+static long at_exit_n = 0, at_exit_cap = 0;
+
+void mrbbc_at_exit(MV *dst, const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "called without a block");
+  if (at_exit_n == at_exit_cap) {
+    long cap = at_exit_cap ? at_exit_cap * 2 : 8;
+    MV *p = realloc(at_exit_blocks, (size_t)cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    at_exit_blocks = p;
+    at_exit_cap = cap;
+  }
+  mrbbc_gc_register(blk);
+  at_exit_blocks[at_exit_n++] = *blk;
+  *dst = *blk;
+}
+
+static int at_exit_pending(void) { return at_exit_n > 0 && run_status_depth == 0; }
+
+static void run_at_exit(void) {
+  while (at_exit_pending()) {
+    MV blk = at_exit_blocks[--at_exit_n];
+    MV roots[3]; /* the block, its argv (the receiver's slot only) and its value */
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, roots, 3);
+    roots[0] = blk;
+    roots[1] = roots[2] = nil_value();
+    mrbbc_gc_unregister(&blk);
+    mrbbc_yield(&roots[2], &roots[0], &roots[1], 0);
+    mrbbc_gc_leave(&frame);
+  }
+}
+
 /* an exit status: an Integer is itself, false 1, true 0, anything else (no argument passes self) dflt */
 static int exit_status_of(const MV *status, int dflt) {
   if (tag_of(status) == MRBBC_INT) return (int)int_of(status);
@@ -17408,6 +17456,7 @@ void mrbbc_exit(MV *dst, const MV *status) {
     exit_code = code;
     mrbbc_raise("SystemExit", "exit");
   }
+  run_at_exit();
   fflush(stdout);
   exit(code);
 }
@@ -17437,6 +17486,7 @@ void mrbbc_abort(MV *dst, const MV *msg, long argc) {
     exit_code = 1;
     mrbbc_raise("SystemExit", "abort");
   }
+  run_at_exit();
   fflush(stdout);
   fflush(stderr);
   exit(1);
@@ -19813,6 +19863,23 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
           host_error_at(r, "rb_file_s_rename", b.p);
         }
         *dst = int_value(0);
+      } else if (strcmp(name, "symlink") == 0) {
+        /* File.symlink(OLD, NEW): symlink(2), and CRuby's Errno message: "... @ rb_file_s_symlink - (OLD, NEW)", or for an
+         * existing NEW "File exists @ syserr_fail2_in - NEW" */
+        const char *from = host_string(&args[0], 1), *to = host_string(&args[1], 1);
+        r = symlink(from, to) == 0 ? 0 : -errno;
+        if (r == -EEXIST) host_error_at(r, "syserr_fail2_in", to);
+        if (r < 0) {
+          Buf b = BUF_INIT;
+          buf_char(&b, '(');
+          buf_str(&b, from);
+          buf_str(&b, ", ");
+          buf_str(&b, to);
+          buf_char(&b, ')');
+          buf_char(&b, '\0');
+          host_error_at(r, "rb_file_s_symlink", b.p);
+        }
+        *dst = int_value(0);
       } else if (strcmp(name, "chmod") == 0) {
         int64_t mode = host_int_arg(&args[0]);
         for (i = 1; i < argc; i++) host_string(&args[i], 1);
@@ -19901,6 +19968,32 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
       r = mrbbc_uv_rmdir(path);
       if (r < 0) host_error_at(r, "dir_s_rmdir", path);
       *dst = int_value(0);
+    } else if (strcmp(name, "mktmpdir") == 0) {
+      /* Dir.mktmpdir(PREFIX) without a block: a new directory PREFIXYYYYMMDD-PID-XXXXXX (mode 0700) in Dir.tmpdir, the first
+       * of TMPDIR, TMP, TEMP, /tmp and . that is a writable directory (made absolute), as CRuby's tmpdir.rb picks it */
+      static const char *const vars[] = {"TMPDIR", "TMP", "TEMP"};
+      const char *prefix = host_string(&args[0], 1), *base = NULL;
+      char cwd[4096], tmpl[8192], day[16];
+      struct stat st;
+      time_t now = time(NULL);
+      int i;
+      for (i = 0; i < 5 && base == NULL; i++) {
+        const char *d = i < 3 ? getenv(vars[i]) : i == 3 ? "/tmp" : ".";
+        if (d != NULL && d[0] != '\0' && stat(d, &st) == 0 && S_ISDIR(st.st_mode) && access(d, W_OK) == 0) base = d;
+      }
+      if (base == NULL) mrbbc_raise("ArgumentError", "could not find a temporary directory");
+      if (base[0] != '/') {
+        if (getcwd(cwd, sizeof cwd) == NULL) host_error(-errno);
+        if (strcmp(base, ".") != 0) {
+          size_t n = strlen(cwd);
+          snprintf(cwd + n, sizeof cwd - n, "/%s", base);
+        }
+        base = cwd;
+      }
+      strftime(day, sizeof day, "%Y%m%d", localtime(&now));
+      snprintf(tmpl, sizeof tmpl, "%s/%s%s-%ld-XXXXXX", base, prefix, day, (long)getpid());
+      if (mkdtemp(tmpl) == NULL) host_error_at(-errno, "dir_s_mkdir", tmpl);
+      *dst = new_str_value(tmpl, (long)strlen(tmpl));
     } else if (strcmp(name, "glob") == 0 || strcmp(name, "[]") == 0) {
       long i;
       roots[1] = new_ary_value(0);
@@ -20242,6 +20335,8 @@ static void status_new(MV *dst, int pid, int raw) {
 
 static int child_truthy(const MV *v);
 static int child_redirect_fd(const MV *v);
+static const char *child_redirect_file(const MV *v, int *flags);
+static int child_redirect_child_out(const MV *v);
 
 /* A command of system, spawn, backticks or Open3: the program, its argv and environment, and the options (keywords) */
 typedef struct {
@@ -20254,9 +20349,17 @@ typedef struct {
   int binmode;         /* Open3's binmode: true */
   int has_stdin;       /* Open3's stdin_data: */
   const MV *stdin_data;
+  const MV *file_to[2]; /* out: and err: of a file (a path, [path] or [path, mode]; child_redirect_file), or NULL */
+  int file_fd[2];       /* the files' descriptors, opened for the child and closed by child_free (-1: none) */
+  int err_to_out;       /* err: [:child, :out]: the child's stderr is its stdout */
 } ChildCmd;
 
 static void child_free(ChildCmd *cc) {
+  int i;
+  for (i = 0; i < 2; i++) {
+    if (cc->file_fd[i] >= 0) close(cc->file_fd[i]);
+    cc->file_fd[i] = -1;
+  }
   mrbbc_uv_env_free(cc->env);
   if (cc->words != NULL) {
     long i;
@@ -20295,6 +20398,7 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   char msg[200];
   int unsetenv = 0;
   memset(cc, 0, sizeof *cc);
+  cc->file_fd[0] = cc->file_fd[1] = -1;
   cc->o.in_mode = cc->o.out_mode = cc->o.err_mode = MRBBC_UV_INHERIT;
   cc->o.out_fd = 1;
   cc->o.err_fd = 2;
@@ -20315,6 +20419,14 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
         /* spawn / system (..., out: $stderr, err: :out): the child's stdout / stderr is the host's stdout or stderr */
         if (kn[0] == 'o') cc->o.out_fd = child_redirect_fd(val);
         else cc->o.err_fd = child_redirect_fd(val);
+      } else if (!open3 && strcmp(kn, "err") == 0 && child_redirect_child_out(val)) {
+        /* system (..., out: LOG, err: [:child, :out]): stderr goes where the child's stdout goes, set below */
+        cc->err_to_out = 1;
+      } else if ((strcmp(kn, "out") == 0 ? !open3 : strcmp(kn, "err") == 0 && (!open3 || strcmp(who, "capture2") == 0)) &&
+                 child_redirect_file(val, NULL)) {
+        /* spawn / system (..., out: "x.ir", err: File::NULL, out: [path, "a"]) and capture2 (..., err: File::NULL): the
+         * stream goes to the file, opened below, once nothing raises */
+        cc->file_to[kn[0] == 'o' ? 0 : 1] = val;
       } else {
         Buf b = BUF_INIT;
         inspect_value(&b, key);
@@ -20344,6 +20456,25 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     child_string(&a->items[1]);
   } else child_string(&args[first]);
   for (i = first + 1; i < n; i++) child_string(&args[i]);
+  /* the redirections' files, opened as the child would open them (a file that cannot be opened is the Errno of its path,
+   * raised by system too) */
+  for (k = 0; k < 2; k++) {
+    int flags = 0, fd;
+    const char *path;
+    if (cc->file_to[k] == NULL) continue;
+    path = child_redirect_file(cc->file_to[k], &flags);
+    fd = open(path, flags | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      int e = errno;
+      if (k == 1 && cc->file_fd[0] >= 0) close(cc->file_fd[0]);
+      cc->file_fd[0] = -1;
+      child_error(-e, path); /* system raises it too, as CRuby's does */
+    }
+    cc->file_fd[k] = fd;
+    if (k == 0) cc->o.out_fd = fd;
+    else cc->o.err_fd = fd;
+  }
+  if (cc->err_to_out) cc->o.err_fd = cc->o.out_fd;
   /* nothing raises below */
   if (nenv > 0 || unsetenv) {
     const MHash *h = nenv > 0 ? hash_of(&args[0]) : NULL;
@@ -20440,6 +20571,41 @@ static void child_failed(const MV *status, ChildCmd *cc) {
 
 static int child_truthy(const MV *v) { return tag_of(v) != MRBBC_NIL && tag_of(v) != MRBBC_FALSE; }
 
+/* A redirection's target that is a file: a path (a String: opened for writing, truncated), or [path] / [path, mode] with
+ * mode "w", "a" or "r" (CRuby's [path, mode] form). Its path, with the open(2) flags in *flags when flags is given, or NULL
+ * when v is no such target. */
+/* [:child, :out], a redirection to the child's own stdout */
+static int child_redirect_child_out(const MV *v) {
+  const MAry *a;
+  if (tag_of(v) != MRBBC_ARY) return 0;
+  a = ary_of(v);
+  return a->len == 2 && tag_of(&a->items[0]) == MRBBC_SYM && strcmp(sym_of(&a->items[0]), "child") == 0 &&
+         tag_of(&a->items[1]) == MRBBC_SYM && strcmp(sym_of(&a->items[1]), "out") == 0;
+}
+
+static const char *child_redirect_file(const MV *v, int *flags) {
+  const MV *path = v, *mode = NULL;
+  int f = O_WRONLY | O_CREAT | O_TRUNC;
+  if (tag_of(v) == MRBBC_ARY) {
+    const MAry *a = ary_of(v);
+    if (a->len < 1 || a->len > 2) return NULL;
+    path = &a->items[0];
+    if (a->len == 2) mode = &a->items[1];
+  }
+  if (tag_of(path) != MRBBC_STR || memchr(str_of(path)->p, '\0', (size_t)str_of(path)->len) != NULL) return NULL;
+  if (mode != NULL) {
+    const char *m;
+    if (tag_of(mode) != MRBBC_STR) return NULL;
+    m = str_of(mode)->p;
+    if (strcmp(m, "w") == 0) f = O_WRONLY | O_CREAT | O_TRUNC;
+    else if (strcmp(m, "a") == 0) f = O_WRONLY | O_CREAT | O_APPEND;
+    else if (strcmp(m, "r") == 0) f = O_RDONLY;
+    else return NULL;
+  }
+  if (flags != NULL) *flags = f;
+  return str_of(path)->p;
+}
+
 /* The host descriptor a redirection's target names when it is the host's stdout or stderr (a standard stream object, the
  * Integer 1 or 2, or :out / :err), else -1 (another target stays NotImplementedError). */
 static int child_redirect_fd(const MV *v) {
@@ -20455,10 +20621,31 @@ static int child_flush(void) {
   return 0;
 }
 
+/* Kernel#exec: this process becomes the command (its environment, chdir: and out:/err: applied first; the at_exit blocks do
+ * not run, as CRuby's do not), after the standard streams are flushed. ERR is child_cmd's; a command that cannot be run
+ * raises its Errno, as CRuby's exec does, and this process goes on. */
+static void child_exec(ChildCmd *cc, int err) {
+  extern char **environ;
+  char name_copy[2048];
+  int code = err;
+  child_flush();
+  if (code == 0 && cc->o.cwd != NULL && chdir(cc->o.cwd) != 0) code = -errno;
+  if (code == 0 && cc->o.out_fd != 1 && dup2(cc->o.out_fd, 1) < 0) code = -errno;
+  if (code == 0 && cc->o.err_fd != 2 && dup2(cc->o.err_fd, 2) < 0) code = -errno;
+  if (code == 0) {
+    if (cc->o.env != NULL) environ = cc->o.env;
+    execvp(cc->o.file, cc->o.args);
+    code = -errno;
+  }
+  snprintf(name_copy, sizeof name_copy, "%s", cc->name != NULL ? cc->name : "");
+  child_free(cc);
+  child_error(code, name_copy);
+}
+
 static void kernel_child(MV *dst, const MV *args, long n, const MV *kwh, const char *name) {
   ChildCmd cc;
   MrbbcUvCapture cap;
-  int pid = 0, raw = 0, err, which = name[0] == '`' ? 0 : name[1] == 'y' ? 1 : 2; /* `, system, spawn */
+  int pid = 0, raw = 0, err, which = name[0] == '`' ? 0 : name[1] == 'y' ? 1 : name[1] == 'p' ? 2 : 3; /* `, system, spawn, exec */
   MV roots[2];
   MrbbcGCFrame frame;
   if (which == 0 && n != 1) {
@@ -20467,7 +20654,11 @@ static void kernel_child(MV *dst, const MV *args, long n, const MV *kwh, const c
     mrbbc_raise("ArgumentError", msg);
   }
   if (which == 0) child_string(&args[0]);
-  err = child_cmd(&cc, args, n, kwh, 0, which == 2 ? "spawn" : "system");
+  err = child_cmd(&cc, args, n, kwh, 0, which == 2 ? "spawn" : which == 3 ? "exec" : "system");
+  if (which == 3) {
+    child_exec(&cc, err);
+    return;
+  }
   if (which == 0) cc.o.out_mode = MRBBC_UV_CAPTURE;
   child_flush();
   if (err == 0) {
@@ -20597,7 +20788,8 @@ static void process_wait(MV *dst, const MV *args, long n, int pair) {
 void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name) {
   const MV *recv = &argv[0], *kwh = kw ? &argv[argc + 1] : NULL;
   char msg[160];
-  int kernel = strcmp(name, "`") == 0 || strcmp(name, "system") == 0 || strcmp(name, "spawn") == 0; /* Process.spawn too */
+  int kernel = strcmp(name, "`") == 0 || strcmp(name, "system") == 0 || strcmp(name, "spawn") == 0 || /* Process.spawn too */
+               strcmp(name, "exec") == 0;
   if (status_obj(recv) && argc == 0 && kw == 0) {
     int64_t raw = status_raw(recv);
     int exited = (raw & 0x7f) == 0, signaled = !exited && (raw & 0x7f) != 0x7f;
@@ -22119,6 +22311,7 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
   gc_mmtk_on(1);
 #endif
   entry(ret);
+  run_at_exit();
 #if MRBBC_GC_MMTK
   gc_mmtk_on(0);
 #endif
@@ -26241,6 +26434,8 @@ static int sys_const(MV *dst, const MClass *c, const char *name) {
     if (strcmp(name, "SEPARATOR") == 0 || strcmp(name, "Separator") == 0) { *dst = new_str_value("/", 1); return 1; }
     if (strcmp(name, "PATH_SEPARATOR") == 0) { *dst = new_str_value(":", 1); return 1; }
     if (strcmp(name, "ALT_SEPARATOR") == 0) { *dst = nil_value(); return 1; }
+    /* File::NULL, the null device (a POSIX host's): a child's redirection target, err: File::NULL */
+    if (strcmp(name, "NULL") == 0) { *dst = new_str_value("/dev/null", 9); return 1; }
 #if MRBBC_LIBUV
     {
       long value;
