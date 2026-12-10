@@ -137,6 +137,15 @@ module UopGen
       [out, sc.pack("v*")]
     end
 
+    # an expression's [:in, j] leaves shifted by base (spliced after base other leaves)
+    def self.renumber(e, base)
+      case e[0]
+      when :in then [:in, e[1] + base]
+      when :const, :acc then e
+      else [e[0], *e[1..].map { |x| renumber(x, base) }]
+      end
+    end
+
     # binary16 bits -> Float
     def self.f16_value(b)
       e, m = (b >> 10) & 31, b & 1023
@@ -160,6 +169,9 @@ module UopGen
       def bytes = n * { f32: 4, f16: 2, i64: 8 }.fetch(dtype)
       def arg = [reg, off, bytes]
     end
+    # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
+    # over a MatMul's accumulator (mm: [a, b]): spliced into its one elementwise reader, or computed when anything else reads it
+    Pend = Struct.new(:expr, :leaves, :mm, :dims, :ni)
     OPS = OnnxDSPOps
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div }.freeze
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
@@ -257,8 +269,10 @@ module UopGen
         when OM::DOUBLE then t.data.unpack1("E")
         end
       end
+      materialize = nil # (defined below; f16 and f32 compute a pending expression first)
       # an f16 copy of a value, made on first use (a graph input or an f32 value converted on the device)
       f16 = lambda do |name|
+        materialize.call(name) if vals[name].is_a?(Pend)
         v = vals[name]
         next v if v && v.dtype == :f16
         next vals["#{name}@f16"] if vals["#{name}@f16"]
@@ -275,8 +289,25 @@ module UopGen
         calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, n * 2], src.arg], [0], t)
         vals["#{name}@f16"] = Val.new(out, 0, :f16, src.dims)
       end
+      # compute a pending expression (into its graph output's slice, or the state input it replaces, when it is one)
+      materialize = lambda do |name|
+        p = vals[name]
+        next p unless p.is_a?(Pend)
+
+        y = dest.call(name, p.dims, p.ni)
+        if p.mm
+          a, b = p.mm
+          nm, src, nt, = OPS.matmul(a.dims, b.dims, epi: p.expr == [:acc] ? nil : p.expr, epi_ins: p.leaves.map(&:dims))
+          call.call(nm, src, [y.arg, a.arg, b.arg, *p.leaves.map(&:arg)], nt)
+        else
+          nm, src, nt = OPS.elementwise(p.leaves.map(&:dims), p.dims, p.expr)
+          call.call(nm, src, [y.arg, *p.leaves.map(&:arg)], nt)
+        end
+        vals[name] = y
+      end
       # the value as float32 (an fp16 value converted on the device; an initializer as a weight region)
       f32 = lambda do |name|
+        materialize.call(name) if vals[name].is_a?(Pend)
         v = vals[name] || graph_input.call(name) || const_val.call(name)
         raise Error, "value #{name}: not computed" unless v
         next v if %i[f32 i64].include?(v.dtype)
@@ -323,6 +354,7 @@ module UopGen
                                 [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, codes.bytesize], [sr, 0, sc.bytesize]], [0], t)
           vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
         when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
+          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
           x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
           d = x.dims
           nd = case op
@@ -354,27 +386,32 @@ module UopGen
 
           vals[oname] = Val.new(x.reg, x.off, x.dtype, nd)
         when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"]
-          ins = []
+          leaves = []
+          mm = nil
+          shapes = node.inputs.map { |x| scalar.call(x) ? [] : dims_of.call(x) }
+          od = OPS.broadcast(*shapes)
           terms = node.inputs.map do |x|
-            if (c = scalar.call(x)) then [:const, c]
-            else
-              ins << f32.call(x)
-              [:in, ins.size - 1]
+            if (c = scalar.call(x)) then next [:const, c]
             end
+
+            p = vals[x]
+            if p.is_a?(Pend) && readers[x].size == 1 && !alias_of[x] && (p.mm.nil? || (mm.nil? && p.dims == od))
+              mm ||= p.mm
+              base = leaves.size
+              leaves.concat(p.leaves)
+              next renumber(p.expr, base)
+            end
+            leaves << f32.call(x)
+            [:in, leaves.size - 1]
           end
           expr = case op
                  when "Neg" then [:neg, terms[0]]
                  when "Sigmoid" then [:sigmoid, terms[0]]
                  else [EW.fetch(op), terms[0], terms[1]]
                  end
-          shapes = node.inputs.map { |x| scalar.call(x) ? [] : dims_of.call(x) }
-          od = OPS.broadcast(*shapes)
-          raise Error, "#{node.name}: no tensor operand" if ins.empty?
+          raise Error, "#{node.name}: no tensor operand" if leaves.empty? && mm.nil?
 
-          y = dest.call(oname, od, ni)
-          nm, src = OPS.elementwise(ins.map(&:dims), od, expr)
-          call.call(nm, src, [y.arg, *ins.map(&:arg)])
-          vals[oname] = y
+          vals[oname] = Pend.new(expr, leaves, mm, od, ni)
         when ["", "RMSNormalization"]
           x = f32.call(node.inputs[0])
           ax = node["axis"] || -1
@@ -385,8 +422,8 @@ module UopGen
           raise Error, "#{node.name}: scale of #{sc.n} elements, not #{len}" unless sc.n == len
 
           y = dest.call(oname, x.dims, ni)
-          nm, src = OPS.rms_norm(x.n / len, len, node["epsilon"] || 1e-5)
-          call.call(nm, src, [y.arg, x.arg, sc.arg])
+          nm, src, nt = OPS.rms_norm(x.n / len, len, node["epsilon"] || 1e-5)
+          call.call(nm, src, [y.arg, x.arg, sc.arg], nt)
           vals[oname] = y
         when ["", "RotaryEmbedding"]
           x = f32.call(node.inputs[0])
@@ -403,8 +440,8 @@ module UopGen
           raise Error, "#{node.name}: cos cache #{cs.dims.inspect}" unless cs.dims.last == d / 2 && cs.n == sn.n
 
           y = dest.call(oname, x.dims, ni)
-          nm, src = OPS.rotary(b, h, sq, d, cs.n / (d / 2))
-          call.call(nm, src, [y.arg, x.arg, cs.arg, sn.arg, pos.arg])
+          nm, src, nt = OPS.rotary(b, h, sq, d, cs.n / (d / 2))
+          call.call(nm, src, [y.arg, x.arg, cs.arg, sn.arg, pos.arg], nt)
           vals[oname] = y
         when ["", "Softmax"]
           x = f32.call(node.inputs[0])
@@ -412,24 +449,23 @@ module UopGen
           raise Error, "#{node.name}: Softmax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
 
           y = dest.call(oname, x.dims, ni)
-          nm, src = OPS.softmax(x.n / x.dims.last, x.dims.last)
-          call.call(nm, src, [y.arg, x.arg])
+          nm, src, nt = OPS.softmax(x.n / x.dims.last, x.dims.last)
+          call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "MatMul"]
           a, b = f32.call(node.inputs[0]), f32.call(node.inputs[1])
-          nm, src, od = OPS.matmul(a.dims, b.dims)
-          od = a.dims.size == 1 ? od[0..-3] + [od[-1]] : od
-          y = dest.call(oname, od, ni)
-          call.call(nm, src, [y.arg, a.arg, b.arg])
-          vals[oname] = y
+          raise Error, "#{node.name}: MatMul of a 1-d operand" if a.dims.size < 2 || b.dims.size < 2
+
+          od = OPS.broadcast(a.dims[0..-3], b.dims[0..-3]) + [a.dims[-2], b.dims[-1]]
+          vals[oname] = Pend.new([:acc], [], [a, b], od, ni)
         when ["", "Transpose"]
           x = f32.call(node.inputs[0])
           perm = node["perm"] || (0...x.dims.size).to_a.reverse
           st = OPS.strides(x.dims)
           od = perm.map { |p| x.dims[p] }
           y = dest.call(oname, od, ni)
-          nm, src = OPS.copy(od, perm.map { |p| st[p] }, 0, x.n, "nx_transpose")
-          call.call(nm, src, [y.arg, x.arg])
+          nm, src, nt = OPS.copy(od, perm.map { |p| st[p] }, 0, x.n, "nx_transpose")
+          call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "Split"]
           x = f32.call(node.inputs[0])
@@ -447,8 +483,8 @@ module UopGen
             od = x.dims.dup
             od[ax] = sizes[i]
             y = dest.call(o, od, ni)
-            nm, src = OPS.copy(od, st, start * st[ax], x.n, "nx_split")
-            call.call(nm, src, [y.arg, x.arg])
+            nm, src, nt = OPS.copy(od, st, start * st[ax], x.n, "nx_split")
+            call.call(nm, src, [y.arg, x.arg], nt)
             vals[o] = y
             start += sizes[i]
           end
@@ -461,17 +497,18 @@ module UopGen
           od = node["keepdims"].to_i.zero? && !node["keepdims"].nil? ? x.dims[0..-2] : x.dims[0..-2] + [1]
           rows = x.n / x.dims.last
           out = add_region.call(rows * 8)
-          nm, src = OPS.argmax(rows, x.dims.last, false)
-          call.call(nm, src, [[out, 0, rows * 8], x.arg])
+          nm, src, nt = OPS.argmax(rows, x.dims.last)
+          call.call(nm, src, [[out, 0, rows * 8], x.arg], nt)
           vals[oname] = Val.new(out, 0, :i64, od)
         when ["", "Cast"]
+          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
           x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
           raise Error, "#{node.name}: Cast to #{node["to"]}: only to float" unless node["to"] == OM::FLOAT
 
           if x.dtype == :i64
             y = dest.call(oname, x.dims, ni)
-            nm, src = OPS.cast_i64_f32(x.n)
-            call.call(nm, src, [y.arg, x.arg])
+            nm, src, nt = OPS.cast_i64_f32(x.n)
+            call.call(nm, src, [y.arg, x.arg], nt)
             vals[oname] = y
           else
             vals[oname] = f32.call(node.inputs[0])
@@ -483,6 +520,7 @@ module UopGen
 
       # each output in its slice: copied there (or converted from fp16) unless its kernel wrote it in place
       state = []
+      vals.keys.each { |k| materialize.call(k) if vals[k].is_a?(Pend) && alias_of[k] }
       g.outputs.each_with_index do |y, oi|
         n = y.dims.reduce(1, :*)
         if inplace[y.name]
@@ -500,8 +538,8 @@ module UopGen
         else
           raise Error, "output #{y.name}: #{v.dtype}" unless v.dtype == :f32
 
-          nm, src = OPS.copy([n], [1], 0, n, "nx_out")
-          call.call(nm, src, [[o, out_off[y.name], n * 4], v.arg])
+          nm, src, nt = OPS.copy([n], [1], 0, n, "nx_out")
+          call.call(nm, src, [[o, out_off[y.name], n * 4], v.arg], nt)
         end
         _ = oi
       end
@@ -527,6 +565,10 @@ module UopGen
     def self.compile(onnx_path, artifact_path, workdir, arch: "v68")
       cap, lines = capture(OM.load(onnx_path), arch: arch)
       info = DG.emit_capture(workdir, cap, cap.env)
+      # the profile names calls in the order the program runs them (emit_capture's schedule), as the fork's program lines do
+      order = DG.schedule(cap.calls, cap.env)
+      lines = lines.reject { |l| l.start_with?("name ") }.insert(lines.index { |l| l.start_with?("name ") } || lines.size,
+                                                                  *order.each_with_index.map { |c, i| "name #{i} #{c.name}" })
       DG.build(workdir, skel_arch: arch, kernel_arch: arch, client: false)
       DG.pack(workdir, artifact_path, lines, arch)
       info
