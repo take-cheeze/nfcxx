@@ -34,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
+#include <exception>
 #include <map>
 #include <memory>
 #include <string>
@@ -86,6 +87,18 @@ char ty_ch(Ty t) {
 }
 
 inline bool is_num(Ty t) { return t == Y_I || t == Y_F || t == Y_N; }
+
+// A letter of a native's tier signature (Native::tier_sig) as a type.
+Ty sig_ty(char c) {
+  switch (c) {
+    case 'i': return Y_I;
+    case 'f': return Y_F;
+    case 'n': return Y_N;
+    case 'b': return Y_B;
+    case 'v': return Y_V;
+    default: return Y_UNK;
+  }
+}
 inline bool is_val(Ty t) { return t == Y_I || t == Y_F || t == Y_B || t == Y_N; }
 
 Ty ty_of_tag(Tag t) {
@@ -111,7 +124,7 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op 1 sqrt, 2 abs
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op 1 sqrt, 2 abs
   int id = 0;
   int line = 0;
   int op = 0;
@@ -120,8 +133,9 @@ struct IExpr {
   double cd = 0;
   int var = -1;  // Var
   int fv = -1;   // Free
-  int dep = -1;  // Call
+  int dep = -1;  // Call; NCall: the native (the function's NatRef)
   bool neg = false;  // Eq: ~=
+  std::string nsig;  // NCall: the native's tier signature
   std::vector<IExpr*> kids;
 };
 
@@ -152,12 +166,23 @@ struct Dep {
   bool cell = false;
 };
 
+// A native the function calls (Native::tier_sig), through a binding as a Dep: the entry guard wants a native with the same signature.
+struct NatRef {
+  int kind;
+  int idx;
+  std::string name;
+  bool cell = false;
+  std::string sig;
+};
+
 struct ProtoIR {
   std::uint64_t serial = 0;
   int nparams = 0, nslots = 0, nvars = 0, line = 0;
   IStmt* body = nullptr;
   std::vector<FreeVar> fvs;
   std::vector<Dep> deps;
+  std::vector<NatRef> nats;
+  int nbase = 0;  // where this function's natives start in the unit's list
   std::vector<std::unique_ptr<IExpr>> exprs;
   std::vector<std::unique_ptr<IStmt>> stmts;
   int fvbase = 0;  // where this function's free variables start in the unit's array
@@ -191,6 +216,8 @@ struct MProto {
   int fvbase;
   std::vector<MFree> fvs;
   std::vector<MDep> deps;
+  std::vector<NatRef> nats;
+  int nbase = 0;
   // TierOptions::profile: the function's site in the profile (tier_site) and the name the host gives it (name_tier_sites), since a
   // hashed site has no symbol for the runtime's dladdr: "nfcast_tier:<chunk>:<line>:<function>", or for the loop a unit starts at
   // (on-stack replacement) "nfcast_tier:<chunk>:<loop line>:loop in <function>".
@@ -214,6 +241,7 @@ std::uint32_t tier_site(std::uint64_t serial, int p) {
 struct UnitMeta {
   std::vector<MProto> protos;  // [0] is the function that was asked for
   int nfv = 0;
+  int nnat = 0;  // natives the unit calls: a run of such a unit has buffers of its own (a native may run other compiled code)
   int max_nslots = 0;
 };
 
@@ -288,8 +316,22 @@ struct TierProto {
   ~TierProto();
 };
 
+// What one call of a native with a tier signature (Native::tier_sig) gave a compiled run: its results, or what it raised. The values
+// are pinned. A run keeps the calls it made; when it ends they are dropped, and when it is abandoned they go to the front of
+// TierState::replay, where the interpreter that redoes the call finds them, in the same order, instead of running the natives again
+// (docs/notes/ast.md, "Native calls").
+struct TierCall {
+  Native* nat = nullptr;
+  int nat_pin = -1;
+  std::vector<int> pins;  // the results
+  int thrown_pin = -1;    // or the value of an error raised with State::error, and its traceback
+  std::vector<std::string> trace;
+  std::exception_ptr ex;  // or any other exception
+};
+
 struct TierState {
   TierOptions opt;
+  std::deque<TierCall> replay;  // the native calls of abandoned runs that the interpreter has not reached again yet
   std::string driver, cache, rt_text, rt_dir;
   std::string prof_dir;  // TierOptions::profile: where lib/prof is (the sources of the runtime)
   std::string prof_lib;  // TierOptions::profile: the runtime as one shared object, built once (build_prof_lib)
@@ -376,6 +418,7 @@ struct Unit {
   std::vector<std::unique_ptr<ProtoIR>> protos;
   std::vector<Closure*> closures;  // the closure each function was reached through (only valid while building)
   int nfv = 0;
+  int nnat = 0;
   int max_nslots = 0;
   Node* osr_loop = nullptr;  // a unit for on-stack replacement: the loop that its first function is (the closure is the one that runs it)
   int osr_style = 0;         //   its TierLoopState::Kind
@@ -580,6 +623,42 @@ struct Builder {
     return static_cast<int>(P.fvs.size()) - 1;
   }
 
+  // A call of a native that has a tier signature (Native::tier_sig): the code calls it through the engine (nfcr_Ctx::ncall).
+  IExpr* native_call(const TierView& v, Native* nat, int kind, int idx, const std::string& name, bool cell) {
+    std::string sig = nat->tier_sig;
+    std::size_t gt = sig.find('>');
+    bool ok = gt != std::string::npos && gt + 2 == sig.size() && std::string("ifnbv").find(sig[gt + 1]) != std::string::npos;
+    for (std::size_t i = 0; ok && i < gt; ++i) ok = std::string("ifnb").find(sig[i]) != std::string::npos;
+    std::string what = kind == 1 ? "'" + name + "'" : std::string("a native");
+    if (!ok) return fail.set("a call of " + what + ", whose tier signature '" + sig + "' is not one"), nullptr;
+    if (v.kids.size() - 1 != gt) return fail.set("a call of " + what + " with a different number of arguments than its tier signature has"), nullptr;
+    if (gt > 12) return fail.set("a call of a native with more than 12 arguments"), nullptr;
+    int ni = -1;
+    for (std::size_t i = 0; i < P.nats.size(); ++i)
+      if (P.nats[i].kind == kind && P.nats[i].idx == idx && P.nats[i].name == name) ni = static_cast<int>(i);
+    if (ni < 0) {
+      NatRef r;
+      r.kind = kind;
+      r.idx = idx;
+      r.name = name;
+      r.cell = cell;
+      r.sig = sig;
+      P.nats.push_back(r);
+      ni = static_cast<int>(P.nats.size()) - 1;
+    } else if (P.nats[static_cast<std::size_t>(ni)].sig != sig) {
+      return fail.set("internal: one binding with two tier signatures"), nullptr;
+    }
+    IExpr* e = mk_expr(IExpr::NCall, v.line);
+    e->dep = ni;
+    e->nsig = sig;
+    for (std::size_t i = 1; i < v.kids.size(); ++i) {
+      IExpr* a = expr(v.kids[i]);
+      if (!a) return nullptr;
+      e->kids.push_back(a);
+    }
+    return e;
+  }
+
   // A call of a bound math function, which gives one value: `math.sqrt(math.abs(x))` passes one argument.
   static bool math_value(Node* n) {
     TierView v;
@@ -623,6 +702,7 @@ struct Builder {
       return nullptr;
     }
     Value cv = read_binding(kind, idx, name, cell);
+    if (cv.is_native() && cv.native()->tier_sig) return native_call(v, cv.native(), kind, idx, name, cell);
     if (!cv.is_closure()) {
       fail.set("a call of '" + (kind == 1 ? name : std::string(kind == 2 ? "a local" : "an upvalue")) + "', which is not a script function now");
       return nullptr;
@@ -884,13 +964,16 @@ bool build_unit(State& S, Unit& U, Closure* cl, Fail& f, Node* osr_loop = nullpt
       return false;
     }
   }
-  int base = 0;
+  int base = 0, nbase = 0;
   for (std::unique_ptr<ProtoIR>& p : U.protos) {
     p->fvbase = base;
     base += static_cast<int>(p->fvs.size());
+    p->nbase = nbase;
+    nbase += static_cast<int>(p->nats.size());
     if (p->nslots > U.max_nslots) U.max_nslots = p->nslots;
   }
   U.nfv = base;
+  U.nnat = nbase;
   return true;
 }
 
@@ -925,6 +1008,8 @@ std::uint64_t merkle_expr(const IExpr* e, std::vector<std::uint64_t>* all) {
   h = mix(h, static_cast<std::uint64_t>(e->dep + 1));
   h = mix(h, e->neg ? 1 : 0);
   h = mix(h, e->kids.size());
+  if (e->k == IExpr::NCall)  // the native's signature, which the code it gets depends on (its identity does not)
+    for (char c : e->nsig) h = mix(h, static_cast<unsigned char>(c));
   for (const IExpr* k : e->kids) h = mix(h, merkle_expr(k, all));
   if (all) (*all)[at] = h;
   return h;
@@ -960,6 +1045,7 @@ std::uint64_t merkle_unit(const Unit& U, const std::vector<Ty>& sig, const UnitM
   for (Ty t : sig) h = mix(h, static_cast<std::uint64_t>(t));
   h = mix(h, static_cast<std::uint64_t>(ret));
   h = mix(h, static_cast<std::uint64_t>(m.nfv));
+  h = mix(h, static_cast<std::uint64_t>(m.nnat));
   h = mix(h, static_cast<std::uint64_t>(m.max_nslots));
   if (profile) h = mix(h, 0x70726f67);  // instrumented code is a different version (plain code is hashed as it always was); linked to the shared runtime
   std::size_t at = 0;
@@ -1222,6 +1308,28 @@ struct Infer {
         I.cinst[static_cast<std::size_t>(e->id)] = ci;
         return insts[static_cast<std::size_t>(ci)].ret;
       }
+      case IExpr::NCall: {
+        bool known = true;
+        for (std::size_t i = 0; i < e->kids.size(); ++i) {
+          Ty t = ex(I, e->kids[i]);
+          if (t == Y_UNK) {
+            known = false;
+            continue;
+          }
+          if (!need_val(I, t, "an argument")) {
+            known = false;
+            continue;
+          }
+          char want = e->nsig[i];
+          bool fits = want == 'n' ? is_num(t) : t == sig_ty(want);
+          if (!fits) {
+            bad(I, std::string("an argument of type ") + ty_ch(t) + " to a native whose tier signature wants " + want);
+            known = false;
+          }
+        }
+        if (!known) return Y_UNK;
+        return sig_ty(e->nsig[e->nsig.size() - 1]);
+      }
     }
     return Y_UNK;
   }
@@ -1439,6 +1547,7 @@ struct Gen {
   int inst_idx = 0;
   bool top_used = false;  // a self tail call was written: the body has the label it jumps to
   bool jumps = false;     // a tail call of another instance was written as a jump (tail_jump): the calls go through the wrappers
+  std::map<std::string, std::string> nhelpers;  // the functions calls of natives go through (native_helper), by name
 
   bool prof = false;      // TierOptions::profile: the functions call the profiler runtime (kProfRt) on entry and before each return
 
@@ -1485,7 +1594,7 @@ struct Gen {
   }
 
   bool impure(const IExpr* e) {
-    if (e->k == IExpr::Call) return true;
+    if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
         const IExpr* d = e->kids[1];
@@ -1691,8 +1800,49 @@ struct Gen {
         for (const std::string& a : o) s += ", " + a;
         return s + ")";
       }
+      case IExpr::NCall: {
+        std::vector<std::string> o = operands(e->kids);
+        std::string s = native_helper(e) + "(cx";
+        for (const std::string& a : o) s += ", " + a;
+        return s + ")";
+      }
     }
     return "0";
+  }
+
+  // The function a call of a native goes through: it packs the arguments into words, calls the engine (nfcr_Ctx::ncall), abandons the
+  // run when the engine says so and returns the result. One per native of the unit and combination of argument types.
+  std::string native_helper(const IExpr* e) {
+    int k = proto().nbase + e->dep;
+    std::string args;
+    for (const IExpr* a : e->kids) args += ty_ch(ty(a));
+    Ty r = ty(e);
+    std::string name = "nfct_n" + num(k) + "_" + args + "_" + ty_ch(r);
+    if (nhelpers.count(name)) return name;
+    std::size_t n = e->kids.size();
+    std::string d = "static " + std::string(ty_c(r)) + " " + name + "(nfcr_Ctx* cx";
+    for (std::size_t i = 0; i < n; ++i) d += std::string(", ") + ty_c(ty(e->kids[i])) + " a" + num(static_cast<long long>(i));
+    d += ") {\nnfcr_W w[" + num(static_cast<long long>(n ? 2 * n : 1)) + "], r[2];\n";
+    for (std::size_t i = 0; i < n; ++i) {
+      std::string a = "a" + num(static_cast<long long>(i)), w0 = "w[" + num(static_cast<long long>(2 * i)) + "]",
+                  w1 = "w[" + num(static_cast<long long>(2 * i + 1)) + "]";
+      switch (ty(e->kids[i])) {
+        case Y_F: d += w0 + ".d = " + a + "; " + w1 + ".i = 1;\n"; break;
+        case Y_B: d += w0 + ".i = " + a + "; " + w1 + ".i = 2;\n"; break;
+        case Y_N: d += w0 + " = " + a + ".w; " + w1 + ".i = " + a + ".f;\n"; break;
+        default: d += w0 + ".i = " + a + "; " + w1 + ".i = 0;\n"; break;
+      }
+    }
+    d += "if (cx->ncall(cx, " + num(k) + ", w, r)) nfct_bail(cx);\n";
+    switch (r) {
+      case Y_I: d += "return r[0].i;\n"; break;
+      case Y_F: d += "return r[0].d;\n"; break;
+      case Y_B: d += "return (int)r[0].i;\n"; break;
+      case Y_N: d += "return nfct_fvn(r);\n"; break;
+      default: break;
+    }
+    nhelpers[name] = d + "}\n";
+    return name;
   }
 
   // The body of a loop: its own block (a `continue` jumps out of it, past no declaration), then the label a `continue` goes to, at
@@ -2152,6 +2302,7 @@ struct Gen {
     }
     if (jumps)
       for (Ty r : rets) out += dispatch_head(r) + ";\n";
+    for (const std::pair<const std::string, std::string>& h : nhelpers) out += h.second;
     out += bodies;
     if (jumps) {
       for (std::size_t i = 0; i < in.insts.size(); ++i)
@@ -2544,9 +2695,12 @@ UnitMeta make_meta(const Unit& U) {
     mp.fvbase = p->fvbase;
     for (const FreeVar& f : p->fvs) mp.fvs.push_back(MFree{f.kind, f.idx, f.name, f.ty, f.written, f.ty});
     for (const Dep& d : p->deps) mp.deps.push_back(MDep{d.kind, d.idx, d.name, d.callee, d.cell});
+    mp.nats = p->nats;
+    mp.nbase = p->nbase;
     m.protos.push_back(std::move(mp));
   }
   m.nfv = U.nfv;
+  m.nnat = U.nnat;
   m.max_nslots = U.max_nslots;
   return m;
 }
@@ -2665,11 +2819,15 @@ bool lookup(State& S, Closure* cl, Frame* fr, int kind, int idx, const std::stri
 // of two functions of the unit that are one variable, or a local of the loop's frame that a function of the unit also has as an
 // upvalue) is a guard that fails.
 // Called as (bind)(...): the parentheses keep argument-dependent lookup from finding std::bind (<functional> is included).
+// The natives the unit calls (Native::tier_sig) go into NATS (by their index in the unit): a binding that holds no native with the
+// signature the code was made for is a guard that fails.
 bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clos, std::vector<nfcr_W>& fv, Frame* fr,
-          const std::vector<std::pair<Cell*, bool>>* extra) {
+          const std::vector<std::pair<Cell*, bool>>* extra, std::vector<Native*>* nats) {
   TierState* T = S.tier;
   clos.assign(m.protos.size(), nullptr);
   fv.resize(2 * static_cast<std::size_t>(m.nfv));
+  if (m.nnat && !nats) return false;
+  if (nats) nats->assign(static_cast<std::size_t>(m.nnat), nullptr);
   clos[0] = root;
   if (!root->proto->tier || root->proto->tier->serial != m.protos[0].serial) return false;
   std::vector<std::pair<Cell*, bool>>& cells = T->cellbuf;
@@ -2690,6 +2848,14 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
       Closure*& slot = clos[static_cast<std::size_t>(d.callee)];
       if (slot && slot != c) return false;
       slot = c;
+    }
+    for (std::size_t j = 0; j < mp.nats.size(); ++j) {
+      const NatRef& r = mp.nats[j];
+      Value v;
+      if (!lookup(S, cl, p == 0 ? fr : nullptr, r.kind, r.idx, r.name, r.cell, &v) || !v.is_native() || !v.native()->tier_sig ||
+          r.sig != v.native()->tier_sig)
+        return false;
+      (*nats)[static_cast<std::size_t>(mp.nbase) + j] = v.native();
     }
     for (std::size_t j = 0; j < mp.fvs.size(); ++j) {
       const MFree& f = mp.fvs[j];
@@ -2734,6 +2900,140 @@ void commit(const UnitMeta& m, const std::vector<Closure*>& clos, const std::vec
   }
 }
 
+// ---- calls of natives (Native::tier_sig) ----------------------------------------------------------------------------------------
+// A run of a unit that calls natives: the natives it bound, and the calls it made (TierCall). Such a run has its own buffers (a
+// native may run script code, and so other compiled code, which would reuse the State's).
+struct NativeRun {
+  State* S = nullptr;
+  std::vector<Native*> nats;
+  std::vector<TierCall> log;
+  std::vector<Closure*> clos;
+  std::vector<nfcr_W> fv;
+  const char* fault = nullptr;  // an inconsistency found during the run, raised once it is over
+};
+
+void release(State& S, TierCall& c) {
+  if (c.nat_pin >= 0) S.unpin(c.nat_pin);
+  for (int p : c.pins) S.unpin(p);
+  if (c.thrown_pin >= 0) S.unpin(c.thrown_pin);
+  c.nat_pin = c.thrown_pin = -1;
+  c.pins.clear();
+}
+
+void drop_replay(State& S) {
+  for (TierCall& c : S.tier->replay) release(S, c);
+  S.tier->replay.clear();
+}
+
+// The run has ended: what its natives did stays done. Abandoned: the interpreter redoes the call and meets the same native calls
+// first, so they go to the front of the replay queue, in order, ahead of what an enclosing redo has not reached yet.
+void end_native_run(State& S, NativeRun& R, bool abandoned) {
+  if (R.fault) {
+    for (TierCall& c : R.log) release(S, c);
+    drop_replay(S);
+    S.rt_error(R.fault);
+  }
+  if (abandoned) {
+    S.tier->replay.insert(S.tier->replay.begin(), R.log.begin(), R.log.end());
+  } else {
+    for (TierCall& c : R.log) release(S, c);
+  }
+  R.log.clear();
+}
+
+// nfcr_Ctx::ncall: compiled code calls native K. The next entry of the replay queue answers it when there is one (this run is part of
+// a redo that has not reached the end of what was recorded); otherwise the native runs, as the interpreter would run it, and what it
+// gave is recorded. Nonzero (abandon the run) when it raised an error or returned what its signature does not name, so that the
+// interpreter, redoing the call, meets the error or the value where it belongs; and before a call that would be too deep.
+int native_call(nfcr_Ctx* cx, nfcr_i64 k, const nfcr_W* a, nfcr_W* r) {
+  NativeRun& R = *static_cast<NativeRun*>(cx->host);
+  State& S = *R.S;
+  TierState* T = S.tier;
+  Native* nat = R.nats[static_cast<std::size_t>(k)];
+  const char* sig = nat->tier_sig;
+  std::size_t nargs = std::strlen(sig) - 2;
+  TierCall c;
+  if (!T->replay.empty()) {
+    c = T->replay.front();
+    T->replay.pop_front();
+    if (c.nat != nat) {
+      release(S, c);
+      R.fault = "internal: the native calls of a compiled run that was abandoned were not made again in the same order";
+      return 1;
+    }
+    ++S.stats.tier_replays;
+  } else {
+    if (cx->depth >= cx->maxd) return 1;  // the interpreter reaches the limit at this call and reports it
+    Value args[12];
+    for (std::size_t i = 0; i < nargs; ++i) {
+      const nfcr_W* w = a + 2 * i;
+      args[i] = w[1].i == 1 ? Value::number(w[0].d) : w[1].i == 2 ? Value::boolean(w[0].i != 0) : Value::integer(w[0].i);
+    }
+    Rets out;
+    Frame* saved_cur = S.cur;
+    int saved_depth = S.depth;
+    Value* saved_top = S.top;
+    Node* saved_where = S.call_where;
+    Native* saved_native = S.cur_native;
+    bool saved_nfn = S.nfn;
+    S.depth = static_cast<int>(cx->depth);
+    c.nat = nat;
+    c.nat_pin = S.pin(Value::function(nat));
+    try {
+      invoke_native(S, nat, args, static_cast<int>(nargs), out, nullptr);
+    } catch (Thrown& t) {
+      c.thrown_pin = S.pin(t.v);
+      c.trace = t.trace;
+    } catch (...) {
+      c.ex = std::current_exception();
+    }
+    S.cur = saved_cur;
+    S.depth = saved_depth;
+    S.top = saved_top;
+    S.call_where = saved_where;
+    S.cur_native = saved_native;
+    S.nfn = saved_nfn;
+    for (int i = 0; i < out.n; ++i) c.pins.push_back(S.pin(out.p[i]));
+    ++S.stats.tier_native_calls;
+  }
+  R.log.push_back(c);
+  if (c.thrown_pin >= 0 || c.ex) return 1;
+  char want = sig[nargs + 1];
+  if (want == 'v') {
+    r[0].i = r[1].i = 0;
+    return c.pins.empty() ? 0 : 1;
+  }
+  if (c.pins.size() != 1) return 1;
+  Value v = S.pinned(c.pins[0]);
+  switch (want) {
+    case 'i':
+      if (v.t != T_INT) return 1;
+      r[0].i = v.i;
+      r[1].i = 0;
+      return 0;
+    case 'f':
+      if (v.t != T_FLT) return 1;
+      r[0].d = v.d;
+      r[1].i = 1;
+      return 0;
+    case 'n':
+      if (v.t == T_INT) {
+        r[0].i = v.i;
+        r[1].i = 0;
+        return 0;
+      }
+      if (v.t != T_FLT) return 1;
+      r[0].d = v.d;
+      r[1].i = 1;
+      return 0;
+    default:  // 'b'
+      if (v.t != T_TRUE && v.t != T_FALSE) return 1;
+      r[0].i = v.t == T_TRUE ? 1 : 0;
+      r[1].i = 2;
+      return 0;
+  }
+}
+
 // A deeper recursion than the value stack of the interpreter could hold must be left to the interpreter, which reports it.
 bool stack_room(State& S, const UnitMeta& m) {
   long avail = static_cast<long>(S.stack_end - S.top);
@@ -2758,7 +3058,12 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
     ++S.stats.tier_guard_misses;
     return false;
   }
-  if (!(bind)(S, cl, v->meta, T->closbuf, T->fvbuf, nullptr, nullptr)) {
+  NativeRun R;
+  R.S = &S;
+  bool natives = v->meta.nnat > 0;
+  std::vector<Closure*>& clos = natives ? R.clos : T->closbuf;
+  std::vector<nfcr_W>& fvb = natives ? R.fv : T->fvbuf;
+  if (!(bind)(S, cl, v->meta, clos, fvb, nullptr, nullptr, natives ? &R.nats : nullptr)) {
     ++S.stats.tier_bailouts;
     ++S.stats.tier_guard_misses;
     return false;
@@ -2769,12 +3074,15 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
   cx.jb = nullptr;
   cx.depth = S.depth;
   cx.maxd = S.max_depth;
-  cx.fv = T->fvbuf.data();
+  cx.fv = fvb.data();
   cx.tgt = 0;
+  cx.ncall = native_call;
+  cx.host = &R;
   nfcr_W r;
   r.i = 0;
   int rc = v->run(&cx, argv, &r);
   ++v->runs;
+  if (natives) end_native_run(S, R, rc != 0);
   if (rc != 0) {
     ++v->aborts;
     ++S.stats.tier_aborts;
@@ -2782,7 +3090,7 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
     if (v->aborts >= 8 && v->aborts * 4 > v->runs) v->st = Version::Dead;  // it mostly fails: stop trying
     return false;
   }
-  commit(v->meta, T->closbuf, T->fvbuf);
+  commit(v->meta, clos, fvb);
   ++S.stats.tier_calls;
   switch (v->ret) {
     case Y_I: out.push(Value::integer(r.i)); break;
@@ -2932,7 +3240,12 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   extra.clear();
   for (std::size_t k = 0; k < n; ++k)
     if (v->in_cell[k]) extra.push_back(std::make_pair(static_cast<Cell*>(f.base[v->in_slots[k]].o), static_cast<bool>(v->in_written[k])));
-  const char* why = S.depth >= S.max_depth ? "the depth" : !stack_room(S, v->meta) ? "the stack" : !(bind)(S, f.cl, v->meta, T->closbuf, T->fvbuf, &f, &extra) ? "a binding" : nullptr;
+  NativeRun R;
+  R.S = &S;
+  bool natives = v->meta.nnat > 0;
+  std::vector<Closure*>& clos = natives ? R.clos : T->closbuf;
+  std::vector<nfcr_W>& fvb = natives ? R.fv : T->fvbuf;
+  const char* why = S.depth >= S.max_depth ? "the depth" : !stack_room(S, v->meta) ? "the stack" : !(bind)(S, f.cl, v->meta, clos, fvb, &f, &extra, natives ? &R.nats : nullptr) ? "a binding" : nullptr;
   if (why) {
     ++S.stats.tier_osr_bailouts;
     ++v->runs;  // a guard that keeps failing (a cell reached in two ways, say) is given up like a run that keeps being abandoned
@@ -2963,10 +3276,13 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   cx.jb = nullptr;
   cx.depth = S.depth;
   cx.maxd = S.max_depth;
-  cx.fv = T->fvbuf.data();
+  cx.fv = fvb.data();
   cx.tgt = 0;
+  cx.ncall = native_call;
+  cx.host = &R;
   int rc = v->run(&cx, argv, out);  // 0: the loop ended, 1: the run was abandoned, 2: the function returned
   ++v->runs;
+  if (natives) end_native_run(S, R, rc == 1);
   if (rc == 1) {
     ++v->aborts;
     ++S.stats.tier_osr_bailouts;
@@ -2975,7 +3291,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
     return 0;
   }
   ++S.stats.tier_osr_runs;
-  commit(v->meta, T->closbuf, T->fvbuf);
+  commit(v->meta, clos, fvb);
   for (std::size_t k = 0; k < n; ++k) {  // also when the function returns: a closure may hold the cell of a local
     Value& x = v->in_cell[k] ? static_cast<Cell*>(f.base[v->in_slots[k]].o)->v : f.base[v->in_slots[k]];
     switch (v->out_ty[k]) {
@@ -3006,6 +3322,35 @@ bool want_compile(TierState* T, TierProto* tp, std::uint32_t count, std::uint32_
 }  // namespace
 
 // ---- the hooks ------------------------------------------------------------------------------------------------------------------
+bool tier_replay(State& S, Native* nat, Rets& out) {
+  TierState* T = S.tier;
+  if (T->replay.empty()) return false;
+  TierCall c = T->replay.front();
+  T->replay.pop_front();
+  if (c.nat != nat) {
+    release(S, c);
+    drop_replay(S);
+    S.rt_error("internal: the native calls of a compiled run that was abandoned were not made again in the same order");
+  }
+  ++S.stats.tier_replays;
+  if (c.thrown_pin >= 0) {
+    Thrown t;
+    t.v = S.pinned(c.thrown_pin);
+    t.trace = c.trace;
+    release(S, c);
+    S.pending = t.v;
+    throw t;
+  }
+  if (c.ex) {
+    std::exception_ptr e = c.ex;
+    release(S, c);
+    std::rethrow_exception(e);
+  }
+  for (int p : c.pins) out.push(S.pinned(p));
+  release(S, c);
+  return true;
+}
+
 bool tier_dispatch(State& S, Closure* cl, Value* args, int n, Rets& out) {
   TierState* T = S.tier;
   Proto* p = cl->proto;

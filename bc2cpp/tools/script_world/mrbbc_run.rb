@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require_relative 'mrbbc_build'
 require_relative 'reference_ruby'
+require 'etc'
 require 'json'
 
 # The mrbbc script-world route uses the existing shell-word case format and exact CRuby parity.
@@ -30,25 +31,59 @@ module ScriptWorldMrbbcRun
     Dir.mktmpdir('world-', work) do |dir|
       program = File.join(dir, 'program.rb')
       File.write(program, source.delete_suffix(tail) + "\n#{options.fetch(:entry)}\n")
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      executable = ScriptWorldMrbbcBuild.build(sources: options.fetch(:sources, []) + [program],
-                                               output: File.join(dir, 'script'), return_status: true)
-      seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-      puts format('mrbbc build to executable: %.3f s; %d bytes', seconds, File.size(executable))
-      ruby_env, ruby = ScriptWorldReferenceRuby.command
-      bad = 0
-      cases.each do |case_args, uncaught|
+      build = lambda do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        executable = ScriptWorldMrbbcBuild.build(sources: options.fetch(:sources, []) + [program],
+                                                 output: File.join(dir, 'script'), return_status: true)
+        seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        puts format('mrbbc build to executable: %.3f s; %d bytes', seconds, File.size(executable))
+        executable
+      end
+      ruby_env, ruby = ScriptWorldReferenceRuby.command(yjit: false)
+      # one case: nil when CRuby and the native build agree, else its DIFF line
+      compare = lambda do |(case_args, uncaught), executable|
         args, input = options[:cases_format] == 'base64-json' ? [case_args, ''] : split_stdin(case_args, chdir)
         expected = capture([*ruby, reference, *args], chdir, input, ruby_env)
-        actual = capture([executable, *args], chdir, input)
+        actual = capture([executable.call, *args], chdir, input)
         if uncaught
           expected[1] = without_backtrace(expected[1])
-          actual[1] = without_backtrace(actual[1], executable)
+          actual[1] = without_backtrace(actual[1], executable.call)
         end
         next if expected == actual
-        bad += 1
-        puts "DIFF #{case_args.inspect}: Ruby status #{expected[2]}, mrbbc status #{actual[2]}; " \
-             "stdout #{expected[0] == actual[0] ? 'same' : 'differs'}, stderr #{expected[1] == actual[1] ? 'same' : 'differs'}"
+        "DIFF #{case_args.inspect}: Ruby status #{expected[2]}, mrbbc status #{actual[2]}; " \
+          "stdout #{expected[0] == actual[0] ? 'same' : 'differs'}, stderr #{expected[1] == actual[1] ? 'same' : 'differs'}"
+      end
+      jobs = options.fetch(:jobs, 1)
+      jobs = Etc.nprocessors if jobs <= 0
+      if jobs > 1
+        # The build runs beside the cases' CRuby runs, which do not need it; a case's native run waits for it. The DIFF
+        # lines come out in case order once every case is done.
+        builder = Thread.new { build.call }
+        builder.report_on_exception = false
+        diffs = Array.new(cases.size)
+        queue = Queue.new
+        cases.each_index { |i| queue << i }
+        queue.close
+        Array.new([jobs, cases.size].min) do
+          Thread.new do
+            Thread.current.report_on_exception = false
+            while (i = queue.pop)
+              diffs[i] = compare.call(cases[i], -> { builder.value })
+            end
+          end
+        end.each(&:join)
+        executable = builder.value
+        diffs.compact.each { |line| puts line }
+        bad = diffs.count(&:itself)
+      else
+        executable = build.call
+        bad = 0
+        cases.each do |kase|
+          line = compare.call(kase, -> { executable })
+          next unless line
+          bad += 1
+          puts line
+        end
       end
       puts "cases: #{cases.size - bad}/#{cases.size} give the same stdout, stderr and exit status mrbbc as CRuby"
       return 1 unless bad.zero?

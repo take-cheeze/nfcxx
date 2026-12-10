@@ -50,7 +50,7 @@ if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_wgsl_emit.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-wgsl-emit.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-wgsl-emit.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "tests/pathb-ir/eh_libstdcxx_throw.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_wgsl_emit: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_wgsl_emit"

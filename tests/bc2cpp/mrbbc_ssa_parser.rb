@@ -5,6 +5,7 @@ require 'prism'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'mrbbc_harness'
 root = File.expand_path('../..', __dir__)
 parsed = Prism.parse_file(File.join(root, 'scripts/pathb-ssa-structurize.rb'))
 raise 'cannot parse SSA structurizer' unless parsed.success?
@@ -68,8 +69,8 @@ Dir.mktmpdir('mrbbc-ssa-parser') do |dir|
   File.write(source, program)
   reference = File.join(dir, 'reference.rb')
   File.write(reference, program)
-  expected = cases.map do |input|
-    out, err, status = Open3.capture3(RbConfig.ruby, reference, stdin_data: input)
+  expected = MrbbcHarness.map(cases) do |input|
+    out, err, status = MrbbcHarness.ruby(reference, stdin_data: input)
     if status.success? && err.empty?
       [:ok, out.b]
     elsif !status.success? && err.include?("(BadSSA)")
@@ -81,7 +82,7 @@ Dir.mktmpdir('mrbbc-ssa-parser') do |dir|
     end
   end
   raise "valid parser corpus unexpectedly shrank" unless expected.count { |kind, _| kind == :ok } == 138
-  %w[8 4 16].each do |value|
+  MrbbcHarness.map(%w[8 4 16]) do |value|
     exe = ScriptWorldMrbbcBuild.build(sources: [source], output: File.join(dir, "parser-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
       cases.each_with_index do |input, index|
@@ -90,7 +91,7 @@ Dir.mktmpdir('mrbbc-ssa-parser') do |dir|
         valid = kind == :ok ? status.success? && err.empty? && out.b == result :
           status.exitstatus == 1 && out.empty? && err.end_with?("#{result} (BadSSA)\n")
         raise "parser #{index} layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless valid
-        checks += 1
+        MrbbcHarness.synchronize { checks += 1 }
       end
     end
   end
