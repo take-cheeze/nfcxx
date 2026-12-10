@@ -131,7 +131,7 @@ void silu_c(const float *__restrict gate, float *__restrict up) {
 #ifdef K_CFG
 void cfg_c(const float *__restrict p, int32_t *__restrict cfg) {
   const int32_t *q = (const int32_t *)p;
-  for (int i = 0; i < 8; i++) cfg[i] = q[i];
+  for (int i = 0; i < 18; i++) cfg[i] = q[i];  // CFGN
 }
 #endif
 

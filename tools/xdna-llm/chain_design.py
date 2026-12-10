@@ -54,12 +54,25 @@ VOCAB, HEAD_PARTS = 107520, 6
 SHAPES = {"qkv": (QKV, HID), "o": (HID, ATTN), "gu": (2 * INTER, HID), "d": (HID, INTER),
           "head": (VOCAB // HEAD_PARTS, HID)}
 
-# matrices of a mid/last launch: (name, groups per core, k chunks)
+# Core roles: columns 0-5 run 4 GEMV cores; columns 6 and 7 run 2 (rows 2-3; twice the rows each, the GEMV inner loop
+# is ~4x faster than a core's share of the stream) and 2 attention cores (rows 4-5, one per KV head, a program of their
+# own).  A matrix splits evenly by column (n/8 rows each), then by the column's GEMV cores; the multi-row mode keeps
+# all 32 cores (the attention cores fed through channels of their own: that kernel has no headroom).
+GC = [4, 4, 4, 4, 4, 4, 2, 2]
+ATT = [(6, 2), (6, 3), (7, 2), (7, 3)]
+NATT = len(ATT)
+
+
+def mul(col):
+    return CORES // GC[col]
+
+
+# matrices of a mid/last launch for a 4-GEMV-core column's core: (groups per core, k chunks); x mul(col)
 G_O, NK_O = HID // (NCORE * ROWS), ATTN // KC          # 5, 6
 G_GU, NK_GU = 2 * INTER // (NCORE * ROWS), HID // KC    # 40, 5
 G_D, NK_D = HID // (NCORE * ROWS), INTER // KC          # 5, 20
 NK_LAST = HID // KC                                      # 5
-SLICE = HID // NCORE                                     # 80 rows of a HID vector per core
+SLICE = HID // NCORE                                     # 80 rows of a HID vector per core (x mul)
 
 
 def chunks_per_col(do_a, g_last):
@@ -69,18 +82,21 @@ def chunks_per_col(do_a, g_last):
     return n * CORES
 
 
+def rows_core(col, i):
+    """multi-row mode: the core's index in the 32-way split (rows [c*G*16, (c+1)*G*16))"""
+    return col * CORES + i
+
+
 @iron.jit
 def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int], rows: CompileTime[str] = ""):
     f32 = np.float32
     piece_ty = np.ndarray[(PIECE,), np.dtype[f32]]
     c_ty = np.ndarray[(CHUNKB,), np.dtype[np.uint8]]
-    col_ty = np.ndarray[(CHUNKB * CORES,), np.dtype[np.uint8]]
     o_ty = np.ndarray[(ROWS,), np.dtype[f32]]
-    colo_ty = np.ndarray[(ROWS * CORES,), np.dtype[f32]]
     xin_ty = np.ndarray[(XMAX,), np.dtype[np.uint16]]
     h_ty = np.ndarray[(HID,), np.dtype[f32]]
     st_ty = np.ndarray[(16,), np.dtype[f32]]
-    cfg_ty = np.ndarray[(8,), np.dtype[np.int32]]
+    cfg_ty = np.ndarray[(CFGN,), np.dtype[np.int32]]
     i32 = np.int32
     src = str(HERE / "kernels/chain.cc")
 
@@ -101,8 +117,27 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
     k_emitr = K("EMITR", [xin_ty, o_ty, i32, i32])
     kerns = [k_gemv, k_silu, k_cfg, k_ldbf, k_ldf, k_ss, k_res, k_nx, k_emit, k_gemmr, k_ldx, k_emitr]
 
+    def rows_mode(vin, wf, of, cfg, xin, h1, k_gemmr, k_ldx, k_emitr):
+        def pieces(n, fn):
+            for i in range_(n):
+                p = vin.acquire(1)
+                fn(p, i)
+                vin.release(1)
+        for _ in range_(cfg[3]):
+            for kc in range_(cfg[5]):
+                pieces(4, lambda p, i: k_ldx(p, h1, i))
+                for g in range_(cfg[4]):
+                    w = wf.acquire(1)
+                    k_gemmr(w, h1, xin, kc, g)
+                    wf.release(1)
+            for g in range_(cfg[4]):
+                for t in range_(NT):
+                    o = of.acquire(1)
+                    k_emitr(xin, o, g, t)
+                    of.release(1)
+
     def core_fn(vin, wf, of, st, cfg, xin, h1, gate, k_gemv, k_silu, k_cfg, k_ldbf, k_ldf, k_ss, k_res, k_nx,
-                k_emit, k_gemmr, k_ldx, k_emitr, index):
+                k_emit, k_gemmr, k_ldx, k_emitr, eidx, m):
         def gemm(groups, nk):
             for g in range_(groups):
                 o = of.acquire(1)
@@ -124,35 +159,25 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
                 k_res(t[0], t[1], t[2], h1, st, i)
                 vin.release(3)
 
+        b = CFG_M if m == 1 else CFG_M + 5  # this core's loop counts: the same code on every GEMV core
         def emit_h():
-            for j in range_(SLICE // ROWS):
+            for j in range_(cfg[b + 3]):
                 o = of.acquire(1)
-                k_emit(h1, o, index, j)
+                k_emit(h1, o, eidx, j)
                 of.release(1)
 
         p = vin.acquire(1)
         k_cfg(p, cfg)
         vin.release(1)
-        for _ in range_(cfg[3]):  # multi-row mode
-            for kc in range_(cfg[5]):
-                pieces(4, lambda p, i: k_ldx(p, h1, i))
-                for g in range_(cfg[4]):
-                    w = wf.acquire(1)
-                    k_gemmr(w, h1, xin, kc, g)
-                    wf.release(1)
-            for g in range_(cfg[4]):
-                for t in range_(NT):
-                    o = of.acquire(1)
-                    k_emitr(xin, o, g, t)
-                    of.release(1)
+        rows_mode(vin, wf, of, cfg, xin, h1, k_gemmr, k_ldx, k_emitr)
         for _ in range_(cfg[0]):
             pieces(ATTN // 2 // PIECE, lambda p, i: k_ldbf(p, xin, st, i))
-            gemm(G_O, NK_O)
+            gemm(cfg[b], NK_O)
             pieces(HID // PIECE, lambda p, i: k_ss(p, h1, st, i, 0))
             triples(HID // PIECE)
             emit_h()
             pieces(HID // PIECE, lambda p, i: k_nx(p, h1, xin, st, i))
-            for _ in range_(G_GU // 2):
+            for _ in range_(cfg[b + 1]):
                 for kc in range_(NK_GU):
                     w = wf.acquire(1)
                     k_gemv(w, xin, gate, st, kc, NK_GU)
@@ -165,7 +190,7 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
                 k_silu(gate, o)
                 of.release(1)
             pieces(INTER // PIECE, lambda p, i: k_ldf(p, xin, st, i))
-            gemm(G_D, NK_D)
+            gemm(cfg[b + 2], NK_D)
             pieces(HID // PIECE, lambda p, i: k_ss(p, h1, st, i, 0))
             triples(HID // PIECE)
         for _ in range_(cfg[1]):
@@ -173,37 +198,77 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
         for _ in range_(cfg[6]):  # every chain kind ends with the next matrix
             emit_h()
             pieces(HID // PIECE, lambda p, i: k_nx(p, h1, xin, st, i))
-            gemm(cfg[2], NK_LAST)
+            gemm(cfg[b + 4], NK_LAST)
+
+    # vin pieces after the config piece in each chain kind (an attention core only passes them on)
+    VIN_A = ATTN // 2 // PIECE + 2 * (HID // PIECE + 3 * HID // PIECE) + HID // PIECE + INTER // PIECE
+    VIN_B, VIN_C = HID // PIECE, HID // PIECE
+
+    def att_fn(vin, af, aof, cfg, xin, h1, k_cfg, k_gemmr, k_ldx, k_emitr):
+        def skip(n):
+            for _ in range_(n):
+                vin.acquire(1)
+                vin.release(1)
+
+        p = vin.acquire(1)
+        k_cfg(p, cfg)
+        vin.release(1)
+        rows_mode(vin, af, aof, cfg, xin, h1, k_gemmr, k_ldx, k_emitr)
+        for _ in range_(cfg[0]):
+            skip(VIN_A)
+        for _ in range_(cfg[1]):
+            skip(VIN_B)
+        for _ in range_(cfg[6]):
+            skip(VIN_C)
 
     vin = ObjectFifo(piece_ty, depth=3, name="vin")
-    workers, wsrc, osink = [], [], []
+    workers, wsrc, osink, asrc, asink = [], [], [], [], []
     for col in range(COLS):
+        gc = GC[col]
+        col_ty = np.ndarray[(CHUNKB * gc,), np.dtype[np.uint8]]
+        colo_ty = np.ndarray[(ROWS * gc,), np.dtype[f32]]
         s = ObjectFifo(col_ty, depth=2, name=f"w{col}")
-        cw = [ObjectFifo(c_ty, depth=2, name=f"w{col}_{i}") for i in range(CORES)]
-        ObjectFifoLink(s.cons(), [f.prod() for f in cw], dst_offsets=[i * CHUNKB for i in range(CORES)])
-        co = [ObjectFifo(o_ty, depth=2, name=f"o{col}_{i}") for i in range(CORES)]
+        cw = [ObjectFifo(c_ty, depth=2, name=f"w{col}_{i}") for i in range(gc)]
+        ObjectFifoLink(s.cons(), [f.prod() for f in cw], dst_offsets=[i * CHUNKB for i in range(gc)])
+        co = [ObjectFifo(o_ty, depth=2, name=f"o{col}_{i}") for i in range(gc)]
         sink = ObjectFifo(colo_ty, depth=2, name=f"o{col}")
-        ObjectFifoLink([f.cons() for f in co], sink.prod(), src_offsets=[i * ROWS for i in range(CORES)])
-        for i in range(CORES):
+        ObjectFifoLink([f.cons() for f in co], sink.prod(), src_offsets=[i * ROWS for i in range(gc)])
+        m = mul(col)
+        for i in range(gc):
             c = col * CORES + i
             bufs = [Buffer(st_ty, name=f"st{c}"), Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"),
                     Buffer(h_ty, name=f"h{c}"), Buffer(o_ty, name=f"gate{c}")]
-            workers.append(Worker(core_fn, fn_args=[vin.cons(), cw[i].cons(), co[i].prod(), *bufs, *kerns, c],
+            workers.append(Worker(core_fn, fn_args=[vin.cons(), cw[i].cons(), co[i].prod(), *bufs, *kerns,
+                                                    col * CORES + i * m, m],
                                   tile=Tile(col, 2 + i), stack_size=0x600))
         wsrc.append(s)
         osink.append(sink)
+    for j, (col, i) in enumerate(ATT):
+        c = col * CORES + i
+        af = ObjectFifo(c_ty, depth=2, name=f"a{j}")
+        aof = ObjectFifo(o_ty, depth=2, name=f"ao{j}")
+        bufs = [Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"), Buffer(h_ty, name=f"h{c}")]
+        workers.append(Worker(att_fn, fn_args=[vin.cons(), af.cons(), aof.prod(), *bufs, k_cfg, k_gemmr, k_ldx,
+                                               k_emitr], tile=Tile(col, 2 + i), stack_size=0x600))
+        asrc.append(af)
+        asink.append(aof)
 
     if rows:
         n, k = SHAPES[rows]
         G, NK = n // (NCORE * ROWS), k // KC
-        per_col = G * NK * CORES * CHUNKB
+        col_bytes = [G * NK * GC[col] * CHUNKB for col in range(COLS)]
+        att_bytes = G * NK * CHUNKB
     else:
-        per_col = chunks_per_col(do_a, g_last) * CHUNKB
+        col_bytes = [chunks_per_col(do_a, g_last) * CHUNKB] * COLS
+        att_bytes = 0
+    col_off = [sum(col_bytes[:c]) for c in range(COLS)]
+    w_total = sum(col_bytes) + NATT * att_bytes
     arena_ty = np.ndarray[(ARENA,), np.dtype[f32]]
-    w_ty = np.ndarray[(COLS * per_col,), np.dtype[np.uint8]]
+    w_ty = np.ndarray[(w_total,), np.dtype[np.uint8]]
 
     def seq(ar, wb, vp, *h):
-        wp, oc = h[:COLS], h[COLS:]
+        wp, oc = h[:COLS], h[COLS:2 * COLS]
+        ap, ao = h[2 * COLS:2 * COLS + NATT], h[2 * COLS + NATT:]
 
         def fill(group, off, n, triple=False):
             if triple:
@@ -213,41 +278,51 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
                 vp.fill(ar, group=group, offset=off, sizes=[1, 1, 1, n * PIECE], strides=[0, 0, 0, 1],
                         transfer_len=n * PIECE)
 
-        def drain(group, off, groups, slice_):
+        def drain(group, off, n):
+            """a vector of n rows from the GEMV cores: column c holds rows [c n/8, (c+1) n/8), split by its cores"""
             for col in range(COLS):
-                oc[col].drain(ar, wait=True, group=group, offset=off + col * CORES * slice_,
-                              sizes=[1, groups, CORES, ROWS], strides=[0, ROWS, slice_, 1],
-                              transfer_len=groups * CORES * ROWS)
+                rpc = n // COLS // GC[col]
+                oc[col].drain(ar, wait=True, group=group, offset=off + col * (n // COLS),
+                              sizes=[1, rpc // ROWS, GC[col], ROWS], strides=[0, ROWS, rpc, 1],
+                              transfer_len=n // COLS)
 
         gw = TaskGroup()
         for col in range(COLS):
-            wp[col].fill(wb, group=gw, offset=col * per_col, sizes=[1, 1, 1, per_col], strides=[0, 0, 0, 1],
-                         transfer_len=per_col)
+            wp[col].fill(wb, group=gw, offset=col_off[col], sizes=[1, 1, 1, col_bytes[col]], strides=[0, 0, 0, 1],
+                         transfer_len=col_bytes[col])
         g = TaskGroup()
         fill(g, A_CFG, 1)
-        if rows:  # outputs [core][g][token][16 rows]
+        if rows:  # outputs [core][g][token][16 rows] for the 32-way split
+            base = sum(col_bytes)
+            for j in range(NATT):
+                ap[j].fill(wb, group=gw, offset=base + j * att_bytes, sizes=[1, 1, 1, att_bytes],
+                           strides=[0, 0, 0, 1], transfer_len=att_bytes)
             fill(g, A_X, NK * 4)
+            per = G * ROWS * NT
             for col in range(COLS):
-                oc[col].drain(ar, wait=True, group=g, offset=A_Y + col * CORES * G * ROWS * NT,
-                              sizes=[1, G * NT, CORES, ROWS], strides=[0, ROWS, G * ROWS * NT, 1],
-                              transfer_len=G * NT * CORES * ROWS)
+                oc[col].drain(ar, wait=True, group=g, offset=A_Y + col * CORES * per,
+                              sizes=[1, G * NT, GC[col], ROWS], strides=[0, ROWS, per, 1],
+                              transfer_len=G * NT * GC[col] * ROWS)
+            for j, (col, i) in enumerate(ATT):
+                ao[j].drain(ar, wait=True, group=g, offset=A_Y + rows_core(col, i) * per,
+                            sizes=[1, 1, 1, per], strides=[0, 0, 0, 1], transfer_len=per)
             g.finish()
             gw.finish()
             return
         if do_a:
             fill(g, A_ATT, ATTN // 2 // PIECE)
-            drain(g, A_O, G_O, SLICE)
+            drain(g, A_O, HID)
             g.finish()
             g = TaskGroup()
             fill(g, A_O, HID // PIECE)
             fill(g, A_O, HID // PIECE, triple=True)
             fill(g, A_GPRE, HID // PIECE)
-            drain(g, A_H1, SLICE // ROWS, SLICE)
-            drain(g, A_ACT, G_GU // 2, INTER // NCORE)
+            drain(g, A_H1, HID)
+            drain(g, A_ACT, INTER)
             g.finish()
             g = TaskGroup()
             fill(g, A_ACT, INTER // PIECE)
-            drain(g, A_D, G_D, SLICE)
+            drain(g, A_D, HID)
             g.finish()
             g = TaskGroup()
             fill(g, A_D, HID // PIECE)
@@ -255,25 +330,31 @@ def chain(arena: In, wts: In, *, do_a: CompileTime[int], g_last: CompileTime[int
         else:
             fill(g, A_H, HID // PIECE)
         fill(g, A_GNEXT, HID // PIECE)
-        drain(g, A_H2, SLICE // ROWS, SLICE)
-        drain(g, A_LAST, g_last, g_last * ROWS)
+        drain(g, A_H2, HID)
+        drain(g, A_LAST, g_last * NCORE * ROWS)
         g.finish()
         gw.finish()
 
-    rt = Runtime(seq, [arena_ty, w_ty, vin.prod(), *[f.prod() for f in wsrc], *[f.cons() for f in osink]])
+    rt = Runtime(seq, [arena_ty, w_ty, vin.prod(), *[f.prod() for f in wsrc], *[f.cons() for f in osink],
+                       *[f.prod() for f in asrc], *[f.cons() for f in asink]])
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 
 KINDS = {"first": (0, 8), "mid": (1, 8), "last": (1, 210)}
 
 
+CFG_M, CFGN = 8, 18
+
+
 def cfg_words(kind):
-    """the config piece's first words for a launch kind (the core program's dynamic loop counts)"""
+    """the config piece's first CFGN words for a launch kind (the core program's dynamic loop counts):
+    [doA, !doA, -, rows, G, NK, chain, -] then per GEMV-core multiplier (1, 2): [G_O, G_GU/2, G_D, emit, G_last]"""
     if kind.startswith("rows_"):
         n, k = SHAPES[kind[5:]]
-        return (0, 0, 0, 1, n // (NCORE * ROWS), k // KC, 0)
+        return (0, 0, 0, 1, n // (NCORE * ROWS), k // KC, 0, 0) + (0,) * 10
     do_a, g_last = KINDS[kind]
-    return (do_a, 1 - do_a, g_last, 0, 0, 0, 1)
+    per = lambda m: (G_O * m, G_GU // 2 * m, G_D * m, SLICE // ROWS * m, g_last * m)
+    return (do_a, 1 - do_a, g_last, 0, 0, 0, 1, 0) + per(1) + per(2)
 
 
 def build(bdir):
@@ -289,42 +370,55 @@ def build(bdir):
 # ---- host-side packing ----
 
 def pack_matrix(q, s, order=None):
-    """int4 codes q [n, k] and row scales s [n] -> per column [g][kc][core][16 rows x 256 B + 16 fp32 scales].
-    `order` permutes rows first (row j of the packed matrix = row order[j] of q)."""
+    """int4 codes q [n, k] and row scales s [n] -> per column (a list), its rows [c n/8, (c+1) n/8) split by its GEMV
+    cores: [g][kc][core][16 rows x 256 B + 16 fp32 scales].  `order` permutes rows first (row j of the packed matrix
+    = row order[j] of q)."""
     if order is not None:
         q, s = q[order], s[order]
     n, k = q.shape
-    G, NK = n // (NCORE * ROWS), k // KC
+    NK, rows = k // KC, n // COLS
     u = (q.astype(np.int16) + 8).astype(np.uint8)
-    b = (u[:, 0::2] | (u[:, 1::2] << 4)).astype(np.uint8).reshape(COLS, CORES, G, ROWS, NK, KC // 2)
-    b = b.transpose(0, 2, 4, 1, 3, 5).reshape(COLS, G, NK, CORES, CODEB)
-    sc = np.ascontiguousarray(s.astype(np.float32)).view(np.uint8).reshape(COLS, CORES, G, ROWS * 4)
-    sc = np.broadcast_to(sc.transpose(0, 2, 1, 3)[:, :, None], (COLS, G, NK, CORES, ROWS * 4))
-    return np.concatenate([b, sc], axis=-1)  # [COLS, G, NK, CORES, CHUNKB]
+    b = (u[:, 0::2] | (u[:, 1::2] << 4)).astype(np.uint8).reshape(n, NK, KC // 2)
+    sc = np.ascontiguousarray(s.astype(np.float32)).view(np.uint8).reshape(n, 4)
+    out = []
+    for col in range(COLS):
+        gc = GC[col]
+        G = rows // gc // ROWS
+        bc = b[col * rows:(col + 1) * rows].reshape(gc, G, ROWS, NK, KC // 2).transpose(1, 3, 0, 2, 4)
+        bc = bc.reshape(G, NK, gc, CODEB)
+        scc = sc[col * rows:(col + 1) * rows].reshape(gc, G, ROWS * 4).transpose(1, 0, 2)
+        scc = np.broadcast_to(scc[:, None], (G, NK, gc, ROWS * 4))
+        out.append(np.concatenate([bc, scc], axis=-1).reshape(-1))
+    return out
 
 
 def gu_order():
-    """Packed gate_up row order: core c, pair p -> gate rows c*320 + p*16 .. then the same up rows (+INTER)."""
-    per = INTER // NCORE
-    rows = []
-    for c in range(NCORE):
-        for p in range(per // ROWS):
-            base = c * per + p * ROWS
-            rows += list(range(base, base + ROWS)) + list(range(INTER + base, INTER + base + ROWS))
+    """Packed gate_up row order: per column and GEMV core, pair p -> 16 gate rows (the core's SwiGLU outputs) then
+    the same 16 up rows (+INTER)"""
+    rows, per_col = [], INTER // COLS
+    for col in range(COLS):
+        rpc = per_col // GC[col]
+        for i in range(GC[col]):
+            for p in range(rpc // ROWS):
+                base = col * per_col + i * rpc + p * ROWS
+                rows += list(range(base, base + ROWS)) + list(range(INTER + base, INTER + base + ROWS))
     return np.array(rows)
 
 
 def pack_launch(mats):
-    """mats: list of [COLS, G, NK, CORES, CHUNKB] in consumption order -> flat per-column-contiguous bytes."""
-    return np.concatenate([m.reshape(COLS, -1) for m in mats], axis=1).reshape(-1)
+    """mats: pack_matrix lists in consumption order -> flat bytes, each column's contiguous"""
+    return np.concatenate([np.concatenate([m[col] for m in mats]) for col in range(COLS)])
 
 
 def pack_rows(q):
-    """int4 codes [n, k] -> the multi-row kernel's chunks per column [kc][g][core][k2 256][16 rows][2 k] nibbles,
-    each padded to CHUNKB (the FIFO's object size)"""
+    """int4 codes [n, k] -> the multi-row kernel's chunks ([k2 256][16 rows][2 k] nibbles, each padded to CHUNKB, the
+    FIFO's object size) for the 32-way split: per column [kc][g][GEMV core], then per attention core [kc][g]"""
     n, k = q.shape
     G, NK = n // (NCORE * ROWS), k // KC
     u = (q.astype(np.int16) + 8).astype(np.uint8)
-    u = u.reshape(COLS, CORES, G, ROWS, NK, KC // 2, 2).transpose(0, 4, 2, 1, 5, 3, 6).reshape(-1)
-    b = (u[0::2] | (u[1::2] << 4)).astype(np.uint8).reshape(-1, CODEB)
+    u = u.reshape(COLS, CORES, G, ROWS, NK, KC // 2, 2).transpose(0, 1, 4, 2, 5, 3, 6)  # [col][core][kc][g][k2][r][2]
+    nib = lambda x: (x.reshape(-1)[0::2] | (x.reshape(-1)[1::2] << 4)).astype(np.uint8).reshape(-1, CODEB)
+    parts = [np.ascontiguousarray(u[col, :GC[col]].transpose(1, 2, 0, 3, 4, 5)) for col in range(COLS)]
+    parts += [u[col, i] for col, i in ATT]
+    b = np.concatenate([nib(x) for x in parts])
     return np.concatenate([b, np.zeros((b.shape[0], CHUNKB - CODEB), np.uint8)], axis=1).reshape(-1)

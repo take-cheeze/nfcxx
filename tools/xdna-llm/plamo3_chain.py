@@ -32,7 +32,7 @@ class ChainRows:
             for name in C.SHAPES:
                 b = rt.buf(0, C.ARENA * 4, np.float32)
                 b.a[:] = 0
-                b.a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("rows_" + name)
+                b.a[C.A_CFG:C.A_CFG + C.CFGN].view(np.int32)[:] = C.cfg_words("rows_" + name)
                 b.to_dev()
                 ar[name] = b
             self.ar.append(ar)
@@ -119,10 +119,10 @@ class ChainModel:
             a = b.a
             a[:] = 0
             if i < 0:
-                a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("first")
+                a[C.A_CFG:C.A_CFG + C.CFGN].view(np.int32)[:] = C.cfg_words("first")
                 a[C.A_GNEXT:C.A_GNEXT + C.HID] = self.g0
             else:
-                a[C.A_CFG:C.A_CFG + 7].view(np.int32)[:] = C.cfg_words("last" if i == r.L - 1 else "mid")
+                a[C.A_CFG:C.A_CFG + C.CFGN].view(np.int32)[:] = C.cfg_words("last" if i == r.L - 1 else "mid")
                 for off, gain in zip((C.A_GPM, C.A_GPRE, C.A_GPOST, C.A_GNEXT), self.gains[i]):
                     a[off:off + C.HID] = gain
             b.to_dev()
