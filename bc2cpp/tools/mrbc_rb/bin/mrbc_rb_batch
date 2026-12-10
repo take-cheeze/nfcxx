@@ -1,0 +1,34 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# mrbc_rb on many programs in one Ruby process, for the suites that compile one program at a time (tests/mrbbc/lower/run.sh,
+# tests/nfcast-rb/run.sh). Each line of standard input is "SOURCE<TAB>OUTPUT", compiled as `mrbc_rb -o OUTPUT SOURCE` is
+# (MrbcRb::Cli.run in-process, with the same arguments and environment; the RITE bytes are the same), so a suite pays Ruby's
+# start and the emitter's load once per worker instead of once per program. Only a program that compiles (status 0) gets
+# its OUTPUT; nothing is printed: for any other the suite runs bin/mrbc_rb on it as before, which reports the failure (or
+# runs the fallback) the usual way. Start it the way bin/mrbc_rb is started (reference_ruby.rb's fast start).
+begin
+  gem 'prism', '1.9.0'
+rescue Gem::LoadError
+  nil
+end if defined?(Gem)
+require 'stringio'
+require_relative '../cli'
+
+$stdin.each_line(chomp: true) do |line|
+  src, out = line.split("\t", 2)
+  next if src.nil? || out.nil? || src.empty? || out.empty?
+
+  tmp = "#{out}.batch.#{Process.pid}"
+  begin
+    status = MrbcRb::Cli.run(['-o', tmp, src], stdin: StringIO.new, stdout: StringIO.new, stderr: StringIO.new,
+                                               env: ENV, prog: 'mrbc_rb')
+    if status.zero? && File.file?(tmp)
+      File.rename(tmp, out)
+    elsif File.exist?(tmp)
+      File.delete(tmp)
+    end
+  rescue StandardError, ScriptError
+    File.delete(tmp) if File.exist?(tmp)
+  end
+end

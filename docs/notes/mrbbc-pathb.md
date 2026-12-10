@@ -949,9 +949,18 @@ Unicode case mapping in general and Enumerators remain outside. Of the Rails-dep
 `Enum` (a subclass of Hash), `NotificationLevels` and `TrustLevel` are compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb`
 with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`). An instance of a program's subclass of Hash is a Hash
 value carrying its class (`MHash.cls`), so Hash's builtins apply and the subclass's methods take precedence.
-24 of the site-setting validators (`lib/validators`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
+30 of the site-setting validators (`lib/validators`), two of them with `it` blocks, are compiled whole by `tests/bc2cpp/mrbbc_discourse_validators.rb`.
 `TopMenu`, `ThemeMetadata`, `Acl::Permissions`, `Onebox::DomainChecker`, `MarkdownEndpoint::EmojiConverter` and
-`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`.
+`TruncateLogsFormatter` are compiled whole by `tests/bc2cpp/mrbbc_discourse_services.rb`, and 26 files of `JsonApiKit`
+(the `Name` kinds and the `VersionChange` declarations and converters) by `tests/bc2cpp/mrbbc_discourse_json_api_kit.rb`.
+`Wizard::Field`, `NavigationDestination`, `DiscourseEvent` and seven more small files are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_app.rb`, and `ThemeSettingsManager` with eight of its setting types by
+`tests/bc2cpp/mrbbc_discourse_theme_settings.rb`. 20 more `JsonApiKit` files (the error classes, request parameter names and
+fieldsets, anchoring and URLs) are compiled whole by `tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb`, and twelve more small files (`DiskSpace`, two
+middlewares, `EnsureMagic` and others) by `tests/bc2cpp/mrbbc_discourse_app_more.rb`. 26 more (the `JsonApiKit` request
+contracts and inputs, `VaryMiddleware`, `DiscourseLograge` and other small files) are compiled whole by
+`tests/bc2cpp/mrbbc_discourse_site_more.rb`; for them a Symbol block (`reject(&:blank?)`) finds the program's methods on
+core values.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
@@ -1300,12 +1309,12 @@ compile does not, and parallel compiles (make -j) would race to build the same f
 every compile. Falling back to the Ruby costs nothing but the helper's speed, so a stale or missing helper is not worth
 stopping a compile for: it is the setup's job, done once.
 
-In CI the `build` job builds them (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
+In CI the `test` entries that need them build them on a cache miss (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
 built from, plus the QBE revision, keys `build/mrbbc-scripts` with the lowerer and Onigmo it names in the Actions cache), and
 the `test` entries with `mrbbc: true` in `.github/ci-test-matrix.yml` (the cases and the driver-options entries, which run
-`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them, check every stamp with `--check` and run
+`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them (building and saving them on a miss), check every stamp with `--check` and run
 `tests/driver-mrbbc/run.sh`, so those jobs exercise the compiled path. A cache hit costs seconds; a miss about two minutes of
-the build job. The `mrbc-rb` job builds them from scratch as before.
+each such leg. The `mrbc-rb` job builds them from scratch as before.
 
 #### Staleness: the stamp
 

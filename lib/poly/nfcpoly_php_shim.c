@@ -236,6 +236,14 @@ int nfc_php_array_is_list(const PV *a) {
     if (p->keys[i].tag != PHP_LONG || p->keys[i].v != i) return 0;
   return 1;
 }
+void nfc_php_array_set(PV *a, const char *k, size_t n, const PV *elt) {
+  PV key;
+  memset(&key, 0, sizeof key);
+  phprt_str(&key, k, (int64_t)n);
+  phprt_array_add(a, &key, elt);
+  phprt_release(&key);
+}
+void nfc_php_array_key(const PV *a, long long i, PV *out) { phprt_copy(out, &arr(deref(a))->keys[i]); }
 void nfc_php_array_at(const PV *a, long long i, PV *out) { phprt_copy(out, deref(&arr(deref(a))->vals[i])); }
 void *nfc_php_obj(const PV *v) { return obj(deref(v)); }
 void nfc_php_set_obj(PV *v, void *o) { set_pobj(v, (PObj *)o); }

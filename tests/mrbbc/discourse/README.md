@@ -346,7 +346,7 @@ natively, as CRuby's `to_h`, `except` and `invert` do.
 
 ## Whole files with Rails dependencies: the site-setting validators
 
-`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 24 of the pinned `lib/validators/*.rb` whole and
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_validators.rb` compiles 30 of the pinned `lib/validators/*.rb` whole and
 unchanged: the validators a site setting names in `config/site_settings.yml`. Each has `valid_value?(value)` and
 `error_message`, and they read `SiteSetting`, call `I18n.t` and use ActiveSupport's `blank?`/`present?`. These come from
 `active_support_prelude.rb` and `validators_fixtures.rb`, which both the CRuby reference and the native build load:
@@ -356,8 +356,11 @@ unchanged: the validators a site setting names in `config/site_settings.yml`. Ea
   own method) and `enforce_second_factor?` (an enum setting, whose `?` form gives its value) are settings here too.
 - `I18n.t`: the key and its interpolation options, marked (there are no translations).
 - `CategoriesController::MIN_CATEGORIES_TOPICS`, as the pinned controller defines it (5).
+- `Category.exists?(id)`: true for the fixture's categories 1 and 2.
+- `UserNameSuggester.sanitize_username`: a simplified stand-in (downcase, drop characters outside `[a-z0-9_.-]`, strip
+  leading and trailing punctuation). The pinned suggester reads site settings and Unicode tables.
 
-`validators_entry.rb` runs seven groups. For every value, each line prints `valid_value?` and then `error_message`, because
+`validators_entry.rb` runs eight groups. For every value, each line prints `valid_value?` and then `error_message`, because
 several validators keep state from one call for the next (`@valid`, `@error_message_key`, `@regexp`).
 
 - lists: `ColorListValidator` (`\h{6}` per `|`-separated item; empty items, a trailing `|`, `\z` against a newline) and
@@ -376,14 +379,21 @@ several validators keep state from one call for the next (`@valid`, `@error_mess
   `LanguageSwitcherSettingValidator`.
 - misc: `SearchTokenizeChineseValidator`, `SearchTokenizeJapaneseValidator`, `ExternalSystemAvatarsValidator`,
   `SelectableAvatarsModeValidator` and `UnicodeUsernameValidator`.
+- more: `AllowedIframesValidator` and `CspScriptSrcValidator` (each `|`-separated item against an anchored regexp, in an
+  `it` block), `CssColorValidator` (hex forms and the named colors, case-insensitive, and nil),
+  `VideoConversionEnabledValidator` through each of its error keys, `RandomUsernameWordListValidator` and
+  `AllowUncategorizedTopicsValidator`.
 
-7 groups in three layouts with default/stress GC (42 comparisons). The runtime gained `String#[](regexp)` and
+8 groups in three layouts with default/stress GC (48 comparisons). The runtime gained `String#[](regexp)` and
 `String#[](regexp, n)` (`lower/str_regex_aref.rb`; a negative `n` counts as CRuby counts it) and the `RegexpError` class,
 which `rescue RegexpError` needs (`lower/regexp_error_rescue.rb`).
 
-Not covered: `allowed_iframes_validator.rb` and `csp_script_src_validator.rb`. Their blocks use Ruby 3.4's `it`, which the
-CRuby 3.3 reference reads as a method call. Also not covered are the validators that query models (`Category`,
-`UserNameSuggester`), parse with `Mail`, or read files and other services.
+The CRuby reference is the Ruby that runs the driver, and it must be 3.4 or newer, because two validators' blocks use `it`.
+The driver stops with a message under an older Ruby. mrbbc compiles `it` as `_1`.
+
+Not covered: the validators that query models beyond `Category.exists?`, parse with `Mail` (`EmailAddressValidator`) or
+JSON schemas (`ObjectsSettingValidator`), connect to a server (`POP3PollingEnabledSettingValidator`), or read files and other
+services.
 
 ## Whole files with Rails dependencies: TopMenu, ThemeMetadata, Acl::Permissions, DomainChecker, EmojiConverter and TruncateLogsFormatter
 
@@ -421,3 +431,242 @@ whole and unchanged. What they call outside themselves comes from `services_fixt
 
 Not covered: `post_action_result.rb` (it includes `has_errors.rb`, which needs ActiveModel), and non-ASCII log messages
 (`String#length` counts bytes natively).
+
+## Whole files with Rails dependencies: JsonApiKit names and version changes
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit.rb` compiles 26 files of the pinned `lib/json_api_kit` whole and
+unchanged, in load order:
+
+- the `Name` kinds: `Name` and `Name::ResourceScope`, and `Field`, `Filter`, `Sort`, `Anchor`, `Relationship`, `Member` and
+  `Type`, each a `Data.define` with a block that includes one of them;
+- the `VersionChange` pieces: the changes (`PassThrough`, `Rename`, `Merge`, `Split`, `TypeRename`), `NameChanges` with its
+  `Transformations` and `TypeRenames`, `Converter` and `Converter::Tuple`, and the declarations (`Declaration`,
+  `RenamedName`, `RenamedAttribute`, `MergedAttributes`, `SplitAttribute`);
+- `ExistingValues` and `ExistingValues::Previous`.
+
+The files use Ruby 3.4's `it` throughout, so the CRuby reference must be 3.4 or newer (the driver stops under an older
+Ruby). The ActiveSupport methods they call come from `json_api_kit_fixtures.rb`: `Array#many?` and `#sole`, `Object#try`
+(with a block, or a name the object answers), `deep_dup`, and `String#pluralize(count)` for the words the messages pluralize.
+`try(:arity)` calls `arity` by name, because mrbbc lowers `public_send` only for the program's methods.
+
+`json_api_kit_entry.rb` runs five groups:
+
+- names: `convert` and `convert_type` of each kind (a resource-scoped name converts its type too), `to_s`, `==` and
+  `eql?` of Data values, `to_h`, and the frozen `DERIVED_FROM_AN_ATTRIBUTE`.
+- declare: each declaration's transformations, and the `Fault` of each check (both converters or neither, at least two
+  names, one source name, distinct names, a callable that does not answer `call`, a converter of the wrong arity), and the
+  base class's `NotImplementedError`.
+- changes: `Transformations` up and down for renamed and merged attributes, `affects?`, `current_names` and
+  `previous_names` (an unknown name passes through via the hash's default proc), the `Conflict` of a name changed twice or two
+  names changed into one, `TypeRenames`, and a split's pairs.
+- convert: a converter's `Failure` and its `convert_names`, a tuple converter's `InvalidResult` for too few and too many
+  values, and the arity checks of a lambda, a splat lambda and a non-callable.
+- existing: `ExistingValues.for` and `Previous#fetch` over a stub change (the values a merge needs to go down, a
+  `deep_dup` of an Array, and the `ConversionFailure` of a converter that raises), and `Merge#current_pairs` that completes
+  its sources from the existing values.
+
+5 groups in three layouts with default/stress GC (30 comparisons). The runtime and lowering gained:
+
+- `Exception#message` as a self call in a program's exception class (`lower/exception_self_message.rb`).
+- `Hash#default_proc=` with a lambda or nil (`lower/hash_default_proc_set.rb`). A lambda that does not take two arguments is
+  not checked, unlike CRuby's TypeError. `Proc.new { }` does not make a block value natively, so the test uses lambdas.
+- A Symbol block naming a String case mapping or strip (`&:upcase`, `lower/sym_block_str_case.rb`).
+- `respond_to?(:call)`, `:arity`, `:parameters`, `:lambda?` and `:to_proc` of a block value. A builtin value that is not an
+  object or a class answers false for the first four.
+- `ScriptError` and `NotImplementedError` as classes (`lower/not_implemented_rescue.rb`). `rescue NotImplementedError` and
+  `rescue Exception` now take the runtime's own NotImplementedError, as CRuby's do; a bare rescue still does not.
+- `callable.call(*values)` on a block value in a program that defines its own `call`, and a kept Symbol block's `call`
+  (`index_by(&:previous_names)`, `lower/blk_call_splat_own_call.rb`).
+
+Not covered: `version_change.rb` itself (it reads `ApiVersion`, `Timeline` and Rails' `delegate`), `declarations.rb` with the
+default-sort and removed filter and sort changes, and the request, document and adapter layers.
+
+## Whole files with Rails dependencies: Wizard::Field, NavigationDestination, DiscourseEvent and seven more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_app.rb` compiles the pinned `lib/wizard/field.rb`,
+`navigation_destination.rb`, `discourse_event.rb`, `configurable_urls.rb`, `onebox/movie.rb`, `email_backup_token.rb`,
+`i18n/i18n_interpolation_keys_finder.rb`, `route_format.rb`, `second_factor/bad_challenge.rb` and
+`acl/mixed_target_error.rb` whole and unchanged. What they call outside themselves comes from `app_fixtures.rb`:
+
+- `I18n.t` (the key and options, marked) and `I18n.config.interpolation_patterns`, the i18n gem's defaults.
+- `SiteSetting.faq_url`.
+- `Discourse`: `base_url`, `base_path`, `tos_url` and `privacy_policy_url`, a Redis of one Hash (`setex`, `get`, `del`), and
+  `warn_exception` and `deprecate`, which keep what they are given for the entry to print.
+- `SecureRandom.hex` as a counter's tokens, so the two runs agree.
+- `Integer#day` as seconds, and the `SecondFactor` namespace.
+
+`app_entry.rb` runs four groups:
+
+- wizard: `Wizard::Field` and `Choice`, with and without attributes and options.
+- nav: `NavigationDestination`, built with keywords and an availability block. Covers `available?`, `search_text`
+  and `to_h`, the path check on static and invalid paths, and the missing-block error.
+- events: `DiscourseEvent.on` with a lambda and a block, then `trigger` with positional and keyword arguments.
+  Also `off`, including without a block, a failing handler with and without `continue_on_error:`, the two deprecated
+  event names, and `all_off`.
+- misc: `ConfigurableUrls` in an extended object, `Onebox::Movie#to_h` without a duration, and `EmailBackupToken`.
+  Also `I18nInterpolationKeysFinder.find` with each interpolation form, `RouteFormat`'s patterns interpolated into
+  anchored ones, and the two error classes.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime and lowering gained:
+
+- `new` with arguments and a block. The block goes to a program class's `initialize` (`lower/new_args_block.rb`). A builtin
+  class's `new` with arguments and a block is refused at run time, except `Array.new(n) { }` and `Set.new(enum) { }`.
+- `Regexp.union` of Regexps, Strings, an Array of them, or nothing; and `Regexp.escape` (`quote`) as CRuby escapes
+  (`lower/regexp_union_escape.rb`).
+- `Regexp#to_s` as `(?on-off:source)`, also for a Regexp interpolated into a String or a pattern. It used to give the inspect
+  form (`lower/regexp_to_s_interp.rb`).
+- `puts` of a named class or module.
+- `Exception#message` of an exception whose `initialize` does not call `super`: the class's name, not nil
+  (`lower/exception_message_no_super.rb`).
+
+Not covered: `Onebox::Movie#duration` of a value (`Time.parse` of an ISO 8601 duration).
+
+## Whole files with Rails dependencies: ThemeSettingsManager and its setting types
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_theme_settings.rb` compiles the pinned `lib/theme_settings_manager.rb` and
+its `bool`, `enum`, `float`, `integer`, `string`, `icon`, `list` and `upload` subclasses whole and unchanged, with
+`lib/enum.rb` for `ThemeSetting.types`. What they call outside themselves comes from `theme_settings_fixtures.rb`:
+
+- `ThemeSetting` rows (`types`, `save!`, `update!`) kept in a `Theme`'s array instead of the database, and `Theme`'s
+  `theme_fields` with `find_by`.
+- `Upload` rows found by URL or id, `ThemeField` rows with `ThemeField.types`, and `Discourse.store.cdn_url`.
+- `ThemeSettingsValidator.validate_value` for integers, floats, bools, enums and min/max.
+- `Group::AUTO_GROUPS`, `SiteSetting.granular_anonymous_and_logged_in_groups_permissions`, and `Discourse::InvalidParameters`.
+- `JSON.parse` of flat objects of strings, and `String#constantize` and `#demodulize`.
+
+`theme_settings_entry.rb` runs five groups:
+
+- create: `ThemeSettingsManager.create` for each type, its name, type, description and options, and an unknown type.
+- values: integer, float, bool, enum and string settings read, set (creating then updating rows) and refused by the
+  validator, and `cast_row_value` of the rows.
+- list: group lists with `everyone` aliased to `logged_in_users` under the site setting, disallowed groups dropped on set,
+  and `value_for_editing`.
+- upload: upload settings read through the theme's upload fields and the CDN, set by URL, by the default's URL, by an
+  unknown URL and to blank.
+- checks: `has_min?` and `has_max?` (infinite bounds included), `String#json_schema` of valid and invalid JSON, and the
+  `cast`s.
+
+5 groups in three layouts with default/stress GC (30 comparisons). The runtime gained:
+
+- A top-level constant names the top-level class of that name before a nested class of the same last name: `Enum` is
+  `::Enum` beside `ThemeSettingsManager::Enum`, and `Integer` the core class beside `ThemeSettingsManager::Integer`
+  (`lower/const_top_over_nested.rb`).
+- `Symbol#downcase`, `#upcase`, `#capitalize` and `#swapcase` (`lower/sym_case.rb`).
+
+`tests/mrbbc/lower/run.sh` no longer passes `MRBBC_GC_THRESHOLD` to the emitters: `scripts/mrb.rb` runs them as
+mrbbc-compiled programs when they are built, and under GC stress they took tens of minutes per program.
+
+Not covered: `ThemeSettingsManager::Objects` (it needs `SchemaSettingsObjectValidator`, `Tag` and `Category` queries).
+
+## Whole files with Rails dependencies: JsonApiKit errors, request pieces, anchoring and URLs
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb` compiles 20 more pinned `lib/json_api_kit` files whole
+and unchanged, with a Ruby 3.4 reference (`parameter_name.rb` and `fieldsets.rb` use `it`):
+
+- the error classes `Error`, `BadRequest`, `NotAcceptable`, `UnsupportedMediaType`, `Forbidden`, `InternalServerError` and
+  `NotFound`, and `Request::Invalid`;
+- `Request::ParameterName`, `Request::Fieldsets` and `Request::Fieldsets::Fieldset`;
+- `Anchoring`, `Linkage`, `RelationshipPaths::Step` (a `Data`) and `Pagination::Profile`;
+- `VersionChange::RemovedFilters` and `RemovedSorts`, `Declarations::Readable`, `RecordUrl` and `Urls`.
+
+What they call outside themselves comes from `json_api_kit_more_fixtures.rb`: `Request::LIST` (from `request.rb`),
+`MediaType::JSON_API`, `Readable`'s `PerRecord` and `PerUser`, a `Url` of an address and its parameters (without Rack's
+nested query), and `String#dasherize`.
+
+`json_api_kit_more_entry.rb` runs four groups:
+
+- errors: each error's status, title, detail, source, type, meta and message, with and without a detail; `raise` of the
+  classes with and without a message; `Request::Invalid`'s message and refusals.
+- request: parameter names and their families and members, fieldsets parsed from Strings, Arrays, blanks and other values,
+  and `keep`.
+- paging: `Pagination::Profile`'s URLs and media type, `Anchoring.for` of Hashes, pairs, nil and empty anchors, and
+  `Linkage`.
+- misc: `RelationshipPaths::Step`, removed filters and sorts by type, `Readable.for` of one- and two-argument rules, and the
+  current and record URLs.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime gained:
+
+- `raise Klass` and `raise Klass, message` of an exception class with its own `initialize` (`def initialize(detail = "...")
+  = super`): the instance is made through that `initialize`. Classes with their own `exception`, `new`, `to_s` or
+  `message` are still refused (`lower/raise_class_own_init.rb`).
+- `Hash#compact` (`lower/hash_compact.rb`) and `nil.to_h`.
+- An `Enumerable` module when the program does not define one, and `is_a?(Enumerable)` of Arrays, Hashes, Ranges, Sets
+  and Struct instances (`lower/enumerable_is_a.rb`).
+
+Not covered: `page/limits.rb`. Its keyword default `default: [DEFAULT, max].min` reads the keyword `max`, which mruby's
+parser (and `mrbc_rb`, which matches it) compiles as a call of the method `max`, not as a read of the keyword. `Url`,
+`Document::Errors` and `ErrorObject` need the `Glossary`, Rack's nested query and Rails' `delegate`.
+
+## Whole files with Rails dependencies: FallbackLocaleList, two middlewares, DiskSpace and eight more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_app_more.rb` compiles the pinned `lib/i18n/backend/fallback_locale_list.rb`,
+`middleware/enforce_hostname.rb`, `middleware/track_view_session_id_injector.rb`, `compression/pipeline.rb`,
+`site_settings/hidden_provider.rb`, `discourse_mcp/output_schema.rb`, `onebox/mixins/github_body.rb`, `group_lookup.rb`,
+`nested_replies/ancestor_walker.rb`, `disk_space.rb`, `guardian/ensure_magic.rb` and `pbkdf2.rb` whole and unchanged. What
+they call outside themselves comes from `app_more_fixtures.rb`. Each stand-in keeps what it is given, so the entry can print
+it:
+
+- `LocaleSiteSetting.fallback_locale`.
+- Rack's header names and `RailsMultisite`'s hostnames.
+- `Discourse`: the hostname, the store, and `Utils.execute_command` with canned `df` and `du` output.
+- `SecureRandom.alphanumeric`, `FileUtils.rm_rf`, and compression strategies.
+- `UpcomingChanges`, `DiscoursePluginRegistry.apply_modifier` and `Onebox::Engine`.
+- `Group.where(...).pluck`, `DB.query`, `Upload.sum`, `OptimizedImage.sum`, `Rails.root` and `OpenSSL::KDF.pbkdf2_hmac`.
+
+`app_more_entry.rb` runs four groups:
+
+- web: `EnforceHostname` with an allowed, a foreign and no host; `TrackViewSessionIdInjector` with and without the
+  placeholder header; and `Compression::Pipeline`'s extension, compress and decompress, including with no strategies.
+- settings: `FallbackLocaleList` chains, `SiteSettings::HiddenProvider` with and without upcoming changes, and
+  `DiscourseMcp::OutputSchema`'s constants and `object` (a `module_function`).
+- data: `Onebox::Mixins::GithubBody` included into a class, which includes more modules from its `included` hook. Also
+  `compute_body` of nil, a comment only, and long bodies; `GroupLookup`; `NestedReplies.walk_ancestors`' SQL options; and
+  `DiskSpace` on local and external stores.
+- guard: `EnsureMagic`'s `ensure_*!` through `method_missing` (passing, failing, with arguments, unknown names) and
+  `Pbkdf2.hash_password`.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime gained:
+
+- `include` runs the module's `self.included(base)` and `extend` its `self.extended(obj)`, after the module is in place
+  (`lower/module_included_hook.rb`).
+- `String#unpack` and `unpack1` of `H` and `h` (hex digits, either nibble first) (`lower/unpack_hex.rb`).
+
+Not covered: `post_action_result.rb`, whose `require "has_errors"` the CRuby reference would have to resolve.
+
+## Whole files with Rails dependencies: JsonApiKit request contracts and inputs, VaryMiddleware and more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_site_more.rb` compiles 26 pinned files whole and unchanged:
+
+- `JsonApiKit`: `request/collection.rb`, `request/individual.rb`, `request/family/other.rb`, the contracts
+  `request/contract/{collection,individual,relationship,related_resource,to_one_relationship}.rb`, the inputs
+  `request/input/{collection,individual,related_resource,relationship,to_one_relationship}.rb`,
+  `declarations/relationship/to_one.rb` and `default_sorts.rb`.
+- `discourse_id.rb`, `discourse_lograge.rb`, `tag_localization_creator.rb`, `vendored_assets.rb`, `flag_query.rb`,
+  `smtp_provider_overrides.rb` and `dsa/appeal_instructions.rb`.
+- `markdown_endpoint/vary_middleware.rb`, `sidekiq/suppress_user_email_errors.rb`, `gc_stat_instrumenter.rb` and
+  `request_tracker/rate_limiters/user.rb`.
+
+What they call outside themselves comes from `site_more_fixtures.rb`:
+
+- `JsonApiKit::Request` with `Contract` (its five concerns as marker modules, an `errors` list and a base
+  `check_filter_name`), `Input` (`with_defaults`, `contract_parameters`), `Family`, `Linkage::ToOne`, `Document` classes,
+  `Declarations::Relationship` and `DefaultSorts::History`.
+- `SiteSetting`, `GlobalSetting`, `Rails.root`, `Discourse::NotFound`, `Guardian`, `TagLocalization.create!`,
+  `RequestConstraint`, `Jobs`, `GC.stat` (two canned readings) and `RequestTracker::RateLimiters::Base`.
+
+`site_more_entry.rb` runs three groups:
+
+- kit: which concerns each contract includes, `Contract::Individual#check_filter_name` on local and nested paths, each
+  input's contract class and parameters (`Input::Collection` and `Input::Relationship` add the default sort only when none
+  is given, and memoize it per resource class), `Family::Other`, `Request::Individual#id` and `Relationship::ToOne`'s
+  linkage and documents.
+- site: `DiscourseId.provider_url` with a blank and a set URL, `Dsa::AppealInstructions`, the SMTP overrides,
+  `VendoredAssets.path`, `FlagQuery`'s registry, `DiscourseLograge.custom_payload` (with `**extras.compact`) and
+  `TagLocalizationCreator.create` with a missing tag and a refused user.
+- rack: `VaryMiddleware` with and without the vary flag and an existing `Vary` header in any case, `SuppressUserEmailErrors`
+  by retry count and worker class, `GCStatInstrumenter.instrument` and the user rate limiter by cookie.
+
+3 groups in three layouts with default/stress GC (18 comparisons). The runtime gained a Symbol block that names a method
+the program defines on a core class or on Object (`reject(&:blank?)` on Strings) (`lower/sym_proc_core_reopen.rb`).
+
+Errors whose message differs between mruby and CRuby (calling a private method, a missing keyword) print only their class.

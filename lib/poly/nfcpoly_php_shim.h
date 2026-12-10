@@ -45,6 +45,8 @@ void nfc_php_new_array(PV* v);
 void nfc_php_array_push(PV* arr, const PV* elt);
 long long nfc_php_array_len(const PV* arr);
 int nfc_php_array_is_list(const PV* arr);  // the keys are 0..n-1 in order
+void nfc_php_array_set(PV* arr, const char* key, size_t n, const PV* elt);  // ARR[KEY] = ELT (a string key)
+void nfc_php_array_key(const PV* arr, long long i, PV* out);  // the I-th key (in order): an int or a string
 void nfc_php_array_at(const PV* arr, long long i, PV* out);  // the I-th entry (in order)
 void* nfc_php_obj(const PV* v);           // the PObj of an object value
 void nfc_php_set_obj(PV* v, void* obj);

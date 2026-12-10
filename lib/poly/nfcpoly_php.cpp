@@ -184,6 +184,16 @@ struct PhpLang : Lang {
         }
         return;
       }
+      case Var::Map: {  // an array with string keys (PHP makes a key such as "7" the integer 7)
+        nfc_php_new_array(out);
+        for (std::size_t k = 0; k < v.a().size(); ++k) {
+          PV* c = nfc_php_cell();
+          push(v.a()[k], c);
+          nfc_php_array_set(out, v.keys()[k].data(), v.keys()[k].size(), c);
+          nfc_php_cell_free(c);
+        }
+        return;
+      }
       case Var::Obj: {
         void* cls = class_of(v.ci());
         if (!cls) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in php");
@@ -335,8 +345,24 @@ struct PhpLang : Lang {
   Var deep_var(const Var& v, int depth) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
     PV* c = static_cast<PHandle*>(v.handle())->cell;
-    if (nfc_php_kind(c) != NFC_PHP_ARRAY || !nfc_php_array_is_list(c)) return v;
+    if (nfc_php_kind(c) != NFC_PHP_ARRAY) return v;
     if (depth > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
+    if (!nfc_php_array_is_list(c)) {  // an associative array: a map, an integer key as its decimal text
+      std::vector<std::string> keys;
+      std::vector<Var> vals;
+      long long n = nfc_php_array_len(c);
+      PV* e = nfc_php_cell();
+      for (long long k = 0; k < n; ++k) {
+        nfc_php_array_key(c, k, e);
+        keys.push_back(nfc_php_kind(e) == NFC_PHP_INT ? std::to_string(nfc_php_int(e)) : std::string(nfc_php_str_data(e), nfc_php_str_len(e)));
+        nfc_php_array_at(c, k, e);
+        vals.push_back(deep_var(decode(e), depth + 1));
+      }
+      nfc_php_cell_free(e);
+      Var r = Var::map(std::move(keys), std::move(vals));
+      r.set_src(this);
+      return r;
+    }
     std::vector<Var> out;
     long long n = nfc_php_array_len(c);
     PV* e = nfc_php_cell();
@@ -400,6 +426,11 @@ struct PhpLang : Lang {
     }
   }
 
+  bool is_map(const Var& v) override {  // an array that is not a list
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    PV* c = static_cast<PHandle*>(v.handle())->cell;
+    return nfc_php_kind(c) == NFC_PHP_ARRAY && !nfc_php_array_is_list(c);
+  }
   bool is_array(const Var& v) override {
     if (v.kind() != Var::Script || v.handle()->lang != this) return false;
     PV* c = static_cast<PHandle*>(v.handle())->cell;

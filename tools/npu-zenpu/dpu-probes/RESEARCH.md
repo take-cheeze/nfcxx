@@ -1938,6 +1938,43 @@ greedy decoding (0.1745 / 0.1804). With `--spec` as well, a lookup match shorter
 (`PLAMO_LOOKUP_MIN`; 1: 31.1 ms and 1.40 a pass on the GPL text, 2: 188 passes, 3: 193, 4: 194): one or two tokens of
 context guess worse than the heads.
 
+### Our programs against today's compiler, at the batched pass's 32 rows (`batch_attn.py`)
+
+The batched path (`plamo_batch.py` on `../plamo3/plamo3_npu.py`'s 32-row int4 builds, folded GQA, fp16 I/O) runs the
+compiler's layer blobs at 1.87-1.89 ms a layer. Two checks of whether programs of ours would beat them:
+
+**Linear layers.** int4 [S, 2560] x [2560, 10240] (an RMSNorm stage, then `Program.linear()` with 320-column chunks)
+against the driver compiler's blob of the bare MatMul, interleaved medians of two runs, ms:
+
+| rows | ours | compiler's |
+|---|---|---|
+| 4 | 0.47-0.50 | 0.45-0.48 |
+| 16 | 0.40-0.51 | 0.38-0.49 |
+| 32 | 0.41-0.52 | 0.37-0.49 |
+
+The 20 % our int4 layers once had is gone: today's compiler is as fast or faster at every row count. (Our programs
+also run out of on-chip memory for the MLP past 4-8 rows.)
+
+**Attention's core at 32 rows.** `batch_attn.py` builds it as ours: the folded queries [4, 192, 128], head by head
+q x k^T through a table (the step's 32 k rows on chip, the 1024 cache rows streamed), the batch's per-row mask added
+to each query head's 32 rows (6 DPU adds of [32, 1056] a head, so the mask is not repeated on chip), Softmax on
+SHAVE, p x v of streamed v^T rows, 24 transfers into o's input [32, 3072]; on chip to 0x1c5000. Against the
+compiler's blob of the same folded graph (relative error to numpy 0.00070 ours, 0.00073 theirs): 0.36-0.45 ms against
+0.57-0.67.
+
+In a layer that gain does not survive. Layer 0 of the int4 build split in three (`onnx.utils.extract_model`): the
+compiler's pre part (RMSNorm, qkv, q/k norms, RoPE; out q folded, k, v), ours, the compiler's post part (o, norms,
+residuals, MLP), chained in one `zenpu.Sequence` with device copies between, against the whole compiled layer (three
+runs of 200, medians, ms):
+
+| whole layer | split chain | pre alone | ours alone | post alone |
+|---|---|---|---|---|
+| 1.887, 1.872, 1.875 | 1.862, 1.847, 1.854 | 0.345 | 0.345 | 1.158 |
+
+1 %: inside its layer the compiler's attention costs about what ours does (1.87 - 0.35 - 1.16), the standalone
+blob's extra time being its launch and the caches' Concat. Not worth the cache layout ours needs (v^T, the table the
+host writes each pass). Neither the matmuls nor attention leave room for programs of ours at 32 rows.
+
 ### Fewer weight bits, sparse weights (`lowbit_compiler.py`, `palette2_verify.py`)
 
 Can a layer read fewer bits than int4's and so get under the weight floor? One layer [S, 2560] x [2560, 10240]

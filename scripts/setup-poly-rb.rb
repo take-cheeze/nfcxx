@@ -76,12 +76,15 @@ File.open(File.join(out, '.lock'), File::RDWR | File::CREAT, 0o644) do |lock|
          else
            "env -u MRBC_FALLBACK BUNDLE_GEMFILE=#{Shellwords.escape(gemfile)} #{ruby} -rbundler/setup #{mrbc_rb}"
          end
-  # 8192 trampolines (nfcast_rb.cpp): every new snippet is a module, which takes about four; past them the process aborts
+  # 8192 trampolines (nfcast_rb.cpp): every new snippet is a module, which takes about four; past them the process aborts.
+  # -Bsymbolic: the library's references stay on its own definitions. A host program can hold another build of nfcast-rb
+  # (nfcpoly's PHP links lib/ast/rb/nfcast_rb.cpp into the program, with -rdynamic), whose exported symbols would else
+  # take the place of these, with other settings (MRBBC_VALUE, the conservative GC).
   run.call(cxx, '-std=c++17', '-O2', '-fPIC', '-shared', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1', '-DNFCAST_RB_TRAMPOLINES=8192',
            "-DNFCAST_RB_DEFAULT_MRBC=#{mrbc.inspect}", "-DNFCAST_RB_DEFAULT_LOWER=#{lower.inspect}",
            "-I#{src}", "-I#{rt}", "-I#{onig_inc}",
            File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_world.cpp'), File.join(src, 'nfcast_rb_capi.cpp'),
-           *objects, onig_lib, '-lm', '-ldl', '-Wl,-soname,libnfcrb.so', '-o', "#{lib}.tmp")
+           *objects, onig_lib, '-lm', '-ldl', '-Wl,-soname,libnfcrb.so', '-Wl,-Bsymbolic', '-o', "#{lib}.tmp")
   mrbbc = File.join(root, 'tools/mrbbc')
   run.call(cxx, '-std=c++17', '-O1', "-I#{mrbbc}", File.join(mrbbc, 'mrb_rite.cpp'), File.join(mrbbc, 'mrb_lower.cpp'),
            File.join(mrbbc, 'mrbbc_lower_main.cpp'), '-o', "#{lower}.tmp")

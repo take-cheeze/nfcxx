@@ -40,12 +40,16 @@ enum TM {
   TM_NAME,
   TM_METATABLE,
   TM_PAIRS,
+  TM_SAR,  // `a ~>> b`, the arithmetic shift of the LuaJIT 3.0 syntax (docs/notes/luajit.md); not in the arithmetic group
   TM_N
 };
 
-enum Arith { AR_ADD, AR_SUB, AR_MUL, AR_MOD, AR_POW, AR_DIV, AR_IDIV, AR_BAND, AR_BOR, AR_BXOR, AR_SHL, AR_SHR, AR_UNM, AR_BNOT };
+// AR_SAR (`a ~>> b`, LuaJIT 3.0's arithmetic shift right, docs/notes/luajit.md) comes last: its event is TM_SAR, outside the group.
+enum Arith { AR_ADD, AR_SUB, AR_MUL, AR_MOD, AR_POW, AR_DIV, AR_IDIV, AR_BAND, AR_BOR, AR_BXOR, AR_SHL, AR_SHR, AR_UNM, AR_BNOT, AR_SAR };
 
-enum Ctl { C_NORMAL = 0, C_BREAK = 1, C_RETURN = 2 };
+// C_CONTINUE (the `continue` statement, docs/notes/luajit.md) ends the body of the innermost loop: a loop treats it as the end
+// of an iteration, which is what every loop does with a code that is neither C_BREAK nor C_RETURN.
+enum Ctl { C_NORMAL = 0, C_BREAK = 1, C_RETURN = 2, C_CONTINUE = 3 };
 
 // Unary operators besides AR_UNM and AR_BNOT, and the comparison operators.
 enum { OPX_NOT = 100, OPX_LEN = 101 };
@@ -80,6 +84,7 @@ struct Proto {
   std::vector<std::unique_ptr<Node>> arena;  // every node of this function, including the ones that were rewritten away
   std::vector<Node*> patchables;             // nodes to patch() when the function is complete (captured locals)
   std::vector<String*> consts;               // the strings the nodes refer to, marked by the collector
+  std::vector<Value> kvals;                  // other collectable constants (State::bind_globals), marked by the collector
   std::size_t inline_nodes = 0;              // nodes of inlined bodies that were cloned into this function (nfcast_inline.inc)
   std::vector<Proto*> children;
   std::uint32_t mark_epoch = 0;
@@ -139,6 +144,7 @@ struct Node {
   int line = 0;
   Node** slot = nullptr;  // where the parent holds this node; a rewrite stores the replacement there
   bool tail = false;      // a call that is the whole of a `return`: a tail call (set by ReturnNode; a rewrite keeps it)
+  bool compound = false;  // the operator of a compound assignment (`a += b`): its metamethod gets a third argument, true (a rewrite keeps it)
   virtual ~Node() {}
   virtual Value eval(Frame& f) = 0;                                   // an expression's value (the first, if it has several)
   virtual void evalMulti(Frame& f, Rets& out) { out.push(eval(f)); }  // all its values (a call, `...`)
@@ -169,6 +175,7 @@ struct Node {
     neu->line = line;
     neu->slot = slot;
     neu->tail = tail;
+    neu->compound = compound;
     if (slot) *slot = neu;
   }
 };
@@ -193,6 +200,7 @@ struct VarInfo {
   int slot = 0;
   bool captured = false;
   bool is_const = false;
+  bool kw_const = false;  // declared by LuaJIT 3.0's `const x = ...`: no local of the same name may be declared while it is visible
 };
 
 // ---- helpers shared by the translation units --------------------------------------------------------------------------
@@ -204,7 +212,10 @@ bool str_equal(const String* a, const String* b);
 Closure* new_closure(State& S, Proto* p, std::uint32_t nup);
 Cell* new_cell(State& S, const Value& v);
 inline void safepoint(State& S) {
-  if (S.bytes > S.gc_threshold || S.gc_stress) S.collect();
+  if (S.bytes > S.gc_threshold || S.gc_stress || (S.memory_limit && S.bytes > S.memory_limit)) {
+    S.collect();
+    if (S.memory_limit && S.bytes > S.memory_limit) S.out_of_memory();
+  }
 }
 // The end of a loop iteration: a safe point, and a count for the tier.
 inline void loop_edge(Frame& f) {
@@ -222,12 +233,12 @@ String* tm_string(State& S, TM ev);
 // Generic operations with metamethods. WHERE names the operand's variable in error messages; it may be null.
 Value index_slow(State& S, const Value& obj, const Value& key, Node* where);
 void setindex_slow(State& S, const Value& obj, const Value& key, const Value& val, Node* where);
-Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb);
+Value arith_slow(State& S, int op, const Value& a, const Value& b, Node* na, Node* nb, bool compound = false);
 bool equals_slow(State& S, const Value& a, const Value& b);
 bool less_slow(State& S, const Value& a, const Value& b);   // a < b
 bool lesseq_slow(State& S, const Value& a, const Value& b);  // a <= b
 Value len_slow(State& S, const Value& v, Node* where);
-Value concat_slow(State& S, Value* vals, int n, Node** nodes);  // vals are on the stack
+Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound = false);  // vals are on the stack
 // Calls FN, which sits at ARGS[-1] (rooted); ARGS[0..n) are the arguments. Throws Thrown.
 void call_value(State& S, const Value& fn, Value* args, int n, Rets& out, Node* where);
 void call_closure(State& S, Closure* cl, Value* args, int n, Rets& out, bool from_native = false);
@@ -252,6 +263,8 @@ inline std::int64_t int_mod(State& S, std::int64_t a, std::int64_t b) {
 inline double flt_mod(double a, double b) { return nfcr_fmod(a, b); }
 inline double flt_pow(double a, double b) { return nfcr_fpow(a, b); }
 inline std::int64_t shift_left(std::int64_t x, std::int64_t y) { return nfcr_shl(x, y); }
+// `x ~>> y`: the arithmetic shift right. A count of 64 or more fills with the sign; a negative count shifts left, as `>>` does.
+inline std::int64_t shift_arith(std::int64_t x, std::int64_t y) { return nfcr_sar(x, y); }
 
 // ---- the parser and the standard library --------------------------------------------------------------------------------
 void open_base(State& S);
@@ -295,6 +308,25 @@ Node* n_forin(Proto& P, int line, std::vector<VarInfo*> vars, std::vector<Node*>
 Node* n_localfunc(Proto& P, int line, VarInfo* var, Node* fn);
 Node* n_return(Proto& P, int line, std::vector<Node*> exprs);
 Node* n_break(Proto& P, int line);
+// The LuaJIT 3.0 syntax (docs/notes/luajit.md).
+Node* n_continue(Proto& P, int line);
+Node* n_cond(Proto& P, int line, Node* c, Node* a, Node* b, bool multi);  // c ? a : b
+Node* n_coalesce(Proto& P, int line, Node* a, Node* b);                   // a ?? b
+Node* n_bind(Proto& P, int line, int slot, Node* e, bool check);          // base[slot] = e; true, or whether it is not nil
+Node* n_temp(Proto& P, int line, int slot, const std::string& desc);      // base[slot], named DESC in errors ("field 'x'")
+// For the parser's compound assignment: a fresh node reading what N reads when N is a constant, a temp or a local (and, with VARS,
+// an upvalue or a global), else null; and the object and the key (or the field name) of an indexed node.
+Node* n_reread(Proto& P, Node* n, bool vars);
+void n_split_indexed(Node* n, Node** obj, Node** key, String** name);
+// Replaces READ, an index of a named vararg's table (`name[k]`, `name.n`) by a read of the frame's varargs; false when it cannot.
+bool n_va_read(Proto& P, Node* read, const std::string& var);
+int native_math_op(const Value& v);  // 1 math.sqrt, 2 math.abs, 0 anything else (nfcast_lib.cpp)
+String* n_global_name(Node* n);  // the name of a global read, else null
+// The global at the root of an assignment target (`g`, `g.a.b`, `g[k]`), else null.
+String* n_target_root(Node* n);
+// Replaces READ (State::bind_globals) by the constant V, which P's collector marks.
+void n_bind_const(Proto& P, Node* read, const Value& v);
+Node* n_vararg_pack(Proto& P, int line);                                  // {n = select('#', ...), ...}
 
 // Runs a native function. WHERE is the node that called it (null: another native called it).
 inline void invoke_native(State& S, Native* nat, Value* args, int n, Rets& out, Node* where) {
