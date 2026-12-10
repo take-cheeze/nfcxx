@@ -32,6 +32,16 @@ void *qbemir_sym(QbeMir *, const char *name);
 void qbemir_init(QbeMir *);
 /* (After qbemir_init, or once the code has registered anything with atexit or __cxa_atexit, as C++ static objects do,
    the context must live until the process exits: qbemir_free frees the code those handlers are in.) */
+/* A code cache in directory dir (which must exist), set before any unit is added: qbemir_link puts the machine code
+   saved there for the same units (same text, order, optimization level and qbemir build) in place of compiling it, and
+   saves the code it compiles. The code is made relocatable, which costs a little speed (no address in an immediate).
+   With lazy linking the functions compiled later are saved by qbemir_cache_save (call it before the process exits);
+   eager linking saves at once. 0 on success. */
+int qbemir_cache(QbeMir *, const char *dir);
+/* Write the cache file if this process compiled code it did not have. 0 on success or nothing to write. */
+int qbemir_cache_save(QbeMir *);
+/* How many functions qbemir_link took from the cache, and how many MIR compiled into it. */
+void qbemir_cache_stats(QbeMir *, size_t *loaded, size_t *made);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

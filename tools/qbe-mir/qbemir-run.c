@@ -1,12 +1,14 @@
 /* qbemir-run: run QBE IL in this process through qbemir (docs/notes/qbe-mir.md).
 
-     qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
+     qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
 
    Each FILE.ssa is a unit of QBE IL; each --driver FILE.c a unit of C, compiled by MIR's c2mir into the same context
    (QBE's tests keep their C drivers this way). After linking, main(argc, argv) of any unit runs and its value is the
    exit status. --eager compiles every function at link time (the default compiles each on its first call); --dump
-   prints the MIR of every unit on standard error; --time prints the time of each step on standard error; -l loads a
-   shared library (-lstdc++, or a path) whose symbols the units then find through dlsym. */
+   prints the MIR of every unit on standard error; --time prints the time of each step on standard error (with --cache
+   also, at exit, how many functions came from the cache and how many were compiled); --cache DIR keeps the machine
+   code in DIR for the next run of the same units (qbemir_cache); -l loads a shared library (-lstdc++, or a path) whose
+   symbols the units then find through dlsym. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +49,20 @@ slurp(const char *path, size_t *len)
 	return b;
 }
 
+static QbeMir *theq;
+static int timing;
+
+static void
+savecache(void)
+{
+	size_t ld, mk;
+	if (qbemir_cache_save(theq))
+		fprintf(stderr, "qbemir-run: the cache could not be written\n");
+	qbemir_cache_stats(theq, &ld, &mk);
+	if (timing)
+		fprintf(stderr, "qbemir-run: %zu functions from the cache, %zu compiled\n", ld, mk);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -56,6 +72,7 @@ main(int argc, char **argv)
 	double t0, t1, t2;
 	QbeMir *q;
 	int (*mainf)(int, char **);
+	const char *cache = 0;
 
 	for (a = 1; a < argc; a++) {
 		if (strcmp(argv[a], "--") == 0) {
@@ -71,6 +88,8 @@ main(int argc, char **argv)
 			dump = 1;
 		else if (strcmp(argv[a], "--time") == 0)
 			tm = 1;
+		else if (strcmp(argv[a], "--cache") == 0 && a+1 < argc)
+			cache = argv[++a];
 		else if (strncmp(argv[a], "-l", 2) == 0 && (argv[a][2] || a+1 < argc)) {
 			/* a shared library whose symbols the units may use (libstdc++ for C++ from Path B): -lNAME or a path */
 			const char *l = argv[a][2] ? argv[a] + 2 : argv[++a];
@@ -86,7 +105,7 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[a], "--driver") == 0 && a+1 < argc && nc < 256)
 			c[nc++] = argv[++a];
 		else if (argv[a][0] == '-') {
-			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
+			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
 			return 2;
 		} else if (nil < 256)
 			il[nil++] = argv[a];
@@ -94,6 +113,10 @@ main(int argc, char **argv)
 	q = qbemir_new(opt);
 	if (!q) {
 		fprintf(stderr, "qbemir-run: MIR could not be set up\n");
+		return 2;
+	}
+	if (cache && qbemir_cache(q, cache)) {
+		fprintf(stderr, "qbemir-run: cannot use the cache %s\n", cache);
 		return 2;
 	}
 	t0 = now();
@@ -120,6 +143,11 @@ main(int argc, char **argv)
 		return 3;
 	}
 	t2 = now();
+	if (cache) {   /* the functions compiled lazily from now on are saved when the program exits, after its destructors */
+		theq = q;
+		timing = tm;
+		atexit(savecache);
+	}
 	qbemir_init(q);
 	mainf = (int (*)(int, char **))qbemir_sym(q, "main");
 	if (!mainf) {

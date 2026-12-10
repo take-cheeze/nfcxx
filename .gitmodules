@@ -30,4 +30,4 @@
 [submodule "3rd/mir"]
 	path = 3rd/mir
 	url = https://github.com/take-cheeze/mir
-	branch = code-hook
+	branch = nfcxx

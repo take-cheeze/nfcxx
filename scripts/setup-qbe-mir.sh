@@ -4,8 +4,11 @@
 #   build/qbe-mir/qbemir-run    runs IL (and C drivers through c2mir) in its own process
 # MIR is the submodule 3rd/mir: the fork take-cheeze/mir, where each change to MIR is a branch on upstream
 # (vnmakarov/mir):
-#   code-hook   MIR_gen_set_code_hook: each function's code, frame and calls, for qbemir's unwind tables
-# The submodule follows the branch qbemir needs (.gitmodules; with several, a branch merging them). QBE's parse.c,
+#   code-hook       MIR_gen_set_code_hook: each function's code, frame and calls, for qbemir's unwind tables
+#   code-relocs     MIR_gen_set_relocatable: code without folded addresses and its relocations (the code cache)
+#   ra-gap-search   the register allocator in less time on long functions (the same code)
+#   lazy-gen-lock   lazy generation one function at a time (threads)
+# The submodule follows nfcxx, the branch merging them (.gitmodules). QBE's parse.c,
 # util.c and cfg.c come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,7 +33,10 @@ pids=()
 "$cc" "${qflags[@]}" -include "$t/parse-hooks.h" -c "$q/parse.c" -o "$out/o/qbe-parse.o" & pids+=($!)
 "$cc" "${qflags[@]}" -Ddie_=qbe_util_die_ -c "$q/util.c" -o "$out/o/qbe-util.o" & pids+=($!)
 "$cc" "${qflags[@]}" -c "$q/cfg.c" -o "$out/o/qbe-cfg.o" & pids+=($!)
-"$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
+# the code cache's files are for this build only: its key holds a hash of qbemir's and MIR's code generator sources
+build=$(cat "$t/qbemir.c" "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-x86_64.c \
+  "$mir"/mir-x86_64.c | sha1sum | cut -c1-16)
+"$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -DQBEMIR_BUILD="\"$build\"" -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)
 "$cc" -O2 -g -Wall -I"$t" -c "$t/qbemir-run.c" -o "$out/o/qbemir-run.o" & pids+=($!)
 # Path B's support library (be/nfcxx_ldrt.c: long double, __int128, __atomic_*_N, __builtin_cpu_*), which native Path B

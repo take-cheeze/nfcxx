@@ -76,6 +76,7 @@ scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR
 tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)
 tests/qbe-mir/cases.sh    # tests/cases/*.cpp (and tests/qbe-mir/cases): nfcxx (Path B) IL run in process by qbemir, exceptions included
 tests/qbe-mir/eh-host.sh  # an exception thrown in qbemir-compiled code, caught by a g++-built caller
+tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test compiles nothing
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

@@ -28,10 +28,14 @@ MIR is the submodule `3rd/mir`: the fork [take-cheeze/mir](https://github.com/ta
 | branch | what it adds |
 |---|---|
 | `code-hook` | `MIR_gen_set_code_hook`: each function's code, frame and calls, for qbemir's unwind tables (see "Exceptions") |
+| `code-relocs` (on `code-hook`) | `MIR_gen_set_relocatable`: code with no address folded in, and its relocations reported to the hook, for the code cache (see "Code cache") |
+| `ra-gap-search` | the register allocator's search of live range gaps a bitmap word at a time, and `gap_lr_spill_cost` without regrowing a bitmap: the same code, in less time for a long function (see "Exceptions", cost) |
+| `lazy-gen-lock` | lazy generation one function at a time: two threads' first calls generated at once and broke the generator |
+| `nfcxx` | all of them merged: the branch the submodule follows |
 
-The submodule follows the branch qbemir needs (`branch = code-hook` in `.gitmodules`); once there are several, a branch
-merging them. To update MIR, rebase the branches onto upstream and push them, then
-`git submodule update --remote 3rd/mir` and commit the new submodule commit.
+The submodule follows `nfcxx` (`branch = nfcxx` in `.gitmodules`). To update MIR, rebase the branches onto upstream,
+merge them again into `nfcxx` and push them, then `git submodule update --remote 3rd/mir` and commit the new submodule
+commit.
 
 ## How it works
 
@@ -102,14 +106,66 @@ does not inline their callee out of the table's reach, nor a callee that has tab
 **Landing.** MIR has no notion of an edge from a call to a landing pad, and its register allocator would not hold at
 one. So the personality is wrapped: when libstdc++'s installs a landing pad, the wrapper keeps the exception and the
 selector for this thread and resumes the frame at the call's own return address instead, as if the call had returned.
-After every call that has a landing pad, the code tests a global count of landed exceptions. On that rare path it takes
-this thread's exception and branches to the pad, whose `ehptr` and `ehsel` read it. That branch is an ordinary MIR edge,
-so register allocation sees it. The stack and the callee-saved registers are what the unwinder restored, exactly as at
-a return. The normal path pays a load and a branch per such call.
+After every call that has a landing pad, the code tests whether an exception landed, and on that rare path branches out
+of line to the pad's dispatch, which takes the exception and the selector, then to the pad, whose `ehptr` and `ehsel`
+read them. That branch is an ordinary MIR edge, so register allocation sees it. The stack and the callee-saved registers
+are what the unwinder restored, exactly as at a return. The test is one of two:
+- In a function with few such calls (fewer than 16), a global count of the exceptions landed and not yet taken, in any
+  thread. Each call has a block of its own: it takes this thread's exception and goes to the pad, or, when the count
+  was another thread's, back after the call. The normal path pays three instructions (the count's address, a load, a
+  branch).
+- In a function with many, this thread's own flag, through its address, which the function asks for once on entry
+  (MIR's code cannot reach thread-local data). The test is exact, so every call of one pad branches straight to the
+  pad's dispatch: a block and two edges fewer per call. The normal path pays two instructions (a load through a
+  register, a branch) and a call per entry.
+
+The bound is a trade: the entry call costs about 7 ns, which a small function called in a loop feels (a 2-call
+function called 2*10^7 times: 410 ms with the count, 600 ms with the flag), while the blocks per call cost MIR's
+allocator most in a large function. `QBEMIR_EHSHARED=N` in the environment sets the bound (tests run both ways: 0, and
+one no function reaches). `tests/qbe-mir/cases/eh_threads.cpp` throws in four threads at once, through both kinds of
+function.
 
 **Cost.** The frame pointer is kept in every function with a frame (one register less for allocation, two instructions
 of prologue): the C benchmark below runs in about 178 ms instead of 165 ms. Unwind tables are made when a function is
-compiled, so a lazily compiled function gets its tables on its first call; compile time did not change measurably.
+compiled, so a lazily compiled function gets its tables on its first call.
+
+Compile time of exception handling was the larger cost: `eh_libstdcxx_throw` (24k lines of IL, a `main` of 8.8k lines
+with 731 call sites) took 800 ms at MIR's level 2 (110 ms at level 1). Two thirds of it was MIR's register allocator
+searching live range gaps point by point (quadratic in a function's length; the `ra-gap-search` branch, which makes the
+same code), and much of the rest the block per call (the shared dispatch above). It now takes about 225 ms at level 2
+(67 ms at level 0).
+
+**Threads.** MIR's lazy generation was not safe with threads: two threads making the first calls of functions at once
+generated them at once, in the context's one generator (crashes, "undeclared reg"). The `lazy-gen-lock` branch takes a
+lock around it.
+
+## Code cache
+
+`qbemir_cache(q, dir)` (`qbemir-run --cache DIR`) keeps MIR's machine code in a directory, so a run of the same units
+does not compile them again. The file is named by a hash of everything the code depends on: the units' text in order
+(IL and C), MIR's optimization level, and the build (a hash of qbemir's and MIR's code generator sources, which
+`scripts/setup-qbe-mir.sh` passes in; another build never reads another's files).
+
+- **Relocatable code.** MIR folds addresses into code: an item's address as an immediate, or added into a displacement
+  during optimization, with the instruction picked by whether the address fits in 32 bits. The `code-relocs` branch's
+  `MIR_gen_set_relocatable` keeps every address whole (a 64-bit immediate, a constant pool slot, a switch table entry)
+  and reports each place to the hook: the item, and an absolute, self-relative or call/jump kind. A call is `call
+  [rip+slot]`, made `call rel32` when the target is in range, so a loaded call is the direct one again when it can be.
+- **Items.** The code refers to MIR items (data, functions' thunks, imports, MIR's own constants). The units are still
+  translated and linked on a run that hits (the translation is the cheap part), and an item is known by its number among
+  the context's items once `MIR_link` has made its own, the same for the same units. Imports MIR makes while generating
+  code (its helpers, `mir.*`) are known by name (`MIR_gen_builtin_addr`).
+- **Loading.** With a cache, `qbemir_link` links lazily, puts every saved function in one piece of code memory with its
+  relocations applied (one change of protection), points each function's thunk at its code and registers its unwind
+  tables and LSDA as if MIR had just made it. A function not in the file is compiled when first called (or at once,
+  eagerly), and saved: lazily compiled ones when the process ends (`qbemir_cache_save`; qbemir-run does it at exit).
+- **Safety.** The file has a checksum; a file that does not read, or a function whose items cannot all be found, is not
+  used, and MIR compiles instead. Files are written to a temporary name and renamed.
+
+`eh_libstdcxx_throw`: compiled lazily, 262 ms of compiling during its run; from the cache, 63 functions loaded in the
+link step (7 ms), and its run takes 20 ms. All of Path B's cases and QBE's tests pass from a filled cache with nothing
+compiled again (`tests/qbe-mir/cache.sh` checks that, the same output, and a corrupted file). Relocatable code costs
+little: an address is a 10-byte `movabs` where it could have been a 32-bit immediate.
 
 ## Status
 
@@ -121,7 +177,8 @@ All of QBE's tests pass at MIR's levels 0 to 3, both lazily and eagerly compiled
 The fib example from the design discussion translates in about 0.3 ms and links in 0.2 ms.
 
 **Path B's C++ (`tests/qbe-mir/cases.sh`):** `tests/cases/*.cpp` (66, plus 1 PATHB-SKIP) and `tests/qbe-mir/cases/*.cpp`
-(`eh_frames.cpp`: throws through frames with values in callee-saved registers, from IL code and from libstdc++). All give
+(`eh_frames.cpp`: throws through frames with values in callee-saved registers, from IL code and from libstdc++;
+`eh_threads.cpp`: throws in four threads at once). All give
 the expected exit code at MIR levels 0 to 3, lazily and eagerly compiled, except 2 refused for thread-local data
 (`qbe_gnu_forms`, `thread_local_init`). That includes the exception tests (`exceptions`, `eh_libstdcxx_throw`,
 `eh_exception_ptr`, `frame_share`, `throw_only_class_return`). An exception thrown in MIR's code is also caught by a
@@ -144,3 +201,4 @@ about 0.45 ms and links and compiles all of it (eager) in about 1.2 ms, against 
 
 - Thread-local data (`thread` symbols): MIR has no TLS; a per-thread block found through a helper call would do.
 - An sljit baseline tier, built from the same parsed IL, for code that runs once.
+- Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.
