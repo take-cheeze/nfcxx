@@ -29,22 +29,34 @@ now(void)
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* the whole file: read in chunks, so that a pipe or a process substitution (<(...)), whose size is unknown, works too */
 static char *
 slurp(const char *path, size_t *len)
 {
 	FILE *f = fopen(path, "rb");
-	char *b;
-	long n;
+	char *b = 0, *nb;
+	size_t n = 0, cap = 0, got;
 
 	if (!f)
 		return 0;
-	fseek(f, 0, SEEK_END);
-	n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	b = malloc(n + 1);
-	if (!b || fread(b, 1, n, f) != (size_t)n) {
-		fclose(f);
+	for (;;) {
+		if (cap - n < 65536) {
+			cap = cap ? cap * 2 : 1 << 16;
+			if (!(nb = realloc(b, cap + 1))) {
+				free(b);
+				fclose(f);
+				return 0;
+			}
+			b = nb;
+		}
+		got = fread(b + n, 1, cap - n, f);
+		n += got;
+		if (got == 0)
+			break;
+	}
+	if (ferror(f)) {
 		free(b);
+		fclose(f);
 		return 0;
 	}
 	b[n] = 0;
