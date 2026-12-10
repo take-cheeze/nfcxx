@@ -7,7 +7,8 @@
      alloc of a constant size (at most 16-aligned) in a block on no loop (a slot of the frame);
    - exception tables (ehtype, ehpad, ..., or an eh.lp pad) when no landing pad has phis.
    Anything else is MIR's (qbemir.c), function by function. On another target than x86-64 SysV only what sljit's own
-   calls take: at most 4 scalar parameters and arguments, nothing variadic, no aggregates, no exception tables.
+   calls take: at most 4 scalar parameters and arguments, nothing variadic, no aggregates (exception tables are
+   taken: the FDE comes from the target's reading of the prologue, "target" below).
 
    The code: every temporary has a stack slot (8 bytes; a w value is the lower half, as in qbemir.c), or a register
    (regalloc), and each instruction reads its operands from them, through sljit's memory operands or R0..R2/FR0..FR1,
@@ -35,7 +36,8 @@
    sljit's prologue pushes the callee-saved registers it uses and then subtracts the frame's size from rsp, and rsp
    then stays put until the epilogue (stack arguments are written into the frame, not pushed). The prologue is read
    back from the code, and the FDE says, from the end of the prologue: CFA = rsp + 8 + 8 * pushes + frame size, each
-   pushed register in its slot.
+   pushed register in its slot. On AArch64 the prologue stores x29, x30 and the saved x and d registers at sp
+   offsets after lowering sp (qbesljit-aarch64.c); sp then stays put too. The reading is the target file's.
 
    Exceptions: as in MIR's code (qbemir.c, "exceptions"), the personality is qbemir's wrapper, which lands at the
    call's own return address as if the call had returned, the stack and the callee-saved registers restored by the
@@ -195,10 +197,41 @@ xalloc(size_t n)
 	return p;
 }
 
+/* ---- target ----
+   What differs by architecture is in qbesljit-ARCH.c, included here:
+   - qs_stub(p, to): a tiering stub at p (16 bytes, 16-aligned) that jumps to the 8-byte target it keeps at p + 8;
+   - qs_prologue(code, len, g): reads sljit's prologue into g (Prologue: its length, the CFA's offset from sp after
+     it, each saved register's DWARF number and distance below the CFA, and, for rows inside the prologue, where each
+     is saved and sp's changes); 0 when it is not one this reads;
+   - qs_cie[] (the CIE's initial instructions), QS_RA (the return address column), QS_SP (sp's DWARF number);
+   - HOTCALL (optional): a function that calls tierhot keeping the vector registers (else fsave around the call).
+   The raw calls and parameters beyond sljit's (SYSV) are x86-64 SysV only, here. */
+
+typedef struct {
+	size_t len;
+	int64_t cfa;
+	int nsaved;                         /* each saved register: its DWARF number, distance below the CFA, and the */
+	int dw[40];                         /* offset in the code from which it is there (len, or the store's end for */
+	int64_t off[40];                    /* a row by instruction) */
+	size_t at[40];
+	int nsp;                            /* (optional) the CFA's offset from sp before the prologue's end: from */
+	size_t spat[16];                    /* spat[n] on it is spcfa[n] */
+	int64_t spcfa[16];
+} Prologue;
+
+#if defined(__x86_64__)
+#include "qbesljit-x86_64.c"
+#elif defined(__aarch64__)
+#include "qbesljit-aarch64.c"
+#else
+#error "qbesljit: no target file for this architecture"
+#endif
+
 /* ---- tiering (qbesljit_tier) ----
-   Every entry of a function goes through its stub, 16 bytes of executable memory: jmp *[rip+2], two bytes of padding,
-   then the target, aligned (an atomic store redirects it). The target is the sljit code until the function is hot,
-   then the code hot() returns. The code counts down hot->count on entry and at each block that ends a loop (a jump
+   Every entry of a function goes through its stub, 16 bytes of executable memory (qs_stub: on x86-64
+   jmp *[rip+2], two bytes of padding, then the target; on AArch64 ldr x16, 8; br x16, then the target), the target
+   aligned (an atomic store redirects it). The target is the sljit code until the function is hot, then the code hot()
+   returns. The code counts down hot->count on entry and at each block that ends a loop (a jump
    back in the IL's order of blocks); at zero it calls tierhot, out of line. The count is not atomic: threads may lose
    a decrement, or both reach zero (tierhot and hot() take that). Frames already in the sljit code stay there. */
 
@@ -213,7 +246,6 @@ qbesljit_tier(QbeSljit *s, long count, void *(*hot)(void *, void *), void *arg)
 static unsigned char *
 stubnew(QbeSljit *s, void *to)
 {
-	static const unsigned char jmp[8] = {0xff, 0x25, 0x02, 0x00, 0x00, 0x00, 0x66, 0x90};
 	unsigned char *p;
 
 	if (!s->nstubs) {
@@ -230,8 +262,7 @@ stubnew(QbeSljit *s, void *to)
 	p = s->stubs;
 	s->stubs += 16;
 	s->nstubs--;
-	memcpy(p, jmp, 8);
-	memcpy(p + 8, &to, 8);
+	qs_stub(p, to);
 	return p;
 }
 
@@ -498,8 +529,6 @@ eligible(Fn *f)
 		abipar = 1;
 	}
 	if (haseh(f)) {
-		if (!SYSV)
-			return refuse("exception tables%s", "");
 		if (!qmsl_personality(ehkind))
 			return refuse("exception tables without their personality in the process%s", "");
 		for (int k = 0; k < npads; k++)
@@ -1015,42 +1044,6 @@ hotcheck(void)
 	hots[nhots].j = j;
 	hots[nhots++].back = sljit_emit_label(C);
 }
-
-#if defined(__x86_64__) && !defined(_WIN32)
-/* x86-64 SysV: tierhot with the vector registers kept, so that the call needs no fsave (the floating point
-   temporaries in registers stay put; the other scratch registers hold nothing there) */
-__attribute__((visibility("hidden"), used)) void
-qbesljit_tierhot(SHot *h)
-{
-	tierhot(h);
-}
-
-void qbesljit_hotsave(SHot *);
-__asm__(".text\n"
-        ".p2align 4\n"
-        ".globl qbesljit_hotsave\n"
-        ".hidden qbesljit_hotsave\n"
-        ".type qbesljit_hotsave, @function\n"
-        "qbesljit_hotsave:\n"
-        ".cfi_startproc\n"
-        "sub $264, %rsp\n"
-        ".cfi_adjust_cfa_offset 264\n"
-        "movdqu %xmm0, 0(%rsp)\n movdqu %xmm1, 16(%rsp)\n movdqu %xmm2, 32(%rsp)\n movdqu %xmm3, 48(%rsp)\n"
-        "movdqu %xmm4, 64(%rsp)\n movdqu %xmm5, 80(%rsp)\n movdqu %xmm6, 96(%rsp)\n movdqu %xmm7, 112(%rsp)\n"
-        "movdqu %xmm8, 128(%rsp)\n movdqu %xmm9, 144(%rsp)\n movdqu %xmm10, 160(%rsp)\n movdqu %xmm11, 176(%rsp)\n"
-        "movdqu %xmm12, 192(%rsp)\n movdqu %xmm13, 208(%rsp)\n movdqu %xmm14, 224(%rsp)\n movdqu %xmm15, 240(%rsp)\n"
-        "call qbesljit_tierhot\n"
-        "movdqu 0(%rsp), %xmm0\n movdqu 16(%rsp), %xmm1\n movdqu 32(%rsp), %xmm2\n movdqu 48(%rsp), %xmm3\n"
-        "movdqu 64(%rsp), %xmm4\n movdqu 80(%rsp), %xmm5\n movdqu 96(%rsp), %xmm6\n movdqu 112(%rsp), %xmm7\n"
-        "movdqu 128(%rsp), %xmm8\n movdqu 144(%rsp), %xmm9\n movdqu 160(%rsp), %xmm10\n movdqu 176(%rsp), %xmm11\n"
-        "movdqu 192(%rsp), %xmm12\n movdqu 208(%rsp), %xmm13\n movdqu 224(%rsp), %xmm14\n movdqu 240(%rsp), %xmm15\n"
-        "add $264, %rsp\n"
-        ".cfi_adjust_cfa_offset -264\n"
-        "ret\n"
-        ".cfi_endproc\n"
-        ".size qbesljit_hotsave, .-qbesljit_hotsave\n");
-#define HOTCALL qbesljit_hotsave
-#endif
 
 static void
 hotcalls(void)
@@ -1911,8 +1904,6 @@ abiparams(Fn *f, int npar)
 
 /* ---- unwinding ---- */
 
-static const unsigned char dwreg[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
-
 typedef struct { unsigned char *b; size_t n, cap; } Bytes;
 
 static void
@@ -1942,55 +1933,16 @@ buleb(Bytes *x, uint64_t v)
 	} while (v);
 }
 
-/* an sljit prologue (see the top): its length, the registers pushed (reg[0..npush)) and the frame below them; 0 when
-   it is not one this reads */
-typedef struct { size_t len; int reg[16], npush; int64_t sub; } Prologue;
-
 static int
 prologue(const unsigned char *p, size_t len, Prologue *g)
 {
-	size_t i = 0;
-
-	g->npush = 0;
-	g->sub = 0;
-	if (len >= 4 && memcmp(p, "\xf3\x0f\x1e\xfa", 4) == 0)   /* endbr64 */
-		i = 4;
-	for (; i + 1 < len && g->npush < 16; g->npush++) {
-		if (p[i] == 0x41 && (p[i+1] & 0xf8) == 0x50) {
-			g->reg[g->npush] = 8 + (p[i+1] & 7);
-			i += 2;
-		} else if ((p[i] & 0xf8) == 0x50) {
-			g->reg[g->npush] = p[i] & 7;
-			i += 1;
-		} else
-			break;
-	}
-	/* the parameters moved to saved registers (register to register: mov with mod 3, perhaps a REX prefix) */
-	for (;;) {
-		size_t j = i + (i < len && (p[i] & 0xf0) == 0x40);
-		if (j + 1 < len && (p[j] == 0x89 || p[j] == 0x8b) && (p[j+1] & 0xc0) == 0xc0)
-			i = j + 2;
-		else
-			break;
-	}
-	if (i + 4 <= len && p[i] == 0x48 && p[i+1] == 0x83 && p[i+2] == 0xec) {
-		g->sub = (int8_t)p[i+3];
-		i += 4;
-	} else if (i + 7 <= len && p[i] == 0x48 && p[i+1] == 0x81 && p[i+2] == 0xec) {
-		int32_t v;
-		memcpy(&v, p + i + 3, 4);
-		g->sub = v;
-		i += 7;
-	}
-	g->len = i;
-	return g->sub > 0 && i < 64;   /* (the frame is never empty: there is always a sub) */
+	return qs_prologue(p, len, g);
 }
 
-/* the CFA's offset from rsp after the prologue */
 static int64_t
 cfaoff(const Prologue *g)
 {
-	return 8 + 8 * (int64_t)g->npush + g->sub;
+	return g->cfa;
 }
 
 /* the FDE of an sljit function (and its CIE), with a personality and an LSDA when pers is not 0 */
@@ -2001,7 +1953,7 @@ frame(const unsigned char *p, size_t len, const Prologue *g, void *pers, void *l
 	uint32_t n32;
 	Bytes x = {0};
 
-	/* the CIE: CFA = rsp + 8, the return address at CFA - 8 */
+	/* the CIE: the target's (qs_cie; the return address column QS_RA) */
 	cie = x.n;
 	bu32(&x, 0);
 	bu32(&x, 0);
@@ -2009,7 +1961,7 @@ frame(const unsigned char *p, size_t len, const Prologue *g, void *pers, void *l
 	bput(&x, pers ? "zPLR" : "zR", pers ? 5 : 3);
 	buleb(&x, 1);
 	bbyte(&x, 0x78);   /* data alignment -8 (sleb) */
-	bbyte(&x, 16);
+	bbyte(&x, QS_RA);
 	if (pers) {
 		buleb(&x, 11);
 		bbyte(&x, 0x00);   /* the personality: an absolute pointer */
@@ -2020,13 +1972,12 @@ frame(const unsigned char *p, size_t len, const Prologue *g, void *pers, void *l
 		buleb(&x, 1);
 		bbyte(&x, 0x00);   /* the FDE's addresses: absolute */
 	}
-	bbyte(&x, 0x0c); bbyte(&x, 7); buleb(&x, 8);
-	bbyte(&x, 0x80 | 16); buleb(&x, 1);
+	bput(&x, qs_cie, sizeof qs_cie);
 	while ((x.n - cie) % 8)
 		bbyte(&x, 0);
 	n32 = (uint32_t)(x.n - cie - 4);
 	memcpy(x.b + cie, &n32, 4);
-	/* the FDE: from the end of the prologue, CFA = rsp + 8 + 8 * pushes + sub, each pushed register in its slot */
+	/* the FDE: from the end of the prologue, CFA = sp + the prologue's offset, each saved register in its slot */
 	fde = x.n;
 	bu32(&x, 0);
 	bu32(&x, (uint32_t)(x.n - cie));
@@ -2037,11 +1988,47 @@ frame(const unsigned char *p, size_t len, const Prologue *g, void *pers, void *l
 		bu64(&x, (uint64_t)(uintptr_t)lsda);
 	} else
 		buleb(&x, 0);
-	bbyte(&x, 0x40 | (unsigned)g->len);   /* advance_loc */
-	bbyte(&x, 0x0e); buleb(&x, (uint64_t)cfaoff(g));   /* def_cfa_offset */
-	for (int r = 0; r < g->npush; r++) {
-		bbyte(&x, 0x80 | dwreg[g->reg[r]]);
-		buleb(&x, (uint64_t)(2 + r));
+	/* the rows: sp's changes (and the CFA at the prologue's end) and the saved registers, by their offsets */
+	{
+		size_t loc = 0;
+		int sn = 0, rn = 0, cfadef = 0, fin = g->nsp > 0 && g->spcfa[g->nsp - 1] == cfaoff(g);
+		for (;;) {
+			size_t sa = sn < g->nsp ? g->spat[sn] : !fin ? g->len : SIZE_MAX;
+			size_t ra = rn < g->nsaved ? g->at[rn] : SIZE_MAX, at = sa <= ra ? sa : ra;
+			if (at == SIZE_MAX)
+				break;
+			if (at > loc) {
+				size_t dl = at - loc;
+				if (dl < 64)
+					bbyte(&x, 0x40 | (unsigned)dl);   /* advance_loc */
+				else if (dl < 256) {
+					bbyte(&x, 0x02);   /* advance_loc1 */
+					bbyte(&x, (unsigned)dl);
+				} else {
+					uint16_t d16 = (uint16_t)dl;
+					bbyte(&x, 0x03);   /* advance_loc2 */
+					bput(&x, &d16, 2);
+				}
+				loc = at;
+			}
+			if (sa <= ra) {
+				int64_t v = sn < g->nsp ? g->spcfa[sn++] : (fin = 1, cfaoff(g));
+				if (!cfadef++) {
+					bbyte(&x, 0x0c); buleb(&x, QS_SP); buleb(&x, (uint64_t)v);   /* def_cfa */
+				} else {
+					bbyte(&x, 0x0e); buleb(&x, (uint64_t)v);   /* def_cfa_offset */
+				}
+				continue;
+			}
+			if (g->dw[rn] < 64)
+				bbyte(&x, 0x80 | (unsigned)g->dw[rn]);   /* offset */
+			else {
+				bbyte(&x, 0x05);   /* offset_extended */
+				buleb(&x, (uint64_t)g->dw[rn]);
+			}
+			buleb(&x, (uint64_t)(g->off[rn] / 8));
+			rn++;
+		}
 	}
 	while ((x.n - fde) % 8)
 		bbyte(&x, 0);

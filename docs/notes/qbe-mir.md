@@ -34,6 +34,7 @@ MIR is the submodule `3rd/mir`: the fork [take-cheeze/mir](https://github.com/ta
 | `code-relocs` (on `code-hook`) | `MIR_gen_set_relocatable`: code with no address folded in, and its relocations reported to the hook, for the code cache (see "Code cache") |
 | `ra-gap-search` | the register allocator's search of live range gaps a bitmap word at a time, and `gap_lr_spill_cost` without regrowing a bitmap: the same code, in less time for a long function (see "Exceptions", cost) |
 | `lazy-gen-lock` | lazy generation one function at a time: two threads' first calls generated at once and broke the generator |
+| `aarch64` (on `nfcxx`) | `code-hook` and `code-relocs` for `mir-gen-aarch64.c`: the frame (`cfa_off`, the saved x and v registers), the calls, `MIR_GEN_RELOC_MOVW64` (see "Targets") |
 | `nfcxx` | all of them merged: the branch the submodule follows |
 
 The submodule follows `nfcxx` (`branch = nfcxx` in `.gitmodules`). To update MIR, rebase the branches onto upstream,
@@ -420,8 +421,9 @@ Hot sljit functions are compiled again by MIR as the program runs (see "Tiering"
 - a landing pad has phis, or the process has no personality for its exception tables (libstdc++ not loaded);
 - any op the translator does not handle, or a frame over 1 MB.
 
-That is all on x86-64 SysV. On another target, sljit's own call and entry are all there is: at most 4 scalar parameters
-and arguments, no aggregates, nothing variadic, no `env`, no exception tables (the FDE is read from x86-64 code).
+That is all on x86-64 SysV. On another target (AArch64, see "Targets"), sljit's own call and entry are all there is:
+at most 4 scalar parameters and arguments, no aggregates, nothing variadic, no `env`. Exception tables are taken there
+too (the target's file reads sljit's prologue for the FDE).
 
 **Coverage.** `QBEMIR_SLJIT_DEBUG=1` prints each function's decision and reason; `=2` also dumps the code.
 `QBEMIR_SLJIT_FORCE=1` makes a refusal an error of `qbemir_add_il` (`@f: the sljit tier refuses it`), so a test can
@@ -504,8 +506,9 @@ finds it. With tiering, the address of an sljit function is its stub's, everywhe
 and registers a CIE and FDE with `__register_frame`: the CFA is rsp + 8 + 8*pushes + frame, with each pushed register at
 its slot. An exception thrown in native or MIR code passes through sljit frames, and lands in one that has a pad for
 it (above). `tests/qbe-mir/sljit/eh.ssa` with `eh-host.cpp` throws from a g++ function through two sljit frames, 1000
-times; Path B's exception cases catch in sljit code. This is x86-64 SysV only. On another target the prologue does
-not decode, no FDE is made, and exceptions must not pass through sljit code. When the context registers its code
+times; Path B's exception cases catch in sljit code. On AArch64 `qbesljit-aarch64.c` reads sljit's prologue (`stp
+x29, x30, [sp, -N]!` or `sub sp`, the `stp`/`str` of the saved x and d registers, `mov x29, sp`) and the FDE has a row
+after each of its instructions, so that a debugger stopped inside it unwinds too. When the context registers its code
 with gdb (`QBEMIR_GDB=1`, a tracing debugger, `qbemir_gdb`), the sljit functions, their FDEs and their stubs are
 registered too (see "Debuggers").
 
@@ -690,8 +693,7 @@ reached (`QBEMIR_TIERUP=2000000000`), against `QBEMIR_TIERUP=0`, best of 5 runs:
 Only code that is not yet tiered pays this, and frames that were already running when their function was tiered.
 
 **Limits.**
-- x86-64 SysV only for unwinding, exceptions and the calls beyond sljit's (above). Elsewhere it builds, but nothing
-  has been run.
+- x86-64 SysV only for the calls and parameters beyond sljit's (above): on AArch64 such a function is MIR's.
 - An alloc on a loop, or of a size not constant, sends its function to MIR.
 - The test after a call with a landing pad reads the count of every thread's landed exceptions; while another thread
   has one in flight, each such call goes through the stub (a call of `qbemir.eh.take`). MIR's code switches to this
@@ -713,6 +715,67 @@ Only code that is not yet tiered pays this, and frames that were already running
   saving of float registers around calls (`fsave`) are the larger part now.
 - Allocs on a loop: a second, growing area addressed through a frame slot (rsp must stay put for the unwind rule and
   the stack arguments).
+
+## Targets
+
+qbemir runs on x86-64 SysV (the host the rest of this note measures) and AArch64 Linux (LP64, AAPCS64; tested under
+qemu-aarch64). What differs by target is in files of its own, included by the shared ones, so that another target
+(RISC-V 64) adds files rather than editing the shared code:
+
+| shared file | target files | what they hold |
+|---|---|---|
+| `qbemir.c` | `qbemir-x86_64.c`, `qbemir-aarch64.c` | QBE's `Target`, the aggregate classification (`qa_typclass`: as QBE's `amd64/sysv.c` or `arm64/abi.c`; HFAs and the hidden result in x8 on AArch64), MIR's block types (`qa_argtype`), the CIE and FDE rules for MIR's frame (`qa_cieinit`, `qa_fderules`, `qa_dwra`), the code cache's target relocations (`qa_relsize`, `qa_patch`), `qa_cycles`, and `qa_markerasm` (Path B's AArch64 hidden-result entries and thunks, `# pathb-hidden-*`) |
+| `qbemir-elf.c` | `qbemir-elf-x86_64.c`, `qbemir-elf-aarch64.c` | `e_machine`, the leaf CIE, MIR's prologue (where GDB's rows start), and the inline asm loader's relocations (`qe_reloc`; R_AARCH64_*: ABS, PREL, CALL26/JUMP26 through a stub when out of range, the branch and literal ones, ADRP/ADD/LDST LO12, MOVW_UABS, the GOT ones) |
+| `qbesljit.c` | `qbesljit-x86_64.c`, `qbesljit-aarch64.c` | the tier-up stub (`qs_stub`: `jmp *[rip+2]` or `ldr x16, 8; br x16`), the reading of sljit's prologue (`qs_prologue`), the CIE, and on x86-64 the tierhot helper that keeps the xmm registers |
+
+Each shared file says what its target file must define. The rest is portable: the landing scheme for exceptions
+(the personality wrapper lands at the call's return address), `qbemir.tls.base`, `env` through the thread-local cell,
+the atomics (helpers in C), the code cache's format (a frame's `cfa_off` is stored), GDB's JIT interface.
+
+**MIR on AArch64** (`3rd/mir` branch `aarch64`). The code hook reports MIR's frame: its prologue is `sub sp, sp, N;
+str x30, [sp, 8]; str x29, [sp]; mov x29, sp`, then the callee-saved registers at x29 + offsets (v8-v15 as 16-byte
+q registers), so the CFA is x29 + N (`cfa_off`). Relocatable code: an address is 4 instructions (`movz`, 3 `movk`)
+with `MIR_GEN_RELOC_MOVW64` on them; a switch's table entries are `SELF64`; a call is `blr` of such a register; a
+function that loads a reference any other way is not cacheable. `MIR_gen_builtin_addr` covers the AArch64
+builtins (long double, va_arg, block moves).
+
+**Building.** `QBEMIR_ARCH=aarch64 scripts/setup-qbe-mir.sh` builds with `aarch64-linux-gnu-gcc` (or `CC`) into
+`build/qbe-mir-aarch64` (QBE's target `T_arm64`). Without `QBEMIR_ARCH` the target is `$CC -dumpmachine`'s.
+
+**Tests.** The scripts take `QBEMIR_ARCH` (`tests/qbe-mir/arch.sh`): they use that build, run its programs under
+`qemu-ARCH` (`QBEMIR_EMU`), compile hosts and drivers with the cross compilers, and set `QEMU_LD_PREFIX` to
+`build/qemu-root-ARCH` (the target's `/lib` and `/usr/include`: c2mir reads the headers by absolute path, and qemu
+looks those up under the prefix). `run.sh` takes `tests/qbe-mir/expected-ARCH` when there is one, and QBE's `# skip`
+lines by QBE's name of the target. `gdb-jit.sh` runs `qemu-ARCH -g PORT` and `gdb-multiarch` with `target remote`
+(and `QBEMIR_GDB=1`: qemu's stub is not a tracer qbemir can see). Path B's cases build their IR with the host's
+front end and turn it into the target's IL (`PATHB_QBE_TARGET=arm64 scripts/pathb-ssa-build --il-only`).
+
+On AArch64 (qemu-aarch64 on an x86-64 host):
+
+| test | result |
+|---|---|
+| `run.sh` (also `-O0 --eager`, `-O3 --eager`) | 93 passed (`dark.ssa` is amd64-only; `abi10` and `conaddr` with gcc-built drivers, `expected-aarch64`) |
+| `cache.sh` / `cache-trim.sh` | 91 / 109 passed |
+| `eh-host.sh` | ok |
+| `sljit.sh` | `--sljit` and `--sljit --eager` 93 passed; the kernels agree; exceptions through sljit frames ok. `QBEMIR_SLJIT_FORCE`: 71 passed, the 22 others refusals of calls or parameters beyond sljit's own (expected here) |
+| `tierup.sh` | all ok (QBE's tests at 1 and 2, kernels, exceptions, threads) |
+| `gdb-jit.sh` | 14 ok |
+| `cases.sh` | 66 ok, 7 failed (the 5 known nfcxx-step failures, `eh_exception_ptr` and `eval_order_calls`: limits below), 15 x86-only skipped |
+| `cases.sh` with `--sljit` | as `cases.sh` |
+
+**Limits on AArch64.**
+- Path B's front end is the host's: its IR's ABI decisions are x86-64's. A function that returns a class through a
+  hidden pointer is marked for AArch64's x8 convention (`hidden-result`, `hidden-dest`) only by an AArch64-built
+  nfcxx, so from an x86-64 host such calls pass the pointer as the first argument and break
+  (`eh_exception_ptr`: `std::current_exception`). `char` signedness, `va_list` and `long double` are the host's too.
+  A native AArch64 nfcxx makes the right IR (`qa_markerasm` turns its markers into the entries and thunks).
+- The sljit tier takes no call or parameter beyond sljit's own (above).
+- `tests/c/inline_asm_*` and `cpu_supports` are x86 code: `cases.sh` skips them on another target.
+- c2mir cannot read AArch64's `<signal.h>` (`__uint128_t`), hence the gcc-built `conaddr-host.c`.
+- `eval_order_calls`'s AArch64 IL does not parse ("unknown keyword", also with x86-64's qbemir-run): QBE's buffered
+  lexer (`3rd/qbe` fork) loses its fast path's invariant (`c == ip[-1]`) when a keyword's first letter `s` is the last
+  byte of the 64 KB buffer and `case 's'` (`getflt`) refills it before ungetting; not fixed here (the check belongs in
+  `Alpha`: the fast path only when `ip > ibuf && ip[-1] == c`).
 
 ## Next
 

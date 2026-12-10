@@ -602,8 +602,9 @@ Qbe.no_pie = no_pie && !pic   # -fPIC wins
 Qbe.darwin = RbConfig::CONFIG["host_os"].include?("darwin")
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
-Qbe.aarch64 = %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
+# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as qbemir's aarch64 tests do).
+Qbe.aarch64 = %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"]) || arm64_target?(qbe_target)
+Qbe.got_extern = Qbe.darwin || Qbe.aarch64
 # QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
 Qbe.xadd = !Qbe.aarch64
 Qbe.cmpxchg = !Qbe.aarch64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg

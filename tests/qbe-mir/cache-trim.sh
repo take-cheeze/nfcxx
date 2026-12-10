@@ -7,10 +7,12 @@
 # everything.
 #   tests/qbe-mir/cache-trim.sh                    build first: scripts/setup-qbe-mir.sh
 #   QBE_MIR_FLAGS="--eager -O3" tests/qbe-mir/cache-trim.sh   other qbemir-run options
+#   QBEMIR_ARCH=aarch64 tests/qbe-mir/cache-trim.sh    another target's build, under qemu (tests/qbe-mir/arch.sh)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-run=$root/build/qbe-mir/qbemir-run
-[ -x "$run" ] || { echo "qbe-mir cache-trim: build/qbe-mir/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
+. "$root/tests/qbe-mir/arch.sh"
+run=$qmdir/qbemir-run
+[ -x "$run" ] || { echo "qbe-mir cache-trim: ${qmdir#$root/}/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 c=$tmp/c
@@ -68,7 +70,7 @@ count() { files | wc -l; }
 go() {
   local k=$1 rc st
   # shellcheck disable=SC2086
-  "$run" ${QBE_MIR_FLAGS:-} --time --cache "$c" "$tmp/p$k.ssa" > /dev/null 2> "$tmp/err"
+  "${qmemu[@]}" "$run" ${QBE_MIR_FLAGS:-} --time --cache "$c" "$tmp/p$k.ssa" > /dev/null 2> "$tmp/err"
   rc=$?
   st=$(grep -o '[0-9]* functions from the cache, [0-9]* compiled' "$tmp/err")
   if [ "$rc" -ne "$k" ]; then bad "p$k returned $rc"; head -3 "$tmp/err"; return; fi
@@ -114,10 +116,10 @@ go "$n" hit   # the newest stays
   && ok || bad "a file that is not the cache's was changed or deleted"
 
 # explicit trimming, to one byte: every cache file goes (the fresh temporary file still counts, and stays)
-QBEMIR_CACHE_MAX=1 "$run" --cache-trim "$c" && ok || bad "--cache-trim failed"
+QBEMIR_CACHE_MAX=1 "${qmemu[@]}" "$run" --cache-trim "$c" && ok || bad "--cache-trim failed"
 [ "$(count)" -eq 0 ] && [ -f "$c/0123456789ABCDEF0123456789ABCDEF.qmc" ] && ok \
   || bad "--cache-trim to one byte left $(count) files"
-"$run" --cache-trim "$tmp/none" 2> /dev/null && bad "--cache-trim of a missing directory succeeded" || ok
+"${qmemu[@]}" "$run" --cache-trim "$tmp/none" 2> /dev/null && bad "--cache-trim of a missing directory succeeded" || ok
 
 # no bound: nothing goes
 export QBEMIR_CACHE_MAX=0

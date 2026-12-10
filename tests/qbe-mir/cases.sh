@@ -5,38 +5,46 @@
 # too (C through Path B): their asm helpers are assembled and loaded by qbemir (docs/notes/qbe-mir.md, "Inline asm").
 #   QBE_MIR_FLAGS   extra qbemir-run flags (e.g. -O0, --eager)
 #   QBE_MIR_KEEP    a directory to keep each case's files in (default: a temporary one)
+#   QBEMIR_ARCH     another target (tests/qbe-mir/arch.sh): the IL is made for its QBE target (PATHB_QBE_TARGET; the front
+#                   end is still the host's) and run under qemu
 # Outcomes: ok; refused (qbemir says the IL uses something it does not support); FAIL (anything else).
 # Needs scripts/setup-qbe-mir.sh and a Path B build of nfcxx. Exit status 1 when any case FAILs.
 cd "$(dirname "$0")/../.."
-run=build/qbe-mir/qbemir-run
+root=$PWD
+. tests/qbe-mir/arch.sh
+run=${qmdir#$root/}/qbemir-run
 [ -x "$run" ] || { echo "qbe-mir: run scripts/setup-qbe-mir.sh first" >&2; exit 2; }
+# another target's: nfcxx with the host's compiler, and only the IL (its assembly is not for this assembler)
+host=() ilonly=(); [ -z "${qmemu[*]}" ] || host=(env -u CC -u CXX) ilonly=(--il-only)
 out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
-ok=0 refused=0 failed=0 skipped=0
+ok=0 refused=0 failed=0 skipped=0 xskipped=0
 for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp tests/c/inline_asm_*.c; do
   n=$(basename "$f") n=${n%.*} d=$out/$n
   rm -rf "$d"; mkdir -p "$d"
   if [ -n "$(sed -n 's,^// PATHB-SKIP: *\(.*\),\1,p' "$f" | head -1)" ]; then skipped=$((skipped+1)); continue; fi
+  # x86 asm and __builtin_cpu_supports: x86-64 only
+  case $qmarch:$n in x86_64:*) ;; *:inline_asm_*|*:cpu_supports) xskipped=$((xskipped+1)); continue ;; esac
   want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
   flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
   # shellcheck disable=SC2086
-  if ! PATHB_KEEP=$d NFCXX_PATH=b ./nfcxx $flags "$f" -o "$d/native" >"$d/err" 2>&1; then
+  if ! "${host[@]}" env PATHB_KEEP="$d" NFCXX_PATH=b ./nfcxx $flags "$f" -o "$d/native" >"$d/err" 2>&1; then
     echo "FAIL (nfcxx) $n"; failed=$((failed+1)); continue
   fi
   ssas=()
   for ir in "$d"/*.ir; do
-    if ! scripts/pathb-ssa-build --il="${ir%.ir}.ssa" -o /dev/null "$ir" >>"$d/err" 2>&1; then
+    if ! PATHB_QBE_TARGET=$qmqbe scripts/pathb-ssa-build --il="${ir%.ir}.ssa" "${ilonly[@]}" -o /dev/null "$ir" >>"$d/err" 2>&1; then
       echo "FAIL (pathb-ssa-build) $n"; failed=$((failed+1)); continue 2
     fi
     ssas+=("${ir%.ir}.ssa")
   done
   # shellcheck disable=SC2086
-  (cd "$d" && timeout 60 "$OLDPWD/$run" ${QBE_MIR_FLAGS:-} -l libstdc++.so.6 -l libatomic.so.1 \
-     -l "$OLDPWD/build/qbe-mir/libnfcxxld.so" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
+  (cd "$d" && timeout 120 "${qmemu[@]}" "$OLDPWD/$run" ${QBE_MIR_FLAGS:-} -l libstdc++.so.6 -l libatomic.so.1 \
+     -l "$qmdir/libnfcxxld.so" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
   if grep -q 'not supported' "$d/qerr"; then echo "refused $n: $(head -1 "$d/qerr" | sed 's,.*\.ssa: ,,')"; refused=$((refused+1))
   elif [ $((got & 255)) -eq $((want & 255)) ]; then echo "ok   $n"; ok=$((ok+1))
   else echo "FAIL $n: want $want got $got: $(head -1 "$d/qerr")"; failed=$((failed+1)); fi
 done
-echo "qbe-mir cases: $ok ok, $refused refused, $failed failed, $skipped skipped (PATHB-SKIP)"
+echo "qbe-mir cases: $ok ok, $refused refused, $failed failed, $skipped skipped (PATHB-SKIP)${qmemu[*]:+, $xskipped x86-only}"
 [ "$failed" -eq 0 ]
