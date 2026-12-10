@@ -1604,7 +1604,8 @@ BC2CPP_MAIN = lambda do
     require_relative 'main_reachability'
     definitions = CodeGen.block_self_bodies.merge(registry) { |_name, original, settled| (original + settled).uniq }
     main_reach = MainReachability.analyze(ireps, definitions, MainRoots.selected, native_paths: native_paths || [],
-                                         prunable_keys: gen.unregistered_keys(lists: StaticDispatchLists.current), aliases: CodeGen.core_aliases || {},
+                                         prunable_keys: MainReachability.prunable_keys(gen.unregistered_keys(lists: StaticDispatchLists.current), definitions),
+                                         aliases: CodeGen.core_aliases || {},
                                          boot_world: MainRoots.world)
     warn "== main-root reachability: #{main_reach.labels.size}/#{ireps.size} instruction sequences retained =="
     main_reach.refusals.each { |reason| warn "  retain all: #{reason}" }

@@ -48,6 +48,14 @@ module ScriptSealedBuild
     text << "    $stdout.flush\n    $stderr.flush\n    rc\n  end\nend\n"
   end
 
+  # The program as nfcxx's scripts/mrbbc-world-dump.rb runs it (--world-dump; docs/notes/mrbbc-world-dump.md): the text
+  # program gives, after Ruby stand-ins for the native PROBE (register.cxx) and followed by the call of ScriptWorld.run the
+  # C main makes. The dump is taken when ScriptWorld.run starts.
+  def self.dump_program(source, tail:, entry:)
+    "module #{PROBE}\n  def self.install_prelude!; end\n  def self.install!; end\nend\n" \
+      "#{program(source, tail: tail, entry: entry)}ScriptWorld.run\n"
+  end
+
   def self.prepare(root, temp, compiled_gem, script:, tail:, entry:)
     gems = sealed_gems(root, compiled_gem)
     # CONST_RESOLVE: the program reads ScriptWorldProbe, which register.cxx (written after the scan) defines; this stub
@@ -102,7 +110,10 @@ module ScriptSealedBuild
     {
       'BC2CPP_BUILD_NAME' => 'script-world',
       'BC2CPP_BUILD_GEMS' => Shellwords.join(gems.map { |name, dir| "#{name}=#{dir}" }),
-      'BC2CPP_ENUM_STEP' => '0'
+      'BC2CPP_ENUM_STEP' => '0',
+      # The script stays the gem's mrblib and the compiled entries are installed over its methods: a body main-root
+      # reachability (BC2CPP_WORLD_DUMP) does not reach may stay uncompiled (MainReachability.prunable_keys).
+      'BC2CPP_BYTECODE_KEPT' => '1'
     }
   end
 end
