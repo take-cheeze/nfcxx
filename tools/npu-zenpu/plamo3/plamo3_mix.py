@@ -89,7 +89,7 @@ def score(npu, seqs, ref_lengths, against=None):
         logits = npu.feed_rows(rows, [w[0] for w in want])
         passes += 1
         for (_, i, tok), lg in zip(want, logits):
-            lg = np.asarray(lg, np.float64)
+            lg = np.asarray(npu.in_token_order(lg), np.float64)
             m = lg.max()
             lp = lg - (m + np.log(np.exp(lg - m).sum()))
             nll[i].append(-lp[tok])

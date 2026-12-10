@@ -353,6 +353,33 @@ Layer 0 now gets the mask and positions, and the chain copies them to the other 
   other: 48 ms of layers plus 3.8 ms of head (int4) take 50-55 ms together; 48 plus 6.7 (int8 head) take 53-55. So
   pipelining two batches can't hide the head.
 
+## An LM head with frequent tokens in int8 and the rest in int4 (`plamo3_head_mix.py`)
+
+The int8 head costs 6.7 ms a pass and int4's 3.8. This head keeps the columns of the tokens the model writes most in
+int8 and the rest in int4 (the GPTQ codes). Every token stays reachable. Token frequency comes from the model's own
+translations of Wikipedia and web text (the Medusa training data, `medusa_train.py gen`, 2.0 M generated tokens, not
+FLORES). The logits come out int8 tokens first. The build's `vocab_order.npy` maps them back, and `Npu.best()` /
+`Npu.in_token_order()` apply it (`plamo_batch.py` and `plamo3_mix.py` use them; `plamo_decode.py` does not).
+
+Over 200 sentences, 32 at a time (int4 layers, fp16 boundaries):
+
+| head | ms a pass | tokens/s | chrF++ ja->en / en->ja | same lines as the int8 head |
+|---|---|---|---|---|
+| int4 | 56.0 / 56.7 | 202 / 208 | 57.28 / 34.05 | 111 / 93 |
+| 16k int8 + int4 | 56.9 / 57.9 | 198 / 204 | 57.57 / 34.15 | 162 / 157 |
+| 32k int8 + int4 | 58.0 / 58.2 | 195 / 202 | 57.84 / 34.25 | 176 / 174 |
+| int8 | 59.4 / 59.2 | 190 / 199 | 57.82 / 34.22 | 200 / 200 |
+
+With 32k int8 tokens (95 % of what the model writes), quality is the int8 head's at about 2 % more tokens/s.
+
+Pruning the vocabulary instead doesn't work: the model's translations use 71k distinct tokens, and the 48k most
+frequent cover only 98.2 % of what it writes, so about one token in 55 would be unreachable.
+
+**Attention over a window of the cache, no gain.** Each row needs only its own text's slots, about 1/32 of the 1024. A
+row-batched attention over W slots gathered for each row (Gather of the cache by a [rows, W] index, then 128 small
+matmuls) takes 2.92 ms a layer at W = 64, 5.76 at 128 and 13.3 at 256, against 1.89 ms for the whole layer as it is
+(1.47 ms without attention).
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul

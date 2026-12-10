@@ -370,6 +370,10 @@ class Npu:
         L, C, nkv, hd, H, R = (self.meta[k] for k in ["layers", "cache_len", "nkv", "hd", "H", "rows"])
         self.layers = [load("layer%02d" % i) for i in range(L)]
         self.head, self.head_rows = load_head(dev, out)
+        order = os.path.join(out, "vocab_order.npy")  # a head whose logits are not in token order (plamo3_head_mix.py)
+        self.vocab_order = np.load(order) if os.path.exists(order) else None
+        if self.vocab_order is not None:
+            self.vocab_inverse = np.argsort(self.vocab_order)
         self.embed = np.load(os.path.join(out, "embed.npy"), mmap_mode="r")
         self.k = [g.view("past_k_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
         self.v = [g.view("past_v_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
@@ -378,6 +382,15 @@ class Npu:
         self.neg = -6e4 if self.k[0].dtype == np.float16 else -1e9  # a masked score: fp16 boundaries (--io16) end at 65504
         self.pos = 0
         self.layer_s = np.zeros(L)
+
+    def best(self, logits):
+        """The token id of the largest logit of a row feed_rows() returned."""
+        i = int(np.argmax(logits))
+        return int(self.vocab_order[i]) if self.vocab_order is not None else i
+
+    def in_token_order(self, logits):
+        """A row feed_rows() returned, indexed by token id (a copy when the head's order differs)."""
+        return logits[self.vocab_inverse] if self.vocab_order is not None else logits
 
     def feed(self, tokens, logits_rows, keep=None):
         """Feed up to `rows` tokens in one pass; returns the logits after each row in `logits_rows`. `keep(logits)`: how
@@ -405,6 +418,7 @@ class Npu:
             self.k[i][:, self.pos:self.pos + n] = g.view("k_new_%d" % i, (nkv, R, hd))[:, :n]
             self.v[i][:, self.pos:self.pos + n] = g.view("v_new_%d" % i, (nkv, R, hd))[:, :n]
         logits = head_logits(self.head, self.head_rows, np.asarray(hidden, np.float32), logits_rows)
+        logits = [self.in_token_order(lg) for lg in logits]
         self.pos += keep(logits) if keep else n  # rows past pos are masked out of every later pass
         return logits
 
@@ -418,7 +432,8 @@ class Npu:
         return self.meta["cache_len"]
 
     def feed_rows(self, rows, logits_rows):
-        """The logits rows returned are views of the head's output: valid until the next pass."""
+        """The logits rows returned are views of the head's output, valid until the next pass, in the head's order:
+        best() and in_token_order() turn them into token ids."""
         C, R = self.meta["cache_len"], self.meta["rows"]
         H, nkv, hd = self.meta["H"], self.meta["nkv"], self.meta["hd"]
         n = len(rows)
