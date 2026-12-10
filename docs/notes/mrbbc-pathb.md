@@ -4447,6 +4447,22 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   Together they take a 40-frame run (callgrind) from 10.58 to 8.94 billion instructions (15%): the cell's hit from about 90
   instructions to 40, a method's entry from about 86 to 74, an ivar write from a call of 29 to a few inline. `send_ic_counts.rb`
   checks one site's splats of other counts, a `define_method` body, an alias and an accessor called from cached sites.
+- SEND_IC_INLINE: in the word layouts (8-byte pointers) a site whose count is constant and that passes no keywords takes
+  its cell's hit in the lowered code (`emit_find_ic`). The cell (`SendIC`, 64 bytes, 80 in the 16-byte layout) also
+  holds the method epoch's address, `pending_alias_owner`'s, and a flag and the method's number, set by a fill or a
+  checked hit when the method needs nothing of `def_pending` but a cleared alias owner (`def_plain`: no alias, not a
+  run-time accessor or a `define_method` body, no keyword parameters; their pending values are read only by those
+  bodies, whose own lookups set them). The hit is the flag, the epoch unchanged and the same receiver word; it clears
+  the alias owner. Blocks' self sends (finder 0) take it too: the PPU's main loop block makes 46 million of them in 180
+  frames, each a call of about 39 instructions before. `--no-send-ic-inline` calls `mrbbc_find_ic` at every site.
+- ENTER_INLINE: in the word layouts a method with only required parameters (and a frame of at most 64 values) binds its
+  common call in its prologue (`root_frame`): the count and keyword flag tested, self and the arguments copied, and
+  every other register made nil with one store of the zero word, the frame size being known; `mrbbc_frame_link`
+  registers the frame. Any other call takes `mrbbc_method_enter_bind`. `--no-enter-inline` calls it always.
+
+  Over 180 frames these take mrbbc from 34.33 to 30.13 billion instructions (12%); the C++ route (bc2cpp) runs the same
+  180 frames in 8.65 billion. `send_ic_inline.rb` covers a cached site through a redefinition, a receiver change, a
+  singleton method on the cached receiver, and a plain method called after an alias of an accessor.
 
 #### The hot-path figure and the collector
 
