@@ -484,7 +484,7 @@ none refused (`tests/qbe-mir/expected`); and qbemir's own in the same form, `tes
   (`tests/qbe-mir/abi_cc-host.c`) with many float and int arguments, small and floating point structs, structs by
   reference and aggregates returned, so that MIR's and sljit's calls are checked against gcc's, not against each other.
   It found a bug in qbemir's `call()` on x86-64: a call with an aggregate result and aggregate arguments took the
-  result's class from the last argument. `run.sh` counts 96 with it, `tls_env_narrow` and `tls_place`.
+  result's class from the last argument. `run.sh` counts 97 with it.
 
 The fib example from the design discussion translates in about 0.3 ms and links in 0.2 ms.
 
@@ -1050,14 +1050,15 @@ submodule, merged into `nfcxx`:
 
 | test | result |
 |---|---|
-| `run.sh` | 95 passed, 0 failed (x86-64's 96 but `dark.ssa`, which QBE skips on rv64); the same with `-O0 --eager` |
-| `cache.sh` | 93 passed (333 functions from the cache), 0 failed |
+| `run.sh` | 96 passed, 0 failed (x86-64's 97 but `dark.ssa`, which QBE skips on rv64); the same with `--sljit`; 94 with `QBEMIR_SLJIT_FORCE=1 --sljit` (`vararg1`, `vararg2` refused: variadic) |
+| `cache.sh` | 94 passed (369 functions from the whole image), 0 failed; the same with `--sljit` |
 | `cache-trim.sh` | 109 passed, 0 failed |
 | `eh-host.sh` (the IL made by Path B on the host, the host program by `riscv64-linux-gnu-g++`) | ok |
 | `gdb-jit.sh` (`gdb-multiarch` against `qemu-riscv64 -g`) | 18 ok, 0 failed (line numbers and the `.cfi`-only asm helper included) |
-| `sljit.sh --cases` | 95 and 95 (`--eager`) passed; 93 with every function sljit's (`vararg1`, `vararg2` left to MIR); exceptions (and dynamic allocs) ok; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
+| `sljit.sh --cases` | 96 and 96 (`--eager`) passed; 94 with every function sljit's (`vararg1`, `vararg2` left to MIR); `frame_chain.ssa` across the tiers; exceptions (and dynamic allocs) ok, from the code cache too; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
 | `tierup.sh` | ok (QBE's tests at 1 and 2, kernels, exceptions, landing pads; 1, 5 and 100 threads; in the background too) |
-| `cases.sh` (Path B's x86-64 IL) | 72 ok, 6 failed, 1 skipped: x86-64's 5 known failures (nfcxx's step) and `cpu_supports` (the frame and return address cases pass) |
+| `cases.sh` (Path B's x86-64 IL) | 72 ok, 6 failed, 1 skipped: x86-64's 5 known failures (nfcxx's step) and `cpu_supports` (the frame and return address cases pass); the same with `QBEMIR_SLJIT_FORCE=1 --sljit` |
+| `lex-boundary.sh` | ok |
 
 `gdb-jit.sh` under qemu: "run" becomes "continue" against qemu's gdb stub, and qbemir is told to register
 (`QBEMIR_GDB=1`), since qemu hides the debugger from the process. GDB's riscv prologue analysis takes the load in

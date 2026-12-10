@@ -4,8 +4,10 @@
 # the next buffer and the name's fast path must not take its first letter from the buffer. Each file here puts a
 # keyword's first letter there (storew in a function, data at the top level); both build/qbe and qbemir must accept it.
 #   tests/qbe-mir/lex-boundary.sh          build first: scripts/setup-qbe.sh, scripts/setup-qbe-mir.sh
+# QBEMIR_ARCH (tests/qbe-mir/arch.sh): another target's qbemir-run under qemu (build/qbe is the host's either way).
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/tests/qbe-mir/arch.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 python3 - "$tmp" <<'PY'
@@ -23,7 +25,7 @@ PY
 fail=0
 for k in s d; do
   if "$root/build/qbe/qbe" "$tmp/$k.ssa" >/dev/null 2>"$tmp/err"; then echo "ok   qbe $k"; else echo "FAIL qbe $k: $(head -1 "$tmp/err")"; fail=1; fi
-  "$root/build/qbe-mir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
+  "${qmexec[@]}" "$qmdir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
   if [ $rc = 42 ]; then echo "ok   qbemir $k"; else echo "FAIL qbemir $k: status $rc $(head -1 "$tmp/err")"; fail=1; fi
 done
 exit $fail
