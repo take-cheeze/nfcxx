@@ -855,6 +855,21 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                 !at_off.match?(embed_at.call('ivar_cur')) &&
                 at_off.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->ivar_cur, /))
   end
+  # EMBED_STORE_IMMEDIATE (legacy_cpp.rb): an immediate over an immediate returns before the full keep and barrier;
+  # the heap cases above (ivar_return, attr_overwrite, ...) are stores that still take the full form.
+  suite.check('an outlined slot store skips the keep and barrier for an immediate over an immediate',
+              code.include?('bc2cpp_embed_store_full(M, obj, slot, v)') &&
+              !code.include?('#define BC2CPP_NO_EMBED_STORE_IMMEDIATE'))
+  Dir.mktmpdir('bc2cpp-gc-root-store-imm') do |imm_dir|
+    ENV['BC2CPP_EMBED_STORE_IMMEDIATE'] = '0'
+    begin
+      imm_store_off, = Bc2cppFixtureRuntime.generate(SOURCE, imm_dir, core: true, only_owners: OWNERS)
+    ensure
+      ENV.delete('BC2CPP_EMBED_STORE_IMMEDIATE')
+    end
+    suite.check('BC2CPP_EMBED_STORE_IMMEDIATE=0 drops the test',
+                imm_store_off.include?('#define BC2CPP_NO_EMBED_STORE_IMMEDIATE 1'))
+  end
   Dir.mktmpdir('bc2cpp-gc-root-summary') do |summary_dir|
     ENV['BC2CPP_ELEMENT_READ_SUMMARY'] = '0'
     begin

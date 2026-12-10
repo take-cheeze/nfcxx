@@ -78,7 +78,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
-              kS1AnyP = 14, kS1NoneP = 15, kS1AllP = 16, kS1Div = 17, kS1PopN = 18, kS1Find = 19;
+              kS1AnyP = 14, kS1NoneP = 15, kS1AllP = 16, kS1Div = 17, kS1PopN = 18, kS1Find = 19, kS1HashDefaultProcEq = 20;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
@@ -100,7 +100,8 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxCvarSet = 11, kCxCvarDefined = 12, kCxCvars = 13, kCxConstSet = 14, kCxRemoveIvar = 15,
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
-              kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25;
+              kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
+              kCxRegexpUnion = 26, kCxRegexpEscape = 27;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -135,6 +136,9 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n == 1 && name == "__except") return kCxExcept;
   // Regexp.last_match and last_match(n): the last match ($~) and its group n; any other receiver is NoMethodError
   if (n <= 1 && name == "last_match") return kCxLastMatch;
+  // Regexp.union(pattern, ...) or union(array) and Regexp.escape/quote(string) (any other receiver is NoMethodError)
+  if (n <= 14 && name == "union") return kCxRegexpUnion;
+  if (n == 1 && (name == "escape" || name == "quote")) return kCxRegexpEscape;
   return -1;
 }
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
@@ -301,6 +305,9 @@ struct Shared {
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
   std::set<std::pair<const mrb::Irep *, std::size_t>> class_exec_sites;
+  // sends of union, escape and quote whose receiver is the constant Regexp (regexp_class_send): Regexp.union and
+  // Regexp.escape (mrbbc_core_extra); any other receiver's (Array#union, CGI.escape) is an ordinary call
+  std::set<std::pair<const mrb::Irep *, std::size_t>> regexp_class_sites;
   std::set<const mrb::Irep *> class_blocks;
   // the literal blocks of instance_eval and instance_exec calls (a receiver's or self's), by the call's name: a def in one
   // is a singleton method of self, the receiver (CRuby's cref there is the receiver's singleton class), when the program
@@ -2749,6 +2756,29 @@ bool data_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std:
   return recv.op == mrb::OP_GETCONST && recv.args[0] == in.args[0] && sym_at(irep, recv.args[1], recv.pc) == "Data";
 }
 
+// Whether insns[i] sends union, escape or quote to the constant Regexp: a SEND whose receiver register was last set by
+// GETCONST Regexp, with no jump or return between and none landing between them.
+bool regexp_class_send(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0) return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (name != "union" && name != "escape" && name != "quote") return false;
+  for (std::size_t j = i; j-- > 0;) {
+    const mrb::Insn &p = insns[j];
+    if (is_jump_op(p.op) || p.op == mrb::OP_RETURN) return false;
+    if (p.args.empty() || p.args[0] != in.args[0]) continue;
+    if (p.op != mrb::OP_GETCONST || sym_at(irep, p.args[1], p.pc) != "Regexp") return false;
+    for (const mrb::Insn &q : insns) {
+      if (!is_jump_op(q.op)) continue;
+      const std::uint32_t off = (q.op == mrb::OP_JMP || q.op == mrb::OP_JMPUW) ? q.args.at(0) : q.args.at(1);
+      const std::size_t t = jump_target(q, s16(off));
+      if (t > p.pc && t <= in.pc) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 // A class_eval, module_eval, class_exec or module_exec call at insns[i] with a literal block (SENDB R[a] or SSENDB R[a], no
 // keywords and no splat; class_eval and module_eval of no argument): its kind (kEval*), its block, and its receiver: "" for
 // self (an SSENDB, or a LOADSELF into R[a]), the name of a constant (GETCONST R[a], or GETMCNST R[a] of its last name), or "?"
@@ -3176,6 +3206,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           insns[i - 1].args[0] == block_reg(in.args[0], in.args[2] & 0x0f, 0))
         sh.instance_blocks[&child_at(irep, insns[i - 1].args[1], insns[i - 1].pc)] = call;
     }
+    if (regexp_class_send(irep, insns, i)) sh.regexp_class_sites.insert({&irep, in.pc});
     if (const mrb::Irep *cb = class_exec_site(irep, insns, i)) {
       sh.class_exec_sites.insert({&irep, in.pc});
       sh.class_blocks.insert(cb);
@@ -3746,15 +3777,19 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
 // R[a] = R[a].new(R[a+1] .. R[a+n]) for a class: the instance is made (mrbbc_alloc, which raises for another receiver), its
 // initialize runs with the arguments (mrbbc_find_init: none when the class has no initialize, and then no argument is
 // allowed), and the instance is the value.
-void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag);
-void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
-  // the new of a class whose initialize is a simple one (esc_new_fast) runs without the call, and otherwise as below
-  const bool fast = esc_new_fast(c, a, n, k);
-  emit_new_alloc(c, sh, a, n, k, tag);
+// blk: the register of a block given to new (`Klass.new(args) { ... }`), passed to initialize; empty for none. With one, the
+// receiver must be a program class (mrbbc_new_blk_check): a builtin class's new would drop the block.
+void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk);
+void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
+  // the new of a class whose initialize is a simple one (esc_new_fast) runs without the call, and otherwise as below; a new
+  // with a block always calls initialize
+  const bool fast = blk.empty() && esc_new_fast(c, a, n, k);
+  emit_new_alloc(c, sh, a, n, k, tag, blk);
   if (fast) c.line("))");
 }
 
-void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
+void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
+  if (!blk.empty()) c.line("(eval (call void &\"mrbbc_new_blk_check\" " + c.reg(a) + "))");
   if (n == 15) {
     // new with a splat (`Klass.new(x, *args)`: the arguments are the Array in R[a+1]): the instance is in a slot of its own,
     // and the argument vector is the instance then the elements (mrbbc_splat_argv), passed to initialize as a call's. The
@@ -3765,7 +3800,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
     const std::string id = c.fresh();
     c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + ca.argv + " " + ca.argc + " " + ca.kw + "))");
-    const std::string nb = nil_block(c, "newnil" + tag);
+    const std::string nb = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
     const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), ca.argv, nb, ca.argc, ca.kw);
     if (sh.native_names.count("initialize") != 0 && !shared)
       emit_native_call(c, id, c.reg(a), ca.argv, nb, ca.argc, ca.kw, k);
@@ -3805,7 +3840,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     const std::string kw0 = kw_flag(c, k, a + n + 1);
     std::string id0 = c.fresh();
     c.line("(let " + id0 + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw0 + "))");
-    const std::string nb0 = nil_block(c, "newnil" + tag);
+    const std::string nb0 = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
     const bool shared0 =
         emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
     if (sh.native_names.count("initialize") != 0 && !shared0)
@@ -3823,7 +3858,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   const std::string kw = kw_flag(c, k, a + n + 1);
   std::string id = c.fresh();
   c.line("(let " + id + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw + "))");
-  const std::string nb = nil_block(c, "newnil" + tag);
+  const std::string nb = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
   const bool shared =
       emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw);
   // a native initialize is not a program method: the hook runs it (the program's branches ignore its id), the keywords as
@@ -4434,7 +4469,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
   // runtime's NoMethodError, which a program class's compile method would take the place of otherwise.
   const bool is_compile = name == "compile" && !has_blk && n >= 1 && n <= 3 && k == 0;  // 3: /.../n (its "n")
-  const bool is_new = (name == "new" && !has_blk) || is_compile;
+  // new with arguments and a block (`NavigationDestination.new(id: :x, ...) { |guardian| ... }`): the block goes to the
+  // program class's initialize (emit_new; mrbbc_new_blk_check refuses a builtin class's at run time). A Struct.new site with
+  // a block stays refused here (struct_sites), and the zero-argument form is zero_new_blk's.
+  const bool new_blk_args = name == "new" && has_blk && !dispatch && (n != 0 || k != 0) && n != 15 &&
+                            sh.struct_sites.count({&c.irep, in.pc}) == 0;
+  const bool is_new = (name == "new" && !has_blk) || is_compile || new_blk_args;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
   // Array#first ignores keyword arguments (mruby passes them to it as none: first(n: 1) is first), so a first with keywords
   // is its zero-argument call once the keywords are evaluated
@@ -4565,9 +4605,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       (name == "each_with_index" || (name == "with_index" && sh.char_index_sites.count({&c.irep, in.pc}) != 0));
   // any? without a block: a truthy element of an Array, or a non-empty Hash (mrbbc_any)
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
-  // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
+  // call (and .()) with positional arguments, or a splat of them (`callable.call(*values)`, n 15: emit_call_args spreads the
+  // Array), on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
   // (when the program defines call too, this runs in the branch for a receiver none of its classes answers: a block value)
-  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14;
+  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 15;
   // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
   const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
   // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
@@ -4592,7 +4633,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
          name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice :
-         name == "each_cons" ? kS1EachCons : name == "default=" ? kS1HashDefaultEq :
+         name == "each_cons" ? kS1EachCons : name == "default=" ? kS1HashDefaultEq : name == "default_proc=" ? kS1HashDefaultProcEq :
          name == "begin" ? kS1MatchBegin : name == "end" ? kS1MatchEnd : name == "offset" ? kS1MatchOffset :
          name == "any?" ? kS1AnyP : name == "none?" ? kS1NoneP : name == "all?" ? kS1AllP : name == "div" ? kS1Div :
          name == "pop" ? kS1PopN : name == "find" ? kS1Find : -1) : -1;
@@ -4657,7 +4698,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
   // (mrbbc_core_extra)
-  const int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  // Regexp.union and Regexp.escape only where the receiver is the constant Regexp (regexp_class_sites)
+  if ((core_extra == kCxRegexpUnion || core_extra == kCxRegexpEscape) && sh.regexp_class_sites.count({&c.irep, in.pc}) == 0)
+    core_extra = -1;
   // rand of a Random (or the Random class, or Kernel), Random.srand, Random#seed, and shuffle, shuffle! and sample with an
   // optional random: keyword (mrbbc_random)
   const int random_fn = (!dispatch && !has_blk && (k == 0 || k == 1))
@@ -4850,7 +4894,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(if " + neg + " (then");
     }
   }
-  if (is_new) {
+  if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
     if (site != sh.struct_sites.end() && !has_blk && k == 0 && site->second.size() == n) {
@@ -4862,7 +4906,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
     } else {
-      emit_new(c, sh, a, n, k, pc);
+      emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
     }
   } else if (include_call) {
     const CallArgs ca = emit_call_args(c, "incargv" + pc, c.reg(a), a, n, 0);
@@ -5647,6 +5691,9 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (send_family(name, mode)) return n >= 1;
   if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") return n == 1;
   if (name == "instance_variable_set") return n == 2;
+  // Exception#message of self, in a program's exception class (JsonApiKit's Tuple::InvalidResult#convert_names); a self
+  // that is not an exception raises the NoMethodError at run time
+  if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
   if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;

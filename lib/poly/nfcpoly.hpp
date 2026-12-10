@@ -23,12 +23,14 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -145,23 +147,26 @@ struct ClassInfo {  // a registered C++ class; nfcpoly.cpp
     Callable* set = nullptr;
   };
   std::vector<Prop> props;
+  // A module: one object whose methods are functions, so Lua and ast call them with a dot (json.decode(s)), not a colon.
+  bool module = false;
 };
 
-// A language-neutral script value. Script values that are not one of the plain kinds (arrays are converted on demand,
-// see Lang::to_var) stay in the interpreter and are held by a Handle.
+// A language-neutral script value. Script values that are not one of the plain kinds (arrays and maps are converted on
+// demand, see Lang::to_var) stay in the interpreter and are held by a Handle. A Map has string keys, in order (keys()[k] is
+// the key of a()[k]): a Ruby Hash, a Lua table, a Python dict, a JavaScript plain object.
 class Var {
  public:
-  enum Kind : unsigned char { Nil, Bool, Int, Float, Str, Arr, Obj, Script };
+  enum Kind : unsigned char { Nil, Bool, Int, Float, Str, Arr, Obj, Script, Map };
   Var() : k_(Nil), b_(false), i_(0), d_(0), ci_(nullptr), p_(nullptr), own_(nullptr), h_(nullptr), src_(nullptr) {}
   Var(const Var& o)
-      : k_(o.k_), b_(o.b_), i_(o.i_), d_(o.d_), s_(o.s_), a_(o.a_), ci_(o.ci_), p_(o.p_), own_(o.own_), h_(o.h_),
-        src_(o.src_) {
+      : k_(o.k_), b_(o.b_), i_(o.i_), d_(o.d_), s_(o.s_), a_(o.a_), keys_(o.keys_), ci_(o.ci_), p_(o.p_), own_(o.own_),
+        h_(o.h_), src_(o.src_) {
     if (own_) owned_ref(own_);
     if (h_) handle_ref(h_);
   }
   Var(Var&& o) noexcept
-      : k_(o.k_), b_(o.b_), i_(o.i_), d_(o.d_), s_(std::move(o.s_)), a_(std::move(o.a_)), ci_(o.ci_), p_(o.p_),
-        own_(o.own_), h_(o.h_), src_(o.src_) {
+      : k_(o.k_), b_(o.b_), i_(o.i_), d_(o.d_), s_(std::move(o.s_)), a_(std::move(o.a_)), keys_(std::move(o.keys_)),
+        ci_(o.ci_), p_(o.p_), own_(o.own_), h_(o.h_), src_(o.src_) {
     o.k_ = Nil;
     o.own_ = nullptr;
     o.h_ = nullptr;
@@ -181,6 +186,7 @@ class Var {
     std::swap(d_, o.d_);
     s_.swap(o.s_);
     a_.swap(o.a_);
+    keys_.swap(o.keys_);
     std::swap(ci_, o.ci_);
     std::swap(p_, o.p_);
     std::swap(own_, o.own_);
@@ -193,6 +199,14 @@ class Var {
   static Var real(double d) { Var v; v.k_ = Float; v.d_ = d; return v; }
   static Var string(std::string s) { Var v; v.k_ = Str; v.s_ = std::move(s); return v; }
   static Var array(std::vector<Var> a) { Var v; v.k_ = Arr; v.a_ = std::move(a); return v; }
+  // keys.size() == vals.size(); a key that appears twice keeps its last value when a script gets the map.
+  static Var map(std::vector<std::string> keys, std::vector<Var> vals) {
+    Var v;
+    v.k_ = Map;
+    v.keys_ = std::move(keys);
+    v.a_ = std::move(vals);
+    return v;
+  }
   // A registered C++ object. own may be null (the host owns it); a non-null own gets a reference.
   static Var object(ClassInfo* ci, void* p, Owned* own) {
     Var v;
@@ -211,7 +225,8 @@ class Var {
   long long i() const { return i_; }
   double d() const { return d_; }
   const std::string& s() const { return s_; }
-  const std::vector<Var>& a() const { return a_; }
+  const std::vector<Var>& a() const { return a_; }             // Arr: the elements; Map: the values
+  const std::vector<std::string>& keys() const { return keys_; }  // Map: the keys
   ClassInfo* ci() const { return ci_; }
   void* ptr() const { return p_; }
   Owned* owned() const { return own_; }
@@ -227,6 +242,7 @@ class Var {
   double d_;
   std::string s_;
   std::vector<Var> a_;
+  std::vector<std::string> keys_;
   ClassInfo* ci_;
   void* p_;
   Owned* own_;
@@ -284,6 +300,8 @@ Var call_in(const Var& target, const std::string& method, const std::vector<Var>
 std::string inspect_of(const Var& v);
 std::string type_name_of(const Var& v);
 bool is_array_value(const Var& v);
+bool is_map_value(const Var& v);
+bool bytes_value(const Var& v, std::string& out);  // a string, or a script's bytes object (Lang::bytes)
 Impl* impl_for(const Var& v);  // the context a script value came from; throws if it has none or it is gone
 
 // ---- which C++ types are "values" (converted by copy) and which are registered classes (shared by reference) -----
@@ -291,6 +309,12 @@ template <class T>
 struct is_vector : std::false_type {};
 template <class T, class A>
 struct is_vector<std::vector<T, A>> : std::true_type {};
+template <class T>
+struct is_strmap : std::false_type {};  // std::map / std::unordered_map with std::string keys: a script map
+template <class T, class C, class A>
+struct is_strmap<std::map<std::string, T, C, A>> : std::true_type {};
+template <class T, class H, class E, class A>
+struct is_strmap<std::unordered_map<std::string, T, H, E, A>> : std::true_type {};
 template <class T>
 struct is_optional : std::false_type {};
 template <class T>
@@ -300,7 +324,7 @@ inline constexpr bool is_cstr_v = std::is_same_v<D, const char*> || std::is_same
 template <class D>
 inline constexpr bool is_value_like_v = std::is_arithmetic_v<D> || std::is_same_v<D, std::string> ||
                                         std::is_same_v<D, std::string_view> || is_vector<D>::value ||
-                                        is_optional<D>::value || std::is_same_v<D, Value> || is_cstr_v<D>;
+                                        is_strmap<D>::value || is_optional<D>::value || std::is_same_v<D, Value> || is_cstr_v<D>;
 template <class T>
 using plain_t = std::decay_t<T>;  // also turns a string literal's array type into const char*
 
@@ -316,7 +340,7 @@ struct Describe {
     else if constexpr (std::is_integral_v<D>) d.kind = std::is_unsigned_v<D> ? TypeDesc::UInt : TypeDesc::Int;
     else if constexpr (std::is_floating_point_v<D>) d.kind = TypeDesc::Float;
     else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view> || is_cstr_v<D>) d.kind = TypeDesc::Str;
-    else if constexpr (std::is_same_v<D, Value>) d.kind = TypeDesc::Any;
+    else if constexpr (std::is_same_v<D, Value> || is_strmap<D>::value) d.kind = TypeDesc::Any;
     else {
       d.kind = TypeDesc::Class;
       d.key = type_key<D>();
@@ -363,6 +387,8 @@ class Value {
   bool is_float() const { return v_.kind() == detail::Var::Float; }
   bool is_string() const { return v_.kind() == detail::Var::Str; }
   bool is_array() const { return v_.kind() == detail::Var::Arr || detail::is_array_value(v_); }
+  // A map with string keys: a Ruby Hash, a Lua table, a Python dict, a JavaScript plain object (as<std::map<std::string, T>>).
+  bool is_map() const { return v_.kind() == detail::Var::Map || detail::is_map_value(v_); }
   std::string class_name() const { return detail::type_name_of(v_); }  // the script's name of its type
   std::string inspect() const { return detail::inspect_of(v_); }       // the script's own text for it
 
@@ -388,6 +414,162 @@ class Value {
 
  private:
   detail::Var v_;
+};
+
+// ---- JSON --------------------------------------------------------------------------------------------------------
+// A JSON parse or encode error. what(): "JSON: message at line L, column C" (parse) or "JSON: message" (encode).
+struct JsonError : Error {
+  using Error::Error;
+};
+
+namespace detail {
+struct JsonDoc;  // nfcpoly.cpp
+void json_ref(JsonDoc* d);
+void json_unref(JsonDoc* d);
+}  // namespace detail
+
+// One node of an immutable JSON document. The document is parsed once into a compact array of 16-byte nodes and one
+// buffer of string bytes (keys stored once each), reference counted: copying a Json, or passing one to a script of any
+// language, shares the document and copies nothing. Nodes are read where they are asked for (`at`, `get`, `pointer`);
+// value() converts a whole subtree to script values in one pass. After Context::enable_json() the class is "Json" in every
+// language (docs/notes/poly.md, "JSON").
+class Json {
+ public:
+  enum Type : unsigned char { Null, False, True, Int, Num, Str, Arr, Obj };
+  Json() : doc_(nullptr), node_(0) {}  // a null
+  Json(const Json& o) : doc_(o.doc_), node_(o.node_) {
+    if (doc_) detail::json_ref(doc_);
+  }
+  Json(Json&& o) noexcept : doc_(o.doc_), node_(o.node_) { o.doc_ = nullptr; }
+  Json& operator=(Json o) noexcept {
+    std::swap(doc_, o.doc_);
+    std::swap(node_, o.node_);
+    return *this;
+  }
+  ~Json() {
+    if (doc_) detail::json_unref(doc_);
+  }
+
+  // Parses TEXT (RFC 8259: one value, whitespace around it). Throws JsonError. A number without fraction or exponent
+  // that fits 64 bits is an integer, any other number a double. Strings must be UTF-8; \u escapes are decoded (a lone
+  // surrogate becomes U+FFFD). Nesting is limited to 1000 levels.
+  static Json parse(std::string_view text);
+
+  Type type() const;
+  const char* type_name() const;  // "null", "boolean", "integer", "number", "string", "array", "object"
+  bool is_null() const { return type() == Null; }
+  bool is_container() const { return type() == Arr || type() == Obj; }
+  std::size_t size() const;                        // elements of an array, members of an object, else 0
+  Json at(std::size_t i) const;                    // an array's element i (0-based); throws JsonError when out of range
+  std::optional<Json> find(std::string_view key) const;  // an object's member (the last one, if the key repeats)
+  Json get(std::string_view key) const;            // find(), or a JsonError naming the key
+  std::string key(std::size_t i) const;            // an object's i-th key, in document order
+  std::vector<std::string> keys() const;
+  Json pointer(std::string_view ptr) const;        // RFC 6901: "" is this node, "/a/0/b~1c"; throws JsonError
+  bool boolean() const;                            // the scalars; a wrong type throws JsonError
+  long long integer() const;                       // also a whole double in range
+  double number() const;                           // an integer or a double
+  std::string_view string() const;                 // valid while the document lives
+  std::string encode() const;                      // this node as compact JSON text
+  Value value() const;                             // the subtree as plain values: Map, array, scalars
+  std::size_t memory() const;                      // bytes held by the whole document
+  bool is_root() const { return doc_ && node_ == 0; }  // the node parse() returned
+
+ private:
+  friend struct detail::JsonDoc;
+  Json(detail::JsonDoc* d, std::uint32_t n);  // takes a new reference
+  detail::JsonDoc* doc_;
+  std::uint32_t node_;
+};
+
+// VALUE as compact JSON text: nil, booleans, integers, finite floats, strings (bytes copied, control characters and '"'
+// '\\' escaped), arrays, maps (a script's dict/table/object is converted first), and Json nodes. Throws JsonError for
+// anything else (a function, a host object, NaN).
+std::string json_encode(const Value& value);
+// Json::parse(text).value().
+Value json_decode(std::string_view text);
+
+// ---- ffi ---------------------------------------------------------------------------------------------------------
+// An error of the ffi module (a declaration that does not parse, a missing symbol, an argument of the wrong kind).
+struct FfiError : Error {
+  using Error::Error;
+};
+// Bytes a script owns, to pass where C wants a pointer to memory it fills (FfiBuffer in scripts, ffi.buffer(n)).
+struct FfiBuffer {
+  std::vector<unsigned char> bytes;
+};
+
+// ---- protobuf ----------------------------------------------------------------------------------------------------
+// A protobuf error: a .proto text that does not parse, an unknown type or field, a value of the wrong kind, malformed wire
+// bytes. what() starts with "protobuf: ".
+struct ProtoError : Error {
+  using Error::Error;
+};
+
+namespace detail {
+struct ProtoPool;  // nfcpoly.cpp
+}
+
+class ProtoMessage;
+
+// A set of message and enum types read from .proto text (proto2 and proto3: messages, nested types, enums, repeated and
+// packed fields, map<K, V>, oneof, optional), with no protoc and no generated code. A ProtoSchema is a handle: copies share
+// the same types, and types added later are seen by every copy and by the messages already parsed. Messages convert to and
+// from plain values: a map whose keys are the field names (or their JSON names), integers, floats, booleans, strings (bytes
+// fields: the raw bytes), enum names, arrays for repeated fields, and maps for map fields (keys as strings) and messages.
+class ProtoSchema {
+ public:
+  ProtoSchema();
+  // Adds the types of one .proto file. Type names resolve as protoc resolves them (the innermost scope first); a type that
+  // is not known yet is resolved when it is used, so files may come in any order. Throws ProtoError with the line.
+  ProtoSchema& add(std::string_view proto_text);
+  bool has(std::string_view type) const;  // a message type, by full name ("pkg.Outer.Inner")
+  std::vector<std::string> types() const;  // the message types, in the order they were declared
+
+  // VALUE (a map, a ProtoMessage, or a Json object) as the wire bytes of message TYPE. Fields are written in field number
+  // order; a proto3 field without presence is left out when it holds its default value.
+  std::string encode(std::string_view type, const Value& value) const;
+  // The bytes as plain values: the fields present on the wire, in declaration order. A missing field is absent.
+  Value decode(std::string_view type, std::string_view bytes) const;
+  // The bytes as a ProtoMessage that reads them lazily (the bytes are copied once and then shared).
+  ProtoMessage parse(std::string_view type, std::string bytes) const;
+  // The proto3 JSON mapping: lowerCamelCase names, 64-bit integers as strings, bytes as base64, enums by name.
+  std::string to_json(std::string_view type, std::string_view bytes) const;
+  // JSON text (either field names or JSON names; 64-bit integers as numbers or strings; bytes as base64) to wire bytes.
+  std::string from_json(std::string_view type, std::string_view json_text) const;
+
+ private:
+  friend class ProtoMessage;
+  std::shared_ptr<detail::ProtoPool> pool_;
+};
+
+// One message of one type over immutable wire bytes, read where it is asked for. Copying one, or passing one to a script of
+// any language, shares the bytes; a submessage is a view into the same bytes. After Context::enable_protobuf() the class is
+// "ProtoMessage" in every language.
+class ProtoMessage {
+ public:
+  ProtoMessage() = default;  // empty: type() is ""
+  const std::string& type() const;
+  bool has(std::string_view field) const;   // on the wire (a repeated or map field: at least one element)
+  // A field as a plain value. A field that is absent reads as its default (0, "", false, the first enum value, [] for a
+  // repeated field, {} for a map) unless it has presence (a message, proto2, `optional`, a oneof member): then nil.
+  Value get(std::string_view field) const;
+  std::optional<ProtoMessage> message(std::string_view field) const;  // a singular message field, as a view; nullopt if absent
+  std::vector<std::string> keys() const;     // the fields present, in declaration order
+  Value value() const;                       // ProtoSchema::decode of the bytes
+  std::string bytes() const;                 // the wire bytes of this message
+  std::string json() const;                  // ProtoSchema::to_json of the bytes
+  std::size_t size() const { return len_; }  // bytes of this message
+  bool is_root() const { return buf_ && off_ == 0 && len_ == buf_->size(); }  // not a view into a larger message
+  ProtoSchema schema() const;
+
+ private:
+  friend class ProtoSchema;
+  friend struct detail::ProtoPool;
+  std::shared_ptr<detail::ProtoPool> pool_;
+  std::shared_ptr<const std::string> buf_;
+  std::uint32_t off_ = 0, len_ = 0;
+  int msg_ = -1;
 };
 
 namespace detail {
@@ -511,6 +693,29 @@ struct Conv<std::vector<T, A>> {
   }
 };
 
+template <class M>
+struct Conv<M, std::enable_if_t<is_strmap<M>::value>> {
+  using T = typename M::mapped_type;
+  static Var to(Impl* impl, const M& m) {
+    std::vector<std::string> keys;
+    std::vector<Var> vals;
+    keys.reserve(m.size());
+    vals.reserve(m.size());
+    for (const auto& kv : m) {
+      keys.push_back(kv.first);
+      vals.push_back(value_of_copy<T>(impl, kv.second));
+    }
+    return Var::map(std::move(keys), std::move(vals));
+  }
+  static M from(const Var& v) {
+    Var d = deep(v);
+    if (d.kind() != Var::Map) conversion_error(d, "map");
+    M out;
+    for (std::size_t k = 0; k < d.keys().size(); ++k) out[d.keys()[k]] = from_var<T>(d.a()[k]);
+    return out;
+  }
+};
+
 // ---- registered classes ----------------------------------------------------------------------------------------
 template <class T>
 T* object_ptr(const Var& v, bool allow_nil) {
@@ -542,7 +747,7 @@ Var wrap_new(Impl* impl, T* p) {  // takes ownership of p
 template <class D>
 Var value_of_copy(Impl* impl, const D& x) {
   if constexpr (is_value_like_v<D>) {
-    if constexpr (is_vector<D>::value || is_optional<D>::value) return Conv<D>::to(impl, x);
+    if constexpr (is_vector<D>::value || is_strmap<D>::value || is_optional<D>::value) return Conv<D>::to(impl, x);
     else return Conv<D>::to(x);
   } else {
     return wrap_new<D>(impl, new D(x));
@@ -571,7 +776,7 @@ Var to_var(Impl* impl, T&& x) {
     using P = std::remove_cv_t<std::remove_pointer_t<D>>;
     return x ? wrap_ref<P>(impl, x) : Var();
   } else if constexpr (is_value_like_v<D>) {
-    if constexpr (is_vector<D>::value || is_optional<D>::value) return Conv<D>::to(impl, x);
+    if constexpr (is_vector<D>::value || is_strmap<D>::value || is_optional<D>::value) return Conv<D>::to(impl, x);
     else return Conv<D>::to(x);
   } else if constexpr (std::is_lvalue_reference_v<T>) {
     return wrap_ref<D>(impl, &x);
@@ -853,6 +1058,37 @@ class Context {
     }
   }
   void eval_void(std::string_view language, std::string_view code) { eval_value(language, code); }
+
+  // Registers class Json (above) and binds `json`, an object with decode(text) (plain values: maps and arrays),
+  // parse(text) (a Json document, read lazily and shared between the languages without copying) and encode(value), in every
+  // language: json.decode(s) in Ruby, Lua, Python and JavaScript, json.Decode(s) in Go. Python's own `json` module is
+  // shadowed in the globals until a script imports it. docs/notes/poly.md, "JSON".
+  Context& enable_json();
+
+  // Binds `ffi`, LuaJIT's ffi.cdef without the cdata: C prototypes declared at run time and called directly (x86-64 System V),
+  // no compiler involved (lib/ffi/nfcffi_cdef.hpp). In every language (Go: capitalized):
+  //   ffi.cdef("size_t strlen(const char *); double ldexp(double, int);")
+  //   ffi.call("strlen", ["abc"])                  -- a function of the program or a library it loaded (dlsym RTLD_DEFAULT)
+  //   lib = ffi.load("m"); lib.call("cbrt", [27])  -- dlopen: a path, or a short name (libm.so.6)
+  //   buf = ffi.buffer(64)                         -- bytes for C to fill: buf.string(), buf.get(i), buf.set(i, b), buf.size()
+  //   ffi.string(address, len)                     -- the bytes at an address (len omitted: up to the NUL)
+  // Arguments: integers, floats, booleans, strings (a NUL-terminated copy for the call), nil (NULL), an FfiBuffer, or an
+  // integer address for a pointer. Results: integers, floats, booleans, a string for char *, an integer address for another
+  // pointer, nil for NULL. No structs by value, no callbacks. Nothing checks a declaration against the function: a wrong
+  // prototype is a wrong call, as in C. docs/notes/poly.md, "ffi".
+  Context& enable_ffi();
+
+  // Registers class ProtoMessage (above) and binds `protobuf`, a module object over SCHEMA (shared: types the host adds to
+  // it later are seen by the scripts, and the other way round). In every language (Go: capitalized):
+  //   protobuf.add(proto_text)            -- declare types; protobuf.has(type), protobuf.types()
+  //   bytes = protobuf.encode(type, v)    -- a map (or a ProtoMessage, or a Json object) to wire bytes
+  //   protobuf.decode(type, bytes)        -- wire bytes to plain values
+  //   m = protobuf.parse(type, bytes)     -- a ProtoMessage, read lazily: m.get(f), m.has(f), m.keys(), m.value(), m.bytes(),
+  //                                          m.json(), m.type(), m.size(); a message field comes back as another ProtoMessage
+  //   protobuf.to_json(type, bytes), protobuf.from_json(type, text)
+  // Wire bytes are a string: bytes in Python, a Uint8Array in JavaScript when they are not UTF-8 text. docs/notes/poly.md,
+  // "protobuf".
+  Context& enable_protobuf(ProtoSchema schema = ProtoSchema());
 
   detail::Impl* impl() const { return p_.get(); }  // for the language-specific accessors (nfcpoly_rb.hpp, ...)
 

@@ -31,7 +31,7 @@ linked in), plus that language's library:
 
 | Language | backend | library | built by |
 | --- | --- | --- | --- |
-| Ruby (`"ruby"`, `"mruby"`) | `nfcpoly_rb.cpp` (with `-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb`) | `build/poly-rb/libnfcrb.so`: the mrbbc runtime and nfcast-rb (`lib/ast/rb`), a shared library built by the host's cc and c++, one for both back ends (`-Lbuild/poly-rb -lnfcrb -Wl,-rpath,...`) | `scripts/setup-poly-rb.sh` (and `ruby` with Prism 1.9.0 at run time) |
+| Ruby (`"ruby"`, `"mruby"`) | `nfcpoly_rb.cpp` (with `-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb`) | `build/poly-rb/libnfcrb.so`: the mrbbc runtime and nfcast-rb (`lib/ast/rb`), a shared library built by the host's cc and c++ with `-Wl,-Bsymbolic` (so a program that holds its own nfcast-rb, as PHP's does, linked `-rdynamic`, cannot take the place of the library's), one for both back ends (`-Lbuild/poly-rb -lnfcrb -Wl,-rpath,...`) | `scripts/setup-poly-rb.sh` (and `ruby` with Prism 1.9.0 at run time) |
 | Lua (`"lua"`) | `nfcpoly_lua.cpp` | `build/poly-lua/<backend>/lib/liblua.a` | `scripts/setup-poly-lua.sh` |
 | Python (`"python"`, `"python3"`, `"py"`) | `nfcpoly_python.cpp` | the system libpython (`python3-config --ldflags --embed`) | `apt-get install python3-dev` |
 | JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | `build/poly-js/<backend>/lib/libquickjs.a` | `scripts/setup-poly-js.sh` |
@@ -277,6 +277,7 @@ end), the try stack left with the record of a frame that was gone.
 | `bool`; integer types; `float`, `double` | boolean; integer; float (Go: `bool`, `int` or `uint`, `float64`) | integers are range checked (`ConversionError`; a `TypeError` in a script); a float parameter accepts an integer, an integer parameter a whole float (`5.0`); no implicit truthiness |
 | `std::string`, `std::string_view`, `const char*` | string | byte strings (Python: UTF-8 text, other bytes become `bytes`; JavaScript: UTF-8 text, other bytes become a `Uint8Array`, and a string with a lone surrogate stays in JavaScript, where `as<std::string>()` throws `ConversionError`); a view or `const char*` is for parameters (valid during the call); as a result it is refused at compile time |
 | `std::vector<T>`, `std::optional<T>` | Array / table / list; nil / None / null | copies; a Lua table is an array when its keys are exactly 1..n (`{}` is one), a Python tuple is one too, a JavaScript `Array` is one (typed arrays and array-likes are not; more than 2^24 elements refuse the copy) |
+| `std::map<std::string, T>`, `std::unordered_map<std::string, T>` | Hash / table / dict / object / `map[string]any` | copies; see "Maps and JSON" below for which script values are maps |
 | `Value` | any | rooted until destroyed; `as<T>()`, `call(name, args...)`, `execute(args...)`, `inspect()`, `class_name()` |
 | registered class `T` | an object of the script class | `T&`, `const T&`, `T*` (nil is nullptr) share the object; `T` by value copies it in, and as a result is a new object the script owns |
 
@@ -298,7 +299,7 @@ lower-case identifiers.
 
 Several languages in one `Context`: every declaration is visible in all of them, and one host object is the same C++ object in
 each (`tests/poly/host.cpp`, "cross"). A script array declared with `set` is copied into plain data and visible everywhere; a
-script value that is not plain data (a function, a table with keys) stays in its own language, and passing one into another
+script value that is not plain data (a function, a table with keys that are not all strings) stays in its own language, and passing one into another
 language (`Value::call` argument) throws `ConversionError`.
 
 **JavaScript specifics** (`tests/poly/host.cpp`, "js only"). JavaScript has one number type, so a rule decides what the host
@@ -313,11 +314,176 @@ the prototype, so `Object.keys(v)` is empty and `JSON.stringify(v)` is `{}`, `St
 `class P extends Vec3` is accepted wherever a `Vec3` is. `inspect()` is `JSON.stringify` for arrays, objects and strings and
 `String(v)` for the rest.
 
+## Maps and JSON
+
+**Maps.** `Var` has a map kind: string keys, in order, and values of any kind. A map is copied when it crosses, like an array.
+`Value::is_map()` says whether a value is one, and `as<std::map<std::string, T>>()` (or `std::unordered_map`) converts it. A map
+from C++ or from another language arrives as the language's own dictionary:
+
+| language | a map is | a map arrives as |
+| --- | --- | --- |
+| Ruby | a `Hash` whose keys are all `String`s or `Symbol`s (a symbol gives its name) | a `Hash` with `String` keys |
+| Lua, ast, astro | a table without a metatable whose keys are all strings; `{}` is an empty array, not a map | a table |
+| Python | a `dict` (or a subclass) whose keys are all `str` | a `dict` |
+| JavaScript | an ordinary object whose prototype is `Object.prototype` or `null`; not an array, a function, a class instance, a `Map` | an object; keys are defined, so `"__proto__"` is a key |
+| Go | a `map` with a `string` key type, in key order | a `map[string]any` (`ctx.set` declares a `map[string]any` literal) |
+| PHP | an array that is not a list (keys other than 0..n-1 in order); an integer key gives its decimal text; `[]` is an empty list | an array with string keys |
+
+A Lua array with a `nil` in it is neither an array nor a map (its length is not its count), so it stays in Lua.
+
+**JSON.** `nfcpoly::Json` (`nfcpoly.hpp`) is one node of an immutable document. `Json::parse(text)` reads RFC 8259 JSON into
+two buffers:
+
+- an array of 16-byte nodes. A container records where its subtree ends, so skipping a member is one step, and its count;
+- the string bytes. Each object key is stored once however many objects use it.
+
+The document is reference counted, and a node keeps its document alive. Reading is lazy:
+
+- `at(i)`, `find(key)` (the last member wins when a key repeats, as in `value()`), `get(key)`, `pointer("/a/0/b")` (RFC 6901) and
+  `keys()` walk the nodes;
+- `boolean()`, `integer()`, `number()` and `string()` read a scalar. `string()` is a view into the document;
+- `encode()` writes compact text, `value()` converts a subtree to plain values (maps and arrays) in one pass, and `memory()` is
+  the document's size.
+
+Numbers without a fraction or an exponent that fit 64 bits are integers, others doubles; `encode` writes a double with the
+fewest digits that read back the same, and with `.0` when it is whole, so it stays a double. Strings are validated as UTF-8,
+`\u` escapes are decoded (surrogate pairs combined, a lone surrogate becomes U+FFFD), and nesting stops at 1000 levels. Errors
+are `JsonError` with the line and column. `json_encode(Value)` and `json_decode(text)` are the free functions.
+
+`Context::enable_json()` registers `Json` as a class, so a `Json` crosses into a script as an object that every language
+shares: passing it on copies nothing, and `&v.as<Json&>()` is the same C++ object after a round trip through Lua, ast, Python,
+Ruby and JavaScript. It also binds `json`, a module object:
+
+| | Ruby, Python, JavaScript | Lua, ast | Go |
+| --- | --- | --- | --- |
+| text to plain values | `json.decode(s)` | `json.decode(s)` | `json.Decode(s)` (`any`) |
+| text to a lazy document | `json.parse(s)` | `json.parse(s)` | `json.Parse(s)` (`*Json`) |
+| value to text | `json.encode(v)` | `json.encode(v)` | `json.Encode(v)` |
+| a document's member | `doc.get("k")`, `doc.get(0)` | `doc:get("k")` | `doc.Get("k")` (`any`: `.(*Json)` for a container) |
+
+In PHP the module and the documents are objects: `$json->decode($s)`, `$doc = $json->parse($s)`, `$doc->get('k')`.
+
+The `Json` methods in scripts are `get` (a key, or a 0-based index in every language, so that it matches JSON Pointer; nil when
+missing), `has`, `pointer`, `size`, `keys`, `type`, `value`, `encode` and `memory`. A scalar member comes back as a plain value, an
+array or object member as another `Json` of the same document. `encode` takes plain values, maps, arrays, `Json` nodes, and
+anything a language turns into those; a function or a host object is a `JsonError`, and so is NaN or an infinity. A `JsonError`
+that a bound function throws reaches the host as itself, like any host exception (`tests/poly/json.cpp`).
+
+- A module (`ClassInfo::module`) is a class whose methods are called with a dot in Lua and ast too (`json.decode`, not
+  `json:decode`). The `json` object is a host object in the other languages.
+- In Python, `json` shadows the standard module in the context's globals until a script imports `json`.
+- astro has no registered classes, so it gets `json.decode` and `json.encode` (a table of functions) but no `Json` objects:
+  `json.parse` there is a `ConversionError`.
+- In the ast backend, the wrapper of a document's root reports the document's `memory()` to nfcast's collector
+  (`State::host_bytes`), so a script that parses many documents and drops them collects as often as that memory needs.
+
+Tests: `tests/poly/json.cpp`, built and run by `tests/poly/run.sh` with `host.cpp` and `ops.cpp`. It checks the document from C++
+(numbers, escapes, errors with positions, the depth limit, repeated keys, shared keys), and in each of the seven languages: a
+script map to the host and back, a host map in the script, `json.encode` and `json.decode`, `json.parse` read lazily, and a host
+document shared with the script. It also passes one document and one map through Lua, ast, Python, Ruby and JavaScript.
+
+## ffi
+
+`Context::enable_ffi()` binds `ffi`, a module object: C functions declared at run time and called directly
+(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs. nfcffi
+([ffi.md](ffi.md)) compiles wrappers with nfcxx instead, and so handles structs by value and callbacks, which this module does
+not.
+
+| | Ruby, Python, JavaScript | Lua, ast, astro | Go |
+| --- | --- | --- | --- |
+| declare | `ffi.cdef("size_t strlen(const char *);")` | the same | `ffi.Cdef(...)` |
+| call a function of the program or its libraries | `ffi.call("strlen", ["abc"])` | `ffi.call("strlen", {"abc"})` | `ffi.Call("strlen", []any{"abc"})` |
+| load a library | `m = ffi.load("m")`, `m.call("fabs", [-2.5])` | `m:call(...)` | `m.Call(...)` |
+| a buffer for C to fill | `b = ffi.buffer(32)`, `b.string()`, `b.get(i)`, `b.set(i, x)`, `b.size()`, `b.address()` | `b:string()` | `b.String()` |
+| read memory | `ffi.string(address_or_buffer, len)` (len optional: up to the NUL) | the same | `ffi.String(...)` |
+
+In PHP: `$ffi->cdef(...)`, `$ffi->call('strlen', ['abc'])`, `$b = $ffi->buffer(32)`, `$b->string()`.
+
+`ffi.has(name)` (and `lib.has`) says whether a function is declared and found. The argument and result rules are nfcast's: an
+argument is an integer, float, boolean, string (a NUL-terminated copy for the call), nil (NULL; in a Lua array, write `0`, since
+a table ends at its first nil), an `FfiBuffer`, or an integer address. A result is an integer, float, boolean, a string for
+`char *`, an integer address for another pointer, or nil for NULL. Errors are `FfiError`, a host exception, so they reach the
+host as themselves. astro has no registered classes: it can declare and call (`ffi.call`), but not use buffers or `ffi.load`. In
+the ast backend, a buffer's bytes count in nfcast's collector pacing.
+
+Test: `tests/poly/ffi.cpp`, built and run by `tests/poly/run.sh`. In each language it calls `strlen`, `abs`, `labs`, `ldexp`,
+`toupper`, `strtod`, `strcmp`, `strtoull` (the wrap), and `strchr` (a string result). It runs `snprintf` and `memset` into a
+buffer, and `fabs`, `sqrtf` and `fmaf` from `ffi.load("m")`. It also checks the errors: an undeclared function, a wrong count, a
+wrong kind, a struct definition, a missing library.
+
 Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound
 function makes. A job that throws is an error of the call that ran it (the first one, after every job has run); unhandled
 rejections are ignored. Top-level `await` and `import` are `SyntaxError`s (an `async` function does the same job; there is no
 module loader).
+
+## protobuf
+
+`Context::enable_protobuf(schema)` binds `protobuf`, a module object over a `nfcpoly::ProtoSchema`: protocol buffers with no
+protoc and no generated code. A schema reads `.proto` text at run time (`ProtoSchema::add`): proto2 and proto3 (and `edition`
+files, read with explicit presence), packages, nested messages and enums, `repeated` (packed by proto3's default or
+`[packed = true]`), `map<K, V>`, `oneof`, `optional`, `[json_name = ...]`, `[default = ...]`. Options, `reserved`, `extensions`,
+`extend` and `service` blocks are skipped, and so are imports, except those of the well-known types below; groups are refused. Type names resolve as protoc resolves them, innermost scope first, and when a
+field is first used, so files can be added in any order. A file that does not parse adds nothing (`ProtoError` with the line).
+
+A `ProtoSchema` is a handle: the context and the host share one, so a type that a script declares is the host's too.
+
+| | Ruby, Python, JavaScript | Lua, ast, astro | Go |
+| --- | --- | --- | --- |
+| declare types | `protobuf.add(text)`, `protobuf.has(type)`, `protobuf.types()` | the same | `protobuf.Add(...)` |
+| value to wire bytes | `protobuf.encode("pkg.T", v)` | the same | `protobuf.Encode(...)` |
+| wire bytes to plain values | `protobuf.decode("pkg.T", bytes)` | the same | `protobuf.Decode(...)` |
+| wire bytes to a lazy message | `m = protobuf.parse("pkg.T", bytes)`, `m.get("f")` | `m:get("f")` | `m.Get("f")` |
+| the JSON mapping | `protobuf.to_json(type, bytes)`, `protobuf.from_json(type, text)` | the same | `protobuf.ToJson(...)` |
+
+In PHP: `$protobuf->encode('pkg.T', [...])`, `$protobuf->decode('pkg.T', $bytes)` (an array), `$m = $protobuf->parse(...)`,
+`$m->get('f')`. Wire bytes are a PHP string.
+
+**Values.** A message is a map whose keys are field names (or JSON names, `fooBar` for `foo_bar`). Integers, floats, booleans and
+strings map to themselves; a `bytes` field is a string of the raw bytes; an enum is its value's name (a number is taken too, and a
+number the enum does not name comes back as a number); a repeated field is an array; a map field is a map with its keys as text
+(`"7"`, `"true"`); a message field is a map, a `ProtoMessage`, or a `Json` object. Encoding writes the fields in field number
+order and leaves out a proto3 field without presence that holds its default; it checks the ranges of the 32-bit kinds, and that at
+most one member of a oneof is set (nil is not set). Decoding skips unknown fields (groups too), takes a repeated scalar packed or
+not whatever the declaration says, and gives the fields present on the wire, in declaration order. As in protobuf, a message field
+that occurs more than once is the merge of its occurrences (their bytes concatenated), and a oneof member read later clears the
+member read before it. A `uint64` past `INT64_MAX` is its bits as a negative integer; a `float` reads as the
+shortest decimal that is the same float (0.1, not 0.10000000149011612). Nesting stops at 100 levels.
+
+**Lazy messages.** `ProtoMessage` is one message over immutable, shared bytes: `parse` copies the bytes once and checks them, and
+then `get(field)` scans for that field alone. A message field comes back as another `ProtoMessage` over the same bytes (a repeated
+one as an array of them); `value()` converts the whole message. A field that is absent reads as its default (0, `""`, false, the
+first enum value, `[]`, `{}`; or proto2's `[default = ...]`), or as nil when it has presence and no declared default (a message,
+proto2, `optional`, a oneof member); `has(f)` says whether it is on the wire. The other methods are `keys`, `bytes`, `json`, `type` and `size`. Like `Json`, a `ProtoMessage` crosses
+between the languages as the same object, and is accepted wherever a message value is.
+
+**JSON.** `to_json` and `ProtoMessage::json()` write the proto3 JSON mapping (JSON names, 64-bit integers as strings, bytes as
+base64, enums by name, NaN and the infinities as strings); `from_json` reads it, with field names or JSON names, 64-bit integers as
+numbers or strings, and base64 (standard or URL-safe) for bytes. A `Json` object given to `encode` is read the same way. A whole
+`double` or `float` is written without a fraction (`3`, not `3.0`), as protobuf does.
+
+**Well-known types.** `import "google/protobuf/timestamp.proto"` (and `duration`, `wrappers`, `struct`, `field_mask`, `any`, `empty`)
+adds those types from definitions built into nfcpoly; no file is read. In the JSON mapping they take their special forms:
+`Timestamp` is RFC 3339 text (`"1972-01-01T10:00:20.021Z"`; an offset is accepted when reading), `Duration` is `"-1.500s"`, a
+wrapper is its plain value, `Struct`, `ListValue` and `Value` are any JSON object, array or value (`null` too), `FieldMask` is
+`"fooBar,a.bC"`, and `Any` is `{"@type": "type.googleapis.com/pkg.T", ...fields}` (with `"value"` for a well-known type inside),
+its type looked up in the schema. Fractions are written with 0, 3, 6 or 9 digits, as protobuf writes them. Plain values (`encode`,
+`decode`, `get`) keep these messages as their fields (`{"seconds": ..., "nanos": ...}`).
+
+Wire bytes are a string. Bytes that are not UTF-8 text arrive in Python as `bytes` and in JavaScript as a `Uint8Array`; bytes that
+happen to be valid UTF-8 arrive as a `str` or a JavaScript string, which go back as the same bytes. The module takes a
+`Uint8Array` wherever it takes wire bytes or a `bytes` field (`Lang::bytes`), though a `Uint8Array` stays a JavaScript object
+everywhere else. Errors are `ProtoError`, a host exception. astro has no registered classes: it gets everything
+but `parse` (a `ConversionError` there). In the ast backend, the wrapper of a message that owns its bytes (not a view into another)
+reports them to nfcast's collector (`State::host_bytes`). Not done: extensions, the JSON forms of the other well-known types
+(`Api`, `Type`, ...), and the JSON mapping's `ignoring_unknown_fields`.
+
+Test: `tests/poly/protobuf.cpp`, built and run by `tests/poly/run.sh`. From C++ it checks the wire bytes against the examples of the
+protobuf encoding guide (varints, strings, packed fields, zigzag, negative int32, fixed widths), proto2 and proto3 defaults and
+packing, unknown fields and groups, maps with integer and boolean keys, scope resolution and files in any order, the JSON mapping,
+lazy messages and views, oneof, merged message fields, proto2 defaults, the well-known types' JSON forms, and the errors. In each of the seven languages it encodes a script value to the host's bytes, decodes the
+host's bytes in the script and encodes them again, declares a type from the script, and (not astro) reads a lazy message, its
+repeated message field and a host message.
 
 ## Optional arguments, computed properties and operators
 
@@ -790,7 +956,7 @@ PHP idioms:
 | `bind("n", var)` of a plain variable | the function `n()` reads it, `n($v)` writes it: PHP's globals cannot be hooked |
 | `def_class<T>("T")` | the class `T`: `new T(...)`, `$o->method(...)`, `$o->field` through `__get` / `__set` |
 | `Value::call(name)` | `$v->name(...)` on an object; on another value, the function `name($v, ...)` (`"abc"` `call("strtoupper")`) |
-| arrays | a list (keys 0..n-1 in order) converts to and from `std::vector`; a map stays a script value |
+| arrays | a list (keys 0..n-1 in order) converts to and from `std::vector`; any other array is a map (`std::map<std::string, T>`, an integer key as its decimal text) |
 
 A name that PHP already has (`strlen`, `is_null`, `pos`, ...) cannot be bound: the language does not start (`Error`, "the name
 is taken").
@@ -853,7 +1019,8 @@ None of these is covered by a test unless stated.
 
 - No sandbox and no time limit: a script runs in the host process and can loop forever. Not thread safe: one `Context` per
   thread. Python is one interpreter per process (contexts have separate globals but share modules and `sys`).
-- Everything crossing the boundary is copied through the neutral `Var` (strings and arrays twice); this is an embedding API, not
+- Everything crossing the boundary is copied through the neutral `Var` (strings, arrays and maps twice), except registered objects,
+  which are shared (a `Json` document is one); this is an embedding API, not
   a fast path.
 - Constness is not enforced for scripts; inheritance is not tracked (a `Derived` is not accepted as a `Base`); a wrapper returned
   for `T&` is a new script object on every call. Only a Ruby or a JavaScript script can subclass a bound class.
