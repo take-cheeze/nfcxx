@@ -150,6 +150,9 @@ globals, which also lost 63% of `step`'s counts there (3.55 of 9.67 billion Ir; 
 So the start-up switch costs almost nothing when it is off, if it is tested once per call rather than once per block; what
 the counting itself costs is the memory update per block.
 
+The nfcast JIT's loops can join the file: a program built with `--profile-ir` that runs nfcast with `--jit` registers each
+compiled loop with this runtime, with counters of the same kind in the loop's machine code (docs/notes/ast.md, "JIT counts").
+
 Not done, and what it would give:
 
 - Fewer counters: the counts of some segments follow from others (a segment's entries are the sum of its predecessors' exits;

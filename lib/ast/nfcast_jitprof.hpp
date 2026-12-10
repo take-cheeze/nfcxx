@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,48 @@ struct Code;
 // (see enable_from_env). An unregistered code keeps its samples: the profiler keeps the record, with a copy of the bytes, for the report.
 void prof_register(Code& c);
 void prof_unregister(Code& c);
+
+// The hooks of the counters (Code::counts): compile() asks count::enabled() whether to put them in, and registers the code once it is
+// mapped; Code::~Code unregisters it, which keeps its counts.
+void count_register(Code& c);
+void count_unregister(Code& c);
+
+// Exact counts of the loops' instructions (docs/notes/ast.md, "JIT counts"): a counter per straight run of the machine code, so each
+// instruction's count is known, and with the encoder's lines the instructions retired (Ir) per Lua line, as callgrind would count them
+// in the code. Switched on by the environment, read when the first loop is compiled:
+//  - NFCAST_JIT_COUNT=FILE: the counts are written at exit to FILE in callgrind's format ("%p" in the name is the process id): a
+//    function per loop (its Code::symbol), its Lua lines, and its calls of the interpreter's helpers. callgrind_annotate reads it.
+//  - NFCXX_PROFILE_IR=FILE in a program built with `nfcxx --profile-ir` (the runtime of lib/prof/nfcxx_ir.c is linked in): the loops
+//    are registered with that runtime and are in its file with the program's own functions (docs/notes/profile-ir.md).
+// The loops compiled while it is off have no counters and cost nothing.
+namespace count {
+
+// True when the loops compiled now get counters: the environment asked for them (read once), or enable() did.
+bool enabled();
+
+// Counting on for the loops compiled from now on; the file is written at exit when PATH is not empty. For the tests.
+void enable(const std::string& path);
+
+// The counts so far, per loop (registered since the last reset(), live or freed, in the order they were compiled).
+struct LoopCounts {
+  std::string name, symbol, chunk;
+  bool freed = false;
+  std::uint32_t nseg = 0, flag_safe = 0;     // segments, and the updates made without touching the flags
+  std::uint64_t ir = 0;                      // the loop's instructions retired (not the counters')
+  std::map<int, std::uint64_t> line_ir;      // per Lua line
+  std::vector<std::uint64_t> insn_counts;    // per instruction of the loop (Code::count_insns' order): how often it ran
+  std::vector<std::uint32_t> insn_offsets;   // their offsets in the code
+  std::vector<int> insn_lines;               // their Lua lines
+};
+void for_each(const std::function<void(const LoopCounts&)>& f);
+
+// Writes the callgrind file to PATH ("%p": the process id). False when it cannot be written.
+bool write(const std::string& path);
+
+// Forgets the freed loops and zeroes the counters of the live ones. For the tests.
+void reset();
+
+}  // namespace count
 
 namespace prof {
 
