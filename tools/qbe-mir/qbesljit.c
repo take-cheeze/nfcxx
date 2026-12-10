@@ -77,6 +77,8 @@ typedef struct {
 	int64_t off;
 	MIR_item_t item;
 	int call, tyid, tls;
+	int cell;          /* a call through a cell: the constant is the cell's address (see cellref) */
+	sljit_uw cellv;    /* the cell, unless the callee's stub has one */
 	struct sljit_const *k;   /* (while compiling) */
 	struct sljit_jump *j;
 	sljit_uw at;
@@ -246,6 +248,16 @@ stubnew(QbeSljit *s, void *to)
 	memcpy(p, jmp, 8);
 	memcpy(p + 8, &to, 8);
 	return p;
+}
+
+/* a stub of this context's (its entry, 16-aligned in a chunk) */
+static int
+isstub(QbeSljit *s, sljit_uw v)
+{
+	for (size_t n = 0; n < s->nchunks; n++)
+		if (v >= (sljit_uw)(uintptr_t)s->chunks[n] && v < (sljit_uw)(uintptr_t)s->chunks[n] + 4096 && !(v & 15))
+			return 1;
+	return 0;
 }
 
 static void
@@ -826,6 +838,12 @@ slot(Ref r)
 	return SP(tbase + (sljit_sw)r.val * 8);
 }
 
+/* tiering (see hotcheck): the function's count, the blocks that end a loop (they jump back to an earlier block, or
+   to themselves), and the register the loops count in (0: in memory) */
+static SHot *curhot;
+static char *loopend;
+static sljit_s32 lcreg;
+
 /* Registers for the temporaries used most (no allocation: a temporary has its register for the whole function). The
    weight of a use or a definition is its block's: 10 for each loop around it, a loop being, in the IL's order of
    blocks, the blocks from a jump's target to the jump (structured code's loops). Integer temporaries take the saved
@@ -885,6 +903,10 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 		USE(b->jmp.arg, bw[n]);
 	}
 #undef USE
+	int64_t lcw = 0;   /* tiering's count at the loop ends (hotcheck): a load and a store each, so twice the weight */
+	for (int n = 0; loopend && n < nb; n++)
+		if (loopend[blk[n]->id])
+			lcw += 2 * bw[n];
 	for (;;) {   /* the heaviest first (a few registers: a scan for each) */
 		int best = 0, isf;
 		for (int t = Tmp0; t < f->ntmp; t++)
@@ -893,6 +915,11 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < 6)
 					best = t;
 			}
+		if (lcw > 1 && !lcreg && nint + ni < 6
+		&& (!best || f->tmp[best].cls == Ks || f->tmp[best].cls == Kd || lcw >= wt[best])) {
+			lcreg = SLJIT_S(nint + ni++);
+			continue;
+		}
 		if (!best)
 			break;
 		if (f->tmp[best].cls == Ks || f->tmp[best].cls == Kd) {
@@ -944,6 +971,25 @@ symreg(Con *c, sljit_s32 reg)
 		sljit_emit_op2(C, SLJIT_ADD, reg, 0, reg, 0, SLJIT_MEM1(SLJIT_SP), tlsslot);
 	}
 	return (Opd){reg, 0};
+}
+
+/* With tiering, a call by name goes through a cell, call [reg], reg the cell's address (a patched constant): for an
+   sljit function of this context, the target word of its stub (so the call goes straight to its current code, sljit's
+   or, once tiered, MIR's, without the stub's jump); for anything else a word of the reference, its address. */
+static void
+cellref(Con *c, sljit_s32 reg)
+{
+	addref(c, 0, sljit_emit_const(C, SLJIT_MOV, reg, 0, 0), 0);
+	cur->ref[cur->nref - 1].cell = 1;
+}
+
+
+static int
+calledbycell(Ref r)
+{
+	Con *c;
+	return curhot && rtype(r) == RCon && (c = &fn->con[r.val])->type == CAddr && c->bits.i == 0
+	       && !(c->sym.type & SThr);
 }
 
 /* a symbol by name, as a constant of the IL */
@@ -1120,27 +1166,46 @@ fsave(int back)
 }
 
 /* tiering: count down the function's SHot (on entry, and where a loop ends); at zero, tierhot out of line, then back
-   here. Only the scratch registers and the flags change, which hold nothing between instructions. */
-static SHot *curhot;
-static struct { struct sljit_jump *j; struct sljit_label *back; } *hots;
+   here. Only the scratch registers and the flags change, which hold nothing between instructions.
+   The entry decrements the count in memory. A loop end does too, unless regalloc gave the count a saved register
+   (lcreg: when the loop ends weigh more than a temporary would in it): the entry then loads the count into it after
+   its decrement, each loop end decrements the register, and each return stores it back. A decrement in memory is a
+   load and a store on one word (a dependency chain from iteration to iteration); the register's is one instruction.
+   The store back may undo decrements made meanwhile by calls of the function from this frame or by other threads;
+   the count only needs to run out at some point. */
+static struct { struct sljit_jump *j; struct sljit_label *back; int reload; } *hots;
 static size_t nhots;
-static char *loopend;   /* by block: it jumps back to an earlier block (or itself) */
 
 static void
-hotcheck(void)
+hotcheck(int loop)
 {
 	struct sljit_jump *j;
 
 	if (!curhot)
 		return;
-	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
-	sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
+	if (loop && lcreg) {
+		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, lcreg, 0, lcreg, 0, SLJIT_IMM, 1);
+	} else {
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
+		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
+	}
 	j = sljit_emit_jump(C, SLJIT_ZERO);
 	hots = realloc(hots, (nhots + 1) * sizeof *hots);
 	if (!hots)
 		abort();
 	hots[nhots].j = j;
+	hots[nhots].reload = loop && lcreg;
 	hots[nhots++].back = sljit_emit_label(C);
+	if (!loop && lcreg)   /* (after the entry's decrement, and after tierhot) */
+		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+}
+
+/* before a return: the count in lcreg stored back */
+static void
+hotret(void)
+{
+	if (curhot && lcreg)
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count, lcreg, 0);
 }
 
 #if defined(__x86_64__) && !defined(_WIN32)
@@ -1192,6 +1257,8 @@ hotcalls(void)
 		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tierhot));
 		fsave(1);
 #endif
+		if (hots[n].reload)
+			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
 		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
 	}
 	nhots = 0;
@@ -1444,7 +1511,10 @@ callop(Ins *i, Ins *a0, Ins *a1)
 	}
 	fsave(0);
 	ehbefore(i);
-	if (rtype(f) == RCon && (c = &fn->con[f.val])->type == CAddr && c->bits.i == 0)
+	if (calledbycell(f)) {
+		cellref(&fn->con[f.val], SLJIT_R4);
+		sljit_emit_icall(C, SLJIT_CALL, types, SLJIT_MEM1(SLJIT_R4), 0);
+	} else if (rtype(f) == RCon && (c = &fn->con[f.val])->type == CAddr && c->bits.i == 0)
 		addref(c, 1, 0, sljit_emit_call(C, SLJIT_CALL | SLJIT_REWRITABLE_JUMP, types));
 	else {
 		Opd t = iop(f, SLJIT_R4);
@@ -1537,7 +1607,11 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, v.a, v.w);
 		}
 	fsave(0);
-	inreg(i->arg[0], SLJIT_R5);   /* r11 */
+	if (calledbycell(i->arg[0])) {   /* r11 */
+		cellref(&fn->con[i->arg[0].val], SLJIT_R5);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R5, 0, SLJIT_MEM1(SLJIT_R5), 0);
+	} else
+		inreg(i->arg[0], SLJIT_R5);
 	ehbefore(i);
 	for (int r = 0; r < NAREG; r++)
 		if (used[r])
@@ -1922,11 +1996,13 @@ retaggr(Ref r)
 	if (inmem) {
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), retslot);
 		copyb(SLJIT_R0, 0, SLJIT_R1, 0, (int64_t)l.size);
+		hotret();
 		dynret();
 		sljit_emit_return(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), retslot);
 		return;
 	}
 	copyb(SLJIT_SP, argarea, SLJIT_R1, 0, (int64_t)l.size);
+	hotret();
 	dynret();
 	for (int n = 0, ni = 0, nf = 0; n < l.ncls; n++)
 		if (l.cls[n] == Kd)
@@ -1994,6 +2070,7 @@ jump(Blk *b)
 		named("abort", SLJIT_ARGS0V());
 		return;
 	case Jret0:
+		hotret();
 		dynret();
 		if (retop == SLJIT_MOV_F64 || retop == SLJIT_MOV_F32) {
 			sljit_emit_fset64(C, SLJIT_FR0, 0);
@@ -2010,6 +2087,7 @@ jump(Blk *b)
 		static const int rk[] = {Kw, Kl, Ks, Kd, Kw, Kw, Kw, Kw};
 		static const sljit_s32 ext[] = {SLJIT_MOV32_S8, SLJIT_MOV32_U8, SLJIT_MOV32_S16, SLJIT_MOV32_U16};
 		int k = rk[b->jmp.type - Jretw];
+		hotret();
 		dynret();
 		if (k == Ks || k == Kd) {
 			a = fop(b->jmp.arg, k, SLJIT_FR0);
@@ -2397,6 +2475,15 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	xat = 0;
 	atalloc = 0;
 	ncsite = nstub = 0;
+	lcreg = 0;
+	if (s->tier) {   /* tiering: loopend[b] when b jumps back (a loop's last block: it counts) */
+		loopend = xalloc(f->nblk + 1);
+		for (b = f->start; b; b = b->link) {
+			loopend[b->id] = (b->s1 && bpos[b->s1->id] <= bpos[b->id]) || (b->s2 && bpos[b->s2->id] <= bpos[b->id]);
+			for (uint n = 0; n < b->ntab; n++)
+				loopend[b->id] |= bpos[b->tab[n]->id] <= bpos[b->id];
+		}
+	}
 	if (!getenv("QBEMIR_SLJIT_NOREG"))
 		regalloc(f, nint, &nsaved, &nfloat);
 	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
@@ -2432,17 +2519,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		curhot->count = (int32_t)s->tier;
 		curhot->s = s;
 		sf.hot = curhot;
-		hotcheck();
-		loopend = xalloc(f->nblk + 1);
-		int *pos = xalloc((f->nblk + 1) * sizeof *pos), np = 0;
-		for (b = f->start; b; b = b->link)
-			pos[b->id] = np++;
-		for (b = f->start; b; b = b->link) {
-			loopend[b->id] = (b->s1 && pos[b->s1->id] <= pos[b->id]) || (b->s2 && pos[b->s2->id] <= pos[b->id]);
-			for (uint n = 0; n < b->ntab; n++)
-				loopend[b->id] |= pos[b->tab[n]->id] <= pos[b->id];
-		}
-		free(pos);
+		hotcheck(0);
 	}
 	lbl = xalloc(f->nblk * sizeof *lbl);
 	njmps = 0;
@@ -2484,7 +2561,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 				sljit_emit_op1(C, movop(p->cls), d.a, d.w, SLJIT_MEM1(SLJIT_SP), p->visit);
 		}
 		if (curhot && loopend[b->id])
-			hotcheck();
+			hotcheck(1);
 		i = b->ins;
 		if (b == f->start)
 			i += npar;
@@ -2716,7 +2793,15 @@ qbesljit_link(QbeSljit *s)
 			sljit_uw v = (x->item ? (sljit_uw)(uintptr_t)x->item->addr : 0) + (sljit_uw)x->off;
 			if (x->tyid)
 				continue;
-			if (x->call)
+			if (x->cell) {   /* the stub's target word, or the reference's own */
+				if (isstub(s, v))
+					v += 8;
+				else {
+					x->cellv = v;
+					v = (sljit_uw)(uintptr_t)&x->cellv;
+				}
+				sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, f->xoff);
+			} else if (x->call)
 				sljit_set_jump_addr(x->at, v, f->xoff);
 			else
 				sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, f->xoff);

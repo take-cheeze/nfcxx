@@ -1769,7 +1769,11 @@ itemof(const char *name)
 			fail("$%s is thread-local data, referred to without thread", name);
 		if (t) {
 			char nm[64];
-			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)t->item->addr);
+			void *a = t->item->addr;
+			for (size_t n = 0; adding && n < adding->ntier; n++)   /* a function tiered already: its MIR code */
+				if (adding->tier[n].entry == a && adding->tier[n].code)
+					a = adding->tier[n].code;
+			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)a);
 			it = MIR_new_import(ctx, nm);
 			symset(name, it);
 			return it;
