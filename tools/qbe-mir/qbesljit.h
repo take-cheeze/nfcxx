@@ -40,11 +40,17 @@ const char *qbesljit_forced(QbeSljit *);
    is then a stub that jumps to the function's current code. Frames already running keep running the sljit code,
    which is never freed before qbesljit_free (nor its unwind tables). */
 void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry), void *arg);
+/* Every later entry of the function whose entry (stub) is entry runs code (hot() having returned 0 for it: tiering in
+   the background). */
+void qbesljit_retarget(QbeSljit *, void *entry, void *code);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,
    with their unwind tables and their tier-up stubs ("NAME [entry]"), as one object; qbesljit_free removes them. */
 void qbesljit_gdb(QbeSljit *, int on);
+/* the source file (the IL's dbgfile) of the functions qbesljit_fn makes next, or 0: their dbgloc lines become the line
+   table GDB gets (a label at each), as MIR's marks do for MIR's code */
+void qbesljit_srcfile(QbeSljit *, const char *file);
 
 /* From qbemir.c, which keeps what they need (the unit's aggregate types, the personality wrappers): */
 /* the C ABI class of aggregate type ty (qbemir-arch.h's AClass: on x86-64 QBE's amd64/sysv.c): in memory, or ncls
@@ -53,6 +59,10 @@ void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], int off[2], uint64
 /* the personality for exception tables of kind 1 (C++: ehtype, ehpad, ...) or 2 (an eh.lp cleanup pad), which lands
    at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
 void *qmsl_personality(int kind);
+/* this thread's flag of a landed exception not yet taken (thread-local, initial-exec), and the number of calls with a
+   landing pad from which a function tests it rather than the count of every thread's (qbemir.c, "exceptions") */
+long *qmsl_ehflag(void);
+int qmsl_ehshared(void);
 /* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
 typedef struct { uint64_t start, len, lp, act; } QmslSite;
 void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,

@@ -123,6 +123,120 @@ framelen(const unsigned char *p)
 
 static void u32(Buf *x, uint32_t v) { put(x, &v, 4); }
 static void u64(Buf *x, uint64_t v) { put(x, &v, 8); }
+static void u8(Buf *x, uint8_t v) { put(x, &v, 1); }
+static void u16(Buf *x, uint16_t v) { put(x, &v, 2); }
+
+static void
+uleb(Buf *x, uint64_t v)
+{
+	do {
+		uint8_t b = v & 0x7f;
+		v >>= 7;
+		u8(x, b | (v ? 0x80 : 0));
+	} while (v);
+}
+
+static void
+sleb(Buf *x, int64_t v)
+{
+	for (;;) {
+		uint8_t b = v & 0x7f;
+		v >>= 7;   /* (arithmetic) */
+		if ((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40))) {
+			u8(x, b);
+			return;
+		}
+		u8(x, b | 0x80);
+	}
+}
+
+/* DWARF 2's .debug_info, .debug_abbrev and .debug_line for code in [lo, hi): one compile unit, no type or variable,
+   whose line program has a sequence per function with rows (the functions' names are the symbol table's). A function's
+   start takes its first row's line, so that a debugger stopping at the function's entry skips to the first row's
+   code, past the prologue, as it does in a compiler's output. */
+static void
+putlines(Buf *info, Buf *abbrev, Buf *line, size_t n, uint8_t *const *code, const size_t *len, uintptr_t lo,
+         uintptr_t hi, const QbemirGdbExtra *x)
+{
+	static const uint8_t std[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};   /* DW_LNS_copy .. DW_LNS_set_isa's operands */
+	size_t at, hat;
+
+	/* abbreviation 1: DW_TAG_compile_unit, no children: name (string), stmt_list (data4), low_pc, high_pc (addr) */
+	static const uint8_t ab[] = {1, 0x11, 0, 0x03, 0x08, 0x10, 0x06, 0x11, 0x01, 0x12, 0x01, 0, 0, 0};
+	put(abbrev, ab, sizeof ab);
+	at = info->n;
+	u32(info, 0);
+	u16(info, 2);
+	u32(info, 0);   /* the abbreviations' offset */
+	u8(info, 8);
+	uleb(info, 1);
+	const char *cu = x->nfile ? x->files[0] : "qbemir";
+	put(info, cu, strlen(cu) + 1);
+	u32(info, 0);   /* the line program's offset */
+	u64(info, lo);
+	u64(info, hi);
+	*(uint32_t *)(info->b + at) = (uint32_t)(info->n - at - 4);
+
+	at = line->n;
+	u32(line, 0);   /* unit_length */
+	u16(line, 2);
+	hat = line->n;
+	u32(line, 0);   /* header_length */
+	u8(line, 1);    /* minimum_instruction_length */
+	u8(line, 1);    /* default_is_stmt */
+	u8(line, (uint8_t)-5);   /* line_base */
+	u8(line, 14);   /* line_range */
+	u8(line, 13);   /* opcode_base */
+	put(line, std, sizeof std);
+	u8(line, 0);    /* no include directories */
+	for (size_t f = 0; f < x->nfile; f++) {
+		put(line, x->files[f], strlen(x->files[f]) + 1);
+		uleb(line, 0);   /* directory, mtime, length */
+		uleb(line, 0);
+		uleb(line, 0);
+	}
+	u8(line, 0);
+	*(uint32_t *)(line->b + hat) = (uint32_t)(line->n - hat - 4);
+	for (size_t i = 0; i < n; i++) {
+		uintptr_t a = (uintptr_t)code[i], b = a + len[i], pc = a;
+		uint32_t file = 1, ln = 1;
+		int any = 0;
+		for (size_t r = 0; r < x->nline; r++) {
+			const QbemirGdbLine *w = &x->lines[r];
+			if (w->addr < a || w->addr >= b || w->file >= x->nfile)
+				continue;
+			if (!any) {   /* the sequence: DW_LNE_set_address, then a row at the function's start */
+				u8(line, 0);
+				uleb(line, 9);
+				u8(line, 2);
+				u64(line, a);
+				any = 1;
+				if (w->addr != a) {
+					if (w->file + 1 != file)
+						u8(line, 4), uleb(line, file = w->file + 1);   /* DW_LNS_set_file */
+					if (w->line != ln)
+						u8(line, 3), sleb(line, (int64_t)w->line - ln), ln = w->line;   /* DW_LNS_advance_line */
+					u8(line, 1);   /* DW_LNS_copy */
+				}
+			}
+			if (w->file + 1 != file)
+				u8(line, 4), uleb(line, file = w->file + 1);
+			if (w->line != ln)
+				u8(line, 3), sleb(line, (int64_t)w->line - ln), ln = w->line;
+			if (w->addr != pc)
+				u8(line, 2), uleb(line, w->addr - pc), pc = w->addr;   /* DW_LNS_advance_pc */
+			u8(line, 1);
+		}
+		if (!any)
+			continue;
+		if (b != pc)
+			u8(line, 2), uleb(line, b - pc);
+		u8(line, 0);   /* DW_LNE_end_sequence */
+		uleb(line, 1);
+		u8(line, 1);
+	}
+	*(uint32_t *)(line->b + at) = (uint32_t)(line->n - at - 4);
+}
 
 /* a function's entries from qbemir's unwind tables, for GDB. Those give the frame pointer's rules from the function's
    first byte, which holds at every call (all the C++ unwinder needs) but not in MIR's prologue: GDB stopped at a
@@ -163,12 +277,21 @@ void *
 qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const size_t *len,
                const unsigned char *const *frame)
 {
+	return qbemir_gdb_addx(n, name, code, len, frame, 0);
+}
+
+void *
+qbemir_gdb_addx(size_t n, const char *const *name, uint8_t *const *code, const size_t *len,
+                const unsigned char *const *frame, const QbemirGdbExtra *x)
+{
 	/* ET_REL, as LuaJIT's lj_gdbjit.c makes: GDB places each allocated section at its sh_addr, and a symbol's value is
-	   an offset in its section. Sections: null, .text, .symtab, .strtab, .shstrtab, .eh_frame.
+	   an offset in its section. Sections: null, .text, .symtab, .strtab, .shstrtab, .eh_frame, and with line numbers
+	   .debug_info, .debug_abbrev, .debug_line (putlines).
 	   The .eh_frame is what GDB unwinds by: MIR's prologue (x86-64: mov %rbp,-8(%rsp); lea -8(%rsp),%rbp) is not one
 	   GDB's prologue analysis knows, so without it a backtrace stops at the first frame of MIR's code. */
-	static const char shstr[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0.eh_frame";
-	enum { TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, EHFRAME, NSEC };
+	static const char shstr[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0.eh_frame\0.debug_info\0.debug_abbrev\0.debug_line";
+	enum { TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, EHFRAME, DINFO, DABBREV, DLINE, NSEC };
+	size_t nsec = x && x->nline ? NSEC : DINFO;
 	Buf o = {0}, str = {0}, ehf = {0};
 	int hasleaf = 0;
 	Elf64_Ehdr eh = {0};
@@ -215,9 +338,12 @@ qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const si
 	sh[SHSTRTAB] = (Elf64_Shdr){.sh_name = 23, .sh_type = SHT_STRTAB, .sh_offset = o.n, .sh_size = sizeof shstr,
 	                            .sh_addralign = 1};
 	put(&o, shstr, sizeof shstr);
-	/* .eh_frame: each function's entries as qbemir registered them (their addresses are absolute, so the section's own
-	   place does not matter), and for a function without, an FDE of a CIE that describes a leaf (qarch_leafcie: on
-	   x86-64, CFA = rsp + 8 all along) */
+	/* .eh_frame: a loaded object's own section first, at its address (its pointers are pc-relative); each function's
+	   entries as qbemir registered them (their addresses are absolute, so the section's own place does not matter),
+	   and for a function without, an FDE of a CIE that describes a leaf (qarch_leafcie: on x86-64, CFA = rsp + 8 all
+	   along) */
+	if (x && x->nehf)
+		put(&ehf, x->ehf, x->nehf);
 	for (size_t i = 0; i < n; i++)
 		if (frame && frame[i])
 			putframe(&ehf, frame[i], code[i]);
@@ -244,6 +370,22 @@ qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const si
 	                           .sh_size = ehf.n, .sh_addralign = 8};
 	put(&o, ehf.b, ehf.n);
 	free(ehf.b);
+	if (nsec > DINFO) {
+		Buf info = {0}, abbrev = {0}, line = {0};
+		putlines(&info, &abbrev, &line, n, code, len, lo, hi, x);
+		sh[DINFO] = (Elf64_Shdr){.sh_name = 43, .sh_type = SHT_PROGBITS, .sh_offset = o.n, .sh_size = info.n,
+		                         .sh_addralign = 1};
+		put(&o, info.b, info.n);
+		sh[DABBREV] = (Elf64_Shdr){.sh_name = 55, .sh_type = SHT_PROGBITS, .sh_offset = o.n, .sh_size = abbrev.n,
+		                           .sh_addralign = 1};
+		put(&o, abbrev.b, abbrev.n);
+		sh[DLINE] = (Elf64_Shdr){.sh_name = 69, .sh_type = SHT_PROGBITS, .sh_offset = o.n, .sh_size = line.n,
+		                         .sh_addralign = 1};
+		put(&o, line.b, line.n);
+		free(info.b);
+		free(abbrev.b);
+		free(line.b);
+	}
 	align(&o, 8);
 	memcpy(eh.e_ident, ELFMAG, SELFMAG);
 	eh.e_ident[EI_CLASS] = ELFCLASS64;
@@ -254,13 +396,14 @@ qbemir_gdb_add(size_t n, const char *const *name, uint8_t *const *code, const si
 	eh.e_version = EV_CURRENT;
 	eh.e_ehsize = sizeof eh;
 	eh.e_shentsize = sizeof sh[0];
-	eh.e_shnum = NSEC;
+	eh.e_shnum = (Elf64_Half)nsec;
 	eh.e_shstrndx = SHSTRTAB;
-	eh.e_shoff = put(&o, sh, sizeof sh);
+	eh.e_shoff = put(&o, sh, nsec * sizeof sh[0]);
 	memcpy(o.b, &eh, sizeof eh);
 	free(str.b);
-	/* GDB places .eh_frame at its sh_addr too: the object's own copy, an address no code has */
-	((Elf64_Shdr *)(o.b + eh.e_shoff))[EHFRAME].sh_addr = (uintptr_t)o.b + sh[EHFRAME].sh_offset;
+	/* GDB places .eh_frame at its sh_addr too: the object's own copy, an address no code has, or the loaded section's */
+	((Elf64_Shdr *)(o.b + eh.e_shoff))[EHFRAME].sh_addr = x && x->nehf ? (uintptr_t)x->ehf
+	                                                                   : (uintptr_t)o.b + sh[EHFRAME].sh_offset;
 
 	e = calloc(1, sizeof *e);
 	if (!e) {
@@ -321,7 +464,11 @@ struct AsmObj {
 	struct ASec { char *name; uintptr_t lo, hi; } *sec;
 	size_t nsec;
 	void *gdb;
+	unsigned char *ehf;   /* its .eh_frame, registered with the unwinder (__register_frame) */
 };
+
+extern void __register_frame(void *);
+extern void __deregister_frame(void *);
 
 static void
 seterr(char *err, size_t nerr, const char *fmt, ...)
@@ -439,6 +586,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	AsmObj *o = 0;
 	AsmRel c = {0};
 	int ok = 0;
+	size_t ehx = 0;   /* the .eh_frame section, if any */
 
 	for (size_t i = 0; i < len; i++)
 		h = (h ^ (unsigned char)text[i]) * 0x100000001b3ull;
@@ -469,9 +617,21 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		for (size_t i = 0; i < eh->e_shnum; i++) {
 			Elf64_Shdr *s = &sh[i];
 			size_t a = s->sh_addralign ? s->sh_addralign : 1, *end = pass ? &rw : &ro;
-			/* .eh_frame (x86-64's SHT_X86_64_UNWIND) and notes are not needed to run the code */
-			if (!(s->sh_flags & SHF_ALLOC) || s->sh_type == SHT_NOTE || s->sh_type == SHT_X86_64_UNWIND)
+			const char *snm = (char *)f + sh[eh->e_shstrndx].sh_offset + s->sh_name;
+			if (!(s->sh_flags & SHF_ALLOC) || s->sh_type == SHT_NOTE)
 				continue;
+			/* .eh_frame (x86-64's SHT_X86_64_UNWIND; gas's .cfi_* directives make it): loaded and relocated with the
+			   code, followed by the zero word that ends it for __register_frame (a linker's crtend.o adds one) */
+			if ((qarch_elf_machine == EM_X86_64 && s->sh_type == SHT_X86_64_UNWIND)
+			    || (s->sh_type == SHT_PROGBITS && strcmp(snm, ".eh_frame") == 0)) {
+				if (pass || !s->sh_size)
+					continue;
+				ro = (ro + 7) / 8 * 8;
+				at[i] = ro;
+				ro += s->sh_size + 4;
+				ehx = i;
+				continue;
+			}
 			if (s->sh_type == SHT_INIT_ARRAY || s->sh_type == SHT_FINI_ARRAY || s->sh_type == SHT_PREINIT_ARRAY
 			    || (s->sh_flags & SHF_TLS)) {
 				seterr(err, nerr, "inline asm: section %s is not supported",
@@ -550,7 +710,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		goto out;
 	}
 	for (size_t i = 0; i < eh->e_shnum; i++)
-		if (at[i] != (size_t)-1 && sh[i].sh_type == SHT_PROGBITS)
+		if (at[i] != (size_t)-1 && (sh[i].sh_type == SHT_PROGBITS || sh[i].sh_type == SHT_X86_64_UNWIND))
 			memcpy(o->mem + at[i], f + sh[i].sh_offset, sh[i].sh_size);
 	for (size_t i = 1; i < o->nsym; i++) {
 		Elf64_Sym *y = &o->sym[i];
@@ -613,6 +773,10 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		seterr(err, nerr, "inline asm: cannot make the code executable");
 		goto out;
 	}
+	if (ehx) {   /* (the zero word after it: the mapping's own zeros) */
+		o->ehf = o->mem + at[ehx];
+		__register_frame(o->ehf);
+	}
 	if (gdb) {   /* the helpers' names; their prologue (x86-64: push %rbp; mov %rsp,%rbp) is one GDB analyses itself */
 		const char **nm = calloc(o->nsym + 1, sizeof *nm);
 		uint8_t **code = calloc(o->nsym + 1, sizeof *code);
@@ -624,8 +788,10 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 				code[k] = (uint8_t *)o->addr[i];
 				ln[k++] = o->sym[i].st_size;
 			}
+		/* with the .eh_frame, as it is loaded: GDB unwinds a helper by it, not by analysing its prologue */
+		QbemirGdbExtra ex = {.ehf = o->ehf, .nehf = ehx ? sh[ehx].sh_size : 0};
 		if (k)
-			o->gdb = qbemir_gdb_add(k, nm, code, ln, 0);
+			o->gdb = qbemir_gdb_addx(k, nm, code, ln, 0, &ex);
 		free(nm);
 		free(code);
 		free(ln);
@@ -665,6 +831,8 @@ asmobj_free(AsmObj *o)
 	if (!o)
 		return;
 	qbemir_gdb_remove(o->gdb);
+	if (o->ehf)
+		__deregister_frame(o->ehf);
 	if (o->mem)
 		munmap(o->mem, o->len);
 	for (size_t i = 0; i < o->nsec; i++)

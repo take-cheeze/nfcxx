@@ -2,13 +2,15 @@
 # Path B's C++ through qbemir, in process: each tests/cases/*.cpp and tests/qbe-mir/cases/*.cpp is built by nfcxx (NFCXX_PATH=b, its IR kept with
 # PATHB_KEEP), the IR turned into QBE IL by scripts/pathb-ssa-build --il, and the IL run by qbemir-run with libstdc++,
 # libatomic and Path B's support library loaded; the exit code is compared with `// EXPECT: N`. tests/c/inline_asm_*.c
-# too (C through Path B): their asm helpers are assembled and loaded by qbemir (docs/notes/qbe-mir.md, "Inline asm").
+# too (C through Path B): their asm helpers are assembled and loaded by qbemir (docs/notes/qbe-mir.md, "Inline asm"), and
+# tests/c/builtin_frame*.c, builtin_extract_return_addr.c, global_register_sp.c (its "Frame and return addresses"; built
+# with NFCXX_QBEMIR defined: a function's address in qbemir is its thunk, which they check differently).
 #   QBE_MIR_FLAGS   extra qbemir-run flags (e.g. -O0, --eager)
 #   QBE_MIR_KEEP    a directory to keep each case's files in (default: a temporary one)
 # Outcomes: ok; refused (qbemir says the IL uses something it does not support); FAIL (anything else).
 # Needs scripts/setup-qbe-mir.sh and a Path B build of nfcxx. Exit status 1 when any case FAILs.
 # QBEMIR_ARCH (tests/qbe-mir/arch.sh): Path B makes x86-64 IL (its types' sizes, va_list, long double), which another
-# target runs only where those agree; the inline asm cases (x86 asm) are x86-64's only.
+# target runs only where those agree; the cases with x86 asm (inline_asm_*.c, asm_cfi_eh.cpp) are x86-64's only.
 cd "$(dirname "$0")/../.."
 root=$PWD
 . tests/qbe-mir/arch.sh
@@ -20,14 +22,16 @@ out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
 ok=0 refused=0 failed=0 skipped=0
-for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}"; do
+for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin_frame*.c \
+         tests/c/builtin_extract_return_addr.c tests/c/global_register_sp.c; do
+  [ "$qmarch" = x86_64 ] || [ "$f" != tests/qbe-mir/cases/asm_cfi_eh.cpp ] || continue
   n=$(basename "$f") n=${n%.*} d=$out/$n
   rm -rf "$d"; mkdir -p "$d"
   if [ -n "$(sed -n 's,^// PATHB-SKIP: *\(.*\),\1,p' "$f" | head -1)" ]; then skipped=$((skipped+1)); continue; fi
   want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
   flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
   # shellcheck disable=SC2086
-  if ! PATHB_KEEP=$d NFCXX_PATH=b ./nfcxx $flags "$f" -o "$d/native" >"$d/err" 2>&1; then
+  if ! PATHB_KEEP=$d NFCXX_PATH=b ./nfcxx -DNFCXX_QBEMIR=1 $flags "$f" -o "$d/native" >"$d/err" 2>&1; then
     echo "FAIL (nfcxx) $n"; failed=$((failed+1)); continue
   fi
   ssas=()

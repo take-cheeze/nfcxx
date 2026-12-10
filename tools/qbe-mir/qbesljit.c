@@ -49,10 +49,12 @@
    to the pad. The LSDA (qbemir.c's qmsl_ehacts and qmsl_lsda) lists each call site by the labels around its call
    instruction; it and the FDE with the personality are made in qbesljit_link, when the typeinfos have addresses. */
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unwind.h>
 
 #include "sljitLir.h"
 #include "mir.h"
@@ -73,6 +75,8 @@ typedef struct {
 	int64_t off;
 	MIR_item_t item;
 	int call, tyid, tls;
+	int cell;          /* a call through a cell: the constant is the cell's address (see cellref) */
+	sljit_uw cellv;    /* the cell, unless the callee's stub has one */
 	struct sljit_const *k;   /* (while compiling) */
 	struct sljit_jump *j;
 	sljit_uw at;
@@ -110,6 +114,11 @@ typedef struct {
 	SEh *eh;
 	unsigned char *frame;   /* the FDE registered (__register_frame) */
 	int bound, linked;
+	char *file;   /* its source file (qbesljit_srcfile) and the code address of each dbgloc line, for GDB */
+	QbemirGdbLine *lines;
+	size_t nline;
+	int dyn;            /* dynamic allocs: its unwinding frees their area (dynpers) */
+	sljit_sw dynoff;    /* (while compiling) dynslot */
 } SFn;
 
 struct QbeSljit {
@@ -118,6 +127,7 @@ struct QbeSljit {
 	size_t made, refused;
 	double ms;
 	int debug, force, lastref;   /* QBEMIR_SLJIT_DEBUG, QBEMIR_SLJIT_FORCE; the last function refused */
+	int ehtls;   /* the test after a call with a pad reads this thread's flag off the thread pointer (see ehtest) */
 	/* tiering: each function's count to start with (0: no tiering), what is called when it runs out, and the stubs'
 	   executable memory (chunks of sljit's allocator, kept until qbesljit_free) */
 	long tier;
@@ -131,22 +141,31 @@ struct QbeSljit {
 	int gdb;
 	void **gdbobj;
 	size_t ngdbobj;
+	char *srcfile;
 };
+
+static int tlsflagoff(void);
 
 QbeSljit *
 qbesljit_new(void)
 {
 	QbeSljit *s = calloc(1, sizeof *s);
 	if (s) {
+		const char *e = getenv("QBEMIR_SLJIT_EHTLS");
 		s->debug = getenv("QBEMIR_SLJIT_DEBUG") ? atoi(getenv("QBEMIR_SLJIT_DEBUG")) : 0;
 		s->force = getenv("QBEMIR_SLJIT_FORCE") && *getenv("QBEMIR_SLJIT_FORCE");
+		s->ehtls = !(e && strcmp(e, "0") == 0) && tlsflagoff();   /* (=0: MIR's choice of test, for tests) */
 	}
 	return s;
 }
 
+static void dynunreg(SFn *);
+
 static void
 fnfree(SFn *f)
 {
+	if (f->dyn && f->frame)
+		dynunreg(f);
 	if (f->frame) {
 		__deregister_frame(f->frame);
 		free(f->frame);
@@ -154,6 +173,8 @@ fnfree(SFn *f)
 	if (f->code)
 		sljit_free_code(f->code, NULL);
 	free(f->hot);   /* (its stub stays in its chunk) */
+	free(f->file);
+	free(f->lines);
 	for (size_t r = 0; r < f->nref; r++)
 		free(f->ref[r].name);
 	free(f->ref);
@@ -175,6 +196,7 @@ qbesljit_free(QbeSljit *s)
 	for (size_t n = 0; n < s->ngdbobj; n++)   /* (before the code goes) */
 		qbemir_gdb_remove(s->gdbobj[n]);
 	free(s->gdbobj);
+	free(s->srcfile);
 	for (size_t n = 0; n < s->nfn; n++)
 		fnfree(&s->fn[n]);
 	free(s->fn);
@@ -208,6 +230,8 @@ qbesljit_tier(QbeSljit *s, long count, void *(*hot)(void *, void *), void *arg)
 	s->hotarg = arg;
 }
 
+#define STUBSTEP ((qsl_stubsize + 15) & ~(size_t)15)   /* (each stub 16-aligned: isstub) */
+
 static unsigned char *
 stubnew(QbeSljit *s, void *to)
 {
@@ -222,15 +246,32 @@ stubnew(QbeSljit *s, void *to)
 			abort();
 		s->chunks[s->nchunks++] = c;
 		s->stubs = (unsigned char *)(((uintptr_t)c + 15) & ~(uintptr_t)15);
-		s->nstubs = (4096 - (size_t)(s->stubs - (unsigned char *)c)) / qsl_stubsize;
+		s->nstubs = (4096 - (size_t)(s->stubs - (unsigned char *)c)) / STUBSTEP;
 	}
 	p = s->stubs;
-	s->stubs += qsl_stubsize;
+	s->stubs += STUBSTEP;
 	s->nstubs--;
 	qsl_stubinit(p);
 	memcpy(p + qsl_stubto, &to, 8);
 	__builtin___clear_cache((char *)p, (char *)p + qsl_stubsize);
 	return p;
+}
+
+/* a stub of this context's (its entry, 16-aligned in a chunk) */
+static int
+isstub(QbeSljit *s, sljit_uw v)
+{
+	for (size_t n = 0; n < s->nchunks; n++)
+		if (v >= (sljit_uw)(uintptr_t)s->chunks[n] && v < (sljit_uw)(uintptr_t)s->chunks[n] + 4096 && !(v & 15))
+			return 1;
+	return 0;
+}
+
+void
+qbesljit_retarget(QbeSljit *s, void *entry, void *code)
+{
+	if (code && isstub(s, (sljit_uw)(uintptr_t)entry))
+		__atomic_store_n((void **)((unsigned char *)entry + qsl_stubto), code, __ATOMIC_RELEASE);
 }
 
 static void
@@ -245,6 +286,98 @@ tierhot(SHot *h)
 	if (to)
 		__atomic_store_n((void **)(h->stub + qsl_stubto), to, __ATOMIC_RELEASE);
 	__atomic_store_n(&h->done, 1, __ATOMIC_RELEASE);
+}
+
+/* ---- dynamic allocs (see dynamic() below) ----
+   The area of a frame is a chain of blocks, each from malloc with a header of 16 bytes (the link; the data stays
+   16-aligned), its head in the frame's dynslot, 0 on entry. Every return frees the chain. An exception that unwinds
+   the frame without landing in it frees it too: the FDE of such a function names dynpers as its personality, which
+   calls the function's own (its exception tables', if any) and, on the cleanup phase, when that one lets the
+   exception pass, frees the chain it finds in the slot, at the frame's sp (what _Unwind_GetCFA gives a personality:
+   the CFA of the frame below, sp at the call) plus dynslot, registered by the code's address. A longjmp over the
+   frame leaks it (as C allows for a VLA). */
+static void *
+dynalloc(void **head, sljit_uw n)
+{
+	void **b = malloc(16 + (n ? n : 1));
+	if (!b)
+		abort();
+	b[0] = *head;
+	*head = b;
+	return b + 2;
+}
+
+static void
+dynfree(void *head)
+{
+	while (head) {
+		void *next = *(void **)head;
+		free(head);
+		head = next;
+	}
+}
+
+typedef _Unwind_Reason_Code (*DynReal)(int, _Unwind_Action, _Unwind_Exception_Class, struct _Unwind_Exception *,
+                                       struct _Unwind_Context *);
+typedef struct DynFn { uintptr_t start; int64_t off; DynReal real; struct DynFn *next; } DynFn;
+static DynFn *dynfns;
+static pthread_mutex_t dynlock = PTHREAD_MUTEX_INITIALIZER;
+
+static _Unwind_Reason_Code
+dynpers(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exception *ue, struct _Unwind_Context *uc)
+{
+	uintptr_t start = _Unwind_GetRegionStart(uc);
+	DynFn *d;
+	_Unwind_Reason_Code r;
+
+	pthread_mutex_lock(&dynlock);
+	for (d = dynfns; d && d->start != start; d = d->next)
+		;
+	pthread_mutex_unlock(&dynlock);
+	if (!d)
+		return _URC_CONTINUE_UNWIND;
+	r = d->real ? d->real(v, a, c, ue, uc) : _URC_CONTINUE_UNWIND;
+	if ((a & _UA_CLEANUP_PHASE) && r == _URC_CONTINUE_UNWIND) {
+		void **slot = (void **)(_Unwind_GetCFA(uc) + d->off);
+		void *h = *slot;
+		*slot = 0;
+		dynfree(h);
+	}
+	return r;
+}
+
+/* the personality of f's FDE: dynpers, registered with the function's own (pers, or none) */
+static void *
+dynreg(SFn *f, void *pers)
+{
+	DynFn *d;
+	if (!f->dyn)
+		return pers;
+	d = calloc(1, sizeof *d);
+	if (!d)
+		abort();
+	d->start = (uintptr_t)f->code;
+	d->off = (int64_t)f->dynoff;
+	d->real = (DynReal)pers;
+	pthread_mutex_lock(&dynlock);
+	d->next = dynfns;
+	dynfns = d;
+	pthread_mutex_unlock(&dynlock);
+	return (void *)dynpers;
+}
+
+static void
+dynunreg(SFn *f)
+{
+	pthread_mutex_lock(&dynlock);
+	for (DynFn **p = &dynfns; *p; p = &(*p)->next)
+		if ((*p)->start == (uintptr_t)f->code) {
+			DynFn *d = *p;
+			*p = d->next;
+			free(d);
+			break;
+		}
+	pthread_mutex_unlock(&dynlock);
 }
 
 /* ---- which functions ---- */
@@ -276,14 +409,16 @@ refuse(const char *fmt, const char *a)
    staging slot, the allocs, the aggregate buffers (xbase: aggregate parameters passed in registers, aggregate results
    of calls, copies of aggregates passed by reference), the exception
    and the selector a landing pad reads, the hidden result pointer, this thread's block of thread-local data, a
-   variadic function's CFA and register save area (va_list's: 6 integer registers, then 8 SSE ones of 16 bytes), a
-   blit buffer. */
-static sljit_sw outstk, argarea, tbase, phibase, allocbase, xbase, ehslot, retslot, tlsslot, cfaslot, rsa, blitbuf,
-                framesize;
+   variadic function's CFA, the head of the dynamic allocs' area (dynslot, see dynalloc), the address of this thread's
+   flag of a landed exception (flagslot, see ehtest), a variadic function's register save area (va_list's: 6 integer
+   registers, then 8 SSE ones of 16 bytes), a blit buffer. */
+static sljit_sw outstk, argarea, tbase, phibase, allocbase, xbase, ehslot, retslot, tlsslot, cfaslot, dynslot, flagslot,
+                rsa, blitbuf, framesize;
 static sljit_sw *allocs, xat;   /* each alloc's place, in the order of the code; the aggregate buffers' next */
 static size_t nalloc, atalloc;
 static int abipar;   /* the parameters (or the result) are beyond sljit's entry: read from the argument registers */
 static int needtls;  /* thread-local symbols or env: this thread's block (qbemir.tls.base) on entry */
+static int ndyn;     /* the dynamic allocs (dynamic()) */
 
 /* exception tables: their kind (qbemir.c's ehkind: 1 C++, 2 eh.lp), the pads by index (padof: by block id, -1) */
 static int ehkind, npads, *padof;
@@ -364,6 +499,21 @@ loops(Fn *f)
 	}
 }
 
+/* An alloc is a slot of the frame when it is in the start block (as in QBE), or in a block on no loop and of a
+   constant size (at most 256 KB). Any other is dynamic: QBE's alloc in a loop is a new one on each iteration, all of
+   them freed at the return. sp cannot move for them (the FDE's one rule, and the stack arguments at sp), so they
+   come from a growing area off the stack: blocks of malloc chained from a frame slot (dynslot), which every return
+   frees (dynalloc, dynfree), and so does an exception that unwinds the frame (dynpers, the frame's personality). */
+static int
+dynamic(Blk *b, Ins *i)
+{
+	Con *c;
+	if (rtype(i->arg[0]) != RCon || (c = &fn->con[i->arg[0].val])->type != CBits || c->bits.i < 0
+	|| c->bits.i > (1 << 18))
+		return 1;
+	return b != fn->start && loopblk[b->id];
+}
+
 /* the exception tables' kind and pads (qbemir.c's ehsetup) */
 static void
 ehsetup(Fn *f)
@@ -441,6 +591,7 @@ eligible(Fn *f)
 	abipar = 0;
 	needtls = 0;
 	nalloc = 0;
+	ndyn = 0;
 	if (f->vararg) {
 		if (!qsl_vafn)
 			return refuse("variadic%s", "");
@@ -521,6 +672,13 @@ eligible(Fn *f)
 				}
 				if (a == &b->ins[b->nins])
 					return refuse("arguments without a call%s", "");
+				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's
+				   frame pointer (rbp, s0), which is not one in sljit's code (MIR's keeps one) */
+				if (rtype(a->arg[0]) == RCon && f->con[a->arg[0].val].type == CAddr) {
+					const char *nm = str(f->con[a->arg[0].val].sym.id);
+					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0)
+						return refuse("a call of %s (it reads the frame pointer)", nm);
+				}
 				if (rtype(a->arg[1]) == RType)
 					cplx = 1;
 				if (n > 4)
@@ -590,11 +748,13 @@ eligible(Fn *f)
 				continue;
 			case Oalloc4: case Oalloc8: case Oalloc16: {
 				Con *c;
-				if (rtype(i->to) != RTmp || rtype(i->arg[0]) != RCon
-				|| (c = &f->con[i->arg[0].val])->type != CBits || c->bits.i < 0 || c->bits.i > (1 << 18))
-					return refuse("an alloc of a size not known%s", "");
-				if (b != f->start && loopblk[b->id])
-					return refuse("an alloc on a loop%s", "");
+				if (rtype(i->to) != RTmp)
+					return refuse("an alloc of no temporary%s", "");
+				if (dynamic(b, i)) {   /* (the growing area: dynalloc) */
+					ndyn++;
+					continue;
+				}
+				c = &f->con[i->arg[0].val];
 				asz = (asz + 15) & -16;
 				allocs = realloc(allocs, (nalloc + 1) * sizeof *allocs);
 				if (!allocs)
@@ -617,7 +777,9 @@ eligible(Fn *f)
 	retslot = ehslot + 16;
 	tlsslot = retslot + 8;
 	cfaslot = tlsslot + 8;
-	rsa = (cfaslot + 8 + 15) & -16;
+	dynslot = cfaslot + 8;
+	flagslot = dynslot + 8;
+	rsa = (flagslot + 8 + 15) & -16;
 	blitbuf = rsa + (f->vararg ? 176 : 0);
 	framesize = blitbuf + 64;
 	if (framesize > SLJIT_MAX_LOCAL_SIZE)
@@ -659,6 +821,12 @@ slot(Ref r)
 		return (Opd){treg[r.val], 0};
 	return SP(tbase + (sljit_sw)r.val * 8);
 }
+
+/* tiering (see hotcheck): the function's count, the blocks that end a loop (they jump back to an earlier block, or
+   to themselves), and the register the loops count in (0: in memory) */
+static SHot *curhot;
+static char *loopend;
+static sljit_s32 lcreg;
 
 /* Registers for the temporaries used most (no allocation: a temporary has its register for the whole function). The
    weight of a use or a definition is its block's: 10 for each loop around it, a loop being, in the IL's order of
@@ -719,6 +887,10 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 		USE(b->jmp.arg, bw[n]);
 	}
 #undef USE
+	int64_t lcw = 0;   /* tiering's count at the loop ends (hotcheck): a load and a store each, so twice the weight */
+	for (int n = 0; loopend && n < nb; n++)
+		if (loopend[blk[n]->id])
+			lcw += 2 * bw[n];
 	for (;;) {   /* the heaviest first (a few registers: a scan for each) */
 		int best = 0, isf;
 		for (int t = Tmp0; t < f->ntmp; t++)
@@ -727,6 +899,11 @@ regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
 				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < 6)
 					best = t;
 			}
+		if (lcw > 1 && !lcreg && nint + ni < 6
+		&& (!best || f->tmp[best].cls == Ks || f->tmp[best].cls == Kd || lcw >= wt[best])) {
+			lcreg = SLJIT_S(nint + ni++);
+			continue;
+		}
 		if (!best)
 			break;
 		if (f->tmp[best].cls == Ks || f->tmp[best].cls == Kd) {
@@ -778,6 +955,25 @@ symreg(Con *c, sljit_s32 reg)
 		sljit_emit_op2(C, SLJIT_ADD, reg, 0, reg, 0, SLJIT_MEM1(SLJIT_SP), tlsslot);
 	}
 	return (Opd){reg, 0};
+}
+
+/* With tiering, a call by name goes through a cell, call [reg], reg the cell's address (a patched constant): for an
+   sljit function of this context, the target word of its stub (so the call goes straight to its current code, sljit's
+   or, once tiered, MIR's, without the stub's jump); for anything else a word of the reference, its address. */
+static void
+cellref(Con *c, sljit_s32 reg)
+{
+	addref(c, 0, sljit_emit_const(C, SLJIT_MOV, reg, 0, 0), 0);
+	cur->ref[cur->nref - 1].cell = 1;
+}
+
+
+static int
+calledbycell(Ref r)
+{
+	Con *c;
+	return curhot && rtype(r) == RCon && (c = &fn->con[r.val])->type == CAddr && c->bits.i == 0
+	       && !(c->sym.type & SThr);
 }
 
 /* a symbol by name, as a constant of the IL */
@@ -879,6 +1075,11 @@ mov(int k, Opd d, Ref r)
 /* the last instruction a compare: its result's temporary and its condition, for a jnz of it */
 static int lastcmp = -1, lastcond;
 
+/* the function's dbgloc lines, when it has a source file (qbesljit_srcfile): a label at each */
+static int dbglines;
+static struct { struct sljit_label *l; uint32_t line; } *dlab;
+static size_t ndlab;
+
 static void
 cmp(Ins *i)
 {
@@ -954,27 +1155,46 @@ fsave(int back)
 }
 
 /* tiering: count down the function's SHot (on entry, and where a loop ends); at zero, tierhot out of line, then back
-   here. Only the scratch registers and the flags change, which hold nothing between instructions. */
-static SHot *curhot;
-static struct { struct sljit_jump *j; struct sljit_label *back; } *hots;
+   here. Only the scratch registers and the flags change, which hold nothing between instructions.
+   The entry decrements the count in memory. A loop end does too, unless regalloc gave the count a saved register
+   (lcreg: when the loop ends weigh more than a temporary would in it): the entry then loads the count into it after
+   its decrement, each loop end decrements the register, and each return stores it back. A decrement in memory is a
+   load and a store on one word (a dependency chain from iteration to iteration); the register's is one instruction.
+   The store back may undo decrements made meanwhile by calls of the function from this frame or by other threads;
+   the count only needs to run out at some point. */
+static struct { struct sljit_jump *j; struct sljit_label *back; int reload; } *hots;
 static size_t nhots;
-static char *loopend;   /* by block: it jumps back to an earlier block (or itself) */
 
 static void
-hotcheck(void)
+hotcheck(int loop)
 {
 	struct sljit_jump *j;
 
 	if (!curhot)
 		return;
-	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
-	sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
+	if (loop && lcreg) {
+		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, lcreg, 0, lcreg, 0, SLJIT_IMM, 1);
+	} else {
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)&curhot->count);
+		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
+	}
 	j = sljit_emit_jump(C, SLJIT_ZERO);
 	hots = realloc(hots, (nhots + 1) * sizeof *hots);
 	if (!hots)
 		abort();
 	hots[nhots].j = j;
+	hots[nhots].reload = loop && lcreg;
 	hots[nhots++].back = sljit_emit_label(C);
+	if (!loop && lcreg)   /* (after the entry's decrement, and after tierhot) */
+		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
+}
+
+/* before a return: the count in lcreg stored back */
+static void
+hotret(void)
+{
+	if (curhot && lcreg)
+		sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count, lcreg, 0);
 }
 
 /* tierhot for qsl_hotcall (qbesljit-<arch>.c), which keeps the floating point scratch registers around it */
@@ -997,6 +1217,8 @@ hotcalls(void)
 			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tierhot));
 			fsave(1);
 		}
+		if (hots[n].reload)
+			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&curhot->count);
 		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
 	}
 	nhots = 0;
@@ -1046,6 +1268,15 @@ xarg(int load, int a, int k)
 	qsl_argreg(C, load, a, k, argarea + 8 * a);
 }
 
+/* this thread's flag of a landed exception (ehtest's mode 2) at its offset from the thread pointer (qsl_tpoff) */
+static int32_t ehtlsoff;
+
+static int
+tlsflagoff(void)
+{
+	return qsl_tpoff(qmsl_ehflag(), &ehtlsoff);
+}
+
 /* ---- calls ---- */
 
 /* an argument's or a parameter's integer value of op (arg, argsb, ...) into reg, its extension done */
@@ -1091,35 +1322,65 @@ ehafter(void)
 	csites[ncsite++] = (CSite){csa, sljit_emit_label(C), cspad};
 }
 
+/* The test after a call with a landing pad (ehmode, chosen by qbesljit_fn):
+   0  qbemir.eh.pending, the count of every thread's landed exceptions: a stub of its own for each call, which goes back
+      after the call when the exception was another thread's;
+   1  this thread's flag (qbemir.c's eh_has), through its address, which the function asks for on entry
+      (qbemir.eh.flag) and keeps in flagslot: MIR's choice for a function with many such calls (qmsl_ehshared);
+   2  the same flag at its fixed offset from the thread pointer (qsl_tptest; x86-64: cmp qword fs:[off], 0; riscv64:
+      ld from tp): no call on entry.
+   The flag is exact, so in 1 and 2 every call of a pad goes to one dispatch of that pad. */
+static int ehmode;
+
 static void
 ehtest(void)
 {
-	Con c;
+	struct sljit_jump *j;
 	if (!csentry || cspad < 0)
 		return;
-	c = namecon("qbemir.eh.pending");
-	symreg(&c, SLJIT_R0);
+	if (ehmode == 0) {
+		Con c = namecon("qbemir.eh.pending");
+		symreg(&c, SLJIT_R0);
+		j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
+	} else if (ehmode == 1) {
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), flagslot);
+		j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
+	} else
+		j = qsl_tptest(C, ehtlsoff);
 	stubs = realloc(stubs, (nstub + 1) * sizeof *stubs);
 	if (!stubs)
 		abort();
-	stubs[nstub].j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
-	stubs[nstub].back = sljit_emit_label(C);
+	stubs[nstub].j = j;
+	stubs[nstub].back = ehmode ? 0 : sljit_emit_label(C);
 	stubs[nstub++].pad = cspad;
 }
 
-/* after the blocks: each stub takes this thread's exception (none: another thread's, back after the call) and its
-   selector, then goes to the pad */
+/* after the blocks: each stub takes this thread's exception (none: another thread's, back after the call, the float
+   temporaries in registers as they were) and its selector, then goes to the pad; with the flag, one per pad */
 static void jumpto(Blk *, struct sljit_jump *);
 
 static void
 ehstubs(void)
 {
 	for (size_t n = 0; n < nstub; n++) {
-		sljit_set_label(stubs[n].j, sljit_emit_label(C));
+		if (!stubs[n].j)   /* (a pad's dispatch made already) */
+			continue;
+		struct sljit_label *at = sljit_emit_label(C);
+		sljit_set_label(stubs[n].j, at);
+		if (ehmode)
+			for (size_t m = n + 1; m < nstub; m++)
+				if (stubs[m].pad == stubs[n].pad) {
+					sljit_set_label(stubs[m].j, at);
+					stubs[m].j = 0;
+				}
+		if (!ehmode)
+			fsave(0);
 		named("qbemir.eh.take", SLJIT_ARGS0(P));
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot, SLJIT_R0, 0);
-		fsave(1);
-		sljit_set_label(sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), stubs[n].back);
+		if (!ehmode) {
+			fsave(1);
+			sljit_set_label(sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), stubs[n].back);
+		}
 		named("qbemir.eh.sel", SLJIT_ARGS0(W));
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot + 8, SLJIT_R0, 0);
 		fsave(1);
@@ -1157,7 +1418,10 @@ callop(Ins *i, Ins *a0, Ins *a1)
 	}
 	fsave(0);
 	ehbefore(i);
-	if (rtype(f) == RCon && (c = &fn->con[f.val])->type == CAddr && c->bits.i == 0)
+	if (calledbycell(f)) {
+		cellref(&fn->con[f.val], SLJIT_R4);
+		sljit_emit_icall(C, SLJIT_CALL, types, SLJIT_MEM1(SLJIT_R4), 0);
+	} else if (rtype(f) == RCon && (c = &fn->con[f.val])->type == CAddr && c->bits.i == 0)
 		addref(c, 1, 0, sljit_emit_call(C, SLJIT_CALL | SLJIT_REWRITABLE_JUMP, types));
 	else {
 		Opd t = iop(f, SLJIT_R4);
@@ -1265,7 +1529,11 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, v.a, v.w);
 		}
 	fsave(0);
-	inreg(i->arg[0], qsl_callreg);
+	if (calledbycell(i->arg[0])) {
+		cellref(&fn->con[i->arg[0].val], qsl_callreg);
+		sljit_emit_op1(C, SLJIT_MOV, qsl_callreg, 0, SLJIT_MEM1(qsl_callreg), 0);
+	} else
+		inreg(i->arg[0], qsl_callreg);
 	ehbefore(i);
 	qsl_callpre(C);
 	for (int r = 0; r < NAREG; r++)
@@ -1526,6 +1794,17 @@ instr(Ins *i)
 		sljit_emit_fop1(C, op | (k == Ks ? SLJIT_32 : 0), d.a, d.w, a.a, a.w);
 		return;
 	case Oalloc4: case Oalloc8: case Oalloc16:
+		if (dynamic(curblk, i)) {   /* a block of the frame's growing area */
+			a = iop(i->arg[0], SLJIT_R1);
+			if (a.a != SLJIT_R1)
+				sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, a.a, a.w);
+			sljit_get_local_base(C, SLJIT_R0, 0, dynslot);
+			fsave(0);
+			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(dynalloc));
+			fsave(1);
+			sljit_emit_op1(C, SLJIT_MOV, d.a, d.w, SLJIT_RETURN_REG, 0);
+			return;
+		}
 		sljit_get_local_base(C, d.a, d.w, allocbase + allocs[atalloc++]);
 		return;
 	case Oxadd: {
@@ -1589,7 +1868,15 @@ instr(Ins *i)
 			sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_MEM1(SLJIT_R2), 0);
 		return;
 	}
-	case Odbgloc:
+	case Odbgloc:   /* a line: a label, whose address is the line's (only with a source file, for GDB) */
+		if (dbglines && i->arg[0].val > 0) {
+			dlab = realloc(dlab, (ndlab + 1) * sizeof *dlab);
+			if (!dlab)
+				abort();
+			dlab[ndlab].l = sljit_emit_label(C);
+			dlab[ndlab++].line = (uint32_t)i->arg[0].val;
+		}
+		return;
 	case Onop:
 		return;
 	}
@@ -1616,6 +1903,21 @@ phicopies(Blk *b, Blk *s)
 		mov(p->cls, direct[s->id] ? slot(p->to) : SP((sljit_sw)p->visit), phiarg(p, b));
 }
 
+/* before a return: the dynamic allocs' area freed (the result is in its slot or register, or copied already) */
+static void
+dynret(void)
+{
+	struct sljit_jump *none;
+	if (!ndyn)
+		return;
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), dynslot);
+	none = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+	fsave(0);
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(dynfree));
+	fsave(1);
+	sljit_set_label(none, sljit_emit_label(C));
+}
+
 /* the function's aggregate result: copied to the hidden pointer and that returned, or its parts in the result
    registers (rax, rdx, xmm0 and xmm1; a0, a1, fa0, fa1), from the argument area, for an sljit return that leaves them */
 static void
@@ -1628,10 +1930,14 @@ retaggr(Ref r)
 	if (inmem) {
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), retslot);
 		copyb(SLJIT_R0, 0, SLJIT_R1, 0, (int64_t)l.size);
+		hotret();
+		dynret();
 		sljit_emit_return(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), retslot);
 		return;
 	}
 	copyb(SLJIT_SP, argarea, SLJIT_R1, 0, (int64_t)l.size);
+	hotret();
+	dynret();
 	for (int n = 0, ni = 0, nf = 0; n < l.ncls; n++)
 		if (l.cls[n] == Ks || l.cls[n] == Kd)
 			qsl_retreg(C, 1, 1, nf++, l.cls[n], argarea + l.poff[n]);
@@ -1698,6 +2004,8 @@ jump(Blk *b)
 		named("abort", SLJIT_ARGS0V());
 		return;
 	case Jret0:
+		hotret();
+		dynret();
 		if (retop == SLJIT_MOV_F64 || retop == SLJIT_MOV_F32) {
 			sljit_emit_fset64(C, SLJIT_FR0, 0);
 			sljit_emit_return(C, retop, SLJIT_FR0, 0);
@@ -1713,6 +2021,8 @@ jump(Blk *b)
 		static const int rk[] = {Kw, Kl, Ks, Kd, Kw, Kw, Kw, Kw};
 		static const sljit_s32 ext[] = {SLJIT_MOV32_S8, SLJIT_MOV32_U8, SLJIT_MOV32_S16, SLJIT_MOV32_U16};
 		int k = rk[b->jmp.type - Jretw];
+		hotret();
+		dynret();
 		if (k == Ks || k == Kd) {
 			a = fop(b->jmp.arg, k, SLJIT_FR0);
 			sljit_emit_return(C, retop, a.a, a.w);
@@ -1962,6 +2272,8 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	fn = f;
 	s->lastref = 0;
 	memset(&sf, 0, sizeof sf);
+	dbglines = s->srcfile != 0;
+	ndlab = 0;
 	cur = &sf;
 	loops(f);
 	ehsetup(f);
@@ -1979,6 +2291,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		if (s->debug)
 			fprintf(stderr, "qbemir sljit: $%s: MIR's: %s\n", f->name, why);
 		return 0;
+	}
+	ehmode = 0;
+	if (ehkind && npads) {   /* the test after a call with a landing pad (ehtest) */
+		int n = 0, entry, min = qmsl_ehshared();
+		for (b = f->start; b && n < min; b = b->link)
+			for (i = b->ins; i < &b->ins[b->nins]; i++)
+				n += i->op == Ocall && callsite(b, i, &entry) >= 0 && entry;
+		ehmode = s->ehtls ? 2 : n >= min;
 	}
 	C = sljit_create_compiler(NULL);
 	if (!C)
@@ -2017,6 +2337,15 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	xat = 0;
 	atalloc = 0;
 	ncsite = nstub = 0;
+	lcreg = 0;
+	if (s->tier) {   /* tiering: loopend[b] when b jumps back (a loop's last block: it counts) */
+		loopend = xalloc(f->nblk + 1);
+		for (b = f->start; b; b = b->link) {
+			loopend[b->id] = (b->s1 && bpos[b->s1->id] <= bpos[b->id]) || (b->s2 && bpos[b->s2->id] <= bpos[b->id]);
+			for (uint n = 0; n < b->ntab; n++)
+				loopend[b->id] |= bpos[b->tab[n]->id] <= bpos[b->id];
+		}
+	}
 	if (!getenv("QBEMIR_SLJIT_NOREG"))
 		regalloc(f, nint, &nsaved, &nfloat);
 	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), nint + nsaved, (sljit_s32)framesize);
@@ -2036,23 +2365,23 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		if (needtls)   /* (after the parameters: the call keeps no float register) */
 			tlsbase();
 	}
+	if (ehmode == 1) {   /* this thread's flag of a landed exception */
+		fsave(0);
+		named("qbemir.eh.flag", SLJIT_ARGS0(P));
+		fsave(1);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), flagslot, SLJIT_R0, 0);
+	}
+	if (ndyn)   /* the dynamic allocs' area: none yet */
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), dynslot, SLJIT_IMM, 0);
+	sf.dyn = ndyn > 0;
+	sf.dynoff = dynslot;
 	curhot = 0;
 	if (s->tier) {   /* tiering: count the entry; loopend[b] when b jumps back (a loop's last block) */
 		curhot = xalloc(sizeof *curhot);
 		curhot->count = (int32_t)s->tier;
 		curhot->s = s;
 		sf.hot = curhot;
-		hotcheck();
-		loopend = xalloc(f->nblk + 1);
-		int *pos = xalloc((f->nblk + 1) * sizeof *pos), np = 0;
-		for (b = f->start; b; b = b->link)
-			pos[b->id] = np++;
-		for (b = f->start; b; b = b->link) {
-			loopend[b->id] = (b->s1 && pos[b->s1->id] <= pos[b->id]) || (b->s2 && pos[b->s2->id] <= pos[b->id]);
-			for (uint n = 0; n < b->ntab; n++)
-				loopend[b->id] |= pos[b->tab[n]->id] <= pos[b->id];
-		}
-		free(pos);
+		hotcheck(0);
 	}
 	lbl = xalloc(f->nblk * sizeof *lbl);
 	njmps = 0;
@@ -2094,7 +2423,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 				sljit_emit_op1(C, movop(p->cls), d.a, d.w, SLJIT_MEM1(SLJIT_SP), p->visit);
 		}
 		if (curhot && loopend[b->id])
-			hotcheck();
+			hotcheck(1);
 		i = b->ins;
 		if (b == f->start)
 			i += npar;
@@ -2140,6 +2469,11 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			sf.ref[r].at = sf.ref[r].call ? sljit_get_jump_addr(sf.ref[r].j) : sljit_get_const_addr(sf.ref[r].k);
 		if (cfa)
 			cfaat = sljit_get_const_addr(cfa);
+		if (ndlab && (sf.lines = malloc(ndlab * sizeof *sf.lines))) {
+			for (size_t n = 0; n < ndlab; n++)   /* (the file: its number in gdbreg's object) */
+				sf.lines[sf.nline++] = (QbemirGdbLine){sljit_get_label_addr(dlab[n].l), 0, dlab[n].line};
+			sf.file = strdup(s->srcfile);
+		}
 		if (ehkind)
 			sf.eh = ehtables(f, sf.code);
 	}
@@ -2162,6 +2496,9 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	stubs = 0;
 	free(jmps);
 	jmps = 0;
+	free(dlab);
+	dlab = 0;
+	ndlab = 0;
 	free(loopend);
 	loopend = 0;
 	curhot = 0;
@@ -2186,7 +2523,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	if (cfaat)   /* where the stack arguments are */
 		sljit_set_const(cfaat, SLJIT_MOV, (sljit_sw)g.cfa, sf.xoff);
 	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
-		sf.frame = frame(sf.code, sf.len, &g, 0, 0);
+		sf.frame = frame(sf.code, sf.len, &g, dynreg(&sf, 0), 0);
 		__register_frame(sf.frame);
 	}
 	sf.name = plainname(f->name);
@@ -2196,8 +2533,11 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	s->fn[s->nfn++] = sf;
 	s->made++;
 	s->ms += now() - t0;
-	if (s->debug)
-		fprintf(stderr, "qbemir sljit: $%s: %zu bytes\n", f->name, sf.len);
+	if (s->debug) {   /* (with the test after calls with landing pads: ehtest) */
+		static const char *eh[] = {", eh count", ", eh flag", ", eh tls"};
+		fprintf(stderr, "qbemir sljit: $%s: %zu bytes%s%s\n", f->name, sf.len, ehkind && npads ? eh[ehmode] : "",
+		        sf.dyn ? ", dynamic allocs" : "");
+	}
 	if (s->debug > 1)   /* QBEMIR_SLJIT_DEBUG=2: the code, in hex */
 		for (size_t n = 0; n < sf.len; n++)
 			fprintf(stderr, "%02x%s", ((unsigned char *)sf.code)[n], n + 1 < sf.len ? " " : "\n");
@@ -2245,7 +2585,7 @@ ehlink(SFn *f)
 	e->lsda = qmsl_lsda(e->site, e->nsite, e->act, e->nact, e->types, ty, e->nty, e->spec, e->nspec);
 	free(ty);
 	qsl_prologue(f->code, f->len, &g);
-	f->frame = frame(f->code, f->len, &g, e->pers, e->lsda);
+	f->frame = frame(f->code, f->len, &g, dynreg(f, e->pers), e->lsda);
 	__register_frame(f->frame);
 }
 
@@ -2253,6 +2593,13 @@ void
 qbesljit_gdb(QbeSljit *s, int on)
 {
 	s->gdb = on;
+}
+
+void
+qbesljit_srcfile(QbeSljit *s, const char *file)
+{
+	free(s->srcfile);
+	s->srcfile = file ? strdup(file) : 0;
 }
 
 /* GDB's JIT interface: the functions linked since the last call, in one object (see qbemir-elf.h), each with the FDE
@@ -2292,7 +2639,31 @@ gdbreg(QbeSljit *s, size_t from)
 			fr[k++] = 0;
 		}
 	}
-	void *o = k ? qbemir_gdb_add(k, nm, code, len, fr) : 0;
+	/* the line tables: the functions' files, each once, and their rows */
+	const char **files = xalloc(cap * sizeof *files);
+	size_t nfile = 0, nline = 0;
+	for (size_t n = from; n < s->nfn; n++)
+		nline += s->fn[n].linked ? s->fn[n].nline : 0;
+	QbemirGdbLine *lines = xalloc((nline + 1) * sizeof *lines);
+	nline = 0;
+	for (size_t n = from; n < s->nfn; n++) {
+		SFn *f = &s->fn[n];
+		size_t fi;
+		if (!f->linked || !f->nline)
+			continue;
+		for (fi = 0; fi < nfile && strcmp(files[fi], f->file) != 0; fi++)
+			;
+		if (fi == nfile)
+			files[nfile++] = f->file;
+		for (size_t r = 0; r < f->nline; r++) {
+			lines[nline] = f->lines[r];
+			lines[nline++].file = (uint32_t)fi;
+		}
+	}
+	QbemirGdbExtra ex = {.files = files, .nfile = nfile, .lines = lines, .nline = nline};
+	void *o = k ? qbemir_gdb_addx(k, nm, code, len, fr, nline ? &ex : 0) : 0;
+	free(files);
+	free(lines);
 	if (o) {
 		s->gdbobj = realloc(s->gdbobj, (s->ngdbobj + 1) * sizeof *s->gdbobj);
 		if (!s->gdbobj)
@@ -2323,7 +2694,15 @@ qbesljit_link(QbeSljit *s)
 			sljit_uw v = (x->item ? (sljit_uw)(uintptr_t)x->item->addr : 0) + (sljit_uw)x->off;
 			if (x->tyid)
 				continue;
-			if (x->call)
+			if (x->cell) {   /* the stub's target word, or the reference's own */
+				if (isstub(s, v))
+					v += qsl_stubto;
+				else {
+					x->cellv = v;
+					v = (sljit_uw)(uintptr_t)&x->cellv;
+				}
+				sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, f->xoff);
+			} else if (x->call)
 				sljit_set_jump_addr(x->at, v, f->xoff);
 			else
 				sljit_set_const(x->at, SLJIT_MOV, (sljit_sw)v, f->xoff);

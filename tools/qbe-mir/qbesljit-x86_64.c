@@ -262,3 +262,26 @@ qsl_hotcall(void)
 {
 	return (void *)qbesljit_hotsave;
 }
+
+/* this thread's flag of a landed exception at fs:off: the thread pointer is fs:0 (the TCB's own address) */
+int
+qsl_tpoff(void *addr, int32_t *off)
+{
+	uintptr_t tp;
+	__asm__("mov %%fs:0, %0" : "=r"(tp));
+	intptr_t o = (intptr_t)((uintptr_t)addr - tp);
+	if (o == 0 || o != (int32_t)o)
+		return 0;
+	*off = (int32_t)o;
+	return 1;
+}
+
+/* cmp qword fs:[off], 0, and a jump when not 0 */
+struct sljit_jump *
+qsl_tptest(struct sljit_compiler *C, int32_t off)
+{
+	unsigned char b[10] = {0x64, 0x48, 0x83, 0x3c, 0x25, 0, 0, 0, 0, 0};
+	memcpy(b + 5, &off, 4);
+	sljit_emit_op_custom(C, b, 10);
+	return sljit_emit_jump(C, SLJIT_NOT_EQUAL);
+}

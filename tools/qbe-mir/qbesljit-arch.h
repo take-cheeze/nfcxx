@@ -1,6 +1,16 @@
 /* qbesljit's per-target pieces (docs/notes/qbe-mir.md, "Targets"): what qbesljit.c asks of the target it is built
    for, in qbesljit-<arch>.c (x86_64, riscv64, ...), which scripts/setup-qbe-mir.sh builds with it. Internal to
-   qbemir. Included after sljitLir.h, mir.h, mir-gen.h and QBE's all.h. */
+   qbemir. Included after sljitLir.h, mir.h, mir-gen.h and QBE's all.h.
+
+   The interface (a new target defines all of it; each item is described below):
+     calls and parameters   qsl_abi, qsl_nint, qsl_nfp, qsl_valist, qsl_vafn, Loc, qsl_aggclass (qbesljit.c's),
+                            qsl_classify, qsl_argreg, qsl_retreg, qsl_vasave, qsl_callreg, qsl_callpre, qsl_call
+     code size              qsl_codesize
+     unwinding              QslPrologue, qsl_prologue
+     exceptions             qsl_tpoff, qsl_tptest (0 from qsl_tpoff: the flag through its address instead)
+     tiering                qsl_stubsize, qsl_stubto, qsl_stubinit, qsl_hotcall
+   A target with qsl_abi 0 leaves to MIR what sljit's own calls cannot do; its qsl_classify ... qsl_call are then not
+   called (they may abort). */
 #ifndef QBESLJIT_ARCH_H
 #define QBESLJIT_ARCH_H
 
@@ -59,9 +69,18 @@ typedef struct {
 } QslPrologue;
 int qsl_prologue(const unsigned char *p, size_t len, QslPrologue *g);
 
+/* ---- exceptions ----
+   The test after a call with a landing pad, of this thread's flag of a landed exception (an initial-exec
+   thread-local, qbemir.c's eh_has) at a fixed offset from the thread pointer: qsl_tpoff, whether addr (the flag as
+   this thread sees it) is at one the test can reach, and that offset; qsl_tptest, the test, a jump taken when the
+   word at the thread pointer + off is not 0 (it may use SLJIT_R0 and the flags) */
+int qsl_tpoff(void *addr, int32_t *off);
+struct sljit_jump *qsl_tptest(struct sljit_compiler *c, int32_t off);
+
 /* ---- tiering ----
    a function's tier-up stub: qsl_stubsize bytes, the code qsl_stubinit writes, which jumps to the 8-byte target at
-   offset qsl_stubto (aligned); qsl_hotcall: tierhot with the floating point scratch registers kept (it calls
+   offset qsl_stubto (aligned; a call through the stub's cell reads it there too, qbesljit places each stub at a
+   16-byte boundary); qsl_hotcall: tierhot with the floating point scratch registers kept (it calls
    qbesljit_tierhot), or 0 */
 extern const size_t qsl_stubsize, qsl_stubto;
 void qsl_stubinit(unsigned char *p);

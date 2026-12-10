@@ -180,6 +180,28 @@ class Engine {
   }
   void eval_void(const std::string& code) { run(code, std::string(), nullptr); }
 
+  // ---- releasing snippets (opt-in) -----------------------------------------------------------
+  // A loaded snippet's code stays loaded: until ~Engine on the shared-object route (dlclose), until the process exits on the
+  // qbemir route, because what the snippet made may still point into it (an object with a vtable or a function pointer from the
+  // snippet, a pointer to its static data). forget unloads one snippet now, when the caller promises that nothing points into its
+  // code or data any more and no call is in it: its static destructors run (newest first) and its code is freed (dlclose; on
+  // the qbemir route qbemir_fini and qbemir_free). A later eval of the same text loads it again, from the caches. The snippet is
+  // named as eval names it: its text and its result type (void by default). False when it is not loaded, is running (a
+  // re-entrant eval), or is kept: on the qbemir route, code that imports atexit, on_exit or a thread_local destructor (a
+  // handler that cannot be run early) stays until the process exits.
+  template <class R = void>
+  bool forget(const std::string& code) {
+    if constexpr (std::is_void_v<R>) return forget_source(generate(code, std::string()));
+    else return forget_source(generate(code, detail::type_name_of<R>()));
+  }
+  bool forget(const std::string& code, const std::string& r_type) { return forget_source(generate(code, r_type)); }
+  // Keeps at most N snippets loaded (0, the default: no limit): after each eval the least recently used ones beyond N are
+  // forgotten, so the caller makes forget's promise for every snippet of this engine once its eval has returned.
+  Engine& set_max_loaded(unsigned n);
+  // Snippets loaded now, and forgotten (unloaded) so far.
+  unsigned loaded() const;
+  unsigned forgotten() const;
+
   // ---- introspection (for tests and debugging) -----------------------------------------------
   // The translation unit eval would compile for this code and result type ("" for void).
   std::string generate(const std::string& code, const std::string& r_type) const;
@@ -229,6 +251,7 @@ class Engine {
   Engine& bind_function(const std::string& name, const std::string& ret, const std::vector<std::string>& args,
                         void* thunk, void* state, std::unique_ptr<void, void (*)(void*)> keep);
   void run(const std::string& code, const std::string& r_type, void* result);
+  bool forget_source(const std::string& src);
 
   struct Impl;
   std::unique_ptr<Impl> p_;

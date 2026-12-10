@@ -9,6 +9,7 @@
 #   code-relocs     MIR_gen_set_relocatable: code without folded addresses and its relocations (the code cache)
 #   ra-gap-search   the register allocator in less time on long functions (the same code)
 #   lazy-gen-lock   lazy generation one function at a time (threads)
+#   code-hook-lines mark insns and their code offsets reported to the code hook (line numbers for gdb)
 # The submodule follows nfcxx, the branch merging them (.gitmodules). sljit (the submodule 3rd/sljit, upstream
 # zherczeg/sljit) is the baseline tier's code generator (tools/qbe-mir/qbesljit.c, qbemir_sljit). QBE's parse.c,
 # util.c and cfg.c come from 3rd/qbe as they are: parse-hooks.h turns parse.c's exit on an error into a return.
