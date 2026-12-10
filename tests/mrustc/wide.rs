@@ -31,6 +31,11 @@ fn main() {
     println!("{:x} {:x}", a.rotate_left(r * 0), c.rotate_left(r + 64));
     let (f, g) = std::hint::black_box((1.5f64, -2.0f64));
     println!("{} {} {} {} {}", f.min(g), f.max(g), f.copysign(g), f64::INFINITY > f, f64::NAN.is_nan());
+    println!("{} {} {} {} {} {}", a as f64, c as f32, a as u16, c as i64, (g * 1e20) as i128, c as u128);
+    let big = std::hint::black_box(u128::MAX - 5);
+    println!("{} {} {} {}", big.saturating_add(a), a.saturating_sub(big), a.saturating_add(7), big.saturating_sub(a));
+    println!("{} {} {} {}", c.saturating_sub(a as i128), (-c).saturating_add(a as i128), c.saturating_add(5), (-c).saturating_sub(5));
+    println!("{} {}", (g as f32) as f64 * 0.5, f * 5.0 % (f + 0.5));
     println!("{} {} {}", order(1, 2), order(2, 2), order(3, 2));
     println!("{:?} {}", (-1i32).cmp(&5), "abcdef".contains("cd"));
     let mut v: Vec<u8> = Vec::new();

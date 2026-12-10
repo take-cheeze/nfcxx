@@ -91,6 +91,8 @@ def type_size_align(ty, types)
   if ty.start_with?("[") && ty.end_with?("]")
     return [16, 8]
   end
+  # A function item's type (`fn NAME`, a struct field of a closure that captured it) is zero-sized; a pointer is 8.
+  return [0, 1] if ty.match?(/\Afn\s+[A-Za-z_]/)
   if ty.start_with?("fn")
     return [8,8]
   end
@@ -316,16 +318,19 @@ def place_type(expr, types, locals, params)
   p = parse_place(expr)
   t = nil
   if p[:root].start_with?("STATIC_") || (p[:root] =~ /^[A-Z]/ && local_type(p[:root], locals, params).nil?)
-    return nil
+    # A static: its declared type, when the dump has it.
+    t = static_type(p[:root])
+    return nil if t.nil?
   end
-  t = local_type(p[:root], locals, params)
+  t ||= local_type(p[:root], locals, params)
   return nil if t.nil?
   cur = t.strip
   (p[:ops] || p[:wrappers]).each do |w|
     if w[:k] == :deref
-      inner, _ = type_deref_once(cur, types)
+      inner, kind = type_deref_once(cur, types)
       return nil if inner.nil?
-      cur = inner.strip
+      # Through a slice pointer the place is the slice: an index or a field (a constant index) then gives an element.
+      cur = kind == :slice_elem && cur !~ /\A\[/ ? "[#{inner.strip}]" : inner.strip
     else
       cur = apply_wrapper_ty(cur, w, types)
       return nil if cur.nil?
@@ -508,12 +513,14 @@ def store_place(expr, val, vty, types, locals, params, param_reg, stmts, regi)
     if vpt.nil? && val.to_s.match?(/^%/)
       vpt = nil
     end
+    flt = ->(t) { t == "float" || t == "double" }
     if !vpt.nil? && vpt != pt && !vpt.start_with?("(") && !pt.start_with?("(")
+      op = flt.(pt) && flt.(vpt) ? "fconv" : (flt.(pt) ? (vpt.include?("unsigned") ? "u2f" : "i2f") : (flt.(vpt) ? "cf2i" : "iconv"))
       r = regi; regi += 1
-      stmts << "(let %#{r} #{pt} (iconv #{pt} #{val}))"
+      stmts << "(let %#{r} #{pt} (#{op} #{pt} #{val}))"
       val = "%#{r}"
     elsif vpt.nil? && val.to_s.start_with?("%")
-      vint = {"signed_char"=>8, "unsigned_char"=>8, "short"=>16, "unsigned_short"=>16, "int"=>32, "unsigned_int"=>32, "long"=>64, "unsigned_long"=>64, "float"=>32, "double"=>64, "bool"=>1}[pt]
+      vint = {"signed_char"=>8, "unsigned_char"=>8, "short"=>16, "unsigned_short"=>16, "int"=>32, "unsigned_int"=>32, "long"=>64, "unsigned_long"=>64, "bool"=>1}[pt]
       if vint && vint < 64
         r = regi; regi += 1
         stmts << "(let %#{r} #{pt} (iconv #{pt} #{val}))"
@@ -1078,7 +1085,7 @@ def eval_binop(op, l, r, types, locals, params, param_reg, stmts, regi, hint_ty 
   when "-" then is_float ? "(fsub #{ty} #{lt} #{rt})" : "(wsub #{ty} #{lt} #{rt})"
   when "*" then is_float ? "(fmul #{ty} #{lt} #{rt})" : "(wmul #{ty} #{lt} #{rt})"
   when "/" then is_float ? "(fdiv #{ty} #{lt} #{rt})" : "(cdiv #{ty} #{lt} #{rt})"
-  when "%" then "(crem #{ty} #{lt} #{rt})"
+  when "%" then is_float ? "(call #{ty} &\"#{ty == "float" ? "fmodf" : "fmod"}\" #{lt} #{rt})" : "(crem #{ty} #{lt} #{rt})"
   when "&" then "(and #{ty} #{lt} #{rt})"
   when "|" then "(or #{ty} #{lt} #{rt})"
   when "^" then "(xor #{ty} #{lt} #{rt})"
@@ -1148,6 +1155,7 @@ def eval_rvalue_operand(expr, types, locals, params, param_reg, stmts, regi, lin
   m = expr.match(/^BINOP\s+(.+?)\s+(<=?|>=?|==|!=|<<|>>|[+\-*\/%&|^])\s+(.+)$/)
   if m
     code, ty, regi = eval_binop(m[2], m[1].strip, m[3].strip, types, locals, params, param_reg, stmts, regi, $binop_hint)
+    $binop_ty = ty
     return [code, regi]
   end
   if expr.start_with?("ADDROF")
@@ -1762,7 +1770,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       return regi
     end
     ret_active = pathb_ret != "void" || $agg_ret
-    composite = rhs.start_with?("ENUM") || rhs.start_with?("{") || rhs.start_with?("UNION") || rhs.start_with?('"') || rhs.start_with?("MAKEDST") || rhs.start_with?("CAST") || rhs.start_with?("DSTPTR") || rhs.start_with?("DSTMETA") || (rhs.start_with?("(") && rhs.include?(","))
+    composite = rhs.start_with?("ENUM") || rhs.start_with?("{") || rhs.start_with?("UNION") || rhs.start_with?('"') || rhs.start_with?("MAKEDST") || rhs.start_with?("CAST") || rhs.start_with?("DSTPTR") || rhs.start_with?("DSTMETA") || (rhs.start_with?("(") && rhs.include?(",")) || (rhs.start_with?("[") && rhs.end_with?("]"))
     if composite && ret_active
       regi = store_rvalue("$\"retval\"", rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
       unless $agg_ret
@@ -1995,7 +2003,6 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     dst_ty = place_type(dst_place, types, locals, params)
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
     flds.each_with_index do |f, i|
-      fvv, regi = eval_rvalue_operand(f, types, locals, params, param_reg, stmts, regi, lines)
       fvt = nil; foff = i * 8
       if dst_ty && types.key?(dst_ty) && types[dst_ty][:fields][i]
         foff = types[dst_ty][:fields][i][:off]
@@ -2004,6 +2011,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
         fvt = place_type(f, types, locals, params)
       end
       next if fvt && is_zst_ty(fvt, types)
+      fvv, regi = eval_rvalue_operand(f, types, locals, params, param_reg, stmts, regi, lines)
       fsz2, _ = fvt ? type_size_align(fvt, types) : [8,8]
       fpt2 = fvt ? rust_type_to_pathb(fvt, types) : "unsigned_long"
       faddr = foff == 0 ? addr : begin r = regi; regi += 1; stmts << "(let %#{r} (ptr #{fpt2}) (offset #{addr} #{foff}))"; "%#{r}"; end
@@ -2042,6 +2050,34 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       dpt = rust_type_to_pathb(dt, types)
       spt = sty ? rust_type_to_pathb(sty, types) : nil
       val = svv
+      is128 = ->(t) { t == "(struct \"i128\")" || t == "(struct \"u128\")" }
+      if is128.(spt || "") && !dpt.start_with?("(")
+        # From a 128-bit value (svv is its address): a float through libgcc (__float[un]ti[sd]f), an integer is the
+        # low half truncated.
+        if dpt == "float" || dpt == "double"
+          fn = "__float#{spt.include?("u128") ? "un" : ""}ti#{dpt == "float" ? "s" : "d"}f"
+          r = regi; regi += 1
+          stmts << "(let %#{r} #{dpt} (call #{dpt} &\"#{fn}\" (byval #{spt} #{svv})))"
+        else
+          lo = regi; r = regi + 1; regi += 2
+          stmts << "(let %#{lo} unsigned_long (load unsigned_long #{svv}))"
+          stmts << "(let %#{r} #{dpt} (iconv #{dpt} %#{lo}))"
+        end
+        return store_place(dst_place, "%#{r}", dpt, types, locals, params, param_reg, stmts, regi)
+      end
+      if is128.(dpt) && (spt == "float" || spt == "double")
+        # To a 128-bit integer from a float: libgcc's __fix[uns][sd]fti (an out-of-range value is not saturated as
+        # Rust's `as` saturates it).
+        addr0, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
+        fn = "__fix#{dpt.include?("u128") ? "uns" : ""}#{spt == "float" ? "s" : "d"}fti"
+        stmts << "(eval (call void &\"#{fn}\" (sret #{dpt} #{addr0}) #{svv}))"
+        return regi
+      end
+      if is128.(dpt) && is128.(spt || "")
+        addr0, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
+        stmts << "(copy 16 #{addr0} #{svv})"
+        return regi
+      end
       if (dt == "i128" || dt == "u128") && !(spt || "").start_with?("(struct")
         addr0, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
         r = regi; regi += 1
@@ -2097,6 +2133,10 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
         elsif ((spt || "") == "float" || (spt || "") == "double") && !(dpt.include?("float") || dpt == "double")
           r = regi; regi += 1
           stmts << "(let %#{r} #{dpt} (cf2i #{dpt} #{svv}))"
+          val = "%#{r}"
+        elsif ((spt || "") == "float" || (spt || "") == "double") && (dpt == "float" || dpt == "double")
+          r = regi; regi += 1
+          stmts << "(let %#{r} #{dpt} (fconv #{dpt} #{svv}))"
           val = "%#{r}"
         else
           r = regi; regi += 1
@@ -2215,10 +2255,8 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     flds = inner.empty? ? [] : split_top(inner)
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
     el_ty = nil
-    dst_t0 = place_type(dst_place, types, locals, params)
-    if dst_t0 && dst_t0.include?(";")
-      el_ty = dst_t0[1...-1].split(";", 2)[0].strip rescue nil
-    end
+    dst_t0 = dst_place == "$\"retval\"" ? $cur_ret : place_type(dst_place, types, locals, params)
+    el_ty = (ap = array_parts(dst_t0 || "")) ? ap[0] : nil
     flds.each_with_index do |f, i|
       fvv, regi = eval_rvalue_operand(f, types, locals, params, param_reg, stmts, regi, lines)
       fty = el_ty || place_type(f, types, locals, params)
@@ -2253,11 +2291,14 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
   end
   $binop_hint = hint
   $borrow_dst = dst_place.strip
+  $binop_ty = nil
   val, regi = eval_rvalue_operand(rhs, types, locals, params, param_reg, stmts, regi, lines)
   $binop_hint = nil
   $borrow_dst = nil
   vty = place_type(rhs, types, locals, params)
   vpt = vty ? rust_type_to_pathb(vty, types) : nil
+  # A binop's value has the type it was computed in (the destination's type may not be known).
+  vpt ||= $binop_ty if bm && !["==", "!=", "<", "<=", ">", ">="].include?(bm[2]) && $binop_ty && !$binop_ty.start_with?("(")
   if val.start_with?("(") && !val.start_with?("(const") && !val.start_with?("(load")
     vpt2 = vpt
     if vpt2.nil? || vpt2.start_with?("(")
@@ -2272,6 +2313,40 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
   end
   regi = store_place(dst_place, val, vpt, types, locals, params, param_reg, stmts, regi)
   regi
+end
+
+# The type records (`type NAME { SIZE n, ALIGN n; off = ty; ... }`) of TEXT, added to TYPES.
+def parse_type_records(text, types)
+text.scan(/^type (.+?) \{\n(.*?)\n\}/m) do |name, body|
+  size = 0; align = 1; fields = []; drop = nil; tag = nil
+  # tag encoding block is multiline: @[FIELD, SUB] = { "BYTES" =IDX, ... * =IDX, ... }
+  m = body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
+  if m
+    tagfield = m[1].to_i; tagsub = m[2].strip; tagbody = m[3]
+    arms = []
+    tagbody.scan(/("(?:\\.|[^"\\])*"|\*)\s*(?:=\s*(\d+))?/) do |val, idx|
+      arms << {val: val, idx: idx.nil? || idx.empty? ? nil : idx.to_i}
+    end
+    tag = {field: tagfield, sub: tagsub, arms: arms}
+    body = body.sub(m[0], "")
+  end
+  body.each_line do |ln|
+    ln = ln.strip
+    m = ln.match(/^SIZE (\d+), ALIGN (\d+);/)
+    if m
+      size = m[1].to_i; align = m[2].to_i; next
+    end
+    m = ln.match(/^DROP (\S+);$/)
+    if m
+      drop = m[1].strip; next
+    end
+    m = ln.match(/^(\d+) = (.+);$/)
+    if m
+      fields << {off: m[1].to_i, type: m[2].strip}
+    end
+  end
+  types[name.strip] = {size: size, align: align, fields: fields, drop: drop, tag: tag}
+end
 end
 
 def main(argv)
@@ -2309,36 +2384,7 @@ $mir_src = src
 require_relative "monomir-std" if $borrow
 
 types = {}
-src.scan(/^type (.+?) \{\n(.*?)\n\}/m) do |name, body|
-  size = 0; align = 1; fields = []; drop = nil; tag = nil
-  # tag encoding block is multiline: @[FIELD, SUB] = { "BYTES" =IDX, ... * =IDX, ... }
-  m = body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
-  if m
-    tagfield = m[1].to_i; tagsub = m[2].strip; tagbody = m[3]
-    arms = []
-    tagbody.scan(/("(?:\\.|[^"\\])*"|\*)\s*(?:=\s*(\d+))?/) do |val, idx|
-      arms << {val: val, idx: idx.nil? || idx.empty? ? nil : idx.to_i}
-    end
-    tag = {field: tagfield, sub: tagsub, arms: arms}
-    body = body.sub(m[0], "")
-  end
-  body.each_line do |ln|
-    ln = ln.strip
-    m = ln.match(/^SIZE (\d+), ALIGN (\d+);/)
-    if m
-      size = m[1].to_i; align = m[2].to_i; next
-    end
-    m = ln.match(/^DROP (\S+);$/)
-    if m
-      drop = m[1].strip; next
-    end
-    m = ln.match(/^(\d+) = (.+);$/)
-    if m
-      fields << {off: m[1].to_i, type: m[2].strip}
-    end
-  end
-  types[name.strip] = {size: size, align: align, fields: fields, drop: drop, tag: tag}
-end
+parse_type_records(src, types)
 
 statics = []
 src.scan(/^static (.+?): (.+?) = (.*?);\n/m) do |name, ty, init|
@@ -2347,6 +2393,31 @@ end
 $statics_names = statics.map { |st| st[:name] }
 $statics_types = {}
 statics.each { |st| $statics_types[st[:name]] = st[:type] }
+# Another crate's static read by field (`=NAME.1`): its type, and the layouts this dump lacks, come from that crate's
+# own dump, found by the `crate` lines or by name in MONOMIR_MIR_PATH (directories, colon-separated). Without it the
+# field's offset and type are unknown.
+foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*\.\s*\d/).flatten.uniq.reject { |n| $statics_types[n] }
+unless foreign.empty?
+  dirs = ENV["MONOMIR_MIR_PATH"].to_s.split(":").reject(&:empty?)
+  files = src.scan(/^crate "(.*)";$/).flatten.flat_map { |f| [f] + dirs.map { |d| File.join(d, File.basename(f)) } }
+  files = files.uniq.select { |f| File.file?(f) }
+  dep_txt = {}
+  foreign.each do |n|
+    files.each do |f|
+      txt = (dep_txt[f] ||= File.read(f))
+      m = txt.match(/^static #{Regexp.escape(n)}: (.+?) = /) or next
+      $statics_types[n] = m[1].strip
+      want = [m[1].strip]
+      while (t = want.shift)
+        next if types.key?(t)
+        tm = txt.match(/^type #{Regexp.escape(t)} \{\n(.*?)\n\}/m) or next
+        parse_type_records(tm[0], types)
+        types[t][:fields].each { |fl| want << fl[:type] }
+      end
+      break
+    end
+  end
+end
 
 fn_path_map = {}
 src.scan(/\/\* (.+?) \*\/\nfn (\S+?)\(/) do |comment, fname|
@@ -3108,7 +3179,7 @@ functions.each do |fn|
               end
             end
           when "transmute", "transmute_unchecked"
-            if arg_vals.size >= 1
+            if arg_vals.size >= 1 && !ret_void   # a zero-sized result has nothing to store
               v, at = arg_vals[0]
               if dest_agg && v.start_with?("%")
                 spt = at ? rust_type_to_pathb(at, types) : "unsigned_long"
@@ -3162,9 +3233,74 @@ functions.each do |fn|
               store_dest.call("%#{r}")
             end
           when "saturating_add", "saturating_sub"
-            op = iname.include?("sub") ? "wsub" : "wadd"
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
-            if arg_vals.size >= 2
+            if (ty == "(struct \"i128\")" || ty == "(struct \"u128\")") && arg_vals.size >= 2 && dest_addr
+              # 128-bit: the wrapping result, then the bound where it overflowed (selected with a mask on each half).
+              sg = ty.include?("i128")
+              add = iname == "saturating_add"
+              adr = ->(v) { (m = v.match(/^\(byval .+ (\S+)\)$/)) ? m[1] : v }
+              pa = adr.(arg_vals[0][0]); pb = adr.(arg_vals[1][0])
+              out, _, regi = eval_binop128(add ? "+" : "-", pa, pb, raw_args[0], raw_args[1], sg, types, locals, params, param_reg, stmts, regi)
+              half = lambda do |base, off|
+                if off == 0
+                  r = regi; regi += 1
+                  stmts << "(let %#{r} unsigned_long (load unsigned_long #{base}))"
+                else
+                  q = regi; r = regi + 1; regi += 2
+                  stmts << "(let %#{q} (ptr unsigned_long) (offset #{base} #{off}))"
+                  stmts << "(let %#{r} unsigned_long (load unsigned_long %#{q}))"
+                end
+                "%#{r}"
+              end
+              rlo = half.(out, 0); rhi = half.(out, 8)
+              if sg
+                ahi = half.(pa, 8); bhi = half.(pb, 8)
+                # overflow: the sign of the result differs from a's, and b's sign agrees with a's (add) or not (sub)
+                x1 = regi; x2 = regi + 1; ov = regi + 2; sa = regi + 3; slo = regi + 4; shi = regi + 5; regi += 6
+                stmts << "(let %#{x1} unsigned_long (xor unsigned_long #{ahi} #{rhi}))"
+                stmts << "(let %#{x2} unsigned_long (xor unsigned_long #{ahi} #{bhi}))"
+                if add
+                  n = regi; regi += 1
+                  stmts << "(let %#{n} unsigned_long (not unsigned_long %#{x2}))"
+                  stmts << "(let %#{ov} unsigned_long (and unsigned_long %#{x1} %#{n}))"
+                else
+                  stmts << "(let %#{ov} unsigned_long (and unsigned_long %#{x1} %#{x2}))"
+                end
+                o1 = regi; regi += 1
+                stmts << "(let %#{o1} unsigned_long (cshr unsigned_long %#{ov} (const unsigned_long 63)))"
+                stmts << "(let %#{sa} unsigned_long (cshr unsigned_long #{ahi} (const unsigned_long 63)))"
+                # the bound: a < 0 gives MIN (lo 0, hi 1 << 63), else MAX (lo all ones, hi (1 << 63) - 1)
+                stmts << "(let %#{slo} unsigned_long (wsub unsigned_long %#{sa} (const unsigned_long 1)))"
+                stmts << "(let %#{shi} unsigned_long (wadd unsigned_long (const unsigned_long 9223372036854775807) %#{sa}))"
+                ovf = "%#{o1}"; satlo = "%#{slo}"; sathi = "%#{shi}"
+              else
+                c = regi; regi += 1
+                lt, _, regi = add ? eval_binop128("<", out, pa, "", "0 u128", false, types, locals, params, param_reg, stmts, regi) :
+                                    eval_binop128("<", pa, pb, "", "0 u128", false, types, locals, params, param_reg, stmts, regi)
+                stmts << "(let %#{c} unsigned_long (iconv unsigned_long #{lt}))"
+                ovf = "%#{c}"
+                satlo = add ? "(const unsigned_long 18446744073709551615)" : "(const unsigned_long 0)"
+                sathi = satlo
+              end
+              # mask = -ovf: all ones when it overflowed
+              mk = regi; nm = regi + 1; regi += 2
+              stmts << "(let %#{mk} unsigned_long (wsub unsigned_long (const unsigned_long 0) #{ovf}))"
+              stmts << "(let %#{nm} unsigned_long (not unsigned_long %#{mk}))"
+              [[rlo, satlo, 0], [rhi, sathi, 8]].each do |rv, sv, off|
+                a = regi; b = regi + 1; v = regi + 2; regi += 3
+                stmts << "(let %#{a} unsigned_long (and unsigned_long #{rv} %#{nm}))"
+                stmts << "(let %#{b} unsigned_long (and unsigned_long #{sv} %#{mk}))"
+                stmts << "(let %#{v} unsigned_long (or unsigned_long %#{a} %#{b}))"
+                if off == 0
+                  stmts << "(store unsigned_long #{dest_addr} %#{v})"
+                else
+                  q = regi; regi += 1
+                  stmts << "(let %#{q} (ptr unsigned_long) (offset #{dest_addr} 8))"
+                  stmts << "(store unsigned_long %#{q} %#{v})"
+                end
+              end
+            elsif arg_vals.size >= 2
+              op = iname.include?("sub") ? "wsub" : "wadd"
               bits = ty.include?("char") || ty == "bool" ? 8 : (ty.include?("short") ? 16 : (ty == "int" || ty == "unsigned_int" ? 32 : 64))
               ssigned = !ty.include?("unsigned") && ty != "bool"
               if bits < 64
@@ -3606,7 +3742,13 @@ functions.each do |fn|
           when "float_to_int_unchecked"
             if arg_vals.size >= 1 && dest_ty
               ity = rust_type_to_pathb(dest_ty, types)
-              store_dest.call("(cf2i #{ity} #{arg_vals[0][0]})")
+              if (dest_ty == "i128" || dest_ty == "u128") && dest_addr
+                # libgcc's __fix[uns][sd]fti
+                fn = "__fix#{dest_ty == "u128" ? "uns" : ""}#{iparams[0] == "f32" ? "s" : "d"}fti"
+                stmts << "(eval (call void &\"#{fn}\" (sret #{ity} #{dest_addr}) #{arg_vals[0][0]}))"
+              else
+                store_dest.call("(cf2i #{ity} #{arg_vals[0][0]})")
+              end
             end
           when "rotate_left", "rotate_right", "bswap", "bitreverse"
             t = iparams[0] || "u64"
