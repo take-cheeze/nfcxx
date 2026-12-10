@@ -574,6 +574,10 @@ bool g_no_flt_inline = false;
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+// RT_DIRECT: the runtime's state the commonest steps touch is read and written by name (mrbbc_rt_*, mrbrt.h): a method's
+// frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
+// ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
+bool g_rt_direct = true;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
@@ -1806,8 +1810,12 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
   c.line("(let " + nz + " bool (ne int " + f + " (const int 0)))");
   c.line("(if " + nz + " (then");
   const std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), sp = c.fresh(), snap = c.fresh(), now = c.fresh();
-  c.line("  (let " + epp + " (ptr (ptr long)) (offset " + ic + " 0))");
-  c.line("  (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  if (g_rt_direct) {
+    c.line("  (let " + ep + " (ptr long) (offset @\"mrbbc_rt_meth_epoch\" 0))");
+  } else {
+    c.line("  (let " + epp + " (ptr (ptr long)) (offset " + ic + " 0))");
+    c.line("  (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  }
   c.line("  (let " + cur + " long (load long " + ep + "))");
   c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
   c.line("  (let " + snap + " long (load long " + sp + "))");
@@ -1820,8 +1828,12 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
   c.line("    (let " + same + " bool (eq " + w + " " + rw + " " + vw + "))");
   c.line("    (if " + same + " (then");
   const std::string app = c.fresh(), ap = c.fresh(), ip = c.fresh(), iv = c.fresh();
-  c.line("      (let " + app + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(P) + "))");
-  c.line("      (let " + ap + " (ptr long) (load (ptr long) " + app + "))");
+  if (g_rt_direct) {
+    c.line("      (let " + ap + " (ptr long) (offset @\"mrbbc_rt_alias_owner\" 0))");
+  } else {
+    c.line("      (let " + app + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(P) + "))");
+    c.line("      (let " + ap + " (ptr long) (load (ptr long) " + app + "))");
+  }
   c.line("      (store long " + ap + " (const long 0))");
   c.line("      (let " + ip + " (ptr int) (offset " + ic + " " + std::to_string(fid_off) + "))");
   c.line("      (let " + iv + " int (load int " + ip + "))");
@@ -1838,6 +1850,32 @@ std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
   sh.data << "(global \"" << item << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
   return "@\"" + item + "\"";
+}
+
+// The epoch half of an ivar cell's hit (emit_getiv, emit_setiv), inside the branch of self's match: now is true when the
+// cell's epoch (snap) is the runtime's. RT_DIRECT reads the epoch itself (mrbbc_rt_ivar_epoch, never 0, so a zeroed cell
+// fails here); otherwise a zero snap (an empty cell, whose epoch pointer is null) is tested first, in a branch of its own
+// that the caller closes ("))" more).
+void emit_ivar_epoch_check(Ctx &c, const std::string &ic, long epoch_off, long eptr_off, std::string &snap, std::string &now) {
+  const std::string sp = c.fresh(), cur = c.fresh();
+  snap = c.fresh();
+  now = c.fresh();
+  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
+  c.line("  (let " + snap + " long (load long " + sp + "))");
+  if (g_rt_direct) {
+    const std::string ep = c.fresh();
+    c.line("    (let " + ep + " (ptr long) (offset @\"mrbbc_rt_ivar_epoch\" 0))");
+    c.line("    (let " + cur + " long (load long " + ep + "))");
+    c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
+    return;
+  }
+  const std::string nz = c.fresh(), epp = c.fresh(), ep = c.fresh();
+  c.line("  (let " + nz + " bool (ne long " + snap + " (const long 0)))");
+  c.line("  (if " + nz + " (then");
+  c.line("    (let " + epp + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(eptr_off) + "))");
+  c.line("    (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  c.line("    (let " + cur + " long (load long " + ep + "))");
+  c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
 }
 
 // GETIV at a site with the inline-cache cell ic (mrbbc_getiv_ic). In the word layouts the cell's hit is read here: self's
@@ -1865,16 +1903,8 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
   c.line("(let " + cw + " " + w + " (load " + w + " " + cp + "))");
   c.line("(let " + same + " bool (eq " + w + " " + sw + " " + cw + "))");
   c.line("(if " + same + " (then");
-  std::string sp = c.fresh(), snap = c.fresh(), nz = c.fresh();
-  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
-  c.line("  (let " + snap + " long (load long " + sp + "))");
-  c.line("  (let " + nz + " bool (ne long " + snap + " (const long 0)))");
-  c.line("  (if " + nz + " (then");
-  std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), now = c.fresh();
-  c.line("    (let " + epp + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(eptr_off) + "))");
-  c.line("    (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
-  c.line("    (let " + cur + " long (load long " + ep + "))");
-  c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  std::string snap, now;
+  emit_ivar_epoch_check(c, ic, epoch_off, eptr_off, snap, now);
   c.line("    (if " + now + " (then");
   std::string np = c.fresh(), node = c.fresh(), vp = c.fresh(), v = c.fresh(), dp = c.fresh();
   c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
@@ -1895,7 +1925,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
   }
   c.line("      (let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
   c.line("      (store " + w + " " + dp + " " + v + ")");
-  c.line("      (goto " + done + ")" + std::string(flt_inline() ? "))" : "") + "))))))");
+  c.line("      (goto " + done + ")" + std::string(flt_inline() ? "))" : "") + ")))" + (g_rt_direct ? "" : "))") + ")");
   c.line(call);
   c.line("(label " + done + ")");
 }
@@ -1921,16 +1951,8 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("(let " + cw + " " + w + " (load " + w + " " + cp + "))");
   c.line("(let " + same + " bool (eq " + w + " " + sw + " " + cw + "))");
   c.line("(if " + same + " (then");
-  std::string sp = c.fresh(), snap = c.fresh(), nz = c.fresh();
-  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
-  c.line("  (let " + snap + " long (load long " + sp + "))");
-  c.line("  (let " + nz + " bool (ne long " + snap + " (const long 0)))");
-  c.line("  (if " + nz + " (then");
-  std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), now = c.fresh();
-  c.line("    (let " + epp + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(eptr_off) + "))");
-  c.line("    (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
-  c.line("    (let " + cur + " long (load long " + ep + "))");
-  c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  std::string snap, now;
+  emit_ivar_epoch_check(c, ic, epoch_off, eptr_off, snap, now);
   c.line("    (if " + now + " (then");
   const std::string vw = load_word(c, val);
   std::string np = c.fresh(), node = c.fresh(), vp = c.fresh();
@@ -1938,7 +1960,7 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
   c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
   c.line("      (store " + w + " " + vp + " " + vw + ")");
-  c.line("      (goto " + done + ")))))))");
+  c.line("      (goto " + done + ")))" + (g_rt_direct ? "" : "))") + "))");
   c.line(call);
   c.line("(label " + done + ")");
 }
@@ -3465,7 +3487,15 @@ void close_unwind_exit(Ctx &c) {
 void emit_unwind_check(Ctx &c) {
   if (c.kind == Kind::Main && !c.sh.top_return) return;
   std::string p = c.fresh();
-  c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
+  if (g_rt_direct) {
+    // (mrbbc_unwinding's flag, read in place)
+    const std::string up = c.fresh(), u = c.fresh();
+    c.line("(let " + up + " (ptr int) (offset @\"mrbbc_rt_unwind_pending\" 0))");
+    c.line("(let " + u + " int (load int " + up + "))");
+    c.line("(let " + p + " bool (ne int " + u + " (const int 0)))");
+  } else {
+    c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
+  }
   emit_unwind_exit(c, p);
 }
 
@@ -5817,6 +5847,52 @@ std::size_t slot_values(const Ctx &c) {
   return n;
 }
 
+// RT_DIRECT: mrbbc_frame_link of the frame's n values in place (ENTER_INLINE). The record (MrbbcGCFrame, whose layout mrbrt.c
+// checks) is a pointer-sized word a field: prev (the runtime's gc_top), base, n, pin, alias_owner (the owner a lookup left,
+// which it takes), own, clo, error and saved_error; gc_top becomes the record.
+std::string frame_link_ir(Ctx &c, unsigned long n) {
+  std::ostringstream o;
+  const long P = g_pointer_bytes;
+  auto field = [&](int k) {
+    const std::string f = c.fresh();
+    o << "    (let " << f << " (ptr long) (offset $\"gcf\" " << k * P << "))\n";
+    return f;
+  };
+  const std::string tp = c.fresh(), top = c.fresh(), ap = c.fresh(), ao = c.fresh();
+  o << "    (let " << tp << " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_gc_top\" 0))\n";
+  o << "    (let " << top << " (ptr unsigned_char) (load (ptr unsigned_char) " << tp << "))\n";
+  o << "    (let " << ap << " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_alias_owner\" 0))\n";
+  o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+  const std::string f0 = c.fresh(), f1 = c.fresh(), f4 = c.fresh();
+  o << "    (let " << f0 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n";
+  o << "    (store (ptr unsigned_char) " << f0 << " " << top << ")\n";
+  o << "    (let " << f1 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << P << "))\n";
+  o << "    (store (ptr unsigned_char) " << f1 << " $\"frame\")\n";
+  const std::string f2 = field(2);
+  o << "    (store long " << f2 << " (const long " << n << "))\n";
+  const std::string f3 = field(3);
+  o << "    (store long " << f3 << " (const long 0))\n";
+  o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
+  o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  for (int k = 5; k <= 8; ++k) {
+    const std::string fk = field(k);
+    o << "    (store long " << fk << " (const long 0))\n";
+  }
+  const std::string apl = c.fresh();
+  o << "    (let " << apl << " (ptr long) (offset @\"mrbbc_rt_alias_owner\" 0))\n";
+  o << "    (store long " << apl << " (const long 0))\n";
+  o << "    (store (ptr unsigned_char) " << tp << " $\"gcf\")\n";
+  return o.str();
+}
+
+// RT_DIRECT: mrbbc_gc_leave in place, gc_top = the record's prev.
+std::string frame_unlink_ir(Ctx &c) {
+  const std::string f0 = c.fresh(), prev = c.fresh(), tp = c.fresh();
+  return "  (let " + f0 + " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n  (let " + prev + " (ptr unsigned_char) (load (ptr unsigned_char) " +
+         f0 + "))\n  (let " + tp + " (ptr (ptr unsigned_char)) (offset @\"mrbbc_rt_gc_top\" 0))\n  (store (ptr unsigned_char) " + tp +
+         " " + prev + ")\n";
+}
+
 // The collector's roots (mrbrt.h, mrbbc_gc_enter): the slots of the function are placed in its frame after the registers,
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
@@ -5879,7 +5955,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           out << "    (store " << w << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
         }
       }
-      out << "    (eval (call void &\"mrbbc_frame_link\" $\"gcf\" $\"frame\" (const long " << n << ")))\n";
+      if (g_rt_direct) {
+        out << frame_link_ir(c, n);
+      } else {
+        out << "    (eval (call void &\"mrbbc_frame_link\" $\"gcf\" $\"frame\" (const long " << n << ")))\n";
+      }
       const std::string full = c.fresh();
       out << "  ) (else\n";
       out << "    (let " << full << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
@@ -5950,7 +6030,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
         << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
   }
-  out << "  (eval (call void &\"" << (c.open_frame ? "mrbbc_gc_leave_open" : "mrbbc_gc_leave") << "\" $\"gcf\"))\n  (return)\n";
+  if (g_rt_direct && !c.open_frame) {
+    out << frame_unlink_ir(c);
+  } else {
+    out << "  (eval (call void &\"" << (c.open_frame ? "mrbbc_gc_leave_open" : "mrbbc_gc_leave") << "\" $\"gcf\"))\n";
+  }
+  out << "  (return)\n";
   return out.str();
 }
 
@@ -6405,7 +6490,13 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.line("(eval (call void &\"mrb_b" + num(number_of(sh.block_ids, *s.body, "block")) + "\" " + ret + " " + argv + " " + argc +
          " $\"frame\" " + home + " " + disp + "))");
   const std::string pend = c.fresh(), go = c.fresh();
-  c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
+  if (g_rt_direct) {
+    const std::string up = c.fresh();
+    c.line("(let " + up + " (ptr int) (offset @\"mrbbc_rt_unwind_pending\" 0))");
+    c.line("(let " + pend + " int (load int " + up + "))");
+  } else {
+    c.line("(let " + pend + " int (call int &\"mrbbc_unwinding\"))");
+  }
   c.line("(let " + go + " bool (eq int " + pend + " (const int 0)))");
   c.line("(if " + go + " (then) (else (goto " + l_end + ")))");
   if (s.kind == kItMap) {
@@ -14683,6 +14774,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);
@@ -14843,6 +14935,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
   set_module_options(options);

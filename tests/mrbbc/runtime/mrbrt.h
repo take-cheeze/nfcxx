@@ -190,6 +190,15 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
+/* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
+ * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
+ * the alias owner a lookup leaves for the next frame, the pending exit (mrbbc_unwinding), and the epochs the inline caches
+ * compare (an ivar cell's, a send cell's). Inside the runtime they are gc_top, pending_alias_owner, unwind_pending,
+ * ivar_epoch and meth_epoch (mrbrt_internal.h). An epoch starts at 1 and only grows, so a zeroed cell never matches. */
+extern MrbbcGCFrame *mrbbc_rt_gc_top;
+extern struct MClass *mrbbc_rt_alias_owner;
+extern int mrbbc_rt_unwind_pending;
+extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
