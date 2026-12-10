@@ -47,13 +47,24 @@ KC = (ROUND, SPLIT_LO, 1.0 / SPLIT_LO, SPLIT_LO**-2, OUT_SCALE)
 PARTS = 3  # int8 parts of the on-card quantized act (v = p0 + p1 / SPLIT_LO + p2 / SPLIT_LO^2)
 
 
-def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
+def gu_order(Wg, Wu, chunks=1):
+    """gate / up's columns in the order the kernel computes their blocks: per chunk, its gate then its up columns."""
+    Ic = Wg.shape[1] // chunks
+    return np.concatenate([w[:, c * Ic:(c + 1) * Ic] for c in range(chunks) for w in (Wg, Wu)], 1)
+
+
+def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1, chunks=1):
     """dbg: output an intermediate instead: u, g, silu; with Nd: a (act in L1), qa (act after the quantize pass),
     q (the int8 parts).
     Nd > 0: the down projection follows on the card. act (its scale folded into up's column scales) is split into
     PARTS int8 rows in L1 and multiplied by the core's I rows of down (Nd columns): the output is the core's
-    partial down product, fp16 [M, Nd] times OUT_SCALE (the host sums the cores' partials)."""
+    partial down product, fp16 [M, Nd] times OUT_SCALE (the host sums the cores' partials).
+    chunks: gate/up, SwiGLU and the quantization run over that many chunks of the I columns in turn (their float32
+    g / u and act in L1 a chunk at a time: L1 room for more rows); down then takes all of q."""
     KB, NB, NBd = K // 64, I // 64, Nd // 64
+    CH = chunks
+    NBc = NB // CH
+    assert NB % CH == 0 and NBc % 2 == 0 and (CH == 1 or (Nd and not dbg)), (NB, CH, dbg)
     GU = "float32x64"  # g, u in L1 (fp16 here came out inf, with or without the slot axis last)
     assert not Nd or I <= 64 * 64, I  # down's K part (the core's I) in one IMC load
     assert KB <= 64, K  # one IMC load a column block
@@ -82,11 +93,11 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     w(f'{i}scl = A.alloc_buffer(({C0 + 2 * NB},), "float32x64", scope=A.L1)')
     w(f"{i}axol.atomic.copy(sc, output=scl)")
     # g, u of (m, j) adjacent; j = 2 j2 + slot (the weight slot that computed it: a trailing axis of 2)
-    w(f'{i}gu_l1 = A.alloc_buffer(({M}, 2, {NB // 2}, 2), "{GU}", scope=A.L1)')  # [m, gate / up, j2, slot]
+    w(f'{i}gu_l1 = A.alloc_buffer(({M}, 2, {NBc // 2}, 2), "{GU}", scope=A.L1)')  # [m, gate / up, j2, slot]
     w(f'{i}o_l1 = A.alloc_buffer(({M}, {NBd // 2}, 2), "float16x64", scope=A.L1)' if Nd else
       f'{i}o_l1 = A.alloc_buffer(({M}, {NB}), "float16x64", scope=A.L1)')
     if Nd:
-        w(f'{i}a_l1 = A.alloc_buffer(({M * NB},), "float16x64", scope=A.L1)')
+        w(f'{i}a_l1 = A.alloc_buffer(({M * NBc},), "float16x64", scope=A.L1)')
         # the parts flat, in the order the DPU pushes them (row, column block, part): a strided ODR pattern
         # ([PARTS m + p, j]) came out wrong in some lanes
         w(f'{i}q_l1 = A.alloc_buffer(({M * NB * PARTS},), "int8x64", scope=A.L1)')
@@ -102,11 +113,16 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
         w(f"{i}wd_imc = A.alloc_imc(({NB}, 1))")
     w(f'{i}axol.atomic.copy(wt[0:{K}, 0:1], output=w_l1a, id="wl_first", channel=1)')
     w(f'{i}A.waits("wl_first")')
+    i0 = i
+    ch = "0"
+    if CH > 1:  # the chunks: blocks in the order gu_order stores them
+        w(f"{i}for ch in A.serial({CH}):")
+        i, ch = i + "    ", "ch"
     # phases 0 / 1: the gate / up dot products (hi + lo / SPLIT_LO) of each column block -> gu_l1
-    w(f"{i}for ph, j2 in A.grid(2, {NB // 2}):")
+    w(f"{i}for ph, j2 in A.grid(2, {NBc // 2}):")
     for slot in range(2):
         j = i + "    "
-        nxt = f"A.min(ph * {NB} + 2 * j2 + {slot + 1}, {2 * NB - 1})"
+        nxt = f"A.min({ch} * {2 * NBc} + ph * {NBc} + 2 * j2 + {slot + 1}, {2 * NB - 1})"
         w(f"{j}axol.atomic.load_imc(w_l1{'ab'[slot]}, imc=w_imc)")
         w(f"{j}axol.atomic.copy(wt[{nxt} * {K}:{nxt} * {K} + {K}, 0:1], output=w_l1{'ba'[slot]}, "
           f'id="wl{slot}", channel=1)')
@@ -152,15 +168,15 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     w(f'{e}vs = A.decl_stream("{GU}")')
     w(f'{e}ss = A.decl_stream("float32x64")')
     w(f'{e}os = A.decl_stream("float16x64")')
-    w(f"{e}for m, j2, sl, t in A.grid({M}, {NB // 2}, 2, 2):")
+    w(f"{e}for m, j2, sl, t in A.grid({M}, {NBc // 2}, 2, 2):")
     w(f"{e}    with A.IFD(num=0):")
     w(f"{e}        vs.push(gu_l1[m, t, j2, sl])")
     w(f"{e}for k in A.serial({n_luts}):")
     w(f"{e}    with A.IFD(num=1):")
     w(f"{e}        ss.push(scl[k])")
-    w(f"{e}for m, j, t in A.grid({M}, {NB}, 2):")
+    w(f"{e}for m, j, t in A.grid({M}, {NBc}, 2):")
     w(f"{e}    with A.IFD(num=1):")
-    w(f"{e}        ss.push(scl[{C0} + 2 * j + t])")  # (m, j = 2 j2 + sl, t): the order gu_l1 is read in
+    w(f"{e}        ss.push(scl[{C0} + {ch} * {2 * NBc} + 2 * j + t])")  # (m, j = 2 j2 + sl, t): the order gu_l1 is read in
     w(f"{e}with A.DPU():")
     f = e + "    "
     for r in ("g", "u", "t", "r"):
@@ -171,7 +187,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     w(f"{f}with A.init():")
     for k in range(n_luts):
         w(f'{f}    lr[{k}] = A.cast(ss.pop(), "float18x64")')
-    w(f"{f}for m in A.serial({M * NB}):")
+    w(f"{f}for m in A.serial({M * NBc}):")
     h = f + "    "
     w(f'{h}g = A.cast(vs.pop(), "float18x64")')
     w(f'{h}t = A.cast(ss.pop(), "float18x64")')
@@ -195,9 +211,9 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     # act (fp16: L1 room; the DPU's float18 has the same 10-bit mantissa) to L1, then a datapath of its own quantizes it (computed in the SwiGLU datapath, the parts came out
     # saturated in some lanes, though each step alone was right)
     w(f'{h}os.push(A.cast(r, "float16x64"))')
-    w(f"{e}for m, j in A.grid({M}, {NB}):")
+    w(f"{e}for m, j in A.grid({M}, {NBc}):")
     w(f"{e}    with A.ODR():")
-    w(f"{e}        a_l1[m * {NB} + j] = os.pop()")
+    w(f"{e}        a_l1[m * {NBc} + j] = os.pop()")
     if dbg == "a":
         w(f"{i}axol.atomic.copy(a_l1, output=o)")
         w(f"{i}A.output(o)")
@@ -208,7 +224,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     w(f'{e}xs = A.decl_stream("float16x64")')
     w(f'{e}qs = A.decl_stream("int8x64")')
     w(f'{e}ks = A.decl_stream("float32x64")')
-    w(f"{e}for n in A.serial({M * NB}):")
+    w(f"{e}for n in A.serial({M * NBc}):")
     w(f"{e}    with A.IFD(num=0):")
     w(f"{e}        xs.push(a_l1[n])")
     w(f"{e}for k in A.serial(2):")
@@ -222,7 +238,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
     w(f"{f}with A.init():")
     w(f'{f}    kr[0] = A.cast(ks.pop(), "float18x64")')
     w(f'{f}    kr[1] = A.cast(ks.pop(), "float18x64")')
-    w(f"{f}for n in A.serial({M * NB}):")
+    w(f"{f}for n in A.serial({M * NBc}):")
     h = f + "    "
     w(f'{h}v = A.cast(xs.pop(), "float18x64")')
     for k in range(PARTS):
@@ -235,9 +251,15 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
             w(f'{h}qs.push(A.cast(t, "int8x64"))')
         else:
             w(f'{h}qs.push(A.cast(v, "int8x64"))')
-    w(f"{e}for n in A.serial({M * NB * PARTS}):")
-    w(f"{e}    with A.ODR():")
-    w(f"{e}        q_l1[n] = qs.pop()")
+    if CH == 1:
+        w(f"{e}for n in A.serial({M * NB * PARTS}):")
+        w(f"{e}    with A.ODR():")
+        w(f"{e}        q_l1[n] = qs.pop()")
+    else:  # the chunk's columns of every row (q row-major over all chunks: down's IFD strides stay under 128)
+        w(f"{e}for m, n in A.grid({M}, {NBc * PARTS}):")
+        w(f"{e}    with A.ODR():")
+        w(f"{e}        q_l1[m * {NB * PARTS} + {ch} * {NBc * PARTS} + n] = qs.pop()")
+    i = i0
     if dbg == "qa":  # a_l1 after the quantize pass
         w(f"{i}axol.atomic.copy(a_l1, output=o)")
         w(f"{i}A.output(o)")
@@ -304,7 +326,7 @@ def source(K, I, M, n_luts=2, dbg=None, Nd=0, sx_pad=1):
 SC_MARK = 1234.5678  # placeholder column scale that locates the scales in a compiled constant pool
 
 
-def template(K, I, M, out_dir, n_luts=2, Nd=0, sx_pad=1):
+def template(K, I, M, out_dir, n_luts=2, Nd=0, sx_pad=1, chunks=1):
     """Compile the kernel for placeholder weights (random) and column scales (SC_MARK), and find the scales in
     its constant pool. Returns (axm path, constant pool bytes, offset of the scales). Nd: with down (Nd columns)."""
     import json
@@ -315,18 +337,18 @@ def template(K, I, M, out_dir, n_luts=2, Nd=0, sx_pad=1):
     Wu = rng.integers(-127, 128, (K, I), dtype=np.int8)
     Wd = rng.integers(-127, 128, (I, Nd), dtype=np.int8) if Nd else None
     mark = np.full(I, SC_MARK, np.float32)
-    axm = compile_(Wg, Wu, mark, mark, M, out_dir, n_luts, Wd=Wd, sx_pad=sx_pad)
+    axm = compile_(Wg, Wu, mark, mark, M, out_dir, n_luts, Wd=Wd, sx_pad=sx_pad, chunks=chunks)
     z = zipfile.ZipFile(axm)
     m = json.loads(z.read("model.json"))
     const = z.read(next(p["blob_file"] for p in m["memory_pools"] if p["name"] == "ddr_constant"))
     sc_bytes = np.full((I // 64, 2, 64), SC_MARK, np.float32).tobytes()
     off = const.find(sc_bytes)
     assert off >= 0 and const.find(sc_bytes, off + 1) < 0, "column scales not found once in the constant pool"
-    assert const[:K * 2 * I] == blocked(np.concatenate([Wg, Wu], 1), 1).tobytes(), "weights not first"
+    assert const[:K * 2 * I] == blocked(gu_order(Wg, Wu, chunks), 1).tobytes(), "weights not first"
     return axm, const, off
 
 
-def core_blob(const, sc_off, Wgu, s, c, cores, Wd=None, act_scale=1.0):
+def core_blob(const, sc_off, Wgu, s, c, cores, Wd=None, act_scale=1.0, chunks=1):
     """Core c's constant pool for one layer: gate/up int8 [K, 2 I_total] (gate columns, then up) and their column
     scales s [2 I_total]; the core takes intermediate columns [c I, (c + 1) I), I = I_total / cores. With down
     (int8 [I_total, H]) the core's rows of it follow, and up's scales are divided by act_scale (act's fixed scale:
@@ -336,7 +358,7 @@ def core_blob(const, sc_off, Wgu, s, c, cores, Wd=None, act_scale=1.0):
     I = It // cores
     cols = slice(c * I, (c + 1) * I)
     Wg, Wu = Wgu[:, cols], Wgu[:, It:][:, cols]
-    w = blocked(np.ascontiguousarray(np.concatenate([Wg, Wu], 1)), 1).tobytes()
+    w = blocked(np.ascontiguousarray(gu_order(Wg, Wu, chunks)), 1).tobytes()
     if Wd is not None:
         w += blocked(np.ascontiguousarray(Wd[cols]), 1).tobytes()
     su = s[It:][cols] / act_scale
@@ -347,7 +369,7 @@ def core_blob(const, sc_off, Wgu, s, c, cores, Wd=None, act_scale=1.0):
     return bytes(b)
 
 
-def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None, sx_pad=1):
+def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None, sx_pad=1, chunks=1):
     import axelera.compiler.alto.script as A
     import axelera.compiler.backend.tir.ops as tops
     from axelera.compiler.alto import axol
@@ -358,9 +380,9 @@ def compile_(Wg, Wu, sg, su, M, out_dir, n_luts=2, dbg=None, Wd=None, sx_pad=1):
     K, I = Wg.shape
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    src = source(K, I, M, n_luts, dbg, 0 if Wd is None else Wd.shape[1], sx_pad)
+    src = source(K, I, M, n_luts, dbg, 0 if Wd is None else Wd.shape[1], sx_pad, chunks)
     (out_dir / "module_src.py").write_text(src)
-    W = np.concatenate([Wg, Wu], 1)
+    W = gu_order(Wg, Wu, chunks)
     kc = np.repeat(np.array(KC, np.float32)[:, None], 64, 1)
     sc = np.concatenate([silu_table(n_luts), kc, np.stack([sg.reshape(-1, 64), su.reshape(-1, 64)], 1)
                          .reshape(-1, 64)]).astype(np.float32)  # LUT rows, KC, then [block, gate/up, 64]
@@ -389,6 +411,7 @@ def main():
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--dbg", choices=["u", "g", "silu", "q", "a", "qa"], help="output u, g or silu(g) instead of act")
     ap.add_argument("--Nd", type=int, default=0, help="the down projection on the card too, Nd columns")
+    ap.add_argument("--chunks", type=int, default=1, help="gate/up and SwiGLU over this many chunks of I")
     a = ap.parse_args()
     rng = np.random.default_rng(0)
     K, I, M = a.K, a.I, a.rows
@@ -402,7 +425,7 @@ def main():
     t = time.time()
     Wd = rng.integers(-127, 128, (I, a.Nd), dtype=np.int8) if a.Nd else None
     sact = 4.0  # act's fixed scale (folded into up's column scales): act / sact stays well inside int8
-    axm = compile_(Wg, Wu, sg, su / sact if a.Nd else su, M, work, a.luts, a.dbg, Wd)
+    axm = compile_(Wg, Wu, sg, su / sact if a.Nd else su, M, work, a.luts, a.dbg, Wd, chunks=a.chunks)
     print(f"compile {time.time() - t:.0f}s: {axm}", flush=True)
     if a.compile_only:
         return

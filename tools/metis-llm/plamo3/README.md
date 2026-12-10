@@ -27,6 +27,7 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, nq split over the cores' rows, qkv times its row scales on the card | 225/256 | 9055/9876 (92%) | 103.5 tok/s |
 | the same, 2 torch threads a group, a 0.2 ms GIL switch interval | 226/256 | 9074/9876 (92%) | 112.9 tok/s |
 | the same, the layer graphs' I/O in dmabufs, the groups' calls not serialized | 227/256 | 9077/9876 (92%) | 122.7 tok/s |
+| the same at 128 rows a pass (the MLP kernel in 4 chunks), `--batch 128 --ctx 256` | 228/256 | 9080/9876 (92%) | 150.7 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -164,6 +165,16 @@ translations at once:
   other datapaths and waited after them: "DMA POLL ... has no matching pending START"). Traps: two `add_reduce`-then-multiply-add sequences with different constant
   registers failed a DPU lowering assertion (one eps for both); an AxScript program's DDR outputs lie in their
   declaration order.
+- **128 rows a pass** (`fused_build.py --rows 128`): at 64 rows the MLP kernel's L1 (~43.8 KB a row: x's hi/lo
+  rows, gate/up in float32, act, its 3 int8 parts, down's output) plus the 4 weight slots fill most of the 4 MiB.
+  With `--chunks 4` (`swiglu_kernel.source(chunks=)`) gate/up, SwiGLU and the quantization run over quarters of the
+  core's intermediate columns in turn (`gu_order` stores the weights per chunk, gate then up, so the prefetch still
+  takes the next block in order), and only q, row-major over all chunks, stays whole for down: ~25 KB a row (q
+  chunk-major made down's IFD loop stride 3840; it must stay under 128). One core alone: 1.94 ms at 64 rows, 3.04
+  at 128; on 4 cores in a layer graph 3.5 -> 3.8 ms for twice the rows (o 0.54, the nq 0.24 + 0.33 ms). The host
+  then needs more sequences in flight to fill a pass: `--batch 128` (64 a group; the fp32 KV caches at `--ctx 512`
+  overflow h8's 7 GB, the eval's longest sequence is 171 tokens: `--ctx 256`). 279 passes of 82.9 rows used; batch
+  96: 137.1, 160: 146.2 tok/s.
 - **Scheduling** (`Hybrid.serve`): continuous batching. Every pass carries `--rows` rows: one token of every
   decoding sequence, the rest prompt tokens of the sequences being prefilled (a waiting prompt takes a slot when
   one ends), so a batch's short translations do not leave rows idle until its longest ends. `--groups 2` serves
@@ -192,7 +203,7 @@ plamo3_hybrid.py sim PACKED_GPTQ EVAL.jsonl [--mant-bits 11]  # the card's arith
 plamo3_hybrid.py calib PACKED_GPTQ CAL_IDS.npy --out ACT_SCALES.json   # the MLP act's per-layer scales
 card_build.py PACKED_GPTQ card64h.axm --rows 64 --mlp ACT_SCALES.json --head-gmax 42   # 73 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows 64 --groups 2   # on the card host
-fused_build.py PACKED_GPTQ fused64.axm --act ACT_SCALES.json --rows 64 --groups 2   # 50 graphs, 2.6 GB
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused64.axm --batch 64 --rows 64 --groups 2
+fused_build.py PACKED_GPTQ fused128.axm --act ACT_SCALES.json --rows 128 --groups 2   # 50 graphs, 2.6 GB
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused128.axm --batch 128 --rows 128 --groups 2 --ctx 256
 layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```

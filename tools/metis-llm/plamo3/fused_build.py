@@ -76,7 +76,11 @@ def main():
     ap.add_argument("--gb", type=int, default=42, help="the head's gmax group (column blocks)")
     ap.add_argument("--groups", type=int, default=2, help="sequence groups, each its own residual stream")
     ap.add_argument("--layers", type=int, default=0, help="build only this many layers (a test)")
+    ap.add_argument("--chunks", type=int, help="the MLP kernel's I chunks (`swiglu_kernel.source`; default: "
+                    "1 up to 64 rows, else 4: L1 room)")
     a = ap.parse_args()
+    if a.chunks is None:
+        a.chunks = 1 if a.rows <= 64 else 4
     M, C = a.rows, a.cores
     P = a.packed
     ld = lambda n: np.load(os.path.join(P, n + ".npy"))  # noqa: E731
@@ -99,7 +103,7 @@ def main():
     t = time.time()
     K, N2 = shapes["gu"]
     axm, mconst, sc_off = SW.template(K, N2 // 2 // C, M, os.path.join(work, "mlp"), Nd=shapes["down"][1],
-                                      sx_pad=H // 128)
+                                      sx_pad=H // 128, chunks=a.chunks)
     kernels["mlp"] = str(axm)
     print(f"kernel mlp: {time.time() - t:.0f}s", flush=True)
     kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), 1, M // C))
@@ -142,7 +146,7 @@ def main():
         gemm_pools(f"l{i}_o", ld(f"l{i}.o.q"))
         Wgu, sgu, Wd = ld(f"l{i}.gu.q"), s(f"l{i}.gu.s"), ld(f"l{i}.down.q")
         for c in range(C):
-            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i])
+            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i], a.chunks)
         consts[f"l{i}_nq1"], consts[f"l{i}_nq2"] = nq1(i), nq2(i)
         if i + 1 == L:
             gemm_pools("head", ld("head.q"))
@@ -190,7 +194,7 @@ def main():
     t = time.time()
     axm_graph.merge_chain(a.out, kernels, graphs, consts, barrier=("nqc", "mlp", "nqs", "qkv", "head"))
     meta = {"rows": M, "cores": C, "fused": True, "groups": a.groups, "layers": L, "o_scale": O_SCALE,
-            "head_gmax": a.gb, "act": act, "split": True, "interleave": True, "psum": True,
+            "head_gmax": a.gb, "act": act, "chunks": a.chunks, "split": True, "interleave": True, "psum": True,
             "shapes": {m: list(v) for m, v in shapes.items()}}
     json.dump(meta, open(a.out + ".json", "w"))
     print(f"merged {len(graphs)} graphs into {a.out} ({os.path.getsize(a.out) / 1e9:.2f} GB) in {time.time() - t:.0f}s")
