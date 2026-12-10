@@ -11414,6 +11414,10 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
     else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
       ans = 1;
+    /* call: of the builtin values, a Proc and a Method answer it (both are blocks here); a program class's own call was
+     * found above */
+    else if (strcmp(key, "call") == 0)
+      ans = tag_of(&roots[0]) == MRBBC_BLK;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
@@ -11449,13 +11453,13 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
 #if MRBBC_LIBUV
-static int file_io_call(int id, MV *ret, MV *argv, long argc);
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 #endif
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
   if (id < MRBBC_NATIVE_ID_BASE) return;
 #if MRBBC_LIBUV
-  if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, argc)) return;
+  if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
 #endif
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
@@ -15242,7 +15246,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
  * seek, ...) finds them; mrbbc_native_user_call serves those ids. */
 static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
-    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}};
+    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
 static void file_io_define(MClass *file) {
   static MClass *done = NULL;
   size_t i;
@@ -15254,11 +15258,15 @@ static void file_io_define(MClass *file) {
               file_io_methods[i].max, 2);
   }
 }
-static int file_io_call(int id, MV *ret, MV *argv, long argc) {
+static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
   if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
   if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
-  host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+  if (strcmp(file_io_methods[k].name, "each_line") == 0)
+    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
+  else
+    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
   return 1;
 }
 

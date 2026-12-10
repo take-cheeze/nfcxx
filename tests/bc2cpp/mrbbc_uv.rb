@@ -141,6 +141,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     out << io.read(3, buf).equal?(buf) << buf.bytes << io.pos
     io.seek(io.size)
     out << io.read(2, buf) << buf
+    lines = []
+    File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
+    out << lines
     $stdout.write(out.inspect)
   RUBY
   # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
@@ -383,10 +386,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
-     [byte_io, "byte_io#{value}", [rom_file]],
+     [byte_io, "byte_io#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
-      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read] : [])
+      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
       actual, err, result = Open3.capture3(exe, *args2, stdin_data: "input\x00bytes")
