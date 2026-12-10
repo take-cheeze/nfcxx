@@ -2205,15 +2205,118 @@ Not done:
 
 - A block made by a block (depth 2 and more): the direct call would need the creator's `disp` in the frame. Nested loops
   run their inner loop through the yield path, and the outer block, which makes a closure, is not a site.
-- A block given to a program method that only `yield`s it or calls `blk.call` without storing it: the method's body
-  would need a second entry that takes the frame instead of a closure (MMC's blocks as direct calls), selected by the
-  same `find_ic` branches.
+- A block given to a program method that only `yield`s it or calls `blk.call` without storing it: done, see "Blocks
+  given to program methods" below.
 - The other block builtins (`each_with_index`, `select`, `inject`, `each_with_object`, Hash#each ...), and a map site's
   frame on the stack (map's other path would have to keep a Lazy's block).
 - A `LAMBDA` made in a loop is still a new closure each time; reusing a dead one needs the liveness of the value, which
   `live_clears` does not export.
 - The block's own frame setup (`mrbbc_gc_enter`, which clears the frame with `memset`) and its bind are a third of what
   remains per step; an entry of the block function that takes the item in a register would remove the bind.
+
+#### Blocks given to program methods
+
+`b.each { |x| s += x }` of a program's `def each; ...; yield @a[i]; ...; end` made a closure on the heap at each `BLOCK`
+(a `Clo` of about 500 bytes, `mrbbc_block` and `mrbbc_clo_own_top`), and each `yield` went through `mrbbc_yield`, the
+`mrbbc_user_yield` dispatcher and its `mrbbc_blk_id`, `_frame`, `_home`, `_disp` and `_args` calls. The code is in
+`mrb_lower.cpp` (`pblk_body`, `pblk_sites`, `pblk_prepare`, `pblk_block`, `pblk_prelude`, `pblk_call`, `pblk_fallback`,
+`pblk_entry_prologue`, `pblk_push`, `pblk_direct`, `pblk_lower_entries`) and in `mrbrt.c` (`mrbbc_block_rec`,
+`mrbbc_blk_promote`, `mrbbc_blk_fwd_safe`).
+
+**The callee** (`pblk_body`). A method body keeps no reference to its block when:
+
+- it makes no block or lambda of its own (`reps` is empty), so no closure can keep its frame, where the block is;
+- it has no `super` or zsuper (`SUPER`, `ARGARY` pass the block on);
+- none of its symbols is `proc`, `lambda`, `Proc`, `binding`, `send`, `__send__`, `public_send`, `method`,
+  `define_method`, `to_proc`, or one of the names that read locals (`eval`, `instance_eval`, `instance_exec`, ...);
+- every `BLKPUSH` is of the method's own block (level 0) and is right before a `BLKCALL` of the same register, and every
+  `BLKCALL` is right after one, with no argument that holds `&b`;
+- with `&b`, the registers that may hold the parameter (`block_flow`, the analysis `block_param_unread` uses) are read
+  only by a `MOVE` (the flow follows the copy), a conditional jump (`if b`), `b.call(args)` (a `SEND` of `call` on a
+  register that must hold it, no splat or keywords, the parameter not among the arguments, and no program method named
+  `call`), or a `SENDB` that passes it on as the block of `each`, `map`, `collect` or `times` with no argument or
+  `upto`/`downto` with one (the receiver and the arguments do not hold it). Any other read (a store, a return, an
+  argument, an opcode `reg_use` does not model) refuses the body.
+
+`block_given?` reads the block slot and is allowed. A catch table is allowed: a yield in a protected region takes the
+usual path (`mrbbc_yield`) with the record.
+
+**The site** (`pblk_sites`, in `pblk_prepare` before the lowering). A `SENDB` or `SSENDB` with fewer than 15 positional
+arguments and no keywords, whose block register (a temporary) the `BLOCK` right before writes, that no jump lands on,
+in a method or the main program with no catch table. The block must be one the direct call runs as `mrbbc_yield` would
+(`iter_block_ok`: depth 1, no closure of its own, no `&b`, not a lambda's or define_method's body). The site's methods
+(`ids`) are those of the name (`methods_named`, aliases included) that `pblk_body` accepts.
+
+**The record** (`mrbbc_block_rec`). The `BLOCK` of a site makes the closure in a slot of the caller's C frame that is
+not a root (`Ctx::raw_slots`, `kBlkRecBytes` = `MRBBC_BLK_REC_BYTES`, 640 bytes): a collector header and a `Clo`,
+cleared and filled as `mrbbc_block` fills one. The header has the closure's kind and is marked once and for all, and it
+is on no list of the collector, so a mark of the value stops at it and no sweep frees it. That is safe because the record
+holds nothing the caller does not root: its self is the caller's R(0) and its frame and home are the caller's frame. It
+also takes the owner of the caller's heap frame (`frame_o`), for a promotion. The block's value is the record's address,
+so every runtime path that takes a block value (`mrbbc_yield`, `mrbbc_call_block`, `block_given?`) reads it as it reads a
+heap closure. A 4-byte value of a 64-bit target cannot hold a stack address (its objects are in an arena below 2 GB), so
+`pblk_prepare` makes no site there.
+
+**The open world.** The call's lookup (`mrbbc_find_ic` and friends) is as before. `emit_method_branches` takes the site
+(`pblk_take`) and, before its branches, jumps past `mrbbc_blk_promote` when the id is one of the site's methods
+(`pblk_prelude`). Any other id (another method of the name, one defined later by `def` or `define_method`,
+`method_missing`, a builtin or a native method, the negative id of lower_send's builtin path) gets the closure moved to
+the heap: `mrbbc_blk_promote` copies the record into a heap `Clo` that owns the caller's heap frame, as `mrbbc_block` and
+`mrbbc_clo_own_top` made it. With `--shared-dispatch` and several methods the dispatcher runs the call, so the record
+is always promoted. When another path of the instruction lowers the call (`send`, `__send__`, `to_enum(...).each`, the
+`--no-ic --shared-dispatch` finder, ...), `pblk_fallback` puts the promotion at the start of the call's code, so no code
+that may keep a block sees a record. The record lives as long as the caller's call, which outlives every use of a proved
+callee. A method redefined while the caller runs (even by the block itself) is a new id, so the next call promotes.
+
+**The frame stays on the heap.** A caller that makes such a block still has a heap frame (`c.heap`): its call may promote
+the block to a closure that outlives the call, and a closure must own its frame. Keeping the frame on the stack would
+need the frame to move to the heap at the promotion, and the lowered code names its registers at fixed addresses of the
+frame. Only the closure's allocation goes.
+
+**The second entry** (`pblk_lower_entries`). Each method that some site may call gets a second function, `mrb_m<n>_y`, its
+body lowered again; the branch of a site's method calls it (`pblk_call`) instead of `mrb_m<n>`. Its prologue reads the
+record's frame and block number once (`pblk_entry_prologue`: `mrbbc_blk_frame`, `mrbbc_blk_id` of `%2`). A `BLKPUSH`
+copies `%2` (the record is never nil: `pblk_push`). A yield or `b.call(args)` (`pblk_direct`) puts the caller's R(0) in
+argv[0] as the block's self, compares the number with the blocks that the method's sites pass (`PblkState::blocks`), and
+calls `mrb_b<k>(ret, argv, n, frame, frame, frame)`, the call `mrbbc_yield` makes for such a block (no handed block, no
+lambda arity, no `returns_here`, the home alive). A number no site passes takes `mrbbc_yield`. Then the unwind check: a
+`break` out of the block is pending for the caller's frame and ends the method's loop, the caller's `emit_block_site`
+takes it; a `return` from the block passes through the method to the caller's unwind exit; `next` is the block's own
+return; an exception unwinds through as before. The first entry is unchanged and gets heap closures only.
+
+**Passing the block on.** `def each(&b) = @a.each(&b)` passes the record on. In the second entry such a call is a site
+of its own (`PblkState::fwd_sites`). Its prelude keeps the record when the id is a method that `pblk_body` accepts and
+that passes no block on (its first entry is called), or when no program method answered and `mrbbc_blk_fwd_safe` finds a
+receiver whose builtin iterator keeps no reference to the block: a plain Array for each, map and collect (not an
+Enumerator's several values), an Integer for times, upto and downto. A name only the runtime defines (`n.times(&b)`) is
+not dispatched, so its fallback makes the same receiver test. Anything else (a Hash, a Range, an object whose `each`
+keeps the block, another forwarder) gets the promoted closure.
+
+On a micro-benchmark of a custom `Bag#each` that yields in a loop, `each_call` that calls `blk.call`, a `my_times`, and
+`my_times(3) { }` in the main loop (20,000 rounds; valgrind, layout 8, QBE), the count falls from 341.4 M to 192.2 M
+instructions (44%), and `MRBBC_GC_STATS=2` shows the closures falling from 80,000 to none (the 60,001 heap frames of the
+callers stay). The output is the same. bench2 does not change: arrays 74.4 M, blocks 197.7 M, strings 118.4 M, vec
+113.8 M, nn 73.3 M, mandel 135.0 M (none gives a literal block to a program method).
+
+`blocks_program_method.rb` covers a yield in a loop, `b.call` with two arguments, `if b`, `block_given?` with and
+without a block, two yields of different arity; `break` (the call's value), `next`, a `return` from the block through
+the method, and one from a nested site; an error raised in the block and rescued around a method that yields in a
+protected region, `ensure` in the method, a rescue in the method; Strings made in the block (run it with
+`MRBBC_GC_THRESHOLD=1` too); `Fiber.yield` from the block in the middle of the method's loop; a recursive `&b` method; a
+site in the block of another site; another method of the same name that keeps the block; a redefinition at run time to
+a method that keeps the block (called after the caller returned, across a collection) and back; a `define_method` run
+from inside the block the method is yielding; `__send__`; and forwarding to an Array, a Range, a Hash, a forwarder, a
+bag of the program, an object that keeps the block, `map`, `times` and `upto`, with `break` and `return`.
+`rterr/blocks_program_method_raise.rb` covers an uncaught error raised in a directly called block.
+
+Not done:
+
+- The caller's frame on the stack (see above).
+- A callee that makes blocks of its own, such as `def each; @a.each { |x| yield x }; end`: its closure keeps the frame
+  where the block is, and the closure goes to `@a.each`, which the program may define.
+- A site in a caller with a catch table, a site in a block (depth 2), and a block that makes closures or has `&b`.
+- `yield` in a protected region of the callee takes the usual path; so does a block number no site passes.
+- The record is cleared whole (`memset` of about 500 bytes); the block's own frame setup and bind remain per yield.
 
 ### Opcodes
 

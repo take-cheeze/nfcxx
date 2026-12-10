@@ -216,8 +216,12 @@ In order of the expected gain on the programs above:
    Blocks: **done** for blocks that only a builtin iterator yields (see "Blocks that do not escape" in `mrbbc-pathb.md`):
    a literal block of `each`, `map`, `times`, `upto` or `downto` runs in a loop in its maker with a direct call of the
    block's function, with no closure, and the maker's frame stays on the stack when every closure it makes is such a block
-   (the blocks benchmark: 466 M to 198 M instructions). Not done: stack allocation and scalar replacement of objects,
-   blocks given to a program method that only yields them, blocks made by blocks, pooled lambdas, `*args` that a block
+   (the blocks benchmark: 466 M to 198 M instructions). **Done** too for literal blocks given to a program method that
+   only yields them, calls them through `&b`, or passes `&b` on to a builtin iterator (see "Blocks given to program
+   methods" in `mrbbc-pathb.md`): the closure is a record in the caller's C frame, and the method's second entry calls
+   the block's function directly (a custom `each` and `my_times` micro-benchmark: 341 M to 192 M instructions, no
+   closures). The caller's frame stays on the heap: in the open world a later definition may keep the block. Not done:
+   stack allocation and scalar replacement of objects, blocks made by blocks, pooled lambdas, `*args` that a block
    builtin such as `each` walks.
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
