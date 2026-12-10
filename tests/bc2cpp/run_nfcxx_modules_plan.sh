@@ -62,7 +62,7 @@ cases = states.keys.reject { |name| name == 'badrec' }.map { |name| "#{name}.sta
 cases += ['', 'plain.state', 'plain.state /dev/stdout extra']
 File.write('cases', cases.reject(&:empty?).join("\n") + "\n")
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-modules-plan-main.rb --reference-script scripts/nfcxx-modules-plan.rb \
   --source scripts/driver-state.rb --source scripts/nfcxx-modules-plan.rb \
   --tail 'nfcxx_modules_plan_main(ARGV)\n' --entry 'nfcxx_modules_plan_main(ARGV)' \

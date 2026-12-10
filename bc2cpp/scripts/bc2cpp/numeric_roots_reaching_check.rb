@@ -19,7 +19,7 @@ require_relative '../../tools/mrbc_rb/mrbc_default.rb'
 
 require 'set'
 require 'tmpdir'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 failures = []
 check = lambda do |what, condition|

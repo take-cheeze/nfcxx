@@ -44,9 +44,9 @@ world_cases() {
   echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
   echo "tests/pathb-ir/abi_struct.ir"                # not SSA text: whatever the optimizer makes of it
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_egraph: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
@@ -55,7 +55,7 @@ if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
     { echo "FAIL mrbbc pathb_egraph: bundling failed"; exit 1; }
   cases=build/bc2cpp/pathb_egraph.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-egraph.bundle.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script build/bc2cpp/pathb-egraph.bundle.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--stats build/bc2cpp/pathb_egraph_in/abi_struct.ssa" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_egraph: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_egraph"

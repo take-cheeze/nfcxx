@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# Publish tools/bc2cpp/bc2cpp.rb's current whole-program diagnostic in the
+# Publish tools/bc2cpp/legacy_cpp.rb's current whole-program diagnostic in the
 # CI job summary. The generated report is intentionally not tracked in git:
 # every bc2cpp change alters aggregate dispatch counts and would make parallel
 # bc2cpp pull requests conflict on the same generated file.

@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 # Compare refusals and the ordered live queries, including recursive input sets.
 insn_type = Struct.new(:op, :sym, :reg, :argc, :fixed) do

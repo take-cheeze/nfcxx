@@ -9,7 +9,7 @@
 # this is and isn't (a scoping probe, not part of the real project's
 # mruby-lcf/rgss/rpg2k registry or build). Reuses that script's exact
 # section-parsing/report-formatting logic; the two scripts should be kept in
-# sync by hand if bc2cpp.rb's own `== ... ==` diagnostic section list changes.
+# sync by hand if legacy_cpp.rb's own `== ... ==` diagnostic section list changes.
 #
 # Usage: MRBC=path/to/host/mrbc ruby tools/optcarrot_probe/optcarrot_bc2cpp_coverage_report.rb
 # MRBC must be built from a 3rd/mruby checkout with
@@ -30,7 +30,7 @@ require_relative '../bc2cpp/compiled_gems'
 require_relative 'sealed_build'
 require 'fileutils'
 
-BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+BC2CPP = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 MRBC = MrbcRbDefault.from_env
 REPORT_PATH = ENV['BC2CPP_COVERAGE_REPORT_PATH']
 OPTCARROT_LIB = File.join(ROOT, '3rd/optcarrot/lib')
@@ -51,7 +51,7 @@ cmd = [RbConfig.ruby, BC2CPP, '--annotated', *srcs].shelljoin
 Dir.mktmpdir do |dir|
   env['OUT_DIR'] = dir
   @stdout, @stderr, status = Open3.capture3(env, cmd)
-  raise "bc2cpp.rb failed (exit #{status.exitstatus}):\n#{@stderr[-4000..]}" unless status.success?
+  raise "legacy_cpp.rb failed (exit #{status.exitstatus}):\n#{@stderr[-4000..]}" unless status.success?
 end
 
 # See scripts/bc2cpp/coverage_report.rb's own DYNAMIC_DISPATCH_STATS_SUPPORT
@@ -59,12 +59,12 @@ end
 Dir.mktmpdir do |dir|
   shipped_env = env.merge('OUT_SYMBOL' => 'optcarrot_coverage_report_shipped', 'SKIP_UNSUPPORTED' => '1', 'OUT_DIR' => dir)
   @shipped_stdout, shipped_stderr, shipped_status = Open3.capture3(shipped_env, cmd)
-  raise "bc2cpp.rb (SKIP_UNSUPPORTED=1) failed (exit #{shipped_status.exitstatus}):\n#{shipped_stderr[-4000..]}" unless shipped_status.success?
+  raise "legacy_cpp.rb (SKIP_UNSUPPORTED=1) failed (exit #{shipped_status.exitstatus}):\n#{shipped_stderr[-4000..]}" unless shipped_status.success?
 end
 
 def section_lines(text, header)
   start = text.index("== #{header} ==")
-  raise "section #{header.inspect} not found in bc2cpp.rb's own diagnostic" unless start
+  raise "section #{header.inspect} not found in legacy_cpp.rb's own diagnostic" unless start
 
   rest = text[start..]
   stop = rest.index("\n==", 1)

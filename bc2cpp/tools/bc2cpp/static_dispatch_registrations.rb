@@ -598,7 +598,7 @@ module StaticDispatchRegistrations
   # library -- its driver only runs as a program).
   def closed_world(repo_root, mrbc)
     ENV['MRBC'] = mrbc
-    require_relative 'bc2cpp'
+    require_relative 'legacy_cpp'
     Dir.mktmpdir('bc2cpp_static_dispatch') do |tmp|
       # The engine's own Ruby. Core mrblib stays an outside source here (its sends
       # and names are dynamic references: outside_world_tokens), as before it was compiled.
@@ -1816,7 +1816,7 @@ module StaticDispatchRegistrations
   # BLOCK_RETURNS: the `[T] ... { ... -> T } -> T` and `-> self` declarations of the signature files, by method name. Each is
   # checked against every definition when the compiled gems are generated, and a false one aborts that run.
   def declared_block_returns(repo_root)
-    require_relative 'bc2cpp'
+    require_relative 'legacy_cpp'
     loaded = RbsSignatures.load(RbsSignatures.dirs_from_env(repo_root), display_root: repo_root)
     BlockReturns.from_signatures(loaded).reject(&:problem).group_by(&:name)
   end

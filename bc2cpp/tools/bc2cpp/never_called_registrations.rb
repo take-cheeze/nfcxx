@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Runs bc2cpp.rb the way each compiled gem's mrbgem.rake does and parses its
+# Runs legacy_cpp.rb the way each compiled gem's mrbgem.rake does and parses its
 # "== compiled entry points ==" and "== never called ==" diagnostics, for the
 # registration proof (static_dispatch_registrations.rb).
 #
@@ -24,7 +24,7 @@ module NeverCalledRegistrations
 
   module_function
 
-  # Runs the exact bc2cpp.rb invocation `gem_name`'s mrbgem.rake performs and
+  # Runs the exact legacy_cpp.rb invocation `gem_name`'s mrbgem.rake performs and
   # returns its stderr (both the "== compiled entry points ==" and the
   # "== never called ==" sections).
   def run_bc2cpp(gem_name, repo_root, mrbc)
@@ -60,7 +60,7 @@ module NeverCalledRegistrations
     # RBS_CHECKED_PARAMS caller scan) see a different program than the build compiles.
     foreign_ruby_srcs = foreign_mrblib_srcs(repo_root)
 
-    bc2cpp = File.expand_path('bc2cpp.rb', __dir__)
+    bc2cpp = File.expand_path('legacy_cpp.rb', __dir__)
     Dir.mktmpdir('bc2cpp_never_called_probe') do |tmp|
       common = {
         'MRBC' => mrbc,
@@ -87,7 +87,7 @@ module NeverCalledRegistrations
       gem_names.zip(results).to_h do |gem_name, (out, err, status)|
         unless status.success?
           warn err
-          raise "never_called_registrations: #{gem_name}'s own bc2cpp.rb run failed (see stderr above)"
+          raise "never_called_registrations: #{gem_name}'s own legacy_cpp.rb run failed (see stderr above)"
         end
         [gem_name, [out, err]]
       end
@@ -95,7 +95,7 @@ module NeverCalledRegistrations
   end
 
   # owner/name/entry/arity/visibility for every compiled entry point, parsed
-  # from bc2cpp.rb's "== compiled entry points ==" section.
+  # from legacy_cpp.rb's "== compiled entry points ==" section.
   def parse_compiled_entries(stderr)
     section = stderr.split('== compiled entry points ==', 2)[1]
     return [] unless section
@@ -118,7 +118,7 @@ module NeverCalledRegistrations
     end
   end
 
-  # The "Owner#name" set bc2cpp.rb's own "== never called ==" section
+  # The "Owner#name" set legacy_cpp.rb's own "== never called ==" section
   # lists -- zero evidence in this program's own bytecode or NATIVE_SRCS.
   def parse_never_called_names(stderr)
     section = stderr.split(/== never called \(\d+ of \d+ compiled entry points[^\n]*\n/, 2)[1]

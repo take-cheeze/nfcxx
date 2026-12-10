@@ -197,7 +197,7 @@ allocations. The test restores under `MRBBC_GC_THRESHOLD=1`.
 
 ## Limits and next steps
 
-- The bc2cpp backend (`bc2cpp --backend=mrbbc`) still lowers every irep and links the boot's code. The method bodies the
+- The bc2cpp backend (`bc2cpp`) still lowers every irep and links the boot's code. The method bodies the
   boot alone ran could be left out of a restored program. The world dump's `entered` list names them.
 - The image is restored by allocating and filling each object, which costs time in proportion to the heap. An image laid
   out as the heap itself, with static data for read-only objects, would start faster still.

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# PROTECT_CXX (tools/bc2cpp/bc2cpp.rb, bc2cpp_protect; docs/bc2cpp-vm-free-runtime-plan.md Phase 3): rescue and ensure
+# PROTECT_CXX (tools/bc2cpp/legacy_cpp.rb, bc2cpp_protect; docs/bc2cpp-vm-free-runtime-plan.md Phase 3): rescue and ensure
 # boundaries are one typed C++ catch of mruby's `throw (mrb_jmpbuf*)`, not a call into the VM's protect function.
 #
 #   generated code (needs a host mrbc)

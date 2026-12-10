@@ -53,7 +53,7 @@ cases="$work/cases.txt"
   echo "<$work/ok.rec post extra"
 } > "$cases"
 
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-early-exit.rb --tail 'exit 0\n' --entry 'exit 0' --cases "$cases" \
   --bench "<$work/ok.rec post" --repeat "${PATHB_BENCH_REPEAT:-3}" --chdir "$root"
 echo 'PASS mrbbc nfcxx_early_exit_mrbbc'

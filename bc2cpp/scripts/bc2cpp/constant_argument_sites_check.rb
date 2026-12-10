@@ -10,7 +10,7 @@
 
 require 'set'
 require_relative 'check_support'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require_relative '../../tools/bc2cpp/constant_argument_sites'
 
 suite = FixtureCheck.new('constant_argument_sites_check')

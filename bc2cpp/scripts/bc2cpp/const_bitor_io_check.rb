@@ -14,7 +14,7 @@ require 'json'
 require 'open3'
 require 'set'
 require 'tmpdir'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 unless MrbcRbDefault.from_env && File.executable?(MrbcRbDefault.from_env)
   puts 'SKIP const_bitor_io_check: MRBC is not set to a host mrbc'

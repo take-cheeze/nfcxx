@@ -19,7 +19,7 @@ File.open(File.join(work, 'cases'), 'wb') do |file|
   cases.each { |args| file.puts JSON.generate(args.map { |arg| [arg].pack('m0') }) }
 end
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-emit-hip-main.rb --reference-script scripts/nfcxx-emit-hip.rb \
   --source scripts/nfcxx-emit-hip-core.rb --tail 'NfcxxHipOptions.new.run(ARGV)\n' --entry 'NfcxxHipOptions.new.run(ARGV)' \
   --cases-format base64-json --cases "$work/cases" --bench 'plan -O2 -DVALUE=1 -I/include -UOLD' --repeat "${PATHB_BENCH_REPEAT:-3}" --chdir "$root"

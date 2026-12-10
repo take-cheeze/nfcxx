@@ -25,7 +25,7 @@ require_relative '../../tools/bc2cpp/core_native_candidates'
 require_relative '../../tools/bc2cpp/static_dispatch_lists'
 require_relative '../../tools/bc2cpp/symbol_cache'
 require_relative '../../tools/bc2cpp/static_dispatch_registrations'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require 'fileutils'
 require 'tmpdir'
 

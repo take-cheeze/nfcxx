@@ -5,10 +5,10 @@
 # and the build tools once for several worlds instead of once per world (.github/workflows/ci.yml shards the list).
 #
 #   ruby tests/bc2cpp/run_worlds.rb [--backend cpp|mrbbc] [--shard N/M] [--list FILE] [--print] [WORLD...]
-#     --backend   cpp uses worlds.list; mrbbc uses worlds-mrbbc.list and rejects skipped worlds
+#     --backend   mrbbc (default) uses worlds-mrbbc.list and rejects skipped worlds; cpp uses worlds.list
 #     --shard N/M  run shard N of M (0-based): the worlds of tests/bc2cpp/worlds.list balanced by their weights (the heaviest
 #                  first, each to the lightest shard so far), so a world's shard depends only on the list
-#     --list FILE  the worlds list (default tests/bc2cpp/worlds.list: `<world> <weight> [<mrbc_rb mode>]` per line)
+#     --list FILE  the worlds list (default tests/bc2cpp/worlds-mrbbc.list: `<world> <weight> [<mrbc_rb mode>]` per line)
 #     --print      print the selected worlds, one per line, and run nothing
 #     WORLD...     run these worlds (in the order given) instead of a shard
 #   Environment: BC2CPP_MRBC_RB_OVERRIDE replaces every world's mrbc_rb mode (a workflow dispatch's input; `record` means verify
@@ -25,7 +25,7 @@ ROOT = File.expand_path('../..', __dir__)
 WORLD_BUILD = File.join(ROOT, 'build/bc2cpp/rpg-maker-clone/3rd/mruby/build')
 STALE_DIRS = %w[scriptcompiled scriptinterpreted].freeze
 
-options = { backend: 'cpp' }
+options = { backend: 'mrbbc' }
 OptionParser.new do |o|
   o.on('--backend NAME', %w[cpp mrbbc]) { |v| options[:backend] = v }
   o.on('--shard N/M') { |v| options[:shard] = v }

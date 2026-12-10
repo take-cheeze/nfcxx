@@ -75,9 +75,9 @@ puts 'real closed-world build'
 Dir.mktmpdir do |dir|
   env['OUT_DIR'] = dir
   env['BC2CPP_BARRIER_SHADOW_REPORT'] = File.join(dir, 'report')
-  cmd = [RbConfig.ruby, "-r#{BC2CPP_TREE_ROOT}/tools/bc2cpp/fixnum_barrier_shadow.rb", "#{BC2CPP_TREE_ROOT}/tools/bc2cpp/bc2cpp.rb", '--annotated', *srcs]
+  cmd = [RbConfig.ruby, "-r#{BC2CPP_TREE_ROOT}/tools/bc2cpp/fixnum_barrier_shadow.rb", "#{BC2CPP_TREE_ROOT}/tools/bc2cpp/legacy_cpp.rb", '--annotated', *srcs]
   _out, err, status = Open3.capture3(bc2cpp_closed_world_probe_env(env), *cmd)
-  abort "bc2cpp.rb failed (exit #{status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(err)}" unless status.success?
+  abort "legacy_cpp.rb failed (exit #{status.exitstatus}):\n#{NomethodReviewedProbe.failure_tail(err)}" unless status.success?
 
   report = Dir[File.join(dir, 'report.*')].map { |f| File.read(f) }.max_by(&:size)
   puts report

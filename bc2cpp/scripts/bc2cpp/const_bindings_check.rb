@@ -15,7 +15,7 @@ require_relative 'check_support'
 require_relative 'fixture_runtime'
 require_relative '../../tools/bc2cpp/irep'
 require_relative '../../tools/bc2cpp/const_site_cache'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 suite = FixtureCheck.new('const_bindings_check')
 suite.require_mrbc!
