@@ -472,6 +472,16 @@ CALL_INL = <<~RUBY5
     def whoami(n); IcPoint.new(0, 0).mname(n); end
   end
 RUBY5
+# CALL_INLINE across units: IcBox's @tbl is always a Hash, so it lives in IcBox_ivars, which only IcBox's unit defines.
+CALL_INL_BOX = <<~RUBY
+  class IcBox
+    def initialize; @tbl = { 1 => 2 }; end
+    def has?(k); @tbl.key?(k); end
+  end
+  class IcBoxUse
+    def boxed(k); IcBox.new.has?(k); end
+  end
+RUBY
 CALL_INL_EXPECTED = {
   'IcUse.new.run(5)' => '37',
   'IcUse.new.run(2)' => '14',
@@ -756,6 +766,17 @@ Dir.mktmpdir('stack-tuples') do |dir|
   inl_off_code = Dir.mktmpdir('call-inline-off') { |off| runtime.generate(CALL_INL, off, core: true, only_owners: OWNERS_INL).first }
   saved_inl.nil? ? ENV.delete('BC2CPP_INLINE_CALLS') : ENV['BC2CPP_INLINE_CALLS'] = saved_inl
   check.call('kill switch: BC2CPP_INLINE_CALLS=0 inlines nothing', !inl_off_code.include?('CALL_INLINE'))
+  # IcBox compiled in another unit (a gem of its own, OTHER_OWNERS): the call binds to IcBox_has$3f_impl, but this unit has
+  # no IcBox_ivars, so the callee that reads @tbl through it is not inlined; in IcBox's own unit it is.
+  box_whole = Dir.mktmpdir('call-inline-box') { |bd| runtime.generate(CALL_INL_BOX, bd, core: true, only_owners: %w[IcBox IcBoxUse]).first }
+  saved_other = ENV.fetch('OTHER_OWNERS', nil)
+  ENV['OTHER_OWNERS'] = 'IcBox'
+  box_split = Dir.mktmpdir('call-inline-box-split') { |bd| runtime.generate(CALL_INL_BOX, bd, core: true, only_owners: %w[IcBoxUse]).first }
+  saved_other.nil? ? ENV.delete('OTHER_OWNERS') : ENV['OTHER_OWNERS'] = saved_other
+  check.call('IcBoxUse#boxed inlines IcBox#has? in the unit that defines IcBox_ivars',
+             box_whole.include?('struct IcBox_ivars') && method_chunk(box_whole, 'IcBoxUse', 'boxed').include?('// CALL_INLINE IcBox#has? ('))
+  check.call('IcBoxUse#boxed keeps its call to another unit\'s IcBox#has? (no IcBox_ivars there)',
+             !box_split.include?('IcBox_ivars') && !method_chunk(box_split, 'IcBoxUse', 'boxed').include?('CALL_INLINE'))
 
   mr_dir = File.join(dir, 'mr')
   Dir.mkdir(mr_dir)
