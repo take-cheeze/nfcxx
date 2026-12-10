@@ -1,15 +1,15 @@
 #!/usr/bin/env ruby
 # Build the interpreters that lib/poly embeds with the HOST compilers (gcc and g++), for machines where nfcxx itself is not built
-# (tests/uop/run_poly.sh with UOP_HOST=1): the same engines and settings as scripts/setup-poly.sh (mruby with C++ exceptions),
-# scripts/setup-poly-lua.sh (Lua with ldo.c as C++) and scripts/setup-poly-js.sh (QuickJS-NG, plain C), without nfcc or nfcxx and
-# without any patch (the sources are built as they are, as setup-poly*.sh now do). Go (yaegi) is scripts/setup-poly-go.sh, which already uses the host's Go and gcc, and
-# Python is the system CPython; neither is built here.
-#   scripts/setup-poly-host.sh ruby|lua|js     builds build/poly-host/<language>/{lib,include}
+# (tests/uop/run_poly.sh with UOP_HOST=1): the same engines and settings as scripts/setup-poly-lua.sh (Lua with ldo.c as C++)
+# and scripts/setup-poly-js.sh (QuickJS-NG, plain C), without nfcc or nfcxx and without any patch (the sources are built as
+# they are, as setup-poly*.sh now do). Ruby (nfcast-rb) is scripts/setup-poly-rb.sh and Go (yaegi) scripts/setup-poly-go.sh,
+# which already use the host's compilers, and Python is the system CPython; none of them is built here.
+#   scripts/setup-poly-host.sh lua|js          builds build/poly-host/<language>/{lib,include}
 #   FORCE=1                                    rebuild even if the library exists
 # Exit status: 0 built (or up to date); 3 cannot be built here (a tool or a download is missing); 1 the build failed.
-# Sources, at the pins of the other setup scripts: mruby 4.0.0 and Lua 5.4.9 as the source tarballs of the Ubuntu archive (checked
-# against the sha256 below; the upstream tag tarball of GitHub is tried first) and QuickJS-NG v0.17.0 file by file from
-# raw.githubusercontent.com at the commit of the tag. Needs curl, tar, gcc, g++, ar; ruby with rake for mruby.
+# Sources, at the pins of the other setup scripts: Lua 5.4.9 as the source tarball of the Ubuntu archive (checked against the
+# sha256 below; the upstream tag tarball of GitHub is tried first) and QuickJS-NG v0.17.0 file by file from
+# raw.githubusercontent.com at the commit of the tag. Needs curl, tar, gcc, g++, ar.
 # Ruby port of setup-poly-host.sh: the external commands, their order and arguments are the same.
 require "open3"
 
@@ -88,8 +88,8 @@ root = Dir.pwd
 work = File.join(root, "build/poly-host")
 lang = ARGV[0].to_s
 skip = lambda { |msg| $stderr.puts "setup-poly-host: #{msg}"; exit 3 }
-unless %w[ruby lua js].include?(lang)
-  $stderr.puts "usage: #{$PROGRAM_NAME} ruby|lua|js"
+unless %w[lua js].include?(lang)
+  $stderr.puts "usage: #{$PROGRAM_NAME} lua|js"
   exit 1
 end
 %w[curl tar gcc g++ ar].each { |t| skip.call("#{t} not found") unless which(t) }
@@ -123,48 +123,7 @@ def fetch(out, sha, log, *urls)
   false
 end
 
-# the rake of the ruby build: rake, or the rake gem under the Gem.bindir of ruby, or ruby -rrake
-def rake_command
-  if which("rake")
-    ["rake"]
-  else
-    bindir, = capture(["ruby", "-e", "print Gem.bindir"])
-    if File.executable?("#{bindir}/rake")
-      bindir, = capture(["ruby", "-e", "print Gem.bindir"])   # the shell runs the command substitution again here
-      ["#{bindir}/rake"]
-    else
-      ["ruby", "-rrake", "-e", "Rake.application.run(ARGV)", "--"]
-    end
-  end
-end
-
 case lang
-when "ruby"
-  skip.call("ruby (CRuby) is needed to bootstrap mruby's build") unless which("ruby")
-  rake = rake_command
-  skip.call("the rake gem is needed") unless run(rake + ["--version"], out: File::NULL, err: File::NULL) == 0
-  pin = "831da26b9021de0369d17b71b5667e2941a1a32d"   # mruby/mruby tag 4.0.0
-  src = "#{work}/mruby-src"
-  run(["rm", "-rf", src, "#{work}/mruby-out"])
-  run(["mkdir", "-p", src])
-  skip.call("cannot download mruby 4.0.0") unless fetch("#{work}/mruby.tgz", "e2ea271dbed14e9f2b33df773ae447b747dbc242ce2675022c0a57efea85a7b4", log,
-    "https://github.com/mruby/mruby/archive/#{pin}.tar.gz",
-    "http://archive.ubuntu.com/ubuntu/pool/universe/m/mruby/mruby_4.0.0.orig.tar.gz")
-  fail_build.call unless run(["tar", "xzf", "#{work}/mruby.tgz", "-C", src, "--strip-components=1"]) == 0
-  # mruby's own rake build, with scripts/mruby-rt-config.rb (C++ exceptions) and the host compilers
-  run(["cp", "scripts/mruby-rt-config.rb", "#{work}/build_config-host.rb"])
-  built = run([*rake, "-j#{jobs}", "all"], chdir: src,
-              env: { "MRUBY_CC" => "gcc", "MRUBY_CXX" => "g++", "MRUBY_CONFIG" => "#{work}/build_config-host.rb",
-                     "MRUBY_BUILD_DIR" => "#{work}/mruby-out" },
-              out: [log, "a"], err: [:child, :out])
-  fail_build.call unless built == 0
-  lib = "#{work}/mruby-out/host/lib/libmruby.a"
-  fail_build.call unless File.file?(lib)
-  run(["rm", "-rf", dest])
-  run(["mkdir", "-p", "#{dest}/lib", "#{dest}/include"])
-  run(["cp", lib, "#{dest}/lib/"])
-  run(["cp", "-r", "#{src}/include/.", "#{dest}/include/"])
-  run(["cp", "-r", "#{work}/mruby-out/host/include/.", "#{dest}/include/"])
 when "lua"
   src = "#{work}/lua-src"
   run(["rm", "-rf", src])

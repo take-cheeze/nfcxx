@@ -137,6 +137,14 @@ jobs:
       # Build outputs that the test steps below would otherwise rebuild on every run. Each cache key holds what the output is
       # built from (the sources the build script and the compiler read, and the toolchain), so a hit is the output this commit
       # would build. The test programs are cached in the same way; they still run on every run.
+      # nfcpoly's Ruby (nfcast-rb, scripts/setup-poly-rb.sh) compiles each snippet with bc2cpp's mrbc_rb, which needs Prism
+      # 1.9.0: the Gemfile's bundle (the engine runs mrbc_rb through it when the gem is not installed, see setup-poly-rb.rb).
+      - uses: ruby/setup-ruby@v1
+        if: matrix.interp
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
       - name: Cache keys for the rebuilt outputs
         id: key
         run: |
@@ -145,7 +153,7 @@ jobs:
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # The nfcpoly interpreters (scripts/setup-poly.sh, setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
+      # The nfcpoly interpreters (scripts/setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
       # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
       - name: Restore the nfcpoly interpreters
@@ -153,10 +161,18 @@ jobs:
         uses: actions/cache@v6
         with:
           path: |
-            build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly-lua*', 'scripts/setup-poly-js*', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+
+      # nfcpoly's Ruby engine (scripts/setup-poly-rb.sh: the mrbbc runtime, nfcast-rb and mrbbc_lower in a shared library built
+      # by the host's cc and c++, one for both back ends). Its inputs are the script, the runtime, lib/ast/rb and the lowering.
+      - name: Restore the nfcpoly Ruby engine
+        if: matrix.interp
+        uses: actions/cache@v6
+        with:
+          path: build/poly-rb
+          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/onigmo.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -184,7 +200,7 @@ jobs:
       # says the restored output is built from these inputs, so the restored files are touched to say so.
       - name: Mark the restored outputs as up to date
         run: |
-          for d in build/poly/*/ build/poly-lua/*/ build/poly-js/*/ build/poly-go/; do
+          for d in build/poly-rb/ build/poly-lua/*/ build/poly-js/*/ build/poly-go/; do
             if [ -d "$d" ]; then find "$d" -type f -exec touch {} +; fi
           done
 
@@ -227,7 +243,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -988,7 +1004,8 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.arm && 45 || 30 }}
+    # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 30 minutes
+    timeout-minutes: ${{ matrix.arm && 45 || 40 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
