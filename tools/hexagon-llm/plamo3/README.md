@@ -49,9 +49,10 @@ pass `--warm` to send none (the old slots stay masked).
 | the same, 248 cache slots | 0.181 | 0.169 s | 0.012 s |
 | the same, gigabit link | 0.178 | 0.174 s | 0.004 s |
 | 256 slots, attention without a concat, the fork's row reductions | 0.153 | 0.151 s | 0.002 s |
-| the same, int4 GEMM in chunks with the codes by DMA (tinygrad#21) | **0.116** | 0.102 s | 0.002 s |
+| the same, int4 GEMM in chunks with the codes by DMA (tinygrad#21) | 0.116 | 0.102 s | 0.002 s |
+| the same, the K = 2560 int4 GEMMs at DMA speed (tinygrad#22) | **0.100** | 0.096 s | 0.004 s |
 
-(The 0.116 row is 8.6 tokens/s.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
+(The 0.100 row is 10.0 tokens/s, measured on 32 sentences; the #21 build ran 0.104 s/token, device 0.100 s, on the same day.) The prompt took 1.55 s for 57 tokens on the 0.194 build. Teacher-forced on the fp32 model's own greedy translations, int4 round to nearest
 picks the same token on 45 of 46 (ja->en) and 28 of 30 (en->ja) output steps, with the head on the DSP too. On the device,
 about 65 ms of the 102 is int4 GEMMs (the head's 7.5 ms included; 109 ms before tinygrad#21); the rest is attention, norms and per-program overhead (each program's run costs about 2-3 ms beyond its kernels). The first three rows ran over a 100 Mbit/s link (the board's `eth1` came up at 100 once; a reboot brought it
 back at 1000). Device time per pass varied 169-174 ms between sessions. Transfer per pass then varied 4-55 ms between
