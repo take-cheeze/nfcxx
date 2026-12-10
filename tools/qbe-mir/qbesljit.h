@@ -52,6 +52,10 @@ void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, ui
 /* the personality for exception tables of kind 1 (C++: ehtype, ehpad, ...) or 2 (an eh.lp cleanup pad), which lands
    at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
 void *qmsl_personality(int kind);
+/* this thread's flag of a landed exception not yet taken (thread-local, initial-exec), and the number of calls with a
+   landing pad from which a function tests it rather than the count of every thread's (qbemir.c, "exceptions") */
+long *qmsl_ehflag(void);
+int qmsl_ehshared(void);
 /* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
 typedef struct { uint64_t start, len, lp, act; } QmslSite;
 void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,

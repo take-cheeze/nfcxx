@@ -268,6 +268,21 @@ rt_eh_take(void)
 
 static long *rt_eh_flag(void) { return &eh_has; }
 
+/* for qbesljit.c: this thread's eh_has (initial-exec: at the same offset from the thread pointer in every thread), and
+   the number of calls with a landing pad from which a function tests it rather than eh_pending (EHSHARED, or
+   QBEMIR_EHSHARED in the environment) */
+long *qmsl_ehflag(void) { return &eh_has; }
+
+#define EHSHARED 16    /* (QBEMIR_EHSHARED in the environment: another threshold, for tests) */
+int
+qmsl_ehshared(void)
+{
+	static int min = -1;
+	if (min < 0)
+		min = getenv("QBEMIR_EHSHARED") && *getenv("QBEMIR_EHSHARED") ? atoi(getenv("QBEMIR_EHSHARED")) : EHSHARED;
+	return min;
+}
+
 static int64_t rt_eh_sel(void) { return (int64_t)eh_sel; }
 
 typedef _Unwind_Reason_Code (*Pers)(int, _Unwind_Action, _Unwind_Exception_Class, struct _Unwind_Exception *,
@@ -1793,7 +1808,6 @@ static Site *sites;
 static size_t nsites;
 static MIR_reg_t ehp, ehs, ehflag;
 static int ehshared;   /* the test of this thread's eh_has, and each pad's dispatch shared (see "exceptions") */
-#define EHSHARED 16    /* (QBEMIR_EHSHARED in the environment: another threshold, for tests) */
 
 static MIR_type_t
 kty(int k)
@@ -2974,10 +2988,7 @@ function(Fn *f)
 	}
 	ehshared = 0;
 	if (ehkind && npads) {   /* the calls with a landing pad: how to test after them */
-		static int min = -1;
-		int n = 0, entry;
-		if (min < 0)
-			min = getenv("QBEMIR_EHSHARED") && *getenv("QBEMIR_EHSHARED") ? atoi(getenv("QBEMIR_EHSHARED")) : EHSHARED;
+		int min = qmsl_ehshared(), n = 0, entry;
 		for (b = f->start; b && n < min; b = b->link) {
 			if (!reach[b->id])
 				continue;
