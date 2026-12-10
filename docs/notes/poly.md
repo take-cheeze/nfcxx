@@ -775,6 +775,116 @@ Each database has its own nfcast `State`, separate from the `ast` language's. A 
 - It runs the ledger example, `tests/poly/sql/ledger.{rb,lua,py,js,go}`, in every language; Lua's file serves for `lua` and `ast`. The example covers a trigger, an SQL function in the language, parameters, statements run twice, counters, a NULL, an SQL error and a closed database. Its output must equal `tests/poly/sql/ledger.out`, one text for all languages.
 - Then one database shared by all the languages of one context. Each language registers an SQL function and runs a statement that calls every function so far, each in its own language. An error raised by the first language's function is the error of a statement the last one runs.
 
+## System calls and the Win32 API
+
+A script has no files, processes or system calls of its own (no `io`/`os` in Lua, no `syscall` package in Go, ...).
+`lib/poly/nfcpoly_sys.cpp` gives them back on request: `nfcpoly::bind_sys(ctx)` binds raw Linux system calls, calls into native
+libraries (the Win32 API on Windows, any shared object on POSIX) and native memory, in every language of the `Context`. It is built
+only on `bind_fn` and `def_class`, so no backend knows about it. Without the call a script has none of it (checked for Lua and
+Python). With it there is no sandbox at all: the script can do anything the process can, and a wrong pointer crashes the process.
+
+| | |
+| --- | --- |
+| `syscall(nr [, a1 .. a6])` | Linux: the raw system call `nr`; the result is the kernel's, `-errno` on failure |
+| `syscall_nr(name)` | Linux: the number of a system call on this architecture (`"write"`, `"pipe2"`, ...): every `__NR_` of the headers (373 on x86-64, 317 on AArch64, 318 on RISC-V 64); an error for an unknown name |
+| `sys_const(name)` | Linux: an integer constant of the headers (`O_CREAT`, `AT_FDCWD`, `EPOLLIN`, `EBADF`, `TIOCGWINSZ`, `MAP_FAILED`, ...; about 2300) |
+| `sys_sizeof(struct [, field])`, `sys_offsetof(struct, field)` | Linux: the layout of 28 structures of system calls (`stat`, `statx`, `epoll_event`, `sockaddr_in`, `msghdr`, `open_how`, ...)
+| `native_call(lib, sym, ret [, a1 .. a12])` | calls the function `sym` of the library `lib` (`dlopen` / `LoadLibraryA`, kept open; nil: the program itself). `ret` is the C return type: `"void"`, `"i8"` .. `"u64"`, `"ptr"`, `"bool"` (an `int`, Win32's `BOOL`), `"str"` (a `char*` read as a string, nil for NULL), `"wstr"` (a UTF-16 `wchar_t*` of Windows, returned as UTF-8) |
+| `native_error()` | `errno` (POSIX) or `GetLastError()` (Windows) captured right after the last `native_call` or `syscall`: the interpreter's own work in between would change them |
+| `strerror(code)` | `strerror` (POSIX) or `FormatMessageA` (Windows) |
+| `win32_call(dll, sym, ret, ...)`, `win32_last_error()` | Windows: the same two under their Win32 names |
+| `win32(name [, a1 .. a12])` | Windows, with the Win32 metadata table: calls the API function `name` (`"MessageBoxW"`) with the DLL, parameter count, return type and calling convention of Microsoft's metadata; a string given to a `PWSTR` parameter is passed as UTF-16. More arguments than parameters, a float or a structure passed by value is an error |
+| `win32_const(name)`, `win32_fn(name)` | Windows, with the table: an integer constant of the Win32 API (`MB_OK`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`; about 147,000), and the signature `win32` uses, as text (`"USER32.dll MessageBoxW(ptr, pwstr, pwstr, u32) -> i32"`) |
+| `Mem.new(size)` | zero-filled native memory the script owns (Go: `NewMem`), freed with its wrapper |
+| `m.addr()`, `m.size()` | its address, to store in a structure or pass as an integer, and its size |
+| `m.read(off, len)`, `m.write(off, s)` | bytes as a string |
+| `m.get(off, type)`, `m.set(off, type, v)` | one value: `"i8"` .. `"u64"`, `"ptr"`, `"f32"`, `"f64"`, native byte order |
+| `m.cstr(off)`, `m.wstr(off)` | the NUL-terminated string at `off` (`wstr`: UTF-16, returned as UTF-8) |
+| `mem_str(s)`, `mem_wstr(s)` | a `Mem` holding `s` and a NUL: bytes, or UTF-16 for the `W` functions of Win32 |
+| `mem_read(addr, len)`, `mem_cstr(addr)`, `mem_wcstr(addr)` | reads at a raw address (a returned pointer): not checked. The address may be any integer-class value, so in Go a `native_call` result (an `any`) goes in without `.(int)`; arithmetic on it needs the assertion |
+
+The arguments of the three call functions are integer-class: nil is 0 (NULL), `false`/`true` 0/1, an integer is passed as it is,
+a `Mem` (or any registered object) is its address, and a string is the address of a NUL-terminated copy that lives for the call; a
+callee that writes there writes into the copy, so an output buffer is a `Mem`. A float argument is an error (`argument 1 is a float`),
+since the call passes only integer registers; so are variadic functions (`printf`), which must not be called this way. Every access
+of a `Mem` is bounds checked (`outside the 8 bytes`); the raw readers are not. A `Mem` must stay referenced while its address is in
+use: `mem_wcstr(mem_wstr("ab").addr())` reads freed memory in Python, which frees the temporary at once.
+
+```ruby
+m = Mem.new(8)                                               # Ruby: a pipe of the script's own
+syscall(syscall_nr("pipe2"), m, 0)
+syscall(syscall_nr("write"), m.get(4, "i32"), "xyz", 3)
+```
+```python
+buf = Mem(64)                                                # Python on Windows
+win32_call("kernel32", "GetEnvironmentVariableW", "u32", mem_wstr("PATH"), buf, 32)
+buf.wstr(0)
+```
+
+**Where the names come from.** The Linux tables are not typed in: `scripts/gen-poly-linux-sys.rb` generates
+`lib/poly/nfcpoly_sys_linux_{x86_64,aarch64,riscv64}.inc` from the target's own headers, the kernel's UAPI headers (`<asm/unistd.h>`, the
+`__NR_` numbers glibc's `syscall` uses) and glibc's, as the target's C compiler sees them (a cross compiler for the other two). The only
+hand-written input is the list of headers and of structures and fields. A macro becomes a constant when the compiler accepts it as an
+integer constant expression (a file-scope array bound, `(M) ? 1 : 1`, has to be one): strings, floats, types and calls such as
+`SIGRTMIN` and `SIGSTKSZ` (they call into glibc) are left out, 14 macros in all; GCC folds a pointer constant in that test, so
+`MAP_FAILED` (-1), `SIG_IGN` (1) and `NULL` are in, as their address values, which is what a raw system call wants. Values are not
+computed by the generator, and nothing is run: every value is an initializer of one array in a section of its own, compiled by the
+target's compiler and read back from the object with `objcopy`. So a value is what that compiler makes of the expression, and the
+tables differ where the architectures do (`O_DIRECTORY` is 65536 on x86-64 and 16384 on AArch64; `struct epoll_event` is 12 bytes, packed,
+on x86-64 only). The files in the tree come from GCC 13.3, glibc 2.39 and the UAPI headers of Linux 6.8 (Ubuntu 24.04 and its cross
+packages); each file says so in its first lines. On another architecture the tables are empty (`syscall` still works with numbers).
+`tests/poly/linux-sys-check.sh` runs the generator again into a scratch directory for each architecture whose compiler is installed
+(a changed value fails; names only one side has are listed), and compares the x86-64 numbers with the kernel's own table,
+`arch/x86/entry/syscalls/syscall_64.tbl` of the version the headers name (v6.8, fetched from GitHub): all 373 rows of ABI `common`
+and `64` agree, and the table has nothing else. Changing `getpid` to 40 and `O_CREAT` to 65 in the tree was caught by both parts. The
+generator is deterministic (two runs, the same bytes) and takes about 1.5 s for the three architectures.
+
+**The Win32 metadata table.** On Windows the names come from Microsoft's own description of the API, the
+`Windows.Win32.winmd` of the NuGet package `Microsoft.Windows.SDK.Win32Metadata` (what the Rust `windows` crate and CsWin32 are
+generated from). `scripts/setup-poly-win32meta.sh` downloads version 71.0.45-preview, checks its sha256 and runs
+`scripts/gen-poly-win32meta.rb` (Ruby's standard library and its own ECMA-335 metadata reader) to write
+`build/poly-win32meta/nfcpoly_win32_meta.c` (about 6 MB, in the format of `lib/poly/nfcpoly_win32_meta.h`: 147,195 integer constants, 18,335
+functions with their DLL, parameter and return types, `SetLastError` and calling convention, and the architectures they exist on). The
+table is not in the tree because of its size; a host built with `-DNFCPOLY_SYS_WIN32_META` and that file gets `win32`, `win32_const`
+and `win32_fn`. Left out: string, float and GUID constants, members of C++ `enum class` enums, and inline functions; 39 constants with a
+different value per architecture keep the x64 one. Variadic functions (56) are listed with their fixed parameters only, so `win32`
+refuses their extra arguments. On 32-bit x86 a call uses the exact parameter count of the metadata, so a trailing NULL can be nil.
+`tests/poly/win32meta-check.sh` compares the table with MinGW-w64's headers and import libraries (x64 and i686), compiling them
+together: of 88,150 constants MinGW declares, 442 differ, every one with a known cause (a newer SDK, MinGW choosing another variant,
+renumbered `DISPID`s, ...); of 10,477 functions, parameter counts agree but one, and 17 parameter types really differ (MinGW header
+errors, `LARGE_INTEGER` by value); the i686 import names agree with the stdcall byte counts but for 83 explained entries (41 are wrong
+in MinGW's `.def` files); and 4,429 functions of 11 DLLs link. Not checked: the ARM64 entries, and what MinGW does not declare (58,808
+constants, 7,596 functions).
+
+How a call is made: the function pointer is called as a function of twelve machine words. On x86-64 (System V and Windows x64) and
+AArch64 the caller removes the arguments and a callee reads only those it takes, so this is right for any non-variadic function of
+up to twelve integer or pointer parameters. On 32-bit x86 Windows, WINAPI is `__stdcall` (the callee pops its arguments), so the call
+is made through a `__stdcall` pointer of exactly as many words as were given (trailing nils do not count: pass 0 for a trailing NULL);
+a `__cdecl` function of the C library is then called wrongly. The result is the integer register, narrowed by `ret` (a `BOOL` or
+`DWORD` leaves garbage in the upper half of `rax`, which is why `ret` is required).
+
+**Tests.** `tests/poly/sys.cpp` is part of `tests/poly/run.sh` (`POLY_PROGRAMS` default `host ops sys`) and runs in every language;
+astro gets the functions only (no classes, so no `Mem`). On Linux it checks the system calls against the kernel (`getpid`, a
+`write` to a pipe the host reads, a `read` into a `Mem`, `pipe2` filling a `Mem` and the script's own pipe, `-EBADF` and
+`native_error()` for a bad descriptor), `native_call` into `libc.so.6` and the program itself (`strlen`, `getenv` as `"str"` and as a
+pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bit `labs`), the errors (a float argument, an unknown
+return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
+(`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
+opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
+and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
+`ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
+`SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
+9.0 aborted in `__wine_main` (`free(): invalid pointer`) with the environment of this session's shell, so the script runs Wine with a
+minimal one. Not detected by the tests: calling a `__stdcall` function on i686 through the twelve-word `__cdecl` path instead
+(tried: all 38 checks still pass, because the caller restores its stack pointer from its frame after the call). When
+`scripts/setup-poly-win32meta.sh` can download the package, `win32.sh` links the table too and adds checks of `win32_const`
+(`MB_OK`, `MB_ICONERROR`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`, `GENERIC_READ`), `win32` (`GetCurrentProcessId`, `lstrlenA`, `lstrlenW`
+with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariableW` into a `Mem`, `GetSystemTimeAsFileTime`), `win32_fn`
+(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
+the download.
+
 ## The C API
 
 `nfcpoly.h` is the whole library for C: `lib/poly/nfcpoly_c.cpp` implements it over the C++ API, so a program links it with

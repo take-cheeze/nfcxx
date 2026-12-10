@@ -356,7 +356,15 @@ Response execute(const Request& request) {
   std::sort(by_slot.begin(), by_slot.end(), [](const InputSpec* a, const InputSpec* b) { return a->slot < b->slot; });
   std::vector<uint8_t> packed;
   std::vector<bool> from_resident(request.inputs.size(), false);
-  int flags = 0;  // bit k: state pair k's input is on the DSP; bit 16+k: its output slice stays there too
+  // bit k: state pair k's input is on the DSP; bit 16+k: its output slice stays there too. With more than 16 pairs (a whole
+  // decoder: 2 caches a layer) the same two bits go per pair in a header at the front of the input instead (flags bit 23)
+  int flags = 0;
+  const bool state_header = p.states.size() > 16;
+  std::vector<uint8_t> header(state_header ? (p.states.size() + 127) / 128 * 128 : 0, 0);
+  auto mark = [&](size_t k, int out) {
+    if (state_header) header[k] |= static_cast<uint8_t>(1 << out);
+    else flags |= 1 << (out ? 16 + k : k);
+  };
   for (size_t k = 0; k < p.states.size(); ++k) {
     const int i = p.states[k].second;
     const Tensor& t = request.inputs[static_cast<size_t>(i)];
@@ -366,8 +374,10 @@ Response execute(const Request& request) {
       return response;
     }
     from_resident[static_cast<size_t>(i)] = true;
-    flags |= (1 << k) | (1 << (16 + k));
+    mark(k, 0);
+    mark(k, 1);
   }
+  if (state_header) { flags |= 1 << 23; packed.resize(header.size()); }  // (filled in below, once the output marks are set)
   for (const InputSpec* s : by_slot) {
     if (from_resident[static_cast<size_t>(s->onnx_index)]) continue;  // not packed: the skel skips it too
     const Tensor& t = request.inputs[static_cast<size_t>(s->onnx_index)];
@@ -387,8 +397,9 @@ Response execute(const Request& request) {
   for (size_t k = 0; k < p.states.size(); ++k)
     if (from_resident[static_cast<size_t>(p.states[k].second)] || iterations > 1) {
       omit[static_cast<size_t>(p.states[k].first)] = true;
-      flags |= 1 << (16 + k);
+      mark(k, 1);
     }
+  if (state_header) std::copy(header.begin(), header.end(), packed.begin());
   if (iterations > 1) flags |= (iterations - 1) << 24;
   for (size_t k = 0; k < p.outputs.size(); ++k) if (!omit[k]) out_bytes += slot(p.outputs[k]);
   const size_t run_bytes = out_bytes;  // one run's outputs

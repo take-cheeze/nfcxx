@@ -76,3 +76,30 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_loop():
+    """generate_loop against a stand-in --loop program whose next token is the input token + 1 (row 0 fed back on the
+    device), with a stop token: the same tokens as one call per step"""
+    import run_q8b as Q
+    rows, C = 8, 64
+    st = {}
+
+    def call(tokens, positions, iters):
+        if tokens is not None:
+            st["t"], st["p"] = tokens.copy(), positions.copy()
+        outs = []
+        for _ in range(iters):
+            nxt = st["t"] + 1
+            outs.append(nxt.copy())
+            st["t"] = st["t"].copy(); st["t"][0] = nxt[0]; st["p"] = st["p"].copy(); st["p"][0] += 1
+        return np.array(outs)
+
+    for steps in (1, 3, 8):
+        out, _ = Q.generate_loop(call, list(range(10, 21)), rows, C, 12, steps, eos={27})
+        assert out == list(range(21, 28)), (steps, out)
+    print("loop generation ok")
+
+
+if __name__ == "__main__":
+    test_loop()

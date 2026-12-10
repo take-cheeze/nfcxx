@@ -192,6 +192,17 @@ module UopGen
       when :div
         (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
         ["Q6_Vqf32_vmpy_VsfVsf(#{ss.(a, fa)}, s_of(qrecip_q(#{qq.(b, fb)})))", :qf]
+      when :max, :min
+        (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
+        ["((HVX_Vector)__builtin_elementwise_#{e[0]}((vf)#{ss.(a, fa)}, (vf)#{ss.(b, fb)}))", :sf]
+      when :eq, :lt, :le, :gt, :ge # 1.0 or 0.0 (a boolean)
+        (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
+        o = { eq: "==", lt: "<", le: "<=", gt: ">", ge: ">=" }[e[0]]
+        ["((HVX_Vector)((vi)((vf)#{ss.(a, fa)} #{o} (vf)#{ss.(b, fb)}) & (vi)vsplat(1.0f)))", :sf]
+      when :where
+        (c, fc), (a, fa), (b, fb) = sub.(e[1]), sub.(e[2]), sub.(e[3])
+        m = "((vi)((vf)#{ss.(c, fc)} != vsplat(0.0f)))"
+        ["((HVX_Vector)(((vi)(vf)#{ss.(a, fa)} & #{m}) | ((vi)(vf)#{ss.(b, fb)} & ~#{m})))", :sf]
       when :neg
         a, fa = sub.(e[1])
         [fa == :sf ? "sneg(#{a})" : "Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_vzero(), #{a})", fa]
@@ -430,6 +441,49 @@ module UopGen
         data0_#{rows}[u] = at;
       C
       kernel("nx_argmax_#{rows}x#{len}", [["long long", rows], ["float", rows * len]], rows, unit, threads: threads(rows, rows * len))
+    end
+
+    # ***** a reduction over the last axis (max, sum, mean), one row per unit *****
+    def self.reduce_last(rows, len, op)
+      n = rows * len
+      unit = if (len % 32).zero?
+               init = op == :max ? "LD(x)" : "vsplat(0.0f)"
+               step = op == :max ? "a = VMAX(a, LD(x + k));" : "a += LD(x + k);"
+               fin = op == :max ? "vmaxall(a)[0]" : "vsum(a)[0]#{op == :mean ? " * #{fmt(1.0 / len)}" : ""}"
+               "const float* x = data1_#{n} + u * #{len};\nvf a = #{init};\nfor (int k = #{op == :max ? 32 : 0}; k < #{len}; k += 32) #{step}\n" \
+                 "data0_#{rows}[u] = #{fin};"
+             else
+               acc = op == :max ? "x[k] > a ? x[k] : a" : "a + x[k]"
+               "const float* x = data1_#{n} + u * #{len};\nfloat a = #{op == :max ? "x[0]" : "0.0f"};\n" \
+                 "for (int k = #{op == :max ? 1 : 0}; k < #{len}; k++) a = #{acc};\ndata0_#{rows}[u] = a#{op == :mean ? " * #{fmt(1.0 / len)}" : ""};"
+             end
+      kernel("nx_reduce_#{op}_#{rows}x#{len}", [["float", rows], ["float", n]], rows, unit, threads: threads(rows, n))
+    end
+
+    # ***** rows of an int8 table with a scale per row, gathered by int64 indices (clamped to the table) and dequantized *****
+    def self.gather_rows_i8(nidx, nrow, rowlen)
+      unit = <<~C.chomp
+        long long r = data3_#{nidx}[u];
+        r = r < 0 ? r + #{nrow} : r;
+        r = r < 0 ? 0 : r >= #{nrow} ? #{nrow - 1} : r;
+        const signed char* q = data1_#{nrow * rowlen} + r * #{rowlen};
+        const float s = data2_#{nrow}[r];
+        float* y = data0_#{nidx * rowlen} + u * #{rowlen};
+        for (int k = 0; k < #{rowlen}; k++) y[k] = (float)q[k] * s;
+      C
+      kernel("nx_gather_i8_#{nidx}x#{rowlen}", [["float", nidx * rowlen], ["signed char", nrow * rowlen], ["float", nrow],
+                                                 ["long long", nidx]], nidx, unit)
+    end
+
+    # ***** Cast float -> int64 (toward zero) *****
+    # v68's qf32 add / subtract and the conversion back to IEEE are not exact: x + 0 comes back a unit in the last place off
+    # (-1 -> -0.9999999, 1 -> 1.0000001), and truncation would then turn -1 (a padding row's position) into 0 and a token id
+    # 59581 into 59580. So a value within 8 units in the last place of an integer is that integer; others truncate.
+    def self.cast_f32_i64(n)
+      kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, <<~C.chomp)
+        const float x = data1_#{n}[u], r = __builtin_rintf(x);
+        data0_#{n}[u] = (long long)(__builtin_fabsf(x - r) <= 8.0f * 1.1920929e-7f * __builtin_fabsf(r) + 1e-30f ? r : x);
+      C
     end
 
     # ***** Cast int64 -> float *****
