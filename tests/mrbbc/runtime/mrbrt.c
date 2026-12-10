@@ -2981,6 +2981,23 @@ static MIvar *ivar_new_node(const MV *self) {
   return gc_alloc(GC_IVAR, sizeof(MIvar));
 }
 
+/* Instance variables that hold an unboxed Float (mrb_lower.cpp's "Floats across calls"): the value of node v, boxing a Float
+ * the lowered code left in v->d into v->val first. The box stays there, so every later read gives the same object. Boxing
+ * allocates; the caller roots the object of v. */
+static const MV *ivar_val(MIvar *v) {
+#if MRBBC_VALUE != 16
+  if (v->val.w == MRBBC_W_FLTIV) {
+    MV b = flt_value(v->d);
+    v->val = b;
+  }
+#endif
+  return &v->val;
+}
+#if MRBBC_VALUE != 16
+/* the offset the lowering reads the double at (emit_getiv), where a value word is a pointer */
+typedef char ivar_d_layout[sizeof(MV) != sizeof(void *) || offsetof(MIvar, d) == 4 * sizeof(void *) ? 1 : -1];
+#endif
+
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
 static MIvar *ivar_node(MIvar **head, const char *name) {
   IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
@@ -3009,7 +3026,7 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   MIvar **head = ivars_of(self), *v;
   MV out;
   out = nil_value();
-  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = v->val;
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = *ivar_val(v);
   *dst = out;
 }
 
@@ -3047,16 +3064,35 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MIvar **head, *v;
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
-    *dst = ic->node->val;
+    *dst = *ivar_val(ic->node);
     return;
   }
   head = ivars_of(self);
   if (head != NULL && (v = ivar_node(head, name)) != NULL) {
     ivar_ic_fill(ic, self, v);
-    *dst = v->val;
+    *dst = *ivar_val(v);
     return;
   }
   *dst = nil_value();
+}
+
+/* mrbbc_getiv_ic for a Float operator (mrb_lower.cpp's emit_getiv with give): an instance variable that holds an unboxed
+ * Float gives its double (mrbbc_fret_give) and leaves dst; any other value is read into dst. */
+void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) {
+#if MRBBC_VALUE != 16
+  IvarIC *ic = cell;
+  MIvar **head, *v = NULL;
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+    v = ic->node;
+  } else if ((head = ivars_of(self)) != NULL && (v = ivar_node(head, name)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+  }
+  if (v != NULL && v->val.w == MRBBC_W_FLTIV) {
+    mrbbc_fret_give(v->d);
+    return;
+  }
+#endif
+  mrbbc_getiv_ic(dst, self, name, cell);
 }
 
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
@@ -3071,6 +3107,30 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
   mrbbc_setiv(self, name, val);
   head = ivars_of(self);
   if (head != NULL && (v = ivar_node(head, name)) != NULL) ivar_ic_fill(ic, self, v);
+}
+
+/* self.@name = the Float d, kept unboxed in the node (the lowering's SETIV of a Float an operator left in a double): the
+ * instance variable is set as mrbbc_setiv_ic sets it (a frozen self raises), then holds d. */
+void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
+#if MRBBC_VALUE != 16
+  IvarIC *ic = cell;
+  MIvar **head, *v;
+  MV nil = nil_value();
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
+    v = ic->node;
+  } else {
+    mrbbc_setiv_ic(self, name, &nil, cell);
+    head = ivars_of(self);
+    v = head != NULL ? ivar_node(head, name) : NULL;
+    if (v == NULL) return;
+  }
+  v->d = d;
+  v->val.w = MRBBC_W_FLTIV;
+#else
+  MV b;
+  mrbbc_flt_box(&b, d);
+  mrbbc_setiv_ic(self, name, &b, cell);
+#endif
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
@@ -3234,6 +3294,8 @@ typedef struct Clo {
   long collect, collect_single;
   /* A spreading block (enum_multi_block): self is the block, and a yield of one Array yields its items as the arguments */
   long spread;
+  /* A record of the caller's C frame (mrbbc_block_rec), not an object of the heap: mrbbc_blk_promote copies it to one */
+  long stack;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -3241,10 +3303,24 @@ static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
 /* The block mrbbc_blk_enter set for the block function it is about to call (consumed by mrbbc_gc_enter_block). */
 static Clo *entering_clo = NULL;
 
+/* A lambda site whose last Proc is dead when it runs again (mrb_lower.cpp's clo_reuse_sites): the site's slot of its frame
+ * keeps the Proc it made last, and the next mrbbc_block (of mrbbc_lambda too) remakes that Clo in place instead of
+ * allocating one. Only that site wrote the Clo, and its uses (call, arity, lambda?, parameters) change no field, so the
+ * fields mrbbc_block does not set are already the site's. */
+static MV *clo_recycle_slot = NULL;
+void mrbbc_clo_recycle(MV *slot) { clo_recycle_slot = slot; }
+
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
-  Clo *c = gc_alloc(GC_CLO, sizeof(Clo));
+  MV *keep = clo_recycle_slot;
+  Clo *c;
   long k;
   (void)clo;
+  clo_recycle_slot = NULL;
+  if (keep != NULL && tag_of(keep) == MRBBC_BLK) {
+    c = clo_of(keep);
+  } else {
+    c = gc_alloc(GC_CLO, sizeof(Clo));
+  }
   c->id = id;
   c->self = *self;
   c->frame = frame;
@@ -3254,6 +3330,53 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
+  if (keep != NULL) *keep = *dst;
+}
+
+/* The record of a block given to a program method that does not let it escape (mrbbc.h): a header and a Clo in the caller's
+ * C frame, filled as mrbbc_block fills a heap closure. The header is marked once and for all and is on no list of the
+ * collector: a mark of the value stops there (the record holds nothing the caller's frame does not root: self is its R(0),
+ * frame and home are the frame), and no sweep sees it. The record lives as long as the caller's call, which outlives every
+ * use the callee makes of the block. */
+typedef char blk_rec_fits[(sizeof(GCHdr) + sizeof(Clo) <= MRBBC_BLK_REC_BYTES) ? 1 : -1];
+
+void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home) {
+  GCHdr *h = rec;
+  Clo *c = (Clo *)(h + 1);
+  memset(h, 0, sizeof(GCHdr) + sizeof(Clo));
+  h->kind = GC_CLO;
+  h->marked = 1;
+  h->size = (uint32_t)sizeof(Clo);
+  c->id = id;
+  c->self = *self;
+  c->frame = frame;
+  c->home = home;
+  c->stack = 1;
+  /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
+  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) c->frame_o = c->home_o = gc_top->own;
+  set_obj(dst, MRBBC_BLK, c);
+}
+
+/* A record (mrbbc_block_rec) about to be passed to a call that may keep it: the closure moves to the heap, as mrbbc_block and
+ * mrbbc_clo_own_top make it at the BLOCK (with the owner of the caller's heap frame the record took). Any other value is
+ * left. */
+void mrbbc_blk_promote(MV *blk) {
+  Clo *c;
+  if (tag_of(blk) != MRBBC_BLK || !clo_of(blk)->stack) return;
+  c = gc_alloc(GC_CLO, sizeof(Clo));
+  *c = *clo_of(blk);
+  c->stack = 0;
+  set_obj(blk, MRBBC_BLK, c);
+}
+
+/* A second entry passes its block on (`def each(&b) = @a.each(&b)`) to the call whose lookup gave id: 1 when the call is the
+ * runtime's iterator of kind (MRBBC_IT_*) on a receiver whose iterator keeps no reference to the block (no program method
+ * answered, and the receiver is a plain Array for each and map, an Integer for times, upto and downto), so the record
+ * may go on; 0 otherwise. */
+int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind) {
+  if (id >= 0) return 0;
+  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) return tag_of(recv) == MRBBC_ARY && !HDR(ptr_of(recv))->multi;
+  return tag_of(recv) == MRBBC_INT;
 }
 
 /* A heap frame of n values (n >= 1), nil-filled: a GC_VEC object whose data are the frame. The object is its owner (the value
@@ -7935,6 +8058,32 @@ long mrbbc_mret_take(void) {
   return r;
 }
 
+/* Floats returned unboxed (mrb_lower.cpp's flt_ret): a call whose value a Float operator reads asks right before it calls
+ * the method's function, which takes the request on entry, before anything can raise or call. Asked, a return of a Float
+ * the method holds in a double gives the double here and not a box; the caller takes it right after the call. Like
+ * mrbbc_mret_req, the state is the runtime's, so both tiers of nfcast-rb see it. */
+static long mrbbc_fret_req, mrbbc_fret_given;
+static double mrbbc_fret_d;
+void mrbbc_fret_ask(void) {
+  mrbbc_fret_req = 1;
+  mrbbc_fret_given = 0;
+}
+long mrbbc_fret_take(void) {
+  const long r = mrbbc_fret_req;
+  mrbbc_fret_req = 0;
+  return r;
+}
+void mrbbc_fret_give(double d) {
+  mrbbc_fret_d = d;
+  mrbbc_fret_given = 1;
+}
+long mrbbc_fret_got(void) {
+  const long g = mrbbc_fret_given;
+  mrbbc_fret_given = 0;
+  return g;
+}
+double *mrbbc_fret_slot(void) { return &mrbbc_fret_d; }
+
 /* A self call passes a literal array argument as its items (vargs, mrb_lower.cpp's vargs_sites) to a method that only
  * indexes that parameter: the call asks with the argument's position and its items (a slot of the caller's frame, which
  * outlives the call), the method takes the mask of the positions on entry, before anything can raise or call, and copies
@@ -7960,6 +8109,15 @@ void mrbbc_vargs_fill(MV *dst, long pos, long cap) {
   long i;
   dst[0] = int_value(n);
   for (i = 0; i < n && i < cap; i++) dst[1 + i] = mrbbc_vargs_items[pos][i];
+}
+/* A fused parameter passed on whole to a call (vargs_pass): when the mask has its bit, the callee is asked with the
+ * length and items of its slot (mrbbc_vargs_fill's), or the array is made of them for a callee that is not asked
+ * (mrbbc_vargs_make). With the bit clear the caller was passed an array, which the call passes as usual. */
+void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit) {
+  if ((mask & bit) != 0) mrbbc_vargs_ask(pos, slot + 1, (long)int_of(&slot[0]));
+}
+void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit) {
+  if ((mask & bit) != 0) mrbbc_ary_lit(dst, slot + 1, (long)int_of(&slot[0]));
 }
 /* `param[idx]` of a fused parameter's slot (mrbbc_vargs_fill): mrbbc_vals_aref of its items */
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx) {
@@ -8614,7 +8772,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           MIvar *w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
-          w->val = v->val;
+          w->val = *ivar_val(v);  /* a Float kept unboxed gets its box, which the copy shares */
           w->next = NULL;
           *tail = w;
           tail = &w->next;
@@ -13249,34 +13407,140 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
-/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each and map of an Array,
- * Integer#times, upto and downto. The loop calls the block's function directly, with no closure and no yield. st is a slot
- * of MRBBC_IT_SLOTS values in the caller's frame (a root): st[0] the receiver, st[1] the limit, st[2] the next index (an
- * Integer), st[3] and st[4] the block's argv (self, then the item), st[5] the block's value, st[6] map's result.
+/* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each, map, each_with_index,
+ * select (filter), reject, inject (reduce), sum, count, any?, all? and each_with_object of an Array, Hash#each (each_pair),
+ * each_key and each_value, Range#each of Integers, and Integer#times, upto, downto and step. The loop calls the block's
+ * function directly, with no closure and no yield. st is a slot of MRBBC_IT_SLOTS values in the caller's frame (a root):
+ * st[0] the receiver, st[1] the limit (or each_with_object's object, or a Hash#each's pairs), st[2] the next index or
+ * Integer, st[3], st[4] and st[5] the block's argv (self, then one or two arguments), st[6] the block's value, st[7] the
+ * result being made (map's, select's or reject's Array, inject's or sum's accumulator, count's, any?'s or all?'s), st[8]
+ * step's step or each_key's count, st[9] the kind the receiver gave (an Integer: each of a Hash or a Range is not each of
+ * an Array).
  * mrbbc_it_begin answers 0, and changes nothing, when the receiver is not the builtin's (another class, an Array of an
- * Enumerator's several values, a limit that is not an Integer): the caller then makes the closure and calls the builtin, as
- * before. The steps are those of mrbbc_iter, mrbbc_int_times and mrbbc_int_step: an Array's length is read at each step,
- * times and upto read their bounds once. */
-int mrbbc_it_begin(MV *st, const MV *recv, const MV *limit, const MV *self, int kind) {
-  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) {
-    if (tag_of(recv) != MRBBC_ARY || HDR(ptr_of(recv))->multi) return 0;
-  } else if (tag_of(recv) != MRBBC_INT) {
-    return 0;
-  } else if ((kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO) && tag_of(limit) != MRBBC_INT) {
-    return 0;
-  }
-  st[0] = *recv;
-  st[1] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *limit : nil_value();
-  st[2] = kind == MRBBC_IT_UPTO || kind == MRBBC_IT_DOWNTO ? *recv : int_value(0);
-  st[3] = *self;
-  st[4] = st[5] = st[6] = nil_value();
-  if (kind == MRBBC_IT_MAP) st[6] = new_ary_value(ary_of(&st[0])->len);
-  return 1;
+ * Enumerator's several values, an argument that is not an Integer, a step of 0, a Range too long or of other bounds): the
+ * caller then makes the closure and calls the builtin, which raises or runs as before. Else it answers the count of the
+ * block's arguments. The steps are those of the builtins (mrbbc_iter, mrbbc_iter2, mrbbc_each_with_index, mrbbc_blk_misc,
+ * enum_inject, hash_iter, hash_each_side, mrbbc_int_times and mrbbc_int_step): an Array's length is read at each step;
+ * times, upto, downto, step and a Range read their bounds once; Hash#each yields the pairs the Hash had at the start, each
+ * as a new [key, value] Array (or as two arguments to a block of exactly two parameters, which binds them the same way);
+ * each_key and each_value read the count once. Array#sum with a block adds the block's Integers (the runtime's sum takes
+ * Integers only). */
+static int it_kind(const MV *st) { return (int)int_of(&st[9]); }
+
+static int it_ary_kind(int kind) {
+  return kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP || kind == MRBBC_IT_EACH_WITH_INDEX || kind == MRBBC_IT_SELECT ||
+         kind == MRBBC_IT_REJECT || kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT || kind == MRBBC_IT_SUM ||
+         kind == MRBBC_IT_COUNT || kind == MRBBC_IT_ANY || kind == MRBBC_IT_ALL || kind == MRBBC_IT_EACH_WITH_OBJECT;
 }
 
-/* The next item into st[4]: 0 when the loop is done. mrbbc_it_ary steps each and map (the index is below the Array's length,
- * a small Integer), mrbbc_it_next the Integer loops. */
-int mrbbc_it_ary(MV *st) {
+long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
+  const int pairs2 = (kind & MRBBC_IT_PAIRS2) != 0, tag = tag_of(recv);
+  int dyn;
+  long argc = 1;
+  int64_t from = 0, to = 0;
+  kind &= MRBBC_IT_PAIRS2 - 1;
+  dyn = kind;
+  if (tag == MRBBC_ARY) {
+    if (!it_ary_kind(kind) || HDR(ptr_of(recv))->multi) return 0;
+  } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
+    dyn = MRBBC_IT_HASH_EACH;
+  } else if (kind == MRBBC_IT_EACH && tag == MRBBC_RANGE) {
+    const MRange *range = (const MRange *)ptr_of(recv);
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) return 0;
+    from = int_of(&range->first);
+    to = int_of(&range->last) - (range->exclude ? 1 : 0);
+    if (to >= from && to - from >= (1LL << 20)) return 0;
+    dyn = MRBBC_IT_RANGE_EACH;
+  } else if (kind == MRBBC_IT_EACH_PAIR || kind == MRBBC_IT_EACH_KEY || kind == MRBBC_IT_EACH_VALUE) {
+    if (tag != MRBBC_HASH) return 0;
+    if (kind == MRBBC_IT_EACH_PAIR) dyn = MRBBC_IT_HASH_EACH;
+  } else if (tag != MRBBC_INT || (kind != MRBBC_IT_TIMES && kind != MRBBC_IT_UPTO && kind != MRBBC_IT_DOWNTO &&
+                                  kind != MRBBC_IT_STEP1 && kind != MRBBC_IT_STEP2)) {
+    return 0;
+  } else if (kind != MRBBC_IT_TIMES && tag_of(&args[0]) != MRBBC_INT) {
+    return 0;
+  } else if (kind == MRBBC_IT_STEP2 && (tag_of(&args[1]) != MRBBC_INT || int_of(&args[1]) == 0)) {
+    return 0;
+  }
+  /* (each kind sets the slots it reads; mrbbc_it_end clears them all) */
+  st[0] = *recv;
+  st[2] = int_value(0);
+  st[3] = *self;
+  st[9] = int_value(dyn);
+  switch (dyn) {
+    case MRBBC_IT_UPTO:
+    case MRBBC_IT_DOWNTO:
+      st[1] = args[0];
+      st[2] = *recv;
+      break;
+    case MRBBC_IT_STEP1:
+    case MRBBC_IT_STEP2:
+      st[1] = args[0];
+      st[2] = *recv;
+      st[8] = int_value(dyn == MRBBC_IT_STEP2 ? int_of(&args[1]) : 1);
+      break;
+    case MRBBC_IT_RANGE_EACH:
+      st[1] = int_value(to);
+      st[2] = int_value(from);
+      break;
+    case MRBBC_IT_MAP:
+    case MRBBC_IT_SELECT:
+    case MRBBC_IT_REJECT:
+      st[7] = new_ary_value(ary_of(&st[0])->len);
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX:
+      argc = 2;
+      break;
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      st[1] = args[0];
+      argc = 2;
+      break;
+    case MRBBC_IT_INJECT_INIT:
+      st[7] = args[0];
+      argc = 2;
+      break;
+    case MRBBC_IT_INJECT:
+      st[7] = nil_value();
+      if (ary_of(&st[0])->len > 0) {
+        st[7] = ary_of(&st[0])->items[0];
+        st[2] = int_value(1);
+      }
+      argc = 2;
+      break;
+    case MRBBC_IT_SUM:
+    case MRBBC_IT_COUNT:
+      st[7] = int_value(0);
+      break;
+    case MRBBC_IT_ANY:
+      st[7] = bool_value(0);
+      break;
+    case MRBBC_IT_ALL:
+      st[7] = bool_value(1);
+      break;
+    case MRBBC_IT_HASH_EACH: {
+      /* the pairs of the start, keys and values in turn */
+      long n = hash_of(&st[0])->len, i;
+      st[1] = new_ary_value(2 * n);
+      for (i = 0; i < n; i++) {
+        mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
+        mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
+      }
+      argc = pairs2 ? 2 : 1;
+      st[8] = int_value(pairs2);
+      break;
+    }
+    case MRBBC_IT_EACH_KEY:
+    case MRBBC_IT_EACH_VALUE:
+      st[8] = int_value(hash_of(&st[0])->len);
+      break;
+    default:
+      break;
+  }
+  return argc;
+}
+
+/* The next item of an Array into st[4], 0 when the loop is done (the index is below the Array's length, a small Integer) */
+static inline int it_ary_step(MV *st) {
   const MAry *a = ary_of(&st[0]);
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
@@ -13285,21 +13549,103 @@ int mrbbc_it_ary(MV *st) {
   return 1;
 }
 
-int mrbbc_it_next(MV *st, int kind) {
-  int64_t i = int_of(&st[2]);
+/* The step of the kinds that take one item of an Array: map, select, reject, sum, count, any?, all? */
+int mrbbc_it_ary(MV *st) { return it_ary_step(st); }
+
+int mrbbc_it_next(MV *st);
+/* each's step: an Array's item, else the pair of a Hash or the Integer of a Range */
+int mrbbc_it_each(MV *st) {
+  const MV each = int_value(MRBBC_IT_EACH);
+  if (same_value(&st[9], &each)) return it_ary_step(st);
+  return mrbbc_it_next(st);
+}
+
+/* The step of times, upto and downto (the kind of the site): the next Integer into st[4] */
+int mrbbc_it_int(MV *st, int kind) {
+  const int64_t i = int_of(&st[2]);
+  if (kind == MRBBC_IT_TIMES ? i >= int_of(&st[0]) : kind == MRBBC_IT_DOWNTO ? i < int_of(&st[1]) : i > int_of(&st[1]))
+    return 0;
+  st[4] = st[2];
+  st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
+  return 1;
+}
+
+/* The next arguments into st[4] and st[5]: 0 when the loop is done. */
+int mrbbc_it_next(MV *st) {
+  const int kind = it_kind(st);
+  int64_t i;
+  if (kind == MRBBC_IT_STEP1 || kind == MRBBC_IT_STEP2) {
+    const MV nil = nil_value();
+    if (same_value(&st[2], &nil)) return 0; /* the next would have overflowed */
+  }
+  i = int_of(&st[2]);
   switch (kind) {
     case MRBBC_IT_EACH:
     case MRBBC_IT_MAP:
-      return mrbbc_it_ary(st);
+    case MRBBC_IT_SELECT:
+    case MRBBC_IT_REJECT:
+    case MRBBC_IT_SUM:
+    case MRBBC_IT_COUNT:
+    case MRBBC_IT_ANY:
+    case MRBBC_IT_ALL:
+      return it_ary_step(st);
+    case MRBBC_IT_EACH_WITH_INDEX:
+    case MRBBC_IT_EACH_WITH_OBJECT:
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_INJECT: {
+      const MAry *a = ary_of(&st[0]);
+      if (i >= a->len) return 0;
+      if (kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT) {
+        st[4] = st[7];
+        st[5] = a->items[i];
+      } else {
+        st[4] = a->items[i];
+        st[5] = kind == MRBBC_IT_EACH_WITH_INDEX ? int_value(i) : st[1];
+      }
+      st[2] = int_value(i + 1);
+      return 1;
+    }
     case MRBBC_IT_TIMES:
       if (i >= int_of(&st[0])) return 0;
       break;
     case MRBBC_IT_UPTO:
+    case MRBBC_IT_RANGE_EACH:
       if (i > int_of(&st[1])) return 0;
       break;
-    default:
+    case MRBBC_IT_DOWNTO:
       if (i < int_of(&st[1])) return 0;
       break;
+    case MRBBC_IT_STEP1:
+    case MRBBC_IT_STEP2: {
+      const int64_t to = int_of(&st[1]), by = int_of(&st[8]);
+      if (by > 0 ? i > to : i < to) return 0;
+      st[4] = st[2];
+      /* the runtime's loop stops after the value whose next would overflow */
+      st[2] = (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by);
+      return 1;
+    }
+    case MRBBC_IT_HASH_EACH: {
+      const MAry *p = ary_of(&st[1]);
+      if (2 * i >= p->len) return 0;
+      if (int_of(&st[8])) {
+        st[4] = p->items[2 * i];
+        st[5] = p->items[2 * i + 1];
+      } else {
+        st[4] = new_ary_value(2);
+        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i]);
+        mrbbc_ary_push(&st[4], &ary_of(&st[1])->items[2 * i + 1]);
+      }
+      st[2] = int_value(i + 1);
+      return 1;
+    }
+    case MRBBC_IT_EACH_KEY:
+    case MRBBC_IT_EACH_VALUE:
+      if (i >= int_of(&st[8])) return 0;
+      st[4] = kind == MRBBC_IT_EACH_VALUE ? hash_of(&st[0])->vals[i] : hash_of(&st[0])->keys[i];
+      st[2] = int_value(i + 1);
+      return 1;
+    default:
+      return 0;
   }
   st[4] = st[2];
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
@@ -13307,13 +13653,75 @@ int mrbbc_it_next(MV *st, int kind) {
 }
 
 /* map's step: the block's value joins the result. */
-void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[6], &st[5]); }
+void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[7], &st[6]); }
 
-/* The loop's value into dst (the receiver, map's result), and the slot let go. */
-void mrbbc_it_end(MV *dst, MV *st, int kind) {
+/* The step after the block's value (st[6]) of the kinds that use it: 1 when the loop stops there (any? at a truthy value,
+ * all? at a falsy one). */
+int mrbbc_it_post(MV *st) {
+  const int truthy = mrbbc_truthy_ptr(&st[6]);
+  int64_t total;
+  switch (it_kind(st)) {
+    case MRBBC_IT_MAP:
+      mrbbc_ary_push(&st[7], &st[6]);
+      return 0;
+    case MRBBC_IT_SELECT:
+      if (truthy) mrbbc_ary_push(&st[7], &st[4]);
+      return 0;
+    case MRBBC_IT_REJECT:
+      if (!truthy) mrbbc_ary_push(&st[7], &st[4]);
+      return 0;
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_INJECT:
+      st[7] = st[6];
+      return 0;
+    case MRBBC_IT_SUM:
+      if (tag_of(&st[6]) != MRBBC_INT || __builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total))
+        mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
+      st[7] = int_value(total);
+      return 0;
+    case MRBBC_IT_COUNT:
+      if (truthy) st[7] = int_value(int_of(&st[7]) + 1);
+      return 0;
+    case MRBBC_IT_ANY:
+      if (!truthy) return 0;
+      st[7] = bool_value(1);
+      return 1;
+    case MRBBC_IT_ALL:
+      if (truthy) return 0;
+      st[7] = bool_value(0);
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* The loop's value into dst (the receiver, or the result made, or each_with_object's object), and the slot let go. */
+void mrbbc_it_end(MV *dst, MV *st) {
+  const int kind = it_kind(st);
   long k;
-  *dst = kind == MRBBC_IT_MAP ? st[6] : st[0];
+  switch (kind) {
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      *dst = st[1];
+      break;
+    case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT: case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
+    case MRBBC_IT_SUM: case MRBBC_IT_COUNT: case MRBBC_IT_ANY: case MRBBC_IT_ALL:
+      *dst = st[7];
+      break;
+    default:
+      *dst = st[0];
+      break;
+  }
   for (k = 0; k < MRBBC_IT_SLOTS; k++) st[k] = nil_value();
+}
+
+/* The disp of a block a block runs directly (iter_inline at depth 2 and more): the frame the running block was made in
+ * (outer), then that block's own disp (nd frames), as mrbbc_block_nested makes a closure's. disp is a slot of the caller
+ * that the collector does not read (it holds frames, which their own records root). */
+void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd) {
+  MV **d = (MV **)disp;
+  long k;
+  d[0] = outer;
+  for (k = 0; k < nd; k++) d[k + 1] = ((MV *const *)pdisp)[k];
 }
 
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
@@ -18243,7 +18651,21 @@ static MObj *esc_pop(MClass *c, const SInitCell *cell) {
 /* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
  * variables set from its parameters) and cls is a plain class: the instance is a pooled one or a new one, with the instance
  * variables set as that initialize sets them, without calling it. 0 when this does not apply (the caller's new runs). */
-int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+/* (the arguments whose bit is set in fmask are the Floats staged by mrbbc_flt_stage, kept unboxed in their nodes) */
+static double flt_staged[16];
+static void sinit_set(MIvar *v, const MV *args, unsigned idx, long fmask) {
+#if MRBBC_VALUE != 16
+  if ((fmask >> idx) & 1) {
+    v->d = flt_staged[idx];
+    v->val.w = MRBBC_W_FLTIV;
+    return;
+  }
+#else
+  (void)fmask;
+#endif
+  v->val = args[idx];
+}
+static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask) {
   SInitCell *cell = cellp;
   MClass *c;
   MObj *o;
@@ -18256,15 +18678,39 @@ int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   o = esc_pop(c, cell);
   if (o != NULL) {
     MIvar *v = o->ivars;
-    for (i = cell->count; i-- > 0; v = v->next) v->val = args[cell->idx[i]];
+    for (i = cell->count; i-- > 0; v = v->next) sinit_set(v, args, cell->idx[i], fmask);
     set_obj(dst, MRBBC_OBJ, o);
     esc_reused++;
     return 1;
   }
   o = obj_new(c);
   set_obj(dst, MRBBC_OBJ, o);
-  for (i = 0; i < cell->count; i++) mrbbc_setiv(dst, cell->names[i], &args[cell->idx[i]]);
+  for (i = 0; i < cell->count; i++) {
+    const unsigned idx = cell->idx[i];
+    if ((fmask >> idx) & 1) {
+      MV nil = nil_value();
+      MIvar **head;
+      MIvar *v;
+      mrbbc_setiv(dst, cell->names[i], &nil);
+      head = ivars_of(dst);
+      if (head != NULL && (v = ivar_node(head, cell->names[i])) != NULL) sinit_set(v, args, idx, fmask);
+    } else {
+      mrbbc_setiv(dst, cell->names[i], &args[idx]);
+    }
+  }
   return 1;
+}
+int mrbbc_new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table) {
+  return new_simple(dst, cls, args, n, cellp, table, 0);
+}
+/* Floats across calls (mrb_lower.cpp's fnew_site): the new of a simple initializer whose arguments include Floats an
+ * operator left in doubles: argument i (bit i of fmask) is the double staged for it, which its instance variable keeps
+ * unboxed. 0 when the simple new does not apply; the caller then boxes those arguments and runs its new. */
+void mrbbc_flt_stage(long i, double d) {
+  if (i >= 0 && i < 16) flt_staged[i] = d;
+}
+int mrbbc_new_simple_flt(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask) {
+  return new_simple(dst, cls, args, n, cellp, table, fmask);
 }
 
 /* The program's entry, under the collector. MRBBC_GC_THRESHOLD forces the threshold (see above). The result slot is a root
@@ -19161,7 +19607,7 @@ const char *mrbbc_ivar_name(const MV *self, long i) {
 }
 void mrbbc_ivar_value(MV *dst, const MV *self, long i) {
   MIvar *v = ivar_at(self, i);
-  *dst = v ? v->val : nil_value();
+  *dst = v ? *ivar_val(v) : nil_value();
 }
 /* whether a program object's class (or an ancestor) defines name; no raise (the dispatch checks the arity when it calls) */
 int mrbbc_responds(const MV *recv, const char *name) {
@@ -21416,7 +21862,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       for (pp = head; pp != NULL && *pp != NULL; pp = &(*pp)->next) {
         if (strcmp((*pp)->name, key) == 0) {
           check_mutable(recv);
-          *dst = (*pp)->val;
+          *dst = *ivar_val(*pp);
           *pp = (*pp)->next;
           ivar_epoch++; /* the instance variable caches may hold the node */
           return;
