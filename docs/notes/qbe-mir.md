@@ -355,6 +355,7 @@ snippet (the IL is translated again before the cached code is used) against 0.1-
 QBE's parsed IL with [sljit](https://github.com/zherczeg/sljit) (`3rd/sljit`, a submodule), in `qbemir_add_il`, before
 the MIR module is built. Every other function goes to MIR as before. The code is in `tools/qbe-mir/qbesljit.c`; qbemir.c
 only gains the hook, the imports and the patching. Without the option nothing changes (the cache key differs too).
+Hot sljit functions are compiled again by MIR as the program runs (see "Tiering" below).
 
 **Eligible.** A function is refused, and goes to MIR, when any of these hold:
 - the function is variadic, returns an aggregate, has eh tables, or takes an aggregate or env parameter or more than 4
@@ -383,7 +384,7 @@ or `memmove` above that.
 a symbol through a rewritable jump (calls) or a patchable constant (addresses). These are bound to MIR items by name
 after the module's data is made, and patched once `MIR_link` has given the items addresses. So sljit and MIR code call
 each other in both directions. An exported sljit function is entered in the export table directly, and `qbemir_sym`
-finds it.
+finds it. With tiering, the address of an sljit function is its stub's, everywhere ("Tiering").
 
 **Unwinding.** sljit makes no unwind info, so qbesljit decodes its own prologue (pushes, register moves, `sub rsp`)
 and registers a CIE and FDE with `__register_frame`: the CFA is rsp + 8 + 8*pushes + frame, with each pushed register at
@@ -396,8 +397,8 @@ is made, and exceptions must not pass through sljit code.
 same as MIR), the exception test, and the kernels in `tests/qbe-mir/sljit/kernels.ssa` against `-O2`'s results.
 `--bench` adds the numbers below. `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at `-O3
 --eager`. `cache.sh` with `--sljit` gives the same output. A unit that is all sljit has nothing in the MIR cache, so
-6 tests there report 0 functions from it, as expected. Path B's cases (`cases.sh`) were not run with `--sljit`, as EDG
-was not built in that tree.
+6 tests there report 0 functions from it, as expected. Path B's cases (`cases.sh`) are run with `--sljit` under
+"Tiering".
 
 **Numbers** (4-core VM, `tests/qbe-mir/sljit/bench.c`, eager, best of 10). The compile test has 500 small functions
 (loops, calls, phis, float):
@@ -427,16 +428,137 @@ Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to
 sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `-O2` on loops. Before registers it was
 2-4x slower than `-O0`.
 
+### Tiering
+
+With the sljit tier on, a hot sljit function is compiled again by MIR, at the context's level (`-O2` by default), while
+the program runs, and later calls run MIR's code. The count is `QBEMIR_TIERUP=N` in the environment or
+`qbemir_tierup(q, N)` before the first unit: 100000 by default, 0 for sljit's code only (the tier as it was before).
+`qbemir_tier_stats` (and `qbemir-run --time`) gives how many functions were tiered and the time it took.
+`QBEMIR_TIERDEBUG=1` prints each one. Without `--sljit` nothing changes.
+
+**Counting.** Each sljit function has a 32-bit count in memory, which its code decrements on entry and at the start of
+each block that jumps back (to itself or an earlier block in the IL's order: a loop's last block). That is three
+instructions (the count's address, `sub dword [r], 1`, `jz`), so calls and loop iterations share one budget. At zero
+the code calls out of line (on x86-64 through a small helper that keeps all xmm registers, so the float temporaries
+in registers need no spill) to `tierhot`, which sets the count to `INT32_MAX` and asks qbemir for MIR's code. The
+decrement is not atomic. Two threads may lose a decrement, or both reach zero; the second one finds the work done.
+
+**Redirection.** Every entry of an sljit function goes through a stub, 16 bytes of sljit's executable memory:
+`jmp *[rip+2]`, two bytes of padding, then the target, aligned. The stub is the function's address everywhere: MIR's
+code imports it (`qbemir.mem.<stub>`), sljit's code calls it (the patched calls bind to that import), and the export
+table and `qbemir_sym` give it. The target is the sljit code at first. Tier-up stores MIR's code there with one aligned
+atomic 8-byte store, so a thread entering at that moment takes either version. No code is rewritten. A call of an sljit
+function costs one more indirect jump, which is predicted.
+
+**Making MIR's code.** At start the sljit function gets no MIR function. Translating it to MIR and loading it would
+cost about 10 mprotect calls a function in MIR's thunks, and a lazily linked MIR copy of the 500-function test costs
+34 ms against sljit's 21 ms. Instead, `qbemir_add_il` keeps the unit's text and its symbols (by name, the items of its
+module, local ones included). When a function is hot, the unit's text is cut into top-level items once (each function,
+and the type definitions). Braces at depth 0 end an item, and comments and strings are skipped. Then the type
+definitions plus the function's own text are parsed again, and the function is translated into a MIR module of its
+own. In that module the unit's symbols are imports of their addresses (`qbemir.mem.<addr>`); other names are imports
+by name, as in the unit. The module is linked with an interface that does nothing, then `MIR_gen` makes its code. So a
+call to another function of the unit, recursion included, is a call through that function's stub or thunk. MIR does
+not bind or inline it.
+
+**Frames already running** keep running the sljit code (there is no on-stack replacement). A function called once
+whose loop got hot finishes in sljit, and only its next call runs MIR's code. sljit's code is never freed before
+`qbemir_free`, and its FDE stays registered, so an exception can unwind a stack that holds both versions of a
+function. MIR's code gets its FDE from the code hook, as any MIR function does. Tiered functions have no exception
+tables, since eligible functions never do.
+
+**Threads.** `tierhot` runs in the thread whose count ran out, under `qlock`, a process-wide mutex. `qbemir_add_il` and
+`qbemir_link` take the same mutex, because QBE's parser and the translator keep global state that tier-up uses too.
+MIR's generator has one state per context, so in a context with tiering, lazy generation goes through qbemir's own lazy
+interface (`lazyiface`: MIR's wrapper with a hook that calls `MIR_gen` under `qlock`), not MIR's, whose lock is
+private. So a tier-up and a lazy first call never generate at once. A function another thread tiered meanwhile is not
+made again.
+
+**Code cache.** Tiered code is not saved. Its items are made after linking, so they have no number a later run would
+know (`cachesave1` already skips such functions). The MIR functions of the unit are saved and loaded as before, and the
+sljit tier's code is not cached either. A cached run of a tiered program compiles its hot functions again, at a few
+tenths of a millisecond each. The cache key is the sljit tier's, whatever the count.
+
+**The count.** A tier-up of a kernel costs 0.1-0.8 ms (parse, translate, link, and `MIR_gen` at `-O2`, which is most of
+it). That is about what `-O2` costs a function at start. MIR's `-O2` code saves about 2 ns a loop iteration over
+sljit's on the float and integer kernels, and nothing on calls (`kfib`). So a function pays its compile back after
+about 10^5 more events. Measured:
+- **The kernels**, called 3 to 1000 times with small and large arguments: the total time (make the code and run) is the
+  same within noise for counts from 10^4 to 3*10^5. At 10^3 it is the same or slightly worse.
+- **100 copies of the kernels**, each called once with small arguments (`kfib(12)`, `kdot(1)`, `kcollatz(1)`): at 10^3,
+  200 functions are tiered in 63 ms and the run takes 117 ms. At 10^4 and 3*10^4, 100 are tiered (22-28 ms). At 10^5
+  none are, and the run takes 65 ms, like sljit alone (80 ms in that noisy run). Without on-stack replacement, a
+  function called once never gains from its tier-up, so a low count only adds compiles.
+So the default is 10^5. The tests use 1, 2, 5 and 100, so that nearly everything is tiered.
+
+**Tests.** `tests/qbe-mir/tierup.sh` checks, at low counts:
+- QBE's tests with `--sljit` at `QBEMIR_TIERUP=1`, lazily and eagerly linked, and at 2. All 94 pass, none are refused,
+  and all 159 sljit functions are tiered on their first call.
+- The kernels at 1, 2 and 100 give `-O2`'s results, and tiering happened.
+- `eh-host` at 1, 2 and 500.
+- `sljit/tier-host.cpp` at 1, 5 and 100: the kernels in four threads at once (tier-ups race), checked against a MIR-only
+  context. Exceptions thrown below `sljit/eh-tier.ssa`'s `$rec` in four threads. Its first call recurses 30 deep, so
+  at a count of 5 the 5 outer frames are sljit's and the 26 inner ones MIR's when `thrower` throws. 1001 caught of 1001.
+
+`tier-host` also passed 160 runs in a loop at counts 1, 3, 7 and 50.
+
+Also:
+- `run.sh` passes with `--sljit -O0` and `QBEMIR_SLJIT_NOREG=1` at 1, and with `--sljit -O3 --eager` at 3.
+- `cache.sh` with `--sljit` at 1 gives the same output as before. The same 6 all-sljit tests report 0 functions from
+  the cache.
+- Path B's cases (`cases.sh`) with `--sljit` at 1: 83 ok, none refused, including `eh_frames`, `eh_threads` and
+  `tls_threads`. 5 fail in the front end (`nfcxx` itself fails, before qbemir runs: the EDG build
+  linked in from the main checkout does not match this tree's tests).
+- The default route is unchanged: `run.sh` (94), `cache.sh` (93), `eh-host.sh`, `gdb-jit.sh` (7 ok).
+
+**Numbers** (the same VM, busy with other work, so about ±10%; `tierup.sh --bench`).
+
+The 500-function compile test: sljit alone takes 19.4-20.4 ms, and with tiering on (no tier-up happens) 19.4-20.3 ms.
+Callgrind counts 2.3% more instructions in the whole run (14% more in `qbesljit_fn`: the counts and the out-of-line
+calls). MIR `-O2` alone takes 172 ms. Keeping the text and symbols costs little; the text is cut only at the first
+tier-up of a unit.
+
+Kernels: 5 calls each. The table gives the first call, the best call and the total, in ms, after 0.6-0.9 ms of sljit
+code making (2-2.7 ms of `-O2` code making for MIR alone):
+
+| kernel           | sljit alone (first / best / 5) | tiered (first / best / 5; tier-up) | MIR -O2 (first / best / 5) |
+|------------------|-----------------------------|-------------------------------------|----------------------------|
+| `kdot(20000)`    | 56 / 52 / 271               | 59 / 14 / 117; 0.73 ms              | 15 / 14 / 72               |
+| `kmatmul(100)`   | 36 / 28 / 167               | 33 / 7.8 / 65; 0.78 ms              | 14 / 8.3 / 58              |
+| `kcollatz(300)`  | 150 / 120 / 694             | 140 / 84 / 515; 0.47 ms             | 92 / 78 / 450              |
+| `kfib(32)`       | 20 / 20 / 104               | 24 / 24 / 122; 0.28 ms              | 28 / 27 / 140              |
+
+After the first call, a tiered kernel runs at `-O2`'s speed. The first call is sljit's, since its loops got hot
+inside it. `kfib` is all calls, and MIR's code for it is no faster than sljit's (the table above has the same without
+tiering: 28 against 27 ms). Tiering it costs about 20%.
+
+The counts themselves cost something until the tier-up. The measurement used sljit with counts but a count never
+reached (`QBEMIR_TIERUP=2000000000`), against `QBEMIR_TIERUP=0`, best of 5 runs:
+
+| kernel          | without counts | with counts |
+|-----------------|----------------|-------------|
+| `kdot(5000)`    | 12.95 ms       | 13.0 ms     |
+| `kcollatz(100)` | 37.0 ms        | 40.5 ms (+9%) |
+| `kfib(30)`      | 7.7 ms         | 9.65 ms (+25%) |
+
+`kfib` makes 2.7 million calls, and each one decrements the same memory word, a chain of dependent stores and loads.
+Only code that is not yet tiered pays this, and frames that were already running when their function was tiered.
+
 **Limits.**
 - x86-64 only for unwinding (above). Elsewhere it builds, but nothing has been run.
 - At most 4 parameters and call arguments. Nothing variadic, no aggregates by value, no TLS, no atomics.
-- Code is not in the code cache. A cached run still compiles sljit functions, which is cheap.
+- Code is not in the code cache. A cached run still compiles sljit functions, which is cheap, and tiers hot functions
+  again (see "Tiering").
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
+- Tiering: no on-stack replacement. One count for calls and loop iterations. A tier-up compiles in the calling thread,
+  which waits (0.1-1 ms for a kernel). A failed tier-up (none seen) leaves the function in sljit. A failure inside
+  MIR's module or link stops tiering for the context.
 
 **Next.**
-- Tiering: count calls or back edges in sljit code, and hand hot functions to MIR (`-O2`). The sljit code stays as the
-  entry until MIR's is ready, and the import is patched to point at it.
+- Tiering: compile in a background thread and keep running sljit meanwhile. Save tiered code in the cache, keyed by
+  the function's text. Weigh loop iterations below calls, or add on-stack replacement at loop headers, so that a
+  function called once does not tier for nothing.
 - QBE's parser now dominates the sljit route. Clearing only the tables it uses, not all of them, would help.
 - Helpers for `xadd`/`cmpxchg` and calls with more than 4 arguments, through a stack area, would make most remaining
   refusals eligible.
@@ -450,5 +572,5 @@ sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `
   global register variable on `%rsp` (`__pathb_sp`) are still undefined symbols (`tests/c/builtin_frame*.c`,
   `global_register_sp.c`): MIR keeps the frame pointer in every function that has a frame, so the first two could read
   QBE's layout there too, but not in a leaf without one.
-- sljit tier: see its section (tiering to MIR, parser cost).
+- sljit tier: see its section (parser cost, tiering in the background, more eligible functions).
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.

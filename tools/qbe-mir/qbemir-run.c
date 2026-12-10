@@ -9,7 +9,8 @@
    prints the MIR of every unit on standard error; --time prints the time of each step on standard error (with --cache
    also, at exit, how many functions came from the cache and how many were compiled); --cache DIR keeps the machine
    code in DIR for the next run of the same units (qbemir_cache); --sljit compiles each function sljit can take with
-   sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same); -l loads a shared library (-lstdc++, or a path) whose
+   sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same), and hot ones again with
+   MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none); -l loads a shared library (-lstdc++, or a path) whose
    symbols the units then find through dlsym. --cache-trim DIR only trims the cache in DIR to its bound
    (QBEMIR_CACHE_MAX), as every write to it does (qbemir_cache_trim). */
 #include <stdio.h>
@@ -182,6 +183,9 @@ main(int argc, char **argv)
 		if (made + refused)
 			fprintf(stderr, "qbemir-run: sljit compiled %zu functions (MIR %zu) in %.3f ms (in translate)\n", made,
 			        refused, ms);
+		qbemir_tier_stats(q, &made, &ms);
+		if (made)
+			fprintf(stderr, "qbemir-run: tiering compiled %zu functions with MIR in %.3f ms (in run)\n", made, ms);
 	}
 	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
 	exit(rc);
