@@ -1,0 +1,1 @@
+- mrbbc: a literal array passed by a self call to a method that only indexes that parameter (`dist([i, 1], [2, i])`) is no longer allocated: the call asks the method for the items as values (`mrbbc_vargs_ask`/`mrbbc_vargs_take`), and any other method the call finds still gets the array.

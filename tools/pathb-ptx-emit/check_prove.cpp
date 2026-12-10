@@ -16,6 +16,12 @@
 // assume's trap dominates (in the control-flow graph of the text): a thread that reaches such a check has passed it.
 // An assume whose fact no dropped check needed is a hint only, and its test goes too (as without checks).
 //
+// Repeated checks. A value a thread computes from immediates, special registers and kernel parameters alone (inv_key: the
+// same pure operation of such values at every definition of its register) is the same wherever the thread reads it. A
+// check of such a value whose trap is dominated by the trap of a check of the same value against no larger a bound (or,
+// for a null check, of the same pointer) cannot fail: the thread passed the earlier one. llama.cpp's mul_mat_vec_q
+// checks threadIdx.y - 1 < 3 at each of its eight shared stores and threadIdx.x < 32 in each row of its tail.
+//
 // Soundness. A dropped check is one that cannot fail: its register's interval holds every value the register can have in
 // any execution that reaches the check. All definitions of a register are joined, wherever they are; an instruction
 // whose result is not modelled makes its register unknown, as does a form whose registers the pass does not take apart
@@ -189,6 +195,34 @@ class Prover {
         dropped_preds.insert(c.pred);
         if (c.setp_line >= npro_) setp_lines.emplace_back(c.pred, c.setp_line);
       }
+    }
+    // a check of a thread-invariant value (inv_key) that a passed check of the same value, against no larger a bound,
+    // dominates cannot fail: llama.cpp's mul_mat_vec_q tests threadIdx.y - 1 < 3 at each of its eight shared stores and
+    // threadIdx.x < 32 at each row of its tail
+    if (checks_.size() > 1) {
+      if (!cfg_ok_) build_cfg();
+      std::unordered_map<std::string, std::vector<size_t>> by_key;  // value key => the checks of it (checks_ indices)
+      for (size_t k = 0; k < checks_.size(); k++) {
+        const Check &c = checks_[k];
+        const Insn *sd = single_def(c.pred);
+        if (!sd || sd->line != c.setp_line) continue;
+        const std::string key = inv_key(c.reg, 0);
+        if (!key.empty()) by_key[(c.null_check ? "n|" : "b|") + key].push_back(k);
+      }
+      for (const auto &[key, ks] : by_key)
+        for (size_t k : ks) {
+          const Check &c = checks_[k];
+          if (drop[c.trap_line]) continue;
+          for (size_t j : ks) {
+            const Check &d = checks_[j];
+            if (j == k || d.trap_line == c.trap_line || (!d.null_check && d.bound > c.bound)) continue;
+            if (!dominates(d.trap_line, c.trap_line)) continue;
+            drop[c.trap_line] = true;
+            dropped_preds.insert(c.pred);
+            if (c.setp_line >= npro_) setp_lines.emplace_back(c.pred, c.setp_line);
+            break;
+          }
+        }
     }
     // a dropped check's setp goes too when the trap was the only reader of its predicate
     if (!dropped_preds.empty()) {
@@ -510,6 +544,53 @@ class Prover {
     auto it = reg_id_.find(t);
     return it == reg_id_.end() ? top() : env[it->second];
   }
+
+  // ---- thread-invariant values
+
+  // A key of register T's value when the value is the same wherever a thread reads it: an immediate, a special register
+  // (%tid.x, %ctaid.y, ...), a kernel parameter (ld.param), or a pure operation of such values through one unguarded
+  // definition (mov, cvt, add, sub, mul, mad, the shifts and logic, div and rem). Two registers with one key hold one
+  // value. "" when T is not such a value (a load, a loop's counter, a register with several definitions).
+  std::string inv_key(const std::string &t, int depth) {
+    i64 v = 0;
+    if (parse_imm(t, v)) return "#" + std::to_string(v);
+    if (spec0_.count(t)) return t;
+    if (!is_reg(t) || depth > 24) return "";
+    if (auto m = inv_memo_.find(t); m != inv_memo_.end()) return m->second;
+    inv_memo_[t] = "";  // (a cycle through a register's own definitions has no key)
+    // every definition, each unguarded, gives the same key (the emitter's unrolled copies define a register again with
+    // the same operation of the same values)
+    std::string key;
+    auto it = reg_id_.find(t);
+    if (it != reg_id_.end() && !opaque_[it->second] && !defs_[it->second].empty()) {
+      for (size_t di : defs_[it->second]) {
+        const std::string k = def_key(insns_[di], depth);
+        if (k.empty() || (!key.empty() && k != key)) {
+          key.clear();
+          break;
+        }
+        key = k;
+      }
+    }
+    inv_memo_[t] = key;
+    return key;
+  }
+  std::string def_key(const Insn &d, int depth) {
+    static const std::unordered_set<std::string> pure = {"mov", "cvt", "add", "sub", "mul", "mad", "shl", "shr",
+                                                        "and", "or",  "xor", "not", "div", "rem", "min", "max"};
+    if (d.guarded) return "";
+    const std::string &base = d.parts[0];
+    if (base == "ld" && d.parts.size() >= 2 && d.parts[1] == "param" && d.ops.size() == 2) return d.op + " " + d.ops[1];
+    if (!pure.count(base) || d.ops.size() < 2) return "";
+    std::string key = d.op + "(";
+    for (size_t k = 1; k < d.ops.size(); k++) {
+      const std::string a = inv_key(d.ops[k], depth + 1);
+      if (a.empty()) return "";
+      key += (k > 1 ? "," : "") + a;
+    }
+    return key + ")";
+  }
+  std::unordered_map<std::string, std::string> inv_memo_;
 
   // ---- facts
 

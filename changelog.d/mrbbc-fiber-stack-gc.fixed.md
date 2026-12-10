@@ -1,0 +1,1 @@
+- mrbbc: a fiber whose stack cannot be allocated in a small heap (Cortex-M) now runs a collection and tries again before it raises NoMemoryError, as other allocations do.
