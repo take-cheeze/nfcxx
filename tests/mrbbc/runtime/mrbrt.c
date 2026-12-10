@@ -7714,6 +7714,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
 
 void mrbbc_strcat(MV *dst, const MV *src) {
   Buf b = BUF_INIT;
+  unsigned char enc;
   MV roots[3];
   MrbbcGCFrame frame;
   if (tag_of(dst) != MRBBC_STR) mrbbc_raise("TypeError", "expected String");
@@ -7723,9 +7724,17 @@ void mrbbc_strcat(MV *dst, const MV *src) {
   /* the operand as a string: itself, or its to_s (mrb_obj_as_string) */
   roots[2] = to_s_string(&roots[1]);
   if (mrbbc_unwinding()) { mrbbc_gc_leave(&frame); return; }
+  /* the result's encoding, as CRuby's interpolation (rb_str_buf_append) picks it: the receiver's, unless the operand has
+   * non-ASCII bytes in another encoding, which an ASCII-only receiver takes and one with non-ASCII bytes of its own refuses */
+  enc = str_of(&roots[0])->enc;
+  if (str_of(&roots[2])->enc != enc && !str_ascii_only(str_of(&roots[2]))) {
+    if (!str_ascii_only(str_of(&roots[0]))) raise_incompatible(enc, str_of(&roots[2])->enc);
+    enc = str_of(&roots[2])->enc;
+  }
+  if (mrbbc_unwinding()) { mrbbc_gc_leave(&frame); return; }
   buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
   buf_put(&b, str_of(&roots[2])->p, (size_t)str_of(&roots[2])->len);
-  *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+  *dst = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
   buf_release(&b);
   mrbbc_gc_leave(&frame);
 }
