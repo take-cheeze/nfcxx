@@ -187,29 +187,29 @@ static inline v16 fm16(v16 a, v16 b) { return fm(aie::concat(a, a), aie::concat(
 // Scores and probabilities are [head][16 slots]; the running sums stay per lane until the last block.  Scores are in
 // log2 units (q carries log2 e).  A head's running max moves only when a block's max exceeds it by more than 8 (p <=
 // 2^8 otherwise): most blocks skip the rescale.
-static void block(const bfloat16 *Kt, const bfloat16 *V, int v0, int v1, float *sc) {
+static void block(const bfloat16 *Kt, const bfloat16 *V, int v0, int v1, float *sc, const bfloat16 *const *qb) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  const uint32_t *qh = (const uint32_t *)(sc + S_QH);  // [head][dim pair]
   alignas(64) float s[NQ * KB];
   alignas(64) static const int32_t iota[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   aie::vector<int32, 16> io = aie::load_v<16>(iota);
   aie::mask<16> ok = aie::ge(io, v0) & aie::lt(io, v1);
   // scores, three heads at a time (three accumulator chains interleave): lanes (slot, dim parity)
-  for (int g = 0; g < NQ; g += 3) {
-    const uint32_t *h0 = qh + g * 64;
-    a32 A0 = aie::zeros<accfloat, 32>(), A1 = aie::zeros<accfloat, 32>(), A2 = aie::zeros<accfloat, 32>();
-#pragma clang loop unroll_count(2)
-    for (int dp = 0; dp < 64; dp++) {
-      b32 k = aie::load_v<32>(Kt + dp * 32);
-      A0 = aie::mac(A0, aie::broadcast<uint32, 16>(h0[dp]).cast_to<bfloat16>(), k);
-      A1 = aie::mac(A1, aie::broadcast<uint32, 16>(h0[64 + dp]).cast_to<bfloat16>(), k);
-      A2 = aie::mac(A2, aie::broadcast<uint32, 16>(h0[128 + dp]).cast_to<bfloat16>(), k);
+  const v16 neg = aie::broadcast<float, 16>(-1e30f);
+  for (int g = 0; g < NQ; g += 2) {  // two heads, four chains (even and odd dim pairs; 4 accumulators fit the
+    // registers, a chain's MACs are latency-bound); q pairs pre-broadcast: loads only
+    const bfloat16 *__restrict qa = qb[g], *__restrict qc = qb[g + 1];
+    a32 A0 = aie::zeros<accfloat, 32>(), A1 = A0, B0 = A0, B1 = A0;
+    for (int dp = 0; dp < 64; dp += 2) chess_prepare_for_pipelining {
+      b32 k0 = aie::load_v<32>(Kt + dp * 32), k1 = aie::load_v<32>(Kt + dp * 32 + 32);
+      A0 = aie::mac(A0, aie::load_v<32>(qa + dp * 32), k0);
+      B0 = aie::mac(B0, aie::load_v<32>(qc + dp * 32), k0);
+      A1 = aie::mac(A1, aie::load_v<32>(qa + dp * 32 + 32), k1);
+      B1 = aie::mac(B1, aie::load_v<32>(qc + dp * 32 + 32), k1);
     }
-    const v16 neg = aie::broadcast<float, 16>(-1e30f);
-    v32 t0 = A0.to_vector<float>(), t1 = A1.to_vector<float>(), t2 = A2.to_vector<float>();
-    aie::store_v(s + g * KB, aie::select(neg, aie::add(aie::filter_even(t0, 1), aie::filter_odd(t0, 1)), ok));
-    aie::store_v(s + (g + 1) * KB, aie::select(neg, aie::add(aie::filter_even(t1, 1), aie::filter_odd(t1, 1)), ok));
-    aie::store_v(s + (g + 2) * KB, aie::select(neg, aie::add(aie::filter_even(t2, 1), aie::filter_odd(t2, 1)), ok));
+    v32 ta = aie::add(A0.to_vector<float>(), A1.to_vector<float>());
+    v32 tc = aie::add(B0.to_vector<float>(), B1.to_vector<float>());
+    aie::store_v(s + g * KB, aie::select(neg, aie::add(aie::filter_even(ta, 1), aie::filter_odd(ta, 1)), ok));
+    aie::store_v(s + (g + 1) * KB, aie::select(neg, aie::add(aie::filter_even(tc, 1), aie::filter_odd(tc, 1)), ok));
   }
   // online softmax, a head pair a 32-lane vector.  First the rare part, in memory (values live across a branch came
   // out wrong): a head's m moves to the block max if that exceeds it by more than 8; then l, acc *= 2^(m - m')
@@ -266,7 +266,18 @@ static void block(const bfloat16 *Kt, const bfloat16 *V, int v0, int v1, float *
 
 // streamed block b of nb: k [64][16][2], v [16][128] bf16; slots t0 .. t1 (of all the blocks) are valid, t1 this
 // position's (its k and v from the scratch go in first).  After the last block: 1/sum.
-void ablk_c(uint8_t *__restrict k, uint8_t *__restrict v, float *__restrict sc, int32_t b, int32_t nb) {
+// qx (the core's xin, 20 KB) and qt (4 KB): each head's q pairs broadcast to 32 lanes [64 dim pairs][32] bf16,
+// heads 0-4 in qx, head 5 in qt, written at the first block (the scores loop then only loads)
+void ablk_c(uint8_t *__restrict k, uint8_t *__restrict v, float *__restrict sc, uint16_t *__restrict qx,
+            uint32_t *__restrict qt, int32_t b, int32_t nb) {
+  const bfloat16 *qb[NQ];
+  for (int h = 0; h < NQ; h++) qb[h] = h < 5 ? (const bfloat16 *)qx + h * 64 * 32 : (const bfloat16 *)qt;
+  if (b == 0) {
+    const uint32_t *qh = (const uint32_t *)(sc + S_QH);  // [head][dim pair]
+    for (int h = 0; h < NQ; h++)
+      for (int dp = 0; dp < 64; dp++)
+        aie::store_v((bfloat16 *)qb[h] + dp * 32, aie::broadcast<uint32, 16>(qh[h * 64 + dp]).cast_to<bfloat16>());
+  }
   const int32_t *hd = (const int32_t *)sc;
   int t0 = hd[S_T0] - b * KB, cur = hd[S_T1] - b * KB;
   if (cur < KB) {
@@ -276,7 +287,7 @@ void ablk_c(uint8_t *__restrict k, uint8_t *__restrict v, float *__restrict sc, 
     for (int c = 0; c < HD; c += 32)
       aie::store_v((bfloat16 *)v + cur * HD + c, aie::load_v<32>((const bfloat16 *)(sc + S_KV) + HD + c));
   }
-  block((const bfloat16 *)k, (const bfloat16 *)v, t0 < 0 ? 0 : t0, cur < KB ? cur + 1 : KB, sc);
+  block((const bfloat16 *)k, (const bfloat16 *)v, t0 < 0 ? 0 : t0, cur < KB ? cur + 1 : KB, sc, qb);
   if (b != nb - 1) return;
   alignas(64) float sum[16];
   for (int h = 0; h < NQ; h++) sum[h] = aie::reduce_add(aie::load_v<16>(sc + S_L + h * KB));

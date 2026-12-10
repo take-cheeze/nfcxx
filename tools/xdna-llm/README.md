@@ -138,6 +138,17 @@ has no headroom to give up a core).
   dequantisation costs here (int <-> float conversions are emulated; only 7-bit codes convert for free, as the GEMV's
   nibbles do). Long contexts are bound by the kernel's compute: 1.26 us is ~2.3 k cycles for 768 32-lane MACs (6
   heads x (64 score + 64 PV)), about 3x the MAC count.
+- Profiled with a core trace of the block bench (one core routes; `event0()`/`event1()` between the phases), a
+  block was: scores 594 cycles, rescale check 152, 2^x 331, PV 655, and 614 between blocks, 506 of them waiting for
+  the next block: the FIFO had 3 buffers (IRON sizes a consumer at its largest acquire + 1, whatever the depth), so
+  only half of the next k, v pair streamed in during a block. `af.cons(depth=4)`: 133 between blocks. And the
+  scores loop spent its cycles on address arithmetic and scalar q-pair loads for `vbcst`: the q pairs are now
+  broadcast once a step (the first block) into the attention core's `xin` (heads 0-4; it holds the multi-row
+  accumulators otherwise) and a 4 KB buffer (head 5), and the loop is two heads, four chains (even and odd dim pairs;
+  six accumulators spill), vector loads only, at the MAC rate. A block 1.58 -> 1.24 us (bench), errors unchanged.
+  Decode: position 1000 27.2 -> 26.4 ms, 3000 30.0 -> 28.3 ms (attention's share at 3000 ~5.1 -> ~3.5 ms); `t_att`
+  3.5e-3 (worst 7.8e-3), `--check` the same. What is left is near its bounds: PV's MACs each need a p broadcast in the
+  same vector slot (~40 cycles a 32 MACs), and the 2^x Horner chains are latency- and register-bound.
 - The host's attention (`--host-attn`, and the multi-row passes) reads the same bf16 cache: per (row, KV head) it
   takes the 6 query heads together, block by block, converting each v row once: 0.6-0.8 ms a layer for 8 rows at
   position 500 against 3.2-4.2 ms for the fp32 per-head loop before.

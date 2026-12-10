@@ -162,7 +162,8 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
                                 compile_flags=["-DK_GEMMR", "-DGEMMR_NAME=gemmr4_c"])
     k_acp = KA("ACP", [piece_ty, h_ty])
     k_ain = KA("AIN", [c4_ty, c4_ty, h_ty])
-    k_ablk = KA("ABLK", [c4_ty, c4_ty, h_ty, i32, i32])
+    qt_ty = np.ndarray[(1024,), np.dtype[np.uint32]]
+    k_ablk = KA("ABLK", [c4_ty, c4_ty, h_ty, xin_ty, qt_ty, i32, i32])
     k_aout = KA("AOUT", [h_ty, o_ty, i32])
     akerns = [k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr]
 
@@ -253,7 +254,7 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
     VIN_A = ATTN // 2 // PIECE + 2 * (HID // PIECE + 2 * HID // PIECE) + HID // PIECE + INTER // PIECE
     VIN_B, VIN_C = HID // PIECE, HID // PIECE
 
-    def att_fn(vin, af, aof, cfg, xin, h1, k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr):
+    def att_fn(vin, af, aof, cfg, xin, h1, qt, k_cfg, k_acp, k_ain, k_ablk, k_aout, k_gemmr4, k_ldx, k_emitr):
         def skip(n):
             for _ in range_(n):
                 vin.acquire(1)
@@ -271,7 +272,7 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
                 af.release(2)
                 for b in range_(cfg[CFG_NOBJ]):
                     kv = af.acquire(2)
-                    k_ablk(kv[0], kv[1], h1, b, cfg[CFG_NOBJ])
+                    k_ablk(kv[0], kv[1], h1, xin, qt, b, cfg[CFG_NOBJ])
                     af.release(2)
                 for i in range_(4 * NQH + HD // ROWS):
                     o = aof.acquire(1)
@@ -311,8 +312,10 @@ def chain(arena: In, wts: In, cache: In, tok: In, *, do_a: CompileTime[int], g_l
         c = col * CORES + i
         af = ObjectFifo(c4_ty, depth=2, name=f"a{j}")
         aof = ObjectFifo(o_ty, depth=2, name=f"ao{j}")
-        bufs = [Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"), Buffer(h_ty, name=f"h{c}")]
-        workers.append(Worker(att_fn, fn_args=[vin.cons(), af.cons(), aof.prod(), *bufs, *akerns],
+        bufs = [Buffer(cfg_ty, name=f"cfg{c}"), Buffer(xin_ty, name=f"xin{c}"), Buffer(h_ty, name=f"h{c}"),
+                Buffer(qt_ty, name=f"qt{c}")]
+        # 4 buffers (by default 3, one more than an acquire): the next k, v pair streams in during a block
+        workers.append(Worker(att_fn, fn_args=[vin.cons(), af.cons(depth=4), aof.prod(), *bufs, *akerns],
                               tile=Tile(col, 2 + i), stack_size=0x1000))
         asrc.append(af)
         asink.append(aof)
