@@ -1,0 +1,5 @@
+repository https://github.com/onnxsim/onnxsim
+commit bf380344e8799e5821a3ebd2675e3342f60c0907
+branch take-cheeze/onnx-remote-workers-to-nfcxx
+path tools/onnx-remote
+files remote_transport.h remote_transport.cpp
