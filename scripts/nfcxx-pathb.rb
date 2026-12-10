@@ -141,6 +141,10 @@ LIBC = "ROOT/build/edg/lib/libC.a".freeze
 # runtime (lib/prof) is compiled as C without the hooks, so its own functions are not instrumented, and linked with the program;
 # the program's global functions go into the dynamic symbol table (-rdynamic), and malloc, calloc, realloc and free are wrapped.
 PROF_RT = %w[nfcxx_prof.c nfcxx_prof_cyg.c nfcxx_machine.c nfcxx_alloc.c].freeze
+# --profile-ir[=gated|always] (docs/notes/profile-ir.md): block counters in each Path B unit (pathb-cc.rb --profile-ir) and
+# their runtime (lib/prof/nfcxx_ir.c, compiled without the counters), which writes the counts at exit when NFCXX_PROFILE_IR
+# names a file.
+IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
@@ -307,6 +311,7 @@ class Plan
     @eh_shim = true
     @default_backend = false
     @profile = false  # --profile: the Path B hooks, the runtime and the wrapped allocation functions
+    @profile_ir = nil # --profile-ir: the counter mode (gated, always), or nil
     @trace = nil      # --trace=FILE (the last one; "" is off, as the bash's trace= is)
     @time_log = nil   # --time-log=FILE (the last one; "" is off)
     # the environment first (the arguments after it override it, as in the bash): NFCXX_DIALECT (non-empty: asked for), NFCXX_LD
@@ -385,6 +390,12 @@ class Plan
         exit_with("nfcxx: #{flag} takes on or off (got '#{value}')", 2) unless %w[on 1 off 0].include?(value)
       elsif x.start_with?("--module-dir=")
         nil # the directory of module files: a module source is refused by checks
+      elsif x == "--profile-ir" || x.start_with?("--profile-ir=")
+        @profile_ir = x == "--profile-ir" ? "clone" : x.delete_prefix("--profile-ir=")
+        unless @profile_ir.match?(/\A(?:(clone|cold|gated|always|nop)(,(global|tls|atomic))?|(global|tls|atomic))\z/)
+          exit_with("nfcxx: --profile-ir=MODE[,STORAGE]: MODE is clone, cold, gated, always or nop, STORAGE global, tls or atomic " \
+                    "(got #{@profile_ir})", 2)
+        end
       elsif x == "--profile"
         @profile = true # the Path B hooks, the profiler runtime and the allocation wraps (profile_runtime_objects)
       elsif x.start_with?("--")
@@ -613,6 +624,7 @@ class Plan
     f << "--ir-opt=#{@ir_opt}" unless @ir_opt.nil?
     f << "--asan" if @asan
     f << "--profile" if @profile
+    f << "--profile-ir=#{@profile_ir}" if @profile_ir
     f << "--pic" if @pic
     f << "-g" if @dbg_g && !%w[-g0 -ggdb0].include?(@dbg_g) # -g (the last, unless -g0): the line table
     f << @vec_pb if @vec_pb
@@ -818,14 +830,28 @@ class Plan
   # --profile: the profiler runtime, each source compiled as C with the pb_flags but without --profile (its own functions are not
   # instrumented), to TMP/rN.o. The wrapped allocation functions are a link option (PROF_WRAP, added to the files here).
   def profile_runtime_objects
-    return [] unless @profile
+    return [] unless @profile || @profile_ir
 
-    @files << PROF_WRAP unless @files.include?(PROF_WRAP)
-    PROF_RT.each_with_index.map do |c, n|
+    # the allocation counts (as the gcc route has them, scripts/nfcxx-loop.rb): a dynamic link defines malloc and friends
+    # (nfcxx_alloc.c, which forwards to glibc's __libc_*); a -static link cannot (libc.a's malloc.o would clash), so it wraps
+    # them (nfcxx_alloc_wrap.c and --wrap, which also reaches libc.a's own calls)
+    static_link = @files.include?("-static")
+    @files << PROF_WRAP if @profile && static_link && !@files.include?(PROF_WRAP)
+    flags = @pb_flags.reject { |f| f == "--profile" || f.start_with?("--profile-ir") }
+    prof_rt = PROF_RT.map { |c| c == "nfcxx_alloc.c" && static_link ? "nfcxx_alloc_wrap.c" : c }
+    rt = (@profile ? prof_rt : []) + (@profile_ir ? [IR_RT] : [])
+    # --profile-ir: one runtime state for the program and its shared objects (each carries a copy of the runtime, which looks the
+    # state up by name), and the wrapped pthread_create seen by the libraries' calls (per-thread counters)
+    if @profile_ir
+      %w[__nfcxx_ir_state pthread_create].each do |sym|
+        opt = "-Wl,--export-dynamic-symbol=#{sym}"
+        @files << opt unless @files.include?(opt)
+      end
+    end
+    rt.each_with_index.map do |c, n|
       dst = "TMP/r#{n}.o"
       # NFCXX_PROF_NO_TSC: the clock is CLOCK_MONOTONIC (the SSA route has no rdtsc; see nfcxx_prof.c)
-      argv = [PATHB_CC, *@pb_flags.reject { |f| f == "--profile" }, "-std=c11", "-DNFCXX_PROF_NO_TSC=1", "-I", "ROOT/lib/prof",
-              "ROOT/lib/prof/#{c}", "-o", dst]
+      argv = [PATHB_CC, *flags, "-std=c11", "-DNFCXX_PROF_NO_TSC=1", "-I", "ROOT/lib/prof", "ROOT/lib/prof/#{c}", "-o", dst]
       @lines << ["RUN", *argv]
       check_status(c, @facts.status(c))
       dst

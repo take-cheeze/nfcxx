@@ -49,6 +49,10 @@
 #   --profile: instrument the program: Path B's hooks (pathb-cc.rb --profile, the default route) or, with the gcc backend,
 #                  -finstrument-functions on the C compiles. Either links the profiler runtime (lib/prof). The run writes its
 #                  profile to the file NFCXX_PROFILE names, and writes none when that is unset (docs/notes/profiler.md).
+#   --profile-ir[=MODE][,STORAGE]: Path B only. A counter in each basic block and the source lines from the debug info:
+#                  the run writes callgrind-format Ir per line to the file NFCXX_PROFILE_IR names at start-up (%p: the pid), and
+#                  counts nothing when it is unset. The mode says where that switch is tested; STORAGE (tls, global, atomic)
+#                  where the counters live: per thread by default, in globals with --pic (docs/notes/profile-ir.md).
 #   --time-log=FILE (NFCXX_TIME_LOG=FILE): appends one line per stage, "SECONDS<Tab>CATEGORY<Tab>STAGE<Tab>SOURCE", to FILE; the compiles
 #                  of a parallel build can share it (sort -rn FILE ranks them). A .cu file's stages are the rewriter's two
 #                  passes, the device front end, the PTX emitter, ptxas, the embed step and the host compile (eccp).
