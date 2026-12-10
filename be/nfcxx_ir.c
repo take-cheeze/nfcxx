@@ -6081,26 +6081,31 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
       /* The members overlap, so each eightbyte of the union is INTEGER when any member puts an integer or pointer in
          it, else SSE (the psABI merge). The union becomes leaves that are not its members': l (or w, h, b for a tail)
          for INTEGER, d or s for SSE. */
+      /* each member's leaves are merged into the eightbytes' classes as it is collected, so a union of many members
+         (libc's iwreq_data: a char[16], sockaddrs, ...) does not need room for all of their leaves at once */
       ir_leaf sub[IR_LEAF_MAX];
-      int sn = 0, k, i;
+      int sn, k, i;
+      int c_int[2] = { 0, 0 }, c_sse[2] = { 0, 0 }, c_m[2] = { 0, 0 };
       a_field_ptr f;
       unsigned long long nb = (sz + 7) / 8;
+      if (nb > 2) { *why = "union over 16 bytes"; return 0; }
       for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+        sn = 0;
         if (f->is_bit_field) {
-          if (sn >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
           sub[sn].off = 0; sub[sn].kind = 'b'; sn++;
-          continue;
+        } else if (!ir_abi_collect(f->type, 0, sub, &sn, why)) return 0;
+        for (k = 0; (unsigned long long)k < nb; k++) {
+          unsigned long long off = (unsigned long long)k * 8;
+          for (i = 0; i < sn; i++) {
+            if (sub[i].off >= off + 8 || sub[i].off + (sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8) <= off) continue;
+            if (sub[i].kind == 'm') { c_m[k] = 1; continue; }
+            if (sub[i].kind == 's' || sub[i].kind == 'd') c_sse[k] = 1; else c_int[k] = 1;
+          }
         }
-        if (!ir_abi_collect(f->type, 0, sub, &sn, why)) return 0;
       }
       for (k = 0; (unsigned long long)k < nb; k++) {
-        int is_int = 0, is_sse = 0, is_m = 0;
+        int is_int = c_int[k], is_sse = c_sse[k], is_m = c_m[k];
         unsigned long long left = sz - (unsigned long long)k * 8 < 8 ? sz - (unsigned long long)k * 8 : 8, off = (unsigned long long)k * 8;
-        for (i = 0; i < sn; i++) {
-          if (sub[i].off >= off + 8 || sub[i].off + (sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8) <= off) continue;
-          if (sub[i].kind == 'm') { is_m = 1; continue; }
-          if (sub[i].kind == 's' || sub[i].kind == 'd') is_sse = 1; else is_int = 1;
-        }
         /* a long double or _Float128 eightbyte merges into INTEGER only with an integer member in it (the psABI merge);
            without one its class is X87 or SSE, which the thunks and the emitter do not describe */
         if (is_m && !is_int) { *why = "long double or _Float128 without an integer member in an eightbyte"; return 0; }
