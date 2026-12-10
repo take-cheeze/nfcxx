@@ -37,4 +37,7 @@ fn main() {
     let mut s = [1u32, 2, 3, 4];
     let m = [[1u8, 2], [3, 4], [5, black_box(6)]];
     println!("{} {:?} {:?}", pat(&mut s[1..]), s, m[2]);
+    // TypeId: the address of mrustc's __typeid_ object of each type.
+    let any: Vec<Box<dyn std::any::Any>> = vec![Box::new(5u32), Box::new(String::from("x"))];
+    println!("{} {} {} {}", any[0].is::<u32>(), any[0].is::<i32>(), any[1].is::<String>(), any[1].downcast_ref::<String>().unwrap());
 }

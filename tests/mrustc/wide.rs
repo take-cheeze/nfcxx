@@ -41,4 +41,8 @@ fn main() {
     let mut v: Vec<u8> = Vec::new();
     v.extend_from_slice(b"hello");
     println!("{:?} {}", v, first(&v[1..] as *const [u8]));
+    let z = std::hint::black_box(0u128);
+    let h = std::hint::black_box(1u128 << 100);
+    println!("{} {} {} {}", a.count_ones(), a.leading_zeros(), a.trailing_zeros(), c.count_zeros());
+    println!("{} {} {} {} {}", z.leading_zeros(), z.trailing_zeros(), h.leading_zeros(), h.trailing_zeros(), b.leading_zeros());
 }

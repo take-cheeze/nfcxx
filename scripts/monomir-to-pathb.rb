@@ -133,7 +133,11 @@ def rust_type_to_pathb(ty, types)
       return "(ptr #{rust_type_to_pathb(rest, types)})"
     end
     if ty.start_with?("[")
-      if ty.include?(";")
+      if ty.include?(";") && $borrow
+        # The checker follows provenance through array types: keep them arrays there.
+        k = ty.rindex(";")
+        return "(array #{ty[k + 1...-1].strip.to_i} #{rust_type_to_pathb(ty[1...k], types)})"
+      elsif ty.include?(";")
         # A fixed-size array is an aggregate named by its Rust type, as mrustc's C wraps it in a struct: it is passed
         # and returned by value with the abi-type of its elements (declared at the end of the module).
         $array_types[ty] = true if $array_types
@@ -330,7 +334,8 @@ def place_type(expr, types, locals, params)
       inner, kind = type_deref_once(cur, types)
       return nil if inner.nil?
       # Through a slice pointer the place is the slice: an index or a field (a constant index) then gives an element.
-      cur = kind == :slice_elem && cur !~ /\A\[/ ? "[#{inner.strip}]" : inner.strip
+      # (--borrow models a slice by its first element, scripts/monomir-std.rb: the place is that element there.)
+      cur = kind == :slice_elem && cur !~ /\A\[/ && !$borrow ?"[#{inner.strip}]" : inner.strip
     else
       cur = apply_wrapper_ty(cur, w, types)
       return nil if cur.nil?
@@ -1257,18 +1262,22 @@ def eval_rvalue_operand(expr, types, locals, params, param_reg, stmts, regi, lin
             cur = nc
           end
         end
+        prefix_str = p[:root]
+        prefix_ops.each do |w|
+          case w[:k]
+          when :field then prefix_str = "#{prefix_str}.#{w[:idx]}"
+          when :downcast then prefix_str = "#{prefix_str}@#{w[:idx]}"
+          when :index then prefix_str = "#{prefix_str}[#{w[:idx]}]"
+          when :deref then prefix_str = "(*#{prefix_str})"
+          end
+        end
+        # An element of a slice behind a pointer (`&(*(*s)[i].0)`): place_type knows the deref of a slice pointer.
+        if !ok && !$borrow && (pt = (place_type(prefix_str, types, locals, params) rescue nil))
+          cur = pt.strip; ok = true
+        end
         if ok
           rest = cur.sub(/^&mut\s+|^&move\s+|^&\s*|^\*const\s+|^\*mut\s+|^\*move\s+/, "")
           if cur != rest && fat_rest?(rest.strip, types)
-            prefix_str = p[:root]
-            prefix_ops.each do |w|
-              case w[:k]
-              when :field then prefix_str = "#{prefix_str}.#{w[:idx]}"
-              when :downcast then prefix_str = "#{prefix_str}@#{w[:idx]}"
-              when :index then prefix_str = "#{prefix_str}[#{w[:idx]}]"
-              when :deref then prefix_str = "(*#{prefix_str})"
-              end
-            end
             addr, regi = place_addr(prefix_str, types, locals, params, param_reg, stmts, regi)
             return [addr, regi]
           end
@@ -3822,6 +3831,7 @@ functions.each do |fn|
               store_dest.call("(iconv #{ty} %#{res})")
             else
               ($unknown_intrinsics ||= {})["#{iname}<#{t}>"] = true
+              stmts << "(eval (call void &\"abort\"))" unless $borrow
             end
           when "cttz", "cttz_nonzero", "ctlz", "ctlz_nonzero", "ctpop", "compare_bytes"
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
@@ -3866,7 +3876,23 @@ functions.each do |fn|
                 stmts << "(let %#{r6b} #{ty} (wmul #{ty} %#{r6} (const #{ty} #{h01})))"
                 stmts << "(let %#{out} #{ty} (cshr #{ty} %#{r6b} (const #{ty} #{bits - 8})))"
               end
-              r = regi; regi += 1
+              wide = %w[u128 i128].include?(arg_vals[0][1].to_s.strip)
+              if wide
+                # 128-bit: the count of each 64-bit half (a zero half counts 64), combined: ctpop adds them, ctlz adds
+                # the low half's count when the high half is zero, cttz the high half's when the low half is zero.
+                ty = "unsigned_long"; bits = 64
+                m1, m2, m4, h01 = 0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f, 0x0101010101010101
+                src = (m = x.match(/^\(byval .+ (\S+)\)$/)) ? m[1] : x
+                lo = regi; hp = regi + 1; hi = regi + 2; regi += 3
+                stmts << "(let %#{lo} unsigned_long (load unsigned_long #{src}))"
+                stmts << "(let %#{hp} (ptr unsigned_long) (offset #{src} 8))"
+                stmts << "(let %#{hi} unsigned_long (load unsigned_long %#{hp}))"
+                x = nil
+              end
+              halves = wide ? (iname.start_with?("cttz") ? ["%#{lo}", "%#{hi}"] : ["%#{hi}", "%#{lo}"]) : [x]
+              counts = halves.map do |hx|
+                x = hx
+                r = regi; regi += 1
               if iname.start_with?("ctpop")
                 rt = regi; regi += 1
                 popcount.call(x, rt)
@@ -3896,7 +3922,23 @@ functions.each do |fn|
                 popcount.call(v, r8)
                 stmts << "(let %#{r} #{ty} (wsub #{ty} (const #{ty} #{bits}) %#{r8}))"
               end
-              dpt = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
+                "%#{r}"
+              end
+              r = counts[0][1..]
+              if wide
+                # ctpop: first + second; ctlz/cttz: first + second * (the first half is zero).
+                z = regi; zl = regi + 1; m = regi + 2; s = regi + 3; regi += 4
+                if iname.start_with?("ctpop")
+                  stmts << "(let %#{s} unsigned_long (wadd unsigned_long #{counts[0]} #{counts[1]}))"
+                else
+                  stmts << "(let %#{z} bool (eq unsigned_long #{halves[0]} (const unsigned_long 0)))"
+                  stmts << "(let %#{zl} unsigned_long (iconv unsigned_long %#{z}))"
+                  stmts << "(let %#{m} unsigned_long (wmul unsigned_long #{counts[1]} %#{zl}))"
+                  stmts << "(let %#{s} unsigned_long (wadd unsigned_long #{counts[0]} %#{m}))"
+                end
+                r = s
+              end
+              dpt =dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
               if dpt != ty && !dpt.start_with?("(")
                 r2 = regi; regi += 1
                 stmts << "(let %#{r2} #{dpt} (iconv #{dpt} %#{r}))"
@@ -4087,6 +4129,7 @@ functions.each do |fn|
             store_dest.call("(const #{ty} #{nd})")
           else
             ($unknown_intrinsics ||= {})[iname] = true
+            stmts << "(eval (call void &\"abort\"))" unless $borrow
           end
           stmts << "(goto #{retblk.inspect})"
         elsif indirect_callee
@@ -4174,7 +4217,10 @@ functions.each do |fn|
           # An LLVM intrinsic core::arch declares as an extern (mrustc's C backend lowers each): spin-loop pause is a
           # no-op here; the others are listed as not translated.
           llvm = $extern_map[pb_sym(fexpr)]
-          ($unknown_intrinsics ||= {})[llvm] = true unless llvm == "llvm.x86.sse2.pause"
+          unless llvm == "llvm.x86.sse2.pause"
+            ($unknown_intrinsics ||= {})[llvm] = true
+            stmts << "(eval (call void &\"abort\"))" unless $borrow
+          end
           stmts << "(goto #{retblk.inspect})"
         else
           fname = fexpr
@@ -4521,6 +4567,15 @@ if $borrow
   exit 0
 end
 
+# `<T>::#type_id` (the TypeId of T) is not in the dump: mrustc's C backend makes it the address of a weak one-byte
+# object `__typeid_<ZRT mangling of T>`, defined in every object that names it. Do the same, so both routes agree.
+typeids = {}
+lines.map! do |l|
+  next l unless l.include?("A7type_id0g")
+  l.gsub(/"ZRI(\w+?)A7type_id0g"/) { typeids["__typeid_ZRT#{$1}"] = true; "\"__typeid_ZRT#{$1}\"" }
+end
+typeids.each_key { |n| lines << "(global #{n.inspect} unsigned_char 1 1 (weak) (init (zero 0 1)))" }
+
 # The 128-bit overflow helpers: weak, as every module may define them.
 if $need_i128_helpers
   lines << "(function \"__monomir_add_u128_o\" (ret void) (params (param %0 \"a\" (ptr (struct \"u128\"))) (param %1 \"b\" (ptr (struct \"u128\"))) (param %2 \"o\" (ptr unsigned_long))) (weak) (let %10 unsigned_long (load unsigned_long %0)) (let %11 unsigned_long (load unsigned_long %1)) (let %12 unsigned_long (wadd unsigned_long %10 %11)) (let %13 (ptr unsigned_long) (offset %2 8)) (store unsigned_long %13 %12) (let %14 (ptr unsigned_long) (offset %0 8)) (let %15 unsigned_long (load unsigned_long %14)) (let %16 (ptr unsigned_long) (offset %1 8)) (let %17 unsigned_long (load unsigned_long %16)) (let %18 unsigned_long (wadd unsigned_long %15 %17)) (let %19 bool (lt.u unsigned_long %12 %10)) (let %22 unsigned_long (iconv unsigned_long %19)) (let %20 unsigned_long (wadd unsigned_long %18 %22)) (let %21 (ptr unsigned_long) (offset %2 16)) (store unsigned_long %21 %20) (store bool %2 %19) (return))"
@@ -4586,7 +4641,11 @@ lines.each do |l|
 end
 ext_g.each_key { |n| lines << "(global \"#{n}\" unsigned_char 1 1 (extern))" }
 
-$stderr.puts "monomir-to-pathb: intrinsics not translated: #{$unknown_intrinsics.keys.sort.join(" ")}" if $unknown_intrinsics
+if $unknown_intrinsics
+  # Each call of one aborts. A library crate (--lib) is refused instead: its C route object stays in use.
+  $stderr.puts "monomir-to-pathb: intrinsics not translated: #{$unknown_intrinsics.keys.sort.join(" ")}"
+  return 1 if $lib
+end
 output = lines.join("\n") + "\n"
 if outpath
   File.write(outpath, output)
