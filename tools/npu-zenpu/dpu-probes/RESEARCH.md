@@ -1937,3 +1937,44 @@ as greedy decoding's):
 greedy decoding (0.1745 / 0.1804). With `--spec` as well, a lookup match shorter than 2 tokens no longer drafts
 (`PLAMO_LOOKUP_MIN`; 1: 31.1 ms and 1.40 a pass on the GPL text, 2: 188 passes, 3: 193, 4: 194): one or two tokens of
 context guess worse than the heads.
+
+### Fewer weight bits, sparse weights (`lowbit_compiler.py`, `palette2_verify.py`)
+
+Can a layer read fewer bits than int4's and so get under the weight floor? One layer [S, 2560] x [2560, 10240]
+(PLaMo 3's gate|up half), interleaved medians, ms.
+
+**The driver compiler** (`lowbit_compiler.py`: our ONNX -> IR with the weight Const swapped for OpenVINO's u2 / u1, or
+int8 / int4 weights with a fraction of zeros), S = 32:
+
+| weights | blob | error | ms |
+|---|---|---|---|
+| int4 (DequantizeLinear, per column) | 13.3 MB | 0.0002 | 0.372-0.393 |
+| u2 Const, Convert, Multiply (with or without a u2 zero point) | 7.6 MB | wrong (1.0) | 6.0-6.6 |
+| u1 Const | does not compile (`zeGraphCreate` 0x78000004) | | |
+| int8, dense | 26.5 MB | 0.0005 | 0.652-0.697 |
+| int8, 50 % zeros | 16.6 MB | 0.0006 | 0.440-0.443 |
+| int8, 75 % zeros | 10.1 MB | 0.0005 | 0.344-0.349 |
+| int8, 90 % zeros | 6.2 MB | 0.0007 | 0.340-0.342 |
+| int4, 75 % zeros | 13.3 MB (kept dense) | 0.0003 | 0.376-0.393 |
+
+The compiler stores mostly-zero int8 weights sparse (the DPU skips them), but the time stops at 0.34 ms from 75 %
+zeros on: a tenth of the weights costs 92 % of int4's time. int4 weights are never made sparse. u2 is not a palette
+here: the 6 ms is a dequantization off the DPU, and its result is wrong.
+
+**Our programs** (`palette2_verify.py`): the compiler's int4 task patched to `wt_plt_cfg` 2 (NPU50XX: 0 none, 1 one-bit,
+2 two-bit, 3 four-bit, from `lower_to_registers.hpp`), the indices into the palette's first four entries (the int4
+template's 0, 1, 2, 3), four a byte with the first in the lowest bits (the highest-first packing is wrong), the 16-byte
+records pointing at K / 4 bytes a channel. Relative error 0.0004-0.0007, int4's. Another session's NPU jobs ran at the
+same time, so the rounds scatter; the two best of three:
+
+| rows | int4 palette | 2-bit palette | |
+|---|---|---|---|
+| 4 | 0.383, 0.389 | 0.317, 0.321 | -17 % |
+| 16 | 0.379, 0.404 | 0.320, 0.395 | -2 to -16 % |
+| 32 | 0.397, 0.398 | 0.350, 0.356 | -11 % |
+
+Half the bytes buy 11-17 %: the floor is the DPU's rate per weight position (with a sparsity bitmap or a palette
+index, it walks every one), not the bytes. A 2-bit model would lose far more than that in quality (int4 already
+costs 1.1 chrF++), and at 32 rows it would need layers of ours, which do not fit past 4-8 rows; the compiler gives no
+2-bit path. So narrower weights and sparsity are no lever for the batched pass. Fewer weight positions would be:
+a smaller model or structurally pruned (whole rows/columns) matrices.
