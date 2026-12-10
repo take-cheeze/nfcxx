@@ -705,7 +705,7 @@ pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bi
 return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
 (`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
 opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
-`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 517 checks over the eight languages (PHP: 69; Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
 half: the same program with the Lua backend, cross-compiled for x86_64 and i686 by MinGW-w64's g++, and for x86_64 also by
 Path B (`scripts/pathb-cc.rb --target=mingw64`, which compiles the host, the library and Lua; docs/notes/pathb-windows.md),
 and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
