@@ -11,7 +11,7 @@
 #   lazy-gen-lock   lazy generation one function at a time (threads)
 # The submodule follows nfcxx, the branch merging them (.gitmodules). sljit (the submodule 3rd/sljit, upstream
 # zherczeg/sljit) is the baseline tier's code generator (tools/qbe-mir/qbesljit.c, qbemir_sljit). QBE's parse.c,
-# util.c and cfg.c come from 3rd/qbe, unchanged: parse-hooks.h turns parse.c's exit on an error into a return.
+# util.c and cfg.c come from 3rd/qbe as they are: parse-hooks.h turns parse.c's exit on an error into a return.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 mir=$root/3rd/mir

@@ -42,3 +42,32 @@ environment. For paired measurements, preserve each release binary and
 alternate runs on `tests/pathb-ir/eh_libstdcxx_throw.ir`; compare outputs as well
 as elapsed time. Local logs and raw timings are under
 `build/bc2cpp/nfcxx-qbe-{before,after}.log` and `build/bc2cpp/nfcxx-qbe-ab.json`.
+
+## QBE's own parser (`3rd/qbe/parse.c`)
+
+The IL that `scripts/pathb-ssa-build` writes is read by QBE's parser, in `build/qbe/qbe` and in process in qbemir
+(`docs/notes/qbe-mir.md`, "Translation cost"). Most of that parser's time was bookkeeping, not parsing: on
+`eh_libstdcxx_throw`'s 400 KB of IL (372 functions), 137M instructions in qbemir, 61M of them `memset`. The fork's
+`qbemir-parse-speed` branch (submodule `3rd/qbe`) removes it:
+
+- the temps' and blocks' hash tables (64 KB each) were cleared after every function; their entries now carry the
+  function's generation, so nothing is cleared, and the blocks' table is open addressing too;
+- the lexer reads `fread` buffers instead of a locked `fgetc` per character, copies a name or string out of the buffer
+  with `memcpy`, and hashes it as it scans; lookups compare that hash before the string;
+- names are copied with their length rather than by `strf` (two `vsnprintf`);
+- `alloc()` carves small blocks from 128 KB chunks instead of a `calloc` each, and `vgrow()` no longer zeroes what it
+  copies.
+
+| `parse()` alone, `-O2`, best of 20 | before | after |
+| --- | ---: | ---: |
+| `eh_libstdcxx_throw` (400 KB), freed per function as `qbe` does | 9.5 ms | 4.2 ms |
+| the same, kept to the end of the unit as qbemir does | 10.2 ms | 3.5 ms |
+| 500 small functions (360 KB, `tests/qbe-mir/sljit` bench) | 10.3 ms | 2.8 ms |
+| the same, kept | 16.2 ms | 3.4 ms |
+
+Instructions (callgrind) in qbemir: 137M to 26M on `eh_libstdcxx_throw`, 162M to 28M on the 500 functions.
+`build/qbe/qbe` itself (built without `-O`) compiles `eh_libstdcxx_throw` in 65 ms instead of 103 ms.
+
+The output does not change: `build/qbe/qbe` of both versions gives the same assembly (and the same messages for bad
+input) on QBE's tests, qbemir's IL tests and the IL of the 104 `tests/pathb-ir` cases, for `amd64_sysv`,
+`amd64_apple`, `arm64` and `rv64`, and QBE's `make check` passes.

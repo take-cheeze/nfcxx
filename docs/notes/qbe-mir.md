@@ -42,10 +42,10 @@ commit.
 
 ## How it works
 
-**The parser.** QBE's own parser (`parse.c`, `util.c`, `cfg.c` of `3rd/qbe`, unchanged) reads the IL. `parse.c`'s
+**The parser.** QBE's own parser (`parse.c`, `util.c`, `cfg.c` of `3rd/qbe`, built as they are) reads the IL. `parse.c`'s
 `err()` calls `exit(1)`; `parse-hooks.h` is forced into it (`-include`) so that the message goes to a memory stream and
 the exit returns to `qbemir_add_il` with an error. No QBE pass runs: MIR does register allocation and its own
-optimizations.
+optimizations. The fork's `qbemir-parse-speed` branch made the parser about 5x cheaper (see "Translation cost").
 
 **The translator (`qbemir.c`).** Each IL unit becomes one MIR module:
 
@@ -304,6 +304,51 @@ fills a directory with 20 programs past a bound of about five: the files stay wi
 used in between survives and keeps loading from the cache, and other files stay untouched. Relocatable code costs
 little: an address is a 10-byte `movabs` where it could have been a 32-bit immediate.
 
+## Translation cost
+
+`qbemir_add_il` (the translate step: QBE's parser, then the MIR module) was mostly QBE's parser, and most of the parser was
+bookkeeping. Two workloads: `eh_libstdcxx_throw`'s IL (400 KB, 372 functions; `qbemir-run --time`) and the 500 small
+functions of the sljit bench (360 KB; `tests/qbe-mir/sljit/bench.c`, eager). Instructions are callgrind's, in
+`qbemir_add_il`; times are the best of 15 runs on a 4-core VM.
+
+| | `eh_libstdcxx_throw` before | after | 500 functions (sljit) before | after |
+|---|---:|---:|---:|---:|
+| translate, instructions | 192M | 62M | 204M | 59M |
+| of which QBE's parser | 137M | 26M | 162M | 28M |
+| translate, time | 32 ms | 18 ms | 20 ms | 9.5 ms |
+
+The parser (the fork's branch `qbemir-parse-speed` of `3rd/qbe`; QBE's output is unchanged, see
+`docs/notes/pathb-qbe-parser-performance.md`):
+- **Table clears.** The temps' and blocks' hash tables (64 KB each) were cleared after every function: 128 KB of
+  `memset` per function, whatever its size, 32% of the whole translation. Entries now carry the function's generation,
+  so a new function starts with empty tables and nothing is cleared.
+- **Allocation.** Each `alloc()` was a `calloc`, four of them per block, and every function's temporaries grew from 2 by
+  doubling into fresh zeroed memory. `alloc()` is now an arena of 128 KB chunks, `vgrow()` zeroes only the new part,
+  and a function's temporaries start with room for 128.
+- **Lexing.** A locked `fgetc` per character became a buffer read with `fread`; a name or string that ends in the buffer
+  is copied with `memcpy` and hashed as it is scanned, and its hash goes with it, so `findblk`, `tmpref` and keyword
+  lookup hash nothing again and compare hashes before strings. Names are copied with their length, not `strf`.
+
+The translator (`qbemir.c`):
+- **The cache key** hashed the IL a byte at a time, two multiplications per byte (5.6M instructions on 400 KB), with
+  or without a cache. It now hashes only with a cache (`qbemir_cache` comes before the first unit), 8 bytes at a time.
+- **Prototypes.** Every call made a prototype, which is an item of MIR's module with tables of its own (about 2,400
+  instructions). A call that is not a call site of the exception tables now shares one with the unit's other calls
+  of its signature (on `eh_libstdcxx_throw`, 843 prototypes instead of 1,550; a call site keeps its own, as the code
+  hook reports its call by it).
+- **Register names** are written without `snprintf`.
+
+What remains on `eh_libstdcxx_throw`: the parser 26M (lexing 11M), and building the MIR module 35M, most of it in MIR
+(`MIR_new_func_reg` 5M, `MIR_new_func_arr` 5M per function's tables, `MIR_finish_func` 4M, `malloc`). Without the
+memsets, the sljit bench's translate is now half sljit's code generation (5 ms).
+
+**A binary form of the IL** (an estimate, not built): a token stream with names as indices into a table, numbers as
+varints. It would save the lexing (11M) and most name lookups (`tmpref`, `findblk`, `intern`, about 5M), less its own
+decoding: the parser at about 12M instead of 26M, so 1.5-2 ms of `eh_libstdcxx_throw`'s 18 ms, and about 1 ms of the
+sljit bench's 9.5. The IL would be about half its size. Against that: a second writer (`scripts/pathb-ssa-build`) and
+a second reader to keep in step with the text, which stays the format of QBE, of tests and of the cache key. Not worth
+it while MIR's module building is the larger part.
+
 ## Status
 
 All of QBE's tests pass at MIR's levels 0 to 3, both lazily and eagerly compiled: 93 run, `tls` and `env` among them,
@@ -404,14 +449,15 @@ was not built in that tree.
 
 | mode  | translate | link   | total  |
 |-------|-----------|--------|--------|
-| sljit | 20 ms     | 0.5 ms | 21 ms  |
-| -O0   | 25-36 ms  | 46-73 ms | 69-109 ms |
-| -O1   | 24-37 ms  | 73-115 ms | 98-150 ms |
-| -O2   | 24 ms     | 122-160 ms | 146-184 ms |
+| sljit | 20 ms, now 9-10 ms | 0.5 ms | 21 ms, now 10 ms |
+| -O0   | 25-36 ms, now 13 ms | 46-73 ms | 69-109 ms, now 64 ms |
+| -O1   | 24-37 ms, now 13 ms | 73-115 ms | 98-150 ms, now 88-92 ms |
+| -O2   | 24 ms, now 13 ms | 122-160 ms | 146-184 ms, now 138 ms |
 
 sljit's code generation is 5.3 ms of its translate, about 10 µs a function (3.6 ms with slots only). MIR's code
-generation is about 100-300 µs a function. The rest of the translate, about 15 ms, is QBE's parser, the same for all
-modes. In a callgrind profile of the sljit run, the parser is 78% (mostly `memset` of its tables) and sljit 13%.
+generation is about 100-300 µs a function. The rest of the translate was about 15 ms of QBE's parser, the same for all
+modes, mostly `memset` of its tables (78% of the sljit run's instructions); since "Translation cost" it is about 4 ms,
+and sljit's code generation is half of the sljit translate (the table gives the times before and after).
 Making code for a unit is 4-7x cheaper than MIR at `-O0`.
 
 Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to make with sljit, 1.3 ms at -O0, and
@@ -437,7 +483,8 @@ sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `
 **Next.**
 - Tiering: count calls or back edges in sljit code, and hand hot functions to MIR (`-O2`). The sljit code stays as the
   entry until MIR's is ready, and the import is patched to point at it.
-- QBE's parser now dominates the sljit route. Clearing only the tables it uses, not all of them, would help.
+- QBE's parser no longer dominates the sljit route (see "Translation cost"); sljit's code generation and qbesljit's
+  saving of float registers around calls (`fsave`) are the larger part now.
 - Helpers for `xadd`/`cmpxchg` and calls with more than 4 arguments, through a stack area, would make most remaining
   refusals eligible.
 - Run Path B's cases with `--sljit`.
@@ -450,5 +497,7 @@ sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `
   global register variable on `%rsp` (`__pathb_sp`) are still undefined symbols (`tests/c/builtin_frame*.c`,
   `global_register_sp.c`): MIR keeps the frame pointer in every function that has a frame, so the first two could read
   QBE's layout there too, but not in a leaf without one.
-- sljit tier: see its section (tiering to MIR, parser cost).
+- sljit tier: see its section (tiering to MIR).
+- Translation: building the MIR module is now the larger part (see "Translation cost"); a hit in the code cache still
+  parses and translates every unit, which a cache of the module (or of its items' numbering) could skip.
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.

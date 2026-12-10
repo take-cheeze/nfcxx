@@ -676,14 +676,35 @@ static void *xrealloc(void *, size_t);
 #define QBEMIR_BUILD __DATE__ " " __TIME__
 #endif
 
+/* the cache key: two multiplicative hashes of the units' text, 8 bytes at a time (a byte at a time was a tenth of the
+   translation of a large unit). Only with a cache: qbemir_cache comes before the first unit. */
+static void
+keymix(QbeMir *q, uint64_t w)
+{
+	q->key[0] = (q->key[0] ^ w) * 0x100000001b3ull;
+	q->key[0] ^= q->key[0] >> 32;
+	q->key[1] = (q->key[1] + w + 1) * 0x9e3779b97f4a7c15ull;
+	q->key[1] ^= q->key[1] >> 29;
+}
+
 static void
 keyadd(QbeMir *q, const void *p, size_t n)
 {
 	const unsigned char *b = p;
-	for (size_t i = 0; i < n; i++) {
-		q->key[0] = (q->key[0] ^ b[i]) * 0x100000001b3ull;   /* FNV-1a */
-		q->key[1] = (q->key[1] + b[i] + 1) * 0x9e3779b97f4a7c15ull;
-		q->key[1] ^= q->key[1] >> 29;
+	uint64_t w = 0;
+	size_t i;
+
+	if (!q->cachedir)
+		return;
+	keymix(q, n);
+	for (i = 0; i + 8 <= n; i += 8) {
+		memcpy(&w, b + i, 8);
+		keymix(q, w);
+	}
+	if (i < n) {
+		w = 0;
+		memcpy(&w, b + i, n - i);
+		keymix(q, w);
 	}
 	q->keylen += n;
 }
@@ -1695,12 +1716,28 @@ kty(int k)
 	return k == Ks ? MIR_T_F : k == Kd ? MIR_T_D : MIR_T_I64;
 }
 
+/* a register's name: c, then n in decimal (snprintf was a fifth of making a register) */
+static const char *
+regname(char *b, char c, unsigned n)
+{
+	char d[16];
+	int k = 0, j = 1;
+
+	do
+		d[k++] = '0' + n % 10;
+	while (n /= 10);
+	b[0] = c;
+	while (k)
+		b[j++] = d[--k];
+	b[j] = 0;
+	return b;
+}
+
 static MIR_reg_t
 newreg(MIR_type_t t)
 {
 	char nm[32];
-	snprintf(nm, sizeof nm, "x%d", ++nreg);
-	return MIR_new_func_reg(ctx, fitem->u.func, t, nm);
+	return MIR_new_func_reg(ctx, fitem->u.func, t, regname(nm, 'x', ++nreg));
 }
 
 static MIR_reg_t
@@ -1711,8 +1748,7 @@ tmpreg(int t)
 	if (t < Tmp0)
 		fail("@%s: register %d in the IL", fn->name, t);
 	if (!treg[t]) {
-		snprintf(nm, sizeof nm, "q%d", t);
-		treg[t] = MIR_new_func_reg(ctx, fitem->u.func, kty(fn->tmp[t].cls), nm);
+		treg[t] = MIR_new_func_reg(ctx, fitem->u.func, kty(fn->tmp[t].cls), regname(nm, 'q', t));
 	}
 	return treg[t];
 }
@@ -1928,14 +1964,87 @@ copybytes(MIR_reg_t dst, MIR_reg_t src, uint64_t n)
 		EMIT(MIR_MOV, MM(ty[k], off[k], dst), RG(tmp[k]));
 }
 
+/* the unit's prototypes, by signature: a call that is not a call site of the exception tables (see "exceptions") shares
+   one with every other call of its signature (a prototype is an item of the module, each with a hash table of its own
+   in MIR, about 2,400 instructions to make) */
+typedef struct PSig {
+	struct PSig *next;
+	MIR_item_t item;
+	int vararg;
+	size_t nres, nargs;
+	MIR_type_t res[2];
+	MIR_var_t args[];
+} PSig;
+static PSig *psigs[512];
+
+static unsigned
+psighash(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+{
+	uint64_t h = (uint64_t)vararg * 31 + nres * 7 + nargs;
+	for (size_t n = 0; n < nres; n++)
+		h = (h ^ res[n]) * 0x100000001b3ull;
+	for (size_t n = 0; n < nargs; n++)
+		h = (h ^ args[n].type ^ (uint64_t)args[n].size << 8 ^ (uint64_t)(unsigned char)args[n].name[0] << 40)
+		    * 0x100000001b3ull;
+	return (unsigned)(h ^ h >> 32) % (sizeof psigs / sizeof psigs[0]);
+}
+
 static MIR_item_t
-proto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+newproto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
 {
 	char nm[32];
 	snprintf(nm, sizeof nm, "qp.%d", ++nproto);
 	if (vararg)
 		return MIR_new_vararg_proto_arr(ctx, nm, nres, res, nargs, args);
 	return MIR_new_proto_arr(ctx, nm, nres, res, nargs, args);
+}
+
+static MIR_item_t
+proto(int vararg, size_t nres, MIR_type_t *res, size_t nargs, MIR_var_t *args)
+{
+	unsigned h = psighash(vararg, nres, res, nargs, args);
+	PSig *p;
+	size_t n;
+
+	for (p = psigs[h]; p; p = p->next) {
+		if (p->vararg != vararg || p->nres != nres || p->nargs != nargs)
+			continue;
+		for (n = 0; n < nres && p->res[n] == res[n]; n++)
+			;
+		if (n < nres)
+			continue;
+		for (n = 0; n < nargs; n++)
+			if (p->args[n].type != args[n].type || p->args[n].size != args[n].size
+			|| strcmp(p->args[n].name, args[n].name) != 0)
+				break;
+		if (n == nargs)
+			return p->item;
+	}
+	if (nres > 2)
+		return newproto(vararg, nres, res, nargs, args);
+	p = xrealloc(0, sizeof *p + nargs * sizeof p->args[0]);
+	p->item = newproto(vararg, nres, res, nargs, args);
+	p->vararg = vararg;
+	p->nres = nres;
+	p->nargs = nargs;
+	if (nres)
+		memcpy(p->res, res, nres * sizeof res[0]);
+	if (nargs)
+		memcpy(p->args, args, nargs * sizeof args[0]);   /* the names are string literals */
+	p->next = psigs[h];
+	psigs[h] = p;
+	return p->item;
+}
+
+static void
+psigclear(void)
+{
+	for (size_t n = 0; n < sizeof psigs / sizeof psigs[0]; n++)
+		while (psigs[n]) {
+			PSig *p = psigs[n];
+			psigs[n] = p->next;
+			free(p);
+		}
 }
 
 /* a call of a run-time helper: res (or 0) = name(a, b[, c]) */
@@ -2060,7 +2169,6 @@ call(Ins *i, Ins *a0, Ins *a1)
 	AClass ac;
 	Ins *a;
 	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0, hasenv = 0;
-	char nm[32];
 	Fn *cf;
 
 	cf = calleefn(i->arg[0]);
@@ -2124,9 +2232,9 @@ call(Ins *i, Ins *a0, Ins *a1)
 			ops[nop++] = opnd(a->arg[0], a->cls);
 		}
 	}
-	snprintf(nm, sizeof nm, "qp.%d", ++nproto);
-	ops[0] = MIR_new_ref_op(ctx, vararg ? MIR_new_vararg_proto_arr(ctx, nm, nres, rt, nvar, vars)
-	                                    : MIR_new_proto_arr(ctx, nm, nres, rt, nvar, vars));
+	int entry, pad = callsite(i, &entry);
+	/* a call site's prototype is its own: the code hook reports its call by it */
+	ops[0] = MIR_new_ref_op(ctx, (entry ? newproto : proto)(vararg, nres, rt, nvar, vars));
 	if (rtype(i->arg[0]) == RCon && conof(i->arg[0])->type == CAddr && conof(i->arg[0])->bits.i == 0
 	&& !(conof(i->arg[0])->sym.type & SThr)) {
 		char *s = symname(str(conof(i->arg[0])->sym.id));
@@ -2134,7 +2242,6 @@ call(Ins *i, Ins *a0, Ins *a1)
 		free(s);
 	} else
 		ops[1] = opnd(i->arg[0], Kl);
-	int entry, pad = callsite(i, &entry);
 	Site *st = 0;
 	if (entry) {
 		sites = xrealloc(sites, (nsites + 1) * sizeof *sites);
@@ -3042,6 +3149,7 @@ unitclear(void)
 	typs = 0;
 	ntyps = 0;
 	symclear();
+	psigclear();
 	freeall();
 }
 
