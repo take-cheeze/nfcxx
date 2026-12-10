@@ -162,6 +162,7 @@ typedef struct RuntimeGuard {
   jmp_buf jump;
   MrbbcCallError *error;
   Buf *buffers;
+  MrbbcGCFrame *gc; /* gc_top under the guarded body (a raise closes the opened frames above it: frames_close_to) */
 } RuntimeGuard;
 
 /* A Set receiver of an Enumerable method (recv): CALL runs with set_ary_ (the elements' Array) in its place, and the value is

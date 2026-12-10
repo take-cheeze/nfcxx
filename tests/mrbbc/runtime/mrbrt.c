@@ -254,6 +254,7 @@ static MClass *owner_of(int id, int *kind) {
   return NULL;
 }
 
+static void frames_close_to(MrbbcGCFrame *stop);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void raise_record(const char *cls, const char *message, const MV *exception) {
   if (runtime_guard) {
@@ -262,6 +263,7 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
     runtime_guard->error->exception = exception != NULL ? *exception : nil_value();
     /* Free live temporary buffers before longjmp invalidates the stack records that own them. */
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
+    frames_close_to(runtime_guard->gc);
     longjmp(runtime_guard->jump, 1);
   }
   fflush(stdout);
@@ -12427,20 +12429,26 @@ static void hash_iter(MV *dst, const MV *recv, const MV *blk, const MV *memo) {
 }
 
 /* Hash#select / filter (keep = 1) and Hash#reject (keep = 0) with a block: a new Hash of the pairs whose block result has
- * the wanted truthiness, in order. The block gets the pair as one argument (it splats to |k, v|). */
+ * the wanted truthiness, in order. The block gets the pair as one argument (it splats to |k, v|). The pairs are those the
+ * Hash had at the start (mruby's select and reject walk Hash#each's keys and values taken first). */
 static void hash_filter(MV *dst, const MV *recv, const MV *blk, int keep) {
-  MV roots[8];
+  MV roots[9];
   MrbbcGCFrame frame;
   long i;
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Hash iteration is not lowered yet");
-  mrbbc_gc_enter(&frame, roots, 8);
+  mrbbc_gc_enter(&frame, roots, 9);
   roots[0] = *recv;
   roots[1] = *blk;
   mrbbc_hash_new(&roots[2], 0);
+  roots[8] = new_ary_value(2 * hash_of(&roots[0])->len);
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    mrbbc_ary_push(&roots[8], &hash_of(&roots[0])->keys[i]);
+    mrbbc_ary_push(&roots[8], &hash_of(&roots[0])->vals[i]);
+  }
+  for (i = 0; 2 * i < ary_of(&roots[8])->len; i++) {
     int truthy;
-    roots[3] = hash_of(&roots[0])->keys[i];
-    roots[4] = hash_of(&roots[0])->vals[i];
+    roots[3] = ary_of(&roots[8])->items[2 * i];
+    roots[4] = ary_of(&roots[8])->items[2 * i + 1];
     roots[6] = new_ary_value(2);
     mrbbc_ary_push(&roots[6], &roots[3]);
     mrbbc_ary_push(&roots[6], &roots[4]);
@@ -13069,6 +13077,38 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The values of a Range of Integers as an Array, as mrbbc_iter makes them for its block methods (bounded) */
+static void range_values(MV *dst, const MV *recv) {
+  const MRange *range = (const MRange *)ptr_of(recv);
+  int64_t from, to, k;
+  if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+    mrbbc_raise("NotImplementedError", "Range#each over non-Integer bounds is not lowered yet");
+  from = int_of(&range->first);
+  to = int_of(&range->last) - (range->exclude ? 1 : 0);
+  if (to >= from && to - from >= (1LL << 20))
+    mrbbc_raise("NotImplementedError", "Range#each over more than 2**20 values is not lowered yet");
+  *dst = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
+  for (k = from; k <= to; k++) {
+    MV item = int_value(k);
+    mrbbc_ary_push(dst, &item);
+  }
+}
+
+/* A Range receiver of an Enumerable method (sum, count, each_with_index, each_with_object with a block): CALL runs with
+ * range_ary_ (its values) in its place, and the value is the Range when self_value is set; the caller returns after it. */
+#define RANGE_AS_ARRAY(recv, self_value, CALL)                       \
+  do {                                                              \
+    MV range_r_[2];                                                 \
+    MrbbcGCFrame range_f_;                                          \
+    const MV *range_ary_ = &range_r_[1];                            \
+    mrbbc_gc_enter(&range_f_, range_r_, 2);                         \
+    range_r_[0] = *(recv);                                          \
+    range_values(&range_r_[1], &range_r_[0]);                       \
+    CALL;                                                           \
+    if (self_value) *dst = range_r_[0];                             \
+    mrbbc_gc_leave(&range_f_);                                      \
+  } while (0)
+
 /* each_with_object yields the element/pair with extra and returns extra. Lowered closure blocks are supported;
  * Symbol blocks and blockless enumeration remain unsupported. */
 void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method) {
@@ -13114,6 +13154,10 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
   }
   if (tag_of(recv) == MRBBC_HASH) {
     hash_iter(dst, recv, blk, extra);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_RANGE) {
+    RANGE_AS_ARRAY(recv, 0, mrbbc_iter2(dst, range_ary_, blk, extra, method));
     return;
   }
   if (tag_of(recv) != MRBBC_ARY) no_method("each_with_object", recv);
@@ -13247,6 +13291,10 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
     return;
   }
   if (tag_of(recv) == MRBBC_HASH) { hash_pairs_then(dst, recv, blk, mrbbc_each_with_index); return; }
+  if (tag_of(recv) == MRBBC_RANGE) {
+    RANGE_AS_ARRAY(recv, 1, mrbbc_each_with_index(dst, range_ary_, blk));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) no_method("each_with_index", recv);
   mrbbc_gc_enter(&frame, roots, 7);
   roots[0] = *recv;
@@ -13549,6 +13597,166 @@ static int it_ary_kind(int kind) {
          kind == MRBBC_IT_COUNT || kind == MRBBC_IT_ANY || kind == MRBBC_IT_ALL || kind == MRBBC_IT_EACH_WITH_OBJECT;
 }
 
+/* The Array methods of a Hash or a Range of Integers (it_src_begin): the kind the receiver gives is the site's kind with
+ * IT_SRC_HASH or IT_SRC_RANGE, and IT_SRC_PAIR2 when a Hash passes a pair as two arguments. A Hash's methods walk the
+ * pairs it had at the start (mruby's Hash#each, which its Enumerable methods and select and reject call, walks keys and
+ * values taken first): st[1] holds them, keys and values in turn, and st[2] is the next pair's index. Each pair is a new
+ * [key, value] Array, or the key and the value as two arguments for a block of exactly two parameters where the pair is
+ * the block's only argument (the bind spreads it the same way). A Range's values are its Integers, from st[2] up to st[1]
+ * (st[8] is the first, each_with_index's index 0), as the runtime's methods take them (the values Array of mrbbc_iter).
+ * Hash#select and reject make a Hash of the pairs kept; the other results are those of the Array methods, and
+ * each_with_index gives the receiver. */
+enum { IT_SRC_HASH = 32, IT_SRC_RANGE = 64, IT_SRC_PAIR2 = 128, IT_SRC = IT_SRC_HASH | IT_SRC_RANGE, IT_BASE = 31 };
+
+/* Whether the runtime's method of the kind takes the receiver (a Hash, or a Range of Integers) with a block */
+static int it_src_takes(int kind, int hash) {
+  switch (kind) {
+    case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT: case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
+    case MRBBC_IT_ANY: case MRBBC_IT_ALL: case MRBBC_IT_SUM: case MRBBC_IT_EACH_WITH_INDEX: case MRBBC_IT_EACH_WITH_OBJECT:
+      return 1;
+    case MRBBC_IT_COUNT:
+      return !hash;
+    default:
+      return 0;
+  }
+}
+
+/* The pair of index i of a Hash's start (st[1]) into dst, a new [key, value] Array */
+static void it_src_pair(MV *dst, MV *st, long i) {
+  *dst = new_ary_value(2);
+  mrbbc_ary_push(dst, &ary_of(&st[1])->items[2 * i]);
+  mrbbc_ary_push(dst, &ary_of(&st[1])->items[2 * i + 1]);
+}
+
+__attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, int pairs2) {
+  const int hash = tag_of(recv) == MRBBC_HASH;
+  int dyn = kind | (hash ? IT_SRC_HASH : IT_SRC_RANGE);
+  int64_t from = 0, to = -1;
+  long n, i, argc = 1;
+  if (!it_src_takes(kind, hash)) return 0;
+  if (hash) {
+    n = hash_of(recv)->len;
+  } else {
+    const MRange *range = (const MRange *)ptr_of(recv);
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) return 0;
+    from = int_of(&range->first);
+    to = int_of(&range->last) - (range->exclude ? 1 : 0);
+    if (to >= from && to - from >= (1LL << 20)) return 0;
+    n = to >= from ? (long)(to - from + 1) : 0;
+  }
+  st[0] = *recv;
+  st[3] = *self;
+  if (hash) {
+    st[1] = new_ary_value(2 * n);
+    for (i = 0; i < n; i++) {
+      mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
+      mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
+    }
+    st[2] = int_value(0);
+  } else {
+    st[1] = int_value(to);
+    st[2] = int_value(from);
+    st[8] = int_value(from);
+  }
+  switch (kind) {
+    case MRBBC_IT_MAP:
+      st[7] = new_ary_value(n);
+      break;
+    case MRBBC_IT_SELECT:
+    case MRBBC_IT_REJECT:
+      if (hash) mrbbc_hash_new(&st[7], 0);
+      else st[7] = new_ary_value(n);
+      break;
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      st[7] = args[0];
+      argc = 2;
+      break;
+    case MRBBC_IT_INJECT:
+      /* the first value starts the accumulator (nil when there is none) */
+      st[7] = nil_value();
+      if (n > 0) {
+        if (hash) it_src_pair(&st[7], st, 0);
+        else st[7] = int_value(from);
+        st[2] = int_value(hash ? 1 : from + 1);
+      }
+      argc = 2;
+      break;
+    case MRBBC_IT_SUM:
+    case MRBBC_IT_COUNT:
+      st[7] = int_value(0);
+      break;
+    case MRBBC_IT_ANY:
+      st[7] = bool_value(0);
+      break;
+    case MRBBC_IT_ALL:
+      st[7] = bool_value(1);
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX:
+      argc = 2;
+      break;
+    default:
+      break;
+  }
+  if (hash && pairs2 && argc == 1) {
+    dyn |= IT_SRC_PAIR2;
+    argc = 2;
+  }
+  st[9] = int_value(dyn);
+  return argc;
+}
+
+/* The next arguments of a Hash's or a Range's kind (it_src_begin) into st[4] and st[5]: 0 when the loop is done. */
+__attribute__((noinline)) static int it_src_next(MV *st, int kind) {
+  const int base = kind & IT_BASE, hash = (kind & IT_SRC_HASH) != 0;
+  const int64_t i = int_of(&st[2]);
+  MV *item = base == MRBBC_IT_INJECT_INIT || base == MRBBC_IT_INJECT ? &st[5] : &st[4];
+  if (hash) {
+    if (2 * i >= ary_of(&st[1])->len) return 0;
+    if (kind & IT_SRC_PAIR2) {
+      st[4] = ary_of(&st[1])->items[2 * i];
+      st[5] = ary_of(&st[1])->items[2 * i + 1];
+    } else {
+      it_src_pair(item, st, (long)i);
+    }
+  } else {
+    if (i > int_of(&st[1])) return 0;
+    *item = int_value(i);
+  }
+  switch (base) {
+    case MRBBC_IT_INJECT_INIT:
+    case MRBBC_IT_INJECT:
+      st[4] = st[7];
+      break;
+    case MRBBC_IT_EACH_WITH_INDEX:
+      st[5] = int_value(hash ? i : i - int_of(&st[8]));
+      break;
+    case MRBBC_IT_EACH_WITH_OBJECT:
+      st[5] = st[7];
+      break;
+    default:
+      break;
+  }
+  if (!hash && i == int_of(&st[1])) {
+    /* the last value: the next would pass the bound (and overflow at the largest Integer) */
+    st[1] = int_value(i - 1);
+    st[2] = int_value(i);
+  } else {
+    st[2] = int_value(i + 1);
+  }
+  return 1;
+}
+
+/* select's and reject's step that keeps the item: a Hash's pair (of the start, the one just yielded) joins its Hash */
+__attribute__((noinline)) static void it_keep_pair(MV *st) {
+  const long i = (long)int_of(&st[2]) - 1;
+  mrbbc_hash_set(&st[7], &ary_of(&st[1])->items[2 * i], &ary_of(&st[1])->items[2 * i + 1]);
+}
+static inline void it_keep(MV *st, int kind) {
+  if (kind & IT_SRC_HASH) it_keep_pair(st);
+  else mrbbc_ary_push(&st[7], &st[4]);
+}
+
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
   const int pairs2 = (kind & MRBBC_IT_PAIRS2) != 0, tag = tag_of(recv);
   int dyn;
@@ -13556,6 +13764,8 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
   int64_t from = 0, to = 0;
   kind &= MRBBC_IT_PAIRS2 - 1;
   dyn = kind;
+  /* inject(sym) { } is the runtime's (mruby takes the Symbol as the operator) */
+  if (kind == MRBBC_IT_INJECT_INIT && tag_of(&args[0]) == MRBBC_SYM) return 0;
   if (tag == MRBBC_ARY) {
     if (!it_ary_kind(kind) || HDR(ptr_of(recv))->multi) return 0;
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
@@ -13570,6 +13780,8 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
   } else if (kind == MRBBC_IT_EACH_PAIR || kind == MRBBC_IT_EACH_KEY || kind == MRBBC_IT_EACH_VALUE) {
     if (tag != MRBBC_HASH) return 0;
     if (kind == MRBBC_IT_EACH_PAIR) dyn = MRBBC_IT_HASH_EACH;
+  } else if (tag == MRBBC_HASH || tag == MRBBC_RANGE) {
+    return it_src_begin(st, recv, args, self, kind, pairs2);
   } else if (tag != MRBBC_INT || (kind != MRBBC_IT_TIMES && kind != MRBBC_IT_UPTO && kind != MRBBC_IT_DOWNTO &&
                                   kind != MRBBC_IT_STEP1 && kind != MRBBC_IT_STEP2)) {
     return 0;
@@ -13666,9 +13878,14 @@ static inline int it_ary_step(MV *st) {
 }
 
 /* The step of the kinds that take one item of an Array: map, select, reject, sum, count, any?, all? */
-int mrbbc_it_ary(MV *st) { return it_ary_step(st); }
-
 int mrbbc_it_next(MV *st);
+/* (a Hash's or a Range's kind has st[1] set, an Array's of these kinds leaves it nil: a stale value after a raise out of the
+ * loop takes the general step, which is the Array's too) */
+int mrbbc_it_ary(MV *st) {
+  const MV nil = nil_value();
+  return same_value(&st[1], &nil) ? it_ary_step(st) : mrbbc_it_next(st);
+}
+
 /* each's step: an Array's item, else the pair of a Hash or the Integer of a Range */
 int mrbbc_it_each(MV *st) {
   const MV each = int_value(MRBBC_IT_EACH);
@@ -13761,7 +13978,7 @@ int mrbbc_it_next(MV *st) {
       st[2] = int_value(i + 1);
       return 1;
     default:
-      return 0;
+      return (kind & IT_SRC) ? it_src_next(st, kind) : 0;
   }
   st[4] = st[2];
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
@@ -13774,26 +13991,31 @@ void mrbbc_it_push(MV *st) { mrbbc_ary_push(&st[7], &st[6]); }
 /* The step after the block's value (st[6]) of the kinds that use it: 1 when the loop stops there (any? at a truthy value,
  * all? at a falsy one). */
 int mrbbc_it_post(MV *st) {
-  const int truthy = mrbbc_truthy_ptr(&st[6]);
+  const int truthy = mrbbc_truthy_ptr(&st[6]), kind = it_kind(st);
   int64_t total;
-  switch (it_kind(st)) {
+  switch (kind & IT_BASE) {
     case MRBBC_IT_MAP:
       mrbbc_ary_push(&st[7], &st[6]);
       return 0;
     case MRBBC_IT_SELECT:
-      if (truthy) mrbbc_ary_push(&st[7], &st[4]);
+      if (truthy) it_keep(st, kind);
       return 0;
     case MRBBC_IT_REJECT:
-      if (!truthy) mrbbc_ary_push(&st[7], &st[4]);
+      if (!truthy) it_keep(st, kind);
       return 0;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT:
       st[7] = st[6];
       return 0;
     case MRBBC_IT_SUM:
-      if (tag_of(&st[6]) != MRBBC_INT || __builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total))
-        mrbbc_raise("NotImplementedError", "Array#sum of these elements is not lowered yet");
-      st[7] = int_value(total);
+      if (tag_of(&st[6]) == MRBBC_INT && tag_of(&st[7]) == MRBBC_INT &&
+          !__builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total)) {
+        st[7] = int_value(total);
+      } else {
+        /* the + of the values, as the runtime's sum with a block (an Integer that overflows, a Float, a program's +) */
+        mrbbc_binop(MRBBC_OP_ADD, &st[5], &st[7], &st[6]);
+        st[7] = st[5];
+      }
       return 0;
     case MRBBC_IT_COUNT:
       if (truthy) st[7] = int_value(int_of(&st[7]) + 1);
@@ -13815,9 +14037,9 @@ int mrbbc_it_post(MV *st) {
 void mrbbc_it_end(MV *dst, MV *st) {
   const int kind = it_kind(st);
   long k;
-  switch (kind) {
+  switch (kind & IT_BASE) {
     case MRBBC_IT_EACH_WITH_OBJECT:
-      *dst = st[1];
+      *dst = (kind & IT_SRC) ? st[7] : st[1];
       break;
     case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT: case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
     case MRBBC_IT_SUM: case MRBBC_IT_COUNT: case MRBBC_IT_ANY: case MRBBC_IT_ALL:
@@ -18093,6 +18315,88 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
+
+/* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop
+ * gives its block to a call that may keep it (a Lazy's map keeps it in the Enumerator) while the frame of the method or the
+ * main program that made it stays on the stack. The closure is opened instead: the frame's record (whose own is NULL) lists
+ * it in its clo, an Array of the closures (which the collector marks). While the frame lives the closure reads and writes
+ * the frame itself. When the frame goes (mrbbc_gc_leave_open, or a raise past it, raise_record) it is closed: the frame is
+ * copied to the heap and the closures it lists take the copy and own it, as mrbbc_clo_own_top would have made them for a
+ * heap frame. open_frames counts the records with an Array, so a raise walks the records only while there is one. */
+static long open_frames = 0;
+
+/* Whether recv's map, select or reject keeps no block: a call on an Array, a Hash or a Range runs the block during the call
+ * (or raises), so does one on a value whose class has no such method. A Lazy, an Enumerator, a Struct and any object (an
+ * Enumerable of the program gives the block to its each) may keep it. */
+static int clo_open_safe(const MV *recv) {
+  switch (tag_of(recv)) {
+    case MRBBC_ARY: case MRBBC_HASH: case MRBBC_RANGE: case MRBBC_INT: case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+void mrbbc_clo_open(const MV *blk, const MV *recv) {
+  MrbbcGCFrame *f, *rec = NULL;
+  MV list;
+  if (tag_of(blk) != MRBBC_BLK || clo_open_safe(recv)) return;
+  /* the record of the closure's frame (its home is the same frame): the outermost one of that base */
+  for (f = gc_top; f != NULL; f = f->prev)
+    if (f->base == clo_of(blk)->frame) rec = f;
+  if (rec == NULL || rec->own != NULL) return;
+  if (rec->clo == NULL) {
+    list = new_ary_value(2);
+    rec->clo = ptr_of(&list);
+    open_frames++;
+  } else {
+    set_obj(&list, MRBBC_ARY, rec->clo);
+  }
+  mrbbc_ary_push(&list, blk);
+}
+
+/* The record's opened closures take a heap copy of its frame (see mrbbc_clo_open). The record is still on the collector's
+ * list (its frame and its Array are roots while the copy is made). */
+static void frame_close(MrbbcGCFrame *f) {
+  MV list, *heap, *base = f->base;
+  long i, k;
+  if (f->clo == NULL || f->own != NULL) return;
+  heap = (MV *)mrbbc_frame_alloc(f->n);
+  memcpy(heap, base, (size_t)f->n * sizeof(MV));
+  set_obj(&list, MRBBC_ARY, f->clo);
+  for (i = 0; i < ary_of(&list)->len; i++) {
+    Clo *c = clo_of(&ary_of(&list)->items[i]);
+    if (c->frame == base) {
+      c->frame = heap;
+      c->frame_o = heap;
+    }
+    if (c->home == base) {
+      c->home = heap;
+      c->home_o = heap;
+    }
+    for (k = 0; k < MRBBC_MAX_DEPTH; k++) {
+      if (c->disp[k] == base) {
+        c->disp[k] = heap;
+        c->disp_o[k] = heap;
+      }
+    }
+  }
+  f->clo = NULL;
+  open_frames--;
+}
+
+/* The records a raise leaves, from the innermost to the guard's (whose frames longjmp abandons): their opened closures are
+ * closed first. */
+static void frames_close_to(MrbbcGCFrame *stop) {
+  MrbbcGCFrame *f;
+  if (open_frames == 0) return;
+  for (f = gc_top; f != NULL && f != stop; f = f->prev) frame_close(f);
+}
+
+void mrbbc_gc_leave_open(MrbbcGCFrame *f) {
+  frame_close(f);
+  gc_top = f->prev;
+}
 void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
@@ -18972,6 +19276,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   previous_errinfo_n = errinfo_n;
   guard.error = error;
   guard.buffers = NULL;
+  guard.gc = gc_top;
   runtime_guard = &guard;
   failed = setjmp(guard.jump);
   if (!failed) {
@@ -22396,6 +22701,10 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
         which == MRBBC_B_FILL || which == MRBBC_B_UNIQ_BANG || which == MRBBC_B_SORT_BY_BANG || which == MRBBC_B_EACH_PAIR)
       no_method(names[which], recv);
     SET_AS_ARRAY(recv, 0, mrbbc_blk_misc(dst, set_ary_, blk, args, nargs, which));
+    return;
+  }
+  if (tag_of(recv) == MRBBC_RANGE && (which == MRBBC_B_COUNT || which == MRBBC_B_SUM) && tag_of(blk) == MRBBC_BLK) {
+    RANGE_AS_ARRAY(recv, 0, mrbbc_blk_misc(dst, range_ary_, blk, args, nargs, which));
     return;
   }
   if (which == MRBBC_B_COUNT || which == MRBBC_B_NONE || which == MRBBC_B_UNIQ) {

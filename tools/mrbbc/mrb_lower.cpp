@@ -458,6 +458,7 @@ struct Ctx {
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
+  bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
   bool unwind_exit = false;  // a check jumps to the function's one unwind exit (emit_unwind_check, close_unwind_exit)
   // a method's bind that root_frame emits with its entry (mrbbc_method_enter_bind): the count register and the shape
@@ -5641,7 +5642,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
         << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
   }
-  out << "  (eval (call void &\"mrbbc_gc_leave\" $\"gcf\"))\n  (return)\n";
+  out << "  (eval (call void &\"" << (c.open_frame ? "mrbbc_gc_leave_open" : "mrbbc_gc_leave") << "\" $\"gcf\"))\n  (return)\n";
   return out.str();
 }
 
@@ -5887,6 +5888,7 @@ struct IterSite {
   unsigned nargs = 0;   // the call's arguments (R[a+1] ..)
   bool pairs2 = false;  // the block has exactly two required parameters: Hash#each passes the key and the value as two
   bool disp = false;    // the block reads a disp (iter_needs_disp): the site fills one in a slot of the creator
+  bool open = false;    // the other path's closure is opened (mrbbc_clo_open) on a frame on the stack (iter_open_frame)
 };
 
 // The kind of a builtin iterator call of n arguments with a block, -1 for none.
@@ -6031,7 +6033,9 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
       s.disp = true;
     }
     Params lp;
-    s.pairs2 = (ik == kItEach || ik == kItEachPair) && body_params(body, lp) && lp.req == 2 && lp.opt == 0 && lp.rest == 0 &&
+    // (each of a Hash, and its map, select, reject, sum, count, any? and all?: one argument, the pair)
+    s.pairs2 = (ik == kItEach || ik == kItEachPair || ik == kItMap || ik == kItSelect || ik == kItReject || ik == kItSum ||
+                ik == kItCount || ik == kItAny || ik == kItAll) && body_params(body, lp) && lp.req == 2 && lp.opt == 0 && lp.rest == 0 &&
                lp.post == 0;
     out[in.pc] = s;
   }
@@ -6129,6 +6133,36 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
          " $\"frame\" $\"frame\"))");
   if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
+  if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
+}
+
+// A method's or the main program's frame stays on the stack also when some of its closures are the blocks of map, select or
+// reject sites, whose other path may keep the block (a Lazy's map keeps it in the Enumerator; an object's Enumerable map
+// gives it to the program's each). Every closure is still an iter_inline site's block; such a block makes no closure of its own
+// (its closure's frames are then this frame alone: its frame and its home, a block at depth 1), and the function has no
+// catch table (no region has a record of the same frame). The other path opens the closure (mrbbc_clo_open) when the
+// receiver is not an Array, a Hash, a Range or another value whose builtin keeps no block: the frame's record lists it, and
+// when the frame goes (mrbbc_gc_leave_open, or a raise past it) the frame is copied to the heap and the closures it lists
+// take the copy, as Lua closes its upvalues. Until then the closure reads and writes the frame itself, as the code does.
+bool iter_open_frame(Ctx &c, const mrb::Irep &irep, std::map<std::size_t, IterSite> &sites) {
+  if ((c.kind != Kind::Method && c.kind != Kind::Main) || !irep.catches.empty()) return false;
+  std::map<std::size_t, IterSite *> at;
+  for (auto &e : sites) at[e.second.block_pc] = &e.second;
+  std::vector<IterSite *> open;
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
+    if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
+    const auto k = at.find(in.pc);
+    if (in.op != mrb::OP_BLOCK || k == at.end()) return false;
+    const int kind = k->second->kind;
+    if (kind != kItMap && kind != kItSelect && kind != kItReject) continue;
+    if (makes_frame_closure(*k->second->body)) return false;
+    open.push_back(k->second);
+  }
+  if (open.empty()) return false;
+  for (IterSite *s : open) s->open = true;
+  c.open_frame = true;
+  return true;
 }
 
 // Lowers one irep to the function `fname` and appends it to sh.functions.
@@ -8776,11 +8810,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
   // builtin iterators run as loops here (iter_inline): their BLOCK is made only on the call's other path, and a frame whose
   // every closure is such a block stays on the stack (iter_stack_frame)
-  const std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
+  std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
   std::set<std::size_t> iter_blocks;
   for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
   const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
-  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, iter_sites);
+  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, iter_sites) && !iter_open_frame(c, irep, iter_sites);
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");

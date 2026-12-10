@@ -2413,10 +2413,95 @@ define_method body and a Fiber, and Strings made in the blocks.
 Not done:
 
 - A frame with a `map`, `select` or `reject` site stays on the heap, and so a block with one is not inlined: the other
-  path would have to keep a Lazy's block (a closure that owns a heap copy of the frame).
+  path would have to keep a Lazy's block (a closure that owns a heap copy of the frame). Done for a method's and the main
+  program's frame, see "Map frames on the stack, Hash and Range loops" below; a block's is not.
 - Hash#select, reject, map, count, inject and each_with_index, and Range's methods other than each, run through the yield
-  path (the runtime makes their pairs or values first).
+  path (the runtime makes their pairs or values first). Done but Hash#count (the runtime has none), see below.
 - A site in a block with a catch table, at depth 3 or more or making blocks, uses the closure.
+
+#### Map frames on the stack, Hash and Range loops
+
+Two gaps of "Nested blocks and more builtin iterators" are closed (`iter_open_frame`, `emit_iter_closure` in
+`mrb_lower.cpp`; `mrbbc_clo_open`, `mrbbc_gc_leave_open`, `frame_close`, `it_src_begin`, `it_src_next` and `it_keep` in
+`mrbrt.c`).
+
+**Map frames on the stack** (`iter_open_frame`). A method or the main program whose only closures are the blocks of
+iter_inline sites had its frame on the heap as soon as one site was a `map`, `select` or `reject`: when the receiver is not
+one the loop takes, the other path makes the closure and calls the runtime, and a Lazy's `map` keeps the block in its
+Enumerator (an object's Enumerable `map` gives it to the program's `each`, which may keep it too), so the closure had to own
+a heap frame. Such a frame now stays on the stack when the function has no catch table and the blocks of those sites make
+no closure of their own (their closure's frames are then the function's frame alone, as frame and home). The closure is
+handled as Lua handles upvalues:
+
+- **Open.** The other path makes the closure on the stack frame as before, then calls `mrbbc_clo_open(blk, recv)`. A
+  receiver whose builtin runs the block during the call or raises (an Array, a Hash, a Range, an Integer, nil, true,
+  false) leaves it there. Any other receiver gets the closure listed on the frame's record: the outermost record whose base
+  is the closure's frame takes, in its `clo` (free on a record of a stack frame), an Array of its opened closures, which the
+  collector marks. While the function runs, the closure reads and writes the frame itself, so a Lazy forced in the method
+  sees the method's later assignments and the method sees the block's.
+- **Close.** The function's exit calls `mrbbc_gc_leave_open` instead of `mrbbc_gc_leave` (root_frame, `Ctx::open_frame`).
+  When the record lists closures (`frame_close`) the frame is copied to a heap frame, and each listed closure's frame, home
+  and disp entries that pointed at the stack frame take the copy and own it (`frame_o`, `home_o`, `disp_o`), as
+  `mrbbc_clo_own_top` makes a closure of a heap frame. A raise past the frame (`raise_record`, before its `longjmp`) closes
+  the records between the top and the guard's (`RuntimeGuard::gc`, `frames_close_to`); `open_frames` counts the records
+  with a list, so a raise walks nothing in the common case. A closure run after the method returned reads the values the
+  frame had at its exit, as it would read the heap frame; its `return` and `break` find no live home, as before.
+
+The record stays a stack record for every receiver the loops take, so the common path costs one more call only on the
+other path. A block with a `map`, `select` or `reject` site still has a heap frame (its closure's home and disp are frames
+of other records, or of a closure that owns them, which the runtime cannot always find), so it is still not inlined.
+
+**Hash and Range loops** (`it_src_begin`). The Array kinds of a site now also take a Hash for `map`/`collect`,
+`select`/`filter`, `reject`, `sum`, `inject`/`reduce` with and without a value, `each_with_index`, `each_with_object`,
+`any?` and `all?`, and a Range of Integers (fewer than 2**20 values, as mrbbc_iter) for those and `count`. The receiver's
+kind (st[9]) is the site's with `IT_SRC_HASH` or `IT_SRC_RANGE`:
+
+- A Hash's methods walk the pairs it had at the start: st[1] holds its keys and values in turn (mruby's Hash#each, which
+  its Enumerable methods and select and reject call, walks keys and values taken first), so a pair added, changed or
+  deleted in the block does not change the walk. Each step makes the `[key, value]` pair (one argument, which a block of
+  `|k, v|` spreads), or, for map, select, reject, sum, count, any? and all? with a block of exactly two required
+  parameters, passes the key and the value as two arguments (`IT_SRC_PAIR2`, the site's `pairs2`), which binds the same.
+  inject passes the accumulator and the pair, each_with_index the pair and the index, each_with_object the pair and the
+  object. `select` and `reject` build a Hash of the kept pairs of the start (`it_keep`); the other results are the Array
+  methods' (map an Array, inject the accumulator, each_with_index the receiver). The runtime's own Hash#select and reject
+  (`hash_filter`) walk the pairs of the start too now; they read the live Hash, which mruby does not.
+- A Range's values are its Integers from st[2] up to st[1] (st[8] is the first, for each_with_index's index), made one
+  at a time: no Array of the values. The last value lowers the bound instead of stepping past it (no overflow at the
+  largest Integer).
+- `sum` adds Integers inline and takes the values' `+` (`mrbbc_binop`) for anything else, a Float, an overflow or a
+  program's `+`, as the runtime's `sum` with a block does (the Array loop raised NotImplementedError there). `inject(sym)
+  { }` is left to the runtime (mruby takes the Symbol as the operator).
+- `mrbbc_it_ary`, the step of the one-item kinds, takes an Array's item while st[1] is nil (a Hash and a Range set it)
+  and goes to `mrbbc_it_next` otherwise; `mrbbc_it_post` and `mrbbc_it_end` dispatch on the kind's low bits.
+- The runtime's Range#sum and count with a block, each_with_index and each_with_object were NoMethodError; they run on
+  the Range's values now (`RANGE_AS_ARRAY`), so the other path and the loop agree. Hash#count is still not a method of the
+  runtime, and a site leaves it to the runtime.
+
+On a micro-benchmark of Hash#map, select, reject, sum and inject over 10 pairs and Range#map, select, reject and inject
+over 20 values (3,000 rounds; valgrind, layout 8, QBE) the count falls from 424.2 M to 235.5 M instructions, and the
+allocations from 30,000 closures, 6,000 heap frames and 186,000 Arrays to no closures, no heap frames and 57,000 Arrays
+(the results, the pairs of the start, the pairs of an `inject` block that takes `(k, v)`). With Range#sum in place of
+reject (which the runtime could not run before) it is 234.6 M. A method that runs `map`, `select` and `reject` on an
+Array 20,000 times keeps its frame on the stack: 193.7 M to 192.9 M instructions and 16.3 MB to 8.8 MB allocated (20,000
+heap frames fewer). On bench2, iters loses its 3,000 heap frames but goes from 475.4 M to 477.0 M (the steps' kind
+checks), blocks from 202.7 M to 203.0 M, nn loses its one heap frame (38.32 M to 38.34 M); arrays, vec and mandel do not
+change.
+
+`blocks_iter_hash_range.rb` covers the Hash methods with blocks of one, two, three and a rest parameter and a pattern,
+empty receivers, break, next, a return from the block, a raise across the loop, mutation in the block (select, reject,
+map, sum, each_with_index), floats and big integers in sum, the Range methods with exclusive, empty and negative ranges,
+nested loops of both, Strings made in the blocks, and a lambda's body that runs the runtime's methods (Range#sum, count,
+each_with_index, each_with_object, Hash#select and reject with mutation). `blocks_iter_open_frame.rb` (CRuby's run)
+covers a Lazy's map, select and reject kept past the method, assignments after the site seen by the forced Lazy, a
+counter in the frame updated after the method returned, a raise out of the method that closes the frame, recursion with
+an open frame at each level, and Strings in the copied frame.
+
+Not done:
+
+- A block's frame with a `map`, `select` or `reject` site (see above), and a site whose block makes closures.
+- A frame with a catch table, whose regions have records of the same frame.
+- Hash#count (no runtime method), Range#step, a Range of other bounds, and the pairs of an `inject` or
+  `each_with_index` block of a Hash, which are still made one per step.
 
 #### Blocks given to program methods
 
