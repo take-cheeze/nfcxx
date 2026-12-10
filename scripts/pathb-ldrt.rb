@@ -52,6 +52,16 @@ end
 # libC.a's own members, copied into libnfcxxedg.a with their symbols weak: libC.a after the script then gives nothing, and a link that does not
 # name it (g++ x.o $(scripts/pathb-ldrt.rb)) has everything. Not for cosmo (its own C++ runtime) or macOS (ld64 reads no
 # linker scripts).
+# After libstdc++ the script names libnfcxxedgrt.a, a copy of libC.a whose type_info objects, vtables and type names
+# (_ZTI*, _ZTV*, _ZTS*) are local symbols. Only an object of the gcc backend in the program (the default backend's
+# fallback for one file) calls into it: its throw.o, rtti.o and eh_util.o need std::type_info::operator==,
+# std::bad_cast::bad_cast() and the like, which libstdc++ has inline only, so libC.a's typeinfo.o and exception.o would
+# come into the link. Their definitions of the vtables of std::type_info, of __cxxabiv1's type_info classes, of
+# std::exception, and the fundamental types' type_info objects are weak; an object's definition wins over libstdc++.so's,
+# so every type_info of the program, the Path B objects' too, would point at EDG's vtables, which lack the slots
+# libstdc++'s personality routine calls: a throw in Path B code crashes. Local in the copy, they serve EDG's runtime
+# only. Everything libstdc++ exports comes from libstdc++ (it is searched first), and libC.a itself, after the script,
+# then gives nothing.
 EDG_HELPERS = %w[vla_alloc.o c99_complex.o error.o].freeze
 
 # libnfcxxedg.a in out: the EDG_HELPERS members of the harness's libC.a, or nil when there is no libC.a
@@ -77,6 +87,27 @@ def edg_helpers(root, out)
     run!("ar", "rcs", "libnfcxxedg.a", *members)
   end
   File.rename("#{tmp}/libnfcxxedg.a", lib)
+  lib
+end
+
+# libnfcxxedgrt.a in out: libC.a with its _ZTI/_ZTV/_ZTS definitions made local symbols, or nil when there is no libC.a
+def edg_runtime(root, out)
+  libc = File.join(env("EDG_LIB") || File.join(env("EDG_BUILD") || "#{root}/build/edg", "lib"), "libC.a")
+  return nil unless File.file?(libc)
+
+  lib = "#{out}/libnfcxxedgrt.a"
+  return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(libc), File.mtime(__FILE__)].max
+
+  syms = IO.popen(["nm", "--defined-only", libc], err: File::NULL, &:read).lines.filter_map do |l|
+    f = l.split
+    f[2] if f.size == 3 && f[2].match?(/\A_ZT[IVS]/)
+  end.uniq
+  tmp = IO.popen(["mktemp", "-d", "#{out}/.edgrt.XXXXXX"], &:read).sub(/\n+\z/, "")
+  exit($?.exitstatus || 1) unless $?.success?
+  at_exit { FileUtils.rm_rf(tmp) }
+  File.write("#{tmp}/local.txt", syms.join("\n") + "\n")
+  run!("objcopy", "--localize-symbols=#{tmp}/local.txt", libc, "#{tmp}/libnfcxxedgrt.a")
+  File.rename("#{tmp}/libnfcxxedgrt.a", lib)
   lib
 end
 
@@ -113,8 +144,9 @@ elsif File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?
   # named .a: the drivers pass a .a to the link as it is (GNU ld reads a link script whatever its name)
   script = "#{out}/libnfcxxld-eh.a"
   helpers = edg_helpers(root, out)
+  edgrt = edg_runtime(root, out)
   text = "/* nfcxx: scripts/pathb-ldrt.rb, a Path B link with exception tables (docs/notes/pathb-zero-cost-eh.md) */\n" \
-         "INPUT ( #{lib}#{helpers ? " #{helpers}" : ""} -lstdc++ -lgcc_s )\n"
+         "INPUT ( #{lib}#{helpers ? " #{helpers}" : ""} -lstdc++ -lgcc_s#{edgrt ? " #{edgrt}" : ""} )\n"
   unless File.file?(script) && File.read(script) == text
     File.write("#{script}.#{$$}", text)
     File.rename("#{script}.#{$$}", script)

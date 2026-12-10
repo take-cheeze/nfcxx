@@ -1,0 +1,37 @@
+7 3 10 4 21 2 1 2.3333333333333335 (2, 1)
+7 -3 4 10 -21 -3 -2 -2.3333333333333335 (-3, -2)
+7 5 12 2 35 1 2 1.4 (1, 2)
+-7 3 -4 -10 -21 -3 2 -2.3333333333333335 (-3, 2)
+-7 -3 -10 -4 21 2 -1 2.3333333333333335 (2, -1)
+-7 5 -2 -12 -35 -2 3 -1.4 (-2, 3)
+0 3 3 -3 0 0 0 0.0 (0, 0)
+0 -3 -3 3 0 0 0 -0.0 (0, 0)
+0 5 5 -5 0 0 0 0.0 (0, 0)
+13 3 16 10 39 4 1 4.333333333333333 (4, 1)
+13 -3 10 16 -39 -5 -2 -4.333333333333333 (-5, -2)
+13 5 18 8 65 2 3 2.6 (2, 3)
+1024 0.5 -8 1.4142135623730951 1000000000000000000
+3.0 -4.0 1.5 0.5 -0.5
+1024 -4 1 7 6 -6 3
+2 3 False True 1.5 2.0
+0.30000000000000004 1e+16 1.5e-05 123456789.123 1e+22 -0.0 100.0 2.5e-07
+2 4 -2 1.23 1200 1200 2.67
+3 3.5 3 -3 42 -17 255 31 3.25 inf
+7 2 6 0.75 c (2, 9)
+1024 1 0xff 0o10 0b101 -0xff
+True True 4611686018427387904 -4611686018427387904 9007199254740993
+2
+1.25
+7.0 True True 3.0 True
+A 65 あ 12354
+True False True True
+1/0 ZeroDivisionError division by zero
+1//0 ZeroDivisionError division by zero
+1%0 ZeroDivisionError division by zero
+1.0/0 ZeroDivisionError division by zero
+0**-1 ZeroDivisionError zero to a negative power
+1<<-1 ValueError negative shift count
+2**63 = 4611686018427387904
+int('x') ValueError invalid literal for int() with base 10: 'x'
+float('y') ValueError could not convert string to float: 'y'
+1 976371285 1 -1 50357601586279104

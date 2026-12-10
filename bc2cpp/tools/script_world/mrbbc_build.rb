@@ -56,7 +56,7 @@ module ScriptWorldMrbbcBuild
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
-    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
+    env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
     capture(env.merge(record_env), RbConfig.ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
             '--backend=mrbbc', "--mrbbc-value=#{value}", *sources)
   end
@@ -98,7 +98,9 @@ module ScriptWorldMrbbcBuild
       # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without
       # the gem (BC2CPP_MRBBC_GEMS, BC2CPP_MRBBC_WITHOUT_GEMS) links without it.
       objects = begin
-        removed = MrbbcRuntimeCache.removed_gems(lower, gem_args)
+        # BC2CPP_MRBBC_UNUSED_GEMS=1: and the gems the program cannot name, which its lowering took out (its RITE file)
+        unused = ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1' ? ['--without-unused-gems', File.join(dir, 'program.mrb')] : []
+        removed = MrbbcRuntimeCache.removed_gems(lower, gem_args + unused)
         [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags)]
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"

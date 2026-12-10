@@ -1,0 +1,22 @@
+HELLO, WORLD hello, world hELLO, wORLD Hello, World Hello world
+['Hello', 'World'] ['a', 'b', 'c'] ['a', 'b', '', 'c'] ['a', 'b c'] ['a,b', 'c']
+pad hi l r|
+HeLLo, WorLd HeLlo, World bbbbbb
+True True True 4 8 -1 7 3
+a-b-c 01234 1, 2, 3
+b c bcd ace fedcba abcabcabc ab
+5 é olléh 語テ 3
+Ann is 30 years and 99.50%     a|b    |00042|ff Bob!
+1 2 b a x=    3 1,234,567 6
+3.142 1.234568e+04 0.0001 -0003.50 +5    mid    l*****
+Eve has 3 cats 006 'Eve' {literal} n=3 3.1 nested
+a	b\n "it's" 'say "hi"' 'both \' and "' '\n\x01'
+True True True True True
+**x** x..   x 00042 -0042
+('a', '=', 'b=c') ('a=b', '=', 'c') ['line1', 'line2', 'line3']
+True True True True True True False
+12 1.0 None True [1, 'a'] [1, 'a'] (1,) {1: 'x'}
+3.5 101010   s 1.0 1e+20 0.1
+save save.json ab a
+1 x 
+TypeError removesuffix() argument must be str, not int

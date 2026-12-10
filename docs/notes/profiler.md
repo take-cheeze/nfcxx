@@ -191,7 +191,9 @@ SELECT s.name, s.calls, s.inclusive_ns, i.line, sum(i.samples)
 
 Runtime additions this needed (`lib/prof/nfcxx_prof.h`):
 - `__nfcxx_prof_name(site, name)`: names a site that no symbol names; it replaces what `dladdr` would give. The tier's own
-  functions (hashed sites, see "Next steps", item 4) do not use it yet, so their names are still whatever `dladdr` finds.
+  functions use it too: a version's sites are named the first time it runs (`name_tier_sites`), as
+  `nfcast_tier:<chunk>:<line defined>:<function>`, or `nfcast_tier:<chunk>:<loop line>:loop in <function>` for a unit that starts
+  at a loop (`tests/ast/profile/two.lua` in `tests/ast/run.sh` checks the names of `tri` and `fib`).
 - `__nfcxx_prof_chunk(tid, data, bytes)`: writes a chunk with a reserved tid, for data the caller owns
   (`docs/notes/profile-format.md`).
 

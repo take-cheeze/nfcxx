@@ -1,6 +1,6 @@
 # nfcpoly: scripts in other languages, embedded in a C++ program
 
-`lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (mruby), **Lua**, **Python** (CPython),
+`lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
 **JavaScript** (QuickJS-NG), **Go** (yaegi) and **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
 `ast.md`) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
@@ -31,7 +31,7 @@ linked in), plus that language's library:
 
 | Language | backend | library | built by |
 | --- | --- | --- | --- |
-| Ruby (`"ruby"`, `"mruby"`) | `nfcpoly_mruby.cpp` | `build/poly/<backend>/lib/libmruby.a` | `scripts/setup-poly.sh` |
+| Ruby (`"ruby"`, `"mruby"`) | `nfcpoly_rb.cpp` (with `-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb`) | `build/poly-rb/libnfcrb.so`: the mrbbc runtime and nfcast-rb (`lib/ast/rb`), a shared library built by the host's cc and c++, one for both back ends (`-Lbuild/poly-rb -lnfcrb -Wl,-rpath,...`) | `scripts/setup-poly-rb.sh` (and `ruby` with Prism 1.9.0 at run time) |
 | Lua (`"lua"`) | `nfcpoly_lua.cpp` | `build/poly-lua/<backend>/lib/liblua.a` | `scripts/setup-poly-lua.sh` |
 | Python (`"python"`, `"python3"`, `"py"`) | `nfcpoly_python.cpp` | the system libpython (`python3-config --ldflags --embed`) | `apt-get install python3-dev` |
 | JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | `build/poly-js/<backend>/lib/libquickjs.a` | `scripts/setup-poly-js.sh` |
@@ -45,7 +45,7 @@ with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
 registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`.
 
-Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_mruby.hpp`, `nfcpoly_lua.hpp`,
+Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
 JavaScript: `js_context(ctx)` (a `JSContext*`), `js_value(v)` (a new `JSValue` reference to free with `JS_FreeValue`) and
 `js_wrap(ctx, jsvalue)` (a `Value` for a raw `JSValue`); `tests/poly/host.cpp` uses them to run `JS_RunGC`, to read a promise's
@@ -75,16 +75,33 @@ state, to define a native function with `JS_NewCFunction` and to build a `Value`
 
 All five that need building are checked on both back ends (Go: one library for both); the `ast` engine is C++ and is compiled with the host.
 
-**Ruby: mruby with C++ exceptions.** `scripts/setup-poly.sh` builds mruby 4.0.0 (the pin of `scripts/setup-mruby.sh`) with
-its own rake build (`scripts/mruby-rt-config.rb`): `nfcc` is the C compiler, `nfcxx` the C++ compiler and the linker, and
-`conf.enable_cxx_exception` is on. In that mode mruby's `MRB_THROW` is a C++ `throw` of an `mrb_jmpbuf*`, and mruby compiles
-`src/vm.c`, `error.c`, `gc.c` and the compiler gem's parser and code generator as C++ through generated `*-cxx.cxx`
-wrappers; every other file stays C. With nfcxx as the C++ compiler those throws are EDG's exception runtime, the one the
-host's `throw` and `catch` use (checked with `nm` on both back ends: exactly those five members of `libmruby.a` reference
-`__throw`; no other member references `setjmp` or `longjmp`). One workaround: `MRB_USE_VM_SWITCH_DISPATCH` (EDG rejects
-mruby's `const void *` computed-goto table when `vm.c` is compiled as C++, `cxx-driver.md`). The source is built as it is on
-Path B and gcc (the `volatile` patch the qbe back end needed is gone). The gems are the compiler, sprintf, the `*-ext` gems, `mruby-set`,
-`-error`, `-metaprog`, `-math`, `-bigint`, `-struct`: no `mruby-io`, `-exit`, `-time` or `-sleep`.
+**Ruby: nfcast-rb.** Ruby is not an embedded interpreter of its own. It is nfcast-rb (`nfcast-rb.md`): mrbc_rb
+(`bc2cpp/tools/mrbc_rb`, Prism 1.9.0) compiles a snippet to mruby 4.0 bytecode, `mrbbc_lower --module` lowers it to Path B IR
+(`tools/mrbbc`), and nfcast-rb's `World` loads the IR as the next module of one runtime (the mrbbc runtime,
+`tests/mrbbc/runtime/mrbrt.c`) and interprets it. `scripts/setup-poly-rb.sh` builds `build/poly-rb/libnfcrb.so` (the runtime with
+its conservative collector, `MRBBC_GC_CONSERVATIVE`; Onigmo built position independent; `nfcast_rb.cpp`, `nfcast_rb_world.cpp`
+and the C interface `nfcast_rb_capi.h`) and `build/poly-rb/mrbbc_lower` with the host's cc and c++. The library carries the paths
+of mrbc_rb and the lowering; `$NFCAST_RB_MRBC` and `$NFCAST_RB_LOWER` override them. Like Go's library, its C++ stays inside
+it: the host, built by nfcxx on either back end, calls only C, so one library serves both back ends.
+
+`nfcpoly_rb.cpp` is written against the mruby C API, as the backend for upstream mruby was: the layer of
+`tests/mrbbc/runtime/mruby_compat` implements that API over the runtime and is compiled into the host (`mruby.h`, the
+`mrb_state`, native methods, C data). The runtime raises with `longjmp`, and a `longjmp` across a frame that EDG registered on its
+try stack corrupts it (it aborted in `__throw`'s `cleanup` before this was handled). So the backend compiles the layer with
+`NFCX_MRUBY_CXX_EXCEPTION`, in which a raise is a C++ exception wherever C++ code runs and a `longjmp` only inside the runtime:
+- `mrb_raise` and `mrb_exc_raise` in C++ code throw an `nfcx_cxx_raise` that carries the exception object (registered with the
+  collector while it is in flight);
+- `mrb_funcall` and `mrb_yield` run the call under `mrbbc_protect` and throw what it caught; `mrb_protect_error` is a `try`;
+- a native method (every bound function and method) runs its C function inside a `try` in a function of its own that always
+  returns; the hook that called it raises the caught exception into the script after the C++ frames are gone.
+
+A `nfcx_runtime_zone` says which side runs: in the runtime's own protected calls a raise stays a `longjmp`. The trampoline lets an
+`nfcx_cxx_raise` pass, as the backend for mruby let mruby's own throw pass, so the destructors of a bound function's locals run
+when a script it called back into raises (`with_guard_raw`).
+
+The cost: each snippet a `Context` has not run before is compiled by two programs, about 0.35 s; the `World` keeps the module of a
+snippet it has run, so the same source again (3000 `1 + 1` in the test) only runs again. The gems are the runtime's (a closed world's
+core and its gems, `mrbbc-pathb.md`), not mruby's: no `Kernel#eval` of a String, which raises `NotImplementedError`.
 
 **Lua: ldo.c as C++.** `scripts/setup-poly-lua.sh` builds Lua 5.4.9 (the pin of `tests/realworld/run_lua.sh`) into
 `liblua.a`. Lua raises an error with `longjmp`, or, when the file is compiled as C++, with `throw`; `ldo.c` is the only file
@@ -210,8 +227,8 @@ Every backend keeps the same three rules (`nfcpoly_lang.hpp`):
    object again, and anything else is an `NfcPoly::HostError` carrying the C++ exception in a `std::exception_ptr`.
 3. **A script error unwinds C++ frames properly** where the interpreter's errors are C++ exceptions (Ruby, Lua, ast): the destructors of
    a bound function's locals run when a script it called back into raises (`tests/poly/host.cpp`, `with_guard_raw`). The trampoline
-   lets the interpreter's own throw pass (`catch (void*)`: mruby throws an `mrb_jmpbuf*`, Lua a pointer to its private
-   `lua_longjmp`; the ast engine throws `nfcast::Thrown`, caught by name and rethrown). Python and JavaScript need no such care: their
+   lets the interpreter's own throw pass (Ruby: the layer's `nfcx_cxx_raise`, caught by name and rethrown, "Ruby: nfcast-rb"; Lua
+   throws a pointer to its private `lua_longjmp`, caught as `void*`; the ast engine throws `nfcast::Thrown`, caught by name and rethrown). Python and JavaScript need no such care: their
    errors are return values, and a C++ frame is unwound by the `ScriptError` that `Value::call` throws.
 
 **Go keeps the rules under a harder constraint.** The Go runtime's frames sit between the host and the bound function (the
@@ -244,10 +261,9 @@ A source that does not parse is a `nfcpoly::SyntaxError`, in JavaScript too (Qui
 that a `SyntaxError` the script throws itself, `new Function('1 +')` or a redeclared `let`, is a `ScriptError` of class
 `SyntaxError`).
 
-What the C++ exceptions of mruby buy, measured with `tests/poly/host.cpp` on the gcc back end: the same checks against mruby in
-its default setjmp/longjmp mode (a scratch build without `enable_cxx_exception`) fail exactly the destructor checks (the `Guard`
-of a bound function is not destroyed when a script raise passes through its frame) and the process then aborts with `double free
-or corruption`: `longjmp` over frames that EDG registered on its try stack.
+What the C++ exceptions of the Ruby layer buy: with the runtime's `longjmp` crossing the trampoline's frame, the host test aborted
+in the first `throw` after a bound function's error was raised into a script (`cleanup` of EDG's exception runtime, on the gcc back
+end), the try stack left with the record of a frame that was gone.
 
 ## Values and language idioms
 
@@ -268,7 +284,7 @@ lower-case identifiers.
 
 | | `eval` returns | state between evals | class use | bound variable `counter` |
 | --- | --- | --- | --- | --- |
-| Ruby | the last expression | top-level locals, methods, globals | `Vec3.new(1, 2, 3)`, `v.len2`, `v.x = 4` | `counter`, and `self.counter = 5` |
+| Ruby | the last expression | top-level locals (per `Context`), methods, globals (the process's, see "Ruby: one runtime") | `Vec3.new(1, 2, 3)`, `v.len2`, `v.x = 4` | `counter`, and `self.counter = 5` |
 | Lua | the chunk's `return` value; a single expression is returned as is (tried as `return <code>` first) | globals (not `local`s) | `Vec3.new(1, 2, 3)` or `Vec3(1, 2, 3)`, `v:len2()`, `v.x = 4` | `counter`, and `counter = 5` (the globals' metatable) |
 | ast | as Lua | globals (not `local`s) | as Lua: `Vec3.new(1, 2, 3)` or `Vec3(1, 2, 3)`, `v:len2()`, `v.x = 4` | as Lua (the globals' metatable) |
 | astro | as Lua (tried as `return <code>` first) | globals (not `local`s) | none: no registered classes | `counter`, and `counter = 5`, copied at the boundaries |
@@ -482,8 +498,7 @@ Three additions for `lib/uop/nfcuop_poly.cpp` (`uop-poly.md`); a binding that do
   | `__str__`, `__repr__` | `str()`, `repr()` | `to_s`, `inspect` | `__tostring` (`__str__`) | none |
 
   A method keeps its dunder name in every language too (a script can call `obj.__add__(1)`), except in Go, which skips the names that
-  start with `__` (their Go names would collide with `Add`, `Sub`, ...). Python's `==` on the same object still calls the method; in Ruby
-  mruby's `==` shortcut answers `true` for the same object without a call.
+  start with `__` (their Go names would collide with `Add`, `Sub`, ...). Python's `==` on the same object still calls the method.
 - **Go: host objects in variables as a `Value`**: yaegi stores a value of an interpreted type that is converted to an interface in a
   box (`interp.valueInterface`), which the bridge took for a Go value to keep as a handle; `encodeDyn` now unwraps the box (a copy of the
   struct and its unexported field, read through its address) so a `*Tensor` held in a variable reaches a `Value` parameter as the
@@ -751,9 +766,9 @@ Each database has its own nfcast `State`, separate from the `ast` language's. A 
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
   scripts still own.
-- A `Value` roots its script value (`mrb_gc_register`, `luaL_ref`, a Python reference, a JavaScript reference count, a Go `any` held by the bridge); `eval` and
+- A `Value` roots its script value (`mrbbc_gc_register`, `luaL_ref`, a Python reference, a JavaScript reference count, a Go `any` held by the bridge); `eval` and
   `Value::call` restore the GC arena, so a host loop does not grow it (`tests/poly/host.cpp`: 3000 iterations per language).
-- Garbage collection: Ruby `GC.start`, Lua and ast `collectgarbage()`, Python reference counting (`gc.collect()` for cycles) release the
+- Garbage collection: Ruby `GC.start` (the backend defines it: the runtime's `GC` has only `stat`), Lua and ast `collectgarbage()`, Python reference counting (`gc.collect()` for cycles) release the
   script-owned C++ objects (`Vec3::live` in the test). JavaScript: reference counting releases an object as soon as nothing
   refers to it, and `JS_RunGC` collects cycles (the test binds it as `js_gc()` with the raw access). Go: a wrapper holds a `*nfc.Obj`; when the Go collector finds it dead (a
   finalizer, and a table of weak pointers that `nfc.GC()` / `go_collect(ctx)` sweep after a full collection) the id is queued, and the host
@@ -792,7 +807,21 @@ None of these is covered by a test unless stated.
 - Constness is not enforced for scripts; inheritance is not tracked (a `Derived` is not accepted as a `Base`); a wrapper returned
   for `T&` is a new script object on every call. Only a Ruby or a JavaScript script can subclass a bound class.
 - A bound function that throws a pointer to a non-const object is taken for the interpreter's own throw and passes through
-  (Ruby and Lua; Python and JavaScript make a `HostError` of it).
+  (Lua; Ruby, Python and JavaScript make a `HostError` of it).
+- Ruby: one runtime. The process has one nfcast-rb `World` (one runtime, one heap): the classes, methods, constants and globals
+  that scripts define are shared by every `Context`, as they are by every language of one `Context` in GraalVM. What a `Context`
+  declares (bound functions, values, variables and classes) dispatches to that `Context`, and raises `NoMethodError` once it is
+  closed. A top-level local is a `Context`'s own: the backend keeps it in a hidden global (`$__nfcpoly<serial>_<name>`) that the
+  snippet reads before it runs and writes back in an `ensure` (the names come from a scan of the source for assignments at the
+  top level). Closing a `Context` sets to nil the globals its scripts assigned that no other open `Context`'s scripts assigned,
+  and runs a collection, which finalizes the host objects only those held; with upstream mruby each `Context` had its own
+  interpreter and closing it freed everything.
+- Ruby: the collector is conservative (it scans the C stack, `MRBBC_GC_CONSERVATIVE`), since the host's C++ holds values in its
+  locals across calls into the runtime. A stale word on the stack can keep an object alive; the engine clears 256 KiB of the
+  stack below it before each run, which the lifetime checks need. Not every snippet can run: what the lowering refuses is a
+  `ScriptError` from `eval` (`mrbbc-pathb.md`, "Deviations from mruby"), and every new snippet runs two programs (above). The interpreter's
+  trampolines are shared by every module (`nfcast-rb.md`): the engine is built with 8192, about 2000 different snippets a
+  process; past them the process aborts (2048 gave out after about 510 snippets in a scratch test).
 - Re-entrancy (a bound function that evaluates script code itself) is tested for one level of plain code in each language
   (JavaScript also 40 levels deep); deeper nesting is not. Ruby `Fiber`s are untested; Lua coroutines are tested.
 - JavaScript: no sandbox (QuickJS has an interrupt handler and a memory limit; neither is wired), no modules, no timers, no
@@ -835,18 +864,28 @@ None of these is covered by a test unless stated.
   - `fmt.Print*` and `println` write to the process's standard output; a script cannot capture or redirect them from the host side.
   - Under AddressSanitizer the Go-only host is clean on the gcc backend (Path B is blocked, see asan-go.sh) (`tests/poly/asan-go.sh`); valgrind needs the suppression
     file and is much weaker (below).
-- Not done: compile-time embedding of scripts (mruby's `mrbc` bytecode in the executable, as `pathb-ptx-emit --embed` does for GPU
+- Not done: compile-time embedding of scripts (the lowered IR in the executable, as `pathb-ptx-emit --embed` does for GPU
   images), and a general fix for `volatile` in EDG's C on the qbe back end (`qbe-prep` handles it for C inputs only, which is
-  why mruby and Lua are patched).
-- `setup-poly.sh`, `setup-poly-lua.sh` and `setup-poly-js.sh` fetch mruby, Lua and QuickJS-NG from GitHub at their pins (mruby also
-  needs `ruby` + `rake` once), like `setup-mruby.sh` and `run_lua.sh`; `setup-poly-astro.sh` fetches ko1/astro and needs `ruby` for
-  ASTroGen on every build.
+  why Lua was patched).
+- `setup-poly-lua.sh` and `setup-poly-js.sh` fetch Lua and QuickJS-NG from GitHub at their pins, like `run_lua.sh`;
+  `setup-poly-rb.sh` downloads nothing (Onigmo is the runtime's, `tests/mrbbc/runtime/onigmo.sh`), and Ruby needs `ruby` with Prism
+  1.9.0 whenever a script is compiled; `setup-poly-astro.sh` fetches ko1/astro and needs `ruby` for ASTroGen on every build.
 - astro: no registered classes, 63-bit integers, no `...` expansion, one `Context` at a time, no bound-function arity count; see
   "astro: ASTro's luastro". luastro is a young sample: besides the `pcall` crash above, `f(x) ~= nil` on a multiple-result call
   returned the call's count instead of a boolean until the shim stopped reading `ret_info` after a call (the shim now takes the
   first result from `lua_call`'s return value).
 
 ## Checks run
+
+The Ruby backend on nfcast-rb (`nfcpoly_rb.cpp`) replaced the one on upstream mruby (`nfcpoly_mruby.cpp`, removed with
+`scripts/setup-poly.sh` and `scripts/mruby-rt-config.rb`). Before the removal both ran `tests/poly/run.sh` with
+`POLY_LANGS=ruby` on gcc and Path B: the same counts, 128 checks of `host.cpp` and 27 of `ops.cpp` per back end, all passed, with
+`host.cpp` unchanged but for the header it includes (the counts of the earlier paragraphs are from mruby). The checks the
+new backend first failed, each fixed in it: top-level locals that did not persist (one module per snippet), `GC.start`
+(missing), the release of script-owned objects (stale words on the scanned stack; globals of a closed `Context`), and the abort of
+a `longjmp` over the trampoline (above). `tests/ffi/run.sh`'s Ruby part (`lib.call(...)` of an `FfiLibrary`) found that the
+runtime's `x.call` reached only block values; it now runs a native `call` too (21 of 21 per back end, with Python). `tests/uop/run_poly.sh` found `class_name()` of a Range
+answered `Object` (the layer's `mrb_obj_classname` knows only its own classes); it is now Ruby's `class`.
 
 `tests/poly/run.sh` on both back ends with all six languages (the host prints how many checks it ran: 1225; JavaScript alone 321, Go alone 337),
 8 repeated runs of each binary, each binary under valgrind (`PYTHONMALLOC=malloc valgrind -q --error-exitcode=9`, no errors

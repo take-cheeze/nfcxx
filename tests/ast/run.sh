@@ -136,7 +136,8 @@ for be in $backends; do
   # for the process, docs/notes/profiler.md, "Next steps", item 4). tri makes 11 calls, fib(20) makes 21891.
   rm -f "$out/two.prof"
   if ! (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_PROFILE=1 NFCXX_PROFILE="$out/two.prof" "$out/driver" two.lua > "$out/two.out" 2> "$out/two.err") ||
-     ! grep -qx "55" "$out/two.out" || ! grep -qx "6765" "$out/two.out" || ! "$out/check_any" "$out/two.prof" | grep -q "sites=2 pairs=21902 threads=1"; then
+     ! grep -qx "55" "$out/two.out" || ! grep -qx "6765" "$out/two.out" || ! "$out/check_any" "$out/two.prof" | grep -q "sites=2 pairs=21902 threads=1" ||
+     ! grep -qa "nfcast_tier:two.lua:3:local 'tri'" "$out/two.prof" || ! grep -qa "nfcast_tier:two.lua:4:local 'fib'" "$out/two.prof"; then
     echo "FAIL $be ast profile two units"; cat "$out/two.out"; head -5 "$out/two.err"; "$out/check_any" "$out/two.prof" 2>&1 | head -3; prof_ok=0; fail=1
   fi
   # The JIT's loops (docs/notes/profiler.md, "nfcast JIT"): the host calls the runtime around each run of a loop's machine code, and
@@ -150,7 +151,7 @@ for be in $backends; do
   rm -f "$out/plain.prof"
   (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCXX_PROFILE="$out/plain.prof" "$out/driver" fib.lua > "$out/plain.out") && grep -qx "6765" "$out/plain.out" && test ! -e "$out/plain.prof" ||
     { echo "FAIL $be ast profile: a profile written without NFCAST_TIER_PROFILE"; fail=1; prof_ok=0; }
-  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile, the JIT's loops are named sites, and no profile without NFCAST_TIER_PROFILE"
+  [ $prof_ok = 1 ] && echo "ok   $be ast profile: the compiled fib writes 21891 enter/exit pairs, an abandoned run closes its call, two compiled units share one profile with their functions named, the JIT's loops are named sites, and no profile without NFCAST_TIER_PROFILE"
   # The sampling profiler of the JIT's loops (docs/notes/ast.md, "JIT profile"; x86-64 Linux only): --jit-profile writes the report to
   # NFCAST_JIT_PROFILE_OUT, and it names the hot loop of jit_hot.lua by its line. The samples are not counted here (tests/ast/jit.cpp
   # checks that they land in the loop); the program's output must not change.
@@ -162,6 +163,20 @@ for be in $backends; do
     else
       echo "FAIL $be ast jit profile"; cat "$out/jitprof.out"; head -5 "$out/jitprof.err"; head -8 "$out/jitprof.txt" 2>/dev/null; fail=1
     fi
+    # perf (docs/notes/ast.md, "JIT", "perf"): NFCAST_JIT_PERF=dump writes a jitdump whose code load of the loop is preceded by its
+    # debug info, the Lua lines 4 to 6 (tests/ast/jitdump_check.c checks the layout too); NFCAST_JIT_PERF=map lists the loop.
+    gcc -std=c11 -O2 -Wall -Wextra -Werror tests/ast/jitdump_check.c -o "$out/jitdump_check" || { echo "FAIL $be ast jit perf (jitdump_check)"; fail=1; }
+    rm -rf "$out/perfdir"; mkdir -p "$out/perfdir"
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_JIT_PERF=dump NFCAST_JIT_PERF_DIR="$out/perfdir" "$out/driver" --jit jit_hot.lua > "$out/perfdump.out" 2>&1) &&
+       grep -qx "59800167166833333" "$out/perfdump.out" &&
+       "$out/jitdump_check" "$out"/perfdir/jit-*.dump nfcast_jit:jit_hot.lua:4:for 4 5 6 > "$out/perfdump.check" 2>&1 &&
+       pid=$(cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_JIT_PERF=map sh -c 'echo $$; exec "$0" --jit jit_hot.lua' "$out/driver" | head -1) &&
+       grep -q " nfcast_jit:jit_hot.lua:4:for$" "/tmp/perf-$pid.map"; then
+      echo "ok   $be ast jit perf: the jitdump carries the loop's code and its Lua lines, the perf map names the loop"
+    else
+      echo "FAIL $be ast jit perf"; cat "$out/perfdump.out" "$out/perfdump.check" 2>/dev/null | head -8; fail=1
+    fi
+    rm -f "/tmp/perf-${pid:-none}.map"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"

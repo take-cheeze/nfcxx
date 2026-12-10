@@ -12,7 +12,8 @@
 #     loop of the run that compiles moves to compiled code;
 #   - the background compile: a program that starts interpreted switches to compiled functions while it runs, and leaves
 #     its entry in the cache;
-#   - the cache: one entry per IR, a directory another user could write to is refused (the program runs interpreted).
+#   - the cache: one entry per IR, a directory another user could write to is refused (the program runs interpreted);
+#   - several modules in one runtime, loaded at run time through the mruby API (multi.sh).
 # NFCAST_RB_ONLY=PATTERN runs only the lower programs whose name matches the shell pattern. Exit 77 (skip) without mrbc_rb
 # (Prism; run under bundle exec), QBE or the mruby tool.
 set -u
@@ -250,6 +251,9 @@ got=$(NFCAST_RB_CACHE=$work/open_cache NFCAST_RB_TIER=sync NFCAST_RB_VERBOSE=1 "
 if [ "$got" != 42 ] || ! grep -q 'unusable; interpreting only' "$work/open.err" || [ -n "$(ls -A "$work/open_cache")" ]; then
   echo "FAIL open cache: output [$got], stderr [$(cat "$work/open.err")], entries [$(ls -A "$work/open_cache")]"; fail=1
 fi
+
+# several modules in one runtime, through the mruby API (multi.sh)
+LOWER=$work/lower "$root/tests/nfcast-rb/multi.sh" || fail=1
 
 if [ $fail -ne 0 ]; then
   echo "nfcast-rb: FAILED"
