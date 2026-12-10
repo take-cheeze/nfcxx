@@ -572,6 +572,7 @@ jobs:
   #   tests/pathb-qbe/run.sh   stage 3 translation validation: IR -> QBE -> run, against EXPECT and the gcc backend
   #   (tests/pathb-egraph/run.sh, the e-graph pass, is a matrix entry of the test job above)
   #   tests/wasm/run.sh        the wasm emitter (scripts/pathb-wasm-emit.rb): IR -> wasm, run under node, against EXPECT
+  #   tests/elvm/run.sh        the ELVM emitter (scripts/pathb-eir-emit.rb): IR -> EIR, run on tools/eir-run
   #   tests/pathb-qbe/hosted.sh  hosted Path B (NFCXX_PATH=b driver, hosted probes, tinyxml2)
   #   tests/ehshim/run.sh      the EH shim (lib/ehshim): libstdc++ exceptions and exception_ptr on gcc, qbe and Path B
   #   tests/safeptr/run.sh     -fsafe-pointers (lib/safeptr, docs/notes/safe-pointers.md), and the Path B probes under it
@@ -729,6 +730,12 @@ jobs:
             - "scripts/pathb-spirv-emit.rb"
             - "scripts/pathb-spirv-kernel-emit.rb"
             - "scripts/pathb-wasm-emit.rb"
+            # the ELVM target (tests/elvm/run.sh); globs: scope_check.rb lists plain .rb paths, and no world compiles these
+            - "scripts/pathb-eir-emit*"
+            - "scripts/elvm-build*"
+            - "lib/elvm/**"
+            - "tools/eir-run/**"
+            - "tests/elvm/**"
             - "scripts/llvm-to-pathb.rb"
             - "scripts/pathb-c-emit.rb"
             - "scripts/sycl-rewrite.rb"
@@ -853,6 +860,7 @@ jobs:
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
+              tests/elvm/run.sh
               FEATURE_ROUTES=pathb FEATURE_REQUIRE_PASS=1 tests/cpp-features/run.sh
               tests/ehshim/run.sh
               NFCXX_BACKEND=pathb tests/lib/run.sh
