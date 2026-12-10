@@ -241,35 +241,73 @@ removes nothing makes no call.
 Limits: only builtins listed in the table are layered (a runtime builtin of a name no gem registers stays), the per-gem
 membership is the fork's (send is mruby-metaprog's there), and a blockless Enumerator chain that the lowering fuses
 (`xs.map.with_index`) is checked by its first call's name only. Checks: `tests/bc2cpp/mrbbc_gem_layers.rb` (fixture
-`tests/mrbbc/gem_layers`: a build with every gem, one without mruby-string-ext, mruby-sprintf and mruby-math, one with
+`tests/mrbbc/gem_layers`: a build with every gem, one without mruby-string-ext, mruby-sprintf, mruby-math, mruby-pack, mruby-encoding and
+mruby-array-ext (and so mruby-hash-ext), one with
 mruby-print only, and a program with its own Math in place of mruby-math's, in the three value layouts under GC stress; the dependency closure of `--list-gems`; and, when
 `MRBBC_GEM_LAYERS_MRUBY` names an mruby tree, that the table is what the generator makes of it).
 
 #### The runtime's gem parts
 
-The builtins of four gems are files of their own next to `mrbrt.c`: `mrbrt_gem_complex.c` (mruby-complex),
-`mrbrt_gem_time.c` (mruby-time), `mrbrt_gem_random.c` (mruby-random: Random, Kernel#rand and srand, Array#shuffle and
-sample) and `mrbrt_gem_enum_lazy.c` (mruby-enum-lazy). What the parts share (the object types, the value accessors and the
-prototypes of the functions one part calls in another) is `mrbrt_internal.h`. There are two ways to build them:
+The builtins of some gems are files of their own next to `mrbrt.c`, one file per gem. The file for mruby-NAME is
+`mrbrt_gem_NAME.c`, with dashes as underscores:
 
-- By default `mrbrt.c` `#include`s each part where its section was, and the runtime is one object with every function
-  static, as before: every build command that compiles `mrbrt.c` alone still works.
+| part | gem | builtins | text at -O2 (value 8) |
+| --- | --- | --- | --- |
+| `mrbrt_gem_time.c` | mruby-time | Time | 34.7 KB |
+| `mrbrt_gem_complex.c` | mruby-complex | Complex, Kernel#Complex | 17.4 KB |
+| `mrbrt_gem_sprintf.c` | mruby-sprintf | Kernel#format and sprintf, String#% | 9.7 KB |
+| `mrbrt_gem_random.c` | mruby-random | Random, Kernel#rand and srand, Array#shuffle and sample | 9.1 KB |
+| `mrbrt_gem_pack.c` | mruby-pack | Array#pack, String#unpack and unpack1 | 7.2 KB |
+| `mrbrt_gem_enum_lazy.c` | mruby-enum-lazy | Enumerator::Lazy | 5.3 KB |
+| `mrbrt_gem_string_ext.c` | mruby-string-ext | squeeze(!), codepoints, blockless each_char, tr(!) and tr_s(!) | 4.3 KB |
+| `mrbrt_gem_encoding.c` | mruby-encoding | String#encode and encode! | 3.3 KB |
+| `mrbrt_gem_array_ext.c` | mruby-array-ext | Array#fill | 2.1 KB |
+| `mrbrt_gem_math.c` | mruby-math | Math's one-argument functions | 1.3 KB |
+| `mrbrt_gem_hash_ext.c` | mruby-hash-ext | Hash#transform_values, transform_keys and invert | 1.3 KB |
+
+A gem gets a part only for code that serves the gem's methods alone. Its other builtins stay in `mrbrt.c` because they
+share a dispatcher or a helper with core methods or with another gem: for example `mrbbc_str_one`'s cases,
+`mrbbc_send_more`'s, and slice!, which serves both Array (mruby-array-ext) and String (mruby-string-ext). The same holds
+for gems that share the runtime's state, like mruby-fiber (the collector traces the fibers' contexts), and for gems
+whose code is small or spread across many places, like mruby-struct, which shares its accessors with Data. Those gems
+always link in full.
+
+What the parts share (the object types, the value accessors and the prototypes of the functions one part calls in
+another) is `mrbrt_internal.h`. There are two ways to build them:
+
+- By default `mrbrt.c` `#include`s each part at one place among the sections its code came from (a part made of several
+  places goes in at the last one). The runtime is one object with every function static, as before: every build command
+  that compiles `mrbrt.c` alone still works, and the object is the same size as before.
 - With `-DMRBBC_SEPARATE_GEMS=1`, `mrbrt.c` and each part are compiled apart and linked together. A function the parts share
   is `RT_SHARED` (static in one unit; external with hidden visibility when they are apart) and a shared variable
-  `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, so a build may leave out the part of a gem
-  it removes. A predicate answers no (nothing is a Time class or a Lazy); the others raise NotImplementedError naming the
-  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_tables`),
-  and the guard of each send site of its methods raises NoMethodError first. eql?, Process.clock_gettime and
-  File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and work without mruby-time.
+  `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, and for the entries the lowered code
+  calls in one (`mrbbc_format_argv`, `mrbbc_pack`, `mrbbc_math1`, ...), so a build may leave out the part of a gem it
+  removes. A predicate answers no (nothing is a Time class or a Lazy). A stand-in whose builtin checks its receiver
+  raises the same NoMethodError that check would (`mrbbc_pack` of a value that is not an Array, `str_tr` of one that is
+  not a String). `mrbbc_math1` of a receiver that is neither Math nor an object raises its NotImplementedError. The
+  others raise NotImplementedError naming the gem. Without the gem, nothing else reaches them: no value of the gem
+  exists, its classes are hidden (`mrbbc_gem_tables`), and the guard of each send site of its methods raises
+  NoMethodError first. One case differs from the full runtime: a program's own `Math` (the gem's is hidden) without
+  `sqrt` gets NoMethodError for `Math.sqrt`, as mruby built without the gem does; the full runtime computed it. eql?,
+  Process.clock_gettime and File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and
+  work without mruby-time.
 
 The object cache (`bc2cpp/tools/script_world/mrbbc_runtime_cache.rb`) keys an object by its source and the files that
-source `#include`s with quotes, transitively, not by the whole runtime directory. `MrbbcRuntimeCache.runtime_objects(cc,
-flags, removed:)` gives the separate objects without the parts of the removed gems, and `removed_gems(lower, args)` reads
-them from `mrbbc_lower --list-gems`. The script-world builder (`mrbbc_build.rb`) passes `BC2CPP_MRBBC_GEMS` and
-`BC2CPP_MRBBC_WITHOUT_GEMS` on to the lowering and links that way. As a result, an edit to one part recompiles that part's object only,
-and a build without the gem never compiles or links its part. An edit to `mrbrt.c` or a shared header still recompiles
-everything. `tests/bc2cpp/mrbbc_gem_layers.rb` links its builds that remove gems from the separate objects (mruby-print
-only: no part at all).
+source `#include`s with quotes, transitively, not by the whole runtime directory. Its `GEM_PARTS` comes from the file
+names, so adding a part needs no list entry. `MrbbcRuntimeCache.runtime_objects(cc, flags, removed:)` gives the separate
+objects without the parts of the removed gems, and `removed_gems(lower, args)` reads them from `mrbbc_lower --list-gems`.
+The script-world builder (`mrbbc_build.rb`) passes `BC2CPP_MRBBC_GEMS` and `BC2CPP_MRBBC_WITHOUT_GEMS` on to the lowering
+and links that way. As a result, an edit to one part recompiles that part's object only, and a build without the gem
+never compiles or links its part. An edit to `mrbrt.c` or a shared header still recompiles everything. nfcast-rb and the
+world dump run any program, so they link every part.
+
+`tests/bc2cpp/mrbbc_gem_layers.rb` links its builds that remove gems from the separate objects and checks each one with
+`nm`. The program must have every function of a kept gem's part, and none of a removed gem's: the build without
+mruby-string-ext, mruby-sprintf, mruby-math, mruby-pack, mruby-encoding and mruby-array-ext (with it, mruby-hash-ext)
+links only the parts of mruby-complex, mruby-random, mruby-enum-lazy and mruby-time, and the build with mruby-print only
+links no part. It also checks that each part is named after a gem that `--list-gems` lists. Linked at -O2 (value 8),
+that test's program is about 30 KB of text smaller without those seven gems than it was when their builtins were in
+`mrbrt.c` (1,214,286 to 1,183,881 bytes; mruby-print only: 1,163,814 to 1,133,393).
 
 ### rpg-maker-clone census
 

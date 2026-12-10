@@ -864,6 +864,95 @@ runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
 of the file): the unmodified HEAD fails the same two, with the same output, so they are the environment's, not the JIT's.
 
+**perf.** `NFCAST_JIT_PERF` tells perf about every loop the JIT maps (off when unset; `perf_note` in `nfcast_jit.cpp`). Each loop is
+named `nfcast_jit:<chunk>:<line>:<while|repeat|for>`, the line being the loop's.
+
+- `NFCAST_JIT_PERF=map` (or `1`) appends `START SIZE NAME` to `/tmp/perf-<pid>.map`. `perf record` then `perf report` counts samples per
+  loop instead of as unknown addresses, but `perf annotate` cannot show the instructions: the map has no bytes.
+- `NFCAST_JIT_PERF=dump` writes `jit-<pid>.dump` (perf's jitdump format, version 1: the header and one `JIT_CODE_LOAD` record with the
+  code bytes per loop) in `NFCAST_JIT_PERF_DIR`, default `/tmp`, and maps the file once with execute permission, which is how perf
+  record finds it. Use it as:
+
+  ```
+  NFCAST_TIER=sync NFCAST_JIT=1 NFCAST_JIT_PERF=dump perf record -k mono -g ./driver --jit prog.lua
+  perf inject --jit -i perf.data -o perf.jit.data
+  perf annotate -i perf.jit.data nfcast_jit:prog.lua:12:for
+  ```
+
+  `-k mono` is needed: the records carry `CLOCK_MONOTONIC` times, which perf matches with the samples. There is no
+  `JIT_CODE_DEBUG_INFO` record yet, so the annotation shows instructions without Lua lines.
+
+Limits: a loop's code is unmapped only with its function, and neither file says when (the map has no unload; the dump relies on the
+times of later loads at the same address). Checked here: the dump's layout with a parser of the specification and the code bytes with
+`objdump -D -b binary -mi386:x86-64`; perf itself was not available on the machine this was written on.
+
+### JIT profile: sampling the machine code of the loops
+
+A sampling profiler of the compiled loops, per instruction, built in and opt-in (`lib/ast/nfcast_jitprof.hpp` and `.cpp`; x86-64 Linux
+only, like the JIT: elsewhere `prof::available()` is false and the report says so). It is the idea of a JVM agent that samples the
+instructions of JIT-compiled methods, reimplemented here with nothing but libc: no unwinder, no disassembler, no dependency.
+
+**Switching it on.** `NFCAST_JIT_PROFILE=1` (or `=<hz>`, a rate of 2 or more; the default is 997 Hz, a prime, so that the samples do not
+beat with a loop whose period divides a millisecond) in the environment of any program: the first loop the JIT compiles reads it, starts
+the profiler, and the report is written at exit (`atexit`). The test driver takes `--jit-profile` (which implies `--jit`; the tier must
+be on, `NFCAST_TIER=sync`) and writes the report when the program ends. From C++: `jit::prof::start(hz)`, `stop()`, `report(options)`,
+`totals()`, `samples_of(name)`, `reset()`, and `for_each_profile(f)`, the profile as data for an exporter (per loop: name, freed or
+not, samples, a copy of the bytes, and per instruction its offset, length, line and samples; it works after the sampling stopped).
+The report goes to stderr, or to the file `NFCAST_JIT_PROFILE_OUT` names.
+`NFCAST_JIT_PROFILE_CONTEXT=<n>` shows the instructions with samples and n on each side (default 2; `all` shows every one),
+`NFCAST_JIT_PROFILE_ALL=1` also shows the loops that have no samples, and `NFCAST_JIT_PROFILE_DISASM=1` adds objdump's decoding of each
+instruction when `objdump` is on the PATH (the bytes are written to a temporary file and `objdump -D -b binary -m i386:x86-64` reads
+it; the offsets are the code's). With it off, `compile` reads the variable once and `Code::~Code` tests one pointer; nothing is installed.
+
+**How.** A POSIX timer on the CPU-time clock of the thread that compiles a loop (`timer_create(CLOCK_THREAD_CPUTIME_ID)` with
+`SIGEV_THREAD_ID`; the loops run on the thread that compiles them) sends it `SIGPROF`; `setitimer(ITIMER_PROF)` is the fallback when
+that fails. The handler is async-signal-safe: it reads the interrupted instruction pointer (`uc_mcontext.gregs[REG_RIP]`), looks it up
+in a fixed table of 512 atomic pointers to the live regions (read without a lock), and adds one to the counter of that byte of the
+region (relaxed atomics); a sample in no region counts as outside. It allocates nothing, takes no lock and does not unwind. A `SIGPROF`
+that is not its own (a `SI_TIMER` signal with another timer's value, a `kill`) goes to the handler installed before, which `stop()`
+puts back. `jit::compile` registers the code right after `mprotect` (`prof_register`: the range, a counter per byte, a copy of the
+bytes and of the encoder's tables), and `Code::~Code` unregisters it before `munmap` (`prof_unregister` clears the slot and keeps the
+record), so the loops of a State that is gone are in the report at exit, with their bytes. Records are freed only by `reset()`.
+
+**What the encoder records** (`Code`, filled whether or not the profiler runs; nothing in `run()` reads it): `name` ("for loop at
+test:3 in main chunk": the kind, the chunk, the line of the loop and the function it is in); `code_bytes`; `insn_starts`, the offset
+of every instruction (each `Asm` helper that begins an instruction marks the offset before its first byte; the code holds no data, so
+the marks split it exactly: `tests/ast/jit.cpp` checks them against objdump's decoding of every loop of its cases and of a generated
+batch, and they agreed on all 118 loops of `tests/ast/cases` as well); and `pc_lines`, the source line of the code from each offset on
+(the line of the statement, condition or loop header being encoded; the prologue, the loop's step and test, the exits and the deopt
+stubs carry the loop's own line).
+
+**The report**, a real run of `tests/ast/profile/jit_hot.lua` (`NFCAST_TIER=sync driver --jit-profile`, with `NFCAST_JIT_PROFILE_DISASM=1`):
+
+```
+nfcast JIT profile: 58 samples at 997 Hz (thread CPU time, timer_create): 58 in compiled loops (100.0%), 0 outside (0.0%)
+  0.230 s of process CPU time sampled: 253 samples a second
+  outside: the interpreter, the C tier, the helpers the loops call, the library (the stack is not walked)
+
+[1] for loop at jit_hot.lua:4 in main chunk: 182 bytes, 48 instructions, 58 samples (100.0% of all)
+    by line: line 6 37.9%, line 5 34.5%, line 4 27.6%
+    offset  bytes                            line   samples       %  instruction
+    ...
+    000033  4c 89 f8                            5         5    8.6%  mov rax,r15
+    000036  48 c7 c1 03 00 00 00                5         3    5.2%  mov rcx,0x3
+    00003d  48 0f af c1                         5         4    6.9%  imul rax,rcx
+    000041  48 89 c1                            5         5    8.6%  mov rcx,rax
+    ...
+```
+
+Per loop, most samples first: its name, size, instructions and samples (and "code freed" once its `Code` is gone), the share of each
+source line, then the instructions: offset, bytes, line, samples and their share of the loop's. The loops without samples are listed by
+name at the end.
+
+**Limits.** The instruction pointer of an interrupted thread is at the instruction that was about to run, so a sample counts against
+the instruction after the one that took the time (the skid of every timer-based profiler; read the counts by neighbourhood, not by the
+single instruction). The kernel checks CPU-time timers at its tick, so the rate is at most the tick's (often 250 Hz, as above, whatever
+was asked); the report gives the rate it got. The stack is not walked: the time of a helper the code calls (`jit_call_helper` and the
+Lua function it calls, `jit_pow`, ...) is outside, not the loop's. Only the loops compiled while the profiler runs are profiled, and at
+most 512 at a time (the report counts the others). A thread that compiles no loop has no timer; under the `setitimer` fallback the CPU
+time of the whole process is sampled and a sample may land on any thread. A program that has its own `SIGPROF` handler keeps it called
+for its own signals, but a signal that arrives while `stop()` puts it back may be lost.
+
 ## Bytecode
 
 A Lua 5.4 binary chunk (`string.dump`, `luac`) runs on the same stack. `State::load` takes a chunk that starts with `\x1bLua` as a

@@ -16,10 +16,17 @@
  * count of a C site (docs/notes/profiler.md, "Compute counts"). See cg_* below for how a site is matched to a callgrind
  * function, and tests/prof/callgrind.sh for the cross-check. Without it the column is NULL.
  *
+ * The nfcast JIT's instruction samples (chunk tid 0xFFFFFFFB, docs/notes/profile-format.md, "JIT instruction samples") go to
+ * jit_regions, one row per compiled loop, and jit_insns, one row per instruction of it. A region's site is the site of its runs
+ * in `sites` (the same hash of the loop's symbol), so the two join on (run_id, site).
+ *
  * Schema (docs/notes/profiler-model.md):
- *   runs(run_id, source, imported_at, format_version, events, threads, open_calls, machine, allocs, alloc_bytes, frees)
+ *   runs(run_id, source, imported_at, format_version, events, threads, open_calls, machine, allocs, alloc_bytes, frees,
+ *        jit_samples_total, jit_samples_in_jit)
  *   sites(run_id, site, name, calls, inclusive_ns, exclusive_ns, self_instructions, allocs, alloc_bytes, frees),
  *   primary key (run_id, site)
+ *   jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code), primary key (run_id, region)
+ *   jit_insns(run_id, region, offset, length, line, samples), primary key (run_id, region, offset)
  *
  * The schema version is PRAGMA user_version (SCHEMA_VERSION below). Opening a database runs migrate(): the tables are created
  * if missing, and each column the current schema has but the database lacks is added with ALTER TABLE ... ADD COLUMN. Rows
@@ -90,6 +97,8 @@ typedef struct {
   uint64_t open_calls;
   char *machine; /* the machine description of the run (the text nfcxx_machine_format wrote), or NULL */
   uint64_t allocs, alloc_bytes, frees; /* the run's allocation totals (0 when the program was not wrapped) */
+  unsigned char *jit;                  /* the JIT samples chunk (tid 0xFFFFFFFB) as written, or NULL; parsed by store_jit */
+  uint32_t jit_len;
 } importer;
 
 static int die(const char *msg) {
@@ -246,6 +255,19 @@ static int read_profile(FILE *f, importer *im, uint32_t *version) {
         s->alloc_bytes += bytes;
         s->frees += frees;
       }
+      continue;
+    }
+    if (ch.tid == 0xFFFFFFFBu) {
+      /* the nfcast JIT's instruction samples: count bytes, kept whole (a run writes one; a second replaces the first) */
+      unsigned char *b = (unsigned char *)malloc(ch.count ? ch.count : 1u);
+      if (b == NULL) return die("out of memory");
+      if (fread(b, 1, ch.count, f) != ch.count) {
+        free(b);
+        return die("truncated JIT samples chunk");
+      }
+      free(im->jit);
+      im->jit = b;
+      im->jit_len = ch.count;
       continue;
     }
     if (ch.tid == 0xFFFFFFFEu || ch.tid == 0xFFFFFFFDu) {
@@ -480,9 +502,12 @@ static int read_callgrind(FILE *f, cg_table *t) {
         free(line);
         return die("bad calls line in the callgrind output");
       }
+      /* A relative target is relative to the last position of a cost line, and the target does not become the last position:
+       * the cost line after a call is the call's own position, relative to the one before it. (Taking the target as the last
+       * position put the entry of a recursive callee, written relative after an absolute call to another function, at a wrong
+       * address: fib's `calls=1 -38` after `calls=1 0x3ac0` to __cyg_profile_func_enter.) */
       target = cg_pos(a, ipos);
-      lpos = cg_pos(b, lpos);
-      ipos = target;
+      (void)b; /* the target's line: not needed */
       if (callee != NULL && !callee->has_entry) {
         callee->entry = target;
         callee->has_entry = 1;
@@ -574,7 +599,7 @@ static int exec(sqlite3 *db, const char *sql) {
  * of version 1 to version 2. migrate() is column-driven: it adds whichever column of added_columns the table lacks, so a
  * database of any earlier layout reaches the current one.
  */
-#define SCHEMA_VERSION 2
+#define SCHEMA_VERSION 3 /* 3: jit_regions, jit_insns and the runs.jit_samples_* columns */
 
 typedef struct {
   const char *table;
@@ -591,6 +616,8 @@ static const column_spec added_columns[] = {
     {"sites", "allocs", "INTEGER NOT NULL DEFAULT 0"},
     {"sites", "alloc_bytes", "INTEGER NOT NULL DEFAULT 0"},
     {"sites", "frees", "INTEGER NOT NULL DEFAULT 0"},
+    {"runs", "jit_samples_total", "INTEGER NOT NULL DEFAULT 0"},
+    {"runs", "jit_samples_in_jit", "INTEGER NOT NULL DEFAULT 0"},
 };
 
 /* whether TABLE has COLUMN, by PRAGMA table_info */
@@ -627,7 +654,13 @@ static int migrate(sqlite3 *db) {
       exec(db, "CREATE TABLE IF NOT EXISTS sites(run_id INTEGER NOT NULL REFERENCES runs(run_id), site INTEGER NOT NULL,"
                " name TEXT NOT NULL, calls INTEGER NOT NULL, inclusive_ns INTEGER NOT NULL, exclusive_ns INTEGER NOT NULL,"
                " self_instructions INTEGER, allocs INTEGER NOT NULL DEFAULT 0, alloc_bytes INTEGER NOT NULL DEFAULT 0,"
-               " frees INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, site));") != 0)
+               " frees INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, site));") != 0 ||
+      exec(db, "CREATE TABLE IF NOT EXISTS jit_regions(run_id INTEGER NOT NULL REFERENCES runs(run_id), region INTEGER NOT NULL,"
+               " site INTEGER NOT NULL, symbol TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, freed INTEGER NOT NULL,"
+               " samples INTEGER NOT NULL, code BLOB NOT NULL, PRIMARY KEY (run_id, region));") != 0 ||
+      exec(db, "CREATE TABLE IF NOT EXISTS jit_insns(run_id INTEGER NOT NULL, region INTEGER NOT NULL, offset INTEGER NOT NULL,"
+               " length INTEGER NOT NULL, line INTEGER NOT NULL, samples INTEGER NOT NULL,"
+               " PRIMARY KEY (run_id, region, offset), FOREIGN KEY (run_id, region) REFERENCES jit_regions(run_id, region));") != 0)
     goto fail;
   for (i = 0; i < sizeof added_columns / sizeof added_columns[0]; i++) {
     const column_spec *c = &added_columns[i];
@@ -643,6 +676,94 @@ static int migrate(sqlite3 *db) {
 fail:
   exec(db, "ROLLBACK;");
   return 1;
+}
+
+/* ---- the JIT samples chunk (tid 0xFFFFFFFB), layout 1 ----
+ *   u32 layout = 1; u32 regions; u64 total samples; u64 samples in the loops' code
+ *   per region: u32 site; u32 seq; u32 freed; u32 nbytes; u32 ninsns; u32 symlen; u32 namelen; u64 samples;
+ *               char symbol[symlen]; char name[namelen]; u8 code[nbytes]; ninsns x { u32 offset; u32 length; i32 line; u32 samples }
+ * Written by export_jit_samples in lib/ast/nfcast_tier.cpp. */
+typedef struct {
+  const unsigned char *p, *end;
+} cursor;
+
+static int take(cursor *c, void *out, size_t n) {
+  if ((size_t)(c->end - c->p) < n) return 0;
+  if (out != NULL) memcpy(out, c->p, n);
+  c->p += n;
+  return 1;
+}
+
+static int store_jit(sqlite3 *db, sqlite3_int64 run_id, const importer *im) {
+  cursor c;
+  uint32_t layout, nregions, r;
+  uint64_t total, in_jit;
+  sqlite3_stmt *ins_reg = NULL, *ins_insn = NULL, *upd = NULL;
+  int rc = 1;
+  if (im->jit == NULL) return 0;
+  c.p = im->jit;
+  c.end = im->jit + im->jit_len;
+  if (!take(&c, &layout, 4) || layout != 1 || !take(&c, &nregions, 4) || !take(&c, &total, 8) || !take(&c, &in_jit, 8))
+    return die("bad JIT samples chunk (header)");
+  if (sqlite3_prepare_v2(db, "UPDATE runs SET jit_samples_total = ?2, jit_samples_in_jit = ?3 WHERE run_id = ?1;", -1, &upd, NULL) !=
+          SQLITE_OK ||
+      sqlite3_prepare_v2(db,
+                         "INSERT INTO jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code)"
+                         " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+                         -1, &ins_reg, NULL) != SQLITE_OK ||
+      sqlite3_prepare_v2(db, "INSERT INTO jit_insns(run_id, region, offset, length, line, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                         -1, &ins_insn, NULL) != SQLITE_OK)
+    goto out;
+  sqlite3_bind_int64(upd, 1, run_id);
+  sqlite3_bind_int64(upd, 2, (sqlite3_int64)total);
+  sqlite3_bind_int64(upd, 3, (sqlite3_int64)in_jit);
+  if (sqlite3_step(upd) != SQLITE_DONE) goto out;
+  for (r = 0; r < nregions; r++) {
+    uint32_t h[7], k;
+    uint64_t samples;
+    const unsigned char *sym, *name, *code;
+    if (!take(&c, h, sizeof h) || !take(&c, &samples, 8)) goto bad;
+    sym = c.p;
+    if (!take(&c, NULL, h[5])) goto bad;
+    name = c.p;
+    if (!take(&c, NULL, h[6])) goto bad;
+    code = c.p;
+    if (!take(&c, NULL, h[3])) goto bad;
+    sqlite3_reset(ins_reg);
+    sqlite3_bind_int64(ins_reg, 1, run_id);
+    sqlite3_bind_int64(ins_reg, 2, (sqlite3_int64)r + 1);
+    sqlite3_bind_int64(ins_reg, 3, (sqlite3_int64)h[0]);
+    sqlite3_bind_text(ins_reg, 4, (const char *)sym, (int)h[5], SQLITE_STATIC);
+    sqlite3_bind_text(ins_reg, 5, (const char *)name, (int)h[6], SQLITE_STATIC);
+    sqlite3_bind_int64(ins_reg, 6, (sqlite3_int64)h[1]);
+    sqlite3_bind_int64(ins_reg, 7, (sqlite3_int64)h[2]);
+    sqlite3_bind_int64(ins_reg, 8, (sqlite3_int64)samples);
+    sqlite3_bind_blob(ins_reg, 9, code, (int)h[3], SQLITE_STATIC);
+    if (sqlite3_step(ins_reg) != SQLITE_DONE) goto out;
+    for (k = 0; k < h[4]; k++) {
+      uint32_t off, len, n;
+      int32_t line;
+      if (!take(&c, &off, 4) || !take(&c, &len, 4) || !take(&c, &line, 4) || !take(&c, &n, 4)) goto bad;
+      sqlite3_reset(ins_insn);
+      sqlite3_bind_int64(ins_insn, 1, run_id);
+      sqlite3_bind_int64(ins_insn, 2, (sqlite3_int64)r + 1);
+      sqlite3_bind_int64(ins_insn, 3, (sqlite3_int64)off);
+      sqlite3_bind_int64(ins_insn, 4, (sqlite3_int64)len);
+      sqlite3_bind_int64(ins_insn, 5, (sqlite3_int64)line);
+      sqlite3_bind_int64(ins_insn, 6, (sqlite3_int64)n);
+      if (sqlite3_step(ins_insn) != SQLITE_DONE) goto out;
+    }
+  }
+  if (c.p != c.end) goto bad;
+  rc = 0;
+  goto out;
+bad:
+  fprintf(stderr, "prof2sql: bad JIT samples chunk (region %u)\n", (unsigned)r + 1);
+out:
+  sqlite3_finalize(upd);
+  sqlite3_finalize(ins_reg);
+  sqlite3_finalize(ins_insn);
+  return rc;
 }
 
 static int store(sqlite3 *db, const char *source, const importer *im, uint32_t version) {
@@ -694,6 +815,7 @@ static int store(sqlite3 *db, const char *source, const importer *im, uint32_t v
     sqlite3_bind_int64(ins_site, 10, (sqlite3_int64)s->frees);
     if (sqlite3_step(ins_site) != SQLITE_DONE) goto out;
   }
+  if (store_jit(db, run_id, im) != 0) goto out;
   rc = 0;
 out:
   sqlite3_finalize(ins_run);
@@ -713,6 +835,7 @@ static void free_importer(importer *im) {
   for (i = 0; i < im->sites.cap; i++) free(im->sites.slots[i].name);
   free(im->sites.slots);
   free(im->machine);
+  free(im->jit);
 }
 
 int main(int argc, char **argv) {

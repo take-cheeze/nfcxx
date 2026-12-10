@@ -1,0 +1,26 @@
+[1, 2, 5, 7] 0 3 1 1 4
+[1, 2, 5, 7]
+[7, 5, 2, 1]
+[1, 2, 5, 7] [1, 2, 5, 7] [7, 5, 2, 1] [1, 2, 5, 7, 1, 2, 5, 7] [1, 2, 5, 7, 8]
+['Apple', 'banana', 'cherry', 'date'] ['Apple', 'banana', 'cherry', 'date'] ['banana', 'cherry', 'Apple', 'date'] ['banana', 'Apple', 'date', 'cherry']
+[(0, 'z'), (1, 'a'), (1, 'b')] (0, 'z') (0, 'z')
+2 2 (2, 3, 2) (1, 2, 3, 2, 4) True 4 (1,) ('a', 'b')
+{'b': 2, 'a': 1, 'c': 3} ['b', 'a', 'c'] ['b', 'a', 'c'] [2, 1, 3] [('b', 2), ('a', 1), ('c', 3)] None 0 True 3
+1 5 2 {'b': 2, 'c': 3, 'e': 5}
+{'b': 2, 'c': 3, 'e': 5, 'x': 1, 'y': 2} ('w', 0) {'b': 2, 'c': 3, 'e': 5, 'x': 1, 'y': 2}
+{'a': 1, 'b': 2} {'k': 'v'} {'a': 0, 'b': 1, 'c': 2} {'a': 0, 'b': 0} {'b': 2, 'c': 3, 'e': 5, 'x': 1, 'y': 2, 'new': 1}
+{'a': 2, 'b': 4} True
+[2, 3, 4] True 3 [2, 3, 4, 9] [2, 3] [3, 4] [2, 4, 7] True True
+['e', 'h', 'l', 'o'] [1, 2, 3, 4] True True
+4 [1, 2, 3] [[0, 0, 0], [0, 1, 2], [0, 2, 4]]
+[0, 1, 2, 3, 4] [2, 5, 8] [5, 3, 1] 2 4 True [0, 3, 6, 9]
+[(0, 'a'), (1, 'b')] [(1, 'a'), (2, 'b')] [(1, 'x'), (2, 'y')] [3, 2, 1] [2, 1, 0]
+[2, 4] [1, 'a'] [4, 9] True True True
+[[0, 5, 0], [0, 0, 0]] True True True [[], []]
+('b', 2) ['p', 'q'] [('b', 1), ('a', 2)]
+x 1
+KeyError 'missing' KeyError('missing')
+IndexError list index out of range
+TypeError unhashable type: 'list'
+RuntimeError dictionary changed size during iteration
+True True True float True True

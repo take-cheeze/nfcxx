@@ -20,18 +20,64 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
 
 ## What it supports so far
 
-- **Graph inputs and outputs:** float32, static shapes. The last dimension is the row.
+- **Graph inputs and outputs:** static shapes; float32 inputs and outputs, int64 inputs (position ids). The outputs sit back to
+  back in one output region. An output named `next_X` for an input `X` (a KV cache) is recurrent state: the kernel that
+  computes it writes it into `X`'s region (in place) when every other reader of `X` comes before it, so nothing is looped
+  back after a run.
 - **`com.microsoft::MatMulNBits`:** `bits` 4, `block_size` 128, no zero points (or all of them 8), `K % 128 == 0`,
   `N % 32 == 0`, at most 32 rows.
   - It runs as the HMX int4 GEMM (`hmx_q4.rb`).
   - `pack_matmul_nbits` repacks the weight straight from `MatMulNBits`' bytes into the kernel's tile-major codes and fp16
     scale lanes. The result is `pack_int4_hmx`'s layout, computed a 32-column block at a time from byte strings. A
     2560 x 20480 weight takes about 20 s in Ruby.
-- **Values between ops** stay fp16 on the device, as in the fork's `GEMM_FP16`. HVX conversions sit at the graph's inputs
-  and outputs. A conversion runs on the thread pool when each of the 4, 3 or 2 threads gets at least 16K elements and the
-  threads divide its rows; this is the fork's `apply_threads` with its v68+ `thread_min_elems`.
+  - Its input and output are fp16 on the device (the fork's `GEMM_FP16`), with HVX conversions to and from the float32
+    values around it. A conversion runs on the thread pool when each of the 4, 3 or 2 threads gets at least 16K elements
+    and the threads divide its rows; this is the fork's `apply_threads` with its v68+ `thread_min_elems`.
+- **The rest of a decoder layer** (`onnx_dsp_ops.rb`, float32 HVX kernels):
+  - `Add Sub Mul Div Neg Sigmoid` with numpy broadcasting. A chain of them is one kernel: an op's result whose only reader
+    is another of these ops is spliced into that op's expression, and an expression over a `MatMul`'s result becomes that
+    matmul's epilogue (the KV cache update `past * keep + new @ wsel`, the scores' `* scale + mask`). A value is computed
+    when anything else reads it.
+  - `MatMul` (both operands computed, batch axes broadcast; `N % 32 == 0`): register tiles of up to 4 rows x 4 vectors with
+    qf32 accumulators. Trailing batch axes along which the second operand is broadcast fold into the rows (the query heads
+    that share a key head).
+  - `RMSNormalization` and `Softmax` over the last axis, `RotaryEmbedding` (opset 23, `interleaved` 0, the whole head, `[B,
+    H, S, D]`), `ArgMax` over the last axis, `Cast` of int64 to float.
+  - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
+  - A kernel whose work is at least 8K elements splits its rows over the program's 4-thread pool.
+  - HVX has no float division, square root or exp: a reciprocal is a bit estimate and three Newton steps, 1/sqrt the same
+    with four, exp is 2^n times a degree-7 polynomial. These run in qf32 with IEEE operands at every multiply: v68's qf32
+    `vmpy` loses precision on the unnormalized result of a qf32 add or subtract (a sigmoid came out 0.81 for 0.74 before).
+    The relative error is about 3e-6 against float32.
 
 Any other op stops the compile with the op's name.
+
+### PLaMo 3 with nfcxx alone
+
+`tools/hexagon-llm/plamo3/export_q8b.py --std` writes the decoder in standard ops: int4 `DequantizeLinear` (block 128, axis
+0) + `MatMul`, `RMSNormalization`, `RotaryEmbedding`, `Softmax` and one `ArgMax` for the head (opset 23), with the cache
+written first (the default form). `onnxsim.fuse_dequantize_matmul_nbits` makes the `MatMulNBits`, and `compile_nfcxx.rb`
+builds each chunk; the tinygrad fork is not involved. The inputs and outputs are the same as the fork's programs, so
+`run_q8b.py` runs either.
+
+One layer (8 rows, 256 slots) on the Q8B against onnxruntime with its graph optimizations off (its own
+`DequantizeLinear` + `MatMul` fusion runs with lower precision): relative error 3.3e-4 for the hidden state and 4.6e-4 / 5.5e-4
+for the caches, the fork's level (fp16 GEMM inputs). Kernel time per layer (2026-12-10):
+
+| | int4 GEMMs | the rest |
+|---|---:|---:|
+| the fork (write-first form, #2409) | ~2.4 ms | 0.74 ms |
+| nfcxx: one kernel per op | 2.6 ms | 5.26 ms |
+| + fused expressions and epilogues, pool threads | 2.6 | 1.28 |
+| + qf32 accumulation in the matmuls | 2.4 | 0.89 |
+
+What is left in the rest: the attention products (QK 0.12 ms, PV 0.16 ms; the fork uses HMX fp16), SiLU (0.18 ms, float32
+exp and reciprocal on 81920 elements), the two cache writes (0.15 ms: the whole 2 x 512 KB cache is rewritten to place 8
+rows; a scatter would write only those).
+
+`tests/uop/hexagon_graph/test_onnx_dsp_layer.rb` checks the lowering of a tiny layer and head (fixture from
+`mk_layer_fixture.py`): the kernels it picks, the dataflow, the in-place caches, the output layout and program lines, and
+with `CLANG` set that every kernel compiles for v68 HVX. The values are checked on the board: qemu does not run HVX qf32.
 
 ## Checked against the fork
 
@@ -59,8 +105,7 @@ while nfcxx passes the product on directly.
 
 ## Next
 
-- Have the exporters (`plamo3/export_q8b.py`, `qwen3/export_blocks.py`) write standard int4 `DequantizeLinear` in place of
-  `plamo3_onnx._qconst4_grouped`'s unpacking arithmetic. onnxsim then fuses it.
-- Cover the rest of a decoder layer with nfcxx's own kernels: RMS norm, RoPE, the split attention with its KV caches,
-  softmax, SwiGLU and the argmax. That code is still the fork's (`ops_dsp.py`, `heuristic.py`).
+- The same `--std` form for `qwen3/export_blocks.py`, then drop the fork path (`compile_v69.sh`) from `tools/hexagon-llm`.
+- Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
+  one-hot write, fp16 values between the GEMMs and the elementwise code.
 - Move the QDQ CNN path the same way (`QLinearConv` and a table-lookup op from onnxsim, `hmx_qconv.rb` in nfcxx).
