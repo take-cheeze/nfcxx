@@ -3236,6 +3236,8 @@ typedef struct Clo {
   long collect, collect_single;
   /* A spreading block (enum_multi_block): self is the block, and a yield of one Array yields its items as the arguments */
   long spread;
+  /* A record of the caller's C frame (mrbbc_block_rec), not an object of the heap: mrbbc_blk_promote copies it to one */
+  long stack;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -3271,6 +3273,52 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
   if (keep != NULL) *keep = *dst;
+}
+
+/* The record of a block given to a program method that does not let it escape (mrbbc.h): a header and a Clo in the caller's
+ * C frame, filled as mrbbc_block fills a heap closure. The header is marked once and for all and is on no list of the
+ * collector: a mark of the value stops there (the record holds nothing the caller's frame does not root: self is its R(0),
+ * frame and home are the frame), and no sweep sees it. The record lives as long as the caller's call, which outlives every
+ * use the callee makes of the block. */
+typedef char blk_rec_fits[(sizeof(GCHdr) + sizeof(Clo) <= MRBBC_BLK_REC_BYTES) ? 1 : -1];
+
+void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home) {
+  GCHdr *h = rec;
+  Clo *c = (Clo *)(h + 1);
+  memset(h, 0, sizeof(GCHdr) + sizeof(Clo));
+  h->kind = GC_CLO;
+  h->marked = 1;
+  h->size = (uint32_t)sizeof(Clo);
+  c->id = id;
+  c->self = *self;
+  c->frame = frame;
+  c->home = home;
+  c->stack = 1;
+  /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
+  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) c->frame_o = c->home_o = gc_top->own;
+  set_obj(dst, MRBBC_BLK, c);
+}
+
+/* A record (mrbbc_block_rec) about to be passed to a call that may keep it: the closure moves to the heap, as mrbbc_block and
+ * mrbbc_clo_own_top make it at the BLOCK (with the owner of the caller's heap frame the record took). Any other value is
+ * left. */
+void mrbbc_blk_promote(MV *blk) {
+  Clo *c;
+  if (tag_of(blk) != MRBBC_BLK || !clo_of(blk)->stack) return;
+  c = gc_alloc(GC_CLO, sizeof(Clo));
+  *c = *clo_of(blk);
+  c->stack = 0;
+  set_obj(blk, MRBBC_BLK, c);
+}
+
+/* A second entry passes its block on (`def each(&b) = @a.each(&b)`) to the call whose lookup gave id: 1 when the call is the
+ * runtime's iterator of kind (MRBBC_IT_*) on a receiver whose iterator keeps no reference to the block (no program method
+ * answered, and the receiver is a plain Array for each and map, an Integer for times, upto and downto), so the record
+ * may go on; 0 otherwise. */
+int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind) {
+  if (id >= 0) return 0;
+  if (kind == MRBBC_IT_EACH || kind == MRBBC_IT_MAP) return tag_of(recv) == MRBBC_ARY && !HDR(ptr_of(recv))->multi;
+  return tag_of(recv) == MRBBC_INT;
 }
 
 /* A heap frame of n values (n >= 1), nil-filled: a GC_VEC object whose data are the frame. The object is its owner (the value

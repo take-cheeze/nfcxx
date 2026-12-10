@@ -229,6 +229,36 @@ struct SimpleInit {
   std::vector<unsigned> idx;
 };
 struct EscPlan;
+// Blocks given to program methods that do not let them escape (pblk_body, pblk_sites; docs/notes/mrbbc-pathb.md, "Blocks
+// given to program methods"). A method body that only yields its block or calls it through &b: its yields and calls by pc.
+struct PblkBody {
+  bool done = false, ok = false;
+  std::set<std::size_t> yields;  // the BLKCALLs (each right after a BLKPUSH of the method's block)
+  std::set<std::size_t> calls;   // the `b.call(args)` SENDs of a register that holds the &b parameter
+  std::map<std::size_t, int> fwds;  // the SENDBs that pass &b on to a builtin iterator's name, by pc (its IterKind)
+};
+// A literal block given to a method of the program (SENDB or SSENDB right after the BLOCK): its closure is a record of the
+// caller's C frame when the lookup finds one of ids, and moves to the heap for any other callee.
+struct PblkSite {
+  std::size_t block_pc = 0, call_pc = 0;
+  unsigned reg = 0;   // the block register
+  int bid = 0;        // the block's number (mrb_b<bid>)
+  std::string name;
+  std::set<int> ids;  // the methods of the name whose bodies keep no reference to the block (pblk_body)
+  // a second entry's call that passes its block on (PblkBody::fwds): the receiver's register and the iterator's kind; the
+  // record goes on to the methods of ids (their first entry: bodies that pass no block on) and to the runtime's iterator
+  bool fwd = false;
+  unsigned recv = 0;
+  int kind = 0;
+};
+struct PblkState {
+  std::map<const mrb::Irep *, PblkBody> bodies;
+  std::map<const mrb::Irep *, std::map<std::size_t, PblkSite>> sites;  // a caller's sites, by the pc of the call
+  std::map<int, std::set<int>> blocks;  // a method -> the blocks its sites pass it (the direct yields of mrb_m<n>_y)
+  std::map<const mrb::Irep *, std::map<std::size_t, PblkSite>> fwd_sites;  // a second entry's calls that pass its block on
+  int entry = -1;                       // the method whose second entry (mrb_m<n>_y) is being lowered
+};
+constexpr std::size_t kBlkRecBytes = 640;  // a record's slot (the runtime's MRBBC_BLK_REC_BYTES)
 
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
@@ -248,6 +278,7 @@ struct Shared {
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, unsigned> multi_ret;  // multi_ret's answers (0: not such a body)
   std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
+  PblkState pb;                                  // blocks given to program methods (pblk_prepare)
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -428,9 +459,16 @@ struct Ctx {
   unsigned vrest_x = 0, vrest_ext = 0;
   bool vrest_used = false;
   EscPlan *esc = nullptr;  // objects that do not escape: the plan of a method's body (esc_plan), read by the call sites' hooks
+  // Blocks given to program methods (pblk_*): the site of the call being lowered (taken by emit_method_branches) and whether
+  // it was; in a second entry, the caller's frame and the block's number read from the record at entry; and the slots of
+  // the function that are not roots (the records)
+  const PblkSite *pb_site = nullptr;
+  bool pb_taken = false;
+  std::string pb_frame, pb_id;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
-  std::set<std::string> raw_slots;  // slots of the function that the collector does not read (iter_inline's disp)
+  // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
+  std::vector<std::pair<std::string, std::size_t>> raw_slots;
 
   Ctx(Shared &s, const mrb::Irep &i, Kind k, unsigned frame_regs)
       : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {}
@@ -462,6 +500,11 @@ struct Ctx {
 // Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
 void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n);
 bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
+// Blocks given to program methods: the site emit_method_branches takes (pblk_take), the promotion before its branches
+// (pblk_prelude), and the call of an asked method's second entry (pblk_call).
+const PblkSite *pblk_take(Ctx &c, const std::string &name);
+void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<int> ids, bool asked);
+std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::string call);
 
 // The value layout (LowerOptions::value_bytes, the runtime's MRBBC_VALUE; see mrbrt.h). 16: the tag byte at offset 0 and
 // an int64 at offset 8. 8 or 4: a word, with small integers as (i << 1) | 1, nil, false and true as 0, 4 and 12, and the
@@ -3266,6 +3309,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
   if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
+  const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
+  if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -3285,6 +3330,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         std::string hit = c.fresh();
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
+        call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
@@ -5904,7 +5950,8 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   std::string disp = "$\"frame\"";  // (not read at depth 1 and 2: iter_needs_disp)
   if (s.disp) {
     const std::string d = "itd" + std::to_string(s.block_pc);
-    c.raw_slots.insert(d);
+    if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == d; }) == c.raw_slots.end())
+      c.raw_slots.emplace_back(d, 8 * kMaxDepth);
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
@@ -7980,6 +8027,292 @@ bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k) {
   return true;
 }
 
+// Blocks given to program methods that do not let them escape (docs/notes/mrbbc-pathb.md, "Blocks given to program
+// methods"). `obj.each { |x| }` of a program's `def each; ...; yield x; ...; end` made a closure on the heap at each BLOCK,
+// and each yield went through mrbbc_yield and the mrbbc_user_yield dispatcher. When the lookup finds a method whose body
+// keeps no reference to its block (pblk_body), the closure is a record in the caller's C frame instead (mrbbc_block_rec),
+// and the method runs as its second entry mrb_m<n>_y, which reads the record's frame and block number once and calls the
+// block's function at each yield. Any other callee (a method defined later, another method of the name, method_missing, a
+// builtin, a native method) gets the closure on the heap (mrbbc_blk_promote, before the branches or at the start of a call
+// another path lowers), as before.
+//
+// The body: a method with no blocks of its own, no super or zsuper, and no name that can take or see its block another way
+// (proc, lambda, binding, send, ...). Its block is read only by a BLKPUSH right before a BLKCALL of the same register (a
+// yield), and, with &b, the registers that may hold the parameter (block_flow) are read only by a MOVE, a conditional jump
+// or `b.call(args)` (a SEND of call on a register that must hold it, no splat or keywords, not passed as an argument).
+const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
+  PblkBody &pb = sh.pb.bodies[&body];
+  if (pb.done) return pb;
+  pb.done = true;
+  if (!body.reps.empty() || sh.pruned.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return pb;
+  Params pr;
+  if (!body_params(body, pr)) return pb;
+  static const std::set<std::string> sees_block = {
+      "proc", "lambda", "Proc", "binding", "local_variables", "eval", "instance_eval", "instance_exec", "class_eval",
+      "class_exec", "module_eval", "module_exec", "send", "__send__", "public_send", "method", "define_method",
+      "define_singleton_method", "to_proc"};
+  for (const std::string &s : body.syms) {
+    if (sees_block.count(s) != 0) return pb;
+  }
+  if (pr.blk && sh.defined.count("call") != 0) return pb;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const BlockFlow flow = block_flow(body, pr);
+  std::set<std::size_t> yields, calls;
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    const std::vector<std::uint32_t> &x = in.args;
+    if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) return pb;
+    if (in.op == mrb::OP_BLKPUSH) {
+      if (in.ext != 0 || (x[1] & 0xf) != 0 || i + 1 >= insns.size() || insns[i + 1].op != mrb::OP_BLKCALL ||
+          insns[i + 1].ext != 0 || insns[i + 1].args[0] != x[0])
+        return pb;
+      continue;
+    }
+    const BlockRegisters &st = block_registers(flow, in.pc);
+    auto holder = [&](unsigned r) { return st.may.count(r) != 0; };
+    if (in.op == mrb::OP_BLKCALL) {
+      if (insns[i - 1].op != mrb::OP_BLKPUSH || insns[i - 1].args[0] != x[0]) return pb;
+      for (unsigned r = x[0] + 1; r <= x[0] + x[1]; ++r) {
+        if (holder(r)) return pb;
+      }
+      yields.insert(in.pc);
+      continue;
+    }
+    if (st.may.empty()) continue;
+    if (in.op == mrb::OP_MOVE || in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) continue;
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.ext == 0 && sym_at(body, x[1], in.pc) == "call" &&
+        st.must.count(x[0]) != 0) {
+      const unsigned n = in.op == mrb::OP_SEND ? (x[2] & 0x0f) : 0, k = in.op == mrb::OP_SEND ? (x[2] >> 4) : 0;
+      if (k != 0 || n == 15) return pb;
+      for (unsigned r = x[0] + 1; r <= x[0] + n + 1; ++r) {
+        if (holder(r)) return pb;
+      }
+      calls.insert(in.pc);
+      continue;
+    }
+    if (in.op == mrb::OP_SENDB && in.ext == 0) {
+      // h.each(&b): the block register must hold the parameter, and nothing else of the call may
+      const unsigned n = x[2] & 0x0f, k = x[2] >> 4;
+      const std::string &name = sym_at(body, x[1], in.pc);
+      int kind = -1;
+      if (n == 0 && name == "each") kind = kItEach;
+      else if (n == 0 && (name == "map" || name == "collect")) kind = kItMap;
+      else if (n == 0 && name == "times") kind = kItTimes;
+      else if (n == 1 && name == "upto") kind = kItUpto;
+      else if (n == 1 && name == "downto") kind = kItDownto;
+      if (kind >= 0 && k == 0 && st.must.count(block_reg(x[0], n, k)) != 0) {
+        for (unsigned r = x[0]; r <= x[0] + n; ++r) {
+          if (holder(r)) return pb;
+        }
+        pb.fwds[in.pc] = kind;
+        continue;
+      }
+    }
+    const RegUse u = reg_use(in);
+    if (u.all) return pb;
+    for (unsigned r : u.use) {
+      if (holder(r)) return pb;
+    }
+  }
+  pb.ok = true;
+  pb.yields = std::move(yields);
+  pb.calls = std::move(calls);
+  return pb;
+}
+
+// The sites of a caller (a method or the main program, with no catch table): a SENDB or SSENDB of n < 15 positional
+// arguments and no keywords, right after the BLOCK that writes its block register (a temporary), that no jump lands on,
+// whose block the second entry can call as mrbbc_yield would (iter_block_ok: depth 1, no closure of its own, no &b), and
+// whose name has a method that pblk_body accepts. Each such method's second entry calls the site's block directly.
+void pblk_sites(Shared &sh, const mrb::Irep &irep) {
+  if (!irep.catches.empty()) return;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::set<std::size_t> landing = landing_pcs(irep, insns);
+  std::map<std::size_t, PblkSite> out;
+  for (std::size_t j = 1; j < insns.size(); ++j) {
+    const mrb::Insn &in = insns[j], &prev = insns[j - 1];
+    if ((in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB) || prev.op != mrb::OP_BLOCK || in.ext != 0 || prev.ext != 0)
+      continue;
+    const unsigned a = in.args[0], n = in.args[2] & 0x0f, k = in.args[2] >> 4;
+    if (k != 0 || n == 15 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
+    if (landing.count(in.pc) != 0) continue;
+    const std::string &name = sym_at(irep, in.args[1], in.pc);
+    const auto named = sh.methods_named.find(name);
+    if (named == sh.methods_named.end()) continue;
+    const mrb::Irep &body = child_at(irep, prev.args[1], prev.pc);
+    if (!iter_block_ok(sh, body)) continue;
+    PblkSite s;
+    for (int m : named->second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || m == sh.dm_id ||
+          m == sh.dyn_reader || m == sh.dyn_writer)
+        continue;
+      if (pblk_body(sh, *sh.methods[m]).ok) s.ids.insert(m);
+    }
+    if (s.ids.empty()) continue;
+    s.block_pc = prev.pc;
+    s.call_pc = in.pc;
+    s.reg = prev.args[0];
+    s.bid = number_of(sh.block_ids, body, "block");
+    s.name = name;
+    for (int m : s.ids) sh.pb.blocks[m].insert(s.bid);
+    out[in.pc] = std::move(s);
+  }
+  if (!out.empty()) sh.pb.sites[&irep] = std::move(out);
+}
+
+// Before the lowering: the sites of the main program and of every method body. A record's address must be a value, which a
+// 4-byte value of a 64-bit target cannot hold (its objects are in an arena below 2 GB), so that layout has none.
+void pblk_prepare(Shared &sh, const mrb::Irep &root) {
+  if (g_value_bytes == 4 && g_pointer_bytes == 8) return;
+  pblk_sites(sh, root);
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0 && static_cast<int>(m) != sh.dm_id)
+      pblk_sites(sh, *sh.methods[m]);
+  }
+}
+
+// The instruction at pc of the function being lowered: its site, which the call's emit_method_branches takes.
+void pblk_enter(Ctx &c, std::size_t pc) {
+  c.pb_site = nullptr;
+  c.pb_taken = false;
+  if (c.sh.pb.entry >= 0 && c.sh.methods[c.sh.pb.entry] == &c.irep) {
+    const auto f = c.sh.pb.fwd_sites.find(&c.irep);
+    if (f == c.sh.pb.fwd_sites.end()) return;
+    const auto s = f->second.find(pc);
+    if (s != f->second.end()) c.pb_site = &s->second;
+    return;
+  }
+  const auto it = c.sh.pb.sites.find(&c.irep);
+  if (it == c.sh.pb.sites.end()) return;
+  const auto s = it->second.find(pc);
+  if (s != it->second.end()) c.pb_site = &s->second;
+}
+
+// The BLOCK of a site: the closure is a record of this frame (a slot that is no root), in the block register.
+bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
+  const auto it = c.sh.pb.sites.find(&c.irep);
+  if (it == c.sh.pb.sites.end()) return false;
+  for (const auto &e : it->second) {
+    const PblkSite &s = e.second;
+    if (s.block_pc != pc || s.reg != dst) continue;
+    const std::string rec = "pbrec" + std::to_string(pc);
+    c.raw_slots.emplace_back(rec, kBlkRecBytes);
+    c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
+           c.reg(0) + " $\"frame\" $\"frame\"))");
+    return true;
+  }
+  return false;
+}
+
+const PblkSite *pblk_take(Ctx &c, const std::string &name) {
+  if (c.pb_site == nullptr || c.pb_taken || c.pb_site->name != name) return nullptr;
+  c.pb_taken = true;
+  return c.pb_site;
+}
+
+// Before the branches of a site's call: the record stays for the methods of s.ids (asked: their branches call the second
+// entry), and moves to the heap for any other id (none is asked when the shared dispatcher runs the call).
+void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<int> ids, bool asked) {
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  asked = asked || !(g_shared_dispatch && ids.size() > 1);  // (the count emit_method_branches tests, without duplicates)
+  const std::string skip = "\"pbs" + c.fresh().substr(1) + "\"";
+  if (asked) {
+    for (int m : ids) {
+      if (s.ids.count(m) == 0) continue;
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then (goto " + skip + ")))");
+    }
+  }
+  if (s.fwd) {
+    const std::string ok = c.fresh(), h = c.fresh();
+    c.line("(let " + ok + " int (call int &\"mrbbc_blk_fwd_safe\" " + id + " " + c.reg(s.recv) + " (const int " + num(s.kind) +
+           ")))");
+    c.line("(let " + h + " bool (ne int " + ok + " (const int 0)))");
+    c.line("(if " + h + " (then (goto " + skip + ")))");
+  }
+  c.line("(eval (call void &\"mrbbc_blk_promote\" " + c.reg(s.reg) + "))");
+  c.line("(label " + skip + ")");
+}
+
+// The branch of method m at a site: its second entry when m is one of the site's methods.
+std::string pblk_call(const PblkSite *s, int m, const std::string &args, std::string call) {
+  if (s == nullptr || s->fwd || s->ids.count(m) == 0) return call;
+  return "(eval (call void &\"mrb_m" + std::to_string(m) + "_y\" " + args + "))";
+}
+
+// After the instruction at mark: a site whose call another path lowered (a builtin of the name, send, the shared dispatcher's
+// find_and_call, ...) moves its record to the heap at the start of the call's code.
+void pblk_fallback(Ctx &c, std::streamoff mark) {
+  if (c.pb_site != nullptr && !c.pb_taken) {
+    const PblkSite &site = *c.pb_site;
+    std::string s = c.body.str();
+    const std::string blk = site.fwd ? std::string("%2") : c.reg(site.reg);
+    std::string add = "  (eval (call void &\"mrbbc_blk_promote\" " + blk + "))\n";
+    if (site.fwd && c.sh.defined.count(site.name) == 0 && c.sh.native_names.count(site.name) == 0) {
+      // a name only the runtime defines (the closed world of lower_send's builtins): its iterator, which on a plain
+      // receiver keeps no reference to the block
+      const std::string ok = c.fresh(), h = c.fresh();
+      add = "  (let " + ok + " int (call int &\"mrbbc_blk_fwd_safe\" (const int -1) " + c.reg(site.recv) + " (const int " +
+            num(site.kind) + ")))\n  (let " + h + " bool (ne int " + ok + " (const int 0)))\n  (if " + h + " (then) (else" +
+            add.substr(1, add.size() - 2) + "))\n";
+    }
+    s.insert(static_cast<std::size_t>(mark), add);
+    c.body.str("");
+    c.body << s;
+  }
+  c.pb_site = nullptr;
+}
+
+// The prologue of a second entry (mrb_m<n>_y): the record's frame (the caller's) and block number, read once.
+void pblk_entry_prologue(Ctx &c, const mrb::Irep &irep, Kind kind) {
+  Shared &sh = c.sh;
+  if (kind != Kind::Method || sh.pb.entry < 0 || sh.methods[sh.pb.entry] != &irep) return;
+  c.pb_frame = c.fresh();
+  c.pb_id = c.fresh();
+  c.line("(let " + c.pb_frame + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %2))");
+  c.line("(let " + c.pb_id + " long (call long &\"mrbbc_blk_id\" %2))");
+}
+
+// A BLKPUSH of a second entry's block: the record its site passed, which is not nil.
+bool pblk_push(Ctx &c, unsigned dst) {
+  if (c.pb_frame.empty()) return false;
+  c.line("(copy " + vsize() + " " + c.reg(dst) + " %2)");
+  return true;
+}
+
+// A yield (BLKCALL) or `b.call(args)` of a second entry's block, R[a] = the block's value of R[a+1] .. R[a+n]: argv[0] is
+// the block's self (the caller's R(0)), and the site's block function is called with the caller's frame as its frame and
+// home, as mrbbc_yield calls it for such a block. A block number no site passes (none, unless the record was not one)
+// takes the yield's usual path. Not in a protected region (its function has no record).
+bool pblk_direct(Ctx &c, std::size_t pc, unsigned a, unsigned n, bool call) {
+  Shared &sh = c.sh;
+  if (c.pb_frame.empty() || sh.pb.entry < 0) return false;
+  const PblkBody &pb = pblk_body(sh, c.irep);
+  if ((call ? pb.calls : pb.yields).count(pc) == 0) return false;
+  const std::string argv = "argv" + std::to_string(pc);
+  c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string p = c.fresh();
+    c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * i) + "))");
+    c.line("(copy " + vsize() + " " + p + " " + c.reg(a + i) + ")");
+  }
+  c.line("(copy " + vsize() + " $\"" + argv + "\" " + c.pb_frame + ")");
+  const std::string done = done_label(c);
+  for (int b : sh.pb.blocks[sh.pb.entry]) {
+    const std::string h = c.fresh();
+    c.line("(let " + h + " bool (eq long " + c.pb_id + " (const long " + num(b) + ")))");
+    c.line("(if " + h + " (then (eval (call void &\"mrb_b" + num(b) + "\" " + c.reg(a) + " $\"" + argv + "\" (const long " +
+           num(n) + ") " + c.pb_frame + " " + c.pb_frame + " " + c.pb_frame + ")) (goto " + done + ")))");
+  }
+  c.line("(eval (call void &\"" + std::string(call ? "mrbbc_call_block" : "mrbbc_yield") + "\" " + c.reg(a) + " " + c.reg(a) +
+         " $\"" + argv + "\" (const long " + num(n) + ")))");
+  c.line("(label " + done + ")");
+  emit_unwind_check(c);
+  return true;
+}
+
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
@@ -8230,6 +8563,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
+    pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)
   }
   if (kind == Kind::Class) {
     // R(0) is self; a class body takes no parameters
@@ -9635,6 +9969,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
     bool vtaken = false;
+    pblk_enter(c, in.pc);  // a literal block given to a program method (pblk_sites)
     if (!lit_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -10142,6 +10477,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
         if (iter_blocks.count(in.pc) != 0) break;  // made by its iter_inline site (emit_iter_closure)
+        if (in.op == mrb::OP_BLOCK && pblk_block(c, in.pc, x[0])) break;  // a record of this frame (pblk_sites)
         // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
@@ -10253,6 +10589,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R(block_slot) in the method's frame (%3 or %4, the home, where the method's ENTER copied it). vm.c's operand b
         // gives that register as m1, r, m2 and kd (the method's parameters): it must be the method's block slot.
         const unsigned lv = x[1] & 0xf;
+        if (kind == Kind::Method && lv == 0 && pblk_push(c, x[0])) break;  // (a second entry's block is a record, pblk_push)
         if (kind == Kind::Method && lv == 0) {
           c.line("(eval (call void &\"mrbbc_blk_load\" " + c.reg(x[0]) + " %2))");
           break;
@@ -10279,6 +10616,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_BLKCALL: {
         // R[a] = R[a].call(R[a+1] .. R[a+b]): the block's number picks the function, as a self call's method does
         const unsigned n = x[1];
+        if (pblk_direct(c, in.pc, x[0], n, false)) break;  // a second entry's yield calls its site's block (pblk_direct)
         const std::string argv = "argv" + std::to_string(in.pc);
         c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
         for (unsigned i = 1; i <= n; ++i) {
@@ -11323,6 +11661,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           emit_unwind_check(c);
           break;
         }
+        if (blk_call && n != 15 && pblk_direct(c, in.pc, x[0], n, true)) break;  // (a second entry's b.call, pblk_direct)
         if (blk_call || any_call) {
           sh.shadow.insert(name);
           const std::string argv = "argv" + std::to_string(in.pc);
@@ -11900,6 +12239,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                       ")");
     }
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
+    pblk_fallback(c, vmark);  // and a site's call (pblk_sites)
     if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
     if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK &&
@@ -12103,7 +12443,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
   fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
-  for (const std::string &r : c.raw_slots) fn << "  (slot \"" << r << "\" (struct \"MV\") " << 8 * kMaxDepth << " 8)\n";
+  for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
@@ -12829,6 +13169,45 @@ void number_sym_ids(Shared &sh) {
 
 }  // namespace
 
+// The instruction of body at pc.
+mrb::Insn pblk_insn_at(const mrb::Irep &body, std::size_t pc) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (in.pc == pc) return in;
+  }
+  throw std::runtime_error("malformed: no instruction at pc " + std::to_string(pc));
+}
+
+// The second entries (pblk_sites): each method that a site may call with its block's record, lowered again as mrb_m<n>_y,
+// whose yields call the blocks of its sites (pblk_direct).
+void pblk_lower_entries(Shared &sh) {
+  for (const auto &e : sh.pb.blocks) {
+    const mrb::Irep &body = *sh.methods[e.first];
+    for (const auto &[pc, kind] : pblk_body(sh, body).fwds) {
+      const mrb::Insn in = pblk_insn_at(body, pc);
+      PblkSite s;
+      s.fwd = true;
+      s.call_pc = pc;
+      s.kind = kind;
+      s.recv = in.args[0];
+      s.reg = block_reg(in.args[0], in.args[2] & 0x0f, in.args[2] >> 4);
+      s.name = sym_at(body, in.args[1], pc);
+      const auto named = sh.methods_named.find(s.name);
+      if (named != sh.methods_named.end()) {
+        for (int m : named->second) {
+          if (m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() && sh.methods[m] != nullptr && m != sh.dm_id &&
+              m != sh.dyn_reader && m != sh.dyn_writer && pblk_body(sh, *sh.methods[m]).ok &&
+              pblk_body(sh, *sh.methods[m]).fwds.empty())
+            s.ids.insert(m);
+        }
+      }
+      sh.pb.fwd_sites[&body][pc] = std::move(s);
+    }
+    sh.pb.entry = e.first;
+    lower_irep(sh, *sh.methods[e.first], "mrb_m" + std::to_string(e.first) + "_y", Kind::Method);
+  }
+  sh.pb.entry = -1;
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -12879,6 +13258,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
   } while (changed);
   esc_prepare(sh);
+  pblk_prepare(sh, root);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (static_cast<int>(m) == sh.dm_id) {
@@ -12893,6 +13273,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       lower_irep(sh, *sh.methods[m], "mrb_m" + std::to_string(m), Kind::Method);
     }
   }
+  pblk_lower_entries(sh);  // the second entries of methods given literal blocks (pblk_sites)
   for (std::size_t k = 0; k < sh.classes.size(); ++k) {
     lower_irep(sh, *sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
   }
