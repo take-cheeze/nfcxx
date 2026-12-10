@@ -596,3 +596,39 @@ nested query), and `String#dasherize`.
 Not covered: `page/limits.rb`. Its keyword default `default: [DEFAULT, max].min` reads the keyword `max`, which mruby's
 parser (and `mrbc_rb`, which matches it) compiles as a call of the method `max`, not as a read of the keyword. `Url`,
 `Document::Errors` and `ErrorObject` need the `Glossary`, Rack's nested query and Rails' `delegate`.
+
+## Whole files with Rails dependencies: FallbackLocaleList, two middlewares, DiskSpace and eight more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_app_more.rb` compiles the pinned `lib/i18n/backend/fallback_locale_list.rb`,
+`middleware/enforce_hostname.rb`, `middleware/track_view_session_id_injector.rb`, `compression/pipeline.rb`,
+`site_settings/hidden_provider.rb`, `discourse_mcp/output_schema.rb`, `onebox/mixins/github_body.rb`, `group_lookup.rb`,
+`nested_replies/ancestor_walker.rb`, `disk_space.rb`, `guardian/ensure_magic.rb` and `pbkdf2.rb` whole and unchanged. What
+they call outside themselves comes from `app_more_fixtures.rb`. Each stand-in keeps what it is given, so the entry can print
+it:
+
+- `LocaleSiteSetting.fallback_locale`.
+- Rack's header names and `RailsMultisite`'s hostnames.
+- `Discourse`: the hostname, the store, and `Utils.execute_command` with canned `df` and `du` output.
+- `SecureRandom.alphanumeric`, `FileUtils.rm_rf`, and compression strategies.
+- `UpcomingChanges`, `DiscoursePluginRegistry.apply_modifier` and `Onebox::Engine`.
+- `Group.where(...).pluck`, `DB.query`, `Upload.sum`, `OptimizedImage.sum`, `Rails.root` and `OpenSSL::KDF.pbkdf2_hmac`.
+
+`app_more_entry.rb` runs four groups:
+
+- web: `EnforceHostname` with an allowed, a foreign and no host; `TrackViewSessionIdInjector` with and without the
+  placeholder header; and `Compression::Pipeline`'s extension, compress and decompress, including with no strategies.
+- settings: `FallbackLocaleList` chains, `SiteSettings::HiddenProvider` with and without upcoming changes, and
+  `DiscourseMcp::OutputSchema`'s constants and `object` (a `module_function`).
+- data: `Onebox::Mixins::GithubBody` included into a class, which includes more modules from its `included` hook. Also
+  `compute_body` of nil, a comment only, and long bodies; `GroupLookup`; `NestedReplies.walk_ancestors`' SQL options; and
+  `DiskSpace` on local and external stores.
+- guard: `EnsureMagic`'s `ensure_*!` through `method_missing` (passing, failing, with arguments, unknown names) and
+  `Pbkdf2.hash_password`.
+
+4 groups in three layouts with default/stress GC (24 comparisons). The runtime gained:
+
+- `include` runs the module's `self.included(base)` and `extend` its `self.extended(obj)`, after the module is in place
+  (`lower/module_included_hook.rb`).
+- `String#unpack` and `unpack1` of `H` and `h` (hex digits, either nibble first) (`lower/unpack_hex.rb`).
+
+Not covered: `post_action_result.rb`, whose `require "has_errors"` the CRuby reference would have to resolve.

@@ -1191,6 +1191,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_app.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_theme_settings.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_app_more.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb

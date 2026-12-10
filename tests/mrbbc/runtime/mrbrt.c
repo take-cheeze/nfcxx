@@ -1364,6 +1364,8 @@ static MClass *enumerable_module(void) {
   return enumerable_mod;
 }
 
+static MDef *find_sdef_chain(MClass *c, const char *name);
+static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
  * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
  * included from the last to the first, so the first is the nearest after recv (Ruby's order). include puts a module in the
@@ -1414,6 +1416,15 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
         o->ext = x;
       }
       cls_list_add(&o->ext->exts, &o->ext->next_, &o->ext->capext, m);
+    }
+  }
+  /* then each module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
+   * M.extended(obj) for extend, last module first */
+  for (k = argc; k >= 1; k--) {
+    MDef *hook = find_sdef_chain(cls_of(&argv[k]), which == 0 ? "included" : "extended");
+    if (hook != NULL) {
+      MV ignored, module = argv[k];
+      call_user(&ignored, check_arity(hook, 1, 0), &module, &self);
     }
   }
   *dst = self;
@@ -13663,7 +13674,7 @@ static int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
  * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
  * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
  * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
- * H and h (pack only): a String of hex digits; m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
+ * H and h: a String of hex digits (high or low nibble first); m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
  * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
  * Other directives (B b M u w, @ X, P p) are not lowered. */
 typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
@@ -13897,7 +13908,27 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
   PackDir d;
   long pos = 0, at = 0, k;
   while (pack_next(fmt, &pos, &d)) {
-    if (d.ch == 'H' || d.ch == 'h' || d.ch == 'm') {
+    if (d.ch == 'H' || d.ch == 'h') {
+      /* H (high nibble first) and h (low nibble first): one US-ASCII String of the next count hex digits (* every nibble
+       * left), as many as the bytes hold */
+      long avail = 2 * (s->len - at), n = d.star ? avail : d.count, i;
+      char *hex;
+      MV v;
+      if (n > avail) n = avail;
+      hex = alloc((size_t)n + 1);
+      for (i = 0; i < n; i++) {
+        const unsigned char byte = (unsigned char)s->p[at + i / 2];
+        const int high = (i % 2 == 0) == (d.ch == 'H');
+        hex[i] = "0123456789abcdef"[high ? byte >> 4 : byte & 15];
+      }
+      v = new_str_enc(MRBBC_ENC_USASCII, hex, n);
+      free(hex);
+      at += (n + 1) / 2;
+      if (one) { *first = v; return; }
+      mrbbc_ary_push(out, &v);
+      continue;
+    }
+    if (d.ch == 'm') {
       char msg[96];
       snprintf(msg, sizeof msg, "unpack directive '%c' is not lowered yet", d.ch);
       mrbbc_raise("NotImplementedError", msg);

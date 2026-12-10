@@ -129,6 +129,18 @@
     "json_api_kit/version_change/removed_sorts.rb": "e7b131f37922f40da575fa760ccc59156f1fd473a58744b7f867050fb6cd3d4a",
     "json_api_kit/declarations/readable.rb": "60a461b6d487bda5a4c3ccd8c3587d7276af5d5819b8bd7a0714e2df1b389fb6",
     "json_api_kit/record_url.rb": "4a5788d816cb9797a56dd2f8be4970f29715c261702a418c8d4bf873da98bd1b",
-    "json_api_kit/urls.rb": "4f6dca5c0413285ef3a2d0c355fcef477d82c02442cc65d4180f458af0fdc8cf"
+    "json_api_kit/urls.rb": "4f6dca5c0413285ef3a2d0c355fcef477d82c02442cc65d4180f458af0fdc8cf",
+    "i18n/backend/fallback_locale_list.rb": "e9fb2d91e95676f299790abc9138a81e1d02e91825af875b0b047d9c8a2433d8",
+    "middleware/enforce_hostname.rb": "eee6c0adaf69203fbd061e78ce8cd7357559ffdec9219e30d787bef41015d043",
+    "middleware/track_view_session_id_injector.rb": "afb9af3785f6e6092674d31b1f08d48acc4336372c2e42c2c66004b686eaab4b",
+    "compression/pipeline.rb": "c6db86e2fe8c70f2388bc372e6de1d90e42287f66b028ac83c67ab737ba14fdd",
+    "site_settings/hidden_provider.rb": "450e4f3bdcbf7f36e8c097d1fc6188b8588970571ebb0f19e9a7b3237cb9e213",
+    "discourse_mcp/output_schema.rb": "4ee72625d15ceabe445f556cc9b700bbb56664234bab6ea2a335bd7ab79f0dfe",
+    "onebox/mixins/github_body.rb": "d7dc68466b33c0f4a5bee74d2113d62d08c57dff22926fcc14207b7636e7f63c",
+    "group_lookup.rb": "fa5acf927ea5164747e7171560865a29509d421ddb6c43c06062baae1362eea6",
+    "nested_replies/ancestor_walker.rb": "0fc8f84c6534e303409c1def6ac09eca75b216a221f044341ce4156ff7e8d37d",
+    "disk_space.rb": "3923d2080c70b9800d557cc3fff256f4011be4507882d7f0a326b155137b09e7",
+    "guardian/ensure_magic.rb": "8146e75758efaf6539d6075286ab3a6e19aa8e4bdce6c606b42ce34ee5ef45f9",
+    "pbkdf2.rb": "f279f2504dd8f471822b9a6d4213388058aeb2f8e06ae0699fc90033b3dea54b"
   }
 }

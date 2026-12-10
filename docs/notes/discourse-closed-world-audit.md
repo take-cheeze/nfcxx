@@ -145,8 +145,9 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_app.rb` | `wizard/field.rb`, `navigation_destination.rb`, `discourse_event.rb`, `configurable_urls.rb`, `onebox/movie.rb`, `email_backup_token.rb`, `i18n/i18n_interpolation_keys_finder.rb`, `route_format.rb`, `second_factor/bad_challenge.rb`, `acl/mixed_target_error.rb` (with I18n/SiteSetting/Discourse/SecureRandom fixtures) |
 | `mrbbc_discourse_theme_settings.rb` | `theme_settings_manager.rb` and its `bool`, `enum`, `float`, `integer`, `string`, `icon`, `list` and `upload` subclasses (with `enum.rb` and ThemeSetting/Theme/Upload/validator fixtures) |
 | `mrbbc_discourse_json_api_kit_more.rb` | 20 more of `json_api_kit/**/*.rb`: the error classes, `Request::Invalid`, `ParameterName`, `Fieldsets` and `Fieldset`, `Anchoring`, `Linkage`, `RelationshipPaths::Step`, `Pagination::Profile`, `RemovedFilters` and `RemovedSorts`, `Declarations::Readable`, `RecordUrl` and `Urls` (with Request/MediaType/Url fixtures; a Ruby 3.4 reference) |
+| `mrbbc_discourse_app_more.rb` | `i18n/backend/fallback_locale_list.rb`, `middleware/enforce_hostname.rb`, `middleware/track_view_session_id_injector.rb`, `compression/pipeline.rb`, `site_settings/hidden_provider.rb`, `discourse_mcp/output_schema.rb`, `onebox/mixins/github_body.rb`, `group_lookup.rb`, `nested_replies/ancestor_walker.rb`, `disk_space.rb`, `guardian/ensure_magic.rb`, `pbkdf2.rb` (with Rack/Discourse/Group/DB/OpenSSL fixtures) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
-Prism and replace their Rails dependencies with named fixtures. That is 125 whole files; most of them are among the 223 that lower cleanly.
+Prism and replace their Rails dependencies with named fixtures. That is 137 whole files; most of them are among the 223 that lower cleanly.
 Most of the remaining clean files are the rest of `json_api_kit`, onebox engines, service steps and the validators that
 query models, which need ActiveRecord or Rails to run. None of this is a Discourse boot.
