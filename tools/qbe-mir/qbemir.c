@@ -36,6 +36,7 @@
 #include "c2mir.h"
 #include "qbemir.h"
 #include "qbemir-elf.h"
+#include "qbesljit.h"
 /* QBE after MIR: QBE's macros (R, die, ...) would change MIR's headers */
 #include "all.h"
 
@@ -164,6 +165,7 @@ struct QbeMir {
 	uint64_t *asmseen;
 	size_t nasmseen;
 	AsmObj *asmobj;
+	struct QbeSljit *sl;   /* the sljit tier (qbesljit.c, qbemir_sljit): the functions it takes are compiled by sljit */
 	char err[1024];
 };
 
@@ -3060,7 +3062,32 @@ qbemir_new(int opt)
 	q->tls.size = q->tls.align = TLS_HEADER;
 	q->tls.tmpl = calloc(1, TLS_HEADER);
 	q->gdb = qbemir_gdb_wanted();
+	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
+		qbemir_sljit(q, 1);
 	return q;
+}
+
+int
+qbemir_sljit(QbeMir *q, int on)
+{
+	if (q->linked || q->nunit)
+		return -1;
+	if (on && !q->sl && !(q->sl = qbesljit_new()))
+		return -1;
+	if (!on) {
+		qbesljit_free(q->sl);
+		q->sl = 0;
+	}
+	return 0;
+}
+
+void
+qbemir_sljit_stats(QbeMir *q, size_t *made, size_t *refused, double *ms)
+{
+	*made = *refused = 0;
+	*ms = 0;
+	if (q->sl)
+		qbesljit_stats(q->sl, made, refused, ms);
 }
 
 int
@@ -3204,10 +3231,21 @@ asmlook(void *q, const char *name)
 	return lookup(q, name, 2);
 }
 
+/* the sljit tier: the MIR item of a symbol an sljit function refers to (qbesljit_bind) */
+static void *
+slitem(const char *raw)
+{
+	char *s = symname((char *)raw);
+	MIR_item_t it = itemof(s);
+	free(s);
+	return it;
+}
+
 int
 qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 {
 	jmp_buf jb, *old = failjb;
+	void **volatile slcode = 0;   /* the sljit tier: each function's code, or 0 for MIR's */
 	FILE *volatile f;
 	char uname[32];
 	volatile int inmodule = 0;
@@ -3234,12 +3272,15 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		free(parsemsg);
 		parsemsg = 0;
 		unitclear();
+		if (q->sl)
+			qbesljit_drop(q->sl);
+		free(slcode);
 		if (inmodule)
 			q->broken = 1;
 		return seterr(q, unit);
 	}
 	snprintf(uname, sizeof uname, "u%d", q->nunit++);
-	keyadd(q, "|il|", 4);
+	keyadd(q, q->sl ? "|il-sljit|" : "|il|", q->sl ? 10 : 4);
 	keyadd(q, text, len);
 	adding = q;
 	parse(f, (char *)unit, ondbgfile, ondata, onfunc);
@@ -3249,6 +3290,11 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	qbemir_parse_errf = 0;
 	free(parsemsg);
 	parsemsg = 0;
+	if (q->sl) {   /* the functions sljit takes: compiled now, so that MIR's code can import them by address */
+		slcode = xrealloc(0, (nfn + 1) * sizeof *slcode);
+		for (size_t n = 0; n < nfn; n++)
+			slcode[n] = qbesljit_fn(q->sl, fns[n]);
+	}
 	inmodule = 1;
 	MIR_module_t m = MIR_new_module(ctx, uname);
 	/* the unit's data that its narrow references reach: in low memory, where the addresses fit */
@@ -3266,7 +3312,10 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 			symset(dats[n].name, isbig(&dats[n]) ? bigalloc(&dats[n]) : MIR_new_forward(ctx, dats[n].name));
 	for (size_t n = 0; n < nfn; n++) {
 		char *s = symname(fns[n]->name);
-		symset(s, MIR_new_forward(ctx, s));
+		char nm[64];
+		if (slcode && slcode[n])
+			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)slcode[n]);
+		symset(s, slcode && slcode[n] ? MIR_new_import(ctx, nm) : MIR_new_forward(ctx, s));
 		symfind(s)->fn = fns[n];
 		free(s);
 	}
@@ -3285,13 +3334,20 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 		if (dats[n].lnk.export)
 			addexport(q, strdup(dats[n].name), it, 0);
 	}
+	if (q->sl)
+		qbesljit_bind(q->sl, slitem);
 	MIR_item_t *fit = xrealloc(0, (nfn + 1) * sizeof *fit);
 	for (size_t n = 0; n < nfn; n++) {
-		MIR_item_t it = function(fns[n]);
+		void *sl = slcode ? slcode[n] : 0;
+		char *s = sl ? symname(fns[n]->name) : 0;
+		MIR_item_t it = sl ? symfind(s)->item : function(fns[n]);
+		free(s);
 		fit[n] = it;
 		if (fns[n]->lnk.export)
-			addexport(q, symname(fns[n]->name), it, 0);
+			addexport(q, symname(fns[n]->name), sl ? 0 : it, sl);
 	}
+	free(slcode);
+	slcode = 0;
 	startups(q, text, len, fit);
 	asmtexts(q, text, len);
 	free(fit);
@@ -3376,6 +3432,8 @@ qbemir_link(QbeMir *q, int lazy)
 	/* with a cache, the code it has is put in place first: link lazily, then compile the rest if asked */
 	MIR_link(q->ctx, lazy || q->cachedir ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, resolve);
 	linking = 0;
+	if (q->sl)   /* the sljit tier's references to symbols, now that MIR_link has their addresses */
+		qbesljit_link(q->sl);
 	if (q->cachedir) {
 		numberitems(q);   /* after MIR_link, which makes items of its own (.lc constants), before any code */
 		cacheload(q);
@@ -3441,7 +3499,8 @@ qbemir_sym(QbeMir *q, const char *name)
 		t = tlsfind(q, name, 0);
 	if (t)
 		return (unsigned char *)rt_tls_base(&q->tls) + t->off;
-	return lookup(q, name, 2);
+	void *p = lookup(q, name, 2);
+	return p || !q->sl ? p : qbesljit_sym(q->sl, name);
 }
 
 static int
@@ -3538,5 +3597,6 @@ qbemir_free(QbeMir *q)
 	asmobj_free(q->asmobj);
 	free(q->asmtext);
 	free(q->asmseen);
+	qbesljit_free(q->sl);
 	free(q);
 }

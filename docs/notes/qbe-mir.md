@@ -349,6 +349,99 @@ with a version script exporting only `qbemir_*`, so a host needs no MIR to build
 tail (QBE, assembler, link: about 0.5 s of 3-4 s, the rest is the front end); warm, it takes 1-6 ms per distinct
 snippet (the IL is translated again before the cached code is used) against 0.1-0.2 ms for `dlopen`.
 
+## sljit tier
+
+`qbemir_sljit(q, 1)` (`qbemir-run --sljit`, or `QBEMIR_TIER=sljit`) compiles each eligible function straight from
+QBE's parsed IL with [sljit](https://github.com/zherczeg/sljit) (`3rd/sljit`, a submodule), in `qbemir_add_il`, before
+the MIR module is built. Every other function goes to MIR as before. The code is in `tools/qbe-mir/qbesljit.c`; qbemir.c
+only gains the hook, the imports and the patching. Without the option nothing changes (the cache key differs too).
+
+**Eligible.** A function is refused, and goes to MIR, when any of these hold:
+- the function is variadic, returns an aggregate, has eh tables, or takes an aggregate or env parameter or more than 4
+  parameters (sljit's limit);
+- a call is variadic, passes an aggregate or env argument, passes more than 4 arguments, or returns an aggregate;
+- it uses a thread-local symbol, an `alloc` that is not a constant in the start block, `xadd`/`cmpxchg`, `vastart`/
+  `vaarg`, or any other op the translator does not handle;
+- its frame would be over 1 MB.
+
+Of the 227 IL functions in QBE's tests, 159 (70%) are eligible. 72 tests have at least one sljit function, and 67 are
+all sljit. Refusals: variadic 18, aggregate or env parameter 12, more than 4 parameters 7, aggregate result 7,
+thread-local 6, `cmpxchg` 5, a call with an aggregate, env or variadic argument 5, a call returning an aggregate 4, a
+call with more than 4 arguments 2, `xadd` 1, an `alloc` of unknown size 1. `QBEMIR_SLJIT_DEBUG=1` prints each function's
+decision and reason; `=2` also dumps the code.
+
+**Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot. The heaviest
+integer temporaries, by use counts weighted 10x per loop, live in sljit's saved registers instead. A loop is a back
+edge to an earlier block in that order. Float temporaries live in FR4..FR14 when used more than twice as much as the
+calls around them, and are spilled around calls, since SysV has no callee-saved xmm registers. Loads and extensions go
+through a scratch register and are stored at full width. A compare that feeds the `jnz` right after it is fused. Phi
+copies go on the edges: for `jnz`, the taken side's copies go in an out-of-line stub. A block whose phis read each
+other's targets goes through staging slots. `jtab` is a compare chain. Aggregate copies go through a 64-byte buffer,
+or `memmove` above that.
+
+**Linking.** MIR imports each sljit function as `qbemir.mem.<address>`, which `resolve()` answers. sljit code refers to
+a symbol through a rewritable jump (calls) or a patchable constant (addresses). These are bound to MIR items by name
+after the module's data is made, and patched once `MIR_link` has given the items addresses. So sljit and MIR code call
+each other in both directions. An exported sljit function is entered in the export table directly, and `qbemir_sym`
+finds it.
+
+**Unwinding.** sljit makes no unwind info, so qbesljit decodes its own prologue (pushes, register moves, `sub rsp`)
+and registers a CIE and FDE with `__register_frame`: the CFA is rsp + 8 + 8*pushes + frame, with each pushed register at
+its slot. An exception thrown in native or MIR code passes through sljit frames. The translator never handles one
+there: functions with eh tables go to MIR. `tests/qbe-mir/sljit/eh.ssa` with `eh-host.cpp` throws from a g++ function
+through two sljit frames, 1000 times. This is x86-64 SysV only. On another target the prologue does not decode, no FDE
+is made, and exceptions must not pass through sljit code.
+
+**Tests.** `tests/qbe-mir/sljit.sh` runs QBE's tests with `--sljit` and `--sljit --eager` (91 pass, 2 refused, the
+same as MIR), the exception test, and the kernels in `tests/qbe-mir/sljit/kernels.ssa` against `-O2`'s results.
+`--bench` adds the numbers below. `run.sh` also passes with `QBEMIR_SLJIT_NOREG=1` (slots only), at `-O0`, and at `-O3
+--eager`. `cache.sh` with `--sljit` gives the same output. A unit that is all sljit has nothing in the MIR cache, so
+6 tests there report 0 functions from it, as expected. Path B's cases (`cases.sh`) were not run with `--sljit`, as EDG
+was not built in that tree.
+
+**Numbers** (4-core VM, `tests/qbe-mir/sljit/bench.c`, eager, best of 10). The compile test has 500 small functions
+(loops, calls, phis, float):
+
+| mode  | translate | link   | total  |
+|-------|-----------|--------|--------|
+| sljit | 20 ms     | 0.5 ms | 21 ms  |
+| -O0   | 25-36 ms  | 46-73 ms | 69-109 ms |
+| -O1   | 24-37 ms  | 73-115 ms | 98-150 ms |
+| -O2   | 24 ms     | 122-160 ms | 146-184 ms |
+
+sljit's code generation is 5.3 ms of its translate, about 10 µs a function (3.6 ms with slots only). MIR's code
+generation is about 100-300 µs a function. The rest of the translate, about 15 ms, is QBE's parser, the same for all
+modes. In a callgrind profile of the sljit run, the parser is 78% (mostly `memset` of its tables) and sljit 13%.
+Making code for a unit is 4-7x cheaper than MIR at `-O0`.
+
+Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to make with sljit, 1.3 ms at -O0, and
+1.5-2.3 ms at -O2):
+
+| kernel              | sljit | -O0 | -O1 | -O2 |
+|---------------------|-------|-----|-----|-----|
+| `kdot` (float loop) | 58    | 41  | 20  | 15  |
+| `kmatmul` 48x48     | 38    | 43  | 25  | 7.9 |
+| `kcollatz` (int)    | 120   | 103 | 83  | 79  |
+| `kfib` 32 (calls)   | 27    | 30  | 20  | 28  |
+
+sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `-O2` on loops. Before registers it was
+2-4x slower than `-O0`.
+
+**Limits.**
+- x86-64 only for unwinding (above). Elsewhere it builds, but nothing has been run.
+- At most 4 parameters and call arguments. Nothing variadic, no aggregates by value, no TLS, no atomics.
+- Code is not in the code cache. A cached run still compiles sljit functions, which is cheap.
+- 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
+- Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
+
+**Next.**
+- Tiering: count calls or back edges in sljit code, and hand hot functions to MIR (`-O2`). The sljit code stays as the
+  entry until MIR's is ready, and the import is patched to point at it.
+- QBE's parser now dominates the sljit route. Clearing only the tables it uses, not all of them, would help.
+- Helpers for `xadd`/`cmpxchg` and calls with more than 4 arguments, through a stack area, would make most remaining
+  refusals eligible.
+- Run Path B's cases with `--sljit`.
+
 ## Next
 
 - The thread-local block's helper call at the nearest common dominator of the uses (out of loops) rather than on
@@ -357,6 +450,5 @@ snippet (the IL is translated again before the cached code is used) against 0.1-
   global register variable on `%rsp` (`__pathb_sp`) are still undefined symbols (`tests/c/builtin_frame*.c`,
   `global_register_sp.c`): MIR keeps the frame pointer in every function that has a frame, so the first two could read
   QBE's layout there too, but not in a leaf without one.
-
-- An sljit baseline tier, built from the same parsed IL, for code that runs once.
+- sljit tier: see its section (tiering to MIR, parser cost).
 - Offer the `ra-gap-search` and `lazy-gen-lock` branches upstream: they do not depend on qbemir.

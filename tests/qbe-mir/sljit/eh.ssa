@@ -1,0 +1,23 @@
+# An exception through sljit's code (tests/qbe-mir/sljit/eh-host.cpp): $outer and $mid are compiled by the sljit tier
+# and have no exception tables; $thrower, native C++ in the host, throws through both to the host's handler. Their
+# frames hold callee-saved registers (parameters, and temporaries the tier keeps in registers) and an alloc.
+
+export
+function l $mid(l %a, l %b) {
+@start
+	%c =l add %a, %b
+	%r =l call $thrower(l %c)
+	%s =l add %r, 1
+	ret %s
+}
+
+export
+function l $outer(l %a, l %b, d %x, w %w) {
+@start
+	%y =l alloc8 64
+	storel %a, %y
+	%v =l loadl %y
+	%r =l call $mid(l %v, l %b)
+	%s =l add %r, %a
+	ret %s
+}
