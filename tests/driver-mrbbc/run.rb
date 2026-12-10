@@ -24,6 +24,8 @@ end
 NfcxxMrbbc::HELPERS.each_key do |name|
   launcher = File.join(root, "scripts", name)
   next unless File.file?(launcher)   # helpers the driver runs in place of a planner script have no launcher
+  # nor has a helper built from that very script (scripts/pathb-ssa-build, which scripts/pathb-cc.rb runs in its place)
+  next if NfcxxMrbbc::HELPERS[name].script == name
   text = File.read(launcher)
   expect("#{name}: launcher executable", text.include?("exe=$root/build/mrbbc-scripts/#{name}\n"))
   expect("#{name}: launcher uses the shared check",
@@ -284,6 +286,35 @@ same_as_script("pathb-ldrt", [[]])
 same_as_script("pathb-ldrt", [[]], { "NFCXX_LDRT_X86" => "1" })
 same_as_script("ehshim", [[]])
 same_as_script("ehshim", [[]], { "NFCXX_EHSHIM" => "0" })
+
+# pathb-ssa-build: the SSA route through the executable and through CRuby gives the same assembly, stderr and status on every
+# IR of tests/pathb-ir and tests/pathb-ssa/cases under 300 KB (the larger ones take seconds each), with scripts/pathb-cc.rb's
+# default --vectorize and with --no-opt
+if NfcxxMrbbc.fresh?("pathb-ssa-build")
+  require "open3"
+  require "rbconfig"
+  exe = NfcxxMrbbc.exe_path("pathb-ssa-build")
+  qbe = "--qbe=#{File.join(root, 'build/qbe/qbe')}"
+  irs = Dir[File.join(root, "{tests/pathb-ir,tests/pathb-ssa/cases}/*.ir")].select { |ir| File.size(ir) < 300_000 }.sort
+  Dir.mktmpdir("driver-mrbbc-ssa") do |dir|
+    ruby_s = File.join(dir, "ruby.s")
+    exe_s = File.join(dir, "exe.s")
+    irs.each do |ir|
+      [%w[--vectorize], %w[--no-opt]].each do |args|
+        [ruby_s, exe_s].each { |s| FileUtils.rm_f(s) }
+        _, err, st = Open3.capture3(RbConfig.ruby, File.join(root, "scripts/pathb-ssa-build"), qbe, *args, "-o", ruby_s, ir,
+                                    binmode: true)
+        got = NfcxxMrbbc.run(exe, [qbe, *args, "-o", exe_s, ir])
+        same_s = File.exist?(ruby_s) ? File.exist?(exe_s) && File.binread(ruby_s) == File.binread(exe_s) : !File.exist?(exe_s)
+        strip = ->(text) { text.gsub(%r{^\S*pathb-ssa-build: }, "") }
+        expect("pathb-ssa-build #{args.join(' ')} #{File.basename(ir)}",
+               got && same_s && got[2] == st.exitstatus && strip.call(got[1]) == strip.call(err),
+               got ? "status #{got[2]} vs #{st.exitstatus}, assembly #{same_s ? 'same' : 'differs'}" : "not started")
+      end
+    end
+  end
+end
+
 
 puts "driver-mrbbc: #{$pass} passed, #{$fail} failed"
 exit($fail.zero? ? 0 : 1)

@@ -64,8 +64,10 @@ module ScriptWorldMrbbcBuild
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
     ruby_env, ruby = self.ruby
+    # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
+    input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
     capture(ruby_env.merge(env, record_env), *ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-            "--mrbbc-value=#{value}", *sources)
+            "--mrbbc-value=#{value}", *input, *sources)
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded

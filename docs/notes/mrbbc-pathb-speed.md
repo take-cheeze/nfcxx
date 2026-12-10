@@ -1,7 +1,7 @@
 # Native Path B helpers: speed against CRuby
 
-This note measures the Path B passes that mrbbc compiles to native helpers: `scripts/pathb-ir-opt.rb` and
-`scripts/pathb-qbe-emit.rb`. Each is timed as a native helper and under CRuby 3.3, with and without `--yjit`. The inputs
+This note measures the Path B passes that mrbbc compiles to native helpers: `scripts/pathb-ir-opt.rb`,
+`scripts/pathb-qbe-emit.rb` and `scripts/pathb-ssa-build` (the last in "pathb-ssa-build and the size cutoffs"). Each is timed as a native helper and under CRuby 3.3, with and without `--yjit`. The inputs
 are IR captured from real `./nfcxx --backend=pathb` compiles, and every time includes process startup. The note also
 lists the runtime and lowering hot spots that were fixed, and how the driver now picks between the native helper and
 CRuby. `scripts/pathb-ldrt.rb` is not covered: mrbbc refuses its `at_exit`, so it does not compile.
@@ -42,8 +42,9 @@ CRuby. `scripts/pathb-ldrt.rb` is not covered: mrbbc refuses its `at_exit`, so i
 The native helper wins on small inputs because CRuby's startup and the script's load cost about 55 ms, while the native
 helper starts in about 1 ms. On large functions with deep inlining, the native helper is slower than CRuby by up to 3x.
 That remaining cost is in the runtime, not in the pass (see "Remaining hot spots"). Some 1.5 MB inputs are fast
-natively, so the slowdown depends on the shape of the input as well as its size. 512 KiB is the cutoff: every captured
-input up to 400 KB was faster natively, and the smallest input that was slower was 1.74 MB.
+natively, so the slowdown depends on the shape of the input as well as its size. 512 KiB was the cutoff: every captured
+input up to 400 KB was faster natively, and the smallest input that was slower was 1.74 MB. Later runtime work closed
+most of that gap, and the cutoff is now 2.5 MiB (see "pathb-ssa-build and the size cutoffs").
 
 ### pathb-qbe-emit
 
@@ -120,7 +121,7 @@ it builds the other helpers. `scripts/pathb-cc.rb` uses them as follows:
 
 - `pathb-ir-opt`:
   - It uses the native helper when the helper is built and fresh and the input is at most `NFCXX_IR_OPT_MRBBC_MAX`
-    bytes (default 524288). Otherwise it runs the script under CRuby.
+    bytes (default 2621440, 2.5 MiB; it was 524288). Otherwise it runs the script under CRuby.
   - `NFCXX_PATHB_IR_OPT_BACKEND=mrbbc` forces the helper for every size. `=ruby` never uses it.
   - If the helper fails and was not forced, the driver reruns the script under CRuby.
 - `pathb-qbe-emit` (`--emitter=mruby` only):
@@ -129,7 +130,14 @@ it builds the other helpers. `scripts/pathb-cc.rb` uses them as follows:
   - If the helper exits with a status other than 0 or 3 and was not forced, the driver reruns the script under the
     interpreter.
 
-Both helpers take the same argv, stdin, stdout and exit status as the scripts.
+- `pathb-ssa-build` (the SSA route, the default emitter):
+  - It uses the native helper when the helper is built and fresh and the input is at most `NFCXX_SSA_BUILD_MRBBC_MAX`
+    bytes (default 1048576, 1 MiB). Otherwise it runs `scripts/pathb-ssa-build` under CRuby.
+  - `NFCXX_PATHB_SSA_BUILD_BACKEND=mrbbc` forces the helper for every size. `=ruby` never uses it.
+  - If the helper exits with a status other than the script's own (0, 3 for a refusal, 5 for `-mno-sse`, 124 for a
+    timeout) and was not forced, the driver reruns the script under CRuby.
+
+The helpers take the same argv, stdin, stdout and exit status as the scripts.
 
 ## Remaining hot spots
 
@@ -284,6 +292,114 @@ mostly the method call path:
 
 Tests: `tests/mrbbc/lower/runtime_hot_paths.rb` checks interpolation of every kind of part, `<<` onto itself, `is_a?`,
 `case`/`when`, `include?`, `[]`, and a top-level `def ==` defined after comparisons that found none.
+
+## pathb-ssa-build and the size cutoffs
+
+`scripts/pathb-ssa-build` is the SSA route of `scripts/pathb-cc.rb`, the default emitter: it reads the IR, converts it
+to SSA (`pathb-ssa.rb`), runs the e-graph pass, emits QBE IL, and runs QBE. It took about 2.1 s of a 3.5 s
+`eh_exception_ptr` compile under CRuby. It is now the `pathb-ssa-build` helper in `scripts/nfcxx-mrbbc.rb`, built from
+its libraries in load order and the script itself, so the stamp and `--cache-key` cover all of them.
+
+### What it took to compile
+
+The lowering refused, or the runtime got wrong, a few things the script used:
+
+- **Script changes** (the output under CRuby is unchanged):
+  - `flatten(1)` of the startup list became `flat_map`;
+  - the `(pointer 4)` check reads the first line of the text it already reads, instead of `File.open` and `gets`;
+  - `RbConfig::CONFIG` (not defined in the closed world) became `pathb_host_config` in `pathb-x87-thunks.rb`, which
+    asks `uname` when `RbConfig` is not defined;
+  - QBE reads the IL on stdin, instead of from a file in `Dir.mktmpdir`;
+  - the chunk tag of a split unit is FNV-1a of the file name, instead of `Digest::MD5`. The tag only has to be the same
+    from run to run and differ between files.
+- **Lowering** (`tools/mrbbc/mrb_lower.cpp`): a send of `lines` with no arguments falls back to the builtin
+  `String#lines` when the receiver has no program method of that name. Before, a program that defined any method
+  `lines` (`pathb-ssa-qbe.rb` has `attr_reader :lines`) got NoMethodError on a String.
+- **Runtime** (`tests/mrbbc/runtime/mrbrt.c`, `mrbrt_gem_pack.c`):
+  - `zero?`, `positive?`, `negative?` and `nonzero?` of a Bignum;
+  - `unpack("m")` and `unpack("m0")` (base64; `m0` is strict and raises ArgumentError "invalid base64" as CRuby does).
+- **Build** (`bc2cpp/tools/script_world/mrbbc_build.rb`): a source without the `.rb` extension is passed with
+  `--input=ruby`.
+
+Speed fixes in the runtime for this program:
+
+- `case x when SomeClass` called the general reflection path for each `===`. A class receiver of `===` now goes straight
+  to the `is_a?` path, and `is_a?` finds the class of a String, Array, Integer, Symbol or nil from the builtin class table.
+- Sends to a class or module receiver (`Foo.bar`, including top-level methods called that way) now fill the send inline
+  cache. Before, every such send searched the singleton chain.
+- Hash keys: a String key's code is computed 8 bytes at a time, and a Symbol key's code is its symbol number.
+
+On the 1.0 MB input of `eh_exception_ptr`, callgrind counted 14.70 G instructions before these and 13.76 G after.
+
+### Results
+
+The inputs were captured from `NFCXX_BACKEND=pathb tests/run.sh` (72 inputs each, one per case and stage) and from
+`tests/realworld/run_json.sh` (nlohmann/json's test unit). Every output (the `-o` file, stdout, stderr and status) was
+byte-identical between the helper and CRuby 4.0. The times are wall time with startup, on a shared 4-core machine.
+
+| pathb-ssa-build input | CRuby 4.0 | Native | RSS CRuby / native |
+| --- | --- | --- | --- |
+| 68 inputs under 100 KB (total) | 7.2 s | 1.9 s | - |
+| 243 KB | 0.30 s | 0.23 s | - |
+| 654 KB | 0.65 s | 0.60 s | - |
+| 1.0 MB (`eh_exception_ptr`) | 1.7 s | 1.7 s to 1.9 s | 67 MB / 222 MB |
+| 1.4 MB (`eh_libstdcxx_throw`) | 5.2 s | 6.1 s to 7.0 s | 236 MB / 852 MB |
+| 30.6 MB (nlohmann/json) | 24.8 s | 33.1 s | 703 MB / 3263 MB |
+
+| pathb-ir-opt input | CRuby 4.0 | Native | RSS CRuby / native |
+| --- | --- | --- | --- |
+| 61 inputs under 100 KB (total) | 3.87 s | 0.44 s | - |
+| 9 inputs from 1 MB to 2.4 MB (total) | 6.51 s | 5.07 s | - |
+| 1.74 MB | 0.81 s | 0.68 s | 70 MB / 273 MB |
+| 1.89 MB | 1.32 s | 1.16 s | 116 MB / 392 MB |
+| 2.37 MB (`eh_libstdcxx_throw`) | 2.28 s | 2.39 s | 131 MB / 564 MB |
+| 28.5 MB (nlohmann/json) | 21.9 s | 24.1 s | 453 MB / 3795 MB |
+
+Both helpers win clearly on small inputs, where CRuby's startup and load dominate. On large inputs they are slower than
+CRuby and use 3 to 8 times its memory. The time goes to the same runtime costs as in "Remaining hot spots" (sends,
+allocation and GC), plus, in pathb-ssa-build, string building in the emitter and hash lookups. The memory comes from the
+collector's growth policy: the next collection waits until 3 times the live bytes have been allocated
+(`GC_GROWTH_PERCENT`), so the peak heap is about 4 times the live data.
+
+### The cutoffs
+
+The old 512 KiB cutoff for pathb-ir-opt was a speed cutoff, not a correctness gap: the native helper gave the same
+output at every size, but it was up to 3 times slower than CRuby on large, inlining-heavy inputs. After the runtime work
+since then, every captured input up to 2.4 MB is at most 5% slower natively, and most are much faster. So the default is
+now 2.5 MiB. The nlohmann/json unit (28.5 MB) is still about 10% slower and needs 3.8 GB, so larger inputs stay on
+CRuby.
+
+pathb-ssa-build is faster natively up to about 700 KB, about even with CRuby at 1.0 MB, and slower from 1.4 MB. Its
+default cutoff is 1 MiB. `NFCXX_IR_OPT_MRBBC_MAX` and `NFCXX_SSA_BUILD_MRBBC_MAX` change the cutoffs.
+`NFCXX_PATHB_*_BACKEND=mrbbc` forces the helper at every size.
+
+Removing the cutoffs needs a faster runtime on large programs and a smaller heap. A collector that grows the threshold
+less once the heap is large would cut the memory, at the cost of more collections. Separately, `count_atoms` in
+`pathb-ssa.rb` reruns a full use count after each round of dead-code removal (about 12% of the native instructions on
+the 1.4 MB input); a worklist would help under CRuby too.
+
+### End to end
+
+`NFCXX_BACKEND=pathb tests/run.sh` (72 cases, all passing in every run). "Before" is
+`NFCXX_PATHB_SSA_BUILD_BACKEND=ruby NFCXX_IR_OPT_MRBBC_MAX=524288`, which is how the driver ran before this change.
+Runs were interleaved; the machine was shared, so the wall times are noisy, and the CPU time is the steadier figure.
+
+| Run | Wall | User CPU |
+| --- | --- | --- |
+| before, round 1 | 59.1 s | 37.9 s |
+| after, round 1 | 44.5 s | 34.8 s |
+| before, round 2 | 45.0 s | 37.9 s |
+| after, round 2 | 41.5 s | 34.2 s |
+
+Single compiles with `./nfcxx` (best of 5):
+
+| Case | Before | After |
+| --- | --- | --- |
+| `eh_exception_ptr` | 3.48 s | 3.50 s |
+| `eh_libstdcxx_throw` | 7.70 s | 8.37 s |
+
+`eh_libstdcxx_throw` is slower because its 2.37 MB ir-opt input is now native, where it is at par or slightly slower
+and uses 564 MB. Its 1.4 MB SSA input stays on CRuby. The suite as a whole is faster, because most units are small.
 
 ## Reproducing
 

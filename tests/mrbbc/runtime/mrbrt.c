@@ -5543,14 +5543,30 @@ static uint64_t bytes_code(const char *p, size_t n) {
   for (i = 0; i < n; i++) c = (c ^ (unsigned char)p[i]) * UINT64_C(1099511628211);
   return c;
 }
+/* the code of a String key's bytes, eight at a time (the hashes keyed by names are most of a compiler pass's lookups) */
+static uint64_t str_key_code(const char *p, size_t n) {
+  uint64_t c = UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)n, w;
+  for (; n >= 8; p += 8, n -= 8) {
+    memcpy(&w, p, 8);
+    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
+    c ^= c >> 32;
+  }
+  if (n > 0) {
+    w = 0;
+    memcpy(&w, p, n);
+    c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
+  }
+  return c;
+}
 static int key_code(const MV *x, uint64_t *out, int depth) {
   int t = tag_of(x);
   uint64_t c;
   switch (t) {
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: c = 0; break;
     case MRBBC_INT: c = (uint64_t)int_of(x); break;
-    case MRBBC_SYM: c = sym_code(x); break;
-    case MRBBC_STR: c = bytes_code(str_of(x)->p, (size_t)str_of(x)->len); break;
+    /* a Symbol key is eql? to the same symbol only (hash_index_linear compares the indexes) */
+    case MRBBC_SYM: c = (uint64_t)sym_index(x); break;
+    case MRBBC_STR: c = str_key_code(str_of(x)->p, (size_t)str_of(x)->len); break;
     case MRBBC_FLT: {
       double d = flt_of(x);
       if (d == 0) d = 0; /* -0.0 == 0.0 */
@@ -7444,7 +7460,18 @@ static const char *regex_name(int which) {
   }
 }
 
+static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+/* A class's === (a `when SomeClass` of a case, the common form) in a small frame: is_a? of the argument, as
+ * regex_send_full's Object#=== does for a class receiver; the other receivers and methods there. */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
+  if (which == MRBBC_RX_EQQ && tag_of(recv) == MRBBC_CLS) {
+    mrbbc_reflect(dst, arg, recv, MRBBC_R_IS_A);
+    return;
+  }
+  regex_send_full(dst, recv, arg, which);
+}
+
+static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which) {
   const MV *rxv, *subject = arg;
   MV text, out = nil_value();
   OnigRegion *region;
@@ -9234,10 +9261,13 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else no_method("to_f", recv);
       break;
     case MRBBC_M_ZERO_P:
-      /* Integer and Float only (Numeric#zero?) */
+      /* Integer and Float only (Numeric#zero?); a big Integer is the same test as a small one */
       if (tag_of(recv) == MRBBC_INT) r = bool_value(int_of(recv) == 0);
       else if (tag_of(recv) == MRBBC_FLT) r = bool_value(flt_of(recv) == 0);
-      else no_method("zero?", recv);
+      else if (tag_of(recv) == MRBBC_BIG) {
+        MV zero = int_value(0);
+        r = bool_value(big_cmp_mv(recv, &zero) == 0);
+      } else no_method("zero?", recv);
       break;
     case MRBBC_M_POSITIVE_P:
     case MRBBC_M_NEGATIVE_P:
@@ -9251,6 +9281,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       } else if (tag_of(recv) == MRBBC_FLT) {
         double f = flt_of(recv);
         truth = m == MRBBC_M_POSITIVE_P ? f > 0 : m == MRBBC_M_NEGATIVE_P ? f < 0 : f != 0;
+      } else if (tag_of(recv) == MRBBC_BIG) {
+        MV zero = int_value(0);
+        int c = big_cmp_mv(recv, &zero);
+        truth = m == MRBBC_M_POSITIVE_P ? c > 0 : m == MRBBC_M_NEGATIVE_P ? c < 0 : c != 0;
       } else {
         no_method(name, recv);
       }
@@ -11279,6 +11313,22 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->recv = *recv;
       /* the finder checked the count (and the visibility) of the method it found, which is d */
       ic->argc1 = d->id == id ? (int)argc + 1 : 0;
+      ic->kw = (int)kw;
+      ic_fast(ic, finder);
+    }
+  }
+  if (tag_of(recv) == MRBBC_CLS && id >= 0) {
+    /* a class or module receiver (a module function, Mod.name): its singleton method of the name, else Object's (a
+     * top-level def a module function calls on self), as the finders look them up, kept for that receiver (the hit above
+     * compares it by value) under the epoch, which a def or an extend of any class bumps */
+    MDef *d = find_sdef_chain(cls_of(recv), name);
+    if (d == NULL) d = find_chain(object_cls(), name, NULL);
+    if (d != NULL && d->id == id) {
+      ic->cls = NULL;
+      ic->def = d;
+      ic->epoch = meth_epoch;
+      ic->recv = *recv;
+      ic->argc1 = (int)argc + 1;
       ic->kw = (int)kw;
       ic_fast(ic, finder);
     }
@@ -13804,6 +13854,21 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
 static MV respond_all = MRBBC_NIL_INIT;
 static int respond_all_on;
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+/* class_of_value, with the common receivers' classes (a program object, and the builtin classes once made) read here */
+static inline MClass *class_of_quick(const MV *v) {
+  MClass *c;
+  switch (tag_of(v)) {
+    case MRBBC_OBJ: return obj_of(v)->cls;
+    case MRBBC_STR: c = bcls[BC_STRING]; break;
+    case MRBBC_ARY: c = bcls[BC_ARRAY]; break;
+    case MRBBC_INT: c = bcls[BC_INTEGER]; break;
+    case MRBBC_SYM: c = bcls[BC_SYMBOL]; break;
+    case MRBBC_NIL: c = bcls[BC_NIL]; break;
+    default: c = NULL; break;
+  }
+  return c != NULL ? c : class_of_value(v);
+}
+
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_R_IS_A && tag_of(arg) == MRBBC_CLS && !cls_of(arg)->is_module) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated

@@ -95,8 +95,8 @@ module NfcxxMrbbc
                build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-second-pass.rb scripts/nfcxx-second-pass-main.rb],
                stale: [], status: true, script: "nfcxx-second-pass.rb"),
     # scripts/pathb-ir-opt.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit: pathb-cc.rb runs the executable for
-    # an IR of up to PATHB_IR_OPT_MAX bytes (docs/notes/mrbbc-pathb-speed.md: faster than CRuby there, startup included, and
-    # slower on the largest inputs)
+    # an IR of up to NFCXX_IR_OPT_MRBBC_MAX bytes (default 2.5 MiB; docs/notes/mrbbc-pathb-speed.md: faster than CRuby there,
+    # startup included, and slower, with a much larger heap, on a real library's units)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
                status: false, script: "pathb-ir-opt.rb"),
     # scripts/pathb-qbe-emit.rb, the Ruby emitter of scripts/pathb-cc.rb (--emitter=mruby), which otherwise runs it under CRuby
@@ -127,6 +127,14 @@ module NfcxxMrbbc
                script: "pathb-ldrt.rb"),
     Helper.new(name: "ehshim", var: "NFCXX_EHSHIM_BACKEND", build: %w[scripts/ehshim.rb], stale: [], status: false,
                script: "ehshim.rb"),
+    # scripts/pathb-ssa-build, the SSA route of scripts/pathb-cc.rb (the default emitter): the IR through pathb-ssa.rb's
+    # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
+    # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 1 MiB; the same note).
+    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND",
+               build: %w[scripts/pathb-ssa.rb scripts/pathb-nothrow.rb scripts/pathb-egraph.rb scripts/pathb-ssa-qbe.rb
+                         scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
+                         scripts/pathb-ssa-build],
+               stale: [], status: false, script: "pathb-ssa-build"),
     # (add further helpers here, one entry each)
   ].freeze
 

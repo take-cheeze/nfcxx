@@ -20,12 +20,10 @@
 # Base64 through pack("m0"): the base64 gem is not a default gem from Ruby 3.4
 require "open3"
 require "rbconfig"
-require "tmpdir"
 require_relative "pathb-egraph"
 require_relative "pathb-ssa-qbe"
 require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
-require "digest"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
@@ -189,8 +187,8 @@ def qbe_target
 end
 
 def host_qbe_target
-  apple = RbConfig::CONFIG["host_os"].include?("darwin")
-  if %w[arm64 aarch64].include?(RbConfig::CONFIG["host_cpu"])
+  apple = pathb_host_config("host_os").include?("darwin")
+  if %w[arm64 aarch64].include?(pathb_host_config("host_cpu"))
     apple ? "arm64_apple" : "arm64"
   else
     apple ? "amd64_apple" : "amd64_sysv"
@@ -307,7 +305,7 @@ def marker_asm(il, target, qbe_asm)
   end
   # `# pathb-startup SECTION PRIO SYM`: a (constructor)/(destructor) function's pointer in .init_array/.fini_array, as
   # scripts/pathb-qbe-emit.rb's emit_startup_tables does (one entry per function; a priority P goes to SECTION.PPPPP).
-  startup = il.scan(/^# pathb-startup (\S+) (\d+) (\S+)$/).map do |sect, prio, sym|
+  startup = il.scan(/^# pathb-startup (\S+) (\d+) (\S+)$/).flat_map do |sect, prio, sym|
     # Mach-O (Apple): the table is the __mod_init_func / __mod_term_func section that dyld runs, its entries name the
     # underscore symbols QBE gives every function, and the priority is not kept (Mach-O runs them in link order).
     if target.end_with?("_apple")
@@ -320,7 +318,7 @@ def marker_asm(il, target, qbe_asm)
     $target32 ? ["\t.section #{sect},\"aw\"", "\t.balign 4", "\t.long #{sym}"] : ["\t.section #{sect},\"aw\"", "\t.balign 8", "\t.quad #{sym}"]
   end
   texts = il.scan(/^# pathb-text (\S+)$/).flatten.uniq.map { |b| b.unpack1("m0") }
-  (weak + helpers + aliases + startup.flatten(1) + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
+  (weak + helpers + aliases + startup + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
 end
 
 # The SSA text of the module's forms, from scripts/pathb-ssa.rb's convert_module, run in this process (the IR file is read
@@ -442,19 +440,16 @@ def collect_symbol_refs(x, out)
   end
 end
 
-# The assembly of the QBE IL text, or nil with the QBE error text in `err`.
+# The assembly of the QBE IL text, or nil with the QBE error text in `err`. QBE reads the IL from its standard input (no
+# temporary file: the native build of this script has no Dir.mktmpdir).
 def assemble(il)
-  Dir.mktmpdir("pathb-ssa-build") do |dir|
-    path = File.join(dir, "module.qbe")
-    File.write(path, il)
-    File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
-    qbe_args = ENV.key?("PATHB_QBE_TARGET") && !$target32 ? ["-t", qbe_target] : []
-    qbe_args += $qbe_flags
-    asm, err, st = Open3.capture3(qbe_binary, *qbe_args, path)
-    return [nil, err] unless st.success?
+  File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
+  qbe_args = ENV.key?("PATHB_QBE_TARGET") && !$target32 ? ["-t", qbe_target] : []
+  qbe_args += $qbe_flags
+  asm, err, st = Open3.capture3(qbe_binary, *qbe_args, "-", stdin_data: il)
+  return [nil, err] unless st.success?
 
-    [asm, nil]
-  end
+  [asm, nil]
 end
 
 output = nil
@@ -511,11 +506,11 @@ Qbe.debug_lines = debug_lines
 Qbe.pic = pic
 Qbe.trap_checks = trap_checks
 Qbe.no_pie = no_pie && !pic   # -fPIC wins
-Qbe.darwin = RbConfig::CONFIG["host_os"].include?("darwin")
+Qbe.darwin = pathb_host_config("host_os").include?("darwin")
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
-Qbe.aarch64 = %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
+Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
+Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
 # QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
 Qbe.xadd = !Qbe.aarch64
 Qbe.cmpxchg = !Qbe.aarch64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
@@ -525,7 +520,8 @@ Qbe.jtab = !Qbe.aarch64
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
 # (Qbe.ptr32) and long is int (read_forms). The target is named by --target= (nfcc: i386_regparm3 for -mregparm=3, else i386).
-$ilp32 = File.open(file) { |io| io.gets.to_s.include?("(pointer 4)") }
+ir_text = File.read(file)
+$ilp32 = ir_text[0, ir_text.index("\n") || ir_text.size].include?("(pointer 4)")
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
 end
@@ -540,7 +536,8 @@ end
 # The x87 ABI thunks (`(x87-thunk ...)` forms: long double through the x87 helpers) are generated by scripts/
 # pathb-x87-thunks.rb for the symbols the IL uses. A reference to a thunk with no matching form is refused (see below).
 # Each input is parsed once: the IR file (the data, alias, x87 and live-name forms) and the SSA text (the globals and functions).
-ir_forms = read_forms(File.read(file))
+ir_forms = read_forms(ir_text)
+ir_text = nil
 # The kernel's .head.text (__head: head64.c's __startup_64) runs identity-mapped, before the kernel's page tables: the addresses it
 # computes (`_text - __START_KERNEL_map`) must be the link-time ones, which gcc's kernel model writes as absolute immediates, while
 # QBE's default is `leaq sym(%rip)`, the run-time address. A unit with a function in that section is assembled with qbe -A (absolute
@@ -666,7 +663,10 @@ File.write($il_path, il) if $il_path
 def assemble_split(il, file)
   mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s
   return [*assemble(il), il] if mb.empty? || mb.to_f <= 0
-  tag = Digest::MD5.hexdigest(File.basename(file.to_s))[0, 8]
+  # the unit's tag: FNV-1a (32-bit) of the file's name, in hex (Digest is not in the native build of this script)
+  h = 0x811c9dc5
+  File.basename(file.to_s).each_byte { |b| h = ((h ^ b) * 0x01000193) & 0xffffffff }
+  tag = format("%08x", h)
   chunks, full = PathbSsaSplit.split_module(il, (mb.to_f * 1_000_000).to_i, tag)
   return [*assemble(il), il] if chunks.length == 1
   asms = []
