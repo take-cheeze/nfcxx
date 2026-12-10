@@ -117,6 +117,7 @@
 # visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
 # method (the pinned mruby counts it).
 # obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or instance_variable_get/set).
+# string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
