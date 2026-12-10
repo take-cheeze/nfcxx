@@ -41,19 +41,27 @@ const char *qbesljit_forced(QbeSljit *);
    is then a stub that jumps to the function's current code. Frames already running keep running the sljit code,
    which is never freed before qbesljit_free (nor its unwind tables). */
 void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry), void *arg);
+/* Every later entry of the function whose entry (stub) is entry runs code (hot() having returned 0 for it: tiering in
+   the background). */
+void qbesljit_retarget(QbeSljit *, void *entry, void *code);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,
    with their unwind tables and their tier-up stubs ("NAME [entry]"), as one object; qbesljit_free removes them. */
 void qbesljit_gdb(QbeSljit *, int on);
+/* the source file (the IL's dbgfile) of the functions qbesljit_fn makes next, or 0: their dbgloc lines become the line
+   table GDB gets (a label at each), as MIR's marks do for MIR's code */
+void qbesljit_srcfile(QbeSljit *, const char *file);
 
 /* ---- the code cache (qbemir-cache.c): a function's code saved, and loaded in another process ----
    A function's code and the places in it that hold an address: a symbol's (a patched constant or call, the symbol's
    MIR item plus off; a thread-local one's offset in the block, item 0 or the import resolved to another unit's
-   offset), an LSDA typeinfo's (tyid: only bound), or tiering's own (QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN: the count, its
-   SHot and the out-of-line helper, which qbesljit_put makes anew). The exception tables' static parts are those
+   offset), a call cell's (QSL_CELL: the symbol's address, made the callee's stub's word or a cell of the reference),
+   an LSDA typeinfo's (tyid: only bound), or qbesljit's own (QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN: the count, its SHot and
+   the out-of-line helper, which qbesljit_put makes anew; QSL_DYNALLOC, QSL_DYNFREE: the dynamic allocs' helpers;
+   QSL_EHTLS: the 4-byte offset of this thread's EH flag from fs, which another process may have elsewhere). The exception tables' static parts are those
    qbesljit_link made the LSDA of. */
-enum { QSL_SYM, QSL_CALL, QSL_TYPE, QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN };
+enum { QSL_SYM, QSL_CALL, QSL_TYPE, QSL_CELL, QSL_HOTCOUNT, QSL_HOT, QSL_HOTFN, QSL_DYNALLOC, QSL_DYNFREE, QSL_EHTLS };
 typedef struct {
 	size_t at;          /* offset in the code of the place sljit_set_const / sljit_set_jump_addr patch */
 	int kind, tyid;
@@ -65,6 +73,8 @@ typedef struct {
 	const unsigned char *code;
 	size_t len;
 	int hot;            /* the code counts for tiering (and its entry is a stub) */
+	int dyn;            /* dynamic allocs: their area's slot at dynoff from the CFA (the FDE's personality is dynpers) */
+	int64_t dynoff;
 	QslRef *ref;
 	size_t nref;
 	int ehkind;         /* 0: no exception tables */
@@ -94,6 +104,10 @@ void qmsl_typclass(int ty, int *inmem, int *ncls, int cls[2], uint64_t *size, ui
 /* the personality for exception tables of kind 1 (C++: ehtype, ehpad, ...) or 2 (an eh.lp cleanup pad), which lands
    at the call's return address (qbemir.c, "exceptions"); 0 when the process has none */
 void *qmsl_personality(int kind);
+/* this thread's flag of a landed exception not yet taken (thread-local, initial-exec), and the number of calls with a
+   landing pad from which a function tests it rather than the count of every thread's (qbemir.c, "exceptions") */
+long *qmsl_ehflag(void);
+int qmsl_ehshared(void);
 /* the static parts of an LSDA (kind 1), and an LSDA from its parts (the call sites are sorted) */
 void qmsl_ehacts(Fn *f, Blk **pads, int npads, int *padact, unsigned char **act, size_t *nact, unsigned char **spec,
                  size_t *nspec, int *types, int *nty);

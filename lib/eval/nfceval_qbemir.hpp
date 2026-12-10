@@ -24,6 +24,7 @@ int qbemir_add_il(QbeMir*, const char*, const char*, std::size_t);
 int qbemir_link(QbeMir*, int);
 void* qbemir_sym(QbeMir*, const char*);
 void qbemir_init(QbeMir*);
+int qbemir_fini(QbeMir*);
 int qbemir_cache(QbeMir*, const char*);
 int qbemir_cache_save(QbeMir*);
 void qbemir_cache_stats(QbeMir*, std::size_t*, std::size_t*);
@@ -42,6 +43,7 @@ struct Api {
   int (*link)(void*, int);
   void* (*sym)(void*, const char*);
   void (*init)(void*);
+  int (*fini)(void*);  // null: a libqbemir.so from before qbemir_fini (Engine::forget then keeps the code)
   int (*cache)(void*, const char*);
   int (*cache_save)(void*);
   void (*cache_stats)(void*, std::size_t*, std::size_t*);
@@ -98,6 +100,7 @@ inline const Api* api(const std::string& lib, std::string* err) {
   a.link = reinterpret_cast<int (*)(void*, int)>(&qbemir_link);
   a.sym = reinterpret_cast<void* (*)(void*, const char*)>(&qbemir_sym);
   a.init = reinterpret_cast<void (*)(void*)>(&qbemir_init);
+  a.fini = reinterpret_cast<int (*)(void*)>(&qbemir_fini);
   a.cache = reinterpret_cast<int (*)(void*, const char*)>(&qbemir_cache);
   a.cache_save = reinterpret_cast<int (*)(void*)>(&qbemir_cache_save);
   a.cache_stats = reinterpret_cast<void (*)(void*, std::size_t*, std::size_t*)>(&qbemir_cache_stats);
@@ -115,12 +118,14 @@ inline const Api* api(const std::string& lib, std::string* err) {
   struct Entry {
     const char* name;
     void** slot;
+    bool optional;
   } entries[] = {
       {"qbemir_new", reinterpret_cast<void**>(&a.make)},
       {"qbemir_add_il", reinterpret_cast<void**>(&a.add_il)},
       {"qbemir_link", reinterpret_cast<void**>(&a.link)},
       {"qbemir_sym", reinterpret_cast<void**>(&a.sym)},
       {"qbemir_init", reinterpret_cast<void**>(&a.init)},
+      {"qbemir_fini", reinterpret_cast<void**>(&a.fini), true},
       {"qbemir_cache", reinterpret_cast<void**>(&a.cache)},
       {"qbemir_cache_save", reinterpret_cast<void**>(&a.cache_save)},
       {"qbemir_cache_stats", reinterpret_cast<void**>(&a.cache_stats)},
@@ -128,7 +133,7 @@ inline const Api* api(const std::string& lib, std::string* err) {
       {"qbemir_free", reinterpret_cast<void**>(&a.release)},
   };
   for (const Entry& en : entries) {
-    if (!(*en.slot = ::dlsym(h, en.name))) {
+    if (!(*en.slot = ::dlsym(h, en.name)) && !en.optional) {
       *err = lib + " has no " + en.name;
       ::dlclose(h);
       return nullptr;
@@ -140,9 +145,10 @@ inline const Api* api(const std::string& lib, std::string* err) {
   return &a;
 }
 
-// One snippet's code: a qbemir context. It is never freed: once the code has run, it may have registered exit handlers (its static
-// destructors, through qbemir_init and __cxa_atexit) or left pointers to its code in the host (a vtable, a function pointer), so
-// the code must stay until the process exits, as a dlopen'd object that is never dlclosed.
+// One snippet's code: a qbemir context. It is freed only by release (Engine::forget, set_max_loaded): once the code has run, it may
+// have registered exit handlers (its static destructors, through qbemir_init and __cxa_atexit) or left pointers to its code in the
+// host (a vtable, a function pointer), so by default the code stays until the process exits, as a dlopen'd object that is never
+// dlclosed.
 struct Unit {
   void* ctx = nullptr;
   void* entry = nullptr;
@@ -183,6 +189,26 @@ inline bool load(const Api& a, const std::string& il, const std::string& name, c
   a.init(q);  // outside the lock: a constructor may evaluate a snippet itself
   u->ctx = q;
   u->entry = e;
+  return true;
+}
+
+// Runs the unit's destructors (qbemir_fini, outside the lock: a destructor may evaluate a snippet itself) and frees its code, as
+// a dlclose would. The caller promises that nothing points into the code or its data any more. False, with *ERR saying why, when
+// qbemir keeps it (its code imports atexit or a thread_local destructor, or the library has no qbemir_fini): then it stays.
+inline bool release(const Api& a, Unit* u, std::string* err) {
+  if (!a.fini) {
+    *err = "qbemir: the library has no qbemir_fini";
+    return false;
+  }
+  if (a.fini(u->ctx) != 0) {
+    Locked l;
+    *err = std::string("qbemir: ") + a.error(u->ctx);
+    return false;
+  }
+  Locked l;
+  a.release(u->ctx);
+  u->ctx = nullptr;
+  u->entry = nullptr;
   return true;
 }
 

@@ -279,6 +279,51 @@ static int run_tests(int argc, char** argv) {
     CHECK(e3.eval<int>("helper(1)") == 12);
   }
 
+  std::printf("-- forget: the snippet's static destructors run now, and a later eval loads it again\n");
+  {
+    nfceval::Engine e4;
+    int dtors = 0;
+    e4.bind("dtors", dtors);
+    const char* snip = "struct D { int* p; ~D() { ++*p; } }; static D d{&dtors}; return 5;";
+    CHECK(e4.eval<int>(snip) == 5);
+    CHECK(dtors == 0);
+    unsigned n = e4.loads();
+    CHECK(e4.forget<int>(snip));
+    CHECK(dtors == 1);
+    CHECK(!e4.forget<int>(snip));  // not loaded any more
+    CHECK(e4.eval<int>(snip) == 5);
+    CHECK(e4.loads() == n + 1);
+    CHECK(e4.forget<int>(snip));
+    CHECK(dtors == 2);
+    CHECK(e4.loaded() == 0 && e4.forgotten() == 2);
+
+    std::printf("-- set_max_loaded: the least recently used snippets beyond the limit are forgotten\n");
+    e4.set_max_loaded(2);
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.eval<int>("return 2;") == 2);
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.eval<int>("return 3;") == 3);  // "return 2;" goes
+    CHECK(e4.loaded() == 2 && e4.forgotten() == 3);
+    n = e4.loads();
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.loads() == n);
+    CHECK(e4.eval<int>("return 2;") == 2);
+    CHECK(e4.loads() == n + 1);
+    CHECK(e4.eval<int>(snip) == 5);  // its destructor runs when it is forgotten in turn
+    CHECK(e4.eval<int>("return 4;") == 4);
+    CHECK(e4.eval<int>("return 5;") == 5);
+    CHECK(dtors == 3);
+
+    if (e4.route() == nfceval::Engine::Route::qbemir) {
+      std::printf("-- forget, qbemir: code that registers a thread_local destructor stays loaded\n");
+      const char* tl = "struct D { int* p; ~D() { ++*p; } }; static thread_local D t{&dtors}; return t.p == &dtors;";
+      e4.set_max_loaded(0);
+      CHECK(e4.eval<bool>(tl));
+      CHECK(!e4.forget<bool>(tl));
+      CHECK(e4.eval<bool>(tl));
+    }
+  }
+
   if (failures) std::printf("%d check(s) failed\n", failures);
   else std::printf("all checks passed\n");
   return failures ? 1 : 0;

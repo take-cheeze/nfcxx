@@ -152,10 +152,10 @@ QBE IL is compiled to machine code in the host process by qbemir (`tools/qbe-mir
 What a shared object gave for free, and what the route does instead:
 - **Static constructors and destructors**: `.init_array`/`.fini_array` become Path B's `# pathb-startup` lines;
   `qbemir_init` runs the constructors when the unit is loaded and registers the destructors with `atexit`.
-- **Lifetime**: a qbemir context is never freed (`~Engine` frees nothing of it). Its destructors run at exit, C++ statics
-  register theirs with `__cxa_atexit`, and a result or a host object may hold a vtable or function pointer into the code,
-  so the code stays until the process exits (a `dlclose`d object had the same hazard). The cost is the memory of each
-  distinct snippet a process evaluates.
+- **Lifetime**: by default a qbemir context is never freed (`~Engine` frees nothing of it). Its destructors run at exit,
+  C++ statics register theirs with `__cxa_atexit`, and a result or a host object may hold a vtable or function pointer
+  into the code, so the code stays until the process exits (a `dlclose`d object had the same hazard). The cost is the
+  memory of each distinct snippet a process evaluates; see "Releasing snippets" for a host that can promise more.
 - **Symbols**: references to the host and its libraries are resolved by qbemir with `dlsym(RTLD_DEFAULT)`, so the host
   still needs `-rdynamic` for out-of-line members it does not bind. The snippet's own definitions (template instances,
   inline functions) are its own: each context links its unit alone, first against its own exports.
@@ -198,6 +198,25 @@ and 57 KB here) and loads the image from its cache; the first use in a process a
 runtime libraries (about 0.5 ms, most of the first snippet's time). What the route gives today is no assembler, linker or shared-object files (only
 text and qbemir's cache), and code in the process's own memory; the cold time it would win needs the front end in
 process, or a cheaper one.
+
+## Releasing snippets
+
+A long-running host that evaluates many distinct snippets can unload them, when it promises that nothing points into a
+snippet's code or data any more once its `eval` has returned (no object with a vtable or a function pointer from the
+snippet, no pointer to its statics, no thread in it):
+- `eng.forget<R>(code)` (or `forget(code, r_type)`; the snippet named as `eval<R>` names it) unloads one now. Its
+  static destructors run, newest first, and its code is freed: `dlclose` on the shared-object route; on the qbemir
+  route `qbemir_fini` (which runs the context's `.fini_array` destructors and every `__cxa_atexit` handler registered
+  with its own `__dso_handle`, through `__cxa_finalize`) and `qbemir_free`. A later `eval` of the same text loads it
+  again, from the caches (no driver run, no MIR compile when they are warm).
+- `eng.set_max_loaded(n)` keeps at most `n` snippets loaded: after each `eval`, the least recently used ones beyond
+  `n` are forgotten. `loaded()` and `forgotten()` count them.
+
+`forget` returns false for a snippet not loaded, one that is running (a re-entrant `eval` from a bound function; it is
+never unloaded under its own call), and one qbemir keeps: code that imports `atexit`, `on_exit`, `at_quick_exit`,
+`pthread_atfork` or `__cxa_thread_atexit` (a `thread_local` object's destructor) registers a handler that cannot be
+run early, so it stays until the process exits and `set_max_loaded` stops counting it. `tests/eval/host.cpp` checks
+that a static's destructor runs on `forget` and again after a reload, the LRU order, and the `thread_local` case.
 
 ## Safety: there is no sandbox
 

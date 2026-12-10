@@ -210,6 +210,17 @@ addrid(QbeMir *q, uintptr_t a, uint32_t *id)
 	}
 	m = q->amap;
 	hi = q->namap;
+	/* a tiered function's MIR code (a tier-up calls another tiered function's code directly): the function's own
+	   item, its stub, unless the code is that item's address (from the image) */
+	for (size_t n = 0; n < q->ntier; n++)
+		if (q->tier[n].code && (uintptr_t)q->tier[n].code == a && q->tier[n].entry && q->tier[n].entry != q->tier[n].code) {
+			uint32_t at;
+			if (addrid(q, (uintptr_t)q->tier[n].entry, &at)) {
+				*id = at;
+				return 1;
+			}
+			break;
+		}
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
 		if (m[mid].a < a)
@@ -684,11 +695,7 @@ tierload(QbeMir *q)
 			if (ok && e.kind)
 				lsda = ehmake(q, &e, mirval, &blob, &nblob, &ok);
 			if (ok && _MIR_publish_code_by_addr(q->ctx, base, buf, c.len) == base) {
-				unwind2(q, base, c.len, &c.fr, lsda, e.kind);
-				if (lsda) {
-					q->lsdas = xrealloc(q->lsdas, (q->nlsdas + 1) * sizeof *q->lsdas);
-					q->lsdas[q->nlsdas++] = lsda;
-				}
+				unwind2(q, base, c.len, &c.fr, lsda, e.kind);   /* (which keeps the LSDA in q->lsdas) */
 				t->code = base;
 				t->tried = 1;
 				q->ctiered++;
@@ -1118,6 +1125,8 @@ imgbuild(QbeMir *q, Bytes *x)
 			IMGFAIL("sljit function %zu is not linked\n", k);
 		bstrz(x, f.name);
 		bbyte(x, (unsigned)f.hot);
+		bbyte(x, (unsigned)f.dyn);
+		bu64(x, (uint64_t)f.dynoff);
 		bu64(x, f.len);
 		bput(x, f.code, f.len);
 		bu64(x, f.nref);
@@ -1502,6 +1511,8 @@ imgload(QbeMir *q)
 			QslFn *f = &sl[k].f;
 			f->name = rdstrz(&r);
 			f->hot = rd8(&r);
+			f->dyn = rd8(&r);
+			f->dynoff = (int64_t)rd64(&r);
 			f->len = rd64(&r);
 			if (r.bad || f->len > (uint64_t)(r.e - r.p)) {
 				r.bad = 1;
@@ -1519,6 +1530,8 @@ imgload(QbeMir *q)
 			for (size_t i = 0; i < f->nref; i++) {
 				f->ref[i].at = rd64(&r);
 				f->ref[i].kind = rd8(&r);
+				if (f->ref[i].kind > QSL_EHTLS)
+					r.bad = 1;
 				f->ref[i].tyid = (int)rd32(&r);
 				f->ref[i].off = (int64_t)rd64(&r);
 				rdtgt(&r, &sl[k].tgt[i]);
@@ -1786,21 +1799,13 @@ imgload(QbeMir *q)
 	/* nothing fails from here on: the unwind tables, GDB's JIT interface, the context's tables */
 	size_t f0 = q->nframes;
 	for (size_t i = 0; i < nmc; i++) {
-		unwind2(q, base + mc[i].at, mc[i].c.len, &mc[i].c.fr, mc[i].lsda, mc[i].e.kind);
-		if (mc[i].lsda) {
-			q->lsdas = xrealloc(q->lsdas, (q->nlsdas + 1) * sizeof *q->lsdas);
-			q->lsdas[q->nlsdas++] = mc[i].lsda;
-			mc[i].lsda = 0;
-		}
+		unwind2(q, base + mc[i].at, mc[i].c.len, &mc[i].c.fr, mc[i].lsda, mc[i].e.kind);   /* (keeps the LSDA) */
+		mc[i].lsda = 0;
 	}
 	for (size_t i = 0; i < ntc; i++)
 		if (tc[i].name) {
 			unwind2(q, base + tc[i].at, tc[i].c.len, &tc[i].c.fr, tc[i].lsda, tc[i].e.kind);
-			if (tc[i].lsda) {
-				q->lsdas = xrealloc(q->lsdas, (q->nlsdas + 1) * sizeof *q->lsdas);
-				q->lsdas[q->nlsdas++] = tc[i].lsda;
-				tc[i].lsda = 0;
-			}
+			tc[i].lsda = 0;
 			q->ctiered++;
 		}
 	if (q->gdb && (nmc || ntc)) {   /* MIR's and the tiered code: one object */

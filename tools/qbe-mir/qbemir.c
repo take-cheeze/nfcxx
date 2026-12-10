@@ -119,9 +119,16 @@ struct QbeMir {
 	struct Export { char *name; MIR_item_t item; void *addr; } *exp;   /* addr: an over-aligned datum (item 0) */
 	size_t nexp;
 	/* Path B's `# pathb-startup .init_array|.fini_array PRIO SYM` lines: the constructors qbemir_init runs and the
-	   destructors it registers with atexit, by priority and then in the order of the units */
+	   destructors it registers (__cxa_atexit with dso), by priority and then in the order of the units */
 	struct Startup { int fini, prio; size_t seq; MIR_item_t item; void *addr; } *st;   /* (addr: from the image) */
 	size_t nst;
+	/* the context's __dso_handle: the destructors of its code (.fini_array, C++ statics) are registered with it, so
+	   that qbemir_fini runs them (__cxa_finalize) before qbemir_free frees the code. inited: qbemir_init has run;
+	   finished: qbemir_fini has; keep: what the code imports that registers a handler qbemir_fini cannot run (atexit,
+	   a thread_local destructor), which makes qbemir_fini refuse */
+	char dso;
+	int inited, finished;
+	const char *keep;
 	/* data aligned beyond 16 bytes, which MIR cannot place: qbemir allocates them, and their pointers are copied in
 	   after linking from MIR ref data items that hold the same references */
 	void **mem;
@@ -175,6 +182,10 @@ struct QbeMir {
 	int gdb;
 	void **gdbobj;
 	size_t ngdbobj;
+	/* line numbers for it: the units' dbgfile names (a function's lines are marks, MIR_new_mark_insn, whose id is its
+	   file's number + 1 in the high half and its line in the low half; see "debuggers") */
+	char **dfile;
+	size_t ndfile;
 	/* Path B's inline asm helpers (`# pathb-text` lines, qbemir-elf.c): the units' assembly text (each piece once),
 	   and the object it was assembled and loaded into at link time */
 	char *asmtext;
@@ -203,6 +214,14 @@ struct QbeMir {
 	size_t ntier, ntiered;
 	int tierbroken;
 	double tierms;
+	/* tiering in the background (qbemir_tierbg): the helper thread, the hot functions it has to make (their entries,
+	   in order), and its lock and wake-up */
+	int tierbg, bgstarted, bgstop;
+	pthread_t bgthread;
+	pthread_mutex_t bglock;
+	pthread_cond_t bgcond;
+	void **bgq;
+	size_t nbgq, bgat;
 	char err[1024];
 };
 
@@ -234,12 +253,28 @@ static int64_t rt_cas_l(int64_t *p, int64_t e, int64_t d)
 }
 
 /* Path B's helpers (scripts/pathb-ssa-build's ASM_HELPERS, appended to its assembly as weak functions): the same here,
-   after the units' own definitions. __pathb_retaddr, __pathb_frameaddr and __pathb_sp read the caller's frame as QBE
-   lays it out; they are not provided (a unit that uses them fails to link). */
+   after the units' own definitions. */
 static void pb_nop(void) {}
 static void pb_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void pb_check(int cond, int code) { (void)code; if (cond) abort(); }
 static uint64_t pb_rdtsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (uint64_t)hi << 32 | lo; }
+
+/* __builtin_return_address(0), __builtin_frame_address(0) and a global register variable on rsp: Path B's
+   __pathb_retaddr, __pathb_frameaddr and __pathb_sp, the same instructions as its assembly helpers. The first two read
+   the caller's rbp, which is its frame pointer in MIR's code as in QBE's: a function that calls them is not a leaf, so
+   it has a frame, and with the code hook set MIR keeps the frame pointer in every function with a frame. Its prologue
+   (mov %rbp,-8(%rsp); lea -8(%rsp),%rbp) makes the frame record that push %rbp; mov %rsp,%rbp makes: the caller's rbp
+   at 0(%rbp), the return address at 8(%rbp). A function that calls them is not inlined by MIR's link (see
+   pbframefn), and the sljit tier refuses it (its rbp is not a frame pointer). __pathb_sp is the caller's rsp at the
+   call, in any code. */
+#if defined(__x86_64__)
+void qbemir_pb_retaddr(void), qbemir_pb_frameaddr(void), qbemir_pb_sp(void);
+__asm__(".text\n"
+        ".p2align 4\n.hidden qbemir_pb_retaddr\nqbemir_pb_retaddr:\n\tmovq 8(%rbp), %rax\n\tret\n"
+        ".p2align 4\n.hidden qbemir_pb_frameaddr\nqbemir_pb_frameaddr:\n\tmovq %rbp, %rax\n\tret\n"
+        ".p2align 4\n.hidden qbemir_pb_sp\nqbemir_pb_sp:\n\tleaq 8(%rsp), %rax\n\tret\n");
+#define PB_FRAME 1
+#endif
 
 /* ---- exceptions ----
    MIR writes no unwind information, so qbemir does, when MIR's generator has made a function (MIR_gen_set_code_hook,
@@ -286,6 +321,21 @@ rt_eh_take(void)
 }
 
 static long *rt_eh_flag(void) { return &eh_has; }
+
+/* for qbesljit.c: this thread's eh_has (initial-exec: at the same offset from the thread pointer in every thread), and
+   the number of calls with a landing pad from which a function tests it rather than eh_pending (EHSHARED, or
+   QBEMIR_EHSHARED in the environment) */
+long *qmsl_ehflag(void) { return &eh_has; }
+
+#define EHSHARED 16    /* (QBEMIR_EHSHARED in the environment: another threshold, for tests) */
+int
+qmsl_ehshared(void)
+{
+	static int min = -1;
+	if (min < 0)
+		min = getenv("QBEMIR_EHSHARED") && *getenv("QBEMIR_EHSHARED") ? atoi(getenv("QBEMIR_EHSHARED")) : EHSHARED;
+	return min;
+}
 
 static int64_t rt_eh_sel(void) { return (int64_t)eh_sel; }
 
@@ -411,9 +461,18 @@ rt_tls_base(QTls *t)
 	return tlsnew(t);
 }
 
-/* the linker's __dso_handle (a module's identity for __cxa_atexit, which C++ static destructors register with): one for
-   all the code MIR makes */
+/* the linker's __dso_handle (a module's identity for __cxa_atexit, which C++ static destructors register with): each
+   context has its own (QbeMir.dso, resolve); this one is for code linked outside any context */
 static char dso_handle;
+
+/* what code can import that registers a handler with no module identity, or one per thread (a thread_local object's
+   destructor, run when its thread exits): __cxa_finalize cannot run them early, so a context whose code imports one is
+   never finished (qbemir_fini) */
+static const char *const keepsyms[] = {
+	"atexit", "on_exit", "at_quick_exit", "__cxa_thread_atexit", "__cxa_thread_atexit_impl", "pthread_atfork",
+};
+extern int __cxa_atexit(void (*)(void *), void *, void *);
+extern void __cxa_finalize(void *);
 
 static struct { const char *name; void *addr; } rtsyms[] = {
 	{"__dso_handle", (void *)&dso_handle},
@@ -431,6 +490,11 @@ static struct { const char *name; void *addr; } rtsyms[] = {
 	{"__pathb_fence", (void *)pb_fence},
 	{"__pathb_rdtsc", (void *)pb_rdtsc},
 	{"pathb_check", (void *)pb_check},
+#ifdef PB_FRAME
+	{"__pathb_retaddr", (void *)qbemir_pb_retaddr},
+	{"__pathb_frameaddr", (void *)qbemir_pb_frameaddr},
+	{"__pathb_sp", (void *)qbemir_pb_sp},
+#endif
 	{"qbemir.xadd.w", (void *)rt_xadd_w},
 	{"qbemir.xadd.l", (void *)rt_xadd_l},
 	{"qbemir.cas.w", (void *)rt_cas_w},
@@ -470,6 +534,12 @@ resolve(const char *name)
 		return p;
 	if (linking && linking->asmobj && (p = asmobj_sym(linking->asmobj, name)))
 		return p;
+	if (linking && strcmp(name, "__dso_handle") == 0)
+		return &linking->dso;
+	if (linking && !linking->keep)
+		for (size_t n = 0; n < sizeof keepsyms / sizeof keepsyms[0]; n++)
+			if (strcmp(name, keepsyms[n]) == 0)
+				linking->keep = keepsyms[n];
 	for (size_t n = 0; n < sizeof rtsyms / sizeof rtsyms[0]; n++)
 		if (strcmp(rtsyms[n].name, name) == 0)
 			return rtsyms[n].addr;
@@ -1290,7 +1360,20 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 	if (q->gdb) {
 		const char *nm = MIR_item_name(c, f);
 		const unsigned char *x = q->nframes > f0 ? q->frames[f0] : 0;
-		gdbkeep(q, qbemir_gdb_add(1, &nm, &code, &len, &x));
+		/* the line table: a row per mark that reached the code, the last of those at one offset */
+		QbemirGdbLine *ln = fr->nmarks ? xrealloc(0, fr->nmarks * sizeof *ln) : 0;
+		size_t nln = 0;
+		for (size_t k = 0; k < fr->nmarks; k++) {
+			uint64_t id = fr->marks[k].id;
+			if ((id >> 32) == 0 || (id >> 32) > q->ndfile || fr->marks[k].offset >= len)
+				continue;
+			if (nln && ln[nln - 1].addr == (uintptr_t)code + fr->marks[k].offset)
+				nln--;
+			ln[nln++] = (QbemirGdbLine){(uintptr_t)code + fr->marks[k].offset, (uint32_t)(id >> 32) - 1, (uint32_t)id};
+		}
+		QbemirGdbExtra ex = {.files = (const char *const *)q->dfile, .nfile = q->ndfile, .lines = ln, .nline = nln};
+		gdbkeep(q, qbemir_gdb_addx(1, &nm, &code, &len, &x, nln ? &ex : 0));
+		free(ln);
 	}
 }
 
@@ -1325,6 +1408,8 @@ static DatRec *dats;
 static size_t ndat;
 static Fn **fns;
 static size_t nfn;
+static uint32_t *fnfile;   /* each function's dbgfile: its number in the context's dfile + 1, or 0 */
+static uint32_t curfile;   /* the parser's last dbgfile, as fnfile has it */
 static Typ *typs;     /* a copy of QBE's typ[] (parse() frees its own at the end of the unit) */
 static int ntyps;
 
@@ -1489,10 +1574,34 @@ onfunc(Fn *fn)
 					max = i->arg[n].val;
 	keeptyp(max);
 	fns = xrealloc(fns, (nfn+1) * sizeof fns[0]);
+	fnfile = xrealloc(fnfile, (nfn+1) * sizeof fnfile[0]);
+	fnfile[nfn] = curfile;
 	fns[nfn++] = fn;   /* QBE's function pools are not freed until the unit is done */
 }
 
-static void ondbgfile(char *f) { (void)f; }
+/* `dbgfile "NAME"`: the source file of the functions after it, for their line numbers (only when the context
+   registers its code with a debugger) */
+static void
+ondbgfile(char *f)
+{
+	QbeMir *q = adding;
+	size_t n;
+
+	curfile = 0;
+	if (!q || !q->gdb)
+		return;
+	size_t l = strlen(f);
+	char *nm = l >= 2 && f[0] == '"' && f[l - 1] == '"' ? strndup(f + 1, l - 2) : strdup(f);   /* (QBE keeps the quotes) */
+	f = nm;
+	for (n = 0; n < q->ndfile && strcmp(q->dfile[n], f) != 0; n++)
+		;
+	if (n == q->ndfile) {
+		q->dfile = xrealloc(q->dfile, (n + 1) * sizeof *q->dfile);
+		q->dfile[q->ndfile++] = nm;
+	} else
+		free(nm);
+	curfile = (uint32_t)n + 1;
+}
 
 /* ---- the System V classification of an aggregate (QBE's amd64/sysv.c) ---- */
 typedef struct {
@@ -1602,7 +1711,7 @@ blktype(AClass *a, int *gp, int *fp)
 static MIR_context_t ctx;
 /* tls: -1, or a thread-local symbol: its offset in the block (the unit's own datum, no item), TLS_IMPORT (another
    unit's: item is the import resolved to its offset) */
-typedef struct Sym1 { char *name; MIR_item_t item; Fn *fn; int64_t tls; struct Sym1 *next; } Sym1;
+typedef struct Sym1 { char *name; MIR_item_t item; Fn *fn; int pbframe; int64_t tls; struct Sym1 *next; } Sym1;   /* pbframe: fn calls pbframesym */
 #define TLS_IMPORT (-2)
 static Sym1 *symtab[1024];
 static int nproto;
@@ -1635,6 +1744,7 @@ symset(const char *name, MIR_item_t item)
 		s = xrealloc(0, sizeof *s);
 		s->name = strdup(name);
 		s->fn = 0;
+		s->pbframe = 0;
 		s->tls = -1;
 		h = shash(name);
 		s->next = symtab[h];
@@ -1685,7 +1795,11 @@ itemof(const char *name)
 			fail("$%s is thread-local data, referred to without thread", name);
 		if (t) {
 			char nm[64];
-			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)(t->item ? t->item->addr : t->addr));
+			void *a = t->item ? t->item->addr : t->addr;
+			for (size_t n = 0; adding && n < adding->ntier; n++)   /* a function tiered already: its MIR code */
+				if (adding->tier[n].entry == a && adding->tier[n].code)
+					a = adding->tier[n].code;
+			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)a);
 			it = MIR_new_import(ctx, nm);
 			symset(name, it);
 			return it;
@@ -1710,6 +1824,7 @@ static MIR_reg_t scratch;
 static int nreg;
 static Ref *cxaddr, *cxexp;   /* cmpxchg0's address and expected value, by the pair's temporary */
 static MIR_reg_t tlsb;        /* this thread's block of thread-local data, asked for on entry (see "thread-local data") */
+static uint32_t fnline;       /* the function's dbgfile (fnfile) when its dbgloc lines become marks, else 0 */
 
 /* the function's exception tables (see "exceptions"): ehkind 1 for the C++ tables (ehtype, ehpad, ehunwind, ...), 2 for
    a cleanup landing pad (eh.lp); the pads by index (padof: by block id, -1), each with its dispatch label; the call
@@ -1724,7 +1839,6 @@ static Site *sites;
 static size_t nsites;
 static MIR_reg_t ehp, ehs, ehflag;
 static int ehshared;   /* the test of this thread's eh_has, and each pad's dispatch shared (see "exceptions") */
-#define EHSHARED 16    /* (QBEMIR_EHSHARED in the environment: another threshold, for tests) */
 
 static MIR_type_t
 kty(int k)
@@ -2127,18 +2241,43 @@ fnres(Fn *f, MIR_type_t *rt)
 /* a function of the unit called by name: MIR binds the call to it (and may inline it), so the call's results follow
    the definition, whatever the IL's call says (QBE lets a call take a value its callee does not return) */
 static Fn *
-calleefn(Ref r)
+calleefn(Ref r, int *pbframe)
 {
 	Con *c;
 	Sym1 *s;
 	char *nm;
 
+	*pbframe = 0;
 	if (rtype(r) != RCon || (c = conof(r))->type != CAddr || c->bits.i || (c->sym.type & SThr))
 		return 0;
 	nm = symname(str(c->sym.id));
 	s = symfind(nm);
 	free(nm);
+	if (s && s->fn)
+		*pbframe = s->pbframe;
 	return s ? s->fn : 0;
+}
+
+/* Path B's helpers that read the frame of the function that calls them (see PB_FRAME) */
+static int
+pbframesym(const char *s)
+{
+	return strncmp(s, "__pathb_", 8) == 0
+	    && (strcmp(s + 8, "retaddr") == 0 || strcmp(s + 8, "frameaddr") == 0 || strcmp(s + 8, "sp") == 0);
+}
+
+/* a function that calls one: MIR's link must not inline it into its callers, whose frame the helper would read */
+static int
+pbframefn(Fn *f)
+{
+	for (Blk *b = f->start; b; b = b->link)
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			if (i->op == Ocall && rtype(i->arg[0]) == RCon) {
+				Con *c = &f->con[i->arg[0].val];
+				if (c->type == CAddr && !c->bits.i && pbframesym(str(c->sym.id)))
+					return 1;
+			}
+	return 0;
 }
 
 /* a function with exception tables (ehsetup's kinds) */
@@ -2201,8 +2340,9 @@ call(Ins *i, Ins *a0, Ins *a1)
 	Ins *a;
 	int nres = 0, nvar = 0, nop = 0, vararg = 0, gp = 0, fp = 0, aggr = 0, inmem = 0, cn, filled = 0, hasenv = 0;
 	Fn *cf;
+	int cfpb;
 
-	cf = calleefn(i->arg[0]);
+	cf =calleefn(i->arg[0], &cfpb);
 	vars = xrealloc(0, (a1 - a0 + 2) * sizeof vars[0]);
 	ops = xrealloc(0, (a1 - a0 + 6) * sizeof ops[0]);
 	nop = 2;   /* the proto and the callee go first */
@@ -2282,8 +2422,8 @@ call(Ins *i, Ins *a0, Ins *a1)
 		st->proto = ops[0].u.ref;
 	}
 	/* not inlined by MIR's link (a direct call of a small function may be): a call site's callee would leave its LSDA,
-	   and a callee with exception tables its own pads */
-	if ((entry || (cf && fnhaseh(cf))) && ops[1].mode == MIR_OP_REF) {
+	   and a callee with exception tables its own pads; a callee of a frame helper (pbframefn) would read this frame */
+	if ((entry || (cf && (fnhaseh(cf) || cfpb))) && ops[1].mode == MIR_OP_REF) {
 		MIR_reg_t fr = newreg(MIR_T_I64);
 		EMIT(MIR_MOV, RG(fr), ops[1]);
 		ops[1] = RG(fr);
@@ -2476,7 +2616,10 @@ instr(Ins *i)
 		helpercall(k == Kw ? "qbemir.cas.w" : "qbemir.cas.l", k, to, 3, a);
 		return;
 	}
-	case Odbgloc:
+	case Odbgloc:   /* a line's mark, for a debugger's line table (see "debuggers"); nothing otherwise */
+		if (fnline && i->arg[0].val > 0)
+			MIR_append_insn(ctx, fitem, MIR_new_mark_insn(ctx, (uint64_t)fnline << 32 | (uint32_t)i->arg[0].val));
+		return;
 	case Onop:
 		return;
 	case Oehptr:
@@ -2813,6 +2956,209 @@ needtls(Fn *f)
 	return 0;
 }
 
+/* whether r is a thread-local symbol (this thread's block is needed to make its address) */
+static int
+thrref(Fn *f, Ref r)
+{
+	return rtype(r) == RCon && f->con[r.val].type == CAddr && (f->con[r.val].sym.type & SThr);
+}
+
+/* where a function asks for this thread's block (qbemir.tls.base): the nearest common dominator of the blocks that use
+   it, moved out of loops, so that a path that does not touch thread-local data does not pay the call. 0: nowhere;
+   f->start: on entry (an env parameter is read there, before any other IL code can run). The uses: a thread-local
+   symbol among an instruction's arguments, a jump's, or a successor's phi argument from the block (its copy is made
+   at the end of the block), and a call with an env argument. Loops are natural loops (a back edge to a block that
+   dominates its source); an edge that goes back in depth-first order to a block that does not dominate its source (an
+   irreducible loop) puts the call on entry. */
+static Blk *
+tlswhere(Fn *f, const char *reach)
+{
+	int nb = f->nblk, nuse = 0, nrpo = 0, n, changed;
+	Blk **byid, *b, *d;
+
+	if (!needtls(f))
+		return 0;
+	for (b = f->start; b; b = b->link)
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			if (i->op == Opare)
+				return f->start;
+	byid = xrealloc(0, (nb + 1) * sizeof *byid);
+	int *use = calloc(nb + 1, sizeof *use), *rpo = xrealloc(0, (nb + 1) * sizeof *rpo),
+	    *ord = xrealloc(0, (nb + 1) * sizeof *ord), *idom = xrealloc(0, (nb + 1) * sizeof *idom),
+	    *nsucc = calloc(nb + 1, sizeof *nsucc), **succ = calloc(nb + 1, sizeof *succ), *st = xrealloc(0, (nb + 1) * sizeof *st),
+	    *sti = calloc(nb + 1, sizeof *sti), *npred = calloc(nb + 1, sizeof *npred), **pred = calloc(nb + 1, sizeof *pred),
+	    *inloop = calloc(nb + 1, sizeof *inloop);
+	if (!use || !nsucc || !succ || !sti || !npred || !pred || !inloop)
+		fail("out of memory");
+	for (n = 0; n <= nb; n++)
+		ord[n] = idom[n] = -1;
+	/* the edges (reachable's: jumps, a jump table's, a call's landing pad) and the uses */
+	for (b = f->start; b; b = b->link) {
+		byid[b->id] = b;
+		if (!reach[b->id])
+			continue;
+		Blk *s[2] = {b->s1, b->s2};
+		int entry, pad;
+#define EDGE(x) do { Blk *x_ = (x); if (x_) { succ[b->id] = xrealloc(succ[b->id], (nsucc[b->id] + 1) * sizeof **succ); \
+		succ[b->id][nsucc[b->id]++] = x_->id; } } while (0)
+		for (int k = 0; k < 2; k++) {
+			EDGE(s[k]);
+			if (s[k])
+				for (Phi *p = s[k]->phi; p; p = p->link)
+					for (uint a = 0; a < p->narg; a++)
+						if (p->blk[a] == b && thrref(f, p->arg[a]))
+							use[b->id] = 1;
+		}
+		for (uint t = 0; t < b->ntab; t++)
+			EDGE(b->tab[t]);
+		if (thrref(f, b->jmp.arg))
+			use[b->id] = 1;
+		curblk = b;
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++) {
+			if (i->op == Oarge || thrref(f, i->arg[0]) || thrref(f, i->arg[1]))
+				use[b->id] = 1;
+			if (i->op == Ocall && (pad = callsite(i, &entry)) >= 0 && entry)
+				EDGE(pads[pad]);
+		}
+#undef EDGE
+		nuse += use[b->id];
+	}
+	d = 0;
+	if (!nuse)   /* (in unreachable blocks only) */
+		goto out;
+	d = f->start;
+	/* depth-first order from the entry (iterative), then dominators (Cooper, Harvey and Kennedy) in reverse postorder */
+	n = 0;
+	st[n++] = f->start->id;
+	ord[f->start->id] = -2;   /* on the stack */
+	while (n) {
+		int v = st[n - 1];
+		if (sti[v] < nsucc[v]) {
+			int w = succ[v][sti[v]++];
+			if (ord[w] == -1) {
+				ord[w] = -2;
+				st[n++] = w;
+			}
+			continue;
+		}
+		n--;
+		rpo[nrpo++] = v;   /* postorder, reversed below */
+	}
+	for (int k = 0; k < nrpo / 2; k++) {
+		int t = rpo[k];
+		rpo[k] = rpo[nrpo - 1 - k];
+		rpo[nrpo - 1 - k] = t;
+	}
+	for (int k = 0; k < nrpo; k++)
+		ord[rpo[k]] = k;
+	for (int k = 0; k < nrpo; k++)
+		for (int e = 0; e < nsucc[rpo[k]]; e++) {
+			int w = succ[rpo[k]][e];
+			pred[w] = xrealloc(pred[w], (npred[w] + 1) * sizeof **pred);
+			pred[w][npred[w]++] = rpo[k];
+		}
+	idom[f->start->id] = f->start->id;
+	do {
+		changed = 0;
+		for (int k = 1; k < nrpo; k++) {
+			int v = rpo[k], nd = -1;
+			for (int e = 0; e < npred[v]; e++) {
+				int p = pred[v][e];
+				if (idom[p] < 0)
+					continue;
+				if (nd < 0) {
+					nd = p;
+					continue;
+				}
+				int x = p, y = nd;
+				while (x != y) {
+					while (ord[x] > ord[y])
+						x = idom[x];
+					while (ord[y] > ord[x])
+						y = idom[y];
+				}
+				nd = x;
+			}
+			if (nd >= 0 && idom[v] != nd) {
+				idom[v] = nd;
+				changed = 1;
+			}
+		}
+	} while (changed);
+	/* the loops: for each back edge u -> h, the blocks that reach u without passing h */
+	for (int k = 0; k < nrpo; k++) {
+		int u = rpo[k];
+		for (int e = 0; e < nsucc[u]; e++) {
+			int h = succ[u][e], x, top;
+			if (ord[h] > ord[u])
+				continue;
+			for (x = u; x != h && x != idom[x]; x = idom[x])
+				;
+			if (x != h)   /* irreducible: on entry */
+				goto out;
+			char *seen = calloc(nb + 1, 1);
+			if (!seen)
+				fail("out of memory");
+			inloop[h] = seen[h] = 1;
+			top = 0;
+			if (!seen[u]) {
+				seen[u] = 1;
+				st[top++] = u;
+			}
+			while (top) {
+				int v = st[--top];
+				inloop[v] = 1;
+				for (int p = 0; p < npred[v]; p++)
+					if (!seen[pred[v][p]]) {
+						seen[pred[v][p]] = 1;
+						st[top++] = pred[v][p];
+					}
+			}
+			free(seen);
+		}
+	}
+	/* the nearest common dominator of the uses, then out of every loop it is in */
+	int c = -1;
+	for (int k = 0; k < nrpo; k++) {
+		int v = rpo[k];
+		if (!use[v])
+			continue;
+		if (c < 0) {
+			c = v;
+			continue;
+		}
+		int x = v, y = c;
+		while (x != y) {
+			while (ord[x] > ord[y])
+				x = idom[x];
+			while (ord[y] > ord[x])
+				y = idom[y];
+		}
+		c = x;
+	}
+	while (inloop[c] && c != f->start->id)
+		c = idom[c];
+	d = byid[c];
+out:
+	for (n = 0; n <= nb; n++) {
+		free(succ[n]);
+		free(pred[n]);
+	}
+	free(byid); free(use); free(rpo); free(ord); free(idom); free(nsucc); free(succ); free(st); free(sti);
+	free(npred); free(pred); free(inloop);
+	return d;
+}
+
+/* the call of qbemir.tls.base into tlsb */
+static void
+tlscall(void)
+{
+	MIR_type_t rt = MIR_T_P;
+	MIR_var_t arg = {MIR_T_P, "t", 0};
+	EMIT(MIR_CALL, MIR_new_ref_op(ctx, proto(0, 1, &rt, 1, &arg)), MIR_new_ref_op(ctx, itemof("qbemir.tls.base")),
+	     RG(tlsb), MIR_new_ref_op(ctx, itemof("qbemir.tls.desc")));
+}
+
 static MIR_item_t
 function(Fn *f)
 {
@@ -2827,6 +3173,10 @@ function(Fn *f)
 
 	fn = f;
 	name = symname(f->name);
+	fnline = 0;
+	for (size_t k = 0; k < nfn; k++)
+		if (fns[k] == f)
+			fnline = fnfile[k];
 	/* results: the first return found (the IL's returns of a function agree) */
 	if (f->retty >= 0) {
 		typclass(&ac, f->retty);
@@ -2881,15 +3231,13 @@ function(Fn *f)
 			p->visit = (int)newreg(kty(p->cls));
 	}
 	/* this thread's block of thread-local data, for the function's thread-local symbols and its env parameter or
-	   arguments, once on entry (see "thread-local data") */
+	   arguments: asked for once, on entry or in the block tlswhere picks (see "thread-local data") */
 	tlsb = 0;
-	if (needtls(f)) {
-		MIR_type_t rt = MIR_T_P;
-		MIR_var_t arg = {MIR_T_P, "t", 0};
+	Blk *tlsat = tlswhere(f, reach);
+	if (needtls(f))
 		tlsb = newreg(MIR_T_I64);
-		EMIT(MIR_CALL, MIR_new_ref_op(ctx, proto(0, 1, &rt, 1, &arg)), MIR_new_ref_op(ctx, itemof("qbemir.tls.base")),
-		     RG(tlsb), MIR_new_ref_op(ctx, itemof("qbemir.tls.desc")));
-	}
+	if (tlsat == f->start)
+		tlscall();
 	/* the parameters into their temporaries */
 	parreg = 0;
 	(void)parreg;
@@ -2905,10 +3253,7 @@ function(Fn *f)
 	}
 	ehshared = 0;
 	if (ehkind && npads) {   /* the calls with a landing pad: how to test after them */
-		static int min = -1;
-		int n = 0, entry;
-		if (min < 0)
-			min = getenv("QBEMIR_EHSHARED") && *getenv("QBEMIR_EHSHARED") ? atoi(getenv("QBEMIR_EHSHARED")) : EHSHARED;
+		int min = qmsl_ehshared(), n = 0, entry;
 		for (b = f->start; b && n < min; b = b->link) {
 			if (!reach[b->id])
 				continue;
@@ -2932,6 +3277,8 @@ function(Fn *f)
 		MIR_append_insn(ctx, fitem, blbl[b->id]);
 		for (Phi *p = b->phi; p; p = p->link)
 			EMIT(movk(p->cls), RG(tmpreg(p->to.val)), RG((MIR_reg_t)p->visit));
+		if (tlsat && b == tlsat && b != f->start)
+			tlscall();
 		i = b->ins;
 		if (b == f->start)
 			i += npar;
@@ -3189,6 +3536,9 @@ unitclear(void)
 	ndat = 0;
 	free(fns);
 	fns = 0;
+	free(fnfile);
+	fnfile = 0;
+	curfile = 0;
 	nfn = 0;
 	for (int n = 0; n < ntyps; n++) {
 		free(typs[n].name);
@@ -3222,6 +3572,7 @@ qbemir_new(int opt)
 	q->tierup = getenv("QBEMIR_TIERUP") && *getenv("QBEMIR_TIERUP") ? atol(getenv("QBEMIR_TIERUP")) : TIERUP;
 	if (q->tierup < 0)
 		q->tierup = 0;
+	q->tierbg = getenv("QBEMIR_TIERBG") && atoi(getenv("QBEMIR_TIERBG")) > 0;
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
@@ -3233,6 +3584,15 @@ qbemir_tierup(QbeMir *q, long count)
 	if (q->linked || q->nunit || count < 0)
 		return -1;
 	q->tierup = count;
+	return 0;
+}
+
+int
+qbemir_tierbg(QbeMir *q, int on)
+{
+	if (q->linked || q->nunit)
+		return -1;
+	q->tierbg = on;
 	return 0;
 }
 
@@ -3699,7 +4059,10 @@ tiermake(QbeMir *q, struct Tier *t)
 	return code;
 }
 
-/* an sljit function is hot (qbesljit_tier): its MIR code, made now unless it was */
+static int tierbgadd(QbeMir *, void *);
+
+/* an sljit function is hot (qbesljit_tier): its MIR code, made now unless it was (or queued for the helper thread:
+   0 for now) */
 static void *
 tierhot(void *arg, void *entry)
 {
@@ -3707,6 +4070,8 @@ tierhot(void *arg, void *entry)
 	struct Tier *t = 0;
 	void *code;
 
+	if (q->tierbg && tierbgadd(q, entry))
+		return 0;
 	pthread_mutex_lock(&qlock);
 	for (size_t n = 0; n < q->ntier && !t; n++)
 		if (q->tier[n].entry == entry)
@@ -3718,6 +4083,75 @@ tierhot(void *arg, void *entry)
 	code = t ? t->code : 0;
 	pthread_mutex_unlock(&qlock);
 	return code;
+}
+
+/* Tiering in the background (qbemir_tierbg): tierhot queues the function's entry under the queue's own lock and
+   returns at once, its thread going on in sljit's code (it does not wait for qlock, which a tier-up in progress holds
+   for as long as MIR takes). The context's helper thread takes the queue in order and makes each function's MIR code
+   under qlock as tierhot would (serialized as before with every unit added, link, lazy generation and other
+   tier-up), then points the function's stub at it (qbesljit_retarget). qbemir_free stops the thread, after the
+   function it is making, if any (the others stay sljit's). */
+static void *
+tierbgrun(void *arg)
+{
+	QbeMir *q = arg;
+
+	for (;;) {
+		pthread_mutex_lock(&q->bglock);
+		while (q->bgat == q->nbgq && !q->bgstop)
+			pthread_cond_wait(&q->bgcond, &q->bglock);
+		void *entry = q->bgstop ? 0 : q->bgq[q->bgat++];
+		pthread_mutex_unlock(&q->bglock);
+		if (!entry)
+			return 0;
+		pthread_mutex_lock(&qlock);
+		for (size_t n = 0; n < q->ntier; n++) {
+			struct Tier *t = &q->tier[n];
+			if (t->entry != entry)
+				continue;
+			if (!t->tried && !q->tierbroken) {
+				t->tried = 1;
+				if ((t->code = tiermake(q, t)))
+					qbesljit_retarget(q->sl, t->entry, t->code);
+			}
+			break;
+		}
+		pthread_mutex_unlock(&qlock);
+	}
+}
+
+/* entry queued for the helper thread, started on the first; 0 when it cannot start (tierhot makes it then) */
+static int
+tierbgadd(QbeMir *q, void *entry)
+{
+	static pthread_mutex_t start = PTHREAD_MUTEX_INITIALIZER;
+	int ok = 1;
+
+	pthread_mutex_lock(&start);
+	if (!__atomic_load_n(&q->bgstarted, __ATOMIC_ACQUIRE)) {
+		ok = 0;
+		if (!pthread_mutex_init(&q->bglock, 0)) {
+			if (!pthread_cond_init(&q->bgcond, 0)) {
+				if (!pthread_create(&q->bgthread, 0, tierbgrun, q))
+					ok = 1;
+				else
+					pthread_cond_destroy(&q->bgcond);
+			}
+			if (!ok)
+				pthread_mutex_destroy(&q->bglock);
+		}
+		if (ok)
+			__atomic_store_n(&q->bgstarted, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&start);
+	if (!ok)
+		return 0;
+	pthread_mutex_lock(&q->bglock);
+	q->bgq = xrealloc(q->bgq, (q->nbgq + 1) * sizeof *q->bgq);
+	q->bgq[q->nbgq++] = entry;
+	pthread_cond_signal(&q->bgcond);
+	pthread_mutex_unlock(&q->bglock);
+	return 1;
 }
 
 static int addil(QbeMir *, const char *, const char *, size_t, int);
@@ -3836,6 +4270,7 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 			qbesljit_tier(q->sl, q->tierup, tierhot, q);
 		for (size_t n = 0; n < nfn; n++) {
 			const char *why;
+			qbesljit_srcfile(q->sl, q->gdb && fnfile[n] ? q->dfile[fnfile[n] - 1] : 0);
 			slcode[n] = qbesljit_fn(q->sl, fns[n]);
 			if (!slcode[n] && (why = qbesljit_forced(q->sl)))
 				fail("@%s: the sljit tier refuses it (QBEMIR_SLJIT_FORCE): %s", fns[n]->name, why);
@@ -3865,6 +4300,7 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)slcode[n]);
 		symset(s, slcode && slcode[n] ? MIR_new_import(ctx, nm) : MIR_new_forward(ctx, s));
 		symfind(s)->fn = fns[n];
+		symfind(s)->pbframe = pbframefn(fns[n]);
 		free(s);
 	}
 	for (size_t n = 0; n < ndat; n++) {
@@ -3994,6 +4430,10 @@ link1(QbeMir *q, int lazy)
 		return -1;
 	}
 	tiered = q->sl && q->ntier;
+	/* line numbers for a debugger: all the code made now, so that a breakpoint by line finds its line in a function
+	   not called yet (a debugger takes the next line it knows of in the file, in a function made already) */
+	if (q->gdb && q->ndfile)
+		lazy = 0;
 	failjb = &jb;
 	if (setjmp(jb)) {
 		failjb = old;
@@ -4105,11 +4545,14 @@ void
 qbemir_init(QbeMir *q)
 {
 	/* ascending priority, then unit order, as the native .init_array; destructors run in the reverse of that order,
-	   as .fini_array does, and after anything atexit registered later (the constructors' own destructors first) */
+	   as .fini_array does, and after anything registered later (the constructors' own destructors first). With the
+	   context's dso handle: at exit, or by qbemir_fini (a function of no argument called with one, as glibc's atexit
+	   does) */
+	q->inited = 1;
 	qsort(q->st, q->nst, sizeof *q->st, stcmp);
 	for (size_t n = 0; n < q->nst; n++)
 		if (q->st[n].fini)
-			atexit((void (*)(void))q->st[n].addr);
+			__cxa_atexit((void (*)(void *))q->st[n].addr, 0, &q->dso);
 	for (size_t n = 0; n < q->nst; n++)
 		if (!q->st[n].fini)
 			((void (*)(void))q->st[n].addr)();
@@ -4125,14 +4568,44 @@ qbemir_dump(QbeMir *q, FILE *f)
 	MIR_output(q->ctx, f);
 }
 
+int
+qbemir_fini(QbeMir *q)
+{
+	if (!q->inited || q->finished)
+		return 0;
+	if (q->keep) {
+		snprintf(q->err, sizeof q->err, "the code imports %s: a handler it registers cannot be run before exit", q->keep);
+		return -1;
+	}
+	q->finished = 1;
+	__cxa_finalize(&q->dso);
+	return 0;
+}
+
 void
 qbemir_free(QbeMir *q)
 {
 	if (!q)
 		return;
+	if (q->inited && !q->finished)   /* not finishable: its handlers would run freed code at exit, so it stays */
+		if (qbemir_fini(q) != 0)
+			return;
+	if (q->bgstarted) {   /* the helper thread of tiering in the background: stopped first */
+		pthread_mutex_lock(&q->bglock);
+		q->bgstop = 1;
+		pthread_cond_signal(&q->bgcond);
+		pthread_mutex_unlock(&q->bglock);
+		pthread_join(q->bgthread, 0);
+		pthread_cond_destroy(&q->bgcond);
+		pthread_mutex_destroy(&q->bglock);
+	}
+	free(q->bgq);
 	for (size_t n = 0; n < q->ngdbobj; n++)   /* before the code goes */
 		qbemir_gdb_remove(q->gdbobj[n]);
 	free(q->gdbobj);
+	for (size_t n = 0; n < q->ndfile; n++)
+		free(q->dfile[n]);
+	free(q->dfile);
 	if (q->c2mir)
 		c2mir_finish(q->ctx);
 	if (q->geninit)

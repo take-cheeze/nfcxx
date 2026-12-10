@@ -21,3 +21,39 @@ function l $outer(l %a, l %b, d %x, w %w) {
 	%s =l add %r, %a
 	ret %s
 }
+
+# Dynamic allocs: one on a loop, of a size known only at run time. Each iteration's is new memory (a list through
+# them), alive until the return, which frees them all; an exception that unwinds the frame frees them too (the host
+# checks that malloc's use does not grow). The result: the list's sum, 1000 for each block not 16-aligned, then $mid.
+export
+function l $dynloop(l %n, l %c) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%h =l phi @start 0, @loop %p
+	%sz =l add %i, 4096
+	%p =l alloc16 %sz
+	storel %h, %p
+	%q =l add %p, 8
+	storel %i, %q
+	%i1 =l add %i, 1
+	%cc =w csltl %i1, %n
+	jnz %cc, @loop, @walk
+@walk
+	%x =l phi @loop %p, @walk %y
+	%s =l phi @loop 0, @walk %s2
+	%xv =l add %x, 8
+	%v =l loadl %xv
+	%al =l and %x, 15
+	%bad =w cnel %al, 0
+	%badl =l extuw %bad
+	%pen =l mul %badl, 1000
+	%s1 =l add %s, %v
+	%s2 =l add %s1, %pen
+	%y =l loadl %x
+	%more =w cnel %y, 0
+	jnz %more, @walk, @call
+@call
+	%r =l call $mid(l %s2, l %c)
+	ret %r
+}
