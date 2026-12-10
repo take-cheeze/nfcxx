@@ -120,6 +120,18 @@ back = OD.capture(attn_model.call(3))[0].calls.map(&:name)
 check(back.size == 3 && back[0].start_with?("nx_matmul_") && back[1].start_with?("nx_softmax_") && back[2].start_with?("nx_matmul_"),
       "attention fallback for per-query-head values: #{back.inspect}")
 
+# an int8 table with a scale per row, read by Gather (the --loop embedding): its codes and scales are weight regions, made
+# when the blob is written
+tab_q, tab_s = Random.new(4).bytes(16 * 128), (0...16).map { |i| 0.01 * (i + 1) }.pack("e*")
+gm = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [
+  OM::Node.new("DequantizeLinear", "", "dq", %w[tq ts], ["tab"], { "axis" => 0 }),
+  OM::Node.new("Gather", "", "ga", %w[tab ids], ["y"], { "axis" => 0 })
+], { "tq" => OM::Tensor.new("tq", OM::INT8, [16, 128], tab_q), "ts" => OM::Tensor.new("ts", OM::FLOAT, [16], tab_s) },
+  [OM::Value.new("ids", OM::INT64, [8])], [OM::Value.new("y", OM::FLOAT, [8, 128])], {}))
+gcap = OD.capture(gm)[0]
+gw = gcap.regions.select(&:data)
+check(gw.map(&:bytes) == [tab_q, tab_s] && gw.all? { |r| r.nbytes == r.bytes.bytesize }, "Gather's int8 table and scales as weight regions")
+
 # the refusals name the op
 bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Erf", "", "e", ["x"], ["y"], {})], {},
                                                     [OM::Value.new("x", OM::FLOAT, [8, 128])], [OM::Value.new("y", OM::FLOAT, [8, 128])], {}))
