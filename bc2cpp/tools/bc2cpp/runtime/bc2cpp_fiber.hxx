@@ -220,8 +220,15 @@ static mrb_value bc2cpp_pins(mrb_state* M) {
   return cached;
 }
 
-static void bc2cpp_unpin(mrb_state* M) {
-  mrb_ary_clear(M, bc2cpp_pins(M));
+// A run ends (it yields or its last frame finishes) by dropping the pins. They
+// are this runtime's own: of their values only the run's result can still be
+// held past here, in the caller's register, so it alone is rooted (as a by-name
+// call's result is). The preamble's mrb_ary_clear (GC_KEEP_OVERWRITTEN) would
+// root every pin, a root per parked frame; the parenthesised name is mruby's own
+// resize, and length 0 keeps the buffer for the next run's pins.
+static void bc2cpp_unpin(mrb_state* M, mrb_value result) {
+  bc2cpp_root(M, result);
+  (mrb_ary_resize)(M, bc2cpp_pins(M), 0);
 }
 
 [[maybe_unused]] static mrb_value bc2cpp_prologue_park(
@@ -303,9 +310,23 @@ static void bc2cpp_fiber_data_free(mrb_state* M, void* p) {
 // mruby has no mark callback for a data object, so the fiber carries a hidden
 // Array of the values its frames hold (added with bc2cpp_fiber_ref), rebuilt
 // after every step.
+// A parked frame adds its values to the pins (bc2cpp_prologue_park), once per
+// call of a resumable method, so the push takes the store-and-barrier case
+// in place, as ARY_WRITE_INLINE's bc2cpp_ary_push does: libmruby's own push is
+// not inlined.
 static void bc2cpp_fiber_ref(mrb_state* M, mrb_value refs, mrb_value v) {
-  if (!mrb_immediate_p(v))
-    mrb_ary_push(M, refs, v);
+  if (mrb_immediate_p(v))
+    return;
+  struct RArray* a = mrb_ary_ptr(refs);
+  // (no mrb_likely: this header is copied as it is, and BC2CPP_BRANCH_HINTS=0
+  // output carries no hint; branch_hints_check)
+  if (!ARY_EMBED_P(a) && !ARY_SHARED_P(a) && !mrb_frozen_p(a) &&
+      a->as.heap.len < a->as.heap.aux.capa) {
+    a->as.heap.ptr[a->as.heap.len++] = v;
+    mrb_field_write_barrier(M, (struct RBasic*)a, mrb_basic_ptr(v));
+    return;
+  }
+  mrb_ary_push(M, refs, v);
 }
 
 static void bc2cpp_fiber_refresh(mrb_state* M,
@@ -529,7 +550,7 @@ static mrb_value bc2cpp_fiber_run(mrb_state* M, void* userdata) {
           bc2cpp_fiber_error(M, "attempt to yield on a not resumed fiber");
         fiber->transferred = by_transfer_site;
         bc2cpp_fiber_refresh(M, args->self, fiber);
-        bc2cpp_unpin(M);
+        bc2cpp_unpin(M, out.value);
         return out.value;
       }
       case BC2CPP_STEP_CALL:
@@ -545,7 +566,7 @@ static mrb_value bc2cpp_fiber_run(mrb_state* M, void* userdata) {
         break;
     }
     if (!fiber->top) {
-      bc2cpp_unpin(M);
+      bc2cpp_unpin(M, out.value);
       return out.value;
     }
     resume = out.value;
