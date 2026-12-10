@@ -5395,7 +5395,10 @@ static ir_val ir_call(an_expr_node_ptr e)
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(ir_callee_fn_type(f)))
     return ir_gap(e->type, "call of a long double function on aarch64 (the C convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64)", 0, (int)eok_call);
   if (f->kind == enk_routine) {
-    const char *bsym = ir_builtin_sym(f->variant.routine.ptr->source_corresp.name);
+    /* a `__builtin_` name the unit defines itself (mrustc's C defines __builtin_ctz64 and __builtin_clz64) is the
+       unit's own function, not a built-in */
+    const char *bsym = f->variant.routine.ptr->function_def_number == NULL_function_def_number
+                           ? ir_builtin_sym(f->variant.routine.ptr->source_corresp.name) : NULL;
     ir_note(2, enk_routine, 1);
     if (bsym != NULL) {
       ir_val bv;
@@ -6109,7 +6112,10 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
           continue;
         }
         while (left > 0) {
+          /* the widest leaf that fits and is aligned where it lands: a 1-aligned union at an odd place in its struct
+             (mrustc's C: memchr's Prefilter, a 4-byte union at offset 2) takes narrower leaves, still INTEGER */
           unsigned long long chunk = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+          while (chunk > 1 && (base + off) % chunk != 0) chunk /= 2;
           if (*n >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
           lv[*n].off = base + off; lv[*n].kind = chunk == 8 ? 'l' : chunk == 4 ? 'w' : chunk == 2 ? 'h' : 'b'; (*n)++;
           off += chunk; left -= chunk;

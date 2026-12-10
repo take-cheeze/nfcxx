@@ -398,10 +398,13 @@ module Qbe
     "#{cls(t)}_#{body}"
   end
 
-  # The QBE symbol of a quoted SSA name: letters, digits, `_` and `.` stay; any other byte is escaped.
+  # The QBE symbol of a quoted SSA name: letters, digits, `_` and `.` stay, and `$` past the first byte (QBE reads it in
+  # a name, and C's own `$` names, mrustc's among them, must keep their spelling to link with gcc's objects); any other
+  # byte is escaped.
   def symbol(raw)
-    raw.delete('"').each_char.map do |c|
-      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." ? c : "_x#{c.ord.to_s(16)}_"
+    raw.delete('"').each_char.with_index.map do |c, i|
+      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." ||
+        (c == "$" && i > 0) ? c : "_x#{c.ord.to_s(16)}_"
     end.join
   end
 
@@ -2281,6 +2284,12 @@ end
           low = fresh
           @lines << "  #{low} =w extub #{raw}"
           @lines << "  #{dst} =w cnew #{low}, 0"
+        # A char or short result is defined in its low 8 or 16 bits only (gcc leaves the rest of %eax as it is, and
+        # mrustc's C returns u8 and u16 so): extend it to the register as a load of the type would.
+        elsif Qbe::EXT.key?(unqual(rv[1]))
+          raw = fresh
+          @lines << "  #{raw} =w #{call_text(rv)}"
+          @lines << "  #{dst} =w ext#{Qbe::EXT[unqual(rv[1])]} #{raw}"
         else
           @lines << "  #{dst} =#{c} #{call_text(rv)}"
         end
@@ -3544,10 +3553,12 @@ end
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"
       spec = f[4]
-      # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32) is passed as a pointer to
-      # the caller's copy, and this route only loads and stores through it (no aligned vector access), so 16 is enough for it.
-      # Any other alignment past 16 is refused for the module, as before.
-      memory_big = align == 32 && head(spec) == "memory"
+      # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32; crossbeam's
+      # CachePadded in mrustc's C: align 128) is passed as a pointer to the caller's copy, and this route only loads and
+      # stores through it (no aligned vector access), so 16 is enough for it. The limit: a by-value parameter's address in
+      # the callee is 16-aligned only (gcc realigns its copy); locals keep their alignment. Any other alignment past 16 is
+      # refused for the module, as before.
+      memory_big = [32, 64, 128].include?(align) && head(spec) == "memory"
       raise QbeUnsupported, "abi-type #{name}: alignment #{align}" unless [1, 2, 4, 8, 16].include?(align) || memory_big
       case head(spec)
       when "memory"
