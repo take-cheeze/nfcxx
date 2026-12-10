@@ -77,7 +77,8 @@ is not used (Path B always lowers to tables), so the configuration's `SETJMP_FUN
 `tests/poly/win32.sh` builds `tests/poly/sys.cpp` with the Lua backend twice on x86_64. Once with MinGW's g++, and once with
 Path B: `tests/poly/sys.cpp`, `lib/poly/nfcpoly.cpp`, `nfcpoly_lua.cpp`, `nfcpoly_sys.cpp` and the Lua sources (with `ldo.c` as
 C++) through `pathb-cc.rb --target=mingw64`. The win32metadata table is compiled by MinGW's gcc. It is 6 MB of generated
-initializers, over the front end's 300 s limit, so the program code is nfcxx's and that one data object is gcc's. Both builds run
+initializers, over the front end's 300 s limit. Path B does compile it with `--timeout=0`, in 44 minutes, and a program with
+everything compiled by Path B, the table included, passes the same 55 checks; the test keeps gcc for the table to stay fast. Both builds run
 under Wine, and both pass all 55 checks: the Win32 calls through `win32_call` and the metadata table, `Mem`, and exceptions
 thrown by host functions and caught across the script engine. `WIN32_COMPILERS=gcc` or `pathb` selects one. i686 is built by
 gcc only (Path B's i386 target is Linux's).
