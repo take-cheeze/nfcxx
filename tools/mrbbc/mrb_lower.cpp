@@ -452,6 +452,9 @@ struct Shared {
   // (they fill the slot the caller asked for), and the call sites, by body, whose returned instance is made in their slot
   std::map<const mrb::Irep *, std::set<std::size_t>> sret_news;
   std::map<const mrb::Irep *, std::set<std::size_t>> stk_srets;
+  // Return slots past the last act (sret_more): the news of each body in sret_news whose value is used before the RETURN
+  // gives it (the body's plan keeps them on the stack and does not move them at that RETURN)
+  std::map<const mrb::Irep *, std::set<std::size_t>> sret_late;
   std::map<const mrb::Irep *, FltBlk> flt_blk;  // Float block results: flt_blk's answers
   // Operator methods (opsend_prepare): the names of + - * / that a method body of the program defines with one parameter;
   // ADD .. DIV of those count as guarded calls of the name in esc_flow, and the lowered operator's slow path dispatches
@@ -9768,6 +9771,8 @@ void stk_deep_callees(Shared &sh) {
 // Before the lowering: the sealed positions of every body, then the new sites of each body that keep their instance on the
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
+
 void stk_prepare(Shared &sh, const mrb::Irep &root) {
   if (g_module_mode || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;  // (a 4-byte value holds no stack address)
   static const std::set<std::string> sees = {"binding", "local_variables", "local_variable_get", "local_variable_set", "eval",
@@ -9786,6 +9791,7 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   }
   sret_prepare(sh, bodies);
   stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
+  sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok) continue;
@@ -9856,12 +9862,15 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   const auto nw = sh.stk_news.find(&irep);
   const bool callee = sh.stk_callees.count(&irep) != 0;
   const auto sr = sh.stk_srets.find(&irep);
-  if (nw == sh.stk_news.end() && !callee && sr == sh.stk_srets.end()) return plan;
+  const auto lt = sh.sret_late.find(&irep);  // (news in the caller's slot used before their return: sret_more)
+  if (nw == sh.stk_news.end() && !callee && sr == sh.stk_srets.end() && lt == sh.sret_late.end()) return plan;
   if (oc.heap || oc.kind != Kind::Method) throw std::runtime_error("internal: a body of objects kept on the stack has no plan");
   const EscFlow f = esc_flow(sh, irep, esc_param_bits(irep));
   if (!f.ok) throw std::runtime_error("internal: a body of objects kept on the stack is not analyzed");
-  std::uint64_t sb = 0, cb = 0;
+  std::uint64_t sb = 0, cb = 0, late = 0;
   for (std::size_t i = 0; i < f.insns.size(); ++i) {
+    if (lt != sh.sret_late.end() && f.call[i].fresh && f.bit[i] >= 0 && lt->second.count(f.insns[i].pc) != 0)
+      late |= std::uint64_t{1} << f.bit[i];
     if (nw != sh.stk_news.end() && f.call[i].fresh && f.bit[i] >= 0 && nw->second.count(f.insns[i].pc) != 0) {
       sb |= std::uint64_t{1} << f.bit[i];
       plan.news.insert(f.insns[i].pc);
@@ -9874,6 +9883,7 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   if (callee) {
     for (unsigned p : sh.stk_sealed[&irep]) cb |= std::uint64_t{1} << p;
   }
+  sb |= late;
   const std::uint64_t t = sb | cb;
   auto holding = [&](std::size_t i, std::uint64_t bits) {
     std::vector<unsigned> v;
@@ -9890,7 +9900,7 @@ StkPlan stk_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
     for (unsigned r : stk_leaks(in, cl)) {
       if (r < f.N) kept |= f.in[i][r] & t;
     }
-    if (in.op == mrb::OP_RETURN) kept |= f.in[i][in.args[0]] & t;
+    if (in.op == mrb::OP_RETURN) kept |= f.in[i][in.args[0]] & t & ~late;  // (the caller's own: sret_more)
     if (in.op == mrb::OP_RETSELF) kept |= f.in[i][0] & t;
     if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) kept |= t;  // (it may do a later call's work: ary_fuse)
     if ((kept & cb) != 0) kept |= cb;
@@ -10026,6 +10036,8 @@ void sret_setup(Ctx &c, const mrb::Irep &irep) {
 // The request of a branch that calls method m at the call being lowered, when it is a site of the body's plan whose
 // instance is made in its slot and m a body that may make it there: the slot, asked right before the call.
 std::string sret_ask(Ctx &c, int m, const std::string &name) {
+  if (!c.sret.empty() && c.sret_pcs.count(c.pc) != 0 && sret_target(c.sh, m))  // (the slot passed on: sret_more)
+    return "(eval (call void &\"mrbbc_sret_ask\" " + c.sret + ")) ";
   if (c.stk == nullptr || !sret_target(c.sh, m) || c.sh.stk_srets.empty()) return "";
   const auto it = c.stk->srets.find(c.pc);
   if (it == c.stk->srets.end() || it->second != name) return "";
@@ -10033,6 +10045,111 @@ std::string sret_ask(Ctx &c, int m, const std::string &name) {
   if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
     c.raw_slots.emplace_back(rec, kObjRecBytes);
   return "(eval (call void &\"mrbbc_sret_ask\" $\"" + rec + "\")) ";
+}
+
+// Return slots past the last act (docs/notes/mrbbc-pathb.md, "Return slots past the last act"). A new whose value the body
+// uses before it returns it (`r = V.new(...); r.normalize!; r`), and a call whose method may make its instance in the slot
+// and whose value the body returns (`def add(o) = sum(o)`), fill the caller's slot too:
+//   - after such a new, up to the RETURN of its value, the code is straight (no jump lands in it), and no instruction reads
+//     self or a register that may hold a parameter: the slot's previous object may be one of them. Calls, operators, moves
+//     and loads may use the instance; the body's plan (stk_plan) keeps it on the stack as a site's, moves it to the heap at
+//     any use that might keep it, and leaves it alone at that RETURN, which gives it to the caller (sret_late);
+//   - such a call is followed only by MOVEs of its value and the RETURN of it, and the body asks its callee with the slot its
+//     own caller gave it (sret_ask), NULL when it was not asked.
+bool sret_late_ok(const EscFlow &f, std::size_t i, const std::vector<unsigned> &preds, bool prot) {
+  const std::uint64_t bit = std::uint64_t{1} << f.bit[i];
+  bool acts = false;
+  for (std::size_t j = i + 1; j < f.insns.size() && j < i + 64; ++j) {
+    const mrb::Insn &in = f.insns[j];
+    if (preds[j] != 1) return false;
+    // (RETURN and LOADL name R0 without reading self's object, and a send with a receiver reads only its class, for a
+    // protected method, when the program has one)
+    const bool r0 = in.op != mrb::OP_RETURN && in.op != mrb::OP_LOADL &&
+                    (prot || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0));
+    for (unsigned r : reg_use(in).use) {
+      if (r >= f.N || ((r != 0 || r0) && (f.in[j][r] & kEscBorrowed) != 0)) return false;
+    }
+    switch (in.op) {
+      case mrb::OP_RETURN: return acts && f.in[j][in.args.at(0)] == bit;
+      case mrb::OP_MOVE: case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1:
+      case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4:
+      case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32:
+      case mrb::OP_LOADSYM: case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+        break;
+      case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+      case mrb::OP_ADDI: case mrb::OP_SUBI:
+        if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !f.call[j].guarded) return false;
+        acts = true;
+        break;
+      default:
+        return false;
+    }
+    if (f.succ[j].size() != 1 || f.succ[j][0] != j + 1) return false;
+  }
+  return false;
+}
+
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
+  bool prot = false;
+  std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &r) {
+    for (const std::string &sym : r.syms) prot = prot || sym == "protected";
+    for (const mrb::Irep &k : r.reps) scan(k);
+  };
+  scan(root);
+  std::map<const mrb::Irep *, EscFlow> flows;
+  for (const mrb::Irep *b : bodies) {
+    const auto e = sh.esc.find(b);
+    if (e == sh.esc.end() || !e->second.ok || sh.dm_bodies.count(b) != 0 || !b->reps.empty()) continue;
+    EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    if (f.ok) flows.emplace(b, std::move(f));
+  }
+  for (const auto &bf : flows) {
+    const mrb::Irep *b = bf.first;
+    const EscFlow &f = bf.second;
+    std::vector<unsigned> preds(f.insns.size() + 1, 0);
+    for (std::size_t i = 0; i < f.insns.size(); ++i) {
+      for (std::size_t k : f.succ[i]) ++preds[k];
+    }
+    for (std::size_t i = 0; i < f.insns.size(); ++i) {
+      const EscCall &cl = f.call[i];
+      if (!cl.fresh || cl.self || f.bit[i] < 0 || !sret_late_ok(f, i, preds, prot)) continue;
+      sh.sret_news[b].insert(f.insns[i].pc);
+      sh.sret_late[b].insert(f.insns[i].pc);
+      // the bodies the instance is passed to before the return keep their plans (stk_deep_callees)
+      const std::uint64_t bit = std::uint64_t{1} << f.bit[i];
+      for (std::size_t j = i + 1; j < f.insns.size() && f.insns[j].op != mrb::OP_RETURN; ++j) {
+        if (!f.call[j].guarded) continue;
+        const std::vector<unsigned> ops = stk_operands(f.call[j]);
+        std::set<unsigned> P;
+        for (unsigned p = 0; p < ops.size(); ++p) {
+          if (ops[p] < f.N && (f.in[j][ops[p]] & bit) != 0) P.insert(p);
+        }
+        if (P.empty()) continue;
+        std::vector<int> safe;
+        std::set<const mrb::Irep *> callees;
+        stk_safe(sh, f.call[j].name, P, true, safe, &callees);
+        sh.stk_callees.insert(callees.begin(), callees.end());
+      }
+    }
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto &bf : flows) {
+      const mrb::Irep *b = bf.first;
+      const EscFlow &f = bf.second;
+      for (std::size_t i = 0; i < f.insns.size(); ++i) {
+        if (!sret_site(sh, f.call[i]) || f.bit[i] < 0) continue;
+        if (sh.sret_news.count(b) != 0 && sh.sret_news.at(b).count(f.insns[i].pc) != 0) continue;
+        unsigned r = f.call[i].a;
+        std::size_t j = i + 1;
+        for (; j < f.insns.size() && f.insns[j].op == mrb::OP_MOVE && f.insns[j].args.at(1) == r; ++j) r = f.insns[j].args.at(0);
+        if (j < f.insns.size() && f.insns[j].op == mrb::OP_RETURN && f.insns[j].args.at(0) == r) {
+          sh.sret_news[b].insert(f.insns[i].pc);
+          changed = true;
+        }
+      }
+    }
+  }
 }
 
 // Before the operator at the instruction being lowered (opsend_esc_call's): when the plans have a site there, its slow path
@@ -10061,6 +10178,7 @@ void opsend_begin(Ctx &c, const mrb::Insn &in) {
     }
   }
   if (c.stk != nullptr && c.stk->srets.count(c.pc) != 0) site = true;
+  if (!c.sret.empty() && c.sret_pcs.count(c.pc) != 0) site = true;  // (the slot passed on: sret_more)
   if (!site) return;
   c.op_send = in.args.at(0) + 1;
   c.op_name = name;
