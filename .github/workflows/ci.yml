@@ -1140,19 +1140,38 @@ jobs:
           path: build/bc2cpp/rpg-maker-clone
           key: bc2cpp-world-${{ runner.os }}-default-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
 
+      # The mrbbc lowerer with its stamp (scripts/setup-mrbbc.sh: about a minute to compile, one compiler). The script checks the
+      # stamp's digest (the compiler's version, the flags and every file the sources read), so a restored lowerer that is not
+      # this checkout's build is compiled again. Not the test job's cache of the driver's helpers: its Onigmo is the header and
+      # the archive alone, and the runtime objects of build/mrbbc/rt-cache are keyed on every header of that directory.
+      - name: Restore the mrbbc lowerer
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'scripts/setup-mrbbc.sh') }}
+
       - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
           git submodule update --init --depth 1 3rd/mruby-onig-regexp
+          # a restored lowerer is older than the checkout's sources, which would make every build that runs it (ensure_lower in
+          # bc2cpp/tools/script_world/mrbbc_build.rb) run setup-mrbbc.sh again; nothing built before it here lists it
+          [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
           scripts/setup-mrbbc.sh
           scripts/setup-slot-bytecode.sh
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --all
-          # scripts/mrb.rb's native builds (tests/mrb-mrbbc, below): the most-run scripts; worlds-mrbbc.list covers the rest
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-wgsl-emit --script=pathb-borrowck \
-            --script=pathb-c-emit --script=pathb-ssa
+          # the driver's helpers and scripts/mrb.rb's native builds (tests/mrb-mrbbc, below: the most-run scripts;
+          # worlds-mrbbc.list covers the rest), built at once (one process per helper, as many as processors)
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --all --script=pathb-wasm-emit --script=pathb-wgsl-emit \
+            --script=pathb-borrowck --script=pathb-c-emit --script=pathb-ssa
+          # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
+          bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
+          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
+          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           ruby tests/bc2cpp/slot_bytecode.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
@@ -1160,7 +1179,6 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_range_slices.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_with_object.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_native_kwargs.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
@@ -1236,13 +1254,39 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
-          MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
           bash tests/pathb-ssa/run.sh
-          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           CMDS
+
+      # The fork's mrbc that run_mrbc_rb.sh builds as the oracle (rake in the pinned world's 3rd/mruby: about a minute), kept
+      # per pin, runner image and gems. rake rebuilds what is older than its sources, so an oracle restored over a world
+      # fetched afresh is rebuilt. Restored after the native tests, which never had a built mruby in the world, and saved right
+      # after the build: the llvm-to-pathb step below builds the probe's mruby there too, and its bin/ is not the oracle's.
+      - name: Cache key of the fork's mrbc
+        id: oracle-key
+        run: echo "key=mrbc-rb-oracle-${{ runner.os }}-${{ runner.arch }}-$ImageOS-$ImageVersion-${{ hashFiles('tests/bc2cpp/fetch.sh', 'Gemfile.lock') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the fork's mrbc
+        id: oracle
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/bin
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/build
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/build_config/default.rb.lock
+          key: ${{ steps.oracle-key.outputs.key }}
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
+
+      - name: Save the fork's mrbc
+        if: steps.oracle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/bin
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/build
+            build/bc2cpp/rpg-maker-clone/3rd/mruby/build_config/default.rb.lock
+          key: ${{ steps.oracle-key.outputs.key }}
 
       # Compiling from the entry (docs/notes/mrbbc-world-dump.md): llvm-to-pathb.rb's script world, built with the world dump of
       # its boot (scripts/mrbbc-world-dump.rb in nfcast-rb, which needs the libuv installed above) as BC2CPP_WORLD_DUMP. The

@@ -6,6 +6,7 @@
 # Needs MRBC (SKIP otherwise). Two parts: the dump functions on the corpus (every file of bc2cpp/ and every gem's mrblib set,
 # in-process), and the command itself (subprocess) on a few inputs, including the fallback and failure behaviour.
 
+require 'etc'
 require 'tmpdir'
 require 'open3'
 require 'rbconfig'
@@ -81,10 +82,63 @@ inputs = sets.map { |name, files| [name, files] } + Dir.glob('bc2cpp/**/*.rb').s
 sample = Integer(ENV.fetch('MRBC_RB_CLI_SAMPLE', '1'))
 inputs = inputs.each_with_index.select { |(_, files), i| files.size > 1 || (i % sample).zero? }.map(&:first)
 
+# The oracle's runs (one mrbc process per input and combination, about 12000 in all) are what this part waits on: ORACLE_JOBS
+# inputs at a time have theirs run in threads, a window ahead of the checks, which stay one at a time in the order they print
+# (the dump functions run only on this thread; golden_test.rb has the same helper). FETCH runs the oracle for an item; the
+# block gets each item with its result.
+ORACLE_JOBS = Integer(ENV.fetch('MRBC_RB_ORACLE_JOBS', ''), exception: false) || Etc.nprocessors
+
+def each_with_oracle(items, fetch)
+  results = {}
+  lock = Mutex.new
+  ready = ConditionVariable.new
+  window = SizedQueue.new(ORACLE_JOBS * 4)
+  queue = Queue.new
+  items.each_with_index { |item, i| queue << [item, i] }
+  queue.close
+  workers = Array.new([ORACLE_JOBS, items.size].min) do
+    Thread.new do
+      loop do
+        # a place in the window before an item: the items are taken in order, so the next one to check always has one
+        window << true
+        job = queue.pop
+        break window.pop unless job
+
+        result = begin
+          [:ok, fetch.call(job[0])]
+        rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised on the checking thread
+          [:error, e]
+        end
+        lock.synchronize do
+          results[job[1]] = result
+          ready.broadcast
+        end
+      end
+    end
+  end
+  items.each_with_index do |item, i|
+    kind, value = lock.synchronize do
+      ready.wait(lock) until results.key?(i)
+      results.delete(i)
+    end
+    window.pop
+    raise value if kind == :error
+
+    yield item, value
+  end
+ensure
+  queue&.close
+  workers&.each(&:kill)
+end
+
 failures = 0
 checked = Hash.new(0)
 skipped = 0
-inputs.each do |name, paths|
+# [output, stderr, status] of the oracle per combination (it also runs on an input the emitter does not cover: not looked at)
+combos_oracle = lambda do |(_, paths)|
+  COMBOS.map { |flags, _| Open3.capture3(oracle, *flags, *paths, binmode: true) }
+end
+each_with_oracle(inputs, combos_oracle) do |(name, paths), oracle_runs|
   img = begin
     paths.size == 1 ? MrbcRb.compile(File.binread(paths.first), paths.first) : MrbcRb.compile_files(paths.map { |p| [File.binread(p), p] })
   rescue MrbcRb::Error
@@ -92,8 +146,7 @@ inputs.each do |name, paths|
     next
   end
   sources = paths.map { |p| [File.binread(p), p] }
-  COMBOS.each do |flags, make|
-    expected, err, st = Open3.capture3(oracle, *flags, *paths, binmode: true)
+  COMBOS.zip(oracle_runs).each do |(flags, make), (expected, err, st)|
     unless st.success?
       puts "  oracle failed for #{flags.join(' ')} #{name}: #{err[0, 80]}"
       next
