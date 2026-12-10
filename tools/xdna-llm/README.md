@@ -130,6 +130,14 @@ has no headroom to give up a core).
   bench that never ran the config call, so its block header was garbage and the scores loop was skipped.) Scalar fp32
   is soft-float on the core, so all softmax bookkeeping is vector masks. One Peano trap: vector values live across a
   branch holding the rescale came out wrong, so the softmax runs as two passes, the rare rescale in memory first.
+- An int8 cache would not pay. A core streams a FIFO from DDR at 12.4-13.5 GB/s whatever the object size (1-16 KB,
+  `fa/t_kvstream.py`-style probe: no per-object cost), and the stream overlaps compute: the kernel on one cached
+  block pair, nothing streaming, takes 1.25-1.27 us a block against 1.52-1.58 us streamed, so only ~0.29 us of the
+  8 KB block shows (a depth-4 FIFO: 0.04 us of it; it is the DMA's writes slowing the core, as with a synthetic
+  kernel: +0.17 us). Halving the bytes would save at most ~0.15 us of a 1.55 us block, less than an int8 -> bf16
+  dequantisation costs here (int <-> float conversions are emulated; only 7-bit codes convert for free, as the GEMV's
+  nibbles do). Long contexts are bound by the kernel's compute: 1.26 us is ~2.3 k cycles for 768 32-lane MACs (6
+  heads x (64 score + 64 PV)), about 3x the MAC count.
 - The host's attention (`--host-attn`, and the multi-row passes) reads the same bf16 cache: per (row, KV head) it
   takes the 6 query heads together, block by block, converting each v row once: 0.6-0.8 ms a layer for 8 rows at
   position 500 against 3.2-4.2 ms for the fp32 per-head loop before.
