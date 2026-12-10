@@ -8,7 +8,15 @@
 # Prints each runtime's frames per second (optcarrot's own, over the last 10 frames: the hot path).
 #   ruby mrbbc_run.rb BUNDLE ROM FRAMES CHECKSUM
 #   OPTCARROT_MRBBC_EXE=path  the executable to run instead of compiling the bundle (the bundle still runs on CRuby)
+#   OPTCARROT_MRBBC_IMAGE=0   leave out the world image check (on by default when the bundle is compiled here)
+#
+# The world image (docs/notes/mrbbc-world-image.md): the boot (the class bodies and Optcarrot::NES.new, which reads the ROM and
+# builds the emulator's tables) runs once in nfcast-rb, until Optcarrot::NES#run starts, and its world is linked into a second
+# executable built from the image's IR (scripts/mrbbc-world-image.rb --ir, --embed). That executable starts at NES#run: its
+# checksum must be the booted one's. The image holds the ROM and the frame count it was taken with. A second image, of one
+# frame, times the start: the same executable booting (MRBBC_WORLD_RESTORE=0) against restoring it (best of 3).
 require_relative '../script_world/mrbbc_build'
+require 'digest'
 require 'open3'
 require 'rbconfig'
 
@@ -19,6 +27,7 @@ rom = File.expand_path(rom)
 root = File.expand_path('../../..', __dir__)
 
 exe = ENV['OPTCARROT_MRBBC_EXE']
+image = ENV['OPTCARROT_MRBBC_IMAGE'] != '0' && (exe.nil? || exe.empty?)
 if exe.nil? || exe.empty?
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   exe = ScriptWorldMrbbcBuild.build(sources: [bundle], output: File.join(root, 'build/mrbbc-worlds/optcarrot/optcarrot'))
@@ -26,9 +35,9 @@ if exe.nil? || exe.empty?
               File.size(exe))
 end
 
-run = lambda do |label, command|
+run = lambda do |label, command, env = {}, count = frames|
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  out, err, status = Open3.capture3(*command, rom, frames, chdir: File.dirname(rom))
+  out, err, status = Open3.capture3(env, *command, rom, count, chdir: File.dirname(rom))
   seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   fps = out[/^fps: ([0-9.]+)$/, 1]
   checksum = out[/^checksum: (\d+)$/, 1]
@@ -49,4 +58,49 @@ if native_fps && cruby_fps
   puts format('mrbbc optcarrot: native %.2f fps, CRuby %.2f fps (hot path): %.2fx', native_fps.to_f, cruby_fps.to_f,
               native_fps.to_f / cruby_fps.to_f)
 end
-puts "PASS mrbbc optcarrot: checksum #{native_checksum}"
+
+# The world image of the boot up to NES#run with ROM and COUNT frames: IMAGE, and IR, the IR it was taken from (EMBED: the image
+# as C). Returns the seconds it took.
+take_image = lambda do |image_path, ir, count, embed = nil|
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  command = [RbConfig.ruby, File.join(root, 'scripts/mrbbc-world-image.rb'), bundle, '-o', image_path,
+             '--entry', 'Optcarrot::NES#run', '--ir', ir, *(embed ? ['--embed', embed] : []), '--', rom, count]
+  out, status = Open3.capture2e(*command)
+  abort "#{out.lines.last(10).join}FAIL mrbbc optcarrot: the world image at NES#run (#{count} frames) failed" unless status.success?
+  Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+end
+
+if image
+  dir = File.join(root, 'build/mrbbc-worlds/optcarrot')
+  img, ir, c = %w[optcarrot.img optcarrot-image.ir optcarrot-image.c].map { |f| File.join(dir, f) }
+  seconds = take_image.call(img, ir, frames, c)
+  puts format('world image at Optcarrot::NES#run: %.1f s to take; %d bytes', seconds, File.size(img))
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  image_exe = ScriptWorldMrbbcBuild.build(sources: [], output: File.join(dir, 'optcarrot-image'), ir: ir, extra_c: [c])
+  puts format('mrbbc build with the image linked: %.1f s; %d bytes', Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
+              File.size(image_exe))
+  # the image records its IR's digest; the restore checks it when asked
+  image_checksum, = run.call('mrbbc (from the world image)', [image_exe],
+                             { 'MRBBC_WORLD_RESTORE_PROGRAM' => Digest::SHA256.hexdigest(File.read(ir)) })
+  abort "FAIL: the world image's checksum #{image_checksum.inspect} != the booted #{native_checksum.inspect}" if image_checksum != native_checksum
+
+  # the start: one frame, booted by the same executable against restored from a one-frame image of the same program
+  one, one_ir = %w[optcarrot-1.img optcarrot-1.ir].map { |f| File.join(dir, f) }
+  take_image.call(one, one_ir, '1')
+  same = ->(path) { File.read(path).lines.drop(1) } # the first line names the work file the IR was lowered from
+  abort 'FAIL: the one-frame image was taken from another IR' unless same.call(one_ir) == same.call(ir)
+  best = lambda do |env|
+    Array.new(3) do
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      out, err, status = Open3.capture3(env, image_exe, rom, '1', chdir: File.dirname(rom))
+      abort "#{err}FAIL: one frame (#{env}) exited #{status.exitstatus.inspect}" unless status.success?
+      [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, out[/^checksum: (\d+)$/, 1]]
+    end.min_by(&:first)
+  end
+  boot_time, boot_sum = best.call('MRBBC_WORLD_RESTORE' => '0')
+  restore_time, restore_sum = best.call('MRBBC_WORLD_RESTORE' => one)
+  abort "FAIL: one frame booted gives checksum #{boot_sum.inspect}, restored #{restore_sum.inspect}" if boot_sum != restore_sum
+  puts format('mrbbc optcarrot start (one frame, best of 3): booted %.0f ms, from the world image %.0f ms (%d bytes)',
+              boot_time * 1000, restore_time * 1000, File.size(one))
+end
+puts "PASS mrbbc optcarrot: checksum #{native_checksum}#{image ? ', and from the world image' : ''}"

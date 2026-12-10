@@ -35,6 +35,9 @@ mkdir -p "$root/build/bc2cpp" # the logs live here also when BC2CPP_RPG_DIR keep
 # The native route (SCRIPT_WORLD_BACKEND=mrbbc): the native bundle (build_bundle.rb with OPTCARROT_NATIVE=1: no VM shims, the
 # mappers inlined) is the program, compiled by mrbbc (bytecode -> QBE -> native, with the libuv runtime for the ROM's file
 # I/O), run headless for the frames and compared with CRuby running the same bundle (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb).
+# Then from the world image (docs/notes/mrbbc-world-image.md): the boot runs once in nfcast-rb until Optcarrot::NES#run starts
+# (scripts/mrbbc-world-image.rb), a second executable with the image linked in starts at NES#run, and its checksum must be the
+# same; the log prints the start of one frame booted and restored. OPTCARROT_MRBBC_IMAGE=0 leaves the image out.
 # Needs QBE (scripts/setup-qbe.sh), the mrbbc lowerer (scripts/setup-mrbbc.sh) and libuv's development files.
 #   OPTCARROT_MRBBC_EXE=path  run this executable instead of compiling the bundle
 if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then

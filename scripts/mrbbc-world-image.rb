@@ -30,14 +30,23 @@ require_relative 'mrbbc-world-dump'
 module MrbbcWorldImage
   module_function
 
-  # the image as a C file: its bytes and their count, the weak symbols mrbbc_world_start looks for (mrbrt.c)
+  # the image as a C file: its bytes and their count, the weak symbols mrbbc_world_start looks for (mrbrt.c). The bytes are
+  # string literals (printable ASCII as itself, the rest as 3-digit octal escapes; no '?', for trigraphs), which a C compiler
+  # reads many times faster than a list of numbers: the 9 MB image of optcarrot compiles in about a second, not 12. The
+  # array has the bytes' count, so the literal's terminating NUL is not part of it (C99 6.7.8p14).
   def c_source(bytes, name)
     out = +"/* the world image of #{name} (scripts/mrbbc-world-image.rb): linked into the program, it is restored at its start */\n"
     out << "const unsigned long mrbbc_world_image_size = #{bytes.bytesize}UL;\n"
-    out << "const unsigned char mrbbc_world_image[#{[bytes.bytesize, 1].max}] = {"
-    bytes.each_byte.with_index { |b, i| out << (i % 24 == 0 ? "\n  " : '') << b.to_s << ',' }
-    out << "\n};\n"
+    if bytes.empty?
+      out << "const unsigned char mrbbc_world_image[1] = {0};\n"
+    else
+      out << "const unsigned char mrbbc_world_image[#{bytes.bytesize}] =\n"
+      bytes.each_byte.each_slice(64) { |line| out << '  "' << line.map { |b| C_BYTE[b] }.join << "\"\n" }
+      out << ";\n"
+    end
   end
+
+  C_BYTE = Array.new(256) { |b| b.between?(0x20, 0x7e) && !'"\\?'.include?(b.chr) ? b.chr : format('\\%03o', b) }.freeze
 
   def main(argv)
     out = nil

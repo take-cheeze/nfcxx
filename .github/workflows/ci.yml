@@ -746,6 +746,8 @@ jobs:
             - "scripts/driver-options.rb"
             # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
             - "scripts/mrbbc-world-dump.rb"
+            # the world image optcarrot's native route restores (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb)
+            - "scripts/mrbbc-world-image.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
