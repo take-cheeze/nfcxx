@@ -344,13 +344,50 @@ class Asm {
     return static_cast<int>(labels_.size()) - 1;
   }
   void bind(int l) {
+    // A jump to L that is the last instruction (other labels may have been bound after it) goes to the next one: it is taken out (its
+    // fix, its mark, and the lines from it on, so the code from here on keeps the line it was given last), and the labels bound after
+    // it move back to its start, which is now here.
+    bool after_jmp = jmp_label_ >= 0 && jmp_at_ + 5 == b.size();
+    if (after_jmp && jmp_label_ == l && !fixes_.empty() && fixes_.back().label == l && fixes_.back().at == jmp_at_ + 1) {
+      fixes_.pop_back();
+      for (long& at : labels_)
+        if (at == static_cast<long>(b.size())) at = static_cast<long>(jmp_at_);
+      b.resize(jmp_at_);
+      if (!starts.empty() && starts.back() == jmp_at_) starts.pop_back();
+      if (!lines.empty() && lines.back().pc >= jmp_at_) {
+        int line = lines.back().line;
+        while (!lines.empty() && lines.back().pc >= jmp_at_) lines.pop_back();
+        at_line(line);
+      }
+      ++jumps_dropped_;
+      after_jmp = false;
+    }
+    if (!after_jmp) jmp_label_ = -1;
+    // Code may jump here: the next load must not rely on what was stored before unless no jump lands on L (see load).
     labels_[static_cast<std::size_t>(l)] = static_cast<long>(b.size());
-    bound_at_ = b.size();  // code may jump here: the next load must not rely on what was stored before (see load)
   }
+  // The labels a jump lands on (in the fixes, the deopt entries' dispatch included), as the first pass found them: see load.
+  std::vector<bool> targets() const {
+    std::vector<bool> t(labels_.size(), false);
+    for (const Fix& f : fixes_) t[static_cast<std::size_t>(f.label)] = true;
+    return t;
+  }
+  void set_targets(const std::vector<bool>& t) { targets_ = t; }
+  // Whether every reload left out across a label (see load) was right: no jump of this pass lands on those labels.
+  bool reloads_ok() const {
+    std::vector<bool> t = targets();
+    for (int l : crossed_)
+      if (t[static_cast<std::size_t>(l)]) return false;
+    return true;
+  }
+  int reloads_dropped() const { return reloads_dropped_; }
+  int jumps_dropped() const { return jumps_dropped_; }
   void jmp(int l) {
     mark();
+    jmp_at_ = b.size();
     b.push_back(0xE9);
     rel32(l);
+    jmp_label_ = l;
   }
   void jcc(int cc, int l) {
     mark();
@@ -397,12 +434,28 @@ class Asm {
   }
   // REG = word K and word K = REG (REG is RAX, RCX or RDX): a memory access in REGS, or a register move when K is allocated.
   // A load of the word the instruction just before stored from the same register is left out: REG holds it already (`s = s + i`
-  // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no label was
-  // bound since (every jump lands on a label, a deopt's re-entry too), so no path reaches the load without passing the store. The
-  // reference is still counted (note), so the allocation is the same.
+  // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no path reaches
+  // the load without passing the store: every jump lands on a label (a deopt's re-entry too, through the dispatch at the end), so
+  // either no label was bound since, or none of those bound is a target. A label is bound before the jumps to it are all emitted
+  // (a loop's back edge, an entry made by a later site), so the targets are the first pass's (set_targets): the label numbers are
+  // the same in both passes, the allocation changes no control flow. The labels crossed are kept, and compile checks them against
+  // this pass's own jumps (reloads_ok), generating the code again without crossing any if one is a target after all. The reference
+  // is still counted (note), so the allocation is the same.
   void load(int reg, int k) {
     note(k);
-    if (stored_k_ == k && stored_reg_ == reg && stored_end_ == b.size() && bound_at_ != b.size()) return;
+    if (stored_k_ == k && stored_reg_ == reg && stored_end_ == b.size()) {
+      std::vector<int> here;  // the labels bound here
+      for (std::size_t l = 0; l < labels_.size(); ++l)
+        if (labels_[l] == static_cast<long>(b.size())) here.push_back(static_cast<int>(l));
+      bool any_target = false;
+      for (int l : here)
+        if (static_cast<std::size_t>(l) >= targets_.size() || targets_[static_cast<std::size_t>(l)]) any_target = true;
+      if (!any_target) {
+        crossed_.insert(crossed_.end(), here.begin(), here.end());
+        if (!here.empty()) ++reloads_dropped_;
+        return;
+      }
+    }
     int p = phys_of(k);
     if (p >= 0) mov_rr(reg, p);
     else mem_op(0x8B, reg, k);
@@ -612,9 +665,15 @@ class Asm {
   std::vector<long> refs_;      // word -> references (weighted by the loop depth) in the code emitted so far
   int depth_ = 0;
   int pushes_ = 0;              // see pushes()
-  // The last store (word, register, and the end of its instruction) and where a label was last bound: see load.
+  // The last store (word, register, and the end of its instruction), the targets of the first pass and the labels a load was left
+  // out across: see load. The last jump (its start and label): see bind.
   int stored_k_ = -1, stored_reg_ = -1;
-  std::size_t stored_end_ = static_cast<std::size_t>(-1), bound_at_ = static_cast<std::size_t>(-1);
+  std::size_t stored_end_ = static_cast<std::size_t>(-1);
+  std::vector<bool> targets_;
+  std::vector<int> crossed_;
+  int reloads_dropped_ = 0, jumps_dropped_ = 0;
+  std::size_t jmp_at_ = static_cast<std::size_t>(-1);
+  int jmp_label_ = -1;
 
   void note(int k) {
     if (static_cast<std::size_t>(k) >= refs_.size()) refs_.resize(static_cast<std::size_t>(k) + 1, 0);
@@ -2214,15 +2273,29 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     phys[static_cast<std::size_t>(k)] = kFirstAllocReg + next++;
   }
 
-  Gen g;
-  g.fr = &f;
-  g.a.set_phys(phys);
-  std::unique_ptr<Code> code(new Code());
-  code->kind = kind;
-  if (!top_level(g, loop, kind, *code) || !g.a.finish()) {
-    why = g.ok ? "internal: an unbound label" : g.why;
-    return nullptr;
+  // The second pass leaves out the reloads across the labels no jump of the first lands on (Asm::load); in the unexpected case that one
+  // of them is a target in the second pass, it is generated once more without crossing any label.
+  std::vector<bool> targets = g1.a.targets();
+  std::unique_ptr<Gen> gp;
+  std::unique_ptr<Code> code;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    gp.reset(new Gen());
+    gp->fr = &f;
+    gp->a.set_phys(phys);
+    if (attempt == 0) gp->a.set_targets(targets);
+    code.reset(new Code());
+    code->kind = kind;
+    if (!top_level(*gp, loop, kind, *code) || !gp->a.finish()) {
+      why = gp->ok ? "internal: an unbound label" : gp->why;
+      return nullptr;
+    }
+    if (gp->a.reloads_ok()) break;
+    if (attempt == 1) {
+      why = "internal: a reload left out across a label that is jumped to";
+      return nullptr;
+    }
   }
+  Gen& g = *gp;
   for (std::size_t k = 0; k < g.in_slots.size(); ++k) {
     code->in_slots.push_back(g.in_slots[k]);
     code->in_regs.push_back(g.in_regs[k]);
