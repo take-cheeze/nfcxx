@@ -42,7 +42,7 @@ scripts/setup-poly.sh     # mruby built with C++ exceptions for lib/poly (NFCXX_
 scripts/setup-poly-lua.sh # Lua 5.4 built with C++ exceptions for lib/poly (Python uses the system python3-dev)
 scripts/setup-poly-js.sh  # QuickJS-NG (plain C) for lib/poly
 scripts/setup-poly-go.sh  # yaegi, a Go interpreter, in a cgo shared library for lib/poly (needs Go >= 1.24 and the Go module proxy; one library for both back ends)
-tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document, an ffi module (Path B and gcc; docs/notes/poly.md)
+tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document, protobuf without protoc, an ffi module (Path B and gcc; docs/notes/poly.md)
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4, with the LuaJIT 3.0 syntax (both backends; docs/notes/ast.md, docs/notes/luajit.md)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)

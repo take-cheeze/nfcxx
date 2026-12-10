@@ -301,6 +301,7 @@ std::string inspect_of(const Var& v);
 std::string type_name_of(const Var& v);
 bool is_array_value(const Var& v);
 bool is_map_value(const Var& v);
+bool bytes_value(const Var& v, std::string& out);  // a string, or a script's bytes object (Lang::bytes)
 Impl* impl_for(const Var& v);  // the context a script value came from; throws if it has none or it is gone
 
 // ---- which C++ types are "values" (converted by copy) and which are registered classes (shared by reference) -----
@@ -496,6 +497,78 @@ struct FfiError : Error {
 // Bytes a script owns, to pass where C wants a pointer to memory it fills (FfiBuffer in scripts, ffi.buffer(n)).
 struct FfiBuffer {
   std::vector<unsigned char> bytes;
+};
+
+// ---- protobuf ----------------------------------------------------------------------------------------------------
+// A protobuf error: a .proto text that does not parse, an unknown type or field, a value of the wrong kind, malformed wire
+// bytes. what() starts with "protobuf: ".
+struct ProtoError : Error {
+  using Error::Error;
+};
+
+namespace detail {
+struct ProtoPool;  // nfcpoly.cpp
+}
+
+class ProtoMessage;
+
+// A set of message and enum types read from .proto text (proto2 and proto3: messages, nested types, enums, repeated and
+// packed fields, map<K, V>, oneof, optional), with no protoc and no generated code. A ProtoSchema is a handle: copies share
+// the same types, and types added later are seen by every copy and by the messages already parsed. Messages convert to and
+// from plain values: a map whose keys are the field names (or their JSON names), integers, floats, booleans, strings (bytes
+// fields: the raw bytes), enum names, arrays for repeated fields, and maps for map fields (keys as strings) and messages.
+class ProtoSchema {
+ public:
+  ProtoSchema();
+  // Adds the types of one .proto file. Type names resolve as protoc resolves them (the innermost scope first); a type that
+  // is not known yet is resolved when it is used, so files may come in any order. Throws ProtoError with the line.
+  ProtoSchema& add(std::string_view proto_text);
+  bool has(std::string_view type) const;  // a message type, by full name ("pkg.Outer.Inner")
+  std::vector<std::string> types() const;  // the message types, in the order they were declared
+
+  // VALUE (a map, a ProtoMessage, or a Json object) as the wire bytes of message TYPE. Fields are written in field number
+  // order; a proto3 field without presence is left out when it holds its default value.
+  std::string encode(std::string_view type, const Value& value) const;
+  // The bytes as plain values: the fields present on the wire, in declaration order. A missing field is absent.
+  Value decode(std::string_view type, std::string_view bytes) const;
+  // The bytes as a ProtoMessage that reads them lazily (the bytes are copied once and then shared).
+  ProtoMessage parse(std::string_view type, std::string bytes) const;
+  // The proto3 JSON mapping: lowerCamelCase names, 64-bit integers as strings, bytes as base64, enums by name.
+  std::string to_json(std::string_view type, std::string_view bytes) const;
+  // JSON text (either field names or JSON names; 64-bit integers as numbers or strings; bytes as base64) to wire bytes.
+  std::string from_json(std::string_view type, std::string_view json_text) const;
+
+ private:
+  friend class ProtoMessage;
+  std::shared_ptr<detail::ProtoPool> pool_;
+};
+
+// One message of one type over immutable wire bytes, read where it is asked for. Copying one, or passing one to a script of
+// any language, shares the bytes; a submessage is a view into the same bytes. After Context::enable_protobuf() the class is
+// "ProtoMessage" in every language.
+class ProtoMessage {
+ public:
+  ProtoMessage() = default;  // empty: type() is ""
+  const std::string& type() const;
+  bool has(std::string_view field) const;   // on the wire (a repeated or map field: at least one element)
+  // A field as a plain value. A field that is absent reads as its default (0, "", false, the first enum value, [] for a
+  // repeated field, {} for a map) unless it has presence (a message, proto2, `optional`, a oneof member): then nil.
+  Value get(std::string_view field) const;
+  std::optional<ProtoMessage> message(std::string_view field) const;  // a singular message field, as a view; nullopt if absent
+  std::vector<std::string> keys() const;     // the fields present, in declaration order
+  Value value() const;                       // ProtoSchema::decode of the bytes
+  std::string bytes() const;                 // the wire bytes of this message
+  std::string json() const;                  // ProtoSchema::to_json of the bytes
+  std::size_t size() const { return len_; }  // bytes of this message
+  ProtoSchema schema() const;
+
+ private:
+  friend class ProtoSchema;
+  friend struct detail::ProtoPool;
+  std::shared_ptr<detail::ProtoPool> pool_;
+  std::shared_ptr<const std::string> buf_;
+  std::uint32_t off_ = 0, len_ = 0;
+  int msg_ = -1;
 };
 
 namespace detail {
@@ -1003,6 +1076,18 @@ class Context {
   // pointer, nil for NULL. No structs by value, no callbacks. Nothing checks a declaration against the function: a wrong
   // prototype is a wrong call, as in C. docs/notes/poly.md, "ffi".
   Context& enable_ffi();
+
+  // Registers class ProtoMessage (above) and binds `protobuf`, a module object over SCHEMA (shared: types the host adds to
+  // it later are seen by the scripts, and the other way round). In every language (Go: capitalized):
+  //   protobuf.add(proto_text)            -- declare types; protobuf.has(type), protobuf.types()
+  //   bytes = protobuf.encode(type, v)    -- a map (or a ProtoMessage, or a Json object) to wire bytes
+  //   protobuf.decode(type, bytes)        -- wire bytes to plain values
+  //   m = protobuf.parse(type, bytes)     -- a ProtoMessage, read lazily: m.get(f), m.has(f), m.keys(), m.value(), m.bytes(),
+  //                                          m.json(), m.type(), m.size(); a message field comes back as another ProtoMessage
+  //   protobuf.to_json(type, bytes), protobuf.from_json(type, text)
+  // Wire bytes are a string: bytes in Python, a Uint8Array in JavaScript when they are not UTF-8 text. docs/notes/poly.md,
+  // "protobuf".
+  Context& enable_protobuf(ProtoSchema schema = ProtoSchema());
 
   detail::Impl* impl() const { return p_.get(); }  // for the language-specific accessors (nfcpoly_mruby.hpp, ...)
 

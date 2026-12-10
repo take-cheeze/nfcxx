@@ -11,15 +11,15 @@
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend> and DIR/ops-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
-#   POLY_PROGRAMS="host ops json ffi sql"   the test programs (default: host ops json ffi; json is tests/poly/json.cpp, maps and JSON;
-#                                  ffi is tests/poly/ffi.cpp, the ffi module). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#   POLY_PROGRAMS="host ops json ffi sql"   the test programs (default: host ops json ffi protobuf; json is tests/poly/json.cpp, maps and JSON;
+#                                  ffi is tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 langs=${POLY_LANGS:-"ruby lua python ast js go astro"}
-programs=${POLY_PROGRAMS:-"host ops json ffi"}
+programs=${POLY_PROGRAMS:-"host ops json ffi protobuf"}
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do

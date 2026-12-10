@@ -625,6 +625,19 @@ struct JsLang : Lang {
     if (v.kind() != Var::Script || v.handle()->lang != this) return false;
     return plain_object(static_cast<JHandle*>(v.handle())->v);
   }
+  bool bytes(const Var& v, std::string& out) override {  // a Uint8Array
+    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
+    JSValueConst x = static_cast<JHandle*>(v.handle())->v;
+    if (JS_GetTypedArrayType(x) != JS_TYPED_ARRAY_UINT8) return false;
+    std::size_t n = 0;
+    uint8_t* p = JS_GetUint8Array(ctx, &n, x);
+    if (!p) {
+      clear_exception();
+      if (n) return false;
+    }
+    out.assign(reinterpret_cast<const char*>(p), n);
+    return true;
+  }
 
   // ---- declarations ----
   Bound* new_bound(Callable* c, ClassInfo* ci = nullptr, const std::string& name = std::string()) {
