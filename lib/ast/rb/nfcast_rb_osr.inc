@@ -28,7 +28,7 @@ static const char kOsrSuffix[] = "__nfcast_osr";
 // call in compiled code when the function has an entry. True when the compiled continuation finished the call (f.ret is its
 // result).
 static bool osr_back_edge(Fn* fn, int label, Frame& f) {
-  Module* m = g_module;
+  Module* m = fn->mod;
   ++m->stats.back_edges;
   if (!fn->osr && m->hook_every && ++m->hook_count >= m->hook_every) {
     m->hook_count = 0;

@@ -17,7 +17,7 @@
 #
 # --qbe=PATH (or NFCXX_QBE) overrides the QBE binary (default build/qbe/qbe under the repository root); the flag wins.
 
-require "base64"
+# Base64 through pack("m0"): the base64 gem is not a default gem from Ruby 3.4
 require "open3"
 require "rbconfig"
 require "tmpdir"
@@ -319,7 +319,7 @@ def marker_asm(il, target, qbe_asm)
     # bytes and left a zero-filled gap in .init_array that glibc called (a NULL call at start-up).
     $target32 ? ["\t.section #{sect},\"aw\"", "\t.balign 4", "\t.long #{sym}"] : ["\t.section #{sect},\"aw\"", "\t.balign 8", "\t.quad #{sym}"]
   end
-  texts = il.scan(/^# pathb-text (\S+)$/).flatten.uniq.map { |b| Base64.strict_decode64(b) }
+  texts = il.scan(/^# pathb-text (\S+)$/).flatten.uniq.map { |b| b.unpack1("m0") }
   (weak + helpers + aliases + startup.flatten(1) + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
 end
 
@@ -636,7 +636,7 @@ def text_of_asm_decl(f)
 end
 
 asm_decl_markers = ir_forms.select { |f| head(f) == "asm-decl" }.map do |f|
-  "# pathb-text #{Base64.strict_encode64(text_of_asm_decl(f))}"
+  "# pathb-text #{[text_of_asm_decl(f)].pack("m0")}"
 end
 hidden_thunk_markers = (Qbe.hidden_thunks || {}).keys.map do |kind, sym, n|
   kind == "direct" ? "# pathb-hidden-thunk #{sym} #{n}" : "# pathb-hidden-ind #{n}"
