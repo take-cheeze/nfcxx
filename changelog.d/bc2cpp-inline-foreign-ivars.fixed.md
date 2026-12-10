@@ -1,0 +1,1 @@
+- bc2cpp: CALL_INLINE no longer inlines a callee that reads the ivar struct of a class another unit (gem) compiles; the caller's unit has no such struct, and the generated code did not compile (rpg-maker-clone's Wio and closed builds).
