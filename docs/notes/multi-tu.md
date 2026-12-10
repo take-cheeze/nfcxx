@@ -44,6 +44,15 @@ The third row is a GNU89 meaning: EDG expects `extern inline` to give an inlinab
   `c10::impl::raw_local_dispatch_key_set`). The `extern __inline__` names stay strong references: a weak one would not
   make the link pull the definition from an archive or keep its library `--as-needed`. ELF only.
 
+- gcc, interprocedural register allocation: `scripts/gcc-cc.rb` compiles a copy of the C without the COMDAT `__weak__`
+  attributes so that gcc may inline those functions (the `.weak` directives go back into the assembly). gcc then took
+  the unit's copy of a COMDAT function for the one that runs: with `-fipa-ra` (on at `-O2`) a caller kept values in
+  registers that its unit's copy leaves alone, though the call clobbers them under the ABI. The link keeps one copy per
+  symbol, and it may be another unit's, which does clobber them. nfcast-rb's `Builder::jump` held `here.end()` in `%rsi`
+  across `std::find<int*>`; in nfcpoly with all eight languages the link chose another unit's `std::find`, so a forward
+  `goto` was built as a backward one and a PHP file returned before its result was stored. That copy of the C is
+  compiled `-fno-ipa-ra -fno-ipa-stack-alignment` (gcc only: clang does no IPRA by default), which keeps the inlining.
+
 Entities that must be unique stay strong: ordinary functions and variables, and `static` / anonymous-namespace
 objects (one per TU). `tests/multi-tu/main.cpp` checks one `next_id()` counter (a local static of an inline
 function), one inline variable, one `Stats<int>::count`, separate `per_tu` copies, a polymorphic class used from
