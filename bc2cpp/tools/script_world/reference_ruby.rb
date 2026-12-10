@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 require 'rbconfig'
+require 'shellwords'
 
 # The CRuby command a script world compares its native build against, run once per case (thousands of times a world).
 #
@@ -9,6 +10,8 @@ require 'rbconfig'
 # flags: the same gem versions (prism, rbs, ...) are found in the same order, without RubyGems or Bundler starting.
 # error_highlight, did_you_mean and syntax_suggest do not depend on RubyGems (gem_prelude.rb loads them by their own
 # --enable flags), so an uncaught exception's report is unchanged. Outside Bundler the command is plain `ruby SCRIPT`.
+# Run as a script it prints the command as shell words (with `env` for RUBYOPT) for a shell suite to start Ruby tools with:
+#   read -ra fast_ruby < <(ruby bc2cpp/tools/script_world/reference_ruby.rb); "${fast_ruby[@]}" tool.rb ARGS
 module ScriptWorldReferenceRuby
   BUNDLER_OPT = /(?:\A|\s)-r\s*\S*bundler\/setup(?=\s|\z)/
 
@@ -33,4 +36,10 @@ module ScriptWorldReferenceRuby
         [{}, [RbConfig.ruby]]
       end
   end
+end
+
+if $PROGRAM_NAME == __FILE__
+  env, argv = ScriptWorldReferenceRuby.command
+  words = env.key?('RUBYOPT') ? ['env', env['RUBYOPT'] ? "RUBYOPT=#{env['RUBYOPT']}" : '-uRUBYOPT', *argv] : argv
+  puts Shellwords.join(words)
 end
