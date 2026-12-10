@@ -1099,9 +1099,11 @@ jobs:
 
       - name: Native QBE and C emitters
         run: |
-          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit --script=pathb-c-emit --check || {
+          # pathb-c-emit first: its build (re)builds build/mrbbc/mrbbc_lower when the restored one is older than the checkout's
+          # sources, which would leave a pathb-qbe-emit checked before it stale; checked after, it is refreshed (or rebuilt)
+          ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit --check || {
             sudo apt-get install -y -qq libuv1-dev pkg-config
-            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit --script=pathb-c-emit
+            bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit --script=pathb-qbe-emit
           }
           test -n "$(scripts/mrb.rb --which scripts/pathb-qbe-emit.rb)"
           test -n "$(scripts/mrb.rb --which scripts/pathb-c-emit.rb)"
