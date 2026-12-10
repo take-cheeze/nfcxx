@@ -92,7 +92,7 @@ The fib example from the design discussion translates in about 0.3 ms and links 
 | (none) | 48 | 18 (17 exception tables, 1 thread-local) | 0 | 0 |
 | `--eh-terminate` | 59 | 2 (thread-local) | 5 | 0 |
 
-The 5 that throw are the cases that test exceptions (`exceptions`, `eh_libstdcxx_throw`, `eh_exception_ptr`,
+`--eh-terminate -O0` and `--eh-terminate --eager -O3` give the same counts. The 5 that throw are the cases that test exceptions (`exceptions`, `eh_libstdcxx_throw`, `eh_exception_ptr`,
 `frame_share`, `throw_only_class_return`).
 
 **Cost.** A C test (qsort, a struct by value, snprintf, a 10^8-iteration loop) from Path B's IL: qbemir translates it in
