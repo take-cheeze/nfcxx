@@ -507,8 +507,8 @@ void StateImpl::out_of_memory() {
   // The handler needs room: the exception's traceback keeps the frames that hold the memory alive while it runs.
   std::size_t lim = S->heap_limit;
   if (lim) {
-    std::size_t room = lim / 8 > 64 * 1024 ? lim / 8 : 64 * 1024;
-    mem_grace = (bytes > lim ? bytes : lim) + room;
+    mem_room = lim / 8 > 64 * 1024 ? lim / 8 : 64 * 1024;
+    mem_grace = (bytes > lim ? bytes : lim) + mem_room;
   }
   // The garbage the failed work left is collected at the next safe point; the grace ends there if it was enough.
   interrupt = gc_wanted = true;
@@ -598,7 +598,8 @@ void StateImpl::collect(bool finalize) {
   bytes = live_bytes;
   measured = heap;
   S->stats.heap_bytes = bytes;
-  if (bytes <= S->heap_limit) mem_grace = 0;
+  // a reserve refusal leaves the heap just under the limit: the grace must outlast that
+  if (mem_grace && bytes + mem_room / 2 <= S->heap_limit) mem_grace = 0;
   gc_bytes = bytes * 2 > kGcMinBytes ? bytes * 2 : kGcMinBytes;
   if (S->heap_limit && gc_bytes > mem_ceiling()) gc_bytes = mem_ceiling();
   gc_wanted = false;

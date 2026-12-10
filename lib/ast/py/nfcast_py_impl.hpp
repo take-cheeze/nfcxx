@@ -363,9 +363,9 @@ struct StateImpl {
   std::size_t bytes = 0, gc_bytes = kGcMinBytes;
   std::size_t live_bytes = 0;  // what the last collection kept
   Obj* measured = nullptr;
-  // After a MemoryError with the heap past the limit: the bytes allowed until a collection gets back under it, so a handler
-  // can run.
-  std::size_t mem_grace = 0;
+  // After a MemoryError: the bytes allowed until a collection finds the heap well under the limit (half the extra room
+  // below it), so a handler can run.
+  std::size_t mem_grace = 0, mem_room = 0;
   static const std::size_t kGcMinBytes = 256 * 1024;
   std::unordered_map<std::string_view, Str*> interned;
   std::vector<Value> pins;
