@@ -1925,12 +1925,110 @@ blocks, strings, vec, nn and mandel benchmarks do not change.
 `ary_arg_index_send.rb` covers `send`, `public_send`, a receiver's method of the same name, a `method_missing`, and a call
 from a block. `rterr/ary_arg_index_item.rb` covers an error that a fused item raises.
 
-Not done:
+Not done (calls with a receiver and parameters passed on are in the next section):
 
-- a call with a receiver: its lookup is not a self call's, and it needs the same branch;
-- a parameter that the body passes on to another method that only indexes it;
 - a non-literal array argument, which already exists anyway;
 - arrays of more than 8 items.
+
+#### Array arguments passed on and calls with a receiver
+
+The previous section's request now also comes from two more places. The code is in `mrb_lower.cpp` (`vargs_sites`,
+`vargs_pass`, `vargs_pass_check`, `vargs_passed_args`, `emit_vargs_make`, `vargs_send_begin`, `vargs_send_end`) and in
+`mrbrt.c` (`mrbbc_vargs_pass`, `mrbbc_vargs_make`).
+
+**Calls with a receiver.** `vargs_sites` takes a blockless `SEND` as it takes an `SSEND`: `obj.dist([i, 1], [2, i])`,
+`Geo.dist(...)` (a class method), `self.dist(...)`. The candidates are the methods of the name in any class, as for a self
+call. The `SEND` case hands the site to `lower_send` through the context (`vargs_send_begin`). `lower_send`'s dispatch
+passes it to `emit_method_branches`, the same branch as a self call's, and `vargs_send_end` says whether it did. A
+receiver's call has more ways out than a self call: the lookup finds no program method (`id < 0`), and the builtin of the
+name runs on the registers (`[[1, 2]].include?([1, 2])` in a program that defines `include?`), or a native method runs on
+the argument vector. So the prelude of such a site (`VargsCall::recv`) makes each array in its register and copies it to
+the argument vector. Either path then sees the arrays, as before the change. Every other lowering of the `SEND` (the
+shared dispatcher's `find_and_call`, `send`, a `call` of a block value, a builtin the program does not define, ...)
+never gets to `emit_method_branches`, and `emit_vargs_fallback` makes the arrays in their registers at the start of the
+call's code. A private method (`pt.secret([1])`), a wrong count, a `nil` receiver and `method_missing` give an id that
+the site does not ask, so the arrays are made and the error or the call is the same.
+
+**Parameters passed on.** `def far(p, q) = dist(p, q) + 1` passes `p` to a method that only indexes it. `vargs_body`
+now also lets a parameter j through when it is read as `MOVE t j` and t is argument pos of a following `SEND` or `SSEND`
+(straight-line code, no jump lands in it, the instructions in between leave t alone), and some method of the call's name
+takes pos as values (`vargs_pass`, which records the pass in `VargsBody::passes`). `vargs_pass_check` then keeps the
+pass only when:
+
+- the parameter is passed on once;
+- the body jumps only forward, so the pass runs at most once per call (a callee that keeps the array gets one array,
+  made once);
+- no index of the parameter comes after the pass, because a callee that is not asked may change the array.
+
+A parameter that fails is not fused at all, as before. A passed parameter's slot keeps `kVargsCap` items, all a fused
+argument can have. At the pass site (`vargs_passed_args`), the argument is `VargsArg::param` = j. Whether it holds
+values is known only at run time, from j's bit in the frame's mask. So an asked branch calls `mrbbc_vargs_pass`, which
+asks with the length and items of j's slot when the bit is set. When the bit is clear, the method was given an array:
+the register holds it and the call passes it as usual. The prelude, and the fallback of another lowering, call
+`mrbbc_vargs_make`, which makes the array from the slot only when the bit is set. The site always handles a passed
+parameter. It asks only the methods that take every fused position (the literals that some method takes, and all the
+passed ones). Recursion through `vargs_body` (a method that passes a parameter to itself) sees the partial answer (no
+positions) and does not fuse.
+
+On a micro-benchmark of 50,000 rounds of `o.dist([i, 1], [2, i]) + Geo.dist([i, 2], [3, i]) + o.far([1, i], [i, 0])`
+(valgrind, layout 8, QBE), the count falls from 191.0 M to 155.3 M instructions (19%). `MRBBC_GC_STATS=2` shows array
+allocations falling from 300,000 to 0. The bench2 programs do not change (arrays makes only self calls, which were
+already fused).
+
+`ary_arg_recv.rb` covers an instance's method, a class method and `self.`'s, the main program's loop, passing on to
+self's and to another class's method, a pass after an index, a pass beside a literal, the cases that are not fused (an
+index after the pass, a pass in a loop, two passes), another class's method of the name that keeps its argument, a
+builtin of a name the program defines, `method_missing`, `__send__`, a private method, a wrong count, a `nil`
+receiver, and run-time redefinitions (to a method that keeps the array, which `far`'s pass then makes, and back to one
+that indexes it).
+
+Not done: `*args` (`vrest`) passed whole to a method that only indexes it. The rest's elements live in frame registers,
+not in a slot laid out as length and items, so it would need a third kind of argument; it did not fall out of the
+passing above.
+
+#### Lambdas reused in a loop
+
+`f = ->(x) { x * k }; t += f.(i)` in a loop body made a new Proc (a `Clo` of about 300 bytes, zeroed) on every round.
+The Proc of the previous round is dead by then, and the site now remakes it in place. The code is `clo_reuse_sites` in
+`mrb_lower.cpp` and `mrbbc_clo_recycle` in `mrbrt.c`.
+
+**The proof** (`clo_reuse_sites`, per function). A `LAMBDA` site qualifies when it writes a local L and every read of L
+in the function is `MOVE t L` to a temporary t that is the receiver of a blockless `SEND` of `call`, `lambda?`, `arity`
+or `parameters`, with no keywords, in straight-line code that no jump lands in. The instructions in between must leave
+t alone, and the program must not define any of those four names. The `SEND` writes t, so after it only L holds the
+Proc. No nested irep may read or set L as an upvar (a lambda that calls itself through L, for example). The function
+calls no method that reads locals (`binding`, `eval`, `instance_exec`, ...), and every instruction is one that `reg_use`
+models. Under these rules, nothing but L ever holds the Proc after a call. When the site runs again, L is the register
+it overwrites, so the Proc that its last run made is unreachable. The rule is the one of "Objects that do not escape"
+(only guarded uses, here builtins that keep nothing), but it needs no flow analysis: the uses are syntactic and the
+value has one home. A Proc that is stored (`out << f`), compared (`same.equal?(h)`), asked for its `object_id`, passed
+(`apply(f, x)`), returned, or read by a block keeps its own object, because its local has another read.
+
+**The run time.** The site's slot `clo<pc>` (reserved already, and unused by the runtime) now keeps the Proc that the
+site made last. It is a frame root, and it is nil on entry. Before the site's `mrbbc_block` or `mrbbc_lambda`, the
+lowering calls `mrbbc_clo_recycle(slot)`. The next `mrbbc_block` takes the slot's `Clo` instead of allocating one, sets
+the fields it always sets, and stores the value back in the slot. The fields it does not set (`lambda`, `lam_min`,
+`lam_max`, `disp`, `returns_here`, ...) were written by the same site the last time, and no use the proof allows
+changes them, so they are already right. A call does not keep its Proc: `mrbbc_call_any` yields it, and the block's
+frame record (`MrbbcGCFrame.clo`) holds it only while the call runs. Each activation of the function has its own slot, so
+recursion and fibers keep their own Procs.
+
+On the micro-benchmark `f = ->(x) { x * k }; t += f.(i)` (100,000 rounds; valgrind, layout 8), the count falls from
+81.2 M to 68.7 M instructions (15%), and `MRBBC_GC_STATS=2` shows closures falling from 100,000 to 1. `gc_alloc`, its
+`memset` and two collections go away. The bench2 programs make no lambda in a loop and do not change.
+
+`lambda_reuse.rb` covers a call after the loop, `arity`, a strict lambda (no frame) with optional and rest parameters,
+lambdas in a block, the main program, a body that raises and is rescued in the loop, and the cases that keep their own
+object: stored in an array, `equal?`, `object_id`, passed to a method, returned, and a lambda that calls itself through
+its local.
+
+Not done:
+
+- `BLOCK` sites: a block value is passed to a method (`SENDB`), and only the "blocks given to program methods" analysis
+  can say the method keeps nothing. `proc { }` and `lambda { }` of a literal block are such calls.
+- a temporary that holds the lambda (`->(x) { }.call(1)`) and a lambda read through another local;
+- a pool keyed by the irep across frames (as the object pools are): the per-site slot covers the loop, which is where the
+  allocations were.
 
 #### Objects that do not escape
 

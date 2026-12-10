@@ -192,6 +192,9 @@ struct VargsBody {
     long long k = 0;
   };
   std::map<std::size_t, Use> uses;  // a GETIDX or GETIDX0 that reads an item of such a parameter, by pc
+  // a parameter passed on whole to a call whose methods take it as values (vargs_pass): the call's pc -> its argv
+  // position -> the parameter
+  std::map<std::size_t, std::map<unsigned, unsigned>> passes;
 };
 // A self call that passes literal arrays as runs of values (vargs_sites): each fused argument's position, register,
 // item count and the caller's slot of its items; ids are the methods of the name whose bodies take every one of them.
@@ -199,10 +202,12 @@ struct VargsArg {
   unsigned pos = 0, reg = 0, n = 0;
   std::size_t array_idx = 0;
   std::string slot;
+  int param = -1;  // a parameter of the caller passed on (vargs_pass): its slot "vargs" param, fused when its bit is set
 };
 struct VargsCall {
   std::vector<VargsArg> args;
   std::set<int> ids;
+  bool recv = false;  // a SEND (a receiver's call): the arrays not asked for are made in their registers too
 };
 struct VargsSites {
   std::map<std::size_t, VargsCall> calls;  // by the SSEND's index
@@ -407,6 +412,10 @@ struct Ctx {
   // a method whose parameters a caller may pass as runs of values (vargs_body): the long mask of the argv positions the
   // caller fused, that root_frame takes on entry (mrbbc_vargs_take)
   std::string vmask;
+  // a SEND whose array arguments a caller fused (vargs_sites) that lower_send's dispatch hands to emit_method_branches,
+  // and whether it did (else emit_vargs_fallback makes the arrays)
+  const VargsCall *vcall = nullptr;
+  bool vcall_taken = false;
   // Unboxed Floats (lower_irep's float_unbox): when set, the Float result of the operator being lowered is not boxed but
   // left in the double register pend_d, with the bool pend_flag set (emit_flt_op)
   std::string pend_d, pend_flag;
@@ -3187,6 +3196,17 @@ std::string method_call(Shared &sh, int m, const std::string &argv, const std::s
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + args + "))";
 }
 
+// The array of a fused argument (vargs_sites) made in dst: a literal's from its items' slot, and a parameter passed on
+// (vargs_pass) from its slot when its caller fused it (mrbbc_vargs_make; else dst holds the array already).
+void emit_vargs_make(Ctx &c, const VargsArg &a, const std::string &dst) {
+  if (a.param < 0) {
+    c.line("(eval (call void &\"mrbbc_ary_lit\" " + dst + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
+  } else {
+    c.line("(eval (call void &\"mrbbc_vargs_make\" " + dst + " $\"" + a.slot + "\" " + c.vmask + " (const long " +
+           num(1LL << a.param) + ")))");
+  }
+}
+
 // Array arguments that do not escape (vargs_sites): before the branches of a call whose literal arrays were not made, the
 // arrays are made in the argument vector (mrbbc_ary_lit of the items' slot) unless the id is one of the methods that take
 // them as values (asked: the ids the branches ask; none when the shared dispatcher runs the call).
@@ -3204,15 +3224,22 @@ void emit_vargs_prelude(Ctx &c, const VargsCall &va, const std::string &id, cons
   for (const VargsArg &a : va.args) {
     const std::string p = c.fresh();
     c.line("(let " + p + " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * a.pos)) + "))");
-    c.line("(eval (call void &\"mrbbc_ary_lit\" " + p + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
+    emit_vargs_make(c, a, va.recv ? c.reg(a.reg) : p);
+    if (va.recv) c.line("(copy " + vsize() + " " + p + " " + c.reg(a.reg) + ")");
   }
   c.line("(label " + skip + ")");
 }
 
 // The requests of a branch that asks method m for its array arguments as values (mrbbc_vargs_ask: a position, the items).
-std::string vargs_asks(const VargsCall &va) {
+// A parameter passed on (vargs_pass) asks only when its caller fused it (mrbbc_vargs_pass: the length and items of its slot).
+std::string vargs_asks(const VargsCall &va, const std::string &vmask) {
   std::string out;
   for (const VargsArg &a : va.args) {
+    if (a.param >= 0) {
+      out += "(eval (call void &\"mrbbc_vargs_pass\" (const long " + num(a.pos) + ") $\"" + a.slot + "\" " + vmask +
+             " (const long " + num(1LL << a.param) + "))) ";
+      continue;
+    }
     out += "(eval (call void &\"mrbbc_vargs_ask\" (const long " + num(a.pos) + ") $\"" + a.slot + "\" (const long " +
            num(a.n) + "))) ";
   }
@@ -3260,7 +3287,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
-        if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va) + call;
+        if (va != nullptr && va->ids.count(m) != 0) call = vargs_asks(*va, c.vmask) + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
           emit_accessor_inline(c, sh, m, ret, argv);
@@ -4483,7 +4510,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         }
       }
       esc_send_hook(c, id, name, a, n);
-      const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+      const VargsCall *va = std::exchange(c.vcall, nullptr);
+      c.vcall_taken = va != nullptr;
+      const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
@@ -6505,6 +6534,78 @@ bool vrest_send_ok(const Ctx &c, const std::string &text, unsigned x) {
   return true;
 }
 
+const VargsBody *vargs_method(Shared &sh, int m);
+
+// Array arguments that do not escape, passed on (docs/notes/mrbbc-pathb.md, "Array arguments passed on and calls with a
+// receiver"). insns[i] is a MOVE t j of a parameter j to a temporary t. It is a pass when, in straight-line code that no
+// jump lands in, a SEND or SSEND of 1 to 14 positional arguments (no keywords) takes t as its argument at position pos,
+// the instructions in between leave t alone (keep), and some method of the name takes pos as values (vargs_method).
+// The pass is recorded in passes (the call's pc, pos -> j).
+bool vargs_pass(Shared &sh, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, std::size_t i, unsigned j,
+                const std::set<std::size_t> &landing, const std::function<bool(const mrb::Insn &, unsigned)> &keep,
+                std::map<std::size_t, std::map<unsigned, unsigned>> &passes) {
+  const unsigned t = insns[i].args.at(0);
+  for (std::size_t q = i + 1; q < insns.size() && q <= i + 17; ++q) {
+    const mrb::Insn &m = insns[q];
+    if (landing.count(m.pc) != 0) return false;
+    if (ext_prefix(m)) continue;
+    if ((m.op == mrb::OP_SEND || m.op == mrb::OP_SSEND) && m.args.size() >= 3) {
+      const unsigned a = m.args[0], n = m.args[2] & 0x0f, k = m.args[2] >> 4;
+      if (k == 0 && n >= 1 && n <= 14 && t > a && t <= a + n) {
+        auto named = sh.methods_named.find(sym_at(body, m.args[1], m.pc));
+        if (named == sh.methods_named.end()) return false;
+        bool takes = false;
+        for (int id : named->second) {
+          const VargsBody *vb = vargs_method(sh, id);
+          takes = takes || (vb != nullptr && vb->caps.count(t - a) != 0);
+        }
+        if (!takes) return false;
+        passes[m.pc][t - a] = j;
+        return true;
+      }
+    }
+    if (!keep(m, t)) return false;
+  }
+  return false;
+}
+
+// The passes of vargs_body kept: a parameter passed on once, by a body that jumps only forward (the pass runs at most
+// once, so the array a method that keeps it gets is made once), with no index of it after the pass (a method that is
+// passed the array may change it). A parameter that fails is not fused at all.
+void vargs_pass_check(const std::vector<mrb::Insn> &insns,
+                      const std::map<std::size_t, VargsBody::Use> &uses, std::set<unsigned> &ok,
+                      std::map<std::size_t, std::map<unsigned, unsigned>> &passes) {
+  if (passes.empty()) return;
+  bool back = false;
+  for (const mrb::Insn &in : insns) {
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) back = back || jump_target(in, s16(in.args.at(0))) <= in.pc;
+    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)
+      back = back || jump_target(in, s16(in.args.at(1))) <= in.pc;
+  }
+  std::map<unsigned, std::size_t> site, count;
+  for (const auto &e : passes) {
+    for (const auto &pp : e.second) {
+      site[pp.second] = e.first;
+      ++count[pp.second];
+    }
+  }
+  std::set<unsigned> bad;
+  for (const auto &e : count) {
+    if (back || e.second != 1 || ok.count(e.first) == 0) bad.insert(e.first);
+  }
+  for (const auto &u : uses) {
+    auto at = site.find(u.second.param);
+    if (at != site.end() && u.first > at->second) bad.insert(u.second.param);
+  }
+  for (unsigned j : bad) ok.erase(j);
+  for (auto it = passes.begin(); it != passes.end();) {
+    for (auto pp = it->second.begin(); pp != it->second.end();) {
+      if (ok.count(pp->second) == 0) pp = it->second.erase(pp); else ++pp;
+    }
+    if (it->second.empty()) it = passes.erase(it); else ++it;
+  }
+}
+
 // Array arguments that do not escape (docs/notes/mrbbc-pathb.md, "Array arguments read by index"). A required parameter
 // j (at most the 14th) of a method body qualifies when the body reads it only as the receiver of an index:
 //   - GETIDX0 d j, with d and d+1 not j;
@@ -6590,11 +6691,17 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
           }
           if (!passes(m, t)) break;
         }
+        // or passed on whole to a call whose methods take it as values (vargs_pass)
+        if (!found) found = vargs_pass(sh, body, insns, i, r, landing, passes, vb.passes);
       }
       if (!found) ok.erase(r);
     }
   }
+  vargs_pass_check(insns, uses, ok, vb.passes);
   for (unsigned j : ok) vb.caps[j] = 0;
+  for (const auto &e : vb.passes) {
+    for (const auto &pp : e.second) vb.caps[pp.second] = kVargsCap;
+  }
   for (const auto &e : uses) {
     auto cap = vb.caps.find(e.second.param);
     if (cap == vb.caps.end()) continue;
@@ -6603,6 +6710,77 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
     cap->second = static_cast<unsigned>(std::min<long long>(std::max<long long>(cap->second, want), kVargsCap));
   }
   return vb;
+}
+
+// Lambdas reused in a loop (docs/notes/mrbbc-pathb.md, "Lambdas reused in a loop"). The LAMBDA sites of irep whose Proc
+// a later run of the same site may take over: the site writes a local L, and every read of L is a MOVE t L to a temporary
+// t that, in straight-line code no jump lands in, is the receiver of a blockless SEND of call, lambda?, arity or
+// parameters (names the program does not define) with no keywords; the instructions in between leave t alone. The call
+// writes t, so after it only L holds the Proc. No nested irep reads or sets L (an upvar), and irep calls no method that
+// reads locals (binding, eval, ...). So when the site runs again, the Proc that its last run made is unreachable unless
+// L still holds it, and L is the register the site overwrites: the site remakes that Proc in place (mrbbc_clo_recycle)
+// instead of allocating one. A Proc stored, passed, compared, returned or asked for its object_id is read some other
+// way, and its site allocates as before.
+std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns) {
+  std::set<std::size_t> out;
+  std::map<unsigned, std::vector<std::size_t>> sites;  // a local -> the LAMBDA sites that write it
+  for (const mrb::Insn &in : insns) {
+    if (in.op == mrb::OP_LAMBDA && in.args.at(0) >= 1 && in.args[0] < irep.nlocals) sites[in.args[0]].push_back(in.pc);
+  }
+  if (sites.empty()) return out;
+  static const std::set<std::string> reads_locals = {"binding", "local_variables", "eval", "instance_eval", "instance_exec",
+                                                     "class_eval", "class_exec", "module_eval", "module_exec"};
+  static const std::set<std::string> queries = {"call", "lambda?", "arity", "parameters"};
+  std::set<unsigned> bad;
+  std::function<void(const mrb::Irep &)> upvars = [&](const mrb::Irep &ir) {
+    for (const mrb::Irep &child : ir.reps) {
+      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+        if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) bad.insert(in.args.at(1));
+      }
+      upvars(child);
+    }
+  };
+  upvars(irep);
+  const std::set<std::size_t> landing = landing_pcs(irep, insns);
+  auto is_send = [](const mrb::Insn &m) {
+    return m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 || m.op == mrb::OP_SENDB || m.op == mrb::OP_SSEND ||
+           m.op == mrb::OP_SSEND0 || m.op == mrb::OP_SSENDB;
+  };
+  // the receiver use of a MOVE t L at insns[i]
+  auto query_at = [&](std::size_t i, unsigned t) {
+    for (std::size_t k = i + 1; k < insns.size() && k <= i + 17; ++k) {
+      const mrb::Insn &m = insns[k];
+      if (landing.count(m.pc) != 0) return false;
+      if (ext_prefix(m)) continue;
+      if ((m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0) && m.args.at(0) == t) {
+        const std::string name = sym_at(irep, m.args.at(1), m.pc);
+        const unsigned n = m.op == mrb::OP_SEND ? (m.args.at(2) & 0x0f) : 0, kw = m.op == mrb::OP_SEND ? (m.args.at(2) >> 4) : 0;
+        return kw == 0 && n != 15 && queries.count(name) != 0 && sh.defined.count(name) == 0;
+      }
+      if (is_jump_op(m.op) || m.args.empty() || m.args[0] == t) return false;
+      const RegUse u = reg_use(m);
+      if (u.all || std::find(u.use.begin(), u.use.end(), t) != u.use.end() ||
+          std::find(u.def.begin(), u.def.end(), t) != u.def.end())
+        return false;
+    }
+    return false;
+  };
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (ext_prefix(in)) continue;
+    if (is_send(in) && in.args.size() >= 2 && reads_locals.count(sym_at(irep, in.args[1], in.pc)) != 0) return out;
+    const RegUse u = reg_use(in);
+    if (u.all) return out;
+    for (unsigned r : u.use) {
+      if (sites.count(r) == 0) continue;
+      const bool query = in.op == mrb::OP_MOVE && in.args.at(1) == r && in.args[0] >= irep.nlocals && query_at(i, in.args[0]);
+      if (!query) bad.insert(r);
+    }
+  }
+  for (const auto &e : sites) {
+    if (bad.count(e.first) == 0) out.insert(e.second.begin(), e.second.end());
+  }
+  return out;
 }
 
 // A method number whose function honors a request for array arguments as values: a body lowered as a method (not an
@@ -6615,6 +6793,25 @@ const VargsBody *vargs_method(Shared &sh, int m) {
   return vb.caps.empty() ? nullptr : &vb;
 }
 
+// The arguments of a call in a method body that are the body's parameters passed on whole (vargs_body's passes): the
+// parameter's slot holds the items when the caller fused it.
+std::vector<VargsArg> vargs_passed_args(Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, bool method) {
+  std::vector<VargsArg> out;
+  if (!method) return out;
+  const VargsBody &vb = vargs_body(sh, irep);
+  const auto it = vb.passes.find(in.pc);
+  if (it == vb.passes.end()) return out;
+  for (const auto &pp : it->second) {
+    VargsArg arg;
+    arg.pos = pp.first;
+    arg.reg = in.args.at(0) + pp.first;
+    arg.slot = "vargs" + std::to_string(pp.second);
+    arg.param = static_cast<int>(pp.second);
+    out.push_back(arg);
+  }
+  return out;
+}
+
 // The self calls of irep that pass literal arrays as runs of values. A blockless SSEND of n positional arguments (1 to 14,
 // no keywords) whose argument R[a+pos] is a temporary that an ARRAY or ARRAY2 of 1 to kVargsCap items wrote, in
 // straight-line code before it (plain: no jump lands after the ARRAY, no protected region starts there) whose
@@ -6623,11 +6820,13 @@ const VargsBody *vargs_method(Shared &sh, int m) {
 // the caller ("vitems" and its pc) instead of making the array; R[a+pos] is nil. A callee's registers start at R[a] (the
 // VM's frame of the call overlaps the caller's), so mrbc never reads an argument register after the call.
 VargsSites vargs_sites(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
-                       const std::function<bool(std::size_t, std::size_t)> &plain) {
+                       const std::function<bool(std::size_t, std::size_t)> &plain, bool method) {
   VargsSites out;
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
-    if (in.op != mrb::OP_SSEND) continue;
+    if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND) continue;
+    // a parameter of this method passed on whole (vargs_pass): always handled, whatever the site's other arguments
+    const std::vector<VargsArg> passed = vargs_passed_args(sh, irep, in, method);
     const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
     if (k != 0 || n == 0 || n == 15) continue;
     auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
@@ -6660,21 +6859,25 @@ VargsSites vargs_sites(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
           break;
       }
     }
-    if (found.empty()) continue;
+    if (found.empty() && passed.empty()) continue;
     std::vector<VargsArg> best;
     for (const auto &cand : cands) {
       std::vector<VargsArg> take;
+      bool all = true;
+      for (const VargsArg &f : passed) all = all && cand.second->caps.count(f.pos) != 0;
       for (const VargsArg &f : found) {
-        if (cand.second->caps.count(f.pos) != 0) take.push_back(f);
+        if (all && cand.second->caps.count(f.pos) != 0) take.push_back(f);
       }
       if (take.size() > best.size()) best = take;
     }
-    if (best.empty()) continue;
+    if (best.empty() && passed.empty()) continue;
     VargsCall call;
+    call.recv = in.op == mrb::OP_SEND;
     call.args = best;
+    call.args.insert(call.args.end(), passed.begin(), passed.end());
     for (const auto &cand : cands) {
       bool all = true;
-      for (const VargsArg &f : best) all = all && cand.second->caps.count(f.pos) != 0;
+      for (const VargsArg &f : call.args) all = all && cand.second->caps.count(f.pos) != 0;
       if (all) call.ids.insert(cand.first);
     }
     for (const VargsArg &f : best) out.arrays[f.array_idx] = idx;
@@ -6708,12 +6911,29 @@ void emit_vargs_fallback(Ctx &c, const VargsSites &vs, std::size_t idx, std::str
   if (it == vs.calls.end() || taken) return;
   std::string add;
   for (const VargsArg &a : it->second.args) {
+    if (a.param >= 0) {
+      add += "  (eval (call void &\"mrbbc_vargs_make\" " + c.reg(a.reg) + " $\"" + a.slot + "\" " + c.vmask +
+             " (const long " + num(1LL << a.param) + ")))\n";
+      continue;
+    }
     add += "  (eval (call void &\"mrbbc_ary_lit\" " + c.reg(a.reg) + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))\n";
   }
   std::string s = c.body.str();
   s.insert(static_cast<std::size_t>(mark), add);
   c.body.str("");
   c.body << s;
+}
+
+// A SEND that vargs_sites fused, lowered by lower_send: its dispatch passes the site to emit_method_branches (begin), and
+// end says whether it did; when it did not, emit_vargs_fallback makes the arrays.
+void vargs_send_begin(Ctx &c, const VargsSites &vs, std::size_t idx) {
+  const auto it = vs.calls.find(idx);
+  c.vcall = it == vs.calls.end() ? nullptr : &it->second;
+  c.vcall_taken = false;
+}
+bool vargs_send_end(Ctx &c) {
+  c.vcall = nullptr;
+  return std::exchange(c.vcall_taken, false);
 }
 
 // The callee's side (vargs_body): the mask of the positions its caller fused (root_frame's mrbbc_vargs_take), and for each
@@ -7837,6 +8057,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
   std::set<std::size_t> iter_blocks;
   for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
+  const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
   c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, iter_sites);
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
@@ -8751,7 +8972,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // self calls that pass literal arrays as runs of values (vargs_sites)
   const VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
     return plain_pc(from, pc) && pc != pend_leave;
-  });
+  }, kind == Kind::Method);
   // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
   // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
   // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
@@ -9799,6 +10020,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
+        // a site whose last Proc is dead when it runs again (clo_reuse_sites): the closure is remade in place
+        if (clo_reuse.count(in.pc) != 0) c.line("(eval (call void &\"mrbbc_clo_recycle\" $\"clo" + std::to_string(in.pc) + "\"))");
         // a lambda with no read of its creator's locals, block or RETURN_BLK, and no catch table or keyword/block parameters is a
         // strict closure with no frame of its creator (mrbbc_lambda: arity checked, its return leaves the lambda)
         if (in.op == mrb::OP_LAMBDA && lambda_is_strict(body)) {
@@ -11107,8 +11330,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else {
           const bool closed = in.op == mrb::OP_SENDB && name == "new" && (n == 0 || n == 1) && k == 0 &&
                               send_block_closed(irep, insns, idx, block_reg(x[0], n, k));
+          vargs_send_begin(c, vsites, idx);  // a receiver's call with fused array arguments (vargs_sites)
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB,
                      self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect, "", closed);
+          vtaken = vargs_send_end(c);
         }
         break;
       }
