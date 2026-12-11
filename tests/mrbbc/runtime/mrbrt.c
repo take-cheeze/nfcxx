@@ -7444,6 +7444,28 @@ static const MDef *object_op_def(int op, MDef *buf) {
   return hit_def(hits[op], buf);
 }
 
+/* An Integer or a Float on the left and an object on the right whose class defines coerce at run time (a native class of a
+ * C extension, or a program's): as CRuby's rb_num_coerce_bin and rb_num_coerce_relop, b.coerce(a) is [x, y] and the result
+ * is x op y. 0 when b has no coerce (the caller then raises its TypeError or ArgumentError, as before). */
+static int num_coerce_op(int op, MV *dst, const MV *a, const MV *b) {
+  MrbbcGCFrame frame;
+  MV local[5], nb = nil_value();
+  const MAry *pair;
+  int id = mrbbc_find_send(b, "coerce", 1, 0);
+  if (id < 0) return 0;
+  mrbbc_gc_enter(&frame, local, 5);
+  local[0] = *b;  /* the receiver, then the argument: argv[0] is the receiver, as call_method_of's */
+  local[1] = *a;
+  mrbbc_user_call(id, &local[2], local, &nb, 1);
+  if (tag_of(&local[2]) != MRBBC_ARY || ary_of(&local[2])->len != 2) mrbbc_raise("TypeError", "coerce must return [x, y]");
+  pair = ary_of(&local[2]);
+  local[3] = pair->items[0];
+  local[4] = pair->items[1];
+  mrbbc_binop(op, dst, &local[3], &local[4]);
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
     int_shift(dst, a, b, 0);
@@ -7479,6 +7501,13 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     cpx_binop(op, dst, a, b);
     return;
   }
+  /* the operators of an Integer or a Float that coerce the object on the right (CRuby's coerce_bin and coerce_relop; & | ^
+   * and the shifts do not coerce, and == is the other operand's) */
+  if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) && tag_of(b) == MRBBC_OBJ &&
+      (op <= MRBBC_OP_DIV || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE) || op == MRBBC_OP_POW || op == MRBBC_OP_MOD ||
+       op == MRBBC_OP_CMP) &&
+      num_coerce_op(op, dst, a, b))
+    return;
   if (op == MRBBC_OP_POW) {
     pow_op(dst, a, b);
     return;
@@ -10467,6 +10496,7 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
 /* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
  * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */
+int mrbbc_const_defined(const char *name);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
@@ -10519,6 +10549,11 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
             return;
           }
         }
+      }
+      /* Object's constants include the core classes, which are in no constant list */
+      if (at == object_cls() && mrbbc_const_defined(name)) {
+        *dst = bool_value(1);
+        return;
       }
       if (!inherit) break;
     }
@@ -19067,12 +19102,13 @@ static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
     {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
 static void file_io_define(MClass *file) {
+  MDef buf;
   static MClass *done = NULL;
   size_t i;
   if (done == file) return;
   done = file;
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
-    if (find_def(file->defs, file_io_methods[i].name) == NULL)
+    if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
               file_io_methods[i].max, 2);
   }
