@@ -1,0 +1,1 @@
+- mrbbc: `String#slice!` works on non-ASCII UTF-8 strings (indices count characters) and takes a Regexp or a String.

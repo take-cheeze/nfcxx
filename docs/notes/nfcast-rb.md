@@ -296,6 +296,10 @@ compiled too: with `NFCAST_RB_WORLD_TIER=background` or `sync` the World gives e
 With `NFCAST_RB_IR_CACHE=DIR`, `PipelineCompiler` keeps each request's IR in `DIR` and runs neither program for the same
 one again (IR_CACHE in `nfcast_rb_world.hpp`). Entries are never removed.
 
+**A compiled module.** `World::adopt` takes a module compiled ahead of time and linked into the host, such as an engine
+that the loaded sources subclass and override (AOT_MODULE in `nfcast_rb_world.hpp`). It is lowered in module mode, so its
+calls pass other modules' numbers on; a closed program cannot be adopted.
+
 **Limits.** These hold for the World only.
 - One World per process.
 - 16384 method numbers across all modules.

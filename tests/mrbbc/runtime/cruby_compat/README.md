@@ -121,7 +121,8 @@ These raise `NotImplementedError` or do not link:
   remove a matched part with it); a Range index or a non-ASCII String raises NotImplementedError;
 - an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
   a runtime IO has no descriptor a selector can wait on;
-- `rb_eval_string`;
+- `rb_eval_string`, and `rb_obj_instance_eval` (the runtime has no `instance_eval`);
+- `rb_hash_set_ifnone` (the runtime has no `Hash#default=`);
 - ffi's Ruby block as a C function pointer (`FFI::Function.new(ret, params) { ... }`, a libffi closure): ffi's
   `DEFER_ASYNC_CALLBACK` creates a callback dispatcher Thread (`rb_thread_create`, and its `name=` and
   `thread_variable_set`), which the runtime cannot provide; the closure raises NotImplementedError;

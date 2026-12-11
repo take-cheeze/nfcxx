@@ -1183,6 +1183,11 @@ VALUE rb_path2class(const char *path) {
 VALUE rb_mutex_new(void) { return rb_class_new_instance(0, NULL, rb_path2class("Thread::Mutex")); }
 VALUE rb_mutex_lock(VALUE mutex) { return rb_funcall(mutex, rb_intern("lock"), 0); }
 VALUE rb_mutex_unlock(VALUE mutex) { return rb_funcall(mutex, rb_intern("unlock"), 0); }
+/* the body runs with the lock held, and the unlock is the ensure: an unwind out of func unlocks too, as under CRuby */
+VALUE rb_mutex_synchronize(VALUE mutex, VALUE (*func)(VALUE), VALUE arg) {
+  rb_mutex_lock(mutex);
+  return rb_ensure(func, arg, rb_mutex_unlock, mutex);
+}
 VALUE rb_path_to_class(VALUE path) { return rb_path2class(StringValueCStr(path)); }
 VALUE rb_gv_get(const char *name) {
   MV dst;
@@ -1294,6 +1299,12 @@ int rb_obj_respond_to(VALUE obj, ID id, int priv) {
   (void)priv;
   return rb_respond_to(obj, id);
 }
+/* the test is the layer's rb_respond_to: a method the receiver does not respond to gives Qundef, as under CRuby. The
+ * respond_to_missing? hook is not asked. */
+VALUE rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv) {
+  if (!rb_respond_to(recv, mid)) return Qundef;
+  return rb_funcallv(recv, mid, argc, argv);
+}
 int rb_method_boundp(VALUE klass, ID id, int ex) {
   (void)ex;
   MV dst, recv = mv(klass), name = mv(rb_id2sym(id)), nil;
@@ -1319,6 +1330,7 @@ void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv) {
   MV o = mv(obj);
   if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
 }
+VALUE rb_module_new(void) { return rb_class_new_instance(0, NULL, rb_cModule); }
 VALUE rb_class_new_instance_kw(int argc, const VALUE *argv, VALUE klass, int kw_splat) {
   (void)kw_splat;
   return rb_class_new_instance(argc, argv, klass);
@@ -1735,6 +1747,12 @@ VALUE rb_block_proc(void) {
   return f->blk;
 }
 VALUE rb_block_lambda(void) { return rb_block_proc(); }
+/* the runtime has no instance_eval */
+VALUE rb_obj_instance_eval(int argc, const VALUE *argv, VALUE self) {
+  (void)argc; (void)argv; (void)self;
+  rb_raise(rb_eNotImpError, "instance_eval is not in the mrbbc runtime");
+}
+int rb_proc_arity(VALUE proc) { return NUM2INT(rb_funcall(proc, rb_intern("arity"), 0)); }
 static VALUE cx_yield_to(VALUE blk, int argc, const VALUE *argv) {
   if (NIL_P(blk)) rb_raise(rb_eLocalJumpError, "no block given (yield)");
   int depth = cx_frame_n;
@@ -2826,6 +2844,11 @@ void *rb_cx_no_tbl(VALUE h) {
   (void)h;
   rb_raise(rb_eNotImpError, "RHASH_TBL (a Hash's st_table) has no form in the mrbbc runtime");
 }
+/* the runtime has no Hash#default=: a Hash's default value is given by Hash.new only */
+VALUE rb_hash_set_ifnone(VALUE hash, VALUE ifnone) {
+  (void)hash; (void)ifnone;
+  rb_raise(rb_eNotImpError, "Hash#default= is not in the mrbbc runtime");
+}
 void rb_hash_bulk_insert(long argc, const VALUE *argv, VALUE hash) {
   for (long i = 0; i + 1 < argc; i += 2) rb_hash_aset(hash, argv[i], argv[i + 1]);
 }
@@ -2865,6 +2888,35 @@ int rb_range_values(VALUE range, VALUE *begp, VALUE *endp, int *exclp) {
   *endp = cx_send0(range, MRBBC_M_RANGE_END);
   *exclp = RTEST(cx_send0(range, MRBBC_M_RANGE_EXCLUDE));
   return 1;
+}
+/* CRuby's rb_range_component_beg_len: a range over a sequence of len elements, as the start and the length of its slice */
+static VALUE cx_range_beg_len(VALUE b, VALUE e, int excl, long *begp, long *lenp, long len, int err) {
+  long beg = NIL_P(b) ? 0 : NUM2LONG(b);
+  long end = NIL_P(e) ? -1 : NUM2LONG(e);
+  if (NIL_P(e)) excl = 0;
+  if (beg < 0) {
+    beg += len;
+    if (beg < 0) return Qnil;
+  }
+  if (end < 0) end += len;
+  if (!excl) end++;
+  if (err == 0 || err == 2) {
+    if (beg > len) return Qnil;
+    if (end > len) end = len;
+  }
+  len = end - beg;
+  if (len < 0) len = 0;
+  *begp = beg;
+  *lenp = len;
+  return Qtrue;
+}
+VALUE rb_range_beg_len(VALUE range, long *begp, long *lenp, long len, int err) {
+  VALUE b, e;
+  int excl;
+  if (!rb_range_values(range, &b, &e, &excl)) return Qfalse;
+  VALUE res = cx_range_beg_len(b, e, excl, begp, lenp, len, err);
+  if (NIL_P(res) && err) rb_raise(rb_eRangeError, "%+" PRIsVALUE " out of range", range);
+  return res;
 }
 
 /* ---- data objects ---- */
@@ -3410,6 +3462,11 @@ OnigPosition rb_reg_onig_match(VALUE re, VALUE str,
 VALUE rb_str_format(int argc, const VALUE *argv, VALUE fmt) {
   return rb_funcall(fmt, rb_intern("%"), 1, rb_ary_new_from_values(argc, argv));
 }
+VALUE rb_f_sprintf(int argc, const VALUE *argv) {
+  if (argc < 1) rb_raise(rb_eArgError, "too few arguments");
+  return rb_str_format(argc - 1, argv + 1, argv[0]);
+}
+VALUE rb_str_succ(VALUE str) { return rb_funcall(str, rb_intern("succ"), 0); }
 /* Marshal is not in the runtime */
 VALUE rb_marshal_load(VALUE port) { (void)port; rb_raise(rb_eNotImpError, "Marshal is not in the mrbbc runtime"); return Qnil; }
 void rb_match_busy(VALUE match) { (void)match; }
