@@ -20,10 +20,9 @@ world_cases() {
   # The runner gives every case an empty stdin.
   in=build/bc2cpp/pathb_egraph_in
   rm -rf "$in"; mkdir -p "$in"
-  for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-    b=$(basename "$ir" .ir)
-    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || rm -f "$in/$b.ssa" # the converter refuses some inputs
-  done
+  # pathb-ssa.rb on each IR, on every core (the converter refuses some inputs: no .ssa)
+  "${RUBY:-ruby}" tests/bc2cpp/pathb_ssa_inputs.rb convert "$in" \
+    $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort) || return 1
   n=0
   for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
     echo "--check $f"
@@ -54,8 +53,8 @@ if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   "$ruby_bin" tests/bc2cpp/bundle_script.rb build/bc2cpp/pathb-egraph.bundle.rb scripts/pathb-egraph.rb scripts/pathb-ssa.rb ||
     { echo "FAIL mrbbc pathb_egraph: bundling failed"; exit 1; }
   cases=build/bc2cpp/pathb_egraph.mrbbc.cases
-  RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script build/bc2cpp/pathb-egraph.bundle.rb \
+  RUBY=$ruby_bin world_cases > "$cases" || { echo "FAIL mrbbc pathb_egraph: making the cases failed"; exit 1; }
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script build/bc2cpp/pathb-egraph.bundle.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--stats build/bc2cpp/pathb_egraph_in/abi_struct.ssa" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_egraph: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_egraph"
@@ -83,7 +82,7 @@ jobs=$(nproc 2>/dev/null || echo 4)
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-egraph: building the probe mrbc failed"; exit 1; }
 
 cases=build/bc2cpp/pathb_egraph.cases
-world_cases > "$cases"
+world_cases > "$cases" || { echo "FAIL bc2cpp pathb-egraph: making the cases failed"; exit 1; }
 
 # The script world takes one file: the script and the scripts it loads with require_relative, bundled.
 bundle=build/bc2cpp/pathb-egraph.bundle.rb

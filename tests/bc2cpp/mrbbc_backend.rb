@@ -8,6 +8,7 @@ require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
+require_relative '../../bc2cpp/tools/script_world/reference_ruby'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -33,13 +34,15 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
              'BC2CPP_MRBBC_LOWER' => lower, 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'fixture')
   source = File.join(dir, 'input $(touch injected).rb')
   File.write(source, "def twice(x); x * 2; end\ntwice(21)\n")
+  # bc2cpp and the emitter start without re-resolving the Gemfile (reference_ruby.rb: the same gems load)
+  ruby_env, ruby = ScriptWorldReferenceRuby.command
   run = lambda do |args, overrides = {}|
-    Open3.capture3(env.merge(overrides), RbConfig.ruby, entry, *args, chdir: dir)
+    Open3.capture3(ruby_env.merge(env, overrides), *ruby, entry, *args, chdir: dir)
   end
   build_and_run = lambda do |ir, value, name, expected_status = 0|
     ir_path = File.join(dir, "#{name}.ir")
     File.write(ir_path, ir)
-    ssa, error, status = Open3.capture3(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
+    ssa, error, status = Open3.capture3(ruby_env, *ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
     check.call("IR emission failed: #{error}", status.success?)
     ssa_path = File.join(dir, "#{name}.ssa")
     File.write(ssa_path, ssa)

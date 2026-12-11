@@ -16,9 +16,17 @@ module UopGen
     DOUBLE = 11
     ELEM_BYTES = { FLOAT => 4, UINT8 => 1, INT8 => 1, INT32 => 4, INT64 => 8, FLOAT16 => 2, DOUBLE => 8 }.freeze
 
-    Tensor = Struct.new(:name, :dtype, :dims, :data) do # data: the little-endian bytes (raw_data's layout)
+    # data: the little-endian bytes (raw_data's layout). A large tensor in an external data file is read from the file each time
+    # its data is asked for (external: [path, offset, length]), so a multi-GB model's weights are not all held at once
+    Tensor = Struct.new(:name, :dtype, :dims, :data, :external) do
       def size = dims.reduce(1, :*)
+      def nbytes = self[:data] ? self[:data].bytesize : external[2]
+
+      def data
+        self[:data] || (external && File.open(external[0], "rb") { |io| io.seek(external[1]); io.read(external[2]) })
+      end
     end
+    EXTERNAL_LAZY_BYTES = 1 << 20 # external tensors from this size on are read when used, smaller ones at load
     Value = Struct.new(:name, :dtype, :dims) # dims: Integer, or a String for a symbolic dimension
     Node = Struct.new(:op_type, :domain, :name, :inputs, :outputs, :attrs) do
       def [](key) = attrs[key]
@@ -193,13 +201,12 @@ module UopGen
           ext[k] = x
         end
       end
-      if t.data.nil? && ext["location"]
-        File.open(File.join(dir, ext["location"]), "rb") do |io|
-          io.seek(ext.fetch("offset", "0").to_i)
-          t.data = io.read(ext["length"]&.to_i || t.size * ELEM_BYTES.fetch(t.dtype))
-        end
+      if t[:data].nil? && ext["location"]
+        len = ext["length"]&.to_i || t.size * ELEM_BYTES.fetch(t.dtype)
+        t.external = [File.join(dir, ext["location"]), ext.fetch("offset", "0").to_i, len]
+        t.data = t.data unless len >= EXTERNAL_LAZY_BYTES
       end
-      t.data ||= typed_bytes(t, typed)
+      t.data = typed_bytes(t, typed) if t[:data].nil? && t.external.nil?
       t
     end
 

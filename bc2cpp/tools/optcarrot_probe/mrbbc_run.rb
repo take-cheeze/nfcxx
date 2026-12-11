@@ -28,36 +28,6 @@ root = File.expand_path('../../..', __dir__)
 
 exe = ENV['OPTCARROT_MRBBC_EXE']
 image = ENV['OPTCARROT_MRBBC_IMAGE'] != '0' && (exe.nil? || exe.empty?)
-if exe.nil? || exe.empty?
-  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  exe = ScriptWorldMrbbcBuild.build(sources: [bundle], output: File.join(root, 'build/mrbbc-worlds/optcarrot/optcarrot'))
-  puts format('mrbbc build to executable: %.1f s; %d bytes', Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
-              File.size(exe))
-end
-
-run = lambda do |label, command, env = {}, count = frames|
-  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  out, err, status = Open3.capture3(env, *command, rom, count, chdir: File.dirname(rom))
-  seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-  fps = out[/^fps: ([0-9.]+)$/, 1]
-  checksum = out[/^checksum: (\d+)$/, 1]
-  puts format('%s: %.2f s, exit %s, checksum=%s', label, seconds, status.exitstatus.inspect, checksum.inspect)
-  puts "#{label}: hot-path #{format('%.2f', fps.to_f)} frames/s" if fps
-  unless status.success?
-    warn err.lines.last(5).join
-    abort "FAIL #{label} exited #{status.exitstatus.inspect}"
-  end
-  [checksum, fps]
-end
-
-native_checksum, native_fps = run.call('mrbbc (native)', [exe])
-cruby_checksum, cruby_fps = run.call('CRuby (interpreter)', [RbConfig.ruby, '--disable-gems', bundle])
-abort "FAIL: mrbbc checksum #{native_checksum.inspect} != CRuby's #{cruby_checksum.inspect}" if native_checksum != cruby_checksum
-abort "FAIL: checksum #{native_checksum.inspect}, want #{want}" if frames == '180' && native_checksum != want
-if native_fps && cruby_fps
-  puts format('mrbbc optcarrot: native %.2f fps, CRuby %.2f fps (hot path): %.2fx', native_fps.to_f, cruby_fps.to_f,
-              native_fps.to_f / cruby_fps.to_f)
-end
 
 # The world image of the boot up to NES#run with ROM and COUNT frames: IMAGE, and IR, the IR it was taken from (EMBED: the image
 # as C). Returns the seconds it took.
@@ -70,23 +40,67 @@ take_image = lambda do |image_path, ir, count, embed = nil|
   Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 end
 
+# Nothing of the image's side needs the booted executable or the CRuby run: it is taken and built in a thread while the
+# booted program is built and CRuby runs the bundle (another), and its results are printed where they were before.
 if image
   dir = File.join(root, 'build/mrbbc-worlds/optcarrot')
   img, ir, c = %w[optcarrot.img optcarrot-image.ir optcarrot-image.c].map { |f| File.join(dir, f) }
-  seconds = take_image.call(img, ir, frames, c)
-  puts format('world image at Optcarrot::NES#run: %.1f s to take; %d bytes', seconds, File.size(img))
+  one, one_ir = %w[optcarrot-1.img optcarrot-1.ir].map { |f| File.join(dir, f) }
+  image_job = Thread.new do
+    Thread.current.report_on_exception = false
+    take_seconds = take_image.call(img, ir, frames, c)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    image_exe = ScriptWorldMrbbcBuild.build(sources: [], output: File.join(dir, 'optcarrot-image'), ir: ir, extra_c: [c])
+    build_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    take_image.call(one, one_ir, '1')
+    [take_seconds, image_exe, build_seconds]
+  end
+end
+measure = lambda do |command, env = {}, count = frames|
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  image_exe = ScriptWorldMrbbcBuild.build(sources: [], output: File.join(dir, 'optcarrot-image'), ir: ir, extra_c: [c])
-  puts format('mrbbc build with the image linked: %.1f s; %d bytes', Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
-              File.size(image_exe))
+  out, err, status = Open3.capture3(env, *command, rom, count, chdir: File.dirname(rom))
+  [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, out, err, status]
+end
+report = lambda do |label, (seconds, out, err, status)|
+  fps = out[/^fps: ([0-9.]+)$/, 1]
+  checksum = out[/^checksum: (\d+)$/, 1]
+  puts format('%s: %.2f s, exit %s, checksum=%s', label, seconds, status.exitstatus.inspect, checksum.inspect)
+  puts "#{label}: hot-path #{format('%.2f', fps.to_f)} frames/s" if fps
+  unless status.success?
+    warn err.lines.last(5).join
+    abort "FAIL #{label} exited #{status.exitstatus.inspect}"
+  end
+  [checksum, fps]
+end
+run = ->(label, command, env = {}, count = frames) { report.call(label, measure.call(command, env, count)) }
+
+cruby_job = Thread.new { measure.call([RbConfig.ruby, '--disable-gems', bundle]) }
+if exe.nil? || exe.empty?
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  exe = ScriptWorldMrbbcBuild.build(sources: [bundle], output: File.join(root, 'build/mrbbc-worlds/optcarrot/optcarrot'))
+  puts format('mrbbc build to executable: %.1f s; %d bytes', Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
+              File.size(exe))
+end
+
+native_checksum, native_fps = run.call('mrbbc (native)', [exe])
+cruby_checksum, cruby_fps = report.call('CRuby (interpreter)', cruby_job.value)
+abort "FAIL: mrbbc checksum #{native_checksum.inspect} != CRuby's #{cruby_checksum.inspect}" if native_checksum != cruby_checksum
+abort "FAIL: checksum #{native_checksum.inspect}, want #{want}" if frames == '180' && native_checksum != want
+if native_fps && cruby_fps
+  puts format('mrbbc optcarrot: native %.2f fps, CRuby %.2f fps (hot path): %.2fx', native_fps.to_f, cruby_fps.to_f,
+              native_fps.to_f / cruby_fps.to_f)
+end
+
+if image
+  seconds, image_exe, build_seconds = image_job.value
+  puts format('world image at Optcarrot::NES#run: %.1f s to take; %d bytes', seconds, File.size(img))
+  puts format('mrbbc build with the image linked: %.1f s; %d bytes', build_seconds, File.size(image_exe))
   # the image records its IR's digest; the restore checks it when asked
   image_checksum, = run.call('mrbbc (from the world image)', [image_exe],
                              { 'MRBBC_WORLD_RESTORE_PROGRAM' => Digest::SHA256.hexdigest(File.read(ir)) })
   abort "FAIL: the world image's checksum #{image_checksum.inspect} != the booted #{native_checksum.inspect}" if image_checksum != native_checksum
 
   # the start: one frame, booted by the same executable against restored from a one-frame image of the same program
-  one, one_ir = %w[optcarrot-1.img optcarrot-1.ir].map { |f| File.join(dir, f) }
-  take_image.call(one, one_ir, '1')
   same = ->(path) { File.read(path).lines.drop(1) } # the first line names the work file the IR was lowered from
   abort 'FAIL: the one-frame image was taken from another IR' unless same.call(one_ir) == same.call(ir)
   best = lambda do |env|

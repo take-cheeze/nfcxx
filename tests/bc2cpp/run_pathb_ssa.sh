@@ -45,7 +45,7 @@ if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_ssa.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-ssa.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-ssa.rb \
     --tail 'if $0 == __FILE__\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--check tests/pathb-ir/vla_bounds.ir" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ssa: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_ssa"

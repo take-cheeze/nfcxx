@@ -1,5 +1,11 @@
 #!/usr/bin/env ruby
 # nfcxx: the C++ compiler driver, the Ruby driver (scripts/nfcxx.rb). This file only starts it, so callers that run ./nfcxx keep
 # working. The driver body is scripts/nfcxx-body.rb (in this process).
+# The driver runs in this process, as if Ruby had been started on it ($0 is its path), rather than in a second Ruby started
+# here: that one cost a Ruby start with RubyGems (about 40 ms) on every compile. A RUBY other than this Ruby still runs it.
 require "rbconfig"
-exec(ENV["RUBY"] || RbConfig.ruby, File.join(__dir__, "scripts", "nfcxx.rb"), *ARGV)
+driver = File.join(__dir__, "scripts", "nfcxx.rb")
+ruby = ENV["RUBY"]
+exec(ruby, driver, *ARGV) if ruby && !(File.file?(ruby) && File.identical?(ruby, RbConfig.ruby))
+$0 = driver
+load driver

@@ -946,8 +946,9 @@ pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bi
 return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
 (`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
 opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
-`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
-half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 517 checks over the eight languages (PHP: 69; Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+half: the same program with the Lua backend, cross-compiled for x86_64 and i686 by MinGW-w64's g++, and for x86_64 also by
+Path B (`scripts/pathb-cc.rb --target=mingw64`, which compiles the host, the library and Lua; docs/notes/pathb-windows.md),
 and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
 `ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
 `SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
@@ -957,8 +958,8 @@ minimal one. Not detected by the tests: calling a `__stdcall` function on i686 t
 `scripts/setup-poly-win32meta.sh` can download the package, `win32.sh` links the table too and adds checks of `win32_const`
 (`MB_OK`, `MB_ICONERROR`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`, `GENERIC_READ`), `win32` (`GetCurrentProcessId`, `lstrlenA`, `lstrlenW`
 with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariableW` into a `Mem`, `GetSystemTimeAsFileTime`), `win32_fn`
-(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
-the download.
+(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture and compiler, all passing; it prints `SKIP` for that
+part without the download.
 
 ## The C API
 

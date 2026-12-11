@@ -837,6 +837,30 @@ rescue NfcxxMissing => e
   1
 end
 
+# main in this process, for the driver (scripts/nfcxx.rb, scripts/nfcxx-setup-args.rb): what `ruby scripts/nfcxx-loop.rb ARG...`
+# writes and its exit status, as [stdout, stderr, status], without starting a Ruby for it (a dozen milliseconds each, and the
+# driver asks several times per compile). The output strings are tagged as a pipe's would be (the default external encoding).
+# An error that would end the script's process (an exception main does not rescue) is status 1 with its message.
+def loop_main_captured(argv)
+  require "stringio"
+  out = StringIO.new(String.new(encoding: Encoding::BINARY))
+  err = StringIO.new(String.new(encoding: Encoding::BINARY))
+  saved = [$stdout, $stderr]
+  $stdout = out
+  $stderr = err
+  status = begin
+    # with the top level as self, as in the script: a caller's own methods (NfcxxSetupArgs.loop_state) must not stand in for
+    # this file's functions of the same name
+    TOPLEVEL_BINDING.receiver.send(:main, argv.dup)
+  rescue StandardError => e
+    err.write(e.full_message(highlight: false))
+    1
+  ensure
+    $stdout, $stderr = saved
+  end
+  [out.string.force_encoding(Encoding.default_external), err.string.force_encoding(Encoding.default_external), status]
+end
+
 if __FILE__ == $PROGRAM_NAME
   rc = main(ARGV)
   exit(rc) if rc != 0

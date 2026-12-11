@@ -10,6 +10,8 @@
 #   lower/tb/*.lua   the whole stderr must equal lua.c's, the traceback included, and the exit status must be 1.
 #
 #   LUA=/path/to/lua tests/lua54bc/lower/run.sh
+# RT_CFLAGS is added to the runtime's compilation and RT_LIBS to each link (tests/lua54bc/mmtk/run.sh: the runtime on
+# MMTk).
 # Exit 77 (skip) when LUA is not a 5.4.9 interpreter.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -25,7 +27,8 @@ fi
 
 c++ -std=c++17 -O1 -o "$work/lower" "$root/tools/lua54bc/lua54_chunk.cpp" "$root/tools/lua54bc/lua54_lower.cpp" \
   "$root/tools/lua54bc/lua54_lower_main.cpp" || exit 1
-cc -c -o "$work/rt.o" "$dir/runtime/lua54rt.c" || exit 1
+# shellcheck disable=SC2086
+cc ${RT_CFLAGS:-} -c -o "$work/rt.o" "$dir/runtime/lua54rt.c" || exit 1
 cc -c -o "$work/driver.o" "$dir/runtime/driver.c" || exit 1
 
 # build LUAFILE NAME: the program's binary in $work/NAME, or a failure message on stdout (status 1).
@@ -36,7 +39,8 @@ build() {
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
-  cc -o "$work/$base" "$work/$base.s" "$work/rt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
+  # shellcheck disable=SC2086
+  cc -o "$work/$base" "$work/$base.s" "$work/rt.o" "$work/driver.o" ${RT_LIBS:-} -lm || { echo "link"; return 1; }
 }
 
 fail=0
