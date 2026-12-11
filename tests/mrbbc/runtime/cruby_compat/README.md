@@ -45,6 +45,8 @@ Extensions keep VALUEs in C local variables. The collector must therefore scan t
 `test/run.sh` does all three. It builds each test extension once with CRuby's `mkmf` and once against this layer. It runs
 the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs must match. The extensions are:
 - `test/cxtest`, which exercises the API;
+- `test/regmatch`, which reads a dead String's bytes across an ALLOCV buffer (under MRBBC_GC_THRESHOLD=1 a collection
+  would free them; a small buffer is on the C stack, as CRuby's is, so none runs there);
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
   part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, bcrypt (its own
