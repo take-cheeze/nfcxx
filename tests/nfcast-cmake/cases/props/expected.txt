@@ -18,7 +18,7 @@ source: -O3 top-dir NOTFOUND
 sub: LAYER via directory chain
   sub dir LAYER=top-dir
   inherited include dirs: <top>/dirinc
-  current dirs: /home/user/nfcxx/tests/nfcast-cmake/cases/props/sub parent=props
+  current dirs: sub parent=props
   deeper: deeper UTILITY parent=<top>/sub SUBVAR=subval
 from top: sub LAYER=top-dir SUBVAR=subval top sees SUBVAR='' PS=parent scope from sub
 targets: lib;app;iface;later subdirs: <src>/sub
