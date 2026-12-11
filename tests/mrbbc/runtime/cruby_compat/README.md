@@ -113,7 +113,8 @@ These raise `NotImplementedError` or do not link:
   remove a matched part with it); a Range index or a non-ASCII String raises NotImplementedError;
 - an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
   a runtime IO has no descriptor a selector can wait on;
-- `rb_eval_string`;
+- `rb_eval_string`, and `rb_obj_instance_eval` (the runtime has no `instance_eval`);
+- `rb_hash_set_ifnone` (the runtime has no `Hash#default=`);
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;
 - Ranges other than ones of Integers or nil.
