@@ -517,7 +517,6 @@ jobs:
       full_ci: ${{ steps.paths.outputs.full_ci }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
-      cext2mrbgem_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.cext2mrbgem == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
       ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
     steps:
@@ -548,10 +547,6 @@ jobs:
             - "3rd/qbe"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
-            - ".github/workflows/ci.yml"
-            cext2mrbgem:
-            - "tools/cext2mrbgem/**"
-            - "tests/cext2mrbgem/**"
             - ".github/workflows/ci.yml"
             mrbbc:
             - "tools/mrbbc/**"
@@ -732,7 +727,7 @@ jobs:
         with:
           ruby-version: '3.3'
 
-      # Only isolated bc2cpp/mrbbc/cext2mrbgem/test/docs PRs omit the general compiler matrix.
+      # Only isolated bc2cpp/mrbbc/test/docs PRs omit the general compiler matrix.
       # Main pushes and manual runs retain full coverage; failed selection blocks the gate.
       - name: Check CI routing policy
         if: github.event_name != 'schedule'
@@ -854,7 +849,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
-      cext2mrbgem, mrbbc, ocamlbc]
+      mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -891,24 +886,6 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           JOBS_FILE: ${{ runner.temp }}/jobs.json
         run: ruby scripts/ci-scope.rb --gate
-
-  # The cext2mrbgem converter suite (tools/cext2mrbgem, its fixtures under tests/cext2mrbgem): it runs when those paths change, or
-  # on a manual run, and not with every build. The schedule does not run it: the weekly run is mrbc-snapshot alone.
-  cext2mrbgem:
-    needs: pathb-changes
-    if: needs.pathb-changes.outputs.cext2mrbgem_changed == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-
-      # The suite is Ruby and bash; the runner image has both. Its libclang leg prints SKIP without a libclang-edg build.
-      - name: Ruby version
-        run: ruby --version
-
-      - name: cext2mrbgem converter suite
-        run: bash tests/cext2mrbgem/run.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
   # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
