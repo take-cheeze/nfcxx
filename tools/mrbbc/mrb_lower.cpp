@@ -14833,7 +14833,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 
   // mrbbc_user_call_kw(id, ret, argv, blk, argc, kw): mrbbc_user_call with the keyword flag of the call (a send of the family
   // with keyword arguments and a name known at run time), one branch per method, the native methods' through
-  // mrbbc_native_user_call_kw. Only the lowered code calls it.
+  // mrbbc_native_user_call_kw. Only the lowered code calls it. A module always has it: another module may call one of its
+  // methods with keyword arguments (the World passes those here).
+  if (g_module_mode) sh.user_call_kw = true;
   if (sh.user_call_kw) {
     std::ostringstream uc;
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"

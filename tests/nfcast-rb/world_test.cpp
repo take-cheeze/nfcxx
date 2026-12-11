@@ -263,6 +263,18 @@ int main(int argc, char** argv) {
            "[e.reach, e.with_args, e.with_block, e.builtin_named, e.debug]\n");
   check(M->exc == nullptr && inspect(r) == "[:later, 5, 6, [false, 26], true]",
         "self calls reach methods that a later load defines, and a module reads $DEBUG");
+  // ---- keyword arguments from one load into another's methods ----
+  r = load(cxt,
+           "def kw_top(a, b: 2) = [a, b]\n"
+           "class Kw\n"
+           "  attr_reader :v\n"
+           "  def initialize(x, y: 5) = @v = [x, y]\n"
+           "  def self.req(a:, c: 0) = [a, c]\n"
+           "end\n");
+  check(M->exc == nullptr, "a load of keyword methods runs");
+  r = load(cxt, "[kw_top(1), kw_top(1, b: 9), Kw.new(1).v, Kw.new(1, y: 7).v, Kw.req(a: 3), Kw.req(c: 4, a: 3)]\n");
+  check(M->exc == nullptr && inspect(r) == "[[1, 2], [1, 9], [1, 5], [1, 7], [3, 0], [3, 4]]",
+        "keyword arguments reach another load's methods");
   check(world.module_count() >= 7, "the modules are all loaded");
 
   mrb_ccontext_free(M, cxt);
