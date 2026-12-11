@@ -26,19 +26,22 @@ end
 # PATHB_SSA_TIMES=1: the wall time of each phase on stderr (docs/notes/pathb-ssa-build.md, "Performance"). Output unchanged.
 $phase_times = ENV["PATHB_SSA_TIMES"].to_s.empty? ? nil : []
 $phase_t0 = $phase_last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+$phase_objs = GC.stat(:total_allocated_objects)
 
 def phase_lap(name)
   return unless $phase_times
 
   now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  $phase_times << [name, now - $phase_last]
+  objs = GC.stat(:total_allocated_objects)
+  $phase_times << [name, now - $phase_last, objs - $phase_objs]
   $phase_last = now
+  $phase_objs = objs
 end
 
 def phase_report
   return unless $phase_times
 
-  $phase_times.each { |name, t| warn format("pathb-ssa-build: time %-24s %8.3f s", name, t) }
+  $phase_times.each { |name, t, objs| warn format("pathb-ssa-build: time %-24s %8.3f s %9d objects", name, t, objs) }
   warn format("pathb-ssa-build: time %-24s %8.3f s", "total", $phase_last - $phase_t0)
   return unless GC.stat.key?(:time)
 
@@ -55,6 +58,7 @@ require_relative "pathb-ssa-qbe"
 require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
 require "digest"
+require "strscan"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
@@ -80,11 +84,43 @@ end
 # a literal is brought into its range as a 32-bit type. Plain tokens only: a name is quoted.
 $ilp32 = false
 
+# The atoms read: one object for each distinct token (a frozen string, or a shared Str or Ref; nothing changes a token in
+# place), so that the forms of a module do not hold a copy of "ptr" or "let" for each use. Keyed by $ilp32 as well, which
+# renames two of them.
+$read_atoms = {}
+$read_atoms_ilp32 = false
+
+def read_atom(t)
+  if $read_atoms_ilp32 != $ilp32
+    $read_atoms = {}
+    $read_atoms_ilp32 = $ilp32
+  end
+  a = $read_atoms[t]
+  return a if a
+
+  c = t.getbyte(0)
+  t = -t   # (a frozen copy, or t if it is frozen: a caller's string is not frozen in place)
+  $read_atoms[t] = if c == 34 # "
+                     Str.new(t)
+                   elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
+                     Ref.new(-t[0], -t[1..])
+                   elsif $ilp32 && t == "long"
+                     "int"
+                   elsif $ilp32 && t == "unsigned_long"
+                     "unsigned_int"
+                   else
+                     t
+                   end
+end
+
+# A StringScanner, not String#scan: skip_until finds the same matches (TOKEN_RE from where the last one ended), and a
+# parenthesis needs no string of its own (scan made two objects per token: 4 million in a 2 MB module).
 def read_forms(text)
   stack = []
   cur = []
-  text.scan(TOKEN_RE) do |t|
-    c = t.getbyte(0)
+  ss = StringScanner.new(text)
+  while ss.skip_until(TOKEN_RE)
+    c = ss.matched_size == 1 ? text.getbyte(ss.pos - 1) : 0
     if c == 40 # (
       stack.push(cur)
       cur = []
@@ -95,16 +131,9 @@ def read_forms(text)
       cur = stack.pop
       cur << done
       normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
-    elsif c == 34 # "
-      cur << Str.new(t)
-    elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
-      cur << Ref.new(t[0], t[1..])
-    elsif $ilp32 && t == "long"
-      cur << "int"
-    elsif $ilp32 && t == "unsigned_long"
-      cur << "unsigned_int"
     else
-      cur << t
+      t = ss.matched
+      cur << ($read_atoms_ilp32 == $ilp32 && $read_atoms[t] || read_atom(t))
     end
   end
   raise Fail, "unbalanced parentheses" unless stack.empty?
@@ -363,28 +392,34 @@ REFORM_PLAIN_RE = /\A[^\s()"]+\z/
 REFORM_SIGILS = { "$" => true, "@" => true, "&" => true }.freeze
 ReformText = Class.new(StandardError)
 
+# A token is the atom read_forms gives for it (read_atom): a string atom is frozen and shared, which the reader's are too.
+def reform_s(e)
+  a = $read_atoms_ilp32 == $ilp32 && $read_atoms[e]
+  return a if a.is_a?(String)
+  raise ReformText unless e.match?(REFORM_PLAIN_RE)
+
+  read_atom(e)
+end
+
+$reform_ints = {}
+
 def reform_x(x)
   case x
   when Array
-    # (a string element of a 64-bit module is copied here, not by a call per token)
-    y = $ilp32 ? x.map { |e| reform_x(e) } : x.map { |e| e.is_a?(String) && e.match?(REFORM_PLAIN_RE) ? e.dup : reform_x(e) }
+    # (a string element is turned into its atom here, not by a call of reform_x per token)
+    y = x.map { |e| e.is_a?(String) ? reform_s(e) : reform_x(e) }
     normalise_const!(y) if y[0] == "const" && y.size >= 3 && y[1].is_a?(String) && y[2].is_a?(String)
     y
-  when String
-    raise ReformText unless x.match?(REFORM_PLAIN_RE)
-    return "int" if $ilp32 && x == "long"
-    return "unsigned_int" if $ilp32 && x == "unsigned_long"
-
-    x.dup
-  when Integer then x.to_s
+  when String then reform_s(x)
+  when Integer then $reform_ints[x] ||= read_atom(x.to_s)
   when Ref
     raise ReformText unless x.sigil.is_a?(String) && REFORM_SIGILS.key?(x.sigil) && x.raw.is_a?(String) && x.raw.start_with?('"')
 
-    Ref.new(x.sigil.dup, x.raw.dup)
+    read_atom(x.sigil + x.raw)
   when Str
     raise ReformText unless x.raw.is_a?(String) && x.raw.start_with?('"')
 
-    Str.new(x.raw.dup)
+    read_atom(x.raw)
   else reform_x(x.to_s)
   end
 end
@@ -516,15 +551,42 @@ end
 
 def linked_or_startup?(f)
   # emits it strong and other units refer to it), so a unit that does not construct the class would drop the only copy.
-  f.drop(2).any? { |p| %w[constructor destructor used].include?(head(p)) } ||
-    f.drop(2).none? { |p| head(p) == "static" || head(p) == "extern" || (head(p) == "weak" && p.length == 1) }
+  # (a loop over the attributes, with no copy of the function: this runs for every definition, twice)
+  n = f.size
+  i = 2
+  while i < n
+    return true if STARTUP_HEAD.key?(head(f[i]))
+
+    i += 1
+  end
+  i = 2
+  while i < n
+    p = f[i]
+    h = head(p)
+    return false if h == "static" || h == "extern" || (h == "weak" && p.length == 1)
+
+    i += 1
+  end
+  true
 end
+STARTUP_HEAD = { "constructor" => true, "destructor" => true, "used" => true }.freeze
+
+# A quoted name without its quotes, made once per name.
+UNQUOTED = {}
+
+def unquoted(raw) = UNQUOTED[raw] ||= raw.delete('"').freeze
 
 def collect_symbol_refs(x, out)
   if x.is_a?(Ref)
-    out[x.raw.delete('"')] = true if x.sigil == "@" || x.sigil == "&"
+    out[unquoted(x.raw)] = true if x.sigil == "@" || x.sigil == "&"
   elsif x.is_a?(Array)
-    x.each { |y| collect_symbol_refs(y, out) }
+    i = 0
+    n = x.size
+    while i < n   # (no call for a string leaf: most of a module's nodes)
+      y = x[i]
+      collect_symbol_refs(y, out) if y.is_a?(Array) || y.is_a?(Ref)
+      i += 1
+    end
   end
 end
 

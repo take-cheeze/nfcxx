@@ -49,6 +49,8 @@ AGG_HEADS = %w[struct union array fn].freeze
 # Operations that cannot trap or have effects: a `let` of one with no use is removed.
 PURE_OPS = %w[const null load iconv wadd wsub wmul wneg lt.s lt.u le.s le.u eq ne and or xor not index offset
               fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f].freeze
+PURE_OP = {}   # PURE_OPS as a set (pure_rv? runs for every let)
+PURE_OPS.each { |o| PURE_OP[o] = true }
 
 # ---- reader and printer ---------------------------------------------------------------------------------------------
 
@@ -197,12 +199,17 @@ end
 FN_ATTR_HEADS = %w[static weak constructor destructor noinline used section always-inline eh-types eh-noexcept eh-spec].freeze
 # (eh-spec-pad PAD ID...): a landing pad's own dynamic exception specification (an inlined copy's, scripts/pathb-ir-opt.rb)
 PAD_SPEC_HEAD = "eh-spec-pad".freeze
+# The heads above as sets, and those of the forms that are not the body (fn_of looks at every statement of a function).
+FN_ATTR_HEAD = {}
+FN_ATTR_HEADS.each { |h| FN_ATTR_HEAD[h] = true }
+FN_NOT_BODY_HEAD = { "ret" => true, "params" => true, "slot" => true, "eh-pad" => true, PAD_SPEC_HEAD => true }
+FN_ATTR_HEADS.each { |h| FN_NOT_BODY_HEAD[h] = true }
 
 def fn_of(form)
   Fn.new(form[1], form.find { |x| head(x) == "ret" }, form.find { |x| head(x) == "params" },
          form.select { |x| head(x) == "slot" },
-         form[2..].reject { |x| (%w[ret params slot eh-pad] + FN_ATTR_HEADS + [PAD_SPEC_HEAD]).include?(head(x)) },
-         form[2..].select { |x| FN_ATTR_HEADS.include?(head(x)) },
+         form[2..].reject { |x| FN_NOT_BODY_HEAD.key?(head(x)) },
+         form[2..].select { |x| FN_ATTR_HEAD.key?(head(x)) },
          form[2..].select { |x| head(x) == "eh-pad" },
          form[2..].select { |x| head(x) == PAD_SPEC_HEAD }.group_by { |x| x[1].to_s }.transform_values { |xs| xs.map { |x| x[2..] } })
 end
@@ -561,21 +568,25 @@ def scan_slot_uses(x, types, bad)
 
   h = head(x)
   twice = false
-  x.each_with_index do |y, i|
+  i = 0
+  n = x.size
+  while i < n   # (a loop, not each_with_index: this runs over every node of every function)
+    y = x[i]
     if y.is_a?(Ref) && y.sigil == "$"
       key = "$#{y.raw}"
       ok = (h == "load" || h == "store") && i == 2 && types[key] && same_slot_type?(x[1], types[key])
       # The scope facts (NFCXX_IR_SCOPES=1) name a slot without taking its address: they do not stop its promotion.
       ok ||= (h == "decl" || h == "scope-end" || h == "life-start" || h == "life-end") && i == 1
       bad[key] = true unless ok
-    else
+    elsif y.is_a?(Array) || y.is_a?(Ref)
       twice = scan_slot_uses(y, types, bad) || twice   # not ||=: every use must be scanned, whatever was found before
     end
+    i += 1
   end
   twice
 end
 
-def pure_rv?(rv) = rv.is_a?(String) || (rv.is_a?(Array) && PURE_OPS.include?(head(rv)))
+def pure_rv?(rv) = rv.is_a?(String) || (rv.is_a?(Array) && PURE_OP.key?(head(rv)))
 
 # Whether the operands are all one value as printed (`ops.map { |v| sx(v) }.uniq.size == 1`), without printing them when
 # they are equal or all registers.
@@ -1794,20 +1805,40 @@ end
 
 # Literal shapes the converter reads, as character scans (the script-world build has no Regexp). A non-string is not a
 # literal, as `=~` on it would not match.
-HEX_DIGITS = "0123456789abcdefABCDEF"
 
+# (The two below look at the bytes, with no string made per character: they run for most tokens of a module.)
 def hex_literal?(s)
   return false unless s.is_a?(String)
 
-  t = s.start_with?("+", "-") ? s[1..] : s
-  t.length >= 3 && t[0] == "0" && (t[1] == "x" || t[1] == "X") && t[2..].each_char.all? { |c| HEX_DIGITS.include?(c) }
+  n = s.bytesize
+  c = s.getbyte(0)
+  i = c == 43 || c == 45 ? 1 : 0   # + -
+  return false unless n - i >= 3 && s.getbyte(i) == 48 && ((c = s.getbyte(i + 1)) == 120 || c == 88)   # 0x 0X
+
+  i += 2
+  while i < n
+    c = s.getbyte(i)
+    return false unless (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+
+    i += 1
+  end
+  true
 end
 
 def int_literal?(s)
   return false unless s.is_a?(String)
 
-  t = s.start_with?("-") ? s[1..] : s
-  !t.empty? && t.each_char.all? { |c| c >= "0" && c <= "9" }
+  n = s.bytesize
+  i = s.getbyte(0) == 45 ? 1 : 0   # -
+  return false if i >= n
+
+  while i < n
+    c = s.getbyte(i)
+    return false unless c >= 48 && c <= 57
+
+    i += 1
+  end
+  true
 end
 
 def float_literal?(s)

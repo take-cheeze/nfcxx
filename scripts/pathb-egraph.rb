@@ -28,6 +28,7 @@ module PathbEgraph
   CHECKED_OPS = %w[cdiv crem cshl cshr wshl].freeze
   # Float operations that cannot trap (fadd and the rest; cf2i traps on NaN and on overflow, so it stays opaque).
   FLOAT_OPS = %w[fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f].freeze
+  NOT_CSE_OP = { "load" => true, "const" => true, "null" => true }.freeze   # (pure, but not a node of the e-graph)
   KidRef = Struct.new(:i)                  # an operand of a node: the i-th class of its kids
   Node = Struct.new(:op, :ty, :args, :kids, :cls, :value)
   EFn = Struct.new(:name, :ret, :params, :header, :blocks)   # blocks: id => { phis:, instrs:, term: }
@@ -361,6 +362,7 @@ module PathbEgraph
 
     def reset_egraph
       @nodes = []
+      @nstat = []   # node id => the part of its node_key that does not change (op, type, literals), made once
       @parent = []
       @cty = {}
       @cval = {}
@@ -423,6 +425,7 @@ module PathbEgraph
           id += 1
         end
         @nodes.slice!(node_mark..-1)
+        @nstat.slice!(node_mark..-1) if @nstat.size > node_mark
         @parent.slice!(node_mark..-1)
       end
       @scope_node_mark = prev_mark
@@ -1071,7 +1074,7 @@ module PathbEgraph
         c = operand_class(rv)
       elsif (cv = const_value(t, rv))
         c = hashcons("const", cv[0], nil, [], cv[1])
-      elsif rv.is_a?(Array) && PURE_OPS.include?(head(rv)) && !%w[load const null].include?(head(rv))
+      elsif rv.is_a?(Array) && PURE_OP.key?(head(rv)) && !NOT_CSE_OP.key?(head(rv))
         c = build_node(t, rv)
       elsif (c = build_checked(r, t, rv))
         @checked[r] = true
@@ -1216,11 +1219,13 @@ module PathbEgraph
     # The class of a node, reusing an existing node with the same operator, type, operands and literals.
     def hashcons(op, ty, args, kids, value = nil)
       kids = kids.map { |k| find(k) }
-      key = op == "const" ? [op, sx(ty), const_key(value)] : [op, sx(ty), args_key(args), kids]
+      tk = sx(ty)
+      key = op == "const" ? [op, tk, const_key(value)] : [op, tk, args_key(args), kids]
       return find(@nodes[@memo[key]].cls) if @memo.key?(key)
       return nil if @cap && @nodes.size >= @cap
 
       cid = new_node(op, ty, args, kids, value)
+      @nstat[@nodes.size - 1] = op == "const" ? key : [op, tk, key[2]]
       @trail << [:memo_del, key]
       @memo[key] = @nodes.size - 1
       @changed = true
@@ -1331,7 +1336,7 @@ module PathbEgraph
             nid += 1
             next if nd.op == "leaf" || nd.op == "opaque"
 
-            key = node_key(nd)
+            key = node_key(nd, nid - 1)
             if @memo.key?(key)
               other_cls = @nodes[@memo[key]].cls
               if find(nd.cls) != find(other_cls)
@@ -1354,7 +1359,7 @@ module PathbEgraph
           nd = @nodes[nid]
           next if nd.op == "leaf" || nd.op == "opaque"
 
-          key = node_key(nd)
+          key = node_key(nd, nid)
           if memo.key?(key)
             progressed = true if merge(nd.cls, @nodes[memo[key]].cls)
           else
@@ -1367,8 +1372,10 @@ module PathbEgraph
       end
     end
 
-    def node_key(nd)
-      nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : [nd.op, sx(nd.ty), args_key(nd.args), nd.kids.map { |k| find(k) }]
+    # (the node's op, type and literals do not change: that part is made once per node, in @nstat)
+    def node_key(nd, nid)
+      s = @nstat[nid] ||= nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : [nd.op, sx(nd.ty), args_key(nd.args)]
+      nd.op == "const" ? s : [s[0], s[1], s[2], nd.kids.map { |k| find(k) }]
     end
 
     # ---- equality saturation -----------------------------------------------------------------------------------
@@ -2401,7 +2408,7 @@ module PathbEgraph
     end
 
     def cse_operation?(rv)
-      rv.is_a?(Array) && PURE_OPS.include?(head(rv)) && !%w[load const null].include?(head(rv))
+      rv.is_a?(Array) && PURE_OP.key?(head(rv)) && !NOT_CSE_OP.key?(head(rv))
     end
 
     # ---- substitution and dead code --------------------------------------------------------------------------
@@ -2517,8 +2524,15 @@ module PathbEgraph
 
     # /\A-?\d+\z/ and /\A-?0x\h+\z/i and the float literal /\A-?\d+(\.\d+)?([eE][-+]?\d+)?\z/ as character scans: the
     # script world has no Regexp. digits_from(s, i) is the index after the run of digits starting at i (i when none).
+    # (on the bytes, with no string per character: the digits are ASCII, so a byte index is a character index up to there)
     def digits_from(s, i)
-      i += 1 while i < s.size && s[i] >= "0" && s[i] <= "9"
+      n = s.bytesize
+      while i < n
+        c = s.getbyte(i)
+        break unless c >= 48 && c <= 57
+
+        i += 1
+      end
       i
     end
 
@@ -2531,7 +2545,16 @@ module PathbEgraph
     def hex_literal?(s)
       i = s.start_with?("-") ? 1 : 0
       return false unless s.size > i + 2 && s[i] == "0" && (s[i + 1] == "x" || s[i + 1] == "X")
-      s[(i + 2)..].each_char.all? { |c| (c >= "0" && c <= "9") || (c >= "a" && c <= "f") || (c >= "A" && c <= "F") }
+
+      i += 2
+      n = s.bytesize
+      while i < n
+        c = s.getbyte(i)
+        return false unless (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+
+        i += 1
+      end
+      true
     end
 
     # A float literal as printed in the IR: an integer or a decimal, with an optional exponent.

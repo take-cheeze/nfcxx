@@ -22,7 +22,17 @@ module Qbe
   # /\A\d+\z/
   def self.all_digits?(s)
     s = s.to_s
-    !s.empty? && s.each_char.all? { |c| DIGITS.include?(c) }
+    n = s.bytesize
+    return false if n == 0
+
+    i = 0
+    while i < n
+      c = s.getbyte(i)
+      return false unless c >= 48 && c <= 57
+
+      i += 1
+    end
+    true
   end
 
   # /\A%\d+\z/
@@ -399,8 +409,26 @@ module Qbe
   end
 
   # The QBE symbol of a quoted SSA name: letters, digits, `_` and `.` stay; any other byte is escaped.
+  # Once per name (frozen, shared): a module names the same symbols many times, and the scan made a string per character.
+  SYMBOLS = {}
+
   def symbol(raw)
-    raw.delete('"').each_char.map do |c|
+    SYMBOLS[raw] ||= symbol_of(raw).freeze
+  end
+
+  def symbol_of(raw)
+    s = raw.delete('"')
+    i = 0
+    n = s.bytesize
+    while i < n   # (most names need no escape: then the name is the symbol)
+      c = s.getbyte(i)
+      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
+
+      i += 1
+    end
+    return s if i == n
+
+    s.each_char.map do |c|
       (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." ? c : "_x#{c.ord.to_s(16)}_"
     end.join
   end
@@ -2566,8 +2594,7 @@ end
     def wide_literal?(text)
       return false unless text.is_a?(String)
 
-      digits = text.start_with?("-") ? text[1..] : text
-      return false if digits.nil? || digits.empty? || !digits.each_char.all? { |c| DIGITS.include?(c) }
+      return false unless Qbe.all_digits?(text.start_with?("-") ? text[1..] : text)
 
       v = text.to_i
       v < -2**31 || v >= 2**31
