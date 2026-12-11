@@ -17,7 +17,12 @@ Not done: the weakref gem's delegation (`WeakRef` is not a `Delegator`, so other
 object), `weakref_alive?` and `__getobj__` only (no `method_missing`), and `ObjectSpace::WeakMap` (see below). The
 program's `require "weakref"` is not needed: the class is builtin.
 
-Checks: `tests/mrbbc/runtime/weak_test.c` (step 7: the Ruby methods, RefError, NoMethodError on another receiver) and
+Cycles under the collector: the mark-and-sweep collector frees a cycle with no root whether its back-edge is strong or a
+WeakRef (weak_test step 8 counts the objects with `mrbbc_gc_count`: both cycles are kept while a root holds them and both
+are gone after it). So under this collector a WeakRef does not free anything that would otherwise leak. Its value is for
+reference counting, which the runtime does not do yet: there a cycle leaks unless one edge is weak.
+
+Checks: `tests/mrbbc/runtime/weak_test.c` (step 7: the Ruby methods, RefError, NoMethodError on another receiver; step 8: the cycles) and
 `tests/mrbbc/lower/weakref_ruby.rb` (value 8, 4 and 16, and with `MRBBC_GC_THRESHOLD=1`). `ObjectSpace::WeakMap` is not
 built: a map needs key lookup and iteration, which costs more than the per-reference handles below.
 

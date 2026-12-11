@@ -43,6 +43,9 @@ void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc) {
 #define inst fr[6]
 #define gobj fr[7]
 #define bl fr[8]
+#define a1 fr[9]
+#define a2 fr[10]
+#define tmp fr[11]
 
 /* the runtime's truth of a value (mrbrt.c), which the C header declares only for C++ */
 int mrbbc_truthy_ptr(const void *v);
@@ -68,13 +71,13 @@ static void getobj_of(void *data) {
 }
 
 static void body(MV *ret) {
-  MV fr[9];
+  MV fr[12];
   MrbbcGCFrame gf;
   MrbbcCallError err;
   long i;
 
   (void)ret;
-  mrbbc_gc_enter(&gf, fr, 9);
+  mrbbc_gc_enter(&gf, fr, 12);
   mrbbc_gc_set_threshold(1L << 30);
 
   /* 1. A weak reference to a string held by no other value: after the string's last strong reference goes and a collection
@@ -145,6 +148,40 @@ static void body(MV *ret) {
   mrbbc_int_new(&bl, 1);
   check(!mrbbc_protect(getobj_of, &bl, &err) && strcmp(err.kind, "NoMethodError") == 0,
         "__getobj__ on a receiver that is not a WeakRef is NoMethodError");
+
+  /* 8. Circular references under the collector. Two arrays that hold each other are a cycle: a strong one is collected
+   * (the collector marks from the roots, so a cycle with no root is not reached), and so is one whose back-edge is a
+   * WeakRef. Both leave the object count where it was. The count is mrbbc_gc_count after a collection. */
+  mrbbc_gc_collect();
+  {
+    long before = mrbbc_gc_count();
+    mrbbc_ary_new(&a1, 0);
+    mrbbc_ary_new(&a2, 0);
+    mrbbc_ary_push(&a1, &a2);
+    mrbbc_ary_push(&a2, &a1);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() > before, "a strong cycle held by a root is kept");
+    mrbbc_set_nil(&a1);
+    mrbbc_set_nil(&a2);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() == before, "a strong cycle with no root is collected");
+  }
+  mrbbc_gc_collect();
+  {
+    long before = mrbbc_gc_count();
+    mrbbc_ary_new(&a1, 0);
+    mrbbc_ary_new(&a2, 0);
+    mrbbc_ary_push(&a1, &a2);
+    mrbbc_weakref_new(&tmp, &a1);
+    mrbbc_ary_push(&a2, &tmp);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() > before, "a weak back-edge cycle held by a root is kept");
+    mrbbc_set_nil(&a1);
+    mrbbc_set_nil(&a2);
+    mrbbc_set_nil(&tmp);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() == before, "a cycle whose back-edge is a WeakRef is collected");
+  }
 
   mrbbc_gc_leave(&gf);
 }
