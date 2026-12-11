@@ -241,6 +241,28 @@ int main(int argc, char** argv) {
   check(M->exc == nullptr && mrb_integer(r) == 9, "the raising load's definitions stay, and later loads run");
   r = load(cxt, "b = Box.new(7)\n[b.call(3), ->(x) { x + 1 }.call(1)]\n");
   check(M->exc == nullptr && inspect(r) == "[21, 2]", "x.call of a native method named call, and of a lambda");
+  // ---- self calls of names a load does not define: an earlier load's, a later one's, and builtin-named ones ----
+  r = load(cxt,
+           "class Early\n"
+           "  def reach = later_name\n"
+           "  def with_args = later_sum(2, 3)\n"
+           "  def with_block = later_each { 5 }\n"
+           "  def builtin_named = [self != self, self.z]\n"
+           "  def debug = $DEBUG\n"
+           "end\n");
+  check(M->exc == nullptr, "a load that calls names defined by none yet runs");
+  r = load(cxt,
+           "class Early\n"
+           "  def later_name = :later\n"
+           "  def later_sum(a, b) = a + b\n"
+           "  def later_each = yield + 1\n"
+           "  def z = 26\n"
+           "end\n"
+           "$DEBUG = true\n"
+           "e = Early.new\n"
+           "[e.reach, e.with_args, e.with_block, e.builtin_named, e.debug]\n");
+  check(M->exc == nullptr && inspect(r) == "[:later, 5, 6, [false, 26], true]",
+        "self calls reach methods that a later load defines, and a module reads $DEBUG");
   check(world.module_count() >= 7, "the modules are all loaded");
 
   mrb_ccontext_free(M, cxt);
