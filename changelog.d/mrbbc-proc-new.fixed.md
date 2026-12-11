@@ -1,0 +1,1 @@
+- mrbbc: `Proc.new { }` is the block; it was an object of `Proc` with no `call`.
