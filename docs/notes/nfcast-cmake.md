@@ -241,14 +241,21 @@ What it writes:
     one component, excluded ones included. CMake names the component targets differently, and the generator's steps print
     only the copies, not CMake's directory lines.
   - Each step runs every time (its target output file is never created), as CMake's install does.
-  - Not generated, and each fails the generate step with its name: `install(EXPORT)`, `install(CODE)`,
-    `install(SCRIPT)`, RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS, FRAMEWORK, BUNDLE and RESOURCE groups,
-    NAMELINK_ONLY, RENAME, the FILES_MATCHING filters, and a DIRECTORY given with a trailing slash.
+  - `install(DIRECTORY ... FILES_MATCHING PATTERN p [EXCLUDE])` copies the matching files of the tree with their
+    directories; `find` filters when the install runs. `install(FILES ... RENAME name)` renames one file.
+  - `install(TARGETS ... EXPORT name)` and `install(EXPORT name NAMESPACE ns DESTINATION d [FILE f])` write an export file
+    under `CMakeFiles/Export` at generate time and install it. This is a simplified file, not CMake's: the targets are
+    IMPORTED at the places their artifacts are installed, with their INTERFACE_* properties (INSTALL_INTERFACE is relative
+    to the prefix, BUILD_INTERFACE is left out). It has no `<name>-noconfig.cmake`, so the install of an export set
+    differs from CMake's by that file.
+  - Not generated, and each fails the generate step with its name: `install(CODE)`, `install(SCRIPT)`,
+    RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS, FRAMEWORK, BUNDLE and RESOURCE groups, NAMELINK_ONLY, REGEX, and a
+    DIRECTORY given with a trailing slash.
 
 Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_LANGUAGE:...>`, `$<BOOL:...>`, `$<NOT:...>`,
 `$<AND:...>`, `$<OR:...>`, `$<BUILD_INTERFACE:...>`, `$<INSTALL_INTERFACE:...>`, `$<LINK_ONLY:...>`, `$<COMMA>`,
 `$<SEMICOLON>`, `$<ANGLE-R>`, `$<TARGET_FILE:...>`, `$<TARGET_FILE_DIR:...>`, `$<TARGET_FILE_NAME:...>` and
-`$<TARGET_LINKER_FILE:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
+`$<TARGET_LINKER_FILE:...>`, `$<PLATFORM_ID:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
 that evaluates to nothing is dropped, as in CMake.
 
 Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), `$<TARGET_OBJECTS:...>`, and any
@@ -260,9 +267,20 @@ plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake
 the same files with the same permissions as `cmake --install` on CMake 3.28, for the install target and for
 `install/tools`.
 
+Compile features: `target_compile_features(... cxx_std_NN)` (its own and its used targets' INTERFACE ones) raises the
+standard, and the compile line gets `-std=gnu++NN` as CMake writes it. `CMAKE_<LANG>_COMPILER_LAUNCHER` (from the cache or
+from the environment, as CMake reads it) runs before the compiler on compile lines only.
+
+Verified on abseil (`abseil-cpp` at 7ebc2f0, built in a scratch copy with stubs outside the repository: `file(GENERATE)` written
+as `file(WRITE)`, and shims for CTest and a few modules): configure and generate succeed, `ninja` builds all 253 steps, and the
+compile lines match `cmake -G Ninja` except that the compiler is spelled `c++` rather than `/usr/bin/c++`. The install tree
+matches CMake's file for file and permission for permission, except the export file (see above). The archives differ from
+CMake's only in debug information, since the object code is the same. Configure and generate together take about 170 ms
+here, and CMake 3.28 about 500 ms on the same tree.
+
 ## Limitations
 
-- Only the Ninja generator, and no `install(EXPORT)` or `install(CODE)`: see "Generating build files". No compiler checks: `project()` sets the
+- Only the Ninja generator, and no `install(CODE)`; `install(EXPORT)` writes the simplified file described above. No compiler checks: `project()` sets the
   project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
   `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing. `try_compile`,
   `FetchContent` and CMake's own modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative
@@ -272,6 +290,11 @@ the same files with the same permissions as `cmake --install` on CMake 3.28, for
   VERSION_EXACT, COMPONENTS, REQUIRED_<comp>). Without a module the package is not found (`<Pkg>_FOUND` is 0; REQUIRED
   fails, a non-QUIET call warns, with CMake's text). CONFIG mode (`<Pkg>Config.cmake`) is not searched, and the system's
   CMake modules are not loaded (a Find module must be on `CMAKE_MODULE_PATH`).
+- `find_library()` and `find_path()` search HINTS and PATHS, `CMAKE_LIBRARY_PATH` or `CMAKE_INCLUDE_PATH`, then the system
+  prefixes (`CMAKE_SYSTEM_PREFIX_PATH`, else `/usr/local`, `/usr`, `/`) with the `lib/<arch>`, `lib64` and `lib` (or `include`)
+  directories and PATH_SUFFIXES, and cache the result. Names are `lib<name>.so` then `lib<name>.a`, or the name itself when it
+  has a dot. No frameworks and no `CMAKE_FIND_ROOT_PATH`. `CMAKE_LIBRARY_ARCHITECTURE` is
+  set once C or CXX is enabled, from the directories under `/usr/lib` (as CMake does on Linux).
 - Generator expressions are evaluated only by the Ninja generator, and only the forms listed under "Generating build files".
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
 - Policies are accepted and ignored: the behaviour is that of CMake 3.28 with every policy NEW.

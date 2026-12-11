@@ -1076,14 +1076,50 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
   }
 }
 
+// CMAKE_SIZEOF_VOID_P and CMAKE_LIBRARY_ARCHITECTURE, set once a C or C++ language is enabled, as CMake does: the
+// Debian/Ubuntu multiarch directory (lib/<arch>) when the host has it.
+void enable_library_arch(Impl& I, Task& t) {
+  I.set_var(t, "CMAKE_SIZEOF_VOID_P", std::to_string(sizeof(void*)));  // the host's pointer size, as CMake reports it
+  const char* arch = nullptr;
+#if defined(__linux__) && defined(__x86_64__)
+  arch = "x86_64-linux-gnu";
+#elif defined(__linux__) && defined(__aarch64__)
+  arch = "aarch64-linux-gnu";
+#elif defined(__linux__) && defined(__i386__)
+  arch = "i386-linux-gnu";
+#endif
+#if defined(__linux__)
+  struct stat st;
+  if (arch && stat((std::string("/usr/lib/") + arch).c_str(), &st) == 0) I.set_var(t, "CMAKE_LIBRARY_ARCHITECTURE", arch);
+#else
+  (void)arch;
+#endif
+}
+
+void b_enable_language(Impl& I, Task& t, const Cmd&, Args& a) {
+  for (const std::string& l : a)
+    if (l == "C" || l == "CXX") enable_library_arch(I, t);
+}
+
 void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "project");
   std::string name = a[0], version, desc, url;
+  // the languages: the words after the name that are not keywords (LANGUAGES may precede them), C and CXX by default
+  bool c_lang = false, any_lang = false;
   for (std::size_t k = 1; k < a.size(); ++k) {
-    if (a[k] == "VERSION" && k + 1 < a.size()) version = a[++k];
-    else if (a[k] == "DESCRIPTION" && k + 1 < a.size()) desc = a[++k];
-    else if (a[k] == "HOMEPAGE_URL" && k + 1 < a.size()) url = a[++k];
+    if ((a[k] == "VERSION" || a[k] == "DESCRIPTION" || a[k] == "HOMEPAGE_URL") && k + 1 < a.size()) {
+      if (a[k] == "VERSION") version = a[k + 1];
+      else if (a[k] == "DESCRIPTION") desc = a[k + 1];
+      else url = a[k + 1];
+      ++k;
+    } else if (a[k] == "LANGUAGES") {
+    } else {
+      any_lang = true;
+      if (a[k] == "C" || a[k] == "CXX") c_lang = true;
+    }
   }
+  if (!any_lang) c_lang = true;  // CMake enables C and CXX by default
+  if (c_lang) enable_library_arch(I, t);
   Dir* d = I.dir_of(t);
   bool top = d == I.top_dir;
   auto both = [&](const std::string& suffix, const std::string& v) {
@@ -1810,6 +1846,9 @@ struct InstallOpts {
   std::vector<std::string> permissions, configs;
   std::string component;
   bool exclude = false, optional = false;
+  bool files_matching = false;
+  std::vector<std::string> include_patterns, exclude_patterns;
+  std::string rename;
 };
 
 // The options of one install() group, read from a[k] on (k is the first option); returns the index after them.
@@ -1829,8 +1868,15 @@ std::size_t install_options(const Args& a, std::size_t k, InstallOpts& o, bool& 
     else if (s == "OPTIONAL") { o.optional = true; ++k; }
     else if (s == "USE_SOURCE_PERMISSIONS") { source_perms = true; ++k; }
     else if (s == "NAMELINK_SKIP" || s == "MESSAGE_NEVER") { ++k; }
+    else if (s == "FILES_MATCHING") { o.files_matching = true; ++k; }
+    else if (s == "PATTERN" && k + 1 < a.size()) {  // PATTERN p [EXCLUDE]
+      bool ex = k + 2 < a.size() && a[k + 2] == "EXCLUDE";
+      (ex ? o.exclude_patterns : o.include_patterns).push_back(a[k + 1]);
+      k += ex ? 3 : 2;
+    }
+    else if (s == "RENAME" && k + 1 < a.size()) { o.rename = a[k + 1]; k += 2; }
     else if (s == "NAMELINK_ONLY" || s == "FILE_PERMISSIONS" || s == "DIRECTORY_PERMISSIONS" || s == "RENAME" ||
-             s == "FILES_MATCHING" || s == "PATTERN" || s == "REGEX" || s == "EXCLUDE") {
+             s == "PATTERN" || s == "REGEX" || s == "EXCLUDE") {
       if (why.empty()) why = s;
       std::vector<std::string> skipped;
       k = install_values(a, k + 1, skipped);
@@ -1857,6 +1903,7 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
     std::vector<std::string> named;  // the artifact groups given, in order
     std::map<std::string, InstallOpts> groups;
     std::string group;  // the current group ("": the options before any group)
+    std::string export_name;  // EXPORT name: the export set the targets belong to
     while (k < a.size()) {
       const std::string& s = a[k];
       if (is_install_group(s)) {
@@ -1865,7 +1912,12 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
         ++k;
         continue;
       }
-      if (s == "FILE_SET" || s == "EXPORT" || s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
+      if (s == "EXPORT" && k + 1 < a.size()) {
+        export_name = a[k + 1];
+        k += 2;
+        continue;
+      }
+      if (s == "FILE_SET" || s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
         if (why.empty()) why = s;
         std::vector<std::string> skipped;
         k = install_values(a, k + 1, skipped);
@@ -1912,9 +1964,32 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
         r.component = o.component.empty() ? "Unspecified" : o.component;
         r.exclude_from_all = o.exclude;
         r.optional = o.optional;
+        r.export_name = export_name;
         d->install.push_back(r);
       }
     }
+    return;
+  }
+  if (mode == "EXPORT") {
+    // install(EXPORT <name> DESTINATION d [NAMESPACE ns] [FILE f] [COMPONENT c]): generate_ninja writes the file
+    if (a.size() < 2) err("install(EXPORT) given no export name");
+    InstallRule r;
+    r.kind = "EXPORT";
+    r.item = a[1];
+    InstallOpts o;
+    for (std::size_t k = 2; k < a.size();) {
+      if (a[k] == "NAMESPACE" && k + 1 < a.size()) { r.export_namespace = a[k + 1]; k += 2; }
+      else if (a[k] == "FILE" && k + 1 < a.size()) { r.export_file = a[k + 1]; k += 2; }
+      else if (a[k] == "DESTINATION" && k + 1 < a.size()) { o.destination = a[k + 1]; o.has_destination = true; k += 2; }
+      else if (a[k] == "COMPONENT" && k + 1 < a.size()) { o.component = a[k + 1]; k += 2; }
+      else if (a[k] == "EXPORT_LINK_INTERFACE_LIBRARIES" || a[k] == "CXX_MODULES_DIRECTORY") { ++k; }
+      else err("install(EXPORT) given unknown argument \"" + a[k] + "\"");
+    }
+    if (!o.has_destination) err("install(EXPORT \"" + r.item + "\") given no DESTINATION");
+    if (r.export_file.empty()) r.export_file = r.item + ".cmake";
+    r.destination = o.destination;
+    r.component = o.component.empty() ? "Unspecified" : o.component;
+    d->install.push_back(r);
     return;
   }
   if (mode == "FILES" || mode == "PROGRAMS" || mode == "DIRECTORY") {
@@ -1926,6 +2001,8 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
     k = install_options(a, k, o, src_perms, why);
     if (k < a.size()) err("install " + mode + " given unknown argument \"" + a[k] + "\"");
     if (!o.has_destination) err("install " + mode + " given no DESTINATION");
+    if (!o.rename.empty() && (mode == "DIRECTORY" || items.size() != 1))
+      err("install " + mode + " option RENAME may be used only with a single file.");
     if (!why.empty()) {
       InstallRule r;
       r.unsupported = "install(" + mode + ") with " + why + " is not generated by the Ninja generator";
@@ -1946,11 +2023,15 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       r.exclude_from_all = o.exclude;
       r.optional = o.optional;
       r.source_permissions = src_perms;
+      r.rename = o.rename;
+      r.files_matching = o.files_matching;
+      r.include_patterns = o.include_patterns;
+      r.exclude_patterns = o.exclude_patterns;
       d->install.push_back(r);
     }
     return;
   }
-  // EXPORT, SCRIPT, CODE and the rest: recorded, and the generate step fails with them
+  // SCRIPT, CODE and the rest: recorded, and the generate step fails with them
   InstallRule r;
   r.unsupported = "install(" + mode + ") is not generated by the Ninja generator";
   d->install.push_back(r);
@@ -2233,10 +2314,29 @@ std::string relative_path(const std::string& from, const std::string& to) {
     if (!p.empty()) b.push_back(p);
   std::size_t k = 0;
   while (k < a.size() && k < b.size() && a[k] == b[k]) ++k;
+  // as CMake: each ".." is followed by "/", so a result that only climbs ends with one ("../../../")
   std::string out;
-  for (std::size_t i = k; i < a.size(); ++i) out += (out.empty() ? "" : "/") + std::string("..");
-  for (std::size_t i = k; i < b.size(); ++i) out += (out.empty() ? "" : "/") + b[i];
+  for (std::size_t i = k; i < a.size(); ++i) out += "../";
+  for (std::size_t i = k; i < b.size(); ++i) out += (i == k ? "" : "/") + b[i];
   return out;
+}
+
+// The path with its "." and ".." components collapsed, as get_filename_component(ABSOLUTE) does. Symbolic links are not read.
+std::string collapse_path(const std::string& p) {
+  std::vector<std::string> parts;
+  std::stringstream ss(p);
+  std::string cur;
+  while (std::getline(ss, cur, '/')) {
+    if (cur.empty() || cur == ".") continue;
+    if (cur == "..") {
+      if (!parts.empty()) parts.pop_back();
+    } else {
+      parts.push_back(cur);
+    }
+  }
+  std::string out;
+  for (const std::string& s : parts) out += "/" + s;
+  return out.empty() ? "/" : out;
 }
 
 void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2527,6 +2627,7 @@ void b_get_filename_component(Impl& I, Task& t, const Cmd&, Args& a) {
     r = name.substr(0, d);
   } else if (mode == "ABSOLUTE" || mode == "REALPATH") {
     r = I.abs_path(base, f);
+    if (!r.empty() && r[0] == '/') r = collapse_path(r);
 #if defined(__unix__) || defined(__APPLE__)
     char buf[4096];
     if (mode == "REALPATH" && realpath(r.c_str(), buf)) r = buf;
@@ -2592,6 +2693,143 @@ void b_find_program(Impl& I, Task& t, const Cmd&, Args& a) {
   e.type = "FILEPATH";
   if (found.empty() && required) err("Could not find " + var + " using the following names: " + join(names, 0, std::string::npos, ", "));
 }
+
+// find_library() and find_path(): the search directories (HINTS and PATHS, CMAKE_LIBRARY_PATH or CMAKE_INCLUDE_PATH, then the
+// system prefixes with their lib/<arch>, lib, lib64 or include directories), the names (lib<name>.so, lib<name>.a for a
+// library; the header itself for a path), and the result in the cache as CMake stores it. A cached result that is not
+// NOTFOUND is kept and nothing is searched.
+namespace {
+
+struct FindOpts {
+  std::vector<std::string> names, hints, paths, suffixes;
+  bool required = false, no_default = false;
+};
+
+FindOpts parse_find(const Args& a, std::size_t from) {
+  FindOpts o;
+  int mode = 0;  // 0: names, 1: HINTS, 2: PATHS, 3: PATH_SUFFIXES, 4: skipped (DOC, NAMES_PER_DIR ...)
+  for (std::size_t k = from; k < a.size(); ++k) {
+    const std::string& s = a[k];
+    if (s == "NAMES") mode = 0;
+    else if (s == "HINTS") mode = 1;
+    else if (s == "PATHS") mode = 2;
+    else if (s == "PATH_SUFFIXES") mode = 3;
+    else if (s == "DOC") mode = 4;
+    else if (s == "REQUIRED") { o.required = true; mode = 5; }
+    else if (s == "NO_DEFAULT_PATH") { o.no_default = true; mode = 5; }
+    else if (s == "NAMES_PER_DIR" || s.compare(0, 3, "NO_") == 0 || s == "CMAKE_FIND_ROOT_PATH_BOTH" ||
+             s == "ONLY_CMAKE_FIND_ROOT_PATH") mode = 5;
+    else if (mode == 0) o.names.push_back(s);
+    else if (mode == 1) o.hints.push_back(s);
+    else if (mode == 2) o.paths.push_back(s);
+    else if (mode == 3) o.suffixes.push_back(s);
+  }
+  return o;
+}
+
+// The directories to search, in CMake's order.
+std::vector<std::string> search_dirs(Impl& I, Task& t, const FindOpts& o, bool library) {
+  std::vector<std::string> dirs;
+  auto add = [&](const std::string& d) {
+    if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+  };
+  std::string arch = I.get(*I.top, "CMAKE_LIBRARY_ARCHITECTURE").value_or("");
+  // HINTS and PATHS: a prefix is searched as a directory, and its lib (or include) subdirectory
+  for (const std::vector<std::string>* list : {&o.hints, &o.paths}) {
+    for (const std::string& p : *list) {
+      std::string base = I.abs_path(cur_source(I, t), p);
+      if (library) {
+        if (!arch.empty()) add(base + "/lib/" + arch);
+        add(base + "/lib");
+      } else {
+        add(base + "/include");
+      }
+      add(base);
+    }
+  }
+  if (!o.no_default) {
+    for (const std::string& d : list_of(I, t, library ? "CMAKE_LIBRARY_PATH" : "CMAKE_INCLUDE_PATH")) add(d);
+  }
+  if (!o.no_default) {
+    std::vector<std::string> prefixes = list_of(I, t, "CMAKE_SYSTEM_PREFIX_PATH");
+    if (prefixes.empty()) prefixes = {"/usr/local", "/usr", "/"};
+    for (const std::string& pre : prefixes) {
+      if (library) {
+        if (!arch.empty()) add(pre + "/lib/" + arch);
+        add(pre + "/lib");
+        add(pre + "/lib64");
+      } else {
+        add(pre + "/include");
+        if (!arch.empty()) add(pre + "/include/" + arch);
+      }
+    }
+  }
+  // PATH_SUFFIXES: each directory again with the suffix appended
+  std::vector<std::string> out;
+  for (const std::string& d : dirs) {
+    out.push_back(d);
+    for (const std::string& sfx : o.suffixes) out.push_back(d + "/" + sfx);
+  }
+  return out;
+}
+
+bool is_regular_file(const std::string& p) {
+#if defined(__unix__) || defined(__APPLE__)
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#else
+  (void)p;
+  return false;
+#endif
+}
+
+bool is_directory(const std::string& p) {
+#if defined(__unix__) || defined(__APPLE__)
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#else
+  (void)p;
+  return false;
+#endif
+}
+
+// find_library(<VAR> names... [HINTS|PATHS ...] [REQUIRED]) or find_path(<VAR> names...) into the cache
+void find_into_cache(Impl& I, Task& t, Args& a, const char* what, bool library) {
+  need(a, 2, what);
+  const std::string& var = a[0];
+  auto ce = I.cache.find(var);
+  if (ce != I.cache.end() && ce->second.value.size() >= 9 &&
+      ce->second.value.compare(ce->second.value.size() - 9, 9, "-NOTFOUND") != 0)
+    return;
+  FindOpts o = parse_find(a, 1);
+  std::string found;
+  for (const std::string& d : search_dirs(I, t, o, library)) {
+    for (const std::string& n : o.names) {
+      if (library) {
+        for (const char* sfx : {".so", ".a"}) {
+          std::string p = d + "/lib" + n + sfx;
+          if (is_regular_file(p)) { found = p; break; }
+        }
+        if (found.empty() && n.find('.') != std::string::npos && is_regular_file(d + "/" + n)) found = d + "/" + n;
+      } else if (is_regular_file(d + "/" + n) || is_directory(d + "/" + n)) {
+        found = d;  // find_path gives the directory that holds the header
+      }
+      if (!found.empty()) break;
+    }
+    if (!found.empty()) break;
+  }
+  CacheEntry& e = I.cache[var];
+  e.value = found.empty() ? var + "-NOTFOUND" : found;
+  e.type = library ? "FILEPATH" : "PATH";
+  if (found.empty() && o.required) {
+    err("Could not find " + var + " using the following names: " + join(o.names, 0, std::string::npos, ", "));
+  }
+}
+
+}  // namespace
+
+void b_find_library(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_library", true); }
+void b_find_path(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_path", false); }
 
 // find_package() in module mode: the Find<Name>.cmake on CMAKE_MODULE_PATH is included in the caller's scope, and a
 // check command appended to it reads <Name>_FOUND once it has run (REQUIRED fails there). CONFIG mode (<Name>Config.cmake
@@ -2830,7 +3068,7 @@ void register_builtins(Impl& I) {
   b["add_dependencies"] = b_add_dependencies;
   b["add_test"] = b_add_test;
   b["enable_testing"] = b_noop;
-  b["enable_language"] = b_noop;
+  b["enable_language"] = b_enable_language;
   b["install"] = b_install;
   b["target_include_directories"] = b_target_include_directories;
   b["target_compile_definitions"] = b_target_compile_definitions;
@@ -2851,6 +3089,8 @@ void register_builtins(Impl& I) {
   b["configure_file"] = b_configure_file;
   b["get_filename_component"] = b_get_filename_component;
   b["find_program"] = b_find_program;
+  b["find_library"] = b_find_library;
+  b["find_path"] = b_find_path;
   b["find_package"] = b_find_package;
   b["_nfcast_find_package_check"] = b_find_package_check;
   b["separate_arguments"] = b_separate_arguments;

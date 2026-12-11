@@ -1443,6 +1443,17 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #else
   put("CMAKE_SYSTEM_NAME", "Linux");
 #endif
+#if !defined(_WIN32)
+  // the install prefix is a cache variable with CMake's default (a -D value given before this wins)
+  if (!I.cache.count("CMAKE_INSTALL_PREFIX"))
+    I.cache["CMAKE_INSTALL_PREFIX"] = CacheEntry{"/usr/local", "PATH", "Install path prefix prepended onto install directories.", {}};
+#endif
+  // the compiler launchers start as the environment says, as in CMake (CMAKE_<LANG>_COMPILER_LAUNCHER)
+  for (const char* lang : {"C", "CXX"}) {
+    const std::string name = std::string("CMAKE_") + lang + "_COMPILER_LAUNCHER";
+    const char* env = std::getenv(name.c_str());
+    if (env && *env && !I.cache.count(name)) I.cache[name] = CacheEntry{env, "STRING", "Compiler launcher.", {}};
+  }
 #if defined(__x86_64__) || defined(_M_X64)
   put("CMAKE_SYSTEM_PROCESSOR", "x86_64");
 #elif defined(__aarch64__) || defined(_M_ARM64)

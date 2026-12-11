@@ -136,6 +136,11 @@ struct InstallRule {
   std::vector<std::string> configs;      // CONFIGURATIONS (empty: all)
   std::string component = "Unspecified";
   bool exclude_from_all = false, optional = false, source_permissions = false;
+  std::string export_name;     // TARGET: install(TARGETS ... EXPORT name)
+  std::string export_namespace, export_file;  // EXPORT: install(EXPORT name NAMESPACE ns FILE f)
+  std::string rename;  // FILES, PROGRAMS: RENAME name (one file only): the installed name
+  bool files_matching = false;                 // DIRECTORY FILES_MATCHING: only the files of the PATTERNs
+  std::vector<std::string> include_patterns, exclude_patterns;  // (PATTERN p, PATTERN p EXCLUDE)
   std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
 };
 
