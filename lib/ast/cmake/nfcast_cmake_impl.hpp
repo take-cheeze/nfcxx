@@ -406,6 +406,9 @@ std::string lower(std::string s);
 std::string upper(std::string s);
 bool is_off(std::string_view v);  // CMake's false constants
 std::optional<double> number(const std::string& s);
+// A CMake regular expression in ECMAScript syntax: inside [...] a backslash is an ordinary character, as in CMake's own
+// regex, and a ']' right after '[' or '[^' is a member (std::regex rejects "[/\\]", CMake accepts it).
+std::string regex_syntax(const std::string& re);
 
 }  // namespace cmake
 }  // namespace nfcast

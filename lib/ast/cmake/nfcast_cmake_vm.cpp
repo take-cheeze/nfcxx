@@ -382,7 +382,7 @@ struct Cond {
       std::string l = deref(a);
       std::regex re;
       try {
-        re = std::regex(b.v, std::regex::ECMAScript);
+        re = std::regex(regex_syntax(b.v), std::regex::ECMAScript);
       } catch (const std::regex_error&) {
         throw CmdError{"Regular expression \"" + b.v + "\" cannot compile"};
       }
@@ -1663,6 +1663,40 @@ void State::task_set(TaskId id, const std::string& var, const std::string& value
   auto it = impl_->tasks.find(id);
   if (it == impl_->tasks.end() || it->second->frames.empty()) return;
   impl_->set_var(*it->second, var, value);
+}
+
+std::string regex_syntax(const std::string& re) {
+  std::string out;
+  bool in_set = false;
+  for (std::size_t k = 0; k < re.size(); ++k) {
+    char c = re[k];
+    if (in_set) {
+      if (c == ']') {
+        in_set = false;
+        out += ']';
+      } else if (c == '\\') {
+        out += "\\\\";  // a literal backslash inside a set
+      } else {
+        out += c;
+      }
+      continue;
+    }
+    if (c == '\\' && k + 1 < re.size()) {
+      out += c;
+      out += re[++k];
+    } else if (c == '[') {
+      in_set = true;
+      out += c;
+      if (k + 1 < re.size() && re[k + 1] == '^') out += re[++k];
+      if (k + 1 < re.size() && re[k + 1] == ']') {  // a leading ']' is a member, not the end of the set
+        out += "\\]";
+        ++k;
+      }
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 std::vector<std::string> State::split_list(std::string_view list, bool keep_empty) {

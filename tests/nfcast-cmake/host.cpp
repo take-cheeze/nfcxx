@@ -443,6 +443,20 @@ endfunction()
   CHECK(State::split_list(";a;") == (std::vector<std::string>{"a"}));
   CHECK(State::split_list("a") == (std::vector<std::string>{"a"}));
   CHECK(State::split_list("", true).empty());
+  // regex syntax as CMake reads it: a backslash inside [...] is a character, and ']' first in a set is a member
+  r = S.exec(R"(set(hit "")
+if("a/b" MATCHES "[/\\]")
+  set(hit "${hit}1")
+endif()
+if("x\\y" MATCHES "^x[/\\]y$")
+  set(hit "${hit}2")
+endif()
+if("]" MATCHES "[]a]")
+  set(hit "${hit}3")
+endif()
+)");
+  CHECK(r.ok());
+  CHECK_EQ(S.get("hit").value_or("?"), "123");
   CHECK(State::split_list(";", true) == (std::vector<std::string>{"", ""}));
   CHECK(State::split_list(";").empty());
   CHECK_EQ(State::join_list({"a", "b;c"}), "a;b\\;c");

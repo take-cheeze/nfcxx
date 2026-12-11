@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <regex>
@@ -78,7 +79,7 @@ std::vector<std::string> list_of(Impl& I, Task& t, const std::string& var) {
 
 std::regex make_regex(const std::string& re) {
   try {
-    return std::regex(re, std::regex::ECMAScript);
+    return std::regex(regex_syntax(re), std::regex::ECMAScript);
   } catch (const std::regex_error&) {
     err("Regular expression \"" + re + "\" cannot compile");
   }
@@ -608,6 +609,26 @@ void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
       if (!depth) r += a[1][k];
     }
     out(a[2], r);
+  } else if (sub == "TIMESTAMP") {
+    // as cmake: the time now, or SOURCE_DATE_EPOCH (seconds, UTC) when it is set
+    need(a, 2, "string");
+    std::string fmt = "%Y-%m-%dT%H:%M:%S";
+    bool utc = false;
+    for (std::size_t k = 2; k < a.size(); ++k) {
+      if (a[k] == "UTC") utc = true;
+      else if (k == 2) fmt = a[k];
+    }
+    std::time_t now = std::time(nullptr);
+    if (const char* e = std::getenv("SOURCE_DATE_EPOCH"); e && *e) {
+      now = static_cast<std::time_t>(std::atoll(e));
+      utc = true;
+    }
+    std::tm tmv{};
+    if (utc) gmtime_r(&now, &tmv);
+    else localtime_r(&now, &tmv);
+    char buf[512];
+    std::size_t n = std::strftime(buf, sizeof buf, fmt.c_str(), &tmv);
+    out(a[1], std::string(buf, n));
   } else if (sub == "CONFIGURE") {
     need(a, 3, "string");
     bool at_only = false, esc = false;
