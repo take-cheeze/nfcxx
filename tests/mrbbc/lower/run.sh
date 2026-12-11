@@ -555,6 +555,18 @@ else
   fail=1
 fi
 
+# Selected sends should call a compiled method from the Ruby body, outside the shared dispatcher.
+if "$MRBC" -o "$work/direct.rite" "$dir/direct_dispatch_selected.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --direct-call=selected \
+    "$work/direct.rite" > "$work/direct.ir" &&
+  awk '/^\(function / { ruby = ($2 ~ /^"mrb_(m|irep_)/) }
+       ruby && /\(call void &"mrb_m[0-9]+"/ { found = 1 } END { exit !found }' "$work/direct.ir"; then
+  :
+else
+  echo "FAIL direct dispatch: --direct-call emitted no direct method call"
+  fail=1
+fi
+
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
 printf '[1].each { |x| x }\n' | sed 'p;p;p;p;p' > "$work/flat.rb"
 if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&

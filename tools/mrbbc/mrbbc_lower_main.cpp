@@ -4,6 +4,7 @@
 //   mrbbc_lower --report-all program.rite
 //
 // --value is the layout of a register (mrb_lower.hpp, LowerOptions); the runtime is built with the same MRBBC_VALUE.
+// --direct-call=NAME keeps an inline dispatch with direct branches for sends of NAME under --shared-dispatch.
 // --pointer=4 lowers for an ILP32 target (LowerOptions::pointer_bytes; the C emitter, scripts/pathb-c-emit.rb).
 //
 // --prune-uncalled[=strict] leaves out the bodies of the methods nothing can call (mrb_lower.hpp, LowerOptions); --keep-name
@@ -165,6 +166,8 @@ int main(int argc, char **argv) {
       options.sym_ids = true;
     } else if (arg == "--shared-dispatch") {
       options.shared_dispatch = true;
+    } else if (arg.rfind("--direct-call=", 0) == 0 && arg.size() > 14) {
+      options.direct_call_names.push_back(arg.substr(14));
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
     } else if (arg == "--world-enter") {
@@ -258,7 +261,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--direct-call=NAME ...] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

@@ -50,6 +50,7 @@ struct LowerOptions {
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
+  std::vector<std::string> direct_call_names;  // Keep local dispatch for these names with --shared-dispatch.
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
