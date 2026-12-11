@@ -1892,6 +1892,8 @@ bool plain_global(const std::string &s) {
   for (std::size_t i = 2; i < s.size(); ++i) {
     if (!alpha(s[i]) && !digit(s[i])) return false;
   }
+  // an XP/VX game reads $DEBUG as the flag its host sets for test play: a module's is the program's like any other
+  if (g_module_mode && s == "$DEBUG") return true;
   for (const char *r : reserved) {
     if (s.substr(1) == r) return false;
   }
@@ -12762,6 +12764,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // a module: self's method of a name it defines nowhere is an earlier or later module's, or a native one, looked up at
+        // run time as lower_send's calls with a receiver are
+        if (g_module_mode && sh.defined.count(name) == 0 && !object_method(name)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
         }
         if (sh.defined.count(name) == 0) {
