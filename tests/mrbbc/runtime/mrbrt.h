@@ -667,6 +667,17 @@ void *mrbbc_foreign_data(const MV *value, const void *domain);
 /* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
 void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
 void mrbbc_gc_mark(const MV *v);
+/* WeakRef (docs/notes/mrbbc-weakref.md): dst is a weak reference to target, which does not keep it alive (an immediate
+ * target is held strongly). mrbbc_weakref_get sets dst to the object and returns 1, or to nil and returns 0 once it is
+ * collected; mrbbc_weakref_alive is the second. A value that is not a WeakRef raises TypeError. */
+void mrbbc_weakref_new(MV *dst, const MV *target);
+int mrbbc_weakref_get(MV *dst, const MV *ref);
+int mrbbc_weakref_alive(const MV *ref);
+/* the Ruby WeakRef (an instance of the builtin class WeakRef, whose reference is weak): WeakRef.new(target) is
+ * mrbbc_class_new; __getobj__ (WeakRef::RefError once collected) and weakref_alive? are the other two, on recv. */
+void mrbbc_weakref_make(MV *dst, const MV *target);
+void mrbbc_weakref_getobj(MV *dst, const MV *recv);
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv);
 /* the word marked when it is the address of an object (the conservative collector's test; nothing under precise roots) */
 void mrbbc_gc_mark_maybe(uintptr_t w);
 

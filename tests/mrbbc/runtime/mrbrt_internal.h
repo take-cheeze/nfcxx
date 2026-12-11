@@ -112,8 +112,18 @@ double mrbbc_crm_pow(double x, double y);
  * is the word after the header, so the MV keeps the address the object was allocated at. The kind says how the collector
  * traverses the object and which buffers it owns (freed with it). size is what the object counts for the threshold: its
  * payload and the buffers it owns, which grow with them (gc_grow). See "the collector" below. */
+/* The walking pool (MRBBC_GC_WALK, mrbrt.c's pool section): objects are found by walking the chunks, so the header has no
+ * link (the free list's link is the first payload word then). Every other allocator keeps the list (next). Both headers
+ * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
+#if MRBBC_GC_MMTK || MRBBC_GC_CONSERVATIVE || (MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) || defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_WALK 0
+#else
+#define MRBBC_GC_WALK 1
+#endif
 typedef struct GCHdr {
+#if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
+#endif
   uint32_t size;
   uint8_t kind;
   uint8_t marked : 1;
@@ -130,6 +140,8 @@ typedef struct GCHdr {
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
   uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
+  /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
+  uint8_t weakd : 1;
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
@@ -359,7 +371,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
-       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR,
+       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
+       BC_WEAKREF_REF_ERROR,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain

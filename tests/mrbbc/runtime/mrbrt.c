@@ -417,6 +417,83 @@ static void raw_free(void *p, unsigned block) {
 static void *pool_free[POOL_SMALL / 16 + 1];
 static char *pool_next, *pool_end;
 
+#if MRBBC_GC_WALK
+/* The walking pool (MRBBC_GC_WALK, the header of mrbrt_internal.h): a chunk is cells one after another, each the size class
+ * k of its header's block (k * 16 bytes), and a cell is free when its kind is 0. The sweep walks the chunks, so no list
+ * links the objects. A free cell's link is its first payload word (POOL_LINK_OFF). An object bigger than POOL_SMALL is
+ * malloc'd with an 8-byte BigLink in front of its header (block 0): the sweep walks big_objects for those. */
+#define POOL_LINK_OFF 8
+typedef struct BigLink {
+  struct BigLink *next;
+} BigLink;
+static BigLink *big_objects = NULL;
+static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
+static size_t pool_nchunks = 0, pool_cap = 0;
+
+static int pool_chunk_add(char *c) {
+  if (pool_nchunks == pool_cap) {
+    size_t cap = pool_cap ? pool_cap * 2 : 16;
+    char **n = realloc(pool_chunks, cap * sizeof *n);
+    if (n == NULL) return 0;
+    pool_chunks = n;
+    pool_cap = cap;
+  }
+  pool_chunks[pool_nchunks++] = c;
+  return 1;
+}
+
+static void *raw_alloc(size_t n, unsigned *block) {
+  size_t k, sz;
+  void *p;
+  if (n > POOL_SMALL) {
+    char *base = malloc(n + sizeof(BigLink));
+    if (base == NULL) return NULL;
+    *block = 0;
+    return base + sizeof(BigLink);
+  }
+  k = (n + 15) / 16;
+  sz = k * 16;
+  *block = (unsigned)k;
+  if (pool_free[k] != NULL) {
+    p = pool_free[k];
+    pool_free[k] = *(void **)((char *)p + POOL_LINK_OFF);
+    return p;
+  }
+  if ((size_t)(pool_end - pool_next) < sz) {
+    char *chunk = malloc(POOL_CHUNK);
+    if (chunk == NULL) return NULL;
+    if (!pool_chunk_add(chunk)) {
+      free(chunk);
+      return NULL;
+    }
+    /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
+    while (pool_end - pool_next >= 16) {
+      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+      GCHdr *cell = (GCHdr *)(void *)pool_next;
+      memset(cell, 0, sizeof(GCHdr));
+      cell->block = (uint16_t)j;
+      *(void **)((char *)cell + POOL_LINK_OFF) = pool_free[j];
+      pool_free[j] = cell;
+      pool_next += j * 16;
+    }
+    pool_next = chunk;
+    pool_end = chunk + POOL_CHUNK;
+  }
+  p = pool_next;
+  pool_next += sz;
+  return p;
+}
+
+static void raw_free(void *p, unsigned block) {
+  if (block == 0) {
+    free((char *)p - sizeof(BigLink));
+    return;
+  }
+  ((GCHdr *)p)->kind = 0;
+  *(void **)((char *)p + POOL_LINK_OFF) = pool_free[block];
+  pool_free[block] = p;
+}
+#else
 #if MRBBC_GC_CONSERVATIVE
 /* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
  * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
@@ -506,6 +583,7 @@ static void raw_free(void *p, unsigned block) {
   pool_free[block] = p;
 }
 #endif
+#endif
 
 
 
@@ -532,6 +610,9 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
+/* the flag byte (kFlagsBeforeObject in mrb_lower.cpp) is the 3rd byte before the object: the bit-fields' byte, after kind and
+ * before block */
+typedef char mrbbc_flags_before_object[offsetof(GCHdr, block) + 2 == sizeof(GCHdr) ? 1 : -1];
 typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
 /* Array#[], Array#[]= and Array#size inline (mrb_lower.cpp's emit_ary_get, emit_ary_set, emit_ary_size) tell an Array by
  * that byte too, read MAry's len at offset 0 and items past len and cap, and read the frozen bit as bit 1 of the byte
@@ -589,9 +670,11 @@ void mrbbc_pvf_expose(MV *v) {
 /* whether two doubles have the same bits (mrb_lower.cpp's materialize: a partner whose Float is the same takes the box too) */
 long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
- * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
- * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).
- * In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
+ * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is on no
+ * list, is born marked and has the stack bit: a collection neither frees it nor traces into it (a Float holds no
+ * references). The walking pool's sweep visits the chunk cells, so it skips a cell with the stack bit (the box is a cell
+ * there, not a list member); without that the sweep cleared the mark and freed the box, and the cell was reused under the
+ * literal's site. In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
 void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
 #if MRBBC_VALUE == 16
   (void)cell;
@@ -606,6 +689,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     h->kind = GC_FLT;
     h->size = sizeof(double);
     h->marked = 1;
+    h->stack = 1;
     memcpy(h + 1, &bits, sizeof(double));
     *cell = ptr_value(MRBBC_FLT, h + 1);
   }
@@ -852,6 +936,160 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
   if (tag_of(value) != MRBBC_FOREIGN) return NULL;
   foreign = ptr_of(value);
   return foreign->domain == domain ? foreign->data : NULL;
+}
+
+/* WeakRef (docs/notes/mrbbc-weakref.md): a foreign object of weak_domain whose data is an MWeakRef, malloc'd and freed with
+ * the object (weak_release). A weak reference to a heap object does not keep it alive. The reference is linked into a bucket
+ * table (weak_bucket) by its target, and the target's header has the weakd bit: the free of an object with the bit clears
+ * the references to it (weak_clear), so no other object pays for them, and the table holds only weak references. A
+ * reference to an immediate (nil, a boolean, a Symbol, a small Integer) is strong: the value is marked (weak_mark). */
+#define WEAK_BUCKETS 1024
+typedef struct MWeakRef {
+  void *target;             /* the object, NULL once it is collected (and while the reference is not linked) */
+  int tag;                  /* the object's tag (tag_of of the target), for the value a get makes */
+  MV value;                 /* the immediate of a strong reference, marked by weak_mark */
+  int weak;                 /* 1: a weak reference to a heap object */
+  struct MWeakRef *hnext;   /* the next reference in target's bucket */
+  struct MWeakRef **hprev;  /* the link that points at this reference in its bucket */
+} MWeakRef;
+static char weak_domain_tag;
+#define weak_domain ((const void *)&weak_domain_tag)
+static MWeakRef *weak_bucket[WEAK_BUCKETS];
+static size_t weak_index(const void *p) { return ((uintptr_t)p >> 4) % WEAK_BUCKETS; }
+
+/* A heap value (an object's address in the word layouts, a tag from String up in the 16-byte one) */
+static int weak_is_heap(const MV *v) {
+#if MRBBC_VALUE == 16
+  return tag_of(v) >= MRBBC_STR;
+#else
+  return (v->w & 3) == 0 && v->w > MRBBC_W_TRUE;
+#endif
+}
+
+static void weak_unlink(MWeakRef *r) {
+  if (r->target == NULL) return;
+  *r->hprev = r->hnext;
+  if (r->hnext != NULL) r->hnext->hprev = r->hprev;
+  r->target = NULL;
+  r->hnext = NULL;
+  r->hprev = NULL;
+}
+
+/* The target p is being freed: every reference to it is cleared (its target becomes NULL, so WeakRef#alive? is false) */
+static void weak_clear(const void *p) {
+  MWeakRef *r = weak_bucket[weak_index(p)], *next;
+  for (; r != NULL; r = next) {
+    next = r->hnext;
+    if (r->target == p) weak_unlink(r);
+  }
+}
+
+static void weak_mark(void *data) {
+  MWeakRef *r = data;
+  if (!r->weak) mrbbc_gc_mark(&r->value);
+}
+
+static void weak_release(void *data) {
+  MWeakRef *r = data;
+  weak_unlink(r);
+  free(r);
+}
+
+/* Under MMTk the sweep visits only the objects on its list (gc_grow): a weakly referred object must be on it to be cleared */
+static void gc_list_object(void *p);
+
+/* WeakRef.new(target): dst is a new weak reference to target. A weak reference to a C frame's stack object is refused: the
+ * collector never frees one, so nothing would clear the reference. */
+void mrbbc_weakref_new(MV *dst, const MV *target) {
+  MWeakRef *r = malloc(sizeof *r);
+  if (r == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  r->target = NULL;
+  r->tag = tag_of(target);
+  r->value = *target;
+  r->weak = weak_is_heap(target);
+  r->hnext = NULL;
+  r->hprev = NULL;
+  if (r->weak && HDR(ptr_of(target))->stack) {
+    free(r);
+    mrbbc_raise("ArgumentError", "a WeakRef to an object held by a C frame");
+  }
+  mrbbc_foreign_new_marked(dst, weak_domain, r, weak_release, weak_mark);
+  if (r->weak) {
+    void *p = ptr_of(target);
+    MWeakRef **b = &weak_bucket[weak_index(p)];
+    gc_list_object(p);
+    r->target = p;
+    r->hnext = *b;
+    r->hprev = b;
+    if (*b != NULL) (*b)->hprev = &r->hnext;
+    *b = r;
+    HDR(p)->weakd = 1;
+  }
+}
+
+/* The reference's current value: 1 and dst is the object (or the immediate of a strong reference); 0 and dst is nil once the
+ * object is collected. A value that is not a WeakRef is a TypeError. */
+int mrbbc_weakref_get(MV *dst, const MV *ref) {
+  MWeakRef *r = mrbbc_foreign_data(ref, weak_domain);
+  if (r == NULL) mrbbc_raise("TypeError", "not a WeakRef");
+  if (!r->weak) {
+    *dst = r->value;
+    return 1;
+  }
+  if (r->target == NULL) {
+    *dst = nil_value();
+    return 0;
+  }
+  *dst = ptr_value(r->tag, r->target);
+  return 1;
+}
+
+int mrbbc_weakref_alive(const MV *ref) {
+  MV tmp;
+  return mrbbc_weakref_get(&tmp, ref);
+}
+
+/* The Ruby WeakRef: an instance of the builtin class WeakRef whose ivar "ref" is the reference (the weak one, a foreign
+ * object). The instance is strong and its reference weak, so the instance does not keep the target alive. WeakRef.new(target)
+ * is mrbbc_class_new's (the lowering's new of the class, mrbbc_new_kind). */
+void mrbbc_weakref_make(MV *dst, const MV *target) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *target;
+  mrbbc_weakref_new(&roots[1], &roots[0]);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = builtin_cls(BC_WEAKREF);
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[2], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[2], "ref", &roots[1]);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* The reference of a WeakRef instance (its ivar "ref"); another receiver is NoMethodError, as the Fiber's methods */
+static void weakref_ref(MV *ref, const MV *recv, const char *name) {
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == builtin_cls(BC_WEAKREF)) {
+    mrbbc_getiv(ref, recv, "ref");
+    return;
+  }
+  mrbbc_no_method(recv, name);
+}
+
+/* __getobj__: the object the reference holds; WeakRef::RefError once it is collected (the weakref gem's message) */
+void mrbbc_weakref_getobj(MV *dst, const MV *recv) {
+  MV ref;
+  weakref_ref(&ref, recv, "__getobj__");
+  if (!mrbbc_weakref_get(dst, &ref)) mrbbc_raise("WeakRef::RefError", "Invalid Reference - probably recycled");
+}
+
+/* weakref_alive?: whether the object is still there (true for a reference to an immediate) */
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv) {
+  MV ref;
+  weakref_ref(&ref, recv, "weakref_alive?");
+  mrbbc_set_bool(dst, mrbbc_weakref_alive(&ref));
 }
 
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) {
@@ -2573,7 +2811,7 @@ static int core_name(const char *name) {
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
       "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
-      "NoMatchingPatternError", "RangeError"};
+      "NoMatchingPatternError", "RangeError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -2833,6 +3071,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "RangeError") == 0) return builtin_cls(BC_RANGE_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
+  if (strcmp(name, "WeakRef") == 0) return builtin_cls(BC_WEAKREF);
+  if (strcmp(name, "WeakRef::RefError") == 0) return builtin_cls(BC_WEAKREF_REF_ERROR);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
   if (strcmp(name, "Mutex") == 0 || strcmp(name, "Thread::Mutex") == 0) return builtin_cls(BC_MUTEX);
@@ -2906,7 +3146,8 @@ static ConstCache const_cache[CONST_CACHE_SIZE];
 static int const_hit_missing;
 static MClass *miss_cref;
 static int const_missing_call(MV *dst, MClass *c, const char *name) {
-  MDef *d = find_sdef_chain(c, "const_missing");
+  MDef buf;
+  const MDef *d = find_sdef_chain(c, "const_missing", &buf);
   MV local[2], nilb = nil_value();
   MrbbcGCFrame frame;
   if (d == NULL || d->id < 0) return 0;
@@ -4647,10 +4888,19 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (n == 2 && tag_of(second) == MRBBC_STR) raise_with_message(c, second);
     mrbbc_raise(c->name, c->name);
   }
-  MV tmp;
-  mrbbc_alloc(&tmp, first);
-  mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
-  (void)second;
+  {
+    /* the instance is rooted in r (find_init allocates, and a collection in it must not free the instance); r[2] is the
+     * message after it, as initialize's argument vector (the walking pool reused the instance's cell otherwise) */
+    MV r[3];
+    MrbbcGCFrame frame;
+    const long argc = n == 2 ? 1 : 0;
+    mrbbc_gc_enter(&frame, r, 3);
+    r[0] = nil_value();
+    r[2] = argc != 0 ? *second : nil_value();
+    mrbbc_alloc(&r[1], first);
+    mrbbc_find_init(&r[1], argc, 0);
+    mrbbc_gc_leave(&frame);
+  }
   mrbbc_raise("Exception", "exception object expected");
 }
 
@@ -9127,7 +9377,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
-                                                "NotImplementedError", "IOError", "EOFError", "RangeError"};
+                                                "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -9144,6 +9394,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a Regexp that does not compile (Regexp.new of a bad pattern) */
   if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* WeakRef::RefError: the weakref gem's error for a reference to a collected object */
+  if (k == BC_WEAKREF_REF_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* NotImplementedError is a ScriptError, outside StandardError: a bare rescue does not take it */
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
@@ -12608,7 +12860,7 @@ enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK
 
 static int world_in_fiber(void);
 static void host_stream(MV *dst, int fd);
-static GCHdr *gc_all_objects(void);
+static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx);
 typedef struct WBuf { unsigned char *p; size_t n, cap; } WBuf;
 static void wb_put(WBuf *b, const void *p, size_t n) {
   if (b->n + n > b->cap) {
@@ -12809,16 +13061,24 @@ static void wi_obj_body(WImg *w, WBuf *b, const MObj *o) {
 
 /* the heap frame (a GC_VEC) a block's frame pointer p is in: its owner when it is one, else any frame of the heap; NULL when
  * p is on the C stack */
+struct WiFind {
+  const MV *p;
+  const MV *v;
+};
+static void wi_find_cb(GCHdr *h, void *ctx) {
+  struct WiFind *f = ctx;
+  const MV *v = (const MV *)(const void *)(h + 1);
+  if (f->v == NULL && h->kind == GC_VEC && v <= f->p && f->p < v + h->size / sizeof(MV)) f->v = v;
+}
 static const void *wi_frame_owner(const void *owner, const MV *p) {
-  GCHdr *h;
+  struct WiFind f;
   if (owner != NULL && HDR(owner)->kind == GC_VEC && (const MV *)owner <= p &&
       p < (const MV *)owner + HDR(owner)->size / sizeof(MV))
     return owner;
-  for (h = gc_all_objects(); h != NULL; h = h->next) {
-    const MV *v = (const MV *)(const void *)(h + 1);
-    if (h->kind == GC_VEC && v <= p && p < v + h->size / sizeof(MV)) return v;
-  }
-  return NULL;
+  f.p = p;
+  f.v = NULL;
+  gc_each_object(wi_find_cb, &f);
+  return f.v;
 }
 static void wi_frame(WImg *w, WBuf *b, const void *owner, const MV *p) {
   const void *o;
@@ -17210,11 +17470,12 @@ int mrbbc_is_class_new(const MV *recv) {
   return tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_CLASS);
 }
 
-/* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument), 2 for Hash.new(default), 3 for
- * Array.new (up to two arguments), 0 for any other receiver. */
+/* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument) and for WeakRef.new(target)
+ * (mrbbc_class_new makes either), 2 for Hash.new(default), 3 for Array.new (up to two arguments), 0 for any other receiver. */
 int mrbbc_new_kind(const MV *recv, long argc) {
   if (tag_of(recv) != MRBBC_CLS) return 0;
   if (cls_of(recv) == builtin_cls(BC_CLASS)) return argc <= 1 ? 1 : 0;
+  if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_HASH)) return 2;
   if (argc <= 2 && cls_of(recv) == builtin_cls(BC_ARRAY)) return 3;
   return 0;
@@ -17272,7 +17533,11 @@ void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val) {
 
 void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   MClass *c, *sup = object_cls();
-  (void)recv;
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF)) {
+    /* WeakRef.new(target): mrbbc_new_kind takes it only with one argument, which is the target here */
+    mrbbc_weakref_make(dst, superclass);
+    return;
+  }
   if (argc == 1) {
     if (tag_of(superclass) != MRBBC_CLS || cls_of(superclass)->is_module) mrbbc_raise("TypeError", "superclass must be a Class");
     sup = cls_of(superclass);
@@ -17322,6 +17587,8 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     mrbbc_class_exec(dst, blk);
     return;
   }
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF))
+    mrbbc_raise("NotImplementedError", "WeakRef.new with a block is not lowered yet");
   if (mrbbc_new_kind(recv, argc) != 1) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
   mrbbc_class_new(dst, recv, argc, superclass);
   mrbbc_class_exec(dst, blk);
@@ -21719,7 +21986,9 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 
 /* the kinds the collector counts (kind_allocs, kind_freed); a kind past them is counted with none */
 #define GC_KIND_LIMIT (GC_RUN + 1)
+#if !MRBBC_GC_WALK
 static GCHdr *all_objects = NULL;
+#endif
 #if MRBBC_GC_MMTK
 /* tools/mmtk-mrbbc (libmmtk_mrbbc.a): the objects' memory, the collections and the GC workers */
 void mrbbc_mmtk_init(void);
@@ -21770,7 +22039,26 @@ static int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRES
 static int gc_busy = 0;               /* a collection is running */
 static void *stack_base = NULL;       /* the frame of mrbbc_run: the top of the C stack that the collector scans */
 static MV *entry_ret = NULL;          /* the result slot of the entry, while the entry runs */
-static GCHdr *gc_all_objects(void) { return all_objects; } /* (the world image's search for a block's frame) */
+/* Every object: the ones of the walking pool (its chunks and big_objects), or the list of the other allocators */
+static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
+#if MRBBC_GC_WALK
+  BigLink *b;
+  size_t i;
+  for (b = big_objects; b != NULL; b = b->next) fn((GCHdr *)(void *)((char *)b + sizeof(BigLink)), ctx);
+  for (i = 0; i < pool_nchunks; i++) {
+    char *q = pool_chunks[i];
+    char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
+    while (q < end) {
+      GCHdr *h = (GCHdr *)(void *)q;
+      if (h->kind != 0) fn(h, ctx);
+      q += (size_t)h->block * 16;
+    }
+  }
+#else
+  GCHdr *h;
+  for (h = all_objects; h != NULL; h = h->next) fn(h, ctx);
+#endif
+}
 
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   long k;
@@ -22201,7 +22489,14 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   h->block = (uint16_t)block;
   h->kind = kind;
   h->size = (uint32_t)size;
-#if MRBBC_GC_MMTK
+#if MRBBC_GC_WALK
+  /* a cell of a chunk is found by the sweep's walk; a big object (block 0) is on big_objects, linked in its BigLink */
+  if (block == 0) {
+    BigLink *b = (BigLink *)(void *)((char *)h - sizeof(BigLink));
+    b->next = big_objects;
+    big_objects = b;
+  }
+#elif MRBBC_GC_MMTK
   /* under MMTk only an object whose sweep frees something is on the list (mmtk_kind_frees); MMTk reclaims the others'
      cells, and the collection's scan counts them (mrbbc_mmtk_scan_object) */
   if (mmtk_kind_frees(kind)) {
@@ -22274,7 +22569,7 @@ static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
     size_t k = (need + 15) / 16, i;
     uint64_t *q = pool_free[k];
     if (q != NULL) {
-      pool_free[k] = *(void **)q;
+      pool_free[k] = *(void **)((char *)q + POOL_LINK_OFF);
     } else if ((size_t)(pool_end - pool_next) >= k * 16) {
       q = (uint64_t *)(void *)pool_next;
       pool_next += k * 16;
@@ -22300,6 +22595,20 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) { return gc_alloc_in(kind, s
 
 /* gc_alloc without the zeroing of the payload: for an object whose every field the caller sets before anything else runs */
 static void *gc_alloc_dirty(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 0); }
+
+/* An object goes on the sweep's list if it is not there yet (MMTk only: the other collector visits every object). */
+static void gc_list_object(void *p) {
+#if MRBBC_GC_MMTK
+  GCHdr *h = HDR(p);
+  if (!h->listed) {
+    h->next = all_objects;
+    all_objects = h;
+    h->listed = 1;
+  }
+#else
+  (void)p;
+#endif
+}
 
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
@@ -22614,6 +22923,10 @@ static void free_object(GCHdr *h) {
 #if MRBBC_GC_CONSERVATIVE
   set_remove(p);
 #endif
+  if (h->weakd) {  /* a WeakRef refers to it: those references see it gone (weak_clear) */
+    h->weakd = 0;
+    weak_clear(p);
+  }
   switch (h->kind) {
     case GC_FOREIGN: {
       MForeign *foreign = p;
@@ -22653,6 +22966,44 @@ static void free_object(GCHdr *h) {
 #endif
 }
 
+#if MRBBC_GC_WALK
+static void sweep(void) {
+  BigLink **pp = &big_objects;
+  size_t live = 0, i;
+  while (*pp != NULL) {
+    GCHdr *h = (GCHdr *)(void *)((char *)*pp + sizeof(BigLink));
+    if (h->marked) {
+      h->marked = 0;
+      live += sizeof(GCHdr) + h->size;
+      pp = &(*pp)->next;
+    } else {
+      *pp = (*pp)->next;
+      if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+      free_object(h);
+    }
+  }
+  for (i = 0; i < pool_nchunks; i++) {
+    char *q = pool_chunks[i];
+    char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
+    while (q < end) {
+      GCHdr *h = (GCHdr *)(void *)q;
+      size_t sz = (size_t)h->block * 16;
+      if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
+      if (h->kind != 0 && !h->stack) {  /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
+        if (h->marked) {
+          h->marked = 0;
+          live += sizeof(GCHdr) + h->size;
+        } else {
+          if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+          free_object(h);
+        }
+      }
+      q += sz;
+    }
+  }
+  gc_live = live;
+}
+#else
 static void sweep(void) {
   GCHdr **pp = &all_objects;
   size_t live = 0;
@@ -22674,6 +23025,7 @@ static void sweep(void) {
   }
   gc_live = live;
 }
+#endif
 
 /* The live and ever-allocated counts per mrb_vtype (mruby's order: false, true, symbol, integer, string, array, hash, object,
  * class, module, proc, data, float). Kinds with no mruby type (ivar records, method records, the Regexp and Range internals)

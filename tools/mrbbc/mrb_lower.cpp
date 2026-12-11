@@ -970,6 +970,11 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
 // pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
 // whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
 constexpr int kGcFlt = 12;
+// The header of a heap object (mrbrt.c's GCHdr) sits just before the object: its kind byte is kKindBeforeObject bytes before
+// the object and its flag byte kFlagsBeforeObject. mrbrt.c checks both (the offsetof assertions beside GCHdr), so a header
+// change moves them here and there together.
+constexpr int kKindBeforeObject = 4;
+constexpr int kFlagsBeforeObject = 3;
 bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
@@ -984,7 +989,7 @@ std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, cons
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
@@ -1159,7 +1164,7 @@ std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
     c.line("(if " + al + " (then (if " + nz + " (then");
     c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcAry) + ")))");
     c.line("(if " + is + " (then");
@@ -1250,7 +1255,7 @@ void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 2)))");
   c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
@@ -1329,7 +1334,7 @@ void emit_ary_set_flt(Ctx &c, const std::string &recv, const std::string &idx, c
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), ok = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 18)))");
   c.line("(let " + ok + " bool (eq unsigned_char " + fm + " (const unsigned_char 16)))");
@@ -4903,6 +4908,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool fiber_transfer = !has_blk && k == 0 && n <= 14 && name == "transfer";
   const bool fiber_yield = !has_blk && k == 0 && n <= 14 && name == "yield";
   const bool fiber_alive = !has_blk && k == 0 && n == 0 && name == "alive?";
+  // WeakRef#__getobj__ and WeakRef#weakref_alive? (mrbbc_weakref_getobj, mrbbc_weakref_alive_p): the runtime raises NoMethodError
+  // for another receiver. A program that defines the name itself keeps its own method (sh.defined).
+  const bool weakref_getobj = !has_blk && k == 0 && n == 0 && name == "__getobj__" && sh.defined.count(name) == 0;
+  const bool weakref_alive = !has_blk && k == 0 && n == 0 && name == "weakref_alive?" && sh.defined.count(name) == 0;
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
@@ -5148,7 +5157,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -5638,6 +5647,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ca.argv + " " + ca.argc + "))");
   } else if (fiber_alive) {
     c.line("(eval (call void &\"mrbbc_fiber_alive\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (weakref_getobj || weakref_alive) {
+    c.line("(eval (call void &\"" + std::string(weakref_getobj ? "mrbbc_weakref_getobj" : "mrbbc_weakref_alive_p") + "\" " +
+           c.reg(a) + " " + c.reg(a) + "))");
   } else if (file_open) {
     // without a block no program code runs: the IO is the value (or the runtime raises)
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "fonil" + pc);
@@ -6881,11 +6893,11 @@ void pvf_set(Ctx &c, const std::string &p, const std::string &d) {
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + p + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 16)))");
   c.line("(let " + mine + " bool (ne unsigned_char " + fm + " (const unsigned_char 0)))");
