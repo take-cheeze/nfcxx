@@ -723,7 +723,25 @@ static const char **sym_names;
  * (the BINARY symbol of the bytes of a UTF-8 name is not that name's symbol); the program's own names (method names, literal symbols) are UTF-8. */
 static unsigned char *sym_encs;
 static long sym_count, sym_cap;
-static long *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
+/* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
+ * most 65534 symbols) and goes to 3/4 full, and the arrays of the symbols grow by 256 entries instead of doubling. */
+#ifndef MRBBC_SMALL_SYMBOLS
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_SMALL_SYMBOLS 0
+#else
+#define MRBBC_SMALL_SYMBOLS 1
+#endif
+#endif
+#if MRBBC_SMALL_SYMBOLS
+typedef uint16_t SymSlot;
+#define SYM_TABLE_FULL(n) ((n) * 4 > sym_table_cap * 3)
+#define SYM_NEXT_CAP() (sym_cap + 256)
+#else
+typedef long SymSlot;
+#define SYM_TABLE_FULL(n) ((n) * 2 > sym_table_cap)
+#define SYM_NEXT_CAP() (sym_cap ? sym_cap * 2 : 32)
+#endif
+static SymSlot *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
 static long sym_table_cap;
 
 static unsigned long name_hash(const char *s) {
@@ -734,12 +752,12 @@ static unsigned long name_hash(const char *s) {
 
 static void sym_rehash(void) {
   long cap = sym_table_cap ? sym_table_cap * 2 : 64, k;
-  long *t = calloc((size_t)cap, sizeof *t);
+  SymSlot *t = calloc((size_t)cap, sizeof *t);
   if (t == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   for (k = 0; k < sym_count; k++) {
     unsigned long i = name_hash(sym_names[k]) & (unsigned long)(cap - 1);
     while (t[i]) i = (i + 1) & (unsigned long)(cap - 1);
-    t[i] = k + 1;
+    t[i] = (SymSlot)(k + 1);
   }
   free(sym_table);
   sym_table = t;
@@ -765,7 +783,7 @@ static long intern_enc(const char *name, int binary) {
   unsigned long i;
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
-  if (2 * (sym_count + 1) > sym_table_cap) sym_rehash();
+  if (SYM_TABLE_FULL(sym_count + 1)) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     long k = sym_table[i] - 1;
@@ -780,8 +798,11 @@ static long intern_enc(const char *name, int binary) {
     }
     if (strcmp(n, name) == 0) return k;
   }
+#if MRBBC_SMALL_SYMBOLS
+  if (sym_count == UINT16_MAX - 1) mrbbc_raise("RuntimeError", "symbol table overflow (65534 symbols)");
+#endif
   if (sym_count == sym_cap) {
-    long cap = sym_cap ? sym_cap * 2 : 32;
+    long cap = SYM_NEXT_CAP();
     const char **p = realloc(sym_names, (size_t)cap * sizeof *p);
     unsigned char *q;
     if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
@@ -793,7 +814,7 @@ static long intern_enc(const char *name, int binary) {
   }
   sym_names[sym_count] = name;
   sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
-  sym_table[i] = sym_count + 1;
+  sym_table[i] = (SymSlot)(sym_count + 1);
   if (!binary) {
     e->name = name;
     e->sym = sym_count;
@@ -3961,12 +3982,13 @@ void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
- * it, so it never clashes with an instance variable). The scope is self, which must be a class: a method of a class reads
+ * it, so it never clashes with an instance variable). The scope is self: a class, or an object, whose class it is then. A method reads
  * and writes its own class's variables and its superclasses' (the lowering takes self as the scope; a method of a subclass
  * therefore names the subclass where CRuby names the defining class). */
 static MClass *cvar_scope(const MV *self) {
-  if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class is not lowered yet");
-  return cls_of(self);
+  if (tag_of(self) == MRBBC_CLS) return cls_of(self);
+  if (tag_of(self) == MRBBC_OBJ) return obj_of(self)->cls; /* an instance method: from its class up, as the variable is found */
+  mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class or a plain object is not lowered yet");
 }
 
 static MIvar *cvar_node(MClass *c, const char *name) {
@@ -16436,6 +16458,10 @@ void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
     mrbbc_hash_new_blk(dst, cls, blk);
     return;
   }
+  if (c == builtin_cls(BC_PROC) && tag_of(blk) == MRBBC_BLK) {
+    *dst = *blk; /* Proc.new { } is the block itself */
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *blk;
   mrbbc_alloc(&roots[1], cls);
@@ -25438,10 +25464,72 @@ static int range_span(const MV *rv, long len, long *start, long *count) {
   return 1;
 }
 
-/* slice!(index), slice!(start, length) and slice!(range) of a String (its bytes: a UTF-8 String with a non-ASCII byte is not
- * lowered) or an Array: the part [] gives, removed from the receiver; nil (and nothing removed) when [] gives nil. */
+/* removes the bytes [at, at + n) of a String and gives them as a new String */
+static void str_cut(MV *dst, const MV *recv, long at, long n) {
+  MStr *t = str_of(recv);
+  MV out = new_str_enc(t->enc, t->p + at, n);
+  t = str_of(recv);
+  memmove(t->p + at, t->p + at + n, (size_t)(t->len - at - n));
+  t->len -= n;
+  t->p[t->len] = '\0';
+  *dst = out;
+}
+
+/* String#slice!(regexp[, group]) and slice!(string): the match (or the group), removed; nil when there is none. The Regexp
+ * form sets $~, as String#[] does. */
+static void str_slice_bang_pattern(MV *dst, const MV *recv, const MV *pattern, const MV *nth) {
+  const MStr *t = str_of(recv);
+  long at = -1, n = 0, k = 0, i;
+  if (tag_of(pattern) == MRBBC_STR) {
+    const MStr *w = str_of(pattern);
+    for (i = 0; i + w->len <= t->len; i += t->enc == MRBBC_ENC_UTF8 && i < t->len ? utf8_step(t->p + i, t->p + t->len) : 1) {
+      if (memcmp(t->p + i, w->p, (size_t)w->len) == 0) { at = i; n = w->len; break; }
+    }
+  } else {
+#if MRBBC_NO_REGEXP
+    mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
+#else
+    OnigRegion *region;
+    MV m = nil_value();
+    long found;
+    int mark;
+    if (nth != NULL) {
+      if (tag_of(nth) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "String#slice! of a Regexp and a named or non-Integer group is not lowered yet");
+      k = (long)int_of(nth);
+    }
+    mark = gc_protect(&m);
+    region = rx_region_new();
+    found = regex_search(rx_of(pattern), recv, 0, region);
+    if (found >= 0) {
+      m = new_match(recv, region);
+      if (k < 0) k = k + region->num_regs > 0 ? k + region->num_regs : region->num_regs;
+      if (k < region->num_regs && region->beg[k] >= 0) {
+        at = region->beg[k];
+        n = region->end[k] - region->beg[k];
+      }
+    }
+    rx_region_free(region);
+    set_last_match(&m);
+    gc_unprotect(mark);
+#endif
+  }
+  if (at < 0) { *dst = nil_value(); return; }
+  str_cut(dst, recv, at, n);
+}
+
+/* the byte offset of character CHARS of a UTF-8 String (its length when CHARS is past the end) */
+static long utf8_offset(const MStr *t, long chars) {
+  long at = 0;
+  while (chars-- > 0 && at < t->len) at += utf8_step(t->p + at, t->p + t->len);
+  return at;
+}
+
+/* slice!(index), slice!(start, length), slice!(range) of a String or an Array, and a String's slice!(regexp or string): the
+ * part [] gives, removed from the receiver; nil (and nothing removed) when [] gives nil. */
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
   int is_str = tag_of(recv) == MRBBC_STR;
+  int by_char = 0; /* a UTF-8 String with a non-ASCII byte: indices count characters */
   long len, start = 0, count = 0, i;
   char msg[96];
   MV out;
@@ -25453,19 +25541,24 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
   check_mutable(recv);
   if (is_str) {
     const MStr *t = str_of(recv);
+    if (tag_of(&args[0]) == MRBBC_STR && nargs == 1) { str_slice_bang_pattern(dst, recv, &args[0], NULL); return; }
+    if (tag_of(&args[0]) == MRBBC_REGEXP) {
+      str_slice_bang_pattern(dst, recv, &args[0], nargs == 2 ? &args[1] : NULL);
+      return;
+    }
     if (t->enc == MRBBC_ENC_UTF8) {
       for (i = 0; i < t->len; i++)
-        if ((unsigned char)t->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#slice! of a non-ASCII String is not lowered yet");
+        if ((unsigned char)t->p[i] >= 0x80) by_char = 1;
     }
     len = t->len;
+    if (by_char)
+      for (len = 0, i = 0; i < t->len; len++) i += utf8_step(t->p + i, t->p + t->len);
   } else {
     len = ary_of(recv)->len;
   }
   if (nargs == 1 && tag_of(&args[0]) == MRBBC_RANGE) {
     if (!range_span(&args[0], len, &start, &count)) { *dst = nil_value(); return; }
   } else if (nargs == 1) {
-    if (is_str && tag_of(&args[0]) != MRBBC_INT && tag_of(&args[0]) != MRBBC_FLT)
-      mrbbc_raise("NotImplementedError", "String#slice! of a String or Regexp is not lowered yet");
     start = (long)int_arg(&args[0]);
     if (start < 0) start += len;
     if (start < 0 || start >= len) { *dst = nil_value(); return; }
@@ -25487,12 +25580,13 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
     if (count > len - start) count = len - start;
   }
   if (is_str) {
-    MStr *t = str_of(recv);
-    out = new_str_enc(t->enc, t->p + start, count);
-    t = str_of(recv);
-    memmove(t->p + start, t->p + start + count, (size_t)(len - start - count));
-    t->len = len - count;
-    t->p[t->len] = '\0';
+    if (by_char) {
+      long from = utf8_offset(str_of(recv), start), to = utf8_offset(str_of(recv), start + count);
+      str_cut(dst, recv, from, to - from);
+    } else {
+      str_cut(dst, recv, start, count);
+    }
+    return;
   } else {
     MAry *a;
     out = new_ary_value(count);
@@ -27860,8 +27954,8 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
     mrbbc_send1_more(dst, recv, arg, MRBBC_S1_DELETE_AT);
     return;
   }
-  if (tag_of(arg) != MRBBC_RANGE) {
-    slice_bang(dst, recv, arg, 1); /* a String index: the general form */
+  if (tag_of(arg) != MRBBC_RANGE || tag_of(recv) == MRBBC_STR) {
+    slice_bang(dst, recv, arg, 1); /* a String: the general form, which counts characters */
     return;
   }
   mrbbc_gc_enter(&frame, roots, 3);
