@@ -4,6 +4,9 @@
 #ifndef NFCX_CRUBY_ENCODING_H
 #define NFCX_CRUBY_ENCODING_H
 #include "ruby.h"
+/* Onigmo's types (OnigUChar, OnigCodePoint, ...) are the runtime's own; an rb_encoding is the layer's descriptor below, not
+ * Onigmo's OnigEncodingType (extensions use an encoding through the rb_enc_* functions and macros, not the ONIGENC_ ones) */
+#include <onigmo.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,10 +18,6 @@ typedef struct rb_cx_encoding {
   int min_len;  /* the shortest character, in bytes */
   int max_len;  /* the longest */
 } rb_encoding;
-typedef rb_encoding OnigEncodingType;
-typedef unsigned int OnigCodePoint;
-typedef unsigned char OnigUChar;
-typedef OnigEncodingType *OnigEncoding;
 
 #define RUBY_ENCINDEX_ASCII_8BIT 0
 #define RUBY_ENCINDEX_UTF_8 1
@@ -71,6 +70,7 @@ int rb_enc_str_asciicompat_p(VALUE str);
 int rb_enc_asciicompat(rb_encoding *enc);
 int rb_enc_str_coderange(VALUE str);
 long rb_enc_strlen(const char *p, const char *e, rb_encoding *enc);
+long rb_memsearch(const void *x, long m, const void *y, long n, rb_encoding *enc);
 long rb_str_coderange_scan_restartable(const char *s, const char *e, rb_encoding *enc, int *cr);
 int rb_enc_mbclen(const char *p, const char *e, rb_encoding *enc);
 int rb_enc_precise_mbclen(const char *p, const char *e, rb_encoding *enc);
@@ -114,6 +114,10 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define ENC_CODERANGE_CLEAR(obj) ((void)(obj))
 #define ENC_CODERANGE_SET(obj, cr) ((void)(obj), (void)(cr))
 #define ENCODING_GET(obj) rb_enc_get_index(obj)
+#define RB_ENCODING_GET(obj) rb_enc_get_index(obj)
+#define RB_ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)
+void rb_must_asciicompat(VALUE str);
+void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...);
 #define ENCODING_SET(obj, i) rb_enc_set_index((obj), (i))
 #define ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)
 #define ENCODING_IS_ASCII8BIT(obj) (rb_enc_get_index(obj) == RUBY_ENCINDEX_ASCII_8BIT)
@@ -124,7 +128,6 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define MBCLEN_NEEDMORE_LEN(ret) (-1 - (ret))
 #define ONIGENC_CONSTRUCT_MBCLEN_CHARFOUND(n) (n)
 #define ONIGENC_CONSTRUCT_MBCLEN_INVALID() (-1)
-#define ONIGENC_CONSTRUCT_MBCLEN_NEEDMORE(n) (-1 - (n))
 #define ECONV_INVALID_REPLACE 0x2
 #define ECONV_UNDEF_REPLACE 0x20
 extern VALUE rb_cEncoding;

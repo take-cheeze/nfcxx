@@ -46,7 +46,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
 - `test/cxtest`, which exercises the API;
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
-  part), redcarpet and msgpack. `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
+  part), redcarpet, msgpack, strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core,
+  with the Ruby side of `Racc::Parser` as a stub in the program). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
   it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs the gem's
   `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s flags.
   Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods.
@@ -86,8 +87,11 @@ an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at
 
 These raise `NotImplementedError` or do not link:
 - `rb_call_super`;
-- a Regexp's match registers (`struct re_registers`, `RMATCH`): `ruby/re.h` has only the calls that go through the Ruby
-  methods, so strscan and date do not compile yet;
+- a Regexp's struct `RRegexp` (`RREGEXP(re)->usecnt`): an extension uses the `rb_reg_onig_match` path (strscan's
+  HAVE_RB_REG_ONIG_MATCH) instead. A match's registers are Onigmo's `struct re_registers`, and a Regexp's pattern is
+  compiled by the layer from its source (`RREGEXP_PTR`, cached);
+- Rational: the runtime has no Rational class, so `rb_rational_*` raise NotImplementedError. date's `Init_date_core`
+  builds `Rational(1, 2)`, so date does not load (its gem is not in `gems.txt`); Marshal (`rb_marshal_load`) likewise;
 - an IO's C struct (`rb_io_t`): `ruby/io.h` has only the calls that go through the Ruby methods;
 - `rb_eval_string`;
 - `RBASIC` and `RHASH_TBL`;

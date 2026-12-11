@@ -19,6 +19,13 @@
 #include <stdbool.h>
 #include <inttypes.h>
 #include <alloca.h>
+#include <stdio.h>
+#include <time.h>
+
+/* the K&R-style prototypes some extensions still write (CRuby's ruby/st.h defines it the same way) */
+#ifndef _
+# define _(args) args
+#endif
 
 #ifndef MRBBC_VALUE
 #define MRBBC_VALUE 8
@@ -39,10 +46,13 @@ extern "C" {
 #define RUBY_API_VERSION_TEENY 0
 #define RUBY_API_VERSION_CODE (RUBY_API_VERSION_MAJOR * 10000 + RUBY_API_VERSION_MINOR * 100 + RUBY_API_VERSION_TEENY)
 #define HAVE_RB_DEFINE_ALLOC_FUNC 1
-#define RUBY_EXTCONF_H 1
 
 typedef uintptr_t VALUE;
 typedef intptr_t SIGNED_VALUE;
+/* st.h's hash types (CRuby's ruby/ruby.h reaches them): a hash value and a table's data word, as on LP64 */
+typedef uintptr_t st_index_t;
+typedef uintptr_t st_data_t;
+#define ST2FIX(h) LONG2FIX((long)(h))
 /* an ID is the runtime's symbol index plus 1: 0 is no ID, as code that keeps `static ID id;` until its first use expects */
 typedef uintptr_t ID;
 #define SIZEOF_VALUE 8
@@ -200,6 +210,7 @@ void rb_gc_mark_movable(VALUE v);
 void rb_gc_mark_maybe(VALUE v);
 void rb_gc_mark_locations(const VALUE *start, const VALUE *end);
 VALUE rb_gc_location(VALUE v);
+void rb_deprecate_constant(VALUE mod, const char *name);
 void rb_gc(void);
 VALUE rb_gc_start(void);
 VALUE rb_gc_enable(void);
@@ -261,6 +272,20 @@ VALUE rb_Integer(VALUE v);
 VALUE rb_Float(VALUE v);
 VALUE rb_int_positive_pow(long x, unsigned long y);
 VALUE rb_num_coerce_bin(VALUE x, VALUE y, ID op);
+VALUE rb_num_coerce_cmp(VALUE x, VALUE y, ID op);
+VALUE rb_str_format(int argc, const VALUE *argv, VALUE fmt);
+VALUE rb_marshal_load(VALUE port);
+int rb_cmpint(VALUE val, VALUE a, VALUE b);
+st_index_t rb_memhash(const void *ptr, long len);
+void rb_copy_generic_ivar(VALUE clone, VALUE obj);
+/* Rational: the runtime has none, so these raise NotImplementedError (mrbrt_gem_time.c and mrbrt_gem_complex.c say the same) */
+VALUE rb_rational_new(VALUE num, VALUE den);
+VALUE rb_rational_raw(VALUE num, VALUE den);
+VALUE rb_Rational(VALUE num, VALUE den);
+VALUE rb_rational_num(VALUE rat);
+VALUE rb_rational_den(VALUE rat);
+#define rb_rational_new1(x) rb_rational_new((x), INT2FIX(1))
+#define rb_rational_new2(x, y) rb_rational_new((x), (y))
 VALUE rb_cstr2inum(const char *s, int base);
 VALUE rb_str2inum(VALUE s, int base);
 VALUE rb_cstr_to_inum(const char *s, int base, int badcheck);
@@ -920,8 +945,13 @@ VALUE *rb_cx_debug(void);
 #define TOUPPER(c) (ISLOWER(c) ? (c) - 32 : (c))
 #define TOLOWER(c) (ISUPPER(c) ? (c) + 32 : (c))
 #define rb_isspace(c) ((c) == ' ' || (unsigned)((c) - '\t') < 5u)
-#define STRCASECMP(a, b) strcasecmp((a), (b))
-#define STRNCASECMP(a, b, n) strncasecmp((a), (b), (n))
+#define rb_isdigit(c) ISDIGIT(c)
+#define rb_isxdigit(c) ISXDIGIT(c)
+/* CRuby's ruby/util.h: object-like, so an extension may #define strncasecmp STRNCASECMP (date does) */
+int ruby_strcasecmp(const char *s1, const char *s2);
+int ruby_strncasecmp(const char *s1, const char *s2, size_t n);
+#define STRCASECMP ruby_strcasecmp
+#define STRNCASECMP ruby_strncasecmp
 #define ruby_scan_hex(s, n, r) rb_cx_scan_hex((s), (n), (r))
 unsigned long rb_cx_scan_hex(const char *s, size_t len, size_t *retlen);
 unsigned long ruby_strtoul(const char *str, char **endptr, int base);

@@ -8,3 +8,5 @@ cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526de
 puma_http11 puma       8.2.0 236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde ext/puma_http11 puma_http11 http11_parser.c,puma_http11.c
 redcarpet   redcarpet  3.6.1 d444910e6aa55480c6bcdc0cdb057626e8a32c054c29e793fa642ba2f155f445 ext/redcarpet redcarpet -
 msgpack     msgpack    1.8.7 dfefec761b5f9047e6e8d95d2c7f8af4b3725d984a01942adc533aa819a2df33 ext/msgpack msgpack - -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_RB_PROC_CALL_WITH_BLOCK -DHAVE_RB_GC_MARK_LOCATIONS -DHASH_ASET_DEDUPE=0 -DSTR_UMINUS_DEDUPE_FROZEN=0
+strscan    strscan        3.1.8  aae2db611a225559f21ffbb71765c9a4e60fd262534a9ea84f4f11c7f32f679e ext/strscan strscan - -DHAVE_ONIG_REGION_MEMSIZE -DHAVE_RB_REG_ONIG_MATCH -DHAVE_RB_DEPRECATE_CONSTANT -DHAVE_RB_GC_LOCATION -DHAVE_CONST_RUBY_TYPED_EMBEDDABLE
+racc        racc           1.8.1  4a7f6929691dbec8b5209a0b373bc2614882b55fc5d2e447a21aaa691303d62f ext/racc/cparse cparse - -DRACC_INFO_VERSION=1.8.1
