@@ -126,6 +126,19 @@ struct CustomCmd {
   std::string when;  // a target's PRE_BUILD, PRE_LINK or POST_BUILD; empty for OUTPUT steps and add_custom_target
 };
 
+// install(): one file, program, directory or target artifact to install (generate_ninja writes its steps).
+struct InstallRule {
+  std::string kind;      // TARGET (item: target name), FILE, PROGRAM, DIRECTORY (item: absolute source path)
+  std::string item;
+  std::string artifact;  // TARGET: RUNTIME, LIBRARY, ARCHIVE, PUBLIC_HEADER or PRIVATE_HEADER
+  std::string destination;  // as given: absolute, or relative to CMAKE_INSTALL_PREFIX
+  std::vector<std::string> permissions;  // PERMISSIONS (empty: the default of the kind)
+  std::vector<std::string> configs;      // CONFIGURATIONS (empty: all)
+  std::string component = "Unspecified";
+  bool exclude_from_all = false, optional = false, source_permissions = false;
+  std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
+};
+
 struct Dir {
   std::string source, binary;  // absolute
   Dir* parent = nullptr;
@@ -135,6 +148,7 @@ struct Dir {
   std::map<std::string, Props> sources;  // absolute path -> properties
   std::map<std::string, Props> tests;
   std::vector<CustomCmd> custom;  // add_custom_command(OUTPUT ...)
+  std::vector<InstallRule> install;  // install()
   ScopeP scope;  // the directory's variable layer
 };
 

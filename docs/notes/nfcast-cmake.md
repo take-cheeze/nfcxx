@@ -230,6 +230,20 @@ What it writes:
   `add_custom_target` (with `ALL` when given), each run in its `WORKING_DIRECTORY` (default: the binary directory). `add_dependencies`
   orders targets. `EXCLUDE_FROM_ALL` targets are left out of `all`.
 - Phony targets: `all`, `default` and one `<dir>/all` per directory, each target's name, and the output files.
+- Install rules: `install(TARGETS ...)` with the RUNTIME, LIBRARY, ARCHIVE, PUBLIC_HEADER and PRIVATE_HEADER groups,
+  `install(FILES)`, `install(PROGRAMS)` and `install(DIRECTORY)` (a directory as a whole). DESTINATION is relative to
+  `CMAKE_INSTALL_PREFIX` (default `/usr/local`) or absolute. A group without one uses CMake's default: `bin` for RUNTIME,
+  `lib` for LIBRARY and ARCHIVE, `include` for the header groups. PERMISSIONS replaces the default mode: files 0644,
+  programs 0755, shared libraries and executables 0755, static archives 0644, and a directory's contents 0755 for
+  directories and 0644 for files (or the source's modes with USE_SOURCE_PERMISSIONS). CONFIGURATIONS is checked
+  against `CMAKE_BUILD_TYPE` when the file is written. OPTIONAL skips a missing file. DESTDIR is read when the install runs.
+  - `install` installs every rule not marked EXCLUDE_FROM_ALL, after `all`. `install/<component>` installs the rules of
+    one component, excluded ones included. CMake names the component targets differently, and the generator's steps print
+    only the copies, not CMake's directory lines.
+  - Each step runs every time (its target output file is never created), as CMake's install does.
+  - Not generated, and each fails the generate step with its name: `install(EXPORT)`, `install(CODE)`,
+    `install(SCRIPT)`, RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS, FRAMEWORK, BUNDLE and RESOURCE groups,
+    NAMELINK_ONLY, RENAME, the FILES_MATCHING filters, and a DIRECTORY given with a trailing slash.
 
 Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_LANGUAGE:...>`, `$<BOOL:...>`, `$<NOT:...>`,
 `$<AND:...>`, `$<OR:...>`, `$<BUILD_INTERFACE:...>`, `$<INSTALL_INTERFACE:...>`, `$<LINK_ONLY:...>`, `$<COMMA>`,
@@ -237,15 +251,18 @@ Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_
 `$<TARGET_LINKER_FILE:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
 that evaluates to nothing is dropped, as in CMake.
 
-Not yet: install rules (`cmake_install.cmake`, the `install` target), `$<TARGET_OBJECTS:...>`, and any other generator.
+Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), `$<TARGET_OBJECTS:...>`, and any
+other generator.
 
 Verified against real CMake 3.28.3: `3rd/edg` configures to the same five files (after path normalization), and `ninja -n all`
 plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake's own generator.
-`tests/nfcast-cmake/generate/basic` builds and runs with ninja in `tests/nfcast-cmake/run.sh`.
+`tests/nfcast-cmake/generate/basic` builds and runs with ninja in `tests/nfcast-cmake/run.sh`. `generate/install` installs
+the same files with the same permissions as `cmake --install` on CMake 3.28, for the install target and for
+`install/tools`.
 
 ## Limitations
 
-- Only the Ninja generator, and no install rules: see "Generating build files". No compiler checks: `project()` sets the
+- Only the Ninja generator, and no `install(EXPORT)` or `install(CODE)`: see "Generating build files". No compiler checks: `project()` sets the
   project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
   `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing, and `find_package`
   finds nothing (it sets `<Pkg>_FOUND` to 0; with `REQUIRED` it fails). `try_compile`, `FetchContent` and CMake's own
@@ -281,7 +298,8 @@ plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake
     deferred warnings with call stacks
   - `graph-fail`: a FATAL_ERROR in a deferred `if` after a failing process; the commands after it never show
 - `generate/*/` projects: the driver writes `build.ninja`, ninja builds it, and the program and the generated file must print
-  what `expected.txt` says (skipped when ninja is not installed).
+  what `expected.txt` says (skipped when ninja is not installed). With `install-expected.txt` (the files and modes CMake
+  installed), `ninja install` and `install/tools` must install the same files.
 - `host.cpp` (117 checks) checks:
   - the processes of a sequence running at once (three 0.4 s sleeps end in under a second)
   - the order of deferred and committed commands, and what a failure discards

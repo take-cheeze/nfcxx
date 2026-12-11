@@ -7,7 +7,8 @@
 #     execute_process running while other tasks go on, host commands that suspend, live variables, call(), properties and
 #     the cache shared between tasks, deep recursion
 #   generate/*/ projects: the driver writes build.ninja, ninja builds it, and the program and the generated file must
-#     print what expected.txt says (skipped without ninja)
+#     print what expected.txt says; with install-expected.txt, the install targets must install the files CMake did
+#     (skipped without ninja)
 #   NFCAST_CMAKE_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_CMAKE_FLAGS="..."  extra compiler flags, e.g. -m32
 cd "$(dirname "$0")/../.."
@@ -51,13 +52,26 @@ if command -v ninja > /dev/null 2>&1; then
     if ! ninja -C "$bin" all > "$tmp/gen-$name.ninja" 2>&1; then
       echo "FAIL nfcast-cmake generate $name (ninja)"; tail -20 "$tmp/gen-$name.ninja"; fail=1; continue
     fi
-    { "$bin/app"; cat "$bin/gen.txt"; } > "$tmp/gen-$name.out" 2>&1
+    { "$bin/app"; cat "$bin/gen.txt" 2>/dev/null; } > "$tmp/gen-$name.out" 2>&1
     if ! cmp -s "$tmp/gen-$name.out" "$d/expected.txt"; then
       echo "FAIL nfcast-cmake generate $name"; diff "$d/expected.txt" "$tmp/gen-$name.out" | head -20; fail=1
     fi
+    if [ -f "$d/install-expected.txt" ]; then
+      # install: the install target into one staging directory, then the component target into another; the files and
+      # their permissions must be what CMake installed (install-expected.txt)
+      { echo "== install"; stage=$tmp/stage-$name
+        DESTDIR=$stage ninja -C "$bin" install > "$tmp/gen-$name.install" 2>&1 || { echo "FAIL nfcast-cmake generate $name (install)"; tail -20 "$tmp/gen-$name.install"; fail=1; continue; }
+        (cd "$stage" && find . -type f -exec stat -c '%a %n' {} + | sort -k2)
+        echo "== install/tools"; stage=$tmp/stage2-$name
+        DESTDIR=$stage ninja -C "$bin" install/tools > "$tmp/gen-$name.install2" 2>&1 || { echo "FAIL nfcast-cmake generate $name (install/tools)"; fail=1; continue; }
+        (cd "$stage" && find . -type f -exec stat -c '%a %n' {} + | sort -k2); } > "$tmp/gen-$name.inst"
+      if ! cmp -s "$tmp/gen-$name.inst" "$d/install-expected.txt"; then
+        echo "FAIL nfcast-cmake generate $name (install)"; diff "$d/install-expected.txt" "$tmp/gen-$name.inst" | head -20; fail=1; continue
+      fi
+    fi
     g=$((g + 1))
   done
-  [ $fail = 0 ] && echo "ok   nfcast-cmake generate: $g projects build with ninja and run as expected"
+  [ $fail = 0 ] && echo "ok   nfcast-cmake generate: $g projects build with ninja and run as expected, install included"
 else
   echo "skip nfcast-cmake generate: ninja is not installed"
 fi

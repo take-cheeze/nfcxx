@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -64,6 +65,12 @@ std::string shell_word(const std::string& s) {
     else o += c;
   }
   return o + "'";
+}
+
+// The last part of a path.
+std::string basename_of(const std::string& p) {
+  std::size_t s = p.find_last_of('/');
+  return s == std::string::npos ? p : p.substr(s + 1);
 }
 
 // The path of p relative to base (both absolute, normalized); p itself when they share no root.
@@ -163,6 +170,7 @@ class Ninja {
     try {
       for (Target* tg : I_.target_order) target(tg);
       for (const auto& d : I_.dirs) dir_custom(d.get());
+      install_rules();
       all_and_default();
     } catch (const std::string& e) {
       error = e;
@@ -746,6 +754,151 @@ class Ninja {
     std::string name = top ? std::string("all") : relpath(top_bin_, d->binary) + "/all";
     body_ += "build " + path_escape(name) + ": phony" + list + "\n";
     for (const Dir* c : d->subdirs) dir_all(c, false);
+  }
+
+  // ---- install ----
+  // One step per file: mkdir, echo, copy and chmod, run as one shell line. DESTDIR is read when the install runs, as in
+  // CMake. The "install" target runs the steps of the rules that are not EXCLUDE_FROM_ALL, and "install/<component>" the
+  // steps of one component; each runs every time (its output file is never made), after "all" and the artifacts.
+  struct Step {
+    std::string component, cmd;
+    bool excluded = false;
+    std::vector<std::string> deps;  // built files the step needs
+  };
+
+  bool config_matches(const std::vector<std::string>& cfgs) const {
+    if (cfgs.empty()) return true;
+    for (const std::string& c : cfgs)
+      if (upper(c) == upper(config_)) return true;
+    return false;
+  }
+
+  // The mode of a PERMISSIONS list (the list replaces the default, as in CMake).
+  unsigned perm_mode(const std::vector<std::string>& ps, unsigned def) {
+    if (ps.empty()) return def;
+    unsigned m = 0;
+    for (const std::string& p : ps) {
+      std::string u = upper(p);
+      if (u == "OWNER_READ") m |= 0400;
+      else if (u == "OWNER_WRITE") m |= 0200;
+      else if (u == "OWNER_EXECUTE") m |= 0100;
+      else if (u == "GROUP_READ") m |= 040;
+      else if (u == "GROUP_WRITE") m |= 020;
+      else if (u == "GROUP_EXECUTE") m |= 010;
+      else if (u == "WORLD_READ") m |= 04;
+      else if (u == "WORLD_WRITE") m |= 02;
+      else if (u == "WORLD_EXECUTE") m |= 01;
+      else if (u == "SETUID") m |= 04000;
+      else if (u == "SETGID") m |= 02000;
+      else fail("install given unknown permission \"" + p + "\"");
+    }
+    return m;
+  }
+
+  static std::string octal(unsigned m) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%o", m);
+    return buf;
+  }
+
+  // The steps of one rule. An artifact of a target is built, so the step depends on its file.
+  void install_steps(const Dir* d, const InstallRule& r, const std::string& prefix, std::vector<Step>& out) {
+    struct Item {
+      std::string src, mode_text, dep;
+      bool dir = false, source_perms = false;
+    };
+    std::vector<Item> items;
+    if (r.kind == "FILE" || r.kind == "PROGRAM") {
+      items.push_back(Item{r.item, octal(perm_mode(r.permissions, r.kind == "PROGRAM" ? 0755 : 0644)), "", false, false});
+    } else if (r.kind == "DIRECTORY") {
+      items.push_back(Item{r.item, "", "", true, r.source_permissions});
+    } else {  // TARGET
+      Target* tg = I_.find_target(r.item);
+      if (!tg) fail("install TARGETS given target \"" + r.item + "\" which does not exist.");
+      if (tg->imported) fail("install TARGETS given imported target \"" + r.item + "\".");
+      if (r.artifact == "PUBLIC_HEADER" || r.artifact == "PRIVATE_HEADER") {
+        for (const std::string& x : split(prop_or(tg, r.artifact.c_str()))) {
+          items.push_back(Item{I_.abs_path(tg->dir->source, x), octal(perm_mode(r.permissions, 0644)), "", false, false});
+        }
+      } else {
+        bool matches = (r.artifact == "RUNTIME" && tg->type == "EXECUTABLE") ||
+                       (r.artifact == "LIBRARY" && (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY")) ||
+                       (r.artifact == "ARCHIVE" && tg->type == "STATIC_LIBRARY");
+        std::string file = matches ? output(tg) : std::string();
+        if (!file.empty()) {
+          unsigned def = r.artifact == "ARCHIVE" ? 0644 : 0755;
+          items.push_back(Item{file, octal(perm_mode(r.permissions, def)), file, false, false});
+        }
+      }
+    }
+    std::string dir = r.destination.empty() || r.destination[0] != '/' ? prefix + "/" + r.destination : r.destination;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    const std::string D = "\"${DESTDIR}\"" + shell_word(dir);  // the destination, made absolute by DESTDIR
+    for (const Item& it : items) {
+      std::string base = basename_of(it.src);
+      std::string line = "mkdir -p " + D + " && echo \"-- Installing: ${DESTDIR}\"" + shell_word(dir + "/" + base);
+      if (it.dir) {
+        line += " && cp -R" + std::string(it.source_perms ? "p" : "") + " " + shell_word(it.src) + " " + D + "/";
+        if (!it.source_perms) {
+          line += " && find " + D + "/" + shell_word(base) + " -type d -exec chmod 755 {} +";
+          line += " && find " + D + "/" + shell_word(base) + " -type f -exec chmod 644 {} +";
+        }
+      } else {
+        line += " && cp -f " + shell_word(it.src) + " " + D + "/" + shell_word(base);
+        line += " && chmod " + it.mode_text + " " + D + "/" + shell_word(base);
+      }
+      if (r.optional) line = "if [ -e " + shell_word(it.src) + " ]; then " + line + "; fi";
+      Step st;
+      st.component = r.component;
+      st.cmd = line;
+      st.excluded = r.exclude_from_all;
+      if (!it.dep.empty()) st.deps.push_back(it.dep);
+      out.push_back(st);
+    }
+  }
+
+  void install_rules() {
+    std::string prefix = topvar("CMAKE_INSTALL_PREFIX").value_or("/usr/local");
+    while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+    std::vector<Step> steps;
+    for (const auto& dp : I_.dirs) {
+      for (const InstallRule& r : dp->install) {
+        if (!r.unsupported.empty()) fail(r.unsupported);
+        if (!config_matches(r.configs)) continue;
+        install_steps(dp.get(), r, prefix, steps);
+      }
+    }
+    // the targets, components and steps, in order
+    std::set<std::string> comps;
+    for (const Step& st : steps) comps.insert(st.component);
+    auto emit = [&](const std::string& util, const std::vector<const Step*>& list) {
+      std::string cmd, deps;
+      std::set<std::string> seen;
+      for (const Step* st : list) {
+        cmd += (cmd.empty() ? "" : " && ") + st->cmd;
+        for (const std::string& x : st->deps)
+          if (seen.insert(x).second) deps += " " + path_escape(rel(x));
+      }
+      if (cmd.empty()) cmd = ":";
+      custom_rule();
+      body_ += "build " + path_escape(util) + ": CUSTOM_COMMAND ||" + " " + path_escape("all") + deps + "\n";
+      body_ += "  COMMAND = " + value_escape(cmd) + "\n";
+      body_ += "  DESC = Installing\n";
+    };
+    std::vector<const Step*> all_steps;
+    for (const Step& st : steps)
+      if (!st.excluded) all_steps.push_back(&st);
+    const std::string util = "CMakeFiles/install.util";
+    emit(util, all_steps);
+    if (!I_.find_target("install")) body_ += "build install: phony " + path_escape(util) + "\n";
+    for (const std::string& c : comps) {
+      std::vector<const Step*> list;
+      for (const Step& st : steps)
+        if (st.component == c) list.push_back(&st);
+      std::string cu = "CMakeFiles/install-" + c + ".util";
+      emit(cu, list);
+      body_ += "build " + path_escape("install/" + c) + ": phony " + path_escape(cu) + "\n";
+    }
   }
 
   void all_and_default() {
