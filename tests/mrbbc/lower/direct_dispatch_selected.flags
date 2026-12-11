@@ -1,1 +1,1 @@
---shared-dispatch --no-ic --direct-call=selected
+--shared-dispatch --no-ic

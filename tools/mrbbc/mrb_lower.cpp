@@ -648,10 +648,15 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
-std::set<std::string> g_direct_call_names;
 
-bool shared_dispatch_for(const std::string &name) {
-  return g_shared_dispatch && g_direct_call_names.count(name) == 0;
+bool shared_send_dispatch(const Shared &sh, const std::string &name) {
+  if (!g_shared_dispatch) return false;
+  // The inline path still checks the resolved ID before calling the compiled entry.
+  if (g_module_mode || sh.dyn_names || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 ||
+      sh.native_names.count(name) != 0)
+    return true;
+  const auto methods = sh.methods_named.find(name);
+  return methods == sh.methods_named.end() || methods->second.size() != 1;
 }
 bool g_no_flt_inline = false;
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
@@ -3902,14 +3907,14 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
-  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(shared_dispatch_for(name) && ids.size() > 1));
+  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
   const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
-  if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(shared_dispatch_for(name) && ids.size() > 1));
+  if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
   if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (shared_dispatch_for(name) && ids.size() > 1) {
+    if (g_shared_dispatch && ids.size() > 1) {
       sh.user_call_kw = true;
       const std::string ok = c.fresh();
       c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
@@ -5193,7 +5198,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const bool shared_fc = dispatch && shared_dispatch_for(name) && g_no_ic;
+  const bool shared_fc = dispatch && shared_send_dispatch(sh, name) && g_no_ic;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
   std::ostringstream saved_body;
@@ -11596,7 +11601,7 @@ const PblkSite *pblk_take(Ctx &c, const std::string &name) {
 void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<int> ids, bool asked) {
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-  asked = asked || !(shared_dispatch_for(s.name) && ids.size() > 1);  // (the count emit_method_branches tests, without duplicates)
+  asked = asked || !(g_shared_dispatch && ids.size() > 1);  // (the count emit_method_branches tests, without duplicates)
   const std::string skip = "\"pbs" + c.fresh().substr(1) + "\"";
   if (asked) {
     for (int m : ids) {
@@ -15971,7 +15976,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
-        if (shared_dispatch_for(name) && g_no_ic) {
+        if (shared_send_dispatch(sh, name) && g_no_ic) {
           sh.user_call_kw = true;
           sh.find_and_call = true;
           if (n != 15 && k != 15) {
@@ -17719,7 +17724,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
-  g_direct_call_names = {options.direct_call_names.begin(), options.direct_call_names.end()};
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -17899,7 +17903,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
-  g_direct_call_names = {options.direct_call_names.begin(), options.direct_call_names.end()};
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;

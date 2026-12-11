@@ -555,15 +555,17 @@ else
   fail=1
 fi
 
-# Selected sends should call a compiled method from the Ruby body, outside the shared dispatcher.
+# Shared dispatch keeps single-target calls in the caller and shares ambiguous sends.
 if "$MRBC" -o "$work/direct.rite" "$dir/direct_dispatch_selected.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --direct-call=selected \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct.rite" > "$work/direct.ir" &&
   awk '/^\(function / { ruby = ($2 ~ /^"mrb_(m|irep_)/) }
-       ruby && /\(call void &"mrb_m[0-9]+"/ { found = 1 } END { exit !found }' "$work/direct.ir"; then
+       ruby && /\(call void &"mrb_m[0-9]+"/ { direct = 1 }
+       ruby && /\(call int &"mrbbc_find_and_call_nb"/ { shared = 1 }
+       END { exit !(direct && shared) }' "$work/direct.ir"; then
   :
 else
-  echo "FAIL direct dispatch: --direct-call emitted no direct method call"
+  echo "FAIL direct dispatch: expected direct and shared calls in Ruby bodies"
   fail=1
 fi
 
