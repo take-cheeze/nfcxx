@@ -1,0 +1,1 @@
+mrbbc: a class or module defined in a module is found through whatever includes that module by a scoped read too: `::Sprite` and `Object::Sprite` raised NameError when only an included module defined `Sprite`.
