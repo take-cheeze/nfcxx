@@ -470,6 +470,9 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
+/* the flag byte (kFlagsBeforeObject in mrb_lower.cpp) is the 3rd byte before the object: the bit-fields' byte, after kind and
+ * before block */
+typedef char mrbbc_flags_before_object[offsetof(GCHdr, block) + 2 == sizeof(GCHdr) ? 1 : -1];
 typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
 /* Array#[], Array#[]= and Array#size inline (mrb_lower.cpp's emit_ary_get, emit_ary_set, emit_ary_size) tell an Array by
  * that byte too, read MAry's len at offset 0 and items past len and cap, and read the frozen bit as bit 1 of the byte

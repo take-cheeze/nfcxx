@@ -969,6 +969,11 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
 // pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
 // whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
 constexpr int kGcFlt = 12;
+// The header of a heap object (mrbrt.c's GCHdr) sits just before the object: its kind byte is kKindBeforeObject bytes before
+// the object and its flag byte kFlagsBeforeObject. mrbrt.c checks both (the offsetof assertions beside GCHdr), so a header
+// change moves them here and there together.
+constexpr int kKindBeforeObject = 4;
+constexpr int kFlagsBeforeObject = 3;
 bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
@@ -983,7 +988,7 @@ std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, cons
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
@@ -1158,7 +1163,7 @@ std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
     c.line("(if " + al + " (then (if " + nz + " (then");
     c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcAry) + ")))");
     c.line("(if " + is + " (then");
@@ -1249,7 +1254,7 @@ void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 2)))");
   c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
@@ -1328,7 +1333,7 @@ void emit_ary_set_flt(Ctx &c, const std::string &recv, const std::string &idx, c
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), ok = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 18)))");
   c.line("(let " + ok + " bool (eq unsigned_char " + fm + " (const unsigned_char 16)))");
@@ -6817,11 +6822,11 @@ void pvf_set(Ctx &c, const std::string &p, const std::string &d) {
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + p + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 16)))");
   c.line("(let " + mine + " bool (ne unsigned_char " + fm + " (const unsigned_char 0)))");
