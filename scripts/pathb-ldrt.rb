@@ -7,6 +7,7 @@
 # the abort), built into build/pathb-ldrt-x86 unless PATHB_LDRT_OUT is set. Only the stage-2 front end links it
 # (scripts/selfhost-cpfe.sh); user programs keep the trap.
 require "fileutils"
+require "open3"
 
 # A variable that is unset or empty is nil (bash's ${VAR:-default}).
 def env(name)
@@ -15,12 +16,12 @@ def env(name)
 end
 
 # Runs a command; a failure ends the script with its status (bash's set -e).
-def run!(*cmd)
-  return if system(*cmd)
+def run!(*cmd, **opts)
+  return if system(*cmd, **opts)
   exit($?.exitstatus || 1)
 end
 
-root = File.expand_path("..", File.expand_path(File.dirname($0)))
+root = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
 out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt"
 defines = []
 if ENV["NFCXX_LDRT_X86"] == "1"
@@ -34,8 +35,9 @@ src = "#{root}/be/nfcxx_ldrt.c"
 lib = "#{out}/libnfcxxld.a"
 if !File.file?(lib) || (File.exist?(src) && File.mtime(src) > File.mtime(lib))
   FileUtils.mkdir_p(out)
-  tmp = IO.popen(["mktemp", "-d", "#{out}/.tmp.XXXXXX"], &:read).sub(/\n+\z/, "")
-  exit($?.exitstatus || 1) unless $?.success?
+  tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.tmp.XXXXXX")
+  exit(st.exitstatus || 1) unless st.success?
+  tmp = tmp.sub(/\n+\z/, "")
   at_exit { FileUtils.rm_rf(tmp) }
   # -ffunction-sections: one helper per archive member would be better, but one object keeps the link line trivial
   run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", *defines, "-c", "-o", "#{tmp}/nfcxx_ldrt.o", src)
@@ -64,46 +66,55 @@ end
 # then gives nothing.
 EDG_HELPERS = %w[vla_alloc.o c99_complex.o error.o].freeze
 
+# the harness's libC.a: EDG_LIB, else EDG_BUILD's lib, else build/edg/lib (each File.join of a value worked out first: the
+# compiled script, scripts/nfcxx-mrbbc.rb, takes the File calls in this form)
+def edg_libc(root)
+  build = env("EDG_BUILD") || "#{root}/build/edg"
+  dir = env("EDG_LIB") || File.join(build, "lib")
+  File.join(dir, "libC.a")
+end
+
 # libnfcxxedg.a in out: the EDG_HELPERS members of the harness's libC.a, or nil when there is no libC.a
 def edg_helpers(root, out)
-  libc = File.join(env("EDG_LIB") || File.join(env("EDG_BUILD") || "#{root}/build/edg", "lib"), "libC.a")
+  libc = edg_libc(root)
   return nil unless File.file?(libc)
 
   lib = "#{out}/libnfcxxedg.a"
   return lib if File.file?(lib) && File.mtime(lib) >= File.mtime(libc)
 
-  members = IO.popen(["ar", "t", libc], &:read).split("\n") & EDG_HELPERS
+  members = Open3.capture2("ar", "t", libc)[0].split("\n") & EDG_HELPERS
   return nil if members.empty?
 
-  tmp = IO.popen(["mktemp", "-d", "#{out}/.edg.XXXXXX"], &:read).sub(/\n+\z/, "")
-  exit($?.exitstatus || 1) unless $?.success?
+  tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.edg.XXXXXX")
+  exit(st.exitstatus || 1) unless st.success?
+  tmp = tmp.sub(/\n+\z/, "")
   at_exit { FileUtils.rm_rf(tmp) }
 
-  Dir.chdir(tmp) do
-    run!("ar", "x", libc, *members)
-    # weak: a strong definition elsewhere in the link wins wherever it is (the VLA runtime of an ASan link,
-    # scripts/asan-vla.rb, comes after this script on the line, where libC.a's members were never pulled in)
-    members.each { |m| run!("objcopy", "--weaken", m) }
-    run!("ar", "rcs", "libnfcxxedg.a", *members)
-  end
+  # each command runs in tmp through its chdir: (a compiled build, scripts/nfcxx-mrbbc.rb, lowers no block chdir)
+  run!("ar", "x", libc, *members, chdir: tmp)
+  # weak: a strong definition elsewhere in the link wins wherever it is (the VLA runtime of an ASan link,
+  # scripts/asan-vla.rb, comes after this script on the line, where libC.a's members were never pulled in)
+  members.each { |m| run!("objcopy", "--weaken", m, chdir: tmp) }
+  run!("ar", "rcs", "libnfcxxedg.a", *members, chdir: tmp)
   File.rename("#{tmp}/libnfcxxedg.a", lib)
   lib
 end
 
 # libnfcxxedgrt.a in out: libC.a with its _ZTI/_ZTV/_ZTS definitions made local symbols, or nil when there is no libC.a
 def edg_runtime(root, out)
-  libc = File.join(env("EDG_LIB") || File.join(env("EDG_BUILD") || "#{root}/build/edg", "lib"), "libC.a")
+  libc = edg_libc(root)
   return nil unless File.file?(libc)
 
   lib = "#{out}/libnfcxxedgrt.a"
   return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(libc), File.mtime(__FILE__)].max
 
-  syms = IO.popen(["nm", "--defined-only", libc], err: File::NULL, &:read).lines.filter_map do |l|
+  syms = Open3.capture2("nm", "--defined-only", libc, err: File::NULL)[0].lines.filter_map do |l|
     f = l.split
     f[2] if f.size == 3 && f[2].match?(/\A_ZT[IVS]/)
   end.uniq
-  tmp = IO.popen(["mktemp", "-d", "#{out}/.edgrt.XXXXXX"], &:read).sub(/\n+\z/, "")
-  exit($?.exitstatus || 1) unless $?.success?
+  tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.edgrt.XXXXXX")
+  exit(st.exitstatus || 1) unless st.success?
+  tmp = tmp.sub(/\n+\z/, "")
   at_exit { FileUtils.rm_rf(tmp) }
   File.write("#{tmp}/local.txt", syms.join("\n") + "\n")
   run!("objcopy", "--localize-symbols=#{tmp}/local.txt", libc, "#{tmp}/libnfcxxedgrt.a")
@@ -115,29 +126,29 @@ end
 # double archive's member and the EDG_HELPERS members of libC.a, with libC.a itself out of the link. The links name
 # libc++ (the host C++ library, with its C++ ABI and EH runtime) in its place.
 def mach_eh_archive(root, out, ldrt_lib)
-  libc = File.join(env("EDG_LIB") || File.join(env("EDG_BUILD") || "#{root}/build/edg", "lib"), "libC.a")
+  libc = edg_libc(root)
   abort "pathb-ldrt: no #{libc} for the helpers #{EDG_HELPERS.join(' ')}" unless File.file?(libc)
 
   lib = "#{out}/libnfcxxld-eh.a"
   return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(ldrt_lib), File.mtime(libc)].max
 
-  members = IO.popen(["ar", "t", libc], &:read).split("\n") & EDG_HELPERS
+  members = Open3.capture2("ar", "t", libc)[0].split("\n") & EDG_HELPERS
   abort "pathb-ldrt: #{libc} lacks some of #{EDG_HELPERS.join(' ')}" unless members.size == EDG_HELPERS.size
 
-  tmp = IO.popen(["mktemp", "-d", "#{out}/.mach.XXXXXX"], &:read).sub(/\n+\z/, "")
-  exit($?.exitstatus || 1) unless $?.success?
+  tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.mach.XXXXXX")
+  exit(st.exitstatus || 1) unless st.success?
+  tmp = tmp.sub(/\n+\z/, "")
   at_exit { FileUtils.rm_rf(tmp) }
-  Dir.chdir(tmp) do
-    run!("ar", "x", ldrt_lib)
-    run!("ar", "x", libc, *members)
-    run!("ar", "rcs", "libnfcxxld-eh.a", *Dir.glob("*.o"))
-  end
+  run!("ar", "x", ldrt_lib, chdir: tmp)
+  run!("ar", "x", libc, *members, chdir: tmp)
+  objs = Dir.glob(File.join(tmp, "*.o")).map { |f| File.basename(f) }
+  run!("ar", "rcs", "libnfcxxld-eh.a", *objs, chdir: tmp)
   File.rename("#{tmp}/libnfcxxld-eh.a", lib)
   lib
 end
 
 cpfe = env("PATHB_CPFE") || "#{root}/build/pathb/cmake/bin/cpfe"
-darwin = IO.popen(["uname", "-s"], &:read).chomp == "Darwin"
+darwin = Open3.capture2("uname", "-s")[0].chomp == "Darwin"
 if File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?("cosmocc") && darwin
   lib = mach_eh_archive(root, out, lib)
 elsif File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?("cosmocc")
@@ -148,8 +159,8 @@ elsif File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?
   text = "/* nfcxx: scripts/pathb-ldrt.rb, a Path B link with exception tables (docs/notes/pathb-zero-cost-eh.md) */\n" \
          "INPUT ( #{lib}#{helpers ? " #{helpers}" : ""} -lstdc++ -lgcc_s#{edgrt ? " #{edgrt}" : ""} )\n"
   unless File.file?(script) && File.read(script) == text
-    File.write("#{script}.#{$$}", text)
-    File.rename("#{script}.#{$$}", script)
+    File.write("#{script}.#{Process.pid}", text)
+    File.rename("#{script}.#{Process.pid}", script)
   end
   lib = script
 end

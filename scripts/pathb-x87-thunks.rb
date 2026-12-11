@@ -4,6 +4,7 @@
 # scripts/pathb-qbe-emit.rb (its lines 2717-2835). x87_thunks_asm below chooses the thunks the IL needs, as the
 # existing emitter does with its markers (emit_x87_thunks).
 
+require "open3"
 require_relative "pathb-ssa-qbe"
 require_relative "pathb-a64-thunks"
 
@@ -150,9 +151,18 @@ def sname(x)
   (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"')
 end
 
+# RbConfig::CONFIG's host_os or host_cpu (KEY). A native build of the script (scripts/nfcxx-mrbbc.rb, pathb-ssa-build) has
+# no RbConfig: there `uname -s` (downcased: linux, darwin) and `uname -m` stand for them, read once.
+def pathb_host_config(key)
+  return RbConfig::CONFIG[key] if defined?(RbConfig)
+
+  $pathb_uname ||= Open3.capture3("uname", "-s", "-m")[0].split
+  key == "host_os" ? $pathb_uname[0].to_s.downcase : $pathb_uname[1].to_s
+end
+
 # The target the thunks are for. PATHB_X87_TARGET (x86_64 or arm64) overrides the host, for checks on another machine.
 def x87_target_name
-  ENV.fetch("PATHB_X87_TARGET") { RbConfig::CONFIG["host_cpu"] }
+  ENV.fetch("PATHB_X87_TARGET") { pathb_host_config("host_cpu") }
 end
 
 def x87_target_x86_64?
@@ -162,7 +172,7 @@ end
 # The AArch64 Linux thunks (scripts/pathb-a64-thunks.rb, AAPCS64). Darwin's arm64 ABI differs (variadic arguments on
 # the stack), so only a Linux host takes them.
 def x87_a64_target?
-  %w[aarch64 arm64].include?(x87_target_name) && RbConfig::CONFIG["host_os"].include?("linux")
+  %w[aarch64 arm64].include?(x87_target_name) && pathb_host_config("host_os").include?("linux")
 end
 
 def x87_thunks_asm(forms, il)

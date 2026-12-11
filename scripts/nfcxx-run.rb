@@ -62,6 +62,10 @@ PORT_PRINT_TABBED = 'plan.each { |kind, cmd| abort("nfcxx-run: a tab or a newlin
 class PlanError < StandardError
 end
 
+# the Ruby that runs the port and the cache's store: this one (a compiled runner, scripts/nfcxx-mrbbc.rb, has no RbConfig: the
+# ruby on PATH, as scripts/nfcxx-second-pass.rb's)
+def ruby_command = defined?(RbConfig) ? RbConfig.ruby : "ruby"
+
 # The plan the port prints for the arguments, as [kind, fields] pairs, or [nil, status] when the port refuses them.
 def plan_for(port_args, env)
   source = File.read(PORT)
@@ -69,7 +73,7 @@ def plan_for(port_args, env)
 
   tabbed = source.sub(PORT_PRINT) { PORT_PRINT_TABBED }
   env_opts = env.map { |name, value| "--nfcxx-env=#{name}=#{value}" }
-  out, status = Open3.capture2(RbConfig.ruby, "-", *env_opts, *port_args, stdin_data: tabbed)
+  out, status = Open3.capture2(ruby_command, "-", *env_opts, *port_args, stdin_data: tabbed)
   return [nil, status.exitstatus || 1] unless status.success?
 
   begin
@@ -85,7 +89,10 @@ end
 def parse_plan(text)
   plan = []
   pending = nil   # the line number of an ENV1, OUT or APP that the next RUN or EXEC takes
-  text.each_line.with_index(1) do |line, number|
+  number = 0
+  # (each_line with a counter, not each_line.with_index: the compiled runner, scripts/nfcxx-mrbbc.rb, takes this form)
+  text.each_line do |line|
+    number += 1
     line = line.chomp
     next if line.empty? || line.start_with?("#")
 
@@ -246,7 +253,7 @@ def check_step(args, prc, env, state)
   env = env.merge("NFCXX_TRACE_OWNER" => Process.pid.to_s) if state[:traced]
   $stdout.flush
   $stderr.flush
-  Kernel.exec(env, *args[3..])
+  exec(env, *args[3..])
 end
 
 # STORE OBJ ENTRY REMOTE: the bash's cache_store (scripts/nfcxx-cache-check.rb store, with the entry its cache_check set and the
@@ -255,7 +262,7 @@ def store_step(args, root, env)
   obj, entry, remote = args
   return 0 if entry.nil? || entry.empty?
 
-  argv = [RbConfig.ruby, File.join(root, "scripts", "nfcxx-cache-check.rb"), "store", "--out=#{obj}", "--entry=#{entry}"]
+  argv = [ruby_command, File.join(root, "scripts", "nfcxx-cache-check.rb"), "store", "--out=#{obj}", "--entry=#{entry}"]
   argv << "--remote=#{remote}" unless remote.nil? || remote.empty?
   run_command(env, argv)
   0
@@ -361,7 +368,8 @@ def run_plan(plan, env, root, tmp, rec, state)
                  file_step(kind) { FileUtils.cp(args[0], args[1]) }
                end
              when "CAT"
-               file_step(kind) { File.open(args[0], "rb") { |io| IO.copy_stream(io, $stdout) } }
+               # (the bytes, not IO.copy_stream: the compiled runner, scripts/nfcxx-mrbbc.rb, takes this form)
+               file_step(kind) { $stdout.write(File.binread(args[0])) }
              when "LN"
                file_step(kind) { File.symlink(args[1], args[2]) }
              when "STORE"
@@ -438,7 +446,13 @@ def main(argv)
   end
   return run.call(File.expand_path(opts[:tmp]), false) if opts[:tmp]
 
-  Dir.mktmpdir("nfcxx-run") { |dir| run.call(dir, true) }
+  # (mktmpdir and an ensure, not its block form: the compiled runner, scripts/nfcxx-mrbbc.rb, takes this form)
+  dir = Dir.mktmpdir("nfcxx-run")
+  begin
+    run.call(dir, true)
+  ensure
+    FileUtils.rm_rf(dir)
+  end
 end
 
 begin

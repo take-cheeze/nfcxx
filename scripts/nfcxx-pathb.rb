@@ -110,6 +110,7 @@ require "shellwords"
 require_relative "driver-state"
 require_relative "nfcxx-objname"
 require_relative "nfcxx-isa-macros"
+require_relative "nfcxx-mrbbc"
 
 # A construct the port does not cover (exit 3): the bash may do anything with it, so nothing is guessed.
 class NfcxxUnported < StandardError
@@ -1029,7 +1030,11 @@ class LiveFacts < Facts
     f = real(path)
     return false unless File.file?(f)
 
-    File.foreach(f, mode: "rb").any? { |l| l.match?(/\A[[:space:]]*(export[[:space:]]+)?(module|import)[[:space:]]+[A-Za-z_<"]/n) }
+    # (a block of File.open, not an Enumerator: the compiled helper, scripts/nfcxx-mrbbc.rb, takes this form)
+    File.open(f, "rb") do |io|
+      io.each_line { |l| return true if l.match?(/\A[[:space:]]*(export[[:space:]]+)?(module|import)[[:space:]]+[A-Za-z_<"]/n) }
+    end
+    false
   end
 
   def exists?(path)
@@ -1068,12 +1073,24 @@ class LiveFacts < Facts
   end
 
   def script_output(script, require_success:)
-    out, status = Open3.capture2(File.join(@root, script), err: File::NULL)
+    out, status = Open3.capture2(*program_cmd(script), err: File::NULL)
     return nil if require_success && !status.success?
 
     out.chomp
   rescue SystemCallError
     nil
+  end
+
+  # SCRIPT (repository-relative) as a command: its compiled helper (scripts/nfcxx-mrbbc.rb) when the root is this checkout and
+  # the script has one that is built and fresh, else the script itself (the same output and status)
+  def program_cmd(script)
+    helper = File.expand_path(@root) == NfcxxMrbbc::ROOT ? NfcxxMrbbc.for_script(File.basename(script)) : nil
+    exe = begin
+      helper && NfcxxMrbbc.exe(helper.name)
+    rescue NfcxxMrbbc::Unavailable
+      nil
+    end
+    exe ? [exe] : [File.join(@root, script)]
   end
 end
 
