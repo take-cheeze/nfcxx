@@ -769,13 +769,13 @@ static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const 
   mrb_value o, v;
   if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
   o = nfcx_class_value(outer);
-  mrbbc_getmcnst(&v, &o, name);
+  mrbbc_getmcnst_dyn(&v, &o, name);
   return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;
   (void)M;
-  mrbbc_getmcnst(&out, &mod, name);
+  mrbbc_getmcnst_dyn(&out, &mod, name);
   return out;
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
