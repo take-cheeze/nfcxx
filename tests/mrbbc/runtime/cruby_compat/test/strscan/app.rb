@@ -73,3 +73,11 @@ show('tokens') { tokens }
 
 show('setup error') { StringScanner.new(nil) }
 show('scan bad arg') { StringScanner.new('a').scan(1) }
+
+# dup and clone make a scanner of their own: the copy's position moves apart from the original's
+d = StringScanner.new('abc def')
+d.scan(/abc/)
+e = d.dup
+show('dup pos') { [d.pos, e.pos] }
+show('dup scan') { [d.scan(/ /), e.scan(/ d/), d.pos, e.pos] }
+show('clone pos') { c = d.clone; c.scan(/ /); [d.pos, c.pos, c.string.equal?(d.string)] }

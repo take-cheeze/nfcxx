@@ -1,4 +1,6 @@
-/* The libuv boundary uses only bytes, descriptors and error codes; it does not own Ruby values or GC roots. */
+/* The host layer: what the runtime needs of the system (MRBBC_HOST_IO, mrbrt.h), implemented by mrbrt_uv.c, mrbrt_posix.c
+ * or a backend of the host's own over mrbrt_host_default.c. It uses only bytes, descriptors and error codes (negative errno
+ * values); it does not own Ruby values or GC roots. The mrbbc_uv_ names are from the first backend. */
 #ifndef MRBBC_MRBRT_UV_H
 #define MRBBC_MRBRT_UV_H
 #include <stddef.h>
@@ -52,6 +54,11 @@ int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *p
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
 int mrbbc_uv_getpid(void);
+int mrbbc_uv_symlink(const char *from, const char *to);
+int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be made in */
+int mrbbc_uv_mkdtemp(char *tmpl);              /* mkdtemp(3): the XXXXXX of tmpl is filled in */
+/* this process becomes the command (cwd, out_fd, err_fd, env, file and args of OPTS); returns the error when it cannot */
+int mrbbc_uv_exec(const MrbbcUvChildOpts *opts);
 char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear);
 void mrbbc_uv_env_free(char **env);
 int mrbbc_uv_needs_shell(const char *cmd);
