@@ -2461,7 +2461,7 @@ static int core_name(const char *name) {
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
       "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
-      "NoMatchingPatternError"};
+      "NoMatchingPatternError", "RangeError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -2711,6 +2711,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "RegexpError") == 0) return builtin_cls(BC_REGEXP_ERROR);
   if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
   if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
+  if (strcmp(name, "RangeError") == 0) return builtin_cls(BC_RANGE_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -7627,7 +7628,52 @@ static const char *regex_name(int which) {
   }
 }
 
-void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
+static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, long from);
+void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) { regex_send_full(dst, recv, arg, which, 0); }
+
+static long utf8_step(const char *p, const char *e);
+/* match(subject, pos) and match?(subject, pos) of a Regexp (or a String with the pattern as its argument): the search starts
+ * at the character pos (counted from the end when negative; nil or false when outside the subject), as \G sees it. */
+void mrbbc_regex_send_at(MV *dst, const MV *recv, const MV *arg, const MV *pos, int which) {
+  const MV *subject = tag_of(recv) == MRBBC_REGEXP ? arg : recv;
+  const MStr *s;
+  long from, chars = 0, len;
+  if (tag_of(recv) != MRBBC_REGEXP && !(tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP)) no_method(regex_name(which), recv);
+  if (tag_of(pos) != MRBBC_INT) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(pos));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (tag_of(subject) != MRBBC_STR) {
+    regex_send_full(dst, recv, arg, which, 0);
+    return;
+  }
+  s = str_of(subject);
+  len = s->len;
+  from = (long)int_of(pos);
+  if (s->enc == MRBBC_ENC_UTF8 && !str_ascii_only(s)) {
+    long at;
+    for (at = 0; at < s->len; chars++) at += utf8_step(s->p + at, s->p + s->len);
+    len = chars;
+  }
+  if (from < 0) from += len;
+  if (from < 0 || from > len) {
+    if (which == MRBBC_RX_MATCH) {
+      MV none = nil_value();
+      set_last_match(&none);
+    }
+    *dst = which == MRBBC_RX_MATCH_P ? bool_value(0) : nil_value();
+    return;
+  }
+  if (len != s->len) {
+    long at = 0, k;
+    for (k = 0; k < from; k++) at += utf8_step(s->p + at, s->p + s->len);
+    from = at;
+  }
+  regex_send_full(dst, recv, arg, which, from);
+}
+
+static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, long from) {
   const MV *rxv, *subject = arg;
   MV text, out = nil_value();
   OnigRegion *region;
@@ -7723,7 +7769,7 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   mark = gc_protect(&text);
   region = rx_region_new();
-  at = regex_search(rx_of(rxv), &text, 0, region);
+  at = regex_search(rx_of(rxv), &text, from, region);
   if (which != MRBBC_RX_MATCH_P) {
     /* =~, === and match set the last match ($~), nil when there is none; match? does not */
     MV m = at >= 0 ? new_match(&text, region) : nil_value();
@@ -8596,7 +8642,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
-                                                "NoMatchingPatternError", "RegexpError", "IOError", "EOFError"};
+                                                "NoMatchingPatternError", "RegexpError", "IOError", "EOFError", "RangeError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -8616,6 +8662,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
   if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_RANGE_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_EOF_ERROR) sup = builtin_cls(BC_IO_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
@@ -10853,6 +10900,28 @@ static void array_index(MV *dst, const MV *recv, const MV *arg) {
   mrbbc_gc_leave(&frame);
 }
 
+static void array_rindex(MV *dst, const MV *recv, const MV *arg) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *arg;
+  *dst = nil_value();
+  /* an == that shrinks the Array moves the index back inside it */
+  for (i = ary_of(&roots[0])->len - 1; i >= 0; i--) {
+    if (i >= ary_of(&roots[0])->len) continue;
+    roots[2] = ary_of(&roots[0])->items[i];
+    int equal = value_eq(&roots[2], &roots[1]);
+    if (mrbbc_unwinding()) break;
+    if (equal) {
+      *dst = int_value(i);
+      break;
+    }
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 /* Append count characters of the pad (p, pl bytes, tagged penc), cycled from its start. */
 static void justify_fill(Buf *out, const char *p, long pl, unsigned char penc, long count) {
   long i = 0, k;
@@ -10934,6 +11003,11 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
     r[0] = enum_elements(recv, "find_index");
     array_index(dst, &r[0], first);
     mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_ARY && which == MRBBC_S_RINDEX) {
+    if (n != 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 2, expected 0..1)");
+    array_rindex(dst, recv, first);
     return;
   }
   const char *p;
@@ -14061,6 +14135,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
         {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}};
       /* the case mappings (mrbbc_str_mut by code), a String's or a Symbol's */
       static const struct { const char *name; int which; } sym_case[] = {
+        {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP},
         {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
         {"swapcase", MRBBC_S_SWAPCASE}};
       size_t t;
@@ -17017,6 +17092,50 @@ void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "rindex");
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM)
+    mrbbc_raise("NotImplementedError", "Array#rindex without a block is not lowered here");
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = nil_value();
+  for (i = ary_of(&roots[0])->len - 1; i >= 0; i--) {
+    if (i >= ary_of(&roots[0])->len) continue;
+    roots[5] = ary_of(&roots[0])->items[i];  /* argv[1]: the element */
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) != MRBBC_NIL && tag_of(&roots[3]) != MRBBC_FALSE) {
+      roots[2] = int_value(i);
+      break;
+    }
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *blk;
+  roots[1] = nil_value();
+  mrbbc_host_const_send(&roots[1], argv, 1, "entries");
+  roots[2] = nil_value();  /* argv[0] of a yield; the entry is roots[3] */
+  for (i = 0; i < ary_of(&roots[1])->len; i++) {
+    roots[3] = ary_of(&roots[1])->items[i];
+    mrbbc_yield(&roots[4], &roots[0], &roots[2], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = nil_value();
+  mrbbc_gc_leave(&frame);
+}
+
 /* Hash#delete(key) { |key| }: the removed value when the key is present; otherwise the block's value for the key. */
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
   MV roots[7];
@@ -18404,7 +18523,8 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
  * seek, ...) finds them; mrbbc_native_user_call serves those ids. The lowering's file_io_read names the same methods. */
 static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
-    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
+    {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1},
+    {"getc", 0, 0}};
 static void file_io_define(MClass *file) {
   MDef buf;
   static MClass *done = NULL;
@@ -18474,6 +18594,19 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     }
     *dst = int_value((unsigned char)s->p[skip]);
     file_set_skip(io, skip + 1);
+    return;
+  }
+  if (strcmp(name, "getc") == 0 && argc == 0) {
+    /* the next character: a byte, or a whole sequence of a UTF-8 File */
+    const MStr *s = str_of(&data);
+    long len = 1;
+    if (s->len - skip <= 0) {
+      *dst = nil_value();
+      return;
+    }
+    if (s->enc == MRBBC_ENC_UTF8) len = utf8_step(s->p + skip, s->p + s->len);
+    *dst = new_str_enc(s->enc, s->p + skip, len);
+    file_set_skip(io, skip + len);
     return;
   }
   if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
@@ -26314,7 +26447,7 @@ static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
 #endif
 
 void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind) {
-  static const char *const names[] = {"map", "each", "select", "reject", "filter_map", "flat_map"};
+  static const char *const names[] = {"map", "each", "select", "reject", "filter_map", "flat_map", "each_line"};
   MV r[9];
   MrbbcGCFrame frame;
   int64_t off = 0;
@@ -26332,7 +26465,12 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
   mrbbc_gc_enter(&frame, r, 9);
   r[0] = *recv;
   r[1] = *blk;
-  r[2] = enum_elements(&r[0], names[kind]);
+  if (kind == MRBBC_WI_EACH_LINE) {
+    if (tag_of(&r[0]) != MRBBC_STR) no_method("each_line", &r[0]);
+    mrbbc_str_lines(&r[2], &r[0]);
+  } else {
+    r[2] = enum_elements(&r[0], names[kind]);
+  }
   if (hash_out) mrbbc_hash_new(&r[3], 0);
   else r[3] = new_ary_value(0);
   r[4] = nil_value(); /* argv[0] of a yield; the element is r[5], the index r[6] */
@@ -26371,7 +26509,7 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
         break;
     }
   }
-  *dst = kind == MRBBC_WI_EACH ? r[0] : r[3];
+  *dst = kind == MRBBC_WI_EACH || kind == MRBBC_WI_EACH_LINE ? r[0] : r[3];
   mrbbc_gc_leave(&frame);
 }
 
@@ -29180,6 +29318,10 @@ __attribute__((weak)) void mrbbc_math1(MV *dst, const MV *recv, const char *name
     mrbbc_raise("NotImplementedError", msg);
   }
   no_method(name, recv); /* a program's own Math (the gem's is hidden) without the function, as mruby without the gem */
+}
+__attribute__((weak)) void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b) {
+  (void)a, (void)b;
+  mrbbc_math1(dst, recv, name, a);
 }
 RT_ABSENT void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang) {
   (void)dst, (void)from, (void)to;
