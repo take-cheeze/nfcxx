@@ -346,9 +346,17 @@ struct Shared {
   // or one a Class.new, Module.new, Struct.new or Data.define site sets) or of self in a class body or a class block, with a
   // literal block (eval_block_site): the site and its kind (kEval*). The block is a class block.
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> eval_sites;
-  // the candidates collect finds (site, block, kind, receiver: "::" and a constant's name, or "" for self; the call's name), kept by
-  // collect_define_methods when the program defines no method of the call's name and the constant names a program type
-  std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, int, std::string, std::string>> eval_candidates;
+  // Candidates are collected before their children, so resolution can prove that a block's self is a class.
+  struct EvalCandidate {
+    const mrb::Irep *caller;
+    std::size_t pc;
+    const mrb::Irep *block;
+    int kind;
+    std::string receiver;  // Empty for self, otherwise a constant's name.
+    std::string name;
+    bool needs_class_self;
+  };
+  std::vector<EvalCandidate> eval_candidates;
   std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
@@ -3480,11 +3488,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const mrb::Irep *eb = nullptr;
       std::string erecv;
       const int ek = eval_block_site(irep, insns, i, eb, erecv);
-      // self is a class or module in a class body (not a `class << obj` one) and in a class block
-      const bool class_self = (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) ||
-                              (kind == Kind::Block && sh.class_blocks.count(&irep) != 0);
-      if (ek >= 0 && (erecv.empty() ? class_self : erecv != "?")) {
-        sh.eval_candidates.emplace_back(&irep, in.pc, eb, ek, erecv.empty() ? "" : "::" + erecv, sym_at(irep, in.args[1], in.pc));
+      const bool class_body = kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0;
+      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : erecv != "?")) {
+        sh.eval_candidates.push_back({&irep, in.pc, eb, ek, erecv, sym_at(irep, in.args[1], in.pc),
+                                      erecv.empty() && !class_body});
       }
     }
     // the program's classes and modules: CLASS, MODULE, and a constant set to what a Class.new, Module.new, Struct.new or
@@ -17315,14 +17322,12 @@ void collect_define_methods(Shared &sh) {
   }
   // class_eval and the others (eval_block_site) of a program that defines no method of the name, on self or a program type
   for (const auto &cand : sh.eval_candidates) {
-    const mrb::Irep *irep = std::get<0>(cand), *blk = std::get<2>(cand);
-    const int kind = std::get<3>(cand);
-    const std::string &recv = std::get<4>(cand);
-    if (sh.defined.count(std::get<5>(cand)) != 0) continue;
-    if (!recv.empty() && sh.type_names.count(recv.substr(2)) == 0) continue;
-    if (sh.class_blocks.count(blk) != 0 || sh.dm_bodies.count(blk) != 0) continue;
-    sh.eval_sites[{irep, std::get<1>(cand)}] = kind;
-    sh.class_blocks.insert(blk);
+    if (sh.defined.count(cand.name) != 0) continue;
+    if (!cand.receiver.empty() && sh.type_names.count(cand.receiver) == 0) continue;
+    if (cand.needs_class_self && sh.class_blocks.count(cand.caller) == 0) continue;
+    if (sh.class_blocks.count(cand.block) != 0 || sh.dm_bodies.count(cand.block) != 0) continue;
+    sh.eval_sites[{cand.caller, cand.pc}] = cand.kind;
+    sh.class_blocks.insert(cand.block);
   }
 }
 
