@@ -311,6 +311,7 @@ struct Shared {
   std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   PblkState pb;                                  // blocks given to program methods (pblk_prepare)
   SpecState spec;                                // methods specialized by argument types (spec_call)
+  std::set<const mrb::Irep *> instance_defs;     // instance methods declared directly in a class body
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
@@ -656,6 +657,7 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
+
 bool g_no_flt_inline = false;
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
@@ -3338,6 +3340,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
     sh.method_names[body] = name;
+    if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0)
+      sh.instance_defs.insert(body);
     if (singleton || kind == Kind::Class || kind == Kind::Block) sh.in_class.insert(name);
     if (!singleton && kind == Kind::Main) {
       sh.top.insert(name);
@@ -17139,6 +17143,43 @@ void lower_dm_body(Shared &sh, int id) {
   sh.functions += fn.str();
 }
 
+// The embedding owns the argument vector, nil block and protected runtime scope.
+void emit_entry_points(Shared &sh, const LowerOptions &options) {
+  std::set<std::string> symbols;
+  for (const std::string &entry : options.entry_points) {
+    const auto separator = entry.find('#');
+    if (separator == std::string::npos)
+      throw Refused("refused: expected Owner#method for entry point '" + entry + "'");
+    const std::string owner = entry.substr(0, separator);
+    const std::string name = entry.substr(separator + 1);
+    if (!attr_ident(owner) || !attr_ident(name))
+      throw Refused("refused: expected Owner#method for entry point '" + entry + "'");
+    const std::string symbol = "mrbbc_entry_" + owner + "_" + name;
+    if (!symbols.insert(symbol).second)
+      throw Refused("refused: duplicate entry point symbol '" + symbol + "'");
+    int target = -1;
+    for (const mrb::Irep *body : sh.instance_defs) {
+      const auto scope = sh.lexical.find(body);
+      if (sh.method_names.at(body) != name || scope == sh.lexical.end() || scope->second != owner ||
+          sh.pruned.count(body) != 0)
+        continue;
+      if (target != -1) throw Refused("refused: ambiguous entry point '" + entry + "'");
+      target = sh.method_ids.at(body);
+    }
+    if (target == -1) throw Refused("refused: missing entry point '" + entry + "'");
+    std::ostringstream out;
+    out << "(function \"" << symbol << "\" (ret int)"
+        << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
+        << " (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long))\n"
+        << "  (let %4 int (call int &\"mrbbc_find_any\" %1 @\"" << symbol_data(sh, name)
+        << "\" %3 (const long 0)))\n"
+        << "  (let %5 bool (eq int %4 (const int " << target << ")))\n"
+        << "  (if %5 (then " << method_call(sh, target, "%1", "%0 %1 %2 %3 (const long 0)")
+        << " (return (const int 1))))\n  (return (const int 0)))\n";
+    sh.functions += out.str();
+  }
+}
+
 // An explicit native i64 boundary, plus the vector thunk consumed by the shared boxed-call adapter.
 // The Ruby body retains its existing MV ABI and dynamic definition lookup; no speculative type inference is implied.
 void emit_i64_exports(Shared &sh, const LowerOptions &options) {
@@ -17553,6 +17594,8 @@ std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, con
   live.insert(options.native_methods.begin(), options.native_methods.end());
   live.insert(options.keep_names.begin(), options.keep_names.end());
   live.insert(options.i64_exports.begin(), options.i64_exports.end());
+  for (const auto &entry : options.entry_points)
+    live.insert(entry.substr(entry.find('#') + 1));
   std::set<const mrb::Irep *> reached;
   std::map<std::string, std::vector<const mrb::Irep *>> waiting;  // a name not live yet -> the bodies its defs give
   std::vector<const mrb::Irep *> work{&module.root};
@@ -18191,6 +18234,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     for (std::size_t i = 0; i < sh.lit_names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << sh.lit_names[i] << "\" 0)";
     sh.data << "))\n";
   }
+  emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   std::ostringstream out;

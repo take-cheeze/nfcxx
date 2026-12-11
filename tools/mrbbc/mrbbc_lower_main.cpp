@@ -206,6 +206,8 @@ int main(int argc, char **argv) {
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
       options.prune_uncalled = true;
       options.prune_strict = arg != "--prune-uncalled";
+    } else if (arg.compare(0, 14, "--entry-point=") == 0) {
+      options.entry_points.push_back(arg.substr(14));
     } else if (arg.compare(0, 12, "--keep-name=") == 0) {
       options.keep_names.push_back(arg.substr(12));
     } else if (arg.compare(0, 13, "--keep-names=") == 0) {
@@ -258,7 +260,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
