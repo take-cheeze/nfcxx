@@ -1,0 +1,1 @@
+- The mrbbc runtime's symbol table takes 16-bit slots and grows in steps on a microcontroller (`MRBBC_SMALL_SYMBOLS`), about 30 KiB less RAM for a few thousand symbols.

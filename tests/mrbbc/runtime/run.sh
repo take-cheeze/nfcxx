@@ -46,6 +46,10 @@ crmath_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
   -o "$work/gc_test_cons" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 cons_pid=$!
+# gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
+  -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+small_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 
@@ -105,6 +109,15 @@ else
       echo "gc_test (conservative, threshold ${th:-default}): $got"
     fi
   done
+fi
+if ! wait "$small_pid"; then
+  echo "FAIL gc_test (small symbol table): the build failed"
+  fail=1
+elif ! got=$("$work/gc_test_small" 2>&1); then
+  echo "FAIL gc_test (small symbol table): $got"
+  fail=1
+else
+  echo "gc_test (small symbol table): $got"
 fi
 
 # The fibers (fiber_test.c): heap stacks (the default), mmap with a guard page, and swapcontext; a fiber that overflows its
