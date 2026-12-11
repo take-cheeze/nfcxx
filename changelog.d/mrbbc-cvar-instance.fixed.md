@@ -1,0 +1,1 @@
+- mrbbc: instance methods can read and write class variables (`@@x`); they raised NotImplementedError.
