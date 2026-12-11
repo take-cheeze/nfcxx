@@ -588,7 +588,25 @@ static const char **sym_names;
  * (the BINARY symbol of the bytes of a UTF-8 name is not that name's symbol); the program's own names (method names, literal symbols) are UTF-8. */
 static unsigned char *sym_encs;
 static long sym_count, sym_cap;
-static long *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
+/* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
+ * most 65534 symbols) and goes to 3/4 full, and the arrays of the symbols grow by 256 entries instead of doubling. */
+#ifndef MRBBC_SMALL_SYMBOLS
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_SMALL_SYMBOLS 0
+#else
+#define MRBBC_SMALL_SYMBOLS 1
+#endif
+#endif
+#if MRBBC_SMALL_SYMBOLS
+typedef uint16_t SymSlot;
+#define SYM_TABLE_FULL(n) ((n) * 4 > sym_table_cap * 3)
+#define SYM_NEXT_CAP() (sym_cap + 256)
+#else
+typedef long SymSlot;
+#define SYM_TABLE_FULL(n) ((n) * 2 > sym_table_cap)
+#define SYM_NEXT_CAP() (sym_cap ? sym_cap * 2 : 32)
+#endif
+static SymSlot *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
 static long sym_table_cap;
 
 static unsigned long name_hash(const char *s) {
@@ -599,12 +617,12 @@ static unsigned long name_hash(const char *s) {
 
 static void sym_rehash(void) {
   long cap = sym_table_cap ? sym_table_cap * 2 : 64, k;
-  long *t = calloc((size_t)cap, sizeof *t);
+  SymSlot *t = calloc((size_t)cap, sizeof *t);
   if (t == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   for (k = 0; k < sym_count; k++) {
     unsigned long i = name_hash(sym_names[k]) & (unsigned long)(cap - 1);
     while (t[i]) i = (i + 1) & (unsigned long)(cap - 1);
-    t[i] = k + 1;
+    t[i] = (SymSlot)(k + 1);
   }
   free(sym_table);
   sym_table = t;
@@ -630,7 +648,7 @@ static long intern_enc(const char *name, int binary) {
   unsigned long i;
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
-  if (2 * (sym_count + 1) > sym_table_cap) sym_rehash();
+  if (SYM_TABLE_FULL(sym_count + 1)) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
     long k = sym_table[i] - 1;
@@ -645,8 +663,11 @@ static long intern_enc(const char *name, int binary) {
     }
     if (strcmp(n, name) == 0) return k;
   }
+#if MRBBC_SMALL_SYMBOLS
+  if (sym_count == UINT16_MAX - 1) mrbbc_raise("RuntimeError", "symbol table overflow (65534 symbols)");
+#endif
   if (sym_count == sym_cap) {
-    long cap = sym_cap ? sym_cap * 2 : 32;
+    long cap = SYM_NEXT_CAP();
     const char **p = realloc(sym_names, (size_t)cap * sizeof *p);
     unsigned char *q;
     if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
@@ -658,7 +679,7 @@ static long intern_enc(const char *name, int binary) {
   }
   sym_names[sym_count] = name;
   sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
-  sym_table[i] = sym_count + 1;
+  sym_table[i] = (SymSlot)(sym_count + 1);
   if (!binary) {
     e->name = name;
     e->sym = sym_count;
