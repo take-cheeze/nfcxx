@@ -82,6 +82,7 @@ File.open(File.join(out, '.lock'), File::RDWR | File::CREAT, 0o644) do |lock|
   # take the place of these, with other settings (MRBBC_VALUE, the conservative GC).
   run.call(cxx, '-std=c++17', '-O2', '-fPIC', '-shared', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1', '-DNFCAST_RB_TRAMPOLINES=8192',
            "-DNFCAST_RB_DEFAULT_MRBC=#{mrbc.inspect}", "-DNFCAST_RB_DEFAULT_LOWER=#{lower.inspect}",
+           "-DNFCAST_RB_ROOT=#{root.inspect}",  # where the World's compiled tier finds its emitter and QBE
            "-I#{src}", "-I#{rt}", "-I#{onig_inc}",
            File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_world.cpp'), File.join(src, 'nfcast_rb_capi.cpp'),
            *objects, onig_lib, '-lm', '-ldl', '-Wl,-soname,libnfcrb.so', '-Wl,-Bsymbolic', '-o', "#{lib}.tmp")
