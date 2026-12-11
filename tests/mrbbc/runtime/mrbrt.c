@@ -201,59 +201,76 @@ static long pending_dm_sym = -1;
 static int pending_dm_kind = 0;
 /* the keyword flag mrbbc_dm_call hands to a define_method block of keyword parameters (its prologue reads it, mrbbc_dm_kw) */
 static long dm_entry_kw = 0;
-static MClass **owners = NULL;
-static int owners_n = 0;
-static unsigned char *owner_kinds = NULL;
-/* the owners of the native methods (ids from MRBBC_NATIVE_ID_BASE on), by id - MRBBC_NATIVE_ID_BASE: kept apart, so the
- * first one does not grow the program's table to MRBBC_NATIVE_ID_BASE entries (80 KB, much of a microcontroller's RAM) */
-static MClass **native_owners = NULL;
-static int native_owners_n = 0;
-static unsigned char *native_owner_kinds = NULL;
+/* Method numbers of the same lexical owner usually form contiguous ranges. */
+typedef struct OwnerRange {
+  MClass *owner;
+  int first;
+  int last;
+  unsigned char kind;
+} OwnerRange;
 
-/* grown in steps of 256 entries (an entry each would realloc once per method and fragment a small heap; a doubling would
- * leave up to half of a large table unused) */
-static void owner_grow(MClass ***list, unsigned char **kinds, int *n, int k) {
-  int i, cap;
-  if (k < *n) return;
-  cap = (k + 256) & ~255;
-  {
-    MClass **p = realloc(*list, (size_t)cap * sizeof *p);
-    unsigned char *q;
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    *list = p;
-    q = realloc(*kinds, (size_t)cap * sizeof *q);
-    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    *kinds = q;
+static OwnerRange *owner_ranges;
+static size_t owner_count, owner_capacity;
+
+static size_t owner_position(int id) {
+  size_t lo = 0, hi = owner_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (owner_ranges[mid].last < id) lo = mid + 1;
+    else hi = mid;
   }
-  for (i = *n; i < cap; i++) {
-    (*list)[i] = NULL;
-    (*kinds)[i] = OWNER_INSTANCE;
-  }
-  *n = cap;
+  return lo;
 }
 
-static void set_owner(int id, MClass *c, int kind) {
-  if (id >= MRBBC_NATIVE_ID_BASE) {
-    int k = id - MRBBC_NATIVE_ID_BASE;
-    owner_grow(&native_owners, &native_owner_kinds, &native_owners_n, k);
-    native_owners[k] = c;
-    native_owner_kinds[k] = (unsigned char)kind;
+static int owner_same(const OwnerRange *r, MClass *owner, int kind) {
+  return r->owner == owner && r->kind == kind;
+}
+
+static void set_owner(int id, MClass *owner, int kind) {
+  size_t at = owner_position(id);
+  OwnerRange items[3];
+  size_t n = 0, remove = 0;
+  OwnerRange current = {owner, id, id, (unsigned char)kind};
+  if (at < owner_count && owner_ranges[at].first <= id) {
+    OwnerRange old = owner_ranges[at];
+    if (owner_same(&old, owner, kind)) return;
+    remove = 1;
+    if (old.first < id) items[n++] = (OwnerRange){old.owner, old.first, id - 1, old.kind};
+    items[n++] = current;
+    if (old.last > id) items[n++] = (OwnerRange){old.owner, id + 1, old.last, old.kind};
+  } else if (at > 0 && id - owner_ranges[at - 1].last == 1 && owner_same(&owner_ranges[at - 1], owner, kind)) {
+    if (at < owner_count && owner_ranges[at].first - id == 1 &&
+        owner_same(&owner_ranges[at], owner, kind)) {
+      owner_ranges[at - 1].last = owner_ranges[at].last;
+      --owner_count;
+      memmove(owner_ranges + at, owner_ranges + at + 1, (owner_count - at) * sizeof *owner_ranges);
+    } else {
+      owner_ranges[at - 1].last = id;
+    }
     return;
+  } else if (at < owner_count && owner_ranges[at].first - id == 1 && owner_same(&owner_ranges[at], owner, kind)) {
+    owner_ranges[at].first = id;
+    return;
+  } else {
+    items[n++] = current;
   }
-  owner_grow(&owners, &owner_kinds, &owners_n, id);
-  owners[id] = c;
-  owner_kinds[id] = (unsigned char)kind;
+  if (owner_count + n - remove > owner_capacity) {
+    size_t cap = owner_capacity + 32;
+    OwnerRange *p = realloc(owner_ranges, cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    owner_ranges = p;
+    owner_capacity = cap;
+  }
+  memmove(owner_ranges + at + n, owner_ranges + at + remove, (owner_count - at - remove) * sizeof *owner_ranges);
+  memcpy(owner_ranges + at, items, n * sizeof *items);
+  owner_count += n - remove;
 }
 
-/* the owner of method number id and its kind (NULL and OWNER_INSTANCE for a number set_owner was not given) */
 static MClass *owner_of(int id, int *kind) {
-  if (id >= MRBBC_NATIVE_ID_BASE && id - MRBBC_NATIVE_ID_BASE < native_owners_n) {
-    *kind = native_owner_kinds[id - MRBBC_NATIVE_ID_BASE];
-    return native_owners[id - MRBBC_NATIVE_ID_BASE];
-  }
-  if (id >= 0 && id < owners_n) {
-    *kind = owner_kinds[id];
-    return owners[id];
+  size_t at = owner_position(id);
+  if (at < owner_count && owner_ranges[at].first <= id) {
+    *kind = owner_ranges[at].kind;
+    return owner_ranges[at].owner;
   }
   *kind = OWNER_INSTANCE;
   return NULL;
@@ -13359,20 +13376,19 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
     wi_value(&w, &roots, &g->val);
   }
   n = 0;
-  for (i = 0; i < owners_n; i++) n += owners[i] != NULL;
-  for (i = 0; i < native_owners_n; i++) n += native_owners[i] != NULL;
-  wb_uv(&roots, (uint64_t)n);
-  for (i = 0; i < owners_n; i++) {
-    if (owners[i] == NULL) continue;
-    wb_sv(&roots, i);
-    wb_byte(&roots, owner_kinds[i]);
-    wi_ref(&w, &roots, owners[i]);
+  for (size_t j = 0; j < owner_count; ++j) {
+    const OwnerRange *r = &owner_ranges[j];
+    if (r->owner != NULL) n += r->last - r->first + 1;
   }
-  for (i = 0; i < native_owners_n; i++) {
-    if (native_owners[i] == NULL) continue;
-    wb_sv(&roots, i + MRBBC_NATIVE_ID_BASE);
-    wb_byte(&roots, native_owner_kinds[i]);
-    wi_ref(&w, &roots, native_owners[i]);
+  wb_uv(&roots, (uint64_t)n);
+  for (size_t j = 0; j < owner_count; ++j) {
+    const OwnerRange *r = &owner_ranges[j];
+    if (r->owner == NULL) continue;
+    for (i = r->first; i <= r->last; ++i) {
+      wb_sv(&roots, i);
+      wb_byte(&roots, r->kind);
+      wi_ref(&w, &roots, r->owner);
+    }
   }
   wb_uv(&roots, (uint64_t)gem_nhidden);
   for (i = 0; i < gem_nhidden; i++) wb_str(&roots, gem_hidden_consts[i]);
@@ -22888,8 +22904,7 @@ static void mark_roots(void) {
   mark_obj(object_cls()->ivars);
   mark_obj(gvar_head);
   mark_value(&main_value);
-  for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
-  for (i = 0; i < (size_t)native_owners_n; i++) mark_obj(native_owners[i]);
+  for (i = 0; i < owner_count; i++) mark_obj(owner_ranges[i].owner);
   mark_value(&unwind_value);
   if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);

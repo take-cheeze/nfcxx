@@ -102,6 +102,112 @@ covers say so.
 | [upstream-suite-results.md](notes/upstream-suite-results.md) | Broad native GCC/Clang/EDG results and GCC positive-source survey through nfcxx. |
 | [reference-suite-survey.md](notes/reference-suite-survey.md) | Full cppreference/cpprefjp compile surveys: 3,158/6,743 examples, plus language-only results on all nfcxx routes; candidates versus reviewed runtime assertions. |
 
+### Device notes, migrated from onnxsim `docs/`
+
+These notes moved from onnxsim `docs/` with the device work they describe (Axera AX650/AX8850, Axelera Metis, AMD XDNA, Renesas DRP-AI, Jetson, Radxa Dragon Q8B, Hexagon). They are the notes as written, with the paths they name in onnxsim (code, scripts, tests) unchanged. Links to docs still in onnxsim are written as `onnxsim/docs/...`. No nfcxx test covers them.
+
+| Note | One line |
+| --- | --- |
+| [axelera-axm-format.md](notes/axelera-axm-format.md) | Metis `.axm` package format (SDK 1.9.0, measured) |
+| [axelera-gemm-results.md](notes/axelera-gemm-results.md) | Metis M.2 113m: GEMM throughput and kernel-level visibility |
+| [axelera-profiling-notes.md](notes/axelera-profiling-notes.md) | Profiling Metis (Axelera M.2 113m): what works, what doesn't |
+| [axelera-q8b-device-testing.md](notes/axelera-q8b-device-testing.md) | Real-device testing on a Radxa Dragon Q8B with an Axelera Metis AIPU |
+| [axera-add-cv3-decode.md](notes/axera-add-cv3-decode.md) | Add's `cv3` segment: content is calibration-invariant; size resists this project's existing formulas |
+| [axera-audio-speech-op-coverage.md](notes/axera-audio-speech-op-coverage.md) | Op coverage for training audio/speech models on the AX650N: a survey |
+| [axera-axcl-runtime-mining.md](notes/axera-axcl-runtime-mining.md) | axcl-runtime source and device trace logging: two MCode leads checked |
+| [axera-binary-op-register-semantics.md](notes/axera-binary-op-register-semantics.md) | Binary elementwise ops (Add, Sub, Mul, Div): device-confirmed register semantics |
+| [axera-binary-op-scale-emit.md](notes/axera-binary-op-scale-emit.md) | Binary-op scale-retarget emitter (Add, Sub, Mul, Div) |
+| [axera-bsp-mining.md](notes/axera-bsp-mining.md) | Axera's public BSPs: what they add to the MCode decode |
+| [axera-compose.md](notes/axera-compose.md) | How a Gather composes with the ops after it (AX650) |
+| [axera-conv-256to512-tiled-fix.md](notes/axera-conv-256to512-tiled-fix.md) | Fixing the two Conv shapes bit-permutation learning got wrong, with the tiled scaffold formula |
+| [axera-conv-compose-real.md](notes/axera-conv-compose-real.md) | Does a Conv weight-code table survive real-graph composition? |
+| [axera-conv-compose-tiled-fix.md](notes/axera-conv-compose-tiled-fix.md) | Does the tiled scaffold layout fix `docs/axera-conv-compose-real.md`'s composition bug? No -- but a different, real bug was found and fixed along the way, and still isn't the cause. |
+| [axera-conv-concat-shift.md](notes/axera-conv-concat-shift.md) | A 3x3 Conv's Concat header above 1, and its two programs |
+| [axera-conv-gather-loose-ends.md](notes/axera-conv-gather-loose-ends.md) | Three small loose ends, closed: a real Pulsar2 scheduling limit, a confirmed calibration recipe, and a real leading-Reshape check |
+| [axera-conv-scaffold-arithmetic.md](notes/axera-conv-scaffold-arithmetic.md) | The wide-Cout Conv scaffold is a deterministic per-tile layout, not a bit-permutation-learned region |
+| [axera-conv-weight-learn-128-and-widegap.md](notes/axera-conv-weight-learn-128-and-widegap.md) | The 128/128 Conv shape, and does more data close the 256/256 scaffold gap? |
+| [axera-conv-weight-learn-128to256.md](notes/axera-conv-weight-learn-128to256.md) | The 128->256 downsample pair: both shapes fully working end to end |
+| [axera-conv-weight-learn-256to512.md](notes/axera-conv-weight-learn-256to512.md) | The widest Conv shapes in the ResNet18 step: weight codes hold, the scaffold does not |
+| [axera-conv-weight-learn-downsample.md](notes/axera-conv-weight-learn-downsample.md) | Does `emitter.py`'s bit-permutation weight learner work at real ResNet18 Conv shapes? Yes for a 1x1 downsample, end to end; partially for a 3x3 |
+| [axera-conv-weight-learn-stem-full.md](notes/axera-conv-weight-learn-stem-full.md) | The ResNet18 stem `Conv`: the last of the 11 real training-step Conv shapes |
+| [axera-conv-weight-learn-stem.md](notes/axera-conv-weight-learn-stem.md) | Does `emitter.py`'s weight-learning technique work at a real ResNet18 Conv shape? |
+| [axera-conv-weight-learn-wide.md](notes/axera-conv-weight-learn-wide.md) | Does `emitter.py`'s weight-learning generalize to real, wide-channel Conv shapes? |
+| [axera-dma-queue.md](notes/axera-dma-queue.md) | AX650 DMA-queue decode: the elementwise tile table, and why the compute program still resists a template |
+| [axera-elementwise-coverage.md](notes/axera-elementwise-coverage.md) | AX650 elementwise, reduction and activation ops: what the emitters reach |
+| [axera-elementwise-scale-emit.md](notes/axera-elementwise-scale-emit.md) | Elementwise scale-retarget emitter |
+| [axera-elementwise-two-input-tile.md](notes/axera-elementwise-two-input-tile.md) | Sub/Mul/Div's `npu_params` tile table: Sub matches Add exactly, Mul and Div drop the header entirely |
+| [axera-emitter-device-check.md](notes/axera-emitter-device-check.md) | Record-level emitters on the AX8850: device check |
+| [axera-encoder-classifiers.md](notes/axera-encoder-classifiers.md) | BERT-style encoder classifiers on the AX650N |
+| [axera-gather-aggregate-real.md](notes/axera-gather-aggregate-real.md) | Gather index retargeting into a real aggregating consumer: the toy-scale range risk reproduces, and wide input calibration fixes it |
+| [axera-gather-compose-real-scale.md](notes/axera-gather-compose-real-scale.md) | Does Gather index retargeting survive real graph neighbours and real scale? |
+| [axera-graph-stitch.md](notes/axera-graph-stitch.md) | Stitching a fused op chain from standalone programs (AX650) |
+| [axera-legalize-onnxsim-core-migration.md](notes/axera-legalize-onnxsim-core-migration.md) | Moving vendor legalize rules into onnxsim's core -- what moved, what stayed, and why |
+| [axera-llm-build-dtype-analysis.md](notes/axera-llm-build-dtype-analysis.md) | How `pulsar2 llm_build` stores each weight dtype (AX650) |
+| [axera-llm-int4-requant.md](notes/axera-llm-int4-requant.md) | Better int4 weights for a compiled `llm_build --weight_type s4` model |
+| [axera-llm-pulsar-free-decode.md](notes/axera-llm-pulsar-free-decode.md) | Whole-model LLM decode with Pulsar-free programs (AX650N / AX8850) |
+| [axera-llm-rpc-decode.md](notes/axera-llm-rpc-decode.md) | Decoding an `llm_build` LLM from the host, through the onnx-remote AXCL worker |
+| [axera-matmul-record-emit.md](notes/axera-matmul-record-emit.md) | Live-operand MatMul: per-shape templates, calibration from scales |
+| [axera-matmul-scaffold-arithmetic.md](notes/axera-matmul-scaffold-arithmetic.md) | Does MatMul/Gemm have a Conv-Wbt-style arithmetic scaffold? No -- and the existing evidence already shows why, precisely |
+| [axera-matmul-step-templates.md](notes/axera-matmul-step-templates.md) | Live-operand MatMul templates for every ResNet18 step node |
+| [axera-mcode-check-decompress.md](notes/axera-mcode-check-decompress.md) | `mcode.check()` decompresses segments; the 1x1 downsample runs on the device again |
+| [axera-mcode-quantize-elimination-probe.md](notes/axera-mcode-quantize-elimination-probe.md) | Can the redundant weight-quantize tax be removed by patching mcode? No. |
+| [axera-mcode-segments-fix.md](notes/axera-mcode-segments-fix.md) | `mcode.segments` was 4 bytes late in 424 blobs; auditing our MCode patchers against the codec |
+| [axera-mcode-training-graph-coverage.md](notes/axera-mcode-training-graph-coverage.md) | Does the mcode tooling cover training-graph mcode? Confirmed yes, with one real, permanent boundary |
+| [axera-memory-op-generator-handoff.md](notes/axera-memory-op-generator-handoff.md) | AX650 memory-op generator handoff |
+| [axera-memory-op-generator.md](notes/axera-memory-op-generator.md) | AX650 static Slice emitter |
+| [axera-misc-op-record-emit.md](notes/axera-misc-op-record-emit.md) | Record-level emission for ReduceSum, Greater→Cast, Sqrt [512,512,3,3] and the tail ops |
+| [axera-on-device-training-handoff.md](notes/axera-on-device-training-handoff.md) | On-device training on the Axera AX650N: handoff note |
+| [axera-pulsar-free-calibration.md](notes/axera-pulsar-free-calibration.md) | MinMax calibration without Pulsar2 (AX650) |
+| [axera-pulsar-v1-mining.md](notes/axera-pulsar-v1-mining.md) | Mining the previous-generation (AX620A / Pulsar v1) toolchain for mcode semantics |
+| [axera-quantizer-reverse-engineering.md](notes/axera-quantizer-reverse-engineering.md) | Reverse-engineering Pulsar2's quantizer: what drives a tensor's range, and how to influence it |
+| [axera-reducesum-decode.md](notes/axera-reducesum-decode.md) | AX650 ReduceSum: a first decode, and a split verdict |
+| [axera-reshape-calibration-isolation.md](notes/axera-reshape-calibration-isolation.md) | Does isolating calibration from shape clean up the non-fused Reshape sweep? |
+| [axera-reshape-decompressed.md](notes/axera-reshape-decompressed.md) | AX650 non-fused Reshape, re-read on decompressed MCode |
+| [axera-reshape-dma.md](notes/axera-reshape-dma.md) | AX650 non-fused Reshape: how much of the DMA program is predictable? |
+| [axera-reshape-signed-templates.md](notes/axera-reshape-signed-templates.md) | AX650 step Reshapes on a signed input: `Reshape -> Identity` templates |
+| [axera-reshape-step-templates.md](notes/axera-reshape-step-templates.md) | AX650 step Reshape templates: one build per shape, calibration retargeted |
+| [axera-reshape.md](notes/axera-reshape.md) | AX650 Reshape: when it is free, and what is generatable |
+| [axera-short-unit-codec-device.md](notes/axera-short-unit-codec-device.md) | Re-encoded MCode runs on the AX8850: `short_unit_codec` device check |
+| [axera-short-unit-encoding.md](notes/axera-short-unit-encoding.md) | AX650 MCode "short units": LZ77 segment compression |
+| [axera-stem-gather-rechunk.md](notes/axera-stem-gather-rechunk.md) | The real-scale stem Gather+Mul composition: fixed, built, and verified |
+| [axera-stem-gather-reshape.md](notes/axera-stem-gather-reshape.md) | The stem Gather's real leading `Reshape`: it compiles, it runs correctly, but its index table is not a simple shift of the Reshape-free layout |
+| [axera-stem-gather.md](notes/axera-stem-gather.md) | ResNet18 stem Gather `[16,1,3,50176] -> 614656` on AX650 |
+| [axera-step-attribution.md](notes/axera-step-attribution.md) | Where a compiled training step's MCode goes, and what our emitters reach |
+| [axera-step-real-calibration.md](notes/axera-step-real-calibration.md) | ResNet18 step coverage at a real calibration |
+| [axera-step-recalibrate-relayout.md](notes/axera-step-recalibrate-relayout.md) | Whole-step recalibration when a segment outgrows its slot |
+| [axera-step-recalibrate.md](notes/axera-step-recalibrate.md) | Can a compiled training step be recalibrated by patching instead of recompiling? |
+| [axera-step-runner.md](notes/axera-step-runner.md) | Running the ResNet18 training step with its covered nodes on the AX650 |
+| [axera-super-resolution-op-coverage.md](notes/axera-super-resolution-op-coverage.md) | Op coverage for training super-resolution models on the AX650N: a survey |
+| [axera-teng-register-census.md](notes/axera-teng-register-census.md) | Register census of the ResNet18 step's elementwise ops (offline) |
+| [axera-teng2-add-two-input.md](notes/axera-teng2-add-two-input.md) | AX650 two-input elementwise (Add) DMA table: the header is Q15 requant scales, the compute segment is not decoded |
+| [axera-teng2-calibration-isolation.md](notes/axera-teng2-calibration-isolation.md) | Isolating calibration from shape in the `teng2` sweep: the confound is real but small, and doesn't explain the opacity |
+| [axera-teng2-cluster-patch-refine.md](notes/axera-teng2-cluster-patch-refine.md) | Refining `teng2_cluster_patch`: no third point needed, but a different wall found |
+| [axera-teng2-fault-injection-add.md](notes/axera-teng2-fault-injection-add.md) | Fault-injecting Add's `teng2`/`cv3` on real hardware: a byte-role map, and where it stopped |
+| [axera-teng2-fault-injection-relu.md](notes/axera-teng2-fault-injection-relu.md) | Single-byte fault injection on `teng2`: a first causal-intervention pass on a real elementwise compute segment |
+| [axera-teng2-register-decode.md](notes/axera-teng2-register-decode.md) | teng2 as register writes: device-log visibility + a scale-register decode |
+| [axera-teng2-sqrt-blocks.md](notes/axera-teng2-sqrt-blocks.md) | Does teng2 (the compute microprogram) template within a q=ceil(C/8) block, the way Transpose's segment 2 did? Partly -- and the real boundary is finer and unpredictable |
+| [axera-teng2-tiled-repeat.md](notes/axera-teng2-tiled-repeat.md) | AX650 `teng2`: not organized per DMA tile -- and `sdma4`'s emptiness is the real surprise |
+| [axera-teng2-toolchain-mining.md](notes/axera-teng2-toolchain-mining.md) | Does the toolchain already have a shortcut past manual `teng2` decode? Confirmed no, plus one untested lead and one new terminology find |
+| [axera-tinygrad-backend-skeleton.md](notes/axera-tinygrad-backend-skeleton.md) | tinygrad AX650 backend skeleton (template + patch) |
+| [axera-tinygrad-emitter-plan.md](notes/axera-tinygrad-emitter-plan.md) | A tinygrad-style code generator for AX650/AX8850: architecture plan |
+| [axera-training-memory-recomputation-survey.md](notes/axera-training-memory-recomputation-survey.md) | Recomputation and scheduling for training memory: a survey, not a build |
+| [axera-transpose-compose-real.md](notes/axera-transpose-compose-real.md) | Does a standalone Transpose template survive real-graph composition? |
+| [axera-transpose-mcode.md](notes/axera-transpose-mcode.md) | AX650 standalone Transpose: is the MCode predictable from shape? |
+| [axera-transpose-real-shapes.md](notes/axera-transpose-real-shapes.md) | A verified template library covers all 41 real ResNet18 Transpose instances |
+| [axera-transpose-tiled.md](notes/axera-transpose-tiled.md) | AX650 tiled Transpose: the `npu_params` tile table is predictable, the MCode is not |
+| [axera-transpose-untiled.md](notes/axera-transpose-untiled.md) | AX650 Transpose, untiled regime: what was decoded and what is emitted |
+| [axera-width-and-linear-emit.md](notes/axera-width-and-linear-emit.md) | Other widths, ReduceMean at any width, and linear layers for new weights (AX650) |
+| [axera-worktree-onnxsim-import-hazard.md](notes/axera-worktree-onnxsim-import-hazard.md) | A worktree can silently import the wrong `onnxsim` -- confirmed, fixed, audited |
+| [drp-ai-tvm-integration-handoff.md](notes/drp-ai-tvm-integration-handoff.md) | DRP-AI TVM (Renesas RZ/V) integration: handoff note |
+| [jetson-orin-nano-sdk-manager-flash.md](notes/jetson-orin-nano-sdk-manager-flash.md) | Flashing a Jetson Orin Nano (JetPack 7.2.1) with SDK Manager in Docker |
+| [ozaki-scheme-axera-handoff.md](notes/ozaki-scheme-axera-handoff.md) | Ozaki scheme on Axera NPUs (AX650N and similar): handoff note |
+| [q8b-ort-qnn-hmx-survey.md](notes/q8b-ort-qnn-hmx-survey.md) | ORT-QNN HTP/HMX survey for Radxa Dragon Q8B |
+| [qwen-drive-ax650n-feasibility.md](notes/qwen-drive-ax650n-feasibility.md) | Does Qwen/Qwen-Drive-1.0-4B fit the AX650N? |
+| [tvm-hexagon-conv-transpose-handoff.md](notes/tvm-hexagon-conv-transpose-handoff.md) | TVM Hexagon ConvTranspose handoff |
+| [xdna-runtime-without-iron.md](notes/xdna-runtime-without-iron.md) | Running XDNA artifacts without MLIR-AIE at runtime |
+| [xdna-subgraph-dispatch.md](notes/xdna-subgraph-dispatch.md) | XDNA subgraph dispatch investigation |
+| [xdna-vitis-ai-inspection.md](notes/xdna-vitis-ai-inspection.md) | How Vitis AI / Ryzen AI 1.8 runs the quicktest ResNet-50 on Strix Halo XDNA2 (~1.55 ms) |
+
 ## Status matrix
 
 "Test" is the script that exercises the claim. "CI" is the workflow that runs it (`ci.yml`,

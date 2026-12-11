@@ -6,7 +6,8 @@ Status: the world is not built. This note records the inventory and the order of
 
 - Source: `discourse/discourse` at `23ca858d` (shallow, read-only).
 - `Gemfile.lock` locks about 340 gems. About 20 have C extensions. The rest are Ruby.
-- Native candidates, with the converter measured on source gems (`run_corpus.sh`, no per-gem flags):
+- Native candidates, with the converter measured on source gems (`run_corpus.sh`, no per-gem flags; the converter is
+  removed, and the CRuby layer replaces it):
 
 | Gem | Locked | OPEN | STUCK | Note |
 |---|---|---|---|---|

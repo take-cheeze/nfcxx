@@ -168,7 +168,7 @@ Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, va
 
 The compatibility headers stand in for mruby's own: a gem compiles against `mruby_compat` alone, with no mruby tree.
 `tests/mrbbc/runtime/mruby_compat/test/run_marshal_link.sh` builds `3rd/mruby-marshal`'s `marshal.cpp` that way and links it
-with the runtime (28 dump/load cases); `run_msgpack_fallback.sh` builds the same object for the CRuby-fallback test.
+with the runtime (28 dump/load cases).
 `mrb_cv_get` on a class or module reads that module's constants first, as mruby (one table for both) does: mruby-marshal
 reads `Marshal::MAJOR_VERSION`, which it defines with `mrb_define_const`, through it.
 
@@ -193,10 +193,10 @@ A CRuby C extension compiles unmodified against `tests/mrbbc/runtime/cruby_compa
 compares the two programs' output: a test extension of the API, erb's `escape.c` (erb 6.0.2, unmodified), and the C
 extensions of released gems, fetched at pinned versions (`test/gems.txt`): fast_blank, cgi/escape, puma's HTTP parser,
 redcarpet and msgpack.
-The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
-will replace it once it covers the extensions the converter converts. Released gems that run unmodified on it (and match
-CRuby): fast_blank, cgi/escape, puma's HTTP parser, redcarpet, msgpack, json's parser and generator, yajl-ruby, oj, cbor
-and bigdecimal.
+The layer replaces the source converter `tools/cext2mrbgem`, which rewrote an extension to mruby's C API. The converter
+is removed: the layer covers its corpus. Released gems that run unmodified on it (and match CRuby): fast_blank,
+cgi/escape, puma's HTTP parser, redcarpet, msgpack, ffi, unf_ext, json's parser and generator, yajl-ruby, oj, cbor and
+bigdecimal.
 Still open: strscan and date (`re_registers`), racc (its Ruby part), bcrypt (`crypt_r`), raindrops (`atomic_ops.h`, the st
 table functions), nio4r (`rb_io_t`), and `rb_call_super`.
 Two gaps of the runtime that bigdecimal's test leaves out: Integer `+`/`-` with an object that has `coerce` (`1 + BigDecimal`
