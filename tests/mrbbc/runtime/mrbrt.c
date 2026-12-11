@@ -23724,10 +23724,72 @@ static int range_span(const MV *rv, long len, long *start, long *count) {
   return 1;
 }
 
-/* slice!(index), slice!(start, length) and slice!(range) of a String (its bytes: a UTF-8 String with a non-ASCII byte is not
- * lowered) or an Array: the part [] gives, removed from the receiver; nil (and nothing removed) when [] gives nil. */
+/* removes the bytes [at, at + n) of a String and gives them as a new String */
+static void str_cut(MV *dst, const MV *recv, long at, long n) {
+  MStr *t = str_of(recv);
+  MV out = new_str_enc(t->enc, t->p + at, n);
+  t = str_of(recv);
+  memmove(t->p + at, t->p + at + n, (size_t)(t->len - at - n));
+  t->len -= n;
+  t->p[t->len] = '\0';
+  *dst = out;
+}
+
+/* String#slice!(regexp[, group]) and slice!(string): the match (or the group), removed; nil when there is none. The Regexp
+ * form sets $~, as String#[] does. */
+static void str_slice_bang_pattern(MV *dst, const MV *recv, const MV *pattern, const MV *nth) {
+  const MStr *t = str_of(recv);
+  long at = -1, n = 0, k = 0, i;
+  if (tag_of(pattern) == MRBBC_STR) {
+    const MStr *w = str_of(pattern);
+    for (i = 0; i + w->len <= t->len; i += t->enc == MRBBC_ENC_UTF8 && i < t->len ? utf8_step(t->p + i, t->p + t->len) : 1) {
+      if (memcmp(t->p + i, w->p, (size_t)w->len) == 0) { at = i; n = w->len; break; }
+    }
+  } else {
+#if MRBBC_NO_REGEXP
+    mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
+#else
+    OnigRegion *region;
+    MV m = nil_value();
+    long found;
+    int mark;
+    if (nth != NULL) {
+      if (tag_of(nth) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "String#slice! of a Regexp and a named or non-Integer group is not lowered yet");
+      k = (long)int_of(nth);
+    }
+    mark = gc_protect(&m);
+    region = rx_region_new();
+    found = regex_search(rx_of(pattern), recv, 0, region);
+    if (found >= 0) {
+      m = new_match(recv, region);
+      if (k < 0) k = k + region->num_regs > 0 ? k + region->num_regs : region->num_regs;
+      if (k < region->num_regs && region->beg[k] >= 0) {
+        at = region->beg[k];
+        n = region->end[k] - region->beg[k];
+      }
+    }
+    rx_region_free(region);
+    set_last_match(&m);
+    gc_unprotect(mark);
+#endif
+  }
+  if (at < 0) { *dst = nil_value(); return; }
+  str_cut(dst, recv, at, n);
+}
+
+/* the byte offset of character CHARS of a UTF-8 String (its length when CHARS is past the end) */
+static long utf8_offset(const MStr *t, long chars) {
+  long at = 0;
+  while (chars-- > 0 && at < t->len) at += utf8_step(t->p + at, t->p + t->len);
+  return at;
+}
+
+/* slice!(index), slice!(start, length), slice!(range) of a String or an Array, and a String's slice!(regexp or string): the
+ * part [] gives, removed from the receiver; nil (and nothing removed) when [] gives nil. */
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
   int is_str = tag_of(recv) == MRBBC_STR;
+  int by_char = 0; /* a UTF-8 String with a non-ASCII byte: indices count characters */
   long len, start = 0, count = 0, i;
   char msg[96];
   MV out;
@@ -23739,19 +23801,24 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
   check_mutable(recv);
   if (is_str) {
     const MStr *t = str_of(recv);
+    if (tag_of(&args[0]) == MRBBC_STR && nargs == 1) { str_slice_bang_pattern(dst, recv, &args[0], NULL); return; }
+    if (tag_of(&args[0]) == MRBBC_REGEXP) {
+      str_slice_bang_pattern(dst, recv, &args[0], nargs == 2 ? &args[1] : NULL);
+      return;
+    }
     if (t->enc == MRBBC_ENC_UTF8) {
       for (i = 0; i < t->len; i++)
-        if ((unsigned char)t->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#slice! of a non-ASCII String is not lowered yet");
+        if ((unsigned char)t->p[i] >= 0x80) by_char = 1;
     }
     len = t->len;
+    if (by_char)
+      for (len = 0, i = 0; i < t->len; len++) i += utf8_step(t->p + i, t->p + t->len);
   } else {
     len = ary_of(recv)->len;
   }
   if (nargs == 1 && tag_of(&args[0]) == MRBBC_RANGE) {
     if (!range_span(&args[0], len, &start, &count)) { *dst = nil_value(); return; }
   } else if (nargs == 1) {
-    if (is_str && tag_of(&args[0]) != MRBBC_INT && tag_of(&args[0]) != MRBBC_FLT)
-      mrbbc_raise("NotImplementedError", "String#slice! of a String or Regexp is not lowered yet");
     start = (long)int_arg(&args[0]);
     if (start < 0) start += len;
     if (start < 0 || start >= len) { *dst = nil_value(); return; }
@@ -23773,12 +23840,13 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
     if (count > len - start) count = len - start;
   }
   if (is_str) {
-    MStr *t = str_of(recv);
-    out = new_str_enc(t->enc, t->p + start, count);
-    t = str_of(recv);
-    memmove(t->p + start, t->p + start + count, (size_t)(len - start - count));
-    t->len = len - count;
-    t->p[t->len] = '\0';
+    if (by_char) {
+      long from = utf8_offset(str_of(recv), start), to = utf8_offset(str_of(recv), start + count);
+      str_cut(dst, recv, from, to - from);
+    } else {
+      str_cut(dst, recv, start, count);
+    }
+    return;
   } else {
     MAry *a;
     out = new_ary_value(count);
@@ -26055,8 +26123,8 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
     mrbbc_send1_more(dst, recv, arg, MRBBC_S1_DELETE_AT);
     return;
   }
-  if (tag_of(arg) != MRBBC_RANGE) {
-    slice_bang(dst, recv, arg, 1); /* a String index: the general form */
+  if (tag_of(arg) != MRBBC_RANGE || tag_of(recv) == MRBBC_STR) {
+    slice_bang(dst, recv, arg, 1); /* a String: the general form, which counts characters */
     return;
   }
   mrbbc_gc_enter(&frame, roots, 3);
