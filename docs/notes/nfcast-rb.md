@@ -291,6 +291,8 @@ builtin-name checks.
 compiler built into the host: an in-process mrbc_rb and lowerer implement `Compiler::compile` with the same request (the
 source, the bases, the external names) and give the IR text back. A module's IR stays loaded. A later module can be
 compiled too (the tier's `compile` of its IR), but the World does not do that yet.
+With `NFCAST_RB_IR_CACHE=DIR`, `PipelineCompiler` keeps each request's IR in `DIR` and runs neither program for the same
+one again (IR_CACHE in `nfcast_rb_world.hpp`). Entries are never removed.
 
 **Limits.** These hold for the World only.
 - One World per process.
