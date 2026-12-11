@@ -14,7 +14,7 @@ CORE = %w[
   values fetch dig first last push pop shift unshift concat join split strip downcase upcase sub gsub start_with?
   end_with? freeze frozen? dup clone class name message backtrace call new allocate superclass ancestors const_get
   method_missing coerce abs floor ceil round succ each_pair each_key each_value each_char each_byte each_line times
-  inject reduce find any? all? sort_by min_by max_by group_by flat_map each_slice each_with_object lock unlock arity nsec
+  inject reduce find any? all? sort_by min_by max_by group_by flat_map each_slice each_with_object lock unlock arity nsec source dump
 ].freeze
 METHOD = /\A(?:[a-z_][A-Za-z0-9_]*[?!]?|\[\]=?|[-+*\/%<>=!~^&|]+|\*\*|<=>|===?|=~)\z/
 mrbc, lower, workdir, *sources = ARGV

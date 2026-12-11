@@ -40,6 +40,9 @@
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
 #include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
+#include <fcntl.h> /* open(2) of a child's redirection to a file (spawn(..., out: PATH)) */
+#include <unistd.h>
+#include <sys/stat.h> /* Dir.mktmpdir's choice of a directory (stat) */
 #endif
 
 #include <setjmp.h>
@@ -358,7 +361,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
-       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_WEAKREF, BC_WEAKREF_REF_ERROR,
+       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
+       BC_WEAKREF_REF_ERROR,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain

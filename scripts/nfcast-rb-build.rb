@@ -65,7 +65,7 @@ module NfcastRbBuild
     runtime = File.join(ROOT, 'tests/mrbbc/runtime')
     c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, *(hosted? ? ['mrbrt_uv.c'] : [])]
               .map { |c| File.join(runtime, c) }
-    inputs = [*sources, *Dir[File.join(src, '*.hpp')], *ScriptWorldMrbbcBuild.c_dependencies(cc, cflags, c_files), onig_lib,
+    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *ScriptWorldMrbbcBuild.c_dependencies(cc, cflags, c_files), onig_lib,
               __FILE__, File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_build.rb'),
               File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb')]
     NfcxxMrbbc.write_stamp(out, settings, inputs.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq)

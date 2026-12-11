@@ -494,8 +494,9 @@ static inline mrb_value mrb_cv_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
 }
 static inline int mrb_cv_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
-  (void)M; (void)mod;
-  return nfcx_host_const_find(nfcx_sym_name(sym), &v) || mrbbc_const_defined(nfcx_sym_name(sym));
+  (void)M;
+  /* in mod, as mruby-marshal walks a class path (RPG, then System in it) */
+  return nfcx_host_const_find(nfcx_sym_name(sym), &v) || mrbbc_const_defined_at(&mod, nfcx_sym_name(sym));
 }
 static inline int mrb_class_defined(mrb_state *M, const char *name) { (void)M; return mrbbc_const_defined(name); }
 /* hashes: new, keys, and the value of a key (equal keys by value: integers, strings, symbols, nil, booleans) */

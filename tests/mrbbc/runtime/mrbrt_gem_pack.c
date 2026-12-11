@@ -9,7 +9,7 @@
  * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
  * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
  * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
- * H and h: a String of hex digits (high or low nibble first); m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
+ * H and h: a String of hex digits (high or low nibble first); m: base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
  * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
  * Other directives (B b M u w, @ X, P p) are not lowered. */
 typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
@@ -40,7 +40,7 @@ static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
     case 'G': d->size = 8; d->flt = 1; d->big = 1; break;
     case 'x': d->size = 1; break;
     case 'H': case 'h': d->size = 0; break; /* a hex String (pack only): its count is of nibbles */
-    case 'm': d->size = 0; break; /* base64 of a String (pack only): its count is the bytes of a line */
+    case 'm': d->size = 0; break; /* base64 of a String: pack's count is the bytes of a line, m0 unbroken (unpack: strict) */
     case 'a': case 'A': case 'Z': d->size = 1; d->str = 1; break;
     default:
       snprintf(msg, sizeof msg, "pack/unpack directive '%c' is not lowered yet", d->ch);
@@ -264,9 +264,51 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
       continue;
     }
     if (d.ch == 'm') {
-      char msg[96];
-      snprintf(msg, sizeof msg, "unpack directive '%c' is not lowered yet", d.ch);
-      mrbbc_raise("NotImplementedError", msg);
+      /* base64 (RFC 2045) of the rest of the String into one ASCII-8BIT String, as CRuby's: m skips the bytes outside the
+       * alphabet and stops at the first =, and a last group of 2 or 3 digits gives 1 or 2 bytes; m0 (RFC 4648) takes only
+       * groups of 4 digits, = padding at the end alone, and no bits set past the data (else ArgumentError "invalid base64") */
+      const int strict = !d.star && d.count == 0;
+      long n = s->len - at, got = 0, i, digits = 0;
+      unsigned long acc = 0;
+      char *buf = alloc((size_t)(n / 4 * 3 + 3));
+      MV v;
+      for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s->p[at + i];
+        int x = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+              : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (x < 0) {
+          if (c == '=') break;
+          if (strict) { free(buf); mrbbc_raise("ArgumentError", "invalid base64"); }
+          continue;
+        }
+        acc = acc << 6 | (unsigned long)x;
+        if (++digits == 4) {
+          buf[got++] = (char)(acc >> 16);
+          buf[got++] = (char)(acc >> 8);
+          buf[got++] = (char)acc;
+          acc = 0;
+          digits = 0;
+        }
+      }
+      if (strict) {
+        /* the padding: 4 - digits ='s to the end of the String, and the bits past the data zero */
+        long pad = n - i;
+        int ok = digits == 0 ? pad == 0 : digits >= 2 && pad == 4 - digits &&
+                 (acc & (digits == 2 ? 15UL : 3UL)) == 0;
+        for (; ok && i < n; i++) ok = s->p[at + i] == '=';
+        if (!ok) { free(buf); mrbbc_raise("ArgumentError", "invalid base64"); }
+      }
+      if (digits == 2) buf[got++] = (char)(acc >> 4);
+      if (digits == 3) {
+        buf[got++] = (char)(acc >> 10);
+        buf[got++] = (char)(acc >> 2);
+      }
+      v = new_str_enc(MRBBC_ENC_BINARY, buf, got);
+      free(buf);
+      at = s->len;
+      if (one) { *first = v; return; }
+      mrbbc_ary_push(out, &v);
+      continue;
     }
     if (d.str) {
       /* a, A, Z: one ASCII-8BIT String of the next count bytes (* the rest) */

@@ -25,7 +25,7 @@ mkdir -p "$work"
 [ -n "${KEEP:-}" ] && echo "work: $work" >&2 || trap 'rm -rf "$work"' EXIT
 cflags=(-DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1)
 cc -std=gnu11 -O1 -w "${cflags[@]}" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
-cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
+cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -I"$onig_inc" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
 
 failed=0
 # run_one NAME EXT_DIR APP INIT [SOURCES [CFLAGS...]]: the extension's sources are EXT_DIR/*.c (or the comma-separated
@@ -38,6 +38,9 @@ run_one() {
   local xflags=("$@") files=()
   if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
   mkdir -p "$w/cruby" "$w/mrbbc"
+  # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
+  # nio4r_ext.c includes ../libev/ev.c) resolves through the sibling directories of the extension, linked into $w
+  for s in "$ext"/../*/; do [ -d "$s" ] && ln -sfn "$(cd "$s" && pwd)" "$w/$(basename "$s")"; done
   # CRuby: mkmf builds the extension (a generated extconf, never the gem's); the program runs with it required
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
@@ -64,7 +67,7 @@ run_one() {
   for c in "${files[@]}"; do
     # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
     # API the layer lacks (-w would hide it)
-    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$ext" -c "$c" \
+    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
       -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; }
     objs+=("$w/mrbbc/$(basename "$c" .c).o")
   done
@@ -84,6 +87,7 @@ run_one() {
 
 run_one cxtest "$here/cxtest" "$here/cxtest/app.rb" cxtest
 run_one erb-escape "${ERB_ESCAPE_DIR:-$here/erb_escape/ext}" "$here/erb_escape/app.rb" escape
+run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
 
 # the released gems of gems.txt: fetched once (checked by SHA-256), each test's app.rb run against its extension
 gems=${CRUBY_COMPAT_GEMS:-$root/build/cruby_compat/gems}

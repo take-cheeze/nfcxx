@@ -7,9 +7,10 @@
 # The options are those of scripts/pathb-dump (bash), which this ports to Ruby: the same options, the same front-end
 # command line, the same environment settings. Hosted by default, with the host's include directories (scripts/host-sys.rb).
 require "fileutils"
+require "open3"
 require_relative "host-sys"
 
-ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
+ROOT = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
 
 def die(message, status = 2)
   warn message
@@ -33,6 +34,9 @@ cuda_device = !ENV["NFCXX_PATHB_CUDA"].to_s.empty?
 nostdinc = false
 isys = []
 idafter = []
+# the front end's environment settings (ENV's, which it inherits, plus these; nil unsets): given to its system call, not
+# written to ENV, which a compiled build (scripts/nfcxx-mrbbc.rb) cannot change
+env = {}
 
 args = ARGV.dup
 i = 0
@@ -45,16 +49,16 @@ while i < args.size
   arg = args[i]
   case arg
   when "--ir" then mode = "ir"
-  when "--stats" then ENV["NFCXX_PATHB_STATS"] = "1"
-  when "--ir-loc" then ENV["NFCXX_IR_LOC"] = "1"
-  when "--ir-scopes" then ENV["NFCXX_IR_SCOPES"] = "1"
-  when "--ir-noinline" then ENV["NFCXX_IR_NOINLINE"] = "1"
-  when "--borrow" then ENV["NFCXX_PATHB_BORROW"] = "1"
-  when /\A--sanitize=/ then ENV["NFCXX_IR_SANITIZE"] = arg.delete_prefix("--sanitize=")
-  when /\A--overflow=/ then ENV["NFCXX_IR_OVERFLOW"] = arg.delete_prefix("--overflow=")
+  when "--stats" then env["NFCXX_PATHB_STATS"] = "1"
+  when "--ir-loc" then env["NFCXX_IR_LOC"] = "1"
+  when "--ir-scopes" then env["NFCXX_IR_SCOPES"] = "1"
+  when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
+  when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
+  when /\A--sanitize=/ then env["NFCXX_IR_SANITIZE"] = arg.delete_prefix("--sanitize=")
+  when /\A--overflow=/ then env["NFCXX_IR_OVERFLOW"] = arg.delete_prefix("--overflow=")
   # --nsw: signed + - * that C++ leaves undefined on overflow are nadd, nsub, nmul (be/nfcxx_ir.c ir_nsw; the CUDA device
   # pass gives it, scripts/nfcxx-cuda-device.rb)
-  when "--nsw" then ENV["NFCXX_IR_NSW"] = "1"
+  when "--nsw" then env["NFCXX_IR_NSW"] = "1"
   when "--cuda-device" then cuda_device = true
   when "--freestanding" then hosted = "0"
   when "--eh-runtime" then eh_runtime = true
@@ -76,8 +80,8 @@ while i < args.size
   when "-funsigned-char", "-fno-signed-char" then user_opts.push("--unsigned_chars", "-U__CHAR_UNSIGNED__", "-D__CHAR_UNSIGNED__=1")
   when "-fsigned-char", "-fno-unsigned-char" then user_opts.push("--signed_chars", "-U__CHAR_UNSIGNED__")
   when "-nostdinc" then nostdinc = true
-  when "-ftrivial-auto-var-init=zero" then ENV["NFCXX_IR_AUTO_INIT"] = "zero"
-  when "-ftrivial-auto-var-init=uninitialized" then ENV.delete("NFCXX_IR_AUTO_INIT")
+  when "-ftrivial-auto-var-init=zero" then env["NFCXX_IR_AUTO_INIT"] = "zero"
+  when "-ftrivial-auto-var-init=uninitialized" then env["NFCXX_IR_AUTO_INIT"] = nil
   when "-isystem", "-idirafter"
     v = need.("#{arg} needs a directory")
     (arg == "-isystem" ? isys : idafter) << "--sys_include=#{HostSys.abs_path(v)}"
@@ -137,14 +141,14 @@ unless target.empty?
   die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw
   die("pathb-dump: no predefined macros for target '#{target}' in #{base}") unless File.directory?("#{base}/lib_#{target}")
   target_opts = ["--target", target, "--signed_chars"]
-  ENV["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw   # va_list is a char* (i386 and Windows x64)
+  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw   # va_list is a char* (i386 and Windows x64)
 end
 
 sys_inc = isys.dup
 gnu_opts = []
 cuda_device_opts = cuda_device ? ["--cuda", "--no_exceptions"] : []
 # a device unit's `const T *__restrict__` parameters are marked (noalias-ro): the PTX emitter reads them with ld.global.nc
-ENV["NFCXX_IR_RESTRICT"] = "1" if cuda_device
+env["NFCXX_IR_RESTRICT"] = "1" if cuda_device
 # Hosted, or --eh-runtime: the program links EDG's runtime; with per-thread EH state (the eh-tls marker), the EH variables are thread-local
 edg_build = ENV["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : ENV["EDG_BUILD"]
 eh_tls = []
@@ -167,8 +171,8 @@ end
 sys_inc.concat(idafter)
 
 # The feature-test macros of the host's C library: _DARWIN_C_SOURCE on Darwin, _POSIX_SOURCE elsewhere
-uname_s = IO.popen(["uname", "-s"], &:read).chomp
-uname_m = IO.popen(["uname", "-m"], &:read).chomp
+uname_s = Open3.capture2("uname", "-s")[0].chomp
+uname_m = Open3.capture2("uname", "-m")[0].chomp
 posix_def = uname_s == "Darwin" ? ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"] : ["-D_POSIX_SOURCE"]
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw   # no POSIX feature-test macro: gcc defines none there
 # Hosted on Darwin: the SDK's libc++ needs the Darwin feature-test macros, clang's feature macros and an empty features.h
@@ -182,9 +186,9 @@ end
 if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "arm64")
   darwin_opts.push("-I", "#{ROOT}/lib/pathb/linux-aarch64-include")
 end
-ENV["NFCXX_PATHB_MODE"] = mode
+env["NFCXX_PATHB_MODE"] = mode
 # The IR back end keeps the module's functions in a file in TMPDIR; the front end runs in the base dir, so make it absolute
-ENV["TMPDIR"] = HostSys.abs_path(ENV["TMPDIR"]) unless ENV["TMPDIR"].to_s.empty?
+env["TMPDIR"] = HostSys.abs_path(ENV["TMPDIR"]) unless ENV["TMPDIR"].to_s.empty?
 
 status = 0
 files.each do |file|
@@ -200,7 +204,7 @@ files.each do |file|
   tused = lang == "c" ? [] : ["-tused"]
   cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *tused, *user_opts,
          *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
-  Dir.chdir(base) { system(*cmd) }
+  system(env, *cmd, chdir: base)
   status = $?.exitstatus || 1 unless $?.success?
   File.delete(ti) if !had_ti && File.exist?(ti)
 end

@@ -1,0 +1,1 @@
+mrbbc's mruby compat layer: `mrb_cv_defined(M, mod, name)` looks in `mod` (it asked only about top-level names), so `Marshal.load` of a nested class (`RPG::System`) no longer raises `undefined class/module`.

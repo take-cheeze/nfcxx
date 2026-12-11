@@ -99,6 +99,7 @@ require "pathname"
 require "shellwords"
 require_relative "nfcxx-linkargs"
 require_relative "nfcxx-depmode"
+require_relative "nfcxx-mrbbc"
 
 class NfcxxUnported < StandardError
 end
@@ -344,7 +345,11 @@ class LiveFacts < Facts
     f = real(path)
     return false unless File.file?(f)
 
-    File.foreach(f, mode: "rb").any? { |l| l.match?(/\A[[:space:]]*(export[[:space:]]+)?(module|import)[[:space:]]+[A-Za-z_<"]/n) }
+    # (a block of File.open, not an Enumerator: the compiled planner, scripts/nfcxx-mrbbc.rb, takes this form)
+    File.open(f, "rb") do |io|
+      io.each_line { |l| return true if l.match?(/\A[[:space:]]*(export[[:space:]]+)?(module|import)[[:space:]]+[A-Za-z_<"]/n) }
+    end
+    false
   end
 
   # the host C++ library directories of g++, as host_sys_includes (scripts/host-sys.rb) prints them
@@ -441,7 +446,7 @@ class LiveFacts < Facts
   # a script of the repository, as the bash runs it in command substitution: its output (no trailing newline) when it
   # succeeds; with require_success false, its output whatever its status
   def script_output(script, require_success:)
-    out, status = Open3.capture2(File.join(@root, script), err: File::NULL)
+    out, status = Open3.capture2(*program_cmd(script), err: File::NULL)
     return nil if require_success && !status.success?
 
     out.chomp
@@ -449,11 +454,23 @@ class LiveFacts < Facts
     nil
   end
 
+  # SCRIPT (repository-relative) as a command: its compiled helper (scripts/nfcxx-mrbbc.rb) when the root is this checkout and
+  # the script has one that is built and fresh, else the script itself (the same output and status)
+  def program_cmd(script)
+    helper = File.expand_path(@root) == NfcxxMrbbc::ROOT ? NfcxxMrbbc.for_script(File.basename(script)) : nil
+    exe = begin
+      helper && NfcxxMrbbc.exe(helper.name)
+    rescue NfcxxMrbbc::Unavailable
+      nil
+    end
+    exe ? [exe] : [File.join(@root, script)]
+  end
+
   # the -dM macro lines of gcc with the -m FLAGS, sorted
   def macro_lines(flags)
     out, status = Open3.capture2("gcc", *flags, "-dM", "-E", "-x", "c", "/dev/null", err: File::NULL)
     unported("gcc -dM failed") unless status.success?
-    out.lines.map(&:chomp).sort
+    out.lines.map { |l| l.chomp }.sort   # (a block, not &:chomp: the compiled planner takes this form)
   end
 end
 
@@ -1159,8 +1176,8 @@ class Plan
       "argv" => @argv.join("\x1f"), "cflags" => @cflags.join("\x1f"), "preinc" => @preinc.join("\x1f"),
       "sysdirs" => @sysdirs.join("\x1f")
     }
-    out_text, status = Open3.capture2(ENV["RUBY"] || "ruby", File.join(__dir__, "nfcxx-setup.rb"), "cache-opts",
-                                      *fields.map { |k, v| "#{k}=#{v}" })
+    ruby = ENV["RUBY"] || "ruby"
+    out_text, status = Open3.capture2(ruby, File.join(__dir__, "nfcxx-setup.rb"), "cache-opts", *fields.map { |k, v| "#{k}=#{v}" })
     raise NfcxxUnported, "nfcxx-setup.rb cache-opts failed" unless status.success?
 
     out_text.split("\0")

@@ -17,7 +17,7 @@ module NfcxxIsaMacros
   def macro_lines(flags)
     out, _status = Open3.capture2("gcc", *flags, "-dM", "-E", "-x", "c", "/dev/null", err: File::NULL)
     sorted, _ = Open3.capture2("sort", stdin_data: out)
-    sorted.lines.map(&:chomp)
+    sorted.lines.map { |l| l.chomp }   # (a block, not &:chomp: the compiled planners take this form)
   rescue SystemCallError
     []
   end
