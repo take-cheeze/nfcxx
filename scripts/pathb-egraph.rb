@@ -28,6 +28,12 @@ module PathbEgraph
   CHECKED_OPS = %w[cdiv crem cshl cshr wshl].freeze
   # Float operations that cannot trap (fadd and the rest; cf2i traps on NaN and on overflow, so it stays opaque).
   FLOAT_OPS = %w[fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f].freeze
+  # The sets above as hashes, for the lookups made per node and per iteration (apply_rules)
+  COMMUTATIVE_OP = {}
+  COMMUTATIVE.each { |o| COMMUTATIVE_OP[o] = true }
+  CHECKED_OP = {}
+  CHECKED_OPS.each { |o| CHECKED_OP[o] = true }
+  NO_RULES_OP = { "leaf" => true, "opaque" => true, "const" => true }.freeze
   NOT_CSE_OP = { "load" => true, "const" => true, "null" => true }.freeze   # (pure, but not a node of the e-graph)
   KidRef = Struct.new(:i)                  # an operand of a node: the i-th class of its kids
   Node = Struct.new(:op, :ty, :args, :kids, :cls, :value)
@@ -386,6 +392,7 @@ module PathbEgraph
     def reset_egraph
       @nodes = []
       @nstat = []   # node id => the part of its node_key that does not change (op, type, literals), made once
+      @stat_ids ||= {}   # [op, type, literals] => a number that stands for them in a key (stat_id)
       @parent = []
       @cty = {}
       @cval = {}
@@ -1240,15 +1247,23 @@ module PathbEgraph
     end
 
     # The class of a node, reusing an existing node with the same operator, type, operands and literals.
-    def hashcons(op, ty, args, kids, value = nil)
+    # stat: the fixed part of the key (node_stat) when the node has the op, type and literals of an existing one.
+    # The key of a node other than a constant is [stat_id, canonical kids]: one number for the op, type and literals, so
+    # that a lookup (made per node and per iteration) does not hash those strings again; a constant's is [op, type, value].
+    def hashcons(op, ty, args, kids, value = nil, stat = nil)
       kids = kids.map { |k| find(k) }
-      tk = sx(ty)
-      key = op == "const" ? [op, tk, const_key(value)] : [op, tk, args_key(args), kids]
-      return find(@nodes[@memo[key]].cls) if @memo.key?(key)
+      if op == "const"
+        key = [op, sx(ty), const_key(value)]
+      else
+        stat ||= stat_id(op, sx(ty), args_key(args))
+        key = kids_key(stat, kids)
+      end
+      m = @memo[key]
+      return find(@nodes[m].cls) if m
       return nil if @cap && @nodes.size >= @cap
 
       cid = new_node(op, ty, args, kids, value)
-      @nstat[@nodes.size - 1] = op == "const" ? key : [op, tk, key[2]]
+      @nstat[@nodes.size - 1] = op == "const" ? key : stat
       @trail << [:memo_del, key]
       @memo[key] = @nodes.size - 1
       @changed = true
@@ -1360,8 +1375,9 @@ module PathbEgraph
             next if nd.op == "leaf" || nd.op == "opaque"
 
             key = node_key(nd, nid - 1)
-            if @memo.key?(key)
-              other_cls = @nodes[@memo[key]].cls
+            m = @memo[key]
+            if m
+              other_cls = @nodes[m].cls
               if find(nd.cls) != find(other_cls)
                 progressed = true if merge(nd.cls, other_cls)
               end
@@ -1383,8 +1399,9 @@ module PathbEgraph
           next if nd.op == "leaf" || nd.op == "opaque"
 
           key = node_key(nd, nid)
-          if memo.key?(key)
-            progressed = true if merge(nd.cls, @nodes[memo[key]].cls)
+          m = memo[key]
+          if m
+            progressed = true if merge(nd.cls, @nodes[m].cls)
           else
             memo[key] = nid
           end
@@ -1396,9 +1413,30 @@ module PathbEgraph
     end
 
     # (the node's op, type and literals do not change: that part is made once per node, in @nstat)
+    def node_stat(nd, nid)
+      @nstat[nid] ||= nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : stat_id(nd.op, sx(nd.ty), args_key(nd.args))
+    end
+
+    def stat_id(op, tk, akey)
+      s = [op, tk, akey]
+      @stat_ids[s] ||= @stat_ids.size
+    end
+
+    # [stat_id, kids], or, for up to two kids and small numbers (most nodes), one integer that holds the same: an integer
+    # key hashes faster than an array (under 2**50, an exact integer in any Ruby).
+    def kids_key(s, kids)
+      n = kids.size
+      if n <= 2 && s < 65_536
+        a = n > 0 ? kids[0] : 0
+        b = n > 1 ? kids[1] : 0
+        return ((s * 4 + n) * 65_536 + a) * 65_536 + b if a < 65_536 && b < 65_536
+      end
+      [s, kids]
+    end
+
     def node_key(nd, nid)
-      s = @nstat[nid] ||= nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : [nd.op, sx(nd.ty), args_key(nd.args)]
-      nd.op == "const" ? s : [s[0], s[1], s[2], nd.kids.map { |k| find(k) }]
+      s = node_stat(nd, nid)
+      nd.op == "const" ? s : kids_key(s, nd.kids.map { |k| find(k) })
     end
 
     # ---- equality saturation -----------------------------------------------------------------------------------
@@ -1437,22 +1475,22 @@ module PathbEgraph
 
     def apply_rules(nid)
       nd = @nodes[nid]
-      return if %w[leaf opaque const].include?(nd.op)
+      return if NO_RULES_OP.key?(nd.op)
 
       c = find(nd.cls)
-      return if @cval.key?(c) && !CHECKED_OPS.include?(nd.op)
+      return if @cval.key?(c) && !CHECKED_OP.key?(nd.op)
 
       kids = nd.kids.map { |k| find(k) }
       v = fold_value(nd, kids)
       unless v.nil?
         merge_const(c, nd.ty, v)
-        return unless CHECKED_OPS.include?(nd.op)
+        return unless CHECKED_OP.key?(nd.op)
       end
-      if COMMUTATIVE.include?(nd.op) && kids.size == 2 && kids[0] != kids[1]
-        add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse))
+      if COMMUTATIVE_OP.key?(nd.op) && kids.size == 2 && kids[0] != kids[1]
+        add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse, nil, node_stat(nd, nid)))
       end
       identities(nd, c, kids)
-      checked_identities(nd, c, kids) if CHECKED_OPS.include?(nd.op)
+      checked_identities(nd, c, kids) if CHECKED_OP.key?(nd.op)
       reassoc(nd, c, kids)
       multiply_to_shift(nd, c, kids) if nd.op == "wmul"
       offset_algebra(nd, c, kids) if nd.op == "offset"
