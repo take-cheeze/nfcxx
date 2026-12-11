@@ -42,6 +42,10 @@ for i in "${!native_stress[@]}"; do
 done
 cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm &
 crmath_pid=$!
+# gc_test with the conservative collector (the stack scan, as a microcontroller build has it)
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
+  -o "$work/gc_test_cons" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+cons_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 
@@ -89,6 +93,19 @@ for th in "" 1; do
   fi
   echo "gc_test (threshold $label): $got"
 done
+if ! wait "$cons_pid"; then
+  echo "FAIL gc_test (conservative): the build failed"
+  fail=1
+else
+  for th in "" 1; do
+    if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test_cons" 2>&1); then
+      echo "FAIL gc_test (conservative, threshold ${th:-default}): $got"
+      fail=1
+    else
+      echo "gc_test (conservative, threshold ${th:-default}): $got"
+    fi
+  done
+fi
 
 # The fibers (fiber_test.c): heap stacks (the default), mmap with a guard page, and swapcontext; a fiber that overflows its
 # stack must abort with "fiber stack overflow". 32-bit Arm (the Thumb-2 switch) is fiber_arm.sh's, under qemu-arm.
