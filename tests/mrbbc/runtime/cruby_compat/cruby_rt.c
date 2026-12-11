@@ -189,6 +189,19 @@ void rb_define_alloc_func(VALUE klass, rb_alloc_func_t func) {
 }
 void rb_undef_alloc_func(VALUE klass) { rb_define_alloc_func(klass, NULL); }
 
+/* dup and clone (mrbrt.c's, mrbbc_set_dup_alloc_hook): an object whose class has an allocator gets the allocator's new
+ * object, so the copy has its own C data (rb_obj_dup's alloc; the ivars and initialize_copy follow in the runtime) */
+static int cx_dup_alloc(MV *made, const MV *recv) {
+  VALUE obj = val(*recv), klass;
+  rb_alloc_func_t fn;
+  if (tag(obj) != MRBBC_OBJ) return 0;
+  klass = rb_obj_class(obj);
+  fn = rb_get_alloc_func(klass);
+  if (fn == NULL) return 0;
+  *made = mv(fn(klass));
+  return 1;
+}
+
 /* An object the runtime made (Klass.new) of a class with an allocator: the allocator's object gives it its C data. The
  * runtime's new makes a plain instance and runs initialize, so the data is made at the first native call that needs it. */
 static cx_data *cx_data_ensure(VALUE obj) {
@@ -369,6 +382,7 @@ void rb_cx_init(void) {
   rb_gc_register_address(&rb_default_rs);
   cx_next_hook = mrbbc_native_hook_get();
   mrbbc_set_native_hook(cx_hook);
+  mrbbc_set_dup_alloc_hook(cx_dup_alloc);
 }
 
 /* ---- types ---- */
@@ -996,6 +1010,9 @@ static void cx_include(VALUE klass, VALUE module, int which) {
   mrbbc_include(&dst, &recv, argv, 1, which);
 }
 void rb_include_module(VALUE klass, VALUE module) {
+  /* a module the runtime has no value for (Comparable: a core module the program cannot define, so its constant is nil) is not
+   * included; the program's stand-in gives the operators (test/date/app.rb) */
+  if (NIL_P(module)) return;
   VALUE att = cx_attached(klass);
   if (att != Qundef) cx_include(att, module, 1);  /* include into a singleton class: extend */
   else cx_include(klass, module, 0);
@@ -1431,14 +1448,12 @@ VALUE rb_time_nano_new(time_t sec, long nsec) {
   (void)sec; (void)nsec;
   rb_raise(rb_eNotImpError, "Time.at with nanoseconds is not in the C API of the mrbbc runtime");
 }
+/* Rational: the runtime has no Rational class of its own, so it is the program's: Kernel#Rational (the test's app.rb defines
+ * a stand-in before it requires the extension, as CRuby's Rational is what CRuby's side uses) */
 VALUE rb_Rational(VALUE num, VALUE den) {
-  (void)num; (void)den;
-  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
+  return rb_funcall(rb_mKernel, rb_intern("Rational"), 2, num, den);
 }
-VALUE rb_rational_new(VALUE num, VALUE den) {
-  (void)num; (void)den;
-  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
-}
+VALUE rb_rational_new(VALUE num, VALUE den) { return rb_Rational(num, den); }
 VALUE rb_complex_new(VALUE real, VALUE imag) {
   (void)real; (void)imag;
   rb_raise(rb_eNotImpError, "rb_complex_new is not in the mrbbc runtime");
@@ -1481,12 +1496,49 @@ static const struct { const char *name; int op; } cx_binop_names[] = {
 
 /* a call of a runtime builtin by name: 1 with the result in *out, 0 when the name and count are none of these */
 static VALUE cx_yield_to(VALUE blk, int argc, const VALUE *argv);
+/* String#[]= with an Integer start (and an Integer length; 1 without): date's parse and strptime remove a matched part of the
+ * String by it (f_aset2). The String must be ASCII (a character index is then a byte index); a Range index is not supported. */
+static void cx_str_aset(VALUE str, int argc, const VALUE *argv) {
+  rb_check_frozen(str);
+  if (!FIXNUM_P(argv[0]) || (argc == 3 && !FIXNUM_P(argv[1])))
+    rb_raise(rb_eNotImpError, "String#[]= with an index that is not an Integer is not in the mrbbc runtime");
+  long n = RSTRING_LEN(str), beg = FIX2LONG(argv[0]), len = argc == 3 ? FIX2LONG(argv[1]) : 1;
+  for (long i = 0; i < n; i++)
+    if ((unsigned char)RSTRING_PTR(str)[i] >= 0x80)
+      rb_raise(rb_eNotImpError, "String#[]= of a non-ASCII String is not in the mrbbc runtime");
+  if (beg < 0) beg += n;
+  if (beg < 0 || beg > n || len < 0) rb_raise(rb_eIndexError, "index %ld out of string", FIX2LONG(argv[0]));
+  if (len > n - beg) len = n - beg;
+  VALUE rep = argv[argc - 1];
+  StringValue(rep);
+  long rl = RSTRING_LEN(rep), nn = n - len + rl;
+  char *tmp = ruby_xmalloc((size_t)nn + 1);
+  memcpy(tmp, RSTRING_PTR(str), (size_t)beg);
+  memcpy(tmp + beg, RSTRING_PTR(rep), (size_t)rl);
+  memcpy(tmp + beg + rl, RSTRING_PTR(str) + beg + len, (size_t)(n - beg - len));
+  MV s = mv(str);
+  mrbbc_str_resize(&s, nn);
+  memcpy(RSTRING_PTR(str), tmp, (size_t)nn);
+  free(tmp);
+}
 static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv, VALUE *out) {
   MV dst, r = mv(recv);
   size_t i;
   if (tag(recv) == MRBBC_BLK && (strcmp(name, "call") == 0 || strcmp(name, "()") == 0 || strcmp(name, "yield") == 0 ||
                                  strcmp(name, "[]") == 0 || strcmp(name, "===") == 0)) {
     *out = cx_yield_to(recv, argc, argv);
+    return 1;
+  }
+  /* the Hash#delete and String#[]= that date's C code calls by name (Hash#delete is the runtime's accessor; see cx_str_aset) */
+  if (argc == 1 && tag(recv) == MRBBC_HASH && strcmp(name, "delete") == 0) {
+    MV a = mv(argv[0]);
+    mrbbc_acc_fn(&dst, &r, &a, 1, MRBBC_A_DELETE);
+    *out = val(dst);
+    return 1;
+  }
+  if ((argc == 2 || argc == 3) && tag(recv) == MRBBC_STR && strcmp(name, "[]=") == 0) {
+    cx_str_aset(recv, argc, argv);
+    *out = argv[argc - 1];
     return 1;
   }
   if (argc == 0) {
@@ -1502,6 +1554,12 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
     MV a = mv(argv[0]);
     for (i = 0; i < sizeof cx_binop_names / sizeof cx_binop_names[0]; i++)
       if (strcmp(name, cx_binop_names[i].name) == 0) {
+        if ((tag(recv) == MRBBC_INT || tag(recv) == MRBBC_FLT) && tag(argv[0]) == MRBBC_OBJ) {
+          /* a number with an object operand (date's Rational): the coerce protocol, the pair a.coerce(b) gives, x.op(y) */
+          VALUE pair = rb_funcall(argv[0], rb_intern("coerce"), 1, recv);
+          *out = rb_funcall(RARRAY_AREF(pair, 0), rb_intern(name), 1, RARRAY_AREF(pair, 1));
+          return 1;
+        }
         mrbbc_binop(cx_binop_names[i].op, &dst, &r, &a);
         *out = val(dst);
         return 1;

@@ -14753,17 +14753,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // required, optional and post ones); the flags: bit 0 says the method takes keyword arguments, bit 1 that it has
         // only required parameters (vm.c's ENTER fast path, see fast_params)
         const int flags = static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0);
-        // TDEFs that follow with the same a and the same target, and no jump, handler or region boundary between them,
-        // are defined by one mrbbc_def_table call (how: 0 a class body's def, 1 a `class << self` body's, 2 a top-level
-        // one, 3 a class block's); only the last one's symbol is stored, as R[a] is written by each
+        // A TDEF and those that follow with the same a and the same target, and no jump, handler or region boundary between
+        // them, are defined by one mrbbc_def_table call (how: 0 a class body's def, 1 a `class << self` body's, 2 a top-level
+        // one, 3 a class block's); only the last one's symbol is stored, as R[a] is written by each. A wide def (METHOD;
+        // DEF, past 255 symbols) is a table of its own
         const bool sdef_run = in.op == mrb::OP_SDEF && idx > 0 && self_copy(insns[idx - 1], x[0]);
-        if ((!singleton && in.op == mrb::OP_TDEF) || sdef_run) {
+        if ((!singleton && in.op != mrb::OP_SDEF) || sdef_run) {
           // 4: `def self.name` (mrbbc_def_singleton on self, which the MOVE before each SDEF copies to R[a])
           const int how = sdef_run ? 4 : class_block ? 3 : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
           std::vector<DefRow> rows{{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), flags}};
-          const std::size_t j = def_run(idx, rows);
-          if (rows.size() >= 2) {
+          const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
+          // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
+          if (def_row_fits(rows[0])) {
             c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
                    (how == 4 ? c.reg(0) : std::string("$\"visibility\"")) + " (const int " + num(how) + ")))");
             if (!reg_overwritten(j, x[0]))
@@ -15378,13 +15380,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
-          // two or more accessors: one table call (def_table), as a run of defs
+          // the accessors in one table call (def_table), as a run of defs
           std::vector<DefRow> rows;
           for (const auto &m : attr->second) {
             const long arity = std::get<2>(m) ? 1 : 0;
             rows.push_back({std::get<0>(m), std::get<1>(m), arity, arity, 2});
           }
-          bool fits = rows.size() >= 2;
+          bool fits = !rows.empty();
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
             c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +

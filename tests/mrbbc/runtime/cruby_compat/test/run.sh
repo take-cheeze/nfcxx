@@ -88,6 +88,8 @@ run_one() {
 run_one cxtest "$here/cxtest" "$here/cxtest/app.rb" cxtest
 run_one erb-escape "${ERB_ESCAPE_DIR:-$here/erb_escape/ext}" "$here/erb_escape/app.rb" escape
 run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
+run_one regmatch "$here/regmatch" "$here/regmatch/app.rb" regmatch
+run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
 run_one apinext "$here/apinext" "$here/apinext/app.rb" apinext
 
 # the released gems of gems.txt: fetched once (checked by SHA-256), each test's app.rb run against its extension
