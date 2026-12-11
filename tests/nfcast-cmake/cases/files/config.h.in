@@ -1,0 +1,6 @@
+#define NAME "@PROJ@"
+#define KEEP "${PROJ}"
+#cmakedefine ON_VAR
+#cmakedefine OFF_VAR
+#cmakedefine01 ON_VAR
+#cmakedefine01 OFF_VAR

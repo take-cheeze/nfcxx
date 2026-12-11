@@ -1,3 +1,0 @@
-Oj.dump([1,2])	!NotImplementedError
-Oj.dump(1)	!NotImplementedError
-Oj.load("[1,2]").size	!NotImplementedError

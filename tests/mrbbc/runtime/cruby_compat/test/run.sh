@@ -63,7 +63,7 @@ run_one() {
   # its directory is an rpath too: CRuby's own loader (nix) does not search the system's libraries
   local cxxlib=""
   for c in "${files[@]}"; do case "$c" in *.cc|*.cpp) cxxlib="\$LIBS << ' -lstdc++'; \$LDFLAGS << ' -Wl,-rpath,$(dirname "$(c++ -print-file-name=libstdc++.so.6)")'" ;; esac; done
-  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n\$LIBS << ' %s'\n%s\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "${xlibs[*]}" "$cxxlib" "$init" > "$w/cruby/extconf.rb"
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n%s\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "$cxxlib" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
   # a gem's extconf.h (mkmf's create_header: its configuration results, here the -D flags) is generated for both sides
   write_extconf "$w/cruby" "${xflags[@]}"
   (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }

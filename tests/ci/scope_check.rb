@@ -27,7 +27,6 @@ end
 
 [%w[bc2cpp/tools/bc2cpp/bc2cpp.rb], %w[tests/bc2cpp/fetch.sh], %w[docs/notes/test.md],
  %w[tests/mrbbc/lower/a.rb], %w[tests/mrbbc/nfcxx/run.sh],
- %w[tools/cext2mrbgem/a.rb], %w[tests/cext2mrbgem/run.sh],
  %w[tools/ocamlbc/ocaml_lower.cpp], %w[tests/ocamlbc/progs/a.ml],
  %w[bc2cpp/new.rb docs/new.md tests/bc2cpp/new.sh], ["docs/notes/\nbe/x.md"],
  ["docs/\xff.md".b]].each do |paths|
@@ -124,16 +123,15 @@ end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
 
-def outcomes(full, pathb, bc2cpp = false, cext = false, mrbbc = false, ocamlbc = false)
+def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
     'full_ci' => full.to_s, 'changed' => pathb.to_s,
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'bc2cpp_changed' => bc2cpp.to_s,
-    'cext2mrbgem_changed' => cext.to_s,
     'mrbbc_changed' => mrbbc.to_s,
     'ocamlbc_changed' => ocamlbc.to_s
   } } }
-  [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp], [CiScope::CEXT_JOBS, cext],
+  [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
    [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
   end
@@ -149,35 +147,28 @@ rejects.call('pull request: self-aot skipped with bc2cpp selected') { CiScope.va
 dispatch[CiScope::SELF_AOT_JOB]['result'] = 'failure'
 rejects.call('manual run: self-aot failure') { CiScope.validate(dispatch, nil, 'workflow_dispatch') }
 
-# cext2mrbgem: its job is selected by its own filter, alone or with the rest.
-check.call('cext2mrbgem change alone: its job is required') { CiScope.validate(outcomes(false, false, false, true), nil, 'pull_request'); true }
-cext_skipped = outcomes(false, false, false, true)
-cext_skipped['cext2mrbgem']['result'] = 'skipped'
-rejects.call('cext2mrbgem change: job skipped') { CiScope.validate(cext_skipped, nil, 'pull_request') }
-check.call('no cext2mrbgem change: its job may be skipped') { CiScope.validate(outcomes(true, true, true, false), nil, 'pull_request'); true }
-
 # mrbbc: its job is selected by its own filter, alone or with the rest, and must have run (not been skipped) when selected.
-check.call('mrbbc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, true), nil, 'pull_request'); true }
-check.call('mrbbc change with the rest: its job is required') { CiScope.validate(outcomes(true, true, true, true, true), nil, 'pull_request'); true }
+check.call('mrbbc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, true), nil, 'pull_request'); true }
+check.call('mrbbc change with the rest: its job is required') { CiScope.validate(outcomes(true, true, true, true), nil, 'pull_request'); true }
 %w[skipped failure cancelled].each do |status|
-  needs = outcomes(false, false, false, false, true)
+  needs = outcomes(false, false, false, true)
   needs['mrbbc']['result'] = status
   rejects.call("mrbbc change: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
 end
-needs = outcomes(false, false, false, false, false)
+needs = outcomes(false, false, false, false)
 needs['mrbbc']['result'] = 'success'
 rejects.call('no mrbbc change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
 ['', 'unknown', nil, true].each do |value|
-  needs = outcomes(false, false, false, false, true)
+  needs = outcomes(false, false, false, true)
   needs['pathb-changes']['outputs']['mrbbc_changed'] = value
   rejects.call("invalid mrbbc changed=#{value.inspect}") { CiScope.validate(needs) }
 end
 
 # ocamlbc: its job is selected by its own filter, alone or with the rest, and must have run when selected.
-check.call('ocamlbc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, true), nil, 'pull_request'); true }
-check.call('ocamlbc change with the rest: its job is required') { CiScope.validate(outcomes(true, true, true, true, true, true), nil, 'pull_request'); true }
+check.call('ocamlbc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, true), nil, 'pull_request'); true }
+check.call('ocamlbc change with the rest: its job is required') { CiScope.validate(outcomes(true, true, true, true, true), nil, 'pull_request'); true }
 %w[skipped failure cancelled].each do |status|
-  needs = outcomes(false, false, false, false, false, true)
+  needs = outcomes(false, false, false, false, true)
   needs['ocamlbc']['result'] = status
   rejects.call("ocamlbc change: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
 end
@@ -185,7 +176,7 @@ needs = outcomes(false, false)
 needs['ocamlbc']['result'] = 'success'
 rejects.call('no ocamlbc change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
 ['', 'unknown', nil, true].each do |value|
-  needs = outcomes(false, false, false, false, false, true)
+  needs = outcomes(false, false, false, false, true)
   needs['pathb-changes']['outputs']['ocamlbc_changed'] = value
   rejects.call("invalid ocamlbc changed=#{value.inspect}") { CiScope.validate(needs) }
 end
