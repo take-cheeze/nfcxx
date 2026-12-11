@@ -226,7 +226,9 @@ int main() {
       {"mm a^T@b stored a^T", 1, 24, 40, 260, true, false, false, 1},
       {"mm batch 2x3", 6, 20, 24, 36, false, true, false, 1},
       {"mm norm->proj", 1, 32, 64, 96, false, true, true, 1},
-      {"mm thin M=4", 1, 4, 32, 64, false, false, false, 0},
+      {"mm thin M=6 (decode attention: query heads per KV head)", 12, 6, 128, 256, false, true, false, 1},
+      {"mm thin M=4", 1, 4, 32, 64, false, false, false, 1},
+      {"mm thin M=2", 1, 2, 32, 64, false, false, false, 0},
       {"mm thin K=4", 1, 32, 4, 64, false, false, false, 0},
   };
   for (const MM& c : mms) {

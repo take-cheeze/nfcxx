@@ -237,6 +237,23 @@ static void entry(MV *ret) {
     mrbbc_getmcnst(&seek, &io, "SEEK_SET");
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
   }
+  {
+    /* SYM_MEMO: mrb_symbol of a symbol made from an id gives the id back, through the memo too; 96 names share its 32
+     * slots, each read twice in each of two rounds */
+    bool same = true;
+    mrb_sym ids[96];
+    char name[16];
+    for (int i = 0; i < 96; i++) {
+      snprintf(name, sizeof name, "memo_%d", i);
+      ids[i] = mrb_intern_cstr(&M, name);
+    }
+    for (int round = 0; round < 2; round++)
+      for (int i = 0; i < 96; i++) {
+        mrb_value v = mrb_symbol_value(ids[i]);
+        same = same && mrb_symbol(v) == ids[i] && mrb_symbol(v) == ids[i];
+      }
+    check(same, "mrb_symbol(mrb_symbol_value(id)) is id for 96 symbols");
+  }
   define_natives();
   {
     /* mrb_const_set then mrb_const_defined, as a host sets a flag constant and reads it each frame (rpg-maker-clone's

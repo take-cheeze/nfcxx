@@ -2139,6 +2139,8 @@ bool plain_global(const std::string &s) {
   for (std::size_t i = 2; i < s.size(); ++i) {
     if (!alpha(s[i]) && !digit(s[i])) return false;
   }
+  // an XP/VX game reads $DEBUG as the flag its host sets for test play: a module's is the program's like any other
+  if (g_module_mode && s == "$DEBUG") return true;
   for (const char *r : reserved) {
     if (s.substr(1) == r) return false;
   }
@@ -5015,8 +5017,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
   const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s";
-  // Array#first(n): a new Array of the first n elements (mrbbc_ary_first)
-  const bool first_n = !has_blk && n == 1 && k == 0 && name == "first";
+  // Array#first(n) and last(n): a new Array of the first or last n elements (mrbbc_ary_first, mrbbc_ary_last)
+  const bool first_n = !has_blk && n == 1 && k == 0 && (name == "first" || name == "last");
   // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
   const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
   // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
@@ -5548,7 +5550,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (int_to_s_base) {
     c.line("(eval (call void &\"mrbbc_int_to_s_base\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (first_n) {
-    c.line("(eval (call void &\"mrbbc_ary_first\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"" + std::string(name == "first" ? "mrbbc_ary_first" : "mrbbc_ary_last") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (pack_one) {
     c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : name == "unpack" ? "mrbbc_unpack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
            c.reg(a) + " " + c.reg(a + 1) + "))");
@@ -10239,6 +10242,9 @@ void esc_prepare(Shared &sh) {
   // numbers start at g_method_base: no summaries, so every object escapes
   if (g_module_mode) return;
   opsend_prepare(sh);  // (the operators a method body defines: opsend_esc_call)
+  // --no-ic has no summaries either: what they pay for is the simple new's reuse, and its per-site cells (128 bytes of
+  // static data each) are what --no-ic keeps out of RAM
+  if (g_no_ic) return;
   auto named = sh.methods_named.find("initialize");
   if (named != sh.methods_named.end()) {
     for (int m : named->second) {
@@ -15866,6 +15872,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // a module: self's method of a name it defines nowhere is an earlier or later module's, or a native one, looked up at
+        // run time as lower_send's calls with a receiver are
+        if (g_module_mode && sh.defined.count(name) == 0 && !object_method(name)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
         }
         if (sh.defined.count(name) == 0) {

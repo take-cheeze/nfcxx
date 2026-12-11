@@ -66,9 +66,10 @@
 # ssa_build_runtime is CRuby's value (the pinned mruby's unpack("m0") is not strict, and its 2**70 is not an Integer).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
-# private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
+# sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
 # visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
 # from a self that is a kind of its owner (the pinned mruby 4.0 refuses it).
 # enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as
@@ -559,6 +560,22 @@ if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
   fi
 else
   echo "FAIL flat dispatch: the lowering of --flat-dispatch failed"
+  fail=1
+fi
+
+# --no-ic: a new of a class with a simple initializer has no per-site cell (mrbbc_sinitc) in static data, and no code tracks
+# the instances that do not escape (mrbbc_esc_*, mrbbc_obj_dead); without it, the new has its cell and the tracking is there.
+printf 'class P\n  def initialize(x, y)\n    @x = x\n    @y = y\n  end\n  def sum = @x + @y\nend\ndef f(n) = P.new(n, 2).sum\nf(1)\n' > "$work/sinit.rb"
+if "$MRBC" -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/sinit.rite" > "$work/sinit.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic "$work/sinit.rite" > "$work/sinit_noic.ir"; then
+  if ! grep -q '"mrbbc_sinitc' "$work/sinit.ir" || ! grep -qE '"mrbbc_(esc_|obj_dead)' "$work/sinit.ir" ||
+    grep -qE '"mrbbc_(sinitc|esc_|obj_dead)' "$work/sinit_noic.ir"; then
+    echo "FAIL no-ic sinit: the simple new's cell and the escape tracking are expected without --no-ic and not with it"
+    fail=1
+  fi
+else
+  echo "FAIL no-ic sinit: the lowering failed"
   fail=1
 fi
 

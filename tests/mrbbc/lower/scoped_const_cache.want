@@ -1,0 +1,1 @@
+[[1, 1, "uninitialized constant Foo::Z", "uninitialized constant Foo::Bar"], [1, 1, "uninitialized constant Foo::Z", "uninitialized constant Foo::Bar"], [2, 2, :m, "Foo::Bar"], ["private constant Foo::X referenced", "private constant Foo::X referenced", :m, "Foo::Bar"], ["private constant Foo::X referenced", "private constant Foo::X referenced", :m, "Foo::Bar"]]

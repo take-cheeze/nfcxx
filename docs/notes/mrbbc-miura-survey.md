@@ -288,3 +288,38 @@ In order of the expected gain on the programs above:
 
 Item 3 (escape analysis) can build on the two whole-function passes that exist now: the type facts of item 2
 (`type_facts`) and the register liveness of item 4 (`live_clears`, `reg_use` in `mrb_lower.cpp`).
+
+## What is left
+
+The "Not done" parts of the plan above, gathered in one list, with what each would take. The instruction counts in the
+plan are the measure to compare against.
+
+### Types and narrowing
+
+- **`nil?`, `== nil` and truthiness**: a fact that a register is not nil, or not false, after such a test. No fact of
+  `nil` or of a class takes out work yet, so this waits on a consumer: a send whose receiver is proved not nil could
+  skip the nil check of the inline cache, or a guard after `x.nil?` could be dropped.
+- **Loops and runs that read Array items, instance variables or call results**: their copies would meet the plans keyed
+  by pc (the escape, Float-item and return-slot plans), so the versioned copies need those plans copied with them, or
+  keyed by copy.
+- **Outer loops, and loops with sends or blocks**: only small innermost loops of arithmetic are versioned now.
+- **`Float op x` of an unproved `x` with Complex in the build**: `x` may be a Complex, so the operator stays a send.
+
+### Floats
+
+- **The inner loops of nn and vec**: they read Floats from Array items and instance variables, which have no type fact
+  yet (the item above), so their arithmetic still checks tags on every operation even when nothing is boxed.
+- **Float locals of a function with an ensure or with several rescues**: one rescue is handled; more protected regions
+  or an ensure need the unboxed locals reboxed at each region's edges.
+- **A Float returned by a block to a loop other than the inline `sum`, `inject` and `map`**: for example `each` with an
+  accumulator in an upvar of a program method's block, or `select`'s and `count`'s block values.
+
+### Objects and frames
+
+- **Scalar replacement**: an object that does not escape kept as its instance variables in registers, with no object at
+  all. The stack objects of the plan are a step towards it; vec and nn would gain on the field reads and writes.
+- **Stack objects in blocks with a nested block, in bodies with a catch table, and in a main program that makes a
+  closure**: these frames now keep their objects on the heap.
+- **The 4-byte value of a 64-bit target** (`--value=4 --pointer=8`): stack objects are not made there yet.
+- **`BLOCK` values reused**: a `BLOCK` (as opposed to a `LAMBDA`) made again at the same site still allocates a new
+  closure each time.

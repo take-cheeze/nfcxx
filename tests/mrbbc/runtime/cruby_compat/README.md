@@ -28,23 +28,32 @@ Extensions keep VALUEs in C local variables. The collector must therefore scan t
 ## Building a program with an extension
 
 1. Write the native names: `ruby gen_names.rb ext/*.c`. These are the methods the extension defines (`rb_define_method`
-   and its siblings, `rb_define_attr`, `rb_define_alias`). The lowerer takes them as `--native-method` names
+   and its siblings, `rb_define_attr`, `rb_define_alias`, and a `rb_struct_define` Struct's members and methods). The
+   lowerer takes them as `--native-method` names
    (`BC2CPP_MRBBC_NATIVE` for bc2cpp), so a call of one in the program reaches the C function.
 2. Write the dispatcher: `ruby gen_send.rb MRBC LOWER WORKDIR ext/*.c > send.rb`, and put `send.rb` before the program.
    - `rb_funcall` reaches a program method or an extension's method through the runtime's lookup, and many builtins
      through their runtime codes.
    - Other builtins have no lookup by name at run time. The dispatcher calls each name the extension interns as a
      literal, and the core methods C code usually calls, at the argument counts the lowerer accepts. It finds those
-     counts by lowering every candidate once with `--report-all`.
+     counts by lowering every candidate once with `--report-all`. Each count is probed with and without the block the C
+     code passes (`rb_block_call`, `rb_funcall_with_block`), which the dispatcher passes on as `&blk`.
 3. Compile the extension's sources with `-I` this directory, `cruby_rt.c`, the runtime, and `driver.c` with
    `-DCX_INITS='X(name) ...'`. The driver calls `rb_cx_init` and each `Init_name` before the program's top level.
 
 `test/run.sh` does all three. It builds each test extension once with CRuby's `mkmf` and once against this layer. It runs
-the program under CRuby and lowered, and the two outputs must match. The extensions are:
+the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs must match. The extensions are:
 - `test/cxtest`, which exercises the API;
-- erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`).
+- erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
+- the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
+  part), redcarpet and msgpack. `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
+  it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs the gem's
+  `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s flags.
+  Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods.
 
-`MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run.
+An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is
+an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run;
+`CRUBY_COMPAT_ONLY=a,b` runs only the tests named.
 
 ## Calls, blocks and errors
 
@@ -58,6 +67,17 @@ the program under CRuby and lowered, and the two outputs must match. The extensi
   unwind is pending. That boundary is either the native call (the runtime then finishes the unwind) or the body of an
   `rb_protect`, `rb_ensure` or `rb_rescue`. As under CRuby, a `break` ends a C loop that yields, and `rb_ensure` runs its
   ensure function first.
+- **Blocks made of C functions.** `rb_block_call`, `rb_iterate` and `rb_proc_new` make a runtime block whose body is the
+  C function (`mrbbc_cblock`). The function's data is often a C pointer cast to a VALUE, so it is marked only when it is
+  the address of an object (`rb_gc_mark_maybe`, `mrbbc_gc_mark_maybe`). The block's function is a boundary of its own:
+  a `break` out of a Ruby block it yields to ends the function, and the iterator that called it finishes the unwind.
+  `rb_iter_break` throws to a catch that `rb_block_call` sets around its call (the runtime's catch and throw, which
+  `rb_catch` and `rb_throw` use too).
+- **Singleton classes.** The runtime has no singleton class as a value, so `rb_singleton_class(obj)` and `CLASS_OF` of a
+  class or a module are a proxy of the layer's. Defining a method, an alias or an attribute on it defines a singleton
+  method of `obj`; including a module into it extends `obj`; a class variable of it is `obj`'s.
+- **Structs.** `rb_struct_define` and `rb_struct_define_under` make a class of the layer's (the runtime's Struct takes
+  lowered accessors): its members are C methods, its values a hidden Array of the instance. `inspect` is CRuby's.
 - **Allocators.** `rb_define_alloc_func` works with `Klass.new`. The runtime's `new` makes a plain instance and calls
   `initialize`. The allocator's object then gives that instance its C data, at the first native call or `DATA_PTR` that
   needs it.
@@ -65,8 +85,10 @@ the program under CRuby and lowered, and the two outputs must match. The extensi
 ## Not supported
 
 These raise `NotImplementedError` or do not link:
-- blocks and procs made of C functions (`rb_block_call`, `rb_iterate`, `rb_proc_new`);
 - `rb_call_super`;
+- a Regexp's match registers (`struct re_registers`, `RMATCH`): `ruby/re.h` has only the calls that go through the Ruby
+  methods, so strscan and date do not compile yet;
+- an IO's C struct (`rb_io_t`): `ruby/io.h` has only the calls that go through the Ruby methods;
 - `rb_eval_string`;
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;

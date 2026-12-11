@@ -36,7 +36,8 @@ struct LowerOptions {
   std::vector<std::string> gems;
   bool gems_set = false;
   std::vector<std::string> without_gems;
-  // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) to save static SRAM on MCUs.
+  // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) and the simple new's cells (a new
+  // calls initialize) to save static SRAM on MCUs.
   bool no_ic = false;
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.

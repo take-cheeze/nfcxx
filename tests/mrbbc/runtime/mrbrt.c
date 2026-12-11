@@ -1671,7 +1671,7 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
 
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. The
  * modules a class extends (mrbbc_include) follow its own singleton methods, the last extended first. */
-static MDef *find_sdef_chain(MClass *c, const char *name) {
+static MDef *find_sdef_chain_walk(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {
     MDef *d = find_def(c->sdefs, name);
     long i;
@@ -1684,6 +1684,23 @@ static MDef *find_sdef_chain(MClass *c, const char *name) {
     }
   }
   return NULL;
+}
+
+/* find_sdef_chain_walk through the method cache (see "lookup caches"), keyed by &c->sdefs: no class is at that address, so
+ * the singleton side of c has entries apart from its instance side, in the same table */
+static MDef *find_sdef_chain(MClass *c, const char *name) {
+  MethCache *e = &meth_cache[lookup_slot(&c->sdefs, name, METH_CACHE_SIZE)];
+  MDef *d;
+  if (e->cls == &c->sdefs && e->name == name && e->epoch == meth_epoch) return e->def;
+  d = find_sdef_chain_walk(c, name);
+  if (d != NULL && d->name == name) {
+    e->cls = &c->sdefs;
+    e->name = name;
+    e->def = d;
+    e->where = NULL;
+    e->epoch = meth_epoch;
+  }
+  return d;
 }
 
 /* alias (ALIAS) and alias_method (of two literal names) in a `class << obj` body (target is obj): the singleton method old of
@@ -2573,11 +2590,47 @@ static void private_const_error(const MClass *owner, const char *name) {
   mrbbc_raise("NameError", msg);
 }
 
+/* The constant cache (see "lookup caches"): keyed by the site's scope, which is a scope string (mrbbc_getconst_lex), NULL
+ * (mrbbc_getconst) or the class of an A::B read (mrbbc_getmcnst), and its name string (the lowered code's static strings).
+ * Valid while meth_epoch holds (a constant set, a class made or named, an include, a superclass, and every collection bump
+ * it). Only a found constant is cached; a NameError is raised each time. */
+typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define CONST_CACHE_SIZE 4096
+#else
+#define CONST_CACHE_SIZE 32
+#endif
+static ConstCache const_cache[CONST_CACHE_SIZE];
+
+static void getmcnst_walk(MV *dst, const MV *cbase, const char *name);
+/* name keys the cache by its address: a string that lives as long as the program (mrbbc_getmcnst_dyn for any other) */
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
+  ConstCache *e;
+  MV v;
+  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  e = &const_cache[lookup_slot(cls_of(cbase), name, CONST_CACHE_SIZE)];
+  if (e->scope == cls_of(cbase) && e->name == name && e->epoch == meth_epoch) {
+    *dst = e->val;
+    return;
+  }
+  /* a private constant raises in the walk, so it is never cached */
+  getmcnst_walk(&v, cbase, name);
+  e->scope = cls_of(cbase);
+  e->name = name;
+  e->val = v;
+  e->epoch = meth_epoch;
+  *dst = v;
+}
+
+void mrbbc_getmcnst_dyn(MV *dst, const MV *cbase, const char *name) {
+  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  getmcnst_walk(dst, cbase, name);
+}
+
+static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
   MClass *c, *core;
   MConst *e;
   char full[512];
-  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
   c = cls_of(cbase);
   e = const_find(c, name);
   if (e != NULL) {
@@ -2742,16 +2795,6 @@ void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
  * the top level (mrbbc_getconst). A scope that names no class is skipped. */
 static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
 
-/* A constant read in a lexical scope, through the constant cache (see "lookup caches"): keyed by the scope and name strings
- * of the site (the lowered code's static strings), valid while meth_epoch holds (a constant set, a class made or named, an
- * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
-typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define CONST_CACHE_SIZE 4096
-#else
-#define CONST_CACHE_SIZE 32
-#endif
-static ConstCache const_cache[CONST_CACHE_SIZE];
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
   MV v;
@@ -3564,6 +3607,9 @@ typedef struct Clo {
   long spread;
   /* A record of the caller's C frame (mrbbc_block_rec), not an object of the heap: mrbbc_blk_promote copies it to one */
   long stack;
+  /* A block made of a C function (mrbbc_cblock): a yield calls cfun with the yielded values, and cdata is its value */
+  MrbbcCBlockFn cfun;
+  MV cdata;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -3599,6 +3645,30 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
   if (keep != NULL) *keep = *dst;
+}
+
+/* A block whose body is a C function (mrbbc.h): no frame, id -1 (no parameter shape: Proc#arity is -1) */
+void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda) {
+  MV keep;
+  MrbbcGCFrame frame;
+  Clo *c;
+  mrbbc_gc_enter(&frame, &keep, 1);
+  keep = *data;
+  c = gc_alloc(GC_CLO, sizeof(Clo));
+  c->id = -1;
+  c->self = nil_value();
+  c->cfun = fn;
+  c->cdata = keep;
+  c->lambda = lambda;
+  c->lam_min = 0;
+  c->lam_max = -1;
+  set_obj(dst, MRBBC_BLK, c);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_cblock_data(MV *dst, const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->cfun == NULL) mrbbc_raise("TypeError", "not a block made of a C function");
+  *dst = clo_of(blk)->cdata;
 }
 
 /* The record of a block given to a program method that does not let it escape (mrbbc.h): a header and a Clo in the caller's
@@ -12378,6 +12448,10 @@ static void wi_record(WImg *w, WBuf *out, long k) {
       }
       case GC_CLO: {
         const Clo *c = p;
+        if (c->cfun != NULL) {
+          wi_refuse(w, "a block made of a C function (mrbbc_cblock)");
+          break;
+        }
         kind = WI_K_CLO;
         wb_byte(&b, flags);
         wb_sv(&b, c->id);
@@ -14304,6 +14378,12 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_gc_leave(&frame);
       return;
     }
+    if (clo_of(&roots[0])->cfun != NULL) {
+      /* a block made of a C function: the function takes the values and the block given to the yield */
+      clo_of(&roots[0])->cfun(ret, &roots[0], argv, argc, &roots[1]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
       method_invoke(ret, &roots[0], argv, argc);
@@ -14674,6 +14754,10 @@ void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, c
         mrbbc_raise("NotImplementedError", "Method#parameters of this method is not lowered yet");
       }
     }
+  } else if (c->cfun != NULL) {
+    /* a block made of a C function (CRuby's rb_proc_new and rb_block_call blocks): arity -1, [[:rest]] */
+    lambda = (int)c->lambda;
+    rest = 1;
   } else {
     line = shape_line(bshapes, c->id);
     if (line == NULL || line[0] == 'U') {
@@ -17393,6 +17477,31 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   roots[0] = *recv;
   roots[1] = new_ary_value(0);
   for (i = 0; i < n && i < ary_of(&roots[0])->len; i++) {
+    roots[2] = ary_of(&roots[0])->items[i];
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#last(n): a new Array of the last n elements (all of them when n is past the length) */
+void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int64_t n, i, len;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_last(dst, set_ary_, count));
+    return;
+  }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "last");
+  if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#last with a count of this kind is not lowered yet");
+  n = int_of(count);
+  if (n < 0) mrbbc_raise("ArgumentError", "negative array size");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  len = ary_of(&roots[0])->len;
+  for (i = n < len ? len - n : 0; i < ary_of(&roots[0])->len; i++) {
     roots[2] = ary_of(&roots[0])->items[i];
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
@@ -21742,6 +21851,7 @@ static void traverse(const void *p) {
       mark_obj(c->mowner);
       if (c->mhas_proc) mark_value(&c->mproc);
       mark_obj(c->mdm_owner);
+      if (c->cfun != NULL) mark_value(&c->cdata);
       break;
     }
     case GC_FOREIGN: {
@@ -21825,6 +21935,17 @@ static void scan_frames(const MrbbcGCFrame *top, const MV *const *prot, int prot
 static void fiber_mark_contexts(void);
 
 void mrbbc_gc_mark(const MV *v) { mark_value(v); }
+
+/* A word that may be an object's address (a C extension's word in its own memory: CRuby's rb_gc_mark_maybe), marked when it
+ * is one, as the conservative scan marks the words of the stack; under precise roots there is no set of addresses to ask,
+ * and the word is left. */
+void mrbbc_gc_mark_maybe(uintptr_t w) {
+#if MRBBC_GC_CONSERVATIVE
+  if (w != 0 && set_has((const void *)w)) mark_obj((const void *)w);
+#else
+  (void)w;
+#endif
+}
 
 static void mark_error_roots(const MrbbcGCFrame *top) {
   const MrbbcGCFrame *f;

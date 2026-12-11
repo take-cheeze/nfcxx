@@ -468,8 +468,9 @@ bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>
   mm->K = sh[K];
   mm->B = 1;
   for (size_t b : bs) mm->B *= sh[b];
-  // A DPAS tile is 8 x 16 x 8; a thinner product is a plain reduction.
-  return mm->M >= 8 && mm->N >= 16 && mm->K >= 8;
+  // A DPAS tile is 8 x 16 x 8; a thinner product is a plain reduction. M from 4 still pays: the rows past M read as zeros
+  // (the 2D block reads stop at the surface) and are not stored, and decode attention is M = query heads per KV head (6, 7).
+  return mm->M >= 4 && mm->N >= 16 && mm->K >= 8;
 }
 
 // The helper functions of the generated code (C and OpenCL C alike); the Int8 ones only when a node is Int8, so that other
@@ -562,9 +563,14 @@ class Renderer {
   MatmulPrecision mm_prec_ = MatmulPrecision::TF32;   // the operands' precision on DPAS
  public:
   void set_matmul_precision(MatmulPrecision p) { mm_prec_ = p; }
+  void set_half_inputs(const std::set<std::string>& names) { half_in_ = names; }
+  void set_half_outputs(const std::set<int>& roots) { half_out_ = roots; }
  private:
   std::set<std::string> used_;
   std::unordered_set<const UOp*> force_real_;     // matmul operands' bases, stored so the DPAS kernel loads them at strides
+  std::set<std::string> half_in_;                 // inputs given in 16 bits (OpenCLOptions::half_inputs)
+  std::set<int> half_out_;                        // roots stored in 16 bits (OpenCLOptions::half_outputs)
+  std::unordered_set<const UOp*> half_copy_;      // inputs given as outputs whose copy is stored in 16 bits (the input stays Float32)
   std::unordered_set<const UOp*> half_;           // Float32 nodes stored in 16 bits (fp16 or bf16): only 16-bit DPAS products read them
   // A Float32 GEMM operand that other kernels read too (or an input): a 16-bit copy (an identity Reshape stored in half_) that
   // the products whose 2D block reads can load it read instead. shadow_ maps the operand to its copy; owned_ holds the copies.
@@ -806,6 +812,7 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
   if (n->op == Op::Var) {
     const std::string in = "in_" + std::to_string(in_index_.at(n->name));
     used_.insert(in);
+    if (half_.count(n)) return "nfc_ld16(((__global const ushort*)" + in + ")[" + flat(idx, dims(n)) + "])";   // a half input
     return in + "[" + flat(idx, dims(n)) + "]";
   }
   if (is_movement(n->op)) return movement(n, idx, g);
@@ -1000,7 +1007,7 @@ VExpr Renderer::vexpr_op(const UOp* n, const Idx& idx, const std::vector<int>& c
 void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const std::vector<Dim>& dn, int depth) {
   std::ostringstream& o = body_;
   auto pad = [&](int d) { return std::string(static_cast<size_t>(d) * 2, ' '); };
-  const bool h = half_.count(n) > 0;   // stored in 16 bits
+  const bool h = half_.count(n) > 0 || half_copy_.count(n) > 0;   // stored in 16 bits
   const std::string store = h ? "((__global ushort*)" + out + ")[" + flat(idx, dn) + "]" : out + "[" + flat(idx, dn) + "]";
   auto put = [&](const std::string& v) { return h ? "nfc_st16(" + v + ")" : v; };
   if (!is_reduce(n->op)) {
@@ -1208,6 +1215,16 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   // with 4 x 4 tiles in 256 registers (B60, the 2048 x 8960 x 1536 projections of a layer).
   int TM = 4, TN = 2, WGM = 1, WGN = 4;
   if (k16) TN = 4, WGM = 2, WGN = 2;
+  // Few rows (decode: a row per draw): the default's 64 x 128 work-group tile leaves most of the product's columns to few
+  // work-groups and re-reads B per 64 rows. Thin column tiles over more work-groups, and the rows in one work-group, did
+  // better on the B60 with 16-bit operands (x @ w^T, Qwen2 1.5B and 7B projections and lm_head; within 8% of each shape's
+  // best tile): at 128 rows q/o_proj 42 -> 22 us, down_proj 230 -> 144, lm_head 3.3 -> 2.2 ms.
+  if (k16 && mm.M <= 128) {
+    if (mm.M <= 8) TM = 1, TN = 1, WGM = 1, WGN = 4;
+    else if (mm.M <= 32) TM = 2, TN = 1, WGM = 2, WGN = 2;
+    else if (mm.M <= 64) TM = 2, TN = 1, WGM = 4, WGN = 1;
+    else TM = 4, TN = 1, WGM = 4, WGN = 1;
+  }
   if (const char* g = std::getenv("NFCUOP_OPENCL_GEMM")) std::sscanf(g, "%d,%d,%d,%d", &TM, &TN, &WGM, &WGN);
   k.grf256 = TM * TN > 8;
   const std::string IX = ix_;
@@ -1230,7 +1247,10 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   const bool a2d = block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, hA ? 2 : 4), b2d = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, hB ? 2 : 4);
   // a 16-bit A contiguous along M: a transposed 32-bit read of its pairs (16 rows of k, 8 pairs of m) is two A tiles, lane = k
   const bool aT16 = k16 && hA && !a2d && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K, 2);
-  if ((hA && !a2d && !aT16) || (hB && !b2d)) throw Error("render_opencl: a 16-bit operand without a 2D block read");
+  // a 16-bit B contiguous along K (x @ w^T, w a 16-bit input): a transposed 32-bit read of its pairs (16 rows of n, 8 pairs of
+  // k) is the B tile itself, lane = n, element j = rows 2j and 2j + 1
+  const bool bT16 = k16 && hB && !b2d && block2d_surface(mm, mm.b, mm.k, mm.n, mm.K, mm.N, 2);
+  if ((hA && !a2d && !aT16) || (hB && !b2d && !bT16)) throw Error("render_opencl: a 16-bit operand without a 2D block read");
   // 16-bit operands the other way round (A contiguous along M, B along K): transposed 2D block reads of 16 rows x 8 columns
   // give lane = row, element = column, i.e. lane = k and element = m for A, lane = n and element = k for B (two per tile).
   const bool aT2d = k16 && !a2d && !hA && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K);
@@ -1241,8 +1261,8 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
   if (aT16 && TM % 2) throw Error("render_opencl: a 16-bit A^T needs an even number of row tiles");
   k.grf256 = TM * TN > 8;
   if (block2d) k.label += " [2d]";
-  if (a2d || b2d || aT2d || aT16 || bT2d)
-    k.label += std::string(" [2d") + (a2d ? " A" : aT2d || aT16 ? " A^T" : "") + (b2d ? " B" : bT2d ? " B^T" : "") + "]";
+  if (a2d || b2d || aT2d || aT16 || bT2d || bT16)
+    k.label += std::string(" [2d") + (a2d ? " A" : aT2d || aT16 ? " A^T" : "") + (b2d ? " B" : bT2d || bT16 ? " B^T" : "") + "]";
   if (hA || hB || hC) k.label += std::string(" [h") + (hA ? " A" : "") + (hB ? " B" : "") + (hC ? " C" : "") + "]";
   o << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n" << decls;
   o << "  const int l = get_sub_group_local_id();\n";
@@ -1332,6 +1352,12 @@ bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string
           o << in << "const int8 b" << tn << " = as_int8((ushort16)(";
           for (int j = 0; j < 16; j++) o << (j ? ", " : "") << cv << "(as_float(ub" << tn << ".s" << hx[j] << "))";
           o << "));\n";
+          continue;
+        }
+        if (bT16) {
+          o << in << "uint8 ub" << tn << ";\n" << in << "intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)B, " << mm.K * 2 << ", "
+            << mm.N << ", " << sBn * 2 << ", (int2)((int)(k0 / 2), (int)(n0 + " << 16 * tn << ")), (private uint*)&ub" << tn << ");\n";
+          o << in << "const int8 b" << tn << " = as_int8(ub" << tn << ");\n";
           continue;
         }
         if (bT2d) {
@@ -1991,20 +2017,25 @@ void Renderer::cl_finish(const std::vector<const UOp*>& temps, const ArenaPlan& 
       << "#define INT32_MAX 2147483647\n#define INT32_MIN (-2147483647 - 1)\n"
       << "#define INT64_MAX 9223372036854775807L\n#define INT64_MIN (-9223372036854775807L - 1)\n";
   src << c_helpers(std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; })) << "\n";
-  if (cl_prog_.xmx_kernels > 0 && mm_prec_ == MatmulPrecision::BF16)   // round to nearest even; NaN stays NaN
+  // the 16-bit helpers: for the XMX kernels, and for 16-bit inputs and outputs in a program without one
+  const bool any16 = cl_prog_.xmx_kernels > 0 || !half_out_.empty();
+  if (any16 && mm_prec_ == MatmulPrecision::BF16)   // round to nearest even; NaN stays NaN
     src << "#ifdef cl_intel_bfloat16_conversions\nstatic inline ushort nfc_bf16(float x) { return intel_convert_bfloat16_as_ushort(x); }\n#else\n"
         << "static inline ushort nfc_bf16(float x) { const uint u = as_uint(x); return x != x ? (ushort)0x7fc0 : (ushort)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }\n#endif\n\n";
-  if (cl_prog_.xmx_kernels > 0 && mm_prec_ == MatmulPrecision::FP16)
+  if (any16 && mm_prec_ == MatmulPrecision::FP16)
     src << "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\nstatic inline ushort nfc_f16(float x) { return as_ushort(convert_half_rte(x)); }\n\n";
-  if (cl_prog_.xmx_kernels > 0 && mm_prec_ == MatmulPrecision::FP16)   // a node stored in 16 bits (half_)
+  if (any16 && mm_prec_ == MatmulPrecision::FP16)   // a node stored in 16 bits (half_)
     src << "#define nfc_st16 nfc_f16\nstatic inline float nfc_ld16(ushort u) { return convert_float(as_half(u)); }\n\n";
-  if (cl_prog_.xmx_kernels > 0 && mm_prec_ == MatmulPrecision::BF16)
+  if (any16 && mm_prec_ == MatmulPrecision::BF16)
     src << "#define nfc_st16 nfc_bf16\nstatic inline float nfc_ld16(ushort u) { return as_float((uint)u << 16); }\n\n";
   for (size_t t = 0; t < temps.size(); t++) src << "#define NFC_OFF" << t << " " << plan.offsets.at(planner_name(t)) << "\n";
   cl_prog_.source = src.str() + "\n" + cl_src_.str();
   if (cl_src256_.tellp() > 0) cl_prog_.source256 = src.str() + "\n" + cl_src256_.str();
   cl_prog_.inputs = inputs_;
   cl_prog_.outputs = prog_.outputs;
+  for (const auto& kv : out_slot)   // the outputs stored in 16 bits (half_outputs)
+    if (half_.count(kv.first) || half_copy_.count(kv.first))
+      cl_prog_.outputs[static_cast<size_t>(kv.second)].half = mm_prec_ == MatmulPrecision::BF16 ? 'b' : 'h';
   cl_prog_.arena_bytes = prog_.arena_bytes;
   cl_prog_.temporaries = static_cast<int>(temps.size());
   for (const auto& d : dup) cl_prog_.copies.push_back({out_slot.at(d.first), d.second});
@@ -2126,7 +2157,9 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
           // operands a transposed 2D block read loads A^T as fast as the stored copy, so A is not copied; B^T read that way
           // ran at half the speed of the copy (13 against 26 TFLOPS on the B60), so B still is.
           const bool k16 = mm_prec_ != MatmulPrecision::TF32;
-          if (mm.b.st[mm.k] == 1 && mm.b.st[mm.n] != 1 && mm.M >= 256 && transpose(u->src[0]->src[1])) continue;
+          // a 16-bit input (half_inputs) is read where it is, with the transposed pair read
+          const bool b_half_in = k16 && mm.b.base->op == Op::Var && half_in_.count(mm.b.base->name);
+          if (mm.b.st[mm.k] == 1 && mm.b.st[mm.n] != 1 && mm.M >= 256 && !b_half_in && transpose(u->src[0]->src[1])) continue;
           if (mm.a.st[mm.m] == 1 && mm.a.st[mm.k] != 1 && mm.N >= 256 && !(k16 && block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K)) &&
               transpose(u->src[0]->src[0]))
             continue;
@@ -2185,7 +2218,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   // 2048 x 8960 x 1536 projections went from 26 to 42 TFLOPS that way. A kernel reads the stored nodes it reaches through
   // the ones it inlines.
   if (cl_ && xmx_ && mm_prec_ != MatmulPrecision::TF32 && !std::getenv("NFCUOP_OPENCL_NO_HALF")) {
-    std::unordered_map<const UOp*, int> reads, gemm_reads;
+    std::unordered_map<const UOp*, int> reads, gemm_reads, prod_reads;
     for (const UOp* r : order_) {
       if (!real_.count(r) || r->op == Op::Var || r->op == Op::Const) continue;
       std::unordered_set<const UOp*> rd, seen;
@@ -2201,8 +2234,11 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       MatMul mm;
       if (r->op != Op::ReduceSum || !match_matmul(r, &mm, &real_)) continue;
       if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
+      prod_reads[mm.a.base]++;
+      if (mm.b.base != mm.a.base) prod_reads[mm.b.base]++;
       const bool ok_a = block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) || block2d_surface(mm, mm.a, mm.m, mm.k, mm.M, mm.K, 2),
-                 ok_b = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2);
+                 ok_b = block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2) ||
+                        (mm.b.base->op == Op::Var && half_in_.count(mm.b.base->name) && block2d_surface(mm, mm.b, mm.k, mm.n, mm.K, mm.N, 2));
       if (mm.a.base == mm.b.base) {
         if (ok_a && ok_b) gemm_reads[mm.a.base]++;
       } else {
@@ -2214,6 +2250,34 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       if (real_.count(u) && u->dtype == DType::Float32 && !is_root.count(u) && u->op != Op::Var && u->op != Op::Const && reads[u] > 0 &&
           reads[u] == gemm_reads[u])
         half_.insert(u);
+    // inputs the caller gives in 16 bits (the caller's buffer holds nothing else): every product that reads one must load it
+    // with 16-bit block reads; other kernels (a Gather of an embedding table, a reduction) convert each element as they load it
+    for (const UOp* u : order_) {
+      if (u->op != Op::Var || !half_in_.count(u->name) || half_.count(u)) continue;
+      if (is_root.count(u))   // its readers would read the output's copy (a Float32 buffer) as 16 bits
+        throw Error("render_opencl: half input " + u->name + " is also an output (multiply it by a runtime 1 for a Float32 copy)");
+      if (u->dtype != DType::Float32 || reads[u] == 0 || prod_reads[u] != gemm_reads[u])
+        throw Error("render_opencl: half input " + u->name + " is read by " + std::to_string(prod_reads[u] - gemm_reads[u]) +
+                    " products that are not 16-bit DPAS products loading it with block reads");
+      half_.insert(u);
+      inputs_[static_cast<size_t>(in_index_.at(u->name))].half = mm_prec_ == MatmulPrecision::BF16 ? 'b' : 'h';
+    }
+    // outputs stored in 16 bits: a Float32 node with a kernel of its own, given once, read by no other kernel
+    for (int i : half_out_) {
+      if (i < 0 || i >= static_cast<int>(roots.size())) throw Error("render_opencl: half output " + std::to_string(i) + " is not an output");
+      const UOp* r = roots[static_cast<size_t>(i)];
+      // (an input's copy too: the other kernels would read the input from the copy's buffer)
+      if (r->dtype != DType::Float32 || r->op == Op::Const || !real_.count(r) || reads[r] > 0 ||
+          std::count(roots.begin(), roots.end(), r) > 1)
+        throw Error("render_opencl: half output " + std::to_string(i) +
+                    " must be a Float32 output (an input is copied) that no other kernel reads, given once");
+      if (r->op == Op::Var) {
+        if (half_.count(r)) throw Error("render_opencl: half output " + std::to_string(i) + " is a half input");
+        half_copy_.insert(r);   // the copy kernel stores 16 bits; readers of the input still read Float32
+      } else {
+        half_.insert(r);
+      }
+    }
     // the others: a 16-bit copy when a product that reads at least 8 times as many elements as the operand has can use it.
     // Converting in the product cost the 2048 x 8960 x 1536 projections of a layer's backward 40% of their speed on the B60;
     // the copy reads the operand once.
@@ -2569,8 +2633,22 @@ OpenCLProgram render_opencl(const std::vector<const UOp*>& roots, const OpenCLOp
   } literals;
   Renderer r(false, false, false, true, options.xmx);
   r.set_matmul_precision(options.matmul);
+  r.set_half_inputs(options.half_inputs);
+  if (!options.half_outputs.empty() && (!options.xmx || options.matmul == MatmulPrecision::TF32))
+    throw Error("render_opencl: half outputs need xmx with bf16 or fp16");
+  r.set_half_outputs(options.half_outputs);
   r.run(roots);
-  return r.take_opencl();
+  OpenCLProgram p = r.take_opencl();
+  for (int i : options.half_outputs)
+    if (!p.outputs.at(static_cast<size_t>(i)).half) throw Error("render_opencl: half output " + std::to_string(i) + " was not stored in 16 bits");
+  for (const std::string& h : options.half_inputs) {
+    bool found = false;
+    for (const CInput& in : p.inputs) found |= in.name == h && in.half;
+    if (!found)
+      throw Error("render_opencl: half input " + h + " is not an input read by 16-bit DPAS products (" +
+                  (options.xmx && options.matmul != MatmulPrecision::TF32 ? "no such input" : "needs xmx with bf16 or fp16") + ")");
+  }
+  return p;
 }
 
 void CModule::kernel_times(std::vector<double>& begin, std::vector<double>& end) const {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <set>
 
@@ -48,6 +49,8 @@ struct Api {
   cl_int (*EnqueueWriteBuffer)(handle, handle, cl_uint, size_t, size_t, const void*, cl_uint, const handle*, handle*);
   cl_int (*EnqueueReadBuffer)(handle, handle, cl_uint, size_t, size_t, void*, cl_uint, const handle*, handle*);
   cl_int (*EnqueueCopyBuffer)(handle, handle, handle, size_t, size_t, size_t, cl_uint, const handle*, handle*);
+  cl_int (*EnqueueCopyBufferRect)(handle, handle, handle, const size_t*, const size_t*, const size_t*, size_t, size_t, size_t, size_t,
+                                  cl_uint, const handle*, handle*);
   cl_int (*EnqueueFillBuffer)(handle, handle, const void*, size_t, size_t, size_t, cl_uint, const handle*, handle*) = nullptr;
   cl_int (*EnqueueNDRangeKernel)(handle, handle, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const handle*, handle*);
   cl_int (*Finish)(handle);
@@ -99,6 +102,7 @@ bool load_api(const std::string& library, Api* api, std::string* why) {
   sym("clEnqueueWriteBuffer", &a.EnqueueWriteBuffer);
   sym("clEnqueueReadBuffer", &a.EnqueueReadBuffer);
   sym("clEnqueueCopyBuffer", &a.EnqueueCopyBuffer);
+  sym("clEnqueueCopyBufferRect", &a.EnqueueCopyBufferRect);
   a.EnqueueFillBuffer = reinterpret_cast<decltype(a.EnqueueFillBuffer)>(dlsym(a.lib, "clEnqueueFillBuffer"));
   sym("clEnqueueNDRangeKernel", &a.EnqueueNDRangeKernel);
   sym("clFinish", &a.Finish);
@@ -191,6 +195,70 @@ std::vector<unsigned char> raw_of(const Array& a) {
   return raw;
 }
 
+// Float32 to 16 bits, rounded to nearest even: fp16 ('h', the device's convert_half_rte) or bf16 ('b').
+uint16_t to16(float f, char fmt) {
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  if (fmt == 'b') {
+    if ((x & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((x >> 16) | 0x40);   // NaN stays NaN
+    return static_cast<uint16_t>((x + 0x7fffu + ((x >> 16) & 1)) >> 16);
+  }
+  const uint32_t sign = (x >> 16) & 0x8000u, ax = x & 0x7fffffffu;
+  if (ax > 0x7f800000u) return static_cast<uint16_t>(sign | 0x7e00u);
+  if (ax >= 0x477ff000u) return static_cast<uint16_t>(sign | 0x7c00u);   // rounds past 65504: infinity
+  if (ax < 0x38800000u) {   // a subnormal half (or zero): the value in units of 2^-24, rounded to nearest even
+    const float a = std::fabs(f) * 16777216.0f;
+    const float r = std::nearbyint(a);
+    return static_cast<uint16_t>(sign | static_cast<uint32_t>(r));
+  }
+  const uint32_t m = ax + 0xfffu + ((ax >> 13) & 1);   // round the 13 dropped bits to nearest even
+  return static_cast<uint16_t>(sign | ((m - 0x38000000u) >> 13));
+}
+
+std::vector<unsigned char> raw16_of(const Array& a, char fmt) {
+  std::vector<unsigned char> raw(2 * a.data.size() + 8);
+  for (size_t k = 0; k < a.data.size(); k++) {
+    const uint16_t v = to16(static_cast<float>(a.data[k].f), fmt);
+    std::memcpy(raw.data() + 2 * k, &v, 2);
+  }
+  return raw;
+}
+
+// 16 bits (fp16 'h' or bf16 'b') to the Float32 value, exactly
+float from16(uint16_t v, char fmt) {
+  uint32_t x;
+  if (fmt == 'b') {
+    x = static_cast<uint32_t>(v) << 16;
+  } else {
+    const uint32_t sign = (v & 0x8000u) << 16, e = (v >> 10) & 0x1f, m = v & 0x3ffu;
+    if (e == 0) {   // zero or a subnormal half: m * 2^-24
+      const float f = static_cast<float>(m) * 5.9604644775390625e-8f;
+      std::memcpy(&x, &f, 4);
+      x |= sign;
+    } else if (e == 31) {
+      x = sign | 0x7f800000u | (m << 13);
+    } else {
+      x = sign | ((e + 112) << 23) | (m << 13);
+    }
+  }
+  float f;
+  std::memcpy(&f, &x, 4);
+  return f;
+}
+
+Array array16_of(const Shape& shape, const unsigned char* raw, char fmt) {
+  Array a;
+  a.dtype = DType::Float32;
+  a.shape = shape;
+  a.data.resize(static_cast<size_t>(numel(shape)));
+  for (size_t k = 0; k < a.data.size(); k++) {
+    uint16_t v;
+    std::memcpy(&v, raw + 2 * k, 2);
+    a.data[k].f = from16(v, fmt);
+  }
+  return a;
+}
+
 Array array_of(DType d, const Shape& shape, const unsigned char* raw) {
   Array a;
   a.dtype = d;
@@ -280,6 +348,15 @@ void OpenCLContext::write(void* buf, const void* src, size_t bytes, size_t offse
 
 void OpenCLContext::read(void* buf, void* dst, size_t bytes, size_t offset) {
   if (bytes) check(impl_->api.EnqueueReadBuffer(impl_->queue, buf, 1, offset, bytes, dst, 0, nullptr, nullptr), "clEnqueueReadBuffer");
+}
+
+void OpenCLContext::copy_rect(void* src, void* dst, size_t rows, size_t row_bytes, size_t src_offset, size_t src_pitch, size_t dst_offset,
+                              size_t dst_pitch) {
+  if (!rows || !row_bytes) return;
+  // offsets as origins in bytes on the first axis (with the pitches given, OpenCL adds origin[1] * pitch)
+  const size_t so[3] = {src_offset, 0, 0}, dor[3] = {dst_offset, 0, 0}, region[3] = {row_bytes, rows, 1};
+  check(impl_->api.EnqueueCopyBufferRect(impl_->queue, src, dst, so, dor, region, src_pitch, 0, dst_pitch, 0, 0, nullptr, nullptr),
+        "clEnqueueCopyBufferRect");
 }
 
 void OpenCLContext::copy(void* src, void* dst, size_t bytes, size_t src_offset, size_t dst_offset) {
@@ -381,8 +458,8 @@ std::shared_ptr<OpenCLModule> OpenCLModule::build_on(const OpenCLProgram& p, con
   // others keep 128 registers and twice the threads.
   if (!p.source256.empty()) I.program256 = build_program(p.source256, flags + " -cl-intel-256-GRF-per-thread");
   // buffers: inputs, outputs, arena
-  for (const CInput& in : p.inputs) I.bytes.push_back(static_cast<size_t>(numel(in.shape) * dtype_size(in.dtype)));
-  for (const COutput& out : p.outputs) I.bytes.push_back(static_cast<size_t>(numel(out.shape) * dtype_size(out.dtype)));
+  for (const CInput& in : p.inputs) I.bytes.push_back(static_cast<size_t>(numel(in.shape) * (in.half ? 2 : dtype_size(in.dtype))));
+  for (const COutput& out : p.outputs) I.bytes.push_back(static_cast<size_t>(numel(out.shape) * (out.half ? 2 : dtype_size(out.dtype))));
   I.bytes.push_back(static_cast<size_t>(p.arena_bytes));
   if (own)
     for (size_t b : I.bytes) {
@@ -422,7 +499,15 @@ void OpenCLModule::run_buffers(const std::vector<void*>& in, const std::vector<v
     for (size_t a = 0; a < kn.args.size(); a++)
       check(I.api.SetKernelArg(I.kernels[k], static_cast<cl_uint>(a), sizeof(handle), &bufs[static_cast<size_t>(kn.args[a])]), "clSetKernelArg");
   }
-  enqueue_on(bufs, false, wait);
+  // NFCUOP_OPENCL_PROFILE=1: time every kernel (each run then waits), summed per kernel and printed to stderr when the
+  // module goes away, with the kernels' labels
+  static const bool prof = std::getenv("NFCUOP_OPENCL_PROFILE") && std::string(std::getenv("NFCUOP_OPENCL_PROFILE")) != "0";
+  enqueue_on(bufs, prof, wait);
+  if (prof) {
+    prof_us_.resize(kernel_us_.size(), 0.0);
+    for (size_t k = 0; k < kernel_us_.size(); k++) prof_us_[k] += kernel_us_[k];
+    prof_runs_++;
+  }
 }
 
 void OpenCLModule::enqueue_all(bool profile) { enqueue_on(impl_->buffers, profile, true); }
@@ -468,7 +553,7 @@ std::vector<Array> OpenCLModule::run(const std::map<std::string, Array>& feeds) 
     const Array& a = it->second;
     if (a.dtype != in.dtype || a.shape != in.shape)
       throw Error("OpenCLModule: input " + in.name + " is " + name(in.dtype) + to_string(in.shape) + ", given " + name(a.dtype) + to_string(a.shape));
-    const std::vector<unsigned char> raw = raw_of(a);
+    const std::vector<unsigned char> raw = in.half ? raw16_of(a, in.half) : raw_of(a);   // a half input: rounded here
     if (I.bytes[k]) check(I.api.EnqueueWriteBuffer(I.queue, I.buffers[k], 1, 0, I.bytes[k], raw.data(), 0, nullptr, nullptr), "clEnqueueWriteBuffer");
   }
   enqueue_all(true);
@@ -478,7 +563,8 @@ std::vector<Array> OpenCLModule::run(const std::map<std::string, Array>& feeds) 
     std::vector<unsigned char> raw(I.bytes[ni + k] + 8);
     if (I.bytes[ni + k])
       check(I.api.EnqueueReadBuffer(I.queue, I.buffers[ni + k], 1, 0, I.bytes[ni + k], raw.data(), 0, nullptr, nullptr), "clEnqueueReadBuffer");
-    out.push_back(array_of(prog_.outputs[k].dtype, prog_.outputs[k].shape, raw.data()));
+    const COutput& o = prog_.outputs[k];
+    out.push_back(o.half ? array16_of(o.shape, raw.data(), o.half) : array_of(o.dtype, o.shape, raw.data()));   // a half output: widened
   }
   return out;
 }
@@ -506,6 +592,13 @@ double OpenCLModule::time_ms(int iters) {
 }
 
 OpenCLModule::OpenCLModule() = default;
-OpenCLModule::~OpenCLModule() = default;
+OpenCLModule::~OpenCLModule() {
+  if (!prof_runs_) return;
+  double total = 0;
+  for (double t : prof_us_) total += t;
+  std::fprintf(stderr, "[nfcuop profile] %zu kernels, %ld runs, %.1f us/run\n", prof_us_.size(), prof_runs_, total / prof_runs_);
+  for (size_t k = 0; k < prof_us_.size(); k++)
+    std::fprintf(stderr, "[nfcuop profile]   %8.1f us  %s\n", prof_us_[k] / prof_runs_, prog_.kernels[k].label.c_str());
+}
 
 }  // namespace nfcuop
