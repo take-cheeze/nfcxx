@@ -660,6 +660,11 @@ void mrbbc_gc_mark(const MV *v);
 void mrbbc_weakref_new(MV *dst, const MV *target);
 int mrbbc_weakref_get(MV *dst, const MV *ref);
 int mrbbc_weakref_alive(const MV *ref);
+/* the Ruby WeakRef (an instance of the builtin class WeakRef, whose reference is weak): WeakRef.new(target) is
+ * mrbbc_class_new; __getobj__ (WeakRef::RefError once collected) and weakref_alive? are the other two, on recv. */
+void mrbbc_weakref_make(MV *dst, const MV *target);
+void mrbbc_weakref_getobj(MV *dst, const MV *recv);
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv);
 /* the word marked when it is the address of an object (the conservative collector's test; nothing under precise roots) */
 void mrbbc_gc_mark_maybe(uintptr_t w);
 

@@ -3,6 +3,7 @@
  * weak reference is collected. It runs under mrbbc_run, as the program does. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "mrbrt.h"
 
@@ -39,6 +40,9 @@ void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc) {
 #define kept fr[3]
 #define cyc fr[4]
 #define w fr[5]
+#define inst fr[6]
+#define gobj fr[7]
+#define bl fr[8]
 
 /* the runtime's truth of a value (mrbrt.c), which the C header declares only for C++ */
 int mrbbc_truthy_ptr(const void *v);
@@ -57,13 +61,20 @@ static int same_as(const MV *v, const MV *other) {
   return mrbbc_truthy_ptr(&b) != 0;
 }
 
+/* the Ruby WeakRef's methods, run under mrbbc_protect: __getobj__ on a dead one, and on a receiver that is not a WeakRef */
+static void getobj_of(void *data) {
+  MV tmp;
+  mrbbc_weakref_getobj(&tmp, data);
+}
+
 static void body(MV *ret) {
-  MV fr[6];
+  MV fr[9];
   MrbbcGCFrame gf;
+  MrbbcCallError err;
   long i;
 
   (void)ret;
-  mrbbc_gc_enter(&gf, fr, 6);
+  mrbbc_gc_enter(&gf, fr, 9);
   mrbbc_gc_set_threshold(1L << 30);
 
   /* 1. A weak reference to a string held by no other value: after the string's last strong reference goes and a collection
@@ -114,6 +125,26 @@ static void body(MV *ret) {
   mrbbc_set_nil(&cyc);
   mrbbc_gc_collect();
   check(mrbbc_weakref_alive(&w) == 0, "a weak reference does not keep itself alive through its target");
+
+  /* 7. The Ruby WeakRef (mrbbc_weakref_make): an instance whose reference is weak. Its methods read the object while it
+   * lives, and once it is collected weakref_alive? is false and __getobj__ raises WeakRef::RefError. A receiver that is not
+   * a WeakRef has no such methods (NoMethodError). */
+  mrbbc_str_new(&kept, "ruby", 4);
+  mrbbc_weakref_make(&inst, &kept);
+  mrbbc_weakref_alive_p(&bl, &inst);
+  check(mrbbc_truthy_ptr(&bl) != 0, "WeakRef#weakref_alive? is true for a live object");
+  mrbbc_weakref_getobj(&gobj, &inst);
+  check(same_as(&gobj, &kept), "WeakRef#__getobj__ reads the object itself");
+  mrbbc_set_nil(&kept);
+  mrbbc_set_nil(&gobj);
+  mrbbc_gc_collect();
+  mrbbc_weakref_alive_p(&bl, &inst);
+  check(mrbbc_truthy_ptr(&bl) == 0, "WeakRef#weakref_alive? is false once the object is collected");
+  check(!mrbbc_protect(getobj_of, &inst, &err) && strcmp(err.kind, "WeakRef::RefError") == 0,
+        "WeakRef#__getobj__ raises WeakRef::RefError once the object is collected");
+  mrbbc_int_new(&bl, 1);
+  check(!mrbbc_protect(getobj_of, &bl, &err) && strcmp(err.kind, "NoMethodError") == 0,
+        "__getobj__ on a receiver that is not a WeakRef is NoMethodError");
 
   mrbbc_gc_leave(&gf);
 }

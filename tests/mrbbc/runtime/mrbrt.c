@@ -963,6 +963,49 @@ int mrbbc_weakref_alive(const MV *ref) {
   return mrbbc_weakref_get(&tmp, ref);
 }
 
+/* The Ruby WeakRef: an instance of the builtin class WeakRef whose ivar "ref" is the reference (the weak one, a foreign
+ * object). The instance is strong and its reference weak, so the instance does not keep the target alive. WeakRef.new(target)
+ * is mrbbc_class_new's (the lowering's new of the class, mrbbc_new_kind). */
+void mrbbc_weakref_make(MV *dst, const MV *target) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *target;
+  mrbbc_weakref_new(&roots[1], &roots[0]);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = builtin_cls(BC_WEAKREF);
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[2], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[2], "ref", &roots[1]);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* The reference of a WeakRef instance (its ivar "ref"); another receiver is NoMethodError, as the Fiber's methods */
+static void weakref_ref(MV *ref, const MV *recv, const char *name) {
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == builtin_cls(BC_WEAKREF)) {
+    mrbbc_getiv(ref, recv, "ref");
+    return;
+  }
+  mrbbc_no_method(recv, name);
+}
+
+/* __getobj__: the object the reference holds; WeakRef::RefError once it is collected (the weakref gem's message) */
+void mrbbc_weakref_getobj(MV *dst, const MV *recv) {
+  MV ref;
+  weakref_ref(&ref, recv, "__getobj__");
+  if (!mrbbc_weakref_get(dst, &ref)) mrbbc_raise("WeakRef::RefError", "Invalid Reference - probably recycled");
+}
+
+/* weakref_alive?: whether the object is still there (true for a reference to an immediate) */
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv) {
+  MV ref;
+  weakref_ref(&ref, recv, "weakref_alive?");
+  mrbbc_set_bool(dst, mrbbc_weakref_alive(&ref));
+}
+
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -2466,7 +2509,7 @@ static int core_name(const char *name) {
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
       "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
-      "NoMatchingPatternError"};
+      "NoMatchingPatternError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -2723,6 +2766,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
   if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
+  if (strcmp(name, "WeakRef") == 0) return builtin_cls(BC_WEAKREF);
+  if (strcmp(name, "WeakRef::RefError") == 0) return builtin_cls(BC_WEAKREF_REF_ERROR);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
   if (strcmp(name, "Mutex") == 0 || strcmp(name, "Thread::Mutex") == 0) return builtin_cls(BC_MUTEX);
@@ -8687,7 +8732,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
-                                                "NotImplementedError", "IOError", "EOFError"};
+                                                "NotImplementedError", "IOError", "EOFError", "WeakRef", "WeakRef::RefError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -8704,6 +8749,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a Regexp that does not compile (Regexp.new of a bad pattern) */
   if (k == BC_REGEXP_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* WeakRef::RefError: the weakref gem's error for a reference to a collected object */
+  if (k == BC_WEAKREF_REF_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* NotImplementedError is a ScriptError, outside StandardError: a bare rescue does not take it */
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
@@ -16640,11 +16687,12 @@ int mrbbc_is_class_new(const MV *recv) {
   return tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_CLASS);
 }
 
-/* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument), 2 for Hash.new(default), 3 for
- * Array.new (up to two arguments), 0 for any other receiver. */
+/* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument) and for WeakRef.new(target)
+ * (mrbbc_class_new makes either), 2 for Hash.new(default), 3 for Array.new (up to two arguments), 0 for any other receiver. */
 int mrbbc_new_kind(const MV *recv, long argc) {
   if (tag_of(recv) != MRBBC_CLS) return 0;
   if (cls_of(recv) == builtin_cls(BC_CLASS)) return argc <= 1 ? 1 : 0;
+  if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_HASH)) return 2;
   if (argc <= 2 && cls_of(recv) == builtin_cls(BC_ARRAY)) return 3;
   return 0;
@@ -16702,7 +16750,11 @@ void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val) {
 
 void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   MClass *c, *sup = object_cls();
-  (void)recv;
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF)) {
+    /* WeakRef.new(target): mrbbc_new_kind takes it only with one argument, which is the target here */
+    mrbbc_weakref_make(dst, superclass);
+    return;
+  }
   if (argc == 1) {
     if (tag_of(superclass) != MRBBC_CLS || cls_of(superclass)->is_module) mrbbc_raise("TypeError", "superclass must be a Class");
     sup = cls_of(superclass);
@@ -16752,6 +16804,8 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     mrbbc_class_exec(dst, blk);
     return;
   }
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF))
+    mrbbc_raise("NotImplementedError", "WeakRef.new with a block is not lowered yet");
   if (mrbbc_new_kind(recv, argc) != 1) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
   mrbbc_class_new(dst, recv, argc, superclass);
   mrbbc_class_exec(dst, blk);

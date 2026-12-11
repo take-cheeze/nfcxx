@@ -1,10 +1,25 @@
 # WeakRef in the mrbbc runtime
 
-Status: **runtime API, tested in C.** `mrbbc_weakref_new`, `mrbbc_weakref_get` and `mrbbc_weakref_alive`
-(`tests/mrbbc/runtime/mrbrt.c`, declared in `mrbrt.h`) give weak references to the runtime's objects. The
-lowering does not emit them yet, and the Ruby-level `WeakRef` (the `weakref` gem's `WeakRef.new`, `weakref_alive?`,
-`__getobj__`) is not wired. `ObjectSpace::WeakMap` is not built: a map needs key lookup and iteration, which costs more
-than the per-reference handles below.
+Status: **wired.** `mrbbc_weakref_new`, `mrbbc_weakref_get` and `mrbbc_weakref_alive` (`tests/mrbbc/runtime/mrbrt.c`,
+declared in `mrbrt.h`) are the C API. The Ruby class is the builtin `WeakRef` (with `WeakRef::RefError`):
+
+- `WeakRef.new(target)`: the lowering's `new` of the class (`mrbbc_new_kind` gives 1 for one argument, and
+  `mrbbc_class_new` makes the reference with `mrbbc_weakref_make`). A block is refused (NotImplementedError).
+- `ref.__getobj__`: the object, or `WeakRef::RefError` ("Invalid Reference - probably recycled") once it is collected
+  (`mrbbc_weakref_getobj`).
+- `ref.weakref_alive?`: true while the object lives, true for a reference to an immediate (`mrbbc_weakref_alive_p`).
+
+The lowering sends the last two by name (as Fiber#alive?), unless the program defines a method of that name. A
+receiver that is not a WeakRef raises NoMethodError. The instance is an ordinary object whose ivar `ref` holds the
+foreign reference, so the instance keeps no object alive; the reference is the weak part.
+
+Not done: the weakref gem's delegation (`WeakRef` is not a `Delegator`, so other methods are not forwarded to the
+object), `weakref_alive?` and `__getobj__` only (no `method_missing`), and `ObjectSpace::WeakMap` (see below). The
+program's `require "weakref"` is not needed: the class is builtin.
+
+Checks: `tests/mrbbc/runtime/weak_test.c` (step 7: the Ruby methods, RefError, NoMethodError on another receiver) and
+`tests/mrbbc/lower/weakref_ruby.rb` (value 8, 4 and 16, and with `MRBBC_GC_THRESHOLD=1`). `ObjectSpace::WeakMap` is not
+built: a map needs key lookup and iteration, which costs more than the per-reference handles below.
 
 ## The design
 
@@ -31,7 +46,7 @@ value layout) or nil with 0 once the object is collected. A value that is not a 
   sweep clears its references. The cost is that one object per weak target.
 - A reference to an object of a C frame's slot (`mrbbc_new_stack`) is refused with ArgumentError: the collector never
   frees those, so nothing would clear the reference.
-- Cycles: a weak reference breaks a cycle only when the program or the lowering makes the back-edge weak. Reference
+- Cycles: a weak reference breaks a cycle only when the program makes the back-edge weak (WeakRef.new). Reference
   counting alone would still leak the cycle without that.
 
 ## Checks
