@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -1411,6 +1412,38 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   put("UNIX", "1");
   put("CMAKE_HOST_UNIX", "1");
   put("CMAKE_HOST_SYSTEM_NAME", "Linux");
+#endif
+  // The compiler and system variables that project() sets once a language is enabled, from the host the engine was built
+  // for (no compiler is run): the same values as CMake on this host with the same compiler (the CMAKE_CXX_* ones are
+  // what CMake reports for c++, not a path). They are what the usual checks and macro configurations branch on.
+#if defined(__clang__)
+  put("CMAKE_CXX_COMPILER_ID", "Clang");
+  put("CMAKE_C_COMPILER_ID", "Clang");
+  put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__) + "." +
+                                        std::to_string(__clang_patchlevel__));
+#elif defined(__GNUC__)
+  put("CMAKE_CXX_COMPILER_ID", "GNU");
+  put("CMAKE_C_COMPILER_ID", "GNU");
+  put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +
+                                        std::to_string(__GNUC_PATCHLEVEL__));
+#elif defined(_MSC_VER)
+  put("CMAKE_CXX_COMPILER_ID", "MSVC");
+  put("CMAKE_C_COMPILER_ID", "MSVC");
+  put("CMAKE_CXX_COMPILER_VERSION", std::to_string(_MSC_VER / 100) + "." + std::to_string(_MSC_VER % 100));
+#endif
+#if defined(__APPLE__)
+  put("CMAKE_SYSTEM_NAME", "Darwin");
+#elif defined(_WIN32)
+  put("CMAKE_SYSTEM_NAME", "Windows");
+#else
+  put("CMAKE_SYSTEM_NAME", "Linux");
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+  put("CMAKE_SYSTEM_PROCESSOR", "x86_64");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  put("CMAKE_SYSTEM_PROCESSOR", "aarch64");
+#elif defined(__i386__) || defined(_M_IX86)
+  put("CMAKE_SYSTEM_PROCESSOR", "i686");
 #endif
 }
 

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -2142,6 +2143,88 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
     std::string p = I.abs_path(I.dir_of(t)->binary, outp);
     make_dirs(dirname_of(p));
     write_text(p, configure(I, t, content, at_only, esc), false);
+  } else if (sub == "CHMOD" || sub == "CHMOD_RECURSE") {
+    // file(CHMOD <files>... [DIRECTORY <dirs>...] [PERMISSIONS <perm>...] [FILE_PERMISSIONS ...] [DIRECTORY_PERMISSIONS ...])
+    // Permissions as CMake's names; the files and directories are as given (relative to the current binary directory).
+#if defined(__unix__) || defined(__APPLE__)
+    auto bits = [&](const std::vector<std::string>& names, unsigned& out) {
+      static const std::pair<const char*, unsigned> table[] = {
+          {"OWNER_READ", 0400}, {"OWNER_WRITE", 0200}, {"OWNER_EXECUTE", 0100}, {"GROUP_READ", 040},
+          {"GROUP_WRITE", 020}, {"GROUP_EXECUTE", 010}, {"WORLD_READ", 04},    {"WORLD_WRITE", 02},
+          {"WORLD_EXECUTE", 01}};
+      for (const std::string& n : names) {
+        bool found = false;
+        for (const auto& e : table)
+          if (n == e.first) { out |= e.second; found = true; break; }
+        if (!found && n != "SETUID" && n != "SETGID") err("file CHMOD does not recognize permission " + n);
+      }
+    };
+    enum Part { Files, Dirs, Perm, FilePerm, DirPerm } part = Files;
+    std::vector<std::string> files, dirs, perm, fperm, dperm;
+    for (std::size_t k = 1; k < a.size(); ++k) {
+      const std::string& x = a[k];
+      if (x == "DIRECTORY") part = Dirs;
+      else if (x == "PERMISSIONS") part = Perm;
+      else if (x == "FILE_PERMISSIONS") part = FilePerm;
+      else if (x == "DIRECTORY_PERMISSIONS") part = DirPerm;
+      else if (part == Files) files.push_back(x);
+      else if (part == Dirs) dirs.push_back(x);
+      else if (part == Perm) perm.push_back(x);
+      else if (part == FilePerm) fperm.push_back(x);
+      else dperm.push_back(x);
+    }
+    // PERMISSIONS is the default for files and directories; FILE_PERMISSIONS and DIRECTORY_PERMISSIONS replace it.
+    unsigned pm = 0, fmode = 0, dmode = 0;
+    bits(perm, pm);
+    fmode = pm;
+    dmode = pm;
+    if (!fperm.empty()) { fmode = 0; bits(fperm, fmode); }
+    if (!dperm.empty()) { dmode = 0; bits(dperm, dmode); }
+    bool recurse = sub == "CHMOD_RECURSE";
+    bool set_files = !perm.empty() || !fperm.empty(), set_dirs = !perm.empty() || !dperm.empty();
+    auto apply_file = [&](const std::string& p, unsigned mode) {
+      struct stat st;
+      if (stat(p.c_str(), &st) != 0) err("file CHMOD failed to stat:\n  " + p);
+      if (S_ISDIR(st.st_mode)) return;
+      if (chmod(p.c_str(), mode) != 0) err("file CHMOD failed for:\n  " + p);
+    };
+    std::function<void(const std::string&)> walk = [&](const std::string& dir) {
+      DIR* d = opendir(dir.c_str());
+      if (!d) return;
+      while (struct dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        std::string c = dir + "/" + n;
+        struct stat st;
+        if (lstat(c.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+          if (set_dirs && dmode) chmod(c.c_str(), dmode);
+          walk(c);
+        } else if (set_files && fmode) {
+          chmod(c.c_str(), fmode);
+        }
+      }
+      closedir(d);
+    };
+    for (const std::string& f : files) {
+      std::string p = I.abs_path(base, f);
+      if (recurse) {
+        struct stat st;
+        if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+          if (set_dirs && dmode) chmod(p.c_str(), dmode);
+          walk(p);
+        }
+        else if (set_files && fmode) apply_file(p, fmode);
+      } else if (set_files && fmode) {
+        apply_file(p, fmode);
+      }
+    }
+    for (const std::string& dname : dirs) {
+      std::string p = I.abs_path(base, dname);
+      if (set_dirs && dmode && chmod(p.c_str(), dmode) != 0) err("file CHMOD failed for directory:\n  " + p);
+      if (recurse) walk(p);
+    }
+#endif
   } else if (sub == "SIZE") {
     need(a, 3, "file");
     std::string data;

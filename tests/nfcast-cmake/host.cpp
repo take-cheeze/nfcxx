@@ -1,6 +1,7 @@
 // nfcast-cmake's dependency graph and host API: plain CMake whose execute_process calls run at the same time, in the order
 // and with the errors CMake would give; host commands that suspend, live variables, properties and the cache shared
 // between tasks.
+#include <sys/stat.h>
 #include <stdlib.h>
 
 #include <chrono>
@@ -552,7 +553,37 @@ forever()
   CHECK(r.error.find("Maximum recursion depth") != std::string::npos);
 }
 
+// The compiler and system variables project() sets, and file(CHMOD) with explicit and recursive permissions.
+static void presets_and_chmod() {
+  std::string dir = temp_dir();
+  State S(dir, dir + "/bin");
+  Result r = S.exec("project(P CXX)\nset(id \"${CMAKE_CXX_COMPILER_ID}\")\nset(sys \"${CMAKE_SYSTEM_NAME}\")");
+  CHECK(r.ok());
+  std::string id = S.get("id").value_or("");
+  CHECK(id == "GNU" || id == "Clang" || id == "MSVC");
+  CHECK(S.get("CMAKE_CXX_COMPILER_VERSION").value_or("").find('.') != std::string::npos);
+  CHECK(S.get("sys").value_or("") == "Linux" || S.get("sys").value_or("") == "Darwin" || S.get("sys").value_or("") == "Windows");
+#if defined(__unix__) || defined(__APPLE__)
+  std::string f = dir + "/f.txt", sub = dir + "/tree";
+  Result w = S.exec("file(WRITE \"" + f + "\" x)\nfile(MAKE_DIRECTORY \"" + sub + "/a\")\nfile(WRITE \"" + sub + "/a/g\" y)");
+  CHECK(w.ok());
+  Result c = S.exec("file(CHMOD \"" + f + "\" PERMISSIONS OWNER_READ OWNER_WRITE)");
+  CHECK(c.ok());
+  struct stat st;
+  CHECK(stat(f.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+  Result rc = S.exec("file(CHMOD_RECURSE \"" + sub + "\" DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE FILE_PERMISSIONS OWNER_READ GROUP_READ WORLD_READ)");
+  CHECK(rc.ok());
+  CHECK(stat((sub + "/a/g").c_str(), &st) == 0 && (st.st_mode & 0777) == 0444);
+  CHECK(stat(sub.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+  CHECK(stat((sub + "/a").c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+  Result bad = S.exec("file(CHMOD \"" + f + "\" PERMISSIONS NOT_A_BIT)");
+  CHECK(!bad.ok());
+#endif
+  std::printf("presets and chmod done\n");
+}
+
 int main() {
+  presets_and_chmod();
   parallel();
   ordering();
   failing();

@@ -178,7 +178,7 @@ Inside `cmake_language(CALL execute_process ...)` the process is run to its end 
 | Flow | `if`, `foreach` (`RANGE`, `IN LISTS/ITEMS/ZIP_LISTS`), `while`, `break`, `continue`, `function`, `macro`, `block`, `return`, `include`, `add_subdirectory`, `cmake_language` (`CALL`, `EVAL CODE`, `GET_MESSAGE_LOG_LEVEL`), `cmake_minimum_required`, `cmake_policy`, `project` |
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
 | Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries` |
-| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
+| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
 | Processes | `execute_process` (through the graph) |
 | Accepted, no effect | `add_custom_command`, `add_dependencies`, `enable_testing`, `enable_language`, `install` |
 
@@ -213,7 +213,9 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
 
 ## Limitations
 
-- No generator and no compiler checks: `project()` sets the project variables but tests no compiler, and `find_package`
+- No generator and no compiler checks: `project()` sets the project variables, and the compiler and system variables come from
+  the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
+  `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing, and `find_package`
   finds nothing (it sets `<Pkg>_FOUND` to 0; with `REQUIRED` it fails). `try_compile`, `FetchContent` and CMake's own
   modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative paths.
 - Generator expressions are not evaluated.
