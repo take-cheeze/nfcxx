@@ -26,7 +26,7 @@ end
 # PATHB_SSA_TIMES=1: the wall time of each phase on stderr (docs/notes/pathb-ssa-build.md, "Performance"). Output unchanged.
 $phase_times = ENV["PATHB_SSA_TIMES"].to_s.empty? ? nil : []
 $phase_t0 = $phase_last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-$phase_objs = GC.stat(:total_allocated_objects)
+$phase_objs = $phase_times ? GC.stat(:total_allocated_objects) : 0
 
 def phase_lap(name)
   return unless $phase_times
@@ -57,7 +57,6 @@ require_relative "pathb-ssa-qbe"
 require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
 require "digest"
-require "strscan"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
@@ -116,14 +115,13 @@ def read_atom(t)
                    end
 end
 
-# A StringScanner, not String#scan: skip_until finds the same matches (TOKEN_RE from where the last one ended), and a
-# parenthesis needs no string of its own (scan made two objects per token: 4 million in a 2 MB module).
+# String#scan over TOKEN_RE (no capture groups, so each match is its token). It is what the mrbbc lowering supports: a
+# StringScanner is not (the compiled helper stops at the first token).
 def read_forms(text)
   stack = []
   cur = []
-  ss = StringScanner.new(text)
-  while ss.skip_until(TOKEN_RE)
-    c = ss.matched_size == 1 ? text.getbyte(ss.pos - 1) : 0
+  text.scan(TOKEN_RE) do |t|
+    c = t.bytesize == 1 ? t.getbyte(0) : 0
     if c == 40 # (
       stack.push(cur)
       cur = []
@@ -135,7 +133,6 @@ def read_forms(text)
       cur << done
       normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
     else
-      t = ss.matched
       cur << ($read_atoms_mode == atom_mode && $read_atoms[t] || read_atom(t))
     end
   end
