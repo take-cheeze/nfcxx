@@ -529,7 +529,7 @@ def convert(forms, live, file)
 
   # one level of nesting (flatten(1)): the mrbbc lowering of this script refuses flatten with an argument
   flat = []
-  output.each { |x| flat.concat(x) }
+  output.each { |x| x.is_a?(Array) ? flat.concat(x) : flat << x }
   flat
 rescue Unsupported, Fail => e
   warn "pathb-ssa: #{e.message}"
