@@ -1176,6 +1176,7 @@ jobs:
           # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_host_backend.rb
           MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
           MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb

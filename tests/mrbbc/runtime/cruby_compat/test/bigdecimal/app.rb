@@ -2,6 +2,12 @@
 # loaded: the program requires the extension by its feature.
 require 'bigdecimal'
 
+# a call no method answers reaches the program's method_missing, whose super is the NoMethodError (a method of BigDecimal:
+# the lowering refuses a call of a name no program defines on a receiver of a native class otherwise)
+class BigDecimal
+  def method_missing(name, *args) = super
+end
+
 def show(label)
   value = yield
   puts "#{label}: #{value.is_a?(String) ? value : value.inspect}"
@@ -35,3 +41,4 @@ show('sign') { BigDecimal('-3.5').abs.to_s }
 show('split') { BigDecimal('-123.45e3').split }
 show('hash') { { BigDecimal('1.0') => 1 }[BigDecimal('1')] }
 show('sqrt') { BigDecimal('2').sqrt(30).to_s }
+show('nomethod') { BigDecimal('1').frobnicate }

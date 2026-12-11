@@ -134,7 +134,7 @@ module MrbcRbNative
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
     lower = ScriptWorldMrbbcBuild.ensure_lower
     cap = ScriptWorldMrbbcBuild.method(:capture)
-    uv = Shellwords.split(cap.call('pkg-config', '--cflags', '--libs', 'libuv'))
+    uv = MrbbcRuntimeCache.host_libraries(cap)
     onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     output = File.expand_path(output)
     FileUtils.mkdir_p(File.dirname(output))
@@ -159,7 +159,7 @@ module MrbcRbNative
       prism_flags = ['-std=c99', *Shellwords.split(ENV.fetch('PRISM_CFLAGS', '-O2')), "-I#{File.join(gem_root, 'include')}"]
       objects = begin
         removed = MrbbcRuntimeCache.removed_gems(lower, ScriptWorldMrbbcBuild.gem_args)
-        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags),
+        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), *MrbbcRuntimeCache.host_objects(cc, cflags),
          *prism_c_sources.map { |src| MrbbcRuntimeCache.object(cc, src, prism_flags) },
          MrbbcRuntimeCache.object(cc, File.join(HERE, 'prism_native.c'), [*cflags, "-I#{runtime}", *prism_flags.drop(1)])]
       rescue MrbbcRuntimeCache::Error => e

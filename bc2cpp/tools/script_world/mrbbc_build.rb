@@ -85,7 +85,7 @@ module ScriptWorldMrbbcBuild
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
     qbe = self.qbe
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
-    uv = Shellwords.split(capture('pkg-config', '--cflags', '--libs', 'libuv'))
+    uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     FileUtils.mkdir_p(output)
@@ -116,7 +116,7 @@ module ScriptWorldMrbbcBuild
         # BC2CPP_MRBBC_UNUSED_GEMS=1: and the gems the program cannot name, which its lowering took out (its RITE file)
         unused = ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1' && !lowered ? ['--without-unused-gems', File.join(dir, 'program.mrb')] : []
         removed = MrbbcRuntimeCache.removed_gems(lower, gem_args + unused)
-        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags)]
+        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), *MrbbcRuntimeCache.host_objects(cc, cflags)]
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end
@@ -127,8 +127,9 @@ module ScriptWorldMrbbcBuild
         loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), File.join(root, 'scripts/pathb-qbe-emit.rb')]
         inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
                                                 File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
-                      c_dependencies(cc, cflags, ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'mrbrt_uv.c', 'uv_driver.c']
-                                                  .map { |c| File.join(runtime, c) }),
+                      c_dependencies(cc, [*cflags, "-I#{runtime}"],
+                                     ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
+                                       MrbbcRuntimeCache.host_sources),
                       [qbe, lower, onig_lib], lower_sources)
       end
       File.rename(exe, File.join(output, target))
