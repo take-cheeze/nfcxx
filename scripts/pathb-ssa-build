@@ -527,7 +527,10 @@ def convert(forms, live, file)
   output, = convert_module(forms, live, emit)
   error_exit("pathb-ssa.rb failed on #{file}") if output.nil?   # a function did not verify (the message is on stderr)
 
-  output.flatten(1)
+  # one level of nesting (flatten(1)): the mrbbc lowering of this script refuses flatten with an argument
+  flat = []
+  output.each { |x| flat.concat(x) }
+  flat
 rescue Unsupported, Fail => e
   warn "pathb-ssa: #{e.message}"
   error_exit("pathb-ssa.rb failed on #{file}")
