@@ -64,7 +64,7 @@ int mrbbc_uv_test(const char *path, const char *method) {
 }
 
 int mrbbc_uv_open_flags(const char *path, int flags, int perm) {
-  int fd = open(path, flags, perm);
+  int fd = open(path, flags | O_CLOEXEC, perm); /* as libuv opens */
   return fd < 0 ? FAIL() : fd;
 }
 
@@ -376,4 +376,19 @@ int mrbbc_uv_errno_known(const char *name) {
   for (i = 0; errno_names[i].name != NULL; i++)
     if (strcmp(errno_names[i].name, name) == 0) return 1;
   return strcmp(name, "ECHILD") == 0;
+}
+
+int mrbbc_uv_symlink(const char *from, const char *to) { return symlink(from, to) == 0 ? 0 : FAIL(); }
+int mrbbc_uv_writable_dir(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
+}
+int mrbbc_uv_mkdtemp(char *tmpl) { return mkdtemp(tmpl) != NULL ? 0 : FAIL(); }
+int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
+  if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
+  if (opts->out_fd != 1 && dup2(opts->out_fd, 1) < 0) return -errno;
+  if (opts->err_fd != 2 && dup2(opts->err_fd, 2) < 0) return -errno;
+  if (opts->env != NULL) environ = opts->env;
+  execvp(opts->file, opts->args);
+  return -errno;
 }

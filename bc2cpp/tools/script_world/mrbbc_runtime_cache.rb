@@ -17,6 +17,27 @@ module MrbbcRuntimeCache
   ROOT = File.expand_path('../../..', __dir__)
   RUNTIME = File.join(ROOT, 'tests/mrbbc/runtime')
 
+  # The host layer a hosted build links (mrbrt_uv.h), by MRBBC_HOST_BACKEND: libuv (the default), posix, or the path of
+  # a C file of the caller's own, which mrbrt_host_default.c completes.
+  def self.host_backend = ENV['MRBBC_HOST_BACKEND'].to_s.empty? ? 'libuv' : ENV['MRBBC_HOST_BACKEND']
+
+  def self.host_sources
+    case host_backend
+    when 'libuv' then [File.join(RUNTIME, 'mrbrt_uv.c')]
+    when 'posix' then [File.join(RUNTIME, 'mrbrt_posix.c')]
+    else [File.join(RUNTIME, 'mrbrt_host_default.c'), File.expand_path(host_backend)]
+    end
+  end
+
+  # pkg-config's compiler and linker words for the host layer; run is the caller's command capture
+  def self.host_libraries(run)
+    host_backend == 'libuv' ? run.call('pkg-config', '--cflags', '--libs', 'libuv').split : []
+  end
+
+  def self.host_objects(cc, flags)
+    host_sources.map { |source| object(cc, source, [*flags, "-I#{RUNTIME}"]) }
+  end
+
   # A failed compile: the compiler's output is the message.
   class Error < StandardError; end
 

@@ -45,9 +45,11 @@ Extensions keep VALUEs in C local variables. The collector must therefore scan t
 `test/run.sh` does all three. It builds each test extension once with CRuby's `mkmf` and once against this layer. It runs
 the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs must match. The extensions are:
 - `test/cxtest`, which exercises the API;
+- `test/regmatch`, which reads a dead String's bytes across an ALLOCV buffer (under MRBBC_GC_THRESHOLD=1 a collection
+  would free them; a small buffer is on the C stack, as CRuby's is, so none runs there);
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
-  part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, bcrypt (its own
+  part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, date (`date_core`, with the stand-ins below), bcrypt (its own
   crypt_blowfish, no libcrypt), nio4r (the ByteBuffer and a Selector with no Monitor: the runtime has no descriptors to
   select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
   side of `Racc::Parser` as a stub in the program), and ffi (its `ffi_c`, against the system libffi: the program calls libc's
@@ -60,6 +62,12 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   reads constants its Ruby part defines (json's `JSON::NaN`, oj's `Oj::ParseError`), the test's `app.rb` defines them,
   and the features the Init requires are empty files in the test's `lib/` (CRuby's `-I` finds them; the layer's `require`
   is a no-op for them).
+  date (date 3.6.0's `ext/date`, the `date_core` feature, unmodified) is the test with stand-ins for what the runtime lacks,
+  all in `test/date/app.rb`, each guarded by `unless defined?(...)` so that CRuby's own is used there: a `Rational` class
+  and `Kernel#Rational`, which the layer's `rb_rational_new` and `rb_Rational` call (its arithmetic, comparison, `coerce`,
+  `to_s` as CRuby's `n/d`; normalized by the gcd); and Date's `< > <= >= == between?` (the runtime has no `Comparable`
+  value, so the layer's `rb_include_module` skips the nil module that date includes). The program prints only what both
+  give alike: no Rational is printed.
 
 An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is
 an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run;
@@ -105,8 +113,11 @@ These raise `NotImplementedError` or do not link:
 - a Regexp's struct `RRegexp` (`RREGEXP(re)->usecnt`): an extension uses the `rb_reg_onig_match` path (strscan's
   HAVE_RB_REG_ONIG_MATCH) instead. A match's registers are Onigmo's `struct re_registers`, and a Regexp's pattern is
   compiled by the layer from its source (`RREGEXP_PTR`, cached);
-- Rational: the runtime has no Rational class, so `rb_rational_*` raise NotImplementedError. date's `Init_date_core`
-  builds `Rational(1, 2)`, so date does not load (its gem is not in `gems.txt`); Marshal (`rb_marshal_load`) likewise;
+- Rational: the runtime has no Rational class, so `rb_rational_new` and `rb_Rational` call the program's `Kernel#Rational`
+  (raise NoMethodError when it has none); `rb_rational_num` and `rb_rational_den` call its `numerator` and `denominator`.
+  Marshal (`rb_marshal_load`) is not supported;
+- `String#[]=` (through `rb_funcall`) takes an Integer start and length of an ASCII String only (date's parse and strptime
+  remove a matched part with it); a Range index or a non-ASCII String raises NotImplementedError;
 - an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
   a runtime IO has no descriptor a selector can wait on;
 - `rb_eval_string`;

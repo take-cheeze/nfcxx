@@ -216,12 +216,20 @@ void ruby_malloc_size_overflow(size_t count, size_t elsize) __attribute__((noret
 #define ZALLOC RB_ZALLOC
 #define REALLOC_N RB_REALLOC_N
 #define ALLOCA_N(type, n) ((type *)alloca(sizeof(type) * (n)))
-/* ALLOCV: a heap buffer here (CRuby's may be on the stack); the VALUE that owns it is a String holding the bytes */
+/* ALLOCV: CRuby puts a small buffer on the C stack (alloca), where no collection runs: an extension's pointers into the
+ * bytes it copies from stay valid while it allocates, though the VALUE that owns those bytes is dead by then (date's s3e
+ * copies a month's digits this way). So a small buffer is alloca'd here too. A big one is a heap buffer, the VALUE that
+ * owns it a String holding the bytes. */
+#define CX_ALLOCV_STACK 4096
 void *rb_alloc_tmp_buffer(volatile VALUE *store, long len);
 void *rb_alloc_tmp_buffer_with_count(volatile VALUE *store, size_t len, size_t count);
 void rb_free_tmp_buffer(volatile VALUE *store);
-#define RB_ALLOCV(v, n) rb_alloc_tmp_buffer(&(v), (long)(n))
-#define RB_ALLOCV_N(type, v, n) ((type *)rb_alloc_tmp_buffer_with_count(&(v), sizeof(type) * (size_t)(n), (size_t)(n)))
+#define RB_ALLOCV(v, n) \
+  ((long)(n) <= CX_ALLOCV_STACK ? ((v) = 0, alloca((size_t)(n))) : rb_alloc_tmp_buffer(&(v), (long)(n)))
+#define RB_ALLOCV_N(type, v, n) \
+  ((type *)(sizeof(type) * (size_t)(n) <= CX_ALLOCV_STACK \
+              ? ((v) = 0, alloca(sizeof(type) * (size_t)(n))) \
+              : rb_alloc_tmp_buffer_with_count(&(v), sizeof(type) * (size_t)(n), (size_t)(n))))
 #define RB_ALLOCV_END(v) rb_free_tmp_buffer(&(v))
 #define ALLOCV RB_ALLOCV
 #define ALLOCV_N RB_ALLOCV_N

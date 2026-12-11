@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+/* MRBBC_HOST_IO=1: the runtime's file, directory, environment and child process calls go to the host layer of
+ * mrbrt_uv.h: link one backend, mrbrt_uv.c (libuv), mrbrt_posix.c (POSIX calls), or your own with mrbrt_host_default.c
+ * for what it does not define. MRBBC_LIBUV is the older name of the same switch. */
+#if defined(MRBBC_HOST_IO) && !defined(MRBBC_LIBUV)
+#define MRBBC_LIBUV MRBBC_HOST_IO
+#endif
+
 enum mrbbc_tag {
   MRBBC_NIL = 0,
   MRBBC_FALSE = 1,
@@ -262,6 +269,11 @@ void mrbbc_set_native_hook(MrbbcNativeHook hook);
 /* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
 MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* dup and clone of an object whose class an extension gives an allocator (the CRuby layer's rb_define_alloc_func): the hook
+ * makes a new object of recv's class in made and returns 1, and the runtime then copies recv's ivars the made object does not
+ * have and runs initialize_copy; 0 (no allocator) is the plain copy. NULL when no layer installs one. */
+typedef int (*MrbbcDupAllocHook)(MV *made, const MV *recv);
+void mrbbc_set_dup_alloc_hook(MrbbcDupAllocHook hook);
 /* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
  * whose mrb_get_args format has no ':' (and as the arity check counts them). */

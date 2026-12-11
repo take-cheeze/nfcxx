@@ -34,7 +34,8 @@ module NfcastRbBuild
     ["nfcast-rb host 1", "hosted #{hosted?}", "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}",
      "cc-version #{tool_version(cc)}", "cxx #{cxx}", "cxx-version #{tool_version(cxx)}",
      "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "cxxflags #{ENV.fetch('NFCAST_RB_CXXFLAGS', '')}",
-     "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}", "root #{ROOT}"]
+     "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}", "root #{ROOT}",
+     "host-backend #{MrbbcRuntimeCache.host_backend}"]
   end
 
   # OUT is built, and its stamp's digest is that of the current settings and inputs (it refreshes OUT's time when only the
@@ -44,14 +45,14 @@ module NfcastRbBuild
   def build(out = DEFAULT)
     out = File.expand_path(out)
     cap = ScriptWorldMrbbcBuild.method(:capture)
-    uv = hosted? ? Shellwords.split(cap.call('pkg-config', '--cflags', '--libs', 'libuv')) : []
+    uv = hosted? ? MrbbcRuntimeCache.host_libraries(cap) : []
     onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     value = ENV.fetch('MRBBC_VALUE', '8')
     abort 'nfcast-rb: MRBBC_VALUE must be 8' unless value == '8'
     cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", *(hosted? ? ['-DMRBBC_LIBUV=1'] : []),
               *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
     objects = MrbbcRuntimeCache.runtime_objects(cc, cflags)
-    objects << MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags) if hosted?
+    objects.concat(MrbbcRuntimeCache.host_objects(cc, cflags)) if hosted?
     src = File.join(ROOT, 'lib/ast/rb')
     FileUtils.mkdir_p(File.dirname(out))
     sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp')]
@@ -63,9 +64,9 @@ module NfcastRbBuild
              '-o', "#{out}.tmp")
     File.rename("#{out}.tmp", out)
     runtime = File.join(ROOT, 'tests/mrbbc/runtime')
-    c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, *(hosted? ? ['mrbrt_uv.c'] : [])]
-              .map { |c| File.join(runtime, c) }
-    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *ScriptWorldMrbbcBuild.c_dependencies(cc, cflags, c_files), onig_lib,
+    c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values].map { |c| File.join(runtime, c) }
+    c_files += MrbbcRuntimeCache.host_sources if hosted?
+    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *ScriptWorldMrbbcBuild.c_dependencies(cc, [*cflags, "-I#{runtime}"], c_files), onig_lib,
               __FILE__, File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_build.rb'),
               File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb')]
     NfcxxMrbbc.write_stamp(out, settings, inputs.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq)
