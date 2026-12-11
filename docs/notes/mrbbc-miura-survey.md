@@ -320,6 +320,6 @@ plan are the measure to compare against.
   all. The stack objects of the plan are a step towards it; vec and nn would gain on the field reads and writes.
 - **Stack objects in blocks with a nested block, in bodies with a catch table, and in a main program that makes a
   closure**: these frames now keep their objects on the heap.
-- **The 4-byte value of a 64-bit target**: the stack-object and return-slot paths assume a value as wide as a pointer.
+- **The 4-byte value of a 64-bit target** (`--value=4 --pointer=8`): stack objects are not made there yet.
 - **`BLOCK` values reused**: a `BLOCK` (as opposed to a `LAMBDA`) made again at the same site still allocates a new
   closure each time.
