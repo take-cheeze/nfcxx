@@ -318,6 +318,10 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
+  // --direct-static-sends (direct_static_prepare): what could subclass a class, or bind a name other than its one definition
+  bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
+  std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
+  std::set<std::string> direct_no_bind;         // a name an alias makes
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
   // is nullptr -> its instance variable and whether it is the writer; and the methods each such call defines, by its site
   // (the class body and the pc), as (name, number, writer).
@@ -657,6 +661,8 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
+bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
@@ -4596,6 +4602,116 @@ bool file_io_read(const std::string &name) {
   return names.count(name) != 0;
 }
 
+// --direct-static-sends. A self call of a name in a method of a class binds to the one method of that name in the program
+// with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
+//  - the caller is an instance method of a class body (not a block, which may run under instance_eval), and the target is
+//    an instance method of the same class body (lexical scope equal), not pruned;
+//  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
+//  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
+//    expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
+//  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
+//    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
+// The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
+std::string last_name_segment(const std::string &scope) {
+  const std::size_t p = scope.find_last_of(":|");
+  return p == std::string::npos ? scope : scope.substr(p + 1);
+}
+
+void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
+  static const std::set<std::string> disabling = {"refine",   "using",        "prepend",     "extend",       "eval",
+                                                  "instance_eval", "class_eval", "module_eval", "remove_method",
+                                                  "undef_method",  "alias_method", "singleton_class"};
+  std::vector<const mrb::Irep *> todo{&root};
+  bool class_const = false, new_with_arg = false;
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      switch (in.op) {
+        case mrb::OP_CLASS: {
+          // the superclass R[a+1]: LOADNIL (none), or a constant whose last name a subclass would name
+          const unsigned sup = in.args[0] + 1;
+          bool known = false;
+          for (std::size_t j = i; j-- > 0 && i - j <= 6 && !known;) {
+            const mrb::Insn &w = insns[j];
+            if (w.args.empty() || w.args[0] != sup) continue;
+            known = true;
+            if (w.op == mrb::OP_LOADNIL) break;
+            if (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) {
+              sh.direct_no_subclass.insert(sym_at(*irep, w.args[1], w.pc));
+            } else {
+              sh.direct_disabled = true;
+            }
+          }
+          if (!known) sh.direct_disabled = true;
+          break;
+        }
+        case mrb::OP_MODULE:
+          sh.direct_no_subclass.insert(sym_at(*irep, in.args[1], in.pc));
+          break;
+        case mrb::OP_ALIAS:
+          sh.direct_no_bind.insert(sym_at(*irep, in.args[0], in.pc));
+          break;
+        case mrb::OP_UNDEF:
+          sh.direct_disabled = true;
+          break;
+        case mrb::OP_SETCONST: case mrb::OP_SETMCNST: {
+          // a constant bound to another class (C = D): a subclass through C is a subclass of D, so D's name is poisoned
+          for (std::size_t j = i; j-- > 0 && i - j <= 6;) {
+            if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
+            if (insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST)
+              sh.direct_no_subclass.insert(sym_at(*irep, insns[j].args[1], insns[j].pc));
+            break;
+          }
+          break;
+        }
+        case mrb::OP_GETCONST:
+          if (sym_at(*irep, in.args[1], in.pc) == "Class") class_const = true;
+          break;
+        case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB: {
+          const std::string name = sym_at(*irep, in.args[1], in.pc);
+          if (disabling.count(name) != 0) sh.direct_disabled = true;
+          if (name == "new" && in.args[2] != 0) new_with_arg = true;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+  if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
+}
+
+// The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
+int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
+  if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
+  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+  const auto caller = sh.lexical.find(&c.irep);
+  if (caller == sh.lexical.end() || caller->second.empty()) return -1;
+  if (sh.direct_no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  // the numbers emit_method_branches tests for the name
+  std::set<int> ids;
+  const auto named = sh.methods_named.find(name);
+  if (named != sh.methods_named.end()) ids.insert(named->second.begin(), named->second.end());
+  const bool writer = !name.empty() && name.back() == '=';
+  if (attr_ident(writer ? name.substr(0, name.size() - 1) : name)) {
+    const int dyn = writer ? sh.dyn_writer : sh.dyn_reader;
+    if (dyn >= 0) ids.insert(dyn);
+  }
+  if (sh.dm_id >= 0) ids.insert(sh.dm_id);
+  if (ids.size() != 1) return -1;
+  const int m = *ids.begin();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[m];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  const auto home = sh.lexical.find(body);
+  if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  return m;
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
@@ -5199,7 +5315,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic;
+  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name) : -1;
+  const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
   std::ostringstream saved_body;
@@ -5217,7 +5334,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       sd_kw = ca.kw;
       std::swap(c.body, saved_body);
     } else {
-      if (g_no_ic) {
+      if (direct_m >= 0) {
+        // (the proof of direct_static_target: the method is the one this name is, so the branches test a constant)
+        c.line("(let " + id + " int (const int " + num(direct_m) + "))");
+        g_direct_sites.insert({&c.irep, in.pc});
+      } else if (g_no_ic) {
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
           c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(a) + " @\"" +
                  symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
@@ -15975,9 +16096,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+        const int direct_m = direct_static_target(sh, c, name);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
-        if (g_shared_dispatch && g_no_ic) {
+        if (g_shared_dispatch && g_no_ic && direct_m < 0) {
           sh.user_call_kw = true;
           sh.find_and_call = true;
           if (n != 15 && k != 15) {
@@ -16014,7 +16136,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const std::string id = c.fresh();
           const std::string blk =
               in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
-          if (g_no_ic) {
+          if (direct_m >= 0) {
+            // (the proof of direct_static_target: the method is the one this name is, so the branches test a constant)
+            c.line("(let " + id + " int (const int " + num(direct_m) + "))");
+            g_direct_sites.insert({&c.irep, in.pc});
+          } else if (g_no_ic) {
             c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
                    "\" " + ca.argc + " " + ca.kw + "))");
           } else {
@@ -17762,6 +17888,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
+  g_direct_static_sends = options.direct_static_sends;
+  g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -17782,6 +17910,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
@@ -17941,6 +18070,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
+  g_direct_static_sends = options.direct_static_sends;
+  g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -17957,6 +18088,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
     std::string name;
@@ -18237,6 +18369,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
+  if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   std::ostringstream out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes
