@@ -164,7 +164,9 @@
     NFCXX_BACKEND=pathb tests/ast/run.sh
     tests/nfcast-py/run.sh
     tests/nfcast-cmake/run.sh
-    # the -m32 find_library case looks for libm and libz in the i386 multiarch directory (/usr/lib/i386-linux-gnu)
+    # the -m32 find_library case looks for libm and libz in the i386 multiarch directory (/usr/lib/i386-linux-gnu); the
+    # gcc-multilib packages are amd64-arch builds, so the i386 architecture and its dev packages are added here
+    sudo dpkg --add-architecture i386; sudo apt-get update -qq || true
     sudo apt-get install -y -q g++-multilib gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib libc6-dev:i386 zlib1g-dev:i386
     NFCAST_PY_FLAGS=-m32 tests/nfcast-py/run.sh
     NFCAST_CMAKE_FLAGS=-m32 tests/nfcast-cmake/run.sh
