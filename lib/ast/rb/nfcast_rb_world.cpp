@@ -93,6 +93,11 @@ const char kPrelude[] =
 
 namespace {
 
+// COMPACT_IR: the lowering's inline paths and per-site caches speed compiled code, but the interpreter has to build their
+// nodes and walk them: calls to the runtime instead load twice as fast and run method-heavy code faster. (Not
+// --shared-dispatch or --flat-dispatch: a shared dispatcher interprets slower.)
+const char* const interpreted_flags = " --no-ic --no-flt-inline --no-enter-inline --no-send-ic-inline";
+
 // ---- IR_CACHE (PipelineCompiler) ----
 
 std::string file_stamp(const std::string& path) {
@@ -161,7 +166,7 @@ PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_p
   const char* dir = std::getenv("NFCAST_RB_IR_CACHE");
   if (dir && *dir && own_dir(dir)) {
     cache_ = dir;
-    tools_ = tool_identity(mrbc_, lower_);
+    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags;
   }
 }
 
@@ -214,7 +219,7 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     cleanup();
     return false;
   }
-  cmd = quote(lower_) + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
+  cmd = quote(lower_) + interpreted_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
         " --native-methods=" + quote(names) + " " + quote(rite) + " > " + quote(out) + " 2> " + quote(log);
   st = std::system(cmd.c_str());
   if (st != 0 || !read_file(out, ir)) {
