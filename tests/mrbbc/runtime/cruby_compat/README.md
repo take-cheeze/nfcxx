@@ -50,7 +50,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, bcrypt (its own
   crypt_blowfish, no libcrypt), nio4r (the ByteBuffer and a Selector with no Monitor: the runtime has no descriptors to
   select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
-  side of `Racc::Parser` as a stub in the program). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
+  side of `Racc::Parser` as a stub in the program), and raindrops (its core `Raindrops` class only: the Linux-only Init,
+  which is inet_diag and tcp_info, needs `Socket` and real sockets, so `-U__linux__` leaves it out). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
   `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs
   the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s
   flags.
@@ -92,8 +93,11 @@ an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at
 
 ## Not supported
 
+`st_table` (ruby/st.h) is implemented as a chained table with CRuby's insertion order, numtable and strtable semantics, and the
+table's entries are malloc'd: they are not collector roots, and the struct is opaque (`num_entries` is not exposed).
+
 These raise `NotImplementedError` or do not link:
-- `rb_call_super`;
+- `rb_call_super` (raindrops' `InetDiagSocket.new` needs it, with a Socket);
 - a Regexp's struct `RRegexp` (`RREGEXP(re)->usecnt`): an extension uses the `rb_reg_onig_match` path (strscan's
   HAVE_RB_REG_ONIG_MATCH) instead. A match's registers are Onigmo's `struct re_registers`, and a Regexp's pattern is
   compiled by the layer from its source (`RREGEXP_PTR`, cached);

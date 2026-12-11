@@ -219,6 +219,23 @@ static cx_data *cx_data_ensure(VALUE obj) {
   return cx_data_of(obj);
 }
 
+/* A dup of an object with C data: the runtime's dup copies the instance variables, so the copy shares the source's data
+ * box. CRuby's dup allocates the copy (the allocator makes its own data) and then calls initialize_copy. When a native
+ * initialize_copy finds its receiver sharing the source's data, the receiver gets a fresh box from the allocator first. */
+static void cx_dup_renew(VALUE self, VALUE src) {
+  cx_data *d = cx_data_of(self);
+  if (d == NULL || d != cx_data_of(src)) return;
+  rb_alloc_func_t fn = rb_get_alloc_func(rb_obj_class(self));
+  if (fn == NULL) return;
+  VALUE made = fn(rb_obj_class(self));
+  MV m = mv(made), box, o = mv(self), nil;
+  mrbbc_getiv(&box, &m, cx_data_ivar);
+  if (mrbbc_tag(&box) != MRBBC_FOREIGN) return;
+  mrbbc_setiv(&o, cx_data_ivar, &box);
+  mrbbc_set_nil(&nil);
+  mrbbc_setiv(&m, cx_data_ivar, &nil);
+}
+
 /* ---- the native hook ---- */
 static VALUE cx_call_fn(cx_method *m, VALUE self, long argc, VALUE *argv) {
   typedef VALUE (*f0)(VALUE);
@@ -258,6 +275,7 @@ static int cx_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
   volatile VALUE self = val(argv[0]);
   VALUE *args = alloca(sizeof(VALUE) * (size_t)(argc + 1));
   for (long i = 0; i < argc; i++) args[i] = val(argv[i + 1]);
+  if (argc == 1 && m->mid == rb_intern("initialize_copy")) cx_dup_renew(self, args[0]);
   char here;
   cx_prune(&here + 1);  /* a dead entry at this very address (an earlier call's) goes too */
   if (cx_frame_n == cx_frame_cap) {
@@ -3542,4 +3560,145 @@ VALUE rb_struct_new(VALUE klass, ...) {
   for (long i = 0; i < n; i++) args[i] = va_arg(ap, VALUE);
   va_end(ap);
   return rb_class_new_instance((int)n, args, klass);
+}
+
+/* ---- st_table (ruby/st.h): a chained hash table whose entries keep their insertion order, as CRuby's do ---- */
+typedef struct st_entry {
+  st_data_t key, record;
+  st_index_t hash;
+  struct st_entry *bnext;        /* the bucket's chain */
+  struct st_entry *prev, *next;  /* the table's insertion order */
+} st_entry;
+struct st_table {
+  const struct st_hash_type *type;
+  st_index_t num_entries, nbins;  /* nbins is a power of two */
+  st_entry **bins;
+  st_entry *head, *tail;
+};
+static int st_num_compare(st_data_t a, st_data_t b) { return a != b; }
+static st_index_t st_num_hash(st_data_t n) { return (st_index_t)n * 0x9E3779B97F4A7C15ull; }
+static int st_str_compare(st_data_t a, st_data_t b) { return strcmp((const char *)a, (const char *)b); }
+static st_index_t st_str_hash(st_data_t p) {
+  const unsigned char *s = (const unsigned char *)p;
+  st_index_t h = 1469598103934665603ull;  /* FNV-1a */
+  for (; *s; s++) h = (h ^ *s) * 1099511628211ull;
+  return h;
+}
+static const struct st_hash_type st_numhash_type = {st_num_compare, st_num_hash};
+static const struct st_hash_type st_strhash_type = {st_str_compare, st_str_hash};
+
+static void st_rehash(st_table *t, st_index_t nbins) {
+  st_entry **bins = calloc(nbins, sizeof *bins), *e;
+  if (bins == NULL) rb_memerror();
+  for (e = t->head; e != NULL; e = e->next) {
+    st_index_t i = e->hash & (nbins - 1);
+    e->bnext = bins[i];
+    bins[i] = e;
+  }
+  free(t->bins);
+  t->bins = bins;
+  t->nbins = nbins;
+}
+st_table *st_init_table_with_size(const struct st_hash_type *type, st_index_t size) {
+  st_table *t = calloc(1, sizeof *t);
+  st_index_t n = 8;
+  if (t == NULL) rb_memerror();
+  while (n < size) n <<= 1;
+  t->type = type;
+  st_rehash(t, n);
+  return t;
+}
+st_table *st_init_table(const struct st_hash_type *type) { return st_init_table_with_size(type, 0); }
+st_table *st_init_numtable(void) { return st_init_table(&st_numhash_type); }
+st_table *st_init_numtable_with_size(st_index_t size) { return st_init_table_with_size(&st_numhash_type, size); }
+st_table *st_init_strtable(void) { return st_init_table(&st_strhash_type); }
+st_table *st_init_strtable_with_size(st_index_t size) { return st_init_table_with_size(&st_strhash_type, size); }
+
+static st_entry *st_find(st_table *t, st_data_t key, st_index_t hash) {
+  st_entry *e;
+  for (e = t->bins[hash & (t->nbins - 1)]; e != NULL; e = e->bnext)
+    if (e->hash == hash && t->type->compare(key, e->key) == 0) return e;
+  return NULL;
+}
+static void st_unlink(st_table *t, st_entry *e) {
+  st_entry **p = &t->bins[e->hash & (t->nbins - 1)];
+  while (*p != e) p = &(*p)->bnext;
+  *p = e->bnext;
+  if (e->prev != NULL) e->prev->next = e->next;
+  else t->head = e->next;
+  if (e->next != NULL) e->next->prev = e->prev;
+  else t->tail = e->prev;
+  t->num_entries--;
+  free(e);
+}
+int st_lookup(st_table *t, st_data_t key, st_data_t *value) {
+  st_entry *e = st_find(t, key, t->type->hash(key));
+  if (e == NULL) return 0;
+  if (value != NULL) *value = e->record;
+  return 1;
+}
+/* an existing key keeps its entry and gets the new value: returns 1 (as CRuby's), else makes an entry and returns 0 */
+int st_insert(st_table *t, st_data_t key, st_data_t value) {
+  st_index_t hash = t->type->hash(key), i;
+  st_entry *e = st_find(t, key, hash);
+  if (e != NULL) {
+    e->record = value;
+    return 1;
+  }
+  e = calloc(1, sizeof *e);
+  if (e == NULL) rb_memerror();
+  e->key = key;
+  e->record = value;
+  e->hash = hash;
+  e->prev = t->tail;
+  if (t->tail != NULL) t->tail->next = e;
+  else t->head = e;
+  t->tail = e;
+  i = hash & (t->nbins - 1);
+  e->bnext = t->bins[i];
+  t->bins[i] = e;
+  t->num_entries++;
+  if (t->num_entries > t->nbins) st_rehash(t, t->nbins * 2);
+  return 0;
+}
+void st_add_direct(st_table *t, st_data_t key, st_data_t value) { (void)st_insert(t, key, value); }
+int st_delete(st_table *t, st_data_t *key, st_data_t *value) {
+  st_entry *e = st_find(t, *key, t->type->hash(*key));
+  if (e == NULL) {
+    if (value != NULL) *value = 0;
+    return 0;
+  }
+  *key = e->key;
+  if (value != NULL) *value = e->record;
+  st_unlink(t, e);
+  return 1;
+}
+/* the callback's ST_DELETE removes the entry it was called for; ST_STOP ends the walk */
+int st_foreach(st_table *t, st_foreach_callback_func *func, st_data_t arg) {
+  st_entry *e = t->head;
+  while (e != NULL) {
+    st_entry *next = e->next;
+    int r = func(e->key, e->record, arg);
+    if (r == ST_STOP) break;
+    if (r == ST_DELETE) st_unlink(t, e);
+    e = next;
+  }
+  return 0;
+}
+void st_clear(st_table *t) {
+  st_entry *e = t->head;
+  while (e != NULL) {
+    st_entry *next = e->next;
+    free(e);
+    e = next;
+  }
+  t->head = t->tail = NULL;
+  t->num_entries = 0;
+  memset(t->bins, 0, sizeof *t->bins * t->nbins);
+}
+void st_free_table(st_table *t) {
+  if (t == NULL) return;
+  st_clear(t);
+  free(t->bins);
+  free(t);
 }
