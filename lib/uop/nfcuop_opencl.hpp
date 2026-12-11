@@ -27,6 +27,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,6 +44,14 @@ enum class MatmulPrecision { TF32, BF16, FP16 };
 struct OpenCLOptions {
   bool xmx = true;   // matmuls as DPAS kernels, when the pattern matches
   MatmulPrecision matmul = MatmulPrecision::TF32;
+  // Float32 inputs the caller gives in 16 bits, in the matmul's format (fp16 or bf16; its CInput::half says which): weights
+  // kept on the device in 16 bits, read with no conversion kernel. Each must be read only by 16-bit DPAS products that load
+  // it with 2D block reads; render_opencl throws otherwise, and for TF32 or no XMX.
+  std::set<std::string> half_inputs;
+  // Outputs (indices into the roots) stored in 16 bits, in the matmul's format, rounded to nearest even: a weight's 16-bit
+  // copy written on the device. Each must be a Float32 node that has a kernel of its own and that no other kernel reads;
+  // render_opencl throws otherwise, and for TF32 or no XMX.
+  std::set<int> half_outputs;
 };
 
 // One kernel of the program, in the order they run.
@@ -99,6 +108,10 @@ class OpenCLContext {
   void write(void* buf, const void* src, size_t bytes, size_t offset = 0);   // blocking
   void read(void* buf, void* dst, size_t bytes, size_t offset = 0);          // blocking
   void copy(void* src, void* dst, size_t bytes, size_t src_offset = 0, size_t dst_offset = 0);
+  // `rows` rows of `row_bytes` each, from src (rows `src_pitch` bytes apart, from src_offset) to dst (`dst_pitch` apart, from
+  // dst_offset): clEnqueueCopyBufferRect, e.g. a decode step's keys [rows, 1, head_dim] into column p of a KV cache
+  void copy_rect(void* src, void* dst, size_t rows, size_t row_bytes, size_t src_offset, size_t src_pitch, size_t dst_offset,
+                 size_t dst_pitch);
   void zero(void* buf, size_t bytes);
   void finish();
   void* scratch(size_t bytes);   // the shared arena, at least `bytes` long
@@ -150,6 +163,8 @@ class OpenCLModule {
   OpenCLProgram prog_;
   std::string device_name_;
   std::vector<double> kernel_us_;
+  std::vector<double> prof_us_;   // NFCUOP_OPENCL_PROFILE: each kernel's time summed over run_buffers calls
+  long prof_runs_ = 0;
 };
 
 }  // namespace nfcuop

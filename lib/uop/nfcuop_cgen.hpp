@@ -46,12 +46,14 @@ struct CInput {
   std::vector<std::string> syms;   // dynamic programs: the symbol of each dimension, "" for an integer or a polynomial; empty otherwise
   std::vector<Poly> dims;          // dynamic programs: each dimension as a polynomial in the symbols (an integer, a symbol or a polynomial);
                                    // empty otherwise
+  char half = 0;                   // OpenCL: a Float32 input given in 16 bits (OpenCLOptions::half_inputs): 'h' fp16, 'b' bf16
 };
 struct COutput {
   DType dtype;
   Shape shape;                     // the representative shape
   std::vector<std::string> syms;   // dynamic programs: the symbol of each dimension, as for CInput
   std::vector<Poly> dims;          // dynamic programs: each dimension as for CInput
+  char half = 0;                   // OpenCL: a Float32 output stored in 16 bits (OpenCLOptions::half_outputs): 'h' fp16, 'b' bf16
 };
 
 struct CProgram {
