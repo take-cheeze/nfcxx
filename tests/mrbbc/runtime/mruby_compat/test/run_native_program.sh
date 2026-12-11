@@ -21,7 +21,7 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 work=${TMPDIR:-/tmp}/native-program.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
-export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit
+export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit,collect,marked
 OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value="$value" ${MRBBC_BC2CPP_FLAGS:-} "$here/native_program/app.rb" > "$work/app.ir"
 $ruby_cmd scripts/pathb-qbe-emit.rb "$work/app.ir" > "$work/app.ssa"
 build/qbe/qbe "$work/app.ssa" > "$work/app.s"

@@ -19,10 +19,8 @@ world_cases() {
   # The SSA inputs, from the IR of the repository (the unmodified pathb-ssa.rb under CRuby; an IR it cannot convert has none).
   ssa=build/bc2cpp/pathb_ssa_structurize
   rm -rf "$ssa"; mkdir -p "$ssa"
-  for ir in $(find tests/pathb-ir tests/gpu/device -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-    n=$(basename "$ir" .ir)
-    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$ssa/$n.ssa" 2>/dev/null || rm -f "$ssa/$n.ssa"
-  done
+  "${RUBY:-ruby}" tests/bc2cpp/pathb_ssa_inputs.rb convert "$ssa" \
+    $(find tests/pathb-ir tests/gpu/device -maxdepth 1 -name '*.ir' | LC_ALL=C sort) || return 1 # on every core
   printf '(' > "$ssa/malformed_open.ssa"                       # an unbalanced "(": malformed SSA (status 1)
   printf '(ssa-function' > "$ssa/malformed_trunc.ssa"           # a form that never closes (status 1)
   : > "$ssa/empty.ssa"                                          # no forms: nothing written
@@ -44,8 +42,8 @@ if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
     { echo "FAIL mrbbc pathb_ssa_structurize: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_ssa_structurize.mrbbc.cases
-  RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-ssa-structurize.rb \
+  RUBY=$ruby_bin world_cases > "$cases" || { echo "FAIL mrbbc pathb_ssa_structurize: making the cases failed"; exit 1; }
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-ssa-structurize.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "$(ls -S "$ssa"/*.ssa | head -1)" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ssa_structurize: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_ssa_structurize"
@@ -73,7 +71,7 @@ jobs=$(nproc 2>/dev/null || echo 4)
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-ssa-structurize: building the probe mrbc failed"; exit 1; }
 
 cases=build/bc2cpp/pathb_ssa_structurize.cases
-world_cases > "$cases"
+world_cases > "$cases" || { echo "FAIL bc2cpp pathb-ssa-structurize: making the cases failed"; exit 1; }
 
 log=build/bc2cpp/pathb_ssa_structurize.log
 bench=${PATHB_SSA_STRUCTURIZE_BENCH:-$(ls -S "$ssa"/*.ssa | head -1)}
