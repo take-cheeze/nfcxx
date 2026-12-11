@@ -30,6 +30,10 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
   - `pack_matmul_nbits` repacks the weight straight from `MatMulNBits`' bytes into the kernel's tile-major codes and fp16
     scale lanes. The result is `pack_int4_hmx`'s layout, computed a 32-column block at a time from byte strings. A
     2560 x 20480 weight takes about 20 s in Ruby.
+  - The repack runs when `DSPGraph.emit` writes `blob.bin` (a region's data may be a lambda), and an initializer of 1 MB or
+    more in an external data file is read from it each time it is used (`OnnxModel::Tensor#data`), so a model's weights are
+    never all in memory: PLaMo 3's 1.39 GB program compiles in 0.36 GB (was 6.9 GB). `blob.bin` and the `tghx` are written
+    region by region and file by file.
   - Its input and output are fp16 on the device (the fork's `GEMM_FP16`), with HVX conversions to and from the float32
     values around it. A conversion runs on the thread pool when each of the 4, 3 or 2 threads gets at least 16K elements
     and the threads divide its rows; this is the fork's `apply_threads` with its v68+ `thread_min_elems`.

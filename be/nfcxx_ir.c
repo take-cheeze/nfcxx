@@ -1285,7 +1285,7 @@ static ir_val ir_var_addr(a_variable_ptr var, a_type_ptr t, int vol)
 static int ir_borrow = 0;               /* NFCXX_PATHB_BORROW=1: print the (decl), (scope-end), (rref-arg) and drop facts */
 static int ir_restrict_attr = 0;       /* NFCXX_IR_RESTRICT=1 (CUDA device units): a `const T *__restrict__` parameter is marked (noalias-ro) */
 static int ir_noinline_attr = 0;       /* NFCXX_IR_NOINLINE=1: a function with __attribute__((noinline)) has a (noinline) head, which the inliner respects */
-static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686): va_list is `char *`, the pointer to the next argument (i386), not the System V tag */
+static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686 or mingw64): va_list is `char *`, the pointer to the next argument (i386, Windows x64), not the System V tag */
 static int ir_auto_zero = 0;            /* NFCXX_IR_AUTO_INIT=zero: -ftrivial-auto-var-init=zero, see ir_decl_zero */
 static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its
                                            scope ends (block end, return, a jump out of it), for AddressSanitizer's use after scope */
@@ -3756,7 +3756,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
       return ir_mk_void();
     case eok_va_copy: {
       char *dst = ir_valist_addr(a0), *src = ir_valist_addr(a1);
-      ir_emit(ir_fmt("(copy %llu %s %s)", ir_valist_ptr ? 4ULL : IR_VA_LIST_SIZE, dst, src));
+      ir_emit(ir_fmt("(copy %llu %s %s)", ir_valist_ptr ? (unsigned long long)targ_sizeof_pointer : IR_VA_LIST_SIZE, dst, src));
       ir_note(0, k, 1);
       return ir_mk_void();
     }
@@ -6556,7 +6556,14 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
     /* i386: the arguments are words on the stack, an aggregate copied there rounded up to 4 bytes; va_list points at the next one. */
     ir_note(0, eok_va_arg, 1);
     tmp = ir_temp(t);
-    if (size > 0) {
+    if (size > 0 && targ_sizeof_pointer == 8) {
+      /* Windows x64 (mingw64): each argument is an 8-byte slot; an aggregate of 1, 2, 4 or 8 bytes is in it, any other is passed
+         as the address of a copy the caller made */
+      char *ov = ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ap));
+      char *src = (size == 1 || size == 2 || size == 4 || size == 8) ? ov : ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ov));
+      ir_emit(ir_fmt("(copy %llu %s %s)", size, tmp.s, src));
+      ir_emit(ir_fmt("(store (ptr void) %s %s)", ap, ir_let("(ptr void)", ir_fmt("(offset %s 8)", ov))));
+    } else if (size > 0) {
       char *ov = ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ap));
       ir_emit(ir_fmt("(copy %llu %s %s)", size, tmp.s, ov));
       ir_emit(ir_fmt("(store (ptr void) %s %s)", ap, ir_let("(ptr void)", ir_fmt("(offset %s %llu)", ov, (size + 3) & ~3ULL))));

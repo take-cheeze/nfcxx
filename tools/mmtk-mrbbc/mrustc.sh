@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds the MMTk binding of the mrbbc runtime with mrustc, nfcxx's Rust front end (docs/notes/mrbbc-mmtk.md, "mrustc"),
-# and prints the archive to link. Every crate of the binding's tree (mmtk 0.33 and 81 others) is compiled by mrustc to C,
-# and that C by nfcc (Path B when it is built, scripts/setup-pathb.sh; gcc for a unit Path B refuses, and gcc throughout
-# without it). The standard library is mrustc's (scripts/setup-mrustc.sh).
+# The first stage of the binding's mrustc build (docs/notes/mrbbc-mmtk.md, "mrustc"; monomir.sh is the build): every crate
+# of the binding's tree (mmtk 0.33 and 81 others) is compiled by mrustc, its C by gcc, and the archive of those objects is
+# printed. monomir.sh then puts each crate through the monomir route (Path B, QBE) in place of its gcc object. The C
+# route through nfcc that this stage once was is dropped. The standard library is mrustc's (scripts/setup-mrustc.sh).
 #   tools/mmtk-mrbbc/mrustc.sh
-#   MRBBC_MMTK_CC=<cc>      the C compiler of mrustc's output (default: ./nfcc)
+#   MRBBC_MMTK_CC=<cc>      the C compiler of mrustc's output (default: gcc)
 #   MRBBC_MMTK_WORK=<dir>   the vendor tree, the crates and the archive (default: build/mmtk-mrustc)
 # minicargo runs mrustc through mrustc/bin/mrustc, which answers `--version` as rustc does (for build scripts that parse it).
 # Needs cargo once, for `cargo vendor` of Cargo.lock (crates.io). The vendored tree is patched:
@@ -17,7 +17,7 @@ mrustc=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
 minicargo=${MINICARGO:-$root/build/mrustc/src/bin/minicargo}
 std=${MRUSTC_STD:-$root/build/mrustc/src/output-1.90.0}
 work=${MRBBC_MMTK_WORK:-$root/build/mmtk-mrustc}
-cc=${MRBBC_MMTK_CC:-$root/nfcc}
+cc=${MRBBC_MMTK_CC:-gcc}
 out=$work/out
 [ -x "$mrustc" ] && [ -f "$std/libstd.rlib.o" ] || { echo "mrustc.sh: no mrustc; run scripts/setup-mrustc.sh" >&2; exit 1; }
 mkdir -p "$work"

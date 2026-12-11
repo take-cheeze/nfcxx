@@ -2,7 +2,7 @@
 # The mrbbc runtime on MMTk (-DMRBBC_GC_MMTK=1, tools/mmtk-mrbbc; docs/notes/mrbbc-mmtk.md): the runtime's collector tests
 # (gc_test.c, fiber_test.c with its three stack kinds) at the default threshold and at MRBBC_GC_THRESHOLD=1, then the lowered
 # programs (tests/mrbbc/lower/run.sh) linked with the binding. MRBBC_MMTK_LIB names the binding's archive; by default
-# tools/mmtk-mrbbc/build.sh builds it with cargo (MRBBC_MMTK_BUILD=mrustc: with mrustc, the crates' C through nfcc).
+# tools/mmtk-mrbbc/build.sh builds it with cargo (MRBBC_MMTK_BUILD=mrustc: with mrustc, through the monomir route).
 # MRBBC_GC_THRESHOLD and the other settings of tests/mrbbc/lower/run.sh pass through; MMTK_* options reach MMTk
 # (MMTK_PLAN, MMTK_THREADS, MMTK_GC_TRIGGER).
 #   tests/mrbbc/mmtk/run.sh [--runtime-only]

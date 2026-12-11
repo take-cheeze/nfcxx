@@ -223,6 +223,8 @@ static inline void nfcx_state_init(mrb_state *M) {
 static inline mrb_value mrb_obj_value(RClass *c) {
   /* a program class is looked up; a name the program does not define (a host module such as Marshal) has no program value */
   if (mrbbc_tag(&c->v) == MRBBC_NIL && !c->builtin && mrbbc_const_defined(c->name)) mrbbc_getconst(&c->v, c->name);
+  /* Object too, as mrb_obj_alloc has it: a host's mrb_const_get(M, mrb_obj_value(M->object_class), ...) */
+  if (mrbbc_tag(&c->v) == MRBBC_NIL && c->builtin && strcmp(c->name, "Object") == 0) mrbbc_object_class(&c->v);
   return c->v;
 }
 static inline mrb_value mrb_obj_value(RBasic *o) { return o->v; }

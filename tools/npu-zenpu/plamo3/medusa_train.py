@@ -7,7 +7,9 @@ through one sweep of the LM head's weights (16 rows cost what 4 do), so drafts f
 
   medusa_train.py gen OUT.jsonl --n 24000 --wiki-ja P --wiki-en P --web-ja P --web-en P   # the int4 model's translations
   medusa_train.py feats OUT.jsonl FEATS.pt                       # its hidden states at every output position
-  medusa_train.py train FEATS.pt HEADS.npz [--k 3] [--epochs 3]  # the heads (W [K, H, H], b [K, H])
+  medusa_train.py train FEATS.pt[,FEATS2.pt..] HEADS.npz [--k 3] [--epochs 3] [--blocks 2] [--init HEADS.npz --qat]
+                                                                 # the heads (W [K, H, H], b [K, H]; with --blocks N,
+                                                                 # W [K, N, H, H], b [K, N, H]: N blocks a head)
   medusa_train.py eval FEATS.pt HEADS.npz                        # tokens a pass, chain and tree, offline
 
 Every command takes --checkpoint (pfnet/plamo-3-translate-2b) and --gptq (plamo3_gptq.py --group 0 --head output: the
@@ -150,25 +152,48 @@ def feats(a):
     torch.save({"h": torch.cat(hs), "tok": tok}, a.out)
 
 
+def fake_int4(w):
+    """w as the NPU head holds it (medusa_head.int4_initializer: int4 per output channel, a row of torch's [out, in]),
+    gradients passed straight through."""
+    s = w.abs().amax(-1, keepdim=True).clamp(min=1e-8) / 7.0
+    return w + ((w / s).round().clamp(-8, 7) * s - w).detach()
+
+
+QAT = False  # train --qat: the heads' weights through fake_int4 (scores too: what the device gets)
+
+
 def heads_apply(h, W, b, k):
+    """Head k on h: one block y = h + silu(h W^T + b) (W [K, H, H]), or W [K, N, H, H]'s N blocks one after another."""
     import torch
 
-    return h + torch.nn.functional.silu(h @ W[k].T + b[k])
+    blocks = [(W[k], b[k])] if W.dim() == 3 else [(W[k, j], b[k, j]) for j in range(W.shape[1])]
+    for w, bias in blocks:
+        h = h + torch.nn.functional.silu(h @ (fake_int4(w) if QAT else w).T + bias)
+    return h
 
 
 def train(a):
     import torch
 
+    global QAT
     torch.manual_seed(0)
     Wlm = lm_head(a.gptq)
-    d = torch.load(a.feats)
-    H, T = d["h"], d["tok"].long()
+    ds = [torch.load(f) for f in a.feats.split(",")]
+    H, T = torch.cat([d["h"] for d in ds]), torch.cat([d["tok"] for d in ds]).long()
+    del ds
     perm = torch.randperm(len(H))
     nval = min(20000, len(H) // 20)
     val, tr = perm[:nval], perm[nval:]
     K, D = a.k, H.shape[1]
-    W = torch.zeros(K, D, D, device="cuda", requires_grad=True)  # zero heads: y = h, the LM head's own guess
-    b = torch.zeros(K, D, device="cuda", requires_grad=True)
+    shape = (K, a.blocks) if a.blocks > 1 else (K,)
+    W = torch.zeros(*shape, D, D, device="cuda")  # zero heads: y = h, the LM head's own guess
+    b = torch.zeros(*shape, D, device="cuda")
+    if a.init:  # a fine-tune (with --qat: of heads trained in float)
+        w = np.load(a.init)
+        W, b = torch.from_numpy(w["W"]).cuda(), torch.from_numpy(w["b"]).cuda()
+    W.requires_grad_(True)
+    b.requires_grad_(True)
+    QAT = a.qat
     BS = 2048
     steps = int(a.epochs * len(tr) / BS)
     opt = torch.optim.AdamW([W, b], lr=a.lr, weight_decay=0.0)
@@ -216,6 +241,8 @@ def score(H, T, W, b, Wlm):
 def evaluate(a):
     import torch
 
+    global QAT
+    QAT = a.int4
     d, w = torch.load(a.feats), np.load(a.heads)
     print(score(d["h"], d["tok"].long(), torch.from_numpy(w["W"]).cuda(), torch.from_numpy(w["b"]).cuda(), lm_head(a.gptq)))
 
@@ -241,9 +268,13 @@ def main():
     t.add_argument("--k", type=int, default=3)
     t.add_argument("--epochs", type=float, default=3)
     t.add_argument("--lr", type=float, default=1e-3)
+    t.add_argument("--blocks", type=int, default=1, help="residual blocks a head")
+    t.add_argument("--init", help="heads to start from (medusa_train.py train output)")
+    t.add_argument("--qat", action="store_true", help="train through the NPU's int4 rounding of the heads' weights")
     e = sub.add_parser("eval")
     e.add_argument("feats")
     e.add_argument("heads")
+    e.add_argument("--int4", action="store_true", help="the heads' weights as the NPU holds them")
     a = ap.parse_args()
     {"gen": gen, "feats": feats, "train": train, "eval": evaluate}[a.cmd](a)
 
