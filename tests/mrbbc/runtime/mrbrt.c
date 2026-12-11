@@ -3,6 +3,36 @@
 #define MRBBC_RT_CORE 1
 #include "mrbrt_internal.h"
 
+/* The reference-count verifier (MRBBC_RC_VERIFY, walking pool, value 8). Array item stores go through rc_set_item, which keeps
+ * each heap item's count; the collector then checks every counted object against the heap edges it marked (rc_verify).
+ * Without the verifier a store is a plain assignment. */
+#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_GC_WALK && MRBBC_VALUE == 8
+#define RC_VERIFY_ON 1
+static inline void rc_inc_value(MV v) {
+  MRBBC_WORD w = v.w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
+}
+static inline void rc_dec_value(MV v) {
+  MRBBC_WORD w = v.w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_dec(HDR((void *)(uintptr_t)w));
+}
+static inline void rc_set_item(MV *slot, MV v) {
+  rc_inc_value(v);
+  rc_dec_value(*slot);
+  *slot = v;
+}
+/* A push: the slot past the last item holds no item (its bytes are unset), so only the new item counts. */
+static inline void rc_push_item(MV *slot, MV v) {
+  rc_inc_value(v);
+  *slot = v;
+}
+#else
+#define rc_inc_value(v) ((void)(v))
+#define rc_dec_value(v) ((void)(v))
+#define rc_set_item(slot, v) (*(slot) = (v))
+#define rc_push_item(slot, v) (*(slot) = (v))
+#endif
+
 const char *mrbbc_progname = "mrbbc";
 
 /* The checked 64-bit multiply of the IR (scripts/pathb-qbe-emit.rb calls it for cmul): the same function as in
@@ -3705,7 +3735,7 @@ void mrbbc_ary_sort_bang(MV *dst, const MV *recv) {
   mrbbc_send0(&roots[0], recv, MRBBC_M_SORT);
   a = ary_of(recv);
   b = ary_of(&roots[0]);
-  for (k = 0; k < a->len && k < b->len; k++) a->items[k] = b->items[k];
+  for (k = 0; k < a->len && k < b->len; k++) rc_set_item(&a->items[k], b->items[k]);
   mrbbc_gc_leave(&frame);
   *dst = *recv;
 }
@@ -5730,7 +5760,14 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
     a->cap = n;
     set_obj(&v, MRBBC_ARY, a);
   }
-  if (n > 0) memcpy(a->items, src, (size_t)n * sizeof(MV));
+  if (n > 0) {
+#if RC_VERIFY_ON
+    long k;
+    for (k = 0; k < n; k++) rc_inc_value(src[k]);  /* the Array's new items */
+    for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);  /* the items it held (none for a new Array) */
+#endif
+    memcpy(a->items, src, (size_t)n * sizeof(MV));
+  }
   a->len = n;
 #if MRBBC_VALUE != 16
   /* the lowered code may keep Float items of it unboxed until the runtime reads it (ary_flt_seen); only where it reads
@@ -5777,7 +5814,7 @@ RT_SHARED void ary_flt_seen(MAry *a) {
     gc_busy = 1;
     for (k = 0; k < a->len; k++) {
       if (a->items[k].w == MRBBC_W_FLTIV) {
-        a->items[k] = flt_value(a->fd[k]);
+        rc_set_item(&a->items[k], flt_value(a->fd[k]));
         if (foreign_marking) mark_value(&a->items[k]);
       }
     }
@@ -5804,7 +5841,7 @@ void mrbbc_ary_fbox(void *p, void *e) {
   MAry *a = p;
   const long k = (long)((MV *)e - a->items);
   const double d = a->fd[k];
-  a->items[k] = flt_value(d);
+  rc_set_item(&a->items[k], flt_value(d));
 }
 
 /* The post-splat of `a, *b, c = x` (vm.c's OP_APOST): the source is an array, or the one value itself (nil is [nil]). With
@@ -5829,7 +5866,7 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
   for (i = pre; len > pre + post && i < len - post; i++) {
     MAry *a = ary_of(&out);
     ary_reserve(a, a->len + 1);
-    a->items[a->len++] = apost_item(src, i);
+    rc_push_item(&a->items[a->len++], apost_item(src, i));
   }
   *dst = out;
 }
@@ -5840,7 +5877,7 @@ static __attribute__((noinline)) void ary_push_slow(MV *ary, MV item) {
   a = ary_of(ary);
   check_mutable(ary);
   ary_reserve(a, a->len + 1);
-  a->items[a->len++] = item;
+  rc_push_item(&a->items[a->len++], item);
 }
 
 void mrbbc_ary_push(MV *ary, const MV *v) {
@@ -5856,7 +5893,7 @@ void mrbbc_ary_push(MV *ary, const MV *v) {
     MAry *a = (MAry *)ptr_of(ary);
     const GCHdr *h = HDR(a);
     if (!h->frozen && !h->fitems && a->len < a->cap) {
-      a->items[a->len++] = item;
+      rc_push_item(&a->items[a->len++], item);
       return;
     }
   }
@@ -5873,7 +5910,13 @@ void mrbbc_splat(MV *dst, const MV *v) {
   if (tag_of(&src) == MRBBC_ARY) {
     const MAry *a = ary_of(&src);
     out = new_ary_value(a->len);  /* reserves a->len items (the collector does not move a) */
-    if (a->len > 0) memcpy(ary_of(&out)->items, a->items, (size_t)a->len * sizeof(MV));
+    if (a->len > 0) {
+#if RC_VERIFY_ON
+      long k;
+      for (k = 0; k < a->len; k++) rc_inc_value(a->items[k]);  /* the copy's items */
+#endif
+      memcpy(ary_of(&out)->items, a->items, (size_t)a->len * sizeof(MV));
+    }
     ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
@@ -6786,7 +6829,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
             found = 1;
             continue;
           }
-          if (i != j) a->items[j] = a->items[i];
+          if (i != j) rc_set_item(&a->items[j], a->items[i]);
           j++;
         }
         if (found) a->len = j;
@@ -7572,8 +7615,8 @@ static void ary_op(int op, MV *dst, const MV *a, const MV *b) {
     y = ary_of(b);
     r = new_ary_value(x->len + y->len);
     z = ary_of(&r);
-    for (k = 0; k < x->len; k++) z->items[z->len++] = x->items[k];
-    for (k = 0; k < y->len; k++) z->items[z->len++] = y->items[k];
+    for (k = 0; k < x->len; k++) rc_push_item(&z->items[z->len++], x->items[k]);
+    for (k = 0; k < y->len; k++) rc_push_item(&z->items[z->len++], y->items[k]);
     *dst = r;
     return;
   }
@@ -7587,7 +7630,7 @@ static void ary_op(int op, MV *dst, const MV *a, const MV *b) {
     r = new_ary_value(len * (long)times);
     z = ary_of(&r);
     for (rep = 0; rep < (long)times; rep++)
-      for (k = 0; k < len; k++) z->items[z->len++] = ary_of(a)->items[k];
+      for (k = 0; k < len; k++) rc_push_item(&z->items[z->len++], ary_of(a)->items[k]);
     *dst = r;
     return;
   }
@@ -9164,7 +9207,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
     a = ary_of(recv);
     i = index_long(idx);
     if ((unsigned long)i < (unsigned long)a->len) {
-      a->items[i] = item;
+      rc_set_item(&a->items[i], item);
       return;
     }
   }
@@ -9212,11 +9255,11 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
     long k;
     ary_reserve(a, i + 1);
     for (k = a->len; k <= i; k++) {
-      a->items[k] = nil_value();
+      rc_set_item(&a->items[k], nil_value());
     }
     a->len = i + 1;
   }
-  a->items[i] = item;
+  rc_set_item(&a->items[i], item);
 }
 
 /* STRCAT's append of the bytes p[0, n) in encoding penc (ascii: they are all ASCII; -1: not known) onto the String s, which
@@ -9344,8 +9387,8 @@ static MV ancestors_of(const MV *recv) {
   (void)basic_object_cls();
   mro = mro_of(cls_of(recv), &n);
   out = new_ary_value(n + has_object);
-  for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = ptr_value(MRBBC_CLS, mro[i]);
-  if (has_object) ary_of(&out)->items[ary_of(&out)->len++] = ptr_value(MRBBC_CLS, basic_cls);
+  for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ptr_value(MRBBC_CLS, mro[i]));
+  if (has_object) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ptr_value(MRBBC_CLS, basic_cls));
   free(mro);
   return out;
 }
@@ -10019,10 +10062,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             gt = 0;
           }
           if (!gt) break;
-          ary_of(&out)->items[j] = ary_of(&out)->items[j - 1];
+          rc_set_item(&ary_of(&out)->items[j], ary_of(&out)->items[j - 1]);
           j--;
         }
-        ary_of(&out)->items[j] = key;
+        rc_set_item(&ary_of(&out)->items[j], key);
       }
       r = out;
       break;
@@ -10048,6 +10091,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       } else {
         MAry *a = ary_of(recv);
         r = a->items[0];
+        rc_dec_value(a->items[0]);  /* the removed item leaves the Array; the others only move down */
         memmove(a->items, a->items + 1, (size_t)(a->len - 1) * sizeof a->items[0]);
         a->len--;
       }
@@ -10173,7 +10217,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         if (to >= from && to - from >= (1LL << 24))
           mrbbc_raise("NotImplementedError", "Range#to_a over more than 2**24 values is not lowered yet");
         r = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
-        for (k = from; k <= to; k++) ary_of(&r)->items[ary_of(&r)->len++] = int_value(k);
+        for (k = from; k <= to; k++) rc_push_item(&ary_of(&r)->items[ary_of(&r)->len++], int_value(k));
         break;
       }
       if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "to_a is lowered for an Array, a Hash and an Integer Range only");
@@ -13898,7 +13942,7 @@ static void ri_fill(RImg *r, int kind, long k) {
       flags = ri_byte(r);
       n = (long)ri_uv(r);
       for (j = 0; j < n && r->error == NULL; j++) {
-        a->items[j] = ri_value(r);
+        rc_set_item(&a->items[j], ri_value(r));
         a->len = j + 1;
       }
       break;
@@ -17507,7 +17551,7 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
   if (argc == 1 && tag_of(size) == MRBBC_ARY) {
     n = ary_of(size)->len;
     out = new_ary_value(n);
-    for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = ary_of(size)->items[i];
+    for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(size)->items[i]);
     *dst = out;
     return;
   }
@@ -17523,7 +17567,7 @@ void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val) {
     out = new_ary_value(n);
     gc_unprotect(mark);
   }
-  for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = v;
+  for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], v);
 #if MRBBC_VALUE != 16
   /* Array.new(n, 0.0) hands its Array straight to the lowered code (its only caller), as mrbbc_ary_lit does: the lowered
    * code may store Float items of it unboxed until the runtime reads it ("Float items of Arrays", ary_flt_seen) */
@@ -18278,8 +18322,8 @@ void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value)
   {
     MAry *a = ary_of(&roots[0]);
     int64_t last = a->len - 1;
-    for (int64_t j = last; j > idx; j--) a->items[j] = a->items[j - 1];
-    a->items[idx] = roots[1];
+    for (int64_t j = last; j > idx; j--) rc_set_item(&a->items[j], a->items[j - 1]);
+    rc_set_item(&a->items[idx], roots[1]);
   }
   *dst = roots[0];
   mrbbc_gc_leave(&frame);
@@ -22646,7 +22690,49 @@ static void gc_grow(const void *p, size_t n) {
 static void **gray = NULL;     /* the marked objects not yet traversed */
 static size_t gray_n = 0, gray_cap = 0;
 
+#if RC_VERIFY_ON
+/* 1 while propagate traverses an Array's items: a mark made then is an edge the verifier counts (not a root). */
+static int rc_scope_obj;
+static const void **rc_edges;
+static size_t rc_edges_n, rc_edges_cap;
+static void rc_edge(const void *p) {
+  if (rc_edges_n == rc_edges_cap) {
+    rc_edges_cap = rc_edges_cap == 0 ? 1024 : rc_edges_cap * 2;
+    rc_edges = realloc(rc_edges, rc_edges_cap * sizeof *rc_edges);
+    if (rc_edges == NULL) abort();
+  }
+  rc_edges[rc_edges_n++] = p;
+}
+static int rc_cmp(const void *a, const void *b) {
+  uintptr_t x = (uintptr_t)*(const void *const *)a, y = (uintptr_t)*(const void *const *)b;
+  return x < y ? -1 : x > y;
+}
+/* A counted object must have at least as many counts as heap edges marked to it; one that has fewer would be freed while
+ * still reachable, so the verifier aborts. A count at the maximum sticks and is exempt. */
+static void rc_verify(void) {
+  size_t i = 0;
+  qsort(rc_edges, rc_edges_n, sizeof *rc_edges, rc_cmp);
+  while (i < rc_edges_n) {
+    size_t j = i;
+    const GCHdr *h;
+    unsigned rc;
+    while (j < rc_edges_n && rc_edges[j] == rc_edges[i]) j++;
+    h = HDR(rc_edges[i]);
+    rc = hdr_rc(h);
+    if (rc != HDR_RC_MAX && rc < j - i) {
+      fprintf(stderr, "RC undercount: kind %u size %u counted %u, heap edges %zu\n", (unsigned)h->kind, (unsigned)h->size, rc, j - i);
+      abort();
+    }
+    i = j;
+  }
+  rc_edges_n = 0;
+}
+#endif
+
 static void mark_obj(const void *p) {
+#if RC_VERIFY_ON
+  if (rc_scope_obj && p != NULL) rc_edge(p);
+#endif
 #if MRBBC_GC_MMTK
   /* marked: a Float literal's box or a block record, born marked and not MMTk's (mrbbc_flt_lit, mrbbc_block_rec) */
   if (p != NULL && !HDR(p)->marked) mmtk_visit(mmtk_visit_ctx, (void *)p);
@@ -22805,7 +22891,15 @@ static void traverse(const void *p) {
 }
 
 static void propagate(void) {
-  while (gray_n > 0) traverse(gray[--gray_n]);
+  while (gray_n > 0) {
+#if RC_VERIFY_ON
+    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY;  /* this batch counts Array items only */
+#endif
+    traverse(gray[--gray_n]);
+#if RC_VERIFY_ON
+    rc_scope_obj = 0;
+#endif
+  }
 }
 
 #if MRBBC_GC_CONSERVATIVE
@@ -22930,6 +23024,9 @@ static void mark_roots(void) {
 #endif
   fiber_mark_contexts();
   propagate();
+#if RC_VERIFY_ON
+  rc_verify();
+#endif
 }
 
 /* Frees an unmarked object and the buffers it owns. */
@@ -24556,7 +24653,7 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v) {
   MAry *a = ary_of(ary);
   check_mutable(ary);
   if (i < 0 || i >= a->len) mrbbc_raise("IndexError", "array index out of range");
-  a->items[i] = *v;
+  rc_set_item(&a->items[i], *v);
 }
 /* whether a constant of this name is defined at the top level (Object's, a program class or a host constant), without
  * raising */
@@ -24765,7 +24862,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       cnt = int_of(recv);
       if (cnt > (1LL << 24)) mrbbc_raise("NotImplementedError", "times of more than 2**24 values without a block is not lowered yet");
       out = new_ary_value(cnt > 0 ? (long)cnt : 0);
-      for (i = 0; i < cnt; i++) ary_of(&out)->items[ary_of(&out)->len++] = int_value(i);
+      for (i = 0; i < cnt; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], int_value(i));
       *dst = out;
       return;
     }
@@ -24774,7 +24871,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       MV out;
       if (tag_of(recv) != MRBBC_ARY) no_method("each_index", recv);
       out = new_ary_value(ary_of(recv)->len);
-      for (i = 0; i < ary_of(recv)->len; i++) ary_of(&out)->items[ary_of(&out)->len++] = int_value(i);
+      for (i = 0; i < ary_of(recv)->len; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], int_value(i));
       *dst = out;
       return;
     }
@@ -25105,7 +25202,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         if (k < 0) mrbbc_raise("ArgumentError", "attempt to take negative size");
         n = k < ary_of(recv)->len ? (long)k : ary_of(recv)->len;
         out = new_ary_value(n);
-        for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = ary_of(recv)->items[i];
+        for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(recv)->items[i]);
         *dst = out;
         return;
       }
@@ -25117,7 +25214,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         /* dst may be the receiver's register: the removed element is set last */
         MAry *items = ary_of(recv);
         MV removed = items->items[k];
-        for (i = (long)k; i + 1 < n; i++) items->items[i] = items->items[i + 1];
+        for (i = (long)k; i + 1 < n; i++) rc_set_item(&items->items[i], items->items[i + 1]);
         items->len = n - 1;
         *dst = removed;
       }
@@ -25154,7 +25251,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       for (i = 0; i < ary_of(recv)->len; i += (long)k) {
         long j, m = ary_of(recv)->len - i < k ? ary_of(recv)->len - i : (long)k;
         slice = new_ary_value(m);
-        for (j = 0; j < m; j++) ary_of(&slice)->items[ary_of(&slice)->len++] = ary_of(recv)->items[i + j];
+        for (j = 0; j < m; j++) rc_push_item(&ary_of(&slice)->items[ary_of(&slice)->len++], ary_of(recv)->items[i + j]);
         mrbbc_ary_push(&out, &slice);
       }
       gc_unprotect(mark);
@@ -25178,7 +25275,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       for (i = 0; i + k <= ary_of(recv)->len; i++) {
         long j;
         slice = new_ary_value((long)k);
-        for (j = 0; j < k; j++) ary_of(&slice)->items[ary_of(&slice)->len++] = ary_of(recv)->items[i + j];
+        for (j = 0; j < k; j++) rc_push_item(&ary_of(&slice)->items[ary_of(&slice)->len++], ary_of(recv)->items[i + j]);
         mrbbc_ary_push(&out, &slice);
       }
       gc_unprotect(mark);
@@ -25275,7 +25372,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       take = int_of(arg) < n ? (long)int_of(arg) : n;
       out = new_ary_value(take);
       from = ary_of(recv)->len - take;
-      for (i = 0; i < take; i++) ary_of(&out)->items[ary_of(&out)->len++] = ary_of(recv)->items[from + i];
+      for (i = 0; i < take; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ary_of(recv)->items[from + i]);
       ary_of(recv)->len = from;
       *dst = out;
       return;
@@ -25368,7 +25465,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         /* the other Array's elements, copied first (it may alias the receiver's storage only when it is the receiver) */
         n = ary_of(arg)->len;
         copy = new_ary_value(n);
-        for (i = 0; i < n; i++) ary_of(&copy)->items[ary_of(&copy)->len++] = ary_of(arg)->items[i];
+        for (i = 0; i < n; i++) rc_push_item(&ary_of(&copy)->items[ary_of(&copy)->len++], ary_of(arg)->items[i]);
         {
           int mark = gc_protect(&copy);
           ary_of(recv)->len = 0;
@@ -25781,7 +25878,7 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
     MAry *a;
     out = new_ary_value(count);
     a = ary_of(recv);
-    for (i = 0; i < count; i++) ary_of(&out)->items[ary_of(&out)->len++] = a->items[start + i];
+    for (i = 0; i < count; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], a->items[start + i]);
     memmove(a->items + start, a->items + start + count, sizeof(MV) * (size_t)(len - start - count));
     a->len = len - count;
   }
@@ -26104,8 +26201,8 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         }
         {
           MAry *a = ary_of(&roots[0]);
-          for (i = old_len - 1; i >= idx; i--) a->items[i + add] = a->items[i];
-          for (i = 0; i < add; i++) a->items[idx + i] = args[1 + i];
+          for (i = old_len - 1; i >= idx; i--) rc_set_item(&a->items[i + add], a->items[i]);
+          for (i = 0; i < add; i++) rc_set_item(&a->items[idx + i], args[1 + i]);
         }
       }
       *dst = roots[0];
@@ -26233,7 +26330,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       mrbbc_send0(&out, recv, which == MRBBC_X_FLATTEN_BANG ? MRBBC_M_FLATTEN : MRBBC_M_COMPACT);
       n = ary_of(&out)->len;
       ary_reserve(ary_of(recv), n);
-      for (i = 0; i < n; i++) ary_of(recv)->items[i] = ary_of(&out)->items[i];
+      for (i = 0; i < n; i++) rc_set_item(&ary_of(recv)->items[i], ary_of(&out)->items[i]);
       ary_of(recv)->len = n;
       gc_unprotect(mark);
       *dst = *recv;
@@ -26304,7 +26401,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       {
         MV out = new_ary_value(n);
         a = ary_of(recv);
-        for (i = 0; i < n; i++) ary_of(&out)->items[i] = a->items[(i + k) % n];
+        for (i = 0; i < n; i++) rc_set_item(&ary_of(&out)->items[i], a->items[(i + k) % n]);
         ary_of(&out)->len = n;
         *dst = out;
       }
@@ -26323,7 +26420,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         if (tag_of(&args[0]) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "unshift of a splat of this kind is not lowered yet");
         n = ary_of(&args[0])->len;
         copy = new_ary_value(n);
-        for (i = 0; i < n; i++) ary_of(&copy)->items[i] = ary_of(&args[0])->items[i];
+        for (i = 0; i < n; i++) rc_set_item(&ary_of(&copy)->items[i], ary_of(&args[0])->items[i]);
         ary_of(&copy)->len = n;
       } else {
         n = nargs;
@@ -26334,7 +26431,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         ary_reserve(a, a->len + n);
         if (which == MRBBC_X_UNSHIFT_SPLAT) src = ary_of(&copy)->items;
         memmove(a->items + n, a->items, sizeof(MV) * (size_t)a->len);
-        for (i = 0; i < n; i++) a->items[i] = src[i];
+        for (i = 0; i < n; i++) rc_set_item(&a->items[i], src[i]);
         a->len += n;
       }
       gc_unprotect(mark);
@@ -26378,7 +26475,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       roots[1] = new_ary_value(cols);
       for (i = 0; i < cols; i++) {
         roots[2] = new_ary_value(rows);
-        for (r = 0; r < rows; r++) ary_of(&roots[2])->items[r] = ary_of(&ary_of(&roots[0])->items[r])->items[i];
+        for (r = 0; r < rows; r++) rc_set_item(&ary_of(&roots[2])->items[r], ary_of(&ary_of(&roots[0])->items[r])->items[i]);
         ary_of(&roots[2])->len = rows;
         ary_of(&roots[1])->items[ary_of(&roots[1])->len++] = roots[2];
       }
@@ -26625,7 +26722,7 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
         stop = 1;
         break;
       }
-      if (mrbbc_truthy_ptr(&roots[3])) ary_of(&roots[0])->items[w++] = roots[5];
+      if (mrbbc_truthy_ptr(&roots[3])) rc_push_item(&ary_of(&roots[0])->items[w++], roots[5]);
     }
   }
   if (hash) {
@@ -26644,7 +26741,7 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
     MAry *a = ary_of(&roots[0]);
     long removed = i - w;
     if (removed != 0) {
-      for (; i < a->len; i++, w++) a->items[w] = a->items[i];
+      for (; i < a->len; i++, w++) rc_set_item(&a->items[w], a->items[i]);
       a->len = w;
     }
     *dst = removed == 0 && which != MRBBC_CM_KEEP_IF && !stop ? nil_value() : roots[0];
@@ -26870,8 +26967,8 @@ static void cvar_names(MV *dst, MClass *c, int inherit) {
     }
     for (i = start, j = ary_of(&roots[0])->len - 1; i < j; i++, j--) {
       MV t = ary_of(&roots[0])->items[i];
-      ary_of(&roots[0])->items[i] = ary_of(&roots[0])->items[j];
-      ary_of(&roots[0])->items[j] = t;
+      rc_set_item(&ary_of(&roots[0])->items[i], ary_of(&roots[0])->items[j]);
+      rc_set_item(&ary_of(&roots[0])->items[j], t);
     }
   }
   *dst = roots[0];
@@ -27391,7 +27488,7 @@ static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, con
       MAry *a = ary_of(&roots[0]);
       n = ary_of(&roots[2])->len;
       ary_reserve(a, n);
-      for (i = 0; i < n; i++) a->items[i] = ary_of(&roots[2])->items[i];
+      for (i = 0; i < n; i++) rc_set_item(&a->items[i], ary_of(&roots[2])->items[i]);
       a->len = n;
     }
     *dst = roots[0];
@@ -27589,10 +27686,10 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
           roots[5] = ary_of(&roots[0])->items[i];
           mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
           if (mrbbc_unwinding()) { stop = 1; break; }
-          if (!mrbbc_truthy_ptr(&roots[3])) ary_of(&roots[0])->items[w++] = roots[5];
+          if (!mrbbc_truthy_ptr(&roots[3])) rc_push_item(&ary_of(&roots[0])->items[w++], roots[5]);
         }
         if (stop)
-          for (; i < ary_of(&roots[0])->len; i++, w++) ary_of(&roots[0])->items[w] = ary_of(&roots[0])->items[i];
+          for (; i < ary_of(&roots[0])->len; i++, w++) rc_set_item(&ary_of(&roots[0])->items[w], ary_of(&roots[0])->items[i]);
         ary_of(&roots[0])->len = w;
       }
       roots[2] = roots[0];
@@ -27607,8 +27704,8 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       roots[7] = new_ary_value(n);
       roots[8] = new_ary_value(n);
       for (i = 0; i < n; i++) {
-        ary_of(&roots[7])->items[i] = ary_of(&roots[0])->items[i];
-        ary_of(&roots[8])->items[i] = nil_value();
+        rc_set_item(&ary_of(&roots[7])->items[i], ary_of(&roots[0])->items[i]);
+        rc_set_item(&ary_of(&roots[8])->items[i], nil_value());
       }
       ary_of(&roots[7])->len = n;
       ary_of(&roots[8])->len = n;
@@ -27621,11 +27718,11 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
             MV x = ary_of(&roots[7])->items[r], y = ary_of(&roots[7])->items[l];
             int c = blk_compare(roots, &x, &y, &stop);  /* right < left: the right one first (else stable) */
             if (stop) break;
-            ary_of(&roots[8])->items[k++] = c < 0 ? ary_of(&roots[7])->items[r++] : ary_of(&roots[7])->items[l++];
+            rc_push_item(&ary_of(&roots[8])->items[k++], c < 0 ? ary_of(&roots[7])->items[r++] : ary_of(&roots[7])->items[l++]);
           }
           if (stop) break;
-          while (l < mid) ary_of(&roots[8])->items[k++] = ary_of(&roots[7])->items[l++];
-          while (r < hi) ary_of(&roots[8])->items[k++] = ary_of(&roots[7])->items[r++];
+          while (l < mid) rc_push_item(&ary_of(&roots[8])->items[k++], ary_of(&roots[7])->items[l++]);
+          while (r < hi) rc_push_item(&ary_of(&roots[8])->items[k++], ary_of(&roots[7])->items[r++]);
         }
         if (!stop) {
           MV t = roots[7];
@@ -27635,7 +27732,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       }
       if (!stop && which == MRBBC_B_SORT_BANG) {
         long len = ary_of(&roots[0])->len < n ? ary_of(&roots[0])->len : n;
-        for (i = 0; i < len; i++) ary_of(&roots[0])->items[i] = ary_of(&roots[7])->items[i];
+        for (i = 0; i < len; i++) rc_set_item(&ary_of(&roots[0])->items[i], ary_of(&roots[7])->items[i]);
         roots[2] = roots[0];
       } else {
         roots[2] = roots[7];
@@ -28168,7 +28265,7 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
       s->len = (long)(n - (end - first));
     } else {
       MAry *a = ary_of(&roots[0]);
-      for (i = (long)first; i + (end - first) < n; i++) a->items[i] = a->items[i + (end - first)];
+      for (i = (long)first; i + (end - first) < n; i++) rc_set_item(&a->items[i], a->items[i + (end - first)]);
       a->len = (long)(n - (end - first));
     }
   }
@@ -28308,7 +28405,7 @@ static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
     *dst = nil_value();
   } else {
     MAry *a = ary_of(&r[0]);
-    for (i = 0; i < ary_of(&r[3])->len; i++) a->items[i] = ary_of(&r[3])->items[i];
+    for (i = 0; i < ary_of(&r[3])->len; i++) rc_set_item(&a->items[i], ary_of(&r[3])->items[i]);
     a->len = ary_of(&r[3])->len;
     *dst = r[0];
   }
