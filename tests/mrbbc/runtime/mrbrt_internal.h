@@ -40,9 +40,7 @@
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
 #include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
-#include <fcntl.h> /* open(2) of a child's redirection to a file (spawn(..., out: PATH)) */
-#include <unistd.h>
-#include <sys/stat.h> /* Dir.mktmpdir's choice of a directory (stat) */
+#include <fcntl.h> /* the open flags of a child's redirection to a file (spawn(..., out: PATH)) */
 #endif
 
 #include <setjmp.h>

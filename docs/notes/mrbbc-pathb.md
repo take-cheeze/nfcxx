@@ -1063,6 +1063,12 @@ opens on success or I/O failure. Standard descriptors are borrowed and never clo
 event loop retains a Ruby value. OS failures raise an `Errno::NAME` error with libuv's platform message; messages need
 not match mruby's libc formatting. The existing runtime error path still terminates the process rather than rescuing.
 
+libuv is one backend of the host layer, and can be replaced. `MRBBC_HOST_IO=1` (older name `MRBBC_LIBUV=1`) sends the
+calls above to the `mrbbc_uv_*` functions of `mrbrt_uv.h`; link `mrbrt_uv.c`, `mrbrt_posix.c`, or your own C file together
+with `mrbrt_host_default.c`, whose weak definitions fail with `ENOSYS` for whatever yours leaves out. The build scripts
+take `MRBBC_HOST_BACKEND=libuv|posix|path/to/backend.c`. A backend still needs `<fcntl.h>`'s `O_*` constants and
+negative `errno` codes.
+
 The libuv dependency is optional: ordinary runtime builds and embedded targets need neither its headers nor its library;
 host calls there fail explicitly with `NotImplementedError`. Length/offset/keyword forms, File/IO handle construction,
 custom String/path coercion, environment access, process spawning, dynamic requires, and the special globals remain
