@@ -46,3 +46,10 @@ end
 show('ext value') { u = MessagePack::Unpacker.new(allow_unknown_ext: true); u.feed("\xd4\x05\x07".b); v = u.read; [v.class, v.type, v.payload] }
 show('malformed') { unpack("\xc1".b) }
 show('eof') { unpack("\x92\x01".b) }
+# a topic-like hash: an integer, an array of strings, false and nil in one round trip
+show('topic') do
+  data = { 'topic_id' => 42, 'tags' => ['ruby', 'mruby'], 'closed' => false, 'note' => nil }
+  packed = pack(data)
+  back = unpack(packed)
+  [packed.bytes, back, back['topic_id'], back['tags'][1], back['closed'], back['note']]
+end
