@@ -1,0 +1,1 @@
+- The mrbbc runtime keeps the methods a def table (`mrbbc_def_table`) defines in the program's static data: a run of rows costs one small node instead of a heap entry per method, until an alias, visibility change or redefinition gives a row an entry of its own.
