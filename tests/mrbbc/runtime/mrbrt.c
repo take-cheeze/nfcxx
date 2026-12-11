@@ -2616,6 +2616,26 @@ typedef struct ConstCache { const void *scope; const char *name; MV val; unsigne
 #endif
 static ConstCache const_cache[CONST_CACHE_SIZE];
 
+/* A constant no scope has is the value of the program's `def self.const_missing(name)` on the class it is read from (CRuby
+ * calls it on the cref class of a lexical read, and on the class of an A::B read or const_get). Its value is not cached:
+ * const_hit_missing is set when the hook answered a read, so the caches skip it. miss_cref is the cref class of the
+ * lexical read that is going to the top level (mrbbc_getconst takes it at once). */
+static int const_hit_missing;
+static MClass *miss_cref;
+static int const_missing_call(MV *dst, MClass *c, const char *name) {
+  MDef *d = find_sdef_chain(c, "const_missing");
+  MV local[2], nilb = nil_value();
+  MrbbcGCFrame frame;
+  if (d == NULL || d->id < 0) return 0;
+  const_hit_missing = 1;
+  mrbbc_gc_enter(&frame, local, 2);
+  local[0] = ptr_value(MRBBC_CLS, c);
+  local[1] = sym_value(intern(name));
+  mrbbc_user_call(d->id, dst, local, &nilb, 1);
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 static void getmcnst_walk(MV *dst, const MV *cbase, const char *name);
 /* name keys the cache by its address: a string that lives as long as the program (mrbbc_getmcnst_dyn for any other) */
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
@@ -2628,7 +2648,12 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     return;
   }
   /* a private constant raises in the walk, so it is never cached */
+  const_hit_missing = 0;
   getmcnst_walk(&v, cbase, name);
+  if (const_hit_missing) {
+    *dst = v;
+    return;
+  }
   e->scope = cls_of(cbase);
   e->name = name;
   e->val = v;
@@ -2693,6 +2718,7 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
       return;
     }
   }
+  if (const_missing_call(dst, cls_of(cbase), name)) return;
   {
     char msg[600];
     snprintf(msg, sizeof msg, "uninitialized constant %s", full);
@@ -2816,7 +2842,12 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
     *dst = e->val;
     return;
   }
+  const_hit_missing = 0;
   getconst_lex_walk(&v, scope, name);
+  if (const_hit_missing) {
+    *dst = v;
+    return;
+  }
   e->scope = scope;
   e->name = name;
   e->val = v;
@@ -3000,6 +3031,8 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
       }
     }
   }
+  /* the top level's read, then const_missing of this scope's class (CRuby's cref) when no scope has the constant */
+  miss_cref = scope[0] != '\0' ? find_full(scope) : NULL;
   mrbbc_getconst(dst, name);
 }
 
@@ -3038,18 +3071,20 @@ static long gem_find(const char *const *v, long n, const char *name) {
 static int gem_removed_dyn(const MV *recv, const char *name);
 static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0; }
 
-static void getconst_miss(MV *dst, const char *name, ConstCache *ce) __attribute__((noinline));
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cref) __attribute__((noinline));
 /* a cached constant here, in a small frame; the lookup is getconst_miss's */
 void mrbbc_getconst(MV *dst, const char *name) {
+  MClass *cref = miss_cref;
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
+  miss_cref = NULL;
   if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
     *dst = ce->val;
     return;
   }
-  getconst_miss(dst, name, ce);
+  getconst_miss(dst, name, ce, cref);
 }
 
-static void getconst_miss(MV *dst, const char *name, ConstCache *ce) {
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cref) {
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) {
     *dst = top->val;
@@ -3106,6 +3141,7 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce) {
     snprintf(msg, sizeof msg, "the core constant %s is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);
   }
+  if (const_missing_call(dst, cref != NULL ? cref : object_cls(), name)) return;
   {
     char msg[256];
     snprintf(msg, sizeof msg, "uninitialized constant %s", name);
@@ -14019,7 +14055,7 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
     if (!const_lookup(&val, cls_of(&cur), seg)) {
       if (cls_of(&cur) == object_cls()) {
         mrbbc_getconst(&val, seg);  /* raises NameError, or NotImplementedError for a core constant */
-      } else {
+      } else if (!const_missing_call(&val, cls_of(&cur), seg)) {
         char msg[600];
         snprintf(msg, sizeof msg, "uninitialized constant %s::%s", cls_of(&cur)->name, seg);
         mrbbc_raise("NameError", msg);
