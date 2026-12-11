@@ -1,0 +1,73 @@
+# qbemir's own: thread-local data whose template holds pointers, env through a function pointer and to a function that
+# takes none, narrow data references (docs/notes/qbe-mir.md, "Thread-local data, env, narrow data references")
+
+data $g = align 8 { l 11 }
+thread data $tp = align 8 { l $g, l $g + 8, w 3 }
+thread data $big = align 64 { w 9 }
+data $low = align 4 { w 41, w 42 }
+data $narrow = align 4 { w $low, w $low + 4, h 0, b 0, b 0 }
+
+function l $epar(env %e, l %i) {
+@start
+	%x =l add %e, %i
+	ret %x
+}
+
+export function l $deref_tp() {
+@start
+	%p =l load thread $tp
+	%v =l load %p
+	ret %v
+}
+
+export function l $tp_diff() {
+@start
+	%a =l load thread $tp
+	%q =l add thread $tp, 8
+	%b =l load %q
+	%d =l sub %b, %a
+	%r =l add thread $tp, 16
+	%w =w loadw %r
+	%wl =l extsw %w
+	%s =l add %d, %wl
+	ret %s
+}
+
+export function l $big_align() {
+@start
+	%a =l copy thread $big
+	%m =l and %a, 63
+	%v =w loadw thread $big
+	%vl =l extsw %v
+	%r =l add %m, %vl
+	ret %r
+}
+
+export function l $env_ptr(l %e) {
+@start
+	%f =l copy $epar
+	%r =l call %f(env %e, l 2)
+	%r2 =l call $labs(env 5, l %r)
+	ret %r2
+}
+
+export function w $narrow_sum() {
+@start
+	%a =w loadw $narrow
+	%al =l extuw %a
+	%v0 =w loadw %al
+	%q =l add $narrow, 4
+	%b =w loadw %q
+	%bl =l extuw %b
+	%v1 =w loadw %bl
+	%s =w add %v0, %v1
+	ret %s
+}
+
+# >>> driver
+# extern long deref_tp(void), tp_diff(void), big_align(void), env_ptr(long);
+# extern int narrow_sum(void);
+# int main(void) {
+# 	return !(deref_tp() == 11 && tp_diff() == 11 && big_align() == 9 && env_ptr(-50) == 48 && narrow_sum() == 83);
+# }
+# <<<

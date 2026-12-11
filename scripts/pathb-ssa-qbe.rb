@@ -22,7 +22,17 @@ module Qbe
   # /\A\d+\z/
   def self.all_digits?(s)
     s = s.to_s
-    !s.empty? && s.each_char.all? { |c| DIGITS.include?(c) }
+    n = s.bytesize
+    return false if n == 0
+
+    i = 0
+    while i < n
+      c = s.getbyte(i)
+      return false unless c >= 48 && c <= 57
+
+      i += 1
+    end
+    true
   end
 
   # /\A%\d+\z/
@@ -58,6 +68,8 @@ module Qbe
 
   # line.gsub(/@@J(\d+)_(\d+)@@/) { yield target, pred }
   def self.each_phi_placeholder(line)
+    return line unless line.include?("@@J")   # (most lines: no copy)
+
     out = +""
     i = 0
     while i < line.size
@@ -400,11 +412,27 @@ module Qbe
 
   # The QBE symbol of a quoted SSA name: letters, digits, `_` and `.` stay, and `$` past the first byte (QBE reads it in
   # a name, and C's own `$` names, mrustc's among them, must keep their spelling to link with gcc's objects); any other
-  # byte is escaped.
+  # byte is escaped. Once per name (frozen, shared): a module names the same symbols many times.
+  SYMBOLS = {}
+
   def symbol(raw)
-    raw.delete('"').each_char.with_index.map do |c, i|
-      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." ||
-        (c == "$" && i > 0) ? c : "_x#{c.ord.to_s(16)}_"
+    SYMBOLS[raw] ||= symbol_of(raw).freeze
+  end
+
+  def symbol_of(raw)
+    s = raw.delete('"')
+    i = 0
+    n = s.bytesize
+    while i < n   # (most names need no escape: then the name is the symbol)
+      c = s.getbyte(i)
+      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || (c == 36 && i > 0)
+
+      i += 1
+    end
+    return s if i == n
+
+    s.each_char.with_index.map do |c, j|
+      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." || (c == "$" && j > 0) ? c : "_x#{c.ord.to_s(16)}_"
     end.join
   end
 
@@ -1443,12 +1471,14 @@ end
 
     # The direct callees of a function with exception tables that let no exception out (Qbe.nothrow): their calls have
     # no call site entry.
+    EH_TABLE_HEAD = { "eh-unwind" => true, "eh-noexcept" => true, "eh-spec" => true, "eh-spec-pad" => true, "eh-types" => true }.freeze
+
     def eh_nothrow_line
       tables = false
       names = {}
       walk = lambda do |x|
         next unless x.is_a?(Array)
-        tables = true if %w[eh-unwind eh-noexcept eh-spec eh-spec-pad eh-types].include?(head(x))
+        tables = true if EH_TABLE_HEAD.key?(head(x))
         if head(x) == "call" && x[2].is_a?(Ref) && x[2].sigil == "&"
           n = Qbe.symbol(x[2].raw)
           names[n] = true if Qbe.nothrow.key?(n) || n.start_with?("__atomic_")
@@ -2575,8 +2605,7 @@ end
     def wide_literal?(text)
       return false unless text.is_a?(String)
 
-      digits = text.start_with?("-") ? text[1..] : text
-      return false if digits.nil? || digits.empty? || !digits.each_char.all? { |c| DIGITS.include?(c) }
+      return false unless Qbe.all_digits?(text.start_with?("-") ? text[1..] : text)
 
       v = text.to_i
       v < -2**31 || v >= 2**31
@@ -4094,10 +4123,12 @@ end
   end
 
   # Whether a module has a volatile access (a load.v or store.v, or a volatile type): then its helpers are emitted.
+  VOLATILE_HEAD = { "load.v" => true, "store.v" => true, "volatile" => true }.freeze
+
   def uses_volatile?(forms)
     walk = lambda do |x|
       next false unless x.is_a?(Array)
-      next true if %w[load.v store.v volatile].include?(head(x))
+      next true if VOLATILE_HEAD.key?(head(x))
 
       x.any? { |y| walk.call(y) }
     end

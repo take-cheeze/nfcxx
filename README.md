@@ -35,7 +35,7 @@ tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit co
 tests/lib/run.sh          # freestanding library tests (both backends)
 tests/builtins/run.sh     # compiler builtin probes (docs/notes/builtins.md)
 ./nfcxx -shared x.cpp -o x.so # shared object; lib/eval/ evaluates C++ snippets at run time (docs/notes/eval.md)
-tests/eval/run.sh         # nfceval library and -shared (both backends)
+tests/eval/run.sh         # nfceval library and -shared (both backends; Path B also in process through qbemir, NFCEVAL_JIT=qbemir)
 tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called through C++ function types (docs/notes/ffi.md)
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)
@@ -89,7 +89,11 @@ scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR
 tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)
 tests/qbe-mir/cases.sh    # tests/cases/*.cpp (and tests/qbe-mir/cases): nfcxx (Path B) IL run in process by qbemir, exceptions included
 tests/qbe-mir/eh-host.sh  # an exception thrown in qbemir-compiled code, caught by a g++-built caller
-tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test compiles nothing
+tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test parses and compiles nothing
+tests/qbe-mir/lex-boundary.sh  # QBE's buffered lexer: a keyword whose first letter is the last byte of a 64 KiB buffer
+tests/qbe-mir/cache-trim.sh  # the code cache's bound (QBEMIR_CACHE_MAX): least recently used files deleted past it
+tests/qbe-mir/gdb-jit.sh  # gdb names qbemir's functions in backtraces and breakpoints (GDB's JIT interface; skipped without gdb)
+tests/qbe-mir/tierup.sh   # the sljit tier's hot functions compiled again by MIR while they run (QBEMIR_TIERUP): results, threads, exceptions
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

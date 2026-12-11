@@ -1,5 +1,6 @@
 // nfceval implementation. See nfceval.hpp and docs/notes/eval.md. Finding the driver, hashing, the cache directory, running the
-// driver and dlopen are in nfceval_build.hpp (shared with the tier of lib/ast).
+// driver and dlopen are in nfceval_build.hpp (shared with the tier of lib/ast); the qbemir route's loading of qbemir and of the IL
+// is in nfceval_qbemir.hpp.
 #include "nfceval.hpp"
 
 #include <cctype>
@@ -9,6 +10,7 @@
 #include <map>
 
 #include "nfceval_build.hpp"
+#include "nfceval_qbemir.hpp"
 
 namespace nfceval {
 
@@ -96,9 +98,24 @@ bool unspellable(const std::string& t) {
 }
 
 struct Loaded {
-  void* handle;
-  int (*entry)(void* const*, void*, char*, unsigned long);
+  void* handle = nullptr;      // the shared object (null on the qbemir route)
+  jit::Unit unit;              // the qbemir route: the snippet's code
+  int (*entry)(void* const*, void*, char*, unsigned long) = nullptr;
+  unsigned long used = 0;      // the engine's eval count at its last eval (least recently used: the smallest)
+  unsigned active = 0;         // evals of it running (re-entrant ones): not forgotten while running
+  bool kept = false;           // qbemir would not release it (jit::release): it stays, and set_max_loaded does not count it
 };
+
+Engine::Route route_from_env() {
+  const char* e = std::getenv("NFCEVAL_JIT");
+  return e && std::strcmp(e, "qbemir") == 0 ? Engine::Route::qbemir : Engine::Route::shared_object;
+}
+
+int opt_from_env() {
+  const char* e = std::getenv("NFCEVAL_QBEMIR_OPT");
+  if (e && *e >= '0' && *e <= '3' && !e[1]) return *e - '0';
+  return 2;
+}
 
 }  // namespace
 
@@ -113,8 +130,15 @@ struct Engine::Impl {
   unsigned timeout = 300;
   std::string prelude;
   std::vector<detail::Slot> slots;
-  std::map<std::string, Loaded> loaded;  // key -> handle
+  std::map<std::string, Loaded> loaded;  // key -> its code
   unsigned compiles = 0, loads = 0;
+  unsigned long evals = 0;
+  unsigned max_loaded = 0, forgotten = 0;
+  std::size_t gone_cached = 0, gone_compiled = 0;  // jit_cached/jit_compiled of the snippets forgotten
+  Route route = route_from_env();
+  std::string qbemir_lib;  // "": jit::default_lib
+  int qbemir_opt = opt_from_env();
+  const jit::Api* api = nullptr;
 
   std::string cache_dir() {
     if (cache.empty()) cache = build::default_cache_dir("NFCEVAL_CACHE", "nfceval-cache");
@@ -126,56 +150,149 @@ struct Engine::Impl {
     if (!err.empty()) throw Error("nfceval: " + err);
   }
 
-  Loaded load(const std::string& key, const std::string& src) {
+  // Runs the driver: SRC (written to BASE.cpp) to OUT, through a temporary file installed by rename. EXTRA: arguments before the
+  // source; ENV: settings for the driver's environment. Throws CompileError (or Error when the driver cannot be run).
+  void compile_to(const std::string& base, const std::string& src, const std::string& out, const char* const* extra,
+                  const std::vector<std::string>* env) {
+    std::string pid = std::to_string((long)::getpid());
+    std::size_t dot = out.rfind('.');
+    std::string cpp = base + ".cpp", tmp = base + "." + pid + out.substr(dot), log = base + "." + pid + ".log";
+    if (!write_file(cpp, src)) throw Error("nfceval: cannot write " + cpp);
+    std::vector<std::string> args;
+    args.push_back(driver);
+    for (const char* const* e = extra; *e; ++e) args.push_back(*e);
+    for (const std::string& f : flags) args.push_back(f);
+    args.push_back(cpp);
+    args.push_back("-o");
+    args.push_back(tmp);
+    int status = 0;
+    ++compiles;
+    std::string text = build::run_driver(args, log, timeout, status, env);
+    ::unlink(log.c_str());
+    if (status != 0 || !file_exists(tmp)) {
+      ::unlink(tmp.c_str());
+      std::string why = build::failure_reason(status, driver, timeout);
+      if (status == 127 || status == -2) throw Error("nfceval: " + why + "\n" + text);
+      throw CompileError("nfceval: " + why + "\n" + text);
+    }
+    if (::rename(tmp.c_str(), out.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      throw Error("nfceval: cannot install " + out + ": " + std::strerror(errno));
+    }
+  }
+
+  // The qbemir route: the IL (cached as BASE.ssa; the driver runs only when it is not there), compiled by qbemir with its code
+  // cache in <cache>/qbemir.
+  Loaded& load_qbemir(const std::string& key, const std::string& src, const std::string& base) {
+    std::string ssa = base + ".ssa";
+    if (!file_exists(ssa)) {
+      static const char* const extra[] = {"-c", nullptr};
+      std::vector<std::string> env;
+      env.push_back("NFCXX_BACKEND=pathb");  // the IL is Path B's
+      env.push_back("NFCXX_PATHB_IL=1");     // scripts/pathb-cc.rb: the output is the IL, not an object
+      compile_to(base, src, ssa, extra, &env);
+    }
+    std::string il = read_file(ssa);
+    // An object instead of IL: the driver fell back to another backend (Path B refused the unit), or does not know NFCXX_PATHB_IL
+    if (il.empty() || il.compare(0, 4, "\x7f" "ELF") == 0) {
+      ::unlink(ssa.c_str());
+      throw Error("nfceval: the driver wrote no QBE IL for " + base + ".cpp (Path B refused the unit, or the driver has no "
+                  "NFCXX_PATHB_IL); use the shared_object route");
+    }
+    std::string err;
+    if (!api) {
+      jit::Locked l;
+#ifdef NFCEVAL_QBEMIR_DEFAULT_LIB
+      std::string lib = qbemir_lib.empty() ? jit::default_lib(__FILE__, NFCEVAL_QBEMIR_DEFAULT_LIB) : qbemir_lib;
+#else
+      std::string lib = qbemir_lib.empty() ? jit::default_lib(__FILE__) : qbemir_lib;
+#endif
+      api = jit::api(lib, &err);
+      if (!api) throw Error("nfceval: " + err);
+    }
+    std::string code = cache_dir() + "/qbemir";
+    err = build::ensure_cache_dir(code);
+    if (!err.empty()) throw Error("nfceval: " + err);
+    jit::Unit u;
+    if (!jit::load(*api, il, ssa, code, qbemir_opt, "nfceval_entry", &u, &err)) throw Error("nfceval: " + err);
+    ++loads;
+    Loaded& l = loaded[key];
+    l.unit = u;
+    *reinterpret_cast<void**>(&l.entry) = u.entry;
+    return l;
+  }
+
+  Loaded& load(const std::string& key, const std::string& src) {
     auto it = loaded.find(key);
     if (it != loaded.end()) return it->second;
     ensure_cache();
+    if (route == Route::qbemir) return load_qbemir(key, src, cache_dir() + "/nfceval-" + key);
     std::string base = cache_dir() + "/nfceval-" + key;
     std::string so = base + ".so";
     if (!file_exists(so)) {
-      std::string pid = std::to_string((long)::getpid());
-      std::string cpp = base + ".cpp", tmp = base + "." + pid + ".so", log = base + "." + pid + ".log";
-      if (!write_file(cpp, src)) throw Error("nfceval: cannot write " + cpp);
-      std::vector<std::string> args;
-      args.push_back(driver);
-      args.push_back("-shared");
-      for (const std::string& f : flags) args.push_back(f);
-      args.push_back(cpp);
-      args.push_back("-o");
-      args.push_back(tmp);
-      int status = 0;
-      ++compiles;
-      std::string out = build::run_driver(args, log, timeout, status);
-      ::unlink(log.c_str());
-      if (status != 0 || !file_exists(tmp)) {
-        ::unlink(tmp.c_str());
-        std::string why = build::failure_reason(status, driver, timeout);
-        if (status == 127 || status == -2) throw Error("nfceval: " + why + "\n" + out);
-        throw CompileError("nfceval: " + why + "\n" + out);
-      }
-      if (::rename(tmp.c_str(), so.c_str()) != 0) {
-        ::unlink(tmp.c_str());
-        throw Error("nfceval: cannot install " + so + ": " + std::strerror(errno));
-      }
+      static const char* const extra[] = {"-shared", nullptr};
+      compile_to(base, src, so, extra, nullptr);
     }
     void* sym = nullptr;
     std::string err;
     void* h = build::open_so(so, "nfceval_entry", &sym, &err);
     if (!h) throw Error("nfceval: " + err);
     ++loads;
-    Loaded l;
+    Loaded& l = loaded[key];
     l.handle = h;
     *reinterpret_cast<void**>(&l.entry) = sym;
-    loaded[key] = l;
     return l;
+  }
+
+  // Unloads the snippet under KEY (Engine::forget): false when it is not loaded, is running, or qbemir keeps it.
+  bool forget(const std::string& key) {
+    auto it = loaded.find(key);
+    if (it == loaded.end() || it->second.active || it->second.kept) return false;
+    Loaded& l = it->second;
+    if (l.handle) {
+      ::dlclose(l.handle);  // its .fini_array and __cxa_atexit handlers run
+    } else {
+      std::size_t c = l.unit.from_cache, m = l.unit.compiled;
+      std::string err;
+      if (!jit::release(*api, &l.unit, &err)) {
+        l.kept = true;
+        return false;
+      }
+      gone_cached += c;
+      gone_compiled += m;
+    }
+    loaded.erase(it);
+    ++forgotten;
+    return true;
+  }
+
+  // set_max_loaded: forgets the least recently used snippets beyond the limit (not the running ones, nor those qbemir keeps).
+  void trim() {
+    if (!max_loaded) return;
+    for (;;) {
+      std::size_t n = 0;
+      auto lru = loaded.end();
+      for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+        if (it->second.kept) continue;
+        ++n;
+        if (!it->second.active && (lru == loaded.end() || it->second.used < lru->second.used)) lru = it;
+      }
+      if (n <= max_loaded || lru == loaded.end()) return;
+      std::string key = lru->first;
+      forget(key);  // a kept one is not counted again
+    }
   }
 
   std::string cache_key(const std::string& src) const {
     std::string k = src;
     k += "\n//driver:" + driver;
     for (const std::string& f : flags) k += "\n//flag:" + f;
-    const char* be = std::getenv("NFCXX_BACKEND");
-    k += std::string("\n//backend:") + (be ? be : "");
+    if (route == Route::qbemir) {
+      k += "\n//route:qbemir";  // the IL (always Path B's); qbemir's code cache has a key of its own (the IL, MIR's level, its build)
+    } else {
+      const char* be = std::getenv("NFCXX_BACKEND");
+      k += std::string("\n//backend:") + (be ? be : "");
+    }
     return hash_hex(k);
   }
 };
@@ -183,7 +300,22 @@ struct Engine::Impl {
 Engine::Engine() : p_(new Impl) {}
 
 Engine::~Engine() {
-  for (auto& kv : p_->loaded) ::dlclose(kv.second.handle);
+  for (auto& kv : p_->loaded)
+    if (kv.second.handle) ::dlclose(kv.second.handle);
+}
+
+Engine& Engine::set_route(Route r) {
+  p_->route = r;
+  return *this;
+}
+Engine::Route Engine::route() const { return p_->route; }
+Engine& Engine::set_qbemir_lib(std::string path) {
+  p_->qbemir_lib = std::move(path);
+  return *this;
+}
+Engine& Engine::set_qbemir_opt(int level) {
+  p_->qbemir_opt = level < 0 ? 0 : level > 3 ? 3 : level;
+  return *this;
 }
 
 Engine& Engine::set_driver(std::string path) {
@@ -317,18 +449,44 @@ std::string Engine::generate(const std::string& code, const std::string& r_type)
 
 void Engine::run(const std::string& code, const std::string& r_type, void* result) {
   std::string src = generate(code, r_type);
-  Loaded l = p_->load(p_->cache_key(src), src);
+  Loaded& l = p_->load(p_->cache_key(src), src);  // (a map node: stays in place while it is running, as forget skips it)
+  l.used = ++p_->evals;
   std::vector<void*> table;
   for (const detail::Slot& s : p_->slots)
     for (void* w : s.words) table.push_back(w);
   table.push_back(nullptr);
   char err[2048];
   err[0] = 0;
-  if (l.entry(table.data(), result, err, sizeof err) != 0) throw RuntimeError(err);
+  ++l.active;
+  int rc = l.entry(table.data(), result, err, sizeof err);
+  --l.active;
+  if (!l.handle) jit::after_call(*p_->api, &l.unit);
+  p_->trim();
+  if (rc != 0) throw RuntimeError(err);
 }
+
+bool Engine::forget_source(const std::string& src) { return p_->forget(p_->cache_key(src)); }
+
+Engine& Engine::set_max_loaded(unsigned n) {
+  p_->max_loaded = n;
+  p_->trim();
+  return *this;
+}
+unsigned Engine::loaded() const { return static_cast<unsigned>(p_->loaded.size()); }
+unsigned Engine::forgotten() const { return p_->forgotten; }
 
 unsigned Engine::compiles() const { return p_->compiles; }
 unsigned Engine::loads() const { return p_->loads; }
+unsigned long Engine::jit_cached() const {
+  unsigned long n = p_->gone_cached;
+  for (const auto& kv : p_->loaded) n += kv.second.unit.from_cache;
+  return n;
+}
+unsigned long Engine::jit_compiled() const {
+  unsigned long n = p_->gone_compiled;
+  for (const auto& kv : p_->loaded) n += kv.second.unit.compiled;
+  return n;
+}
 const std::string& Engine::cache_dir() const {
   static thread_local std::string s;
   s = p_->cache_dir();
