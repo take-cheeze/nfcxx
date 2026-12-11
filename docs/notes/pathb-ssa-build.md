@@ -43,8 +43,8 @@ and the usage status.
 
 ## Performance
 
-`PATHB_SSA_TIMES=1` prints the wall time of each phase on stderr, and the GC time and allocated objects at the end (the
-output is unchanged). `PATHB_SSA_REFORM_CHECK=1` checks the forms the driver builds in place of a text read against that
+`PATHB_SSA_TIMES=1` prints the wall time and the objects allocated of each phase on stderr, and the GC time and allocated
+objects at the end (the output is unchanged). `PATHB_SSA_REFORM_CHECK=1` checks the forms the driver builds in place of a text read against that
 read (slow; for testing).
 
 ### Where the time went
@@ -104,6 +104,57 @@ with YJIT would get it with no flag.
 The check: `bash tests/pathb-ssa-build/compare.sh REV IR_OR_DIR...` runs the driver of revision REV and the working tree's
 on each IR file, with the default options and with `--no-opt`, and compares the IL, the assembly, stderr and the status.
 For this change: the 66 IR files of `tests/cases/*.cpp` that nfcxx compiles, and a 32-bit one, identical.
+
+### Fewer allocations (second round)
+
+With the text reads gone the profile was flat: the reader's `String#scan` and the collector about a third of the run, the
+rest many small helpers. Allocation profiles (stackprof `mode: :object`) showed where the objects came from; each change
+below keeps the IL byte-identical (`compare.sh` over `tests/pathb-ir` and `tests/pathb-ssa/cases`, default and
+`--no-opt`, and over copies of six of them made 32-bit, for the ILP32 renaming).
+
+- The reader: a `StringScanner` with `skip_until(TOKEN_RE)` finds the matches `String#scan` found, with one string per
+  token instead of two objects per match, and none for a parenthesis (half the tokens). Each distinct token becomes one
+  atom, shared by all its uses (a frozen string, or one `Str`/`Ref`; nothing changes a token in place): a 2.4 MB module
+  has 495,000 tokens and 5,300 distinct ones. `reform_x` gives the same atoms. Read IR 0.45 -> 0.24 s, 990,000 -> 390,000
+  objects.
+- Literal tests on bytes (`getbyte`, as the script worlds allow): `hex_literal?`/`int_literal?` (pathb-ssa.rb),
+  `Qbe.all_digits?`, the e-graph's `digits_from`/`hex_literal?` made a string per character through `each_char`.
+- `Qbe.symbol` once per name (frozen, in `Qbe::SYMBOLS`), and a name that needs no escape is returned without the
+  per-character map (220,000 objects).
+- Sets instead of arrays built per call: `%w[...]` inside a walker allocates an array per node (`uses_volatile?`,
+  `eh_nothrow_line`, `fn_of`'s non-body heads, `linked_or_startup?`, the e-graph's CSE test and `apply_rules`); `PURE_OP`
+  for `pure_rv?`. `linked_or_startup?` no longer copies the whole function (`drop(2)`) twice.
+- Loops for the walks over every node (`scan_slot_uses`, `collect_symbol_refs`), the e-graph's `reverse_postorder`
+  (a flat stack, not a pair per entry), `idoms` and `let_counts`; the phi placeholder pass leaves a line without one as it is.
+- E-graph hash-consing: the fixed part of a node's key (op, type, literals) is made once per node and stands as a number
+  (`stat_id`); with up to two kids the key is one integer (under 2**50) instead of `[op, type, literals, kids]`, whose
+  strings were hashed again on every lookup; one memo lookup instead of `key?` and `[]`; the commutative rule reuses the
+  node's fixed part. `block_inner`'s registers-before-the-block set is a copy of the register map, not a loop over it.
+
+Ruby 3.3.6 without YJIT, `--il-only`, best of 5 on a shared 4-core machine (load about 2.5), seconds, before / after:
+
+| phase | eh_libstdcxx_throw 2.4 MB | eval_order_calls 1.7 MB | bitfield 79 KB |
+|---|---|---|---|
+| load and options | 0.05 / 0.05 | 0.05 / 0.05 | 0.05 / 0.06 |
+| read IR | 0.45 / 0.24 | 0.31 / 0.18 | 0.015 / 0.011 |
+| live names | 0.07 / 0.05 | 0.04 / 0.02 | 0.002 / 0.002 |
+| SSA convert | 0.31 / 0.27 | 0.10 / 0.09 | 0.03 / 0.03 |
+| globals check | 0.05 / 0.03 | 0.04 / 0.03 | 0 / 0 |
+| e-graph | 0.75 / 0.61 | 0.16 / 0.15 | 0.72 / 0.44 |
+| prune | 0.03 / 0.02 | 0.01 / 0.01 | 0.003 / 0.002 |
+| QBE module context | 0.07 / 0.06 | 0.03 / 0.02 | 0.008 / 0.007 |
+| QBE function emit | 0.26 / 0.15 | 0.08 / 0.04 | 0.03 / 0.03 |
+| total | 2.08 / 1.54 (1.35x) | 0.86 / 0.60 (1.43x) | 0.88 / 0.58 (1.53x) |
+| of which GC | 0.38 / 0.18 | 0.19 / 0.09 | 0.08 / 0.06 |
+| objects allocated | 3.94 M / 2.03 M | 1.76 M / 0.81 M | 1.31 M / 0.71 M |
+| GC runs (major) | 167 (15) / 66 (10) | 129 (11) / 37 (8) | 55 (7) / 50 (9) |
+
+What is left is flat: in a large module the e-graph (saturation, the per-block congruence rebuild, verify twice per
+function), the conversion, the reader's token loop (about 0.21 s for 495,000 tokens, of which 0.13 s is the regex), and
+`reform`'s copy of the converted and optimized forms (about 4%: it builds new arrays so that nothing is shared with the
+converter's or optimizer's state). In a small module it is the e-graph's saturation (`apply_rules`, `rebuild`, the
+interval and known-bits steps). pathb-ssa.rb, pathb-egraph.rb and pathb-ssa-qbe.rb still run in the script worlds and
+the native mrbbc build (`tests/pathb-ssa/run.sh` with the rebuilt `build/mrbbc-scripts/pathb-ssa`, `tests/mrb-mrbbc`).
 
 ### A C port (estimate)
 
