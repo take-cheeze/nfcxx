@@ -405,6 +405,48 @@ static void raw_free(void *p, unsigned block) {
 static void *pool_free[POOL_SMALL / 16 + 1];
 static char *pool_next, *pool_end;
 
+#if MRBBC_GC_CONSERVATIVE
+/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
+ * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
+ * part of a microcontroller's heap). Sorted by base. */
+typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / 16 + 31) / 32]; } PoolChunk;
+static PoolChunk *pool_chunks;
+static size_t pool_nchunks, pool_chunk_cap;
+
+/* the index of the first chunk past p */
+static size_t pool_chunk_upper(uintptr_t p) {
+  size_t lo = 0, hi = pool_nchunks;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (pool_chunks[mid].base <= p) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static PoolChunk *pool_chunk_of(uintptr_t p) {
+  size_t i = pool_chunk_upper(p);
+  return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
+}
+
+static int pool_chunk_add(const char *chunk) {
+  size_t i;
+  if (pool_nchunks == pool_chunk_cap) {
+    size_t cap = pool_chunk_cap + 8 + pool_chunk_cap / 2;
+    PoolChunk *c = realloc(pool_chunks, cap * sizeof *c);
+    if (c == NULL) return 0;
+    pool_chunks = c;
+    pool_chunk_cap = cap;
+  }
+  i = pool_chunk_upper((uintptr_t)chunk);
+  memmove(pool_chunks + i + 1, pool_chunks + i, (pool_nchunks - i) * sizeof *pool_chunks);
+  memset(&pool_chunks[i], 0, sizeof *pool_chunks);
+  pool_chunks[i].base = (uintptr_t)chunk;
+  pool_nchunks++;
+  return 1;
+}
+#endif
+
 static void *raw_alloc(size_t n, unsigned *block) {
   size_t k, sz;
   void *p;
@@ -423,6 +465,12 @@ static void *raw_alloc(size_t n, unsigned *block) {
   if ((size_t)(pool_end - pool_next) < sz) {
     char *chunk = malloc(POOL_CHUNK);
     if (chunk == NULL) return NULL;
+#if MRBBC_GC_CONSERVATIVE
+    if (!pool_chunk_add(chunk)) {
+      free(chunk);
+      return NULL;
+    }
+#endif
     /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
     while (pool_end - pool_next >= 16) {
       size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
@@ -20769,15 +20817,33 @@ void mrbbc_ensure_enter(MV *flag, MrbbcCallError *error) {
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src) { *dst = *src; }
 
 #if MRBBC_GC_CONSERVATIVE
-/* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
- * are not NULL, removed ones included, and a rehash to a size for the live objects clears the removed ones. */
+/* The set of the object addresses (the payloads) outside the pool's chunks (POOL_BITS): linear probing; a removed slot holds
+ * GC_TOMB. obj_used counts the slots that are not NULL, removed ones included, obj_live the objects, and a rehash to a size
+ * for those clears the removed ones. */
 static void **obj_set = NULL;
-static size_t obj_cap = 0, obj_used = 0;
+static size_t obj_cap = 0, obj_used = 0, obj_live = 0;
 
 static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (size_t)2654435761u; }
 
+#ifdef POOL_SMALL
+/* the bit of the pooled object at p, which is in chunk c */
+static void pool_bit(PoolChunk *c, const void *p, int on) {
+  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / 16;
+  if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
+  else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
+}
+#endif
+
 static int set_has(const void *p) {
   size_t mask, i;
+#ifdef POOL_SMALL
+  uintptr_t at = (uintptr_t)p - sizeof(GCHdr);
+  PoolChunk *c = pool_chunk_of(at);
+  if (c != NULL) {
+    size_t off = at - c->base;
+    return off % 16 == 0 && (c->used[off / 16 / 32] >> (off / 16 % 32) & 1) != 0;
+  }
+#endif
   if (obj_cap == 0) return 0;
   mask = obj_cap - 1;
   for (i = set_hash(p) & mask;; i = (i + 1) & mask) {
@@ -20808,16 +20874,29 @@ static void set_rehash(size_t cap) {
 }
 
 static void set_insert(void *p) {
+#ifdef POOL_SMALL
+  if (HDR(p)->block != 0) {
+    pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 1);
+    return;
+  }
+#endif
   if ((obj_used + 1) * 2 > obj_cap) {
-    size_t want = 256;
-    while (want < (size_t)(gc_count + 1) * 4) want *= 2;
+    size_t want = 64;
+    while (want < (obj_live + 1) * 4) want *= 2;
     set_rehash(want);
   }
   set_insert_raw(p);
+  obj_live++;
 }
 
 static void set_remove(const void *p) {
   size_t mask, i;
+#ifdef POOL_SMALL
+  if (HDR(p)->block != 0) {
+    pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 0);
+    return;
+  }
+#endif
   if (obj_cap == 0) return;
   mask = obj_cap - 1;
   for (i = set_hash(p) & mask;; i = (i + 1) & mask) {
@@ -20825,6 +20904,7 @@ static void set_remove(const void *p) {
     if (q == NULL) return;
     if (q == p) {
       obj_set[i] = GC_TOMB;
+      obj_live--;
       return;
     }
   }
