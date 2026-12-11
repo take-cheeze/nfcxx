@@ -22,6 +22,7 @@ show('floor') { BigDecimal('-2.5').floor }
 show('to_f') { BigDecimal('3.25').to_f }
 show('to_i') { BigDecimal('12345678901234567890.5').to_i }
 show('float coerce') { (BigDecimal('2.5') * 1.5).to_s }
+show('int coerce') { (1 + BigDecimal('2.5')).to_s }
 show('compare int') { [BigDecimal('2') > 1, BigDecimal('2') == 2, BigDecimal('2') <=> 3] }
 show('nan') { BigDecimal('NaN').nan? }
 show('infinity') { BigDecimal('-Infinity').infinite? }
