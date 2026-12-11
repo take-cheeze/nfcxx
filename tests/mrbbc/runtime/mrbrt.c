@@ -18688,7 +18688,7 @@ static int host_constant(MV *dst, const char *name) {
     }
     *dst = host_env;
 #else
-    mrbbc_raise("NotImplementedError", "ENV requires the libuv runtime (MRBBC_LIBUV=1)");
+    mrbbc_raise("NotImplementedError", "ENV requires a host layer (MRBBC_HOST_IO=1)");
 #endif
     return 1;
   }
@@ -18713,7 +18713,7 @@ static int host_constant(MV *dst, const char *name) {
     set_obj(dst, MRBBC_CLS, host_class("File"));
     return 1;
   }
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   return 1;
 }
@@ -19272,7 +19272,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
 #else
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
   (void)dst; (void)recv; (void)args; (void)n; (void)blk;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 }
 #endif
 
@@ -19403,7 +19403,7 @@ static void host_cwd(Buf *b) {
   buf_str(b, cwd);
 #else
   (void)b;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
 }
 
@@ -20418,7 +20418,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         /* File.symlink(OLD, NEW): symlink(2), and CRuby's Errno message: "... @ rb_file_s_symlink - (OLD, NEW)", or for an
          * existing NEW "File exists @ syserr_fail2_in - NEW" */
         const char *from = host_string(&args[0], 1), *to = host_string(&args[1], 1);
-        r = symlink(from, to) == 0 ? 0 : -errno;
+        r = mrbbc_uv_symlink(from, to);
         if (r == -EEXIST) host_error_at(r, "syserr_fail2_in", to);
         if (r < 0) {
           Buf b = BUF_INIT;
@@ -20468,7 +20468,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         no_method(name, recv);
       }
 #else
-      mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+      mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
     }
 #if MRBBC_LIBUV
@@ -20525,16 +20525,16 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
       static const char *const vars[] = {"TMPDIR", "TMP", "TEMP"};
       const char *prefix = host_string(&args[0], 1), *base = NULL;
       char cwd[4096], tmpl[8192], day[16];
-      struct stat st;
       time_t now = time(NULL);
       int i;
       for (i = 0; i < 5 && base == NULL; i++) {
         const char *d = i < 3 ? getenv(vars[i]) : i == 3 ? "/tmp" : ".";
-        if (d != NULL && d[0] != '\0' && stat(d, &st) == 0 && S_ISDIR(st.st_mode) && access(d, W_OK) == 0) base = d;
+        if (d != NULL && d[0] != '\0' && mrbbc_uv_writable_dir(d)) base = d;
       }
       if (base == NULL) mrbbc_raise("ArgumentError", "could not find a temporary directory");
       if (base[0] != '/') {
-        if (getcwd(cwd, sizeof cwd) == NULL) host_error(-errno);
+        int e = mrbbc_uv_cwd(cwd, sizeof cwd);
+        if (e < 0) host_error(e);
         if (strcmp(base, ".") != 0) {
           size_t n = strlen(cwd);
           snprintf(cwd + n, sizeof cwd - n, "/%s", base);
@@ -20542,8 +20542,11 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         base = cwd;
       }
       strftime(day, sizeof day, "%Y%m%d", localtime(&now));
-      snprintf(tmpl, sizeof tmpl, "%s/%s%s-%ld-XXXXXX", base, prefix, day, (long)getpid());
-      if (mkdtemp(tmpl) == NULL) host_error_at(-errno, "dir_s_mkdir", tmpl);
+      snprintf(tmpl, sizeof tmpl, "%s/%s%s-%ld-XXXXXX", base, prefix, day, (long)mrbbc_uv_getpid());
+      {
+        int e = mrbbc_uv_mkdtemp(tmpl);
+        if (e < 0) host_error_at(e, "dir_s_mkdir", tmpl);
+      }
       *dst = new_str_value(tmpl, (long)strlen(tmpl));
     } else if (strcmp(name, "glob") == 0 || strcmp(name, "[]") == 0) {
       long i;
@@ -20622,7 +20625,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     }
 #else
   } else if (strcmp(cls, "Dir") == 0 || strcmp(cls, "FileUtils") == 0) {
-    mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+    mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   } else {
     no_method(name, recv);
@@ -20812,7 +20815,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   if (fd < 0 && !(tag_of(&argv[0]) == MRBBC_CLS || (tag_of(&argv[0]) == MRBBC_OBJ && ivar_defined(&argv[0], "file_data"))))
     no_method(name, &argv[0]);
   (void)dst; (void)argc;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   }
 }
@@ -20908,7 +20911,7 @@ typedef struct {
 static void child_free(ChildCmd *cc) {
   int i;
   for (i = 0; i < 2; i++) {
-    if (cc->file_fd[i] >= 0) close(cc->file_fd[i]);
+    if (cc->file_fd[i] >= 0) mrbbc_uv_close(cc->file_fd[i]);
     cc->file_fd[i] = -1;
   }
   mrbbc_uv_env_free(cc->env);
@@ -21014,12 +21017,11 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     const char *path;
     if (cc->file_to[k] == NULL) continue;
     path = child_redirect_file(cc->file_to[k], &flags);
-    fd = open(path, flags | O_CLOEXEC, 0644);
+    fd = mrbbc_uv_open_flags(path, flags, 0644);
     if (fd < 0) {
-      int e = errno;
-      if (k == 1 && cc->file_fd[0] >= 0) close(cc->file_fd[0]);
+      if (k == 1 && cc->file_fd[0] >= 0) mrbbc_uv_close(cc->file_fd[0]);
       cc->file_fd[0] = -1;
-      child_error(-e, path); /* system raises it too, as CRuby's does */
+      child_error(fd, path); /* system raises it too, as CRuby's does */
     }
     cc->file_fd[k] = fd;
     if (k == 0) cc->o.out_fd = fd;
@@ -21176,18 +21178,10 @@ static int child_flush(void) {
  * not run, as CRuby's do not), after the standard streams are flushed. ERR is child_cmd's; a command that cannot be run
  * raises its Errno, as CRuby's exec does, and this process goes on. */
 static void child_exec(ChildCmd *cc, int err) {
-  extern char **environ;
   char name_copy[2048];
   int code = err;
   child_flush();
-  if (code == 0 && cc->o.cwd != NULL && chdir(cc->o.cwd) != 0) code = -errno;
-  if (code == 0 && cc->o.out_fd != 1 && dup2(cc->o.out_fd, 1) < 0) code = -errno;
-  if (code == 0 && cc->o.err_fd != 2 && dup2(cc->o.err_fd, 2) < 0) code = -errno;
-  if (code == 0) {
-    if (cc->o.env != NULL) environ = cc->o.env;
-    execvp(cc->o.file, cc->o.args);
-    code = -errno;
-  }
+  if (code == 0) code = mrbbc_uv_exec(&cc->o);
   snprintf(name_copy, sizeof name_copy, "%s", cc->name != NULL ? cc->name : "");
   child_free(cc);
   child_error(code, name_copy);
@@ -21396,7 +21390,7 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
   (void)dst;
   (void)kwh;
   (void)msg;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
 }
 

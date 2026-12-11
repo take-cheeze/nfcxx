@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+/* MRBBC_HOST_IO=1: the runtime's file, directory, environment and child process calls go to the host layer of
+ * mrbrt_uv.h: link one backend, mrbrt_uv.c (libuv), mrbrt_posix.c (POSIX calls), or your own with mrbrt_host_default.c
+ * for what it does not define. MRBBC_LIBUV is the older name of the same switch. */
+#if defined(MRBBC_HOST_IO) && !defined(MRBBC_LIBUV)
+#define MRBBC_LIBUV MRBBC_HOST_IO
+#endif
+
 enum mrbbc_tag {
   MRBBC_NIL = 0,
   MRBBC_FALSE = 1,

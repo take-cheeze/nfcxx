@@ -510,12 +510,12 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     src = fixture.call('unhosted', '$stdout.write("ok")' + "\n" + '$stdin.read')
     exe = build.call(value, "unhosted#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_HOST_IO=1'))
     # and a child process needs it too ($? stays nil)
     src = fixture.call('unhosted_child', '$stdout.write($?.inspect)' + "\n" + '`true`')
     exe = build.call(value, "unhosted_child#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_HOST_IO=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"
