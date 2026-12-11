@@ -17141,6 +17141,28 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
         << "  (let %5 bool (eq int %4 (const int " << target << ")))\n"
         << "  (if %5 (then " << method_call(sh, target, "%1", "%0 %1 %2 %3 (const long 0)")
         << " (return (const int 1))))\n  (return (const int 0)))\n";
+
+    const Params params = params_of(*method_body(sh, target));
+    if (fast_params(params) && params.req == 0) {
+      // The host owns one cache word per entry and clears it when replacing the rooted receiver.
+      // The epoch is recorded before the call, since the body can change method lookup itself.
+      out << "(function \"mrbbc_cached_entry_" << owner << "_" << name << "\" (ret int)"
+          << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
+          << " (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"cache\" (ptr long)))\n"
+          << "  (let %4 long (load long @\"mrbbc_rt_meth_epoch\"))\n"
+          << "  (let %5 long (load long %3))\n"
+          << "  (let %6 bool (eq long %4 %5))\n"
+          << "  (if %6 (then (store long @\"mrbbc_rt_alias_owner\" (const long 0))) (else\n"
+          << "    (let %7 int (call int &\"mrbbc_find_any\" %1 @\"" << symbol_data(sh, name)
+          << "\" (const long 0) (const long 0)))\n"
+          << "    (let %8 bool (ne int %7 (const int " << target << ")))\n"
+          << "    (if %8 (then (return (const int 0))))\n"
+          << "    (let %9 long (load long @\"mrbbc_rt_alias_owner\"))\n"
+          << "    (let %10 bool (eq long %9 (const long 0)))\n"
+          << "    (if %10 (then (store long %3 %4)))))\n"
+          << "  " << method_call(sh, target, "%1", "%0 %1 %2 (const long 0) (const long 0)")
+          << "\n  (return (const int 1)))\n";
+    }
     sh.functions += out.str();
   }
 }
