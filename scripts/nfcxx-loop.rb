@@ -259,6 +259,10 @@ def run_loop(args, state, ld_available)
         state.files << a
       end
     elsif a == "--obfuscate-kernels" then state.obfuscate = 1
+    elsif a == "--profile-ir" || starts_with?(a, "--profile-ir=")
+      # docs/notes/profile-ir.md: the counters are written into Path B's assembly (scripts/nfcxx-pathb.rb plans them); the
+      # gcc backend, or a Path B build that fell back to it, has none to offer
+      raise NfcxxExit.new("nfcxx: --profile-ir needs the Path B backend (docs/notes/profile-ir.md)", 2)
     elsif a == "--profile"
       # docs/notes/profiler.md: the Path B route instruments the program (scripts/nfcxx-pathb.rb plans the hooks, the runtime
       # and the link); the gcc backend gets -finstrument-functions on the C compiles, with the profiler runtime linked in.
@@ -831,6 +835,30 @@ rescue NfcxxMissing => e
   $stdout.flush
   $stderr.write("nfcxx: #{e.message} needs a value\n")
   1
+end
+
+# main in this process, for the driver (scripts/nfcxx.rb, scripts/nfcxx-setup-args.rb): what `ruby scripts/nfcxx-loop.rb ARG...`
+# writes and its exit status, as [stdout, stderr, status], without starting a Ruby for it (a dozen milliseconds each, and the
+# driver asks several times per compile). The output strings are tagged as a pipe's would be (the default external encoding).
+# An error that would end the script's process (an exception main does not rescue) is status 1 with its message.
+def loop_main_captured(argv)
+  require "stringio"
+  out = StringIO.new(String.new(encoding: Encoding::BINARY))
+  err = StringIO.new(String.new(encoding: Encoding::BINARY))
+  saved = [$stdout, $stderr]
+  $stdout = out
+  $stderr = err
+  status = begin
+    # with the top level as self, as in the script: a caller's own methods (NfcxxSetupArgs.loop_state) must not stand in for
+    # this file's functions of the same name
+    TOPLEVEL_BINDING.receiver.send(:main, argv.dup)
+  rescue StandardError => e
+    err.write(e.full_message(highlight: false))
+    1
+  ensure
+    $stdout, $stderr = saved
+  end
+  [out.string.force_encoding(Encoding.default_external), err.string.force_encoding(Encoding.default_external), status]
 end
 
 if __FILE__ == $PROGRAM_NAME

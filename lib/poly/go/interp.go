@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,8 @@ const (
 	opArray   = 4 // the elements of a slice handle
 	opInspect = 5 // the text of a value
 	opType    = 6 // the type name of a value
-	opIsArray = 7 // whether a handle is a slice or an array
+	opIsArray = 7 // whether a handle is a slice or an array (1), a map with string keys (2), or neither (0)
+	opMap     = 8 // the entries of a map handle with string keys, by key
 )
 
 const (
@@ -507,6 +509,8 @@ func (in *Interp) do(op int, msg []byte) (status int, reply []byte) {
 		status = in.opType(r, &body)
 	case opIsArray:
 		status = in.opIsArray(r, &body)
+	case opMap:
+		status = in.opMap(r, &body)
 	default:
 		status = stInternal
 		body.str("unknown operation")
@@ -684,8 +688,25 @@ func (in *Interp) opIsArray(r *reader, body *writer) int {
 	v := in.decodeRaw(r)
 	if v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array) {
 		body.u8(1)
+	} else if v.IsValid() && v.Kind() == reflect.Map && v.Type().Key().Kind() == reflect.String {
+		body.u8(2)
 	} else {
 		body.u8(0)
+	}
+	return stOK
+}
+
+func (in *Interp) opMap(r *reader, body *writer) int {
+	v := in.decodeRaw(r)
+	if v.Kind() != reflect.Map || v.Type().Key().Kind() != reflect.String {
+		return in.scriptFail(body, "TypeError", fmt.Sprintf("%s is not a map with string keys", typeName(v)))
+	}
+	keys := v.MapKeys()
+	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+	body.u32(uint32(len(keys)))
+	for _, k := range keys {
+		body.str(k.String())
+		in.encodeDyn(body, v.MapIndex(k))
 	}
 	return stOK
 }

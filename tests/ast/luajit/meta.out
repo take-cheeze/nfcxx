@@ -1,0 +1,25 @@
+true	11	22
+false	12	23
+6	6
+sub in place	sub
+in place: table .. string
+in place: string .. table
+new: table .. string
+true
+6.5
+7	4	nil	1	4	nil	nil
+0	0	nil	nil	0	nil	nil
+3	1	nil	3
+6
+9
+false	meta.lua:42: attempt to index a nil value (field 'integer index')
+3
+5
+1
+2
+q	q	2
+12517500	true
+false	file.lua:10: x
+false	name:10: x
+false	[string " text"]:10: x
+false	foo:10: x

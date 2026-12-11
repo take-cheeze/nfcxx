@@ -1,0 +1,26 @@
+--- a/mmtk/src/util/options.rs
++++ b/mmtk/src/util/options.rs
+@@ -199,10 +199,10 @@
+ }
+ 
+ macro_rules! options {
+-    ($($(#[$outer:meta])*$name:ident: $type:ty [$validator:expr] = $default:expr),*,) => [
+-        options!($(#[$outer])*$($name: $type [$validator] = $default),*);
+-    ];
+-    ($($(#[$outer:meta])*$name:ident: $type:ty [$validator:expr] = $default:expr),*) => [
++    ($($(#[$outer:meta])*$name:ident: $type:ty [$validator:expr] = $default:expr),*,) => {
++        options!($($(#[$outer])*$name: $type [$validator] = $default),*);
++    };
++    ($($(#[$outer:meta])*$name:ident: $type:ty [$validator:expr] = $default:expr),*) => {
+         /// Options for an MMTk instance.  It affects many aspects of the behavior of the MMTk
+         /// instance, including the number of GC worker threads, the GC plan to use, etc.
+         ///
+@@ -243,7 +243,7 @@
+                 }
+             }
+         }
+-    ]
++    };
+ }
+ 
+ impl Default for Options {

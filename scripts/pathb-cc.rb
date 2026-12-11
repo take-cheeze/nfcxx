@@ -10,7 +10,7 @@
 # variable as a fallback, and the flag wins when both are given.
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
-#   --m16, --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
@@ -124,7 +124,10 @@ keep = ENV["PATHB_KEEP"].to_s
 timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TIMEOUT"]
 timeout_given = !ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty?   # an explicit limit is kept for every stage (see the SSA route)
 dump_opts = []
+mingw = 0   # --target=mingw64: Windows x64 (docs/notes/pathb-windows.md)
 debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's dbgloc lines)
+ir_count = nil # --profile-ir[=MODE][,STORAGE]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
+ir_storage = nil # where the counters live: tls (the default without --pic), global (with --pic), atomic
 
 args = ARGV.dup
 while !args.empty?
@@ -133,10 +136,15 @@ while !args.empty?
   when "-o" then out = args.shift.to_s
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
+  when "--profile-ir" then ir_count = "clone"
+  when /\A--profile-ir=(?:(clone|cold|gated|always|nop)(?:,(global|tls|atomic))?|(global|tls|atomic))\z/
+    ir_count = Regexp.last_match(1) || "clone"
+    ir_storage = Regexp.last_match(2) || Regexp.last_match(3)
   when "--profile" then prof_on = 1   # the profiler hooks (docs/notes/profiler.md, "Path B")
   when "-g", /\A-g[0-3]\z/, "-ggdb", /\A-ggdb[0-3]\z/ then debug_on = x != "-g0" && x != "-ggdb0" ? 1 : 0
   when "--no-pie" then nopie = ["--no-pie"]
   when "--i386", "--target=linux_i686" then i386 = 1
+  when "--target=mingw64" then mingw = 1
   when "--regparm=3" then regparm = 1
   when /\A--regparm=/ then die("pathb-cc: #{x}: only -mregparm=3 is supported")
   when "--m16" then m16 = 1
@@ -194,6 +202,18 @@ else
   die("pathb-cc: --regparm and --m16 need --i386") unless regparm == 0 && m16 == 0
 end
 out = "#{stem_of(src)}.o" if out.empty?
+# Windows x64 (MinGW-w64, docs/notes/pathb-windows.md): the front end's mingw64 target (LLP64, MinGW's headers), QBE's
+# amd64_win, and MinGW's assembler. The loop vectorizer's QBE pass is amd64_sysv only, so it is off.
+if mingw == 1
+  die("pathb-cc: --target=mingw64 needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
+  die("pathb-cc: --target=mingw64 is a 64-bit target, not --i386") if i386 == 1
+  dump_opts << "--target=mingw64"
+  qbe_target = "amd64_win"
+  ENV["PATHB_QBE_TARGET"] = qbe_target
+  vectorize = 0
+  pic = []
+  nopie = []
+end
 
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
@@ -215,6 +235,7 @@ if asan_on == 1
   dump_opts.push("--ir-loc", "--ir-scopes")
 end
 die("pathb-cc: --asan and --safe-pointers both replace malloc; use one") unless asan.empty? || safe.empty?
+debug_on = 1 if ir_count # the counters' lines come from the line table
 debug = []
 if debug_on == 1
   debug = ["--debug-lines"]
@@ -389,6 +410,15 @@ if emitter == "mruby"
   end
 end
 
+if ir_count
+  counted = File.join(tmp, "#{n}.ir.s")
+  # tls: local-exec, which only an executable can use; position-independent code for a shared object counts in globals
+  ir_storage ||= pic.empty? ? "tls" : "global"
+  die("pathb-cc: --profile-ir: tls counters are not position-independent (use global or atomic with --pic)") if ir_storage == "tls" && !pic.empty?
+  run!(File.join(ROOT, "scripts", "pathb-ircount.rb"), "--mode=#{ir_count}", "--storage=#{ir_storage}", s_path, counted)
+  FileUtils.mv(counted, s_path)
+end
+
 unless keep.empty?
   FileUtils.mkdir_p(keep)
   FileUtils.cp([ir, s_path], keep)
@@ -396,7 +426,9 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
-if !ENV["NFCXX_GCC"].to_s.empty?
+if mingw == 1
+  run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
+elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
 else
@@ -406,6 +438,7 @@ end
 
 # the vector helpers join the object (a relocatable link)
 if vec_obj
+  die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
   run!("ld", "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)

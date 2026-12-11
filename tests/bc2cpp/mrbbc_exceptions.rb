@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Uncaught native class raises, and raised exception objects and unsupported hooks. Rescue and rescued exception objects are in
-# mrbbc_rescue.rb.
+# Uncaught native class raises, raised exception objects, classes with their own initialize, and unsupported hooks. Rescue and
+# rescued exception objects are in mrbbc_rescue.rb.
 require 'open3'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
@@ -15,8 +15,8 @@ cases = {
   'default' => ['class E < StandardError; end; raise E', 'E (E)'],
   'nil' => ['class E < StandardError; end; raise E, nil', 'E (E)'],
   'empty' => ['class E < StandardError; end; raise E, ""', 'E'],
-  'initialize_hook' => ['class E < StandardError; def initialize(x); end; end; raise E, "x"', '(NotImplementedError)'],
-  'inherited_hook' => ['class E < StandardError; def initialize(x); end; end; class F < E; end; raise F, "x"', '(NotImplementedError)'],
+  'initialize_hook' => ['class E < StandardError; def initialize(x); end; end; raise E, "x"', 'E (E)'],
+  'inherited_hook' => ['class E < StandardError; def initialize(x); end; end; class F < E; end; raise F, "x"', 'F (F)'],
   'exception_hook' => ['class E < StandardError; def self.exception(x); nil; end; end; raise E, "x"', '(NotImplementedError)'],
   'format_hook' => ['class E < StandardError; def to_s; "custom"; end; end; raise E', '(NotImplementedError)'],
   'object' => ['raise StandardError.new("constructed")', 'constructed (StandardError)'],

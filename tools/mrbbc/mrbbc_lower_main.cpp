@@ -157,6 +157,10 @@ int main(int argc, char **argv) {
       options.no_ic = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
+    } else if (arg == "--no-ver-loops") {
+      options.ver_loops = false;
+    } else if (arg == "--no-ver-regions") {
+      options.ver_regions = false;
     } else if (arg == "--sym-ids") {
       options.sym_ids = true;
     } else if (arg == "--shared-dispatch") {
@@ -169,6 +173,12 @@ int main(int argc, char **argv) {
       options.trace_reflection = true;
     } else if (arg == "--no-flt-inline") {
       options.no_flt_inline = true;
+    } else if (arg == "--no-enter-inline") {
+      options.no_enter_inline = true;
+    } else if (arg == "--no-send-ic-inline") {
+      options.no_send_ic_inline = true;
+    } else if (arg == "--no-rt-direct") {
+      options.no_rt_direct = true;
     } else if (arg == "--no-mul-inline") {
       options.no_mul_inline = true;
     } else if (arg == "--report-all") {
@@ -248,7 +258,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

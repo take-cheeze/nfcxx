@@ -1,0 +1,20 @@
+--- a/sysinfo/src/common/mod.rs
++++ b/sysinfo/src/common/mod.rs
+@@ -55,7 +55,7 @@
+ }
+ 
+ macro_rules! xid {
+-    ($(#[$outer:meta])+ $name:ident, $type:ty $(, $trait:ty)?) => {
++    ($(#[$outer:meta])+ $name:ident, $type:ty $(, $trait:path)?) => {
+         #[cfg(any(feature = "system", feature = "user"))]
+         $(#[$outer])+
+         #[repr(transparent)]
+@@ -94,7 +94,7 @@
+ }
+ 
+ macro_rules! uid {
+-    ($type:ty$(, $trait:ty)?) => {
++    ($type:ty$(, $trait:path)?) => {
+         xid!(
+             /// A user id wrapping a platform specific type.
+             Uid,

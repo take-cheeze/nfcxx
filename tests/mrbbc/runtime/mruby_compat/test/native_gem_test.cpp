@@ -238,6 +238,19 @@ static void entry(MV *ret) {
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
   }
   define_natives();
+  {
+    /* mrb_const_set then mrb_const_defined, as a host sets a flag constant and reads it each frame (rpg-maker-clone's
+     * TIMEOUT_MS) */
+    mrb_value top = mrb_obj_value(M.object_class), util = mrb_obj_value(util_mod);
+    check(!mrb_const_defined(&M, top, sym("NATIVE_FLAG")), "an unset top-level constant is not defined");
+    mrb_const_set(&M, top, sym("NATIVE_FLAG"), mrb_fixnum_value(5));
+    check(mrb_const_defined(&M, top, sym("NATIVE_FLAG")), "a constant set on Object is defined");
+    mrb_const_set(&M, util, sym("UTIL_FLAG"), mrb_fixnum_value(6));
+    check(mrb_const_defined(&M, util, sym("UTIL_FLAG")) && !mrb_const_defined(&M, top, sym("UTIL_FLAG")),
+          "a module's constant is defined on the module only");
+    check(!mrb_const_defined(&M, util, sym("NATIVE_FLAG")), "Object's constants are not a module's (mrb_const_defined)");
+    check(mrb_fixnum(mrb_const_get(&M, top, sym("NATIVE_FLAG"))) == 5, "mrb_const_get reads it through Object's value");
+  }
 
   /* a native class and its methods, with optional arguments */
   mrb_value init2[2] = {mrb_fixnum_value(5), mrb_fixnum_value(2)};

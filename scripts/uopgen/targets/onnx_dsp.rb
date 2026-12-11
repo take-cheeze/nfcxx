@@ -195,6 +195,8 @@ module UopGen
     # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
     # over a MatMul's accumulator (mm: [a, b]): spliced into its one elementwise reader, or computed when anything else reads it
     Pend = Struct.new(:expr, :leaves, :mm, :dims, :ni)
+    # a Softmax over a pending a @ b * scale + mask, to be computed with the MatMul reading it (OnnxDSPOps.attention)
+    Attn = Struct.new(:qk, :scale, :mask, :src, :ni)
     OPS = OnnxDSPOps
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
@@ -218,7 +220,7 @@ module UopGen
       in_by_name = g.inputs.to_h { |x| [x.name, x] }
       in_index = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
       inits = g.initializers
-      call = ->(name, src, args, t = 0) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, [0], t) }
+      call = ->(name, src, args, t = 0, outs = [0]) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, outs, t) }
 
       # readers of each value (node positions), for in-place state writes
       readers = Hash.new { |h, k| h[k] = [] }
@@ -257,10 +259,11 @@ module UopGen
       inplace = {}
       # where a node's f32 output goes: its graph output's slice; for a state output, the state input's region when every
       # reader of the input comes before node i (the program then loops nothing back); else a new region
-      dest = lambda do |name, dims, i, dt = :f32|
+      # (self_ok: node i itself may read the state input, as ScatterElements, which writes its data in place, does)
+      dest = lambda do |name, dims, i, dt = :f32, self_ok: false|
         nbytes = dims.reduce(1, :*) * (dt == :i64 ? 8 : 4)
         o = alias_of[name]
-        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i } &&
+        if o && (sin = state_in[o]) && readers[sin].all? { |r| r < i || (self_ok && r == i) } &&
            in_by_name[sin].dims.reduce(1, :*) * OM::ELEM_BYTES.fetch(in_by_name[sin].dtype) == nbytes
           inplace[o] = true
           next Val.new(input_regions[sin] ||= add_region.call(nbytes), 0, dt, dims)
@@ -349,6 +352,34 @@ module UopGen
         calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[out, 0, v.n * 4], v.arg], [0], t)
         vals["#{name}@f32"] = Val.new(out, 0, :f32, v.dims)
       end
+      # Softmax(a @ b * scale + mask) read only by a MatMul: one attention kernel when the MatMul comes (its values are not
+      # computed yet when the Softmax is). a [g, heads, rows, k], b [g, 1, k, n] (the keys of a query head group), mask [rows, n]
+      attention = lambda do |node|
+        src = node.inputs[0]
+        p = vals[src]
+        next nil unless p.is_a?(Pend) && p.mm && readers[src].size == 1 && !alias_of[src] && !alias_of[node.outputs[0]]
+        next nil unless [-1, p.dims.size - 1].include?(node["axis"] || -1)
+
+        a, b = p.mm
+        next nil unless a.dims.size == 4 && b.dims == [a.dims[0], 1, a.dims[3], p.dims[3]] && a.dtype == :f32 && b.dtype == :f32
+        n = b.dims[3]
+        next nil unless (n % 32).zero? && n <= 2048 && ((a.dims[1] * a.dims[2]) % 4).zero?
+
+        e = p.expr
+        e = [e[0], e[2], e[1]] if e[0] == :add && e[1] == [:in, 0]
+        next nil unless e[0] == :add && e[2] == [:in, 0] && p.leaves.size == 1
+        mu = e[1]
+        mu = [mu[0], mu[2], mu[1]] if mu[0] == :mul && mu[1].is_a?(Array) && mu[1][0] == :const
+        next nil unless mu[0] == :mul && mu[1] == [:acc] && mu[2].is_a?(Array) && mu[2][0] == :const
+        mask = p.leaves[0]
+        next nil unless mask.dtype == :f32 && mask.dims.size >= 2 && mask.dims[-2] == a.dims[2] &&
+                        OPS.bstrides(mask.dims, p.dims) == [0, 0, n, 1]
+        rd = readers[node.outputs[0]]
+        next nil unless rd.size == 1 && g.nodes[rd[0]].op_type == "MatMul" && g.nodes[rd[0]].domain.empty? &&
+                        g.nodes[rd[0]].inputs[0] == node.outputs[0] && g.nodes[rd[0]].inputs[1] != node.outputs[0]
+
+        Attn.new(p, mu[2][1], mask, src, p.ni)
+      end
       dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
 
       g.nodes.each_with_index do |node, ni|
@@ -376,13 +407,25 @@ module UopGen
           s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
           raise Error, "#{node.name}: scales of data type #{s.dtype}" unless [OM::FLOAT, OM::FLOAT16].include?(s.dtype)
 
-          codes, sc = pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
+          Q4.check_shape(k, n)
+          raise Error, "#{node.name}: codes of #{w.nbytes} bytes, not #{n * k / 2}" unless w.nbytes == n * k / 2
+
+          # packed when the weights blob is written (DSPGraph.emit), so the model's packed weights are not all held at once
+          cb, sb = (n / 32) * (k / 32) * 512, (n / 32) * (k / 128) * 128
+          packed = nil
+          part = lambda do |i|
+            packed ||= pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
+            r = packed[i]
+            packed[i] = nil
+            packed = nil if packed.none?
+            r
+          end
           out = add_region.call(m * n * 2)
-          cr = add_region.call(codes.bytesize, codes)
-          sr = add_region.call(sc.bytesize, sc)
+          cr = add_region.call(cb, -> { part.call(0) })
+          sr = add_region.call(sb, -> { part.call(1) })
           nm, code, t = q4_kernel(m, k, n)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT,
-                                [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, codes.bytesize], [sr, 0, sc.bytesize]], [0], t)
+                                [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, cb], [sr, 0, sb]], [0], t)
           vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
         when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
           materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
@@ -477,6 +520,10 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg, cs.arg, sn.arg, pos.arg], nt)
           vals[oname] = y
         when ["", "Softmax"]
+          if (at = attention.call(node))
+            vals[oname] = at # computed with the MatMul that reads it (onnx_dsp_ops.rb attention)
+            next
+          end
           x = f32.call(node.inputs[0])
           ax = node["axis"] || -1
           raise Error, "#{node.name}: Softmax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
@@ -486,6 +533,28 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "MatMul"]
+          if (at = vals[node.inputs[0]]).is_a?(Attn)
+            v = f32.call(node.inputs[1])
+            a, b = at.qk.mm
+            gq, n, d = a.dims[0], b.dims[3], v.dims[-1]
+            if v.dims == [gq, 1, n, d] && (d % 32).zero?
+              od = a.dims[0..2] + [d]
+              y = dest.call(oname, od, ni)
+              al = { b: (b.off % 128).zero? && (n % 32).zero?, v: (v.off % 128).zero? && (d % 32).zero?,
+                     mask: (at.mask.off % 128).zero?, out: (y.off % 128).zero? }
+              nm, src, nt = OPS.attention(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale, aligned: al)
+              sb = OPS.attention_scratch(gq, a.dims[1] * a.dims[2], n) * 4
+              call.call(nm, src, [y.arg, a.arg, b.arg, at.mask.arg, v.arg, [add_region.call(sb), 0, sb]], nt, [0, 5])
+              vals[oname] = y
+              next
+            end
+            # not attention-shaped values after all: the scores and the softmax as their own kernels
+            x = f32.call(at.src)
+            sy = dest.call(node.inputs[0], x.dims, at.ni)
+            nm, src, nt = OPS.softmax(x.n / x.dims.last, x.dims.last)
+            call.call(nm, src, [sy.arg, x.arg], nt)
+            vals[node.inputs[0]] = sy
+          end
           a, b = f32.call(node.inputs[0]), f32.call(node.inputs[1])
           raise Error, "#{node.name}: MatMul of a 1-d operand" if a.dims.size < 2 || b.dims.size < 2
 
@@ -590,10 +659,42 @@ module UopGen
           _, q, sc = tab
           nrow, rowlen = q.dims
           y = dest.call(oname, idx.dims + [rowlen], ni)
-          qr = add_region.call(q.data.bytesize, q.data)
-          sr = add_region.call(sc.data.bytesize, sc.data)
+          qr = add_region.call(q.nbytes, -> { q.data })
+          sr = add_region.call(sc.nbytes, -> { sc.data })
           nm, src, nt = OPS.gather_rows_i8(idx.n, nrow, rowlen)
           call.call(nm, src, [y.arg, [qr, 0, q.data.bytesize], [sr, 0, sc.data.bytesize], idx.arg], nt)
+          vals[oname] = y
+        when ["", "Expand"]
+          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
+          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
+          x = f32.call(node.inputs[0]) if x.dtype == :f16
+          od = OPS.broadcast(x.dims, ints.call(node.inputs[1]))
+          y = dest.call(oname, od, ni, x.dtype)
+          nm, src, nt = OPS.expand(x.dims, od, x.dtype == :i64 ? "long long" : "float")
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
+        when ["", "ScatterElements"]
+          # data with updates written at indices along axis. A state's next value is written into the state input's region
+          # (only the updated elements: a KV cache's new rows); otherwise data is copied first
+          raise Error, "#{node.name}: ScatterElements reduction #{node["reduction"]}: only none" unless [nil, "none"].include?(node["reduction"])
+
+          x = f32.call(node.inputs[0])
+          idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
+          raise Error, "#{node.name}: ScatterElements indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
+
+          upd = f32.call(node.inputs[2])
+          raise Error, "#{node.name}: indices #{idx.dims.inspect} and updates #{upd.dims.inspect} differ" unless idx.dims == upd.dims
+          raise Error, "#{node.name}: updates #{upd.dims.inspect} of rank other than data's #{x.dims.inspect}" unless upd.dims.size == x.dims.size
+
+          ax = node["axis"] || 0
+          ax += x.dims.size if ax.negative?
+          y = dest.call(oname, x.dims, ni, self_ok: true)
+          unless y.reg == x.reg && y.off == x.off
+            nm, src, nt = OPS.copy(x.dims, OPS.strides(x.dims), 0, x.n, "nx_copy")
+            call.call(nm, src, [y.arg, x.arg], nt)
+          end
+          nm, src, nt = OPS.scatter_elements(x.dims, upd.dims, ax)
+          call.call(nm, src, [y.arg, idx.arg, upd.arg], nt)
           vals[oname] = y
         else
           raise Error, "op #{node.domain.empty? ? "" : "#{node.domain}::"}#{op} (#{node.name}) is not supported yet"

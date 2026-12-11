@@ -1937,3 +1937,120 @@ as greedy decoding's):
 greedy decoding (0.1745 / 0.1804). With `--spec` as well, a lookup match shorter than 2 tokens no longer drafts
 (`PLAMO_LOOKUP_MIN`; 1: 31.1 ms and 1.40 a pass on the GPL text, 2: 188 passes, 3: 193, 4: 194): one or two tokens of
 context guess worse than the heads.
+
+### Our programs against today's compiler, at the batched pass's 32 rows (`batch_attn.py`)
+
+The batched path (`plamo_batch.py` on `../plamo3/plamo3_npu.py`'s 32-row int4 builds, folded GQA, fp16 I/O) runs the
+compiler's layer blobs at 1.87-1.89 ms a layer. Two checks of whether programs of ours would beat them:
+
+**Linear layers.** int4 [S, 2560] x [2560, 10240] (an RMSNorm stage, then `Program.linear()` with 320-column chunks)
+against the driver compiler's blob of the bare MatMul, interleaved medians of two runs, ms:
+
+| rows | ours | compiler's |
+|---|---|---|
+| 4 | 0.47-0.50 | 0.45-0.48 |
+| 16 | 0.40-0.51 | 0.38-0.49 |
+| 32 | 0.41-0.52 | 0.37-0.49 |
+
+The 20 % our int4 layers once had is gone: today's compiler is as fast or faster at every row count. (Our programs
+also run out of on-chip memory for the MLP past 4-8 rows.)
+
+**Attention's core at 32 rows.** `batch_attn.py` builds it as ours: the folded queries [4, 192, 128], head by head
+q x k^T through a table (the step's 32 k rows on chip, the 1024 cache rows streamed), the batch's per-row mask added
+to each query head's 32 rows (6 DPU adds of [32, 1056] a head, so the mask is not repeated on chip), Softmax on
+SHAVE, p x v of streamed v^T rows, 24 transfers into o's input [32, 3072]; on chip to 0x1c5000. Against the
+compiler's blob of the same folded graph (relative error to numpy 0.00070 ours, 0.00073 theirs): 0.36-0.45 ms against
+0.57-0.67.
+
+In a layer that gain does not survive. Layer 0 of the int4 build split in three (`onnx.utils.extract_model`): the
+compiler's pre part (RMSNorm, qkv, q/k norms, RoPE; out q folded, k, v), ours, the compiler's post part (o, norms,
+residuals, MLP), chained in one `zenpu.Sequence` with device copies between, against the whole compiled layer (three
+runs of 200, medians, ms):
+
+| whole layer | split chain | pre alone | ours alone | post alone |
+|---|---|---|---|---|
+| 1.887, 1.872, 1.875 | 1.862, 1.847, 1.854 | 0.345 | 0.345 | 1.158 |
+
+1 %: inside its layer the compiler's attention costs about what ours does (1.87 - 0.35 - 1.16), the standalone
+blob's extra time being its launch and the caches' Concat. Not worth the cache layout ours needs (v^T, the table the
+host writes each pass). Neither the matmuls nor attention leave room for programs of ours at 32 rows.
+
+### Better draft heads, bigger trees (`medusa_train.py train --blocks --init --qat`, `medusa_head.py`)
+
+**Heads.** Held-out tokens a pass (4 rows, the tree; 5.8 K rows of a third translation set, never trained on), with
+the heads' weights as trained and as the NPU head holds them (int4 per column):
+
+| heads | float | int4 |
+|---|---|---|
+| one block, 3 epochs of set b (the heads above) | 1.579 | 1.557 |
+| two blocks a head, 6 epochs of set b | 1.622 | 1.602 |
+| two blocks, 4 epochs of sets a + b (1.96 M rows) | 1.635 | 1.599 |
+| the same, then 1 epoch through the int4 rounding (`--qat`) | | 1.609 |
+
+The second block (`medusa_head.py` takes W [K, N, H, H]: block 1 as before, the others a MatMul per head) costs
+nothing visible in the head's run. Int4 takes back most of what float gains; training through the rounding recovers a
+little of it.
+
+**Device** (`c-i4w`, `--medusa`, the trained-through-int4 heads against the heads above, three alternated rounds; the
+same translations; passes are the same every round, ms per generated token):
+
+| text | passes, before / after | ms per token, before | after |
+|---|---|---|---|
+| the Japanese paragraph -> en, 50 tokens | 35 / 36 | 32.4, 28.4, 28.4 | 29.7, 29.4, 29.2 |
+| the news paragraph -> ja, 36 tokens | 22 / 21 | 27.4, 24.7, 25.0 | 24.3, 24.2, 24.6 |
+| the GPL's first 3000 characters -> ja, 400 tokens | 275 / 266 | 28.1, 27.5, 27.5 | 27.1, 26.8, 27.5 |
+
+3 % fewer passes over the three texts, 0-2 % in time: within what a short text's few drafts move either way. Kept in
+the tools (the options), not as the default heads.
+
+**Bigger trees need more rows than our programs hold.** Offline (the heads above, trees chosen greedily from the
+heads' ranks of the true tokens on half the held-out set, scored on the other half): 3 nodes 1.580 tokens a pass
+(the tree in use), 7 nodes 1.715, 11 nodes 1.788, 15 nodes 1.825. An attention half of ours costs little more at more
+rows (1040 keys, interleaved medians: 4 rows 0.623-0.633 ms, 8 rows 0.647-0.655, 16 rows 0.710-0.717), but at the
+window's 2064 keys 8 rows need on-chip memory to 0x205000 (past 0x1fc000): the mask repeated for the 6 query heads
+of a group and one head's scores and Softmax output take 198 KB each, the cache head's v^T rows 528 KB a weight
+buffer. One [S, L] mask added 6 times instead (6 DPU adds a head) fails to launch (0x70000001) at 4 and 8 rows, and
+gate|up would still need its own 327 KB. The compiler's blobs take 16 rows but cost about a third more a pass than our
+4-row programs: more than the 15-node tree's 15 % more tokens. With the head's 8 x 4 rows on top, an 8-row pass of ours
+would gain a few percent at most.
+
+### Fewer weight bits, sparse weights (`lowbit_compiler.py`, `palette2_verify.py`)
+
+Can a layer read fewer bits than int4's and so get under the weight floor? One layer [S, 2560] x [2560, 10240]
+(PLaMo 3's gate|up half), interleaved medians, ms.
+
+**The driver compiler** (`lowbit_compiler.py`: our ONNX -> IR with the weight Const swapped for OpenVINO's u2 / u1, or
+int8 / int4 weights with a fraction of zeros), S = 32:
+
+| weights | blob | error | ms |
+|---|---|---|---|
+| int4 (DequantizeLinear, per column) | 13.3 MB | 0.0002 | 0.372-0.393 |
+| u2 Const, Convert, Multiply (with or without a u2 zero point) | 7.6 MB | wrong (1.0) | 6.0-6.6 |
+| u1 Const | does not compile (`zeGraphCreate` 0x78000004) | | |
+| int8, dense | 26.5 MB | 0.0005 | 0.652-0.697 |
+| int8, 50 % zeros | 16.6 MB | 0.0006 | 0.440-0.443 |
+| int8, 75 % zeros | 10.1 MB | 0.0005 | 0.344-0.349 |
+| int8, 90 % zeros | 6.2 MB | 0.0007 | 0.340-0.342 |
+| int4, 75 % zeros | 13.3 MB (kept dense) | 0.0003 | 0.376-0.393 |
+
+The compiler stores mostly-zero int8 weights sparse (the DPU skips them), but the time stops at 0.34 ms from 75 %
+zeros on: a tenth of the weights costs 92 % of int4's time. int4 weights are never made sparse. u2 is not a palette
+here: the 6 ms is a dequantization off the DPU, and its result is wrong.
+
+**Our programs** (`palette2_verify.py`): the compiler's int4 task patched to `wt_plt_cfg` 2 (NPU50XX: 0 none, 1 one-bit,
+2 two-bit, 3 four-bit, from `lower_to_registers.hpp`), the indices into the palette's first four entries (the int4
+template's 0, 1, 2, 3), four a byte with the first in the lowest bits (the highest-first packing is wrong), the 16-byte
+records pointing at K / 4 bytes a channel. Relative error 0.0004-0.0007, int4's. Another session's NPU jobs ran at the
+same time, so the rounds scatter; the two best of three:
+
+| rows | int4 palette | 2-bit palette | |
+|---|---|---|---|
+| 4 | 0.383, 0.389 | 0.317, 0.321 | -17 % |
+| 16 | 0.379, 0.404 | 0.320, 0.395 | -2 to -16 % |
+| 32 | 0.397, 0.398 | 0.350, 0.356 | -11 % |
+
+Half the bytes buy 11-17 %: the floor is the DPU's rate per weight position (with a sparsity bitmap or a palette
+index, it walks every one), not the bytes. A 2-bit model would lose far more than that in quality (int4 already
+costs 1.1 chrF++), and at 32 rows it would need layers of ours, which do not fit past 4-8 rows; the compiler gives no
+2-bit path. So narrower weights and sparsity are no lever for the batched pass. Fewer weight positions would be:
+a smaller model or structurally pruned (whole rows/columns) matrices.

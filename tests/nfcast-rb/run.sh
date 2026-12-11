@@ -18,6 +18,9 @@
 # (Prism; run under bundle exec), QBE or the mruby tool.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# mrbc_rb, unless MRBC names another mrbc: the value programs are compiled up front by bin/mrbc_rb_batch (see "precompile")
+mrbc_batch=
+[ -z "${MRBC:-}" ] && mrbc_batch=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb_batch
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 QBE=${QBE:-$root/build/qbe/qbe}
@@ -28,15 +31,22 @@ fi
 export QBE
 work=$(mktemp -d "${TMPDIR:-/tmp}/nfcast-rb.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-src=$root/tools/mrbbc
-c++ -std=c++17 -O1 -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" "$src/mrbbc_lower_main.cpp" || exit 1
+# the lowerer (tests/mrbbc/lower/build_lower.sh: the lowering suite's build, kept for the same sources) and the host (a
+# copy of the build kept in build/nfcast-rb: scripts/nfcast-rb-build.rb --cached), at once
+"$root/tests/mrbbc/lower/build_lower.sh" "$work/lower" &
+lower_pid=$!
 X=$work/nfcast-rb
-ruby "$root/scripts/nfcast-rb-build.rb" "$X" > /dev/null || exit 1
+ruby "$root/scripts/nfcast-rb-build.rb" --cached "$X" > /dev/null || exit 1
+wait "$lower_pid" || exit 1
 unset NFCAST_RB_TIER NFCAST_RB_TIER_AFTER NFCAST_RB_SO NFCAST_RB_SO_AFTER NFCAST_RB_OSR_AFTER NFCAST_RB_VERBOSE NFCAST_RB_STATS \
   NFCAST_RB_EMIT
 
-lower() { # lower RB NAME: $work/NAME.ir
-  "$MRBC" -o "$work/$2.rite" "$1" > /dev/null 2>&1 && "$work/lower" "$work/$2.rite" > "$work/$2.ir" 2> /dev/null
+lower() { # lower RB NAME: $work/NAME.ir (the RITE of a value program precompiled in $work/pre, else compiled here)
+  if [ "$1" = "$root/tests/mrbbc/lower/$2.rb" ] && [ -s "$work/pre/$2.rite" ]; then
+    mv "$work/pre/$2.rite" "$work/$2.rite"
+  else
+    "$MRBC" -o "$work/$2.rite" "$1" > /dev/null 2>&1
+  fi && "$work/lower" "$work/$2.rite" > "$work/$2.ir" 2> /dev/null
 }
 
 # one value program: every way of running it gives the interpreter's output and status
@@ -80,13 +90,45 @@ check_program() {
 }
 
 jobs=${NFCAST_RB_JOBS:-$(nproc 2> /dev/null || echo 4)}
-n=0
+case $jobs in '' | *[!0-9]* | 0) jobs=1 ;; esac
+# several modules in one runtime (multi.sh, mostly the World host's build): run from here, in one of the $jobs slots of the
+# programs below; its output and status are reported at the end, where it was run before
+{ LOWER=$work/lower "$root/tests/nfcast-rb/multi.sh" > "$work/multi.out" 2>&1; echo $? > "$work/multi.status"; } &
+# precompile: mrbc_rb starts in ~0.2 s under bundle exec and compiles a program in a few ms; bin/mrbc_rb_batch compiles every
+# value program in $jobs Ruby processes (MrbcRb::Cli.run in-process, the same RITE bytes). A program it does not compile is
+# left to lower, which runs $MRBC on it as before.
+if [ -n "$mrbc_batch" ]; then
+  eval "fast_ruby=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
+  for rb in "$root"/tests/mrbbc/lower/*.rb; do
+    base=$(basename "$rb" .rb)
+    [ -n "${NFCAST_RB_ONLY:-}" ] && case $base in $NFCAST_RB_ONLY) ;; *) continue ;; esac
+    printf '%s\t%s\n' "$rb" "$work/pre/$base.rite"
+  done > "$work/mrbc_batch.list"
+  mkdir -p "$work/pre"
+  batch_pids=()
+  for ((i = 0; i < jobs; i++)); do
+    awk -v n="$jobs" -v i="$i" 'NR % n == i' "$work/mrbc_batch.list" | "${fast_ruby[@]}" "$mrbc_batch" &
+    batch_pids+=($!)
+  done
+  wait "${batch_pids[@]}"
+fi
+# $jobs programs at a time (multi.sh holds one slot until it ends): a new one starts as soon as one ends (wait -n), not when
+# the slowest of a group of $jobs does
+running=1 # multi.sh
 for rb in "$root"/tests/mrbbc/lower/*.rb; do
   base=$(basename "$rb" .rb)
   [ -n "${NFCAST_RB_ONLY:-}" ] && case $base in $NFCAST_RB_ONLY) ;; *) continue ;; esac
+  if [ "$running" -ge "$jobs" ]; then
+    if [ "${BASH_VERSINFO[0]}" -ge 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 3 ]; }; then
+      wait -n
+      running=$((running - 1))
+    else
+      wait # bash before 4.3 has no wait -n
+      running=0
+    fi
+  fi
   check_program "$rb" &
-  n=$((n + 1))
-  [ $((n % jobs)) -eq 0 ] && wait
+  running=$((running + 1))
 done
 wait
 fail=0
@@ -252,8 +294,10 @@ if [ "$got" != 42 ] || ! grep -q 'unusable; interpreting only' "$work/open.err" 
   echo "FAIL open cache: output [$got], stderr [$(cat "$work/open.err")], entries [$(ls -A "$work/open_cache")]"; fail=1
 fi
 
-# several modules in one runtime, through the mruby API (multi.sh)
-LOWER=$work/lower "$root/tests/nfcast-rb/multi.sh" || fail=1
+# several modules in one runtime, through the mruby API (multi.sh, run above with the programs)
+wait
+cat "$work/multi.out"
+[ "$(cat "$work/multi.status" 2> /dev/null)" = 0 ] || fail=1
 
 if [ $fail -ne 0 ]; then
   echo "nfcast-rb: FAILED"

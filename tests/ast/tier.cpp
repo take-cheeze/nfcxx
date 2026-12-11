@@ -101,6 +101,67 @@ static void remove_dirs() {
     }
 }
 
+// Natives with a tier signature (Native::tier_sig) and a side effect: each counts its calls in g_calls, so a check can tell a native that
+// ran twice (an abandoned run whose calls were made again) from one that ran once.
+static long g_calls = 0;
+static long num_arg(const Value& v) { return v.t == nfcast::T_FLT ? static_cast<long>(v.d) : static_cast<long>(v.i); }
+// bump(n): adds n to the count, returns it
+static void nat_bump(State&, nfcast::Args a, Rets& r, nfcast::Native&) {
+  g_calls += num_arg(a[0]);
+  r.push(Value::integer(g_calls));
+}
+// boom(n): counts the call, then raises "boom" when n < 0
+static void nat_boom(State& S, nfcast::Args a, Rets& r, nfcast::Native&) {
+  ++g_calls;
+  if (num_arg(a[0]) < 0) S.error(S.strv("boom"));
+  r.push(Value::integer(num_arg(a[0])));
+}
+// liar(n): counts the call; returns n, as a float when n is odd (its signature says an integer)
+static void nat_liar(State&, nfcast::Args a, Rets& r, nfcast::Native&) {
+  ++g_calls;
+  long n = num_arg(a[0]);
+  r.push(n % 2 ? Value::number(static_cast<double>(n)) : Value::integer(n));
+}
+// note(n): counts the call, returns nothing
+static void nat_note(State&, nfcast::Args, Rets&, nfcast::Native&) { ++g_calls; }
+// cb(n): calls the script's global inner(n) and returns what it returns
+static void nat_cb(State& S, nfcast::Args a, Rets& r, nfcast::Native&) {
+  Value arg = a[0];
+  Rets out;
+  S.call(S.globals->get_str(S.str("inner")), &arg, 1, out);
+  r.push(out.first());
+}
+static void reg_natives(State& S) {
+  struct {
+    const char* name;
+    nfcast::NativeFn fn;
+    const char* sig;
+  } defs[] = {{"bump", nat_bump, "i>i"}, {"boom", nat_boom, "i>i"}, {"liar", nat_liar, "i>i"}, {"note", nat_note, "i>v"},
+              {"cb", nat_cb, "i>i"}};
+  for (const auto& d : defs) {
+    nfcast::Native* n = S.new_native(d.fn, d.name);
+    n->tier_sig = d.sig;
+    S.globals->set_str(S, S.str(d.name), Value::function(n));
+  }
+}
+// CODE in a State without a tier and in TIERED: the same results and the same count of native calls.
+static void same_calls(State& tiered, const std::string& code, const char* what) {
+  State P;
+  P.open_libs();
+  reg_natives(P);
+  g_calls = 0;
+  std::string a = eval(P, code);
+  long ca = g_calls;
+  g_calls = 0;
+  std::string b = eval(tiered, code);
+  long cb = g_calls;
+  ++checks;
+  if (a != b || ca != cb) {
+    std::printf("FAIL %s:\n  interpreter: %s (%ld native calls)\n  tier:        %s (%ld native calls)\n", what, a.c_str(), ca, b.c_str(), cb);
+    ++failures;
+  }
+}
+
 static bool consistent(State& S) { return S.depth == 0 && S.top == S.stack && S.pcall_depth == 0 && S.cur == nullptr; }
 
 // The same program in a State without a tier and in one with, at threshold 1: the same text out, error messages included.
@@ -1006,6 +1067,90 @@ int main() {
       CHECK(S.stats.tier_share_conflicts == 0);
       CHECK(consistent(S));
     }
+  }
+
+  std::printf("-- natives with a tier signature: called from compiled code, each call made once\n");
+  for (int stress = 0; stress < 2; ++stress) {
+    State S;
+    S.open_libs();
+    S.gc_stress = stress != 0;
+    S.inlining = false;  // a small kernel inlined at its call site is not entered through the tier, and these checks count the tier's calls
+    reg_natives(S);
+    tier_on(S, TierOptions::Sync, 1, cache);
+    same_calls(S, "function k(x) return bump(x) * 2 + 1 end local s = 0 for i = 1, 50 do s = s + k(i) end return s, bump(0)",
+               "a native in a kernel");
+    CHECK(S.stats.tier_native_calls >= 50 && S.stats.tier_calls >= 50 && S.stats.tier_aborts == 0);
+    // abandoned after the native ran: the interpreter redoes the call and gets the native's result again instead of calling it
+    std::uint64_t aborts = S.stats.tier_aborts, replays = S.stats.tier_replays;
+    same_calls(S, "function k2(x, d) local a = bump(x) return a // d end for i = 1, 5 do k2(i, 1) end return pcall(k2, 7, 0)",
+               "a division by zero after a native call");
+    CHECK(S.stats.tier_aborts == aborts + 1 && S.stats.tier_replays == replays + 1);
+    // the native raises: the run is abandoned, and the redo raises the same error where the call is
+    replays = S.stats.tier_replays;
+    same_calls(S, "function k3(x) return boom(x) + 1 end for i = 1, 5 do k3(i) end return pcall(k3, -1)", "an error raised by a native");
+    CHECK(S.stats.tier_replays == replays + 1);
+    // a result that is not what the signature says: abandoned, and the interpreter goes on with the value the native returned
+    aborts = S.stats.tier_aborts;
+    same_calls(S, "function k4(x) return liar(x) + 1 end local t = {} for i = 1, 6 do t[#t + 1] = tostring(k4(i)) end return table.concat(t, ',')",
+               "a result of another type than the signature's");
+    CHECK(S.stats.tier_aborts >= aborts + 3);
+    // natives called in a loop, then an error half way: the calls before it are not made again
+    same_calls(S, "function k5(n) local s = 0 for i = 1, n do s = s + bump(1) // (i - 5) end return s end k5(3) return pcall(k5, 10)",
+               "native calls in a loop before an error");
+    // a native without a result, as a statement
+    same_calls(S, "function k6(x) note(x) note(x + 1) return x end local s = 0 for i = 1, 10 do s = s + k6(i) end return s", "a native as a statement");
+    // a native that runs compiled code (which calls natives of its own), in a run that is then abandoned
+    same_calls(S, "function inner(x) return bump(x) end function outer(x, d) return cb(x) // d end for i = 1, 4 do outer(i, 1) end return pcall(outer, 5, 0)",
+               "a native that calls compiled code, then an abandoned run");
+    CHECK(consistent(S));
+  }
+  {
+    State S;
+    S.open_libs();
+    reg_natives(S);
+    tier_on(S, TierOptions::Sync, 1, cache);
+    // an argument of another type than the signature names: not a kernel
+    g_calls = 0;
+    CHECK(eval(S, "function k7(x) return bump(x) end return k7(1.5), k7(2.5)") == "1,3");
+    nfcast::Closure* cl = S.load("return k7", "test", nullptr);
+    Rets o;
+    S.call(Value::function(cl), nullptr, 0, o);
+    CHECK(S.tier_state(o.first()).find("tier signature wants") != std::string::npos);
+    CHECK(S.stats.tier_native_calls == 0);
+    // the binding of the native changes: the guard fails and the interpreter calls what it holds now
+    g_calls = 0;
+    CHECK(eval(S, "function k9(x) return bump(x) + 0 end return k9(1), k9(2)") == "1,3");
+    std::uint64_t misses = S.stats.tier_guard_misses;
+    CHECK(eval(S, "bump = function(x) return -x end return k9(3)") == "-3");
+    CHECK(S.stats.tier_guard_misses == misses + 1);
+    CHECK(consistent(S));
+  }
+
+  // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.pi`, `math.huge` and the bound `math.sqrt` / `math.abs` are
+  // constants, so a kernel that uses them compiles; without the binding it is refused.
+  std::printf("-- library fields bound at load\n");
+  {
+    const char* code =
+        "local function dist(x, y) if x > math.huge then return 0.0 end return math.sqrt(x * x + y * y) * math.pi end\n"
+        "local function l1(a, b) return math.abs(a) + math.abs(b) end\n"
+        "local s, t = 0.0, 0\n"
+        "for i = -300, 300 do s = s + dist(i, i + 1) t = t + l1(i, -i) + l1(math.mininteger, 0) end\n"
+        "return s, t, l1(-2.5, 1), dist(3, 4)";
+    State plain;
+    plain.open_libs();
+    std::string want = eval(plain, code);
+    State S;
+    S.open_libs();
+    S.bind_globals = true;
+    tier_on(S, TierOptions::Sync, 1, cache);
+    CHECK(eval(S, code) == want);
+    CHECK(S.stats.tier_compiled >= 2 && S.stats.tier_failed == 0 && S.stats.tier_bailouts == 0);
+    State U;
+    U.open_libs();
+    tier_on(U, TierOptions::Sync, 1, cache);
+    CHECK(eval(U, code) == want);
+    CHECK(U.stats.tier_compiled == 0);
+    CHECK(consistent(S));
   }
 
   std::printf("-- environment\n");

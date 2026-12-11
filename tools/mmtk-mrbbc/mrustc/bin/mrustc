@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# mrustc as minicargo runs it (MRUSTC_PATH, tools/mmtk-mrbbc/mrustc.sh; named mrustc, since minicargo picks its options by
+# the name), and as build scripts run it ($RUSTC): a `--version` is answered the way rustc 1.90.0 answers it
+# (`rustc X.Y.Z (hash date)`, and with --verbose the release and commit-date lines), which version_check and rustversion
+# parse; mrustc's own is three lines that neither reads. The rest is mrustc's.
+for a in "$@"; do
+  case $a in
+    -V|--version|-vV)
+      echo "rustc 1.90.0 (mrustc 2025-09-14)"
+      case " $* " in *" --verbose "*|*" -v "*|*" -vV "*)
+        printf 'binary: rustc\ncommit-hash: unknown\ncommit-date: 2025-09-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.90.0\n' ;;
+      esac
+      exit 0 ;;
+  esac
+done
+# MRBBC_MMTK_ARGS=<dir> (tools/mmtk-mrbbc/monomir.sh): a library crate's arguments and the environment minicargo gives
+# it (CARGO_*, OUT_DIR) are kept, NUL-separated, in <dir>/<output name>.args and .env, for its second (monomir) compilation.
+if [ -n "${MRBBC_MMTK_ARGS:-}" ]; then
+  case " $* " in
+    *" --crate-type rlib "*)
+      o=""; prev=""
+      for a in "$@"; do [ "$prev" = "-o" ] && o=$a; prev=$a; done
+      if [ -n "$o" ]; then
+        printf '%s\0' "$@" > "$MRBBC_MMTK_ARGS/$(basename "$o").args"
+        env -0 | grep -zE '^(CARGO|OUT_DIR)' > "$MRBBC_MMTK_ARGS/$(basename "$o").env" || true
+      fi ;;
+  esac
+fi
+exec "${MRUSTC:-$(dirname "$0")/../../../../build/mrustc/src/bin/mrustc}" "$@"

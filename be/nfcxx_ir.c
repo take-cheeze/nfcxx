@@ -1285,7 +1285,7 @@ static ir_val ir_var_addr(a_variable_ptr var, a_type_ptr t, int vol)
 static int ir_borrow = 0;               /* NFCXX_PATHB_BORROW=1: print the (decl), (scope-end), (rref-arg) and drop facts */
 static int ir_restrict_attr = 0;       /* NFCXX_IR_RESTRICT=1 (CUDA device units): a `const T *__restrict__` parameter is marked (noalias-ro) */
 static int ir_noinline_attr = 0;       /* NFCXX_IR_NOINLINE=1: a function with __attribute__((noinline)) has a (noinline) head, which the inliner respects */
-static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686): va_list is `char *`, the pointer to the next argument (i386), not the System V tag */
+static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686 or mingw64): va_list is `char *`, the pointer to the next argument (i386, Windows x64), not the System V tag */
 static int ir_auto_zero = 0;            /* NFCXX_IR_AUTO_INIT=zero: -ftrivial-auto-var-init=zero, see ir_decl_zero */
 static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its
                                            scope ends (block end, return, a jump out of it), for AddressSanitizer's use after scope */
@@ -3756,7 +3756,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
       return ir_mk_void();
     case eok_va_copy: {
       char *dst = ir_valist_addr(a0), *src = ir_valist_addr(a1);
-      ir_emit(ir_fmt("(copy %llu %s %s)", ir_valist_ptr ? 4ULL : IR_VA_LIST_SIZE, dst, src));
+      ir_emit(ir_fmt("(copy %llu %s %s)", ir_valist_ptr ? (unsigned long long)targ_sizeof_pointer : IR_VA_LIST_SIZE, dst, src));
       ir_note(0, k, 1);
       return ir_mk_void();
     }
@@ -5779,7 +5779,10 @@ static ir_val ir_call(an_expr_node_ptr e)
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(ir_callee_fn_type(f)))
     return ir_gap(e->type, "call of a long double function on aarch64 (the C convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64)", 0, (int)eok_call);
   if (f->kind == enk_routine) {
-    const char *bsym = ir_builtin_sym(f->variant.routine.ptr->source_corresp.name);
+    /* a `__builtin_` name the unit defines itself (mrustc's C defines __builtin_ctz64 and __builtin_clz64) is the
+       unit's own function, not a built-in */
+    const char *bsym = f->variant.routine.ptr->function_def_number == NULL_function_def_number
+                           ? ir_builtin_sym(f->variant.routine.ptr->source_corresp.name) : NULL;
     ir_note(2, enk_routine, 1);
     if (bsym != NULL) {
       ir_val bv;
@@ -6512,7 +6515,10 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
           continue;
         }
         while (left > 0) {
+          /* the widest leaf that fits and is aligned where it lands: a 1-aligned union at an odd place in its struct
+             (mrustc's C: memchr's Prefilter, a 4-byte union at offset 2) takes narrower leaves, still INTEGER */
           unsigned long long chunk = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+          while (chunk > 1 && (base + off) % chunk != 0) chunk /= 2;
           if (*n >= IR_LEAF_MAX) { *why = "too many members"; free(cl); return 0; }
           lv[*n].off = base + off; lv[*n].kind = chunk == 8 ? 'l' : chunk == 4 ? 'w' : chunk == 2 ? 'h' : 'b'; (*n)++;
           off += chunk; left -= chunk;
@@ -6550,7 +6556,14 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
     /* i386: the arguments are words on the stack, an aggregate copied there rounded up to 4 bytes; va_list points at the next one. */
     ir_note(0, eok_va_arg, 1);
     tmp = ir_temp(t);
-    if (size > 0) {
+    if (size > 0 && targ_sizeof_pointer == 8) {
+      /* Windows x64 (mingw64): each argument is an 8-byte slot; an aggregate of 1, 2, 4 or 8 bytes is in it, any other is passed
+         as the address of a copy the caller made */
+      char *ov = ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ap));
+      char *src = (size == 1 || size == 2 || size == 4 || size == 8) ? ov : ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ov));
+      ir_emit(ir_fmt("(copy %llu %s %s)", size, tmp.s, src));
+      ir_emit(ir_fmt("(store (ptr void) %s %s)", ap, ir_let("(ptr void)", ir_fmt("(offset %s 8)", ov))));
+    } else if (size > 0) {
       char *ov = ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ap));
       ir_emit(ir_fmt("(copy %llu %s %s)", size, tmp.s, ov));
       ir_emit(ir_fmt("(store (ptr void) %s %s)", ap, ir_let("(ptr void)", ir_fmt("(offset %s %llu)", ov, (size + 3) & ~3ULL))));
@@ -6636,6 +6649,17 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
 }
 
 static ir_tab ir_abi_tab;
+
+/* Whether a leaf sits at an offset its size does not divide (a packed struct's member). */
+static int ir_leaves_unaligned(const ir_leaf *lv, int n)
+{
+  int i;
+  for (i = 0; i < n; i++) {
+    unsigned long long w = lv[i].kind == 'b' ? 1 : lv[i].kind == 'h' ? 2 : (lv[i].kind == 'w' || lv[i].kind == 's') ? 4 : 8;
+    if (lv[i].off % w != 0) return 1;
+  }
+  return 0;
+}
 
 /* Print the (abi-type ...) form of aggregate type t once. */
 /* AArch64 (ir_a64_letter): an aggregate of at most 16 bytes, alignment at most 8, whose scalars are all integers (no
@@ -6811,6 +6835,10 @@ static void ir_abi_note(a_type_ptr t)
     fputs(" (memory))\n", nf_out);
   } else if (!ir_abi_collect(s, 0, lv, &n, &why)) {
     fprintf(nf_out, " (unsupported \"%s\"))\n", why);
+  } else if (ir_leaves_unaligned(lv, n)) {
+    /* a packed struct with a member off its alignment (libc's epoll_event: a u64 at 4) is MEMORY (System V psABI
+       3.2.3: an object with unaligned fields has class MEMORY), as gcc passes it */
+    fputs(" (memory))\n", nf_out);
   } else if (ir_leaves_have_m(lv, n)) { /* a bare long double or _Float128 (X87 or SSE class): not described */
     fprintf(nf_out, " (unsupported \"%s\"))\n", "long double or _Float128 member");
   } else if (n == 0) {

@@ -1,0 +1,16 @@
+[package]
+name = "mmtk_mrbbc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+mmtk = { version = "=0.33.0", default-features = false, features = ["immix_non_moving"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+debug = 1

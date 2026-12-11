@@ -1,7 +1,7 @@
 // Checks of the machine-code tier for loops (docs/notes/ast.md, "JIT") through the C++ API: for each loop of the test programs the
 // JIT's result is the interpreter's, the counters say what the JIT did (compiled, entered, refused, a guard that failed), and a set of
 // generated integer loops (with wraparound, nested loops, breaks, and conditions) agree with the interpreter. Last, the sampling
-// profiler of the compiled loops (profile_section). The JIT runs on any host
+// profiler of the compiled loops (profile_section), and their counters (count_section). The JIT runs on any host
 // as far as these checks go; on a host that is not x86-64 Linux it refuses every loop, and the checks say so and pass.
 // Exit status 0 when every check passes.
 #include <csignal>
@@ -575,6 +575,55 @@ static const Case cases[] = {
      "end\n"
      "return s",
      ANY},
+    // The LuaJIT 3.0 syntax (docs/notes/luajit.md): `continue` is a jump to the end of the body (the condition of a repeat, the
+    // increment of a for), `c ? a : b` with two numbers of one kind is a branch that leaves its value in RAX, `~>>` is sar, and a
+    // compound assignment is the assignment the parser writes out (`a[k] += 1` reads and stores the array part).
+    {"continue in numeric for, while and repeat loops, nested",
+     "local c, w, r, j, i = 0, 0, 0, 0, 0\n"
+     "for k = 1, 3000 do\n"
+     "  if k % 3 == 0 then continue end\n"
+     "  for m = 1, 5 do if m == k % 5 then continue end c += m end\n"
+     "end\n"
+     "while i < 1000 do i += 1 if i % 4 == 1 then continue end w += 1 end\n"
+     "repeat j += 1 if j % 2 == 0 then continue end r += j until j >= 999\n"
+     "for x = 1.0, 100.0 do if x % 2 == 0 then continue end r -= 1 end\n"
+     "return c, w, r",
+     COMPILED},
+    {"a conditional expression as a value, integers and floats",
+     "local s, f, m = 0, 0.0, 0\n"
+     "for i = -1000, 3000 do\n"
+     "  local x = i % 1000\n"
+     "  s += x < 100 ? 100 : x > 900 ? 900 : x\n"
+     "  f += i % 3 == 0 ? 0.5 : 1.5\n"
+     "  m = (i * 7919) % 10007 > m ? (i * 7919) % 10007 : m\n"
+     "end\n"
+     "return s, f, m",
+     COMPILED},
+    {"a conditional expression whose values are an integer and a float on the first iteration, a float local after it",
+     "local s = 0\n"
+     "for i = 1, 10 do s = i % 2 == 0 ? s + 1 : s + 0.5 end\n"
+     "return s",
+     ANY},
+    {"a conditional expression as the right operand of an operator",
+     "local s = 0\n"
+     "for i = 1, 10 do s = s + (i % 2 == 0 ? 1 : 2) end\n"
+     "return s",
+     COMPILED},
+    {"a conditional expression whose values differ in kind on every iteration: refused",
+     "local s, t = 0, 0\n"
+     "for i = 1, 10 do t = i % 2 == 0 ? i : 0.5 s = s + t end\n"
+     "return s, t",
+     REFUSED},
+    {"the arithmetic shift ~>> with counts beyond 63 and negative ones",
+     "local acc = 0\n"
+     "for i = -2000, 2000 do acc = acc ~ (i * 1234567 ~>> (i % 140 - 70)) end\n"
+     "return acc, -8 ~>> 1, 8 ~>> -1, (-1) ~>> 200, math.mininteger ~>> 63",
+     COMPILED},
+    {"compound assignment to locals",
+     "local s, b, f = 0, 1, 1.0\n"
+     "for i = 1, 20000 do s += i % 7 b ~= i b <<= 1 b &= 0xffff f *= 1.0001 s -= 1 end\n"
+     "return s, b, f",
+     COMPILED},
 };
 
 // The generated loops: integer statements and expressions over three locals and the loop variable, with wraparound, nested ifs and
@@ -1064,6 +1113,16 @@ static const TabCase tab_cases[] = {
      "for i = -1, 3 do if a[i] then c = c + 1 end end\n"
      "return c",
      TDEOPT},
+    {"compound assignment to array elements whose key is a local or a constant (`a[k] += 1` reads and stores the element)",
+     "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
+     "for i = 1, 20000 do local k = i % 10 + 1 a[k] += 1 a[1] -= 1 end\n"
+     "return a[1], a[2], a[10]",
+     TOK},
+    {"compound assignment to an element whose key is computed: the key is bound to a hidden local, which the code does not read",
+     "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
+     "for i = 1, 2000 do a[i % 10 + 1] += 1 end\n"
+     "return a[1], a[10]",
+     TREF},
 };
 
 // The table cases: each agrees with the interpreter, and its counters say what the JIT did (see TabExpect).
@@ -1351,6 +1410,99 @@ static void profile_section() {
   CHECK(prof::totals().total == 0);
 }
 
+// The counters of the loops (nfcast_jitprof.hpp, "count"; docs/notes/ast.md, "JIT counts"). Last, because counting stays on for every loop
+// compiled after count::enable. A loop with a branch taken on every other iteration: the instructions of its condition run once per
+// iteration the code ran (the first one ran in the interpreter: loop_threshold 1), those of the branch half as often, and the counts of
+// a loop whose State is gone are kept. Every case, table case and generated program then runs again with its counters: same results
+// (run.sh also runs this whole test with NFCAST_JIT_COUNT, so the objdump check covers the code with its counters).
+static void count_section(bool avail) {
+  namespace count = nfcast::jit::count;
+  count::enable("");
+  CHECK(count::enabled());
+  count::reset();
+  std::string res;
+  {
+    State S;
+    S.open_libs();
+    jit_on(S);
+    res = eval(S,
+               "local s = 0\n"
+               "for i = 1, 1000 do\n"
+               "  if i % 2 == 0 then\n"
+               "    s = s + 1\n"
+               "  end\n"
+               "end\n"
+               "return s");
+  }
+  CHECK(res == "500");
+  if (!avail) {
+    std::printf("skip the JIT's counters: the JIT is not available on this host\n");
+    return;
+  }
+  int loops = 0;
+  bool cond_ok = true, branch_ok = true, freed = true;
+  std::uint64_t ir = 0;
+  // The code runs iterations 2 to 1000 (the first ran in the interpreter: loop_threshold 1). Every instruction of line 4 (the branch) runs
+  // on the 500 even ones; every one of line 3 (the condition) on all 999, or on the 499 odd ones (the way past the branch), or never
+  // (the deopt of `%` by zero).
+  count::for_each([&](const count::LoopCounts& lc) {
+    ++loops;
+    freed = freed && lc.freed;
+    ir = lc.ir;
+    int n3 = 0, n4 = 0;
+    std::uint64_t sum = 0;
+    for (std::size_t k = 0; k < lc.insn_counts.size(); ++k) {
+      std::uint64_t n = lc.insn_counts[k];
+      sum += n;
+      if (lc.insn_lines[k] == 3) {
+        ++n3;
+        if (n != 999 && n != 499 && n != 0) cond_ok = false;
+      }
+      if (lc.insn_lines[k] == 4) {
+        ++n4;
+        if (n != 500) branch_ok = false;
+      }
+    }
+    if (sum != lc.ir || n3 == 0) cond_ok = false;
+    if (n4 == 0) branch_ok = false;
+  });
+  CHECK(loops == 1 && freed && ir > 0 && cond_ok && branch_ok);
+  std::printf("%s the counters of a loop: %llu instructions retired, line 3 on every iteration (or the odd ones), line 4 on every other one, kept after the "
+              "State is gone\n", loops == 1 && freed && cond_ok && branch_ok ? "ok  " : "FAIL", static_cast<unsigned long long>(ir));
+  int same = 0, total = 0;
+  for (const Case& c : cases) {
+    State A, B;
+    A.open_libs();
+    B.open_libs();
+    jit_on(B);
+    ++total;
+    same += without_nan_sign(eval(A, c.code)) == without_nan_sign(eval(B, c.code));
+  }
+  Rng r{0xFEEDFACE12345678ULL};
+  for (int k = 0; k < 60; ++k) {
+    gen_bits = k % 4 == 1;
+    gen_float = k % 4 == 2;
+    gen_mixed = k % 4 == 3;
+    std::string code = gen_mixed ? gen_mixed_program(r) : gen_float ? gen_float_program(r) : gen_program(r);
+    State A, B;
+    A.open_libs();
+    B.open_libs();
+    jit_on(B);
+    ++total;
+    same += without_nan_sign(eval(A, code)) == without_nan_sign(eval(B, code));
+  }
+  gen_bits = gen_float = gen_mixed = false;
+  CHECK(same == total);
+  std::uint32_t segs = 0, safe = 0;
+  count::for_each([&](const count::LoopCounts& lc) {
+    segs += lc.nseg;
+    safe += lc.flag_safe;
+  });
+  std::printf("%s %d programs with the counters in their loops give the interpreter's results (%u segments, %u of them counted without "
+              "touching the flags)\n", same == total ? "ok  " : "FAIL", total, segs, safe);
+  count::reset();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   // The default is off: no tier, no counters.
@@ -1408,6 +1560,46 @@ int main() {
   // interpreter raises the error from the statement, with the same message), and pcall catches it, with the JIT on or off. The
   // third call has no zero divisor and runs to its end (in the machine code, or as native code of the C tier once the tier has
   // compiled the function: the counters do not say which, so only the results are checked).
+  // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.sqrt(x)` and `math.abs(x)` have a constant callee, which the code
+  // lowers (sqrtsd; a negation or the sign bit cleared); `math.pi` is a float constant. Any other bound library function is refused.
+  std::printf("-- library functions bound at load\n");
+  {
+    struct BindCase {
+      const char* code;
+      bool compiled;
+    };
+    const BindCase bind_cases[] = {
+        {"local s, t = 0.0, 0\n"
+         "for i = -3000, 3000 do s = s + math.sqrt(i * i + 1) * math.pi t = t + math.abs(i) end\n"
+         "return s, t",
+         true},
+        {"local s, m = 0.0, 0\n"
+         "for i = 1, 3000 do s = s + math.abs(i * -0.25) + math.sqrt(math.abs(1.5 - i)) m = m ~ math.abs(math.mininteger + i - 1) end\n"
+         "return s, m, math.abs(math.mininteger), math.sqrt(-1) ~= math.sqrt(-1)",
+         true},
+        {"local s = 0\n"
+         "for i = 1, 300 do s = s + math.floor(i / 7) end\n"
+         "return s",
+         false},
+    };
+    for (const BindCase& c : bind_cases) {
+      State P;
+      P.open_libs();
+      std::string want = eval(P, c.code);
+      State S;
+      S.open_libs();
+      S.bind_globals = true;
+      jit_on(S);
+      std::string got = eval(S, c.code);
+      CHECK(got == want);
+      if (got != want) std::printf("  got %s, want %s\n", got.c_str(), want.c_str());
+      if (avail && c.compiled) CHECK(S.stats.jit_compiled >= 1 && S.stats.jit_entries >= 1 && S.stats.jit_refused == 0);
+      if (avail && !c.compiled) CHECK(S.stats.jit_refused >= 1 && S.stats.jit_entries == 0);
+      std::printf("ok    bound: %s  (compiled %llu, refused %llu)\n", got.c_str(), (unsigned long long)S.stats.jit_compiled,
+                  (unsigned long long)S.stats.jit_refused);
+    }
+  }
+
   std::printf("-- errors under pcall\n");
   {
     const char* code =
@@ -1666,6 +1858,7 @@ int main() {
   CHECK(gen_fail == 0);
 
   profile_section();
+  count_section(nfcast::jit::available());
 
   if (failures) std::printf("%d of %d check(s) failed\n", failures, checks);
   else std::printf("all %d checks passed\n", checks);

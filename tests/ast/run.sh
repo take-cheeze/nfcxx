@@ -9,6 +9,11 @@
 #                            without early inlining; and with the tier compiling in the background (NFCAST_TIER=async), where
 #                            which calls run as native code depends on timing and the output must not. The collector runs at its
 #                            default; its forced-collection stress (NFCAST_GC_STRESS=1) is covered by engine.cpp and tier.cpp, not here
+#   - tests/ast/luajit/*.lua  the LuaJIT 2.1/3.0 syntax and libraries (docs/notes/luajit.md), in the same seven configurations; their
+#                            .out files are nfcast's, checked by hand against LuaJIT v2.1 where the two languages agree (5.4
+#                            integers, error messages and 64-bit operators are not LuaJIT's). NFCAST_EXT=0 must refuse syntax.lua;
+#                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier;
+#                            luajit/ffi/ffi.lua with NFCAST_FFI=1 (the ffi library), likewise
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
@@ -18,6 +23,9 @@
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
 #                            its hot loop
+#   - tests/ast/profile/jit_count.lua  the counters of the JIT's loops (NFCAST_JIT_COUNT): a callgrind file, whose counts agree with
+#                            callgrind's instruction by instruction when valgrind is installed (tests/ast/jitcount_check.py)
+#                            and the tier-up of the JIT's loops to the C tier (NFCAST_JIT_TIERUP=100, without a C tier, and 0)
 #   NFCAST_TIER_CACHE=dir   where the tier keeps the code it compiles (default: the library's, under $TMPDIR; a rerun reuses it)
 #   LUA   a Lua 5.4.9 interpreter (optional). When set, the programs of tests/ast/cases and tests/ast/bytecode/cases are dumped with
 #         string.dump and each dump is run (plain, with forced collection, and with the tier at threshold 1); the dump must print what
@@ -26,7 +34,7 @@
 cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
-unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM
+unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
@@ -62,8 +70,8 @@ for be in $backends; do
   jres=$(cat "$out/jit.log")
   n=0
   case_pids=()
-  for lua in tests/ast/cases/*.lua; do
-    name=$(basename "$lua" .lua)
+  for lua in tests/ast/cases/*.lua tests/ast/luajit/*.lua; do
+    name=$(basename "$lua" .lua); dir=$(dirname "$lua")
     for cfg in "0 NFCAST_INLINE=1 plain" "0 NFCAST_INLINE_WARM=1 inline-early" "0 NFCAST_INLINE=0 no-inline" \
                "sync NFCAST_INLINE=1 tier" "sync NFCAST_INLINE_WARM=1 tier+inline-early" \
                "async NFCAST_INLINE=1 tier-async" "sync NFCAST_INLINE=1 tier+jit --jit"; do
@@ -72,9 +80,9 @@ for be in $backends; do
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
       (
         mkdir -p "$out/tcache/$tag"
-        if ! (cd tests/ast/cases && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
-           ! cmp -s "$out/$tag.out" "tests/ast/cases/$name.out"; then
-          echo "$be|$name|$label|$tag" > "$out/$tag.fail"
+        if ! (cd "$dir" && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
+           ! cmp -s "$out/$tag.out" "$dir/$name.out"; then
+          echo "$be|$dir|$name|$label|$tag" > "$out/$tag.fail"
         fi
       ) &
       case_pids+=($!)
@@ -84,10 +92,32 @@ for be in $backends; do
   for p in "${case_pids[@]}"; do wait "$p" 2>/dev/null || true; done
   for ffail in "$out"/*.fail; do
     [ -e "$ffail" ] || continue
-    IFS='|' read -r fbe fname flabel ftag < "$ffail"
-    echo "FAIL $fbe ast case $fname ($flabel)"; diff "tests/ast/cases/$fname.out" "$out/$ftag.out" | head -10; head -5 "$out/$ftag.err"; fail=1
+    IFS='|' read -r fbe fdir fname flabel ftag < "$ffail"
+    echo "FAIL $fbe ast case $fdir/$fname ($flabel)"; diff "$fdir/$fname.out" "$out/$ftag.out" | head -10; head -5 "$out/$ftag.err"; fail=1
   done
-  echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
+  # The LuaJIT syntax extensions (docs/notes/luajit.md) are on by default; NFCAST_EXT=0 is the strict Lua 5.4 parser, which refuses them.
+  if (cd tests/ast/luajit && NFCAST_EXT=0 NFCXX_BACKEND=$be "$out/driver" syntax.lua > "$out/strict.out" 2>&1) ||
+     ! grep -q "^lua: syntax.lua:3: " "$out/strict.out"; then
+    echo "FAIL $be ast strict: NFCAST_EXT=0 did not refuse tests/ast/luajit/syntax.lua"; head -3 "$out/strict.out"; fail=1
+  fi
+  # State::bind_globals (NFCAST_BIND=1): tests/ast/luajit/bind/bind.lua, interpreted and with the tier at threshold 1 (its kernels
+  # call the bound math.sqrt and math.abs).
+  for cfg in "0 plain" "sync tier"; do
+    set -- $cfg
+    if ! (cd tests/ast/luajit/bind && env NFCAST_BIND=1 NFCXX_BACKEND=$be NFCAST_TIER=$1 NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/bind.$2" "$out/driver" bind.lua > "$out/bind.$2.out" 2> "$out/bind.$2.err") ||
+       ! cmp -s "$out/bind.$2.out" tests/ast/luajit/bind/bind.out; then
+      echo "FAIL $be ast case luajit/bind/bind ($2, NFCAST_BIND=1)"; diff tests/ast/luajit/bind/bind.out "$out/bind.$2.out" | head -10; head -5 "$out/bind.$2.err"; fail=1
+    fi
+  done
+  # The ffi library (NFCAST_FFI=1): tests/ast/luajit/ffi/ffi.lua calls the C library and libm, interpreted and with the tier.
+  for cfg in "0 plain" "sync tier"; do
+    set -- $cfg
+    if ! (cd tests/ast/luajit/ffi && env NFCAST_FFI=1 NFCXX_BACKEND=$be NFCAST_TIER=$1 NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/ffi.$2" "$out/driver" ffi.lua > "$out/ffi.$2.out" 2> "$out/ffi.$2.err") ||
+       ! cmp -s "$out/ffi.$2.out" tests/ast/luajit/ffi/ffi.out; then
+      echo "FAIL $be ast case luajit/ffi/ffi ($2, NFCAST_FFI=1)"; diff tests/ast/luajit/ffi/ffi.out "$out/ffi.$2.out" | head -10; head -5 "$out/ffi.$2.err"; fail=1
+    fi
+  done
+  echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 or to the LuaJIT-syntax .out files of tests/ast/luajit (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
   echo "ok   $be ast tier: $(tail -1 <<<"$tres")"
   echo "ok   $be ast jit: $(tail -1 <<<"$jres")"
   # The profile of the tier (docs/notes/profiler.md, "Next steps", item 4): with NFCAST_TIER_PROFILE=1 the compiled functions call the
@@ -150,6 +180,47 @@ for be in $backends; do
       echo "FAIL $be ast jit perf"; cat "$out/perfdump.out" "$out/perfdump.check" 2>/dev/null | head -8; fail=1
     fi
     rm -f "/tmp/perf-${pid:-none}.map"
+    # The counters of the JIT's loops (docs/notes/ast.md, "JIT counts"): tests/ast/jit.cpp once more with every loop counted (its
+    # results, and the objdump check of the instruction starts, over the code with its counters), and jit_count.lua through the driver:
+    # the same output, a callgrind file with its four loops, and with valgrind on the PATH the count of every instruction of every loop
+    # equal to callgrind's (tests/ast/jitcount_check.py).
+    jc_ok=1
+    NFCAST_TIER_CACHE="$out/tcache/jit" NFCXX_BACKEND=$be NFCAST_JIT_COUNT="$out/jitall.cg" "$out/jit" > "$out/jitcount.log" 2>&1 ||
+      { echo "FAIL $be ast jit counts: tests/ast/jit.cpp with every loop counted"; tail -20 "$out/jitcount.log"; jc_ok=0; fail=1; }
+    rm -f "$out"/jitcount.cg*
+    if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 "$out/driver" --jit jit_count.lua > "$out/jitcount0.out" &&
+        env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_JIT_COUNT="$out/jitcount.%p.cg" "$out/driver" --jit jit_count.lua > "$out/jitcount.out") &&
+       cmp -s "$out/jitcount0.out" "$out/jitcount.out" && f=$(ls "$out"/jitcount.[0-9]*.cg) &&
+       for l in 5:for 9:for 15:while 21:repeat; do grep -qx "fn=nfcast_jit:jit_count.lua:$l" "$f" || exit 1; done &&
+       grep -qx "cfn=nfcast::jit::jit_pow" "$f"; then :; else
+      echo "FAIL $be ast jit counts: jit_count.lua"; cat "$out/jitcount.out"; head -20 "$out"/jitcount.*.cg 2>/dev/null; jc_ok=0; fail=1
+    fi
+    vg_note="no valgrind: not set against callgrind"
+    if [ $jc_ok = 1 ] && command -v valgrind > /dev/null 2>&1; then
+      if (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_JIT_COUNT="$out/jitcount_i.cg" NFCAST_JIT_COUNT_INSTR=1 \
+            valgrind --tool=callgrind --dump-instr=yes --compress-pos=no --compress-strings=no --callgrind-out-file="$out/jitcount.vg" \
+            "$out/driver" --jit jit_count.lua > /dev/null 2>&1) &&
+         python3 tests/ast/jitcount_check.py "$out/jitcount_i.cg" "$out/jitcount.vg" > "$out/jitcount.cmp"; then
+        vg_note="every instruction's count is callgrind's ($(grep -c '^ok' "$out/jitcount.cmp") loops)"
+      else
+        echo "FAIL $be ast jit counts against callgrind"; cat "$out/jitcount.cmp" 2>/dev/null; jc_ok=0; fail=1
+      fi
+    fi
+    [ $jc_ok = 1 ] && echo "ok   $be ast jit counts: tests/ast/jit.cpp passes with every loop counted; jit_count.lua's loops in a callgrind file; $vg_note"
+    # The tier-up (docs/notes/ast.md, "JIT tier-up"): with NFCAST_JIT_TIERUP=100 the machine code of jit_count.lua's loops leaves after
+    # 100 iterations, and the C tier takes the three it compiles over (the inner for runs 3 iterations per entry, under the
+    # threshold); the output is the same. With a C tier that cannot compile (no driver), each loop leaves once and then stays in
+    # machine code; with NFCAST_JIT_TIERUP=0 none leaves.
+    tu_ok=1; rm -rf "$out/tcache/tierup-none"
+    tu() { (cd tests/ast/profile && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/tierup" "$@" "$out/driver" --stats --jit jit_count.lua > "$out/tierup.out" 2> "$out/tierup.err") &&
+           cmp -s "$out/jitcount0.out" "$out/tierup.out"; }
+    tu NFCAST_JIT_TIERUP=100 && grep -q "jit_tierups=3$" "$out/tierup.err" && grep -q "^tier-osr: runs=3 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    tu NFCAST_JIT_TIERUP=100 NFCXX=/nonexistent/nfcxx NFCAST_TIER_CACHE="$out/tcache/tierup-none" && grep -q "jit_tierups=3$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up without a C tier"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    tu NFCAST_JIT_TIERUP=0 && grep -q "jit_tierups=0$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
+      { echo "FAIL $be ast jit tier-up off"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"
