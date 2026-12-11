@@ -555,17 +555,20 @@ else
   fail=1
 fi
 
-# Shared dispatch keeps single-target calls in the caller and shares ambiguous sends.
-if "$MRBC" -o "$work/direct.rite" "$dir/direct_dispatch_selected.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
-    "$work/direct.rite" > "$work/direct.ir" &&
-  awk '/^\(function / { ruby = ($2 ~ /^"mrb_(m|irep_)/) }
-       ruby && /\(call void &"mrb_m[0-9]+"/ { direct = 1 }
-       ruby && /\(call int &"mrbbc_find_and_call_nb"/ { shared = 1 }
-       END { exit !(direct && shared) }' "$work/direct.ir"; then
+# A native entry roots its body and dependencies, and dispatches only after a lookup.
+if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
+    '--entry-point=Game#frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
+  grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
+  awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
+       entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
+       entry && /call void &"mrb_m[0-9]+"/ { direct = 1 }
+       END { exit !(lookup && direct) }' "$work/entry.ir" &&
+  ! "$work/lower" '--entry-point=Game#missing' "$work/entry.rite" > /dev/null 2> "$work/entry-missing.err" &&
+  grep -q 'missing entry point' "$work/entry-missing.err"; then
   :
 else
-  echo "FAIL direct dispatch: expected direct and shared calls in Ruby bodies"
+  echo "FAIL entry point: expected a rooted, guarded native call and rejection of a missing method"
   fail=1
 fi
 
