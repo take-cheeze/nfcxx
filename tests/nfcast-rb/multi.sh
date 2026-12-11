@@ -30,4 +30,26 @@ if [ $st -ne 0 ] || ! grep -q '^world test OK$' "$work/out.txt"; then
   echo "nfcast-rb multi: FAILED"
   exit 1
 fi
-echo "nfcast-rb multi: $(grep -c '^ok ' "$work/out.txt") checks pass"
+checks=$(grep -c '^ok ' "$work/out.txt")
+# IR_CACHE: a second process compiles only what failed to compile in the first, a changed tool compiles everything
+# again, and a directory others can write to is not used
+printf '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' "$work/compiles" "$MRBC" > "$work/mrbc-counted"
+chmod +x "$work/mrbc-counted"
+cached_run() {
+  : > "$work/compiles"
+  NFCAST_RB_IR_CACHE=$1 TMPDIR=$work "$work/world_test" "$work/mrbc-counted" "$LOWER" > "$work/cached.txt" 2>&1 &&
+    grep -q '^world test OK$' "$work/cached.txt" || { cat "$work/cached.txt"; echo "nfcast-rb multi: FAILED (IR cache run)"; exit 1; }
+  compiles=$(wc -l < "$work/compiles")
+}
+cached_run "$work/ir"; cold=$compiles
+cached_run "$work/ir"; warm=$compiles
+touch -d '2001-01-01' "$work/mrbc-counted"
+cached_run "$work/ir"; touched=$compiles
+mkdir "$work/open"; chmod 777 "$work/open"
+cached_run "$work/open"; open=$compiles
+# (the world test has one syntax error and no other failing load: a failed compile is not kept)
+if [ "$cold" -lt 5 ] || [ "$warm" -ne 1 ] || [ "$touched" -ne "$cold" ] || [ "$open" -ne "$cold" ] || [ -n "$(ls "$work/open")" ]; then
+  echo "nfcast-rb multi: FAILED (IR cache: $cold compiles cold, $warm warm, $touched after the tool changed, $open with an open directory)"
+  exit 1
+fi
+echo "nfcast-rb multi: $checks checks pass; the IR cache skips the compile ($cold compiles, then $warm)"

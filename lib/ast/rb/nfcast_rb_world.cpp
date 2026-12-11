@@ -3,11 +3,14 @@
 #include "nfcast_rb_world.hpp"
 
 #include <alloca.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +91,64 @@ const char kPrelude[] =
 
 // ---- the stand-in compile ----
 
+namespace {
+
+// ---- IR_CACHE (PipelineCompiler) ----
+
+std::string file_stamp(const std::string& path) {
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return "";
+  return path + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+         std::to_string(st.st_mtim.tv_nsec) + "\n";
+}
+
+// the files the compile command names (quotes off), and for a bin/NAME script the .rb files of the directory above
+std::string tool_identity(const std::string& command, const std::string& lower) {
+  std::string id = command + "\n" + file_stamp(lower), word;
+  std::istringstream words(command);
+  while (words >> word) {
+    if (word.size() > 1 && word.front() == '\'' && word.back() == '\'') word = word.substr(1, word.size() - 2);
+    id += file_stamp(word);
+    const std::size_t bin = word.rfind("/bin/");
+    if (bin == std::string::npos) continue;
+    const std::string dir = word.substr(0, bin);
+    std::vector<std::string> beside;
+    if (DIR* d = opendir(dir.c_str())) {
+      while (const dirent* e = readdir(d)) {
+        const std::string f = e->d_name;
+        if (f.size() > 3 && f.compare(f.size() - 3, 3, ".rb") == 0) beside.push_back(dir + "/" + f);
+      }
+      closedir(d);
+    }
+    std::sort(beside.begin(), beside.end());
+    for (const std::string& f : beside) id += file_stamp(f);
+  }
+  return id;
+}
+
+// the directory, made 0700; false for one another user could write to (its IR is run in this process)
+bool own_dir(const std::string& d) {
+  for (std::size_t i = 1; i <= d.size(); ++i)
+    if (i == d.size() || d[i] == '/')
+      if (mkdir(d.substr(0, i).c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat st;
+  return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0;
+}
+
+// FNV-1a with two offsets: a 128-bit name
+std::string entry_name(const std::string& id) {
+  std::uint64_t a = 14695981039346656037ull, b = 0x6c62272e07bb0142ull;
+  for (unsigned char c : id) {
+    a = (a ^ c) * 1099511628211ull;
+    b = (b ^ c) * 1099511628211ull;
+  }
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%016llx%016llx", static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+  return buf;
+}
+
+}  // namespace
+
 PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_path, std::string tmp_dir)
     : mrbc_(std::move(mrbc_command)), lower_(std::move(lower_path)), tmp_(std::move(tmp_dir)) {
   if (tmp_.empty()) {
@@ -97,10 +158,28 @@ PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_p
     std::snprintf(buf, sizeof buf, "%s/nfcast-rb-world.XXXXXX", base.c_str());
     if (mkdtemp(buf)) tmp_ = buf;
   }
+  const char* dir = std::getenv("NFCAST_RB_IR_CACHE");
+  if (dir && *dir && own_dir(dir)) {
+    cache_ = dir;
+    tools_ = tool_identity(mrbc_, lower_);
+  }
 }
 
 bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::string* err, bool* syntax_error) {
   *syntax_error = false;
+  std::string entry;
+  if (!cache_.empty()) {
+    // each part with its length, so two requests never join into the same text
+    std::string id;
+    auto part = [&](const std::string& v) { id += std::to_string(v.size()) + ":" + v; };
+    part(tools_);
+    part(req.filename);
+    part(std::to_string(req.method_base) + "," + std::to_string(req.block_base));
+    for (const std::string& n : req.extern_names) part(n);
+    part(req.source);
+    entry = cache_ + "/" + entry_name(id) + ".ir";
+    if (read_file(entry, ir) && !ir->empty()) return true;
+  }
   if (tmp_.empty()) {
     *err = "no temporary directory for the compile";
     return false;
@@ -147,6 +226,14 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     return false;
   }
   cleanup();
+  if (!entry.empty()) {
+    // renamed into place, so a reader sees a whole entry or none; a failed write only loses the cache
+    const std::string part_path = entry + "." + std::to_string(getpid());
+    std::ofstream f(part_path, std::ios::binary);
+    f << *ir;
+    f.close();
+    if (!f || std::rename(part_path.c_str(), entry.c_str()) != 0) std::remove(part_path.c_str());
+  }
   return true;
 }
 
