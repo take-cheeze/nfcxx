@@ -39,7 +39,7 @@ linked in), plus that language's library:
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
-| CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the four `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
+| CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the five `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
 A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
@@ -1075,10 +1075,10 @@ string, so the binding follows CMake's conventions:
 | another language | `nfcpoly(EVAL out language code)` |
 | `Value::call(name)` | on a string: the command `name`; on an object handle: its method |
 
-The script's tasks work as in nfcast-cmake: a bound function can be called with `async(h f out ...)` and its result taken at
-`await(${h})`. A script error is a `ScriptError` of class `CMakeError` (a parse error a `SyntaxError`). A C++ exception thrown
-by a bound function comes back unchanged, also through `await`, unless `await(... ERROR_VARIABLE)` caught the failure.
-`tests/poly/cmake.cpp` checks all of this (30 checks; 33 with `TEST_AST`, which adds CMake and ast in one context).
+A bound function is a host command to the dependency graph (nfcast-cmake.md, "The dependency graph"): it waits until the
+commands before it are done, and the processes of the script run beside one another where their files allow. A script error is
+a `ScriptError` of class `CMakeError` (a parse error a `SyntaxError`). A C++ exception thrown by a bound function comes back
+unchanged. `tests/poly/cmake.cpp` checks all of this (33 checks; the `TEST_AST` build adds the other languages in one context).
 
 ## Lifetime
 

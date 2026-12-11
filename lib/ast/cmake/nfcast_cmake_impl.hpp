@@ -1,4 +1,5 @@
-// nfcast-cmake internals: the parsed code, the variable layers, the frames and tasks, the property stores.
+// nfcast-cmake internals: the parsed code and its IR, the variable layers, the frames and tasks, the dependency window,
+// the property stores.
 #pragma once
 #include <deque>
 #include <map>
@@ -16,8 +17,14 @@ namespace cmake {
 
 // ---- code ------------------------------------------------------------------------------------------------------
 struct Arg {
-  enum Kind : unsigned char { Unquoted, Quoted, Bracket } kind;
-  std::string text;  // raw: escapes and variable references not yet evaluated (Bracket: the final text)
+  enum Kind : unsigned char { Unquoted, Quoted, Bracket } kind = Unquoted;
+  std::string text;
+  Arg() = default;
+  Arg(Kind k, std::string t) : kind(k), text(std::move(t)) {}  // raw: escapes and variable references not yet evaluated (Bracket: the final text)
+  // IR, filled by parse(): the variables the argument references by a literal name (${X}, $CACHE{X}); dyn when a name
+  // is itself computed (${a_${b}}), env when it reads $ENV{...}.
+  std::vector<std::string> refs;
+  bool dyn = false, env = false;
 };
 
 struct Cmd {
@@ -41,6 +48,29 @@ using CodeP = std::shared_ptr<const Code>;
 bool parse(const std::string& src, const std::string& file, Code& out, std::string& err);
 // Only an argument list, for State::expand and the nfcpoly fallback: true when SRC is not a command sequence.
 bool parse_args(const std::string& src, std::vector<Arg>& out);
+// Fills the IR fields of the arguments (refs, dyn, env).
+void lower_args(std::vector<Arg>& args);
+
+// ---- the dependency IR (nfcast_cmake_graph.cpp) ------------------------------------------------------------------
+// What a command reads and writes. Var and Fn names: "" is any name, "PFX*" every name that starts with PFX. File: an
+// absolute path, which also stands for everything under it ("" is any file). Out is what the task prints, Ctl whether it
+// goes on (a command that may fail writes it, a command with a visible effect reads it), Props every property, target,
+// directory and policy, Env the environment.
+struct Res {
+  enum Kind : unsigned char { Var, File, Env, Out, Ctl, Props, Fn } kind;
+  std::string name;
+};
+
+struct Effects {
+  // Atomic: runs at once when its inputs are ready. Process: execute_process, whose processes run between its start and
+  // its commit. Control: moves the task's frames (if, foreach, a function call, include...): the task runs it itself.
+  // Barrier: unknown effects, runs when nothing is pending.
+  enum Kind : unsigned char { Atomic, Process, Control, Barrier } kind = Atomic;
+  std::vector<Res> reads, writes;
+  std::vector<Res> run_reads, run_writes;  // Process: what its processes touch while they run (part of reads/writes)
+  bool may_fail = false;
+  bool approx = false;  // Process: its arguments were not known, the sets are wildcards (refined when it starts)
+};
 
 // ---- variables ---------------------------------------------------------------------------------------------------
 struct LiveVar {
@@ -49,7 +79,8 @@ struct LiveVar {
 };
 
 struct Slot {
-  enum Kind : unsigned char { Value, Unset, Live } kind = Value;
+  // Gone: frozen as not defined in an overlay (the cache does not show through either)
+  enum Kind : unsigned char { Value, Unset, Live, Gone } kind = Value;
   std::string v;
   std::shared_ptr<LiveVar> live;
 };
@@ -60,6 +91,9 @@ using ScopeP = std::shared_ptr<Scope>;
 struct Scope {
   std::unordered_map<std::string, Slot> vars;
   ScopeP parent;
+  // A deferred command's view of its frame's layer (the parent): vars holds the values it read that were final when it
+  // was deferred, frozen, so the task may go on and change them. Writes go through to the parent.
+  bool overlay = false;
   TaskId owner = 0;  // the task whose frames write this layer (0: the top scope, written by anyone)
   // The bottom layers of async tasks started over this layer or one above it: they must keep seeing the values they
   // started with (Impl::write).
@@ -133,16 +167,14 @@ struct Loop {
 };
 
 struct Frame {
-  enum Kind : unsigned char { File, Include, Directory, Function, Macro, Block, Eval } kind = File;
+  // Region: the bottom frame of a task that runs a deferred part of another task (a block of commands or one call).
+  enum Kind : unsigned char { File, Include, Directory, Function, Macro, Block, Eval, Region } kind = File;
   CodeP code;
   int pc = 0, end = 0;
   ScopeP scope;
   Dir* dir = nullptr;
   std::vector<Loop> loops;
   std::string fn_name;
-  // Function / Block / Directory frames: PARENT_SCOPE goes to the task's outbox rather than the layer below (the bottom
-  // frame of an async task, whose caller is another task).
-  bool to_outbox = false;
   std::vector<std::string> block_propagate;  // block(PROPAGATE ...)
   bool block_vars = true;                     // block(SCOPE_FOR VARIABLES): false when only POLICIES
   // Include / Directory / File: the list-file variables to restore when the frame ends
@@ -153,24 +185,61 @@ struct Frame {
 
 struct Proc;  // a running execute_process (nfcast_cmake_proc.cpp)
 
+struct ExpandedArg {
+  std::string v;
+  bool quoted;  // a quoted or bracket argument (if(): not dereferenced, not a keyword)
+};
+
+// A command of a task that did not run in program order: it waits for the entries it depends on, runs, and commits.
+struct Entry {
+  std::uint64_t seq = 0;  // program order within the task
+  TaskId task = 0;
+  enum Kind : unsigned char { Atomic, Process, Region, Error } kind = Atomic;
+  enum St : unsigned char { Waiting, Running, Ran } st = Waiting;
+  Effects fx;
+  std::set<std::string> frozen;                   // variables read through the overlay (no write-after-read edge)
+  std::vector<std::uint64_t> start_preds, preds;  // the entries before it that it must wait for (to start, to commit)
+  CodeP code;                                     // the command (Region: the block's first command, or the call)
+  int idx = -1;
+  int region_end = -1;  // Region over a block: its last command; -1 for a call
+  ScopeP scope;         // the frame's layer, or an overlay over it
+  Dir* dir = nullptr;
+  std::string fn_name;
+  std::string at, stack;  // where it is ("file:line (command)") and the call stack lines below it
+  std::vector<std::optional<std::vector<ExpandedArg>>> pre;  // per argument: its value, when it was known at issue
+  std::unique_ptr<Proc> proc;
+  TaskId child = 0;
+  bool failed = false, emitted = false;
+  std::string error;
+  Entry();
+  ~Entry();
+};
+
 struct Task {
   TaskId id = 0;
   std::string name;
   std::vector<Frame> frames;
-  enum St : unsigned char { Ready, WaitTasks, WaitProc, WaitHost, Done, Failed } st = Ready;
-  std::vector<TaskId> awaiting;
-  std::string await_error_var;  // await(... ERROR_VARIABLE v)
+  // Blocked: the next command waits for entries of the window (or the frames ended and the window has not drained).
+  enum St : unsigned char { Ready, Blocked, WaitHost, Done, Failed } st = Ready;
   std::vector<std::pair<std::string, std::optional<std::string>>> outbox;  // to the caller: PARENT_SCOPE, PROPAGATE
   std::string error;
   bool send_error = false;  // message(SEND_ERROR) ran: the task ends Failed
-  std::unique_ptr<Proc> proc;
-  std::string host_error;  // State::fail on a host-suspended task
-  ScopeP bottom;           // the task's own bottom layer (async, spawn); null when it runs in the top scope
-  std::vector<TaskId> waiters;
-  bool yielded = false;       // yield(): give the turn away after this command
-  bool script_owned = false;  // started by async(): forgotten once an await has taken its result
-  CodeP cur_code;             // the command being run, for messages
+  std::string host_error;   // State::fail on a host-suspended task
+  ScopeP bottom;            // the task's own bottom layer (spawn); null when it runs in the top scope
+  CodeP cur_code;           // the command being run, for messages
   int cur_idx = -1;
+  // ---- the dependency window ----
+  std::vector<std::unique_ptr<Entry>> window;  // in program order
+  std::uint64_t next_seq = 1;
+  bool front_done = false;  // the frames ended (or a failure stopped them): the task ends when the window drains
+  bool failing = false;
+  bool advancing = false, advance_again = false;
+  const void* wait_key = nullptr;  // the command the task last waited at (one Wait event per wait)
+  int base_depth = 0;              // a region: the frames of the tasks below it, for the recursion limit
+  TaskId parent = 0;  // a region: the task and the entry it runs
+  std::uint64_t parent_seq = 0;
+  std::string outer_stack;                   // a region: the call stack lines below it
+  const std::string* stack_override = nullptr;  // a deferred command running: its call stack lines
   Task();
   ~Task();
 };
@@ -178,11 +247,6 @@ struct Task {
 // ---- the interpreter -----------------------------------------------------------------------------------------------
 struct Impl;
 using Builtin = void (*)(Impl& I, Task& t, const Cmd& c, std::vector<std::string>& args);
-
-struct ExpandedArg {
-  std::string v;
-  bool quoted;  // a quoted or bracket argument (if(): not dereferenced, not a keyword)
-};
 
 // Raised by a built-in: the task fails with this message (at the command being run).
 struct CmdError {
@@ -206,7 +270,7 @@ struct Impl {
   std::map<std::string, std::string> policies;
   std::map<TaskId, std::unique_ptr<Task>> tasks;
   std::deque<TaskId> ready;
-  std::vector<TaskId> reap;  // awaited async tasks to delete once no command of theirs is running
+  std::vector<TaskId> reap;  // ended region tasks to delete once no command of theirs is running
   TaskId next_id = 1;
   int slice = 64;
   int depth_limit = 1000;
@@ -233,7 +297,15 @@ struct Impl {
   ScopeP new_layer(const ScopeP& parent, TaskId owner, bool snapshot);
 
   // ---- evaluation ----
-  std::string expand_text(Task* t, const Scope& s, const std::string& raw, bool quoted, int line);
+  // REC: when given, every variable lookup: (0 variable, 1 environment, 2 cache; name; nesting depth of the reference)
+  struct Look {
+    int kind;
+    std::string name;
+    int depth;
+  };
+  std::string expand_text(Task* t, const Scope& s, const std::string& raw, bool quoted, int line,
+                          std::vector<Look>* rec = nullptr);
+  void expand_arg(Task& t, const Arg& a, int line, std::vector<ExpandedArg>& out, std::vector<Look>* rec = nullptr);
   std::vector<ExpandedArg> expand_args(Task& t, const Cmd& c);
   bool condition(Task& t, std::vector<ExpandedArg> args);
 
@@ -245,17 +317,18 @@ struct Impl {
   void run_task(Task& t);
   void finish(Task& t, bool failed, const std::string& err);
   void fail(Task& t, const std::string& msg);
-  void wake_waiters(Task& t);
-  void try_deliver(Task& w);  // an awaiting task whose tasks have all ended: their results, and the task runs again
+  void front_fail(Task& t, const std::string& msg);  // a command run in program order failed
   bool run_all(bool block);
   void reap_tasks();
   void return_from(Task& t, const std::vector<std::string>* propagate);
   void pop_frame(Task& t);
   std::string where(const Task& t) const;
   std::string call_stack(const Task& t) const;
+  std::string stack_lines(const Task& t) const;
   CodeP load_file(const std::string& path, std::string& err);
   void message(MessageLevel lv, const std::string& text);
   void emit(MessageLevel lv, Task* t, const std::string& cmd, const std::string& text);
+  void emit_at(MessageLevel lv, const std::string& at, const std::string& stack, const std::string& text);
 
   // ---- properties ----
   Dir* dir_of(Task& t) { return t.frames.back().dir; }
@@ -268,13 +341,34 @@ struct Impl {
   std::optional<std::string> target_prop(Target* tg, const std::string& name);
   Target* add_target(Task& t, const std::string& name, const std::string& type);
 
+  // ---- the dependency window (nfcast_cmake_graph.cpp) ----
+  enum class Gate { Run, Done, Wait };
+  // Before the task runs command PC of its top frame: Run it now, Done (it went into the window: the frame moved past
+  // it), or Wait (Blocked until the window moves).
+  Gate gate(Task& t, const Cmd& c, int pc);
+  Gate gate_pop(Task& t);  // before the top frame ends (its restores and PROPAGATE write variables)
+  void advance(Task& t);   // starts and commits the entries that can; ends the task when it is done
+  void child_ended(Task& c);
+  void abort_task(Task& t);  // discards a task and everything it started, silently
+  void discard(Task& t, Entry& e);
+  void graph_event(int kind, const Task& t, const Entry* e, const std::string& at, const std::vector<std::uint64_t>& after);
+
   // ---- processes (nfcast_cmake_proc.cpp) ----
-  std::vector<Task*> procs;
-  bool start_process(Task& t, std::vector<std::string>& args, std::string& err);
+  std::vector<Entry*> procs;
+  bool start_process(Entry& e, const std::vector<std::string>& args, std::string& err);
   bool poll_processes(int timeout_ms);  // true when some process ended
-  void finish_process(Task& t);
-  void stop_process(Task& t);
+  // Commits an entry whose processes ended: its variables, the output that was not captured, COMMAND_ERROR_IS_FATAL.
+  void commit_process(Task& t, Entry& e);
+  void stop_process(Entry& e);
 };
+
+// What execute_process reads and writes, from its arguments (nfcast_cmake_proc.cpp). ARGS: nullopt for an argument
+// that is not known yet; SPLICE: an unknown number of unknown arguments at that place.
+struct ProcArg {
+  std::optional<std::string> v;
+  bool splice = false;
+};
+Effects process_effects(Impl& I, const std::vector<ProcArg>& args, const std::string& base);
 
 // nfcast_cmake_cmds.cpp, nfcast_cmake_proc.cpp
 void register_builtins(Impl& I);

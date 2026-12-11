@@ -242,12 +242,62 @@ bool parse(const std::string& src, const std::string& file, Code& out, std::stri
   if (!st.empty())
     return fail(cs[st.back().idx].line, "A logical block opening on this line (" + cs[st.back().idx].orig +
                                              ") is not closed.");
+  for (Cmd& c : cs) lower_args(c.args);
   return true;
+}
+
+// The IR of an argument: which variables it references. A malformed reference is left to the expansion, which reports it.
+void lower_args(std::vector<Arg>& args) {
+  for (Arg& a : args) {
+    a.refs.clear();
+    a.dyn = a.env = false;
+    if (a.kind == Arg::Bracket) continue;
+    const std::string& r = a.text;
+    // the references, innermost first; DEPTH counts the open ones
+    std::vector<std::pair<int, std::string>> open;  // (kind: 0 ${, 1 $ENV{, 2 $CACHE{; the literal name so far)
+    std::vector<bool> computed;
+    for (std::size_t p = 0; p < r.size();) {
+      char c = r[p];
+      if (c == '\\') {
+        p += 2;
+        continue;
+      }
+      if (c == '$') {
+        int kind = -1;
+        std::size_t len = 0;
+        if (r.compare(p, 2, "${") == 0) kind = 0, len = 2;
+        else if (r.compare(p, 5, "$ENV{") == 0) kind = 1, len = 5;
+        else if (r.compare(p, 7, "$CACHE{") == 0) kind = 2, len = 7;
+        if (kind >= 0) {
+          if (!open.empty()) computed.back() = true;  // the enclosing name is computed
+          open.emplace_back(kind, std::string());
+          computed.push_back(false);
+          p += len;
+          continue;
+        }
+      }
+      if (c == '}' && !open.empty()) {
+        auto ref = open.back();
+        bool dyn = computed.back();
+        open.pop_back();
+        computed.pop_back();
+        if (ref.first == 1) a.env = true;
+        else if (dyn) a.dyn = true;
+        else a.refs.push_back(ref.second);
+        ++p;
+        continue;
+      }
+      if (!open.empty()) open.back().second += c;
+      ++p;
+    }
+  }
 }
 
 bool parse_args(const std::string& src, std::vector<Arg>& out) {
   Lexer L(src);
-  return L.args(out, true);
+  if (!L.args(out, true)) return false;
+  lower_args(out);
+  return true;
 }
 
 }  // namespace cmake

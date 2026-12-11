@@ -13,8 +13,8 @@
 //   - eval runs the code as commands in the top directory scope; its value is what it returns with return(PROPAGATE ...)
 //     (nil for nothing, the value for one variable, a map for several). Code that is not a sequence of commands is taken as
 //     one argument list and evaluated: "${A}-${B}" gives that string.
-// A script error is ScriptError with class CMakeError; a host exception a bound function threw comes back unchanged when no
-// await(... ERROR_VARIABLE) caught the failure on the way.
+// A script error is ScriptError with class CMakeError; a host exception a bound function threw comes back unchanged. A bound
+// function is a host command to the dependency graph (nfcast_cmake.hpp): it runs once everything before it is done.
 #include "nfcpoly_cmake.hpp"
 
 #include <cctype>

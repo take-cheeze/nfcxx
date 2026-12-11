@@ -1,5 +1,5 @@
 // nfcpoly cmake test: CMake scripts on nfcast-cmake (lib/poly/nfcpoly_cmake.cpp) with bound functions, objects and
-// variables, their async tasks, errors both ways, and (with TEST_AST) other languages of the same Context. Exit status 0 when
+// variables, sequential code whose processes run at the same time (the dependency graph), errors both ways, and (with TEST_AST) other languages of the same Context. Exit status 0 when
 // every check passes. Run by tests/poly/run.sh when POLY_LANGS has cmake (or by hand: see docs/notes/poly.md, "CMake").
 #include <chrono>
 #include <cstdio>
@@ -111,26 +111,25 @@ return(PROPAGATE r v)
   ctx.eval<void>("cmake", "function(join_with sep out)\n  string(JOIN \"${sep}\" j ${ARGN})\n  set(${out} \"${j}\" PARENT_SCOPE)\nendfunction()");
   check_eq(ctx.eval_value("cmake", "join_with").execute("+", "OUT", "a", "b", 3).as<std::string>(), "a+b+3", "execute a command");
 
-  // async tasks with bound functions, and execute_process running beside them
+  // plain sequential CMake: the dependency graph starts both processes before either ends, and a bound function (a host
+  // command, which the graph cannot see into) waits until what came before it is done
   auto t0 = std::chrono::steady_clock::now();
   std::string tasks = R"(
 function(work tag out)
   execute_process(COMMAND sh -c "sleep 0.3; echo ${tag}" OUTPUT_VARIABLE o OUTPUT_STRIP_TRAILING_WHITESPACE)
-  note("${tag} done")
-  scale(s 2 21)
-  set(${out} "${o}:${s}" PARENT_SCOPE)
+  set(${out} "${o}" PARENT_SCOPE)
 endfunction()
-async(h1 work one R1)
-async(h2 work two R2)
-note("main")
-await(${h1} ${h2})
-set(r "${R1} ${R2}")
+work(one R1)
+work(two R2)
+note("main ${R1} ${R2}")
+scale(s 2 21)
+set(r "${R1}:${s} ${R2}:${s}")
 return(PROPAGATE r)
 )";
-  check_eq(ctx.eval<std::string>("cmake", tasks), "one:42.0 two:42.0", "async results");
+  check_eq(ctx.eval<std::string>("cmake", tasks), "one:42.0 two:42.0", "results of the processes");
   double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   check(el < 0.55, "the two processes ran at the same time");
-  check(log.size() == 4 && log[1] == "main" && log[2] == "one done" && log[3] == "two done", "the order of the notes");
+  check(log.size() == 2 && log[1] == "main one two", "a host command saw both results");
 
   // errors
   try {
@@ -152,13 +151,17 @@ return(PROPAGATE r)
     check(std::string(e.what()) == "from C++", "the very C++ exception, unrescued");
   }
   try {
-    ctx.eval<void>("cmake", "function(f)\n  oops(r deep)\nendfunction()\nasync(h f)\nawait(${h})");
-    check(false, "a host exception through await");
+    ctx.eval<void>("cmake", "execute_process(COMMAND true RESULT_VARIABLE rc)\nif(rc EQUAL 0)\n  oops(r deep)\nendif()");
+    check(false, "a host exception after a deferred process");
   } catch (const Oops& e) {
-    check(std::string(e.what()) == "deep", "the C++ exception through an awaited task");
+    check(std::string(e.what()) == "deep", "the C++ exception from a block that waited for a process");
   }
-  check_eq(ctx.eval<std::string>("cmake", "function(f)\n  oops(r caught)\nendfunction()\nasync(h f)\nawait(${h} ERROR_VARIABLE e)\nreturn(PROPAGATE e)")
-               .find("caught") != std::string::npos ? "rescued" : "no", "rescued", "await ERROR_VARIABLE rescues a host exception");
+  try {
+    ctx.eval<void>("cmake", "async(h f)");
+    check(false, "async is gone");
+  } catch (const nfcpoly::ScriptError& e) {
+    check(e.message().find("Unknown CMake command") != std::string::npos, "async is an unknown command");
+  }
   try {
     ctx.eval<void>("cmake", "scale(r notanumber 2)");
     check(false, "a bad argument raises");

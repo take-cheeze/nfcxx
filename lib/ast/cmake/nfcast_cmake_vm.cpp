@@ -22,6 +22,7 @@ std::optional<std::string> Impl::get(const Scope& s, const std::string& name) co
   const Slot* sl = s.find(name);
   if (sl) {
     if (sl->kind == Slot::Value) return sl->v;
+    if (sl->kind == Slot::Gone) return std::nullopt;
     if (sl->kind == Slot::Live) return sl->live->get ? sl->live->get() : std::string();
   }
   auto c = cache.find(name);
@@ -39,6 +40,11 @@ ScopeP Impl::new_layer(const ScopeP& parent, TaskId owner, bool snapshot) {
 }
 
 void Impl::write(TaskId writer, Scope& s, const std::string& name, std::optional<std::string> value) {
+  if (s.overlay) {  // a deferred command writes its frame's layer; it reads its own write from there from now on
+    s.vars.erase(name);
+    write(writer, *s.parent, name, std::move(value));
+    return;
+  }
   // An async task that looks through S keeps the value it started with.
   if (!s.snapshots.empty()) {
     const Slot* before = nullptr;
@@ -120,7 +126,9 @@ bool name_char(char c) {
 }  // namespace
 
 void Impl::set_parent(Task& t, const std::string& name, std::optional<std::string> v) {
-  propagate_from(*this, t, scope_of(t), name, v);
+  Scope* S = scope_of(t);
+  while (S->overlay) S = S->parent.get();
+  propagate_from(*this, t, S, name, v);
 }
 
 // ---- expansion -------------------------------------------------------------------------------------------------------
@@ -133,11 +141,14 @@ struct Expander {
   const std::string& r;
   bool quoted;
   int line;
+  std::vector<Impl::Look>* rec;
   std::size_t p = 0;
+  int depth = 0;
 
   [[noreturn]] void bad(const std::string& msg) { throw CmdError{msg}; }
 
   std::string lookup(int kind, const std::string& name) {
+    if (rec && !(kind == 0 && name == "CMAKE_CURRENT_LIST_LINE")) rec->push_back(Impl::Look{kind, name, depth});
     if (kind == 1) {
       const char* e = std::getenv(name.c_str());
       return e ? e : "";
@@ -158,6 +169,7 @@ struct Expander {
     else if (r.compare(p, 5, "$ENV{") == 0) p += 5, kind = 1;
     else p += 7, kind = 2;
     std::string name;
+    ++depth;
     for (;;) {
       if (p >= r.size()) bad("There is an unterminated variable reference.");
       char c = r[p];
@@ -183,6 +195,7 @@ struct Expander {
       name += c;
       ++p;
     }
+    --depth;
     return lookup(kind, name);
   }
 
@@ -225,29 +238,31 @@ struct Expander {
 
 }  // namespace
 
-std::string Impl::expand_text(Task* t, const Scope& s, const std::string& raw, bool quoted, int line) {
+std::string Impl::expand_text(Task* t, const Scope& s, const std::string& raw, bool quoted, int line, std::vector<Look>* rec) {
   if (raw.find_first_of("\\$") == std::string::npos) return raw;
-  Expander e{*this, t, s, raw, quoted, line};
+  Expander e{*this, t, s, raw, quoted, line, rec};
   return e.run();
+}
+
+void Impl::expand_arg(Task& t, const Arg& a, int line, std::vector<ExpandedArg>& out, std::vector<Look>* rec) {
+  const Scope& s = *scope_of(t);
+  if (a.kind == Arg::Bracket) {
+    out.push_back(ExpandedArg{a.text, true});
+  } else if (a.kind == Arg::Quoted) {
+    out.push_back(ExpandedArg{expand_text(&t, s, a.text, true, line, rec), true});
+  } else {
+    std::string v = expand_text(&t, s, a.text, false, line, rec);
+    if (v.find(';') == std::string::npos && v.find('\\') == std::string::npos) {
+      if (!v.empty()) out.push_back(ExpandedArg{std::move(v), false});
+      return;
+    }
+    for (std::string& e : State::split_list(v)) out.push_back(ExpandedArg{std::move(e), false});
+  }
 }
 
 std::vector<ExpandedArg> Impl::expand_args(Task& t, const Cmd& c) {
   std::vector<ExpandedArg> out;
-  const Scope& s = *scope_of(t);
-  for (const Arg& a : c.args) {
-    if (a.kind == Arg::Bracket) {
-      out.push_back(ExpandedArg{a.text, true});
-    } else if (a.kind == Arg::Quoted) {
-      out.push_back(ExpandedArg{expand_text(&t, s, a.text, true, c.line), true});
-    } else {
-      std::string v = expand_text(&t, s, a.text, false, c.line);
-      if (v.find(';') == std::string::npos && v.find('\\') == std::string::npos) {
-        if (!v.empty()) out.push_back(ExpandedArg{std::move(v), false});
-        continue;
-      }
-      for (std::string& e : State::split_list(v)) out.push_back(ExpandedArg{std::move(e), false});
-    }
-  }
+  for (const Arg& a : c.args) expand_arg(t, a, c.line, out);
   return out;
 }
 
@@ -620,19 +635,32 @@ std::string Impl::where(const Task& t) const {
   return f + ":" + std::to_string(c.line) + " (" + c.orig + ")";
 }
 
-std::string Impl::call_stack(const Task& t) const {
+std::string Impl::stack_lines(const Task& t) const {
+  if (t.stack_override) return *t.stack_override;
   std::string out;
   for (std::size_t k = t.frames.size(); k-- > 0;) {
     const Frame& f = t.frames[k];
-    if (f.kind == Frame::File || f.kind == Frame::Directory) break;
+    if (f.kind == Frame::File || f.kind == Frame::Directory) return out;
     if (!f.call_at.empty()) out += "  " + f.call_at + "\n";
   }
+  return out + t.outer_stack;  // a region: the lines of the task it runs for
+}
+
+std::string Impl::call_stack(const Task& t) const {
+  std::string out = stack_lines(t);
   return out.empty() ? out : "Call Stack (most recent call first):\n" + out;
 }
 
 void Impl::emit(MessageLevel lv, Task* t, const std::string&, const std::string& text) {
-  std::string at = t ? where(*t) : std::string("<host>");
-  std::string body = formatted(text) + (t ? call_stack(*t) : std::string());
+  if (!t) {
+    emit_at(lv, "<host>", std::string(), text);
+    return;
+  }
+  emit_at(lv, where(*t), stack_lines(*t), text);
+}
+
+void Impl::emit_at(MessageLevel lv, const std::string& at, const std::string& stack, const std::string& text) {
+  std::string body = formatted(text) + (stack.empty() ? stack : "Call Stack (most recent call first):\n" + stack);
   switch (lv) {
     case MessageLevel::Notice: message(lv, text + "\n"); break;
     case MessageLevel::Status:
@@ -740,6 +768,7 @@ CodeP macro_body(const Function& fn, const std::vector<std::string>& args) {
       }
       a.text = out;
     }
+    lower_args(c.args);
     code->cmds.push_back(std::move(c));
   }
   return code;
@@ -752,7 +781,7 @@ void Impl::invoke(Task& t, const std::string& name, std::vector<std::string> arg
   auto fi = functions.find(l);
   if (fi != functions.end()) {
     const Function fn = fi->second;  // a copy: the body may redefine it
-    if (static_cast<int>(t.frames.size()) >= depth_limit) throw CmdError{"Maximum recursion depth of " + std::to_string(depth_limit) + " exceeded"};
+    if (t.base_depth + static_cast<int>(t.frames.size()) >= depth_limit) throw CmdError{"Maximum recursion depth of " + std::to_string(depth_limit) + " exceeded"};
     if (args.size() < fn.params.size())
       throw CmdError{(fn.macro ? "Macro" : "Function") + std::string(" invoked with incorrect arguments for ") +
                      (fn.macro ? "macro" : "function") + " named: " + fn.name};
@@ -970,23 +999,36 @@ Loop* innermost_loop(Impl& I, Task& t) {
 
 bool Impl::step(Task& t) {
   if (t.frames.empty()) {
+    if (!t.window.empty()) {  // the commands ran: the task ends when what it left in the window has
+      t.front_done = true;
+      t.st = Task::Blocked;
+      advance(t);
+      return false;
+    }
     finish(t, t.send_error, t.send_error ? t.error : std::string());
     return false;
   }
-  Frame& f = t.frames.back();
-  if (f.pc >= f.end) {
-    pop_frame(t);
-    if (t.frames.empty()) {
-      finish(t, t.send_error, t.send_error ? t.error : std::string());
+  if (t.frames.back().pc >= t.frames.back().end) {
+    if (!t.window.empty() && gate_pop(t) == Gate::Wait) {
+      t.st = Task::Blocked;
       return false;
     }
+    pop_frame(t);
     return true;
   }
+  Frame& f = t.frames.back();
   const int pc = f.pc;
   CodeP code = f.code;  // keeps the commands alive if the frame goes away
   const Cmd& c = code->cmds[static_cast<std::size_t>(pc)];
   t.cur_code = code;
   t.cur_idx = pc;
+  if (!t.window.empty() || c.name == "execute_process") {
+    switch (gate(t, c, pc)) {
+      case Gate::Run: break;
+      case Gate::Done: return t.st == Task::Ready;
+      case Gate::Wait: t.st = Task::Blocked; return false;
+    }
+  }
   const std::string& n = c.name;
   switch (n[0]) {
     case 'i':
@@ -1175,75 +1217,54 @@ bool Impl::step(Task& t) {
   for (auto& e : ea) args.push_back(std::move(e.v));
   t.frames.back().pc = pc + 1;
   invoke(t, c.orig, std::move(args), c.line);
-  if (t.yielded) {
-    t.yielded = false;
-    return false;
-  }
   return t.st == Task::Ready;
 }
 
 void Impl::fail(Task& t, const std::string& msg) {
+  t.failing = true;
   emit(MessageLevel::FatalError, &t, "", msg);
   finish(t, true, where(t) + ": " + msg);
 }
 
 void Impl::finish(Task& t, bool failed, const std::string& err) {
   t.st = failed ? Task::Failed : Task::Done;
-  if (failed && t.error.empty()) t.error = err;
-  else if (failed && !err.empty()) t.error = err;
+  if (failed && !err.empty()) t.error = err;
   // frames that end abnormally do not restore: the task's layers go with it
   t.frames.clear();
-  stop_process(t);
-  wake_waiters(t);
+  while (!t.window.empty()) {  // only when the task is stopped from outside (forget, a failed parent)
+    discard(t, *t.window.back());
+    t.window.pop_back();
+  }
+  if (t.parent) child_ended(t);
 }
 
-void Impl::wake_waiters(Task& t) {
-  std::vector<TaskId> ws = std::move(t.waiters);
-  t.waiters.clear();
-  for (TaskId w : ws) {
-    auto it = tasks.find(w);
-    if (it != tasks.end() && it->second->st == Task::WaitTasks) try_deliver(*it->second);
-  }
-}
-
-void Impl::try_deliver(Task& W) {
-  for (TaskId a : W.awaiting) {
-    auto ai = tasks.find(a);
-    if (ai != tasks.end() && ai->second->st != Task::Done && ai->second->st != Task::Failed) return;
-  }
-  W.st = Task::Ready;
-  std::vector<TaskId> got = std::move(W.awaiting);
-  W.awaiting.clear();
-  std::string errs;
-  try {
-    for (TaskId a : got) {
-      auto ai = tasks.find(a);
-      if (ai == tasks.end()) continue;
-      Task& A = *ai->second;
-      if (A.st == Task::Failed) {
-        if (!errs.empty()) errs += "\n";
-        errs += A.error;
-      }
-      for (auto& o : A.outbox) write(W.id, *scope_of(W), o.first, o.second);
-    }
-    if (!W.await_error_var.empty()) {
-      if (errs.empty()) unset_var(W, W.await_error_var);
-      else set_var(W, W.await_error_var, errs);
-    }
-    for (TaskId a : got) {
-      auto ai = tasks.find(a);
-      if (ai != tasks.end() && ai->second->script_owned && ai->second->waiters.empty()) reap.push_back(a);
-    }
-    if (!errs.empty() && W.await_error_var.empty()) {
-      fail(W, "awaited task failed: " + errs);
-      return;
-    }
-  } catch (const CmdError& e) {
-    fail(W, e.msg);
+// A command the task ran in program order failed. Entries before it may still be running: CMake would have finished them
+// first, and one of them may fail before it, so the error waits in the window for them (an Error entry).
+void Impl::front_fail(Task& t, const std::string& msg) {
+  if (t.window.empty()) {
+    fail(t, msg);
     return;
   }
-  W.await_error_var.clear();
-  if (&W != current) ready.push_back(W.id);
+  auto e = std::make_unique<Entry>();
+  e->seq = t.next_seq++;
+  e->task = t.id;
+  e->kind = Entry::Error;
+  e->st = Entry::Ran;
+  e->fx.reads.push_back(Res{Res::Ctl, std::string()});
+  e->fx.writes.push_back(Res{Res::Ctl, std::string()});
+  e->fx.writes.push_back(Res{Res::Out, std::string()});
+  e->code = t.cur_code;
+  e->idx = t.cur_idx;
+  e->at = where(t);
+  e->stack = stack_lines(t);
+  e->error = msg;
+  e->failed = true;
+  for (auto& o : t.window) e->preds.push_back(o->seq);  // every earlier entry may still print or fail
+  t.window.push_back(std::move(e));
+  t.frames.clear();
+  t.front_done = true;
+  t.st = Task::Blocked;
+  advance(t);
 }
 
 void Impl::run_task(Task& t) {
@@ -1254,7 +1275,7 @@ void Impl::run_task(Task& t) {
     try {
       go = step(t);
     } catch (const CmdError& e) {
-      fail(t, e.msg);
+      front_fail(t, e.msg);
       go = false;
     }
     if (!go) break;
@@ -1394,9 +1415,8 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 }
 
 State::~State() {
-  for (auto& t : impl_->tasks)
-    if (t.second->proc) impl_->finish(*t.second, true, "the State was destroyed");
-  delete impl_;
+  impl_->procs.clear();
+  delete impl_;  // the entries' processes are killed and reaped with them
 }
 
 void State::def_command(const std::string& name, Command c) { impl_->host_cmds[lower(name)] = std::move(c); }
@@ -1574,7 +1594,7 @@ void State::forget(TaskId id) {
 std::vector<TaskId> State::tasks() const {
   std::vector<TaskId> out;
   for (auto& t : impl_->tasks)
-    if (t.second->st != Task::Done && t.second->st != Task::Failed) out.push_back(t.first);
+    if (!t.second->parent && t.second->st != Task::Done && t.second->st != Task::Failed) out.push_back(t.first);
   return out;
 }
 

@@ -1,18 +1,24 @@
 // nfcast-cmake: an embeddable interpreter for the CMake language (docs/notes/nfcast-cmake.md).
 //
 // Scripts run as tasks on heap frames: a CMake function call, include(), add_subdirectory(), a loop or a block() never
-// uses the C stack, so any task can stop between two commands and continue later. Several tasks run interleaved on one
-// thread (cooperative, deterministic round robin): a script starts one with async(), waits for it with await(), and a
-// task that runs execute_process() waits for its processes while the others go on. A host command can stop its task too
-// (Reply::suspend) and the host continues it with resume().
+// uses the C stack, so a task can stop between two commands and continue later. Plain sequential CMake runs concurrently:
+// the commands of a task go through a dependency graph. A command that does not touch what an earlier command still
+// has in flight runs at once; execute_process() starts its processes and the commands after it run while they go on,
+// as long as they do not read or write what the processes read or write (the paths of their arguments, inferred from
+// COMMAND, WORKING_DIRECTORY and the input/output files). A command that conflicts waits and runs when the work it
+// depends on is done. A host command (a command registered with def_command) is a barrier: it waits for everything
+// before it to finish, and what it does is not seen by the graph. A host command can also stop its task (Reply::suspend)
+// and the host continues it with resume().
 //
-// Variables are layered: every function, block(), add_subdirectory() and async task adds a layer over the scope it starts
-// in instead of copying it. Reads walk the layers down to the directory scope, then the cache. Writes go to the top layer
-// only; set(... PARENT_SCOPE) and return(PROPAGATE) write the layer below. A task spawned by async() sees the variables
-// as they were when it started (a write to a layer it looks through keeps the old value for it), and what it sends to its
-// caller (PARENT_SCOPE from its top layer, return(PROPAGATE)) arrives in the awaiting scope at await().
+// Variables are layered: every function call, block() and add_subdirectory() adds a layer over the scope it
+// starts in instead of copying it. Reads walk the layers down to the directory scope, then the cache. Writes go to the
+// top layer only; set(... PARENT_SCOPE) and return(PROPAGATE) write the layer below. A deferred command sees the values its
+// command read when the graph deferred it (its reads are copied into an overlay layer), not the later values.
 // The cache and the properties (GLOBAL, DIRECTORY, TARGET, SOURCE, TEST, CACHE, INSTALL) are shared by all tasks, live.
 // Properties declared INHERITED chain TARGET/SOURCE/TEST -> DIRECTORY -> parent directories -> GLOBAL.
+//
+// Output of a process whose stream is not captured is buffered and written in script order (State::on_output);
+// graph events (State::on_graph) say what the graph deferred, started, committed, waited for or discarded.
 //
 // Not thread safe: one State is used by one thread at a time.
 #pragma once
@@ -91,6 +97,18 @@ struct Result {
 
 enum class PropScope { Global, Directory, Target, Source, Test, Cache, Install, Variable };
 
+// What the dependency graph did with a command (State::on_graph), for tracing and tests.
+struct GraphEvent {
+  // Defer: the command went into the window (AFTER: the pending commands it waits for); Start: a deferred process or region
+  // started; Commit: a deferred command ended and its effects are final; Wait: the task stopped at the command until AFTER
+  // commit; Discard: a deferred command was dropped because an earlier one failed.
+  enum Kind { Defer, Start, Commit, Wait, Discard } kind = Defer;
+  TaskId task = 0;
+  std::string at;    // "file:line (command)"
+  std::string what;  // command, process, block, call, error
+  std::vector<std::string> after;
+};
+
 enum class MessageLevel { Notice, Status, Verbose, Debug, Trace, Warning, AuthorWarning, Deprecation, SendError, FatalError, CheckStart, CheckPass, CheckFail };
 
 class State {
@@ -108,6 +126,11 @@ class State {
   std::function<void(MessageLevel, const std::string& text)> on_message;
   // Reads a file for include(), add_subdirectory() and file(READ); default: the file system.
   std::function<bool(const std::string& path, std::string& out)> read_file;
+  // The output of execute_process that no option captures (STREAM 1 or 2), in program order once the command commits;
+  // default: written to this process's stdout or stderr.
+  std::function<void(int stream, const std::string& data)> on_output;
+  // Each decision of the dependency graph (see GraphEvent); default: none.
+  std::function<void(const GraphEvent&)> on_graph;
 
   // A command for every script of this State, case-insensitive like CMake's own. Replaces a built-in of the same name.
   void def_command(const std::string& name, Command c);
@@ -133,7 +156,7 @@ class State {
 
   // ---- running ----
   // Runs CODE in the top directory scope (variables it sets stay for the next exec) as a new task and drives every task
-  // until that one ends or nothing can run (Waiting: it, or a task it awaits, waits for the host).
+  // until that one ends or nothing can run (it waits for the host, Reply::suspend).
   Result exec(std::string_view code, const std::string& file = "<string>");
   // Calls the command (a built-in, function, macro or host command) with ARGS taken as they are (no expansion or list
   // splitting), as a new task over the top scope; drives the tasks like exec.

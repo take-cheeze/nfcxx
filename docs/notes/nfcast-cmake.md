@@ -1,16 +1,24 @@
-# nfcast-cmake: the CMake language with concurrent tasks, layered variables and properties
+# nfcast-cmake: the CMake language with a dependency graph, layered variables and properties
 
 `lib/ast/cmake` is an interpreter for the CMake language in plain C++17, a sibling of nfcast-py (`nfcast-py.md`). It runs
 `CMakeLists.txt` files and scripts the way `cmake` configures a project: the same commands, scopes, properties and messages,
 with no generator after it. Three things are its own:
 
-- **Concurrent tasks.** Several CMake tasks run interleaved on one thread. A script starts one with `async()`, waits for it
-  with `await()`, and gives up its turn with `yield()`. `execute_process()` does not block: its task waits for the processes
-  while the other tasks go on. A host command can also stop its task and continue it later.
-- **Layered variables.** A function call, `block()`, `add_subdirectory()` or async task adds a layer over the scope it
-  starts in. It does not copy the scope as CMake does. An async task keeps seeing the variables as they were when it started.
+- **A dependency graph.** Plain sequential CMake runs concurrently. `execute_process()` starts its processes and the commands
+  after it go on while they run, as long as they do not touch what the processes read or write. The paths of a process
+  (its COMMAND arguments that look like files, WORKING_DIRECTORY, INPUT/OUTPUT/ERROR_FILE) are its files; processes whose
+  paths do not overlap run at once. A command that conflicts waits in order.
+- **Layered variables.** A function call, `block()` or `add_subdirectory()` adds a layer over the scope it starts in. It does
+  not copy the scope as CMake does. A deferred command keeps the values it read when the graph deferred it.
 - **Properties shared live.** Every task reads and writes the same GLOBAL, DIRECTORY, TARGET, SOURCE, TEST, CACHE and INSTALL
   properties and the same cache. `define_property(... INHERITED)` chains them the way CMake does.
+
+```cmake
+# plain CMake: the two builds run at the same time, and the message waits for both
+execute_process(COMMAND make -C liba OUTPUT_VARIABLE out_a)
+execute_process(COMMAND make -C libb OUTPUT_VARIABLE out_b)   # libb's paths do not overlap liba's
+message(STATUS "${out_a}")
+```
 
 ```cpp
 nfcast::cmake::State S("/src", "/build");
@@ -18,12 +26,7 @@ S.def_command("fetch", [](nfcast::cmake::Call& c) {   // a host command that wai
   start_download(c.args()[1], c.task());
   return nfcast::cmake::Reply::suspend();             // its task stops here; the others go on
 });
-nfcast::cmake::Result r = S.exec(R"(
-  async(a execute_process COMMAND make -C liba OUTPUT_VARIABLE out_a)
-  async(b execute_process COMMAND make -C libb OUTPUT_VARIABLE out_b)
-  await(${a} ${b})            # both builds ran at the same time
-  message(STATUS "${out_a}")
-)");
+nfcast::cmake::Result r = S.exec(code);
 // later, when the download is done:  S.task_set(id, "FETCHED", path); S.resume(id); S.run();
 ```
 
@@ -34,9 +37,10 @@ nfcast::cmake::Result r = S.exec(R"(
 | `nfcast_cmake.hpp` | the public API: `State`, `Call`, `Reply`, `Result`, `PropScope`, `MessageLevel` |
 | `nfcast_cmake_impl.hpp` | the internals: the parsed code, the layers, the frames and tasks, the property stores |
 | `nfcast_cmake_parse.cpp` | the lexer and parser: unquoted, quoted and bracket arguments, bracket comments, legacy unquoted arguments with quotes, the flow-control matching with CMake's error texts |
-| `nfcast_cmake_vm.cpp` | the variables and their layers, `${}` expansion, `if()` conditions, messages, the frames, the scheduler |
+| `nfcast_cmake_vm.cpp` | the variables and their layers, `${}` expansion, `if()` conditions, messages, the frames, the task scheduler |
 | `nfcast_cmake_cmds.cpp` | the built-in commands |
-| `nfcast_cmake_proc.cpp` | `execute_process`: fork/exec pipelines, `poll()` on their pipes, timeouts |
+| `nfcast_cmake_graph.cpp` | the dependency graph: the effects of each command, the windows, gates, region summaries, frozen reads, failures |
+| `nfcast_cmake_proc.cpp` | `execute_process`: fork/exec pipelines, `poll()` on their pipes, timeouts, path inference |
 
 ## Execution model
 
@@ -46,34 +50,86 @@ a list file, an `include()`, an `add_subdirectory()`, a function or macro call, 
 frame holds its program counter, its loops and its layer. Nothing uses the C stack, so a task can stop between any two
 commands. Recursion stops at a limit of frames ("Maximum recursion depth of N exceeded"), not at the end of the C stack.
 
-The scheduler runs the ready tasks round robin. A task runs a time slice of commands (64 by default, `State::set_slice`),
-then the next ready task gets its turn. The order is deterministic: it depends only on the scripts and on when processes and
-the host finish. A task is in one of these states:
+### The dependency graph
 
-- **Ready:** waiting for its turn.
-- **WaitTasks:** in `await()`.
-- **WaitProc:** in `execute_process()`.
-- **WaitHost:** a host command returned `Reply::suspend()`.
-- **Done** or **Failed:** ended.
+Each task keeps a window of entries, in program order, for the commands that have not committed yet. An entry is one of:
+
+- **Atomic:** a command with known effects, such as `set`, `string` or `file(READ)`.
+- **Process:** an `execute_process`. Its effects are the paths it reads and writes (below).
+- **Region:** a control command that conflicts with the window (`if`, `foreach`, `while`, a call to a user function or
+  macro), run later by a child task with its effects summarized from the commands it contains.
+- **Error:** a front-end failure that happened while the window was not empty. It is ordered after the entries before it.
+
+Every entry has effects: the variables, files, environment variables, output, control flow, properties and functions it reads
+and writes. A variable is named (`PFX*` for a prefix, `""` for any), a file is an absolute path (overlapping subtrees
+conflict), the output and the control flow are single resources. Two entries conflict when one writes what the other reads or
+writes (read-after-write, write-after-read, write-after-write). A write-after-read conflict on a variable that the reader froze
+(below) does not hold the writer back.
+
+For each command in the front end the graph decides (`gate`):
+
+- **Run:** nothing in the window conflicts. The command runs now.
+- **Defer:** an entry is created in the window. A process is always deferred. A conflicting atomic command is deferred. A
+  conflicting control command becomes a region, and a process behind other work keeps running.
+- **Wait:** the task is blocked until the window has progressed. Host commands and the builtins the graph does not model
+  (a barrier) wait for an empty window.
+
+An entry commits when every entry it depends on has committed (for a process: when it has exited, and its output and
+results are set). Commits happen in program order per task. An entry that may fail (a process with
+`COMMAND_ERROR_IS_FATAL`, any region, a command with an error) also writes the control flow, so the commands after it wait
+for it to succeed.
+
+Deferred commands read their variables from a copy: when an entry is deferred, the non-pending variables it reads are copied
+into an overlay layer (`overlay=true`), and its writes go to the parent. An undefined variable is copied too, so a deeper
+value does not show through. Reads through `$CACHE{}` are not copied.
+
+Regions are summarized in two passes. The first collects every name the region may write (function parameters, `ARGV*` and
+`CMAKE_CURRENT_FUNCTION*` count as writes). The second reads the current values of the names it reads that are neither
+pending nor written. A region that lets `break`, `continue` or `return` out of it, includes a file, or calls a host command
+or an unknown command cannot be summarized; it waits instead.
+
+When a deferred entry fails, the entries after it in the window are discarded (their processes are killed and their child
+tasks aborted), the front end stops, and the entries before it finish. The error is printed in script order.
+
+### Path inference for processes
+
+A process reads and writes the paths in its arguments:
+
+- Words of the COMMAND arguments are split on whitespace and shell metacharacters. `--opt=path` and `-Ipath` are handled.
+- A word is a path when it is absolute, contains `/`, exists relative to the working directory, or looks like `name.ext`
+  (pure version numbers do not count).
+- Paths are read and written, except under the system directories (`/usr`, `/bin`, `/lib*`, `/etc`, `/opt`, `/proc`, `/dev`,
+  `/sys`, ...), which are only read. The executable is read when it contains `/`.
+- `INPUT_FILE` is read; `OUTPUT_FILE` and `ERROR_FILE` are written. Relative words resolve against `WORKING_DIRECTORY`, or
+  the process's directory when it is absent.
+- When the arguments are unknown (a COMMAND built from variables that are not yet set), the effects are wildcards and are
+  refined when the process starts.
+
+This is an estimate, and it is conservative in one direction: a path that is missed lets two processes run together that
+touch the same file. A process that really does need an order should write its output to a path it names, or be run from
+one command after the other with `COMMAND_ERROR_IS_FATAL`.
+
+### Output and events
+
+Output of a process whose stream is not captured is buffered and written in script order at its commit, through
+`State::on_output` (by default the output goes to the process's own stdout and stderr). `State::on_graph` receives a
+`GraphEvent` for each Defer, Start, Commit, Wait and Discard, with the task, the position (`file:line (command)`), what it is,
+and the entries it waits for. `NFCAST_CMAKE_GRAPH=1` prints these events in `tests/nfcast-cmake/driver`.
+
+### Tasks from the host
+
+`exec`, `call`, `spawn` and `spawn_call` start tasks; `run`, `wait`, `result`, `finished`, `forget` and `tasks` drive and
+inspect them. Tasks started by `spawn` run interleaved, round robin, in slices of commands (`State::set_slice`). The order is
+deterministic: it depends only on the scripts and on when processes and the host finish. A task is Ready, Blocked (its window
+or a process), WaitHost (a host command returned `Reply::suspend()`), Done or Failed.
 
 When every task waits for a process, `State::run(true)` blocks in `poll()`.
 
-### Tasks from scripts
-
-- `async(<handle-var> <command> [<args>...])` starts a task that calls the command with the arguments. The arguments are
-  expanded in the calling scope, then passed as they are. The task gets a new layer over the calling scope. The handle is a
-  string, `task-<id>`.
-- `await(<handle>... [ERROR_VARIABLE <var>])` waits for every named task. A task's `set(... PARENT_SCOPE)` from its own
-  layer, and its `return(PROPAGATE ...)`, are kept until the await. They then arrive in the awaiting scope, in the order
-  they were made. If an awaited task failed, `await` fails with that task's error. With `ERROR_VARIABLE`, `await` instead
-  sets the variable to the error and goes on (an empty string when every task succeeded).
-- `yield()` ends the time slice.
-
 ### Variables and their layers
 
-A layer maps names to slots. A slot holds one of three things: a value, an unset (it hides the name in the layers below),
-or a live variable from the host. A read walks the layers from the top down to the directory scope, then reads the cache.
-A write goes to the top layer.
+A layer maps names to slots. A slot holds one of four things: a value, an unset (it hides the name in the layers below), a
+frozen "gone" (for a deferred command's copy of an undefined name), or a live variable from the host. A read walks the layers
+from the top down to the directory scope, then reads the cache. A write goes to the top layer.
 
 - `set(... PARENT_SCOPE)` writes the layer below the calling layer. First, it copies the old value into the calling layer,
   so the callee keeps seeing its own value, as in CMake.
@@ -81,11 +137,7 @@ A write goes to the top layer.
   `${ARGV0}` and the parameters replaced, as in CMake. `add_subdirectory()` pushes a layer and a new directory.
 - `return(PROPAGATE ...)` and `block(PROPAGATE ...)` write the listed names (or unsets) to the layer below.
 
-An async task's bottom layer is registered as a snapshot on every layer it looks through. Another task can write one of
-those layers. Before such a write, the old value is copied into the snapshot, so the async task reads the variables as
-they were when it started. This costs one map lookup per layer written that has snapshots, and nothing when no task looks
-through it. Variables that tasks must share live go in the cache, a GLOBAL property or a live variable from the host
-(`State::def_live`).
+Variables that tasks must share live go in the cache, a GLOBAL property or a live variable from the host (`State::def_live`).
 
 ### Errors
 
@@ -113,9 +165,9 @@ The options are those of CMake 3.28:
 - `COMMAND_ERROR_IS_FATAL ANY|LAST`
 
 The children are forked with `execvp`. A program that cannot be started gives its `strerror` text in the result variable,
-as CMake does. The task waits in WaitProc while the scheduler reads the pipes with `poll()` and reaps the children with
-`waitpid(WNOHANG)`. When a timeout ends a process, the result is "Process terminated due to timeout". Ending a task or the
-`State` kills its remaining children.
+as CMake does. The scheduler reads the pipes with `poll()` and reaps the children with `waitpid(WNOHANG)`. When a timeout ends
+a process, the result is "Process terminated due to timeout". Ending a task or the `State` kills its remaining children.
+Inside `cmake_language(CALL execute_process ...)` the process is run to its end before the call returns.
 
 ## Commands
 
@@ -127,7 +179,7 @@ as CMake does. The task waits in WaitProc while the scheduler reads the pipes wi
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
 | Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries` |
 | Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
-| Tasks | `async`, `await`, `yield`, `execute_process` |
+| Processes | `execute_process` (through the graph) |
 | Accepted, no effect | `add_custom_command`, `add_dependencies`, `enable_testing`, `enable_language`, `install` |
 
 Targets keep the properties CMake gives them. These are the usage requirements and their `INTERFACE_` forms (with
@@ -168,8 +220,13 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
 - Policies are accepted and ignored: the behaviour is that of CMake 3.28 with every policy NEW.
 - `break()` and `continue()` in a macro body leave only loops inside that macro.
+- Path inference is a heuristic (above): a process whose files are not visible in its arguments can run beside a command that
+  uses them.
+- A host command is a barrier: nothing after it starts until it returns, and the graph cannot see what it does.
+- Regions with a host command, an unknown command, or a `break`/`return` that leaves them wait rather than run concurrently.
 - POSIX only: `execute_process` uses `fork`, `poll` and `waitpid`.
-- The tasks are cooperative: a task in a long loop with no commands yields only at the end of its slice.
+- The graph's windows are per task; the event trace lists every deferred entry with the entries it waits for, which grows
+  with the window (loops repeat their entries).
 
 ## Tests
 
@@ -177,7 +234,7 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
 `NFCAST_CMAKE_SANITIZE=1` for ASan and UBSan) and runs two programs:
 
 - `driver.cpp` configures each `tests/nfcast-cmake/cases/*/CMakeLists.txt`. Its stderr must equal the `expected.txt` next to
-  it, which real CMake (3.28.3) printed (`tests/nfcast-cmake/regen.sh` rewrites them). There are seven cases:
+  it, which real CMake (3.28.3) printed (`tests/nfcast-cmake/regen.sh` rewrites them). There are nine cases:
   - `basics`
   - `flow`: loops, functions, macros, `block`, `return`
   - `props`: every property scope, `INHERITED` across three directories, target usage requirements
@@ -185,17 +242,21 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
   - `files`: `file()`, `configure_file`, `include()` with `RESULT_VARIABLE`
   - `scopes`: `PARENT_SCOPE` through functions, blocks and directories
   - `messages`: every mode, wrapping, call stacks
-- `host.cpp` (73 checks) checks:
-  - the order `async` and `await` run in
-  - the snapshot an async task sees
-  - three `execute_process` calls running at once (three 0.4 s sleeps end in under a second)
+  - `graph`: loops of processes beside `if` checks, deferred function and macro calls, `configure_file` after a process
+    writes, a loop that reads a frozen value, a `while` over a pending value, uncaptured child stderr, `return(PROPAGATE)`,
+    deferred warnings with call stacks
+  - `graph-fail`: a FATAL_ERROR in a deferred `if` after a failing process; the commands after it never show
+- `host.cpp` (105 checks) checks:
+  - the processes of a sequence running at once (three 0.4 s sleeps end in under a second)
+  - the order of deferred and committed commands, and what a failure discards
+  - the snapshots a spawned task sees
   - pipelines, merged and split streams, a program that is missing, `TIMEOUT`, `COMMAND_ERROR_IS_FATAL`
-  - failures through `await(... ERROR_VARIABLE)`
-  - host commands that suspend
+  - host commands as barriers, and host commands that suspend
   - live variables, `call()` and its propagated variables
+  - `cmake_language(CALL execute_process ...)`
   - a GLOBAL property used as a mailbox between tasks
   - 900 nested calls, and the depth limit
 
 All of these pass with g++, with ASan and UBSan, with `-m32`, and when nfcxx builds them (`CXX=$PWD/nfcxx`, both
 `NFCXX_BACKEND=gcc` and `pathb`). CI runs the host build and `-m32` in the "nfcast engine and tier (Path B backend)" leg.
-The nfcpoly legs build the engine with nfcxx through `tests/poly/run.sh`.
+The nfcpoly legs (`tests/poly/cmake.cpp`) build the engine with nfcxx through `tests/poly/run.sh`.

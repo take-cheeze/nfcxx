@@ -2326,60 +2326,6 @@ void b_site_name(Impl& I, Task& t, const Cmd&, Args& a) {
   I.set_var(t, a[0], buf);
 }
 
-// ---- tasks: async / await / yield --------------------------------------------------------------------------------------
-void b_async(Impl& I, Task& t, const Cmd& c, Args& a) {
-  if (a.size() < 2) err("async called with incorrect number of arguments: async(<handle-variable> <command> [<arg>...])");
-  Task* n = I.new_task(a[1]);
-  n->script_owned = true;
-  n->bottom = I.new_layer(t.frames.back().scope, n->id, true);
-  auto code = std::make_shared<Code>();
-  code->file = t.cur_code ? t.cur_code->file : std::string("<async>");
-  Cmd call;
-  call.orig = a[1];
-  call.name = lower(a[1]);
-  call.line = c.line;
-  for (std::size_t k = 2; k < a.size(); ++k) call.args.push_back(Arg{Arg::Bracket, a[k]});
-  code->cmds.push_back(std::move(call));
-  I.push_code(*n, code, Frame::Eval, n->bottom, I.dir_of(t));
-  I.ready.push_back(n->id);
-  I.set_var(t, a[0], "task-" + std::to_string(n->id));
-}
-
-TaskId handle_id(Impl& I, const std::string& h) {
-  if (h.compare(0, 5, "task-") != 0) err("await given \"" + h + "\", which is not a task handle");
-  TaskId id = std::strtoull(h.c_str() + 5, nullptr, 10);
-  if (!I.tasks.count(id)) err("await given \"" + h + "\", a task that no longer exists (already awaited?)");
-  return id;
-}
-
-void b_await(Impl& I, Task& t, const Cmd&, Args& a) {
-  std::vector<TaskId> ids;
-  std::string errvar;
-  for (std::size_t k = 0; k < a.size(); ++k) {
-    if (a[k] == "ERROR_VARIABLE" && k + 1 < a.size()) errvar = a[++k];
-    else ids.push_back(handle_id(I, a[k]));
-  }
-  for (TaskId id : ids)
-    if (id == t.id) err("a task cannot await itself");
-  t.awaiting = ids;
-  t.await_error_var = errvar;
-  t.st = Task::WaitTasks;
-  bool pending = false;
-  for (TaskId id : ids) {
-    Task& o = *I.tasks[id];
-    if (o.st != Task::Done && o.st != Task::Failed) {
-      o.waiters.push_back(t.id);
-      pending = true;
-    }
-  }
-  if (!pending) I.try_deliver(t);  // everything already ended: T goes on now
-}
-
-void b_yield(Impl&, Task& t, const Cmd&, Args& a) {
-  if (!a.empty()) err("yield takes no arguments");
-  t.yielded = true;  // the scheduler gives the turn to the next ready task
-}
-
 }  // namespace
 
 std::optional<std::string> State::get_property(PropScope scope, const std::string& object, const std::string& name) const {
@@ -2477,9 +2423,6 @@ void register_builtins(Impl& I) {
   b["find_package"] = b_find_package;
   b["separate_arguments"] = b_separate_arguments;
   b["site_name"] = b_site_name;
-  b["async"] = b_async;
-  b["await"] = b_await;
-  b["yield"] = b_yield;
   register_process_builtins(I);
 }
 

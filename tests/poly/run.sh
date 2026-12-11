@@ -20,7 +20,7 @@
 #                                  library calls and native memory (lib/poly/nfcpoly_sys.cpp). json is tests/poly/json.cpp, maps and
 #                                  JSON; ffi is tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp;
 #                                  flatbuffers is tests/poly/flatbuffers.cpp. cmake is tests/poly/cmake.cpp, CMake scripts
-#                                  with bound functions and async tasks (skipped when cmake is not in POLY_LANGS). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#                                  with bound functions and processes run by the dependency graph (skipped when cmake is not in POLY_LANGS). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
@@ -33,7 +33,7 @@ rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp)
+cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp)
 tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
   defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
