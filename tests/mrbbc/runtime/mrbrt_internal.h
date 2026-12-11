@@ -111,8 +111,18 @@ double mrbbc_crm_pow(double x, double y);
  * is the word after the header, so the MV keeps the address the object was allocated at. The kind says how the collector
  * traverses the object and which buffers it owns (freed with it). size is what the object counts for the threshold: its
  * payload and the buffers it owns, which grow with them (gc_grow). See "the collector" below. */
+/* The walking pool (MRBBC_GC_WALK, mrbrt.c's pool section): objects are found by walking the chunks, so the header has no
+ * link (the free list's link is the first payload word then). Every other allocator keeps the list (next). Both headers
+ * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
+#if MRBBC_GC_MMTK || (MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) || defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_WALK 0
+#else
+#define MRBBC_GC_WALK 1
+#endif
 typedef struct GCHdr {
+#if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
+#endif
   uint32_t size;
   uint8_t kind;
   uint8_t marked : 1;

@@ -403,6 +403,83 @@ static void raw_free(void *p, unsigned block) {
 static void *pool_free[POOL_SMALL / 16 + 1];
 static char *pool_next, *pool_end;
 
+#if MRBBC_GC_WALK
+/* The walking pool (MRBBC_GC_WALK, the header of mrbrt_internal.h): a chunk is cells one after another, each the size class
+ * k of its header's block (k * 16 bytes), and a cell is free when its kind is 0. The sweep walks the chunks, so no list
+ * links the objects. A free cell's link is its first payload word (POOL_LINK_OFF). An object bigger than POOL_SMALL is
+ * malloc'd with an 8-byte BigLink in front of its header (block 0): the sweep walks big_objects for those. */
+#define POOL_LINK_OFF 8
+typedef struct BigLink {
+  struct BigLink *next;
+} BigLink;
+static BigLink *big_objects = NULL;
+static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
+static size_t pool_nchunks = 0, pool_cap = 0;
+
+static int pool_chunk_add(char *c) {
+  if (pool_nchunks == pool_cap) {
+    size_t cap = pool_cap ? pool_cap * 2 : 16;
+    char **n = realloc(pool_chunks, cap * sizeof *n);
+    if (n == NULL) return 0;
+    pool_chunks = n;
+    pool_cap = cap;
+  }
+  pool_chunks[pool_nchunks++] = c;
+  return 1;
+}
+
+static void *raw_alloc(size_t n, unsigned *block) {
+  size_t k, sz;
+  void *p;
+  if (n > POOL_SMALL) {
+    char *base = malloc(n + sizeof(BigLink));
+    if (base == NULL) return NULL;
+    *block = 0;
+    return base + sizeof(BigLink);
+  }
+  k = (n + 15) / 16;
+  sz = k * 16;
+  *block = (unsigned)k;
+  if (pool_free[k] != NULL) {
+    p = pool_free[k];
+    pool_free[k] = *(void **)((char *)p + POOL_LINK_OFF);
+    return p;
+  }
+  if ((size_t)(pool_end - pool_next) < sz) {
+    char *chunk = malloc(POOL_CHUNK);
+    if (chunk == NULL) return NULL;
+    if (!pool_chunk_add(chunk)) {
+      free(chunk);
+      return NULL;
+    }
+    /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
+    while (pool_end - pool_next >= 16) {
+      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+      GCHdr *cell = (GCHdr *)(void *)pool_next;
+      memset(cell, 0, sizeof(GCHdr));
+      cell->block = (uint16_t)j;
+      *(void **)((char *)cell + POOL_LINK_OFF) = pool_free[j];
+      pool_free[j] = cell;
+      pool_next += j * 16;
+    }
+    pool_next = chunk;
+    pool_end = chunk + POOL_CHUNK;
+  }
+  p = pool_next;
+  pool_next += sz;
+  return p;
+}
+
+static void raw_free(void *p, unsigned block) {
+  if (block == 0) {
+    free((char *)p - sizeof(BigLink));
+    return;
+  }
+  ((GCHdr *)p)->kind = 0;
+  *(void **)((char *)p + POOL_LINK_OFF) = pool_free[block];
+  pool_free[block] = p;
+}
+#else
 static void *raw_alloc(size_t n, unsigned *block) {
   size_t k, sz;
   void *p;
@@ -443,6 +520,7 @@ static void raw_free(void *p, unsigned block) {
   *(void **)p = pool_free[block];
   pool_free[block] = p;
 }
+#endif
 #endif
 
 
@@ -11995,7 +12073,7 @@ enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK
 
 static int world_in_fiber(void);
 static void host_stream(MV *dst, int fd);
-static GCHdr *gc_all_objects(void);
+static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx);
 typedef struct WBuf { unsigned char *p; size_t n, cap; } WBuf;
 static void wb_put(WBuf *b, const void *p, size_t n) {
   if (b->n + n > b->cap) {
@@ -12192,16 +12270,24 @@ static void wi_obj_body(WImg *w, WBuf *b, const MObj *o) {
 
 /* the heap frame (a GC_VEC) a block's frame pointer p is in: its owner when it is one, else any frame of the heap; NULL when
  * p is on the C stack */
+struct WiFind {
+  const MV *p;
+  const MV *v;
+};
+static void wi_find_cb(GCHdr *h, void *ctx) {
+  struct WiFind *f = ctx;
+  const MV *v = (const MV *)(const void *)(h + 1);
+  if (f->v == NULL && h->kind == GC_VEC && v <= f->p && f->p < v + h->size / sizeof(MV)) f->v = v;
+}
 static const void *wi_frame_owner(const void *owner, const MV *p) {
-  GCHdr *h;
+  struct WiFind f;
   if (owner != NULL && HDR(owner)->kind == GC_VEC && (const MV *)owner <= p &&
       p < (const MV *)owner + HDR(owner)->size / sizeof(MV))
     return owner;
-  for (h = gc_all_objects(); h != NULL; h = h->next) {
-    const MV *v = (const MV *)(const void *)(h + 1);
-    if (h->kind == GC_VEC && v <= p && p < v + h->size / sizeof(MV)) return v;
-  }
-  return NULL;
+  f.p = p;
+  f.v = NULL;
+  gc_each_object(wi_find_cb, &f);
+  return f.v;
 }
 static void wi_frame(WImg *w, WBuf *b, const void *owner, const MV *p) {
   const void *o;
@@ -20806,7 +20892,9 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 
 /* the kinds the collector counts (kind_allocs, kind_freed); a kind past them is counted with none */
 #define GC_KIND_LIMIT 18
+#if !MRBBC_GC_WALK
 static GCHdr *all_objects = NULL;
+#endif
 #if MRBBC_GC_MMTK
 /* tools/mmtk-mrbbc (libmmtk_mrbbc.a): the objects' memory, the collections and the GC workers */
 void mrbbc_mmtk_init(void);
@@ -20857,7 +20945,26 @@ static int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRES
 static int gc_busy = 0;               /* a collection is running */
 static void *stack_base = NULL;       /* the frame of mrbbc_run: the top of the C stack that the collector scans */
 static MV *entry_ret = NULL;          /* the result slot of the entry, while the entry runs */
-static GCHdr *gc_all_objects(void) { return all_objects; } /* (the world image's search for a block's frame) */
+/* Every object: the ones of the walking pool (its chunks and big_objects), or the list of the other allocators */
+static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
+#if MRBBC_GC_WALK
+  BigLink *b;
+  size_t i;
+  for (b = big_objects; b != NULL; b = b->next) fn((GCHdr *)(void *)((char *)b + sizeof(BigLink)), ctx);
+  for (i = 0; i < pool_nchunks; i++) {
+    char *q = pool_chunks[i];
+    char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
+    while (q < end) {
+      GCHdr *h = (GCHdr *)(void *)q;
+      if (h->kind != 0) fn(h, ctx);
+      q += (size_t)h->block * 16;
+    }
+  }
+#else
+  GCHdr *h;
+  for (h = all_objects; h != NULL; h = h->next) fn(h, ctx);
+#endif
+}
 
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   long k;
@@ -21256,7 +21363,14 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   h->block = (uint16_t)block;
   h->kind = kind;
   h->size = (uint32_t)size;
-#if MRBBC_GC_MMTK
+#if MRBBC_GC_WALK
+  /* a cell of a chunk is found by the sweep's walk; a big object (block 0) is on big_objects, linked in its BigLink */
+  if (block == 0) {
+    BigLink *b = (BigLink *)(void *)((char *)h - sizeof(BigLink));
+    b->next = big_objects;
+    big_objects = b;
+  }
+#elif MRBBC_GC_MMTK
   /* under MMTk only an object whose sweep frees something is on the list (mmtk_kind_frees); MMTk reclaims the others'
      cells, and the collection's scan counts them (mrbbc_mmtk_scan_object) */
   if (mmtk_kind_frees(kind)) {
@@ -21329,7 +21443,7 @@ static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
     size_t k = (need + 15) / 16, i;
     uint64_t *q = pool_free[k];
     if (q != NULL) {
-      pool_free[k] = *(void **)q;
+      pool_free[k] = *(void **)((char *)q + POOL_LINK_OFF);
     } else if ((size_t)(pool_end - pool_next) >= k * 16) {
       q = (uint64_t *)(void *)pool_next;
       pool_next += k * 16;
@@ -21725,6 +21839,44 @@ static void free_object(GCHdr *h) {
 #endif
 }
 
+#if MRBBC_GC_WALK
+static void sweep(void) {
+  BigLink **pp = &big_objects;
+  size_t live = 0, i;
+  while (*pp != NULL) {
+    GCHdr *h = (GCHdr *)(void *)((char *)*pp + sizeof(BigLink));
+    if (h->marked) {
+      h->marked = 0;
+      live += sizeof(GCHdr) + h->size;
+      pp = &(*pp)->next;
+    } else {
+      *pp = (*pp)->next;
+      if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+      free_object(h);
+    }
+  }
+  for (i = 0; i < pool_nchunks; i++) {
+    char *q = pool_chunks[i];
+    char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
+    while (q < end) {
+      GCHdr *h = (GCHdr *)(void *)q;
+      size_t sz = (size_t)h->block * 16;
+      if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
+      if (h->kind != 0) {
+        if (h->marked) {
+          h->marked = 0;
+          live += sizeof(GCHdr) + h->size;
+        } else {
+          if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+          free_object(h);
+        }
+      }
+      q += sz;
+    }
+  }
+  gc_live = live;
+}
+#else
 static void sweep(void) {
   GCHdr **pp = &all_objects;
   size_t live = 0;
@@ -21746,6 +21898,7 @@ static void sweep(void) {
   }
   gc_live = live;
 }
+#endif
 
 /* The live and ever-allocated counts per mrb_vtype (mruby's order: false, true, symbol, integer, string, array, hash, object,
  * class, module, proc, data, float). Kinds with no mruby type (ivar records, method records, the Regexp and Range internals)
