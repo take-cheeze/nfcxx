@@ -44,7 +44,8 @@
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
 # float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
-# bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor: CRuby's value;
+# bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
+# (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
 # Complex, its fill runs out of memory on a Range past the end, and its >> of a negative Bignum truncates toward zero; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
 # CRuby's error, which mruby gives without the sizes or does not raise or have),
@@ -64,12 +65,15 @@
 # time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
 # errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
 # meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
+# ssa_build_runtime is CRuby's value (the pinned mruby's unpack("m0") is not strict, and its 2**70 is not an Integer).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
+# def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
 # private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
+# scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
 # visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
 # from a self that is a kind of its owner (the pinned mruby 4.0 refuses it).
 # enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as

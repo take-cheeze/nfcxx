@@ -1,0 +1,1 @@
+[["hello world"], ["hello"], ["a"], ["ab"], [""], "abc", "abc", ["invalid base64", "invalid base64", "invalid base64", "invalid base64", "invalid base64"], false, true, false, true, false, false, true, ["a", "b", "c"], ["x\n", "y\n"], 30, 6, [:int, :text, :text, :enum, :enum, :nil, :other, :chunk]]

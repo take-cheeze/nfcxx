@@ -194,7 +194,16 @@ compares the two programs' output: a test extension of the API, erb's `escape.c`
 extensions of released gems, fetched at pinned versions (`test/gems.txt`): fast_blank, cgi/escape, puma's HTTP parser,
 redcarpet and msgpack.
 The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
-will replace it once it covers the extensions the converter converts.
+will replace it once it covers the extensions the converter converts. Released gems that run unmodified on it (and match
+CRuby): fast_blank, cgi/escape, puma's HTTP parser, redcarpet, msgpack, json's parser and generator, yajl-ruby, oj, cbor
+and bigdecimal.
+Still open: strscan and date (`re_registers`), racc (its Ruby part), bcrypt (`crypt_r`), raindrops (`atomic_ops.h`, the st
+table functions), nio4r (`rb_io_t`), and `rb_call_super`.
+Two gaps of the runtime that bigdecimal's test leaves out: Integer `+`/`-` with an object that has `coerce` (`1 + BigDecimal`
+raises TypeError, where CRuby calls `coerce`), and the NoMethodError text of an extension's class ("for BigDecimal", where
+CRuby says "for an instance of BigDecimal"). And one divergence not yet explained: `BigDecimal#sqrt` (`VpSqrt`'s double-seeded
+iteration) gives different digits on the two sides for any precision (sqrt(2, 10) also differs); the arithmetic under it
+(bignum multiply, divide, shift) matches. A program loads an extension with its own `require` (`CX_FEATURES`); see the README.
 
 ### mrbgem layers
 
@@ -420,8 +429,11 @@ and `File.join(a, b)` was even `join`'s arity failure. Their values and errors a
   `~` and `~/` the `HOME` of expand_path; `~user` raises NotImplementedError);
 - the libuv runtime (`MRBBC_LIBUV=1`; without it NotImplementedError): a relative `expand_path` (the working directory),
   `File.size`, `size?`, `zero?`, `empty?`, `symlink?`, `delete` and `unlink` (any count; the count), `rename`,
+  `symlink(old, new)` (its Errno as CRuby's: `rb_file_s_symlink - (old, new)`, `syserr_fail2_in - new` when new exists), `File::NULL`,
   `chmod(mode, *paths)`, `readlines(path)`; `Dir.pwd`/`getwd`, `entries`, `children` (the directory's order, as CRuby's: sort
-  them to compare), `empty?`, `mkdir(path[, mode])`, `rmdir`/`delete`/`unlink`, `glob(pattern | patterns)` and
+  them to compare), `empty?`, `mkdir(path[, mode])`, `rmdir`/`delete`/`unlink`, `mktmpdir(prefix)` without a block (a new
+  directory, mode 0700, `PREFIXYYYYMMDD-PID-XXXXXX` in the first writable directory of `TMPDIR`, `TMP`, `TEMP`, `/tmp` and
+  `.`, as CRuby's `Dir.tmpdir`; the block form is not lowered), `glob(pattern | patterns)` and
   `Dir[...]` (a GETIDX too); `FileUtils.mkdir_p`/`makedirs`/`mkpath`, `rm_rf`/`rmtree`, `rm_r`, `rm_f`, `rm`/`remove`,
   `touch`, `mkdir` (a path or an Array of them; the list is the value), `mv`/`move` and `cp`/`copy` of one source (into a
   directory destination too; across file systems and of a directory: NotImplementedError), `pwd`.
@@ -484,9 +496,14 @@ with CRuby 4.0's values and errors:
   built-in (`exit 5`) runs through `/bin/sh -c`, as CRuby's `rb_exec_fillarg` decides; another one is split at spaces and
   tabs and exec'd, and so are several arguments (argv) and `[program, argv0]`. A leading Hash is the child's environment
   (String values set, nil removes), and the keywords `chdir:`, `unsetenv_others:` and system's `exception:` (a command
-  that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). Other options
-  (redirections such as `out: "file"`; `out:`/`err:` to the own stdout or stderr are taken) raise
-  NotImplementedError. A command that cannot be run (no such program) is Errno::ENOENT
+  that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). `out:` and `err:`
+  take the own stdout or stderr, a file (a path, `[path]` or `[path, mode]` with mode `"w"`, `"a"` or `"r"`; opened 0644
+  before the child starts, and a file that cannot be opened is its Errno, `"No such file or directory - path"`, for system
+  too, as CRuby's) and `err: [:child, :out]`; Open3's `capture2` takes `err:` the same way. Other options (`in:`, a
+  descriptor number other than 1 or 2) raise NotImplementedError. `exec` (a self call too) takes the same command forms and
+  options: the streams are flushed (CRuby drops what `$stdout` still buffers: flush first to have the same output),
+  `chdir:` and the redirections are applied and the process becomes the command; the
+  at_exit blocks do not run, as CRuby's do not, and a command that cannot be run raises its Errno. A command that cannot be run (no such program) is Errno::ENOENT
   for backticks and spawn ("No such file or directory - nosuchcmd") and nil for system; `$?` is then an exit 127 as
   CRuby's, with pid 0 (libuv reaps the child of a failed exec itself and does not report its pid). stdout and stderr are
   flushed before a child starts.
@@ -508,7 +525,7 @@ with CRuby 4.0's values and errors:
 
 Without the host each of these raises NotImplementedError and `$?` is nil (`rterr/process_unhosted`,
 `rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `IO.popen`, `Open3.popen3`/`popen2` and
-`Process.detach` (a thread), `fork`, `exec`, `Process.kill`, and spawn's redirections. `tests/bc2cpp/mrbbc_uv.rb`'s
+`Process.detach` (a thread), `fork`, `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
 `children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
 `true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
 
@@ -1315,6 +1332,67 @@ where the in-process Ruby took microseconds. A compile writes the state records 
 `-fsanitize=` or `--emit-hip` one call more each. Compared with the CRuby driver's own startup and the Ruby planners it
 spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
 in-process Ruby; in CI's mrbbc step and in the `test` entries that restore the helpers, it also requires them to be built.
+
+#### The processes of every compile
+
+Each compile also ran pieces of the driver as Ruby processes of their own, about 20 to 40 ms each for the CRuby start and
+its requires. Those are compiled helpers too (`HELPER_LIST`), and the driver, the planners and the body run the executable
+in place of `ruby script` or the script's `#!` line when it is built and fresh (the same arguments, output, messages, status
+and files; `NFCXX_<NAME>_BACKEND=ruby` keeps the Ruby):
+
+| helper | started by | per compile |
+|---|---|---|
+| `nfcxx-gcc-plan` (`NFCXX_GCC_PLAN_BACKEND`) | `scripts/nfcxx.rb` (`gcc_plan`), every command line | 1 |
+| `nfcxx-pathb` (`NFCXX_PATHB_PLAN_BACKEND`) | `scripts/nfcxx.rb` (`pathb_plan`), the default and `--backend=pathb` routes | 1 |
+| `nfcxx-run` (`NFCXX_RUN_BACKEND`) | `scripts/nfcxx.rb` (`run_plan_text`: a Path B plan; the loop's `--` form stays Ruby) | 1 |
+| `pathb-cc` (`NFCXX_PATHB_CC_BACKEND`) | a Path B plan's `RUN ROOT/scripts/pathb-cc.rb` (rewritten by `pathb_plan_text`), the body | 1 per unit |
+| `pathb-dump` (`NFCXX_PATHB_DUMP_BACKEND`) | `scripts/pathb-cc.rb` (`dump_cmd`) | 1 per unit |
+| `gcc-cc` (`NFCXX_GCC_CC_BACKEND`) | eccp, through `NFCXX_CC` (the body sets it to the executable), and host-sys's C probes | 1 per C unit, and probes |
+| `pathb-ldrt` (`NFCXX_PATHB_LDRT_BACKEND`) | the Path B planner's facts (`LiveFacts#program_cmd`), the body's links | 1 per link |
+| `ehshim` (`NFCXX_EHSHIM_BACKEND`) | the gcc planner's facts, the body's C++ links | 1 to 2 per link |
+
+`nfcxx-modules-plan` makes the module scans of `scripts/nfcxx-modscan.rb` in its own process (`NfcxxModscan`, now
+`scripts/nfcxx-modscan-core.rb`) where it started one Ruby per C++ source (`is-module`) and per module source (`check`,
+`decl-name`); a source the scans cannot read still runs the script, so its message and status are the script's. gcc-cc
+runs `build/weak-symbols` itself when it is built, where it ran the Ruby wrapper `scripts/weak-symbols.rb` that execs it.
+What remains Ruby in a hello-world compile is the driver itself and `scripts/pathb-ssa-build` (another change makes that
+one native).
+
+The scripts are compiled as they are, after small rewrites into the subset mrbbc lowers (each marked where it is made): the
+script's directory from `__FILE__` (the source's path in a compiled build, `$0` in CRuby); `Open3.capture2` for
+`IO.popen(..., &:read)`; a command's `chdir:` for a `Dir.chdir` block; the front end's settings as `system`'s environment
+Hash rather than writes to `ENV` (which the runtime keeps frozen); a block for `&:chomp`; `File.open` with `each_line` for an
+Enumerator over `File.foreach`; a plain class for a `keyword_init` Struct (`NfcxxMrbbc::Helper`); a counter for
+`each_line.with_index`; `Dir.mktmpdir` and an `ensure` for its block form; `exec` for `Kernel.exec`; `File.binread` for
+`IO.copy_stream`; and a local for an argument with a branch in it (`File.join(a ? b : c)`), so the host receiver stays
+known. The planners take `main(ARGV)` from an entry file (`nfcxx-pathb-main.rb`, `nfcxx-gcc-plan-main.rb`), as their
+`if $PROGRAM_NAME == __FILE__` does not run in a compiled build. The runtime gained what these use: `out:`/`err:` to a
+file and `err: [:child, :out]`, `exec`, `at_exit`, `Dir.mktmpdir(prefix)`, `File.symlink` and `File::NULL` (see "Child
+processes" and the file system's calls); the lowering, `exec`, `at_exit`, `mktmpdir` and `symlink` by name, and the
+builtin `File.basename`/`extname` and `String#lines` for a program that defines a method of that name on its own classes.
+
+`tests/driver-mrbbc/run.rb` runs each against CRuby on the script (planner argument lists, plans of every kind the runner
+takes, a C and a C++ unit, gcc-cc's filters, the archives), each in a fresh copy of the same directory, with stdout,
+stderr, status and the files written compared.
+
+Measured on one 4-core Linux machine (medians; the CRuby side with the driver's `RUBYOPT`, `--disable=gems` and the iseq
+cache; a run includes the children it starts):
+
+| helper | CRuby | executable |
+|---|---|---|
+| `nfcxx-gcc-plan` (a hello-world link) | 16.0 ms | 4.0 ms |
+| `nfcxx-pathb` | 20.8 ms | 7.4 ms |
+| `nfcxx-run` (a one-line plan) | 16.5 ms | 3.3 ms |
+| `pathb-cc` (hello.c, its front-end stage, cpfe, the SSA route, QBE and the assembler included) | 89.2 ms | 57.3 ms |
+| `pathb-dump --ir` (hello.c, cpfe and the host probes included) | 31.0 ms | 15.8 ms |
+| `gcc-cc -c` (cc and the assembler included) | 38.0 ms | 24.6 ms |
+| `pathb-ldrt` (built archives) | 14.5 ms | 3.8 ms |
+| `ehshim` (built shim) | 14.7 ms | 3.2 ms |
+| `nfcxx-modscan is-module` | 8.3 ms | in process |
+
+A hello-world compile (`-c` and a link, C and C++) takes 22-32% less time on the default and `NFCXX_BACKEND=pathb`
+routes (default C++ link 270 -> 187 ms, pathb C link 312 -> 227 ms) and 6-24% less on the gcc route (C++ link 373 ->
+285 ms); the twelve together 3045 -> 2307 ms. `NFCXX_BACKEND=pathb tests/run.sh` (72 cases) takes 42.4 -> 36.6 s.
 
 #### Built by default
 
@@ -5855,10 +5933,12 @@ so a second run of the same program redefines its methods and sees the globals t
 for truth sees an exit as a normal end with a nil value. `exit` raises `SystemExit` through the program, so every `ensure`
 clause it leaves runs, also through the blocks of an iterator, as in Ruby; no `rescue` clause takes it, not even
 `rescue Exception`, because the runtime has no `SystemExit` class (in Ruby `rescue Exception` would). `exit!` runs no
-`ensure` clause, as in Ruby: each protected region inside the run hands it straight on. `at_exit` is not lowered (the
-runtime has no at_exit handlers), so there is nothing else to run. Under `mrbbc_run` (the hosted drivers and the lower
-suite) nothing changed: `exit` flushes stdout and calls `exit()` at once, without the `ensure` clauses, and `exit!` flushes
-stdout and calls `_Exit()`.
+`ensure` clause, as in Ruby: each protected region inside the run hands it straight on. `at_exit { ... }` (a literal block
+with no `break`, in a program that does not define at_exit) keeps its block (`mrbbc_at_exit`); the blocks run only under
+`mrbbc_run`, not inside a `mrbbc_run_status` run, so a sketch has nothing else to run. Under `mrbbc_run` (the hosted drivers and the lower
+suite) `exit` flushes stdout, runs the at_exit blocks (the last one first; a block one of them registers runs next) and
+calls `exit()`, without the `ensure` clauses; the blocks also run when the program ends, and before an uncaught error is
+printed; `exit!` flushes stdout and calls `_Exit()`, without them.
 
 The Arduino API for such a program (`pinMode`, `digitalWrite`, ..., `Serial`, as native methods through
 `mrbbc_lower --native-method=NAME` and `MRBBC_NATIVE_ID_BASE`), a sketch that runs it with `mrbbc_run_status`, and the

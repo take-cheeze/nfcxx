@@ -3,20 +3,27 @@
 #include "nfcast_rb_world.hpp"
 
 #include <alloca.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <set>
 #include <sstream>
 
 extern "C" {
 #include "mrbrt.h"
+#include "nfcast_rb_tier.inc"
 }
 
 namespace nfcast_rb {
@@ -88,6 +95,69 @@ const char kPrelude[] =
 
 // ---- the stand-in compile ----
 
+namespace {
+
+// COMPACT_IR: the lowering's inline paths and per-site caches speed compiled code, but the interpreter has to build their
+// nodes and walk them: calls to the runtime instead load twice as fast and run method-heavy code faster. (Not
+// --shared-dispatch or --flat-dispatch: a shared dispatcher interprets slower.)
+const char* const interpreted_flags = " --no-ic --no-flt-inline --no-enter-inline --no-send-ic-inline";
+
+// ---- IR_CACHE (PipelineCompiler) ----
+
+std::string file_stamp(const std::string& path) {
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return "";
+  return path + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+         std::to_string(st.st_mtim.tv_nsec) + "\n";
+}
+
+// the files the compile command names (quotes off), and for a bin/NAME script the .rb files of the directory above
+std::string tool_identity(const std::string& command, const std::string& lower) {
+  std::string id = command + "\n" + file_stamp(lower), word;
+  std::istringstream words(command);
+  while (words >> word) {
+    if (word.size() > 1 && word.front() == '\'' && word.back() == '\'') word = word.substr(1, word.size() - 2);
+    id += file_stamp(word);
+    const std::size_t bin = word.rfind("/bin/");
+    if (bin == std::string::npos) continue;
+    const std::string dir = word.substr(0, bin);
+    std::vector<std::string> beside;
+    if (DIR* d = opendir(dir.c_str())) {
+      while (const dirent* e = readdir(d)) {
+        const std::string f = e->d_name;
+        if (f.size() > 3 && f.compare(f.size() - 3, 3, ".rb") == 0) beside.push_back(dir + "/" + f);
+      }
+      closedir(d);
+    }
+    std::sort(beside.begin(), beside.end());
+    for (const std::string& f : beside) id += file_stamp(f);
+  }
+  return id;
+}
+
+// the directory, made 0700; false for one another user could write to (its IR is run in this process)
+bool own_dir(const std::string& d) {
+  for (std::size_t i = 1; i <= d.size(); ++i)
+    if (i == d.size() || d[i] == '/')
+      if (mkdir(d.substr(0, i).c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat st;
+  return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0;
+}
+
+// FNV-1a with two offsets: a 128-bit name
+std::string entry_name(const std::string& id) {
+  std::uint64_t a = 14695981039346656037ull, b = 0x6c62272e07bb0142ull;
+  for (unsigned char c : id) {
+    a = (a ^ c) * 1099511628211ull;
+    b = (b ^ c) * 1099511628211ull;
+  }
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%016llx%016llx", static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+  return buf;
+}
+
+}  // namespace
+
 PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_path, std::string tmp_dir)
     : mrbc_(std::move(mrbc_command)), lower_(std::move(lower_path)), tmp_(std::move(tmp_dir)) {
   if (tmp_.empty()) {
@@ -97,10 +167,28 @@ PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_p
     std::snprintf(buf, sizeof buf, "%s/nfcast-rb-world.XXXXXX", base.c_str());
     if (mkdtemp(buf)) tmp_ = buf;
   }
+  const char* dir = std::getenv("NFCAST_RB_IR_CACHE");
+  if (dir && *dir && own_dir(dir)) {
+    cache_ = dir;
+    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags;
+  }
 }
 
 bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::string* err, bool* syntax_error) {
   *syntax_error = false;
+  std::string entry;
+  if (!cache_.empty()) {
+    // each part with its length, so two requests never join into the same text
+    std::string id;
+    auto part = [&](const std::string& v) { id += std::to_string(v.size()) + ":" + v; };
+    part(tools_);
+    part(req.filename);
+    part(std::to_string(req.method_base) + "," + std::to_string(req.block_base));
+    for (const std::string& n : req.extern_names) part(n);
+    part(req.source);
+    entry = cache_ + "/" + entry_name(id) + ".ir";
+    if (read_file(entry, ir) && !ir->empty()) return true;
+  }
   if (tmp_.empty()) {
     *err = "no temporary directory for the compile";
     return false;
@@ -135,7 +223,7 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     cleanup();
     return false;
   }
-  cmd = quote(lower_) + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
+  cmd = quote(lower_) + interpreted_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
         " --native-methods=" + quote(names) + " " + quote(rite) + " > " + quote(out) + " 2> " + quote(log);
   st = std::system(cmd.c_str());
   if (st != 0 || !read_file(out, ir)) {
@@ -147,6 +235,14 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     return false;
   }
   cleanup();
+  if (!entry.empty()) {
+    // renamed into place, so a reader sees a whole entry or none; a failed write only loses the cache
+    const std::string part_path = entry + "." + std::to_string(getpid());
+    std::ofstream f(part_path, std::ios::binary);
+    f << *ir;
+    f.close();
+    if (!f || std::rename(part_path.c_str(), entry.c_str()) != 0) std::remove(part_path.c_str());
+  }
   return true;
 }
 
@@ -233,6 +329,7 @@ bool World::load_ir(const std::string& ir, MV* ret, RunError* err) {
   mods_.push_back(e);
   method_base_ = e.mhi;
   block_base_ = e.bhi;
+  tier(m, ir);
   return run(e.entry, ret, err);
 }
 
@@ -255,6 +352,84 @@ const World::Entry* World::by_block(long id) const {
   for (const Entry& e : mods_)
     if (id >= e.blo && id < e.bhi) return &e;
   return nullptr;
+}
+
+// ---- WORLD_TIER ----
+
+struct World::Tiered {
+  World* world = nullptr;
+  Module* m = nullptr;
+  nfcast_rb_tier::Tier t;
+  bool compiled = false;
+  std::time_t since = 0;  // when its background compile started
+  // Its background compile has ended: the object is there, or the temporary IR the compile removes at its end is gone
+  // (after a moment for the detached process to write it).
+  bool ended() const {
+    return access(t.so.c_str(), R_OK) == 0 ||
+           (std::time(nullptr) - since > 5 && access((t.tmp + ".ir").c_str(), F_OK) != 0);
+  }
+};
+
+namespace {
+
+// the file the runtime is in, which a compiled module calls: the host executable or a shared library of the World
+std::string runtime_file() {
+  Dl_info info;
+  if (dladdr(reinterpret_cast<void*>(&mrbbc_run_status), &info) != 0 && info.dli_fname && std::strchr(info.dli_fname, '/'))
+    return info.dli_fname;
+  return "/proc/self/exe";
+}
+
+template <class T>
+bool switch_module(T& s) {
+  std::string err;
+  s.compiled = use_compiled(s.m, s.t.so, &err);
+  if (nfcast_rb_tier::verbose())
+    std::fprintf(stderr, "nfcast-rb: %s %s%s%s\n", s.compiled ? "running compiled" : "interpreting", s.t.so.c_str(),
+                 s.compiled ? "" : ": ", err.c_str());
+  return s.compiled;
+}
+
+}  // namespace
+
+std::size_t World::compiled_modules() const {
+  std::size_t n = 0;
+  for (const auto& s : tiered_) n += s->compiled ? 1 : 0;
+  return n;
+}
+
+void World::tier(Module* m, const std::string& ir) {
+  const std::string mode = nfcast_rb_tier::env_or("NFCAST_RB_WORLD_TIER", "off");
+  if (mode != "background" && mode != "sync") return;
+  auto s = std::make_shared<Tiered>();
+  s->world = this;
+  s->m = m;
+  if (!nfcast_rb_tier::tier_setup(s->t, ir, runtime_file())) return;
+  tiered_.push_back(s);
+  if (access(s->t.so.c_str(), R_OK) == 0) {
+    switch_module(*s);
+  } else if (mode == "sync") {
+    if (nfcast_rb_tier::compile_sync(s->t)) switch_module(*s);
+  } else {
+    // the hook outlives no module: s is kept by tiered_ as long as the World
+    set_call_hook(m, 256, [](Module* mod, void* data) {
+      Tiered& h = *static_cast<Tiered*>(data);
+      if (!h.t.started) {
+        const Stats n = stats(mod);
+        if (n.interpreted_calls + n.back_edges < h.t.after) return;
+        // one compile at a time: a game can heat many modules at once, and each compile takes a core and much memory
+        if (h.world->compiling_ && !h.world->compiling_->ended()) return;
+        h.t.started = true;
+        h.since = std::time(nullptr);
+        nfcast_rb_tier::compile_detached(h.t);
+        for (const auto& one : h.world->tiered_)
+          if (one.get() == &h) h.world->compiling_ = one;
+      } else if (access(h.t.so.c_str(), R_OK) == 0) {
+        set_call_hook(mod, 0, nullptr, nullptr);
+        switch_module(h);
+      }
+    }, s.get());
+  }
 }
 
 void World::user_call(int id, MV* ret, MV* argv, MV* blk, long argc, long kw) {

@@ -24,7 +24,7 @@ require "fileutils"
 require "open3"
 require "tmpdir"
 
-ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
+ROOT = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
 CC = ENV["NFCXX_GCC"].to_s.empty? ? "cc" : ENV["NFCXX_GCC"]
 
 # A command run as the bash runs it under set -e: a failure ends the script with its status.
@@ -43,7 +43,7 @@ def on_path?(name)
 end
 
 def uname_s
-  IO.popen(["uname", "-s"], &:read).sub(/\n+\z/, "")
+  Open3.capture2("uname", "-s")[0].sub(/\n+\z/, "")
 end
 
 host = uname_s
@@ -166,7 +166,14 @@ if compile && !csrc.empty? && File.file?(csrc) && !obj.empty?
     end
   end
   run!(*ccbin, *build)
-  run!(File.join(ROOT, "scripts", "weak-symbols.rb"), csrc, asmf)
+  # scripts/weak-symbols.rb, which execs build/weak-symbols once it is built: that executable itself when it is there (no Ruby
+  # start for the wrapper), else the wrapper (it builds the tool, or runs NFCXX_WEAK_SYMBOLS_RB)
+  weak_exe = File.join(ROOT, "build", "weak-symbols")
+  if ENV["NFCXX_WEAK_SYMBOLS_RB"].to_s.empty? && File.executable?(weak_exe)
+    run!(weak_exe, csrc, asmf)
+  else
+    run!(File.join(ROOT, "scripts", "weak-symbols.rb"), csrc, asmf)
+  end
   run_and_exit(ENV["NFCXX_AS"] || "as", "-o", obj, asmf)
 end
 run_and_exit(*ccbin, *args)

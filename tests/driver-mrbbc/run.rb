@@ -24,6 +24,8 @@ end
 NfcxxMrbbc::HELPERS.each_key do |name|
   launcher = File.join(root, "scripts", name)
   next unless File.file?(launcher)   # helpers the driver runs in place of a planner script have no launcher
+  # nor has a helper built from that very script (scripts/pathb-ssa-build, which scripts/pathb-cc.rb runs in its place)
+  next if NfcxxMrbbc::HELPERS[name].script == name
   text = File.read(launcher)
   expect("#{name}: launcher executable", text.include?("exe=$root/build/mrbbc-scripts/#{name}\n"))
   expect("#{name}: launcher uses the shared check",
@@ -201,6 +203,121 @@ if NfcxxMrbbc.fresh?("pathb-ir-opt")
     end
   end
 end
+
+# 3. the helpers that replace a script the driver runs as a process of its own (the planners, the runner, the Path B compile and
+# its front-end stage, the gcc backend's C compiler, the link's runtime archives): the executable and CRuby on the script give
+# the same output, messages, status and files, each in a fresh copy of the same working directory
+require "rbconfig"
+SAMPLES = {
+  "hello.c" => "#include <stdio.h>\nint main(void) { puts(\"hi\"); return 0; }\n",
+  "hello.cpp" => "#include <cstdio>\nstruct S { ~S() { std::puts(\"bye\"); } };\nint main() { S s; return 0; }\n",
+  "bad.cpp" => "int main() { return undeclared; }\n",
+  # GNU vector operations: the front end lists vector helpers, which pathb-cc compiles and joins to the object
+  "vec.cpp" => File.read(File.join(root, "tests/cases/vector_ops.cpp")),
+  # gcc-cc's filters: the unroll pragma it drops, and a COMDAT function it compiles without __weak__
+  "edg.c" => "#pragma GCC unroll 4\nint __attribute__((__weak__)) /* COMDAT group: f */ f(int x) { return x + 1; }\n" \
+             "int g(int y) { return f(y); }\n",
+}.freeze
+
+# [stdout, stderr, status, the files after the run (name => bytes)] of CMD in a fresh copy of the samples at DIR
+def sample_run(dir, cmd, env = {})
+  FileUtils.rm_rf(dir)
+  FileUtils.mkdir_p(dir)
+  SAMPLES.each { |name, text| File.write(File.join(dir, name), text) }
+  out, err, st = Open3.capture3(env, *cmd, chdir: dir, binmode: true)
+  files = Dir.children(dir).sort.to_h { |f| [f, File.file?(File.join(dir, f)) ? File.binread(File.join(dir, f)) : :dir] }
+  [out, err, st.exitstatus || 128 + st.termsig.to_i, files]
+end
+
+# NAME's executable and CRuby on its script agree on each argument list (ENV: the runs' environment)
+def same_as_script(name, arg_lists, env = {})
+  return unless NfcxxMrbbc.fresh?(name)
+
+  script = File.join(NfcxxMrbbc::ROOT, "scripts", NfcxxMrbbc::HELPERS.fetch(name).script)
+  Dir.mktmpdir("driver-mrbbc-#{name}") do |tmp|
+    dir = File.join(tmp, "w")
+    arg_lists.each do |args|
+      # a first run may build a tool under build/ (weak-symbols, cuda-rewrite), with ninja's lines on its stderr: that run
+      # is not compared
+      sample_run(dir, [RbConfig.ruby, script, *args], env)
+      a = sample_run(dir, [NfcxxMrbbc.exe_path(name), *args], env)
+      b = sample_run(dir, [RbConfig.ruby, script, *args], env)
+      diff = %w[stdout stderr status files].zip(a, b).reject { |_, x, y| x == y }.map(&:first)
+      expect("#{name} #{args.join(" ")}", diff.empty?, "differs in #{diff.join(", ")} (status #{a[2]} vs #{b[2]})")
+    end
+  end
+end
+
+live = "--live=#{root}"
+same_as_script("nfcxx-gcc-plan", [["--tabs", live, "hello.cpp", "-o", "h"], ["--tabs", live, "-c", "hello.c"],
+                                  ["--tabs", live, "-O2", "-c", "hello.cpp", "-o", "x.o"], ["--tabs", live, "-fsanitize=foo", "hello.cpp"],
+                                  ["--tabs", live]])
+same_as_script("nfcxx-pathb", [["--tabs", "--checks", live, "--backend=default", "--", "hello.cpp", "-o", "h"],
+                               ["--tabs", "--checks", live, "--backend=pathb", "--", "-c", "hello.c", "hello.cpp"],
+                               ["--tabs", "--checks", live, "--backend=default", "--", "-fsanitize=address", "hello.cpp"],
+                               ["--tabs", "--checks", live, "--backend=default", "--", "-std=c++98", "-c", "hello.cpp"],
+                               ["--tabs", live, "--backend=other", "--", "hello.cpp"]])
+# a plan of each kind the runner takes: ENV and ENV1, OUT and APP, CP, CAT, LN, a failed RUN with its CHECK, and a plan error
+Dir.mktmpdir("driver-mrbbc-plans") do |plans|
+  plan = lambda do |name, lines|
+    path = File.join(plans, name)
+    File.write(path, lines.map { |l| l.join("\t") + "\n" }.join)
+    path
+  end
+  ok = plan.("ok", [%w[ENV A=1], %w[ENV1 B=2], %w[OUT out.txt], ["RUN", "sh", "-c", "echo $A $B; echo err >&2"],
+                    %w[APP out.txt], %w[RUN echo more], %w[CP out.txt copy.txt], %w[CAT copy.txt], %w[LN -s copy.txt link.txt],
+                    %w[RUN ls TMP], ["RUN", "sh", "-c", "exit 0"], %w[CHECK exit]])
+  failed = plan.("failed", [["RUN", "sh", "-c", "echo before; exit 3"], %w[CHECK exit], %w[RUN echo never]])
+  unchecked = plan.("unchecked", [["RUN", "sh", "-c", "exit 4"], %w[RUN echo never]])
+  missing = plan.("missing", [%w[RUN /nonexistent/tool]])
+  bad = plan.("bad", [%w[NOPE x]])
+  nofile = plan.("nofile", [%w[CAT absent.txt]])
+  nocopy = plan.("nocopy", [%w[CP absent.txt copy.txt]])
+  same_as_script("nfcxx-run", [ok, failed, unchecked, missing, bad, nofile, nocopy, File.join(plans, "absent")].map { |p| ["--root=#{root}", "--plan=#{p}"] } +
+                              [["--plan=#{ok}", "--", "x"], ["--bogus"]])
+end
+if File.executable?(File.join(root, "build/pathb/cmake/bin/cpfe"))
+  same_as_script("pathb-dump", [["--ir", "hello.c"], ["--ir", "--ir-noinline", "-std=c++23", "hello.cpp"], ["hello.c"],
+                                ["--ir", "-DX=1", "-ftrivial-auto-var-init=zero", "hello.c"], ["--ir", "bad.cpp"], ["-std=c99x", "hello.c"],
+                                []])
+  same_as_script("pathb-cc", [["-std=c11", "hello.c", "-o", "c.o"], ["-std=c++23", "hello.cpp", "-o", "cpp.o"],
+                              ["--emitter=mruby", "hello.c", "-o", "m.o"], ["vec.cpp", "-o", "vec.o"], ["bad.cpp", "-o", "bad.o"], ["--emitter=nope", "hello.c"]])
+end
+same_as_script("gcc-cc", [["-c", "edg.c", "-o", "edg.o"], ["-c", "hello.c", "-o", "h.o"], ["-c", "hello.c"], ["-E", "hello.c"],
+                          ["-c", "bad.cpp", "-o", "b.o"]])
+same_as_script("pathb-ldrt", [[]])
+same_as_script("pathb-ldrt", [[]], { "NFCXX_LDRT_X86" => "1" })
+same_as_script("ehshim", [[]])
+same_as_script("ehshim", [[]], { "NFCXX_EHSHIM" => "0" })
+
+# pathb-ssa-build: the SSA route through the executable and through CRuby gives the same assembly, stderr and status on every
+# IR of tests/pathb-ir and tests/pathb-ssa/cases under 300 KB (the larger ones take seconds each), with scripts/pathb-cc.rb's
+# default --vectorize and with --no-opt
+if NfcxxMrbbc.fresh?("pathb-ssa-build")
+  require "open3"
+  require "rbconfig"
+  exe = NfcxxMrbbc.exe_path("pathb-ssa-build")
+  qbe = "--qbe=#{File.join(root, 'build/qbe/qbe')}"
+  irs = Dir[File.join(root, "{tests/pathb-ir,tests/pathb-ssa/cases}/*.ir")].select { |ir| File.size(ir) < 300_000 }.sort
+  Dir.mktmpdir("driver-mrbbc-ssa") do |dir|
+    ruby_s = File.join(dir, "ruby.s")
+    exe_s = File.join(dir, "exe.s")
+    irs.each do |ir|
+      [%w[--vectorize], %w[--no-opt]].each do |args|
+        [ruby_s, exe_s].each { |s| FileUtils.rm_f(s) }
+        _, err, st = Open3.capture3(RbConfig.ruby, File.join(root, "scripts/pathb-ssa-build"), qbe, *args, "-o", ruby_s, ir,
+                                    binmode: true)
+        got = NfcxxMrbbc.run(exe, [qbe, *args, "-o", exe_s, ir])
+        same_s = File.exist?(ruby_s) ? File.exist?(exe_s) && File.binread(ruby_s) == File.binread(exe_s) : !File.exist?(exe_s)
+        strip = ->(text) { text.gsub(%r{^\S*pathb-ssa-build: }, "") }
+        expect("pathb-ssa-build #{args.join(' ')} #{File.basename(ir)}",
+               got && same_s && got[2] == st.exitstatus && strip.call(got[1]) == strip.call(err),
+               got ? "status #{got[2]} vs #{st.exitstatus}, assembly #{same_s ? 'same' : 'differs'}" : "not started")
+      end
+    end
+  end
+end
+
 
 puts "driver-mrbbc: #{$pass} passed, #{$fail} failed"
 exit($fail.zero? ? 0 : 1)

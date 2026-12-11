@@ -962,7 +962,12 @@ int mrbbc_const_defined(const char *name);
 int mrbbc_const_defined_at(const MV *mod, const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
+/* the capacity of at least capa bytes, the length unchanged; and the length set to n with the bytes already in place (no zeroing):
+ * a host writes a string's bytes past its length, then sets the length to them (CRuby's rb_str_buf_new and rb_str_set_len) */
+void mrbbc_str_reserve(MV *s, long capa);
+void mrbbc_str_set_len(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRING, its String kept in the site's cell */
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
@@ -1026,6 +1031,8 @@ void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_exit(MV *dst, const MV *status);
 /* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
 void mrbbc_abort(MV *dst, const MV *msg, long argc);
+/* at_exit { ... }: the block runs when the program ends (see mrbbc_at_exit in mrbrt.c); dst is the block */
+void mrbbc_at_exit(MV *dst, const MV *blk);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
@@ -1077,6 +1084,10 @@ void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value)
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
 void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
 void mrbbc_require(MV *dst, const MV *feature);
+/* A host's feature loader, consulted by mrbbc_require before the closed-world rule: it sets *dst and returns 1 when it loads the
+ * feature (the CRuby layer's extensions, whose Init runs at require), and returns 0 otherwise. NULL: none. */
+typedef int (*MrbbcRequireFn)(MV *dst, const MV *feature);
+extern MrbbcRequireFn mrbbc_require_hook;
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);

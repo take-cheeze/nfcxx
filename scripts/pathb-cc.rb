@@ -14,14 +14,16 @@
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
+require "open3"
 require "tmpdir"
 require "rbconfig"
 require_relative "host-sys"
 require_relative "nfcxx-mrbbc"
 require_relative "pathb-vec-helpers"
 
-ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
-RUBY = ENV["RUBY"].to_s.empty? ? RbConfig.ruby : ENV["RUBY"]
+ROOT = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
+# (a compiled build, scripts/nfcxx-mrbbc.rb, has no RbConfig: the ruby on PATH)
+RUBY = ENV["RUBY"].to_s.empty? ? (defined?(RbConfig) ? RbConfig.ruby : "ruby") : ENV["RUBY"]
 
 def die(message, status = 2)
   warn message
@@ -54,19 +56,34 @@ def stem_of(src)
   File.basename(src.sub(/\.[^.]*\z/, ""))
 end
 
+# The largest input (bytes) a compiled helper is given by default: the environment's VAR, else DEFAULT.
+def mrbbc_max(var, default)
+  ENV[var].to_s.empty? ? default : ENV[var].to_i
+end
+
 # The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt;
 # the same arguments, output and status) when it is built and fresh and the IR is at most NFCXX_IR_OPT_MRBBC_MAX bytes
-# (default 512 KiB), else CRuby on the script. The helper starts in a few milliseconds where CRuby takes about 60, and it is
-# faster on IR up to a few hundred KB, but up to about 3 times slower than CRuby on the largest units, where inlining dominates
-# (docs/notes/mrbbc-pathb-speed.md). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever
-# the size (and refuses when it is not built and fresh).
+# (default 2.5 MiB), else CRuby on the script. The helper starts in a few milliseconds where CRuby takes about 60 and is
+# faster in total on the test suite's units (up to 2.4 MB of IR), but on a real library's unit (nlohmann/json, 28 MB of IR)
+# it is about 10% slower than CRuby with a heap 8 times CRuby's (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the
+# size cutoffs"). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever the size (and
+# refuses when it is not built and fresh).
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
   forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
-  max = ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty? ? 512 * 1024 : ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i
-  return ruby unless forced || size <= max
+  return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
   exe = NfcxxMrbbc.exe("pathb-ir-opt")
   exe ? [exe] : ruby
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
+end
+
+# The command of scripts/pathb-dump.rb, the front end's stage: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-dump; the
+# same arguments, output and status) when it is built and fresh, else the script. NFCXX_PATHB_DUMP_BACKEND=ruby always runs
+# the script; =mrbbc always the helper (and refuses when it is not built and fresh).
+def dump_cmd
+  exe = NfcxxMrbbc.exe("pathb-dump")
+  exe ? [exe] : [File.join(ROOT, "scripts", "pathb-dump.rb")]
 rescue NfcxxMrbbc::Unavailable => e
   die(e.message)
 end
@@ -86,6 +103,27 @@ def qbe_emit_status(*args, **io)
   rc = status_of(exe, *args, **io)
   return rc if rc == 0 || rc == 3 || ENV["NFCXX_PATHB_QBE_EMIT_BACKEND"] == "mrbbc"
   status_of(*script, *args, **io)
+end
+
+# The status of scripts/pathb-ssa-build (the SSA route) on ARGS, under TIMEOUT_S, its stderr to ERR, for an IR of SIZE bytes:
+# its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ssa-build; the same arguments, output and status) when it is built and
+# fresh and the IR is at most NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 1 MiB), else the script under CRuby. The helper is
+# faster up to about 1 MB of IR, startup included, and slower past it, with a heap 3 to 5 times CRuby's
+# (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the size cutoffs"). A helper that fails other than by the script's
+# own outcomes (0, a refusal 3, -mno-sse's 5, a timeout 124) is run again as the script. NFCXX_PATHB_SSA_BUILD_BACKEND=ruby
+# always runs the script; =mrbbc always the helper, whatever the size.
+def ssa_build_status(timeout_s, args, err, size)
+  script = [File.join(ROOT, "scripts", "pathb-ssa-build")]
+  forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
+  exe = begin
+    NfcxxMrbbc.exe("pathb-ssa-build") if forced || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
+  rescue NfcxxMrbbc::Unavailable => e
+    die(e.message)
+  end
+  return tmo_status(timeout_s, *script, *args, err: err) unless exe
+  rc = tmo_status(timeout_s, exe, *args, err: err)
+  return rc if [0, 3, 5, 124].include?(rc) || forced
+  tmo_status(timeout_s, *script, *args, err: err)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
@@ -242,22 +280,24 @@ if debug_on == 1
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
 end
 
-# run a stage under --timeout (timeout(1) when it is there): its status
+# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
 def tmo_status(timeout_s, *cmd, **io)
+  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
   if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
-    status_of("timeout", "-k", "5", timeout_s, *cmd, **io)
+    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
   else
-    status_of(*cmd, **io)
+    status_of(*env, *cmd, **io)
   end
 end
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
 vec_list = File.join(tmp, "#{n}.vh")
-ENV["NFCXX_IR_VEC_HELPERS"] = vec_list
+# (the front end's environment, not ENV, which a compiled build cannot change: the front end is the one that reads it)
+vec_env = { "NFCXX_IR_VEC_HELPERS" => vec_list }
 vec_obj = nil
 if ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
-  frc = tmo_status(timeout_s, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", *dump_opts, *opts, src, out: ir)
+  frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
   warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
   exit frc unless frc == 0
   if File.size?(vec_list)
@@ -327,9 +367,11 @@ ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
+# the host's uname -s and -m, read once
+uname_s = Open3.capture2("uname", "-s")[0].chomp
+uname_m = Open3.capture2("uname", "-m")[0].chomp
 if vectorize.nil?
-  vectorize = emitter == "ssa" && IO.popen(["uname", "-s"], &:read).chomp == "Linux" &&
-              IO.popen(["uname", "-m"], &:read).chomp == "x86_64" ? 1 : 0
+  vectorize = emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" ? 1 : 0
 end
 ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
@@ -344,10 +386,8 @@ if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1
 end
 # The mruby emitter only: on Darwin and arm64 an extern data object is read through the GOT
 emitopt = []
-uname_s = IO.popen(["uname", "-s"], &:read).chomp
-uname_m = IO.popen(["uname", "-m"], &:read).chomp
 emitopt << "--extern-data-got" if uname_s == "Darwin" || %w[aarch64 arm64].include?(uname_m)
-x87 = ENV["PATHB_X87_TARGET"].to_s.empty? ? IO.popen(["uname", "-m"], &:read).chomp : ENV["PATHB_X87_TARGET"]
+x87 = ENV["PATHB_X87_TARGET"].to_s.empty? ? uname_m : ENV["PATHB_X87_TARGET"]
 emitopt << "--x87-target=#{x87}"
 unless %w[ssa mruby].include?(emitter)
   die("pathb-cc: --emitter (NFCXX_PATHB_EMITTER) must be ssa or mruby, not '#{emitter}'")
@@ -368,18 +408,17 @@ if il_only
   ldopt.delete("--avx2")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_cmd = [File.join(ROOT, "scripts", "pathb-ssa-build"), "--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt,
-           *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # The SSA route's budget grows with the IR it is given: QBE with the default loop vectorizer takes about 23 s per MB of IL (a
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 if emitter == "ssa"
-  rc = tmo_status(ssa_timeout, *ssa_cmd, err: emit_err)
+  rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
   if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
     FileUtils.cp("#{ir}.raw", ir)
-    rc = tmo_status(ssa_timeout, *ssa_cmd, err: emit_err)
+    rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
   end
   if rc != 0
     # a function outside the SSA route's subset refuses the unit (no fallback to the mruby emitter)

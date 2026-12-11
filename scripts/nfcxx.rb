@@ -123,6 +123,7 @@ require_relative "nfcxx-syntax-only"
 require_relative "nfcxx-layout-dump"
 require_relative "nfcxx-php"
 require_relative "nfcxx-ocaml"
+require_relative "nfcxx-mrbbc"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
@@ -222,6 +223,11 @@ GCC_PLAN = File.join(ROOT, "scripts", "nfcxx-gcc-plan.rb")
 PATHB_PLAN = File.join(ROOT, "scripts", "nfcxx-pathb.rb")
 CUDA_LIVE = File.join(ROOT, "scripts", "nfcxx-cuda-live.rb")
 RUNNER = File.join(ROOT, "scripts", "nfcxx-run.rb")
+# The two planners and the runner of a Path B plan run as their compiled helpers (scripts/nfcxx-mrbbc.rb) when those are built
+# and fresh, else under this Ruby: the same arguments, output and status (NfcxxMrbbc.script_command; NFCXX_GCC_PLAN_BACKEND,
+# NFCXX_PATHB_PLAN_BACKEND and NFCXX_RUN_BACKEND=ruby keep the Ruby). A Path B plan's compiles (RUN ROOT/scripts/pathb-cc.rb)
+# run the compiled pathb-cc the same way (pathb_plan_text).
+def helper_cmd(script) = NfcxxMrbbc.script_command(script, RbConfig.ruby)
 PLAN_KINDS = %w[RUN EXEC CP CAT LN ENV].freeze
 # the kinds of a Path B plan (scripts/nfcxx-pathb.rb --tabs --checks --live): its compiles and links, the CHECK after each
 # pathb-cc, and the trace and time log lines
@@ -253,7 +259,7 @@ def driver_refusals
 end
 
 def gcc_plan(args)
-  out, err, status = Open3.capture3(RbConfig.ruby, GCC_PLAN, "--tabs", "--live=#{ROOT}", *args)
+  out, err, status = Open3.capture3(*helper_cmd("nfcxx-gcc-plan.rb"), "--tabs", "--live=#{ROOT}", *args)
   # a refusal (status 2): the port's message is the bash's, so the driver prints it and stops here, as the bash would
   # the setup's refusals come first, as the bash checks them before the backend's name (the setup check below prints them)
   if status.exitstatus == 2 && !plan_text?(out) && driver_refusals[1].nil?
@@ -290,7 +296,8 @@ def pathb_plan(args)
     elsif backends == ["--backend=pathb"] then ["pathb", args - backends]
     else return nil
     end
-  out, err, status = Open3.capture3(RbConfig.ruby, PATHB_PLAN, "--tabs", "--checks", "--live=#{ROOT}", "--backend=#{choice}", "--", *rest)
+  out, err, status = Open3.capture3(*helper_cmd("nfcxx-pathb.rb"), "--tabs", "--checks", "--live=#{ROOT}", "--backend=#{choice}",
+                                    "--", *rest)
   return Refusal.new(err) if status.exitstatus == 2 && out.strip.empty? && !err.strip.empty?
   return nil unless status.success? && pathb_text?(out)
 
@@ -301,12 +308,20 @@ def trace_route(kind)
   $stderr.write("nfcxx: driver: #{kind}\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
 end
 
+# a Path B plan's compiles with the compiled pathb-cc when it is built and fresh (the plan names the script)
+def pathb_plan_text(text)
+  cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RbConfig.ruby)
+  return text unless cmd.size == 1
+
+  text.gsub(%r{^RUN\tROOT/scripts/pathb-cc\.rb\t}) { "RUN\t#{cmd[0]}\t" }
+end
+
 # runs a plan text with the runner (scripts/nfcxx-run.rb --plan); returns its status
 def run_plan_text(text)
   Dir.mktmpdir("nfcxx-plan") do |dir|
     file = File.join(dir, "plan.txt")
     File.write(file, text)
-    pid = Process.spawn(RbConfig.ruby, RUNNER, "--root=#{ROOT}", "--plan=#{file}")
+    pid = Process.spawn(*helper_cmd("nfcxx-run.rb"), "--root=#{ROOT}", "--plan=#{file}")
     Process.wait(pid)
     $?.exitstatus || 128 + $?.termsig
   end
@@ -363,7 +378,7 @@ unless driver_refusals.any?
   end
   if pb
     trace_route("pathb-plan")
-    exit(run_plan_text(pb))
+    exit(run_plan_text(pathb_plan_text(pb)))
   end
 end
 trace_route("bash")

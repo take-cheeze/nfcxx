@@ -2139,6 +2139,8 @@ bool plain_global(const std::string &s) {
   for (std::size_t i = 2; i < s.size(); ++i) {
     if (!alpha(s[i]) && !digit(s[i])) return false;
   }
+  // an XP/VX game reads $DEBUG as the flag its host sets for test play: a module's is the program's like any other
+  if (g_module_mode && s == "$DEBUG") return true;
   for (const char *r : reserved) {
     if (s.substr(1) == r) return false;
   }
@@ -4295,12 +4297,13 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
              name == "mtime" ||
              name == "atime") && n == 1) ||
            (name == "utime" && n >= 2) ||
-           ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
+           ((name == "delete" || name == "unlink") && n != 0) || ((name == "rename" || name == "symlink") && n == 2) || (name == "chmod" && any && n != 1);
   }
   if (cls == "Dir") {
     return ((name == "entries" || name == "children" || name == "rmdir" || name == "delete" || name == "unlink" ||
              name == "empty?" || name == "glob") && n == 1) ||
-           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any);
+           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any) ||
+           (name == "mktmpdir" && n == 1);
   }
   if (cls == "FileUtils") {
     return ((name == "mkdir_p" || name == "makedirs" || name == "mkpath" || name == "rm_rf" || name == "rm_r" ||
@@ -4560,6 +4563,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // File.basename(path) and File.extname(path) on the constant File: the host's (mrbbc_send_more) also when the program
+  // defines a method of the name (a top-level basename, private on every object): File's singleton method comes first
+  if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
+      (name == "basename" || name == "extname"))
+    dispatch = false;
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
@@ -4922,10 +4930,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block, partition, sort_by!, max_by and min_by with a block, and Hash#each_pair (mrbbc_blk_misc)
+  // zip, and String#lines, File.basename(path) and File.extname(path) without a block: also the builtin of a receiver the
+  // program's method of the name is not found on (a program's attr_reader :lines, or its own basename, beside a String's
+  // lines and File.basename)
   // With a program method of the name (dispatch: mruby's Enumerable in Ruby has these), the builtin still answers a receiver
   // that has none, as an Array. Each raises NoMethodError for a receiver it does not handle (enum_elements, or
   // mrbbc_blk_misc's Array, String and Integer checks), as the program's lookup would.
-  const bool zip_fallback = name == "zip" || name == "inject" || name == "reduce";
+  const bool zip_fallback = name == "zip" || name == "inject" || name == "reduce" ||
+                            (!has_blk && ((n == 0 && name == "lines") || (n == 1 && (name == "basename" || name == "extname"))));
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
                             name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan";
@@ -4949,7 +4961,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (rectangular), dig, Array#at, Hash#except, slice (a Hash's keys, or an Array's or a String's []), values_at, !~,
   // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines and ceil
   // (mrbbc_send_more)
-  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback))
+  // String#lines also when the program defines a lines of its own (an attr_reader of scripts/pathb-ssa-qbe.rb's emitter): a
+  // String receiver has no program method, so the dispatch falls through to it
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines")))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
@@ -14339,22 +14353,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         if (in.op == mrb::OP_FSTRING && word_layout()) {
-          // The literal's frozen String is one object (mrbbc_str_new_frozen, which keeps it): made once into a zeroed
-          // static cell of the site (mrbbc_fstr_lit), as a Float literal's box, and copied from there afterwards.
-          const std::string cell_item = "mrbbc_fstrlit" + std::to_string(sh.ivar_ics++);
-          const int bytes = g_value_bytes;
-          sh.data << "(global \"" << cell_item << "\" (array " << bytes << " char) " << bytes << " " << bytes
+          // FSTRING_IC: the site's frozen String, made once (mrbbc_str_new_frozen), is kept in a cell of the site's (a zeroed
+          // word: no String is the word 0), so every later evaluation is a load. The runtime's table of frozen literals
+          // roots the String, and the collector does not move it.
+          const std::string cell = "mrbbc_fstric" + std::to_string(sh.ivar_ics++);
+          const std::string bytes = std::to_string(g_value_bytes), w = wty();
+          sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
                   << " (static) (init (zero 0 " << bytes << ")))\n";
-          const std::string cell = "@\"" + cell_item + "\"";
-          const std::string w = wty(), v = c.fresh(), p = c.fresh(), have = c.fresh(), d = c.fresh();
-          c.line("(let " + p + " (ptr " + w + ") (offset " + cell + " 0))");
-          c.line("(let " + v + " " + w + " (load " + w + " " + p + "))");
-          c.line("(let " + have + " bool (ne " + w + " " + v + " " + wconst(0) + "))");
-          c.line("(if " + have + " (then");
-          c.line("(let " + d + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0))");
-          c.line("(store " + w + " " + d + " " + v + ")");
-          c.line(") (else (eval (call void &\"mrbbc_fstr_lit\" " + c.reg(x[0]) + " " + cell + " @\"" + item +
-                 "\" (const long " + num(static_cast<long long>(k.s.size())) + ")))))");
+          const std::string cp = c.fresh(), cv = c.fresh(), nz = c.fresh(), rp = c.fresh();
+          c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
+          c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
+          c.line("(let " + nz + " bool (ne " + w + " " + cv + " " + wconst(0) + "))");
+          c.line("(if " + nz + " (then (let " + rp + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0)) (store " + w + " " + rp +
+                 " " + cv + ")) (else (eval (call void &\"mrbbc_str_new_frozen_ic\" " + c.reg(x[0]) + " @\"" + item +
+                 "\" (const long " + num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))))");
           break;
         }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
@@ -14746,17 +14758,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // required, optional and post ones); the flags: bit 0 says the method takes keyword arguments, bit 1 that it has
         // only required parameters (vm.c's ENTER fast path, see fast_params)
         const int flags = static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0);
-        // TDEFs that follow with the same a and the same target, and no jump, handler or region boundary between them,
-        // are defined by one mrbbc_def_table call (how: 0 a class body's def, 1 a `class << self` body's, 2 a top-level
-        // one, 3 a class block's); only the last one's symbol is stored, as R[a] is written by each
+        // A TDEF and those that follow with the same a and the same target, and no jump, handler or region boundary between
+        // them, are defined by one mrbbc_def_table call (how: 0 a class body's def, 1 a `class << self` body's, 2 a top-level
+        // one, 3 a class block's); only the last one's symbol is stored, as R[a] is written by each. A wide def (METHOD;
+        // DEF, past 255 symbols) is a table of its own
         const bool sdef_run = in.op == mrb::OP_SDEF && idx > 0 && self_copy(insns[idx - 1], x[0]);
-        if ((!singleton && in.op == mrb::OP_TDEF) || sdef_run) {
+        if ((!singleton && in.op != mrb::OP_SDEF) || sdef_run) {
           // 4: `def self.name` (mrbbc_def_singleton on self, which the MOVE before each SDEF copies to R[a])
           const int how = sdef_run ? 4 : class_block ? 3 : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
           std::vector<DefRow> rows{{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), flags}};
-          const std::size_t j = def_run(idx, rows);
-          if (rows.size() >= 2) {
+          const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
+          // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
+          if (def_row_fits(rows[0])) {
             c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
                    (how == 4 ? c.reg(0) : std::string("$\"visibility\"")) + " (const int " + num(how) + ")))");
             if (!reg_overwritten(j, x[0]))
@@ -15371,13 +15385,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
-          // two or more accessors: one table call (def_table), as a run of defs
+          // the accessors in one table call (def_table), as a run of defs
           std::vector<DefRow> rows;
           for (const auto &m : attr->second) {
             const long arity = std::get<2>(m) ? 1 : 0;
             rows.push_back({std::get<0>(m), std::get<1>(m), arity, arity, 2});
           }
-          bool fits = rows.size() >= 2;
+          bool fits = !rows.empty();
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
             c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +
@@ -15662,10 +15676,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
-        // Kernel#` (backticks and %x()), system and spawn of a program that defines none of them (mrbbc_process_send, the
-        // libuv runtime's child processes): their arguments are Strings (no program code runs), the keywords are options
+        // Kernel#` (backticks and %x()), system, spawn and exec of a program that defines none of them (mrbbc_process_send,
+        // the libuv runtime's child processes): their arguments are Strings (no program code runs), the keywords are options
         if (sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB &&
-            ((name == "`" && n == 1 && k == 0) || ((name == "system" || name == "spawn") && n >= 1))) {
+            ((name == "`" && n == 1 && k == 0) || ((name == "system" || name == "spawn" || name == "exec") && n >= 1))) {
           const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_process_send\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " + ca.kw +
                  " @\"" + symbol_data(sh, name) + "\"))");
@@ -15680,6 +15694,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "abort" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_abort\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + " (const long " +
                  num(n) + ")))");
+          break;
+        }
+        // at_exit { ... } of a program that does not define at_exit: mrbbc_at_exit keeps the literal block, which runs when the
+        // program ends (a break in it is refused, as for proc)
+        if (name == "at_exit" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          const unsigned breg = block_reg(x[0], n, k);
+          const std::size_t prev = before(insns, idx);
+          if (prev >= insns.size() || insns[prev].op != mrb::OP_BLOCK || insns[prev].args[0] != breg)
+            refuse_method(name, "with a block that is not a literal is not lowered yet");
+          for (const mrb::Insn &b : mrb::decode_iseq(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
+            if (b.op == mrb::OP_BREAK) refuse_method(name, "with a break in its body is not lowered yet");
+          }
+          c.line("(eval (call void &\"mrbbc_at_exit\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           break;
         }
         // exit! / exit!(status) of a program that does not define exit!: mrbbc_exit_bang (the status defaults to 1)
@@ -15852,6 +15879,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // a module: self's method of a name it defines nowhere is an earlier or later module's, or a native one, looked up at
+        // run time as lower_send's calls with a receiver are
+        if (g_module_mode && sh.defined.count(name) == 0 && !object_method(name)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
         }
         if (sh.defined.count(name) == 0) {
@@ -17954,7 +17988,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 
   // mrbbc_user_call_kw(id, ret, argv, blk, argc, kw): mrbbc_user_call with the keyword flag of the call (a send of the family
   // with keyword arguments and a name known at run time), one branch per method, the native methods' through
-  // mrbbc_native_user_call_kw. Only the lowered code calls it.
+  // mrbbc_native_user_call_kw. Only the lowered code calls it. A module always has it: another module may call one of its
+  // methods with keyword arguments (the World passes those here).
+  if (g_module_mode) sh.user_call_kw = true;
   if (sh.user_call_kw) {
     std::ostringstream uc;
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"

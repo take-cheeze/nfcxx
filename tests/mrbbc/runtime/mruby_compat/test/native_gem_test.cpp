@@ -267,6 +267,11 @@ static void entry(MV *ret) {
           "a module's constant is defined on the module only");
     check(!mrb_const_defined(&M, util, sym("NATIVE_FLAG")), "Object's constants are not a module's (mrb_const_defined)");
     check(mrb_fixnum(mrb_const_get(&M, top, sym("NATIVE_FLAG"))) == 5, "mrb_const_get reads it through Object's value");
+    /* mrb_cv_defined walks a class path a name at a time (mruby-marshal's Marshal.load of a nested class) */
+    mrb_define_class_under(&M, util_mod, "Nested", M.object_class);
+    check(mrb_cv_defined(&M, util, sym("Nested")) && mrb_cv_defined(&M, util, sym("UTIL_FLAG")) &&
+              !mrb_cv_defined(&M, util, sym("NoSuch")) && !mrb_cv_defined(&M, top, sym("Nested")),
+          "mrb_cv_defined looks in the module it is given");
   }
 
   /* a native class and its methods, with optional arguments */
