@@ -22067,7 +22067,7 @@ static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
     while (q < end) {
       GCHdr *h = (GCHdr *)(void *)q;
       if (h->kind != 0) fn(h, ctx);
-      q += (size_t)h->block * 16;
+      q += (size_t)hdr_block(h) * 16;
     }
   }
 #else
@@ -22449,7 +22449,7 @@ static void set_rehash(size_t cap) {
 
 static void set_insert(void *p) {
 #ifdef POOL_SMALL
-  if (HDR(p)->block != 0) {
+  if (hdr_block(HDR(p)) != 0) {
     pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 1);
     return;
   }
@@ -22466,7 +22466,7 @@ static void set_insert(void *p) {
 static void set_remove(const void *p) {
   size_t mask, i;
 #ifdef POOL_SMALL
-  if (HDR(p)->block != 0) {
+  if (hdr_block(HDR(p)) != 0) {
     pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 0);
     return;
   }
@@ -22977,7 +22977,7 @@ static void free_object(GCHdr *h) {
   }
   gc_count--;
 #if !MRBBC_GC_MMTK
-  raw_free(h, h->block);  /* under MMTk the cell is MMTk's: released after this collection's weak-reference phase */
+  raw_free(h, hdr_block(h));  /* under MMTk the cell is MMTk's: released after this collection's weak-reference phase */
 #endif
 }
 
@@ -23002,7 +23002,7 @@ static void sweep(void) {
     char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
     while (q < end) {
       GCHdr *h = (GCHdr *)(void *)q;
-      size_t sz = (size_t)h->block * 16;
+      size_t sz = (size_t)hdr_block(h) * 16;
       if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
       if (h->kind != 0 && !h->stack) {  /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
         if (h->marked) {

@@ -142,8 +142,24 @@ typedef struct GCHdr {
   uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
   /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
   uint8_t weakd : 1;
-  uint16_t block; /* the arena's size class of the block (raw_free) */
+  /* Bits 0-8: the arena's size class of the block (raw_free): 1-32 for a small block (16-byte units), 256 + log2 size for a
+   * big one. Bits 9-15: the reference count (HDR_RC_*). A count that reaches HDR_RC_MAX sticks there: it is never decremented
+   * again, so it never falls to zero, and the object is never freed by its count (the tracing collector still frees it). */
+  uint16_t block;
 } GCHdr;
+#define HDR_BLOCK_MASK 0x1FFu
+#define HDR_RC_SHIFT 9
+#define HDR_RC_MAX 127u
+static inline unsigned hdr_block(const GCHdr *h) { return h->block & HDR_BLOCK_MASK; }
+static inline unsigned hdr_rc(const GCHdr *h) { return h->block >> HDR_RC_SHIFT; }
+/* A saturating count: at HDR_RC_MAX it stays there, so an undercount (which would free live objects) cannot happen. */
+static inline void hdr_rc_inc(GCHdr *h) {
+  if (hdr_rc(h) < HDR_RC_MAX) h->block = (uint16_t)(h->block + (1u << HDR_RC_SHIFT));
+}
+static inline void hdr_rc_dec(GCHdr *h) {
+  unsigned rc = hdr_rc(h);
+  if (rc != 0 && rc < HDR_RC_MAX) h->block = (uint16_t)(h->block - (1u << HDR_RC_SHIFT));
+}
 #define HDR(p) (((GCHdr *)(p)) - 1)
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
