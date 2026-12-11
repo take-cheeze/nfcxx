@@ -189,6 +189,19 @@ void rb_define_alloc_func(VALUE klass, rb_alloc_func_t func) {
 }
 void rb_undef_alloc_func(VALUE klass) { rb_define_alloc_func(klass, NULL); }
 
+/* dup and clone (mrbrt.c's, mrbbc_set_dup_alloc_hook): an object whose class has an allocator gets the allocator's new
+ * object, so the copy has its own C data (rb_obj_dup's alloc; the ivars and initialize_copy follow in the runtime) */
+static int cx_dup_alloc(MV *made, const MV *recv) {
+  VALUE obj = val(*recv), klass;
+  rb_alloc_func_t fn;
+  if (tag(obj) != MRBBC_OBJ) return 0;
+  klass = rb_obj_class(obj);
+  fn = rb_get_alloc_func(klass);
+  if (fn == NULL) return 0;
+  *made = mv(fn(klass));
+  return 1;
+}
+
 /* An object the runtime made (Klass.new) of a class with an allocator: the allocator's object gives it its C data. The
  * runtime's new makes a plain instance and runs initialize, so the data is made at the first native call that needs it. */
 static cx_data *cx_data_ensure(VALUE obj) {
@@ -369,6 +382,7 @@ void rb_cx_init(void) {
   rb_gc_register_address(&rb_default_rs);
   cx_next_hook = mrbbc_native_hook_get();
   mrbbc_set_native_hook(cx_hook);
+  mrbbc_set_dup_alloc_hook(cx_dup_alloc);
 }
 
 /* ---- types ---- */

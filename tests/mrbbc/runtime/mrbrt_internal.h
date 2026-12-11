@@ -297,6 +297,7 @@ typedef struct MClass {
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
   int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
+  int is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
   MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
   int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */

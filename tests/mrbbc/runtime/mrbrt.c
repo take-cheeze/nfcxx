@@ -2406,6 +2406,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     if (!is_module) inherit_members(c, sup);
     meth_epoch++;
     c->is_module = is_module;
+    c->is_native = 0;
     c->consts = NULL;
     c->next = class_registry;
     class_registry = c;
@@ -2414,6 +2415,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     snprintf(msg, sizeof msg, "superclass mismatch for %s", c->name);
     mrbbc_raise("TypeError", msg);
   }
+  if (native) c->is_native = 1;
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -4090,9 +4092,20 @@ RT_SHARED const char *op_method(int op) {
 
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 
+/* an instance of a class an extension defines (or of a subclass of one): CRuby names it "an instance of C" */
+static int native_instance(const MV *v) {
+  MClass *c;
+  if (tag_of(v) != MRBBC_OBJ) return 0;
+  for (c = obj_of(v)->cls; c != NULL; c = c->super)
+    if (c->is_native) return 1;
+  return 0;
+}
+
 RT_SHARED void no_method(const char *name, const MV *recv) {
-  char msg[160];
-  snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, class_name(recv));
+  char who[160], msg[256];
+  if (native_instance(recv)) snprintf(who, sizeof who, "an instance of %s", class_name(recv));
+  else snprintf(who, sizeof who, "%s", class_name(recv));
+  snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, who);
   mrbbc_raise("NoMethodError", msg);
 }
 
@@ -9019,6 +9032,9 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
   mrbbc_gc_leave(&frame);
 }
 
+/* dup and clone of an object with an allocator (mrbrt.h, mrbbc_set_dup_alloc_hook) */
+static MrbbcDupAllocHook dup_alloc_hook = NULL;
+
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
@@ -9622,7 +9638,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       /* dup and clone (a shallow copy; clone keeps the frozen state, dup does not): immediates are themselves, as
        * mruby answers them; a program-defined initialize_copy runs on the copy */
       int clone = m == MRBBC_M_CLONE, mark;
-      MV copy;
+      MV copy, orig = *recv;  /* dst may be recv's own slot: initialize_copy gets the original, not the copy */
       if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_FLT || tag_of(recv) == MRBBC_SYM ||
           tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_TRUE || tag_of(recv) == MRBBC_FALSE) {
         r = *recv;
@@ -9662,13 +9678,22 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
-        MObj *o = obj_new(obj_of(recv)->cls);
-        MIvar *v, **tail = &o->ivars;
-        set_obj(&copy, MRBBC_OBJ, o);
+        /* an object whose class has an allocator (an extension's data): the allocator's object is the copy, and the
+         * ivars the allocator set (its hidden data) stay as they are */
+        int from_alloc = dup_alloc_hook != NULL && dup_alloc_hook(&copy, recv);
+        MObj *o;
+        MIvar *v, **tail;
+        if (!from_alloc) set_obj(&copy, MRBBC_OBJ, obj_new(obj_of(recv)->cls));
+        o = obj_of(&copy);
+        for (tail = &o->ivars; *tail != NULL; tail = &(*tail)->next) ;
         mark = gc_protect(&copy);
         /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
-          MIvar *w = ivar_new_node(&copy);
+          MIvar *w;
+          MIvar *have;
+          for (have = o->ivars; from_alloc && have != NULL && strcmp(have->name, v->name) != 0; have = have->next) ;
+          if (have != NULL) continue;
+          w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
           w->val = *ivar_val(v);  /* a Float kept unboxed gets its box, which the copy shares */
@@ -9685,7 +9710,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         int id = user_method(&copy, "initialize_copy", 1);
         if (id >= 0) {
           MV ignored;
-          call_user(&ignored, id, &copy, recv);
+          call_user(&ignored, id, &copy, &orig);
         }
       }
       /* dst already holds the copy; r is not initialized on this path. */
@@ -14238,6 +14263,7 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
 MrbbcNativeHook mrbbc_native_hook_get(void) { return native_hook; }
+void mrbbc_set_dup_alloc_hook(MrbbcDupAllocHook hook) { dup_alloc_hook = hook; }
 #if MRBBC_LIBUV
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 #endif
