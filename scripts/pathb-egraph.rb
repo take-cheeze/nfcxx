@@ -732,8 +732,7 @@ module PathbEgraph
       seed_facts(facts) unless facts.empty?
       seed_ivs(ivs) unless ivs.empty?
       seed_nonnull(nn) unless nn.empty?
-      pre_leaves = {}
-      @rc.each_key { |r| pre_leaves[r] = true }
+      pre_leaves = @rc.dup   # (only its keys are read: the registers known before the block; a copy, not a loop over them)
       blk[:instrs].each do |i|
         memory_step(i)
         classify(i) if head(i) == "let"
