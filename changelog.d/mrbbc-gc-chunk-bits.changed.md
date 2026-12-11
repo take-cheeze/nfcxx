@@ -1,0 +1,1 @@
+- The mrbbc runtime's conservative collector finds a pooled object by a bit in its chunk instead of a hash slot per object, which took a large part of a microcontroller's heap.

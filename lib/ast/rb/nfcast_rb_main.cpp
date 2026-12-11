@@ -48,6 +48,7 @@
 #include <string>
 
 #include "nfcast_rb.hpp"
+#include "nfcast_rb_tier.inc"
 
 extern "C" {
 struct MV;
@@ -70,140 +71,10 @@ using UserYield = void (*)(MV*, const MV*, MV*, long);
 UserCall g_user_call;
 UserYield g_user_yield;
 
-#ifndef NFCAST_RB_ROOT
-#define NFCAST_RB_ROOT "."
-#endif
-
-const char* env_or(const char* name, const char* fallback) {
-  const char* v = std::getenv(name);
-  return v && *v ? v : fallback;
-}
-bool verbose() { return std::getenv("NFCAST_RB_VERBOSE") && *std::getenv("NFCAST_RB_VERBOSE") == '1'; }
-
-// FNV-1a, twice with different offsets: a 128-bit name for the cache entry
-std::uint64_t fnv(const std::string& s, std::uint64_t h) {
-  for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
-  return h;
-}
-std::string file_identity(const std::string& path) {
-  struct stat st;
-  if (stat(path.c_str(), &st) != 0) return path + ":missing";
-  return path + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtime);
-}
-
-std::string quote(const std::string& s) {
-  std::string out = "'";
-  for (char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
-  return out + "'";
-}
-
-struct Tier {
-  std::string ir_text, dir, key, so, emit, emit_cmd, qbe, cc;
-  std::string tmp;  // the compile's temporary files' prefix (compile_command)
-  std::uint64_t after = 2000;
-  bool started = false;
-} g_tier;
-
-bool ensure_dir(const std::string& d) {
-  std::string cur;
-  for (std::size_t i = 0; i <= d.size(); ++i) {
-    if (i == d.size() || (d[i] == '/' && i > 0)) {
-      cur = d.substr(0, i);
-      if (mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
-    }
-  }
-  struct stat st;
-  // the cache's objects are loaded into this process: a directory another user can write to is refused
-  return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0;
-}
-
-bool tier_setup(const std::string& ir_text) {
-  Tier& t = g_tier;
-  t.ir_text = ir_text;
-  const char* xdg = std::getenv("XDG_CACHE_HOME");
-  std::string base = xdg && *xdg ? xdg : std::string(env_or("HOME", "/tmp")) + "/.cache";
-  t.dir = env_or("NFCAST_RB_CACHE", (base + "/nfcast-rb").c_str());
-  t.emit = env_or("NFCAST_RB_EMIT", NFCAST_RB_ROOT "/build/mrbbc-scripts/pathb-qbe-emit");
-  t.emit_cmd = quote(t.emit) + " \"$1\"";
-  const std::string script_emit =
-      quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " + quote(NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb") + " \"$1\"";
-  if (!std::getenv("NFCAST_RB_EMIT")) {
-    if (access(t.emit.c_str(), X_OK) != 0) {
-      // the emitter as a script (setup-mrbbc-scripts.rb builds the native one)
-      t.emit = NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb";
-      t.emit_cmd = script_emit;
-    } else {
-      // a native emitter built from an older tree can refuse IR the current lowerer writes: the script is the reference
-      t.emit_cmd = "{ " + t.emit_cmd + " || " + script_emit + "; }";
-    }
-  }
-  t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
-  t.cc = env_or("CC", "cc");
-  t.after = std::strtoull(env_or("NFCAST_RB_TIER_AFTER", "2000"), nullptr, 10);
-  // the entry's name: the IR, the tools that compile it and the runtime it links against (this executable)
-  std::string id = ir_text + "\n" + file_identity(t.emit) + "\n" + file_identity(t.qbe) + "\n" + t.cc + "\n" +
-                   file_identity("/proc/self/exe");
-  char buf[40];
-  std::snprintf(buf, sizeof buf, "%016llx%016llx", static_cast<unsigned long long>(fnv(id, 14695981039346656037ull)),
-                static_cast<unsigned long long>(fnv(id, 0x6c62272e07bb0142ull)));
-  t.key = buf;
-  if (!ensure_dir(t.dir)) {
-    if (verbose()) std::fprintf(stderr, "nfcast-rb: cache %s unusable; interpreting only\n", t.dir.c_str());
-    return false;
-  }
-  t.so = t.dir + "/" + t.key + ".so";
-  return true;
-}
-
-// The compile as a shell command: the IR is written beside the entry first (with the on-stack replacement entries, and
-// without them: the fallback should the first not compile), each step writes a temporary file, and the object is renamed
-// into place last (a reader sees the whole object or none).
-std::string compile_command() {
-  Tier& t = g_tier;
-  t.tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
-  const std::string& tmp = t.tmp;
-  return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; build() { " + t.emit_cmd + " > " + quote(tmp + ".ssa") +
-         " && " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + " && " + quote(t.cc) +
-         " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; }; build " +
-         quote(tmp + ".ir") + " || build " + quote(tmp + ".plain.ir") + "; mv -f " + quote(tmp + ".so") + " " + quote(t.so);
-}
-// the module the tier compiles: the program's IR and its functions' on-stack replacement entries (nfcast_rb::osr_ir)
-std::string compiled_ir(const std::string& ir_text) { return ir_text + nfcast_rb::osr_ir(ir_text); }
-bool write_ir_copy() {
-  Tier& t = g_tier;
-  std::ofstream o(t.tmp + ".ir", std::ios::binary), plain(t.tmp + ".plain.ir", std::ios::binary);
-  o << compiled_ir(t.ir_text);
-  plain << t.ir_text;
-  return o && plain;
-}
-
-bool compile_sync() {
-  std::string cmd = "{ " + compile_command() + "; } > /dev/null 2>&1";
-  if (!write_ir_copy()) return false;
-  return std::system(cmd.c_str()) == 0;
-}
-
-void compile_detached() {
-  std::string cmd = compile_command();
-  pid_t pid = fork();
-  if (pid < 0) return;
-  if (pid == 0) {
-    // a grandchild in its own session: the compile outlives this program, and leaves no zombie. It writes the IR it
-    // compiles itself (the on-stack replacement entries take a parse of the module): the program goes on meanwhile.
-    setsid();
-    if (fork() != 0) _exit(0);
-    if (!write_ir_copy()) _exit(1);
-    int null = open("/dev/null", O_RDWR);
-    if (null >= 0) {
-      dup2(null, 0);
-      dup2(null, 1);
-      dup2(null, 2);
-    }
-    execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  waitpid(pid, nullptr, 0);
-}
+using nfcast_rb_tier::env_or;
+using nfcast_rb_tier::Tier;
+using nfcast_rb_tier::verbose;
+Tier g_tier;
 
 void switch_to(const std::string& so) {
   std::string err;
@@ -222,7 +93,7 @@ void tier_hook(nfcast_rb::Module* m, void*) {
     if (s.interpreted_calls + s.back_edges < t.after) return;
     t.started = true;
     if (verbose()) std::fprintf(stderr, "nfcast-rb: compiling in the background (%s)\n", t.so.c_str());
-    compile_detached();
+    compile_detached(t);
     return;
   }
   if (access(t.so.c_str(), R_OK) == 0) {
@@ -323,15 +194,15 @@ int main(int argc, char** argv) {
     nfcast_rb::set_call_hook(g_m, 1, so_after_hook, nullptr);
   } else if (so && *so) {
     if (!nfcast_rb::use_compiled(g_m, so, &err)) std::fprintf(stderr, "nfcast-rb: %s: %s (interpreting)\n", so, err.c_str());
-  } else if (mode != "off" && tier_setup(text.str())) {
+  } else if (mode != "off" && nfcast_rb_tier::tier_setup(g_tier, text.str(), "/proc/self/exe")) {
     if (access(g_tier.so.c_str(), R_OK) == 0) {
       switch_to(g_tier.so);
     } else if (mode == "sync") {
       if (verbose()) std::fprintf(stderr, "nfcast-rb: compiling (%s)\n", g_tier.so.c_str());
-      if (compile_sync()) switch_to(g_tier.so);
+      if (nfcast_rb_tier::compile_sync(g_tier)) switch_to(g_tier.so);
     } else if (g_tier.after == 0) {
       g_tier.started = true;
-      compile_detached();
+      compile_detached(g_tier);
       nfcast_rb::set_call_hook(g_m, 256, tier_hook, nullptr);
     } else {
       nfcast_rb::set_call_hook(g_m, 256, tier_hook, nullptr);

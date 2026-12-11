@@ -6,6 +6,7 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
+require_relative 'reference_ruby'
 
 module ScriptWorldMrbbcBuild
   def self.capture(*args, **options)
@@ -35,6 +36,11 @@ module ScriptWorldMrbbcBuild
     args + ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" }
   end
 
+  # [env, argv prefix] of the Ruby steps (the lowering and the emitter): under Bundler, Ruby with the bundle's load path and
+  # without RubyGems (reference_ruby.rb), so a step does not resolve the Gemfile again (~130 ms of each step's ~200 ms);
+  # the same gem files load, so the IR and the assembly are the same
+  def self.ruby = ScriptWorldReferenceRuby.command
+
   # the lowerer, the default one (re)built when it is missing or older than its sources
   def self.ensure_lower
     lower = self.lower
@@ -57,8 +63,11 @@ module ScriptWorldMrbbcBuild
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
-    capture(env.merge(record_env), RbConfig.ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-            "--mrbbc-value=#{value}", *sources)
+    ruby_env, ruby = self.ruby
+    # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
+    input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
+    capture(ruby_env.merge(env, record_env), *ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+            "--mrbbc-value=#{value}", *input, *sources)
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
@@ -76,7 +85,7 @@ module ScriptWorldMrbbcBuild
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
     qbe = self.qbe
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
-    uv = Shellwords.split(capture('pkg-config', '--cflags', '--libs', 'libuv'))
+    uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     FileUtils.mkdir_p(output)
@@ -90,7 +99,8 @@ module ScriptWorldMrbbcBuild
       File.binwrite(ir, lowered ? File.binread(lowered) :
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env))
       ssa = File.join(dir, 'program.ssa')
-      File.binwrite(ssa, capture(record_env, RbConfig.ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
+      ruby_env, ruby = self.ruby
+      File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
       asm = File.join(dir, 'program.s')
       File.binwrite(asm, capture(qbe, ssa))
       runtime = File.join(root, 'tests/mrbbc/runtime')
@@ -106,7 +116,7 @@ module ScriptWorldMrbbcBuild
         # BC2CPP_MRBBC_UNUSED_GEMS=1: and the gems the program cannot name, which its lowering took out (its RITE file)
         unused = ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1' && !lowered ? ['--without-unused-gems', File.join(dir, 'program.mrb')] : []
         removed = MrbbcRuntimeCache.removed_gems(lower, gem_args + unused)
-        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags)]
+        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), *MrbbcRuntimeCache.host_objects(cc, cflags)]
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end
@@ -117,8 +127,9 @@ module ScriptWorldMrbbcBuild
         loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), File.join(root, 'scripts/pathb-qbe-emit.rb')]
         inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
                                                 File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
-                      c_dependencies(cc, cflags, ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'mrbrt_uv.c', 'uv_driver.c']
-                                                  .map { |c| File.join(runtime, c) }),
+                      c_dependencies(cc, [*cflags, "-I#{runtime}"],
+                                     ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
+                                       MrbbcRuntimeCache.host_sources),
                       [qbe, lower, onig_lib], lower_sources)
       end
       File.rename(exe, File.join(output, target))

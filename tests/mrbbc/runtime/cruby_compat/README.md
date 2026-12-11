@@ -17,7 +17,8 @@ host). The word encodes values the way CRuby's does:
 - Any other word is the address of a runtime object.
 - Floats are objects: there are no flonums.
 
-An `ID` is the symbol's index plus 1, so 0 is no ID.
+An `ID` is the symbol's index plus 129, so 0 is no ID and no name's ID is below 129. A one-character punctuation name's ID
+is its char code, as under CRuby: `rb_funcall(x, '-', ...)` and `rb_intern("-")` are the same ID (45).
 
 Extensions keep VALUEs in C local variables. The collector must therefore scan the C stack, so the runtime is built with
 `-DMRBBC_GC_CONSERVATIVE=1`; `cruby_rt.c` refuses to compile without it. The layer marks these as roots:
@@ -28,23 +29,49 @@ Extensions keep VALUEs in C local variables. The collector must therefore scan t
 ## Building a program with an extension
 
 1. Write the native names: `ruby gen_names.rb ext/*.c`. These are the methods the extension defines (`rb_define_method`
-   and its siblings, `rb_define_attr`, `rb_define_alias`). The lowerer takes them as `--native-method` names
+   and its siblings, `rb_define_attr`, `rb_define_alias`, and a `rb_struct_define` Struct's members and methods). The
+   lowerer takes them as `--native-method` names
    (`BC2CPP_MRBBC_NATIVE` for bc2cpp), so a call of one in the program reaches the C function.
 2. Write the dispatcher: `ruby gen_send.rb MRBC LOWER WORKDIR ext/*.c > send.rb`, and put `send.rb` before the program.
    - `rb_funcall` reaches a program method or an extension's method through the runtime's lookup, and many builtins
      through their runtime codes.
    - Other builtins have no lookup by name at run time. The dispatcher calls each name the extension interns as a
      literal, and the core methods C code usually calls, at the argument counts the lowerer accepts. It finds those
-     counts by lowering every candidate once with `--report-all`.
+     counts by lowering every candidate once with `--report-all`. Each count is probed with and without the block the C
+     code passes (`rb_block_call`, `rb_funcall_with_block`), which the dispatcher passes on as `&blk`.
 3. Compile the extension's sources with `-I` this directory, `cruby_rt.c`, the runtime, and `driver.c` with
    `-DCX_INITS='X(name) ...'`. The driver calls `rb_cx_init` and each `Init_name` before the program's top level.
 
 `test/run.sh` does all three. It builds each test extension once with CRuby's `mkmf` and once against this layer. It runs
-the program under CRuby and lowered, and the two outputs must match. The extensions are:
+the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs must match. The extensions are:
 - `test/cxtest`, which exercises the API;
-- erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`).
+- `test/regmatch`, which reads a dead String's bytes across an ALLOCV buffer (under MRBBC_GC_THRESHOLD=1 a collection
+  would free them; a small buffer is on the C stack, as CRuby's is, so none runs there);
+- erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
+- the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
+  part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, unf_ext (C++: its
+  `unf.cc` is compiled by the C++ compiler, and the program is linked by it; the gem's own normalization), date (`date_core`, with the stand-ins below), bcrypt (its own
+  crypt_blowfish, no libcrypt), nio4r (the ByteBuffer and a Selector with no Monitor: the runtime has no descriptors to
+  select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
+  side of `Racc::Parser` as a stub in the program), and raindrops (its core `Raindrops` class only: the Linux-only Init,
+  which is inet_diag and tcp_info, needs `Socket` and real sockets, so `-U__linux__` leaves it out). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
+  `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs
+  the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s
+  flags.
+  Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods. Where an extension's Init
+  reads constants its Ruby part defines (json's `JSON::NaN`, oj's `Oj::ParseError`), the test's `app.rb` defines them,
+  and the features the Init requires are empty files in the test's `lib/` (CRuby's `-I` finds them; the layer's `require`
+  is a no-op for them).
+  date (date 3.6.0's `ext/date`, the `date_core` feature, unmodified) is the test with stand-ins for what the runtime lacks,
+  all in `test/date/app.rb`, each guarded by `unless defined?(...)` so that CRuby's own is used there: a `Rational` class
+  and `Kernel#Rational`, which the layer's `rb_rational_new` and `rb_Rational` call (its arithmetic, comparison, `coerce`,
+  `to_s` as CRuby's `n/d`; normalized by the gcd); and Date's `< > <= >= == between?` (the runtime has no `Comparable`
+  value, so the layer's `rb_include_module` skips the nil module that date includes). The program prints only what both
+  give alike: no Rational is printed.
 
-`MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run.
+An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is
+an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run;
+`CRUBY_COMPAT_ONLY=a,b` runs only the tests named.
 
 ## Calls, blocks and errors
 
@@ -58,16 +85,40 @@ the program under CRuby and lowered, and the two outputs must match. The extensi
   unwind is pending. That boundary is either the native call (the runtime then finishes the unwind) or the body of an
   `rb_protect`, `rb_ensure` or `rb_rescue`. As under CRuby, a `break` ends a C loop that yields, and `rb_ensure` runs its
   ensure function first.
+- **Blocks made of C functions.** `rb_block_call`, `rb_iterate` and `rb_proc_new` make a runtime block whose body is the
+  C function (`mrbbc_cblock`). The function's data is often a C pointer cast to a VALUE, so it is marked only when it is
+  the address of an object (`rb_gc_mark_maybe`, `mrbbc_gc_mark_maybe`). The block's function is a boundary of its own:
+  a `break` out of a Ruby block it yields to ends the function, and the iterator that called it finishes the unwind.
+  `rb_iter_break` throws to a catch that `rb_block_call` sets around its call (the runtime's catch and throw, which
+  `rb_catch` and `rb_throw` use too).
+- **Singleton classes.** The runtime has no singleton class as a value, so `rb_singleton_class(obj)` and `CLASS_OF` of a
+  class or a module are a proxy of the layer's. Defining a method, an alias or an attribute on it defines a singleton
+  method of `obj`; including a module into it extends `obj`; a class variable of it is `obj`'s.
+- **Structs.** `rb_struct_define` and `rb_struct_define_under` make a class of the layer's (the runtime's Struct takes
+  lowered accessors): its members are C methods, its values a hidden Array of the instance. `inspect` is CRuby's.
 - **Allocators.** `rb_define_alloc_func` works with `Klass.new`. The runtime's `new` makes a plain instance and calls
   `initialize`. The allocator's object then gives that instance its C data, at the first native call or `DATA_PTR` that
   needs it.
 
 ## Not supported
 
+`st_table` (ruby/st.h) is implemented as a chained table with CRuby's insertion order, numtable and strtable semantics, and the
+table's entries are malloc'd: they are not collector roots, and the struct is opaque (`num_entries` is not exposed).
+
 These raise `NotImplementedError` or do not link:
-- blocks and procs made of C functions (`rb_block_call`, `rb_iterate`, `rb_proc_new`);
-- `rb_call_super`;
-- `rb_eval_string`;
+- `rb_call_super` (raindrops' `InetDiagSocket.new` needs it, with a Socket);
+- a Regexp's struct `RRegexp` (`RREGEXP(re)->usecnt`): an extension uses the `rb_reg_onig_match` path (strscan's
+  HAVE_RB_REG_ONIG_MATCH) instead. A match's registers are Onigmo's `struct re_registers`, and a Regexp's pattern is
+  compiled by the layer from its source (`RREGEXP_PTR`, cached);
+- Rational: the runtime has no Rational class, so `rb_rational_new` and `rb_Rational` call the program's `Kernel#Rational`
+  (raise NoMethodError when it has none); `rb_rational_num` and `rb_rational_den` call its `numerator` and `denominator`.
+  Marshal (`rb_marshal_load`) is not supported;
+- `String#[]=` (through `rb_funcall`) takes an Integer start and length of an ASCII String only (date's parse and strptime
+  remove a matched part with it); a Range index or a non-ASCII String raises NotImplementedError;
+- an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
+  a runtime IO has no descriptor a selector can wait on;
+- `rb_eval_string`, and `rb_obj_instance_eval` (the runtime has no `instance_eval`);
+- `rb_hash_set_ifnone` (the runtime has no `Hash#default=`);
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;
 - Ranges other than ones of Integers or nil.

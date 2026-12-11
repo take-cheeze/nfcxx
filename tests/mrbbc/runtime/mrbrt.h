@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+/* MRBBC_HOST_IO=1: the runtime's file, directory, environment and child process calls go to the host layer of
+ * mrbrt_uv.h: link one backend, mrbrt_uv.c (libuv), mrbrt_posix.c (POSIX calls), or your own with mrbrt_host_default.c
+ * for what it does not define. MRBBC_LIBUV is the older name of the same switch. */
+#if defined(MRBBC_HOST_IO) && !defined(MRBBC_LIBUV)
+#define MRBBC_LIBUV MRBBC_HOST_IO
+#endif
+
 enum mrbbc_tag {
   MRBBC_NIL = 0,
   MRBBC_FALSE = 1,
@@ -182,6 +189,9 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
 void mrbbc_clo_open(const MV *blk, const MV *recv);
+/* The same for a closure a block makes (its frame, home and nd disp frames): listed on the record of each of those frames
+ * that is on the stack, and owning each that is on the heap. */
+void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd);
 void mrbbc_gc_leave_open(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
@@ -190,6 +200,18 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
+/* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
+ * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
+ * the alias owner a lookup leaves for the next frame, the pending exit (mrbbc_unwinding), and the epochs the inline caches
+ * compare (an ivar cell's, a send cell's). Inside the runtime they are gc_top, pending_alias_owner, unwind_pending,
+ * ivar_epoch and meth_epoch (mrbrt_internal.h). An epoch starts at 1 and only grows, so a zeroed cell never matches. */
+extern MrbbcGCFrame *mrbbc_rt_gc_top;
+extern struct MClass *mrbbc_rt_alias_owner;
+extern int mrbbc_rt_unwind_pending;
+extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
+extern long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
+extern double mrbbc_rt_fret_d;
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -247,6 +269,11 @@ void mrbbc_set_native_hook(MrbbcNativeHook hook);
 /* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
 MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* dup and clone of an object whose class an extension gives an allocator (the CRuby layer's rb_define_alloc_func): the hook
+ * makes a new object of recv's class in made and returns 1, and the runtime then copies recv's ivars the made object does not
+ * have and runs initialize_copy; 0 (no allocator) is the plain copy. NULL when no layer installs one. */
+typedef int (*MrbbcDupAllocHook)(MV *made, const MV *recv);
+void mrbbc_set_dup_alloc_hook(MrbbcDupAllocHook hook);
 /* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
  * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
  * whose mrb_get_args format has no ':' (and as the arity check counts them). */
@@ -264,6 +291,12 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
+/* A block value whose body is a C function: a yield of it (mrbbc_yield: yield, call, a block given to a method) calls
+ * fn(ret, blk, argv, argc, passed) with the values in argv[1..argc] and passed the block given to the yield (nil for none).
+ * data is kept (marked) with the block; mrbbc_cblock_data reads it. lambda makes it a lambda (Proc#lambda?), of any arity. */
+typedef void (*MrbbcCBlockFn)(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed);
+void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda);
+void mrbbc_cblock_data(MV *dst, const MV *blk);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 /* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
  * receiver and the body the lookup found (a program method, private ones included, or one of the few builtins the runtime
@@ -577,6 +610,7 @@ enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_M
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
  * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
+void mrbbc_regex_send_at(MV *dst, const MV *recv, const MV *arg, const MV *pos, int which);
 
 /* String#sub and #gsub (global 1) of recv with a pattern (a Regexp, or a String matched literally) and a String repl, #scan
  * and #split (no limit) of recv with a pattern. A block or a Hash replacement is not lowered. */
@@ -633,6 +667,19 @@ void *mrbbc_foreign_data(const MV *value, const void *domain);
 /* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
 void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
 void mrbbc_gc_mark(const MV *v);
+/* WeakRef (docs/notes/mrbbc-weakref.md): dst is a weak reference to target, which does not keep it alive (an immediate
+ * target is held strongly). mrbbc_weakref_get sets dst to the object and returns 1, or to nil and returns 0 once it is
+ * collected; mrbbc_weakref_alive is the second. A value that is not a WeakRef raises TypeError. */
+void mrbbc_weakref_new(MV *dst, const MV *target);
+int mrbbc_weakref_get(MV *dst, const MV *ref);
+int mrbbc_weakref_alive(const MV *ref);
+/* the Ruby WeakRef (an instance of the builtin class WeakRef, whose reference is weak): WeakRef.new(target) is
+ * mrbbc_class_new; __getobj__ (WeakRef::RefError once collected) and weakref_alive? are the other two, on recv. */
+void mrbbc_weakref_make(MV *dst, const MV *target);
+void mrbbc_weakref_getobj(MV *dst, const MV *recv);
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv);
+/* the word marked when it is the address of an object (the conservative collector's test; nothing under precise roots) */
+void mrbbc_gc_mark_maybe(uintptr_t w);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
@@ -672,6 +719,9 @@ double *mrbbc_fpin_slot(void);
 void mrbbc_it_push_flt(MV *st, double d);
 void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q);
 long mrbbc_flt_same(double a, double b);
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all) */
+void mrbbc_pvf_set(MV *slot, double d);
+void mrbbc_pvf_expose(MV *v);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
@@ -704,6 +754,8 @@ long *mrbbc_stk_counter(void);
  * heap one) */
 void mrbbc_sret_ask(void *rec);
 void *mrbbc_sret_take(void);
+/* the program method an operator of an object calls (-1: mrbbc_binop's path), with a 48-byte cell of the site */
+int mrbbc_find_op(const MV *recv, const char *name, void *cell);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
@@ -712,6 +764,7 @@ void mrbbc_vargs_fill(MV *dst, long pos, long cap);
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
 void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit);
 void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit);
+void mrbbc_vrest_ask(long pos, const MV *arg, const MV *ext);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
@@ -763,7 +816,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
                       MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE,
-                      MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM };
+                      MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM,
+                      MRBBC_B_EACH_LINE };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -785,7 +839,7 @@ void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
 /* recv.KIND.with_index(offset) { |x, i| } and recv.KIND.each_with_index { |x, i| } of a blockless map, each, select,
  * filter, reject, filter_map or flat_map (the lowering fuses the two calls; no Enumerator is made): the block gets each
  * element of an Array (a Hash's [key, value] pairs, a Range's Integers) and its index plus the offset (nil: 0). */
-enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP };
+enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP, MRBBC_WI_EACH_LINE };
 void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind);
 /* The last match of a Regexp ($~ and the globals made from it), which =~, match, ===, and the block forms of sub, gsub,
  * sub!, gsub! and scan set (one state for the program, as mruby-onig-regexp's globals are, not one per frame as CRuby's):
@@ -920,6 +974,8 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v);
 /* classes and modules: a module (MODULE), a constant of a class by path (Foo::X), and constants set in a body or at the top level */
 void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
+/* mrbbc_getmcnst for a name that may not outlive the call (it skips the constant cache) */
+void mrbbc_getmcnst_dyn(MV *dst, const MV *cbase, const char *name);
 void mrbbc_setconst(const MV *target, const char *name, const MV *val);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
@@ -927,9 +983,16 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
+/* a constant of mod or its ancestors (mruby's mrb_const_defined) */
+int mrbbc_const_defined_at(const MV *mod, const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
+/* the capacity of at least capa bytes, the length unchanged; and the length set to n with the bytes already in place (no zeroing):
+ * a host writes a string's bytes past its length, then sets the length to them (CRuby's rb_str_buf_new and rb_str_set_len) */
+void mrbbc_str_reserve(MV *s, long capa);
+void mrbbc_str_set_len(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
+void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRING, its String kept in the site's cell */
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
@@ -991,6 +1054,8 @@ void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_exit(MV *dst, const MV *status);
 /* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
 void mrbbc_abort(MV *dst, const MV *msg, long argc);
+/* at_exit { ... }: the block runs when the program ends (see mrbbc_at_exit in mrbrt.c); dst is the block */
+void mrbbc_at_exit(MV *dst, const MV *blk);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
@@ -1032,8 +1097,9 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
 void mrbbc_format(MV *dst, const MV *fmt, const MV *arg);
 void mrbbc_format_argv(MV *dst, const MV *argv, long argc);
-/* Array#first(n): the first n elements (n of 0 or more; more than the length gives all of them) */
+/* Array#first(n) and last(n): the first or last n elements (n of 0 or more; more than the length gives all of them) */
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count);
+void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count);
 /* Hash#key(value): the first key (in insertion order) whose value is == value; nil when none is */
 void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 /* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */
@@ -1041,9 +1107,14 @@ void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value)
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
 void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
 void mrbbc_require(MV *dst, const MV *feature);
+/* A host's feature loader, consulted by mrbbc_require before the closed-world rule: it sets *dst and returns 1 when it loads the
+ * feature (the CRuby layer's extensions, whose Init runs at require), and returns 0 otherwise. NULL: none. */
+typedef int (*MrbbcRequireFn)(MV *dst, const MV *feature);
+extern MrbbcRequireFn mrbbc_require_hook;
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
+void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
 /* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
@@ -1062,6 +1133,9 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk);
+/* Dir.foreach(path) { |entry| }: Dir.entries(path) yielded one at a time, then nil. argv is the receiver and the path. */
+void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk);
 /* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
 void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
 /* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional

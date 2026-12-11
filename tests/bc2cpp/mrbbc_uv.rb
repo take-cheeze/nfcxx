@@ -8,6 +8,7 @@ require 'shellwords'
 require 'tmpdir'
 require 'fileutils'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
+require_relative '../../bc2cpp/tools/script_world/reference_ruby'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -33,14 +34,16 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
            .to_h { |key| [key, nil] }
   env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => File.join(dir, 'no-world'), 'OUT_DIR' => dir,
              'OUT_SYMBOL' => 'host', 'BC2CPP_MRBBC_LOWER' => lower)
+  # the lowering and the emitter start without re-resolving the Gemfile (reference_ruby.rb: the same gems load)
+  ruby_env, ruby = ScriptWorldReferenceRuby.command
   build = lambda do |value, name, sources, hosted = true, natives: []|
     lower_env = natives.empty? ? env : env.merge('BC2CPP_MRBBC_NATIVE' => natives.join(','))
-    ir, err, result = Open3.capture3(lower_env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+    ir, err, result = Open3.capture3(ruby_env.merge(lower_env), *ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                   "--mrbbc-value=#{value}", *sources)
     check.call("lower #{name}: #{err}", result.success?)
     ir_path = File.join(dir, "#{name}.ir")
     File.binwrite(ir_path, ir)
-    ssa, err, result = Open3.capture3(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
+    ssa, err, result = Open3.capture3(ruby_env, *ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
     check.call("emit #{name}: #{err}", result.success?)
     ssa_path = File.join(dir, "#{name}.ssa")
     File.write(ssa_path, ssa)
@@ -129,11 +132,14 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
   # File answers them (mrbrt.c's FILE_READ_IO)
   byte_io = fixture.call('byte_io', <<~'RUBY')
     io = File.open(ARGV[0], "rb")
-    out = [io.getbyte, io.pos, io.read(2).bytes, io.pos, io.eof?, io.size]
+    out = [io.getbyte, io.pos, io.read(2).bytes, io.pos, io.eof?, io.size, File.size(ARGV[0])]
     io.seek(1)
     out << io.getbyte << io.pos
     io.seek(io.size)
     out << io.eof? << io.getbyte << io.pos
+    out << io.getc
+    io.seek(1)
+    out << io.getc.bytes << io.pos
     out << (begin; io.readbyte; rescue EOFError => e; e.class; end)
     io.seek(0)
     out << io.readbyte << io.tell
@@ -144,6 +150,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     lines = []
     File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
     out << lines
+    File.open(ARGV[1], "r") { |f| out << [f.getc, f.getc, f.getc, f.pos] }
     $stdout.write(out.inspect)
   RUBY
   # A file read byte by byte and seeked (FILE_SKIP): each read moves a position, so 4 MiB take a moment, not a copy of
@@ -265,6 +272,40 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
           system("sh -c 'echo o; echo e >&2'", out: :err, err: :out)]
     $stdout.write(r.inspect)
   RUBY
+  # what the driver's compiled helpers use (scripts/nfcxx-mrbbc.rb): out: and err: to a file (a path, [path, mode]),
+  # err: [:child, :out], File::NULL, a redirection that cannot be opened (its Errno), Dir.mktmpdir(prefix), File.symlink and
+  # its Errno, and exec, which replaces the process without running the at_exit blocks. ARGV[0] is an empty directory, which
+  # the program leaves empty.
+  driver_host = fixture.call('driver_host', <<~'RUBY')
+    require "open3"
+    require "tmpdir"
+    require "fileutils"
+    d = ARGV[0]
+    o = File.join(d, "o.txt")
+    r = []
+    r << [system("echo one", out: o), system("echo two", out: [o, "a"]), File.read(o), system("echo three", out: [o, "w"]), File.read(o)]
+    e = File.join(d, "e.txt")
+    r << [system("sh", "-c", "echo e >&2", err: e), File.read(e), system("sh", "-c", "echo x; echo y >&2", out: e, err: [:child, :out]), File.read(e)]
+    r << [system("echo gone", out: File::NULL), File::NULL, Open3.capture2("sh", "-c", "echo k; echo j >&2", err: File::NULL)[0]]
+    r << (begin; system("true", out: File.join(d, "no", "x")); rescue SystemCallError => x; [x.class, x.message.sub(d, "D")]; end)
+    t = Dir.mktmpdir("mrbbc-t")
+    r << [File.directory?(t), File.basename(t).start_with?("mrbbc-t"), Dir.children(t), File.stat(t).mode & 0o777]
+    FileUtils.rm_rf(t)
+    l = File.join(d, "l.txt")
+    r << [File.symlink("o.txt", l), File.symlink?(l), File.read(l)]
+    r << (begin; File.symlink("o.txt", l); rescue SystemCallError => x; [x.class, x.message.gsub(d, "D")]; end)
+    [o, e, l].each { |f| File.delete(f) }
+    at_exit { $stdout.write(" (not run: exec)") }
+    $stdout.write(r.inspect)
+    $stdout.flush   # (CRuby's exec drops what $stdout still buffers; the runtime's flushes it: the runner flushes first too)
+    exec({"X" => "env"}, "sh", "-c", "printf ' exec %s' \"$X\"")
+  RUBY
+  # at_exit blocks: run last first, after the program's end and after exit, with the output they make
+  at_exit_order = fixture.call('at_exit_order', <<~'RUBY')
+    at_exit { $stdout.write(" first") }
+    at_exit { $stdout.write(" second"); at_exit { $stdout.write(" nested") } }
+    $stdout.write("main")
+  RUBY
   lines_file = File.join(dir, 'lines.ini')
   File.write(lines_file, "[RPG_RT]\r\nGameTitle=Quest\n\nlast")
   predicates = fixture.call('predicates', <<~'RUBY')
@@ -310,7 +351,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
     'wait_none' => ['Process.wait', 'Errno::ECHILD'],
     'system_type' => ['system("echo", 1)', 'TypeError'],
-    'system_option' => ['system("true", out: "/dev/null")', 'NotImplementedError'],
+    'system_option' => ['system("true", in: "/dev/null")', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
@@ -331,6 +372,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     r << [FileUtils.mkdir_p("d/e/f"), FileUtils.mkdir_p(["d/e", "g"]), Dir.exist?("d/e/f"), Dir.children("d").sort, Dir.entries("d/e").sort, Dir.empty?("d/e/f"), Dir.empty?("d"), Dir.empty?("f.txt")]
     r << [FileUtils.touch("d/e/f/t.rb"), FileUtils.touch(["d/x.rb", "d/.hidden.rb"]), File.rename("f.txt", "d/f.txt"), FileUtils.cp("d/f.txt", "g"), FileUtils.mv("g/f.txt", "g/h.txt")]
     r << [Dir.glob("**/*"), Dir.glob("**/*.rb"), Dir["d/**/*.rb"], Dir["{g,d}/*"], Dir["**/"], Dir["*/"], Dir["d/../g/*"], Dir["nope/*"], Dir["d"], Dir["d//x.rb"], Dir["./d/*"], Dir["[dg]*"], Dir["?"], Dir["*", "g/*"], Dir.glob(["g/*", "d/*"]), Dir["d/.*"], Dir["**/.hidden.rb"]]
+    seen = []
+    r << [Dir.foreach("d") { |e| seen << e }, seen.sort, Dir.foreach("d") { |e| break :stopped }, (Dir.foreach("nope") { |e| e } rescue $!.class)]
     r << [File.chmod(0600, "d/x.rb", "g/h.txt"), File.symlink?("d/x.rb"), File.delete("d/x.rb"), File.unlink("g/h.txt", "d/f.txt"), Dir.mkdir("m"), Dir.rmdir("m"), Dir.mkdir("m", 0700), Dir.unlink("m")]
     r << [FileUtils.rm_f("nope"), FileUtils.rm(["d/.hidden.rb"]), FileUtils.mkdir("q"), FileUtils.rm_r("q"), FileUtils.rm_rf(["d", "g"]), Dir.children(".")]
     File.open("lock", File::CREAT | File::RDWR, 0644) do |f|
@@ -427,8 +470,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [byte_io_scan, "byte_io_scan#{value}", [big_file]],
      [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
-     [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
-      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
+     [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []],
+     [driver_host, "driver_host#{value}", [FileUtils.mkdir_p(File.join(dir, "driver_host_cwd#{value}"))[0]]],
+     [at_exit_order, "at_exit_order#{value}", []]].each do |src, name, args2|
+      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line getc] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
       actual, err, result = Open3.capture3(*(name.start_with?('byte_io_scan') ? ['timeout', '20'] : []), exe, *args2,
@@ -471,12 +516,12 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     src = fixture.call('unhosted', '$stdout.write("ok")' + "\n" + '$stdin.read')
     exe = build.call(value, "unhosted#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_HOST_IO=1'))
     # and a child process needs it too ($? stays nil)
     src = fixture.call('unhosted_child', '$stdout.write($?.inspect)' + "\n" + '`true`')
     exe = build.call(value, "unhosted_child#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_HOST_IO=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"

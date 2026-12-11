@@ -45,8 +45,13 @@ class Compiler {
   virtual bool compile(const CompileRequest& req, std::string* ir, std::string* err, bool* syntax_error) = 0;
 };
 
-// The stand-in compile: `MRBC -o FILE.rite FILE.rb`, then `LOWER --module=... --native-methods=FILE.names FILE.rite`, in a
+// The stand-in compile: `MRBC -o FILE.rite FILE.rb`, then `LOWER --module=... --native-methods=FILE.names FILE.rite` with
+// the flags that make IR for the interpreter (COMPACT_IR in nfcast_rb_world.cpp), in a
 // temporary directory. mrbc is a shell command (it may be `bundle exec .../mrbc_rb`), lower a path.
+// IR_CACHE: with NFCAST_RB_IR_CACHE=DIR, the IR of a request is kept in DIR and a later process runs neither program for
+// the same one (a game's scripts load in the same order each run). An entry is named by a digest of the request (source,
+// file name, number bases, external names) and of the tools (the command, the size and time of the files it names, the
+// scripts beside a bin/ one, and the lowerer). DIR is made 0700; one another user can write to is not used.
 class PipelineCompiler : public Compiler {
  public:
   PipelineCompiler(std::string mrbc_command, std::string lower_path, std::string tmp_dir = "");
@@ -54,6 +59,7 @@ class PipelineCompiler : public Compiler {
 
  private:
   std::string mrbc_, lower_, tmp_;
+  std::string cache_, tools_;  // the IR cache's directory ("" for none) and the tools' identity in its names
   int serial_ = 0;
 };
 
@@ -76,6 +82,13 @@ class World {
   World& operator=(const World&) = delete;
   static World* current();
 
+  // WORLD_TIER: with NFCAST_RB_WORLD_TIER=background or sync (off by default: it runs a C compiler), each loaded module
+  // gets nfcast-rb's compiled tier (nfcast_rb_tier.inc, with its NFCAST_RB_CACHE and tools). A cached object is used from
+  // the module's load. Else sync compiles before its top level runs, and background compiles a module once it has run
+  // NFCAST_RB_TIER_AFTER (2000) calls and loop back-edges interpreted, one such compile at a time, and switches to the
+  // object when it is there. compiled_modules() is how many modules run compiled.
+  std::size_t compiled_modules() const;
+
   // Compile SOURCE as the next module and run its top level: true with its value in *ret, false with the error. A raise
   // in the top level is an error too (the module stays loaded: what it defined before the raise stays defined). A source
   // that an earlier eval loaded, with the same external names, is not compiled again: that module's top level runs again
@@ -84,6 +97,18 @@ class World {
   // The same with IR made ahead of time, lowered with --module=method_base(),block_base() (a later IR's numbers must be past
   // this one's: next_method_base() and next_block_base() after it).
   bool load_ir(const std::string& ir, MV* ret, RunError* err);
+  // AOT_MODULE: a module compiled ahead of time and linked into the host (an engine the loaded sources build on) becomes
+  // the next module, and its top level runs. It is lowered with --module=next_method_base(),next_block_base() (so it passes
+  // other modules' method numbers on), and compiled with its mrbbc_user_call, mrbbc_user_call_kw, mrbbc_user_yield and
+  // mrb_irep_0 renamed, as the World defines the first three. methods and blocks are how many numbers it has.
+  struct Compiled {
+    void (*user_call)(int, MV*, MV*, MV*, long);
+    void (*user_call_kw)(int, MV*, MV*, MV*, long, long);  // null when the module has none
+    void (*user_yield)(MV*, const MV*, MV*, long);
+    void (*entry)(MV*);
+    int methods, blocks;
+  };
+  bool adopt(const Compiled& c, MV* ret, RunError* err);
   // The request the next eval gives its compiler (also for an IR made ahead of time).
   CompileRequest next_request(const std::string& source, const std::string& filename = "(eval)") const;
   int next_method_base() const { return method_base_; }
@@ -121,6 +146,10 @@ class World {
   const Entry* by_method(int id) const;
   const Entry* by_block(long id) const;
   bool run(void* entry, MV* ret, RunError* err);
+  struct Tiered;  // a module's compiled tier (WORLD_TIER)
+  void tier(Module* m, const std::string& ir);
+  std::vector<std::shared_ptr<Tiered>> tiered_;
+  std::shared_ptr<Tiered> compiling_;  // the module whose background compile was started last
 
   Compiler* compiler_;
   std::vector<Entry> mods_;

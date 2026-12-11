@@ -102,14 +102,19 @@
 # Under `bundle exec` RUBYOPT also holds Bundler's -r.../bundler/setup, which loads RubyGems and resolves the Gemfile in every
 # helper all the same (a hello-world compile took 5.6 s under `bundle exec` against 0.6 s without it), so it is dropped for the
 # children too. A helper that needs the bundle's gems requires bundler/setup itself (scripts/mrbbc-run.rb).
-ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) },
-                  "--disable=gems"].join(" ")
+# The children also load scripts/nfcxx-iseq-cache.rb first (RUBYOPT -r, as the driver requires it below), so they load the
+# compiled forms of the files they require instead of parsing them again; not for a checkout whose path has a space in it,
+# which RUBYOPT cannot carry.
+require_relative "nfcxx-iseq-cache"
+ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
+                  "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 
 require "tempfile"
 require "tmpdir"
 require "fileutils"
 require "open3"
 require "rbconfig"
+require_relative "nfcxx-loop"
 require_relative "nfcxx-setup-args"
 require_relative "nfcxx-second-pass"
 require_relative "nfcxx-cache-config"
@@ -118,6 +123,7 @@ require_relative "nfcxx-syntax-only"
 require_relative "nfcxx-layout-dump"
 require_relative "nfcxx-php"
 require_relative "nfcxx-ocaml"
+require_relative "nfcxx-mrbbc"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
@@ -179,14 +185,29 @@ end
 WRAP_RB = File.join(root, "scripts", "wrap.rb")
 DRIVER_SHIM = File.join(root, "nfcxx")
 WRAP_GO_ON = 254
+# Most commands have none of what the wrappers act on, and the wrapper's answer for them is known without starting it (a Ruby
+# process each): the bundle wrapper goes on (254) unless an argument has " --bundle-" (scripts/driver-loop.rb bundle_wrap's
+# first test), and the CUDA wrapper prints CONTINUE and the arguments as they are when no argument is --cuda-driver= or a
+# libcuda (cuda_driver_wrap's cuda_libcuda?), NFCXX_CUDA_DRIVER is empty or valid, and no argument has a line break (which
+# its lines could not carry, or would lose).
 $stderr.write("nfcxx: driver: plan\n") if ENV["NFCXX_DRIVER_TRACE"] == "1" && ARGV.any? { |a| a.start_with?("--bundle-") }
-system(RbConfig.ruby, WRAP_RB, "bundle", DRIVER_SHIM, *ARGV)
-bundle_status = $?.exitstatus || 128 + $?.termsig
-exit bundle_status unless bundle_status == WRAP_GO_ON
-cuda_out = IO.popen([RbConfig.ruby, WRAP_RB, "cuda-driver", DRIVER_SHIM, *ARGV], &:read)
-cuda_status = $?.exitstatus || 128 + $?.termsig
-exit cuda_status unless cuda_status == 0
-cuda_lines = cuda_out.lines.map(&:chomp)
+if (" " + ARGV.join(" ") + " ").include?(" --bundle-")
+  system(RbConfig.ruby, WRAP_RB, "bundle", DRIVER_SHIM, *ARGV)
+  bundle_status = $?.exitstatus || 128 + $?.termsig
+  exit bundle_status unless bundle_status == WRAP_GO_ON
+end
+cuda_untouched = ["", "auto", "cudart", "libcuda"].include?(ENV["NFCXX_CUDA_DRIVER"].to_s) && ARGV.none? do |a|
+  a.include?("\n") || a.include?("\r") || a.start_with?("--cuda-driver=") ||
+    %w[-lcuda -l:libcuda.so -l:libcuda.so.1].include?(a) || a.end_with?("/libcuda.so") || a.end_with?("/libcuda.so.1")
+end
+if cuda_untouched
+  cuda_lines = ["CONTINUE", *ARGV]
+else
+  cuda_out = IO.popen([RbConfig.ruby, WRAP_RB, "cuda-driver", DRIVER_SHIM, *ARGV], &:read)
+  cuda_status = $?.exitstatus || 128 + $?.termsig
+  exit cuda_status unless cuda_status == 0
+  cuda_lines = cuda_out.lines.map(&:chomp)
+end
 cuda_kind = cuda_lines.shift
 if cuda_kind == "EXEC"
   system({ "NFCXX_CUDA_DRIVER" => "libcuda" }, DRIVER_SHIM, *cuda_lines)
@@ -198,11 +219,15 @@ ARGV.replace(cuda_lines)
 # (scripts/nfcxx-gcc-plan.rb --live, status 2) is printed here, as the bash prints it. Every other argument list goes to the
 # oracle below, which runs the gcc and Path B plans itself (its routes call nfcxx_plan_run and the --records planner).
 LOOP = File.join(ROOT, "scripts", "nfcxx-loop.rb")
-EARLY = File.join(ROOT, "scripts", "nfcxx-early-exit.rb")
 GCC_PLAN = File.join(ROOT, "scripts", "nfcxx-gcc-plan.rb")
 PATHB_PLAN = File.join(ROOT, "scripts", "nfcxx-pathb.rb")
 CUDA_LIVE = File.join(ROOT, "scripts", "nfcxx-cuda-live.rb")
 RUNNER = File.join(ROOT, "scripts", "nfcxx-run.rb")
+# The two planners and the runner of a Path B plan run as their compiled helpers (scripts/nfcxx-mrbbc.rb) when those are built
+# and fresh, else under this Ruby: the same arguments, output and status (NfcxxMrbbc.script_command; NFCXX_GCC_PLAN_BACKEND,
+# NFCXX_PATHB_PLAN_BACKEND and NFCXX_RUN_BACKEND=ruby keep the Ruby). A Path B plan's compiles (RUN ROOT/scripts/pathb-cc.rb)
+# run the compiled pathb-cc the same way (pathb_plan_text).
+def helper_cmd(script) = NfcxxMrbbc.script_command(script, RbConfig.ruby)
 PLAN_KINDS = %w[RUN EXEC CP CAT LN ENV].freeze
 # the kinds of a Path B plan (scripts/nfcxx-pathb.rb --tabs --checks --live): its compiles and links, the CHECK after each
 # pathb-cc, and the trace and time log lines
@@ -221,9 +246,10 @@ end
 # a refusal the bash makes before it runs anything (the Path B port's sanitizer refusals): the message, printed by the driver
 Refusal = Struct.new(:message)
 
+# the loop's plan mode (`ruby scripts/nfcxx-loop.rb ARG...`), run in this process (loop_main_captured: the same output and status)
 def planned_loop?(args)
-  out, _err, status = Open3.capture3(RbConfig.ruby, LOOP, *args)
-  status.success? && plan_text?(out)
+  out, _err, status = loop_main_captured(args)
+  status == 0 && plan_text?(out)
 end
 
 # the refusals before the oracle, [input, setup] (scripts/nfcxx-setup-args.rb refusals), computed when one is needed: the
@@ -233,7 +259,7 @@ def driver_refusals
 end
 
 def gcc_plan(args)
-  out, err, status = Open3.capture3(RbConfig.ruby, GCC_PLAN, "--tabs", "--live=#{ROOT}", *args)
+  out, err, status = Open3.capture3(*helper_cmd("nfcxx-gcc-plan.rb"), "--tabs", "--live=#{ROOT}", *args)
   # a refusal (status 2): the port's message is the bash's, so the driver prints it and stops here, as the bash would
   # the setup's refusals come first, as the bash checks them before the backend's name (the setup check below prints them)
   if status.exitstatus == 2 && !plan_text?(out) && driver_refusals[1].nil?
@@ -270,7 +296,8 @@ def pathb_plan(args)
     elsif backends == ["--backend=pathb"] then ["pathb", args - backends]
     else return nil
     end
-  out, err, status = Open3.capture3(RbConfig.ruby, PATHB_PLAN, "--tabs", "--checks", "--live=#{ROOT}", "--backend=#{choice}", "--", *rest)
+  out, err, status = Open3.capture3(*helper_cmd("nfcxx-pathb.rb"), "--tabs", "--checks", "--live=#{ROOT}", "--backend=#{choice}",
+                                    "--", *rest)
   return Refusal.new(err) if status.exitstatus == 2 && out.strip.empty? && !err.strip.empty?
   return nil unless status.success? && pathb_text?(out)
 
@@ -281,12 +308,20 @@ def trace_route(kind)
   $stderr.write("nfcxx: driver: #{kind}\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
 end
 
+# a Path B plan's compiles with the compiled pathb-cc when it is built and fresh (the plan names the script)
+def pathb_plan_text(text)
+  cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RbConfig.ruby)
+  return text unless cmd.size == 1
+
+  text.gsub(%r{^RUN\tROOT/scripts/pathb-cc\.rb\t}) { "RUN\t#{cmd[0]}\t" }
+end
+
 # runs a plan text with the runner (scripts/nfcxx-run.rb --plan); returns its status
 def run_plan_text(text)
   Dir.mktmpdir("nfcxx-plan") do |dir|
     file = File.join(dir, "plan.txt")
     File.write(file, text)
-    pid = Process.spawn(RbConfig.ruby, RUNNER, "--root=#{ROOT}", "--plan=#{file}")
+    pid = Process.spawn(*helper_cmd("nfcxx-run.rb"), "--root=#{ROOT}", "--plan=#{file}")
     Process.wait(pid)
     $?.exitstatus || 128 + $?.termsig
   end
@@ -313,34 +348,6 @@ unless ARGV.include?("-fsyntax-only")
     $stderr.puts(cache_refusal)
     exit(2)
   end
-end
-
-# The argument loop (scripts/nfcxx-loop.rb --bash-state) runs here, before the routes, on the arguments the body's loop sees. Its
-# result is handed to the body in the environment (NFCXX_LOOP_STATUS: 0 and NFCXX_LOOP_STATE the statements to eval, or the
-# status and message of a refusal), and the body evals it at the place of its loop: a refusal is printed there, after the
-# body's steps before its loop, as before. The body's wrappers (--bundle-*, --cuda-driver=, a link that names libcuda) rewrite
-# the arguments before its loop, so for those the loop is left to the body (NFCXX_LOOP_STATUS unset).
-LOOP_WRAPPED = /--bundle-|\A--cuda-driver=|libcuda/
-
-def loop_result(args)
-  return nil if args.any? { |a| LOOP_WRAPPED.match?(a) }
-
-  out, err, status = Open3.capture3(RbConfig.ruby, LOOP, "--bash-state", "--", *args)
-  status.success? ? [0, out] : [status.exitstatus || 1, err]
-end
-
-LOOP_RESULT = loop_result(ARGV)
-
-# the body's early exits before its setup (scripts/nfcxx-early-exit.rb pre), run here on the argument loop's state
-# (nfcxx-loop.rb --pre-records): [status, records] when the loop finished, status 0 to go on (the body then skips its own
-# check: NFCXX_EARLY_PRE_DONE), 2 for a refusal (printed here), 3 for --emit-hip (run here). nil when the loop is left to the body.
-def early_pre(args)
-  return nil unless LOOP_RESULT && LOOP_RESULT.first == 0
-  records, _err, status = Open3.capture3(RbConfig.ruby, LOOP, "--pre-records", "--", *args, binmode: true)
-  return nil unless status.success?
-  _out, err, check = Open3.capture3(RbConfig.ruby, EARLY, "pre", stdin_data: records, binmode: true)
-  $stderr.write(err)
-  [check.exitstatus || 1, records]
 end
 
 if planned_loop?(ARGV)
@@ -371,7 +378,7 @@ unless driver_refusals.any?
   end
   if pb
     trace_route("pathb-plan")
-    exit(run_plan_text(pb))
+    exit(run_plan_text(pathb_plan_text(pb)))
   end
 end
 trace_route("bash")

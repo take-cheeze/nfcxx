@@ -1,19 +1,39 @@
 # mrustc's monomorphised MIR as a Rust frontend (design)
 
-Status: **native QBE route implemented.** `scripts/mrustc-monomir.sh` lowers mrustc's
-`-C codegen-type=monomir` output through `scripts/monomir-to-pathb.rb`, Path B IR and QBE.
-The program and its reachable generic functions use this route; the remaining crate functions
-link against mrustc's gcc-built objects. The C route (`scripts/mrustc-nfcc.sh`, see
-`mrustc-frontend.md`) remains available.
+Status: **native QBE route implemented; library crates too.** `scripts/mrustc-monomir.sh` lowers mrustc's
+`-C codegen-type=monomir` output through `scripts/monomir-to-pathb.rb`, Path B IR and QBE (the SSA route,
+`scripts/pathb-ssa-build`). The program and its reachable generic functions use this route; the remaining crate
+functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` every function of the dump is
+translated (static), so the standard library code the program reaches runs through QBE too. The C route
+(`scripts/mrustc-nfcc.sh`, see `mrustc-frontend.md`) remains available.
 
-Run `tests/mrustc/run-monomir.sh` for the runtime suite, including integer match regressions
-(`SWITCHVALUE`, signed values and 64-bit constants). Run real crates with
-`tests/realworld/run_mrustc.sh --monomir [case...]`; the driver reads the dump's `crate` records
-to find dependency objects, including crates supplied through `--extern`. The regex and batch cases pass.
-Serde JSON currently prints the first three expected lines and then aborts during serialization:
-its `State::eq` receives an invalid state byte. Integer match lowering is covered, but this
-remaining state-byte corruption is unresolved. Clap still fails to link because type-ID
-symbols such as `String::type_id` are missing.
+Run `tests/mrustc/run-monomir.sh` for the runtime suite (21 programs: integer matches, atomics, threads, 128-bit
+arithmetic, bit intrinsics, string matches, unsized values, enum niches, drop flags, ...); it passes with and without `MRUSTC_MONOMIR_OWN=1`. Run real crates
+with `tests/realworld/run_mrustc.sh --monomir [case...]`; the driver reads the dump's `crate` records to find
+dependency objects, including crates supplied through `--extern`. (Last checked before the library-crate work:
+the regex and batch cases pass; Serde JSON prints the first three expected lines and then aborts during serialization,
+its `State::eq` receiving an invalid state byte.) A type's `#type_id`, which the dump does not have, is the address of
+a weak one-byte object `__typeid_<type>` defined by each object naming it, as in mrustc's C. A type whose
+symbol is cut (over 128 characters, ending in `$<hash>`) cannot be given the C name; its TypeId is a weak object of
+the cut name, so it differs from the C route's.
+
+**Library crates.** `scripts/monomir-lib.sh LIB.rlib.mir -o OUT.o --linkage C_OBJ` translates a library crate's dump
+(`mrustc --crate-type rlib -C codegen-type=monomir` writes `LIB.rlib.mir`) with `--lib` (no `main`, allocator shims or
+panic globals). `--linkage` takes the C route's object of the same crate: each definition gets the linkage it has there
+(global, weak for vtables, local for other crates' inline and generic functions), so the object replaces that one in a
+link. A static of another crate read by field gets its type from that crate's dump (`MONOMIR_MIR_PATH`).
+
+**The MMTk binding** (`tools/mmtk-mrbbc/build.sh monomir`, `monomir.sh`): mrustc.sh builds the 82 crates with gcc
+while `mrustc/bin/mrustc` records each library crate's arguments; each of the 36 crates the archive links is then
+dumped again and goes through `monomir-lib.sh`. 35 of the 36 go through the route (memchr is refused: SIMD). A crate the route refuses (a function `pathb-ssa-build` does not emit,
+or a QBE error) keeps its gcc object; the standard library (13 crates) and the glue (allocator shim, panic handler)
+stay gcc-built. The archive is `build/mmtk-monomir/libmmtk_mrbbc-monomir.a`. It passes
+`MRBBC_MMTK_LIB=<archive> tests/mrbbc/mmtk/run.sh --runtime-only` (8 of 8; gc_test takes about 8 minutes, against
+about 1.5 with the gcc build).
+
+Known gaps: SIMD intrinsics (`simd_*`, memchr's vector code) and LLVM intrinsics other than the spin-loop pause are
+listed on stderr as not translated: each call aborts, and `--lib` refuses the crate (its gcc object stays); float-to-integer casts do not saturate; mrustc folds some
+constant 128-bit shifts and `reverse_bits` wrongly (the tests go through `black_box`).
 
 The same translator with `--borrow` writes input for nfcxx's borrow checker instead of code
 (`scripts/mrustc-borrowck.rb`, see `mrustc-borrowck.md`).

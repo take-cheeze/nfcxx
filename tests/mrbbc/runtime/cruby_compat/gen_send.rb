@@ -13,7 +13,8 @@ CORE = %w[
   ** < <= > >= << >> & | ^ [] []= size length count empty? each each_with_index map select reject include? key? keys
   values fetch dig first last push pop shift unshift concat join split strip downcase upcase sub gsub start_with?
   end_with? freeze frozen? dup clone class name message backtrace call new allocate superclass ancestors const_get
-  method_missing coerce abs floor ceil round succ
+  method_missing coerce abs floor ceil round succ each_pair each_key each_value each_char each_byte each_line times
+  inject reduce find any? all? sort_by min_by max_by group_by flat_map each_slice each_with_object lock unlock arity nsec source dump
 ].freeze
 METHOD = /\A(?:[a-z_][A-Za-z0-9_]*[?!]?|\[\]=?|[-+*\/%<>=!~^&|]+|\*\*|<=>|===?|=~)\z/
 mrbc, lower, workdir, *sources = ARGV
@@ -25,29 +26,38 @@ sources.each do |path|
   src.scan(/CONST_ID\s*\(\s*\w+\s*,\s*"([^"]+)"/) { names << $1 }
 end
 names = names.uniq.select { |n| n.match?(METHOD) && !n.end_with?('=') || %w[[]= == === <= >= !=].include?(n) }
-calls = ->(n, k) do
-  args = (0...k).map { |i| "args[#{i}]" }.join(', ')
-  if n == '[]=' then k == 2 ? "recv[#{args.split(', ')[0]}] = #{args.split(', ')[1]}" : nil
-  else "recv.#{n}(#{args})"
+calls = ->(n, k, blk) do
+  args = (0...k).map { |i| "args[#{i}]" }
+  if n == '[]=' then k == 2 && !blk ? "recv[#{args[0]}] = #{args[1]}" : nil
+  elsif %w[~ ! -@ +@].include?(n) then k == 0 && !blk ? "#{n[0] == '-' || n[0] == '+' ? n[0] : n}recv" : nil  # unary operators: ~recv, -recv
+  else "recv.#{n}(#{(args + (blk ? ['&blk'] : [])).join(', ')})"
   end
 end
+# each candidate twice: without a block, and passing the block the C code gave (rb_block_call, rb_funcall_with_block)
 cands = []
-names.each { |n| (0..3).each { |k| c = calls.(n, k); cands << [n, k, c] if c } }
+names.each { |n| (0..3).each { |k| [false, true].each { |b| c = calls.(n, k, b); cands << [n, k, b, c] if c } } }
 probe = File.join(workdir, 'send_probe.rb')
-File.write(probe, cands.each_with_index.map { |(_, _, c), i| "def __cx_probe#{i}(recv, args)\n  #{c}\nend\n" }.join + "nil\n")
+File.write(probe, cands.each_with_index.map { |(_, _, _, c), i| "def __cx_probe#{i}(recv, args, &blk)\n  #{c}\nend\n" }.join + "nil\n")
 rite = File.join(workdir, 'send_probe.rite')
 system(mrbc, '-o', rite, probe) or abort "gen_send.rb: #{mrbc} failed on the probe"
 report = IO.popen([lower, '--report-all', rite], err: File::NULL, &:read)
 refused = report.scan(/\(__cx_probe(\d+)\): refused/).flatten.map(&:to_i)
 accepted = cands.each_with_index.reject { |_, i| refused.include?(i) }.map(&:first)
 puts '# The CRuby layer\'s dispatcher (tests/mrbbc/runtime/cruby_compat/gen_send.rb): written, not edited.'
-puts 'def __nfcx_cruby_send(recv, name, args)'
+puts 'def __nfcx_cruby_send(recv, name, args, &blk)'
 puts '  n = args.size'
 puts '  case name'
 accepted.group_by(&:first).each do |n, list|
   puts "  when :#{n.match?(/\A[a-z_]\w*[?!]?\z/) ? n : "\"#{n}\""}"
   puts '    case n'
-  list.each { |_, k, c| puts "    when #{k} then return #{c}" }
+  list.group_by { |c| c[1] }.each do |k, forms|
+    plain = forms.find { |f| !f[2] }
+    with = forms.find { |f| f[2] }
+    if plain && with then puts "    when #{k} then return blk ? #{with[3]} : #{plain[3]}"
+    elsif plain then puts "    when #{k} then return #{plain[3]} unless blk"
+    else puts "    when #{k} then return #{with[3]} if blk"
+    end
+  end
   puts '    end'
 end
 puts '  end'

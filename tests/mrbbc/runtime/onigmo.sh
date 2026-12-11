@@ -25,7 +25,7 @@ if [ ! -f "$tree/.libs/libonigmo.a" ]; then
       -e 's|^#define USE_UNICODE_AGE_PROPERTIES$|/* #undef USE_UNICODE_AGE_PROPERTIES */|' "$tree/regenc.h"
   fi
   if ! (cd "$tree" && ./configure ${MRBBC_ONIGMO_HOST:+--host=$MRBBC_ONIGMO_HOST} --disable-shared --enable-static > "$dir/configure.log" 2>&1 &&
-        make libonigmo.la > "$dir/make.log" 2>&1); then
+        make -j"$(nproc 2>/dev/null || echo 2)" libonigmo.la > "$dir/make.log" 2>&1); then
     echo "onigmo: the build failed, see $dir/make.log" >&2
     exit 1
   fi

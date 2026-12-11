@@ -403,9 +403,9 @@ document shared with the script, and the JSON5 and JSON Lines functions (the exa
 ## ffi
 
 `Context::enable_ffi()` binds `ffi`, a module object: C functions declared at run time and called directly
-(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs. nfcffi
-([ffi.md](ffi.md)) compiles wrappers with nfcxx instead, and so handles structs by value and callbacks, which this module does
-not.
+(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs for a
+function without a callback. A function with a function-pointer parameter is compiled by nfcffi ([ffi.md](ffi.md)), see
+"Callbacks" below. Structs by value are not in this module (nfcffi has them, through `Ffi::load`).
 
 | | Ruby, Python, JavaScript | Lua, ast, astro | Go |
 | --- | --- | --- | --- |
@@ -424,10 +424,32 @@ a table ends at its first nil), an `FfiBuffer`, or an integer address. A result 
 host as themselves. astro has no registered classes: it can declare and call (`ffi.call`), but not use buffers or `ffi.load`. In
 the ast backend, a buffer's bytes count in nfcast's collector pacing.
 
+**Callbacks.** A parameter declared as a function pointer (`int (*cmp)(const void *, const void *)`) takes a script function,
+which the C side calls:
+
+```
+ffi.cdef("void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));")
+buf = ffi.buffer("dcba")
+ffi.call("qsort", [buf, 4, 1, lambda a, b: -1 if ffi.string(a, 1) < ffi.string(b, 1) else (1 if ffi.string(a, 1) > ffi.string(b, 1) else 0)])
+buf.string()   # "abcd"
+```
+
+The first call of such a function compiles a wrapper: the `ffi.cdef` text read so far is the header, and nfcffi builds the
+function's wrapper with `nfcxx -shared` (cached, as nfcffi's builds are: `NFCFFI_CACHE` or `$TMPDIR/nfcffi-cache-<uid>`), so it
+takes seconds once and then reuses the object. The script function is called through a trampoline with the C arguments: an
+integer for a pointer is its address (`ffi.string(a, n)` reads it, `ffi.buffer` is passed as its address). A result it returns
+goes back to C. An error the script raises is caught at the trampoline and rethrown after the C call returns, so it reaches the
+host as an error, and the context keeps working. Only functions of the program or the C library take callbacks (`ffi.call`,
+not `ffi.load`); variadic callbacks are not supported. The compiler is nfcffi's, registered by linking `lib/ffi/nfcffi_poly.cpp`
+(`Context::set_ffi_callback_hook`): a host without it gets an `FfiError` for such a call. `tests/poly/run.sh` links it into
+every poly host.
+
 Test: `tests/poly/ffi.cpp`, built and run by `tests/poly/run.sh`. In each language it calls `strlen`, `abs`, `labs`, `ldexp`,
 `toupper`, `strtod`, `strcmp`, `strtoull` (the wrap), and `strchr` (a string result). It runs `snprintf` and `memset` into a
 buffer, and `fabs`, `sqrtf` and `fmaf` from `ffi.load("m")`. It also checks the errors: an undeclared function, a wrong count, a
-wrong kind, a struct definition, a missing library.
+wrong kind, a struct definition, a missing library. The callback checks: `qsort` sorts a buffer with a script comparator, and a
+comparator that raises is an error of the call after which the context still sorts. They run in Ruby, Python, Lua and JavaScript
+(the languages that have the callback syntax in the test table; Go and ast do not run them).
 
 Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound
@@ -949,8 +971,9 @@ pointer, `memcpy`/`memset` into a `Mem`, the narrowing of `abs` to `u8`, a 64-bi
 return type, function or library), the generated tables against the host's own `<fcntl.h>`, `<sys/stat.h>` and `<sys/epoll.h>`
 (`O_CREAT`, `O_DIRECTORY`, `AT_FDCWD`, `sizeof(struct stat)`, `offsetof(struct stat, st_size)`, `sizeof(struct epoll_event)`), a file
 opened with `openat(AT_FDCWD, ...)` and `fstat`ed into a `Mem` of `sys_sizeof("stat")` whose `st_size` is read at `sys_offsetof`, and
-`Mem` (every type, bounds, UTF-16 with a surrogate pair). 448 checks over the seven languages (Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
-half: the same program with the Lua backend, cross-compiled by MinGW-w64's g++ (nfcxx has no Windows target) for x86_64 and i686
+`Mem` (every type, bounds, UTF-16 with a surrogate pair). 517 checks over the eight languages (PHP: 69; Windows-only checks aside), on Path B and gcc (`host` and `ops` unchanged: 1324 and 114). `tests/poly/win32.sh` is the Windows
+half: the same program with the Lua backend, cross-compiled for x86_64 and i686 by MinGW-w64's g++, and for x86_64 also by
+Path B (`scripts/pathb-cc.rb --target=mingw64`, which compiles the host, the library and Lua; docs/notes/pathb-windows.md),
 and run under Wine (`GetCurrentProcessId` through both names, `SetEnvironmentVariableA` seen by the host, `CloseHandle(0)` and
 `ERROR_INVALID_HANDLE`, `FormatMessage`, `lstrlenA`/`lstrlenW`, `GetEnvironmentVariableA`/`W` into a `Mem`, `GetSystemTime` into a
 `SYSTEMTIME`, `GetCommandLineW` as `"wstr"`): 38 checks on each. It prints `SKIP` without MinGW-w64, Wine or the Lua source. Wine
@@ -960,8 +983,8 @@ minimal one. Not detected by the tests: calling a `__stdcall` function on i686 t
 `scripts/setup-poly-win32meta.sh` can download the package, `win32.sh` links the table too and adds checks of `win32_const`
 (`MB_OK`, `MB_ICONERROR`, `ERROR_INVALID_HANDLE`, `WM_CLOSE`, `GENERIC_READ`), `win32` (`GetCurrentProcessId`, `lstrlenA`, `lstrlenW`
 with a UTF-8 string, `CloseHandle(0)` and the last error, `GetEnvironmentVariableW` into a `Mem`, `GetSystemTimeAsFileTime`), `win32_fn`
-(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture, all passing; it prints `SKIP` for that part without
-the download.
+(`MessageBoxW`, `GetLastError`) and the errors: 55 checks on each architecture and compiler, all passing; it prints `SKIP` for that
+part without the download.
 
 ## The C API
 

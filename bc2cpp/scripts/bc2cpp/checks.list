@@ -42,6 +42,7 @@ ruby scripts/bc2cpp/array_times_result_check.rb
 ruby scripts/bc2cpp/class_object_args_check.rb
 ruby scripts/bc2cpp/struct_class_decls_check.rb
 ruby scripts/bc2cpp/branch_hints_check.rb
+ruby scripts/bc2cpp/branch_profile_check.rb
 ruby scripts/bc2cpp/embed_family_check.rb
 ruby scripts/bc2cpp/proc_spec_lazy_check.rb
 ruby scripts/bc2cpp/send_arg_facts_check.rb
@@ -339,4 +340,6 @@ ruby scripts/bc2cpp/irep_tree_check.rb
 ruby scripts/bc2cpp/element_type_check.rb
 ruby scripts/bc2cpp/fixpoint_check.rb
 ruby scripts/bc2cpp/decided_fold_count_check.rb
+ruby scripts/bc2cpp/specialize_plan_check.rb
+ruby scripts/bc2cpp/cold_list_from_ir_check.rb
 # ci:parallel end

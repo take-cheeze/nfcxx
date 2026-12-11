@@ -18,6 +18,19 @@ require_relative 'world_root'
 #
 # COLD_PROFILE (BC2CPP_COLD_PROFILE=1): each compiled method body counts its calls, and the host writes the counts to
 # BC2CPP_COLD_PROFILE_DIR at exit; scripts/bc2cpp/cold_profile.bash turns a host sweep's counts into the list.
+#
+# The list can come from nfcxx's own profiler instead: build the generated code with `nfcxx --profile-ir`
+# (docs/notes/profile-ir.md), run it with NFCXX_PROFILE_IR=file.cg, and give scripts/bc2cpp/cold_list_from_ir.rb the
+# file and the generated sources it was built from. A method none of whose instructions retired is cold: the
+# instructions of its own functions (`_impl`, wrapper, lambdas in them), and, for a body nfcxx inlined elsewhere, those
+# on the lines of its `// Owner#name (compiled from irep` header's region. With --max-calls N it also lists methods called
+# at most N times, by the `calls=` records into their `_impl` and the entries through their cfunc wrapper; a method
+# reached only by calls nfcxx inlined has no count and stays hot (--max-ir N lists it when it retired at most N).
+# On optcarrot the never-ran list is COLD_PROFILE's (BC2CPP_COLD_PROFILE, COLD_MAX_CALLS=0) exactly, method for method
+# (367 of the 625 methods both can name), and either list takes the compiled shards' .text from 1.887 MB (no list) to
+# 1.689 MB; at 100 calls --profile-ir lists 17 fewer (methods reached only by calls nfcxx inlined), 1.630 MB against
+# COLD_PROFILE's 1.637 MB. Checksums are unchanged; the fps differences were within this container's run-to-run noise. Unlike COLD_PROFILE it puts no counter in the generated code,
+# so any build of it (compacted or not) can be profiled.
 module ColdCompact
   LIST_KEY = 'BC2CPP_COLD_LIST'
   DEFAULT_LIST = File.join(BC2CPP_WORLD_ROOT, 'sig/bc2cpp/cold_methods.txt')

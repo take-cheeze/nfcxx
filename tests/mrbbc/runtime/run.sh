@@ -42,8 +42,17 @@ for i in "${!native_stress[@]}"; do
 done
 cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm &
 crmath_pid=$!
+# gc_test with the conservative collector (the stack scan, as a microcontroller build has it)
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
+  -o "$work/gc_test_cons" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+cons_pid=$!
+# gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
+  -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+small_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 
 fail=0
 # mrbrt_crmath.c (the sin, cos, atan2, hypot and pow of a runtime on a target that is not hosted, such as the Wio Terminal):
@@ -89,6 +98,39 @@ for th in "" 1; do
   fi
   echo "gc_test (threshold $label): $got"
 done
+# WeakRef (weak_test.c): the references see their objects collected, and the strong ones hold immediates (docs/notes/mrbbc-weakref.md)
+for th in "" 1; do
+  label=${th:-default}
+  if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/weak_test" 2>&1); then
+    echo "FAIL weak_test (threshold $label): $got"
+    fail=1
+    continue
+  fi
+  echo "weak_test (threshold $label): $got"
+done
+
+if ! wait "$cons_pid"; then
+  echo "FAIL gc_test (conservative): the build failed"
+  fail=1
+else
+  for th in "" 1; do
+    if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test_cons" 2>&1); then
+      echo "FAIL gc_test (conservative, threshold ${th:-default}): $got"
+      fail=1
+    else
+      echo "gc_test (conservative, threshold ${th:-default}): $got"
+    fi
+  done
+fi
+if ! wait "$small_pid"; then
+  echo "FAIL gc_test (small symbol table): the build failed"
+  fail=1
+elif ! got=$("$work/gc_test_small" 2>&1); then
+  echo "FAIL gc_test (small symbol table): $got"
+  fail=1
+else
+  echo "gc_test (small symbol table): $got"
+fi
 
 # The fibers (fiber_test.c): heap stacks (the default), mmap with a guard page, and swapcontext; a fiber that overflows its
 # stack must abort with "fiber stack overflow". 32-bit Arm (the Thumb-2 switch) is fiber_arm.sh's, under qemu-arm.

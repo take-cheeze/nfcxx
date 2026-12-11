@@ -282,6 +282,7 @@ inline void nfcx_type_error(mrb_value v, const char *want) {
 }
 
 static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t);  /* below */
+inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);                                       /* below */
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
@@ -347,10 +348,7 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           if (mrb_type(v) != MRB_TT_HASH) nfcx_type_error(v, "Hash");
           *va_arg(ap, mrb_value *) = v;
           break;
-        case 'i':
-          if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
-          *va_arg(ap, mrb_int *) = mrb_fixnum(v);
-          break;
+        case 'i': *va_arg(ap, mrb_int *) = mrb_as_int(M, v); break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
         case 'd': {
           /* the data pointer of an object of the type (TypeError for another), or NULL for nil with '!' after it */
@@ -705,6 +703,12 @@ static inline void mrb_obj_iv_set(mrb_state *M, mrb_value obj, const char *name,
 inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
   mrb_int i;
   (void)M;
+  if (mrb_type(v) == MRB_TT_FLOAT) {
+    /* as mruby converts an Integer argument: a Float is truncated, one outside mrb_int (or NaN) is a RangeError */
+    const double d = mrb_float(v), limit = (double)((uint64_t)1 << (sizeof(mrb_int) * 8 - 1));
+    if (!(d >= -limit && d < limit)) mrbbc_raise("RangeError", "float out of range of int");
+    return (mrb_int)d;
+  }
   if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
   i = mrb_fixnum(v);
   return i;
@@ -740,8 +744,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_v
   mrbbc_setconst(&mod, nfcx_sym_name(sym), &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(nfcx_sym_name(sym)) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, nfcx_sym_name(sym)) != 0;
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
@@ -769,13 +773,13 @@ static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const 
   mrb_value o, v;
   if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
   o = nfcx_class_value(outer);
-  mrbbc_getmcnst(&v, &o, name);
+  mrbbc_getmcnst_dyn(&v, &o, name);
   return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;
   (void)M;
-  mrbbc_getmcnst(&out, &mod, name);
+  mrbbc_getmcnst_dyn(&out, &mod, name);
   return out;
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
@@ -783,8 +787,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, 
   mrbbc_setconst(&mod, name, &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char *name) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(name) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, name) != 0;
 }
 inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];

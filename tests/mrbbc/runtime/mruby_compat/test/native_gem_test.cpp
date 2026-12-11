@@ -237,7 +237,43 @@ static void entry(MV *ret) {
     mrbbc_getmcnst(&seek, &io, "SEEK_SET");
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
   }
+  {
+    /* SYM_MEMO: mrb_symbol of a symbol made from an id gives the id back, through the memo too; 96 names share its 32
+     * slots, each read twice in each of two rounds */
+    bool same = true;
+    mrb_sym ids[96];
+    char name[16];
+    for (int i = 0; i < 96; i++) {
+      snprintf(name, sizeof name, "memo_%d", i);
+      ids[i] = mrb_intern_cstr(&M, name);
+    }
+    for (int round = 0; round < 2; round++)
+      for (int i = 0; i < 96; i++) {
+        mrb_value v = mrb_symbol_value(ids[i]);
+        same = same && mrb_symbol(v) == ids[i] && mrb_symbol(v) == ids[i];
+      }
+    check(same, "mrb_symbol(mrb_symbol_value(id)) is id for 96 symbols");
+  }
   define_natives();
+  {
+    /* mrb_const_set then mrb_const_defined, as a host sets a flag constant and reads it each frame (rpg-maker-clone's
+     * TIMEOUT_MS) */
+    mrb_value top = mrb_obj_value(M.object_class), util = mrb_obj_value(util_mod);
+    check(!mrb_const_defined(&M, top, sym("NATIVE_FLAG")), "an unset top-level constant is not defined");
+    mrb_const_set(&M, top, sym("NATIVE_FLAG"), mrb_fixnum_value(5));
+    check(mrb_const_defined(&M, top, sym("NATIVE_FLAG")), "a constant set on Object is defined");
+    mrb_const_set(&M, util, sym("UTIL_FLAG"), mrb_fixnum_value(6));
+    check(mrb_const_defined(&M, util, sym("UTIL_FLAG")) && !mrb_const_defined(&M, top, sym("UTIL_FLAG")),
+          "a module's constant is defined on the module only");
+    check(!mrb_const_defined(&M, util, sym("NATIVE_FLAG")), "Object's constants are not a module's (mrb_const_defined)");
+    check(mrb_fixnum(mrb_const_get(&M, top, sym("NATIVE_FLAG"))) == 5, "mrb_const_get reads it through Object's value");
+    check(mrb_as_int(&M, mrb_float_value(&M, -3.9)) == -3, "a Float is truncated where an Integer is taken");
+    /* mrb_cv_defined walks a class path a name at a time (mruby-marshal's Marshal.load of a nested class) */
+    mrb_define_class_under(&M, util_mod, "Nested", M.object_class);
+    check(mrb_cv_defined(&M, util, sym("Nested")) && mrb_cv_defined(&M, util, sym("UTIL_FLAG")) &&
+              !mrb_cv_defined(&M, util, sym("NoSuch")) && !mrb_cv_defined(&M, top, sym("Nested")),
+          "mrb_cv_defined looks in the module it is given");
+  }
 
   /* a native class and its methods, with optional arguments */
   mrb_value init2[2] = {mrb_fixnum_value(5), mrb_fixnum_value(2)};

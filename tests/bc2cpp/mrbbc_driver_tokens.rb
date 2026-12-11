@@ -5,6 +5,7 @@ require 'prism'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'mrbbc_harness'
 
 root = File.expand_path('../..', __dir__)
 def definitions(path)
@@ -44,30 +45,33 @@ primitive_checks = 0
 Dir.mktmpdir('mrbbc-driver-tokens') do |dir|
   program = File.join(dir, 'tokens.rb')
   File.write(program, source)
-  expected = cases.map do |mode, input|
-    out, err, status = Open3.capture3(RbConfig.ruby, program, mode, stdin_data: input)
+  expected = MrbbcHarness.map(cases) do |mode, input|
+    out, err, status = MrbbcHarness.ruby(program, mode, stdin_data: input)
     raise "tokenizer reference failed: #{err}" unless status.success? && err.empty?
     out.b
   end
   lines = File.readlines(File.join(root, 'tests/mrbbc/lower/str_each_byte.rb'))
   primitive = File.join(dir, 'bytes.rb')
   File.write(primitive, lines[0...-1].join + "$stdout.write((#{lines.last.strip}).inspect)\n0\n")
-  primitive_expected, err, status = Open3.capture3(RbConfig.ruby, primitive)
+  primitive_expected, err, status = MrbbcHarness.ruby(primitive)
   raise "byte reference failed: #{err}" unless status.success? && err.empty?
-  %w[8 4 16].each do |value|
+  MrbbcHarness.map(%w[8 4 16]) do |value|
+    # the layouts run at once: each writes its small programs and bc2cpp's outputs in a directory of its own
+    layout_dir = File.join(dir, value)
+    Dir.mkdir(layout_dir)
     exe = ScriptWorldMrbbcBuild.build(sources: [program], output: File.join(dir, "tokens-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
       cases.each_with_index do |(mode, input), index|
         out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, mode, stdin_data: input)
         raise "tokenizer #{index} layout=#{value} GC=#{threshold.inspect} status=#{status.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == expected[index]
-        checks += 1
+        MrbbcHarness.synchronize { checks += 1 }
       end
     end
     exe = ScriptWorldMrbbcBuild.build(sources: [primitive], output: File.join(dir, "bytes-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
       raise "bytes layout=#{value} GC=#{threshold.inspect} status=#{status.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == primitive_expected.b
-      primitive_checks += 1
+      MrbbcHarness.synchronize { primitive_checks += 1 }
     end
     {
       'block' => ['"a".each_byte(&1)', 'TypeError'],
@@ -75,21 +79,21 @@ Dir.mktmpdir('mrbbc-driver-tokens') do |dir|
       'receiver' => ['[1].each_byte { |byte| byte }', 'NoMethodError'],
       'copy_receiver' => ['[1].b', 'NoMethodError']
     }.each do |name, (body, error)|
-      test = File.join(dir, "#{name}.rb")
+      test = File.join(layout_dir, "#{name}.rb")
       File.write(test, body + "\n")
       exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "#{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
-      primitive_checks += 1
+      MrbbcHarness.synchronize { primitive_checks += 1 }
     end
     { 'arity' => '"a".each_byte(1) { 0 }', 'no_block' => '"a".each_byte', 'copy_arity' => '"a".b(1)' }.each do |name, body|
-      test = File.join(dir, "#{name}.rb")
+      test = File.join(layout_dir, "#{name}.rb")
       File.write(test, body + "\n")
-      env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
+      env = { 'OUT_DIR' => layout_dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => layout_dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       "--mrbbc-value=#{value}", test)
       raise "#{name} must refuse: #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
-      primitive_checks += 1
+      MrbbcHarness.synchronize { primitive_checks += 1 }
     end
   end
 end

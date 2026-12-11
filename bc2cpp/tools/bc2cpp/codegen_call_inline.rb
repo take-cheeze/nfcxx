@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'set'
+require_relative 'branch_profile'
 require_relative 'bytecode_ir'
 
 # CALL_INLINE: a statically bound call to a small leaf method becomes the callee's own instructions, compiled into the
@@ -165,11 +166,11 @@ class CodeGen
     when :JMP
       "    goto #{prefix}#{insn.jmp_addr.to_i};\n"
     when :JMPNOT
-      "    if (!mrb_test(r#{insn.reg.to_i + base})) goto #{prefix}#{insn.uint_operand.to_i};\n"
+      BranchProfile.branch(irep, insn, "!mrb_test(r#{insn.reg.to_i + base})", "#{prefix}#{insn.uint_operand.to_i}", '    ')
     when :JMPIF
-      "    if (mrb_test(r#{insn.reg.to_i + base})) goto #{prefix}#{insn.uint_operand.to_i};\n"
+      BranchProfile.branch(irep, insn, "mrb_test(r#{insn.reg.to_i + base})", "#{prefix}#{insn.uint_operand.to_i}", '    ')
     when :JMPNIL
-      "    if (mrb_nil_p(r#{insn.reg.to_i + base})) goto #{prefix}#{insn.uint_operand.to_i};\n"
+      BranchProfile.branch(irep, insn, "mrb_nil_p(r#{insn.reg.to_i + base})", "#{prefix}#{insn.uint_operand.to_i}", '    ')
     else
       compile_insn(insn.shift_regs(base), irep, d, idx, base)
     end

@@ -1,1 +1,1 @@
-host I/O requires the libuv runtime (MRBBC_LIBUV=1) (NotImplementedError)
+host I/O requires a host layer (MRBBC_HOST_IO=1) (NotImplementedError)

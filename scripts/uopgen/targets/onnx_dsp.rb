@@ -407,13 +407,25 @@ module UopGen
           s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
           raise Error, "#{node.name}: scales of data type #{s.dtype}" unless [OM::FLOAT, OM::FLOAT16].include?(s.dtype)
 
-          codes, sc = pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
+          Q4.check_shape(k, n)
+          raise Error, "#{node.name}: codes of #{w.nbytes} bytes, not #{n * k / 2}" unless w.nbytes == n * k / 2
+
+          # packed when the weights blob is written (DSPGraph.emit), so the model's packed weights are not all held at once
+          cb, sb = (n / 32) * (k / 32) * 512, (n / 32) * (k / 128) * 128
+          packed = nil
+          part = lambda do |i|
+            packed ||= pack_cached(w.data, s.data, k, n, s.dtype == OM::FLOAT16)
+            r = packed[i]
+            packed[i] = nil
+            packed = nil if packed.none?
+            r
+          end
           out = add_region.call(m * n * 2)
-          cr = add_region.call(codes.bytesize, codes)
-          sr = add_region.call(sc.bytesize, sc)
+          cr = add_region.call(cb, -> { part.call(0) })
+          sr = add_region.call(sb, -> { part.call(1) })
           nm, code, t = q4_kernel(m, k, n)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT,
-                                [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, codes.bytesize], [sr, 0, sc.bytesize]], [0], t)
+                                [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, cb], [sr, 0, sb]], [0], t)
           vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
         when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
           materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
@@ -647,8 +659,8 @@ module UopGen
           _, q, sc = tab
           nrow, rowlen = q.dims
           y = dest.call(oname, idx.dims + [rowlen], ni)
-          qr = add_region.call(q.data.bytesize, q.data)
-          sr = add_region.call(sc.data.bytesize, sc.data)
+          qr = add_region.call(q.nbytes, -> { q.data })
+          sr = add_region.call(sc.nbytes, -> { sc.data })
           nm, src, nt = OPS.gather_rows_i8(idx.n, nrow, rowlen)
           call.call(nm, src, [y.arg, [qr, 0, q.data.bytesize], [sr, 0, sc.data.bytesize], idx.arg], nt)
           vals[oname] = y

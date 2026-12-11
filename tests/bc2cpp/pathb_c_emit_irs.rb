@@ -9,6 +9,7 @@ require 'fileutils'
 require 'open3'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 require_relative '../../bc2cpp/tools/script_world/reference_ruby'
+require_relative 'mrbbc_harness'
 
 root = File.expand_path('../..', __dir__)
 out = File.expand_path(ARGV.fetch(0))
@@ -23,29 +24,27 @@ run = lambda do |*cmd, to:|
   File.binwrite(to, o) if to
 end
 
-paths = []
-# every 8th program of the lowering suite (sorted), and every 24th also for ILP32
-programs = Dir[File.join(root, 'tests/mrbbc/lower/*.rb')].sort
-programs.each_with_index do |rb, i|
-  next unless (i % 8).zero?
-
+# every 8th program of the lowering suite (sorted), and every 24th also for ILP32; then whole scripts as their native builds
+# are lowered: the emitter itself (the benchmark) and the QBE emitter. Each on its own thread (MrbbcHarness.map: the work
+# is processes), the IR paths in this order.
+programs = Dir[File.join(root, 'tests/mrbbc/lower/*.rb')].sort.each_with_index.select { |_, i| (i % 8).zero? }
+jobs = programs + %w[pathb-c-emit pathb-qbe-emit].map { |name| [name, nil] }
+paths = MrbbcHarness.map(jobs) do |rb, i|
+  if i.nil?
+    ir = File.join(out, "#{rb}.ir")
+    Dir.mktmpdir('pathb-c-emit-irs') do |dir|
+      File.binwrite(ir, ScriptWorldMrbbcBuild.lower_ir(sources: [File.join(root, "scripts/#{rb}.rb")], dir: dir, lower: lower))
+    end
+    next [ir]
+  end
   base = File.join(out, File.basename(rb, '.rb'))
   run.call(*ruby, mrbc, '-o', "#{base}.rite", rb, to: nil)
   run.call(lower, '--value=8', '--pointer=8', "#{base}.rite", to: "#{base}.ir")
-  paths << "#{base}.ir"
-  next unless (i % 24).zero?
+  next ["#{base}.ir"] unless (i % 24).zero?
 
   run.call(lower, '--value=4', '--pointer=4', '--no-ic', '--sym-ids', "#{base}.rite", to: "#{base}.p4.ir")
-  paths << "#{base}.p4.ir"
-end
-# whole scripts as their native builds are lowered: the emitter itself (the benchmark) and the QBE emitter
-%w[pathb-c-emit pathb-qbe-emit].each do |name|
-  ir = File.join(out, "#{name}.ir")
-  Dir.mktmpdir('pathb-c-emit-irs') do |dir|
-    File.binwrite(ir, ScriptWorldMrbbcBuild.lower_ir(sources: [File.join(root, "scripts/#{name}.rb")], dir: dir, lower: lower))
-  end
-  paths << ir
-end
+  ["#{base}.ir", "#{base}.p4.ir"]
+end.flatten
 # malformed text: an unclosed form, and a stray closing parenthesis
 File.write(File.join(out, 'bad_unclosed.ir'), "(module \"x\"\n  (function \"f\" (void) ()\n")
 File.write(File.join(out, 'bad_close.ir'), ")\n")

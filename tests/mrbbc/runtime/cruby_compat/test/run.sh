@@ -5,7 +5,8 @@
 # (app.rb) runs under CRuby and lowered by mrbbc. The two outputs must be the same.
 # Needs what the mrbbc backend needs (the pinned prism gem, a C compiler, the Onigmo library) and a CRuby with its headers.
 # RUBY_CMD overrides the command that runs bc2cpp (default `bundle exec ruby`); CRUBY is the CRuby that runs the expected
-# side (default `ruby`). MRBBC_GC_THRESHOLD=1 collects at every allocation in the lowered run.
+# side (default `ruby`). MRBBC_GC_THRESHOLD=1 collects at every allocation in the lowered run. CRUBY_COMPAT_ONLY=a,b runs
+# only the tests named. The released gems of gems.txt are fetched from rubygems.org (curl) on the first run.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cx=$(cd "$here/.." && pwd)
@@ -24,35 +25,70 @@ mkdir -p "$work"
 [ -n "${KEEP:-}" ] && echo "work: $work" >&2 || trap 'rm -rf "$work"' EXIT
 cflags=(-DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1)
 cc -std=gnu11 -O1 -w "${cflags[@]}" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
-cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
+cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -I"$onig_inc" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
 
 failed=0
-# run_one NAME EXT_DIR APP INIT: the extension's sources are EXT_DIR/*.c, its Init function Init_INIT
+# run_one NAME EXT_DIR APP INIT [SOURCES [CFLAGS...]]: the extension's sources are EXT_DIR/*.c (or the comma-separated
+# SOURCES), compiled with CFLAGS on both sides; its Init function Init_INIT
 run_one() {
-  local name=$1 ext=$2 app=$3 init=$4 w=$work/$1
+  local name=$1 ext=$2 app=$3 init=$4 srcs=${5:--} w=$work/$1
+  # CRUBY_COMPAT_ONLY=a,b runs only those tests
+  [ -n "${CRUBY_COMPAT_ONLY:-}" ] && [[ ",$CRUBY_COMPAT_ONLY," != *",$name,"* ]] && return 0
+  shift 4; [ $# -gt 0 ] && shift
+  local xflags=("$@") files=()
+  if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
   mkdir -p "$w/cruby" "$w/mrbbc"
-  # CRuby: mkmf builds the extension; the program runs with it required
-  cp "$ext"/*.c "$w/cruby/"
+  # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
+  # nio4r_ext.c includes ../libev/ev.c) resolves through the sibling directories of the extension, linked into $w
+  for s in "$ext"/../*/; do [ -d "$s" ] && ln -sfn "$(cd "$s" && pwd)" "$w/$(basename "$s")"; done
+  # CRuby: mkmf builds the extension (a generated extconf, never the gem's); the program runs with it required
+  cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
-  printf "require 'mkmf'\ncreate_makefile('%s')\n" "$init" > "$w/cruby/extconf.rb"
-  (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; return 1; }
-  "$cruby" -I"$w/cruby" -r"$init" "$app" > "$w/expected.txt" 2>&1 || true
+  # the extension's directory is on the include path too: a source that includes a sibling directory's header (json's generator)
+  # CPPFLAGS too: mkmf compiles a C++ source (.cc) with CXXFLAGS and CPPFLAGS, not CFLAGS
+  # a C++ source needs the C++ runtime's library (the gem's extconf has have_library('stdc++'), which is this flag)
+  # its directory is an rpath too: CRuby's own loader (nix) does not search the system's libraries
+  local cxxlib=""
+  for c in "${files[@]}"; do case "$c" in *.cc|*.cpp) cxxlib="\$LIBS << ' -lstdc++'; \$LDFLAGS << ' -Wl,-rpath,$(dirname "$(c++ -print-file-name=libstdc++.so.6)")'" ;; esac; done
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n%s\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "$cxxlib" "$init" > "$w/cruby/extconf.rb"
+  (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
+  # a test's lib/ directory (its stubs of the gem's Ruby files, empty; the layer's require is a no-op) is on CRuby's path only
+  local incs=(-I"$w/cruby")
+  [ -d "$(dirname "$app")/lib" ] && incs+=(-I"$(dirname "$app")/lib")
+  # the extension is loaded by the program's own require (feature NAME) when the test's app.rb does so, else before the program
+  local preload=(-r"$init")
+  grep -q "^require '$init'" "$app" && preload=()
+  "$cruby" "${incs[@]}" "${preload[@]}" "$app" > "$w/expected.txt" 2>&1 || true
   # mrbbc: the program lowered with the extension's method names as native ones, the extension built against the layer
-  natives=$(ruby "$cx/gen_names.rb" "$ext"/*.c | paste -sd, -)
+  natives=$(ruby "$cx/gen_names.rb" "${files[@]}" | paste -sd, -)
   # the dispatcher of the extension's calls by name (gen_send.rb) goes before the program
-  $ruby_cmd "$cx/gen_send.rb" bc2cpp/tools/mrbc_rb/bin/mrbc_rb build/mrbbc/mrbbc_lower "$w/mrbbc" "$ext"/*.c > "$w/mrbbc/program.rb"
+  $ruby_cmd "$cx/gen_send.rb" bc2cpp/tools/mrbc_rb/bin/mrbc_rb build/mrbbc/mrbbc_lower "$w/mrbbc" "${files[@]}" > "$w/mrbbc/program.rb"
   cat "$app" >> "$w/mrbbc/program.rb"
   BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
   build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
-  local objs=()
-  for c in "$ext"/*.c; do
-    cc -std=gnu11 -O1 -w "${cflags[@]}" -I"$cx" -I"$ext" -c "$c" -o "$w/mrbbc/$(basename "$c" .c).o"
-    objs+=("$w/mrbbc/$(basename "$c" .c).o")
+  local objs=() link=cc
+  for c in "${files[@]}"; do
+    # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
+    # API the layer lacks (-w would hide it)
+    case "$c" in
+      *.cc|*.cpp)
+        # a C++ source (unf_ext) is compiled by the C++ compiler and the program is linked by it (libstdc++)
+        link=c++
+        c++ -std=gnu++17 -O1 "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+          -o "$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
+      *)
+        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+          -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
+    esac
+    objs+=("$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o")
   done
-  cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "-DCX_INITS=X($init)" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
-  cc "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm -o "$w/mrbbc/app"
+  # the program's own require of the feature loads it (CX_FEATURES) when its app.rb requires it, else Init runs before the program
+  local driver_def=("-DCX_INITS=X($init)")
+  grep -q "^require '$init'" "$app" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)")
+  cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
+  $link "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true
   if diff -u "$w/expected.txt" "$w/out.txt"; then
     echo "cruby-compat $name: the lowered program with the extension matches CRuby ($(wc -l < "$w/out.txt") lines)"
@@ -64,4 +100,27 @@ run_one() {
 
 run_one cxtest "$here/cxtest" "$here/cxtest/app.rb" cxtest
 run_one erb-escape "${ERB_ESCAPE_DIR:-$here/erb_escape/ext}" "$here/erb_escape/app.rb" escape
+run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
+run_one regmatch "$here/regmatch" "$here/regmatch/app.rb" regmatch
+run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
+run_one apinext "$here/apinext" "$here/apinext/app.rb" apinext
+
+# the released gems of gems.txt: fetched once (checked by SHA-256), each test's app.rb run against its extension
+gems=${CRUBY_COMPAT_GEMS:-$root/build/cruby_compat/gems}
+mkdir -p "$gems"
+while read -r -u 3 test gem version sum dir init srcs extra; do
+  case "$test" in ''|'#'*) continue ;; esac
+  [ -n "${CRUBY_COMPAT_ONLY:-}" ] && [[ ",$CRUBY_COMPAT_ONLY," != *",$test,"* ]] && continue  # no fetch either
+  g=$gems/$gem-$version
+  if [ ! -d "$g/ext" ]; then
+    curl -fsSL --retry 3 -o "$gems/$gem-$version.gem" "https://rubygems.org/downloads/$gem-$version.gem" ||
+      { echo "FAIL cruby-compat $test: fetching $gem $version failed" >&2; failed=1; continue; }
+    if [ "$(sha256sum "$gems/$gem-$version.gem" | cut -d' ' -f1)" != "$sum" ]; then
+      echo "FAIL cruby-compat $test: $gem-$version.gem does not match its SHA-256" >&2; failed=1; continue
+    fi
+    rm -rf "$g.tmp" && mkdir -p "$g.tmp" && tar -xOf "$gems/$gem-$version.gem" data.tar.gz | tar -xz -C "$g.tmp" && mv "$g.tmp" "$g"
+  fi
+  # shellcheck disable=SC2086
+  run_one "$test" "$g/$dir" "$here/$test/app.rb" "$init" "$srcs" $extra
+done 3< "$here/gems.txt"
 exit $failed

@@ -290,7 +290,15 @@ builtin-name checks.
 **The compile step.** `PipelineCompiler` runs `mrbc_rb` and then `mrbbc_lower --module` as programs. It stands in for a
 compiler built into the host: an in-process mrbc_rb and lowerer implement `Compiler::compile` with the same request (the
 source, the bases, the external names) and give the IR text back. A module's IR stays loaded. A later module can be
-compiled too (the tier's `compile` of its IR), but the World does not do that yet.
+compiled too: with `NFCAST_RB_WORLD_TIER=background` or `sync` the World gives each module the compiled tier
+(WORLD_TIER in `nfcast_rb_world.hpp`). `sync` compiles every load first, which is slow for a game's hundred scripts;
+`background` compiles only the modules that run hot, one at a time.
+With `NFCAST_RB_IR_CACHE=DIR`, `PipelineCompiler` keeps each request's IR in `DIR` and runs neither program for the same
+one again (IR_CACHE in `nfcast_rb_world.hpp`). Entries are never removed.
+
+**A compiled module.** `World::adopt` takes a module compiled ahead of time and linked into the host, such as an engine
+that the loaded sources subclass and override (AOT_MODULE in `nfcast_rb_world.hpp`). It is lowered in module mode, so its
+calls pass other modules' numbers on; a closed program cannot be adopted.
 
 **Limits.** These hold for the World only.
 - One World per process.

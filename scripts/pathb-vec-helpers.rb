@@ -81,8 +81,9 @@ module PathbVecHelpers
     return [nil, nil] unless File.file?(list)
     types = []
     helpers = []
-    File.foreach(list, chomp: true) do |l|
-      f = l.split("\t", -1)
+    # (the file's lines from File.read, not File.foreach: the compiled pathb-cc, scripts/nfcxx-mrbbc.rb, takes this form)
+    File.read(list).each_line do |l|
+      f = l.chomp.split("\t", -1)
       if f[0] == "T" then types << f[1]
       elsif f[0] == "H" && f.length >= 5 then helpers << Helper.new(f[1], f[2], f[3], f[4], {})
       end
@@ -109,7 +110,7 @@ module PathbVecHelpers
       return [obj, nil] if ok
       progress = false
       first = nil
-      File.foreach(err) do |e|
+      File.read(err).each_line do |e|
         next unless e.include?(": error: ")
         first ||= e.strip
         m = e.match(/:(\d+):\d+: error: the (.+?) argument must be an? (\d+)-bit immediate/)

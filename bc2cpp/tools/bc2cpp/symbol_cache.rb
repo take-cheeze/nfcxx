@@ -2,6 +2,7 @@
 
 require 'set'
 require_relative 'branch_hints'
+require_relative 'branch_profile'
 require_relative 'presym_spelling'
 
 # SYMBOL_CACHE: generated C++ used to spell every ivar/constant/method name and
@@ -979,7 +980,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
       #else
       #define BC2CPP_NOIPA [[gnu::noipa, maybe_unused]]
       #endif
-      #endif#{"\n#{BranchHints.prelude.chomp}" if BranchHints.on?}
+      #endif#{"\n#{BranchHints.prelude.chomp}" if BranchHints.on?}#{"\n#{BranchProfile.prelude.chomp}" if BranchProfile.marks?}
       // A bytecode pool string's value. Its own helper, so the static dispatch proof can tell it from a folded
       // constant's value (static_dispatch_registrations.rb, POOL_STRING_VALUE).
       template<size_t N> static inline mrb_value bc2cpp_pool_str(mrb_state* M, const char (&s)[N]) {

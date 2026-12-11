@@ -28,9 +28,19 @@
 #define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
 #endif
 #include "mrbrt.h"
+/* the runtime's names of the state the lowered code reaches by name (mrbrt.h, RT_DIRECT) */
+#define gc_top mrbbc_rt_gc_top
+#define pending_alias_owner mrbbc_rt_alias_owner
+#define unwind_pending mrbbc_rt_unwind_pending
+#define ivar_epoch mrbbc_rt_ivar_epoch
+#define meth_epoch mrbbc_rt_meth_epoch
+#define mrbbc_fret_req mrbbc_rt_fret_req
+#define mrbbc_fret_given mrbbc_rt_fret_given
+#define mrbbc_fret_d mrbbc_rt_fret_d
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
 #include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
+#include <fcntl.h> /* the open flags of a child's redirection to a file (spawn(..., out: PATH)) */
 #endif
 
 #include <setjmp.h>
@@ -102,8 +112,18 @@ double mrbbc_crm_pow(double x, double y);
  * is the word after the header, so the MV keeps the address the object was allocated at. The kind says how the collector
  * traverses the object and which buffers it owns (freed with it). size is what the object counts for the threshold: its
  * payload and the buffers it owns, which grow with them (gc_grow). See "the collector" below. */
+/* The walking pool (MRBBC_GC_WALK, mrbrt.c's pool section): objects are found by walking the chunks, so the header has no
+ * link (the free list's link is the first payload word then). Every other allocator keeps the list (next). Both headers
+ * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
+#if MRBBC_GC_MMTK || MRBBC_GC_CONSERVATIVE || (MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) || defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_WALK 0
+#else
+#define MRBBC_GC_WALK 1
+#endif
 typedef struct GCHdr {
+#if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
+#endif
   uint32_t size;
   uint8_t kind;
   uint8_t marked : 1;
@@ -120,13 +140,15 @@ typedef struct GCHdr {
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
   uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
+  /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
+  uint8_t weakd : 1;
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -220,6 +242,7 @@ typedef struct MHash {
  * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
  * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
 typedef struct MDef {
+  struct MDef *next; /* first, where MRun has it: a list holds both */
   const char *name;
   long sym;
   int id;
@@ -239,8 +262,18 @@ typedef struct MDef {
   struct MClass *dm_owner;
   long dm_sym;
   int dm_kind;
-  struct MDef *next;
 } MDef;
+
+/* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
+ * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
+ * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
+ * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
+typedef struct MRun {
+  struct MDef *next;
+  const char *const *names;
+  const unsigned char *info;
+  int n, vis;
+} MRun;
 
 /* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
 static inline void dm_copy(MDef *dst, const MDef *src) {
@@ -285,6 +318,7 @@ typedef struct MClass {
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
   int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
+  int is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
   MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
   int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
@@ -337,7 +371,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
-       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR,
+       BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
+       BC_WEAKREF_REF_ERROR,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
@@ -488,7 +523,6 @@ int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
 #if MRBBC_SEPARATE_GEMS
 extern RT_SHARED int unwind_break;
 extern RT_SHARED MV *unwind_home;
-extern RT_SHARED int unwind_pending;
 #endif
 RT_SHARED void *alloc(size_t n);
 RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);

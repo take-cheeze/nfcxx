@@ -20,12 +20,10 @@
 # Base64 through pack("m0"): the base64 gem is not a default gem from Ruby 3.4
 require "open3"
 require "rbconfig"
-require "tmpdir"
 require_relative "pathb-egraph"
 require_relative "pathb-ssa-qbe"
 require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
-require "digest"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
@@ -47,8 +45,10 @@ def normalise_const!(x)
 end
 
 # ILP32 (a 32-bit target, see below): the IR's long and unsigned_long are int and unsigned_int, read as such from the start so that
-# a literal is brought into its range as a 32-bit type. Plain tokens only: a name is quoted.
+# a literal is brought into its range as a 32-bit type. Plain tokens only: a name is quoted. LLP64 (Windows x64, the front end's
+# --target=mingw64: (long 4) with (pointer 8)) reads them the same way, with 64-bit pointers.
 $ilp32 = false
+$llp64 = false
 
 def read_forms(text)
   stack = []
@@ -69,9 +69,9 @@ def read_forms(text)
       cur << Str.new(t)
     elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
       cur << Ref.new(t[0], t[1..])
-    elsif $ilp32 && t == "long"
+    elsif ($ilp32 || $llp64) && t == "long"
       cur << "int"
-    elsif $ilp32 && t == "unsigned_long"
+    elsif ($ilp32 || $llp64) && t == "unsigned_long"
       cur << "unsigned_int"
     else
       cur << t
@@ -189,8 +189,8 @@ def qbe_target
 end
 
 def host_qbe_target
-  apple = RbConfig::CONFIG["host_os"].include?("darwin")
-  if %w[arm64 aarch64].include?(RbConfig::CONFIG["host_cpu"])
+  apple = pathb_host_config("host_os").include?("darwin")
+  if %w[arm64 aarch64].include?(pathb_host_config("host_cpu"))
     apple ? "arm64_apple" : "arm64"
   else
     apple ? "amd64_apple" : "amd64_sysv"
@@ -241,6 +241,21 @@ def asm_helper(name, target)
             "\tleaq #{sym}@tlsgd(%rip), %rdi", "\t.value 0x6666", "\trex64", "\tcall __tls_get_addr@PLT", "\taddq $8, %rsp",
             "\tret", "\t.size #{fn}, .-#{fn}"]
   end
+  if target == "amd64_win"
+    # Windows x64 (PE/COFF): no ELF symbol type or size; check's argument is in %ecx, and abort gets its shadow space
+    error_exit("no thread-local variables on Windows x64 (#{name})") if name.start_with?("tlsaddr:")
+    # Each helper is a COMDAT section of its own (as win_comdat! makes the weak definitions): a PE .weak definition in
+    # two objects is a duplicate .weak.SYM.ANCHOR symbol.
+    lines = ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") }.reject { |l| l.start_with?("\t.type ", "\t.size ") }
+    sym = lines.find { |l| l.start_with?("\t.weak ") }.split[1]
+    lines = lines.flat_map do |l|
+      next ["\t.section .text$#{sym},\"xr\"", "\t.linkonce discard"] if l == "\t.text"
+      next ["\t.globl #{sym}"] if l == "\t.weak #{sym}"
+
+      [l]
+    end
+    return lines.map { |l| l.sub("testl %edi, %edi", "testl %ecx, %ecx").sub("subq $8, %rsp", "subq $40, %rsp") }
+  end
   return ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") } unless arm64_target?(target)
   sym, body = ARM64_HELPERS.fetch(name) { error_exit("no arm64 assembly helper for #{name}") }
   apple = arm64_apple?(target)
@@ -280,6 +295,54 @@ def hidden_result_asm(il, target)
   lines
 end
 
+# Windows x64 (amd64_win): a weak definition (an inline function, a template instance, their local statics) is a COMDAT
+# section of its own, .text$SYM (.data$SYM, .bss$SYM) with `.linkonce discard`, as MinGW gcc emits it: the linker keeps one
+# copy. A PE .weak definition is a weak external with a default (.weak.SYM.ANCHOR), which GNU ld resolves wrongly against
+# libstdc++'s COMDAT copies of the same functions (calls of std::string's inline members went astray). The section line
+# of each such symbol (the .text/.data/.bss QBE writes before its .balign/.globl/label) becomes the COMDAT one, and the
+# `\t.text` the exception table writes after the function's LSDA (emit.c ehtabend) returns to it. Gas puts the unwind data
+# (.pdata/.xdata) of a function in a COMDAT section into sections associated with it. The names are returned: their
+# .weak lines are left out (weak_lines), since the symbols are .globl in their COMDAT sections.
+def win_comdat!(asm, il)
+  weak = il.scan(/^# pathb-weak (\S+)$/).flatten.to_h { |s| [s, true] }
+  lines = asm.lines
+  done = {}
+  cur = nil   # the COMDAT text section of the function being copied
+  lines.each_with_index do |line, i|
+    if cur && line == "\t.text\n"
+      lines[i] = "\t#{cur}\n"
+      next
+    end
+    cur = nil if line.start_with?("/* end function ")
+    next unless line.start_with?(".globl ")
+
+    sym = line.split[1]
+    next unless weak.key?(sym) && lines[i + 1] == "#{sym}:\n"
+
+    # the nearest section directive of the three lines above (a while loop: the compiled helper has no blockless downto)
+    j = nil
+    k = i - 1
+    lo = [i - 3, 0].max
+    while k >= lo
+      if lines[k].match?(/\A\.(text|data|bss)\n\z/)
+        j = k
+        break
+      end
+      k -= 1
+    end
+    next unless j
+
+    kind = lines[j].strip.delete_prefix(".")
+    flags = { "text" => "xr", "data" => "dw", "bss" => "bw" }.fetch(kind)
+    sect = ".section .#{kind}$#{sym},\"#{flags}\""
+    lines[j] = "#{sect}\n.linkonce discard\n"
+    cur = sect if kind == "text"
+    done[sym] = true
+  end
+  asm.replace(lines.join)
+  done
+end
+
 # The assembly directives for the markers in the IL: `# pathb-weak SYM` gives `.weak SYM` (QBE has no weak linkage), and
 # `# pathb-asm NAME` appends that helper. TARGET is the QBE target the assembly is for.
 def marker_asm(il, target, qbe_asm)
@@ -290,7 +353,9 @@ def marker_asm(il, target, qbe_asm)
     il.scan(/^# pathb-alias \S+ (\S+) /).flatten.each { |name| defined["_" + name] = true }
     il.scan(/^# pathb-hidden-entry (\S+) /).flatten.each { |name| defined["_" + name] = true }
   end
-  weak = il.scan(/^# pathb-weak (\S+)$/).flatten.uniq.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !arm64_apple?(target)) }
+  comdat = target == "amd64_win" ? win_comdat!(qbe_asm, il) : {}
+  weak = il.scan(/^# pathb-weak (\S+)$/).flatten.uniq.reject { |sym| comdat.key?(sym) }
+  weak = weak.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !arm64_apple?(target)) }
   helpers = il.scan(/^# pathb-asm (\S+)$/).flatten.uniq.flat_map { |h| asm_helper(h, target) }
   # `# pathb-alias KIND NAME TARGET [weak]` (one per IR alias form, from scripts/pathb-qbe-emit.rb's append_weak): a
   # global symbol NAME that is TARGET, typed by KIND (function, object or ifunc). QBE has no aliases, so this is the .set.
@@ -307,12 +372,19 @@ def marker_asm(il, target, qbe_asm)
   end
   # `# pathb-startup SECTION PRIO SYM`: a (constructor)/(destructor) function's pointer in .init_array/.fini_array, as
   # scripts/pathb-qbe-emit.rb's emit_startup_tables does (one entry per function; a priority P goes to SECTION.PPPPP).
-  startup = il.scan(/^# pathb-startup (\S+) (\d+) (\S+)$/).map do |sect, prio, sym|
+  startup = il.scan(/^# pathb-startup (\S+) (\d+) (\S+)$/).flat_map do |sect, prio, sym|
     # Mach-O (Apple): the table is the __mod_init_func / __mod_term_func section that dyld runs, its entries name the
     # underscore symbols QBE gives every function, and the priority is not kept (Mach-O runs them in link order).
     if target.end_with?("_apple")
       mo = sect == ".fini_array" ? ["__DATA,__mod_term_func", "mod_term_funcs"] : ["__DATA,__mod_init_func", "mod_init_funcs"]
       next ["\t.section #{mo[0]},#{mo[1]}", "\t.balign 8", "\t.quad _#{sym}"]
+    end
+    # Windows x64 (MinGW): the C runtime runs .ctors and .dtors (__main, __do_global_ctors), not .init_array; a priority P
+    # is .ctors.(65535-P), as MinGW gcc writes it (the linker sorts the sections, and the CRT runs .ctors backwards).
+    if target == "amd64_win"
+      ws = sect == ".fini_array" ? ".dtors" : ".ctors"
+      ws += format(".%05d", 65_535 - prio.to_i) if prio.to_i != 0
+      next ["\t.section #{ws},\"w\"", "\t.balign 8", "\t.quad #{sym}"]
     end
     sect = sect + format(".%05d", prio.to_i) if prio.to_i != 0
     # .balign, not .align: on aarch64 GNU as reads .align's operand as a power of two, so .align 8 aligned the table to 256
@@ -320,7 +392,7 @@ def marker_asm(il, target, qbe_asm)
     $target32 ? ["\t.section #{sect},\"aw\"", "\t.balign 4", "\t.long #{sym}"] : ["\t.section #{sect},\"aw\"", "\t.balign 8", "\t.quad #{sym}"]
   end
   texts = il.scan(/^# pathb-text (\S+)$/).flatten.uniq.map { |b| b.unpack1("m0") }
-  (weak + helpers + aliases + startup.flatten(1) + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
+  (weak + helpers + aliases + startup + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
 end
 
 # The SSA text of the module's forms, from scripts/pathb-ssa.rb's convert_module, run in this process (the IR file is read
@@ -442,19 +514,16 @@ def collect_symbol_refs(x, out)
   end
 end
 
-# The assembly of the QBE IL text, or nil with the QBE error text in `err`.
+# The assembly of the QBE IL text, or nil with the QBE error text in `err`. QBE reads the IL from its standard input (no
+# temporary file: the native build of this script has no Dir.mktmpdir).
 def assemble(il)
-  Dir.mktmpdir("pathb-ssa-build") do |dir|
-    path = File.join(dir, "module.qbe")
-    File.write(path, il)
-    File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
-    qbe_args = ENV.key?("PATHB_QBE_TARGET") && !$target32 ? ["-t", qbe_target] : []
-    qbe_args += $qbe_flags
-    asm, err, st = Open3.capture3(qbe_binary, *qbe_args, path)
-    return [nil, err] unless st.success?
+  File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
+  qbe_args = ENV.key?("PATHB_QBE_TARGET") && !$target32 ? ["-t", qbe_target] : []
+  qbe_args += $qbe_flags
+  asm, err, st = Open3.capture3(qbe_binary, *qbe_args, "-", stdin_data: il)
+  return [nil, err] unless st.success?
 
-    [asm, nil]
-  end
+  [asm, nil]
 end
 
 output = nil
@@ -511,11 +580,11 @@ Qbe.debug_lines = debug_lines
 Qbe.pic = pic
 Qbe.trap_checks = trap_checks
 Qbe.no_pie = no_pie && !pic   # -fPIC wins
-Qbe.darwin = RbConfig::CONFIG["host_os"].include?("darwin")
+Qbe.darwin = pathb_host_config("host_os").include?("darwin")
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
-Qbe.aarch64 = %w[aarch64 arm64].include?(RbConfig::CONFIG["host_cpu"])
+Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
+Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
 # QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
 Qbe.xadd = !Qbe.aarch64
 Qbe.cmpxchg = !Qbe.aarch64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
@@ -525,7 +594,11 @@ Qbe.jtab = !Qbe.aarch64
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
 # (Qbe.ptr32) and long is int (read_forms). The target is named by --target= (nfcc: i386_regparm3 for -mregparm=3, else i386).
-$ilp32 = File.open(file) { |io| io.gets.to_s.include?("(pointer 4)") }
+ir_text = File.read(file)
+first_line = ir_text[0, ir_text.index("\n") || ir_text.size]
+$ilp32 = first_line.include?("(pointer 4)")
+$llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
+error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
 end
@@ -540,7 +613,8 @@ end
 # The x87 ABI thunks (`(x87-thunk ...)` forms: long double through the x87 helpers) are generated by scripts/
 # pathb-x87-thunks.rb for the symbols the IL uses. A reference to a thunk with no matching form is refused (see below).
 # Each input is parsed once: the IR file (the data, alias, x87 and live-name forms) and the SSA text (the globals and functions).
-ir_forms = read_forms(File.read(file))
+ir_forms = read_forms(ir_text)
+ir_text = nil
 # The kernel's .head.text (__head: head64.c's __startup_64) runs identity-mapped, before the kernel's page tables: the addresses it
 # computes (`_text - __START_KERNEL_map`) must be the link-time ones, which gcc's kernel model writes as absolute immediates, while
 # QBE's default is `leaq sym(%rip)`, the run-time address. A unit with a function in that section is assembled with qbe -A (absolute
@@ -666,7 +740,10 @@ File.write($il_path, il) if $il_path
 def assemble_split(il, file)
   mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s
   return [*assemble(il), il] if mb.empty? || mb.to_f <= 0
-  tag = Digest::MD5.hexdigest(File.basename(file.to_s))[0, 8]
+  # the unit's tag: FNV-1a (32-bit) of the file's name, in hex (Digest is not in the native build of this script)
+  h = 0x811c9dc5
+  File.basename(file.to_s).each_byte { |b| h = ((h ^ b) * 0x01000193) & 0xffffffff }
+  tag = format("%08x", h)
   chunks, full = PathbSsaSplit.split_module(il, (mb.to_f * 1_000_000).to_i, tag)
   return [*assemble(il), il] if chunks.length == 1
   asms = []

@@ -36,7 +36,20 @@ module NfcxxMrbbc
   # (its Ruby loader). status: true when the entry's last expression is the process status (MRBBC_RETURN_STATUS). script: the
   # Ruby script the driver would otherwise run as a subprocess (NfcxxBody#script_cmd), or nil for a helper the driver calls
   # in-process.
-  Helper = Struct.new(:name, :var, :build, :stale, :status, :script, keyword_init: true)
+  # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
+  # class)
+  class Helper
+    attr_reader :name, :var, :build, :stale, :status, :script
+
+    def initialize(name:, var:, build:, stale:, status:, script: nil)
+      @name = name
+      @var = var
+      @build = build
+      @stale = stale
+      @status = status
+      @script = script
+    end
+  end
 
   HELPER_LIST = [
     Helper.new(name: "nfcxx-sanitize", var: "NFCXX_SANITIZE_BACKEND",
@@ -75,20 +88,53 @@ module NfcxxMrbbc
                build: %w[scripts/nfcxx-eccp-run.rb scripts/nfcxx-eccp-run-main.rb], stale: [],
                status: true, script: "nfcxx-eccp-run.rb"),
     Helper.new(name: "nfcxx-modules-plan", var: "NFCXX_MODULES_PLAN_BACKEND",
-               build: %w[scripts/driver-state.rb scripts/nfcxx-modules-plan.rb scripts/nfcxx-modules-plan-main.rb], stale: [],
+               build: %w[scripts/driver-state.rb scripts/nfcxx-modscan-core.rb scripts/nfcxx-modules-plan.rb
+                         scripts/nfcxx-modules-plan-main.rb], stale: [],
                status: true, script: "nfcxx-modules-plan.rb"),
     Helper.new(name: "nfcxx-second-pass", var: "NFCXX_SECOND_PASS_BACKEND",
                build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-second-pass.rb scripts/nfcxx-second-pass-main.rb],
                stale: [], status: true, script: "nfcxx-second-pass.rb"),
     # scripts/pathb-ir-opt.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit: pathb-cc.rb runs the executable for
-    # an IR of up to PATHB_IR_OPT_MAX bytes (docs/notes/mrbbc-pathb-speed.md: faster than CRuby there, startup included, and
-    # slower on the largest inputs)
+    # an IR of up to NFCXX_IR_OPT_MRBBC_MAX bytes (default 2.5 MiB; docs/notes/mrbbc-pathb-speed.md: faster than CRuby there,
+    # startup included, and slower, with a much larger heap, on a real library's units)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
                status: false, script: "pathb-ir-opt.rb"),
     # scripts/pathb-qbe-emit.rb, the Ruby emitter of scripts/pathb-cc.rb (--emitter=mruby), which otherwise runs it under CRuby
     # (scripts/mrb.rb): the executable is faster at every size (docs/notes/mrbbc-pathb-speed.md)
     Helper.new(name: "pathb-qbe-emit", var: "NFCXX_PATHB_QBE_EMIT_BACKEND", build: %w[scripts/pathb-qbe-emit.rb], stale: [],
                status: false, script: "pathb-qbe-emit.rb"),
+    # The pieces of every compile that ran as their own Ruby processes (docs/notes/mrbbc-driver-helpers.md): the driver's two
+    # planners (scripts/nfcxx.rb runs them on each command line) and the runner of a Path B plan, the Path B compile of each
+    # unit and its front-end stage, the gcc backend's C compiler (eccp's, through NFCXX_CC), and the link's two runtime
+    # archives (pathb-ldrt, ehshim).
+    Helper.new(name: "nfcxx-gcc-plan", var: "NFCXX_GCC_PLAN_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/driver-state.rb scripts/ecp-arg.rb scripts/nfcxx-linkargs.rb
+                         scripts/nfcxx-depmode.rb scripts/nfcxx-mrbbc.rb scripts/nfcxx-gcc-plan.rb scripts/nfcxx-gcc-plan-main.rb],
+               stale: [], status: true, script: "nfcxx-gcc-plan.rb"),
+    Helper.new(name: "nfcxx-pathb", var: "NFCXX_PATHB_PLAN_BACKEND",
+               build: %w[scripts/driver-state.rb scripts/nfcxx-objname.rb scripts/nfcxx-isa-macros.rb scripts/nfcxx-mrbbc.rb
+                         scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
+    Helper.new(name: "nfcxx-run", var: "NFCXX_RUN_BACKEND", build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-run.rb],
+               stale: [], status: false, script: "nfcxx-run.rb"),
+    Helper.new(name: "pathb-cc", var: "NFCXX_PATHB_CC_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/nfcxx-mrbbc.rb scripts/pathb-vec-helpers.rb scripts/pathb-cc.rb], stale: [],
+               status: false, script: "pathb-cc.rb"),
+    Helper.new(name: "pathb-dump", var: "NFCXX_PATHB_DUMP_BACKEND", build: %w[scripts/host-sys.rb scripts/pathb-dump.rb],
+               stale: [], status: false, script: "pathb-dump.rb"),
+    Helper.new(name: "gcc-cc", var: "NFCXX_GCC_CC_BACKEND", build: %w[scripts/gcc-cc.rb], stale: [], status: false,
+               script: "gcc-cc.rb"),
+    Helper.new(name: "pathb-ldrt", var: "NFCXX_PATHB_LDRT_BACKEND", build: %w[scripts/pathb-ldrt.rb], stale: [], status: false,
+               script: "pathb-ldrt.rb"),
+    Helper.new(name: "ehshim", var: "NFCXX_EHSHIM_BACKEND", build: %w[scripts/ehshim.rb], stale: [], status: false,
+               script: "ehshim.rb"),
+    # scripts/pathb-ssa-build, the SSA route of scripts/pathb-cc.rb (the default emitter): the IR through pathb-ssa.rb's
+    # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
+    # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 1 MiB; the same note).
+    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND",
+               build: %w[scripts/pathb-ssa.rb scripts/pathb-nothrow.rb scripts/pathb-egraph.rb scripts/pathb-ssa-qbe.rb
+                         scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
+                         scripts/pathb-ssa-build],
+               stale: [], status: false, script: "pathb-ssa-build"),
     # (add further helpers here, one entry each)
   ].freeze
 
@@ -152,7 +198,10 @@ module NfcxxMrbbc
     built = File.mtime(exe)
     lines = File.read(stamp_path(exe)).split("\n")
     return false unless lines[0] == STAMP_HEADER && lines[1].to_s.start_with?("digest ")
-    lines.drop(2).all? { |path| File.mtime(path.start_with?("/") ? path : File.join(root, path)) <= built }
+    lines.drop(2).all? do |path|
+      full = path.start_with?("/") ? path : File.join(root, path)
+      File.mtime(full) <= built
+    end
   rescue SystemCallError
     false
   end
@@ -235,7 +284,7 @@ module NfcxxMrbbc
     return nil if mode == "ruby"
 
     base = File.basename(script.to_s)
-    helper = BUILDS.each_value.find { |h| h.script == base }
+    helper = BUILDS.values.find { |h| h.script == base }
     own = File.join(ROOT, "scripts", base)
     listed = helper && File.file?(script.to_s) && File.identical?(script.to_s, own)
     if mode == "mrbbc"
