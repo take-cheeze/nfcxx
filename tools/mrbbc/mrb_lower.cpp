@@ -13190,6 +13190,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (pend_leave != 0) run_stops.insert(pend_leave);
     }
   };
+  // A singleton definition on self wins lookup until another instruction can change it.
+  auto direct_self_def = [&](std::size_t at, const std::string &name, unsigned argc) -> int {
+    make_run_stops();
+    const auto *region = region_at(insns[at].pc);
+    while (at != 0 && run_stops.count(insns[at].pc) == 0) {
+      const auto &prev = insns[--at];
+      if (region_at(prev.pc) != region || prev.args.empty() || prev.args.front() == 0) break;
+      if (prev.op == mrb::OP_SDEF) {
+        if (at == 0 || run_stops.count(prev.pc) != 0 ||
+            !self_copy(insns[at - 1], prev.args[0])) break;
+        if (sym_at(irep, prev.args[1], prev.pc) != name) continue;
+        const auto &target = child_at(irep, prev.args[2], prev.pc);
+        const auto params = params_of(target);
+        return fast_params(params) && params.req == static_cast<long>(argc) && sh.pruned.count(&target) == 0
+                   ? sh.method_ids.at(&target)
+                   : -1;
+      }
+      if (!reg_overwritten(at, prev.args[0]) || prev.op == mrb::OP_TDEF) break;
+    }
+    return -1;
+  };
   auto def_run = [&](std::size_t idx, std::vector<DefRow> &rows) {
     if (!def_row_fits(rows[0])) return idx + 1;
     make_run_stops();
@@ -15208,6 +15229,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         std::string name = method_name(x[1]);
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
+        if (!g_module_mode && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
+            (kind == Kind::Main || kind == Kind::Class) && vsites.calls.count(idx) == 0) {
+          const int id = direct_self_def(idx, name, n);
+          if (id >= 0) {
+            const auto ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+            const auto blk = nil_block(c, "nil" + std::to_string(in.pc));
+            c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
+            const std::string target = "(const int " + num(id) + ")";
+            esc_send_hook(c, target, name, x[0], n);
+            stk_send_hook(c, target, name, x[0], n, ca.argv);
+            c.line(method_call(sh, id, ca.argv, c.reg(x[0]) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+            emit_unwind_check(c);
+            break;
+          }
+        }
+
         // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
         // builtin), unless it takes the run-time accessors' dispatch below (which clears this): its name goes in sh.shadow
         struct ShadowName {
