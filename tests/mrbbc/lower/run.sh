@@ -555,10 +555,10 @@ else
   fail=1
 fi
 
-# A native entry roots its body and dependencies, and dispatches only after a lookup.
+# A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
-    '--entry-point=Game#frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
+    '--entry-point=Game#frame' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
        entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
@@ -570,6 +570,17 @@ if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
 else
   echo "FAIL entry point: expected a rooted, guarded native call and rejection of a missing method"
   fail=1
+fi
+
+if [ "$BACKEND" = c ] && [ "$TARGET" = host ] && [ "$(uname -s)" = Linux ]; then
+  # shellcheck disable=SC2086
+  if ! c_emit "$work/entry.ir" > "$work/entry.c" ||
+    ! $CC -std=c99 $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -Wl,--wrap=mrbbc_find_any \
+      -o "$work/cached-entry" "$work/entry.c" "$dir/embed/cached_entry.c" "$work/mrbrt.o" "$onig_lib" -lm $RT_LIBS ||
+    ! "$work/cached-entry"; then
+    echo "FAIL cached entry: expected lookup on first call and after a method change"
+    fail=1
+  fi
 fi
 
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
