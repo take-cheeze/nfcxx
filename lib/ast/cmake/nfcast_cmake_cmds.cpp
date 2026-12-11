@@ -1079,6 +1079,11 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
 // CMAKE_SIZEOF_VOID_P and CMAKE_LIBRARY_ARCHITECTURE, set once a C or C++ language is enabled, as CMake does: the
 // Debian/Ubuntu multiarch directory (lib/<arch>) when the host has it.
 void enable_library_arch(Impl& I, Task& t) {
+  // the compilers, as CMake defaults them when C or CXX is enabled (a cache entry: a -D value or a toolchain file's wins)
+  if (!I.cache.count("CMAKE_C_COMPILER"))
+    I.cache["CMAKE_C_COMPILER"] = CacheEntry{std::getenv("CC") ? std::getenv("CC") : "cc", "FILEPATH", "C compiler.", {}};
+  if (!I.cache.count("CMAKE_CXX_COMPILER"))
+    I.cache["CMAKE_CXX_COMPILER"] = CacheEntry{std::getenv("CXX") ? std::getenv("CXX") : "c++", "FILEPATH", "C++ compiler.", {}};
   I.set_var(t, "CMAKE_SIZEOF_VOID_P", std::to_string(sizeof(void*)));  // the host's pointer size, as CMake reports it
   const char* arch = nullptr;
 #if defined(__linux__) && defined(__x86_64__)

@@ -1419,8 +1419,7 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   // for (no compiler is run): the same values as CMake on this host with the same compiler (the CMAKE_CXX_* ones are
   // what CMake reports for c++, not a path). They are what the usual checks and macro configurations branch on.
   // The compilers the generator uses: CXX and CC from the environment, else c++ and cc.
-  put("CMAKE_CXX_COMPILER", std::getenv("CXX") ? std::getenv("CXX") : "c++");
-  put("CMAKE_C_COMPILER", std::getenv("CC") ? std::getenv("CC") : "cc");
+  // (CMAKE_C_COMPILER and CMAKE_CXX_COMPILER are set when a language is enabled: enable_library_arch)
 #if defined(__clang__)
   put("CMAKE_CXX_COMPILER_ID", "Clang");
   put("CMAKE_C_COMPILER_ID", "Clang");

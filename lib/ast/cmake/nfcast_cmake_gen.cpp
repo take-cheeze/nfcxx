@@ -240,7 +240,9 @@ class Ninja {
     if (name.empty()) name = tg->name;
     if (ty == "EXECUTABLE") {
       std::string dir = output_dir(tg, "RUNTIME_OUTPUT_DIRECTORY", "CMAKE_RUNTIME_OUTPUT_DIRECTORY");
-      return dir + "/" + name + prop_or(tg, "SUFFIX");
+      std::string suffix = prop_or(tg, "SUFFIX");  // the target's SUFFIX, else the toolchain's (Emscripten: .js)
+      if (suffix.empty()) suffix = topvar("CMAKE_EXECUTABLE_SUFFIX").value_or("");
+      return dir + "/" + name + suffix;
     }
     if (ty == "STATIC_LIBRARY") {
       std::string dir = output_dir(tg, "ARCHIVE_OUTPUT_DIRECTORY", "CMAKE_ARCHIVE_OUTPUT_DIRECTORY");
@@ -543,7 +545,10 @@ class Ninja {
     if (tg->type == "EXECUTABLE") {
       rule(rname, "  command = " + value_escape(cmd) + " $FLAGS $LINK_FLAGS $in -o $out $LINK_LIBRARIES\n  description = Linking " + lang + " executable $out");
     } else if (tg->type == "STATIC_LIBRARY") {
-      rule(rname, "  command = rm -f $out && ar qc $out $in && ranlib $out\n  description = Linking " + lang + " static library $out");
+      // CMAKE_AR and CMAKE_RANLIB (the toolchain's emar and emranlib for Emscripten), else ar and ranlib
+      const std::string ar = topvar("CMAKE_AR").value_or("ar"), ranlib = topvar("CMAKE_RANLIB").value_or("ranlib");
+      rule(rname, "  command = rm -f $out && " + value_escape(shell_word(ar)) + " qc $out $in && " +
+                      value_escape(shell_word(ranlib)) + " $out\n  description = Linking " + lang + " static library $out");
     } else {
       rule(rname, "  command = " + value_escape(cmd) + " $FLAGS -shared $LINK_FLAGS $in -o $out $LINK_LIBRARIES\n  description = Linking " + lang + " shared library $out");
     }
@@ -687,7 +692,13 @@ class Ninja {
         // a command named after an executable target runs the file it builds
         if (first) {
           Target* x = I_.find_target(w);
-          if (x && x->type == "EXECUTABLE") w = output(x);
+          if (x && x->type == "EXECUTABLE") {
+            w = output(x);
+            // cross-compiling: the built program runs under CMAKE_CROSSCOMPILING_EMULATOR (node, for Emscripten), as in CMake
+            if (truthy(topvar("CMAKE_CROSSCOMPILING").value_or("")))
+              for (const std::string& e : split(topvar("CMAKE_CROSSCOMPILING_EMULATOR").value_or("")))
+                if (!e.empty()) s += (s.empty() ? "" : " ") + shell_word(e);
+          }
         }
         first = false;
         s += (s.empty() ? "" : " ") + shell_word(w);

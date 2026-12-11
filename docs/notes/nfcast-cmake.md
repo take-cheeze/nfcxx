@@ -278,6 +278,14 @@ matches CMake's file for file and permission for permission, except the export f
 CMake's only in debug information, since the object code is the same. Configure and generate together take about 170 ms
 here, and CMake 3.28 about 500 ms on the same tree.
 
+Verified for Emscripten on the EDG front end (`scripts/setup-pathb.sh` with `PATHB_EMSCRIPTEN=1`, Ubuntu's emscripten 3.1.6):
+with the Emscripten toolchain file, configure and generate give the same 236 build commands as `emcmake cmake -G Ninja`, up to
+token order and paths. Configure and generate take about 0.63 s, and `emcmake cmake` about 1.35 s. CMake runs emcc four times
+(two version probes in the toolchain file, two linker probes), about 0.5 s of the total. Those probes cannot be skipped by
+seeding the cache: a seeded `CMAKE_C_COMPILER_VERSION` makes the generate step fail on the C++ dialect check. Building the
+tree fails at `mk_errinfo` under node 18 in this environment, with the real build too (the module cannot parse its own
+`.wasm` URL), so the generated commands were compared, not a finished build.
+
 ## Limitations
 
 - Only the Ninja generator, and no `install(CODE)`; `install(EXPORT)` writes the simplified file described above. No compiler checks: `project()` sets the
