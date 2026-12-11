@@ -6035,6 +6035,7 @@ long mrbbc_kw_flag_splat(const MV *h) {
  * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
  * arguments are the frame's registers already; the slices built below are protected while they grow. */
 static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth);
+static long utf8_step(const char *p, const char *e);
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
@@ -6078,23 +6079,33 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
   }
   if (which == MRBBC_A_SLICE && tag_of(recv) == MRBBC_STR && (argc == 1 || argc == 2) && tag_of(&args[0]) == MRBBC_INT &&
       (argc == 1 || tag_of(&args[1]) == MRBBC_INT)) {
-    /* String#[index] and String#[start, length] of an ASCII-only String (the characters are the bytes); a non-ASCII String
-     * is not lowered (its characters are not bytes) */
+    /* String#[index] and String#[start, length]: of a UTF-8 String with a non-ASCII byte they count characters */
     const MStr *t = str_of(recv);
-    long len = t->len, start, count;
-    if (!str_ascii_only(t)) mrbbc_raise("NotImplementedError", "String#[] of a non-ASCII String is not lowered yet");
+    const int by_char = t->enc == MRBBC_ENC_UTF8 && !str_ascii_only(t);
+    long len = t->len, start, count, from, to, i;
+    if (by_char)
+      for (len = 0, i = 0; i < t->len; len++) i += utf8_step(t->p + i, t->p + t->len);
     start = (long)int_arg(&args[0]);
     if (argc == 1) {
       if (start < 0) start += len;
       if (start < 0 || start >= len) { *dst = nil_value(); return; }
-      *dst = new_str_enc(t->enc, t->p + start, 1);
-      return;
+      count = 1;
+    } else {
+      count = (long)int_arg(&args[1]);
+      if (start < 0) start += len;
+      if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
+      if (count > len - start) count = len - start;
     }
-    count = (long)int_arg(&args[1]);
-    if (start < 0) start += len;
-    if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
-    if (count > len - start) count = len - start;
-    *dst = new_str_enc(t->enc, t->p + start, count);
+    from = start;
+    to = start + count;
+    if (by_char) {
+      long chars = 0, at = 0;
+      for (; at < t->len && chars < start; chars++) at += utf8_step(t->p + at, t->p + t->len);
+      from = at;
+      for (; at < t->len && chars < start + count; chars++) at += utf8_step(t->p + at, t->p + t->len);
+      to = at;
+    }
+    *dst = new_str_enc(t->enc, t->p + from, to - from);
     return;
   }
   if (which == MRBBC_A_SLICE && argc == 2 && tag_of(recv) == MRBBC_STR && tag_of(&args[0]) == MRBBC_REGEXP) {
@@ -25451,11 +25462,15 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
                                       "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
-                                      "sum"};
+                                      "sum", "each_line"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
+  if (which == MRBBC_B_EACH_LINE) {
+    mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
+    return;
+  }
   if (is_set(recv)) {
     if (which == MRBBC_B_DELETE_IF) {
       set_mutate(dst, recv, blk, 3, 0);

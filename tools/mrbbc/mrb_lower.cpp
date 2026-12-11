@@ -82,7 +82,8 @@ constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
-              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26;
+              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26,
+              kBEachLine = 27;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
@@ -4567,7 +4568,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool zip_fallback = name == "zip" || name == "inject" || name == "reduce";
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
-                            name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan";
+                            name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
+                            (n == 0 && name == "each_line");
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -4579,7 +4581,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
          n == 0 && name == "uniq!" ? kBUniqBang : n == 0 && name == "partition" ? kBPartition :
          n == 0 && name == "sort_by!" ? kBSortByBang : n == 0 && name == "max_by" ? kBMaxBy : n == 0 && name == "min_by" ? kBMinBy :
-         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : -1)
+         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum :
+         // without a program method of the name, each_line has its own lowering (mrbbc_each_line)
+         n == 0 && name == "each_line" && dispatch ? kBEachLine : -1)
       // Integer#step also when the program defines a step of its own (optcarrot's NES#step): an Integer receiver has no
       // program method, so the dispatch falls through to it
       : (has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kBStep : -1;
