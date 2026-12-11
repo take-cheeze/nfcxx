@@ -6,8 +6,8 @@
 ** that is provided (it is already loaded, as CRuby returns false for a loaded feature), and raises LoadError otherwise.
 ** The loaded features are the array $LOADED_FEATURES.
 **
-** rb_require is the C form (CRuby's rb_require, with the state passed first): the cext2mrbgem converter maps a literal
-** feature name to it.
+** rb_require is the C form (CRuby's rb_require, with the state passed first). An extension's call to it, for a literal
+** feature name, reaches this function.
 */
 #ifndef MRUBY_REQUIRE_H
 #define MRUBY_REQUIRE_H

@@ -55,12 +55,13 @@ Occurrence counts by text match, so they are approximate: comments and strings a
 
 ## cext production-mode refusals: triage
 
-The cext2mrbgem converter (`tools/cext2mrbgem/convert_mrbgem.rb`) refuses 15 gems of the production set with
-`NOT BUILDABLE`. The recorded run output is in the scratchpad of the triage session (per-gem `REFUSALS.txt`); no
-committed manifest holds it. The counts below are from the current converter on each gem's extension directory, with
-the recorded count (from the first run, which passed the gem root) in parentheses where it differs.
+The cext2mrbgem converter (`tools/cext2mrbgem/convert_mrbgem.rb`, since removed: the CRuby layer covers its corpus) refused
+15 gems of the production set with `NOT BUILDABLE`. The recorded run output is in the scratchpad of the triage session
+(per-gem `REFUSALS.txt`); no committed manifest holds it. The counts below are from the converter at the time of triage,
+on each gem's extension directory, with the recorded count (from the first run, which passed the gem root) in
+parentheses where it differs.
 
-Categories: (a) a C API symbol or builtin the converter has no entry for (`api_map.json`) and the runtime could provide;
+Categories: (a) a C API symbol or builtin the converter had no entry for (its `api_map.json`) and the runtime could provide;
 (b) a build step the driver does not run; (c) eval-generated or dynamic code the closed-world audit cannot see; (d) an
 unsupported feature or a converter design limit (state threading, VALUE truth tests, C++ or libxml callbacks, rb_block_call).
 No refusal in this set is category (c): the eval-generated code above is in the Discourse boot, not in the extensions.
@@ -85,12 +86,12 @@ No refusal in this set is category (c): the eval-generated code above is in the 
 
 **Category (b) was an input error, not a driver gap.** The recorded run passed the gem root for cgi, erb, racc and
 io_console. Their `extconf.rb` lives in a subdirectory (`ext/cgi/escape`, `ext/erb/escape`, `ext/racc/cparse`,
-`ext/io/console`), and `tools/cext2mrbgem/run_corpus.sh` already passes that directory. Re-running from it removes the
-`Init_<name>` refusal and most of the rest. The landlock helper is the one real (b) left: the driver converts only the
+`ext/io/console`), and the removed `tools/cext2mrbgem/run_corpus.sh` already passed that directory. A re-run from it would
+remove the `Init_<name>` refusal and most of the rest. The landlock helper is the one real (b) left: the driver converts only the
 extension, not `bin/`.
 
-**Api-map additions (category a), verified by `tests/cext2mrbgem/run.sh` check 2zzz50 (fixture
-`tools/cext2mrbgem/fixtures/api_gap_entries`):** `rb_str_new4` (alias of `rb_str_new_frozen`), `rb_obj_clone`,
+**Api-map additions (category a), verified at the time by `tests/cext2mrbgem/run.sh` check 2zzz50 (its fixture,
+`api_gap_entries`, removed with the converter):** `rb_str_new4` (alias of `rb_str_new_frozen`), `rb_obj_clone`,
 `rb_check_array_type`, `rb_hash_size_num`, `rb_ary_resize`, `rb_cvar_get`, `rb_const_remove` (value lost, as with
 `rb_ivar_set`). Each maps to a function the fork's headers declare. Refusals removed in the current counts, by mapping:
 cgi -1 (rb_cvar_get), digest -3 (rb_obj_clone), io_console -2 (rb_const_remove), mini_racer -3 (rb_hash_size_num),

@@ -84,7 +84,9 @@ static cx_frame *cx_top(void) {
 }
 
 /* ---- the registry of methods ---- */
-enum { CX_FN, CX_ATTR_READER, CX_ATTR_WRITER };
+/* CX_FORWARD: an alias of a builtin method, a method that sends the original's name (its ivar field) with the call's
+ * arguments and block */
+enum { CX_FN, CX_ATTR_READER, CX_ATTR_WRITER, CX_FORWARD };
 typedef struct cx_method {
   VALUE (*fn)(void);
   int arity;
@@ -301,6 +303,8 @@ static int cx_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
     } else if (m->kind == CX_ATTR_WRITER) {
       rb_check_frozen(self);
       r = rb_iv_set(self, m->ivar, args[0]);
+    } else if (m->kind == CX_FORWARD) {
+      r = rb_funcall_with_block(self, rb_intern(m->ivar), (int)argc, args, val(*blk));
     } else {
       if (cx_alloc_n > 0) cx_data_ensure(self);
       r = cx_call_fn(m, self, argc, args);
@@ -1132,11 +1136,20 @@ void rb_define_global_function(const char *name, VALUE (*func)(void), int argc) 
 void rb_define_method_id(VALUE klass, ID mid, VALUE (*func)(void), int argc) {
   rb_define_method(klass, rb_id2name(mid), func, argc);
 }
+typedef struct { MV target; int singleton; const char *name, *orig; } cx_alias;
+static void cx_alias_body(void *p) {
+  cx_alias *a = p;
+  if (a->singleton) mrbbc_alias_singleton(&a->target, cx_persist(a->name), cx_persist(a->orig));
+  else mrbbc_alias(&a->target, cx_persist(a->name), cx_persist(a->orig));
+}
 void rb_define_alias(VALUE klass, const char *name, const char *orig) {
   VALUE att = cx_attached(klass);
-  MV t = mv(att != Qundef ? att : klass);
-  if (att != Qundef) mrbbc_alias_singleton(&t, cx_persist(name), cx_persist(orig));
-  else mrbbc_alias(&t, cx_persist(name), cx_persist(orig));
+  cx_alias a = {mv(att != Qundef ? att : klass), att != Qundef, name, orig};
+  MrbbcCallError err;
+  if (mrbbc_protect(cx_alias_body, &a, &err)) return;
+  /* the runtime does not alias a builtin method (its lowering has no body for it): the alias sends the original's name */
+  if (strcmp(err.kind, "NotImplementedError") != 0) mrbbc_reraise(&err);
+  cx_def(klass, 0, name, NULL, -1, CX_FORWARD, orig);  /* cx_def makes it a singleton method of a singleton class's object */
 }
 void rb_alias(VALUE klass, ID name, ID orig) { rb_define_alias(klass, rb_id2name(name), rb_id2name(orig)); }
 void rb_undef_method(VALUE klass, const char *name) {
@@ -1707,6 +1720,13 @@ VALUE rb_funcall(VALUE recv, ID mid, int n, ...) {
   for (int i = 0; i < n; i++) args[i] = va_arg(ap, VALUE);
   va_end(ap);
   return rb_funcallv(recv, mid, n, args);
+}
+/* rb_apply: the arguments are an Array (the layer's Array is the runtime's, so its elements are read by index) */
+VALUE rb_apply(VALUE recv, ID mid, VALUE args) {
+  long n = RARRAY_LEN(args);
+  VALUE *argv = alloca(sizeof(VALUE) * (size_t)(n > 0 ? n : 1));
+  for (long i = 0; i < n; i++) argv[i] = rb_ary_entry(args, i);
+  return rb_funcallv(recv, mid, (int)n, argv);
 }
 VALUE rb_funcall_with_block(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE procval) {
   return cx_call(recv, mid, argc, argv, procval);
@@ -2993,6 +3013,13 @@ int ruby_native_thread_p(void) { return 1; }
 /* the runtime runs one thread: its identity is the Thread class (C code compares it, as nio4r's selector does its lock holder;
  * a call of Thread.current is not a name the runtime can send from C) */
 VALUE rb_thread_current(void) { return rb_funcall(rb_cThread, rb_intern("current"), 0); }
+/* the runtime runs one thread, which holds the GVL: a C thread that calls into Ruby is not one it can start */
+int ruby_thread_has_gvl_p(void) { return 1; }
+VALUE rb_thread_create(VALUE (*fn)(void *), void *arg) {
+  (void)fn; (void)arg;
+  rb_raise(rb_eNotImpError, "rb_thread_create: the mrbbc runtime runs one thread");
+  return Qnil;
+}
 void rb_thread_check_ints(void) {}
 void rb_thread_schedule(void) {}
 int rb_thread_alone(void) { return 1; }
