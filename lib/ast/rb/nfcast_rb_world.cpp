@@ -96,7 +96,7 @@ namespace {
 // COMPACT_IR: the lowering's inline paths and per-site caches speed compiled code, but the interpreter has to build their
 // nodes and walk them: calls to the runtime instead load twice as fast and run method-heavy code faster. (Not
 // --shared-dispatch or --flat-dispatch: a shared dispatcher interprets slower.)
-const char* const interpreted_flags = " --no-ic --no-flt-inline --no-enter-inline --no-send-ic-inline";
+const char* const interpreted_flags = " --no-ic --no-flt-inline";
 
 // ---- IR_CACHE (PipelineCompiler) ----
 
