@@ -5003,8 +5003,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
   const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s";
-  // Array#first(n): a new Array of the first n elements (mrbbc_ary_first)
-  const bool first_n = !has_blk && n == 1 && k == 0 && name == "first";
+  // Array#first(n) and last(n): a new Array of the first or last n elements (mrbbc_ary_first, mrbbc_ary_last)
+  const bool first_n = !has_blk && n == 1 && k == 0 && (name == "first" || name == "last");
   // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
   const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
   // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
@@ -5536,7 +5536,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (int_to_s_base) {
     c.line("(eval (call void &\"mrbbc_int_to_s_base\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (first_n) {
-    c.line("(eval (call void &\"mrbbc_ary_first\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"" + std::string(name == "first" ? "mrbbc_ary_first" : "mrbbc_ary_last") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (pack_one) {
     c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : name == "unpack" ? "mrbbc_unpack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
            c.reg(a) + " " + c.reg(a + 1) + "))");

@@ -1,0 +1,10 @@
+# The released gems whose C extensions test/run.sh builds against the layer, unmodified: fetched from rubygems.org at these
+# versions, checked against the .gem's SHA-256, unpacked under build/cruby_compat/gems (CRUBY_COMPAT_GEMS overrides).
+# Neither side runs a gem's extconf.rb: CRuby's build is a generated `create_makefile(INIT)`, so a gem's configuration
+# results are given here as CFLAGS.
+# columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, or - for all *.c) CFLAGS...
+fast_blank  fast_blank 1.0.1 269fc30414fed4e6403bc4a49081e1ea539f8b9226e59276ed1efaefabaa17ea ext/fast_blank fast_blank -
+cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526debf7f0a0e6f8bb ext/cgi/escape escape -
+puma_http11 puma       8.2.0 236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde ext/puma_http11 puma_http11 http11_parser.c,puma_http11.c
+redcarpet   redcarpet  3.6.1 d444910e6aa55480c6bcdc0cdb057626e8a32c054c29e793fa642ba2f155f445 ext/redcarpet redcarpet -
+msgpack     msgpack    1.8.7 dfefec761b5f9047e6e8d95d2c7f8af4b3725d984a01942adc533aa819a2df33 ext/msgpack msgpack - -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_RB_PROC_CALL_WITH_BLOCK -DHAVE_RB_GC_MARK_LOCATIONS -DHASH_ASET_DEDUPE=0 -DSTR_UMINUS_DEDUPE_FROZEN=0

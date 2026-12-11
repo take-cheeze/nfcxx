@@ -12,5 +12,12 @@ ARGV.each do |path|
     names << "#{name}=" if w != '0'
   end
   src.scan(/rb_define_alias\s*\([^,]+,\s*"([^"]+)"/) { names << $1 }
+  # a Struct's members (rb_struct_define(name, "a", "b", NULL), rb_struct_define_under(outer, name, ...)): the layer defines
+  # each reader and writer, and the Struct's own methods
+  src.scan(/rb_struct_define(_under)?\s*\(([^;]*?)\bNULL\s*\)/m) do |under, args|
+    # the arguments after the struct's name (and the outer module of _under) are the members
+    args.split(',').drop(under ? 2 : 1).map { |a| a[/"([^"]+)"/, 1] }.compact.each { |m| names << m << "#{m}=" }
+    names.concat(%w[to_a deconstruct values to_h members size length == [] []= inspect to_s])
+  end
 end
 puts names.uniq
