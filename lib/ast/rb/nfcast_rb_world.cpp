@@ -4,6 +4,8 @@
 
 #include <alloca.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,12 +16,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <set>
 #include <sstream>
 
 extern "C" {
 #include "mrbrt.h"
+#include "nfcast_rb_tier.inc"
 }
 
 namespace nfcast_rb {
@@ -325,6 +329,7 @@ bool World::load_ir(const std::string& ir, MV* ret, RunError* err) {
   mods_.push_back(e);
   method_base_ = e.mhi;
   block_base_ = e.bhi;
+  tier(m, ir);
   return run(e.entry, ret, err);
 }
 
@@ -368,6 +373,84 @@ bool World::adopt(const Compiled& c, MV* ret, RunError* err) {
   method_base_ = e.mhi;
   block_base_ = e.bhi;
   return run(e.entry, ret, err);
+}
+
+// ---- WORLD_TIER ----
+
+struct World::Tiered {
+  World* world = nullptr;
+  Module* m = nullptr;
+  nfcast_rb_tier::Tier t;
+  bool compiled = false;
+  std::time_t since = 0;  // when its background compile started
+  // Its background compile has ended: the object is there, or the temporary IR the compile removes at its end is gone
+  // (after a moment for the detached process to write it).
+  bool ended() const {
+    return access(t.so.c_str(), R_OK) == 0 ||
+           (std::time(nullptr) - since > 5 && access((t.tmp + ".ir").c_str(), F_OK) != 0);
+  }
+};
+
+namespace {
+
+// the file the runtime is in, which a compiled module calls: the host executable or a shared library of the World
+std::string runtime_file() {
+  Dl_info info;
+  if (dladdr(reinterpret_cast<void*>(&mrbbc_run_status), &info) != 0 && info.dli_fname && std::strchr(info.dli_fname, '/'))
+    return info.dli_fname;
+  return "/proc/self/exe";
+}
+
+template <class T>
+bool switch_module(T& s) {
+  std::string err;
+  s.compiled = use_compiled(s.m, s.t.so, &err);
+  if (nfcast_rb_tier::verbose())
+    std::fprintf(stderr, "nfcast-rb: %s %s%s%s\n", s.compiled ? "running compiled" : "interpreting", s.t.so.c_str(),
+                 s.compiled ? "" : ": ", err.c_str());
+  return s.compiled;
+}
+
+}  // namespace
+
+std::size_t World::compiled_modules() const {
+  std::size_t n = 0;
+  for (const auto& s : tiered_) n += s->compiled ? 1 : 0;
+  return n;
+}
+
+void World::tier(Module* m, const std::string& ir) {
+  const std::string mode = nfcast_rb_tier::env_or("NFCAST_RB_WORLD_TIER", "off");
+  if (mode != "background" && mode != "sync") return;
+  auto s = std::make_shared<Tiered>();
+  s->world = this;
+  s->m = m;
+  if (!nfcast_rb_tier::tier_setup(s->t, ir, runtime_file())) return;
+  tiered_.push_back(s);
+  if (access(s->t.so.c_str(), R_OK) == 0) {
+    switch_module(*s);
+  } else if (mode == "sync") {
+    if (nfcast_rb_tier::compile_sync(s->t)) switch_module(*s);
+  } else {
+    // the hook outlives no module: s is kept by tiered_ as long as the World
+    set_call_hook(m, 256, [](Module* mod, void* data) {
+      Tiered& h = *static_cast<Tiered*>(data);
+      if (!h.t.started) {
+        const Stats n = stats(mod);
+        if (n.interpreted_calls + n.back_edges < h.t.after) return;
+        // one compile at a time: a game can heat many modules at once, and each compile takes a core and much memory
+        if (h.world->compiling_ && !h.world->compiling_->ended()) return;
+        h.t.started = true;
+        h.since = std::time(nullptr);
+        nfcast_rb_tier::compile_detached(h.t);
+        for (const auto& one : h.world->tiered_)
+          if (one.get() == &h) h.world->compiling_ = one;
+      } else if (access(h.t.so.c_str(), R_OK) == 0) {
+        set_call_hook(mod, 0, nullptr, nullptr);
+        switch_module(h);
+      }
+    }, s.get());
+  }
 }
 
 void World::user_call(int id, MV* ret, MV* argv, MV* blk, long argc, long kw) {

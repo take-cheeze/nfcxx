@@ -83,6 +83,10 @@ typedef uintptr_t ID;
 #define SIZEOF_SIZE_T 8
 #define SIZEOF_OFF_T 8
 #define SIZEOF_TIME_T 8
+/* CRuby's ruby/config.h defines HAVE_INT64_T on LP64 hosts. bigdecimal's DECDIG (its base 10^9 or 10^4 of a component)
+ * follows it, so its digit arithmetic must see the same value here: the layer is 64-bit only (VALUE is 8 bytes) */
+#define HAVE_INT64_T 1
+#define SIZEOF_INT64_T 8
 #define LONG_LONG long long
 #define ULONG_LONG unsigned long long
 

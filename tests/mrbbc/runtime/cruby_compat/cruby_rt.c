@@ -523,8 +523,26 @@ VALUE rb_gc_disable(void) { return Qfalse; }
 void rb_gc_writebarrier(VALUE a, VALUE b) { (void)a; (void)b; }
 void rb_gc_writebarrier_unprotect(VALUE v) { (void)v; }
 
-/* ---- symbols and IDs (an ID is the symbol's index plus 1) ----
- * The runtime keeps a symbol's or a method's name by its pointer (the lowered code's names are static data), so a name from
+/* ---- symbols and IDs ----
+ * As in CRuby, a one-character punctuation name's ID is its char code ('-' is 45, so C code passes '-' as an ID), and
+ * every other name's ID is its runtime symbol's index plus CX_SYM_BASE + 1, so no such ID is below 129 and the two never
+ * collide. Names that are letters, digits or '_' are not punctuation; '_' is an identifier character. */
+#define CX_SYM_BASE 128
+static int cx_is_punct(int c) { return c > ' ' && c < 127 && !isalnum(c) && c != '_'; }
+/* the char code of a one-character punctuation name, else 0 */
+static int cx_punct_code(const char *name) {
+  return name[0] != '\0' && name[1] == '\0' && cx_is_punct((unsigned char)name[0]) ? (unsigned char)name[0] : 0;
+}
+static int cx_punct_id_p(ID id) { return id < CX_SYM_BASE && cx_is_punct((int)id); }
+/* a punctuation name's string, which the runtime keeps by pointer: a static buffer per character */
+static const char *cx_punct_name(int c) {
+  static char names[128][2];
+  names[c][0] = (char)c;
+  names[c][1] = '\0';
+  return names[c];
+}
+static ID cx_index_id(long index) { return (ID)index + CX_SYM_BASE + 1; }
+/* The runtime keeps a symbol's or a method's name by its pointer (the lowered code's names are static data), so a name from
  * C code, which may be in a buffer of its caller, is copied once into storage of this layer's (cx_persist) first. */
 static char **cx_names;
 static size_t cx_names_cap, cx_names_n;
@@ -558,9 +576,11 @@ static const char *cx_persist(const char *name) {
   return cx_names[j];
 }
 ID rb_intern(const char *name) {
+  int c = cx_punct_code(name);
+  if (c) return (ID)c;
   MV s;
   mrbbc_sym(&s, cx_persist(name));
-  return (ID)mrbbc_sym_index(&s) + 1;
+  return cx_index_id(mrbbc_sym_index(&s));
 }
 ID rb_intern2(const char *name, long len) {
   char small[128];
@@ -577,18 +597,25 @@ ID rb_intern_str(VALUE str) {
   return rb_intern2(RSTRING_PTR(str), RSTRING_LEN(str));
 }
 const char *rb_id2name(ID id) {
-  if (id == 0) return NULL;
-  return mrbbc_sym_name((long)id - 1);
+  if (id <= CX_SYM_BASE) return cx_punct_id_p(id) ? cx_punct_name((int)id) : NULL;
+  return mrbbc_sym_name((long)(id - CX_SYM_BASE - 1));
 }
 VALUE rb_id2sym(ID id) {
   MV s;
-  mrbbc_sym_from_index(&s, (long)id - 1);
+  if (id <= CX_SYM_BASE) {
+    if (!cx_punct_id_p(id)) return Qfalse;
+    mrbbc_sym(&s, cx_punct_name((int)id));
+  } else {
+    mrbbc_sym_from_index(&s, (long)(id - CX_SYM_BASE - 1));
+  }
   return val(s);
 }
 ID rb_sym2id(VALUE sym) {
   if (!SYMBOL_P(sym)) rb_raise(rb_eTypeError, "wrong argument type %s (expected Symbol)", cx_value_desc(sym));
   MV s = mv(sym);
-  return (ID)mrbbc_sym_index(&s) + 1;
+  long index = mrbbc_sym_index(&s);
+  int c = cx_punct_code(mrbbc_sym_name(index));
+  return c ? (ID)c : cx_index_id(index);
 }
 VALUE rb_id2str(ID id) {
   const char *n = rb_id2name(id);

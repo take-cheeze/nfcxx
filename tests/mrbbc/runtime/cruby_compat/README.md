@@ -17,7 +17,8 @@ host). The word encodes values the way CRuby's does:
 - Any other word is the address of a runtime object.
 - Floats are objects: there are no flonums.
 
-An `ID` is the symbol's index plus 1, so 0 is no ID.
+An `ID` is the symbol's index plus 129, so 0 is no ID and no name's ID is below 129. A one-character punctuation name's ID
+is its char code, as under CRuby: `rb_funcall(x, '-', ...)` and `rb_intern("-")` are the same ID (45).
 
 Extensions keep VALUEs in C local variables. The collector must therefore scan the C stack, so the runtime is built with
 `-DMRBBC_GC_CONSERVATIVE=1`; `cruby_rt.c` refuses to compile without it. The layer marks these as roots:

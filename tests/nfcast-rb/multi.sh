@@ -46,6 +46,23 @@ methods=$(count m) blocks=$(count b)
 TMPDIR=$work "$work/aot_test" "$MRBC" "$LOWER" "${methods:-0}" "${blocks:-0}" > "$work/aot.txt" 2>&1 &&
   grep -q '^aot test OK$' "$work/aot.txt" || { cat "$work/aot.txt"; aot_fail run; }
 checks=$(grep -c '^ok ' "$work/out.txt")
+# WORLD_TIER: the world test with every load compiled (sync), then run again from the cached objects
+tier=
+QBE=${QBE:-$root/build/qbe/qbe}
+if [ -x "$QBE" ]; then
+  for pass in compiled cached; do
+    NFCAST_RB_WORLD_TIER=sync NFCAST_RB_CACHE="$work/tier" NFCAST_RB_VERBOSE=1 QBE="$QBE" TMPDIR=$work \
+      "$work/world_test" "$MRBC" "$LOWER" > "$work/tier.txt" 2>&1
+    if ! grep -q '^world test OK$' "$work/tier.txt" || grep -q '^nfcast-rb: interpreting' "$work/tier.txt" ||
+      [ "$(grep -c '^nfcast-rb: running compiled' "$work/tier.txt")" -lt 7 ]; then
+      grep -v '^nfcast-rb: running' "$work/tier.txt" | tail -20
+      echo "nfcast-rb multi: FAILED (compiled tier, $pass)"
+      exit 1
+    fi
+  done
+  tier="; the compiled tier passes the world test"
+fi
+
 # IR_CACHE: a second process compiles only what failed to compile in the first, a changed tool compiles everything
 # again, and a directory others can write to is not used
 printf '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' "$work/compiles" "$MRBC" > "$work/mrbc-counted"
@@ -67,4 +84,4 @@ if [ "$cold" -lt 5 ] || [ "$warm" -ne 1 ] || [ "$touched" -ne "$cold" ] || [ "$o
   echo "nfcast-rb multi: FAILED (IR cache: $cold compiles cold, $warm warm, $touched after the tool changed, $open with an open directory)"
   exit 1
 fi
-echo "nfcast-rb multi: $checks checks pass; a compiled engine takes a loaded source; the IR cache skips the compile ($cold compiles, then $warm)"
+echo "nfcast-rb multi: $checks checks pass; a compiled engine takes a loaded source; the IR cache skips the compile ($cold compiles, then $warm)$tier"
