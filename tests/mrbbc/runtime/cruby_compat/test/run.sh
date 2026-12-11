@@ -38,6 +38,9 @@ run_one() {
   local xflags=("$@") files=()
   if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
   mkdir -p "$w/cruby" "$w/mrbbc"
+  # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
+  # nio4r_ext.c includes ../libev/ev.c) resolves through the sibling directories of the extension, linked into $w
+  for s in "$ext"/../*/; do [ -d "$s" ] && ln -sfn "$(cd "$s" && pwd)" "$w/$(basename "$s")"; done
   # CRuby: mkmf builds the extension (a generated extconf, never the gem's); the program runs with it required
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true

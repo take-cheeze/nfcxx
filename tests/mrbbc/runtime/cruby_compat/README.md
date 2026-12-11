@@ -46,7 +46,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
 - `test/cxtest`, which exercises the API;
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
-  part), redcarpet and msgpack. `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
+  part), redcarpet, msgpack, bcrypt (its own crypt_blowfish, no libcrypt) and nio4r (the ByteBuffer and a Selector with no
+  Monitor: the runtime has no descriptors to select on). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
   it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs the gem's
   `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s flags.
   Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods.
@@ -88,7 +89,8 @@ These raise `NotImplementedError` or do not link:
 - `rb_call_super`;
 - a Regexp's match registers (`struct re_registers`, `RMATCH`): `ruby/re.h` has only the calls that go through the Ruby
   methods, so strscan and date do not compile yet;
-- an IO's C struct (`rb_io_t`): `ruby/io.h` has only the calls that go through the Ruby methods;
+- an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
+  a runtime IO has no descriptor a selector can wait on;
 - `rb_eval_string`;
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;

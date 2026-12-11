@@ -18,6 +18,8 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include <errno.h>
+#include <unistd.h>
 #include <alloca.h>
 
 #ifndef MRBBC_VALUE

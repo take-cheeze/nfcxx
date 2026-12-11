@@ -8,3 +8,5 @@ cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526de
 puma_http11 puma       8.2.0 236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde ext/puma_http11 puma_http11 http11_parser.c,puma_http11.c
 redcarpet   redcarpet  3.6.1 d444910e6aa55480c6bcdc0cdb057626e8a32c054c29e793fa642ba2f155f445 ext/redcarpet redcarpet -
 msgpack     msgpack    1.8.7 dfefec761b5f9047e6e8d95d2c7f8af4b3725d984a01942adc533aa819a2df33 ext/msgpack msgpack - -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_RB_PROC_CALL_WITH_BLOCK -DHAVE_RB_GC_MARK_LOCATIONS -DHASH_ASET_DEDUPE=0 -DSTR_UMINUS_DEDUPE_FROZEN=0
+bcrypt      bcrypt         3.1.22 1f0072e88c2d705d94aff7f2c5cb02eb3f1ec4b8368671e19112527489f29032 ext/mri bcrypt_ext bcrypt_ext.c,crypt_blowfish.c,crypt_gensalt.c,wrapper.c -D__SKIP_GNU
+nio4r       nio4r          2.7.5 6c90168e48fb5f8e768419c93abb94ba2b892a1d0602cb06eef16d8b7df1dca1 ext/nio4r nio4r_ext nio4r_ext.c,selector.c,monitor.c,bytebuffer.c -DHAVE_UNISTD_H -DHAVE_RB_IO_DESCRIPTOR -DHAVE_SYS_RESOURCE_H -DEV_STANDALONE -DEV_USE_LINUXAIO -DEV_USE_IOURING -DEV_USE_SELECT -DEV_USE_EPOLL -fno-strict-aliasing
