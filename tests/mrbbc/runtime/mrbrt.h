@@ -182,6 +182,9 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
 void mrbbc_clo_open(const MV *blk, const MV *recv);
+/* The same for a closure a block makes (its frame, home and nd disp frames): listed on the record of each of those frames
+ * that is on the stack, and owning each that is on the heap. */
+void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd);
 void mrbbc_gc_leave_open(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
@@ -684,6 +687,9 @@ double *mrbbc_fpin_slot(void);
 void mrbbc_it_push_flt(MV *st, double d);
 void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q);
 long mrbbc_flt_same(double a, double b);
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all) */
+void mrbbc_pvf_set(MV *slot, double d);
+void mrbbc_pvf_expose(MV *v);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
@@ -716,6 +722,8 @@ long *mrbbc_stk_counter(void);
  * heap one) */
 void mrbbc_sret_ask(void *rec);
 void *mrbbc_sret_take(void);
+/* the program method an operator of an object calls (-1: mrbbc_binop's path), with a 48-byte cell of the site */
+int mrbbc_find_op(const MV *recv, const char *name, void *cell);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
@@ -724,6 +732,7 @@ void mrbbc_vargs_fill(MV *dst, long pos, long cap);
 void mrbbc_vargs_aref(MV *dst, const MV *slot, const MV *idx);
 void mrbbc_vargs_pass(long pos, const MV *slot, long mask, long bit);
 void mrbbc_vargs_make(MV *dst, const MV *slot, long mask, long bit);
+void mrbbc_vrest_ask(long pos, const MV *arg, const MV *ext);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
