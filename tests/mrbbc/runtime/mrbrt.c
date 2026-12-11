@@ -18305,12 +18305,13 @@ static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getbyte", 0, 0}, {"readbyte", 0, 0}, {"eof?", 0, 0}, {"eof", 0, 0}, {"pos", 0, 0}, {"tell", 0, 0},
     {"pos=", 1, 1},    {"seek", 1, 1},     {"size", 0, 0}, {"read", 0, 2}, {"readline", 0, 0}, {"each_line", 0, 1}};
 static void file_io_define(MClass *file) {
+  MDef buf;
   static MClass *done = NULL;
   size_t i;
   if (done == file) return;
   done = file;
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
-    if (find_def(file->defs, file_io_methods[i].name) == NULL)
+    if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
               file_io_methods[i].max, 2);
   }
