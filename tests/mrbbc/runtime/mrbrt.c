@@ -2739,6 +2739,16 @@ static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry,
       if (entry != NULL) *entry = e;
       if (owner != NULL) *owner = mro[i];
       hit = 1;
+    } else if (!mro[i]->anon && mro[i]->name != NULL) {
+      /* a class or module defined in an ancestor is a constant of it too, in no constant list (entry stays NULL) */
+      char full[512];
+      MClass *nested;
+      if ((size_t)snprintf(full, sizeof full, "%s::%s", mro[i]->name, name) < sizeof full &&
+          (nested = find_full(full)) != NULL) {
+        set_obj(dst, MRBBC_CLS, nested);
+        if (owner != NULL) *owner = mro[i];
+        hit = 1;
+      }
     }
   }
   free(mro);
@@ -2841,7 +2851,7 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
     MConst *found = NULL;
     MClass *owner = NULL;
     if (anc_const_entry(dst, cls_of(cbase), name, &found, &owner)) {
-      if (found->priv) private_const_error(owner, name);
+      if (found != NULL && found->priv) private_const_error(owner, name);
       return;
     }
   }

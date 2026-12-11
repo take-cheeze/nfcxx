@@ -67,6 +67,7 @@
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
+# scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
 # visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
 # from a self that is a kind of its owner (the pinned mruby 4.0 refuses it).
 # enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as
