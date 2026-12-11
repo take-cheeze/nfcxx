@@ -785,9 +785,14 @@ static void sym_rehash(void) {
  * name, a method name). An entry is filled only for the very pointer sym_names keeps for the symbol, which stays valid and
  * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
  * matches, since its address is not one sym_names keeps). */
+#ifndef MRBBC_NO_SYM_CACHE
 typedef struct SymCache { const char *name; long sym; } SymCache;
 static SymCache sym_cache[256];
 static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+#define SYM_CACHE_FILL(nm, id) do { SymCache *e_ = sym_cache_slot(nm); e_->name = (nm); e_->sym = (id); } while (0)
+#else
+#define SYM_CACHE_FILL(nm, id) ((void)0)
+#endif
 
 static int name_ascii_only(const char *s) {
   for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0;
@@ -798,8 +803,10 @@ static int name_ascii_only(const char *s) {
  * what every interning of a program name asks for. */
 static long intern_enc(const char *name, int binary) {
   unsigned long i;
+#ifndef MRBBC_NO_SYM_CACHE
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
+#endif
   if (SYM_TABLE_FULL(sym_count + 1)) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
@@ -807,10 +814,7 @@ static long intern_enc(const char *name, int binary) {
     const char *n = sym_names[k];
     if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      if (!binary) {
-        e->name = name;
-        e->sym = k;
-      }
+      if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
     if (strcmp(n, name) == 0) return k;
@@ -832,10 +836,7 @@ static long intern_enc(const char *name, int binary) {
   sym_names[sym_count] = name;
   sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
   sym_table[i] = (SymSlot)(sym_count + 1);
-  if (!binary) {
-    e->name = name;
-    e->sym = sym_count;
-  }
+  if (!binary) SYM_CACHE_FILL(name, sym_count);
   return sym_count++;
 }
 
@@ -843,8 +844,10 @@ static long intern(const char *name) { return intern_enc(name, 0); }
 
 static long intern_lookup_enc(const char *name, int binary) {
   unsigned long i;
+#ifndef MRBBC_NO_SYM_CACHE
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
+#endif
   if (sym_table_cap == 0) return -1;
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
@@ -852,10 +855,7 @@ static long intern_lookup_enc(const char *name, int binary) {
     const char *n = sym_names[k];
     if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      if (!binary) {
-        e->name = name;
-        e->sym = k;
-      }
+      if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
     if (strcmp(n, name) == 0) return k;
@@ -1291,7 +1291,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #define IVAR_CACHE_SIZE 64
 #define METH_CACHE_SIZE 64
 #endif
+#ifndef MRBBC_NO_IVAR_CACHE
 static IvarCache ivar_cache[IVAR_CACHE_SIZE];
+#endif
 static MethCache meth_cache[METH_CACHE_SIZE];
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
   uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
@@ -3902,17 +3904,21 @@ typedef char ivar_d_layout[sizeof(MV) != sizeof(void *) || offsetof(MIvar, d) ==
 
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
 static MIvar *ivar_node(MIvar **head, const char *name) {
-  IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   MIvar *v;
   long sym;
+#ifndef MRBBC_NO_IVAR_CACHE
+  IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+#endif
   if (*head == NULL) return NULL; /* a new object */
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
+#ifndef MRBBC_NO_IVAR_CACHE
       e->owner = head;
       e->name = name;
       e->node = v;
       e->epoch = ivar_epoch;
+#endif
       return v;
     }
   }
@@ -4096,16 +4102,22 @@ static MIvar *gvar_head = NULL;
 
 /* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
  * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
+#ifndef MRBBC_NO_GVAR_CACHE
 #define GVAR_CACHE 64
 static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
+#endif
 static MIvar *gvar_find(const char *name) {
   MIvar *g;
+#ifndef MRBBC_NO_GVAR_CACHE
   size_t k = ((uintptr_t)name >> 3) % GVAR_CACHE;
   if (gvar_cache[k].name == name && strcmp(gvar_cache[k].g->name, name) == 0) return gvar_cache[k].g;
+#endif
   for (g = gvar_head; g != NULL; g = g->next) {
     if (strcmp(g->name, name) == 0) {
+#ifndef MRBBC_NO_GVAR_CACHE
       gvar_cache[k].name = name;
       gvar_cache[k].g = g;
+#endif
       return g;
     }
   }
@@ -14050,7 +14062,9 @@ static void world_restore_main(MV *ret) {
     g->sym = intern(g->name);
     g->val = ri_value(&r);
   }
+#ifndef MRBBC_NO_GVAR_CACHE
   memset(gvar_cache, 0, sizeof gvar_cache);
+#endif
   /* the owners of the method numbers */
   n = ri_len(&r, 1u << 24);
   for (i = 0; i < n && r.error == NULL; i++) {
