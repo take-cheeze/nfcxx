@@ -771,6 +771,117 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
   return foreign->domain == domain ? foreign->data : NULL;
 }
 
+/* WeakRef (docs/notes/mrbbc-weakref.md): a foreign object of weak_domain whose data is an MWeakRef, malloc'd and freed with
+ * the object (weak_release). A weak reference to a heap object does not keep it alive. The reference is linked into a bucket
+ * table (weak_bucket) by its target, and the target's header has the weakd bit: the free of an object with the bit clears
+ * the references to it (weak_clear), so no other object pays for them, and the table holds only weak references. A
+ * reference to an immediate (nil, a boolean, a Symbol, a small Integer) is strong: the value is marked (weak_mark). */
+#define WEAK_BUCKETS 1024
+typedef struct MWeakRef {
+  void *target;             /* the object, NULL once it is collected (and while the reference is not linked) */
+  int tag;                  /* the object's tag (tag_of of the target), for the value a get makes */
+  MV value;                 /* the immediate of a strong reference, marked by weak_mark */
+  int weak;                 /* 1: a weak reference to a heap object */
+  struct MWeakRef *hnext;   /* the next reference in target's bucket */
+  struct MWeakRef **hprev;  /* the link that points at this reference in its bucket */
+} MWeakRef;
+static char weak_domain_tag;
+#define weak_domain ((const void *)&weak_domain_tag)
+static MWeakRef *weak_bucket[WEAK_BUCKETS];
+static size_t weak_index(const void *p) { return ((uintptr_t)p >> 4) % WEAK_BUCKETS; }
+
+/* A heap value (an object's address in the word layouts, a tag from String up in the 16-byte one) */
+static int weak_is_heap(const MV *v) {
+#if MRBBC_VALUE == 16
+  return tag_of(v) >= MRBBC_STR;
+#else
+  return (v->w & 3) == 0 && v->w > MRBBC_W_TRUE;
+#endif
+}
+
+static void weak_unlink(MWeakRef *r) {
+  if (r->target == NULL) return;
+  *r->hprev = r->hnext;
+  if (r->hnext != NULL) r->hnext->hprev = r->hprev;
+  r->target = NULL;
+  r->hnext = NULL;
+  r->hprev = NULL;
+}
+
+/* The target p is being freed: every reference to it is cleared (its target becomes NULL, so WeakRef#alive? is false) */
+static void weak_clear(const void *p) {
+  MWeakRef *r = weak_bucket[weak_index(p)], *next;
+  for (; r != NULL; r = next) {
+    next = r->hnext;
+    if (r->target == p) weak_unlink(r);
+  }
+}
+
+static void weak_mark(void *data) {
+  MWeakRef *r = data;
+  if (!r->weak) mrbbc_gc_mark(&r->value);
+}
+
+static void weak_release(void *data) {
+  MWeakRef *r = data;
+  weak_unlink(r);
+  free(r);
+}
+
+/* Under MMTk the sweep visits only the objects on its list (gc_grow): a weakly referred object must be on it to be cleared */
+static void gc_list_object(void *p);
+
+/* WeakRef.new(target): dst is a new weak reference to target. A weak reference to a C frame's stack object is refused: the
+ * collector never frees one, so nothing would clear the reference. */
+void mrbbc_weakref_new(MV *dst, const MV *target) {
+  MWeakRef *r = malloc(sizeof *r);
+  if (r == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  r->target = NULL;
+  r->tag = tag_of(target);
+  r->value = *target;
+  r->weak = weak_is_heap(target);
+  r->hnext = NULL;
+  r->hprev = NULL;
+  if (r->weak && HDR(ptr_of(target))->stack) {
+    free(r);
+    mrbbc_raise("ArgumentError", "a WeakRef to an object held by a C frame");
+  }
+  mrbbc_foreign_new_marked(dst, weak_domain, r, weak_release, weak_mark);
+  if (r->weak) {
+    void *p = ptr_of(target);
+    MWeakRef **b = &weak_bucket[weak_index(p)];
+    gc_list_object(p);
+    r->target = p;
+    r->hnext = *b;
+    r->hprev = b;
+    if (*b != NULL) (*b)->hprev = &r->hnext;
+    *b = r;
+    HDR(p)->weakd = 1;
+  }
+}
+
+/* The reference's current value: 1 and dst is the object (or the immediate of a strong reference); 0 and dst is nil once the
+ * object is collected. A value that is not a WeakRef is a TypeError. */
+int mrbbc_weakref_get(MV *dst, const MV *ref) {
+  MWeakRef *r = mrbbc_foreign_data(ref, weak_domain);
+  if (r == NULL) mrbbc_raise("TypeError", "not a WeakRef");
+  if (!r->weak) {
+    *dst = r->value;
+    return 1;
+  }
+  if (r->target == NULL) {
+    *dst = nil_value();
+    return 0;
+  }
+  *dst = ptr_value(r->tag, r->target);
+  return 1;
+}
+
+int mrbbc_weakref_alive(const MV *ref) {
+  MV tmp;
+  return mrbbc_weakref_get(&tmp, ref);
+}
+
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -21242,6 +21353,20 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) { return gc_alloc_in(kind, s
 /* gc_alloc without the zeroing of the payload: for an object whose every field the caller sets before anything else runs */
 static void *gc_alloc_dirty(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 0); }
 
+/* An object goes on the sweep's list if it is not there yet (MMTk only: the other collector visits every object). */
+static void gc_list_object(void *p) {
+#if MRBBC_GC_MMTK
+  GCHdr *h = HDR(p);
+  if (!h->listed) {
+    h->next = all_objects;
+    all_objects = h;
+    h->listed = 1;
+  }
+#else
+  (void)p;
+#endif
+}
+
 /* A buffer that an object owns grew by n bytes: the object counts for them (and they count for the threshold). */
 static void gc_grow(const void *p, size_t n) {
 #if MRBBC_GC_MMTK
@@ -21554,6 +21679,10 @@ static void free_object(GCHdr *h) {
 #if MRBBC_GC_CONSERVATIVE
   set_remove(p);
 #endif
+  if (h->weakd) {  /* a WeakRef refers to it: those references see it gone (weak_clear) */
+    h->weakd = 0;
+    weak_clear(p);
+  }
   switch (h->kind) {
     case GC_FOREIGN: {
       MForeign *foreign = p;

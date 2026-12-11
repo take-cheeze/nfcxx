@@ -44,6 +44,7 @@ cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c"
 crmath_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 
 fail=0
 # mrbrt_crmath.c (the sin, cos, atan2, hypot and pow of a runtime on a target that is not hosted, such as the Wio Terminal):
@@ -88,6 +89,16 @@ for th in "" 1; do
     continue
   fi
   echo "gc_test (threshold $label): $got"
+done
+# WeakRef (weak_test.c): the references see their objects collected, and the strong ones hold immediates (docs/notes/mrbbc-weakref.md)
+for th in "" 1; do
+  label=${th:-default}
+  if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/weak_test" 2>&1); then
+    echo "FAIL weak_test (threshold $label): $got"
+    fail=1
+    continue
+  fi
+  echo "weak_test (threshold $label): $got"
 done
 
 # The fibers (fiber_test.c): heap stacks (the default), mmap with a guard page, and swapcontext; a fiber that overflows its

@@ -129,6 +129,8 @@ typedef struct GCHdr {
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
   uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
+  /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
+  uint8_t weakd : 1;
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
