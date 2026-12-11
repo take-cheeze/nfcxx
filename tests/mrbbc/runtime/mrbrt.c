@@ -10247,6 +10247,7 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
 /* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
  * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */
+int mrbbc_const_defined(const char *name);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   const char *name;
   char held[256];
@@ -10298,6 +10299,11 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
             return;
           }
         }
+      }
+      /* Object's constants include the core classes, which are in no constant list */
+      if (at == object_cls() && mrbbc_const_defined(name)) {
+        *dst = bool_value(1);
+        return;
       }
       if (!inherit) break;
     }

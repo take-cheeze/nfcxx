@@ -1,0 +1,1 @@
+mrbbc: `const_defined?` of Object (or of a class through its superclasses) finds the core classes: `Object.const_defined?(:StandardError)` was false, so a guarded `class SystemCallError ... unless` reopened it and raised.
