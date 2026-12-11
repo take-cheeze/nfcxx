@@ -2483,6 +2483,9 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Kernel") == 0) return kernel_module();
   if (strcmp(name, "Enumerable") == 0) return enumerable_module();
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
+  if (strcmp(name, "NilClass") == 0) return builtin_cls(BC_NIL);
+  if (strcmp(name, "TrueClass") == 0) return builtin_cls(BC_TRUE);
+  if (strcmp(name, "FalseClass") == 0) return builtin_cls(BC_FALSE);
   if (strcmp(name, "Data") == 0) return builtin_cls(BC_DATA);
   if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
@@ -23129,7 +23132,7 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v) {
  * raising */
 int mrbbc_const_defined(const char *name) {
   MV probe;
-  if (const_find(object_cls(), name) != NULL || find_class(name) != NULL || core_class(name) != NULL) return 1;
+  if (const_find(object_cls(), name) != NULL || find_class(name) != NULL || core_class(name) != NULL || sys_name(name)) return 1;
   return host_constant(&probe, name);
 }
 /* mruby's mrb_const_defined(mod, name): a constant of mod or of its ancestors, or a class nested in mod; Object's only
@@ -23154,6 +23157,19 @@ void mrbbc_str_resize(MV *s, long n) {
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   str_reserve(st, (size_t)n + 1); /* doubles the capacity, and counts only the bytes added (appends are amortized) */
   if (n > st->len) memset(st->p + st->len, 0, (size_t)(n - st->len));
+  st->len = n;
+  st->p[n] = '\0';
+}
+void mrbbc_str_reserve(MV *s, long capa) {
+  if (capa < 0 || (uint64_t)capa > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  str_reserve(str_of(s), (size_t)capa + 1);
+}
+void mrbbc_str_set_len(MV *s, long n) {
+  MStr *st;
+  check_mutable(s);
+  st = str_of(s);
+  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  str_reserve(st, (size_t)n + 1);
   st->len = n;
   st->p[n] = '\0';
 }
@@ -26296,12 +26312,15 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
 
 /* Kernel#require and require_relative: a closed program has every source it runs compiled in, so a load does nothing and
  * gives false (the feature is loaded already). The name must be a String, as CRuby's (TypeError). */
+MrbbcRequireFn mrbbc_require_hook;
+
 void mrbbc_require(MV *dst, const MV *feature) {
   char msg[200];
   if (tag_of(feature) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(feature));
     mrbbc_raise("TypeError", msg);
   }
+  if (mrbbc_require_hook && mrbbc_require_hook(dst, feature)) return;
   *dst = bool_value(0);
 }
 

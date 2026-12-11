@@ -65,6 +65,7 @@ VALUE rb_str_export_to_enc(VALUE str, rb_encoding *enc);
 VALUE rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to);
 VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts);
 VALUE rb_enc_sprintf(rb_encoding *enc, const char *fmt, ...);
+void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...) __attribute__((noreturn));
 VALUE rb_enc_uint_chr(unsigned int code, rb_encoding *enc);
 int rb_enc_str_asciionly_p(VALUE str);
 int rb_enc_str_asciicompat_p(VALUE str);
@@ -116,6 +117,8 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define ENCODING_GET(obj) rb_enc_get_index(obj)
 #define ENCODING_SET(obj, i) rb_enc_set_index((obj), (i))
 #define ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)
+#define RB_ENCODING_GET(obj) rb_enc_get_index(obj)
+#define RB_ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)
 #define ENCODING_IS_ASCII8BIT(obj) (rb_enc_get_index(obj) == RUBY_ENCINDEX_ASCII_8BIT)
 #define MBCLEN_CHARFOUND_P(ret) ((ret) > 0)
 #define MBCLEN_CHARFOUND_LEN(ret) (ret)

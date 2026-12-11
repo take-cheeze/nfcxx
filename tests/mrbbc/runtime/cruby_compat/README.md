@@ -46,10 +46,18 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
 - `test/cxtest`, which exercises the API;
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
-  part), redcarpet and msgpack. `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches
-  it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs the gem's
-  `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s flags.
-  Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods.
+  part), redcarpet, msgpack, json's parser and generator (two tests),
+  yajl-ruby, oj, cbor and bigdecimal. `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`; `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or
+  `CRUBY_COMPAT_GEMS`). Neither side runs the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the
+  configuration results are `gems.txt`'s flags.
+  Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods. Where an extension's Init
+  reads constants its Ruby part defines (json's `JSON::NaN`, oj's `Oj::ParseError`), the test's `app.rb` defines them,
+  and the features the Init requires are empty files in the test's `lib/` (CRuby's `-I` finds them; the layer's `require`
+  is a no-op for them).
+- An extension that a program loads with its own `require 'NAME'` (json, yajl, oj: `app.rb` says so) is initialised by
+  that `require`, after the program's code above it, as CRuby does. The driver (`CX_FEATURES`) installs the runtime's
+  host hook (`mrbbc_require_hook`): a feature it names runs its `Init_` once, and a `require` of it is then false.
+  Other extensions are initialised before the program (`CX_INITS`), as before.
 
 An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is
 an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run;

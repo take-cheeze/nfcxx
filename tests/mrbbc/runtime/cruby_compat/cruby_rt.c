@@ -15,6 +15,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <errno.h>
+#include <ctype.h>
 #include <math.h>
 #include <sys/time.h>
 #include <time.h>
@@ -389,6 +390,7 @@ int rb_type(VALUE v) {
     case MRBBC_TIME: case MRBBC_BLK: case MRBBC_FOREIGN: return T_DATA;
     case MRBBC_CLS: { MV c = mv(v); return mrbbc_is_module(&c) ? T_MODULE : T_CLASS; }
     case MRBBC_OBJ: if (cx_attached(v) != Qundef) return T_CLASS;
+      if (rb_obj_is_kind_of(v, rb_cStruct) == Qtrue) return T_STRUCT;
       return cx_data_of(v) != NULL || (cx_alloc_n > 0 && rb_get_alloc_func(rb_obj_class(v)) != NULL) ? T_DATA : T_OBJECT;
     default: return T_NONE;
   }
@@ -785,6 +787,128 @@ VALUE rb_num_coerce_bin(VALUE x, VALUE y, ID op) {
   VALUE pair = rb_funcall(y, rb_intern("coerce"), 1, x);
   return rb_funcall(rb_ary_entry(pair, 0), op, 1, rb_ary_entry(pair, 1));
 }
+/* CRuby's: y.coerce(x) and the comparison of its pair; a failure is an ArgumentError (relop) or nil (cmp) */
+VALUE rb_num_coerce_relop(VALUE x, VALUE y, ID op) {
+  if (!rb_respond_to(y, rb_intern("coerce"))) rb_raise(rb_eArgError, "comparison of %s with %s failed", rb_obj_classname(x), rb_obj_classname(y));
+  return rb_num_coerce_bin(x, y, op);
+}
+VALUE rb_num_coerce_cmp(VALUE x, VALUE y, ID op) {
+  if (!rb_respond_to(y, rb_intern("coerce"))) return Qnil;
+  return rb_num_coerce_bin(x, y, op);
+}
+VALUE rb_big_norm(VALUE x) { return x; }
+/* rb_integer_pack: the magnitude of val, as big-endian bytes over numwords * wordsize bytes, in the words' and bytes' order the
+ * flags name (native order is little-endian); a negative value is two's complement under INTEGER_PACK_2COMP. The return is the
+ * sign (-1, 0, 1), or -2 / 2 when the value does not fit. nails are not supported (0). */
+static void cx_pack_order(unsigned char *out, const unsigned char *be, size_t numwords, size_t wordsize, int flags) {
+  size_t cap = numwords * wordsize;
+  int ls_word = (flags & INTEGER_PACK_LSWORD_FIRST) != 0;
+  int ls_byte = (flags & (INTEGER_PACK_LSBYTE_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER)) != 0;
+  for (size_t p = 0; p < numwords; p++) {
+    size_t start = ls_word ? cap - (p + 1) * wordsize : p * wordsize;  /* big-endian source of word p */
+    for (size_t k = 0; k < wordsize; k++) {
+      unsigned char b = be[start + k];
+      out[p * wordsize + (ls_byte ? wordsize - 1 - k : k)] = b;
+    }
+  }
+}
+int rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t nails, int flags) {
+  size_t cap = numwords * wordsize;
+  unsigned char *be = calloc(cap ? cap : 1, 1), *out = words;
+  int sign = RTEST(rb_funcall(val, rb_intern("<"), 1, INT2FIX(0))) ? -1 : RTEST(rb_funcall(val, rb_intern(">"), 1, INT2FIX(0))) ? 1 : 0;
+  (void)nails;
+  if (!be) rb_memerror();
+  VALUE mag = rb_funcall(val, rb_intern("abs"), 0);
+  VALUE hex = rb_funcall(mag, rb_intern("to_s"), 1, INT2FIX(16));
+  const char *h = RSTRING_PTR(hex);
+  long n = RSTRING_LEN(hex);
+  size_t nbytes = (size_t)(n + 1) / 2;
+  int overflow = 0;
+  if (nbytes > cap) overflow = 1;
+  /* byte i from the least significant end: the hex digits at n-1-2i (low) and n-2-2i (high), when there are such digits */
+  for (size_t i = 0; i < nbytes && !overflow; i++) {
+    unsigned v = 0;
+    for (long j = (long)n - 2 * (long)i - 2; j <= (long)n - 1 - 2 * (long)i; j++) {
+      if (j < 0) continue;
+      unsigned digit = isdigit((unsigned char)h[j]) ? (unsigned)(h[j] - '0') : (unsigned)(h[j] - 'a' + 10);
+      v = v * 16 + digit;
+    }
+    be[cap - 1 - i] = (unsigned char)v;
+  }
+  if (sign < 0 && (flags & INTEGER_PACK_2COMP)) {
+    /* two's complement over cap bytes: invert and add one */
+    unsigned carry = 1;
+    for (size_t i = cap; i-- > 0;) { unsigned v = (unsigned)(unsigned char)~be[i] + carry; be[i] = (unsigned char)v; carry = v >> 8; }
+  }
+  cx_pack_order(out, be, numwords, wordsize, flags);
+  free(be);
+  return overflow ? 2 * sign : sign;
+}
+VALUE rb_integer_unpack(const void *words, size_t numwords, size_t wordsize, size_t nails, int flags) {
+  size_t cap = numwords * wordsize;
+  unsigned char *be = calloc(cap ? cap : 1, 1);
+  char *hex = malloc(2 * cap + 1);
+  VALUE r;
+  (void)nails;
+  if (!be || !hex) rb_memerror();
+  /* words -> big-endian: the inverse of cx_pack_order */
+  int ls_word = (flags & INTEGER_PACK_LSWORD_FIRST) != 0;
+  int ls_byte = (flags & (INTEGER_PACK_LSBYTE_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER)) != 0;
+  const unsigned char *in = words;
+  for (size_t p = 0; p < numwords; p++) {
+    size_t start = ls_word ? cap - (p + 1) * wordsize : p * wordsize;
+    for (size_t k = 0; k < wordsize; k++) be[start + k] = in[p * wordsize + (ls_byte ? wordsize - 1 - k : k)];
+  }
+  for (size_t i = 0; i < cap; i++) snprintf(hex + 2 * i, 3, "%02x", be[i]);
+  free(be);
+  if (cap == 0) hex[0] = '0', hex[1] = '\0';
+  r = rb_funcall(rb_str_new_cstr(hex), rb_intern("to_i"), 1, INT2FIX(16));
+  free(hex);
+  if ((flags & INTEGER_PACK_2COMP) && cap > 0) {
+    /* a set top bit is the negative value: r - 2**(8*cap) */
+    VALUE top = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, LONG2NUM((long)(cap * 8)));
+    VALUE half = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, LONG2NUM((long)(cap * 8 - 1)));
+    if (RTEST(rb_funcall(r, rb_intern(">="), 1, half))) r = rb_funcall(r, rb_intern("-"), 1, top);
+  }
+  if (flags & INTEGER_PACK_NEGATIVE) r = rb_funcall(r, rb_intern("-@"), 0);
+  return r;
+}
+/* a Rational's and a Complex's parts by their methods (the runtime has no Rational or Complex class of its own to read) */
+VALUE rb_rational_num(VALUE rat) { return rb_funcall(rat, rb_intern("numerator"), 0); }
+VALUE rb_rational_den(VALUE rat) { return rb_funcall(rat, rb_intern("denominator"), 0); }
+VALUE rb_complex_real(VALUE cmp) { return rb_funcall(cmp, rb_intern("real"), 0); }
+VALUE rb_complex_imag(VALUE cmp) { return rb_funcall(cmp, rb_intern("imaginary"), 0); }
+void rb_category_warn(int category, const char *fmt, ...) {
+  (void)category;  /* the deprecation warnings of CRuby are off unless enabled: here a category's warning is a warning */
+  va_list ap;
+  va_start(ap, fmt);
+  VALUE msg = rb_vsprintf(fmt, ap);
+  va_end(ap);
+  rb_warn("%s", RSTRING_PTR(msg));
+}
+/* rb_big_pack: the low num_longs words of val as two's complement, least significant word first (CRuby's) */
+int rb_big_pack(VALUE val, unsigned long *buf, long num_longs) {
+  rb_integer_pack(val, buf, (size_t)num_longs, sizeof(unsigned long), 0,
+                  INTEGER_PACK_LSWORD_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER | INTEGER_PACK_2COMP);
+  return 0;
+}
+/* rb_opts_exception_p: the :exception keyword of a Hash of options (true or false); the default when there is none */
+int rb_opts_exception_p(VALUE opts, int default_value) {
+  if (NIL_P(opts) || !RB_TYPE_P(opts, T_HASH)) return default_value;
+  VALUE v = rb_hash_lookup2(opts, ID2SYM(rb_intern("exception")), Qundef);
+  if (v == Qundef) return default_value;
+  if (v == Qtrue) return 1;
+  if (v == Qfalse) return 0;
+  rb_raise(rb_eArgError, "expected true or false as exception: %s", RSTRING_PTR(rb_inspect(v)));
+}
+unsigned long rb_memhash(const void *ptr, long len) {
+  const unsigned char *p = ptr;
+  unsigned long h = 1469598103934665603ul;
+  for (long i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ul; }
+  return h;
+}
+VALUE rb_thread_local_aref(VALUE thread, ID id) { return rb_funcall(thread, rb_intern("[]"), 1, rb_id2sym(id)); }
+VALUE rb_thread_local_aset(VALUE thread, ID id, VALUE val) { return rb_funcall(thread, rb_intern("[]="), 2, rb_id2sym(id), val); }
 
 /* ---- classes and modules ---- */
 static VALUE cx_cbase(VALUE outer) { return outer; }
@@ -971,6 +1095,9 @@ VALUE rb_path2class(const char *path) {
   if (tag(val(dst)) != MRBBC_CLS) rb_raise(rb_eTypeError, "%s does not refer to class/module", path);
   return val(dst);
 }
+VALUE rb_mutex_new(void) { return rb_class_new_instance(0, NULL, rb_path2class("Thread::Mutex")); }
+VALUE rb_mutex_lock(VALUE mutex) { return rb_funcall(mutex, rb_intern("lock"), 0); }
+VALUE rb_mutex_unlock(VALUE mutex) { return rb_funcall(mutex, rb_intern("unlock"), 0); }
 VALUE rb_path_to_class(VALUE path) { return rb_path2class(StringValueCStr(path)); }
 VALUE rb_gv_get(const char *name) {
   MV dst;
@@ -1103,6 +1230,10 @@ VALUE rb_class_new_instance(int argc, const VALUE *argv, VALUE klass) {
   if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
   return obj;
 }
+void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv) {
+  MV o = mv(obj);
+  if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
+}
 VALUE rb_class_new_instance_kw(int argc, const VALUE *argv, VALUE klass, int kw_splat) {
   (void)kw_splat;
   return rb_class_new_instance(argc, argv, klass);
@@ -1205,6 +1336,46 @@ VALUE rb_iv_set(VALUE obj, const char *name, VALUE v) {
 VALUE rb_ivar_get(VALUE obj, ID id) { return rb_iv_get(obj, rb_id2name(id)); }
 VALUE rb_ivar_set(VALUE obj, ID id, VALUE v) { return rb_iv_set(obj, rb_id2name(id), v); }
 VALUE rb_attr_get(VALUE obj, ID id) { return rb_ivar_get(obj, id); }
+/* the instance variables of obj, in order (its instance_variables) */
+static VALUE cx_ivar_names(VALUE obj) { return rb_funcall(obj, rb_intern("instance_variables"), 0); }
+long rb_ivar_count(VALUE obj) { return RARRAY_LEN(cx_ivar_names(obj)); }
+void rb_ivar_foreach(VALUE obj, rb_ivar_foreach_func *func, st_data_t arg) {
+  VALUE names = cx_ivar_names(obj);
+  for (long i = 0; i < RARRAY_LEN(names); i++) {
+    ID id = SYM2ID(RARRAY_AREF(names, i));
+    if (func(id, rb_ivar_get(obj, id), arg) == ST_STOP) break;
+  }
+}
+VALUE rb_obj_method_arity(VALUE obj, ID id) {
+  return rb_funcall(rb_funcall(obj, rb_intern("method"), 1, rb_id2sym(id)), rb_intern("arity"), 0);
+}
+/* Rational, Complex and a Time from a timespec: the runtime has none of them as the C API builds them (not approximated) */
+VALUE rb_time_timespec_new(const struct timespec *ts, int offset) {
+  (void)ts; (void)offset;
+  rb_raise(rb_eNotImpError, "rb_time_timespec_new is not in the mrbbc runtime");
+}
+struct timespec rb_time_timespec(VALUE time) {
+  struct timespec ts;
+  ts.tv_sec = (time_t)NUM2LONG(rb_funcall(time, rb_intern("to_i"), 0));
+  ts.tv_nsec = (long)NUM2LONG(rb_funcall(time, rb_intern("nsec"), 0));
+  return ts;
+}
+VALUE rb_time_nano_new(time_t sec, long nsec) {
+  (void)sec; (void)nsec;
+  rb_raise(rb_eNotImpError, "Time.at with nanoseconds is not in the C API of the mrbbc runtime");
+}
+VALUE rb_Rational(VALUE num, VALUE den) {
+  (void)num; (void)den;
+  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
+}
+VALUE rb_rational_new(VALUE num, VALUE den) {
+  (void)num; (void)den;
+  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
+}
+VALUE rb_complex_new(VALUE real, VALUE imag) {
+  (void)real; (void)imag;
+  rb_raise(rb_eNotImpError, "rb_complex_new is not in the mrbbc runtime");
+}
 VALUE rb_ivar_defined(VALUE obj, ID id) {
   MV dst, self = mv(obj), name = mv(rb_id2sym(id)), nil;
   mrbbc_set_nil(&nil);
@@ -1215,7 +1386,7 @@ VALUE rb_ivar_defined(VALUE obj, ID id) {
 /* ---- calls ---- */
 /* the builtins a call by name reaches when the receiver has no program or native method of the name: the runtime's codes */
 static const struct { const char *name; int code; } cx_send0_names[] = {
-  {"to_s", MRBBC_M_TO_S}, {"size", MRBBC_M_SIZE}, {"length", MRBBC_M_LENGTH}, {"!", MRBBC_M_NOT},
+  {"to_s", MRBBC_M_TO_S}, {"current", MRBBC_M_CURRENT}, {"size", MRBBC_M_SIZE}, {"length", MRBBC_M_LENGTH}, {"!", MRBBC_M_NOT},
   {"inspect", MRBBC_M_INSPECT}, {"first", MRBBC_M_FIRST}, {"join", MRBBC_M_JOIN}, {"name", MRBBC_M_NAME},
   {"superclass", MRBBC_M_SUPERCLASS}, {"class", MRBBC_M_CLASS}, {"frozen?", MRBBC_M_FROZEN}, {"to_i", MRBBC_M_TO_I},
   {"ord", MRBBC_M_ORD}, {"object_id", MRBBC_M_OBJECT_ID}, {"abs", MRBBC_M_ABS}, {"freeze", MRBBC_M_FREEZE},
@@ -2084,8 +2255,10 @@ VALUE rb_locale_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_filesystem_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
 VALUE rb_filesystem_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_str_buf_new(long capa) {
-  (void)capa;
-  return rb_str_new("", 0);
+  VALUE s = rb_str_new("", 0);
+  MV m = mv(s);
+  mrbbc_str_reserve(&m, capa);
+  return s;
 }
 VALUE rb_str_buf_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_str_tmp_new(long len) { return rb_str_new(NULL, len); }
@@ -2148,7 +2321,11 @@ VALUE rb_str_resize(VALUE str, long len) {
   if (len > old) memset(RSTRING_PTR(str) + old, 0, (size_t)(len - old));
   return str;
 }
-void rb_str_set_len(VALUE str, long len) { rb_str_resize(str, len); }
+void rb_str_set_len(VALUE str, long len) {
+  cx_need_str(str);
+  MV s = mv(str);
+  mrbbc_str_set_len(&s, len);
+}
 void rb_str_modify(VALUE str) {
   cx_need_str(str);
   rb_check_frozen(str);
@@ -2158,9 +2335,7 @@ void rb_str_modify_expand(VALUE str, long expand) {
   if (expand < 0) rb_raise(rb_eArgError, "negative expanding string size");
   long len = RSTRING_LEN(str);
   MV s = mv(str);
-  /* the capacity grows by resizing and back: the bytes past the length stay allocated (mrbbc_str_resize keeps capacity) */
-  mrbbc_str_resize(&s, len + expand);
-  mrbbc_str_resize(&s, len);
+  mrbbc_str_reserve(&s, len + expand);
 }
 size_t rb_str_capacity(VALUE str) { return (size_t)RSTRING_LEN(str); }
 VALUE rb_str_freeze(VALUE str) { return rb_obj_freeze(str); }
@@ -2807,6 +2982,17 @@ VALUE rb_enc_sprintf(rb_encoding *enc, const char *fmt, ...) {
   return rb_enc_associate(s, enc);
 }
 
+void rb_enc_raise(rb_encoding *enc, VALUE klass, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  VALUE msg = rb_enc_associate(rb_vsprintf(fmt, ap), enc);
+  va_end(ap);
+  if (tag(klass) != MRBBC_CLS) mrbbc_raise("TypeError", "exception class/object expected");
+  MV k = mv(klass), m = mv(msg);
+  mrbbc_raise_call(&k, 2, &m);
+  abort();
+}
+
 /* ---- more numbers ---- */
 long long rb_big2ll(VALUE x) { return rb_num2ll(x); }
 unsigned long long rb_big2ull(VALUE x) { return rb_num2ull(x); }
@@ -3015,16 +3201,40 @@ static VALUE cx_struct_init(int argc, VALUE *argv, VALUE self) {
   for (long i = 0; i < n; i++) rb_ary_store(v, i, i < argc ? argv[i] : Qnil);
   return Qnil;
 }
-VALUE rb_struct_aref(VALUE s, VALUE idx) { return rb_ary_entry(cx_struct_values(s), cx_struct_index(s, idx)); }
+/* a struct of this layer (rb_struct_define's class, or a subclass of it), or one the program made with Struct.new (the runtime's
+ * Struct, whose members are its own: its accessors are called by name) */
+static int cx_layer_struct(VALUE self) {
+  for (VALUE k = rb_obj_class(self); tag(k) == MRBBC_CLS;) {
+    MV c = mv(k), m, sup;
+    mrbbc_getiv(&m, &c, "__cx_members");
+    if (tag(val(m)) == MRBBC_ARY) return 1;
+    mrbbc_superclass(&sup, &c);
+    k = val(sup);
+  }
+  return 0;
+}
+VALUE rb_struct_aref(VALUE s, VALUE idx) {
+  if (!cx_layer_struct(s)) {
+    VALUE a = rb_funcall(rb_funcall(s, rb_intern("to_h"), 0), rb_intern("values"), 0);
+    long i = NUM2LONG(idx);
+    if (i < 0) i += RARRAY_LEN(a);
+    return i < 0 || i >= RARRAY_LEN(a) ? Qnil : rb_ary_entry(a, i);
+  }
+  return rb_ary_entry(cx_struct_values(s), cx_struct_index(s, idx));
+}
 VALUE rb_struct_aset(VALUE s, VALUE idx, VALUE v) {
   rb_check_frozen(s);
+  if (!cx_layer_struct(s)) return rb_funcall(s, rb_intern("[]="), 2, idx, v);
   rb_ary_store(cx_struct_values(s), cx_struct_index(s, idx), v);
   return v;
 }
 VALUE rb_struct_getmember(VALUE s, ID id) { return rb_struct_aref(s, rb_id2sym(id)); }
 VALUE rb_struct_s_members(VALUE klass) { return rb_ary_dup(cx_struct_members_of(klass)); }
 VALUE rb_struct_members(VALUE s) { return rb_struct_s_members(rb_obj_class(s)); }
-VALUE rb_struct_size(VALUE s) { return LONG2NUM(RARRAY_LEN(cx_struct_members_of(rb_obj_class(s)))); }
+VALUE rb_struct_size(VALUE s) {
+  if (!cx_layer_struct(s)) return LONG2NUM(RARRAY_LEN(rb_funcall(rb_funcall(s, rb_intern("to_h"), 0), rb_intern("values"), 0)));
+  return LONG2NUM(RARRAY_LEN(cx_struct_members_of(rb_obj_class(s))));
+}
 static VALUE cx_struct_to_a(VALUE self) { return rb_ary_dup(cx_struct_values(self)); }
 static VALUE cx_struct_to_h(VALUE self) {
   VALUE members = cx_struct_members_of(rb_obj_class(self)), v = cx_struct_values(self), h = rb_hash_new();
