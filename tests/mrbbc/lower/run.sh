@@ -562,6 +562,22 @@ else
   fail=1
 fi
 
+# --no-ic: a new of a class with a simple initializer has no per-site cell (mrbbc_sinitc) in static data, and no code tracks
+# the instances that do not escape (mrbbc_esc_*, mrbbc_obj_dead); without it, the new has its cell and the tracking is there.
+printf 'class P\n  def initialize(x, y)\n    @x = x\n    @y = y\n  end\n  def sum = @x + @y\nend\ndef f(n) = P.new(n, 2).sum\nf(1)\n' > "$work/sinit.rb"
+if "$MRBC" -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/sinit.rite" > "$work/sinit.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic "$work/sinit.rite" > "$work/sinit_noic.ir"; then
+  if ! grep -q '"mrbbc_sinitc' "$work/sinit.ir" || ! grep -qE '"mrbbc_(esc_|obj_dead)' "$work/sinit.ir" ||
+    grep -qE '"mrbbc_(sinitc|esc_|obj_dead)' "$work/sinit_noic.ir"; then
+    echo "FAIL no-ic sinit: the simple new's cell and the escape tracking are expected without --no-ic and not with it"
+    fail=1
+  fi
+else
+  echo "FAIL no-ic sinit: the lowering failed"
+  fail=1
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

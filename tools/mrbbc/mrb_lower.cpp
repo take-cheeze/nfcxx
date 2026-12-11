@@ -10227,6 +10227,9 @@ void esc_prepare(Shared &sh) {
   // numbers start at g_method_base: no summaries, so every object escapes
   if (g_module_mode) return;
   opsend_prepare(sh);  // (the operators a method body defines: opsend_esc_call)
+  // --no-ic has no summaries either: what they pay for is the simple new's reuse, and its per-site cells (128 bytes of
+  // static data each) are what --no-ic keeps out of RAM
+  if (g_no_ic) return;
   auto named = sh.methods_named.find("initialize");
   if (named != sh.methods_named.end()) {
     for (int m : named->second) {
