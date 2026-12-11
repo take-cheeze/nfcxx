@@ -1,0 +1,7 @@
+set_property(DIRECTORY PROPERTY LAYER deeper)
+add_custom_target(deep_t)
+get_target_property(l deep_t LAYER)
+get_target_property(ty deep_t TYPE)
+get_property(pd DIRECTORY PROPERTY PARENT_DIRECTORY)
+string(REPLACE "${CMAKE_SOURCE_DIR}" "<top>" pd "${pd}")
+message("  deeper: ${l} ${ty} parent=${pd} SUBVAR=${SUBVAR}")
