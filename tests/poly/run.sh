@@ -32,7 +32,9 @@ astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
-  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
+  # nfcffi (the compiler of ffi.cdef's callbacks, registered when linked: lib/ffi/nfcffi_poly.cpp) is in every host, so the ffi test
+  # can call C with a script callback; it needs dlopen.
+  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp lib/ffi/nfcffi.cpp lib/ffi/nfcffi_poly.cpp); libs=(-ldl); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)
