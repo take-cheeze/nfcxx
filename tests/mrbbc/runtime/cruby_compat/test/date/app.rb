@@ -66,6 +66,13 @@ unless defined?(Rational)
       Rational.__norm(-@numerator, @denominator)
     end
 
+    def to_i
+      q = numerator.abs / denominator
+      numerator < 0 ? -q : q
+    end
+
+    def to_f = numerator.to_f / denominator
+
     def <=>(o)
       return to_f <=> o if o.is_a?(Float)
       return nil unless o.is_a?(Integer) || o.is_a?(Rational)

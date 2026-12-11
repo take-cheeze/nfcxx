@@ -1528,6 +1528,12 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
     MV a = mv(argv[0]);
     for (i = 0; i < sizeof cx_binop_names / sizeof cx_binop_names[0]; i++)
       if (strcmp(name, cx_binop_names[i].name) == 0) {
+        if ((tag(recv) == MRBBC_INT || tag(recv) == MRBBC_FLT) && tag(argv[0]) == MRBBC_OBJ) {
+          /* a number with an object operand (date's Rational): the coerce protocol, the pair a.coerce(b) gives, x.op(y) */
+          VALUE pair = rb_funcall(argv[0], rb_intern("coerce"), 1, recv);
+          *out = rb_funcall(RARRAY_AREF(pair, 0), rb_intern(name), 1, RARRAY_AREF(pair, 1));
+          return 1;
+        }
         mrbbc_binop(cx_binop_names[i].op, &dst, &r, &a);
         *out = val(dst);
         return 1;
