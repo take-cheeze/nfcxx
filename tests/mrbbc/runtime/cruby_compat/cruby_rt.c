@@ -2837,7 +2837,7 @@ void ruby_init(void) {}
 int ruby_native_thread_p(void) { return 1; }
 /* the runtime runs one thread: its identity is the Thread class (C code compares it, as nio4r's selector does its lock holder;
  * a call of Thread.current is not a name the runtime can send from C) */
-VALUE rb_thread_current(void) { return rb_cThread; }
+VALUE rb_thread_current(void) { return rb_funcall(rb_cThread, rb_intern("current"), 0); }
 void rb_thread_check_ints(void) {}
 void rb_thread_schedule(void) {}
 int rb_thread_alone(void) { return 1; }

@@ -5,6 +5,11 @@
 #ifndef NFCX_CRUBY_RE_H
 #define NFCX_CRUBY_RE_H
 #include "ruby.h"
+/* the layer's Onigmo library is built without RUBY, so its struct re_registers has the capture history field: the headers
+ * must say the same (CRuby's own Onigmo, built with RUBY, has no such field; an extension sees only the registers' bounds) */
+#ifndef USE_CAPTURE_HISTORY
+# define USE_CAPTURE_HISTORY
+#endif
 #include <onigmo.h>
 #ifdef __cplusplus
 extern "C" {

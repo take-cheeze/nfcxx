@@ -6,6 +6,11 @@
 #include "ruby.h"
 /* Onigmo's types (OnigUChar, OnigCodePoint, ...) are the runtime's own; an rb_encoding is the layer's descriptor below, not
  * Onigmo's OnigEncodingType (extensions use an encoding through the rb_enc_* functions and macros, not the ONIGENC_ ones) */
+/* the layer's Onigmo library is built without RUBY, so its struct re_registers has the capture history field: the headers
+ * must say the same (CRuby's own Onigmo, built with RUBY, has no such field; an extension sees only the registers' bounds) */
+#ifndef USE_CAPTURE_HISTORY
+# define USE_CAPTURE_HISTORY
+#endif
 #include <onigmo.h>
 
 #ifdef __cplusplus
