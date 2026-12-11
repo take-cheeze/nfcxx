@@ -319,7 +319,17 @@ def win_comdat!(asm, il)
     sym = line.split[1]
     next unless weak.key?(sym) && lines[i + 1] == "#{sym}:\n"
 
-    j = (i - 1).downto([i - 3, 0].max).find { |k| lines[k].match?(/\A\.(text|data|bss)\n\z/) }
+    # the nearest section directive of the three lines above (a while loop: the compiled helper has no blockless downto)
+    j = nil
+    k = i - 1
+    lo = [i - 3, 0].max
+    while k >= lo
+      if lines[k].match?(/\A\.(text|data|bss)\n\z/)
+        j = k
+        break
+      end
+      k -= 1
+    end
     next unless j
 
     kind = lines[j].strip.delete_prefix(".")
