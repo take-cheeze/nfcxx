@@ -130,11 +130,18 @@ if fe_dialect == "clang" && lang == "c++"
 end
 
 target_opts = []
+# mingw64 (Windows x64, docs/notes/pathb-windows.md) may be hosted: the headers are MinGW-w64's, as its g++ sees them
+# (NFCXX_CXX / NFCXX_CC default to x86_64-w64-mingw32-g++ / -gcc for the include list and the GNU version).
+mingw = target == "mingw64"
+if mingw
+  ENV["NFCXX_CXX"] = "x86_64-w64-mingw32-g++" if ENV["NFCXX_CXX"].to_s.empty?
+  ENV["NFCXX_CC"] = "x86_64-w64-mingw32-gcc" if ENV["NFCXX_CC"].to_s.empty?
+end
 unless target.empty?
-  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0"
+  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw
   die("pathb-dump: no predefined macros for target '#{target}' in #{base}") unless File.directory?("#{base}/lib_#{target}")
   target_opts = ["--target", target, "--signed_chars"]
-  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686"
+  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw   # va_list is a char* (i386 and Windows x64)
 end
 
 sys_inc = isys.dup
@@ -167,6 +174,7 @@ sys_inc.concat(idafter)
 uname_s = Open3.capture2("uname", "-s")[0].chomp
 uname_m = Open3.capture2("uname", "-m")[0].chomp
 posix_def = uname_s == "Darwin" ? ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"] : ["-D_POSIX_SOURCE"]
+posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw   # no POSIX feature-test macro: gcc defines none there
 # Hosted on Darwin: the SDK's libc++ needs the Darwin feature-test macros, clang's feature macros and an empty features.h
 darwin_opts = []
 if hosted != "0" && uname_s == "Darwin"

@@ -100,7 +100,11 @@ cp -r "$src/bases/docker/dev-env/gcc" "$base"
 ln -sfn "$src/include_c++" "$base/include"
 # win64 (--target=win64): EDG's table is Microsoft's and lacks the gcc type macros lib/cstdint needs. With MinGW-w64's gcc
 # installed, its predefined macros replace it (scripts/win-predef.rb; docs/notes/freestanding.md, "Windows").
-if command -v x86_64-w64-mingw32-gcc >/dev/null; then "$root/scripts/win-predef.rb" "$base/lib_win64/predefined_macros.txt"; fi
+# mingw64 (--target=mingw64: Path B for Windows x64, docs/notes/pathb-windows.md) takes gcc's table with its __GCC_* and __GXX_*.
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then
+  "$root/scripts/win-predef.rb" "$base/lib_win64/predefined_macros.txt"
+  mkdir -p "$base/lib_mingw64" && "$root/scripts/win-predef.rb" --mingw64 "$base/lib_mingw64/predefined_macros.txt"
+fi
 if ! echo 'int main(void){return 0;}' | gcc -Werror=return-mismatch -x c -fsyntax-only - 2>/dev/null; then
   sed -i '/-Wno-error=return-mismatch/d' "$base/edg_eccp_config"
 fi

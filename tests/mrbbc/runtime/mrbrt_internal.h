@@ -28,6 +28,15 @@
 #define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
 #endif
 #include "mrbrt.h"
+/* the runtime's names of the state the lowered code reaches by name (mrbrt.h, RT_DIRECT) */
+#define gc_top mrbbc_rt_gc_top
+#define pending_alias_owner mrbbc_rt_alias_owner
+#define unwind_pending mrbbc_rt_unwind_pending
+#define ivar_epoch mrbbc_rt_ivar_epoch
+#define meth_epoch mrbbc_rt_meth_epoch
+#define mrbbc_fret_req mrbbc_rt_fret_req
+#define mrbbc_fret_given mrbbc_rt_fret_given
+#define mrbbc_fret_d mrbbc_rt_fret_d
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
 #include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
@@ -491,7 +500,6 @@ int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
 #if MRBBC_SEPARATE_GEMS
 extern RT_SHARED int unwind_break;
 extern RT_SHARED MV *unwind_home;
-extern RT_SHARED int unwind_pending;
 #endif
 RT_SHARED void *alloc(size_t n);
 RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);

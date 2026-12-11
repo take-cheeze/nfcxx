@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if LUA54RT_GC_MMTK
+#include <pthread.h>
+#endif
 
 typedef struct LV {
   uint8_t tag;
@@ -4018,6 +4021,66 @@ static void set_remove(void *p) {
 
 static void gc_collect(void);
 
+#if LUA54RT_GC_MMTK
+/* ---- the collector on MMTk (-DLUA54RT_GC_MMTK=1, tools/mmtk-mrbbc; docs/notes/lua54-mmtk.md) ----
+ * MMTk owns the cells and marks them; the runtime keeps its list and set of objects (the conservative scan needs the set;
+ * the sweep frees the tables' and varargs' buffers) and its tracing code. A cell is a 16-byte header (its 32-bit word at
+ * offset 8 is the size of the rest, which the binding reads) and then the object, whose address is the reference MMTk
+ * sees. The binding calls mrbbc_mmtk_scan_roots, mrbbc_mmtk_scan_object and mrbbc_mmtk_weak below; the last one runs
+ * lgc.c's atomic phase (ephemerons, weak values, finalizers, weak keys) and the sweep. */
+typedef void (*MmtkVisit)(void *ctx, void *obj);
+void mrbbc_mmtk_init(void);
+void mrbbc_mmtk_enable(void);
+size_t *mrbbc_mmtk_fast_path(size_t *los);
+void *mrbbc_mmtk_alloc(size_t bytes);
+void mrbbc_mmtk_collect(void);
+int mrbbc_mmtk_is_live(void *obj);
+#define MMTK_CELL_HDR 16
+/* what mark_obj gives each object to: set for the GC worker that runs a scan (the workers scan in parallel) */
+static __thread MmtkVisit mmtk_visit;
+static __thread void *mmtk_visit_ctx;
+static int mmtk_started = 0;
+static size_t *mmtk_bump = NULL;      /* Immix's cursor and limit, NULL when the plan does not bump */
+static size_t mmtk_los = 0;           /* larger cells are large objects: mrbbc_mmtk_alloc */
+/* The lowest address of the program's C stack to scan: the program's thread sets it, its registers spilled below it,
+   before it hands over to MMTk (an allocation's slow path, a collection), since the roots are scanned by a GC worker */
+static void *volatile mmtk_sp_lo = NULL;
+static int mmtk_phase = 0;            /* the step of the atomic phase mrbbc_mmtk_weak is at */
+static pthread_mutex_t weak_lock = PTHREAD_MUTEX_INITIALIZER;   /* push_weak, from the parallel scans */
+
+static void mmtk_start(void) {
+  mmtk_started = 1;
+  mrbbc_mmtk_init();
+  mmtk_bump = mrbbc_mmtk_fast_path(&mmtk_los);
+}
+
+/* The registers go to the stack (as scan_c_stack does), and the stack below this frame is the program's, from regs up */
+#define MMTK_SPILL()                                                                                                   \
+  jmp_buf regs;                                                                                                        \
+  __builtin_unwind_init();                                                                                             \
+  setjmp(regs);                                                                                                        \
+  __asm__ volatile("" : : "r"(&regs) : "memory");                                                                      \
+  mmtk_sp_lo = (void *)&regs
+
+static void *__attribute__((noinline)) mmtk_alloc_spilled(size_t bytes) {
+  MMTK_SPILL();
+  void *cell = mrbbc_mmtk_alloc(bytes);
+  mmtk_sp_lo = NULL;
+  return cell;
+}
+
+static void __attribute__((noinline)) mmtk_collect_spilled(void) {
+  MMTK_SPILL();
+  mrbbc_mmtk_collect();
+  mmtk_sp_lo = NULL;
+}
+
+/* An object survived the marking (a static string, which is no object of the set, never is) */
+#define OBJ_MARKED(o) (set_has(o) && mrbbc_mmtk_is_live((void *)(o)))
+#else
+#define OBJ_MARKED(o) (((const GCObj *)(o))->marked)
+#endif
+
 static int gc_busy = 0;      /* a collection is running */
 static int gc_in_fin = 0;    /* finalizers are running: no collection, and collectgarbage gives nil (as lbaselib's) */
 static int gc_stopped = 0;   /* collectgarbage("stop"): no automatic collection; an explicit one still runs */
@@ -4025,8 +4088,23 @@ static int gc_stopped = 0;   /* collectgarbage("stop"): no automatic collection;
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when enough has been allocated. */
 static void *gc_alloc(uint8_t kind, size_t size) {
   if (stack_base != NULL && !gc_busy && !gc_in_fin && !gc_stopped && gc_allocated >= gc_threshold) gc_collect();
+#if LUA54RT_GC_MMTK
+  if (!mmtk_started) mmtk_start();
+  size_t total = (MMTK_CELL_HDR + size + 15) & ~(size_t)15;
+  unsigned char *cell = NULL;
+  if (mmtk_bump != NULL && total <= mmtk_los && mmtk_bump[0] + total <= mmtk_bump[1]) {   /* Immix: bump the cursor */
+    cell = (unsigned char *)mmtk_bump[0];
+    mmtk_bump[0] += total;
+  }
+  if (cell == NULL) cell = (unsigned char *)mmtk_alloc_spilled(total);
+  if (cell == NULL) die("out of memory");
+  memset(cell, 0, total);   /* a reused line holds the dead objects' bytes */
+  *(uint32_t *)(cell + 8) = (uint32_t)(total - MMTK_CELL_HDR);
+  GCObj *o = (GCObj *)(cell + MMTK_CELL_HDR);
+#else
   GCObj *o = (GCObj *)calloc(1, size);
   if (o == NULL) die("out of memory");
+#endif
   o->kind = kind;
   o->size = size;
   o->next = all_objects;
@@ -4042,6 +4120,10 @@ static size_t gray_n = 0, gray_cap = 0;
 
 static void mark_obj(const void *p) {
   if (p == NULL || !set_has(p)) return;
+#if LUA54RT_GC_MMTK
+  mmtk_visit(mmtk_visit_ctx, (void *)p);   /* MMTk marks it, once, and its scan comes later (mrbbc_mmtk_scan_object) */
+  return;
+#endif
   GCObj *o = (GCObj *)p;
   if (o->marked) return;
   o->marked = 1;
@@ -4103,7 +4185,7 @@ static int iscollectable(const LV *v) { return v->tag == TAG_TABLE || v->tag == 
 
 /* A string or an object that is not marked yet (a string is always an object here, never cleared). */
 static int unmarked_obj(const LV *v) {
-  return (v->tag == TAG_STR || iscollectable(v)) && !((GCObj *)v->v.p)->marked;
+  return (v->tag == TAG_STR || iscollectable(v)) && !OBJ_MARKED(v->v.p);
 }
 
 /* lgc.c's iscleared: a string is kept (it is marked); an object is cleared when it is not marked. */
@@ -4113,7 +4195,7 @@ static int iscleared(const LV *v) {
     return 0;
   }
   if (!iscollectable(v)) return 0;
-  return !((GCObj *)v->v.p)->marked;
+  return !OBJ_MARKED(v->v.p);
 }
 
 static void set_nil(LV *v) { v->tag = TAG_NIL; }
@@ -4132,6 +4214,9 @@ static int table_weakmode(Table *t) {
 }
 
 static void push_weak(Table *t, int mode) {
+#if LUA54RT_GC_MMTK
+  pthread_mutex_lock(&weak_lock);
+#endif
   if (weak_n == weak_cap) {
     weak_cap = weak_cap == 0 ? 64 : weak_cap * 2;
     weak_tabs = (WeakTab *)realloc(weak_tabs, weak_cap * sizeof(WeakTab));
@@ -4140,6 +4225,9 @@ static void push_weak(Table *t, int mode) {
   weak_tabs[weak_n].t = t;
   weak_tabs[weak_n].mode = mode;
   weak_n++;
+#if LUA54RT_GC_MMTK
+  pthread_mutex_unlock(&weak_lock);
+#endif
 }
 
 static void push_tbf(Table *t) {
@@ -4219,14 +4307,14 @@ static int key_alive(const LV *k) {
     return 1;
   }
   if (!iscollectable(k)) return 1;
-  return ((GCObj *)k->v.p)->marked;
+  return OBJ_MARKED(k->v.p);
 }
 
-/* lgc.c's convergeephemerons: a value of a weak-key table is marked when its key is alive, until nothing changes. */
-static void converge_ephemerons(void) {
-  int changed;
-  do {
-    changed = 0;
+/* One pass of lgc.c's convergeephemerons: a value of a weak-key table is marked when its key is alive. Whether a value was
+ * marked: on MMTk its closure is then MMTk's, and the pass runs again after it. */
+static int ephemeron_pass(void) {
+  int changed = 0;
+  {
     for (size_t w = 0; w < weak_n; ++w) {   /* weak_n may grow as propagate finds more tables */
       if (weak_tabs[w].mode != WEAK_K) continue;
       Table *t = weak_tabs[w].t;
@@ -4241,8 +4329,17 @@ static void converge_ephemerons(void) {
         }
       }
     }
-  } while (changed);
+  }
+  return changed;
 }
+
+#if !LUA54RT_GC_MMTK
+/* lgc.c's convergeephemerons: the passes until nothing changes. */
+static void converge_ephemerons(void) {
+  while (ephemeron_pass()) {
+  }
+}
+#endif
 
 /* Weak values are cleared: an array or hash value that is not marked goes (a string is kept). */
 static void clear_weak_values(void) {
@@ -4282,11 +4379,11 @@ static void clear_weak_keys(void) {
 /* lgc.c's separatetobefnz: the unmarked objects with finalizers are due, newest first; the marked ones stay in fin_objs. */
 static void separate_tobefnz(void) {
   for (size_t i = fin_n; i-- > 0;) {
-    if (!fin_objs[i]->gc.marked) push_tbf(fin_objs[i]);
+    if (!OBJ_MARKED(fin_objs[i])) push_tbf(fin_objs[i]);
   }
   size_t keep = 0;
   for (size_t i = 0; i < fin_n; ++i) {
-    if (fin_objs[i]->gc.marked) fin_objs[keep++] = fin_objs[i];
+    if (OBJ_MARKED(fin_objs[i])) fin_objs[keep++] = fin_objs[i];
   }
   fin_n = keep;
 }
@@ -4316,6 +4413,11 @@ static void __attribute__((noinline)) scrub_stack(void) {
 
 /* The C stack, from here up to the main function's frame: the registers are spilled into a jmp_buf first. */
 static void scan_c_stack(void) {
+#if LUA54RT_GC_MMTK
+  /* a GC worker scans the program's stack, from where its thread stopped (mmtk_sp_lo, below its spilled registers) */
+  uintptr_t lo = (uintptr_t)mmtk_sp_lo;
+  if (lo == 0) die("lua54rt: a collection the runtime did not start (no stack to scan)");
+#else
   jmp_buf regs;
   volatile int here = 0;
   __builtin_unwind_init();   /* every callee-saved register goes to the stack */
@@ -4323,12 +4425,15 @@ static void scan_c_stack(void) {
   uintptr_t lo = (uintptr_t)&here;
   uintptr_t lo2 = (uintptr_t)&regs;
   if (lo2 < lo) lo = lo2;
+#endif
   uintptr_t hi = (uintptr_t)stack_base;
   for (uintptr_t p = lo & ~(uintptr_t)(sizeof(uintptr_t) - 1); p + sizeof(uintptr_t) <= hi; p += sizeof(uintptr_t)) {
     uintptr_t w = *(volatile uintptr_t *)p;
     if (w != 0 && set_has((const void *)w)) mark_obj((const void *)w);
   }
+#if !LUA54RT_GC_MMTK
   (void)here;
+#endif
 }
 
 static void free_object(GCObj *o) {
@@ -4343,7 +4448,9 @@ static void free_object(GCObj *o) {
     case GC_VARARGS: free(((VarArgs *)o)->vals); break;
     default: break;
   }
-  free(o);
+#if !LUA54RT_GC_MMTK
+  free(o);   /* on MMTk the cell is MMTk's: it is released after the sweep */
+#endif
 }
 
 static void sweep(void) {
@@ -4351,7 +4458,7 @@ static void sweep(void) {
   size_t live = 0;
   while (*pp != NULL) {
     GCObj *o = *pp;
-    if (o->marked) {
+    if (OBJ_MARKED(o)) {
       o->marked = 0;
       live += o->size;
       pp = &o->next;
@@ -4365,11 +4472,7 @@ static void sweep(void) {
 
 /* lgc.c's atomic phase, after the roots: weak values, then the objects with finalizers are resurrected (they are due),
  * then the weak keys are cleared, so a key of a resurrected object stays until the next collection. */
-static void gc_collect(void) {
-  if (stack_base == NULL || gc_busy || gc_in_fin) return;
-  gc_busy = 1;
-  gray_n = 0;
-  weak_n = 0;
+static void mark_roots(void) {
   for (size_t i = 0; i < gc_root_top; ++i) mark_value(&lua_stack[i]);
   scan_c_stack();
   for (UpVal *u = open_upvals; u != NULL; u = u->open_next) mark_obj(u);
@@ -4378,6 +4481,58 @@ static void gc_collect(void) {
   mark_value(&ipairs_iter_fn);
   mark_obj(running_main);
   for (size_t i = tbf_head; i < tbf_n; ++i) mark_obj(tbf[i]);
+}
+
+#if LUA54RT_GC_MMTK
+void mrbbc_mmtk_scan_roots(MmtkVisit visit, void *ctx) {
+  mmtk_visit = visit;
+  mmtk_visit_ctx = ctx;
+  weak_n = 0;
+  mmtk_phase = 0;
+  mark_roots();
+}
+
+void mrbbc_mmtk_scan_object(void *obj, MmtkVisit visit, void *ctx) {
+  mmtk_visit = visit;
+  mmtk_visit_ctx = ctx;
+  traverse((GCObj *)obj);
+}
+
+/* gc_collect's atomic phase on MMTk, from the GC worker that processes the weak references, after each transitive
+ * closure: what it marks is traced by MMTk, and a nonzero result asks for another call once that closure is complete,
+ * where gc_collect calls propagate. */
+int mrbbc_mmtk_weak(MmtkVisit visit, void *ctx) {
+  mmtk_visit = visit;
+  mmtk_visit_ctx = ctx;
+  if (ephemeron_pass()) return 1;   /* converge_ephemerons, one pass per closure */
+  if (mmtk_phase == 0) {
+    clear_weak_values();
+    separate_tobefnz();
+    for (size_t i = tbf_head; i < tbf_n; ++i) mark_obj(tbf[i]);
+    mmtk_phase = 1;
+    return 1;
+  }
+  clear_weak_values();
+  clear_weak_keys();
+  sweep();
+  return 0;
+}
+
+static void gc_collect(void) {
+  if (stack_base == NULL || gc_busy || gc_in_fin) return;
+  gc_busy = 1;
+  mmtk_collect_spilled();
+  gc_threshold = gc_live * 2 > gc_min_threshold ? gc_live * 2 : gc_min_threshold;
+  gc_allocated = 0;
+  gc_busy = 0;
+}
+#else
+static void gc_collect(void) {
+  if (stack_base == NULL || gc_busy || gc_in_fin) return;
+  gc_busy = 1;
+  gray_n = 0;
+  weak_n = 0;
+  mark_roots();
   propagate();
   converge_ephemerons();
   clear_weak_values();
@@ -4392,6 +4547,7 @@ static void gc_collect(void) {
   gc_allocated = 0;
   gc_busy = 0;
 }
+#endif
 
 /* The finalizer of t, called as lgc.c's GCTM does: with t as its argument, and an error in it is dropped (a warning in
  * Lua, which lua.c leaves off). The call is protected like a pcall. */
@@ -4513,6 +4669,10 @@ int lua54rt_run_main(void *cl, LV *out, int outsize) {
   const char *gcenv = getenv("LUA54RT_GC_THRESHOLD");
   if (gcenv != NULL) gc_min_threshold = gc_threshold = (size_t)strtoul(gcenv, NULL, 10);
   stack_base = __builtin_frame_address(0);
+#if LUA54RT_GC_MMTK
+  if (!mmtk_started) mmtk_start();
+  mrbbc_mmtk_enable();   /* the GC workers start; no collection before the stack's top is known */
+#endif
   running_main = cl;
   ((LClosure *)cl)->fn(ret, lua_stack, cl);
   running_main = NULL;

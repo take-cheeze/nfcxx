@@ -131,5 +131,48 @@ def test_scatter():
     print("scatter inputs ok")
 
 
+def test_nbits():
+    """export_q8b.std_mm writes the int4 weights to the external data file as it makes them: the DequantizeLinear form and the
+    MatMulNBits form (--nbits) both read back from it as q * s (MatMulNBits: [N, K / 128, 64] codes + 8, low nibble first)"""
+    import tempfile
+
+    import onnx
+    from onnx import helper as oh
+    from onnx import numpy_helper as onh
+
+    import export_q8b as E
+    import plamo3_onnx as P
+    rng = np.random.default_rng(7)
+    K, N = 256, 96
+    q = rng.integers(-8, 8, (K, N)).astype(np.int8)
+    s = rng.random((K // 128, N)).astype(np.float32)
+    want = (q.reshape(K // 128, 128, N) * s[:, None, :]).reshape(K, N)
+    for nbits in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            b = P._Builder()
+            b.nbits, path = nbits, os.path.join(d, "m.onnx")
+            b.ext = (open(path + ".data", "wb"), "m.onnx.data")
+            E.std_mm(b, "x", "w0", q, s)
+            E.std_mm(b, "x", "w1", q[:, : N // 2], s[:, : N // 2])  # a second tensor at the next aligned offset
+            b.ext[0].close()
+            g = oh.make_graph(b.nodes, "t", [], [], b.inits)
+            onnx.save(oh.make_model(g), path)
+            m = onnx.load(path)
+            t = {x.name: onh.to_array(x) for x in m.graph.initializer}
+            for name, n in (("w0", N), ("w1", N // 2)):
+                if nbits:
+                    codes = t[name + "_nbits"].reshape(n, K // 2)
+                    u = np.stack([codes & 15, codes >> 4], axis=-1).reshape(n, K).astype(np.int16) - 8
+                    sc = t[name + "_nbits_scales"].reshape(n, K // 128)
+                    got = (u.reshape(n, K // 128, 128) * sc[:, :, None]).reshape(n, K).T
+                else:
+                    got = (t[name + "_q"].astype(np.float32).reshape(K // 128, 128, n) * t[name + "_s"][:, None, :]).reshape(K, n)
+                assert (got == want[:, :n]).all(), (nbits, name)
+            ops = [(x.op_type, x.domain) for x in m.graph.node]
+            assert ops == ([("MatMulNBits", "com.microsoft")] * 2 if nbits else [("DequantizeLinear", ""), ("MatMul", "")] * 2), ops
+    print("int4 weights in external data ok (DequantizeLinear and MatMulNBits)")
+
+
 if __name__ == "__main__":
     test_scatter()
+    test_nbits()

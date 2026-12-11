@@ -124,9 +124,10 @@ bool tier_setup(const std::string& ir_text) {
   std::string base = xdg && *xdg ? xdg : std::string(env_or("HOME", "/tmp")) + "/.cache";
   t.dir = env_or("NFCAST_RB_CACHE", (base + "/nfcast-rb").c_str());
   t.emit = env_or("NFCAST_RB_EMIT", NFCAST_RB_ROOT "/build/mrbbc-scripts/pathb-qbe-emit");
-  t.emit_cmd = quote(t.emit) + " \"$1\"";
-  const std::string script_emit =
-      quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " + quote(NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb") + " \"$1\"";
+  // (the object reaches the host's data, mrbbc's mrbbc_rt_*, through the GOT: --extern-data-got)
+  t.emit_cmd = quote(t.emit) + " --extern-data-got \"$1\"";
+  const std::string script_emit = quote(NFCAST_RB_ROOT "/scripts/mrb.rb") + " " +
+                                  quote(NFCAST_RB_ROOT "/scripts/pathb-qbe-emit.rb") + " --extern-data-got \"$1\"";
   if (!std::getenv("NFCAST_RB_EMIT")) {
     if (access(t.emit.c_str(), X_OK) != 0) {
       // the emitter as a script (setup-mrbbc-scripts.rb builds the native one)

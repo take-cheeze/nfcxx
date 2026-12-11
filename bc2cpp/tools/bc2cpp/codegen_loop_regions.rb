@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative 'branch_profile'
 require_relative 'bytecode_ir'
 require_relative 'bytecode_ir_containers'
 
@@ -990,17 +991,17 @@ class CodeGen
       reg = insn.reg
       target = "#{label_prefix}#{insn.uint_operand.to_i}"
       decided_branch_code(insn, decided_branch_outcome(insn, block_irep, owner_def, idx, 0), target) ||
-        "  if (!mrb_test(r#{reg.to_i + offset})) goto #{target};\n"
+        BranchProfile.branch(block_irep, insn, "!mrb_test(r#{reg.to_i + offset})", target)
     when :JMPIF
       reg = insn.reg
       target = "#{label_prefix}#{insn.uint_operand.to_i}"
       decided_branch_code(insn, decided_branch_outcome(insn, block_irep, owner_def, idx, 0), target) ||
-        "  if (mrb_test(r#{reg.to_i + offset})) goto #{target};\n"
+        BranchProfile.branch(block_irep, insn, "mrb_test(r#{reg.to_i + offset})", target)
     when :JMPNIL
       reg = insn.reg
       target = "#{label_prefix}#{insn.uint_operand.to_i}"
       decided_branch_code(insn, decided_branch_outcome(insn, block_irep, owner_def, idx, 0), target) ||
-        "  if (mrb_nil_p(r#{reg.to_i + offset})) goto #{target};\n"
+        BranchProfile.branch(block_irep, insn, "mrb_nil_p(r#{reg.to_i + offset})", target)
     else
       # BLOCK_BODY_INDEX_SUPPORT: `idx` is the instruction's real position in
       # block_irep.instructions (the emitters walk it in order, skipping only

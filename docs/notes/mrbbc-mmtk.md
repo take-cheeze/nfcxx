@@ -8,7 +8,7 @@ build is unchanged: the runtime's own collector, which remains the only one for 
 
 ```
 tools/mmtk-mrbbc/build.sh            # cargo: tools/mmtk-mrbbc/target/release/libmmtk_mrbbc.a
-tools/mmtk-mrbbc/build.sh mrustc     # mrustc, the crates' C through nfcc: build/mmtk-mrustc/libmmtk_mrbbc.a
+tools/mmtk-mrbbc/build.sh mrustc     # mrustc, the monomir route (Path B, QBE): build/mmtk-monomir/libmmtk_mrbbc-monomir.a
 tests/mrbbc/mmtk/run.sh              # gc_test, fiber_test (3 stack kinds) at both thresholds, then tests/mrbbc/lower/run.sh
 MRBBC_MMTK_BUILD=mrustc tests/mrbbc/mmtk/run.sh   # the same with the mrustc build (MRBBC_MMTK_LIB=<archive>: a built one)
 cc -DMRBBC_GC_MMTK=1 ... mrbrt.c prog.o libmmtk_mrbbc.a -lpthread -ldl -lm -latomic
@@ -16,7 +16,8 @@ cc -DMRBBC_GC_MMTK=1 ... mrbrt.c prog.o libmmtk_mrbbc.a -lpthread -ldl -lm -lato
 
 ## The binding
 
-The runtime keeps its object layout and its tracing code; MMTk owns the memory and the collection.
+The runtime keeps its object layout and its tracing code; MMTk owns the memory and the collection. The Lua runtime links
+the same binding ([lua54-mmtk.md](lua54-mmtk.md), "One binding, two runtimes"): nothing in its C interface is mrbbc's.
 
 | MMTk asks for | What the runtime gives (mrbrt.c under `MRBBC_GC_MMTK`) |
 | --- | --- |
@@ -26,7 +27,7 @@ The runtime keeps its object layout and its tracing code; MMTk owns the memory a
 | Scanning an object | `scan_object_and_trace_edges` calls `mrbbc_mmtk_scan_object`, the runtime's per-kind `traverse`; its `mark_obj` gives each object it finds to MMTk's tracer through a thread-local visitor, so GC workers scan in parallel. No slot type: the values are tagged words, and nothing moves |
 | Roots | `scan_roots_in_mutator_thread` calls `mrbbc_mmtk_scan_roots`, the runtime's `mark_roots` (the registered frames, the protected values, the globals, the fibers' contexts), and hands the objects over as pinning roots |
 | Objects that are not MMTk's | A Float literal's box and a block record in a C frame are born marked (`mrbbc_flt_lit`, `mrbbc_block_rec`); `mark_obj` skips a marked header, so MMTk never sees them |
-| Freeing an object | MMTk has no per-object hook. The runtime's sweep runs in the weak-reference phase (`process_weak_refs` calls `mrbbc_mmtk_sweep`), after the transitive closure and before MMTk releases the cells: it walks the list of objects, asks `mrbbc_mmtk_is_live` for each, frees the dead ones' buffers (an Array's items, a Hash's tables, a Regexp, a foreign object's `release`) and unlinks them. Only the kinds that can own a buffer are on that list (`mmtk_kind_frees`: foreign, Hash, Bignum, class, Regexp, MatchData; a String or an Array joins it in `gc_grow`, when it gets its first heap buffer, so the inline ones never do; the header's `listed` bit says which are on it); the others' cells are MMTk's alone. The live counts (`MRBBC_GC_STATS`) come from the scan instead, which counts the objects and bytes it visits. It also moves the epochs of the lookup caches and the escape pools on, and sets the next threshold, as `gc_collect` did |
+| Freeing an object | MMTk has no per-object hook. The runtime's sweep runs in the weak-reference phase (`process_weak_refs` calls `mrbbc_mmtk_weak`, once: mrbbc has no weak references), after the transitive closure and before MMTk releases the cells: it walks the list of objects, asks `mrbbc_mmtk_is_live` for each, frees the dead ones' buffers (an Array's items, a Hash's tables, a Regexp, a foreign object's `release`) and unlinks them. Only the kinds that can own a buffer are on that list (`mmtk_kind_frees`: foreign, Hash, Bignum, class, Regexp, MatchData; a String or an Array joins it in `gc_grow`, when it gets its first heap buffer, so the inline ones never do; the header's `listed` bit says which are on it); the others' cells are MMTk's alone. The live counts (`MRBBC_GC_STATS`) come from the scan instead, which counts the objects and bytes it visits. It also moves the epochs of the lookup caches and the escape pools on, and sets the next threshold, as `gc_collect` did |
 | Stopping the world | One mutator, the program's thread, which is the one that triggers every collection: it parks in `block_for_gc`, `stop_all_mutators` waits for that, `resume_mutators` lets it go |
 | When to collect | The runtime's threshold (the default growth rule, `MRBBC_GC_THRESHOLD`, `mrbbc_gc_set_threshold`) still decides, through `handle_user_collection_request`; MMTk's own trigger (a 4 GiB fixed heap by default) is the backstop. Collections are enabled while the entry runs (`mrbbc_run`, `mrbbc_run_status`), as before |
 
@@ -73,10 +74,13 @@ is the hand-off to the GC workers: a forced collection costs about 1.1-1.4 ms wi
 
 ## mrustc
 
-`tools/mmtk-mrbbc/build.sh mrustc` (`mrustc.sh`) builds the binding and its 82 crates (mmtk, crossbeam, rayon's
+`tools/mmtk-mrbbc/build.sh mrustc` (`monomir.sh`, [mrustc-monomir.md](mrustc-monomir.md), "The MMTk binding") builds the
+binding with mrustc through the monomir route: `mrustc.sh` first builds it and its 82 crates (mmtk, crossbeam, rayon's
 pieces, bytemuck, sysinfo, the proc macros and the build scripts among them) with mrustc and minicargo
-(`scripts/setup-mrustc.sh`), and compiles the C that mrustc emits with nfcc (`MRBBC_MMTK_CC`, any C compiler; the
-standard library is the one `setup-mrustc` built, with gcc). mrustc has no staticlib, so the archive is the crates'
+(`scripts/setup-mrustc.sh`), their C by gcc (`MRBBC_MMTK_CC`); then each crate the archive links is dumped as
+monomorphised MIR and goes through `monomir-to-pathb.rb`, Path B and QBE in place of its gcc object (35 of 36; the
+standard library is the one `setup-mrustc` built, with gcc). The earlier route, mrustc's C compiled by nfcc, is
+dropped. mrustc has no staticlib, so the archive is the crates'
 `.rlib.o` objects plus the C of a small executable (`mrustc/glue.rs`, without its `main`), which carries the allocator
 shim and the panic handler; its own link fails (the runtime's callbacks are missing) and is not needed.
 
@@ -100,9 +104,8 @@ What it took, besides `cargo vendor`:
   instruction selection asserts on. Not in the take-cheeze/qbe pin yet.
 - The mrustc std calls libatomic for 128-bit compare-and-swap: link with `-latomic`.
 
-Status of the C compiler: with gcc as `MRBBC_MMTK_CC` the archive builds and passes the runtime checks above. With
-nfcc on strict Path B (`NFCXX_PATHB_FALLBACK=0`) the build is in progress: the four Path B fixes above were what the
-first crates needed; the rest of the crates had not all been compiled through it when this was written.
+Status: the monomir archive passes the runtime checks above (8 of 8), about 5x slower than the gcc objects (gc_test
+about 8 minutes against 1.5). The Path B fixes above were made for the dropped C route and stay, with their tests.
 
 ## What is next
 

@@ -1402,6 +1402,9 @@ MRBC=3rd/mruby/bin/mrbc ruby tools/optcarrot_probe/optcarrot_bc2cpp_coverage_rep
 MRBC=3rd/mruby/bin/mrbc ruby tools/optcarrot_probe/compiled_run.rb
 # Profile both mruby modes with gprof (requires GCC/binutils gprof):
 GPROF=1 GPROF_OUTPUT=/tmp/optcarrot-gprof MRBC=3rd/mruby/bin/mrbc ruby tools/optcarrot_probe/compiled_run.rb 180
+# Exact instruction counts of the generated code (nfcxx --profile-ir; docs/notes/bc2cpp-profile-specialize.md):
+NFCXX=/path/to/nfcxx OPTCARROT_PROFILE_IR=/tmp/optcarrot.cg OPTCARROT_KEEP_DIR=/tmp/optcarrot-keep \
+  MRBC=3rd/mruby/bin/mrbc ruby tools/optcarrot_probe/compiled_run.rb 180
 ```
 
 ## Integer-or-nil A/B

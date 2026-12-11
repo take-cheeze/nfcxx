@@ -174,6 +174,8 @@ The suite runs three times: normally, with `LUA54RT_GC_THRESHOLD=1` (collection 
 `LUA54RT_GC_THRESHOLD=64`. All pass. On the garbage-heavy program (`gc_garbage.lua`) the peak resident size is 19 MB with
 collection, against 90 MB without.
 
+On MMTk (`-DLUA54RT_GC_MMTK=1`, prototype): [lua54-mmtk.md](lua54-mmtk.md).
+
 Not done: incremental or generational collection, so the timing of the automatic collections is not the reference's.
 The finalizer order and the weak results are those of the reference only after an explicit `collectgarbage` (the tests
 that depend on finalizer order use `collectgarbage("stop")` for the same reason). Userdata and `__gc` on anything but

@@ -3,6 +3,7 @@
 require 'set'
 require 'stringio'
 require_relative 'shard_colocate'
+require_relative 'branch_profile'
 
 # BC2CPP_SHARDS (docs/bc2cpp-shards.md): the generated translation unit split into files that compile in parallel.
 #
@@ -227,8 +228,11 @@ module ShardOutput
   # `shards` lists of units, each in print order.
   def assign(units, shards, hot = Set.new)
     by_owner = units.each_with_index.group_by { |u, _| u[:owner] }
-    size = ->(list) { list.sum { |u, _| u[:code].bytesize + u[:tail].to_s.bytesize } }
-    total = units.sum { |u| u[:code].bytesize + u[:tail].to_s.bytesize }
+    # BRANCH_PROFILE's marks and hints are not counted (BranchProfile.plain_bytesize): every build of one program
+    # shards alike.
+    bytes = ->(u) { BranchProfile.plain_bytesize(u[:code]) + BranchProfile.plain_bytesize(u[:tail].to_s) }
+    size = ->(list) { list.sum { |u, _| bytes.call(u) } }
+    total = units.sum { |u| bytes.call(u) }
     min_bytes = Integer(ENV.fetch('BC2CPP_SHARD_MIN_BYTES', MIN_SHARD_BYTES.to_s))
     split_owners = ENV['BC2CPP_SHARD_SPLIT_OWNERS'] == '1'
     count = split_owners ? units.size : by_owner.size
