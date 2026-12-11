@@ -49,7 +49,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   would free them; a small buffer is on the C stack, as CRuby's is, so none runs there);
 - erb's `escape.c` (erb 6.0.2, unmodified, in `test/erb_escape/ext`);
 - the C extensions of released gems, unmodified: fast_blank, cgi's `cgi/escape`, puma's HTTP parser (without its OpenSSL
-  part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, date (`date_core`, with the stand-ins below), bcrypt (its own
+  part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, unf_ext (C++: its
+  `unf.cc` is compiled by the C++ compiler, and the program is linked by it; the gem's own normalization), date (`date_core`, with the stand-ins below), bcrypt (its own
   crypt_blowfish, no libcrypt), nio4r (the ByteBuffer and a Selector with no Monitor: the runtime has no descriptors to
   select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
   side of `Racc::Parser` as a stub in the program). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
@@ -112,7 +113,8 @@ These raise `NotImplementedError` or do not link:
   remove a matched part with it); a Range index or a non-ASCII String raises NotImplementedError;
 - an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
   a runtime IO has no descriptor a selector can wait on;
-- `rb_eval_string`;
+- `rb_eval_string`, and `rb_obj_instance_eval` (the runtime has no `instance_eval`);
+- `rb_hash_set_ifnone` (the runtime has no `Hash#default=`);
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;
 - Ranges other than ones of Integers or nil.
