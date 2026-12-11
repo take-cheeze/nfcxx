@@ -619,9 +619,11 @@ void mrbbc_pvf_expose(MV *v) {
 /* whether two doubles have the same bits (mrb_lower.cpp's materialize: a partner whose Float is the same takes the box too) */
 long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }
 /* A Float literal of the lowered code: `cell` is the site's zeroed static word. In the word layouts the first run makes the
- * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is not on the
- * collector's list and is born marked: a collection neither frees it nor traces into it (a Float holds no references).
- * In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
+ * box and keeps it in the cell, and every later run copies it, so a literal in a loop allocates once. The box is on no
+ * list, is born marked and has the stack bit: a collection neither frees it nor traces into it (a Float holds no
+ * references). The walking pool's sweep visits the chunk cells, so it skips a cell with the stack bit (the box is a cell
+ * there, not a list member); without that the sweep cleared the mark and freed the box, and the cell was reused under the
+ * literal's site. In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
 void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
 #if MRBBC_VALUE == 16
   (void)cell;
@@ -636,6 +638,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     h->kind = GC_FLT;
     h->size = sizeof(double);
     h->marked = 1;
+    h->stack = 1;
     memcpy(h + 1, &bits, sizeof(double));
     *cell = ptr_value(MRBBC_FLT, h + 1);
   }
@@ -22405,7 +22408,7 @@ static void sweep(void) {
       GCHdr *h = (GCHdr *)(void *)q;
       size_t sz = (size_t)h->block * 16;
       if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
-      if (h->kind != 0) {
+      if (h->kind != 0 && !h->stack) {  /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
         if (h->marked) {
           h->marked = 0;
           live += sizeof(GCHdr) + h->size;
