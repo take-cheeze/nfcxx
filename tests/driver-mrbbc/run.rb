@@ -280,6 +280,9 @@ if File.executable?(File.join(root, "build/pathb/cmake/bin/cpfe"))
   same_as_script("pathb-cc", [["-std=c11", "hello.c", "-o", "c.o"], ["-std=c++23", "hello.cpp", "-o", "cpp.o"],
                               ["--emitter=mruby", "hello.c", "-o", "m.o"], ["vec.cpp", "-o", "vec.o"], ["bad.cpp", "-o", "bad.o"], ["--emitter=nope", "hello.c"]])
 end
+# gcc-cc builds build/weak-symbols on its first -c (ninja's lines on stderr): built here, so both runs find it
+require File.join(root, "scripts", "tool-ensure")
+ToolEnsure.ensure("weak-symbols", root)
 same_as_script("gcc-cc", [["-c", "edg.c", "-o", "edg.o"], ["-c", "hello.c", "-o", "h.o"], ["-c", "hello.c"], ["-E", "hello.c"],
                           ["-c", "bad.cpp", "-o", "b.o"]])
 same_as_script("pathb-ldrt", [[]])

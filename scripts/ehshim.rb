@@ -80,7 +80,7 @@ if !File.file?(out) || newer?(src, out) || (File.file?(rt) && newer?(rt, out))
   built = system(unset, "#{root}/nfcxx", "--backend=gcc", "-c", src, "-o", "#{tmp}/shim.o", out: log, err: [:child, :out])
   unless built
     warn "ehshim: cannot build #{src}; linking without it (exceptions thrown by libstdc++ will abort):"
-    File.foreach(log).first(5).each { |l| warn l.chomp }
+    File.read(log).lines.first(5).each { |l| warn l.chomp }
     exit 0
   end
   File.rename("#{tmp}/shim.o", out)   # atomic: concurrent builds each write their own copy

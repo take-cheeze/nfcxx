@@ -8200,7 +8200,8 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     /* Array#[] of a small Integer (the case below), with the tests on the words */
     const MAry *a = plain_ary(recv);
     if (a != NULL) {
-      long i = (long)((SWord)idx->w >> 1);
+      /* in the word's width: a long is 32 bits on ILP32, where a[2**40] would wrap to a[0] */
+      SWord i = (SWord)idx->w >> 1;
       if (i < 0) i += a->len;
       *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
       return;
