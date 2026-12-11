@@ -1,0 +1,7 @@
+function(helper_say what)
+  get_filename_component(f "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" NAME)
+  message("helper (${f}): ${what}")
+endfunction()
+get_filename_component(d "${CMAKE_CURRENT_LIST_DIR}" NAME)
+get_filename_component(f "${CMAKE_CURRENT_LIST_FILE}" NAME)
+message("including ${f} from ${d} at line ${CMAKE_CURRENT_LIST_LINE}")

@@ -1,0 +1,43 @@
+[1] yes yes
+[0] no no
+[ON] yes yes
+[off] no no
+[Y] yes yes
+[n] no no
+[IGNORE] no no
+[x-NOTFOUND] no no
+[2.5] yes yes
+[0.0] yes no
+[T] yes yes
+[F] yes no
+[S] yes yes
+[undefined] yes no
+[] no no
+not/and ok
+or-and: false
+parens ok
+compare ok
+deref rules ok
+match foo-123 foo 123 count=2
+in_list ok
+command/policy ok
+elseif taken
+range 0
+range 1
+range 2
+range 3
+range2 10
+range2 15
+range2 20
+zip x 1
+zip y 2
+zip  3
+lists x
+lists 1
+loopvar=before
+while 1
+while 3
+fact 3628800
+wrapped: hello
+called through cmake_language
+EV=42

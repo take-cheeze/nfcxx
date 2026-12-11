@@ -1,0 +1,26 @@
+L=a;b;c;d;e;f;g n=7
+E=x	y\z"q$w\;v
+U=a;b un=2
+nested ok
+na=4
+bracket ]] ${not_expanded}
+multi
+line
+continued
+in f: outer ARGC=3 ARGV=1;2;3 ARGN=1;2;3 ARGV0=1
+after PARENT_SCOPE: R=''
+unset V in f: ''
+V=outer R=from f V2=v2
+macro x=hello ARGN=there;you ARGC=3
+MV=hello!
+res=g says hi
+P1=one P2=two
+BP=propagated BQ=''
+C=cached cache=cached
+C=normal cache=cached
+C after unset=cached
+OPT=ON
+env=envval
+math 34 0x403 -3
+FLAG=TRUE OTHER=FALSE ONE=1 TWO= MULTI=a;b;c UN=x MISS=TWO
+B_K=v B_UN=extra

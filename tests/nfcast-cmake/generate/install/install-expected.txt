@@ -1,0 +1,14 @@
+== install
+755 ./opt/inst/bin/app
+755 ./opt/inst/bin/run.sh
+644 ./opt/inst/etc/alt/app-alt.conf
+644 ./opt/inst/etc/app.conf
+644 ./opt/inst/include/inst/greet.h
+644 ./opt/inst/lib/libgreet.a
+740 ./opt/inst/share/doc/LICENSE.txt
+644 ./opt/inst/share/filt/filter/keep.txt
+644 ./opt/inst/share/filt/filter/sub/deep.txt
+644 ./opt/inst/share/inst/data/a.txt
+644 ./opt/inst/share/inst/data/sub/b.txt
+== install/tools
+755 ./opt/inst/bin/tool

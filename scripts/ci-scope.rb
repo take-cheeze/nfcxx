@@ -7,9 +7,9 @@ require 'yaml'
 
 # Select CI coverage and validate the required aggregate check.
 module CiScope
-  # These trees have their own jobs in ci.yml (bc2cpp, mrbbc, cext2mrbgem, ocamlbc). Every unlisted path keeps
+  # These trees have their own jobs in ci.yml (bc2cpp, mrbbc, ocamlbc). Every unlisted path keeps
   # the general compiler suites enabled; Markdown under docs is isolated too.
-  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/ tools/cext2mrbgem/ tests/cext2mrbgem/
+  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/
                          tools/ocamlbc/ tests/ocamlbc/].freeze
   # Inside the isolated trees, what nfcpoly's Ruby engine (scripts/setup-poly-rb.rb) is built from or runs at run time: the
   # lowerer, the runtime with its mruby C API layer, and mrbc_rb. The poly, ffi and uop-poly suites of the general jobs read
@@ -25,8 +25,6 @@ module CiScope
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
   BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot checks nfcxx-clang-parity].freeze
-  # The cext2mrbgem converter suite of ci.yml: required whenever cext2mrbgem-changes reports a change to its paths (or on a manual run).
-  CEXT_JOBS = %w[cext2mrbgem].freeze
   # The mrbbc suites of ci.yml (tests/mrbbc): required whenever mrbbc-changes reports a change to their paths (or on a manual run).
   MRBBC_JOBS = %w[mrbbc].freeze
   # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
@@ -85,12 +83,9 @@ module CiScope
       raise ArgumentError, 'Path B coverage cannot run without general compiler coverage'
     end
 
-    bc2cpp_changed, cext_changed, mrbbc_changed = outputs.values_at('bc2cpp_changed', 'cext2mrbgem_changed', 'mrbbc_changed')
+    bc2cpp_changed, mrbbc_changed = outputs.values_at('bc2cpp_changed', 'mrbbc_changed')
     unless %w[true false].include?(bc2cpp_changed)
       raise ArgumentError, 'bc2cpp selection output is missing or invalid'
-    end
-    unless %w[true false].include?(cext_changed)
-      raise ArgumentError, 'cext2mrbgem selection output is missing or invalid'
     end
     unless %w[true false].include?(mrbbc_changed)
       raise ArgumentError, 'mrbbc selection output is missing or invalid'
@@ -100,7 +95,7 @@ module CiScope
       raise ArgumentError, 'ocamlbc selection output is missing or invalid'
     end
 
-    [[FULL_JOBS, full], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed], [CEXT_JOBS, cext_changed],
+    [[FULL_JOBS, full], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
      [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
