@@ -142,6 +142,7 @@ struct InstallRule {
   bool files_matching = false;                 // DIRECTORY FILES_MATCHING: only the files of the PATTERNs
   std::vector<std::string> include_patterns, exclude_patterns;  // (PATTERN p, PATTERN p EXCLUDE)
   std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
+  std::string code;  // CODE: the script text, written to item (the script file) at generate; SCRIPT: empty
 };
 
 struct Dir {

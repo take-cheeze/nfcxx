@@ -908,6 +908,16 @@ class Ninja {
 
   // The steps of one rule. An artifact of a target is built, so the step depends on its file.
   void install_steps(const Dir* d, const InstallRule& r, const std::string& prefix, std::vector<Step>& out) {
+    if (r.kind == "CODE" || r.kind == "SCRIPT") {  // run the script with cmake -P, as CMake's install does
+      std::string cfg = topvar("CMAKE_BUILD_TYPE").value_or("");
+      Step st;
+      st.component = r.component;
+      st.cmd = "cmake -DCMAKE_INSTALL_PREFIX=" + shell_word(prefix) + " -DCMAKE_INSTALL_CONFIG_NAME=" + shell_word(cfg) +
+               " -DCMAKE_INSTALL_COMPONENT=" + shell_word(r.component) + " -P " + shell_word(r.item);
+      st.excluded = r.exclude_from_all;
+      out.push_back(st);
+      return;
+    }
     if (r.kind == "DIRECTORY" && r.files_matching) {
       install_filtered(r, prefix, out);
       return;
@@ -1094,6 +1104,9 @@ class Ninja {
       files.push_back({be.file, export_text(ex, members)});
     }
     for (const auto& gf : I_.generated_files) files.push_back({gf.file, genex(gf.content, nullptr, "", false)});
+    for (const auto& dp : I_.dirs)  // install(CODE): the script text, written where install_steps will run it
+      for (const InstallRule& r : dp->install)
+        if (r.kind == "CODE" && r.unsupported.empty()) files.push_back({r.item, r.code});
     for (const auto& dp : I_.dirs) {
       for (const InstallRule& r : dp->install) {
         if (!r.unsupported.empty()) fail(r.unsupported);

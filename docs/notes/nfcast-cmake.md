@@ -249,7 +249,10 @@ What it writes:
     IMPORTED at the places their artifacts are installed, with their INTERFACE_* properties (INSTALL_INTERFACE is relative
     to the prefix, BUILD_INTERFACE is left out). It has no `<name>-noconfig.cmake`, so the install of an export set
     differs from CMake's by that file.
-  - Not generated, and each fails the generate step with its name: `install(CODE)`, `install(SCRIPT)`,
+  - `install(CODE "...")` is written to a script under the binary directory at generate time, and `install(SCRIPT f)`
+    names a file; each runs as `cmake -P` when the install runs, with `CMAKE_INSTALL_PREFIX`, `CMAKE_INSTALL_CONFIG_NAME`
+    and `CMAKE_INSTALL_COMPONENT` set. It is a separate cmake process, not this engine, and it does not see DESTDIR.
+  - Not generated, and each fails the generate step with its name:
     RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS and RESOURCE groups, NAMELINK_ONLY and REGEX. The FRAMEWORK and BUNDLE
     groups install nothing off Apple, as in CMake, and fail the generate step on Apple hosts.
   - `file(GENERATE OUTPUT o CONTENT c | INPUT i)` writes its file at generate time, with generator expressions expanded
@@ -291,7 +294,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 
 ## Limitations
 
-- Only the Ninja generator, and no `install(CODE)`; `install(EXPORT)` writes the simplified file described above. `project()` sets the
+- Only the Ninja generator; `install(EXPORT)` writes the simplified file described above. `project()` sets the
   project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
   `CMAKE_SYSTEM_PROCESSOR`). Compiler checks run: `try_compile` and `try_run` compile and link with `CMAKE_C_COMPILER` /
   `CMAKE_CXX_COMPILER` (flags from `CMAKE_<LANG>_FLAGS`, `CMAKE_FLAGS`, `COMPILE_DEFINITIONS`, `LINK_LIBRARIES`, `COPY_FILE`),
@@ -300,7 +303,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
   onnxsim's protobuf download configures; the `build_command()` builtin returns `CMAKE_MAKE_PROGRAM` or `cmake --build .`.
 - `include()` and `find_package()` (module mode) search `CMAKE_MODULE_PATH`, then CMake's own modules in `CMAKE_ROOT/Modules`
   (`CMAKE_ROOT` is the newest `/usr/share/cmake-X.Y` or `/usr/local/share/cmake-X.Y`, or `NFCAST_CMAKE_ROOT`). Known gaps
-  there: `install(CODE)` and `install(SCRIPT)` (no install-time script), `export(PACKAGE)`, and
+  there: `export(PACKAGE)`, and
   `$<TARGET_PROPERTY>` beyond the plain property lookup. `$<C_COMPILER_ID:...>` and `$<CXX_COMPILER_ID:...>` are evaluated;
   other `$<..._COMPILER_ID>` and version genexes are not.
 - `find_package()` runs in module mode only: `Find<Pkg>.cmake` is searched on `CMAKE_MODULE_PATH` and included in the caller's
