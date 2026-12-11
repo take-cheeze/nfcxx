@@ -267,6 +267,7 @@ static void entry(MV *ret) {
           "a module's constant is defined on the module only");
     check(!mrb_const_defined(&M, util, sym("NATIVE_FLAG")), "Object's constants are not a module's (mrb_const_defined)");
     check(mrb_fixnum(mrb_const_get(&M, top, sym("NATIVE_FLAG"))) == 5, "mrb_const_get reads it through Object's value");
+    check(mrb_as_int(&M, mrb_float_value(&M, -3.9)) == -3, "a Float is truncated where an Integer is taken");
     /* mrb_cv_defined walks a class path a name at a time (mruby-marshal's Marshal.load of a nested class) */
     mrb_define_class_under(&M, util_mod, "Nested", M.object_class);
     check(mrb_cv_defined(&M, util, sym("Nested")) && mrb_cv_defined(&M, util, sym("UTIL_FLAG")) &&
