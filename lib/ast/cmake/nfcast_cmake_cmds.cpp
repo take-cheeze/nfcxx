@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <regex>
+#include <filesystem>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -18,6 +19,7 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <dirent.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -136,6 +138,8 @@ void b_set(Impl& I, Task& t, const Cmd&, Args& a) {
       it->second.type = type;
       it->second.doc = doc;
     }
+    // as cmake: the cache entry shows through, so a normal variable of the same name in this scope is removed
+    I.unset_var(t, n);
     return;
   }
   bool parent = a.size() >= 2 && a.back() == "PARENT_SCOPE";
@@ -470,6 +474,31 @@ std::string configure(Impl& I, Task& t, const std::string& in, bool at_only, boo
   return out;
 }
 
+std::string sh_quote(const std::string& s) {
+  std::string o = "'";
+  for (char ch : s) {
+    if (ch == '\'') o += "'\\''";
+    else o += ch;
+  }
+  return o + "'";
+}
+
+struct ShellRun {
+  int status = -1;
+  std::string out;
+};
+
+ShellRun run_shell(const std::string& cmd) {
+  ShellRun r;
+  FILE* p = popen((cmd + " 2>&1").c_str(), "r");
+  if (!p) return r;
+  char buf[4096];
+  for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, p)) > 0;) r.out.append(buf, n);
+  int st = pclose(p);
+  r.status = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  return r;
+}
+
 void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "string");
   const std::string& sub = a[0];
@@ -609,6 +638,14 @@ void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
       if (!depth) r += a[1][k];
     }
     out(a[2], r);
+  } else if (sub == "MD5" || sub == "SHA1" || sub == "SHA224" || sub == "SHA256" || sub == "SHA384" || sub == "SHA512") {
+    // string(<HASH> <out> <input>): the digest, from the host's <hash>sum tool (no hashing code of our own)
+    need(a, 3, "string");
+    std::string tool = sub == "MD5" ? "md5sum" : sub == "SHA1" ? "sha1sum" : "sha" + sub.substr(3) + "sum";
+    ShellRun r = run_shell("printf '%s' " + sh_quote(a[2]) + " | " + tool + " | cut -d' ' -f1");
+    if (r.status != 0) err("string " + sub + " failed: " + r.out);
+    while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
+    out(a[1], r.out);
   } else if (sub == "TIMESTAMP") {
     // as cmake: the time now, or SOURCE_DATE_EPOCH (seconds, UTC) when it is set
     need(a, 2, "string");
@@ -972,7 +1009,8 @@ void b_include(Impl& I, Task& t, const Cmd& c, Args& a) {
   }
   std::string path;
   std::string f = a[0];
-  bool is_module = f.find('/') == std::string::npos && f.find('.') == std::string::npos;
+  // a name without a dot is a module, possibly in a subdirectory of the module path (Internal/CheckSourceCompiles)
+  bool is_module = f.find('.') == std::string::npos;
   if (is_module) {
     for (const std::string& m : list_of(I, t, "CMAKE_MODULE_PATH")) {
       std::string p = I.abs_path(cur_source(I, t), m + "/" + f + ".cmake");
@@ -982,6 +1020,14 @@ void b_include(Impl& I, Task& t, const Cmd& c, Args& a) {
         break;
       }
     }
+    // then CMake's own modules, as cmake searches them (CMAKE_ROOT/Modules)
+    if (path.empty()) {
+      if (std::optional<std::string> root = I.var(t, "CMAKE_ROOT"); root && !root->empty()) {
+        std::string p = *root + "/Modules/" + f + ".cmake", tmp;
+        if (read_text(I, p, tmp)) path = p;
+      }
+    }
+    if (path.empty() && f.find('/') != std::string::npos) path = I.abs_path(cur_source(I, t), f);  // a path without a dot
   } else {
     path = I.abs_path(cur_source(I, t), f);
   }
@@ -995,6 +1041,183 @@ void b_include(Impl& I, Task& t, const Cmd& c, Args& a) {
   }
   if (!result_var.empty()) I.set_var(t, result_var, path);
   enter_file(I, t, code, Frame::Include, t.frames.back().scope, I.dir_of(t), path, c.line);
+}
+
+// ---- try_compile and try_run: the compile checks of CMake's Check* modules ----
+// The sources are compiled and linked with the compiler the cache names (CMAKE_C_COMPILER / CMAKE_CXX_COMPILER, flags from
+// CMAKE_<LANG>_FLAGS), in a directory under the given binary directory; try_run also runs the program. Only a plain
+// compile-and-link is done: no try_compile project, no CMAKE_TRY_COMPILE_* policy.
+struct TryOpts {
+  std::string bindir, out_var, run_out_var, compile_out_var, copy_file;
+  std::vector<std::string> srcs, flags, defs, libs, link_opts, run_args;
+};
+
+bool try_keyword(const std::string& k) {
+  static const std::set<std::string> kw = {"CMAKE_FLAGS", "COMPILE_DEFINITIONS", "LINK_LIBRARIES", "LINK_OPTIONS",
+                                           "OUTPUT_VARIABLE", "COMPILE_OUTPUT_VARIABLE", "RUN_OUTPUT_VARIABLE",
+                                           "CXX_STANDARD", "C_STANDARD", "CXX_STANDARD_REQUIRED", "C_STANDARD_REQUIRED",
+                                           "CXX_EXTENSIONS", "C_EXTENSIONS", "COPY_FILE", "COPY_FILE_ONLY", "SOURCES",
+                                           "ARGS", "NO_CACHE", "LOG_DESCRIPTION", "__CMAKE_INTERNAL"};
+  return kw.count(k) != 0;
+}
+
+// The keyword sections of try_compile / try_run, from a[first].
+TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cmd) {
+  TryOpts o;
+  std::string section;
+  for (std::size_t k = first; k < a.size(); ++k) {
+    const std::string& x = a[k];
+    if (try_keyword(x)) {
+      section = x;
+      continue;
+    }
+    if (section == "SOURCES") o.srcs.push_back(I.abs_path(cur_source(I, t), x));
+    else if (section == "CMAKE_FLAGS") {
+      // -DNAME[:TYPE]=VALUE: the ones that matter here are the include directories, definitions, libraries and flags
+      if (x.compare(0, 2, "-D") != 0) continue;
+      std::size_t eq = x.find('=');
+      std::string name = x.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
+      if (std::size_t colon = name.find(':'); colon != std::string::npos) name.resize(colon);
+      std::string value = eq == std::string::npos ? "" : x.substr(eq + 1);
+      if (name == "INCLUDE_DIRECTORIES") {
+        for (const std::string& d : State::split_list(value)) o.flags.push_back("-I" + sh_quote(d));
+      } else if (name == "COMPILE_DEFINITIONS") {
+        for (const std::string& d : State::split_list(value)) o.defs.push_back(d.compare(0, 2, "-D") == 0 ? d : "-D" + d);
+      } else if (name == "LINK_LIBRARIES") {
+        for (const std::string& l : State::split_list(value)) o.libs.push_back(sh_quote(l));
+      } else if (name.size() > 6 && name.compare(0, 5, "CMAKE") == 0 && name.find("FLAGS") != std::string::npos) {
+        o.flags.push_back(value);
+      }
+    } else if (section == "COMPILE_DEFINITIONS") o.defs.push_back(x.compare(0, 2, "-D") == 0 ? x : "-D" + x);
+    else if (section == "LINK_LIBRARIES") o.libs.push_back(sh_quote(x));
+    else if (section == "LINK_OPTIONS") o.link_opts.push_back(sh_quote(x));
+    else if (section == "ARGS") o.run_args.push_back(sh_quote(x));
+    else if (section == "OUTPUT_VARIABLE") o.out_var = x, section.clear();
+    else if (section == "RUN_OUTPUT_VARIABLE") o.run_out_var = x, section.clear();
+    else if (section == "COMPILE_OUTPUT_VARIABLE") o.compile_out_var = x, section.clear();
+    else if (section == "COPY_FILE") o.copy_file = x, section.clear();
+    else if (section == "CXX_STANDARD" || section == "C_STANDARD") section.clear();
+  }
+  (void)cmd;
+  return o;
+}
+
+// Compiles and links o.srcs into an executable under bindir; returns the exit status of the compile and the output.
+ShellRun try_build(Impl& I, Task& t, const TryOpts& o, const std::string& exe) {
+  std::string cmd;
+  bool c_only = true;
+  for (const std::string& src : o.srcs) {
+    std::string ext = src.substr(src.rfind('.') == std::string::npos ? src.size() : src.rfind('.'));
+    if (ext != ".c") c_only = false;
+  }
+  std::string lang = c_only ? "C" : "CXX";
+  std::string compiler = I.var(t, "CMAKE_" + lang + "_COMPILER").value_or("");
+  if (compiler.empty()) return ShellRun{-1, "no " + lang + " compiler is set (CMAKE_" + lang + "_COMPILER)"};
+  cmd = sh_quote(compiler);
+  if (auto f = I.var(t, "CMAKE_" + lang + "_FLAGS"); f && !f->empty()) cmd += " " + *f;
+  for (const std::string& f : o.flags) cmd += " " + f;
+  for (const std::string& d : o.defs) cmd += " " + d;
+  for (const std::string& src : o.srcs) cmd += " " + sh_quote(src);
+  cmd += " -o " + sh_quote(exe);
+  for (const std::string& x : o.link_opts) cmd += " " + x;
+  for (const std::string& l : o.libs) cmd += " " + l;
+  return run_shell(cmd);
+}
+
+std::string try_dir(Impl& I, Task& t, const std::string& bindir) {
+  static int counter = 0;
+  std::string dir = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), bindir) + "/CMakeFiles/CMakeTmp/cmTC_" +
+                    std::to_string(++counter);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+// A try_compile / try_run result is an internal cache entry, as in cmake (the Check* modules rely on it outliving their
+// function scope).
+void set_try_result(Impl& I, Task& t, const std::string& name, const std::string& value) {
+  I.cache[name] = CacheEntry{value, "INTERNAL", "", {}};
+  I.unset_var(t, name);
+}
+
+// COPY_FILE: the built program is also copied there (relative paths are in the current binary directory)
+void try_copy(Impl& I, Task& t, const std::string& exe, const std::string& to) {
+  std::error_code ec;
+  std::string dest = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), to);
+  std::filesystem::create_directories(std::filesystem::path(dest).parent_path(), ec);
+  std::filesystem::copy_file(exe, dest, std::filesystem::copy_options::overwrite_existing, ec);
+}
+
+void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 3, "try_compile");
+  TryOpts o;
+  std::string dir;
+  if (a[1] == "SOURCE_FROM_VAR" || a[1] == "SOURCE_FROM_CONTENT" || a[1] == "SOURCE_FROM_FILE") {
+    // try_compile(<result> SOURCE_FROM_VAR <name> <var> | SOURCE_FROM_CONTENT <name> <text> | SOURCE_FROM_FILE <name> <file>)
+    need(a, 4, "try_compile");
+    o = try_options(I, t, a, 4, "try_compile");
+    std::string text;
+    if (a[1] == "SOURCE_FROM_VAR") text = I.var(t, a[3]).value_or("");
+    else if (a[1] == "SOURCE_FROM_CONTENT") text = a[3];
+    else if (!read_text(I, I.abs_path(cur_source(I, t), a[3]), text)) err("try_compile cannot read " + a[3]);
+    dir = try_dir(I, t, I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."));
+    std::string file = dir + "/" + a[2];
+    std::ofstream(file, std::ios::binary) << text;
+    o.srcs.insert(o.srcs.begin(), file);
+  } else {
+    o = try_options(I, t, a, 3, "try_compile");
+    if (a[2] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[2]));
+    dir = try_dir(I, t, a[1]);
+  }
+  ShellRun r = try_build(I, t, o, dir + "/cmTC_exe");
+  bool ok = r.status == 0;
+  if (ok && !o.copy_file.empty()) try_copy(I, t, dir + "/cmTC_exe", o.copy_file);
+  set_try_result(I, t, a[0], ok ? "TRUE" : "FALSE");
+  if (!o.out_var.empty()) I.set_var(t, o.out_var, r.out);
+}
+
+void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 4, "try_run");
+  TryOpts o = try_options(I, t, a, 4, "try_run");
+  o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[3]));
+  o.bindir = a[2];
+  std::string dir = try_dir(I, t, o.bindir);
+  std::string exe = dir + "/cmTC_exe";
+  ShellRun c = try_build(I, t, o, exe);
+  bool compiled = c.status == 0;
+  if (compiled && !o.copy_file.empty()) try_copy(I, t, exe, o.copy_file);
+  set_try_result(I, t, a[1], compiled ? "TRUE" : "FALSE");
+  std::string run_out = c.out;
+  std::string run_status;
+  if (compiled) {
+    std::string cmd = sh_quote(exe);
+    for (const std::string& x : o.run_args) cmd += " " + x;
+    ShellRun r = run_shell(cmd);
+    run_status = std::to_string(r.status);
+    run_out = r.out;
+  }
+  set_try_result(I, t, a[0], run_status);
+  if (!o.run_out_var.empty()) I.set_var(t, o.run_out_var, run_out);
+  if (!o.compile_out_var.empty()) I.set_var(t, o.compile_out_var, c.out);
+  if (!o.out_var.empty()) I.set_var(t, o.out_var, run_out);
+}
+
+// export(TARGETS ... [NAMESPACE ns] FILE f): the build-tree export file (the file install(EXPORT) writes, for these targets).
+// export(PACKAGE ...) registers nothing here.
+void b_export(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 1, "export");
+  if (a[0] == "PACKAGE") return;
+  if (a[0] != "TARGETS") err("export given no EXPORT option");
+  Impl::BuildExport be;
+  std::string file;
+  for (std::size_t k = 1; k < a.size(); ++k) {
+    if (a[k] == "NAMESPACE" && k + 1 < a.size()) be.ns = a[++k];
+    else if (a[k] == "FILE" && k + 1 < a.size()) file = a[++k];
+    else if (a[k] == "APPEND" || a[k] == "EXPORT_LINK_INTERFACE_LIBRARIES") {
+    } else be.targets.push_back(a[k]);
+  }
+  if (file.empty()) err("export TARGETS requires FILE");
+  be.file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), file);
+  I.build_exports.push_back(std::move(be));
 }
 
 void b_add_subdirectory(Impl& I, Task& t, const Cmd& c, Args& a) {
@@ -1099,7 +1322,20 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
 
 // CMAKE_SIZEOF_VOID_P and CMAKE_LIBRARY_ARCHITECTURE, set once a C or C++ language is enabled, as CMake does: the
 // Debian/Ubuntu multiarch directory (lib/<arch>) when the host has it.
-void enable_library_arch(Impl& I, Task& t) {
+void enable_library_arch(Impl& I, Task& t, bool c_lang, bool cxx_lang) {
+  // CMAKE_<LANG>_COMPILER_LOADED: the language is enabled (the Find modules test it)
+  if (c_lang) I.set_var(t, "CMAKE_C_COMPILER_LOADED", "1");
+  if (cxx_lang) I.set_var(t, "CMAKE_CXX_COMPILER_LOADED", "1");
+  // the GLOBAL property ENABLED_LANGUAGES, which the Check* modules test
+  std::string& enabled = I.global_props["ENABLED_LANGUAGES"];
+  for (const char* lang : {"C", "CXX"}) {
+    bool on = std::string(lang) == "C" ? c_lang : cxx_lang;
+    if (!on) continue;
+    bool have = false;
+    for (const std::string& x : State::split_list(enabled))
+      if (x == lang) have = true;
+    if (!have) enabled += (enabled.empty() ? "" : ";") + std::string(lang);
+  }
   // the compilers, as CMake defaults them when C or CXX is enabled (a cache entry: a -D value or a toolchain file's wins)
   if (!I.cache.count("CMAKE_C_COMPILER"))
     I.cache["CMAKE_C_COMPILER"] = CacheEntry{std::getenv("CC") ? std::getenv("CC") : "cc", "FILEPATH", "C compiler.", {}};
@@ -1124,14 +1360,14 @@ void enable_library_arch(Impl& I, Task& t) {
 
 void b_enable_language(Impl& I, Task& t, const Cmd&, Args& a) {
   for (const std::string& l : a)
-    if (l == "C" || l == "CXX") enable_library_arch(I, t);
+    if (l == "C" || l == "CXX") enable_library_arch(I, t, l == "C", l == "CXX");
 }
 
 void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "project");
   std::string name = a[0], version, desc, url;
   // the languages: the words after the name that are not keywords (LANGUAGES may precede them), C and CXX by default
-  bool c_lang = false, any_lang = false;
+  bool c_lang = false, cxx_lang = false, any_lang = false;
   for (std::size_t k = 1; k < a.size(); ++k) {
     if ((a[k] == "VERSION" || a[k] == "DESCRIPTION" || a[k] == "HOMEPAGE_URL") && k + 1 < a.size()) {
       if (a[k] == "VERSION") version = a[k + 1];
@@ -1141,11 +1377,12 @@ void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
     } else if (a[k] == "LANGUAGES") {
     } else {
       any_lang = true;
-      if (a[k] == "C" || a[k] == "CXX") c_lang = true;
+      if (a[k] == "C") c_lang = true;
+      if (a[k] == "CXX") cxx_lang = true;
     }
   }
-  if (!any_lang) c_lang = true;  // CMake enables C and CXX by default
-  if (c_lang) enable_library_arch(I, t);
+  if (!any_lang) c_lang = cxx_lang = true;  // CMake enables C and CXX by default
+  if (c_lang || cxx_lang) enable_library_arch(I, t, c_lang, cxx_lang);
   Dir* d = I.dir_of(t);
   bool top = d == I.top_dir;
   auto both = [&](const std::string& suffix, const std::string& v) {
@@ -2919,6 +3156,12 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
         break;
       }
     }
+    if (path.empty()) {
+      if (std::optional<std::string> root = I.var(t, "CMAKE_ROOT"); root && !root->empty()) {
+        std::string p = *root + "/Modules/Find" + name + ".cmake", tmp;
+        if (read_text(I, p, tmp)) path = p;
+      }
+    }
   }
   if (path.empty()) {
     I.set_var(t, name + "_FOUND", "0");
@@ -3070,6 +3313,9 @@ void register_builtins(Impl& I) {
   b["list"] = b_list;
   b["cmake_parse_arguments"] = b_cmake_parse_arguments;
   b["include"] = b_include;
+  b["try_compile"] = b_try_compile;
+  b["export"] = b_export;
+  b["try_run"] = b_try_run;
   b["add_subdirectory"] = b_add_subdirectory;
   b["cmake_language"] = b_cmake_language;
   b["cmake_minimum_required"] = b_cmake_minimum_required;

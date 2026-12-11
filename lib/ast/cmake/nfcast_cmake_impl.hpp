@@ -297,6 +297,13 @@ struct Impl {
   std::unordered_map<std::string, Builtin> builtins;
   std::unordered_map<std::string, Command> host_cmds;
   std::map<std::string, std::string> policies;
+  // export(TARGETS ... NAMESPACE ns FILE f): the build-tree export file, written at generation
+  struct BuildExport {
+    std::string file, ns;
+    std::vector<std::string> targets;
+  };
+  std::vector<BuildExport> build_exports;
+  std::set<std::string> include_guards;  // include_guard(): the scopes already entered (file, directory or global)
   std::map<TaskId, std::unique_ptr<Task>> tasks;
   std::deque<TaskId> ready;
   std::vector<TaskId> reap;  // ended region tasks to delete once no command of theirs is running

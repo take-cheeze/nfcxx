@@ -360,6 +360,14 @@ class Ninja {
       if (name == "TARGET_FILE_NAME") return f.substr(f.rfind('/') + 1);
       return f;
     }
+    if (name == "TARGET_PROPERTY") {  // $<TARGET_PROPERTY:tgt,prop>: the target's property (empty when unset)
+      std::size_t comma = arg.find(',');
+      if (comma == std::string::npos) fail("$<TARGET_PROPERTY:tgt,prop> needs a property: \"" + inner + "\"");
+      std::string tn = arg.substr(0, comma), prop = arg.substr(comma + 1);
+      Target* x = I_.find_target(tn);
+      if (!x) fail("No target \"" + tn + "\" for generator expression $<TARGET_PROPERTY:...>.");
+      return prop_or(x, prop.c_str());
+    }
     fail("Unsupported generator expression $<" + name + ":...> in \"" + inner + "\" (nfcast-cmake generates Ninja build files).");
   }
 
@@ -1048,6 +1056,25 @@ class Ninja {
     for (const InstallRule* r : every)
       if (r->kind == "EXPORT" && r->unsupported.empty())
         files.push_back({top_bin_ + "/CMakeFiles/Export/" + r->export_file, export_text(*r, every)});
+    // export(TARGETS): the same text, for the targets named, written to the file the command gave
+    for (const auto& be : I_.build_exports) {
+      std::vector<InstallRule> rules;
+      rules.reserve(be.targets.size() + 1);
+      InstallRule ex;
+      ex.kind = "EXPORT";
+      ex.item = be.file;
+      ex.export_namespace = be.ns;
+      for (const std::string& name : be.targets) {
+        InstallRule r;
+        r.kind = "TARGET";
+        r.item = name;
+        r.export_name = be.file;
+        rules.push_back(r);
+      }
+      std::vector<const InstallRule*> members;
+      for (const InstallRule& r : rules) members.push_back(&r);
+      files.push_back({be.file, export_text(ex, members)});
+    }
     for (const auto& dp : I_.dirs) {
       for (const InstallRule& r : dp->install) {
         if (!r.unsupported.empty()) fail(r.unsupported);

@@ -11,6 +11,7 @@
 #include "nfcast_cmake_impl.hpp"
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1055,6 +1056,24 @@ bool Impl::step(Task& t) {
           return true;
         }
       }
+      if (n == "include_guard") {
+        // as cmake: the rest of this file is skipped when the file (or directory, or GLOBAL) was already guarded
+        std::vector<ExpandedArg> ea = expand_args(t, c);
+        std::string scope = ea.empty() ? "FILE" : ea[0].v;
+        std::string key;
+        // the guard belongs to the file: GLOBAL across the build, DIRECTORY within the binary directory, FILE alone
+        std::string file = var(t, "CMAKE_CURRENT_LIST_FILE").value_or("");
+        if (scope == "GLOBAL") key = "global:" + file;
+        else if (scope == "DIRECTORY") key = "dir:" + var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("") + ":" + file;
+        else if (scope == "FILE" || scope.empty()) key = "file:" + file;
+        else throw CmdError{"include_guard called with incorrect number of arguments"};
+        if (!include_guards.insert(key).second) {
+          return_from(t, nullptr);
+          return true;
+        }
+        t.frames.back().pc = pc + 1;
+        return t.st == Task::Ready;
+      }
       break;
     case 'e':
       if (n == "elseif" || n == "else") {
@@ -1370,6 +1389,28 @@ std::string cwd() {
 }
 }  // namespace
 
+// CMAKE_ROOT: where CMake's own modules live (Modules/ under it), as cmake sets it. NFCAST_CMAKE_ROOT overrides; otherwise
+// the newest /usr/share/cmake-X.Y or /usr/local/share/cmake-X.Y that has Modules/. Empty when none is installed.
+std::string cmake_root() {
+  if (const char* e = std::getenv("NFCAST_CMAKE_ROOT"); e && *e) return e;
+  std::string best;
+  for (const char* base : {"/usr/share", "/usr/local/share"}) {
+    DIR* d = opendir(base);
+    if (!d) continue;
+    while (dirent* ent = readdir(d)) {
+      std::string n = ent->d_name;
+      if (n.compare(0, 6, "cmake-") != 0) continue;
+      std::string root = std::string(base) + "/" + n;
+      struct stat st{};
+      if (stat((root + "/Modules").c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+      if (best.empty() || n > best.substr(best.rfind('/') + 1)) best = root;
+    }
+    closedir(d);
+    if (!best.empty()) break;
+  }
+  return best;
+}
+
 State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   Impl& I = *impl_;
   I.st = this;
@@ -1398,6 +1439,8 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   put("CMAKE_MINOR_VERSION", "28");
   put("CMAKE_PATCH_VERSION", "0");
   put("CMAKE_COMMAND", "cmake");
+  put("CMAKE_FILES_DIRECTORY", "/CMakeFiles");
+  if (std::string root = cmake_root(); !root.empty()) put("CMAKE_ROOT", root);
   put("CMAKE_ROLE", "PROJECT");
   put("NFCAST_CMAKE", "1");
 #if defined(__APPLE__)

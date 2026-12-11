@@ -457,6 +457,18 @@ endif()
 )");
   CHECK(r.ok());
   CHECK_EQ(S.get("hit").value_or("?"), "123");
+  // CMake's own modules and the compile checks they run (skipped where no CMake modules are installed)
+  if (S.get("CMAKE_ROOT").value_or("").size()) {
+    r = S.exec(R"(project(hostcheck C CXX)
+include(CheckIncludeFileCXX)
+check_include_file_cxx(stdio.h HAVE_HOSTCHECK_STDIO)
+check_include_file_cxx(no_such_header_here.h HAVE_HOSTCHECK_NOPE)
+include(GNUInstallDirs)
+set(seen "${HAVE_HOSTCHECK_STDIO}|${HAVE_HOSTCHECK_NOPE}|${CMAKE_INSTALL_LIBDIR}")
+)");
+    CHECK(r.ok());
+    CHECK(S.get("seen").value_or("").compare(0, 2, "1|") == 0);
+  }
   CHECK(State::split_list(";", true) == (std::vector<std::string>{"", ""}));
   CHECK(State::split_list(";").empty());
   CHECK_EQ(State::join_list({"a", "b;c"}), "a;b\\;c");

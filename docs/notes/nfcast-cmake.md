@@ -288,16 +288,20 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 
 ## Limitations
 
-- Only the Ninja generator, and no `install(CODE)`; `install(EXPORT)` writes the simplified file described above. No compiler checks: `project()` sets the
+- Only the Ninja generator, and no `install(CODE)`; `install(EXPORT)` writes the simplified file described above. `project()` sets the
   project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
-  `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing. `try_compile`,
-  `FetchContent` and CMake's own modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative
-  paths.
+  `CMAKE_SYSTEM_PROCESSOR`). Compiler checks run: `try_compile` and `try_run` compile and link with `CMAKE_C_COMPILER` /
+  `CMAKE_CXX_COMPILER` (flags from `CMAKE_<LANG>_FLAGS`, `CMAKE_FLAGS`, `COMPILE_DEFINITIONS`, `LINK_LIBRARIES`, `COPY_FILE`),
+  in a temporary directory under the binary directory, without a try_compile project; their results are internal cache
+  entries, so the `Check*` modules work. `FetchContent` is not provided.
+- `include()` and `find_package()` (module mode) search `CMAKE_MODULE_PATH`, then CMake's own modules in `CMAKE_ROOT/Modules`
+  (`CMAKE_ROOT` is the newest `/usr/share/cmake-X.Y` or `/usr/local/share/cmake-X.Y`, or `NFCAST_CMAKE_ROOT`). Known gaps
+  there: `install(CODE)` and `install(SCRIPT)` (no install-time script), `string(JSON)`, `export(PACKAGE)`, and
+  `$<TARGET_PROPERTY>` beyond the plain property lookup.
 - `find_package()` runs in module mode only: `Find<Pkg>.cmake` is searched on `CMAKE_MODULE_PATH` and included in the caller's
   scope, then `<Pkg>_FOUND` decides. The `<Pkg>_FIND_*` variables are set as CMake sets them (REQUIRED, QUIETLY, VERSION,
   VERSION_EXACT, COMPONENTS, REQUIRED_<comp>). Without a module the package is not found (`<Pkg>_FOUND` is 0; REQUIRED
-  fails, a non-QUIET call warns, with CMake's text). CONFIG mode (`<Pkg>Config.cmake`) is not searched, and the system's
-  CMake modules are not loaded (a Find module must be on `CMAKE_MODULE_PATH`).
+  fails, a non-QUIET call warns, with CMake's text). CONFIG mode (`<Pkg>Config.cmake`) is not searched.
 - `find_library()` and `find_path()` search HINTS and PATHS, `CMAKE_LIBRARY_PATH` or `CMAKE_INCLUDE_PATH`, then the system
   prefixes (`CMAKE_SYSTEM_PREFIX_PATH`, else `/usr/local`, `/usr`, `/`) with the `lib/<arch>`, `lib64` and `lib` (or `include`)
   directories and PATH_SUFFIXES, and cache the result. Names are `lib<name>.so` then `lib<name>.a`, or the name itself when it
