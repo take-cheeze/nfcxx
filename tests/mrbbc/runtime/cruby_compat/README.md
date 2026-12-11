@@ -50,10 +50,12 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   part), redcarpet, msgpack, json's parser and generator (two tests), yajl-ruby, oj, cbor, bigdecimal, bcrypt (its own
   crypt_blowfish, no libcrypt), nio4r (the ByteBuffer and a Selector with no Monitor: the runtime has no descriptors to
   select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
-  side of `Racc::Parser` as a stub in the program). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
+  side of `Racc::Parser` as a stub in the program), and ffi (its `ffi_c`, against the system libffi: the program calls libc's
+  functions through `FFI::Function`, a real libffi call). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
   `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs
   the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s
-  flags.
+  flags. A flag `-DNAME[=VALUE]` also goes into an `extconf.h` the extension includes (mkmf's `create_header`), and a
+  `-l` or `-Wl,` flag is a link flag of both sides.
   Only the extension is loaded, not the gem's Ruby part, so the programs call the C methods. Where an extension's Init
   reads constants its Ruby part defines (json's `JSON::NaN`, oj's `Oj::ParseError`), the test's `app.rb` defines them,
   and the features the Init requires are empty files in the test's `lib/` (CRuby's `-I` finds them; the layer's `require`
@@ -90,6 +92,12 @@ an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at
   `initialize`. The allocator's object then gives that instance its C data, at the first native call or `DATA_PTR` that
   needs it.
 
+- **Aliases of builtins.** The runtime cannot alias a builtin method (its lowering has no body for it). `rb_define_alias`
+  of such a method defines a method that sends the original's name, with the call's arguments and block. Redefining the
+  original later changes the alias, unlike CRuby's alias.
+- **Threads.** The runtime has one thread, which holds the GVL: `ruby_thread_has_gvl_p` is true, and `rb_thread_create`
+  raises NotImplementedError. `rb_apply` sends a method with an Array of arguments.
+
 ## Not supported
 
 These raise `NotImplementedError` or do not link:
@@ -102,6 +110,11 @@ These raise `NotImplementedError` or do not link:
 - an IO's C struct beyond its descriptor: `rb_io_t` has only `fd`, and `GetOpenFile` makes it from the object's `fileno`;
   a runtime IO has no descriptor a selector can wait on;
 - `rb_eval_string`;
+- ffi's Ruby block as a C function pointer (`FFI::Function.new(ret, params) { ... }`, a libffi closure): ffi's
+  `DEFER_ASYNC_CALLBACK` creates a callback dispatcher Thread (`rb_thread_create`, and its `name=` and
+  `thread_variable_set`), which the runtime cannot provide; the closure raises NotImplementedError;
+- Integer accessors of an ffi Memory (`put_int32` and its kin): their names are built by macros, which `gen_names.rb`
+  does not read, so they are not native methods of the lowered program (the test uses `put_bytes` with `Array#pack`);
 - `RBASIC` and `RHASH_TBL`;
 - encodings other than UTF-8, ASCII-8BIT and US-ASCII;
 - Ranges other than ones of Integers or nil.

@@ -28,6 +28,18 @@ cc -std=gnu11 -O1 -w "${cflags[@]}" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrb
 cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -I"$onig_inc" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
 
 failed=0
+# write_extconf DIR FLAGS...: DIR/extconf.h, the header mkmf writes (the extension includes it), with each -D flag of FLAGS
+write_extconf() {
+  local dir=$1 f d n v; shift
+  : > "$dir/extconf.h"
+  for f in "$@"; do
+    case $f in -D*)
+      d=${f#-D}; n=${d%%=*}; v=${d#*=}; [ "$v" = "$d" ] && v=1
+      printf '#ifndef %s\n#define %s %s\n#endif\n' "$n" "$n" "$v" >> "$dir/extconf.h" ;;
+    esac
+  done
+}
+
 # run_one NAME EXT_DIR APP INIT [SOURCES [CFLAGS...]]: the extension's sources are EXT_DIR/*.c (or the comma-separated
 # SOURCES), compiled with CFLAGS on both sides; its Init function Init_INIT
 run_one() {
@@ -35,7 +47,8 @@ run_one() {
   # CRUBY_COMPAT_ONLY=a,b runs only those tests
   [ -n "${CRUBY_COMPAT_ONLY:-}" ] && [[ ",$CRUBY_COMPAT_ONLY," != *",$name,"* ]] && return 0
   shift 4; [ $# -gt 0 ] && shift
-  local xflags=("$@") files=()
+  local xflags=("$@") xlibs=() files=()
+  for f in "$@"; do case $f in -l*|-Wl,*) xlibs+=("$f") ;; esac; done  # link flags, on both sides
   if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
   mkdir -p "$w/cruby" "$w/mrbbc"
   # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
@@ -45,7 +58,9 @@ run_one() {
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
   # the extension's directory is on the include path too: a source that includes a sibling directory's header (json's generator)
-  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$init" > "$w/cruby/extconf.rb"
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
+  # a gem's extconf.h (mkmf's create_header: its configuration results, here the -D flags) is generated for both sides
+  write_extconf "$w/cruby" "${xflags[@]}"
   (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
   # a test's lib/ directory (its stubs of the gem's Ruby files, empty; the layer's require is a no-op) is on CRuby's path only
   local incs=(-I"$w/cruby")
@@ -64,10 +79,11 @@ run_one() {
   build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
   local objs=()
+  write_extconf "$w/mrbbc" "${xflags[@]}"
   for c in "${files[@]}"; do
     # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
     # API the layer lacks (-w would hide it)
-    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
       -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; }
     objs+=("$w/mrbbc/$(basename "$c" .c).o")
   done
@@ -75,7 +91,7 @@ run_one() {
   local driver_def=("-DCX_INITS=X($init)")
   grep -q "^require '$init'" "$app" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)")
   cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
-  cc "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm -o "$w/mrbbc/app"
+  cc "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm "${xlibs[@]}" -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true
   if diff -u "$w/expected.txt" "$w/out.txt"; then
     echo "cruby-compat $name: the lowered program with the extension matches CRuby ($(wc -l < "$w/out.txt") lines)"
