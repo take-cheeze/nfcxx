@@ -3056,14 +3056,33 @@ std::size_t enum_each_site(const std::vector<mrb::Insn> &insns, const mrb::Irep 
 // may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
 // and for a call whose arguments are not those symbols (it is refused, as before). first, when given, gets the index of the
 // call's first argument-setting instruction: the call's instructions are insns[first..i], all of them.
+// The attr_reader, attr_writer or attr_accessor a call makes: the call itself (an SSEND of that name), or a send, __send__ or
+// public_send of a literal attr_* name on self (`send(:attr_accessor, :z)`, whose names are the arguments after it). Empty
+// otherwise.
+std::string attr_call_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return {};
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor") return name;
+  if (name != "send" && name != "__send__" && name != "public_send") return {};
+  const unsigned n = in.args[2] & 0x0f;
+  std::string lit;
+  if (n < 2 || n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) return {};
+  return lit == "attr_reader" || lit == "attr_writer" || lit == "attr_accessor" ? lit : std::string();
+}
+
 std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
                                     std::size_t *first = nullptr) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND) return {};
-  const std::string &name = sym_at(irep, in.args[1], in.pc);
-  if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return {};
+  const std::string call = attr_call_name(irep, insns, i);
+  if (call.empty()) return {};
+  // through a send, the names are R[a+2..] (R[a+1] is the attr_* name): base is the register before the first name
+  const bool via_send = sym_at(irep, in.args[1], in.pc) != call;
+  const unsigned base = in.args[0] + (via_send ? 1 : 0);
   unsigned n = in.args[2] & 0x0f;
   if ((in.args[2] >> 4) != 0 || n == 0) return {};
+  if (via_send) n -= 1;
   std::size_t j = i;
   // past 14 arguments mrbc packs them into one array, R[a+1] = ARRAY R[a+1] count, after the symbols it collects
   if (n == 15) {
@@ -3078,12 +3097,12 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
     if (j > 0 && ext_prefix(insns[j - 1])) --j;
     if (j == 0) return {};
     const mrb::Insn *ld = &insns[--j];
-    if (ld->op == mrb::OP_MOVE && ld->args[0] == in.args[0] + k) {
+    if (ld->op == mrb::OP_MOVE && ld->args[0] == base + k) {
       if (j == 0) return {};
       const unsigned local = ld->args[1];
       ld = &insns[--j];
       if ((ld->op != mrb::OP_LOADSYM && ld->op != mrb::OP_SYMBOL) || ld->args[0] != local) return {};
-    } else if ((ld->op != mrb::OP_LOADSYM && ld->op != mrb::OP_SYMBOL) || ld->args[0] != in.args[0] + k) {
+    } else if ((ld->op != mrb::OP_LOADSYM && ld->op != mrb::OP_SYMBOL) || ld->args[0] != base + k) {
       return {};
     }
     if (ld->op == mrb::OP_SYMBOL) {
@@ -3374,8 +3393,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.dyn_names = true;  // a name known only at run time: send looks a literal name up (lower_send_family)
       }
     }
-    if (kind == Kind::Class && in.op == mrb::OP_SSEND) {
-      const std::string call = sym_at(irep, in.args[1], in.pc);
+    if (kind == Kind::Class && in.op == mrb::OP_SSEND && !attr_call_name(irep, insns, i).empty()) {
+      const std::string call = attr_call_name(irep, insns, i);
       auto &site = sh.attr_sites[{&irep, in.pc}];
       for (const std::string &attr : attr_names(irep, insns, i)) {
         for (bool writer : {false, true}) {
@@ -15162,7 +15181,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const bool has_c = in.op != mrb::OP_SSEND0;
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
-        const std::string name = method_name(x[1]);
+        // send(:attr_accessor, :z) in a class body is the attr_accessor of its literal name (the attr site of this call)
+        std::string name = method_name(x[1]);
+        if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
         // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
         // builtin), unless it takes the run-time accessors' dispatch below (which clears this): its name goes in sh.shadow
