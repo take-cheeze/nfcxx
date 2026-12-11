@@ -164,7 +164,8 @@
     NFCXX_BACKEND=pathb tests/ast/run.sh
     tests/nfcast-py/run.sh
     tests/nfcast-cmake/run.sh
-    sudo apt-get install -y -q g++-multilib gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+    # the -m32 find_library case looks for libm and libz in the i386 multiarch directory (/usr/lib/i386-linux-gnu)
+    sudo apt-get install -y -q g++-multilib gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib libc6-dev:i386 zlib1g-dev:i386
     NFCAST_PY_FLAGS=-m32 tests/nfcast-py/run.sh
     NFCAST_CMAKE_FLAGS=-m32 tests/nfcast-cmake/run.sh
     NFCAST_PY_CROSS_REQUIRE=wio tests/nfcast-py/cross_check.sh

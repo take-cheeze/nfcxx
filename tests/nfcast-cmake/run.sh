@@ -17,6 +17,7 @@ flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/cmake)
 read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
 [ "${NFCAST_CMAKE_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+norm() { sed -E 's#\[/([^]]*/)?([^]/]*)\]#[\2]#g' "$1"; }
 objs=(); pids=()
 for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
@@ -31,8 +32,10 @@ n=0
 for d in tests/nfcast-cmake/cases/*/; do
   name=$(basename "$d")
   "$tmp/driver" "${d%/}" "$tmp/bin-$name" > /dev/null 2> "$tmp/$name.err"
-  if ! cmp -s "$tmp/$name.err" "$d/expected.txt"; then
-    echo "FAIL nfcast-cmake case $name"; diff "$d/expected.txt" "$tmp/$name.err" | head -20; fail=1
+  # the directory of a found file or header is the multiarch dir of the build (x86_64 or i386 under -m32): compare the names
+  norm "$tmp/$name.err" > "$tmp/$name.norm"; norm "$d/expected.txt" > "$tmp/$name.expected"
+  if ! cmp -s "$tmp/$name.norm" "$tmp/$name.expected"; then
+    echo "FAIL nfcast-cmake case $name"; diff "$tmp/$name.expected" "$tmp/$name.norm" | head -20; fail=1
   fi
   n=$((n + 1))
 done
