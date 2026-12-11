@@ -349,6 +349,27 @@ const World::Entry* World::by_block(long id) const {
   return nullptr;
 }
 
+bool World::adopt(const Compiled& c, MV* ret, RunError* err) {
+  Entry e;
+  e.m = nullptr;  // no interpreted module behind it
+  e.mlo = method_base_;
+  e.mhi = method_base_ + c.methods;
+  e.blo = block_base_;
+  e.bhi = block_base_ + c.blocks;
+  e.user_call = reinterpret_cast<void*>(c.user_call);
+  e.user_call_kw = reinterpret_cast<void*>(c.user_call_kw);
+  e.user_yield = reinterpret_cast<void*>(c.user_yield);
+  e.entry = reinterpret_cast<void*>(c.entry);
+  if (e.mhi > MRBBC_NATIVE_ID_BASE) {
+    if (err) *err = RunError{"ScriptError", "nfcast-rb: the modules have more methods than the runtime numbers", false, true};
+    return false;
+  }
+  mods_.push_back(e);
+  method_base_ = e.mhi;
+  block_base_ = e.bhi;
+  return run(e.entry, ret, err);
+}
+
 void World::user_call(int id, MV* ret, MV* argv, MV* blk, long argc, long kw) {
   if (id >= MRBBC_NATIVE_ID_BASE) {
     mrbbc_native_user_call_kw(id, ret, argv, blk, argc, kw);
