@@ -697,3 +697,44 @@ int mrbbc_uv_errno_known(const char *name) {
 #undef MRBBC_ERRNO_KNOWN
   return strcmp(name, "ECHILD") == 0;
 }
+
+int mrbbc_uv_symlink(const char *from, const char *to) {
+  uv_fs_t req;
+  int result = uv_fs_symlink(NULL, &req, from, to, 0, NULL);
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
+int mrbbc_uv_writable_dir(const char *path) {
+  uv_fs_t req;
+  int result = uv_fs_stat(NULL, &req, path, NULL), dir = result == 0 && S_ISDIR(req.statbuf.st_mode);
+  uv_fs_req_cleanup(&req);
+  if (!dir) return 0;
+  result = uv_fs_access(NULL, &req, path, 2 /* W_OK */, NULL);
+  uv_fs_req_cleanup(&req);
+  return result == 0;
+}
+
+int mrbbc_uv_mkdtemp(char *tmpl) {
+  uv_fs_t req;
+  int result = uv_fs_mkdtemp(NULL, &req, tmpl, NULL);
+  if (result == 0) strcpy(tmpl, req.path); /* the same length: only the XXXXXX changed */
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
+#ifndef _WIN32
+#include <unistd.h>
+extern char **environ;
+/* libuv has no exec: the calls are the host's */
+int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
+  if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
+  if (opts->out_fd != 1 && dup2(opts->out_fd, 1) < 0) return -errno;
+  if (opts->err_fd != 2 && dup2(opts->err_fd, 2) < 0) return -errno;
+  if (opts->env != NULL) environ = opts->env;
+  execvp(opts->file, opts->args);
+  return -errno;
+}
+#else
+int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return UV_ENOSYS; }
+#endif

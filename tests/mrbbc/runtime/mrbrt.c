@@ -417,6 +417,48 @@ static void raw_free(void *p, unsigned block) {
 static void *pool_free[POOL_SMALL / 16 + 1];
 static char *pool_next, *pool_end;
 
+#if MRBBC_GC_CONSERVATIVE
+/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
+ * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
+ * part of a microcontroller's heap). Sorted by base. */
+typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / 16 + 31) / 32]; } PoolChunk;
+static PoolChunk *pool_chunks;
+static size_t pool_nchunks, pool_chunk_cap;
+
+/* the index of the first chunk past p */
+static size_t pool_chunk_upper(uintptr_t p) {
+  size_t lo = 0, hi = pool_nchunks;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (pool_chunks[mid].base <= p) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static PoolChunk *pool_chunk_of(uintptr_t p) {
+  size_t i = pool_chunk_upper(p);
+  return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
+}
+
+static int pool_chunk_add(const char *chunk) {
+  size_t i;
+  if (pool_nchunks == pool_chunk_cap) {
+    size_t cap = pool_chunk_cap + 8 + pool_chunk_cap / 2;
+    PoolChunk *c = realloc(pool_chunks, cap * sizeof *c);
+    if (c == NULL) return 0;
+    pool_chunks = c;
+    pool_chunk_cap = cap;
+  }
+  i = pool_chunk_upper((uintptr_t)chunk);
+  memmove(pool_chunks + i + 1, pool_chunks + i, (pool_nchunks - i) * sizeof *pool_chunks);
+  memset(&pool_chunks[i], 0, sizeof *pool_chunks);
+  pool_chunks[i].base = (uintptr_t)chunk;
+  pool_nchunks++;
+  return 1;
+}
+#endif
+
 static void *raw_alloc(size_t n, unsigned *block) {
   size_t k, sz;
   void *p;
@@ -435,6 +477,12 @@ static void *raw_alloc(size_t n, unsigned *block) {
   if ((size_t)(pool_end - pool_next) < sz) {
     char *chunk = malloc(POOL_CHUNK);
     if (chunk == NULL) return NULL;
+#if MRBBC_GC_CONSERVATIVE
+    if (!pool_chunk_add(chunk)) {
+      free(chunk);
+      return NULL;
+    }
+#endif
     /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
     while (pool_end - pool_next >= 16) {
       size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
@@ -2618,6 +2666,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     if (!is_module) inherit_members(c, sup);
     meth_epoch++;
     c->is_module = is_module;
+    c->is_native = 0;
     c->consts = NULL;
     c->next = class_registry;
     class_registry = c;
@@ -2626,6 +2675,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     snprintf(msg, sizeof msg, "superclass mismatch for %s", c->name);
     mrbbc_raise("TypeError", msg);
   }
+  if (native) c->is_native = 1;
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -4312,9 +4362,20 @@ RT_SHARED const char *op_method(int op) {
 
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 
+/* an instance of a class an extension defines (or of a subclass of one): CRuby names it "an instance of C" */
+static int native_instance(const MV *v) {
+  MClass *c;
+  if (tag_of(v) != MRBBC_OBJ) return 0;
+  for (c = obj_of(v)->cls; c != NULL; c = c->super)
+    if (c->is_native) return 1;
+  return 0;
+}
+
 RT_SHARED void no_method(const char *name, const MV *recv) {
-  char msg[160];
-  snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, class_name(recv));
+  char who[160], msg[256];
+  if (native_instance(recv)) snprintf(who, sizeof who, "an instance of %s", class_name(recv));
+  else snprintf(who, sizeof who, "%s", class_name(recv));
+  snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, who);
   mrbbc_raise("NoMethodError", msg);
 }
 
@@ -9249,6 +9310,9 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
   mrbbc_gc_leave(&frame);
 }
 
+/* dup and clone of an object with an allocator (mrbrt.h, mrbbc_set_dup_alloc_hook) */
+static MrbbcDupAllocHook dup_alloc_hook = NULL;
+
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
@@ -9852,7 +9916,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       /* dup and clone (a shallow copy; clone keeps the frozen state, dup does not): immediates are themselves, as
        * mruby answers them; a program-defined initialize_copy runs on the copy */
       int clone = m == MRBBC_M_CLONE, mark;
-      MV copy;
+      MV copy, orig = *recv;  /* dst may be recv's own slot: initialize_copy gets the original, not the copy */
       if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_FLT || tag_of(recv) == MRBBC_SYM ||
           tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_TRUE || tag_of(recv) == MRBBC_FALSE) {
         r = *recv;
@@ -9892,13 +9956,24 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
-        MObj *o = obj_new(obj_of(recv)->cls);
-        MIvar *v, **tail = &o->ivars;
-        set_obj(&copy, MRBBC_OBJ, o);
+        /* an object whose class has an allocator (an extension's data): the allocator's object is the copy, and the
+         * ivars the allocator set (its hidden data) stay as they are */
+        int from_alloc = dup_alloc_hook != NULL && dup_alloc_hook(&copy, recv);
+        MObj *o;
+        MIvar *v, **tail;
+        if (!from_alloc) set_obj(&copy, MRBBC_OBJ, obj_new(obj_of(recv)->cls));
+        o = obj_of(&copy);
+        for (tail = &o->ivars; *tail != NULL; tail = &(*tail)->next) ;
         mark = gc_protect(&copy);
         /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
-          MIvar *w = ivar_new_node(&copy);
+          MIvar *w;
+          MIvar *have = NULL;
+          /* an allocator's copy keeps the ivars the allocator set; a plain copy has none to keep */
+          if (from_alloc)
+            for (have = o->ivars; have != NULL && strcmp(have->name, v->name) != 0; have = have->next) ;
+          if (have != NULL) continue;
+          w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
           w->val = *ivar_val(v);  /* a Float kept unboxed gets its box, which the copy shares */
@@ -9915,7 +9990,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         int id = user_method(&copy, "initialize_copy", 1);
         if (id >= 0) {
           MV ignored;
-          call_user(&ignored, id, &copy, recv);
+          call_user(&ignored, id, &copy, &orig);
         }
       }
       /* dst already holds the copy; r is not initialized on this path. */
@@ -14499,6 +14574,7 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
 static MrbbcNativeHook native_hook = NULL;
 void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
 MrbbcNativeHook mrbbc_native_hook_get(void) { return native_hook; }
+void mrbbc_set_dup_alloc_hook(MrbbcDupAllocHook hook) { dup_alloc_hook = hook; }
 #if MRBBC_LIBUV
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 #endif
@@ -18688,7 +18764,7 @@ static int host_constant(MV *dst, const char *name) {
     }
     *dst = host_env;
 #else
-    mrbbc_raise("NotImplementedError", "ENV requires the libuv runtime (MRBBC_LIBUV=1)");
+    mrbbc_raise("NotImplementedError", "ENV requires a host layer (MRBBC_HOST_IO=1)");
 #endif
     return 1;
   }
@@ -18713,7 +18789,7 @@ static int host_constant(MV *dst, const char *name) {
     set_obj(dst, MRBBC_CLS, host_class("File"));
     return 1;
   }
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   return 1;
 }
@@ -19272,7 +19348,7 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
 #else
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
   (void)dst; (void)recv; (void)args; (void)n; (void)blk;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 }
 #endif
 
@@ -19403,7 +19479,7 @@ static void host_cwd(Buf *b) {
   buf_str(b, cwd);
 #else
   (void)b;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
 }
 
@@ -20418,7 +20494,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         /* File.symlink(OLD, NEW): symlink(2), and CRuby's Errno message: "... @ rb_file_s_symlink - (OLD, NEW)", or for an
          * existing NEW "File exists @ syserr_fail2_in - NEW" */
         const char *from = host_string(&args[0], 1), *to = host_string(&args[1], 1);
-        r = symlink(from, to) == 0 ? 0 : -errno;
+        r = mrbbc_uv_symlink(from, to);
         if (r == -EEXIST) host_error_at(r, "syserr_fail2_in", to);
         if (r < 0) {
           Buf b = BUF_INIT;
@@ -20468,7 +20544,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         no_method(name, recv);
       }
 #else
-      mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+      mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
     }
 #if MRBBC_LIBUV
@@ -20525,16 +20601,16 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
       static const char *const vars[] = {"TMPDIR", "TMP", "TEMP"};
       const char *prefix = host_string(&args[0], 1), *base = NULL;
       char cwd[4096], tmpl[8192], day[16];
-      struct stat st;
       time_t now = time(NULL);
       int i;
       for (i = 0; i < 5 && base == NULL; i++) {
         const char *d = i < 3 ? getenv(vars[i]) : i == 3 ? "/tmp" : ".";
-        if (d != NULL && d[0] != '\0' && stat(d, &st) == 0 && S_ISDIR(st.st_mode) && access(d, W_OK) == 0) base = d;
+        if (d != NULL && d[0] != '\0' && mrbbc_uv_writable_dir(d)) base = d;
       }
       if (base == NULL) mrbbc_raise("ArgumentError", "could not find a temporary directory");
       if (base[0] != '/') {
-        if (getcwd(cwd, sizeof cwd) == NULL) host_error(-errno);
+        int e = mrbbc_uv_cwd(cwd, sizeof cwd);
+        if (e < 0) host_error(e);
         if (strcmp(base, ".") != 0) {
           size_t n = strlen(cwd);
           snprintf(cwd + n, sizeof cwd - n, "/%s", base);
@@ -20542,8 +20618,11 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         base = cwd;
       }
       strftime(day, sizeof day, "%Y%m%d", localtime(&now));
-      snprintf(tmpl, sizeof tmpl, "%s/%s%s-%ld-XXXXXX", base, prefix, day, (long)getpid());
-      if (mkdtemp(tmpl) == NULL) host_error_at(-errno, "dir_s_mkdir", tmpl);
+      snprintf(tmpl, sizeof tmpl, "%s/%s%s-%ld-XXXXXX", base, prefix, day, (long)mrbbc_uv_getpid());
+      {
+        int e = mrbbc_uv_mkdtemp(tmpl);
+        if (e < 0) host_error_at(e, "dir_s_mkdir", tmpl);
+      }
       *dst = new_str_value(tmpl, (long)strlen(tmpl));
     } else if (strcmp(name, "glob") == 0 || strcmp(name, "[]") == 0) {
       long i;
@@ -20622,7 +20701,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     }
 #else
   } else if (strcmp(cls, "Dir") == 0 || strcmp(cls, "FileUtils") == 0) {
-    mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+    mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   } else {
     no_method(name, recv);
@@ -20812,7 +20891,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   if (fd < 0 && !(tag_of(&argv[0]) == MRBBC_CLS || (tag_of(&argv[0]) == MRBBC_OBJ && ivar_defined(&argv[0], "file_data"))))
     no_method(name, &argv[0]);
   (void)dst; (void)argc;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   }
 }
@@ -20908,7 +20987,7 @@ typedef struct {
 static void child_free(ChildCmd *cc) {
   int i;
   for (i = 0; i < 2; i++) {
-    if (cc->file_fd[i] >= 0) close(cc->file_fd[i]);
+    if (cc->file_fd[i] >= 0) mrbbc_uv_close(cc->file_fd[i]);
     cc->file_fd[i] = -1;
   }
   mrbbc_uv_env_free(cc->env);
@@ -21014,12 +21093,11 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     const char *path;
     if (cc->file_to[k] == NULL) continue;
     path = child_redirect_file(cc->file_to[k], &flags);
-    fd = open(path, flags | O_CLOEXEC, 0644);
+    fd = mrbbc_uv_open_flags(path, flags, 0644);
     if (fd < 0) {
-      int e = errno;
-      if (k == 1 && cc->file_fd[0] >= 0) close(cc->file_fd[0]);
+      if (k == 1 && cc->file_fd[0] >= 0) mrbbc_uv_close(cc->file_fd[0]);
       cc->file_fd[0] = -1;
-      child_error(-e, path); /* system raises it too, as CRuby's does */
+      child_error(fd, path); /* system raises it too, as CRuby's does */
     }
     cc->file_fd[k] = fd;
     if (k == 0) cc->o.out_fd = fd;
@@ -21176,18 +21254,10 @@ static int child_flush(void) {
  * not run, as CRuby's do not), after the standard streams are flushed. ERR is child_cmd's; a command that cannot be run
  * raises its Errno, as CRuby's exec does, and this process goes on. */
 static void child_exec(ChildCmd *cc, int err) {
-  extern char **environ;
   char name_copy[2048];
   int code = err;
   child_flush();
-  if (code == 0 && cc->o.cwd != NULL && chdir(cc->o.cwd) != 0) code = -errno;
-  if (code == 0 && cc->o.out_fd != 1 && dup2(cc->o.out_fd, 1) < 0) code = -errno;
-  if (code == 0 && cc->o.err_fd != 2 && dup2(cc->o.err_fd, 2) < 0) code = -errno;
-  if (code == 0) {
-    if (cc->o.env != NULL) environ = cc->o.env;
-    execvp(cc->o.file, cc->o.args);
-    code = -errno;
-  }
+  if (code == 0) code = mrbbc_uv_exec(&cc->o);
   snprintf(name_copy, sizeof name_copy, "%s", cc->name != NULL ? cc->name : "");
   child_free(cc);
   child_error(code, name_copy);
@@ -21396,7 +21466,7 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
   (void)dst;
   (void)kwh;
   (void)msg;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
 }
 
@@ -21817,15 +21887,33 @@ void mrbbc_ensure_enter(MV *flag, MrbbcCallError *error) {
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src) { *dst = *src; }
 
 #if MRBBC_GC_CONSERVATIVE
-/* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
- * are not NULL, removed ones included, and a rehash to a size for the live objects clears the removed ones. */
+/* The set of the object addresses (the payloads) outside the pool's chunks (POOL_BITS): linear probing; a removed slot holds
+ * GC_TOMB. obj_used counts the slots that are not NULL, removed ones included, obj_live the objects, and a rehash to a size
+ * for those clears the removed ones. */
 static void **obj_set = NULL;
-static size_t obj_cap = 0, obj_used = 0;
+static size_t obj_cap = 0, obj_used = 0, obj_live = 0;
 
 static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (size_t)2654435761u; }
 
+#ifdef POOL_SMALL
+/* the bit of the pooled object at p, which is in chunk c */
+static void pool_bit(PoolChunk *c, const void *p, int on) {
+  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / 16;
+  if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
+  else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
+}
+#endif
+
 static int set_has(const void *p) {
   size_t mask, i;
+#ifdef POOL_SMALL
+  uintptr_t at = (uintptr_t)p - sizeof(GCHdr);
+  PoolChunk *c = pool_chunk_of(at);
+  if (c != NULL) {
+    size_t off = at - c->base;
+    return off % 16 == 0 && (c->used[off / 16 / 32] >> (off / 16 % 32) & 1) != 0;
+  }
+#endif
   if (obj_cap == 0) return 0;
   mask = obj_cap - 1;
   for (i = set_hash(p) & mask;; i = (i + 1) & mask) {
@@ -21856,16 +21944,29 @@ static void set_rehash(size_t cap) {
 }
 
 static void set_insert(void *p) {
+#ifdef POOL_SMALL
+  if (HDR(p)->block != 0) {
+    pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 1);
+    return;
+  }
+#endif
   if ((obj_used + 1) * 2 > obj_cap) {
-    size_t want = 256;
-    while (want < (size_t)(gc_count + 1) * 4) want *= 2;
+    size_t want = 64;
+    while (want < (obj_live + 1) * 4) want *= 2;
     set_rehash(want);
   }
   set_insert_raw(p);
+  obj_live++;
 }
 
 static void set_remove(const void *p) {
   size_t mask, i;
+#ifdef POOL_SMALL
+  if (HDR(p)->block != 0) {
+    pool_bit(pool_chunk_of((uintptr_t)p - sizeof(GCHdr)), p, 0);
+    return;
+  }
+#endif
   if (obj_cap == 0) return;
   mask = obj_cap - 1;
   for (i = set_hash(p) & mask;; i = (i + 1) & mask) {
@@ -21873,6 +21974,7 @@ static void set_remove(const void *p) {
     if (q == NULL) return;
     if (q == p) {
       obj_set[i] = GC_TOMB;
+      obj_live--;
       return;
     }
   }
