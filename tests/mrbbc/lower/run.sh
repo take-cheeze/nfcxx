@@ -555,6 +555,19 @@ else
   fail=1
 fi
 
+if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+    "$work/direct_self.rite" > "$work/direct_self.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
+       body && /call void &"mrb_m[0-9]+"/ { direct++ }
+       body && /call int &"mrbbc_find_and_call_nb"/ { indirect++ }
+       END { exit !(direct == 2 && indirect == 1) }' "$work/direct_self.ir"; then
+  :
+else
+  echo "FAIL direct self definition: expected two direct calls and lookup after a call"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
