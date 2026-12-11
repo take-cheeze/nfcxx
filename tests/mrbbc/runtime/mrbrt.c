@@ -3146,7 +3146,8 @@ static ConstCache const_cache[CONST_CACHE_SIZE];
 static int const_hit_missing;
 static MClass *miss_cref;
 static int const_missing_call(MV *dst, MClass *c, const char *name) {
-  MDef *d = find_sdef_chain(c, "const_missing");
+  MDef buf;
+  const MDef *d = find_sdef_chain(c, "const_missing", &buf);
   MV local[2], nilb = nil_value();
   MrbbcGCFrame frame;
   if (d == NULL || d->id < 0) return 0;
