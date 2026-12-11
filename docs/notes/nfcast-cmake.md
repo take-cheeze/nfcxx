@@ -264,9 +264,14 @@ the same files with the same permissions as `cmake --install` on CMake 3.28, for
 
 - Only the Ninja generator, and no `install(EXPORT)` or `install(CODE)`: see "Generating build files". No compiler checks: `project()` sets the
   project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
-  `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing, and `find_package`
-  finds nothing (it sets `<Pkg>_FOUND` to 0; with `REQUIRED` it fails). `try_compile`, `FetchContent` and CMake's own
-  modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative paths.
+  `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing. `try_compile`,
+  `FetchContent` and CMake's own modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative
+  paths.
+- `find_package()` runs in module mode only: `Find<Pkg>.cmake` is searched on `CMAKE_MODULE_PATH` and included in the caller's
+  scope, then `<Pkg>_FOUND` decides. The `<Pkg>_FIND_*` variables are set as CMake sets them (REQUIRED, QUIETLY, VERSION,
+  VERSION_EXACT, COMPONENTS, REQUIRED_<comp>). Without a module the package is not found (`<Pkg>_FOUND` is 0; REQUIRED
+  fails, a non-QUIET call warns, with CMake's text). CONFIG mode (`<Pkg>Config.cmake`) is not searched, and the system's
+  CMake modules are not loaded (a Find module must be on `CMAKE_MODULE_PATH`).
 - Generator expressions are evaluated only by the Ninja generator, and only the forms listed under "Generating build files".
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
 - Policies are accepted and ignored: the behaviour is that of CMake 3.28 with every policy NEW.

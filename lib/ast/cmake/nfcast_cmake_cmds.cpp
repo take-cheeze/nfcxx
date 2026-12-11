@@ -1358,7 +1358,7 @@ std::optional<std::string> Impl::prop_get(int scope, Dir* d, const std::string& 
     }
     case SC: {
       auto it = cache.find(obj);
-      if (it == cache.end()) throw CmdError{"could not find CACHE variable " + obj + ".  Perhaps it has not yet been created."};
+      if (it == cache.end()) return std::nullopt;  // a read of a missing entry is not set, as in CMake
       if (name == "VALUE") return it->second.value;
       if (name == "TYPE") return it->second.type;
       if (name == "HELPSTRING") return it->second.doc;
@@ -2593,11 +2593,110 @@ void b_find_program(Impl& I, Task& t, const Cmd&, Args& a) {
   if (found.empty() && required) err("Could not find " + var + " using the following names: " + join(names, 0, std::string::npos, ", "));
 }
 
-void b_find_package(Impl& I, Task& t, const Cmd&, Args& a) {
+// find_package() in module mode: the Find<Name>.cmake on CMAKE_MODULE_PATH is included in the caller's scope, and a
+// check command appended to it reads <Name>_FOUND once it has run (REQUIRED fails there). CONFIG mode (<Name>Config.cmake
+// files) is not supported: the package is not found.
+namespace {
+
+bool is_true_value(const std::string& v) {
+  if (v.empty()) return false;
+  std::string u = upper(v);
+  if (u == "0" || u == "OFF" || u == "NO" || u == "FALSE" || u == "N" || u == "IGNORE" || u == "NOTFOUND") return false;
+  if (u.size() >= 9 && u.compare(u.size() - 9, 9, "-NOTFOUND") == 0) return false;
+  return true;
+}
+
+}  // namespace
+
+void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
   need(a, 1, "find_package");
-  bool required = std::find(a.begin(), a.end(), "REQUIRED") != a.end();
-  I.set_var(t, a[0] + "_FOUND", "0");
-  if (required) err("find_package is not supported by nfcast-cmake (package " + a[0] + ")");
+  const std::string name = a[0];
+  bool required = false, quiet = false, exact = false, config = false;
+  std::string version;
+  std::vector<std::string> comps, opt_comps;
+  int list = 0;  // 1: COMPONENTS, 2: OPTIONAL_COMPONENTS
+  for (std::size_t k = 1; k < a.size(); ++k) {
+    const std::string& s = a[k];
+    if (k == 1 && !s.empty() && std::isdigit(static_cast<unsigned char>(s[0]))) version = s;
+    else if (s == "REQUIRED") required = true;
+    else if (s == "QUIET") quiet = true;
+    else if (s == "EXACT") exact = true;
+    else if (s == "CONFIG" || s == "NO_MODULE") config = true;
+    else if (s == "MODULE") config = false;
+    else if (s == "COMPONENTS") list = 1;
+    else if (s == "OPTIONAL_COMPONENTS") list = 2;
+    else if (s == "NAMES" || s == "CONFIGS" || s == "HINTS" || s == "PATHS" || s == "PATH_SUFFIXES" ||
+             s == "REGISTRY_VIEW" || s == "GLOBAL") list = 0;
+    else if (list == 1) comps.push_back(s);
+    else if (list == 2) opt_comps.push_back(s);
+  }
+  // the variables the find module reads (set in the caller's scope, as CMake does); a call clears the last call's
+  std::string base = name + "_FIND_";
+  for (const char* v : {"REQUIRED", "QUIETLY", "VERSION", "VERSION_EXACT", "COMPONENTS"}) I.unset_var(t, base + v);
+  if (required) I.set_var(t, base + "REQUIRED", "1");
+  if (quiet) I.set_var(t, base + "QUIETLY", "1");
+  if (exact) I.set_var(t, base + "VERSION_EXACT", "1");
+  if (!version.empty()) I.set_var(t, base + "VERSION", version);
+  std::string all;
+  for (const std::string& x : comps) {
+    all += (all.empty() ? "" : ";") + x;
+    I.set_var(t, base + "REQUIRED_" + x, "1");
+  }
+  for (const std::string& x : opt_comps) all += (all.empty() ? "" : ";") + x;
+  if (!all.empty()) I.set_var(t, base + "COMPONENTS", all);
+
+  std::string path;
+  if (!config) {
+    for (const std::string& m : list_of(I, t, "CMAKE_MODULE_PATH")) {
+      std::string p = I.abs_path(cur_source(I, t), m + "/Find" + name + ".cmake");
+      std::string tmp;
+      if (read_text(I, p, tmp)) {
+        path = p;
+        break;
+      }
+    }
+  }
+  if (path.empty()) {
+    I.set_var(t, name + "_FOUND", "0");
+    // the text CMake gives when no module or config file is found (config files are not searched here)
+    std::string lower;
+    for (char ch : name) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    std::string text = "By not providing \"Find" + name + ".cmake\" in CMAKE_MODULE_PATH this project has asked CMake to find a "
+        "package configuration file provided by \"" + name + "\", but CMake did not find one.\n\n"
+        "Could not find a package configuration file provided by \"" + name + "\" with any of the following names:\n\n"
+        "  " + name + "Config.cmake\n  " + lower + "-config.cmake\n\n"
+        "Add the installation prefix of \"" + name + "\" to CMAKE_PREFIX_PATH or set \"" + name + "_DIR\" to a directory "
+        "containing one of the above files.  If \"" + name + "\" provides a separate development package or SDK, be sure it "
+        "has been installed.";
+    if (required) err(text);
+    if (!quiet) I.emit(MessageLevel::Warning, &t, c.orig, text);
+    return;
+  }
+  std::string e;
+  CodeP loaded = I.load_file(path, e);
+  if (!loaded) err(e);
+  auto code = std::make_shared<Code>(*loaded);
+  Code check;
+  std::string perr;
+  if (!parse("_nfcast_find_package_check([[" + name + "]] " + (required ? "1" : "0") + ")", "find_package", check, perr))
+    err(perr);
+  for (Cmd& x : check.cmds) {
+    x.line = c.line;
+    code->cmds.push_back(std::move(x));
+  }
+  enter_file(I, t, code, Frame::Include, t.frames.back().scope, I.dir_of(t), path, c.line);
+}
+
+// The check after a Find module ran: <Name>_FOUND (or the upper-case form) must be true when REQUIRED.
+void b_find_package_check(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 2, "find_package");
+  const std::string& name = a[0];
+  bool found = false;
+  for (const std::string& key : {name + "_FOUND", upper(name) + "_FOUND"}) {
+    std::optional<std::string> v = I.var(t, key);
+    if (v && is_true_value(*v)) found = true;
+  }
+  if (!found && a[1] == "1") err("Could not find " + name + " (the Find" + name + ".cmake module did not set " + name + "_FOUND).");
 }
 
 void b_separate_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2753,6 +2852,7 @@ void register_builtins(Impl& I) {
   b["get_filename_component"] = b_get_filename_component;
   b["find_program"] = b_find_program;
   b["find_package"] = b_find_package;
+  b["_nfcast_find_package_check"] = b_find_package_check;
   b["separate_arguments"] = b_separate_arguments;
   b["site_name"] = b_site_name;
   register_process_builtins(I);

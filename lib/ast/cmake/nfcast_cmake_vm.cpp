@@ -615,7 +615,9 @@ std::string formatted(const std::string& text) {
       ++p;
       para += '\n';
     }
-    if (!para.empty()) {
+    // a paragraph that is only a newline adds nothing: the blank line after the paragraph before it is the one CMake
+    // prints (no indented blank line)
+    if (!para.empty() && para != "\n") {
       os += "  ";
       print_column(os, para);
       os += '\n';
