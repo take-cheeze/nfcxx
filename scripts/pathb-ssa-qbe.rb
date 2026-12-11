@@ -68,6 +68,8 @@ module Qbe
 
   # line.gsub(/@@J(\d+)_(\d+)@@/) { yield target, pred }
   def self.each_phi_placeholder(line)
+    return line unless line.include?("@@J")   # (most lines: no copy)
+
     out = +""
     i = 0
     while i < line.size
@@ -1468,12 +1470,14 @@ end
 
     # The direct callees of a function with exception tables that let no exception out (Qbe.nothrow): their calls have
     # no call site entry.
+    EH_TABLE_HEAD = { "eh-unwind" => true, "eh-noexcept" => true, "eh-spec" => true, "eh-spec-pad" => true, "eh-types" => true }.freeze
+
     def eh_nothrow_line
       tables = false
       names = {}
       walk = lambda do |x|
         next unless x.is_a?(Array)
-        tables = true if %w[eh-unwind eh-noexcept eh-spec eh-spec-pad eh-types].include?(head(x))
+        tables = true if EH_TABLE_HEAD.key?(head(x))
         if head(x) == "call" && x[2].is_a?(Ref) && x[2].sigil == "&"
           n = Qbe.symbol(x[2].raw)
           names[n] = true if Qbe.nothrow.key?(n) || n.start_with?("__atomic_")
@@ -4110,10 +4114,12 @@ end
   end
 
   # Whether a module has a volatile access (a load.v or store.v, or a volatile type): then its helpers are emitted.
+  VOLATILE_HEAD = { "load.v" => true, "store.v" => true, "volatile" => true }.freeze
+
   def uses_volatile?(forms)
     walk = lambda do |x|
       next false unless x.is_a?(Array)
-      next true if %w[load.v store.v volatile].include?(head(x))
+      next true if VOLATILE_HEAD.key?(head(x))
 
       x.any? { |y| walk.call(y) }
     end

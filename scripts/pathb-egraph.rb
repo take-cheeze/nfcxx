@@ -148,9 +148,11 @@ module PathbEgraph
   def self.reverse_postorder(fn)
     seen = {}
     post = []
-    stack = [[0, false]]
+    stack = [0]   # (block, expanded) pairs, flat: no array per entry
+    stack.push(false)
     until stack.empty?
-      b, expanded = stack.pop
+      expanded = stack.pop
+      b = stack.pop
       if expanded
         post << b
         next
@@ -158,15 +160,26 @@ module PathbEgraph
       next if seen[b]
 
       seen[b] = true
-      stack.push([b, true])
-      succs(fn.blocks.fetch(b)[:term]).reverse_each { |s| stack.push([s, false]) unless seen[s] }
+      stack.push(b)
+      stack.push(true)
+      succs(fn.blocks.fetch(b)[:term]).reverse_each do |s|
+        next if seen[s]
+
+        stack.push(s)
+        stack.push(false)
+      end
     end
     post.reverse
   end
 
   # Cooper, Harvey and Kennedy's iterative dominators over the reachable blocks.
   def self.idoms(fn, rpo)
-    idx = rpo.each_with_index.to_h
+    idx = {}
+    i = 0
+    while i < rpo.size
+      idx[rpo[i]] = i
+      i += 1
+    end
     preds = Hash.new { |h, k| h[k] = [] }
     rpo.each { |b| succs(fn.blocks[b][:term]).uniq.each { |s| preds[s] << b } }
     idom = { 0 => 0 }
@@ -180,7 +193,10 @@ module PathbEgraph
     changed = true
     while changed
       changed = false
-      rpo.drop(1).each do |b|
+      j = 1
+      while j < rpo.size
+        b = rpo[j]
+        j += 1
         new_idom = nil
         preds[b].each do |p|
           next unless idom.key?(p)
@@ -315,10 +331,17 @@ module PathbEgraph
 
   # Number of `let`s in a function, and how many of them are pure (removable when unused).
   def self.let_counts(efn)
-    lets = efn.blocks.values.flat_map { |b| b[:instrs].select { |i| head(i) == "let" } }
+    n = 0
     pure_n = 0
-    lets.each { |i| pure_n += 1 if pure_rv?(i[3]) }
-    [lets.size, pure_n]
+    efn.blocks.each_value do |b|
+      b[:instrs].each do |i|
+        next unless head(i) == "let"
+
+        n += 1
+        pure_n += 1 if pure_rv?(i[3])
+      end
+    end
+    [n, pure_n]
   end
 
   # ---- the optimizer: one e-graph per basic block --------------------------------------------------------------
