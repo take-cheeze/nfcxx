@@ -305,7 +305,7 @@ build() {
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
-    local rt_obj=$work/mrbrt.o rt_link_lib=$onig_lib
+    local rt_obj=$work/mrbrt.o rt_link=("$onig_lib")
     if [ "$TARGET" = cortex-m4 ] && [ ! -f "${rb%.rb}.regexp" ]; then
       # the Wio's runtime, trimmed to this program (-DMRBBC_NO_REGEXP=1 and the builtin codes the program reaches, from
       # scripts/mrbbc-used-builtins.rb): no Onigmo in the link, so the flash holds the program and what it uses. A program
@@ -316,10 +316,10 @@ build() {
       $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
         -include "$work/$base.used.h" -I"$rt" -c -o "$work/$base.rt.o" "$rt/mrbrt.c" 2> "$work/$base.err" \
         || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
-      rt_obj=$work/$base.rt.o rt_link_lib=
+      rt_obj=$work/$base.rt.o rt_link=()
     fi
     # shellcheck disable=SC2086
-    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "$rt_link_lib" -lm $RT_LIBS \
+    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "${rt_link[@]}" -lm $RT_LIBS \
       || { echo "link"; return 1; }
     return 0
   fi
