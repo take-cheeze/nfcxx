@@ -3,6 +3,7 @@
 # Neither side runs a gem's extconf.rb: CRuby's build is a generated `create_makefile(INIT)`, so a gem's configuration
 # results are given here as CFLAGS.
 # columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, or - for all *.c) CFLAGS...
+unf_ext     unf_ext    0.0.9.1 926114a858934126c6bbfd3254347dadb5dae354711869368c0f75e3765fc6e9 ext/unf_ext unf_ext unf.cc -DHAVE_RUBY_ENCODING_H=1
 fast_blank  fast_blank 1.0.1 269fc30414fed4e6403bc4a49081e1ea539f8b9226e59276ed1efaefabaa17ea ext/fast_blank fast_blank -
 cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526debf7f0a0e6f8bb ext/cgi/escape escape -
 puma_http11 puma       8.2.0 236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde ext/puma_http11 puma_http11 http11_parser.c,puma_http11.c
