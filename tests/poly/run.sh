@@ -30,9 +30,19 @@ rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# The ffi test reads C declarations through the libclang-edg front end (lib/ffi/nfcffi.cpp runs scripts/libclang-cursors.rb):
+# build it once when it is missing, as tests/ffi/run.sh does.
+case " ${POLY_PROGRAMS:-host ops capi sys json ffi protobuf flatbuffers} " in
+  *" ffi "*)
+    [ -x build/libclang-edg/cmake/bin/cpfe ] || scripts/setup-libclang-edg.sh > "$tmp/setup-libclang-edg.log" 2>&1 || {
+      echo "FAIL poly libclang-edg (setup-libclang-edg)"; tail -20 "$tmp/setup-libclang-edg.log"; exit 1; }
+    ;;
+esac
 tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
-  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
+  # nfcffi (the compiler of ffi.cdef's callbacks, registered when linked: lib/ffi/nfcffi_poly.cpp) is in every host, so the ffi test
+  # can call C with a script callback; it needs dlopen.
+  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp lib/ffi/nfcffi.cpp lib/ffi/nfcffi_poly.cpp); libs=(-ldl); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)

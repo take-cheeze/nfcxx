@@ -1377,6 +1377,8 @@ auto ffi_guard(F f) -> decltype(f()) {
   }
 }
 
+Context::FfiCallbackHook g_ffi_callback_hook = nullptr;
+
 Value ffi_call(FfiState& st, const nfcffi::cdef::Lib& lib, const std::string& name, const std::vector<Value>& args) {
   return ffi_guard([&] {
     const nfcffi::cdef::Proto* p = st.decls.find(name);
@@ -1385,6 +1387,27 @@ Value ffi_call(FfiState& st, const nfcffi::cdef::Lib& lib, const std::string& na
     if (args.size() < p->params.size() || (!p->variadic && args.size() > p->params.size()))
       throw FfiError("ffi: " + name + " takes " + std::to_string(p->params.size()) + (p->variadic ? " or more" : "") +
                      " arguments, got " + std::to_string(args.size()));
+    if (p->has_callback()) {  // compiled wrapper (nfcffi): the header is the ffi.cdef text
+      if (&lib != &st.process) throw FfiError("ffi: a callback is only for a function of the program or the C library (ffi.call)");
+      if (!g_ffi_callback_hook)
+        throw FfiError("ffi: " + name + " takes a callback, which needs nfcffi's compiler (link lib/ffi/nfcffi_poly.cpp)");
+      std::vector<Value> conv;
+      conv.reserve(args.size());
+      for (const Value& a : args) {
+        const Var& v = a.var();
+        if (v.kind() == Var::Obj && v.ci()->key == type_key<FfiBuffer>()) {
+          auto* b = static_cast<FfiBuffer*>(v.ptr());
+          conv.push_back(Value(Var::integer(static_cast<long long>(reinterpret_cast<std::intptr_t>(b->bytes.data())))));
+        } else {
+          conv.push_back(a);
+        }
+      }
+      Value r = g_ffi_callback_hook(st.decls.source(), name, conv);
+      // a char * result is a string, as for the other calls
+      if (p->ret.kind == nfcffi::cdef::Type::Str && r.var().kind() == Var::Int && r.var().i() != 0)
+        return Value(Var::string(reinterpret_cast<const char*>(static_cast<std::intptr_t>(r.var().i()))));
+      return r;
+    }
     nfcffi::cdef::Call call(*p);
     std::vector<std::string> strings;  // C strings for the call
     strings.reserve(args.size());
@@ -1448,6 +1471,8 @@ Value ffi_call(FfiState& st, const nfcffi::cdef::Lib& lib, const std::string& na
 
 }  // namespace
 }  // namespace detail
+
+void Context::set_ffi_callback_hook(FfiCallbackHook hook) { detail::g_ffi_callback_hook = hook; }
 
 Context& Context::enable_ffi() {
   detail::Impl* im = impl();

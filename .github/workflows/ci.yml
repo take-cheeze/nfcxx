@@ -784,6 +784,8 @@ jobs:
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
               [ -d "$HOME/.local/share/pw/node_modules/playwright" ] || npm install --prefix "$HOME/.local/share/pw" playwright
+              # --with-deps runs apt-get update and stops on a failed source: drop the image's Microsoft ones, which answer 403
+              sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
               "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
@@ -942,7 +944,7 @@ jobs:
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
               # the tier's host links the libuv runtime (the lowering suite's host does not)
-              sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+              sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
               bundle exec tests/nfcast-rb/run.sh
               bundle exec tests/mrbbc/world_dump/run.sh
               bundle exec tests/mrbbc/world_image/run.sh
@@ -1006,7 +1008,7 @@ jobs:
       - name: Build the mruby tool
         if: steps.mruby.outputs.cache-hit != 'true'
         run: |
-          command -v ninja || { sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build; }
+          command -v ninja || { sudo apt-get update -qq || true; sudo apt-get install -y -qq ninja-build; }
           scripts/setup-mruby.sh
 
       - name: Restore QBE
@@ -1056,7 +1058,7 @@ jobs:
         timeout-minutes: 10
         run: |
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" update || true
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
             qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
@@ -1095,7 +1097,7 @@ jobs:
           bundler-cache: true
 
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bison gperf autoconf automake libtool
+        run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
 
       - name: Baked runner source graph
         run: bundle exec ruby tests/bc2cpp/source_baking.rb
@@ -1294,7 +1296,7 @@ jobs:
           bundler-cache: true
 
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+        run: sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
 
       - name: Restore the mrbbc runtime objects
         uses: actions/cache@v6
@@ -1357,7 +1359,7 @@ jobs:
           bundler-cache: true
 
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bison gperf autoconf automake libtool
+        run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
 
       - name: Build the oracle once and check the snapshot against it
         run: |

@@ -3,6 +3,7 @@
  * values, an instance's instance variables). It runs under mrbbc_run, as the program does. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "mrbrt.h"
 
@@ -53,6 +54,26 @@ void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc) {
 #define cls fr[8]
 #define o fr[9]
 
+/* More symbols than the first table holds, from names that stay put: each keeps its name and is found again. */
+static char names[5000][8];
+static void many_symbols(void) {
+  MV sym;
+  long i, bad = 0;
+  long first[5000];
+  for (i = 0; i < 5000; i++) {
+    snprintf(names[i], sizeof names[i], "s%ld", i);
+    mrbbc_sym(&sym, names[i]);
+    first[i] = mrbbc_sym_index(&sym);
+  }
+  for (i = 0; i < 5000; i++) {
+    char again[8];
+    snprintf(again, sizeof again, "s%ld", i);
+    mrbbc_sym(&sym, names[i]);
+    bad += mrbbc_sym_index(&sym) != first[i] || strcmp(mrbbc_sym_name(first[i]), again) != 0;
+  }
+  check(bad == 0, "5000 symbols keep their ids and names", bad);
+}
+
 /* A heap frame that a block value owns (mrbbc_clo_own) outlives the collections, with the values it holds; the block keeps
  * the frame and its home (the same frame here) and a second block made with no owner keeps nothing of its own. */
 static void owned_frames(void) {
@@ -73,13 +94,15 @@ static void owned_frames(void) {
   fo = NULL;
   for (i = 0; i < 300; i++) {
     void *g = mrbbc_frame_alloc(1);
-    item_str((MV *)g, i); /* garbage: frames nothing owns */
+    /* garbage: frames nothing owns. An Integer, not a String: a String allocates, and a collection in it would free g, which
+     * is a C local and not a root (the runtime's rule for values held across an allocation) */
+    mrbbc_int_new((MV *)g, i);
   }
   mrbbc_gc_collect();
   /* a freed frame's memory is reused by frames of the same size (so a frame the collector wrongly freed reads as garbage) */
   for (i = 0; i < 20000; i++) {
     void *g = mrbbc_frame_alloc(2);
-    item_str(&((MV *)g)[0], i + 1000);
+    mrbbc_int_new(&((MV *)g)[0], i + 1000); /* an Integer, as above: no allocation while g is unrooted */
   }
   item_str(&fr[1], 41);
   mrbbc_binop(MRBBC_OP_EQ, &fr[2], &f[0], &fr[1]);
@@ -154,6 +177,7 @@ static void body(MV *ret) {
   check(mrbbc_tag(&eq) == MRBBC_TRUE, "the instance variable survived", 0);
 
   owned_frames();
+  many_symbols();
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }

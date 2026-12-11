@@ -11,9 +11,10 @@
 //
 // What it handles: arguments and results of integer types (bool, char, short, int, long, long long, their unsigned forms,
 // size_t, int8_t .. uint64_t and the like), float, double and pointers; variadic functions (the extra arguments get C's
-// default promotions). What it does not: structs or unions by value, long double, function pointers as callable host
-// functions (a function pointer parameter is a plain pointer), and more than 6 integer, 8 floating and 16 stack
-// arguments. The ABI is x86-64 System V; on another target every call is an Error.
+// default promotions). What it does not: structs or unions by value, long double, and more than 6 integer, 8 floating and
+// 16 stack arguments. A function pointer parameter is a plain pointer here: a script function for it is compiled with
+// nfcffi (docs/notes/poly.md, "Callbacks"; Decls::source is the text that compile takes). The ABI is x86-64 System V; on
+// another target every call is an Error.
 #pragma once
 #include <dlfcn.h>
 
@@ -38,6 +39,7 @@ struct Type {
   enum Kind : unsigned char { Void, Int, UInt, Bool, Float, Double, Ptr, Str, Opaque };
   Kind kind = Void;
   unsigned char size = 0;  // bytes, for the integer kinds
+  bool callback = false;   // a function pointer (kind Ptr): a script function can be passed for it when nfcffi is linked
   bool is_float() const { return kind == Float || kind == Double; }
   bool is_pointer() const { return kind == Ptr || kind == Str; }
 };
@@ -47,6 +49,12 @@ struct Proto {
   Type ret;
   std::vector<Type> params;
   bool variadic = false;
+  bool has_callback() const {
+    for (const Type& t : params) {
+      if (t.callback) return true;
+    }
+    return false;
+  }
 };
 
 // ---- the declarations -------------------------------------------------------------------------------------------------
@@ -82,6 +90,8 @@ class Decls {
     lex(text);
     pos_ = 0;
     while (pos_ < toks_.size()) declaration();
+    source_.append(text);  // the whole text, as C: nfcffi compiles it for the callbacks (nfcpoly's ffi.call)
+    source_.push_back('\n');
   }
 
   const Proto* find(const std::string& name) const {
@@ -89,6 +99,8 @@ class Decls {
     return it == protos_.end() ? nullptr : &it->second;
   }
   std::size_t size() const { return protos_.size(); }
+  // Every cdef text read so far, in order.
+  const std::string& source() const { return source_; }
 
  private:
   struct Tok {
@@ -99,6 +111,7 @@ class Decls {
   std::size_t pos_ = 0;
   std::map<std::string, Type> types_;
   std::map<std::string, Proto> protos_;
+  std::string source_;
 
   void lex(std::string_view t) {
     std::size_t p = 0;
@@ -274,6 +287,7 @@ class Decls {
       if (at("(")) skip_parens();
       Type p;
       p.kind = Type::Ptr;
+      p.callback = true;
       return p;
     }
     if (pos_ < toks_.size() && toks_[pos_].ident) {
