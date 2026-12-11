@@ -573,6 +573,7 @@ int rb_block_given_p(void);
 void rb_need_block(void);
 VALUE rb_block_proc(void);
 VALUE rb_block_lambda(void);
+int rb_proc_arity(VALUE proc);
 VALUE rb_yield(VALUE val);
 VALUE rb_yield_values(int n, ...);
 VALUE rb_yield_values2(int argc, const VALUE *argv);

@@ -132,11 +132,14 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
   # File answers them (mrbrt.c's FILE_READ_IO)
   byte_io = fixture.call('byte_io', <<~'RUBY')
     io = File.open(ARGV[0], "rb")
-    out = [io.getbyte, io.pos, io.read(2).bytes, io.pos, io.eof?, io.size]
+    out = [io.getbyte, io.pos, io.read(2).bytes, io.pos, io.eof?, io.size, File.size(ARGV[0])]
     io.seek(1)
     out << io.getbyte << io.pos
     io.seek(io.size)
     out << io.eof? << io.getbyte << io.pos
+    out << io.getc
+    io.seek(1)
+    out << io.getc.bytes << io.pos
     out << (begin; io.readbyte; rescue EOFError => e; e.class; end)
     io.seek(0)
     out << io.readbyte << io.tell
@@ -147,6 +150,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     lines = []
     File.open(ARGV[1], "r") { |f| f.each_line { |line| lines << line } }
     out << lines
+    File.open(ARGV[1], "r") { |f| out << [f.getc, f.getc, f.getc, f.pos] }
     $stdout.write(out.inspect)
   RUBY
   # A file read byte by byte and seeked (FILE_SKIP): each read moves a position, so 4 MiB take a moment, not a copy of
@@ -368,6 +372,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     r << [FileUtils.mkdir_p("d/e/f"), FileUtils.mkdir_p(["d/e", "g"]), Dir.exist?("d/e/f"), Dir.children("d").sort, Dir.entries("d/e").sort, Dir.empty?("d/e/f"), Dir.empty?("d"), Dir.empty?("f.txt")]
     r << [FileUtils.touch("d/e/f/t.rb"), FileUtils.touch(["d/x.rb", "d/.hidden.rb"]), File.rename("f.txt", "d/f.txt"), FileUtils.cp("d/f.txt", "g"), FileUtils.mv("g/f.txt", "g/h.txt")]
     r << [Dir.glob("**/*"), Dir.glob("**/*.rb"), Dir["d/**/*.rb"], Dir["{g,d}/*"], Dir["**/"], Dir["*/"], Dir["d/../g/*"], Dir["nope/*"], Dir["d"], Dir["d//x.rb"], Dir["./d/*"], Dir["[dg]*"], Dir["?"], Dir["*", "g/*"], Dir.glob(["g/*", "d/*"]), Dir["d/.*"], Dir["**/.hidden.rb"]]
+    seen = []
+    r << [Dir.foreach("d") { |e| seen << e }, seen.sort, Dir.foreach("d") { |e| break :stopped }, (Dir.foreach("nope") { |e| e } rescue $!.class)]
     r << [File.chmod(0600, "d/x.rb", "g/h.txt"), File.symlink?("d/x.rb"), File.delete("d/x.rb"), File.unlink("g/h.txt", "d/f.txt"), Dir.mkdir("m"), Dir.rmdir("m"), Dir.mkdir("m", 0700), Dir.unlink("m")]
     r << [FileUtils.rm_f("nope"), FileUtils.rm(["d/.hidden.rb"]), FileUtils.mkdir("q"), FileUtils.rm_r("q"), FileUtils.rm_rf(["d", "g"]), Dir.children(".")]
     File.open("lock", File::CREAT | File::RDWR, 0644) do |f|
@@ -467,7 +473,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []],
      [driver_host, "driver_host#{value}", [FileUtils.mkdir_p(File.join(dir, "driver_host_cwd#{value}"))[0]]],
      [at_exit_order, "at_exit_order#{value}", []]].each do |src, name, args2|
-      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
+      exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line getc] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
       actual, err, result = Open3.capture3(*(name.start_with?('byte_io_scan') ? ['timeout', '20'] : []), exe, *args2,

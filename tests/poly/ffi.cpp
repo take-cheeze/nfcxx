@@ -33,7 +33,8 @@ static const char* kDecls =
     "int strcmp(const char *, const char *);\n"
     "char *strchr(const char *s, int c);\n"
     "typedef struct _IO_FILE FILE;\n"
-    "double fabs(double); float sqrtf(float); float fmaf(float a, float b, float c);\n";
+    "double fabs(double); float sqrtf(float); float fmaf(float a, float b, float c);\n"
+    "void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));\n";
 
 struct Lg {
   const char* id;
@@ -43,6 +44,8 @@ struct Lg {
   bool go;            // capitalized names
   bool colon;         // Lua: obj:method()
   bool objects;       // FfiBuffer and FfiLibrary objects (not astro)
+  const char* cmp;    // a comparator of two byte addresses (returns -1, 0, 1), for qsort; nullptr: no callbacks here
+  const char* boom;   // a comparator that raises a script error
 };
 
 static std::string fmt(const char* f, const std::string& a, const std::string& b) {
@@ -123,6 +126,19 @@ static void run_lang(const Lg& lg) {
   CHECK(ctx.eval<double>(id, meth("libm", "call", "\"sqrtf\", " + arr("2.25"))) == 1.5);  // float argument and result
   CHECK(ctx.eval<double>(id, meth("libm", "call", "\"fmaf\", " + arr("2, 3, 0.5"))) == 6.5);
   CHECK(throws([&] { ctx.eval_void(id, "ffi." + m("load") + "(\"no_such_library_nfcffi\")"); }, "cannot load"));
+  if (!lg.cmp) return;
+  // qsort with a script comparator: the C side calls the script for each comparison (a compiled wrapper, nfcffi).
+  const std::string cmp = lg.cmp, boom = lg.boom;
+  auto fresh = [&] { ctx.eval_void(id, fmt(lg.let, "cbuf", "ffi." + m("buffer") + "(\"dcba\")")); };
+  fresh();
+  ctx.eval_void(id, call("qsort", "cbuf, 4, 1, " + cmp));
+  CHECK(ctx.eval<std::string>(id, meth("cbuf", "string", "")) == "abcd");
+  // An error of the comparator reaches the host as an error of the call, and the context works after it.
+  fresh();
+  CHECK(throws([&] { ctx.eval_void(id, call("qsort", "cbuf, 4, 1, " + boom)); }, nullptr));
+  fresh();
+  ctx.eval_void(id, call("qsort", "cbuf, 4, 1, " + cmp));
+  CHECK(ctx.eval<std::string>(id, meth("cbuf", "string", "")) == "abcd");
 }
 
 static void run(const Lg& lg) {
@@ -153,25 +169,32 @@ static void php_checks() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef TEST_RUBY
-  run({"ruby", "[", "]", "%1 = %2", false, false, true});
+  run({"ruby", "[", "]", "%1 = %2", false, false, true,
+       "->(a, b) { x = ffi.string(a, 1); y = ffi.string(b, 1); x < y ? -1 : (x > y ? 1 : 0) }", "->(a, b) { raise 'boom' }"});
 #endif
 #ifdef TEST_LUA
-  run({"lua", "{", "}", "%1 = %2", false, true, true});
+  run({"lua", "{", "}", "%1 = %2", false, true, true,
+       "function(a, b) local x, y = ffi.string(a, 1), ffi.string(b, 1) if x < y then return -1 elseif x > y then return 1 else return 0 end end",
+       "function(a, b) error('boom') end"});
 #endif
 #ifdef TEST_AST
-  run({"ast", "{", "}", "%1 = %2", false, true, true});
+  run({"ast", "{", "}", "%1 = %2", false, true, true, nullptr, nullptr});
 #endif
 #ifdef TEST_PYTHON
-  run({"python", "[", "]", "%1 = %2", false, false, true});
+  run({"python", "[", "]", "%1 = %2", false, false, true,
+       "lambda a, b: -1 if ffi.string(a, 1) < ffi.string(b, 1) else (1 if ffi.string(a, 1) > ffi.string(b, 1) else 0)",
+       "lambda a, b: 1 // 0"});
 #endif
 #ifdef TEST_JS
-  run({"js", "[", "]", "var %1 = %2", false, false, true});
+  run({"js", "[", "]", "var %1 = %2", false, false, true,
+       "(a, b) => { const x = ffi.string(a, 1), y = ffi.string(b, 1); return x < y ? -1 : (x > y ? 1 : 0); }",
+       "(a, b) => { throw new Error('boom'); }"});
 #endif
 #ifdef TEST_GO
-  run({"go", "[]any{", "}", "%1 := %2", true, false, true});
+  run({"go", "[]any{", "}", "%1 := %2", true, false, true, nullptr, nullptr});
 #endif
 #ifdef TEST_ASTRO
-  run({"astro", "{", "}", "%1 = %2", false, true, false});
+  run({"astro", "{", "}", "%1 = %2", false, true, false, nullptr, nullptr});
 #endif
 #ifdef TEST_PHP
   try {

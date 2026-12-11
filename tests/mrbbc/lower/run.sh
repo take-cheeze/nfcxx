@@ -43,7 +43,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
@@ -127,6 +127,8 @@
 # method (the pinned mruby counts it).
 # obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or instance_variable_get/set).
 # string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
+# string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
+# string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.

@@ -43,3 +43,27 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
   snprintf(msg, sizeof msg, "Math.%s is not lowered yet", name);
   mrbbc_raise("NotImplementedError", msg);
 }
+
+static double math_float_arg(const MV *v) {
+  char msg[160];
+  if (tag_of(v) == MRBBC_FLT) return flt_of(v);
+  if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
+  if (tag_of(v) == MRBBC_BIG) return big_double_mv(v);
+  snprintf(msg, sizeof msg, "can't convert %s into Float", tag_of(v) == MRBBC_NIL ? "nil" : type_text(v));
+  mrbbc_raise("TypeError", msg);
+  return 0;
+}
+
+/* Math.atan2(y, x) and Math.hypot(x, y) */
+void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b) {
+  char msg[160];
+  double x, y;
+  if (!sys_is(recv, "Math")) {
+    if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
+    snprintf(msg, sizeof msg, "%s of this receiver is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  x = math_float_arg(a);
+  y = math_float_arg(b);
+  *dst = flt_value(strcmp(name, "atan2") == 0 ? atan2(x, y) : hypot(x, y));
+}
