@@ -76,6 +76,7 @@ struct LowerOptions {
   // interpreter does for any program. The method and block numbers are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
+  std::vector<std::string> entry_points;  // Owner#method roots with guarded native entries
   // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
   // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
   // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it
