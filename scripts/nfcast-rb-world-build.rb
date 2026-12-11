@@ -27,6 +27,7 @@ module NfcastRbWorldBuild
     FileUtils.mkdir_p(File.dirname(out))
     cap.call(cxx, '-std=c++17', '-O2', '-foptimize-sibling-calls', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1',
              "-I#{src}", "-I#{runtime}", "-I#{File.join(runtime, 'mruby_compat')}", "-I#{onig_inc}",
+             %(-DNFCAST_RB_ROOT="#{ROOT}"),  # where the World's compiled tier finds its emitter and QBE
              *hosts.map { |h| File.expand_path(h) }, File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_world.cpp'),
              *objects, onig_lib, '-lm', '-ldl', '-rdynamic', '-o', "#{out}.tmp")
     File.rename("#{out}.tmp", out)

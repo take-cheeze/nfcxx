@@ -81,6 +81,13 @@ class World {
   World& operator=(const World&) = delete;
   static World* current();
 
+  // WORLD_TIER: with NFCAST_RB_WORLD_TIER=background or sync (off by default: it runs a C compiler), each loaded module
+  // gets nfcast-rb's compiled tier (nfcast_rb_tier.inc, with its NFCAST_RB_CACHE and tools). A cached object is used from
+  // the module's load. Else sync compiles before its top level runs, and background compiles a module once it has run
+  // NFCAST_RB_TIER_AFTER (2000) calls and loop back-edges interpreted, one such compile at a time, and switches to the
+  // object when it is there. compiled_modules() is how many modules run compiled.
+  std::size_t compiled_modules() const;
+
   // Compile SOURCE as the next module and run its top level: true with its value in *ret, false with the error. A raise
   // in the top level is an error too (the module stays loaded: what it defined before the raise stays defined). A source
   // that an earlier eval loaded, with the same external names, is not compiled again: that module's top level runs again
@@ -126,6 +133,10 @@ class World {
   const Entry* by_method(int id) const;
   const Entry* by_block(long id) const;
   bool run(void* entry, MV* ret, RunError* err);
+  struct Tiered;  // a module's compiled tier (WORLD_TIER)
+  void tier(Module* m, const std::string& ir);
+  std::vector<std::shared_ptr<Tiered>> tiered_;
+  std::shared_ptr<Tiered> compiling_;  // the module whose background compile was started last
 
   Compiler* compiler_;
   std::vector<Entry> mods_;
