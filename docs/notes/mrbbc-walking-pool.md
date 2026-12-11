@@ -26,6 +26,10 @@ takes is what its header needs plus its payload, rounded to 16.
 ## Checks
 
 `tests/mrbbc/runtime/run.sh` (gc_test and weak_test at the automatic threshold and at 1, fiber_test, the native gem
-tests), gc_test and weak_test at value layouts 4 and 16 and with conservative roots, and `tests/mrbbc/lower/run.sh` for the
-lowered programs. The ASan build of gc_test fails with a use after free in `owned_frames` on the committed tree as well (it
-predates this change); it is not caused by the header.
+tests), gc_test and weak_test at value layouts 4 and 16 and with conservative roots, and `tests/mrbbc/lower/run.sh` (779
+programs match mruby 4.0, 413 runtime errors match, 59 refused as expected). UBSan on gc_test and weak_test with the walking
+pool is clean. The desktop engine rebuilt on this runtime passes `scripts/rpg2k/boot_check.bash` (New Game to the map, and the
+battle troop).
+
+The ASan build (list allocator) of gc_test failed on the test's own unrooted String in a garbage loop, not in the runtime; it
+passes with Integers there (commit 15456cfd).
