@@ -42,7 +42,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no

@@ -1,0 +1,1 @@
+- mrbbc: `Array#rindex` (a value or a block), `Dir.foreach`, `File#getc` of a File read whole, `String#each_line.with_index`, `Regexp#match` / `match?` with a start position, `Math.atan2` / `Math.hypot`, and `Array#insert` and `File.size` beside a program or gem method of the same name.
