@@ -16101,6 +16101,10 @@ void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
     mrbbc_hash_new_blk(dst, cls, blk);
     return;
   }
+  if (c == builtin_cls(BC_PROC) && tag_of(blk) == MRBBC_BLK) {
+    *dst = *blk; /* Proc.new { } is the block itself */
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *blk;
   mrbbc_alloc(&roots[1], cls);
