@@ -3459,12 +3459,13 @@ void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
- * it, so it never clashes with an instance variable). The scope is self, which must be a class: a method of a class reads
+ * it, so it never clashes with an instance variable). The scope is self: a class, or an object, whose class it is then. A method reads
  * and writes its own class's variables and its superclasses' (the lowering takes self as the scope; a method of a subclass
  * therefore names the subclass where CRuby names the defining class). */
 static MClass *cvar_scope(const MV *self) {
-  if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class is not lowered yet");
-  return cls_of(self);
+  if (tag_of(self) == MRBBC_CLS) return cls_of(self);
+  if (tag_of(self) == MRBBC_OBJ) return obj_of(self)->cls; /* an instance method: from its class up, as the variable is found */
+  mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class or a plain object is not lowered yet");
 }
 
 static MIvar *cvar_node(MClass *c, const char *name) {
