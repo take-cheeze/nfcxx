@@ -20,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include "nfcast_cmake_impl.hpp"
@@ -75,21 +76,26 @@ std::string basename_of(const std::string& p) {
 
 // The path of p relative to base (both absolute, normalized); p itself when they share no root.
 std::string relpath(const std::string& base, const std::string& p) {
-  auto parts = [](const std::string& s) {
-    std::vector<std::string> v;
-    std::string cur;
-    std::stringstream ss(s);
-    while (std::getline(ss, cur, '/'))
-      if (!cur.empty()) v.push_back(cur);
+  auto parts = [](const std::string& s) {  // the non-empty '/'-separated names of s
+    std::vector<std::string_view> v;
+    for (std::size_t k = 0; k <= s.size();) {
+      std::size_t e = s.find('/', k);
+      if (e == std::string::npos) e = s.size();
+      if (e > k) v.emplace_back(s.data() + k, e - k);
+      k = e + 1;
+    }
     return v;
   };
-  std::vector<std::string> b = parts(base), q = parts(p);
+  std::vector<std::string_view> b = parts(base), q = parts(p);
   std::size_t n = 0;
   while (n < b.size() && n < q.size() && b[n] == q[n]) ++n;
   if (n == 0) return p;
   std::string o;
   for (std::size_t i = n; i < b.size(); ++i) o += o.empty() ? ".." : "/..";
-  for (std::size_t i = n; i < q.size(); ++i) o += (o.empty() ? "" : "/") + q[i];
+  for (std::size_t i = n; i < q.size(); ++i) {
+    if (!o.empty()) o += '/';
+    o += q[i];
+  }
   return o.empty() ? "." : o;
 }
 
@@ -260,6 +266,7 @@ class Ninja {
   // ---- generator expressions ----
   // Evaluates the expressions of s for a target (tg may be null), the language, and whether this is a link line.
   std::string genex(const std::string& s, const Target* tg, const std::string& lang, bool link) {
+    if (s.find("$<") == std::string::npos) return s;  // most values have no expression
     std::string out;
     for (std::size_t i = 0; i < s.size();) {
       if (s.compare(i, 2, "$<") == 0) {

@@ -1667,6 +1667,18 @@ void State::task_set(TaskId id, const std::string& var, const std::string& value
 
 std::vector<std::string> State::split_list(std::string_view list, bool keep_empty) {
   std::vector<std::string> out;
+  if (list.empty()) return out;
+  // Most lists hold no escaped ';' and no bracket, so each item is a plain slice of list.
+  if (list.find_first_of("\\[") == std::string_view::npos) {
+    for (std::size_t start = 0;;) {
+      std::size_t semi = list.find(';', start);
+      std::size_t end = semi == std::string_view::npos ? list.size() : semi;
+      if (end > start || keep_empty) out.emplace_back(list.substr(start, end - start));
+      if (semi == std::string_view::npos) break;
+      start = semi + 1;
+    }
+    return out;
+  }
   std::string cur;
   int depth = 0;
   for (std::size_t k = 0; k < list.size(); ++k) {

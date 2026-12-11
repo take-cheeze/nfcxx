@@ -438,6 +438,13 @@ endfunction()
   CHECK(State::is_true("ON") && !State::is_true("x-NOTFOUND") && !State::is_true("maybe"));
   CHECK(State::split_list("a;b\\;c;[x;y];;d") == (std::vector<std::string>{"a", "b;c", "[x;y]", "d"}));
   CHECK(State::split_list("a;;b", true).size() == 3);
+  // the fast path (no escape, no bracket) and the general one agree on the edges
+  CHECK(State::split_list(";a;", true) == (std::vector<std::string>{"", "a", ""}));
+  CHECK(State::split_list(";a;") == (std::vector<std::string>{"a"}));
+  CHECK(State::split_list("a") == (std::vector<std::string>{"a"}));
+  CHECK(State::split_list("", true).empty());
+  CHECK(State::split_list(";", true) == (std::vector<std::string>{"", ""}));
+  CHECK(State::split_list(";").empty());
   CHECK_EQ(State::join_list({"a", "b;c"}), "a;b\\;c");
 }
 
