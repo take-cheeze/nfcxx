@@ -6,6 +6,14 @@ records `closed_world: false`: it lists what was compiled and loaded, not what i
 
 Regenerate the figures with `ruby scripts/discourse-closed-world-audit.rb build/discourse-discovery/manifest.json`.
 
+Reproducing the boot (checked 2026-12-11 at the pin): `scripts/discourse-discover.sh --prepare-only` (needs GitHub), then a
+Ruby 4.0.7 install (the Gemfile's `ruby "~> 4.0.0"`; ruby-build's 4.0.7 definition is absent, so use a local copy with the
+tarball's checksum), `bundle install` with `BUNDLE_WITHOUT=development:test` into `build/discourse-discovery/gems`, PostgreSQL with
+a `discourse` role and database (`config/database.yml` production), and Redis. Two default gems are older than the lock
+(`json`, `digest`, plus `date`, `io-console`, `net-http`, `net-protocol`, `pp`, `prism`, `strscan`, `timeout`, `uri`): the
+discovery entry activates `json` before Bundler, so install the locked versions into the system gem home. The run then
+writes `manifest.json` with the counts above.
+
 ## What the boot compiles
 
 - 8,898 source files: 4,009 are Discourse's own (`app`, `lib`, `config`, `plugins`), and the rest are gems and the Ruby
@@ -132,6 +140,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 |---|---|
 | `mrbbc_discourse_profiler.rb` | `method_profiler.rb` (overlay 0001) |
 | `mrbbc_discourse_production.rb` | `middleware/anonymous_cache.rb` (overlay 0002; compared: `build_cache_key`) |
+| `mrbbc_discourse_csp.rb` | `content_security_policy/default.rb`, `content_security_policy/builder.rb` (production path: every page's policy; the only change is their two `require` lines, removed from the native program; with `csp_fixtures.rb` for Rails, ActiveSupport, SiteSetting/GlobalSetting, Discourse and EmbeddableHost, and an ActionDispatch recorder) |
 | `mrbbc_discourse_numeric.rb` | `color_math.rb`, `base62.rb`, `gaps.rb` |
 | `mrbbc_discourse_text.rb` | `text_cleaner.rb` |
 | `mrbbc_discourse_utils.rb` | `browser_detection.rb`, `content_buffer.rb` |
