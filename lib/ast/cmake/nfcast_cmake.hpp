@@ -154,6 +154,12 @@ class State {
   void set_property(PropScope scope, const std::string& object, const std::string& name, const std::string& value);
   std::vector<std::string> targets() const;  // in the order they were added
 
+  // ---- generating build files ----
+  // Writes build.ninja in the top binary directory from the targets, custom commands and properties of the configure
+  // (run it after exec succeeded). Fails when a source file does not exist, a generator expression is not supported, or
+  // the file cannot be written. Docs: docs/notes/nfcast-cmake.md, "Generating build files".
+  Result generate_ninja();
+
   // ---- running ----
   // Runs CODE in the top directory scope (variables it sets stay for the next exec) as a new task and drives every task
   // until that one ends or nothing can run (it waits for the host, Reply::suspend).

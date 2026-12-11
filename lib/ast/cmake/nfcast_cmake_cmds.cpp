@@ -1617,7 +1617,7 @@ Target* Impl::add_target(Task& t, const std::string& name, const std::string& ty
   tg->type = type;
   tg->dir = dir_of(t);
   if (type != "INTERFACE_LIBRARY" && type != "UTILITY") {
-    for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
+    for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
       auto it = tg->dir->props.find(p);
       if (it != tg->dir->props.end() && !it->second.empty()) tg->props[p] = it->second;
     }
@@ -1662,8 +1662,13 @@ void b_add_executable(Impl& I, Task& t, const Cmd&, Args& a) {
     return;
   }
   std::size_t k = 1;
-  while (k < a.size() && (a[k] == "WIN32" || a[k] == "MACOSX_BUNDLE" || a[k] == "EXCLUDE_FROM_ALL")) ++k;
+  bool excl = false;
+  while (k < a.size() && (a[k] == "WIN32" || a[k] == "MACOSX_BUNDLE" || a[k] == "EXCLUDE_FROM_ALL")) {
+    if (a[k] == "EXCLUDE_FROM_ALL") excl = true;
+    ++k;
+  }
   Target* tg = I.add_target(t, a[0], "EXECUTABLE");
+  if (excl) tg->props["EXCLUDE_FROM_ALL"] = "1";
   add_sources(I, t, tg, a, k);
 }
 
@@ -1678,7 +1683,7 @@ void b_add_library(Impl& I, Task& t, const Cmd&, Args& a) {
   }
   std::optional<std::string> shared = I.var(t, "BUILD_SHARED_LIBS");
   std::string type = shared && !is_off(*shared) ? "SHARED_LIBRARY" : "STATIC_LIBRARY";
-  bool imported = false;
+  bool imported = false, excl = false;
   std::size_t k = 1;
   for (; k < a.size(); ++k) {
     const std::string& s = a[k];
@@ -1689,22 +1694,90 @@ void b_add_library(Impl& I, Task& t, const Cmd&, Args& a) {
     else if (s == "INTERFACE") type = "INTERFACE_LIBRARY";
     else if (s == "UNKNOWN") type = "UNKNOWN_LIBRARY";
     else if (s == "IMPORTED") imported = true;
-    else if (s == "GLOBAL" || s == "EXCLUDE_FROM_ALL") {
+    else if (s == "EXCLUDE_FROM_ALL") excl = true;
+    else if (s == "GLOBAL") {
     } else break;
   }
   Target* tg = I.add_target(t, a[0], type);
   tg->imported = imported;
+  if (excl) tg->props["EXCLUDE_FROM_ALL"] = "1";
   add_sources(I, t, tg, a, k);
+}
+
+// The keywords of add_custom_command() and add_custom_target(); the values after each go to its list. Other keywords
+// (ALL, SOURCES, VERBATIM, ...) are skipped with their values; ALL is noted by the caller.
+void parse_custom(Args& a, std::size_t from, CustomCmd& c) {
+  enum Key { None, Outputs, Deps, Byproducts, Cmd, Wd, Comment, Other } key = None;
+  for (std::size_t i = from; i < a.size(); ++i) {
+    const std::string& s = a[i];
+    if (s == "OUTPUT") key = Outputs;
+    else if (s == "DEPENDS") key = Deps;
+    else if (s == "BYPRODUCTS") key = Byproducts;
+    else if (s == "COMMAND") {
+      c.commands.emplace_back();
+      key = Cmd;
+    } else if (s == "WORKING_DIRECTORY") key = Wd;
+    else if (s == "COMMENT") key = Comment;
+    else if (s == "VERBATIM" || s == "APPEND" || s == "USES_TERMINAL" || s == "COMMAND_EXPAND_LISTS" || s == "CODEGEN" ||
+             s == "DEPFILE" || s == "MAIN_DEPENDENCY" || s == "JOB_POOL" || s == "IMPLICIT_DEPENDS" || s == "ALL" ||
+             s == "SOURCES")
+      key = Other;
+    else switch (key) {
+      case Outputs: c.outputs.push_back(s); break;
+      case Deps: c.deps.push_back(s); break;
+      case Byproducts: c.byproducts.push_back(s); break;
+      case Cmd:
+        if (c.commands.empty()) c.commands.emplace_back();
+        c.commands.back().push_back(s);
+        break;
+      case Wd: c.wd = s; key = None; break;
+      case Comment: c.comment = s; key = None; break;
+      default: break;
+    }
+  }
 }
 
 void b_add_custom_target(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "add_custom_target");
   Target* tg = I.add_target(t, a[0], "UTILITY");
+  bool all = false;
+  for (std::size_t k = 1; k < a.size(); ++k)
+    if (a[k] == "ALL") all = true;
+  if (all) tg->props["__ALL"] = "1";
   std::vector<std::string> srcs;
   for (std::size_t k = 1; k < a.size(); ++k)
     if (a[k] == "SOURCES")
       for (++k; k < a.size(); ++k) srcs.push_back(a[k]);
   if (!srcs.empty()) tg->props["SOURCES"] = join(srcs);
+  CustomCmd c;
+  parse_custom(a, 1, c);
+  if (!c.commands.empty() || !c.deps.empty() || !c.comment.empty()) tg->custom.push_back(std::move(c));
+}
+
+void b_add_custom_command(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 1, "add_custom_command");
+  CustomCmd c;
+  if (a[0] == "TARGET") {
+    need(a, 3, "add_custom_command");
+    Target* tg = I.find_target(a[1]);
+    if (!tg) err("TARGET \"" + a[1] + "\" was not created in this directory.");
+    c.when = a[2];
+    parse_custom(a, 3, c);
+    tg->custom.push_back(std::move(c));
+    return;
+  }
+  parse_custom(a, 0, c);
+  if (c.outputs.empty()) err("add_custom_command called with no OUTPUT or TARGET");
+  I.dir_of(t)->custom.push_back(std::move(c));
+}
+
+void b_add_dependencies(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 1, "add_dependencies");
+  Target* tg = I.find_target(a[0]);
+  if (!tg) err("The dependency target \"" + a[0] + "\" of target \"" + a[0] + "\" does not exist.");
+  std::string& cur = tg->props["__DEPENDS"];
+  for (std::size_t k = 1; k < a.size(); ++k) cur += (cur.empty() ? "" : ";") + a[k];
+  (void)t;
 }
 
 void b_add_test(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2478,8 +2551,8 @@ void register_builtins(Impl& I) {
   b["add_executable"] = b_add_executable;
   b["add_library"] = b_add_library;
   b["add_custom_target"] = b_add_custom_target;
-  b["add_custom_command"] = b_noop;
-  b["add_dependencies"] = b_noop;
+  b["add_custom_command"] = b_add_custom_command;
+  b["add_dependencies"] = b_add_dependencies;
   b["add_test"] = b_add_test;
   b["enable_testing"] = b_noop;
   b["enable_language"] = b_noop;

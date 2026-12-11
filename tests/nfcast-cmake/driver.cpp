@@ -35,5 +35,11 @@ int main(int argc, char** argv) {
     std::printf("-- Configuring incomplete, errors occurred!\n");  // on stdout, as CMake
     return 1;
   }
+  // as cmake: generate the build files after the configure (build.ninja in the binary directory)
+  nfcast::cmake::Result g = S.generate_ninja();
+  if (!g.ok()) {
+    std::fprintf(stderr, "CMake Generate step failed: %s\n", g.error.c_str());
+    return 1;
+  }
   return 0;
 }

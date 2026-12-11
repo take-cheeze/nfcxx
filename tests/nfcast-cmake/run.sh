@@ -6,6 +6,8 @@
 #   - host.cpp checks the tasks and the host API: async/await, what an async task sees of the layered variables,
 #     execute_process running while other tasks go on, host commands that suspend, live variables, call(), properties and
 #     the cache shared between tasks, deep recursion
+#   generate/*/ projects: the driver writes build.ninja, ninja builds it, and the program and the generated file must
+#     print what expected.txt says (skipped without ninja)
 #   NFCAST_CMAKE_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_CMAKE_FLAGS="..."  extra compiler flags, e.g. -m32
 cd "$(dirname "$0")/../.."
@@ -38,5 +40,25 @@ if (cd "$tmp" && ./host > host.out 2>&1); then
   echo "ok   nfcast-cmake host: $(tail -1 "$tmp/host.out")"
 else
   echo "FAIL nfcast-cmake host"; head -40 "$tmp/host.out"; fail=1
+fi
+if command -v ninja > /dev/null 2>&1; then
+  g=0
+  for d in tests/nfcast-cmake/generate/*/; do
+    name=$(basename "$d"); bin=$tmp/gen-$name
+    if ! "$tmp/driver" "${d%/}" "$bin" > /dev/null 2> "$tmp/gen-$name.err"; then
+      echo "FAIL nfcast-cmake generate $name"; cat "$tmp/gen-$name.err"; fail=1; continue
+    fi
+    if ! ninja -C "$bin" all > "$tmp/gen-$name.ninja" 2>&1; then
+      echo "FAIL nfcast-cmake generate $name (ninja)"; tail -20 "$tmp/gen-$name.ninja"; fail=1; continue
+    fi
+    { "$bin/app"; cat "$bin/gen.txt"; } > "$tmp/gen-$name.out" 2>&1
+    if ! cmp -s "$tmp/gen-$name.out" "$d/expected.txt"; then
+      echo "FAIL nfcast-cmake generate $name"; diff "$d/expected.txt" "$tmp/gen-$name.out" | head -20; fail=1
+    fi
+    g=$((g + 1))
+  done
+  [ $fail = 0 ] && echo "ok   nfcast-cmake generate: $g projects build with ninja and run as expected"
+else
+  echo "skip nfcast-cmake generate: ninja is not installed"
 fi
 exit $fail

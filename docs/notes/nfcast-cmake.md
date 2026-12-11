@@ -211,14 +211,46 @@ The preset variables are:
 
 nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
 
+## Generating build files
+
+After a successful configure, `State::generate_ninja()` writes `build.ninja` into the top binary directory (creating it), as
+CMake's generate step does. `tests/nfcast-cmake/driver.cpp` calls it; a generate failure is reported on stderr and exits 1.
+
+What it writes:
+
+- One compile edge per source file, through the `CXX_COMPILER` or `C_COMPILER` rule with a depfile. The flags are the
+  language standard (`CXX_STANDARD`, `CXX_EXTENSIONS`), `CMAKE_<LANG>_FLAGS`, the build type's `CMAKE_<LANG>_FLAGS_<CONFIG>`
+  (when unset: Debug `-g`, Release `-O3 -DNDEBUG`, MinSizeRel `-Os -DNDEBUG`, RelWithDebInfo `-O2 -g -DNDEBUG`),
+  `COMPILE_DEFINITIONS`, `INCLUDE_DIRECTORIES` and `COMPILE_OPTIONS`. Nothing is probed: a flag is used only if a variable
+  or property names it.
+- Links for executables, shared and static libraries (`ar qc` and `ranlib` for archives), with the `LINK_*` options,
+  `LINK_DIRECTORIES` and the output names and directories (`OUTPUT_NAME`, `*_OUTPUT_DIRECTORY`, `ARCHIVE_OUTPUT_NAME`,
+  `LIBRARY_OUTPUT_NAME`, `LINKER_LANGUAGE`). Objects of a source list that are `.o` files are linked directly.
+- `add_custom_command(OUTPUT ...)` steps, `add_custom_command(TARGET ... PRE_BUILD|PRE_LINK|POST_BUILD)` as stamp edges, and
+  `add_custom_target` (with `ALL` when given), each run in its `WORKING_DIRECTORY` (default: the binary directory). `add_dependencies`
+  orders targets. `EXCLUDE_FROM_ALL` targets are left out of `all`.
+- Phony targets: `all`, `default` and one `<dir>/all` per directory, each target's name, and the output files.
+
+Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_LANGUAGE:...>`, `$<BOOL:...>`, `$<NOT:...>`,
+`$<AND:...>`, `$<OR:...>`, `$<BUILD_INTERFACE:...>`, `$<INSTALL_INTERFACE:...>`, `$<LINK_ONLY:...>`, `$<COMMA>`,
+`$<SEMICOLON>`, `$<ANGLE-R>`, `$<TARGET_FILE:...>`, `$<TARGET_FILE_DIR:...>`, `$<TARGET_FILE_NAME:...>` and
+`$<TARGET_LINKER_FILE:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
+that evaluates to nothing is dropped, as in CMake.
+
+Not yet: install rules (`cmake_install.cmake`, the `install` target), `$<TARGET_OBJECTS:...>`, and any other generator.
+
+Verified against real CMake 3.28.3: `3rd/edg` configures to the same five files (after path normalization), and `ninja -n all`
+plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake's own generator.
+`tests/nfcast-cmake/generate/basic` builds and runs with ninja in `tests/nfcast-cmake/run.sh`.
+
 ## Limitations
 
-- No generator and no compiler checks: `project()` sets the project variables, and the compiler and system variables come from
-  the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
+- Only the Ninja generator, and no install rules: see "Generating build files". No compiler checks: `project()` sets the
+  project variables, and the compiler and system variables come from the host the engine was built with (`CMAKE_CXX_COMPILER_ID`, `CMAKE_CXX_COMPILER_VERSION`, `CMAKE_SYSTEM_NAME`,
   `CMAKE_SYSTEM_PROCESSOR`), but no compiler is run, so `Check*` modules and `try_compile` are missing, and `find_package`
   finds nothing (it sets `<Pkg>_FOUND` to 0; with `REQUIRED` it fails). `try_compile`, `FetchContent` and CMake's own
   modules are not provided; `include()` finds only files on `CMAKE_MODULE_PATH` and relative paths.
-- Generator expressions are not evaluated.
+- Generator expressions are evaluated only by the Ninja generator, and only the forms listed under "Generating build files".
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
 - Policies are accepted and ignored: the behaviour is that of CMake 3.28 with every policy NEW.
 - `break()` and `continue()` in a macro body leave only loops inside that macro.
@@ -248,7 +280,9 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
     writes, a loop that reads a frozen value, a `while` over a pending value, uncaptured child stderr, `return(PROPAGATE)`,
     deferred warnings with call stacks
   - `graph-fail`: a FATAL_ERROR in a deferred `if` after a failing process; the commands after it never show
-- `host.cpp` (105 checks) checks:
+- `generate/*/` projects: the driver writes `build.ninja`, ninja builds it, and the program and the generated file must print
+  what `expected.txt` says (skipped when ninja is not installed).
+- `host.cpp` (117 checks) checks:
   - the processes of a sequence running at once (three 0.4 s sleeps end in under a second)
   - the order of deferred and committed commands, and what a failure discards
   - the snapshots a spawned task sees
@@ -258,6 +292,7 @@ nfcpoly runs it as the language `"cmake"` (`poly.md`, "CMake").
   - `cmake_language(CALL execute_process ...)`
   - a GLOBAL property used as a mailbox between tasks
   - 900 nested calls, and the depth limit
+  - the compiler and system variables (`CMAKE_CXX_COMPILER_ID`, ...) and `file(CHMOD)`/`CHMOD_RECURSE`
 
 All of these pass with g++, with ASan and UBSan, with `-m32`, and when nfcxx builds them (`CXX=$PWD/nfcxx`, both
 `NFCXX_BACKEND=gcc` and `pathb`). CI runs the host build and `-m32` in the "nfcast engine and tier (Path B backend)" leg.

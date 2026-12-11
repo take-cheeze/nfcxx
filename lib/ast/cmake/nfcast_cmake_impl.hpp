@@ -118,6 +118,14 @@ struct PropDef {
 
 struct Target;
 
+// add_custom_command() / add_custom_target(): what a custom step runs (generate_ninja writes it as a build edge).
+struct CustomCmd {
+  std::vector<std::string> outputs, deps, byproducts;
+  std::vector<std::vector<std::string>> commands;
+  std::string wd, comment;
+  std::string when;  // a target's PRE_BUILD, PRE_LINK or POST_BUILD; empty for OUTPUT steps and add_custom_target
+};
+
 struct Dir {
   std::string source, binary;  // absolute
   Dir* parent = nullptr;
@@ -126,6 +134,7 @@ struct Dir {
   std::vector<Target*> targets;
   std::map<std::string, Props> sources;  // absolute path -> properties
   std::map<std::string, Props> tests;
+  std::vector<CustomCmd> custom;  // add_custom_command(OUTPUT ...)
   ScopeP scope;  // the directory's variable layer
 };
 
@@ -136,6 +145,7 @@ struct Target {
   Props props;
   bool imported = false;
   std::string alias_of;
+  std::vector<CustomCmd> custom;  // add_custom_target(), and add_custom_command(TARGET ...)
 };
 
 struct CacheEntry {

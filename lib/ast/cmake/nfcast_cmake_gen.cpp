@@ -1,0 +1,792 @@
+// The Ninja generator: build.ninja in the top binary directory, from the targets, custom commands and properties the
+// configure made (State::generate_ninja, nfcast_cmake.hpp). See docs/notes/nfcast-cmake.md, "Generating build files".
+//
+// Each source file of a target is one compile edge, each target with objects one link (or archive) edge, and each custom
+// command one CUSTOM_COMMAND edge. The compile and link flags come from the target's own properties and from the usage
+// requirements of the targets it links (INTERFACE_* properties, followed through INTERFACE_LINK_LIBRARIES), the build type
+// and the language standard; generator expressions are evaluated for the configuration and the language of the edge.
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <vector>
+
+#include "nfcast_cmake_impl.hpp"
+
+namespace nfcast {
+namespace cmake {
+namespace {
+
+// The value of a Ninja variable: only "$" needs escaping.
+std::string value_escape(const std::string& s) {
+  std::string o;
+  for (char c : s) {
+    if (c == '$') o += "$$";
+    else o += c;
+  }
+  return o;
+}
+
+// A path or name in a build statement: "$", " " and ":" are escaped.
+std::string path_escape(const std::string& s) {
+  std::string o;
+  for (char c : s) {
+    if (c == '$') o += "$$";
+    else if (c == ' ') o += "$ ";
+    else if (c == ':') o += "$:";
+    else o += c;
+  }
+  return o;
+}
+
+// One word for /bin/sh: quoted unless it is made of safe characters. As CMake does, the shell operators given as
+// whole words (">", ">>", "<", "|", "&&") go to the shell as they are.
+std::string shell_word(const std::string& s) {
+  if (s == ">" || s == ">>" || s == "<" || s == "|" || s == "&&") return s;
+  if (s.empty()) return "''";
+  bool safe = true;
+  for (char c : s)
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || std::strchr("_./=:+,@%-", c))) safe = false;
+  if (safe) return s;
+  std::string o = "'";
+  for (char c : s) {
+    if (c == '\'') o += "'\\''";
+    else o += c;
+  }
+  return o + "'";
+}
+
+// The path of p relative to base (both absolute, normalized); p itself when they share no root.
+std::string relpath(const std::string& base, const std::string& p) {
+  auto parts = [](const std::string& s) {
+    std::vector<std::string> v;
+    std::string cur;
+    std::stringstream ss(s);
+    while (std::getline(ss, cur, '/'))
+      if (!cur.empty()) v.push_back(cur);
+    return v;
+  };
+  std::vector<std::string> b = parts(base), q = parts(p);
+  std::size_t n = 0;
+  while (n < b.size() && n < q.size() && b[n] == q[n]) ++n;
+  if (n == 0) return p;
+  std::string o;
+  for (std::size_t i = n; i < b.size(); ++i) o += o.empty() ? ".." : "/..";
+  for (std::size_t i = n; i < q.size(); ++i) o += (o.empty() ? "" : "/") + q[i];
+  return o.empty() ? "." : o;
+}
+
+std::vector<std::string> split(const std::string& s) {  // a list: ';' outside generator expressions
+  std::vector<std::string> out;
+  std::string cur;
+  int depth = 0;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s.compare(i, 2, "$<") == 0) {
+      ++depth;
+      cur += "$<";
+      ++i;
+      continue;
+    }
+    if (s[i] == '>' && depth > 0) --depth;
+    if (s[i] == ';' && depth == 0) {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+      continue;
+    }
+    cur += s[i];
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+
+// " | implicit... || order-only..." (either part may be empty).
+std::string deps_text(const std::vector<std::string>& implicit, const std::vector<std::string>& order_only) {
+  std::string o;
+  if (!implicit.empty()) {
+    o += " |";
+    for (const std::string& i : implicit) o += " " + path_escape(i);
+  }
+  if (!order_only.empty()) {
+    o += " ||";
+    for (const std::string& d : order_only) o += " " + path_escape(d);
+  }
+  return o;
+}
+
+bool truthy(const std::string& v) {
+  std::string u;
+  for (char c : v) u += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  if (u.empty() || u == "0" || u == "OFF" || u == "NO" || u == "FALSE" || u == "N" || u == "IGNORE") return false;
+  return u.size() < 9 || u.compare(u.size() - 9, 9, "-NOTFOUND") != 0;
+}
+
+std::string upper(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string lang_of(const std::string& path) {
+  std::size_t dot = path.rfind('.');
+  if (dot == std::string::npos) return "";
+  std::string ext = path.substr(dot);
+  if (ext == ".c") return "C";
+  if (ext == ".cc" || ext == ".cpp" || ext == ".cxx" || ext == ".C" || ext == ".c++" || ext == ".cp") return "CXX";
+  return "";
+}
+
+// An object file given as a source: linked as it is (CMake's external objects), not compiled.
+bool is_object(const std::string& path) {
+  std::size_t dot = path.rfind('.');
+  return dot != std::string::npos && (path.compare(dot, std::string::npos, ".o") == 0 || path.compare(dot, std::string::npos, ".obj") == 0);
+}
+
+class Ninja {
+ public:
+  explicit Ninja(Impl& I) : I_(I) {}
+
+  bool run(std::string& text, std::string& error) {
+    top_src_ = I_.top_dir->source;
+    top_bin_ = I_.top_dir->binary;
+    config_ = topvar("CMAKE_BUILD_TYPE").value_or("");
+    cxx_ = topvar("CMAKE_CXX_COMPILER").value_or("c++");
+    cc_ = topvar("CMAKE_C_COMPILER").value_or("cc");
+    try {
+      for (Target* tg : I_.target_order) target(tg);
+      for (const auto& d : I_.dirs) dir_custom(d.get());
+      all_and_default();
+    } catch (const std::string& e) {
+      error = e;
+      return false;
+    }
+    std::string head;
+    head += "# CMAKE generated file: DO NOT EDIT!\n# Generated by nfcast-cmake \"Ninja\" generator.\n\n";
+    head += "ninja_required_version = 1.5\n\n";
+    head += rules_;
+    text = head + body_;
+    return true;
+  }
+
+ private:
+  Impl& I_;
+  std::string top_src_, top_bin_, config_, cxx_, cc_;
+  std::string body_, rules_;
+  std::set<std::string> rule_names_;
+  std::map<const Dir*, std::vector<std::string>> all_;  // what each directory's "all" builds (its own targets)
+  void all_add(const Dir* d, const std::string& what) { all_[d].push_back(what); }
+
+  [[noreturn]] void fail(const std::string& msg) { throw msg; }
+
+  std::optional<std::string> topvar(const std::string& name) { return I_.get(*I_.top, name); }
+
+  // A variable of the target's scope or the top one, when the target's own property is not set.
+  std::string prop(const Target* tg, const std::string& name) const {
+    auto it = tg->props.find(name);
+    return it == tg->props.end() ? std::string() : it->second;
+  }
+
+  void rule(const std::string& name, const std::string& body) {
+    if (rule_names_.insert(name).second) rules_ += "rule " + name + "\n" + body + "\n";
+  }
+
+  std::string rel(const std::string& abs) const { return relpath(top_bin_, abs); }
+
+  // ---- the output of a target ----
+  std::string output_dir(const Target* tg, const char* prop, const char* var) {
+    std::string d = prop_or(tg, prop);
+    if (d.empty()) d = topvar(var).value_or("");
+    return d.empty() ? tg->dir->binary : I_.abs_path(tg->dir->binary, d);
+  }
+  std::string prop_or(const Target* tg, const char* name) const {
+    auto it = tg->props.find(name);
+    return it == tg->props.end() ? std::string() : it->second;
+  }
+
+  // The file a target builds ("" for none: object, interface and utility targets, which are phony).
+  std::string output(const Target* tg) {
+    if (!tg->alias_of.empty()) {
+      Target* real = I_.find_target(tg->alias_of);
+      return real ? output(real) : std::string();
+    }
+    if (tg->imported) {
+      std::string loc = prop_or(tg, "IMPORTED_LOCATION");
+      if (loc.empty()) loc = prop_or(tg, ("IMPORTED_LOCATION_" + upper(config_)).c_str());
+      return loc.empty() ? std::string() : I_.abs_path(tg->dir->binary, loc);
+    }
+    const std::string& ty = tg->type;
+    std::string name = prop_or(tg, "OUTPUT_NAME");
+    if (ty == "STATIC_LIBRARY" && !prop_or(tg, "ARCHIVE_OUTPUT_NAME").empty()) name = prop_or(tg, "ARCHIVE_OUTPUT_NAME");
+    if ((ty == "SHARED_LIBRARY" || ty == "MODULE_LIBRARY") && !prop_or(tg, "LIBRARY_OUTPUT_NAME").empty()) name = prop_or(tg, "LIBRARY_OUTPUT_NAME");
+    if (name.empty()) name = tg->name;
+    if (ty == "EXECUTABLE") {
+      std::string dir = output_dir(tg, "RUNTIME_OUTPUT_DIRECTORY", "CMAKE_RUNTIME_OUTPUT_DIRECTORY");
+      return dir + "/" + name + prop_or(tg, "SUFFIX");
+    }
+    if (ty == "STATIC_LIBRARY") {
+      std::string dir = output_dir(tg, "ARCHIVE_OUTPUT_DIRECTORY", "CMAKE_ARCHIVE_OUTPUT_DIRECTORY");
+      std::string pre = prop_or(tg, "PREFIX");
+      return dir + "/" + (pre.empty() ? "lib" : pre) + name + (prop_or(tg, "SUFFIX").empty() ? ".a" : prop_or(tg, "SUFFIX"));
+    }
+    if (ty == "SHARED_LIBRARY" || ty == "MODULE_LIBRARY") {
+      std::string dir = output_dir(tg, "LIBRARY_OUTPUT_DIRECTORY", "CMAKE_LIBRARY_OUTPUT_DIRECTORY");
+      std::string pre = prop_or(tg, "PREFIX");
+      return dir + "/" + (pre.empty() ? "lib" : pre) + name + (prop_or(tg, "SUFFIX").empty() ? ".so" : prop_or(tg, "SUFFIX"));
+    }
+    return std::string();
+  }
+
+  // ---- generator expressions ----
+  // Evaluates the expressions of s for a target (tg may be null), the language, and whether this is a link line.
+  std::string genex(const std::string& s, const Target* tg, const std::string& lang, bool link) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size();) {
+      if (s.compare(i, 2, "$<") == 0) {
+        std::size_t j = match(s, i);
+        out += one(s.substr(i + 2, j - i - 2), tg, lang, link);
+        i = j + 1;
+      } else {
+        out += s[i++];
+      }
+    }
+    return out;
+  }
+
+  // The index of the '>' that closes the '<' at lt.
+  static std::size_t match(const std::string& s, std::size_t lt) {
+    int depth = 0;
+    for (std::size_t k = lt; k < s.size(); ++k) {
+      if (s.compare(k, 2, "$<") == 0) {
+        ++depth;
+        ++k;
+      } else if (s[k] == '>') {
+        if (--depth == 0) return k;
+      }
+    }
+    throw std::string("unterminated generator expression in \"" + s + "\"");
+  }
+
+  // The arguments of a genex, split at its top-level commas.
+  static std::vector<std::string> args(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    int depth = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      if (s.compare(i, 2, "$<") == 0) {
+        ++depth;
+        cur += "$<";
+        ++i;
+        continue;
+      }
+      if (s[i] == '>' && depth > 0) --depth;
+      if (s[i] == ',' && depth == 0) {
+        out.push_back(cur);
+        cur.clear();
+        continue;
+      }
+      cur += s[i];
+    }
+    out.push_back(cur);
+    return out;
+  }
+
+  std::string one(const std::string& inner, const Target* tg, const std::string& lang, bool link) {
+    if (inner.compare(0, 2, "$<") == 0) {  // $<COND:value>
+      std::size_t k = match(inner, 0);
+      if (k + 1 >= inner.size() || inner[k + 1] != ':') throw std::string("bad conditional generator expression");
+      bool on = truthy(genex(inner.substr(0, k + 1), tg, lang, link));
+      return on ? genex(inner.substr(k + 2), tg, lang, link) : std::string();
+    }
+    std::size_t colon = inner.find(':');
+    std::string name = colon == std::string::npos ? inner : inner.substr(0, colon);
+    std::string arg = colon == std::string::npos ? std::string() : inner.substr(colon + 1);
+    if (name == "CONFIG") {
+      if (arg.empty()) return config_;
+      return upper(arg) == upper(config_) ? "1" : "0";
+    }
+    if (name == "COMPILE_LANGUAGE") return upper(arg) == lang ? "1" : "0";
+    if (name == "BOOL") return truthy(genex(arg, tg, lang, link)) ? "1" : "0";
+    if (name == "NOT") return truthy(genex(arg, tg, lang, link)) ? "0" : "1";
+    if (name == "AND" || name == "OR") {
+      bool and_ = name == "AND";
+      bool acc = and_;
+      for (const std::string& a : args(arg)) {
+        bool v = truthy(genex(a, tg, lang, link));
+        acc = and_ ? (acc && v) : (acc || v);
+      }
+      return acc ? "1" : "0";
+    }
+    if (name == "BUILD_INTERFACE") return genex(arg, tg, lang, link);
+    if (name == "INSTALL_INTERFACE") return std::string();
+    if (name == "LINK_ONLY") return link ? genex(arg, tg, lang, link) : std::string();
+    if (name == "COMMA") return ",";
+    if (name == "SEMICOLON") return ";";
+    if (name == "ANGLE-R") return ">";
+    if (name == "TARGET_FILE" || name == "TARGET_LINKER_FILE" || name == "TARGET_FILE_DIR" || name == "TARGET_FILE_NAME") {
+      Target* x = I_.find_target(arg);
+      if (!x) fail("No target \"" + arg + "\" for generator expression $<" + name + ">.");
+      std::string f = output(x);
+      if (f.empty()) fail("Target \"" + arg + "\" has no file for $<" + name + ">.");
+      if (name == "TARGET_FILE_DIR") return f.substr(0, f.rfind('/'));
+      if (name == "TARGET_FILE_NAME") return f.substr(f.rfind('/') + 1);
+      return f;
+    }
+    fail("Unsupported generator expression $<" + name + ":...> in \"" + inner + "\" (nfcast-cmake generates Ninja build files).");
+  }
+
+  // A value list with generator expressions evaluated, one entry per list item.
+  std::vector<std::string> values(const std::string& list, const Target* tg, const std::string& lang, bool link) {
+    std::vector<std::string> out;
+    for (const std::string& item : split(list)) {
+      std::string v = genex(item, tg, lang, link);
+      if (!v.empty()) out.push_back(v);
+    }
+    return out;
+  }
+
+  // ---- usage requirements ----
+  // The targets a target uses: its direct link libraries, and through their INTERFACE_LINK_LIBRARIES, the ones they publish.
+  void usage_targets(const Target* tg, std::vector<const Target*>& out) {
+    for (const std::string& e : split(prop_or(tg, "LINK_LIBRARIES"))) {
+      Target* x = I_.find_target(genex(e, tg, "", false));
+      if (!x) continue;
+      if (std::find(out.begin(), out.end(), x) != out.end()) continue;
+      out.push_back(x);
+      interface_closure(x, out);
+    }
+  }
+  void interface_closure(const Target* x, std::vector<const Target*>& out) {
+    for (const std::string& e : split(prop_or(x, "INTERFACE_LINK_LIBRARIES"))) {
+      Target* y = I_.find_target(genex(e, x, "", true));
+      if (!y || std::find(out.begin(), out.end(), y) != out.end()) continue;
+      out.push_back(y);
+      interface_closure(y, out);
+    }
+  }
+
+  // ---- link line ----
+  // The libraries a link line names, in order: a target's file, an imported location, or -l for a system library.
+  void link_items(const Target* tg, std::vector<std::string>& items, std::vector<std::string>& implicit) {
+    std::set<std::string> seen;
+    std::function<void(const Target*, bool)> walk = [&](const Target* x, bool direct) {
+      std::string list = direct ? prop_or(x, "LINK_LIBRARIES") : prop_or(x, "INTERFACE_LINK_LIBRARIES");
+      for (const std::string& e : split(list)) {
+        std::string v = genex(e, x, "", true);
+        if (v.empty() || v == "debug" || v == "optimized" || v == "general") continue;
+        Target* y = I_.find_target(v);
+        if (y && y->type != "UTILITY" && y->type != "INTERFACE_LIBRARY") {
+          std::string f = output(y);
+          if (f.empty() || !seen.insert(f).second) continue;
+          items.push_back(f);
+          if (y->type != "EXECUTABLE") implicit.push_back(rel(f));
+          walk(y, false);
+          continue;
+        }
+        if (y) {  // an INTERFACE library: its interface links only
+          walk(y, false);
+          continue;
+        }
+        if (!seen.insert(v).second) continue;
+        if (v[0] == '-' || v.find('/') != std::string::npos || v.find('.') != std::string::npos) items.push_back(v);
+        else items.push_back("-l" + v);
+      }
+    };
+    walk(tg, true);
+  }
+
+  // ---- flags of a target for a language ----
+  // -std=gnu++17, or -std=c++17 with EXTENSIONS OFF (and -std=gnu11 / c11 for C).
+  std::string std_flag(const Target* tg, const std::string& lang) {
+    std::string std_ = prop_or(tg, (lang + "_STANDARD").c_str());
+    if (std_.empty()) std_ = topvar("CMAKE_" + lang + "_STANDARD").value_or("");
+    if (std_.empty()) return "";
+    std::string ext = prop_or(tg, (lang + "_EXTENSIONS").c_str());
+    if (ext.empty()) ext = topvar("CMAKE_" + lang + "_EXTENSIONS").value_or("ON");
+    return std::string("-std=") + (truthy(ext) ? "gnu" : "c") + (lang == "CXX" ? "++" : "") + std_;
+  }
+  std::string build_type_flags(const std::string& lang) {
+    std::string cfg = upper(config_);
+    if (cfg.empty()) return "";
+    std::string v = topvar("CMAKE_" + lang + "_FLAGS_" + cfg).value_or("");
+    if (!topvar("CMAKE_" + lang + "_FLAGS_" + cfg)) {
+      if (cfg == "DEBUG") v = "-g";
+      else if (cfg == "RELEASE") v = "-O3 -DNDEBUG";
+      else if (cfg == "MINSIZEREL") v = "-Os -DNDEBUG";
+      else if (cfg == "RELWITHDEBINFO") v = "-O2 -g -DNDEBUG";
+    }
+    return v;
+  }
+
+  // ---- targets ----
+  void target(Target* tg) {
+    if (!tg->alias_of.empty() || tg->imported) return;
+    if (tg->type == "INTERFACE_LIBRARY" && tg->custom.empty()) return;
+    if (tg->type == "UTILITY") return;  // custom targets are written by dir_custom
+    std::string file = output(tg);
+    std::vector<std::string> order_only;
+    for (const std::string& d : split(prop_or(tg, "__DEPENDS"))) order_only.push_back(d);
+
+    // PRE_BUILD steps: before the compiles; PRE_LINK before the link; POST_BUILD after it.
+    std::vector<std::string> pre_build, pre_link, post_build;  // stamp files, relative to the build directory
+    for (const CustomCmd& c : tg->custom) {
+      if (c.when == "PRE_BUILD") pre_build.push_back(rel(stamp_custom(tg, c, "prebuild", {})));
+      else if (c.when == "PRE_LINK") pre_link.push_back(rel(stamp_custom(tg, c, "prelink", {})));
+      else if (c.when == "POST_BUILD") post_build.push_back(rel(stamp_custom(tg, c, "postbuild", file.empty() ? std::vector<std::string>{} : std::vector<std::string>{rel(file)})));
+    }
+
+    std::string tdir = tg->dir->binary + "/CMakeFiles/" + tg->name + ".dir";
+    std::vector<std::string> objects;
+    bool any_cxx = false;
+    std::vector<const Target*> uses;
+    usage_targets(tg, uses);
+    std::vector<std::string> includes, defines_all, options_all, link_opts;
+    std::vector<std::string> src_list = split(prop_or(tg, "SOURCES"));
+    for (const std::string& s : src_list) {
+      std::string src = I_.abs_path(tg->dir->source, s);
+      std::string sl = lang_of(src);
+      auto sp = tg->dir->sources.find(src);
+      if (sp != tg->dir->sources.end()) {
+        auto l = sp->second.find("LANGUAGE");
+        if (l != sp->second.end() && !l->second.empty()) sl = l->second;
+      }
+      if (sl.empty()) continue;  // headers and other files
+      if (!is_generated(src) && !exists(src)) fail("Cannot find source file: " + src);
+      if (sl == "CXX") any_cxx = true;
+    }
+    for (const std::string& s : src_list) {
+      std::string src = I_.abs_path(tg->dir->source, s);
+      if (is_object(src)) {
+        objects.push_back(src);
+        continue;
+      }
+      std::string sl = lang_of(src);
+      auto sp = tg->dir->sources.find(src);
+      if (sp != tg->dir->sources.end()) {
+        auto l = sp->second.find("LANGUAGE");
+        if (l != sp->second.end() && !l->second.empty()) sl = l->second;
+      }
+      if (sl.empty()) continue;
+      std::string r = relpath(tg->dir->source, src);
+      std::string objrel;  // "../x.cc" is written as "__/x.cc", as CMake does
+      for (std::size_t i = 0; i < r.size();) {
+        if (r.compare(i, 3, "../") == 0) {
+          objrel += "__/";
+          i += 3;
+        } else {
+          objrel += r[i++];
+        }
+      }
+      std::string obj = tdir + "/" + objrel + ".o";
+      objects.push_back(obj);
+      compile_edge(tg, src, sl, obj, uses, pre_build, order_only, sp == tg->dir->sources.end() ? nullptr : &sp->second);
+    }
+
+    if (tg->type == "OBJECT_LIBRARY" || file.empty()) {
+      std::string list;
+      for (const std::string& o : objects) list += " " + path_escape(rel(o));
+      emit_phony(tg->name, list, order_only);
+      return;
+    }
+    std::string lang = prop_or(tg, "LINKER_LANGUAGE");
+    if (lang.empty()) lang = any_cxx ? "CXX" : "C";
+    // link (or archive) edge
+    std::vector<std::string> items, implicit;
+    if (tg->type != "STATIC_LIBRARY") link_items(tg, items, implicit);
+    std::string flags = build_type_flags(lang);
+    std::string lf;
+    for (const Target* u : uses) {
+      for (const std::string& o : values(prop_or(u, "INTERFACE_LINK_OPTIONS"), u, lang, true)) lf += " " + o;
+    }
+    for (const std::string& o : values(prop_or(tg, "LINK_OPTIONS"), tg, lang, true)) lf += " " + o;
+    std::string libs;
+    for (const std::string& it : items) libs += " " + shell_word(it);
+    std::string kind = tg->type == "EXECUTABLE" ? "EXECUTABLE_LINKER" : tg->type == "STATIC_LIBRARY" ? "STATIC_LIBRARY_LINKER" : "SHARED_LIBRARY_LINKER";
+    std::string rname = lang + "_" + kind;
+    std::string cmd = lang == "CXX" ? cxx_ : cc_;
+    if (tg->type == "EXECUTABLE") {
+      rule(rname, "  command = " + value_escape(cmd) + " $FLAGS $LINK_FLAGS $in -o $out $LINK_LIBRARIES\n  description = Linking " + lang + " executable $out");
+    } else if (tg->type == "STATIC_LIBRARY") {
+      rule(rname, "  command = rm -f $out && ar qc $out $in && ranlib $out\n  description = Linking " + lang + " static library $out");
+    } else {
+      rule(rname, "  command = " + value_escape(cmd) + " $FLAGS -shared $LINK_FLAGS $in -o $out $LINK_LIBRARIES\n  description = Linking " + lang + " shared library $out");
+    }
+    std::vector<std::string> deps = order_only;
+    for (const std::string& p : pre_link) deps.push_back(p);
+    std::string in_list;
+    for (const std::string& o : objects) in_list += " " + path_escape(rel(o));
+    std::string implicit_list = deps_text(implicit, deps);
+    std::string fl = flags;
+    if (tg->type != "STATIC_LIBRARY" && (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY")) fl = "-fPIC " + flags;
+    if (tg->type == "EXECUTABLE" && truthy(prop_or(tg, "POSITION_INDEPENDENT_CODE"))) fl = "-fPIC " + flags;
+    edge(rel(file), rname, in_list, implicit_list);
+    body_ += "  FLAGS = " + value_escape(trim(fl)) + "\n";
+    body_ += "  LINK_FLAGS = " + value_escape(trim(lf)) + "\n";
+    body_ += "  LINK_LIBRARIES = " + value_escape(trim(libs)) + "\n";
+    // the target's name, then "all"
+    if (rel(file) != tg->name) emit_phony(tg->name, " " + path_escape(rel(file)), {});  // the file is its own name
+    // the POST_BUILD stamps run after the link, and "all" builds them with it
+    for (const std::string& p : post_build) all_add(tg->dir, path_escape(p));
+    all_add(tg->dir, path_escape(rel(file)));
+  }
+
+  static std::string trim(const std::string& s) {
+    std::size_t a = s.find_first_not_of(' ');
+    if (a == std::string::npos) return "";
+    std::size_t b = s.find_last_not_of(' ');
+    return s.substr(a, b - a + 1);
+  }
+
+  bool exists(const std::string& p) const {
+    std::ifstream f(p);
+    return static_cast<bool>(f);
+  }
+
+  // A file some custom command outputs (it need not exist yet).
+  bool is_generated(const std::string& p) const {
+    for (const auto& d : I_.dirs)
+      for (const CustomCmd& c : d->custom)
+        for (const std::string& o : c.outputs)
+          if (I_.abs_path(d->binary, o) == p) return true;
+    return false;
+  }
+
+  void edge(const std::string& out, const std::string& rule_name, const std::string& inputs, const std::string& implicit) {
+    body_ += "build " + path_escape(out) + ": " + rule_name + inputs + implicit + "\n";
+  }
+
+  void emit_phony(const std::string& name, const std::string& inputs, const std::vector<std::string>& order_only) {
+    std::string deps = inputs;
+    if (!order_only.empty()) {
+      deps += " ||";
+      for (const std::string& d : order_only) deps += " " + path_escape(d);
+    }
+    body_ += "build " + path_escape(name) + ": phony" + deps + "\n";
+  }
+
+  // One compile edge. The flags are the target's, the source's and the usage requirements of what the target links.
+  void compile_edge(Target* tg, const std::string& src, const std::string& lang, const std::string& obj,
+                    const std::vector<const Target*>& uses, const std::vector<std::string>& pre_build,
+                    const std::vector<std::string>& order_only, const Props* sprops) {
+    std::string defines, incs, opts;
+    auto add_unique = [](std::vector<std::string>& v, const std::string& x) {
+      if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
+    };
+    std::vector<std::string> d, inc, op;
+    for (const std::string& x : values(prop_or(tg, "COMPILE_DEFINITIONS"), tg, lang, false)) add_unique(d, x);
+    for (const std::string& x : values(prop_or(tg, "INCLUDE_DIRECTORIES"), tg, lang, false)) add_unique(inc, x);
+    for (const std::string& x : values(prop_or(tg, "COMPILE_OPTIONS"), tg, lang, false)) add_unique(op, x);
+    for (const Target* u : uses) {
+      for (const std::string& x : values(prop_or(u, "INTERFACE_COMPILE_DEFINITIONS"), u, lang, false)) add_unique(d, x);
+      for (const std::string& x : values(prop_or(u, "INTERFACE_INCLUDE_DIRECTORIES"), u, lang, false)) add_unique(inc, x);
+      for (const std::string& x : values(prop_or(u, "INTERFACE_COMPILE_OPTIONS"), u, lang, false)) add_unique(op, x);
+    }
+    if (sprops) {
+      auto get = [&](const char* k) { auto it = sprops->find(k); return it == sprops->end() ? std::string() : it->second; };
+      for (const std::string& x : split(get("COMPILE_DEFINITIONS"))) add_unique(d, x);
+      for (const std::string& x : split(get("COMPILE_OPTIONS"))) add_unique(op, x);
+    }
+    for (const std::string& x : d) defines += " " + shell_word("-D" + x);
+    for (const std::string& x : inc) incs += " " + shell_word("-I" + I_.abs_path(tg->dir->source, x));
+    std::string flags = std_flag(tg, lang);
+    std::string bt = build_type_flags(lang);
+    std::string user = topvar("CMAKE_" + lang + "_FLAGS").value_or("");
+    std::string all;
+    auto put = [&](const std::string& s) {
+      if (!s.empty()) all += (all.empty() ? "" : " ") + s;
+    };
+    put(user);
+    put(bt);
+    put(flags);
+    if (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY" || truthy(prop_or(tg, "POSITION_INDEPENDENT_CODE"))) put("-fPIC");
+    for (const std::string& x : op) put(shell_word(x));
+    if (sprops) {
+      auto it = sprops->find("COMPILE_FLAGS");
+      if (it != sprops->end()) put(it->second);
+    }
+    std::string cmd = lang == "CXX" ? cxx_ : cc_;
+    std::string rname = lang + "_COMPILER";
+    rule(rname, "  depfile = $DEP_FILE\n  deps = gcc\n  command = " + value_escape(cmd) +
+                    " $DEFINES $INCLUDES $FLAGS -MD -MT $out -MF $DEP_FILE -o $out -c $in\n  description = Building " +
+                    lang + " object $out");
+    std::vector<std::string> deps = order_only;
+    for (const std::string& p : pre_build) deps.push_back(p);
+    edge(rel(obj), rname, " " + path_escape(rel(src)), deps_text({}, deps));
+    body_ += "  DEP_FILE = " + value_escape(rel(obj) + ".d") + "\n";
+    body_ += "  DEFINES = " + value_escape(trim(defines)) + "\n";
+    body_ += "  INCLUDES = " + value_escape(trim(incs)) + "\n";
+    body_ += "  FLAGS = " + value_escape(trim(all)) + "\n";
+  }
+
+  // A custom command as a stamp edge (PRE_BUILD, PRE_LINK, POST_BUILD). Returns the stamp file's path (abs).
+  std::string stamp_custom(Target* tg, const CustomCmd& c, const std::string& kind, const std::vector<std::string>& implicit) {
+    std::string stamp = tg->dir->binary + "/CMakeFiles/" + tg->name + "." + kind;
+    std::string cmd = command_line(c, tg->dir, tg);
+    custom_rule();
+    edge(rel(stamp), "CUSTOM_COMMAND", "", deps_text(implicit, {}));
+    body_ += "  COMMAND = " + value_escape(cmd) + "\n";
+    body_ += "  DESC = " + value_escape(c.comment.empty() ? "Running " + kind + " steps of " + tg->name : c.comment) + "\n";
+    return stamp;
+  }
+
+  void custom_rule() {
+    rule("CUSTOM_COMMAND", "  command = $COMMAND\n  description = $DESC\n  restat = 1");
+  }
+
+  // The shell line of a custom command's steps, in the working directory.
+  std::string command_line(const CustomCmd& c, const Dir* d, const Target* self) {
+    std::string wd = c.wd.empty() ? d->binary : I_.abs_path(d->binary, c.wd);
+    std::string line = "cd " + shell_word(wd);
+    for (const auto& cmd : c.commands) {
+      if (cmd.empty()) continue;
+      std::string s;
+      bool first = true;
+      for (std::size_t k = 0; k < cmd.size(); ++k) {
+        std::string w = genex(cmd[k], self, "", false);
+        // as cmake: an argument that a generator expression turns into nothing is dropped
+        if (w.empty()) continue;
+        // a command named after an executable target runs the file it builds
+        if (first) {
+          Target* x = I_.find_target(w);
+          if (x && x->type == "EXECUTABLE") w = output(x);
+        }
+        first = false;
+        s += (s.empty() ? "" : " ") + shell_word(w);
+      }
+      if (s.empty()) continue;
+      line += " && " + s;
+    }
+    return line;
+  }
+
+  // The custom commands of a directory: OUTPUT steps, and custom targets.
+  void dir_custom(const Dir* d) {
+    for (const CustomCmd& c : d->custom) {
+      if (!c.when.empty()) continue;
+      custom_rule();
+      std::string outs, deps;
+      for (const std::string& o : c.outputs) outs += " " + path_escape(rel(I_.abs_path(d->binary, o)));
+      for (const std::string& x : c.deps) {
+        Target* t = I_.find_target(x);
+        if (t) deps += " " + path_escape(t->name);
+        else deps += " " + path_escape(rel(I_.abs_path(d->source, x)));
+      }
+      std::string first = c.outputs.empty() ? std::string() : I_.abs_path(d->binary, c.outputs[0]);
+      std::string desc = c.comment.empty() ? "Generating " + rel(first) : c.comment;
+      std::string cmd = command_line(c, d, nullptr);
+      body_ += "build" + outs + ": CUSTOM_COMMAND" + (deps.empty() ? "" : " |" + deps) + "\n";
+      body_ += "  COMMAND = " + value_escape(cmd) + "\n";
+      body_ += "  DESC = " + value_escape(desc) + "\n";
+    }
+    for (const auto& t : I_.targets) {
+      Target* tg = t.second.get();
+      if (tg->dir != d || tg->type != "UTILITY") continue;
+      std::vector<std::string> deps;
+      for (const std::string& x : split(prop_or(tg, "__DEPENDS"))) deps.push_back(x);
+      std::string dep_list;
+      for (const std::string& x : split(prop_or(tg, "SOURCES"))) dep_list += " " + path_escape(rel(I_.abs_path(d->source, x)));
+      for (const std::string& x : deps) dep_list += " " + path_escape(x);
+      bool has_cmd = false;
+      for (const CustomCmd& c : tg->custom) {
+        if (!c.when.empty()) continue;
+        if (!c.commands.empty()) has_cmd = true;
+        for (const std::string& x : c.deps) {
+          Target* dep = I_.find_target(x);
+          dep_list += " " + path_escape(dep ? dep->name : rel(I_.abs_path(d->source, x)));
+        }
+      }
+      if (has_cmd) {
+        std::string stamp = d->binary + "/CMakeFiles/" + tg->name;
+        std::string cmd, comment;
+        for (const CustomCmd& c : tg->custom) {
+          if (!c.when.empty() || c.commands.empty()) continue;
+          cmd += (cmd.empty() ? "" : " && ") + command_line(c, d, tg);
+          if (comment.empty()) comment = c.comment;
+        }
+        custom_rule();
+        body_ += "build " + path_escape(rel(stamp)) + ": CUSTOM_COMMAND" + (dep_list.empty() ? "" : " |" + dep_list) + "\n";
+        body_ += "  COMMAND = " + value_escape(cmd) + "\n";
+        body_ += "  DESC = " + value_escape(comment.empty() ? "Built target " + tg->name : comment) + "\n";
+        emit_phony(tg->name, " " + path_escape(rel(stamp)), {});
+      } else {
+        emit_phony(tg->name, dep_list, {});
+      }
+      if (!prop_or(tg, "__ALL").empty()) all_add(d, path_escape(tg->name));
+    }
+  }
+
+  // "<dir>/all" for every directory, as CMake's Ninja generator writes them: the top one is "all", and each builds its
+  // own targets and the "all" of its subdirectories.
+  void dir_all(const Dir* d, bool top) {
+    std::string list;
+    std::set<std::string> seen;
+    auto add = [&](const std::string& x) {
+      if (seen.insert(x).second) list += " " + x;
+    };
+    for (Target* tg : I_.target_order) {
+      if (tg->dir != d || !tg->alias_of.empty() || tg->imported || tg->type == "UTILITY" || tg->type == "INTERFACE_LIBRARY") continue;
+      if (!prop_or(tg, "EXCLUDE_FROM_ALL").empty()) continue;  // built by name only
+      std::string f = output(tg);
+      if (!f.empty()) add(path_escape(rel(f)));
+    }
+    auto it = all_.find(d);
+    if (it != all_.end())
+      for (const std::string& x : it->second) add(x);
+    for (const Dir* c : d->subdirs) {
+      std::string name = relpath(top_bin_, c->binary) + "/all";
+      add(path_escape(name));
+    }
+    std::string name = top ? std::string("all") : relpath(top_bin_, d->binary) + "/all";
+    body_ += "build " + path_escape(name) + ": phony" + list + "\n";
+    for (const Dir* c : d->subdirs) dir_all(c, false);
+  }
+
+  void all_and_default() {
+    dir_all(I_.top_dir, true);
+    body_ += "default all\n";
+  }
+};
+
+}  // namespace
+
+Result State::generate_ninja() {
+  Result r;
+  std::string text, error;
+  Ninja gen(*impl_);
+  if (!gen.run(text, error)) {
+    r.status = Result::Failed;
+    r.error = error;
+    return r;
+  }
+#if defined(__unix__) || defined(__APPLE__)
+  // as cmake: the binary directory is created by the generate step if it is not there
+  const std::string& bin = impl_->top_dir->binary;
+  for (std::size_t i = 1; i <= bin.size(); ++i) {
+    if (i < bin.size() && bin[i] != '/') continue;
+    std::string dir = bin.substr(0, i);
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0 && mkdir(dir.c_str(), 0777) != 0 && errno != EEXIST) {
+      r.status = Result::Failed;
+      r.error = "cannot create " + dir;
+      return r;
+    }
+  }
+#endif
+  std::string path = impl_->top_dir->binary + "/build.ninja";
+  std::ofstream f(path, std::ios::binary);
+  if (!f || !(f << text)) {
+    r.status = Result::Failed;
+    r.error = "cannot write " + path;
+  }
+  return r;
+}
+
+}  // namespace cmake
+}  // namespace nfcast
