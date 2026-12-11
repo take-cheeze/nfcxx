@@ -14,7 +14,7 @@ CORE = %w[
   values fetch dig first last push pop shift unshift concat join split strip downcase upcase sub gsub start_with?
   end_with? freeze frozen? dup clone class name message backtrace call new allocate superclass ancestors const_get
   method_missing coerce abs floor ceil round succ each_pair each_key each_value each_char each_byte each_line times
-  inject reduce find any? all? sort_by min_by max_by group_by flat_map each_slice each_with_object
+  inject reduce find any? all? sort_by min_by max_by group_by flat_map each_slice each_with_object lock unlock arity nsec
 ].freeze
 METHOD = /\A(?:[a-z_][A-Za-z0-9_]*[?!]?|\[\]=?|[-+*\/%<>=!~^&|]+|\*\*|<=>|===?|=~)\z/
 mrbc, lower, workdir, *sources = ARGV
@@ -29,6 +29,7 @@ names = names.uniq.select { |n| n.match?(METHOD) && !n.end_with?('=') || %w[[]= 
 calls = ->(n, k, blk) do
   args = (0...k).map { |i| "args[#{i}]" }
   if n == '[]=' then k == 2 && !blk ? "recv[#{args[0]}] = #{args[1]}" : nil
+  elsif %w[~ ! -@ +@].include?(n) then k == 0 && !blk ? "#{n[0] == '-' || n[0] == '+' ? n[0] : n}recv" : nil  # unary operators: ~recv, -recv
   else "recv.#{n}(#{(args + (blk ? ['&blk'] : [])).join(', ')})"
   end
 end

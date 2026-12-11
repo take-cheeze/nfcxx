@@ -194,7 +194,16 @@ compares the two programs' output: a test extension of the API, erb's `escape.c`
 extensions of released gems, fetched at pinned versions (`test/gems.txt`): fast_blank, cgi/escape, puma's HTTP parser,
 redcarpet and msgpack.
 The layer is meant to replace the source converter `tools/cext2mrbgem`, which rewrites an extension to mruby's C API. It
-will replace it once it covers the extensions the converter converts.
+will replace it once it covers the extensions the converter converts. Released gems that run unmodified on it (and match
+CRuby): fast_blank, cgi/escape, puma's HTTP parser, redcarpet, msgpack, json's parser and generator, yajl-ruby, oj, cbor
+and bigdecimal.
+Still open: strscan and date (`re_registers`), racc (its Ruby part), bcrypt (`crypt_r`), raindrops (`atomic_ops.h`, the st
+table functions), nio4r (`rb_io_t`), and `rb_call_super`.
+Two gaps of the runtime that bigdecimal's test leaves out: Integer `+`/`-` with an object that has `coerce` (`1 + BigDecimal`
+raises TypeError, where CRuby calls `coerce`), and the NoMethodError text of an extension's class ("for BigDecimal", where
+CRuby says "for an instance of BigDecimal"). And one divergence not yet explained: `BigDecimal#sqrt` (`VpSqrt`'s double-seeded
+iteration) gives different digits on the two sides for any precision (sqrt(2, 10) also differs); the arithmetic under it
+(bignum multiply, divide, shift) matches. A program loads an extension with its own `require` (`CX_FEATURES`); see the README.
 
 ### mrbgem layers
 
