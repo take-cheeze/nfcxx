@@ -192,6 +192,17 @@ module UopGen
       when :div
         (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
         ["Q6_Vqf32_vmpy_VsfVsf(#{ss.(a, fa)}, s_of(qrecip_q(#{qq.(b, fb)})))", :qf]
+      when :max, :min
+        (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
+        ["((HVX_Vector)__builtin_elementwise_#{e[0]}((vf)#{ss.(a, fa)}, (vf)#{ss.(b, fb)}))", :sf]
+      when :eq, :lt, :le, :gt, :ge # 1.0 or 0.0 (a boolean)
+        (a, fa), (b, fb) = sub.(e[1]), sub.(e[2])
+        o = { eq: "==", lt: "<", le: "<=", gt: ">", ge: ">=" }[e[0]]
+        ["((HVX_Vector)((vi)((vf)#{ss.(a, fa)} #{o} (vf)#{ss.(b, fb)}) & (vi)vsplat(1.0f)))", :sf]
+      when :where
+        (c, fc), (a, fa), (b, fb) = sub.(e[1]), sub.(e[2]), sub.(e[3])
+        m = "((vi)((vf)#{ss.(c, fc)} != vsplat(0.0f)))"
+        ["((HVX_Vector)(((vi)(vf)#{ss.(a, fa)} & #{m}) | ((vi)(vf)#{ss.(b, fb)} & ~#{m})))", :sf]
       when :neg
         a, fa = sub.(e[1])
         [fa == :sf ? "sneg(#{a})" : "Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_vzero(), #{a})", fa]
@@ -223,6 +234,8 @@ module UopGen
       unit << "float* o = data0_#{n} + #{offset_c("u", outer, ost)};\n"
       if vec
         loads = ins.each_index.map { |j| st[j].last.to_i.zero? ? "vsplat(in#{j}[0])" : "LD(in#{j} + k)" }
+        # unrolled: one vector's exp / reciprocal is a long dependent chain of qf32 ops, and four independent ones interleave
+        unit << "#pragma clang loop unroll_count(4)\n" if (inner % 128).zero?
         unit << "for (int k = 0; k < #{inner}; k += 32) ST(o + k, #{vf_expr(expr, loads)});"
       else
         loads = ins.each_index.map { |j| "vsplat(in#{j}[k * #{st[j].last.to_i}])" }
@@ -308,6 +321,116 @@ module UopGen
                C
              end
       kernel("nx_softmax_#{rows}x#{len}", [["float", n], ["float", n]], rows, unit, threads: threads(rows, n))
+    end
+
+    # ***** attention: Softmax(a @ b * scale + mask) @ v in one kernel, over the key blocks the mask leaves open *****
+    # a [g, m, k] (a key / value head's query rows: query heads x positions), b [g, k, n] (its keys, transposed), mask [mr, n]
+    # (query row i takes mask row i % mr), v [g, n, d] -> out [g, m, d]. A unit is a tile of 4 query rows. The 32-key blocks
+    # where none of the tile's 4 mask rows exceeds -1e6 are skipped: their softmax weights (exp clamped at -87, 1.6e-38 each)
+    # are below float resolution beside the row's largest, 1. A row whose every key is masked takes all the blocks, as the
+    # unfused kernels do. Scores, softmax and P @ V otherwise follow the matmul, softmax and matmul kernels' arithmetic.
+    # (the scores and softmax weights of a thread's tile go to its slice of a scratch region: attention_scratch floats)
+    def self.attention_scratch(groups, m, n) = [threads(groups * (m / 4), THREAD_MIN), 1].max * 4 * n
+
+    def self.attention(groups, m, mr, k, n, d, scale, aligned: {})
+      raise Error, "attention: keys #{n} (% 32), values #{d} (% 32), query rows #{m} (% 4)" unless (n % 32).zero? && (d % 32).zero? && (m % 4).zero?
+
+      nb = n / 32
+      cv = [4, 2, 1].find { |x| ((d / 32) % x).zero? } # value vectors a P @ V tile
+      tiles = m / 4
+      na, nk, nmask, nv, no = groups * m * k, groups * k * n, mr * n, groups * n * d, groups * m * d
+      sc = format("%.9gf", scale)
+      # a vector load or store: aligned when the operand's region offset and every row stride keep 128 bytes
+      ld = ->(op, ptr) { aligned[op] ? "(*(const HVX_Vector*)(#{ptr}))" : "((HVX_Vector)LD(#{ptr}))" }
+      st = ->(ptr, v) { aligned[:out] ? "*(HVX_Vector*)(#{ptr}) = #{v};" : "ST(#{ptr}, (vf)#{v});" }
+      zero = ->(names) { names.map { |x| "#{x} = Q6_V_vzero()" }.join(", ") }
+      # the scores of key blocks b0 .. b0 + bs - 1 for the tile's 4 rows: a @ b * scale + mask, as the matmul's epilogue
+      scores = lambda do |bs|
+        cs = (0...4).flat_map { |r| (0...bs).map { |j| "c#{r}_#{j}" } }
+        fma = (0...4).map { |r| "{ HVX_Vector a = qsplat(A[#{r * k} + kk]); #{(0...bs).map { |j| "QFMA(c#{r}_#{j}, a, b#{j});" }.join(" ")} }" }
+        stores = (0...4).flat_map do |r|
+          (0...bs).map do |j|
+            "*(HVX_Vector*)(S + #{r * n} + (b0 + #{j}) * 32) = s_of(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(s_of(c#{r}_#{j}), " \
+              "qsplat(#{sc})), #{ld.(:mask, "M#{r} + (b0 + #{j}) * 32")}));"
+          end
+        end
+        <<~C.chomp
+          HVX_Vector #{zero.(cs)};
+          for (int kk = 0; kk < #{k}; kk++) {
+            const float* br = B + kk * #{n} + b0 * 32;
+            HVX_Vector #{(0...bs).map { |j| "b#{j} = #{ld.(:b, "br + #{32 * j}")}" }.join(", ")};
+            #{fma.join("\n  ")}
+          }
+          #{stores.join("\n")}
+        C
+      end
+      ps = (0...4).flat_map { |r| (0...cv).map { |q| "p#{r}_#{q}" } }
+      pv = (0...4).map { |r| "{ HVX_Vector a = qsplat(S[#{r * n} + j]); #{(0...cv).map { |q| "QFMA(p#{r}_#{q}, a, v#{q});" }.join(" ")} }" }
+      pst = (0...4).flat_map { |r| (0...cv).map { |q| st.("O + #{r * d} + dc + #{32 * q}", "QF(p#{r}_#{q})") } }
+      ind = ->(text, sp) { text.gsub(/^/, " " * sp).lstrip }
+      # the pool's threads take tiles in turn (tile t on thread t % nt), so they sweep one head's keys and values together
+      # instead of four heads' at once (1 MB, past the L2)
+      nt = threads(groups * tiles, THREAD_MIN)
+      stride = [nt, 1].max
+      unit = <<~C.chomp
+        for (int t = u; t < #{groups * tiles}; t += #{stride}) {
+        const int g = t / #{tiles}, i0 = (t % #{tiles}) * 4;
+        const float* A = data1_#{na} + g * #{m * k} + i0 * #{k};
+        const float* B = data2_#{nk} + g * #{k * n};
+        const float* V = data4_#{nv} + g * #{n * d};
+        float* O = data0_#{no} + g * #{m * d} + i0 * #{d};
+        const float* M0 = data3_#{nmask} + ((i0 + 0) % #{mr}) * #{n};
+        const float* M1 = data3_#{nmask} + ((i0 + 1) % #{mr}) * #{n};
+        const float* M2 = data3_#{nmask} + ((i0 + 2) % #{mr}) * #{n};
+        const float* M3 = data3_#{nmask} + ((i0 + 3) % #{mr}) * #{n};
+        /* the blocks any of the 4 rows leaves open, and whether a row has none (lanes folded once a block and once a row) */
+        int lo = #{nb}, hi = 0, full = 0;
+        vf rm0 = vsplat(-3e38f), rm1 = rm0, rm2 = rm0, rm3 = rm0;
+        for (int b = 0; b < #{nb}; b++) {
+          vf x0 = (vf)#{ld.(:mask, "M0 + 32 * b")}, x1 = (vf)#{ld.(:mask, "M1 + 32 * b")};
+          vf x2 = (vf)#{ld.(:mask, "M2 + 32 * b")}, x3 = (vf)#{ld.(:mask, "M3 + 32 * b")};
+          rm0 = VMAX(rm0, x0), rm1 = VMAX(rm1, x1), rm2 = VMAX(rm2, x2), rm3 = VMAX(rm3, x3);
+          if (vmaxall(VMAX(VMAX(x0, x1), VMAX(x2, x3)))[0] > -1e6f) { if (b < lo) lo = b; hi = b + 1; }
+        }
+        full = vmaxall(rm0)[0] <= -1e6f || vmaxall(rm1)[0] <= -1e6f || vmaxall(rm2)[0] <= -1e6f || vmaxall(rm3)[0] <= -1e6f;
+        if (full) lo = 0, hi = #{nb};
+        float* S = data5_#{stride * 4 * n} + u * #{4 * n};
+        /* DDR -> L2: the keys of the open blocks (one l2fetch box: k rows of their width), later the values */
+        { unsigned long long bx = ((unsigned long long)#{n * 4} << 32) | ((unsigned long long)((hi - lo) * 128) << 16) | #{k};
+          __asm__ volatile("l2fetch(%0, %1)" ::"r"(B + lo * 32), "r"(bx)); }
+        int b0 = lo;
+        for (; b0 + 4 <= hi; b0 += 4) {
+          #{ind.(scores.(4), 2)}
+        }
+        for (; b0 < hi; b0++) {
+          #{ind.(scores.(1), 2)}
+        }
+        { unsigned long long bx = ((unsigned long long)#{d * 4} << 32) | ((unsigned long long)#{d * 4} << 16) | (unsigned)((hi - lo) * 32);
+          __asm__ volatile("l2fetch(%0, %1)" ::"r"(V + lo * #{32 * d}), "r"(bx)); }
+        for (int r = 0; r < 4; r++) {
+          float* s = S + r * #{n};
+          vf mx = *(const vf*)(s + lo * 32);
+          for (int b = lo + 1; b < hi; b++) mx = VMAX(mx, *(const vf*)(s + 32 * b));
+          mx = vmaxall(mx);
+          vf acc = vsplat(0.0f);
+          for (int b = lo; b < hi; b++) { vf e = (vf)s_of(qexp_s((HVX_Vector)(*(const vf*)(s + 32 * b) - mx))); *(vf*)(s + 32 * b) = e; acc += e; }
+          vf inv = (vf)s_of(qrecip_q(q_of((HVX_Vector)vsum(acc))));
+          for (int b = lo; b < hi; b++) *(vf*)(s + 32 * b) = *(const vf*)(s + 32 * b) * inv;
+        }
+        for (int dc = 0; dc < #{d}; dc += #{32 * cv}) {
+          HVX_Vector #{zero.(ps)};
+          for (int j = lo * 32; j < hi * 32; j++) {
+            const float* vr = V + j * #{d} + dc;
+            HVX_Vector #{(0...cv).map { |q| "v#{q} = #{ld.(:v, "vr + #{32 * q}")}" }.join(", ")};
+            #{pv.join("\n    ")}
+          }
+          #{pst.join("\n  ")}
+        }
+        }
+      C
+      # a unit per thread (its tiles in the loop above); a tile is a k loop per key block: always worth a thread
+      kernel("nx_attention_#{groups}x#{m}x#{n}x#{d}", [["float", no], ["float", na], ["float", nk], ["float", nmask], ["float", nv],
+                                                      ["float", stride * 4 * n]], stride, unit, threads: nt)
     end
 
     # ***** MatMul: a [..., M, K] @ b [..., K, N], batch axes broadcast, with an optional epilogue expression over the
@@ -432,7 +555,68 @@ module UopGen
       kernel("nx_argmax_#{rows}x#{len}", [["long long", rows], ["float", rows * len]], rows, unit, threads: threads(rows, rows * len))
     end
 
+    # ***** a reduction over the last axis (max, sum, mean), one row per unit *****
+    def self.reduce_last(rows, len, op)
+      n = rows * len
+      unit = if (len % 32).zero?
+               init = op == :max ? "LD(x)" : "vsplat(0.0f)"
+               step = op == :max ? "a = VMAX(a, LD(x + k));" : "a += LD(x + k);"
+               fin = op == :max ? "vmaxall(a)[0]" : "vsum(a)[0]#{op == :mean ? " * #{fmt(1.0 / len)}" : ""}"
+               "const float* x = data1_#{n} + u * #{len};\nvf a = #{init};\nfor (int k = #{op == :max ? 32 : 0}; k < #{len}; k += 32) #{step}\n" \
+                 "data0_#{rows}[u] = #{fin};"
+             else
+               acc = op == :max ? "x[k] > a ? x[k] : a" : "a + x[k]"
+               "const float* x = data1_#{n} + u * #{len};\nfloat a = #{op == :max ? "x[0]" : "0.0f"};\n" \
+                 "for (int k = #{op == :max ? 1 : 0}; k < #{len}; k++) a = #{acc};\ndata0_#{rows}[u] = a#{op == :mean ? " * #{fmt(1.0 / len)}" : ""};"
+             end
+      kernel("nx_reduce_#{op}_#{rows}x#{len}", [["float", rows], ["float", n]], rows, unit, threads: threads(rows, n))
+    end
+
+    # ***** rows of an int8 table with a scale per row, gathered by int64 indices (clamped to the table) and dequantized *****
+    def self.gather_rows_i8(nidx, nrow, rowlen)
+      unit = <<~C.chomp
+        long long r = data3_#{nidx}[u];
+        r = r < 0 ? r + #{nrow} : r;
+        r = r < 0 ? 0 : r >= #{nrow} ? #{nrow - 1} : r;
+        const signed char* q = data1_#{nrow * rowlen} + r * #{rowlen};
+        const float s = data2_#{nrow}[r];
+        float* y = data0_#{nidx * rowlen} + u * #{rowlen};
+        for (int k = 0; k < #{rowlen}; k++) y[k] = (float)q[k] * s;
+      C
+      kernel("nx_gather_i8_#{nidx}x#{rowlen}", [["float", nidx * rowlen], ["signed char", nrow * rowlen], ["float", nrow],
+                                                 ["long long", nidx]], nidx, unit)
+    end
+
+    # ***** Cast float -> int64 (toward zero) *****
+    # v68's qf32 add / subtract and the conversion back to IEEE are not exact: x + 0 comes back a unit in the last place off
+    # (-1 -> -0.9999999, 1 -> 1.0000001), and truncation would then turn -1 (a padding row's position) into 0 and a token id
+    # 59581 into 59580. So a value within 8 units in the last place of an integer is that integer; others truncate.
+    def self.cast_f32_i64(n)
+      kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, <<~C.chomp)
+        const float x = data1_#{n}[u], r = __builtin_rintf(x);
+        data0_#{n}[u] = (long long)(__builtin_fabsf(x - r) <= 8.0f * 1.1920929e-7f * __builtin_fabsf(r) + 1e-30f ? r : x);
+      C
+    end
+
     # ***** Cast int64 -> float *****
+    # ScatterElements (reduction none) into data already in the output: out[.., idx[u], ..] = upd[u] along axis, one update
+    # element a unit (a negative index counts from the end)
+    def self.scatter_elements(data, upd, axis)
+      n, m = data.reduce(1, :*), upd.reduce(1, :*)
+      ds, us = strides(data), strides(upd)
+      off = upd.each_index.reject { |d| d == axis }.map { |d| "(u / #{us[d]} % #{upd[d]}) * #{ds[d]}" }
+      unit = "long long i = data1_#{m}[u];\nif (i < 0) i += #{data[axis]};\n" \
+             "data0_#{n}[#{(off + ["(int)i * #{ds[axis]}"]).join(" + ")}] = data2_#{m}[u];"
+      kernel("nx_scatter_#{upd.join("x")}", [["float", n], ["long long", m], ["float", m]], m, unit, threads: threads(m, m * 4))
+    end
+
+    # Expand: x (dims ins, numpy-broadcast) to out, one element a unit; ty the C element type (float or long long)
+    def self.expand(ins, out, ty)
+      n, m = out.reduce(1, :*), ins.reduce(1, :*)
+      unit = "data0_#{n}[u] = data1_#{m}[#{offset_c("u", out, bstrides(ins, out))}];"
+      kernel("nx_expand_#{ty == "float" ? "" : "i64_"}#{out.join("x")}", [[ty, n], [ty, m]], n, unit, threads: threads(n, n))
+    end
+
     def self.cast_i64_f32(n)
       kernel("nx_cast_#{n}", [["float", n], ["long long", n]], n, "data0_#{n}[u] = (float)data1_#{n}[u];")
     end

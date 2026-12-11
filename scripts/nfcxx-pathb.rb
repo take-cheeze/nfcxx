@@ -66,18 +66,18 @@
 # Modelled, with the bash's order of the lines: C sources (-c, and a link with C++ or alone), -E (exec g++ -E), -fsyntax-only,
 # -fsanitize=address (--asan on the compile, the ASan link options, the VLA runtime), -fsanitize=CHECKS (--sanitize=CHECKS
 # on each compile; the names the bash implements), -fsafe-pointers (--safe-pointers, the runtime ahead of the objects),
-# -shared (--pic and -shared on the link; the default backend takes gcc for it), the depfile options -MP, -MF, -MT, -MQ
-# with -c, and -MD and -MMD with -c and an explicit --backend=pathb (the bash writes no depfile on
-# the Path B compile: its -c path returns before the depfile). --cache and --cache-log have no plan line of their own (the
+# -shared (--pic and -shared on the link), and the depfile options -MP, -MF, -MT and
+# -MQ (read; they matter only with -MD or -MMD, whose compiles are the driver body's: it writes the dependency file after
+# the Path B compile). --cache and --cache-log have no plan line of their own (the
 # cache and the Path B paths return before the cache). --keep-intermediates, --pathb-c and --obfuscate-kernels have none
 # either: the bash reads them on the EDG and CUDA paths only.
 #
-# Not covered (exit 3): the gcc backend (the default with -shared, or with -MD or -MMD and no -fsafe-pointers, and the
-# --backend=gcc choice); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
+# Not covered (exit 3): the gcc backend (the --backend=gcc choice); -MD and -MMD (the driver
+# body writes their dependency file); .cu and .cpp2 inputs (CUDA and cppfront: the rewriter, the device units and the prelinker) and the
 # CUDA options; C++ modules; SYCL (a -I directory with the oneAPI kernel header); --cosmo, --emit-c,
 # --emit-hip, --bundle-libs, --cuda-driver, --keep-intermediates, and any other --option (--instantiate=auto|used,
 # --promote-slots, --unroll, --struct-slots and --module-dir are read and planned as no line: see parse);
-# freestanding builds with address sanitizing or safe pointers; -MD and -MMD with the default backend and no -fsafe-pointers (the default takes gcc for them); -c with no C++ or C source; -x
+# freestanding builds with address sanitizing or safe pointers; -c with no C++ or C source; -x
 # with a language other than c++; --trace and --time-log with C sources, a link of object files only, or -E with --trace (the
 # bash's spans for those are not modelled here). --trace and --time-log on C++ compiles and links are modelled: the plan has
 # TRACE and TIMELOG lines, and START and SPAN (SPANF for a pathb-cc span) around the driver's steps, in the bash's order (the
@@ -141,6 +141,10 @@ LIBC = "ROOT/build/edg/lib/libC.a".freeze
 # runtime (lib/prof) is compiled as C without the hooks, so its own functions are not instrumented, and linked with the program;
 # the program's global functions go into the dynamic symbol table (-rdynamic), and malloc, calloc, realloc and free are wrapped.
 PROF_RT = %w[nfcxx_prof.c nfcxx_prof_cyg.c nfcxx_machine.c nfcxx_alloc.c].freeze
+# --profile-ir[=gated|always] (docs/notes/profile-ir.md): block counters in each Path B unit (pathb-cc.rb --profile-ir) and
+# their runtime (lib/prof/nfcxx_ir.c, compiled without the counters), which writes the counts at exit when NFCXX_PROFILE_IR
+# names a file.
+IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
@@ -307,6 +311,7 @@ class Plan
     @eh_shim = true
     @default_backend = false
     @profile = false  # --profile: the Path B hooks, the runtime and the wrapped allocation functions
+    @profile_ir = nil # --profile-ir: the counter mode (gated, always), or nil
     @trace = nil      # --trace=FILE (the last one; "" is off, as the bash's trace= is)
     @time_log = nil   # --time-log=FILE (the last one; "" is off)
     # the environment first (the arguments after it override it, as in the bash): NFCXX_DIALECT (non-empty: asked for), NFCXX_LD
@@ -385,6 +390,12 @@ class Plan
         exit_with("nfcxx: #{flag} takes on or off (got '#{value}')", 2) unless %w[on 1 off 0].include?(value)
       elsif x.start_with?("--module-dir=")
         nil # the directory of module files: a module source is refused by checks
+      elsif x == "--profile-ir" || x.start_with?("--profile-ir=")
+        @profile_ir = x == "--profile-ir" ? "clone" : x.delete_prefix("--profile-ir=")
+        unless @profile_ir.match?(/\A(?:(clone|cold|gated|always|nop)(,(global|tls|atomic))?|(global|tls|atomic))\z/)
+          exit_with("nfcxx: --profile-ir=MODE[,STORAGE]: MODE is clone, cold, gated, always or nop, STORAGE global, tls or atomic " \
+                    "(got #{@profile_ir})", 2)
+        end
       elsif x == "--profile"
         @profile = true # the Path B hooks, the profiler runtime and the allocation wraps (profile_runtime_objects)
       elsif x.start_with?("--")
@@ -518,10 +529,10 @@ class Plan
     @cflags = NfcxxIsaMacros.options(@isa) + @cflags unless @isa.empty?
   end
 
-  # The backend choice of the bash: default (Path B unless -shared or a depfile is asked for), or pathb. -fsafe-pointers takes
+  # The backend choice of the bash: default (Path B), or pathb. -fsafe-pointers takes
   # Path B whatever the choice. A default-selected build may fall back to gcc on a failure; the other Path B builds may not.
   def default_selected?
-    @choice == "default" && !@shared && @depmode.nil? && @target.to_s.empty?
+    @choice == "default" && @target.to_s.empty?
   end
 
   # The --target block of the bash (after the backend choice, before the link): --target=linux_k1om needs --freestanding and
@@ -543,6 +554,8 @@ class Plan
     exit_with("nfcxx: a source on stdin is supported only with -E", 2) if @stdin_src
     exit_with("nfcxx: -x #{@xlang}: only C++ sources (use nfcc for C)", 2) unless ["", "c++", "none"].include?(@xlang)
     exit_with("nfcxx: #{@depmode} needs -c (dependency files are written for a compile only)", 2) if @depmode && !@compile_only
+    # the dependency file of -MD or -MMD is the driver body's step after the Path B compile (scripts/nfcxx-body.rb, depmode)
+    unported("#{@depmode}: the dependency file is written by the driver body (scripts/nfcxx-body.rb)") if @depmode
     if (@ncpp.positive? || (@nobj.positive? && @cfiles.empty?)) && !@facts.flag?("eccp")
       exit_with("nfcxx: EDG not built; run scripts/setup-edg.sh", 2)
     end
@@ -556,7 +569,7 @@ class Plan
     unported("-c with no C++ or C source (the bash links the objects with -c ignored)") if @compile_only && @ncpp.zero? && @cfiles.empty?
     target_checks
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
-    unported("the gcc backend: the default is gcc for -shared and for -MD or -MMD (scripts/nfcxx-gcc-plan.rb)") unless
+    unported("the gcc backend (--target=: scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
     @default_backend = @choice == "default" && default_selected?
     # each check is named as the bash names it (sanitize=, split on commas; a trailing comma is no check)
@@ -611,6 +624,7 @@ class Plan
     f << "--ir-opt=#{@ir_opt}" unless @ir_opt.nil?
     f << "--asan" if @asan
     f << "--profile" if @profile
+    f << "--profile-ir=#{@profile_ir}" if @profile_ir
     f << "--pic" if @pic
     f << "-g" if @dbg_g && !%w[-g0 -ggdb0].include?(@dbg_g) # -g (the last, unless -g0): the line table
     f << @vec_pb if @vec_pb
@@ -816,14 +830,28 @@ class Plan
   # --profile: the profiler runtime, each source compiled as C with the pb_flags but without --profile (its own functions are not
   # instrumented), to TMP/rN.o. The wrapped allocation functions are a link option (PROF_WRAP, added to the files here).
   def profile_runtime_objects
-    return [] unless @profile
+    return [] unless @profile || @profile_ir
 
-    @files << PROF_WRAP unless @files.include?(PROF_WRAP)
-    PROF_RT.each_with_index.map do |c, n|
+    # the allocation counts (as the gcc route has them, scripts/nfcxx-loop.rb): a dynamic link defines malloc and friends
+    # (nfcxx_alloc.c, which forwards to glibc's __libc_*); a -static link cannot (libc.a's malloc.o would clash), so it wraps
+    # them (nfcxx_alloc_wrap.c and --wrap, which also reaches libc.a's own calls)
+    static_link = @files.include?("-static")
+    @files << PROF_WRAP if @profile && static_link && !@files.include?(PROF_WRAP)
+    flags = @pb_flags.reject { |f| f == "--profile" || f.start_with?("--profile-ir") }
+    prof_rt = PROF_RT.map { |c| c == "nfcxx_alloc.c" && static_link ? "nfcxx_alloc_wrap.c" : c }
+    rt = (@profile ? prof_rt : []) + (@profile_ir ? [IR_RT] : [])
+    # --profile-ir: one runtime state for the program and its shared objects (each carries a copy of the runtime, which looks the
+    # state up by name), and the wrapped pthread_create seen by the libraries' calls (per-thread counters)
+    if @profile_ir
+      %w[__nfcxx_ir_state pthread_create].each do |sym|
+        opt = "-Wl,--export-dynamic-symbol=#{sym}"
+        @files << opt unless @files.include?(opt)
+      end
+    end
+    rt.each_with_index.map do |c, n|
       dst = "TMP/r#{n}.o"
       # NFCXX_PROF_NO_TSC: the clock is CLOCK_MONOTONIC (the SSA route has no rdtsc; see nfcxx_prof.c)
-      argv = [PATHB_CC, *@pb_flags.reject { |f| f == "--profile" }, "-std=c11", "-DNFCXX_PROF_NO_TSC=1", "-I", "ROOT/lib/prof",
-              "ROOT/lib/prof/#{c}", "-o", dst]
+      argv = [PATHB_CC, *flags, "-std=c11", "-DNFCXX_PROF_NO_TSC=1", "-I", "ROOT/lib/prof", "ROOT/lib/prof/#{c}", "-o", dst]
       @lines << ["RUN", *argv]
       check_status(c, @facts.status(c))
       dst

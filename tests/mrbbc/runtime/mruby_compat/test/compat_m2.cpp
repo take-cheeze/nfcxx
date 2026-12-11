@@ -1,5 +1,5 @@
 /* milestone 2 of the mruby compatibility layer: builtin methods on core values and program objects, through mrb_funcall and the
- * helpers. The program is point.rb (class Point with initialize, sum, @x and @y), lowered by bc2cpp --backend=mrbbc. */
+ * helpers. The program is point.rb (class Point with initialize, sum, @x and @y), lowered by bc2cpp. */
 #include <stdio.h>
 #include <string.h>
 #include "../mruby.h"

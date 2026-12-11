@@ -62,7 +62,7 @@ class MrbbcFixtureWorld
 
   def check(label, args, stdin: '', env: {}, after: nil, &setup)
     @cases += 1
-    ruby_env, ruby = ScriptWorldReferenceRuby.command
+    ruby_env, ruby = ScriptWorldReferenceRuby.command(yjit: false)
     expected = run([*ruby, @reference], args, stdin, ruby_env.merge(env), setup, after)
     actual = run([@exe], args, stdin, env, setup, after)
     return if expected == actual

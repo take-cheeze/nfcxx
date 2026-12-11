@@ -21,11 +21,14 @@ world_cases() {
   in=build/bc2cpp/pathb_structure_in
   rm -rf "$in"; mkdir -p "$in"
   # One function to a file: the optimizer's output for the first four functions of each module.
+  # The pathb-ssa.rb runs on every core (tests/bc2cpp/mrbbc_harness.rb), then the optimizer in this process, in order.
   "${RUBY:-ruby}" -e '
     require "./scripts/pathb-egraph"
+    require "./tests/bc2cpp/mrbbc_harness"
     dir = ARGV.shift
-    ARGV.each do |ir|
-      ssa, = IO.popen([RbConfig.ruby, "scripts/pathb-ssa.rb", ir], err: File::NULL) { |io| [io.read] }
+    env, ruby = ScriptWorldReferenceRuby.command(yjit: false)
+    ssas = MrbbcHarness.map(ARGV) { |ir| IO.popen(env, [*ruby, "scripts/pathb-ssa.rb", ir], err: File::NULL, &:read) }
+    ARGV.zip(ssas).each do |ir, ssa|
       next if ssa.nil? || ssa.empty?
       read_forms(ssa).select { |f| head(f) == "ssa-function" }.first(4).each_with_index do |f, i|
         out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(f))
@@ -38,17 +41,17 @@ world_cases() {
   echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
   echo "-"                                           # standard input, empty here: the usage line, status 1
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_structure: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
   "$ruby_bin" tests/bc2cpp/bundle_script.rb build/bc2cpp/pathb-structure.bundle.rb scripts/pathb-structure.rb scripts/pathb-ssa.rb scripts/pathb-egraph.rb ||
     { echo "FAIL mrbbc pathb_structure: bundling failed"; exit 1; }
   cases=build/bc2cpp/pathb_structure.mrbbc.cases
-  RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-structure.bundle.rb \
+  RUBY=$ruby_bin world_cases > "$cases" || { echo "FAIL mrbbc pathb_structure: making the cases failed"; exit 1; }
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script build/bc2cpp/pathb-structure.bundle.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "$(ls -S build/bc2cpp/pathb_structure_in/*.ssa | head -1)" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_structure: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_structure"

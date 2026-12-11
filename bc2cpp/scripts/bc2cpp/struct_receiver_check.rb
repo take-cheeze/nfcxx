@@ -18,7 +18,7 @@ suite = FixtureCheck.new('struct_receiver_check')
 suite.require_mrbc!
 # The fixtures declare no RBS; the repository's signatures name engine classes these fixtures lack.
 ENV['BC2CPP_SIG_DIRS'] = ''
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 check = suite.method(:check)
 
 SNIPPET = <<~RUBY

@@ -20,23 +20,22 @@ root=$PWD
 world_cases() {
   in=build/bc2cpp/pathb_ssa_qbe_in
   rm -rf "$in"; mkdir -p "$in"
-  for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-    b=$(basename "$ir" .ir)
-    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || { rm -f "$in/$b.ssa"; continue; } # the converter refuses some inputs
-    # The optimized form too, except for the multi-megabyte goldens, whose optimized runs crash the compiled build with a
-    # segmentation fault where the interpreter is fine (the garbage collector under that allocation load, not the script).
-    [ "$(wc -c < "$in/$b.ssa")" -lt 1000000 ] && "${RUBY:-ruby}" scripts/pathb-egraph.rb "$in/$b.ssa" > "$in/$b.opt.ssa" 2>/dev/null
-  done
-  : > "$accepted"
-  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
-    # The host run says whether the emitter takes the module: a refusal is an uncaught exception (marked with !).
-    if "${RUBY:-ruby}" scripts/pathb-ssa-qbe.rb "$f" > /dev/null 2>&1; then echo "$f"; echo "$f" >> "$accepted"; else echo "!$f"; fi
-  done
+  # pathb-ssa.rb on each IR (the converter refuses some inputs: no .ssa), and the optimized form too (pathb-egraph.rb), except
+  # for the multi-megabyte goldens, whose optimized runs crash the compiled build with a segmentation fault where the
+  # interpreter is fine (the garbage collector under that allocation load, not the script). On every core.
+  "${RUBY:-ruby}" tests/bc2cpp/pathb_ssa_inputs.rb convert "$in" --opt-under 1000000 \
+    $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort) || return 1
+  # The host run says whether the emitter takes the module: a refusal is an uncaught exception (marked with !).
+  local probed
+  probed=$("${RUBY:-ruby}" tests/bc2cpp/pathb_ssa_inputs.rb accepts pathb-ssa-qbe.rb $(find "$in" -name '*.ssa' | LC_ALL=C sort)) ||
+    return 1
+  printf '%s\n' "$probed"
+  printf '%s\n' "$probed" | grep -v '^!' > "$accepted"
   echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_ssa_qbe: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
@@ -45,8 +44,8 @@ if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
     scripts/pathb-nothrow.rb || { echo "FAIL mrbbc pathb_ssa_qbe: bundling failed"; exit 1; }
   cases=build/bc2cpp/pathb_ssa_qbe.mrbbc.cases
   accepted=build/bc2cpp/pathb_ssa_qbe.mrbbc.accepted
-  RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-ssa-qbe.bundle.rb \
+  RUBY=$ruby_bin world_cases > "$cases" || { echo "FAIL mrbbc pathb_ssa_qbe: making the cases failed"; exit 1; }
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script build/bc2cpp/pathb-ssa-qbe.bundle.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "$(ls -S $(cat "$accepted") | head -1)" --bench-status 0 --repeat 1 --chdir "$root" ||
     { echo "FAIL mrbbc pathb_ssa_qbe: the cases differ"; exit 1; }
@@ -76,7 +75,7 @@ jobs=$(nproc 2>/dev/null || echo 4)
 
 cases=build/bc2cpp/pathb_ssa_qbe.cases
 accepted=build/bc2cpp/pathb_ssa_qbe.accepted
-world_cases > "$cases"
+world_cases > "$cases" || { echo "FAIL bc2cpp pathb-ssa-qbe: making the cases failed"; exit 1; }
 
 # The script world takes one file: the script and the scripts it loads with require_relative, bundled.
 bundle=build/bc2cpp/pathb-ssa-qbe.bundle.rb

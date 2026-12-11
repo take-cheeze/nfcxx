@@ -30,6 +30,10 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
   - `pack_matmul_nbits` repacks the weight straight from `MatMulNBits`' bytes into the kernel's tile-major codes and fp16
     scale lanes. The result is `pack_int4_hmx`'s layout, computed a 32-column block at a time from byte strings. A
     2560 x 20480 weight takes about 20 s in Ruby.
+  - The repack runs when `DSPGraph.emit` writes `blob.bin` (a region's data may be a lambda), and an initializer of 1 MB or
+    more in an external data file is read from it each time it is used (`OnnxModel::Tensor#data`), so a model's weights are
+    never all in memory: PLaMo 3's 1.39 GB program compiles in 0.36 GB (was 6.9 GB). `blob.bin` and the `tghx` are written
+    region by region and file by file.
   - Its input and output are fp16 on the device (the fork's `GEMM_FP16`), with HVX conversions to and from the float32
     values around it. A conversion runs on the thread pool when each of the 4, 3 or 2 threads gets at least 16K elements
     and the threads divide its rows; this is the fork's `apply_threads` with its v68+ `thread_min_elems`.
@@ -43,12 +47,28 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     that share a key head).
   - `RMSNormalization` and `Softmax` over the last axis, `RotaryEmbedding` (opset 23, `interleaved` 0, the whole head, `[B,
     H, S, D]`), `ArgMax` over the last axis, `Cast` of int64 to float.
+  - Attention: `Softmax(q @ k * scale + mask) @ v`, where the scores' only reader is the softmax and the softmax's only
+    reader is a `MatMul` with a key / value head's values (`[g, 1, n, d]`), is one kernel. Each tile of 4 query rows reads
+    its mask rows and computes only the 32-key blocks any of them leaves open (a mask value above -1e6), with an `l2fetch`
+    of those blocks' keys and values. The skipped keys' softmax weights would be exp(-87) (the exp's clamp), below float
+    resolution beside the row's largest weight, 1. A row masked entirely takes every block, as the three kernels do. On the
+    Q8B, PLaMo 3's layer (4 key heads of 6 query heads, 8 rows, 256 slots): 425 us as three kernels; fused 112 us over a
+    28-key prefix, 324 us with every key open. Values per query head fall back to the three kernels.
+  - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
+    only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
+    `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
+  - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
+    independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
   - A kernel whose work is at least 8K elements splits its rows over the program's 4-thread pool.
   - HVX has no float division, square root or exp: a reciprocal is a bit estimate and three Newton steps, 1/sqrt the same
     with four, exp is 2^n times a degree-7 polynomial. These run in qf32 with IEEE operands at every multiply: v68's qf32
     `vmpy` loses precision on the unnormalized result of a qf32 add or subtract (a sigmoid came out 0.81 for 0.74 before).
     The relative error is about 3e-6 against float32.
+  - A qf32 add or subtract is not exact even on integers: `x + 0 * 1` comes back -0.9999999 for -1 and 1.0000001 for 1
+    (measured on the Q8B). `Cast` float -> int64 therefore takes a value within 8 units in the last place of an integer as
+    that integer and truncates the rest; plain truncation turned the `--loop` graph's padding position -1 into 0 (its rows
+    then wrote cache slot 0) and could turn a token id into its neighbour.
 
 Any other op stops the compile with the op's name.
 

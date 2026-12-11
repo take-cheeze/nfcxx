@@ -75,7 +75,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
   ENV.fetch('MRBBC_VALUES', '8 4 16').split.each do |value|
     abort 'MRBBC_VALUES must contain only 8, 4 or 16' unless %w[8 4 16].include?(value)
     base = File.join(dir, "library#{value}")
-    ir = run.call(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--backend=mrbbc',
+    ir = run.call(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                   "--mrbbc-value=#{value}", '--mrbbc-export-i64=sum', '--mrbbc-export-i64=divide', File.join(test_dir, 'library.rb'))
     File.write("#{base}.ir", ir)
     File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))

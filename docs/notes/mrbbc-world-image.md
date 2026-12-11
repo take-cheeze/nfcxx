@@ -195,9 +195,40 @@ allocations. The test restores under `MRBBC_GC_THRESHOLD=1`.
 - the refusals (`refuse/*.rb`, an entry never called, `--sym-ids`);
 - the startup of `heavy.rb`, booted and restored, which it prints.
 
+optcarrot's native route, in the mrbbc-worlds CI job, restores a real program (above).
+
+## A game from its image: optcarrot
+
+optcarrot's native route (`tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc`,
+`bc2cpp/tools/optcarrot_probe/mrbbc_run.rb`) runs the emulator from an image after its booted run:
+1. `scripts/mrbbc-world-image.rb` runs the bundle in nfcast-rb until `Optcarrot::NES#run` starts. By then the class bodies
+   have run, and `Optcarrot::NES.new` has read the ROM and built the CPU's and the PPU's tables.
+2. The image and its IR make a second executable (`ScriptWorldMrbbcBuild.build` with `ir:` and the `--embed` file in
+   `extra_c:`).
+3. That executable starts at `NES#run`, and its video checksum must be the booted one's. The restore checks the IR's
+   digest (`MRBBC_WORLD_RESTORE_PROGRAM`).
+4. A one-frame image of the same IR times the start. The same executable boots (`MRBBC_WORLD_RESTORE=0`) and restores,
+   and the two must give the same checksum.
+
+The ROM and the frame count are in the image, as the boot read them, so an image serves one ROM and one frame count.
+`OPTCARROT_MRBBC_IMAGE=0` leaves this out.
+
+| | |
+|---|---|
+| the image | 8.8 MB, taken in about 5 s |
+| one frame, booted | about 200 ms |
+| one frame, from the image | about 75 ms |
+| the 180 frames | the same checksum (59662), at about the same frames per second |
+
+Most of the image is the emulator's tables and the ROM. Restoring it allocates and fills every object, which is where the
+75 ms goes.
+
+`--embed` writes the bytes as C string literals, not as a list of numbers. A C compiler reads optcarrot's image that way
+in under a second, where the list of numbers took 12 s.
+
 ## Limits and next steps
 
-- The bc2cpp backend (`bc2cpp --backend=mrbbc`) still lowers every irep and links the boot's code. The method bodies the
+- The bc2cpp backend (`bc2cpp`) still lowers every irep and links the boot's code. The method bodies the
   boot alone ran could be left out of a restored program. The world dump's `entered` list names them.
 - The image is restored by allocating and filling each object, which costs time in proportion to the heap. An image laid
   out as the heap itself, with static data for read-only objects, would start faster still.

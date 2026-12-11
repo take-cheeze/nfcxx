@@ -30,6 +30,7 @@ static inline nfcr_i64 nfcr_add(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfc
 static inline nfcr_i64 nfcr_sub(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfcr_u64)a - (nfcr_u64)b); }
 static inline nfcr_i64 nfcr_mul(nfcr_i64 a, nfcr_i64 b) { return (nfcr_i64)((nfcr_u64)a * (nfcr_u64)b); }
 static inline nfcr_i64 nfcr_neg(nfcr_i64 a) { return (nfcr_i64)(0u - (nfcr_u64)a); }
+static inline nfcr_i64 nfcr_iabs(nfcr_i64 a) { return a < 0 ? nfcr_neg(a) : a; }  // math.abs: the most negative integer stays
 
 // `a // b` and `a % b` for B != 0 (the caller raises the error for a zero divisor): the quotient rounds towards minus infinity,
 // the remainder takes the sign of the divisor, and a divisor of -1 neither traps nor overflows.
@@ -54,6 +55,13 @@ static inline nfcr_i64 nfcr_shl(nfcr_i64 x, nfcr_i64 y) {
   return (nfcr_i64)((nfcr_u64)x >> (-y));
 }
 static inline nfcr_i64 nfcr_shr(nfcr_i64 x, nfcr_i64 y) { return nfcr_shl(x, (nfcr_i64)(0u - (nfcr_u64)y)); }
+// `x ~>> y` (LuaJIT 3.0): the arithmetic shift right; a count of 63 or more fills with the sign, a negative count shifts left (the
+// interpreter's shift_arith).
+static inline nfcr_i64 nfcr_sar(nfcr_i64 x, nfcr_i64 y) {
+  if (y < 0) return y <= -64 ? 0 : (nfcr_i64)((nfcr_u64)x << (-y));
+  if (y >= 63) return x < 0 ? -1 : 0;
+  return x >> y;
+}
 
 // ---- floats ------------------------------------------------------------------------------------------------------------------
 // `a % b`: C's fmod, moved to the sign of the divisor.
@@ -225,6 +233,11 @@ typedef struct nfcr_Ctx {
   nfcr_i64 rtag;       // the kind of a result that is an nfcr_N: 1 a float (the result is in W.d), 0 an integer
   nfcr_i64 tgt;        // a tail call of another function of the unit that runs next: 1 + its instance, 0 for none (see Gen::tail_jump)
   nfcr_W targ[24];     // its arguments: two words per parameter (an N takes two, as in the entry trampoline), at most 12 parameters
+  // A call of a native that has a tier signature (Native::tier_sig): ncall(cx, k, a, r) runs native K of the unit (its index among
+  // the unit's natives) with the arguments in A, two words each (the value, and its kind: 0 an integer, 1 a float, 2 a boolean),
+  // and puts the result in R the same way. Nonzero: the run must be abandoned (the engine has kept what the native did).
+  int (*ncall)(struct nfcr_Ctx* cx, nfcr_i64 k, const nfcr_W* a, nfcr_W* r);
+  void* host;          // the engine's, for ncall
 } nfcr_Ctx;
 
 #endif  // NFCAST_TIER_RT_H

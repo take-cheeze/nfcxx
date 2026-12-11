@@ -48,13 +48,35 @@ run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --warm --eval-ids prompt_and_fp
 Without the tinygrad fork, nfcxx compiles the same programs from standard ONNX ops (`docs/notes/uop-onnx-dsp.md`):
 
 ```sh
-export_q8b.py CHECKPOINT blkstd --chunk 6 --rows 8 --head 1 --std   # int4 DequantizeLinear, RMSNormalization, RotaryEmbedding, ...
-python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f; onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2])' \
-  blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx                       # each chunk: int4 DequantizeLinear + MatMul -> MatMulNBits
+export_q8b.py CHECKPOINT nb --chunk 6 --rows 8 --head 1 --std --nbits   # MatMulNBits, RMSNormalization, RotaryEmbedding, ...
 ../common/compile_nfcxx.rb nb/chunk_00_05.onnx tghx/chunk_00_05.tghx   # HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN
 ```
 
+Without `--nbits` the int4 matrices are standard `DequantizeLinear` + `MatMul`, and onnxsim fuses each pair into the same
+`MatMulNBits` (`python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f;
+onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2], save_as_external_data=True)' blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx`).
+The export writes the int4 weights to `chunk_*.onnx.data` as it makes them and keeps one layer's float32 weights at a time;
+`compile_nfcxx.rb` reads a weight from the external data when it packs it into `blob.bin`. For the whole decoder as one
+program (`--chunk 24`, 2026-12-11): the export takes 1.9 GB of memory (the rest of its RSS is the mapped checkpoint) and 33 s,
+where it took more than 6.9 GB before its save step and over 16 minutes (earlier builds needed caps above 14 GB); the compile
+takes 0.36 GB, was 6.9 GB; `--nbits` needs no fusion step. The artifact is byte-identical.
+
 The programs have the same inputs and outputs, so `run_q8b.py` runs them as it runs the fork's.
+
+`--chunk 24` makes the whole decoder one program (1.39 GB, 48 cache states: the worker sends their residency in a header).
+`compile_nfcxx.rb --keep-hmx` holds VTCM and the HMX context across runs (one such program per worker; ~0.2 ms a run).
+Measured on the 32 sentences (2026-12-10): 4 chunks 0.102 s a pass; one program 0.088 s (9.4 tokens/s), the same tokens.
+
+`export_q8b.py ... --scatter` (and `run_q8b.py --scatter`) writes the block's rows into the caches with ScatterElements at an
+int64 `wslot` instead of rewriting both whole caches every layer; a padding row repeats the last real row. nfcxx computes the
+attention as one kernel over the key blocks the mask leaves open. One program with both, 32 sentences (2026-12-10): 0.076 s
+a pass (10.8 tokens/s), the same tokens as above, teacher-forced 45 of 46 and 28 of 30 as before. Per pass on the device:
+the int4 GEMMs 60.6 ms (the weights at ~23 GB/s), attention 1.8 ms (12.5 as three kernels over all 256 slots), cache writes
+1.4 ms (4.0), SiLU * up 1.9 ms (4.5), ~6 ms between the 872 calls.
+
+`export_q8b.py ... --chunk 24 --std --loop` takes token ids and positions and makes the embedding (int8), masks and cache
+selectors on the device; `run_q8b.py --loop N` decodes N tokens a call. The tokens match, but it is not faster: one token a
+call runs at the one program's 0.088 s (before --scatter), and the steps after a stop token are wasted (16 a call: 6.2 tokens/s).
 
 `TOKENIZER_PYTHON` names a Python with the checkpoint's tokenizer dependencies (numba, transformers). The programs are 314,
 318, 318 and 464 MB, under the worker's 512 MB cap. The first run in a worker sends the empty caches in full (25 MB); later runs

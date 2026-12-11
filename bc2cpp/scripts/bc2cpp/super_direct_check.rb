@@ -12,7 +12,7 @@ require 'tmpdir'
 require_relative 'check_support'
 require_relative 'fixture_runtime'
 require_relative '../../tools/bc2cpp/initializer_tables'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 require 'set'
 
 ENV['BC2CPP_SIG_DIRS'] = ''

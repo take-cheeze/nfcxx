@@ -5,7 +5,14 @@ require 'fileutils'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
-require_relative '../../bc2cpp/tools/bc2cpp/world_root'
+require_relative '../../bc2cpp/tools/bc2cpp/bake_sources'
+
+legacy_entry = 'tools/bc2cpp/legacy_cpp'
+legacy_sources = bake("#{legacy_entry}.rb")
+abort 'missing legacy compiler in runner sources' unless legacy_sources.key?(legacy_entry)
+if legacy_sources.key?('tools/bc2cpp/bc2cpp') || legacy_sources.key?('tools/bc2cpp/backend')
+  abort 'the legacy runner includes the standalone bytecode command'
+end
 
 # Different tree/world roots and template text must not redirect or corrupt the compiler baked into the runner.
 build = File.join(BC2CPP_TREE_ROOT, 'build')

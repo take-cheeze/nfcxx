@@ -76,3 +76,103 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_loop():
+    """generate_loop against a stand-in --loop program whose next token is the input token + 1 (row 0 fed back on the
+    device), with a stop token: the same tokens as one call per step"""
+    import run_q8b as Q
+    rows, C = 8, 64
+    st = {}
+
+    def call(tokens, positions, iters):
+        if tokens is not None:
+            st["t"], st["p"] = tokens.copy(), positions.copy()
+        outs = []
+        for _ in range(iters):
+            nxt = st["t"] + 1
+            outs.append(nxt.copy())
+            st["t"] = st["t"].copy(); st["t"][0] = nxt[0]; st["p"] = st["p"].copy(); st["p"][0] += 1
+        return np.array(outs)
+
+    for steps in (1, 3, 8):
+        out, _ = Q.generate_loop(call, list(range(10, 21)), rows, C, 12, steps, eos={27})
+        assert out == list(range(21, 28)), (steps, out)
+    print("loop generation ok")
+
+
+if __name__ == "__main__":
+    test_loop()
+
+
+def test_scatter():
+    """scatter_inputs (export_q8b.py --scatter): a cache written row by row at wslot, padding rows repeating the last real
+    row, equals the wsel / wmask write (cache * (1 - wmask) + wsel @ rows) for single-sequence and batched blocks"""
+    import run_q8b as Q
+    from run_phone_spec import block_inputs
+    rng = np.random.default_rng(5)
+    rows, C = 8, 64
+    emb = rng.standard_normal((50, 3)).astype(np.float32)
+    cases = [block_inputs(emb[[4, 5, 6]], 10, rows, C), block_inputs(emb[list(range(8))], 0, rows, C),
+             Q.batch_inputs(emb, [(0, 5, 0), (0, 6, 1), (3, 7, 4), (1, 9, 0)], rows, C, 16)]
+    for hidden, pos, mask, wsel, wmask in cases:
+        sm = Q.slot_mask(mask, wsel, wmask)
+        h2, p2, m2, wslot = Q.scatter_inputs(hidden, pos, sm, wsel)
+        n = int(wmask.sum())
+        assert (h2[:n] == hidden[:n]).all() and (p2[:n] == pos[:n]).all() and (m2[:n] == sm[:n]).all()
+        assert all((x[n:] == x[n - 1]).all() for x in (h2, p2, m2, wslot))
+        cache = rng.standard_normal((C, 3)).astype(np.float32)
+        vals = h2  # the keys a row computes: a function of its hidden state, position and mask
+        want = cache * (1 - wmask) + wsel @ vals
+        got = cache.copy()
+        for r in range(rows):
+            got[wslot[r]] = vals[r]
+        assert (got == want).all()
+    print("scatter inputs ok")
+
+
+def test_nbits():
+    """export_q8b.std_mm writes the int4 weights to the external data file as it makes them: the DequantizeLinear form and the
+    MatMulNBits form (--nbits) both read back from it as q * s (MatMulNBits: [N, K / 128, 64] codes + 8, low nibble first)"""
+    import tempfile
+
+    import onnx
+    from onnx import helper as oh
+    from onnx import numpy_helper as onh
+
+    import export_q8b as E
+    import plamo3_onnx as P
+    rng = np.random.default_rng(7)
+    K, N = 256, 96
+    q = rng.integers(-8, 8, (K, N)).astype(np.int8)
+    s = rng.random((K // 128, N)).astype(np.float32)
+    want = (q.reshape(K // 128, 128, N) * s[:, None, :]).reshape(K, N)
+    for nbits in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            b = P._Builder()
+            b.nbits, path = nbits, os.path.join(d, "m.onnx")
+            b.ext = (open(path + ".data", "wb"), "m.onnx.data")
+            E.std_mm(b, "x", "w0", q, s)
+            E.std_mm(b, "x", "w1", q[:, : N // 2], s[:, : N // 2])  # a second tensor at the next aligned offset
+            b.ext[0].close()
+            g = oh.make_graph(b.nodes, "t", [], [], b.inits)
+            onnx.save(oh.make_model(g), path)
+            m = onnx.load(path)
+            t = {x.name: onh.to_array(x) for x in m.graph.initializer}
+            for name, n in (("w0", N), ("w1", N // 2)):
+                if nbits:
+                    codes = t[name + "_nbits"].reshape(n, K // 2)
+                    u = np.stack([codes & 15, codes >> 4], axis=-1).reshape(n, K).astype(np.int16) - 8
+                    sc = t[name + "_nbits_scales"].reshape(n, K // 128)
+                    got = (u.reshape(n, K // 128, 128) * sc[:, :, None]).reshape(n, K).T
+                else:
+                    got = (t[name + "_q"].astype(np.float32).reshape(K // 128, 128, n) * t[name + "_s"][:, None, :]).reshape(K, n)
+                assert (got == want[:, :n]).all(), (nbits, name)
+            ops = [(x.op_type, x.domain) for x in m.graph.node]
+            assert ops == ([("MatMulNBits", "com.microsoft")] * 2 if nbits else [("DequantizeLinear", ""), ("MatMul", "")] * 2), ops
+    print("int4 weights in external data ok (DequantizeLinear and MatMulNBits)")
+
+
+if __name__ == "__main__":
+    test_scatter()
+    test_nbits()

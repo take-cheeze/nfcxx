@@ -1,0 +1,9 @@
+207
+false	nav_errors.lua:9: attempt to index a nil value (field 'a')
+false	nav_errors.lua:11: attempt to index a number value (local 'q')
+false	nav_errors.lua:13: attempt to index a nil value (field 'a')
+false	nav_errors.lua:15: attempt to perform arithmetic on a nil value (field 'b')
+false	nav_errors.lua:17: attempt to perform arithmetic on a nil value (field '?')
+false	nav_errors.lua:19: attempt to perform arithmetic on a nil value (global 'gg_undefined')
+true	fine
+false	nav_errors.lua:23: attempt to call a number value (method 'm')

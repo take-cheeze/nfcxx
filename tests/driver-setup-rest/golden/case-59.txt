@@ -1,4 +1,4 @@
-== case 59:  -shared --freestanding a.cpp -o a.so
+== case 59: NFCXX_BACKEND=gcc   -shared --freestanding a.cpp -o a.so
 -- status: 1
 -- stdout
 -- stderr

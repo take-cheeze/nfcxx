@@ -21,8 +21,11 @@
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
 # MRBBC_LOWER_FLAGS goes to the lowering of each value and runtime-error program (for example "--no-ic --sym-ids", the
 # Wio firmware's forms).
-# MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
+# MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress) in the programs under test (not in the emitters, which
+# scripts/mrb.rb may run as mrbbc-compiled programs too); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address; -DMRBBC_SEPARATE_GEMS=1 compiles the gem parts apart).
+# RT_LIBS goes to the end of each program's link (for -DMRBBC_GC_MMTK=1: tools/mmtk-mrbbc's archive -lpthread -ldl; or
+# tests/mrbbc/mmtk/run.sh, which builds the archive and sets both).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
 # as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
 # cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
@@ -62,9 +65,10 @@
 # meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
-# private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
+# sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
 # visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
 # from a self that is a kind of its owner (the pinned mruby 4.0 refuses it).
 # enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as
@@ -117,6 +121,7 @@
 # visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
 # method (the pinned mruby counts it).
 # obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or instance_variable_get/set).
+# string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
@@ -128,9 +133,12 @@ dir=$root/tests/mrbbc/lower
 # mrbc_rb starts once per program: when MRBC is not given, it runs under the fast Ruby start (--disable-gems and the
 # bundle's load path when this suite runs under bundle exec; bc2cpp/tools/script_world/reference_ruby.rb): ~80 ms, not ~190.
 mrbc_cmd=()
+mrbc_batch=
 if [ -z "${MRBC:-}" ]; then
   MRBC=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb
   eval "mrbc_cmd=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
+  # the programs are compiled up front by bin/mrbc_rb_batch (mrbc_rb in-process, one Ruby per job; see "precompile" below)
+  mrbc_batch=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb_batch
 fi
 mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
@@ -146,7 +154,7 @@ qbe_emit() {
   if [ -n "$qbe_emit_exe" ]; then
     env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
   else
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$@"
   fi
 }
 # The C emitter of MRBBC_BACKEND=c, the same way: its native build (--script=pathb-c-emit) when built and fresh, else
@@ -156,11 +164,12 @@ c_emit() {
   if [ -n "$c_emit_exe" ]; then
     env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
   else
-    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
+RT_LIBS=${RT_LIBS:-}
 TARGET=${MRBBC_TARGET:-host}
 BACKEND=${MRBBC_BACKEND:-qbe}
 C_CFLAGS=${MRBBC_C_CFLAGS:--O1}
@@ -214,8 +223,11 @@ if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && [ ! -x "$Q
   exit 77
 fi
 
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" \
-  "$src/mrbbc_lower_main.cpp" || exit 1
+# The lowerer under test (build_lower.sh: -O1, warnings as errors; a build of the same sources is kept and copied), built
+# in the background while the runtime, the nfcast-rb host and the programs' RITE are made; waited for before the programs.
+"$dir/build_lower.sh" "$work/lower" &
+lower_pid=$!
+nfcast_pid=
 # Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
@@ -234,13 +246,17 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts"), then linked into the one
   # object the programs link (a relocatable link: each part's strong definitions take the place of mrbrt.c's weak ones)
+  # (the parts compiled at once; any failure fails the suite, as before)
   parts=()
+  part_pids=()
   for src in "$rt/mrbrt.c" "$rt"/mrbrt_gem_*.c; do
     obj="$work/rt_$(basename "$src" .c).o"
     # shellcheck disable=SC2086
-    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$obj" "$src" || exit 1
+    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$obj" "$src" &
+    part_pids+=($!)
     parts+=("$obj")
   done
+  for pid in "${part_pids[@]}"; do wait "$pid" || exit 1; done
   # shellcheck disable=SC2086
   $CC $TFLAGS -r -nostdlib -o "$work/mrbrt.o" "${parts[@]}" || exit 1
 else
@@ -254,14 +270,17 @@ if [ "$BACKEND" = nfcast-rb ]; then
   if [ -z "${NFCAST_RB:-}" ]; then
     NFCAST_RB=$work/nfcast-rb
     # the runtime as the suite's programs link it: without libuv (the *_unhosted programs check its NotImplementedError)
-    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null || exit 1
+    # (in the background, with the lowerer; waited for before the programs)
+    NFCAST_RB_UNHOSTED=1 ruby "$root/scripts/nfcast-rb-build.rb" "$NFCAST_RB" > /dev/null &
+    nfcast_pid=$!
   fi
 fi
 
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
-  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
+  # precompiled (mrbc_rb_batch), or compiled here: a program the batch did not compile gets mrbc_rb's own run and message
+  [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
   # shellcheck disable=SC2086
@@ -280,7 +299,7 @@ build() {
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
     # shellcheck disable=SC2086
-    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm \
+    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS \
       || { echo "link"; return 1; }
     return 0
   fi
@@ -288,7 +307,7 @@ build() {
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
-  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm || { echo "link"; return 1; }
+  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.
@@ -403,7 +422,8 @@ run_rterr() {
 run_err() {
   local rb=$1 res=$2 base status first
   base=err_$(basename "$rb" .rb)
-  mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
+  [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 ||
+    { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
   "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
   if [ "$status" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.out" ]; then
     printf 'FAIL %s: status %s, stderr [%s]\n' "$base" "$status" "$(head -n 1 "$work/$base.err")" > "$res"
@@ -422,6 +442,31 @@ run_err() {
     printf 'OK\n' > "$res"
   fi
 }
+
+# precompile: mrbc_rb starts in ~80 ms and compiles a program in a few, so the suite's ~1200 starts were most of its Ruby time.
+# mrbc_rb_batch compiles every program of the run (the same list and names as the loops below) with MrbcRb::Cli.run in
+# $jobs Ruby processes, each a share of the list; a program it does not compile is left to build and run_err, which run
+# mrbc_rb on it as before (so a refusal is reported the same way). The RITE bytes are the same as one mrbc_rb per program.
+if [ -n "$mrbc_batch" ]; then
+  : > "$work/mrbc_batch.list"
+  for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
+    case $rb in
+      "$dir"/rterr/*) base=rterr_$(basename "$rb" .rb) ;;
+      "$dir"/err/*) base=err_$(basename "$rb" .rb) ;;
+      *) base=$(basename "$rb" .rb) ;;
+    esac
+    [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+    printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
+  done
+  batch_pids=()
+  for ((i = 0; i < jobs; i++)); do
+    awk -v n="$jobs" -v i="$i" 'NR % n == i' "$work/mrbc_batch.list" | "${mrbc_cmd[@]}" "$mrbc_batch" &
+    batch_pids+=($!)
+  done
+  wait "${batch_pids[@]}"
+fi
+wait "$lower_pid" || exit 1
+[ -z "$nfcast_pid" ] || wait "$nfcast_pid" || exit 1
 
 fail=0
 n=0
@@ -514,6 +559,22 @@ if "$MRBC" -o "$work/flat.rite" "$work/flat.rb" > /dev/null 2>&1 &&
   fi
 else
   echo "FAIL flat dispatch: the lowering of --flat-dispatch failed"
+  fail=1
+fi
+
+# --no-ic: a new of a class with a simple initializer has no per-site cell (mrbbc_sinitc) in static data, and no code tracks
+# the instances that do not escape (mrbbc_esc_*, mrbbc_obj_dead); without it, the new has its cell and the tracking is there.
+printf 'class P\n  def initialize(x, y)\n    @x = x\n    @y = y\n  end\n  def sum = @x + @y\nend\ndef f(n) = P.new(n, 2).sum\nf(1)\n' > "$work/sinit.rb"
+if "$MRBC" -o "$work/sinit.rite" "$work/sinit.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/sinit.rite" > "$work/sinit.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic "$work/sinit.rite" > "$work/sinit_noic.ir"; then
+  if ! grep -q '"mrbbc_sinitc' "$work/sinit.ir" || ! grep -qE '"mrbbc_(esc_|obj_dead)' "$work/sinit.ir" ||
+    grep -qE '"mrbbc_(sinitc|esc_|obj_dead)' "$work/sinit_noic.ir"; then
+    echo "FAIL no-ic sinit: the simple new's cell and the escape tracking are expected without --no-ic and not with it"
+    fail=1
+  fi
+else
+  echo "FAIL no-ic sinit: the lowering failed"
   fail=1
 fi
 

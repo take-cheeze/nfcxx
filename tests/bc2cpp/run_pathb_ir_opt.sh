@@ -26,16 +26,16 @@ world_cases() {
     echo "--inline -"                                            # stdin, explicitly
     echo "!tests/pathb-ir-opt/no_such_file.ir"                   # an uncaught exception: the report without its backtrace
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_ir_opt: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_ir_opt.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-ir-opt.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-ir-opt.rb \
     --tail 'unless $pathb_ir_opt_lib\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--inline --sroa tests/pathb-ir-opt/helper.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ir_opt: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_ir_opt"

@@ -108,7 +108,7 @@ Dir.mktmpdir('mrbbc-discourse') do |dir|
     %w[array_reject_no_block array_reject_arity].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, result = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                      '--backend=mrbbc', "--mrbbc-value=#{value}",
+                                      "--mrbbc-value=#{value}",
                                       File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
       raise "#{name} must refuse: #{out} #{err}" unless result.exitstatus == 3 && out.empty? && err.include?('refused:')
       iterator_checks += 1

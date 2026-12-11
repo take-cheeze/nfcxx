@@ -1,0 +1,1 @@
+- mrbbc: Float locals stay unboxed in a function with one rescue (and a Float returned from its protected region is given unboxed), Float locals that blocks set with `s += x * k` keep a private box written in place instead of a new box per step, and the blockless `Array#sum` takes Floats (summing an Array's unboxed items without boxing them).

@@ -740,8 +740,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_v
   mrbbc_setconst(&mod, nfcx_sym_name(sym), &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(nfcx_sym_name(sym)) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, nfcx_sym_name(sym)) != 0;
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
@@ -769,13 +769,13 @@ static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const 
   mrb_value o, v;
   if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, name);
   o = nfcx_class_value(outer);
-  mrbbc_getmcnst(&v, &o, name);
+  mrbbc_getmcnst_dyn(&v, &o, name);
   return nfcx_class_of_value(v);
 }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
   mrb_value out;
   (void)M;
-  mrbbc_getmcnst(&out, &mod, name);
+  mrbbc_getmcnst_dyn(&out, &mod, name);
   return out;
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
@@ -783,8 +783,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, 
   mrbbc_setconst(&mod, name, &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char *name) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(name) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, name) != 0;
 }
 inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];

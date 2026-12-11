@@ -47,7 +47,9 @@ struct TierView {
     // table elements, only the specialized array-part nodes (IndexArr, SetIndexArr): an element read, kids = {table, key}; a store
     // (a statement), kids = {table, key, value}. The JIT reads and writes the array part directly (docs/notes/ast.md, "JIT").
     K_INDEX,
-    K_SETINDEX
+    K_SETINDEX,
+    K_CONTINUE,  // LuaJIT 3.0's `continue` (docs/notes/luajit.md): the end of the body of the innermost loop
+    K_COND       // LuaJIT 3.0's `c ? a : b`, an expression: kids = {c, a, b}
   };
   Kind kind = K_NONE;
   int line = 0;

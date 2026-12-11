@@ -19,7 +19,7 @@ File.open(ARGV.fetch(0), 'wb') do |file|
   cases.each { |args| file.puts JSON.generate(args.map { |arg| [arg].pack('m0') }) }
 end
 RUBY
-"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
+"$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb \
   --script scripts/nfcxx-sanitize-main.rb --source scripts/nfcxx-sanitize-core.rb \
   --reference-script scripts/nfcxx-sanitize.rb --tail 'nfcxx_sanitize_run(ARGV)\n' \
   --entry 'nfcxx_sanitize_run(ARGV)' --cases-format base64-json --cases "$work/cases" \

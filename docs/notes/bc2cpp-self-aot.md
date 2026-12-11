@@ -8,7 +8,7 @@
 4. Install those translated methods after loading the same source graph, then run bc2cpp.
 
 The bytecode runner (`scripts/setup-bc2cpp.sh`) runs the compiler's baked bytecode without installing self-generated
-C++. `scripts/bc2cpp` runs this image instead when it is built and fresh, and the bytecode runner otherwise
+C++. `scripts/bc2cpp-legacy` runs this image instead when it is built and fresh, and the bytecode runner otherwise
 ([Default route](#default-route)).
 As with other bc2cpp programs, methods using unsupported constructs retain their bytecode implementation. The
 initial image translates 4,387 methods and leaves 802 on the VM; this is not a claim that every instruction is AOT.
@@ -33,8 +33,12 @@ The executable path is printed on stdout; progress goes to stderr and detailed l
 `BC2CPP_BUILD_JOBS` defaults to 8; `BC2CPP_SELF_CXX` defaults to this repository's `nfcxx`.
 Use separate build directories when changing the C++ compiler, backend or ABI flags.
 The native builds use Rake's multitask mode so independent prerequisites actually run concurrently;
-the job count bounds those workers. Changing `BC2CPP_BUILD_JOBS` reuses the generated C++ instead of
-rerunning the Ruby self-compiler.
+the job count is the number of those workers (Rake gets `-j` one higher, as its `-j N` runs N - 1 pool threads), and
+the bundled Onigmo's `make` gets the same count. Changing `BC2CPP_BUILD_JOBS` reuses the generated C++ instead of
+rerunning the Ruby self-compiler. The generation runs with Ruby's heaps started at about their final size (the
+`RUBY_GC_*` settings in `build.rb`, which the caller's own `RUBY_GC_*` override, recorded under `gc` in
+`generation/host.json`); they change no output, so they are not part of the generation's cache key.
+[Where the step's time goes](bc2cpp-self-performance.md#self-build-step-time) has the phases measured on 4 cores.
 
 Generation is cached by the host Ruby version, the Prism and RBS versions, source and header contents (and every bc2cpp
 tool source), configured runtime defines, the explicit self-build settings, and the interpreter and front-end variables
@@ -66,7 +70,7 @@ and compiled-compiler runtime checks.
 
 ## Default route
 
-`scripts/bc2cpp` picks its executable with `BC2CPP_RUNNER`, as the nfcxx driver picks its compiled helpers
+`scripts/bc2cpp-legacy` picks its executable with `BC2CPP_RUNNER`, as the nfcxx driver picks its compiled helpers
 (`scripts/nfcxx-mrbbc.rb`):
 
 | `BC2CPP_RUNNER` | Runs |
@@ -75,7 +79,7 @@ and compiled-compiler runtime checks.
 | `bytecode` | the bytecode runner |
 | `self` | this image; exits with status 2 and the reason when it is missing, stale or cannot honor the caller's settings |
 
-`scripts/bc2cpp` never builds the image (that needs CRuby 4); build it with `scripts/setup-bc2cpp-self.sh`, which leaves
+`scripts/bc2cpp-legacy` never builds the image (that needs CRuby 4); build it with `scripts/setup-bc2cpp-self.sh`, which leaves
 `scripts/bc2cpp-self` as before (build, then run). In the self route the image's own native `mrbc` is the `MRBC`
 fallback, `BC2CPP_MRUBY` is the image, and the closed-world variables pass through unchanged, as in
 `scripts/bc2cpp-self`; a caller's `MRBC` wins in both routes.
@@ -108,10 +112,10 @@ regenerates it under that key.
 with the setting named. A stale image is reported on stderr in one line (quiet with `BC2CPP_RUNNER=bytecode`); a
 checkout that never built one is silent, so it behaves exactly as before. `tests/bc2cpp/runner_route.rb` checks
 the routes and every stale case against a stub image; the `self-aot` CI job also checks that the image it just built
-is the one `scripts/bc2cpp` picks.
+is the one `scripts/bc2cpp-legacy` picks.
 
 **Measured (December 8, 2026; 4-core Linux x86-64 shared with other jobs, CRuby 4.0.6 + YJIT, nfcxx gcc backend,
-`BC2CPP_BUILD_JOBS=4`).** The image translated 6,584 methods and left 76 on the VM. Through `scripts/bc2cpp`, both
+`BC2CPP_BUILD_JOBS=4`).** The image translated 6,584 methods and left 76 on the VM. Through `scripts/bc2cpp-legacy`, both
 generations of two script worlds (`pathb_wgsl_emit`, `pathb_ir_opt`: the full scan and the `ONLY_OWNERS` run) were
 byte-identical across CRuby, `BC2CPP_RUNNER=bytecode` and `BC2CPP_RUNNER=self`: stdout and every
 `OUT_DIR/<OUT_SYMBOL>*` file (C++ shards, headers, unit list, bytecode). Compile time of the `pathb_ir_opt` scan

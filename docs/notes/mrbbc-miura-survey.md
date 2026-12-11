@@ -89,8 +89,8 @@ not overflow. Its main ideas:
 | Idea | How MMC does it | mrbbc |
 | --- | --- | --- |
 | SSA from RITE | `saa.rb`, `irep.rb` | mrbbc lowers instruction by instruction to Path B IR; QBE or the C compiler builds SSA from the memory slots it can prove local |
-| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **later**: mrbbc compiles one body per method; specialization would need a guarded dispatch, since mrbbc keeps an open world |
-| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | **later**: a natural extension of KnownInts from constants to "small integer" and "Float" facts |
+| polyvariant specialization | each method is inferred and generated once for each tuple of argument types ("tup") | **done** for the numeric kinds the type facts prove at a call site (see "Methods specialized by argument types" in `mrbbc-pathb.md`): the lookup's branch of the method calls an entry lowered with its parameters' facts, so the open world keeps the generic entry for every other path |
+| branch refinement | `nil?`, `is_a?` and `i < ary.size` narrow a variable's type on each branch | partly: small loops of arithmetic are versioned on their operands' types, with one guard per loop entry (`ver_loops`) |
 | unboxed numbers | `mrb_int` and `mrb_float2` locals in the C code | **next** for Float temporaries (below) |
 | escape analysis ("place" sets) | objects, Arrays and Procs that do not escape are `alloca`ed; objects returned one or two levels up are bump-allocated in the caller's area | **later**: the largest win on allocation-bound programs (vec, nn below), and the base for the `LAMBDA` and varargs ideas |
 | instance variables as C structs | a class's ivars become a fixed struct | no: mrbbc keeps mruby's open ivar tables; the accessor inline cache covers much of the cost |
@@ -194,10 +194,19 @@ In order of the expected gain on the programs above:
    table (its protected regions are functions of their own) or that a block reads, and Floats in Array elements and
    instance variables (nn, vec).
 2. **Type facts beyond constants**: **done** for "this register holds a small integer, an Integer or a Float" from
-   constants and arithmetic results, merged at joins (the catalog's guard removal). Not done: facts from a guard that
-   passed (MMC's branch refinement), which needs the code after the guard twice (one copy per outcome) or a loop
-   versioned on its operands' types; and, with Complex in the build, `Float op x` of an unproved `x` (it may be a
-   Complex).
+   constants and arithmetic results, merged at joins (the catalog's guard removal). A loop versioned on its operands'
+   types: **done** for small innermost loops of arithmetic (see "Loops versioned on their operands' types" in
+   `mrbbc-pathb.md`): one guard at the loop's entry (small integers, or Floats where the values meet Floats) enters a
+   fast copy whose `+ - *` leave for a slow copy on overflow, so the counters and sums stay proved there (mandel 137.5 M
+   to 109.4 M instructions, a `sum_to(n, step)` loop 210 M to 144 M). Runs of arithmetic outside such a loop, and branch
+   refinement on `is_a?`, `kind_of?`, `instance_of?` and `===` (a case's `when Integer` or `when Float`): **done** with the
+   same copies (see "Runs of arithmetic versioned on their operands' types" in `mrbbc-pathb.md`): one guard before the
+   run tests the value's own tag, so no lookup of the test's method is needed; a type test only gives the guess. A second
+   guess per loop (Float operands where the first guessed small integers with no evidence): **done** there too
+   (`sum_to(n, 0.5)` with unknown arguments: 324 M to 220 M instructions). Not done: `nil?`, `== nil` and truthiness
+   (no fact of `nil` or of a class would take out work yet), loops and runs that read Array items, instance variables or
+   call results (their copies would meet the plans keyed by pc), outer loops and loops with sends or blocks; and, with
+   Complex in the build, `Float op x` of an unproved `x` (it may be a Complex).
 3. **Escape analysis**, then stack or region allocation of objects that do not leave the frame (MMC), pooled
    non-escaping `LAMBDA`s, and one-element `*args` without an Array (the JIT). **Done** for literal arrays (see "Arrays
    that do not escape" in `mrbbc-pathb.md`): one allocation with inline items; no array at all for a literal whose only
@@ -232,10 +241,46 @@ In order of the expected gain on the programs above:
    is remade in place when the site runs again (81 M to 69 M instructions on its micro-benchmark). Floats that would
    escape into a box: **done** for those that cross calls and indexes, a method's Float return read by an operator, and
    Float instance variables set from an operator's result (see "Floats across calls" in `mrbbc-pathb.md`): vec allocates
-   1 Float instead of 220,001, nn 60,004 instead of 260,004. Not done: Float items of an Array, stack
-   allocation and scalar replacement of objects, the frame of a `map`, `select` or `reject` site on the stack, `BLOCK`
-   values reused, `*args` that a block builtin such as `each` walks or that is passed whole to a method that only
-   indexes it.
+   1 Float instead of 220,001, nn 60,004 instead of 260,004; **done** too for a method whose branches join at its
+   return, one that returns another such method's value, and a return after a rescue (see "Wider Float returns, and
+   rest parameters walked by a block builtin" there). Floats and Integers passed to a program method: **done** as facts,
+   not as unboxed doubles (see "Methods specialized by argument types" in `mrbbc-pathb.md`): a call site whose arguments
+   are proved numbers calls an entry of the method lowered with those facts (Mandelbrot 137.5 M to 110.1 M
+   instructions). Floats passed to such an entry unboxed: **done** (see "Float arguments passed unboxed, and cheaper
+   specialized calls" in `mrbbc-pathb.md`): the caller passes the double in a slot of its frame and makes no box, and
+   the entry keeps the parameter as an unboxed local (the micro-benchmark makes 7,198 Floats instead of 50,000; with
+   facts read by the unboxed operators and the send cache's inline hit fixed, Mandelbrot 106.1 M to 58.0 M
+   instructions). `*args` that a block builtin such as `each`, `map`, `inject` or
+   `sum` walks as an inlined loop, and a blockless `sum` of it: **done** there too (the loop reads the frame's
+   registers; the Array is made only for each's value when it is read). The frame of a method or the main program with
+   a `map`, `select` or `reject` site on the stack, and the loops of Hash and Range receivers (`map`, `select`,
+   `reject`, `sum`, `inject`, `each_with_index`, `each_with_object`, `any?`, `all?`, and Range#count): **done** (see
+   "Map frames on the stack, Hash and Range loops" in `mrbbc-pathb.md`; a Hash and Range micro-benchmark: 424 M to
+   236 M instructions, no closures or heap frames). Stack allocation of objects: **done** for an instance a method
+   makes and passes only to accessors and to bodies that only read it (see "Objects kept on the stack" in
+   `mrbbc-pathb.md`): it is made in a slot of the C frame and moves to the heap before any call the lookup resolves to
+   another method, and before any store or return, so its caches hit (a Vec2 micro-benchmark: 1,328 M to 999 M
+   instructions). An instance a callee makes as its last act and returns (`def add(o) = V.new(...)`): **done** (see
+   "Objects a callee makes in its caller's slot" in `mrbbc-pathb.md`): the caller asks the callee to make it in the
+   caller's slot (vec: 95.4 M to 87.7 M instructions, 3 objects allocated, none reused; a micro-benchmark of such callees:
+   1,557 M to 1,269 M). A sealed body that passes its parameters on to other sealed bodies, any levels down: **done** (see
+   "Sealed bodies that pass their parameters on" there; 923 M to 813 M on its micro-benchmark). Float items of an Array: **done** for the stores of an operator's result into a literal Array that
+   the runtime has not read (see "Float items of Arrays" in `mrbbc-pathb.md`): nn allocates 7 Floats instead of
+   60,004 (38.3 M to 33.4 M instructions). Float block results of the inline `sum`, `inject` and `map` loops, map's
+   results and `Array.new(n, 0.0)` with unboxed Float items, Float readers `def x = @x`, and the identity of copied Float
+   locals: **done** (see "Float block results and Float readers" in `mrbbc-pathb.md`; `sum { |x| x * 1.5 }` over 100
+   Floats: 402,100 to 4,100 Floats, 113.7 M to 50.6 M instructions). Float locals and a Float return in a function with one rescue, Float upvars that blocks set (a private box written in place), and the blockless `sum` of Floats: **done** (see "Floats across rescues and in blocks' upvars" in `mrbbc-pathb.md`; a Float loop with a rescue: 404,001 to 2,001 Floats, 41.4 M to 21.3 M instructions; `s += x * k` in each: 400,101 to 4,101 Floats). An operator method of objects (`a + b`), a callee that uses its new before returning it, an instance returned two or
+   more levels up, and stack objects in blocks and in the main program: **done** (see "Operators, return slots past the
+   last act, blocks and the main program" in `mrbbc-pathb.md`; a Vec2 operator micro-benchmark: 2,335 M to 1,215 M
+   instructions, 2 heap objects instead of 1,200,002). Not done: scalar replacement of objects, stack objects in blocks
+   with a nested block, in bodies with a catch table and in a main program that makes a closure, the 4-byte value of a
+   64-bit target, `BLOCK` values reused, a Float returned by a block to a loop other than sum, inject and map, Float
+   locals of a function with an ensure or several rescues. `*args` passed whole to a method that only indexes it, the
+   frame of a block with a `map`, `select` or `reject` site and a frame with a catch table on the stack, and a native
+   mark callback that reads an Array with unboxed Float items: **done** (see "Rest parameters passed to a method that
+   indexes them, map frames of blocks and of protected bodies" in `mrbbc-pathb.md`; 1,216 M to 861 M instructions and
+   900,000 Arrays to none on its micro-benchmark, and 1,355 M to 1,127 M, 500,000 heap frames and 100,000 closures to
+   none on the map-in-a-block one).
 4. **Liveness-pruned GC roots** (MMC's gctab): at a call, the GC scans only the live register slots. **Done** in another
    form (see "Live roots" in `mrbbc-pathb.md`): a register liveness pass over the bytecode CFG, and nil stores into the
    dead registers on the edges that enter or leave a loop and where a local dies, so the marker and the frame record stay
@@ -243,3 +288,38 @@ In order of the expected gain on the programs above:
 
 Item 3 (escape analysis) can build on the two whole-function passes that exist now: the type facts of item 2
 (`type_facts`) and the register liveness of item 4 (`live_clears`, `reg_use` in `mrb_lower.cpp`).
+
+## What is left
+
+The "Not done" parts of the plan above, gathered in one list, with what each would take. The instruction counts in the
+plan are the measure to compare against.
+
+### Types and narrowing
+
+- **`nil?`, `== nil` and truthiness**: a fact that a register is not nil, or not false, after such a test. No fact of
+  `nil` or of a class takes out work yet, so this waits on a consumer: a send whose receiver is proved not nil could
+  skip the nil check of the inline cache, or a guard after `x.nil?` could be dropped.
+- **Loops and runs that read Array items, instance variables or call results**: their copies would meet the plans keyed
+  by pc (the escape, Float-item and return-slot plans), so the versioned copies need those plans copied with them, or
+  keyed by copy.
+- **Outer loops, and loops with sends or blocks**: only small innermost loops of arithmetic are versioned now.
+- **`Float op x` of an unproved `x` with Complex in the build**: `x` may be a Complex, so the operator stays a send.
+
+### Floats
+
+- **The inner loops of nn and vec**: they read Floats from Array items and instance variables, which have no type fact
+  yet (the item above), so their arithmetic still checks tags on every operation even when nothing is boxed.
+- **Float locals of a function with an ensure or with several rescues**: one rescue is handled; more protected regions
+  or an ensure need the unboxed locals reboxed at each region's edges.
+- **A Float returned by a block to a loop other than the inline `sum`, `inject` and `map`**: for example `each` with an
+  accumulator in an upvar of a program method's block, or `select`'s and `count`'s block values.
+
+### Objects and frames
+
+- **Scalar replacement**: an object that does not escape kept as its instance variables in registers, with no object at
+  all. The stack objects of the plan are a step towards it; vec and nn would gain on the field reads and writes.
+- **Stack objects in blocks with a nested block, in bodies with a catch table, and in a main program that makes a
+  closure**: these frames now keep their objects on the heap.
+- **The 4-byte value of a 64-bit target** (`--value=4 --pointer=8`): stack objects are not made there yet.
+- **`BLOCK` values reused**: a `BLOCK` (as opposed to a `LAMBDA`) made again at the same site still allocates a new
+  closure each time.

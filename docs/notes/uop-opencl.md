@@ -70,7 +70,8 @@ With `OpenCLOptions::xmx` set and a device that has `cl_intel_subgroup_matrix_mu
 `ut::matmul`'s pattern in a Float32 ReduceSum over a Mul of two views. That needs one reduced axis K, one axis that only the
 first operand varies along (M), and one that only the second varies along (N). Other axes are batch axes, at the operands' own
 strides; a stride of 0 covers a key head shared by a group of query heads. When an operand has several M-only (or N-only)
-axes, the longest one is M and the rest are batch. The product needs M >= 8, N >= 16 and K >= 8.
+axes, the longest one is M and the rest are batch. The product needs M >= 4, N >= 16 and K >= 8 (4: decode attention, whose M is the query heads sharing a key head, 6 or 7 in
+Qwen2; DPAS computes 8 rows and the rest are masked).
 
 `OpenCLOptions::matmul` picks the operands' precision; the accumulation is Float32 in each:
 
@@ -87,7 +88,11 @@ precisions (64 x 128). Those need 256 registers per thread, which is an option o
 were 3-4 ms slower in that mode, so the large-tile kernels are a second program (`OpenCLProgram::source256`,
 `OpenCLKernel::grf256`). `NFCUOP_OPENCL_GEMM=TM,TN,WGM,WGN` overrides the tiles. On the layer's 2048 x 8960 x 1536 products,
 tf32 stays at about 22.5 TFLOPS with any tile; 16-bit goes from 15.5 (4 x 2) to 25.7 TFLOPS. Converting at load time without
-the larger tiles was no faster than tf32: the kernel is bound by its loads, not by DPAS.
+the larger tiles was no faster than tf32: the kernel is bound by its loads, not by DPAS. With 128 rows or fewer (decode, a
+row per draw) the 16-bit products take thinner tiles over more work-groups: 1 x 1 and 1 x 4 up to 8 rows, 2 x 1 and 2 x 2 up
+to 32, 2 x 1 and 4 x 1 up to 64, 4 x 1 and 4 x 1 up to 128, each within 8% of the best tile per shape over Qwen2 1.5B and 7B
+projections and lm_head (`x @ w^T`, w a 16-bit input). At 128 rows q/o_proj went from 42 to 22 us, down_proj from 230 to
+144, lm_head from 3.3 to 2.2 ms; at 16 rows the 1.5B projections are within 1.5x of the bandwidth floor.
 
 The loads are 2D block reads (`cl_intel_subgroup_2d_block_io`, `[2d A B]` in the label) when A is contiguous along K and B
 along N, which is the usual case after the stored transposes below. One message reads a whole tile into the DPAS layout, and
@@ -130,6 +135,19 @@ their operands the same way as they loaded them, so the outputs are the same bit
 held the kernel back: the 2048 x 8960 x 1536 projections went from 26 to 40 TFLOPS and the 2048 x 1536 x 8960 one from 34
 to 50. Outputs, inputs and nodes that another kernel reads stay Float32. `NFCUOP_OPENCL_NO_HALF=1` turns it off.
 
+The caller can move that boundary. `OpenCLOptions::half_inputs` names Float32 inputs it gives in 16 bits, in the products'
+format (`nfc_model_new2`'s last argument in the C API; the info reports them as float16 or bfloat16): a weight kept on the
+card in fp16, half the memory of its Float32 copy (7B's linears: 12 GiB instead of 24). Only 16-bit products may read such an
+input, each with a block read; render_opencl refuses it otherwise. Since a weight is usually B^T (`x @ w^T`) and cannot be
+copied in 16 bits first without a second 16-bit buffer, B^T is then read with the transposed 32-bit block read over pairs of
+k (`intel_sub_group_2d_block_read_transpose_32b_16r8x1c`, `B^T` on the product), no conversion. Against a Float32 weight with
+its `[t16]` copy (Qwen2 projections, T = 2048, fp16) the gradients ran 5-17% faster and the forward products 0-26% slower
+(the slowest: 18944 -> 3584 forward, 8.1 -> 10.3 ms); all eight projections of a 7B layer together 51.6 -> 49.9 ms, the same
+error. `OpenCLOptions::half_outputs` stores outputs in 16 bits, rounded to nearest even (an input given as an output is its
+copy, the 16-bit weight from its Float32 master): no other kernel may read them. Host `run()` takes and returns Float32 for
+both, rounding and widening on the host. A half input may not also be an output (a model that is the identity of an input
+is refused: multiply it by a runtime 1 for a Float32 copy).
+
 Tried and dropped: prefetching the next tiles (`intel_sub_group_2d_block_prefetch_*`, 1 to 8 steps ahead, every sub-group
 its own tiles) made the products 1.5-2x slower, with and without the 16-bit storage. Unrolling K by two steps, with both steps' loads issued first, spilled registers at 128 GRF and halved the
 throughput. With `-cl-intel-256-GRF-per-thread` (set through `NFCUOP_OPENCL_FLAGS`) it was still slower than one step.
@@ -161,6 +179,27 @@ The default is the first GPU of a platform whose name contains "Intel". Environm
 with several Level Zero cards, `ZE_AFFINITY_MASK=<n>` limits the driver to one. `NFCUOP_OPENCL_FLAGS` replaces the build options
 (`-cl-std=CL2.0 -cl-fp32-correctly-rounded-divide-sqrt`). `NFCUOP_OPENCL_SPILL=1` prints the bytes each kernel spills
 (Intel's `CL_KERNEL_SPILL_MEM_SIZE_INTEL`).
+
+## Device buffers and the C API (training loops)
+
+`OpenCLContext` is one device, context and in-order queue for several modules and the caller's buffers: a training loop keeps
+its weights, activations and accumulators on the card and runs graphs on them. `OpenCLModule::build(program, ctx)` allocates
+nothing; `run_buffers(in, out)` binds the caller's `cl_mem`s each run, and every module on the context uses one arena, the
+context's `scratch`, grown to the largest (they run one at a time on the queue). An output may be given an input's buffer when
+each element is computed from the same element of that input only (an accumulator `acc + g`).
+
+`lib/uop/nfcuop_capi.cpp` is the same as a C API (`nfc_ctx_open`, `nfc_alloc` / `nfc_write` / `nfc_read` / `nfc_zero`,
+`nfc_model_new(ctx, onnx, len, "fp16")`, `nfc_model_info` as JSON, `nfc_model_run`), built as a shared library by
+`tools/nfcuop-capi.sh`; an ONNX initializer is uploaded once and bound by the model. onnxsim's layer-wise trainer
+(`--backend nfcuop`) loads it through ctypes. Its gradients are computed unnormalized there: a Dr. GRPO loss divided by
+rollouts x max tokens (384000) puts them near 1e-12, below fp16's range, so the head's normalizer is 1 and the optimizer
+divides the accumulated gradients.
+
+`nfc_copy_rect` copies a 2D region between buffers (`clEnqueueCopyBufferRect`: rows of bytes at a source and destination
+pitch), `nfc_copy_rows` a list of source rows to consecutive destination rows. onnxsim's decode (`pocketrl_rollout.py`)
+uses them to append each step's keys and values to its cache column and to fetch fp16 embedding rows, which a Gather would
+lower to a one-hot reduction over the vocabulary. `NFCUOP_OPENCL_PROFILE=1` times every kernel of every run (each run
+then waits for its kernels) and prints each module's per-run kernel times when the module is freed.
 
 ## Not yet
 

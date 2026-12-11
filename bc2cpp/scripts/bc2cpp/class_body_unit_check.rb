@@ -16,7 +16,7 @@ require 'set'
 require 'tmpdir'
 require_relative 'check_support'
 require_relative 'fixture_runtime'
-require_relative '../../tools/bc2cpp/bc2cpp'
+require_relative '../../tools/bc2cpp/legacy_cpp'
 
 ROOT = BC2CPP_WORLD_ROOT
 suite = FixtureCheck.new('class_body_unit_check')

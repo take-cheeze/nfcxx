@@ -21,16 +21,16 @@ world_cases() {
   echo "tests/pathb-ir/asm_barrier.ir"                    # no output path: an IndexError, status 1
   echo "tests/pathb-ir/no_such_file.ir /dev/stdout"       # a missing file: an error, status 1
 }
-# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# The native route (tests/bc2cpp/run_worlds.rb): the script is the program, compiled by mrbbc, and the same
 # cases are compared with CRuby on it. It needs no world checkout or rake.
-if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   ruby_bin=${BC2CPP_RUBY:-ruby}
   "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
     { echo "FAIL mrbbc pathb_cil_emit: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_cil_emit.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-cil-emit.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-cil-emit.rb \
     --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "tests/pathb-ir/vla_bounds.ir /dev/stdout" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_cil_emit: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_cil_emit"

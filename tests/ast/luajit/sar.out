@@ -1,0 +1,6 @@
+60980143263554
+167431
+-4	16	-1	-1	0	1
+false	sar.lua:19: number has no integer representation
+false	sar.lua:20: attempt to perform bitwise operation on a table value
+sar

@@ -1,0 +1,1 @@
+- nfcpoly: `tests/poly/sys.cpp` runs its checks in PHP too (system calls, `native_call`, `Mem`, and the unbound context).

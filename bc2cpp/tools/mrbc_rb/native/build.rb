@@ -146,7 +146,7 @@ module MrbcRbNative
       env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => work, 'OUT_DIR' => work, 'OUT_SYMBOL' => 'program',
                  'BC2CPP_MRBBC_LOWER' => lower)
       ir = File.join(work, 'program.ir')
-      File.binwrite(ir, cap.call(env, RbConfig.ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--backend=mrbbc',
+      File.binwrite(ir, cap.call(env, RbConfig.ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                  "--mrbbc-value=#{value}", *NATIVE_METHODS.map { |m| "--mrbbc-native=#{m}" }, *sources))
       ssa = File.join(work, 'program.ssa')
       File.binwrite(ssa, cap.call(RbConfig.ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), ir))

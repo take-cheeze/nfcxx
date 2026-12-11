@@ -106,7 +106,19 @@ static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRB
 static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return v; }
 static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
 static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
-inline mrb_sym mrb_symbol(mrb_value v) { return nfcx_intern(mrbbc_sym_name(mrbbc_sym_index(&v))); }
+/* SYM_MEMO: the id of a runtime symbol, by its runtime index (the table only grows, so an index names one symbol for the
+ * run). nfcx_intern compares every presym name, and natives convert the same few symbols over and over (Hash keys, fields). */
+struct nfcx_sym_memo { long index; mrb_sym sym; };
+inline nfcx_sym_memo nfcx_sym_memos[32];
+inline mrb_sym mrb_symbol(mrb_value v) {
+  long i = mrbbc_sym_index(&v);
+  nfcx_sym_memo &m = nfcx_sym_memos[(unsigned long)i & 31];
+  if (m.sym != 0 && m.index == i) return m.sym;
+  mrb_sym s = nfcx_intern(mrbbc_sym_name(i));
+  m.index = i;
+  m.sym = s;
+  return s;
+}
 static inline int mrb_symbol_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_SYM; }
 static inline const char *mrb_sym2name_len(mrb_state *mrb, mrb_sym s, mrb_int *len) {
   const char *n = nfcx_sym_name(s);
@@ -211,6 +223,8 @@ static inline void nfcx_state_init(mrb_state *M) {
 static inline mrb_value mrb_obj_value(RClass *c) {
   /* a program class is looked up; a name the program does not define (a host module such as Marshal) has no program value */
   if (mrbbc_tag(&c->v) == MRBBC_NIL && !c->builtin && mrbbc_const_defined(c->name)) mrbbc_getconst(&c->v, c->name);
+  /* Object too, as mrb_obj_alloc has it: a host's mrb_const_get(M, mrb_obj_value(M->object_class), ...) */
+  if (mrbbc_tag(&c->v) == MRBBC_NIL && c->builtin && strcmp(c->name, "Object") == 0) mrbbc_object_class(&c->v);
   return c->v;
 }
 static inline mrb_value mrb_obj_value(RBasic *o) { return o->v; }

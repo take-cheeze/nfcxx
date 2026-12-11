@@ -122,6 +122,13 @@ void tier_view(Node* n, TierView& v) {
     v.tail = ret->exprs_.size() == 1 && ret->exprs_[0]->is_call();  // the interpreter's own test (ReturnNode's constructor)
   } else if (dynamic_cast<BreakNode*>(n)) {
     v.kind = TV::K_BREAK;
+  } else if (dynamic_cast<ContinueNode*>(n)) {
+    v.kind = TV::K_CONTINUE;
+  } else if (CondNode* cn = dynamic_cast<CondNode*>(n)) {
+    if (!cn->multi_) {  // (the value of a safe navigation chain that ends in a call: K_NONE; its links are never in the subset anyway)
+      v.kind = TV::K_COND;
+      v.kids = {cn->c_, cn->a_, cn->b_};
+    }
   } else if (IndexArr* ia = dynamic_cast<IndexArr*>(n)) {  // only the class a table read with integer keys has settled into
     v.kind = TV::K_INDEX;
     v.kids = {ia->obj_, ia->key_};

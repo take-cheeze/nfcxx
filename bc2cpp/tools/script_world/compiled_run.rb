@@ -8,7 +8,7 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 # times both (and CRuby) on the benchmark arguments.
 #
 #   ruby compiled_run.rb --script SCRIPT --tail TEXT --entry EXPR --cases FILE --bench ARGS [--bench ARGS ...]
-#     --backend cpp|mrbbc (default cpp, or SCRIPT_WORLD_BACKEND): mrbbc builds a native program and checks against CRuby
+#     --backend cpp|mrbbc (default mrbbc, or SCRIPT_WORLD_BACKEND): mrbbc builds a native program and checks against CRuby
 #     --source PATH (mrbbc, repeatable): dependencies supplied before the program
 #     --reference-script PATH (mrbbc): original Ruby entry when --script is a separate compiled entry
 #     --cases-format shell|base64-json (mrbbc): base64-json is a JSON array of base64 argv strings per line
@@ -21,6 +21,9 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 #                match without its backtrace (compiled code has no line table, so mruby prints (unknown):0 there)
 #     --bench    arguments of a timed run (repeatable); --repeat N runs each N times (default 3) and keeps the best;
 #                --bench-status N is the exit status a timed run must give (default 0)
+#     --jobs N   (mrbbc) run N cases at a time (0: one per processor), the CRuby side starting while the native build is
+#                made. Only for a world whose cases change no file another case reads: they share the --chdir directory.
+#                The cases, their comparison and the report are the same as one at a time (default 1)
 #     --world-dump (cpp) compile from the entry: take the world dump of the program's boot (nfcxx's
 #                scripts/mrbbc-world-dump.rb, docs/notes/mrbbc-world-dump.md; ScriptSealedBuild.dump_program) and give it to
 #                bc2cpp as BC2CPP_WORLD_DUMP, so main-root reachability keeps only what ScriptWorld.run and the boot reach.
@@ -41,7 +44,7 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 
-options = { bench: [], repeat: 3, bench_status: 0, sources: [], cases_format: 'shell', backend: ENV.fetch('SCRIPT_WORLD_BACKEND', 'cpp') }
+options = { bench: [], repeat: 3, bench_status: 0, sources: [], cases_format: 'shell', backend: ENV.fetch('SCRIPT_WORLD_BACKEND', 'mrbbc') }
 OptionParser.new do |o|
   o.on('--backend NAME', %w[cpp mrbbc]) { |v| options[:backend] = v }
   o.on('--source PATH') { |v| options[:sources] << File.expand_path(v) }
@@ -56,6 +59,7 @@ OptionParser.new do |o|
   o.on('--bench-status N', Integer) { |v| options[:bench_status] = v }
   o.on('--chdir DIR') { |v| options[:chdir] = File.expand_path(v) }
   o.on('--world-dump') { options[:world_dump] = true }
+  o.on('--jobs N', Integer) { |v| options[:jobs] = v }
 end.parse!
 %i[script tail entry cases].each { |key| abort "--#{key} is required" unless options[key] }
 options[:tail] = options[:tail].gsub('\n', "\n")
@@ -65,7 +69,8 @@ if options[:backend] == 'mrbbc'
   require_relative 'mrbbc_run'
   exit ScriptWorldMrbbcRun.run(options)
 end
-abort '--source, --reference-script and --cases-format require --backend=mrbbc' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
+abort '--source, --reference-script and --cases-format require the mrbbc backend' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
+options.delete(:jobs) # the C++ route runs its cases one at a time
 
 ROOT = BC2CPP_WORLD_ROOT
 MRUBY = File.join(ROOT, '3rd/mruby')
@@ -82,7 +87,7 @@ extend OptcarrotRegister
 SHARDS = ShardOutput.count(ENV.to_h.merge('BC2CPP_SHARDS' => ENV.fetch('BC2CPP_SHARDS', '4')))
 
 def run_bc2cpp(sources, env)
-  command = [RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb'), '--annotated', *sources]
+  command = [RbConfig.ruby, File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb'), '--annotated', *sources]
   stdout, stderr, status = Open3.capture3(env, *command)
   raise "bc2cpp failed (#{status.exitstatus}):\n#{stderr[-4000..] || stderr}" unless status.success?
 

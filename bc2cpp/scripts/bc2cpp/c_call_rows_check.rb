@@ -203,7 +203,7 @@ entry = %w[mrb_funcall mrb_funcall_id mrb_funcall_argv mrb_funcall_with_block mr
   !b.empty? && !b.match?(other_lookup)
 end
 suite.check('the funcall entry points search nothing themselves', entry)
-helper = File.read(File.join(__dir__, '../../tools/bc2cpp/bc2cpp.rb'))
+helper = File.read(File.join(__dir__, '../../tools/bc2cpp/legacy_cpp.rb'))
 suite.check('bc2cpp_funcall_keep is mrb_funcall',
             helper.include?('#define bc2cpp_funcall_keep(M, ...) bc2cpp_keep_call(M, [&] { return mrb_funcall(M, __VA_ARGS__); })'))
 

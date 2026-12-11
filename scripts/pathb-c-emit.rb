@@ -923,6 +923,8 @@ class CEmit
     end
     if x.is_a?(IRSym) && x.sig == "@"
       d = @data[x.name]
+      # the runtime's state that mrbbc's lowering names (RT_DIRECT): mrbrt.h, which the output includes, declares it
+      return "(void *)&#{x.name}" if d.nil? && x.name.start_with?("mrbbc_rt_") && ident?(x.name)
       raise Refused, "data item #{x.name} is not defined" unless d
       @data_used[x.name] = true
       return "(void *)#{d}"

@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 require_relative '../../tools/mrbc_rb/mrbc_default.rb'
 
-# Check SHARED_GENERATION at fixture size, in seconds: `bc2cpp.rb
+# Check SHARED_GENERATION at fixture size, in seconds: `legacy_cpp.rb
 # --units PLAN` runs one analysis and forks one generation per unit. Two units that differ only in
 # owner/output selection and registered emission controls must give exactly the stdout, stderr, bytecode and decls header of two separate runs; a plan
 # whose units differ in any other key is refused; and the build helper (Bc2cppCompiledGemGeneration) shares an
@@ -22,7 +22,7 @@ require_relative '../../tools/bc2cpp/compiled_gems'
 require_relative '../../tools/bc2cpp/closed_world_env'
 
 ROOT = BC2CPP_WORLD_ROOT
-TOOL = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/bc2cpp.rb')
+TOOL = File.join(BC2CPP_TREE_ROOT, 'tools/bc2cpp/legacy_cpp.rb')
 failures = []
 check = lambda do |what, condition|
   puts "  #{condition ? 'ok  ' : 'FAIL'} #{what}"

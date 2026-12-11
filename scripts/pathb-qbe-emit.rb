@@ -1407,8 +1407,9 @@ class Fn
           emit("#{t} =l copy extern thread $#{qsym(name)}")
           return Val.new(t, "l", ["ptr", @mod.globals[name]])
         end
-        if @mod.weakdata.key?(name)
+        if @mod.weakdata.key?(name) || ($extern_got && !@mod.globals.key?(name) && !@mod.strings.key?(name))
           # A weak undefined object: the address comes from the GOT, so an absent definition reads as null in a PIE too.
+          # With --extern-data-got so does a data name the module does not declare (the host's, as mrbbc's mrbbc_rt_*).
           t = tmp
           emit("#{t} =l copy extern $#{qsym(name)}")
           return Val.new(t, "l", ["ptr", @mod.globals[name]])
@@ -4079,7 +4080,9 @@ def main(argv)
   end
   if !args.empty? && args[0] == "--extern-data-got"
     # Darwin (pathb-cc): an extern data object (not thread-local) is read through the GOT, `copy extern $x`, as clang does.
-    # An adrp/add pair to its @page is a relocation ld64 cannot resolve for a symbol in a dylib (libc++'s vtables).
+    # An adrp/add pair to its @page is a relocation ld64 cannot resolve for a symbol in a dylib (libc++'s vtables). A
+    # shared object takes the same route to its host's data (nfcast-rb's compiled tier: a PC-relative reference to a
+    # symbol the object does not define is no relocation a shared object can have), as for an undeclared data name.
     $extern_got = true
     args = args.drop(1)
   end

@@ -8,6 +8,15 @@
 #
 #   ruby scripts/nfcc.rb ARG...
 
+# The compile cache of the Ruby files (scripts/nfcxx-iseq-cache.rb). As nfcc, the helpers it starts (scripts/pathb-cc.rb and the
+# stages it runs, scripts/pathb-ldrt.rb, ...) get the RUBYOPT that scripts/nfcxx.rb gives its own: --disable=gems (they use the
+# standard library only, and RubyGems is most of a Ruby's start), without Bundler's -rbundler/setup, and the cache's -r.
+require_relative "nfcxx-iseq-cache"
+if $PROGRAM_NAME == __FILE__
+  ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
+                    "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
+end
+
 require "etc"
 require "fileutils"
 require "tmpdir"
