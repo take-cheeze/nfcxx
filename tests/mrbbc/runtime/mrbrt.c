@@ -4258,7 +4258,7 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
     c = gc_alloc(GC_CLO, sizeof(Clo));
   }
   c->id = id;
-  c->self = *self;
+  rc_set_item(&c->self, *self);
   c->frame = frame;
   c->home = home;
   c->frame_o = NULL;
@@ -4280,7 +4280,7 @@ void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda) {
   c->id = -1;
   c->self = nil_value();
   c->cfun = fn;
-  c->cdata = keep;
+  rc_set_item(&c->cdata, keep);
   c->lambda = lambda;
   c->lam_min = 0;
   c->lam_max = -1;
@@ -4308,7 +4308,7 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   h->marked = 1;
   h->size = (uint32_t)sizeof(Clo);
   c->id = id;
-  c->self = *self;
+  rc_set_item(&c->self, *self);
   c->frame = frame;
   c->home = home;
   c->stack = 1;
@@ -4320,11 +4320,20 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
 /* A record (mrbbc_block_rec) about to be passed to a call that may keep it: the closure moves to the heap, as mrbbc_block and
  * mrbbc_clo_own_top make it at the BLOCK (with the owner of the caller's heap frame the record took). Any other value is
  * left. */
+/* A closure struct copied into a new one: the copy holds the same values, so each counts once more (the value fields
+ * are counted whether or not their flag says the collector marks them, so a stale field is never uncounted). */
+static void clo_rc_copy(Clo *c) {
+  rc_inc_value(c->self);
+  rc_inc_value(c->mproc);
+  rc_inc_value(c->cdata);
+}
+
 void mrbbc_blk_promote(MV *blk) {
   Clo *c;
   if (tag_of(blk) != MRBBC_BLK || !clo_of(blk)->stack) return;
   c = gc_alloc(GC_CLO, sizeof(Clo));
   *c = *clo_of(blk);
+  clo_rc_copy(c);
   c->stack = 0;
   set_obj(blk, MRBBC_BLK, c);
 }
@@ -11105,7 +11114,8 @@ void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk) {
     /* Rebinding must not change self in an existing Proc that the caller can reuse. */
     Clo *copy = gc_alloc(GC_CLO, sizeof *copy);
     *copy = *clo_of(&roots[0]);
-    copy->self = roots[2];
+    clo_rc_copy(copy);
+    rc_set_item(&copy->self, roots[2]);
     set_obj(&roots[0], MRBBC_BLK, copy);
   }
   mrbbc_yield(dst, &roots[0], &roots[1], 1);
@@ -11124,7 +11134,8 @@ void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk) {
   if (tag_of(&roots[0]) == MRBBC_BLK && !clo_of(&roots[0])->meth && !clo_of(&roots[0])->collect) {
     Clo *copy = gc_alloc(GC_CLO, sizeof *copy);
     *copy = *clo_of(&roots[0]);
-    copy->self = roots[1];
+    clo_rc_copy(copy);
+    rc_set_item(&copy->self, roots[1]);
     set_obj(&roots[0], MRBBC_BLK, copy);
   }
   mrbbc_yield(dst, &roots[0], argv, argc);
@@ -13983,7 +13994,7 @@ static void ri_fill(RImg *r, int kind, long k) {
       int i;
       flags = ri_byte(r);
       c->id = (long)ri_sv(r);
-      c->self = ri_value(r);
+      rc_set_item(&c->self, ri_value(r));
       c->frame = ri_frame(r, &c->frame_o);
       c->home = ri_frame(r, &c->home_o);
       for (i = 0; i < MRBBC_MAX_DEPTH; i++) {
@@ -14005,7 +14016,7 @@ static void ri_fill(RImg *r, int kind, long k) {
       c->malias = ri_cls(r);
       c->mowner = ri_cls(r);
       c->mhas_proc = ri_byte(r);
-      if (c->mhas_proc) c->mproc = ri_value(r);
+      if (c->mhas_proc) rc_set_item(&c->mproc, ri_value(r));
       c->mdm_owner = ri_cls(r);
       s = ri_name(r);
       c->mdm_sym = s != NULL ? intern(s) : -1;
@@ -15398,7 +15409,7 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
       /* a define_method entry: its body is the block, and its owner the class the lookup found it in (an instance method),
        * else a singleton method's (owner_of has the one define_method number of every such method) */
       c->mhas_proc = 1;
-      c->mproc = d->proc;
+      rc_set_item(&c->mproc, d->proc);
       c->mdm_owner = d->dm_owner;
       c->mdm_sym = d->dm_sym;
       c->mdm_kind = d->dm_kind;
@@ -16466,7 +16477,7 @@ static int enum_multi_block(MV *out, const MV *recv, const MV *blk) {
     roots[0] = *blk;
     c = gc_alloc(GC_CLO, sizeof(Clo));
     c->id = -1;
-    c->self = roots[0];
+    rc_set_item(&c->self, roots[0]);
     c->spread = 1;
     set_obj(out, MRBBC_BLK, c);
     mrbbc_gc_leave(&frame);
@@ -22880,15 +22891,21 @@ static void traverse(const void *p) {
     case GC_CLO: {
       const Clo *c = p;
       long k;
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* the values are counted; the frames, the owners and the method's objects below are not */
+#endif
       mark_value(&c->self);
+      if (c->mhas_proc) mark_value(&c->mproc);
+      if (c->cfun != NULL) mark_value(&c->cdata);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(c->frame_o);
       mark_obj(c->home_o);
       for (k = 0; k < MRBBC_MAX_DEPTH; k++) mark_obj(c->disp_o[k]);
       mark_obj(c->malias);
       mark_obj(c->mowner);
-      if (c->mhas_proc) mark_value(&c->mproc);
       mark_obj(c->mdm_owner);
-      if (c->cfun != NULL) mark_value(&c->cdata);
       break;
     }
     case GC_FOREIGN: {
@@ -22908,7 +22925,7 @@ static void traverse(const void *p) {
 static void propagate(void) {
   while (gray_n > 0) {
 #if RC_VERIFY_ON
-    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY || HDR(gray[gray_n - 1])->kind == GC_HASH || HDR(gray[gray_n - 1])->kind == GC_OBJ;  /* counted: Array, Hash and object items */
+    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY || HDR(gray[gray_n - 1])->kind == GC_HASH || HDR(gray[gray_n - 1])->kind == GC_OBJ || HDR(gray[gray_n - 1])->kind == GC_CLO;  /* counted: Array, Hash, object and closure values */
 #endif
     traverse(gray[--gray_n]);
 #if RC_VERIFY_ON

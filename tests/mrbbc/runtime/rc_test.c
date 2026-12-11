@@ -1,5 +1,5 @@
-/* The reference-count verifier's test (run.sh builds the runtime with MRBBC_RC_VERIFY=1): Hash values and keys, and object
- * instance variables, are overwritten and stored many times, with the collector run between the rounds. Each collection
+/* The reference-count verifier's test (run.sh builds the runtime with MRBBC_RC_VERIFY=1): Hash values and keys, object
+ * instance variables and closures' values (C blocks, data), are overwritten and stored many times, with the collector run between the rounds. Each collection
  * checks the counts against the heap edges it marks (rc_verify in mrbrt.c), so a store that does not count aborts the test. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +71,37 @@ static void obj_part(MV *fr) {
 #undef t
 }
 
+/* a C block whose data is the value it was made with (not called here) */
+static void noop_block(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  (void)ret; (void)blk; (void)argv; (void)argc; (void)passed;
+}
+
+/* closures made of C functions, each holding a string as its data, kept in an Array that is replaced round by round */
+static void clo_part(MV *fr) {
+#define ary fr[0]
+#define data fr[1]
+#define blk fr[2]
+#define t fr[3]
+  long i, round;
+  mrbbc_ary_new(&ary, 0);
+  for (round = 0; round < 4; round++) {
+    mrbbc_ary_new(&ary, 0);
+    for (i = 0; i < 200; i++) {
+      item_str(&data, i + round, "data");
+      mrbbc_cblock(&blk, noop_block, &data, 0);
+      mrbbc_ary_push(&ary, &blk);
+      item_str(&t, i, "junk");
+    }
+    mrbbc_gc_set_threshold(1);
+    mrbbc_gc_collect();
+    mrbbc_gc_set_threshold(0);
+  }
+#undef ary
+#undef data
+#undef blk
+#undef t
+}
+
 static void body(MV *ret) {
   MV fr[4];
   MrbbcGCFrame f;
@@ -78,6 +109,7 @@ static void body(MV *ret) {
   mrbbc_gc_enter(&f, fr, 4);
   hash_part(fr);
   obj_part(fr);
+  clo_part(fr);
   mrbbc_gc_collect();
   mrbbc_gc_leave(&f);
 }
