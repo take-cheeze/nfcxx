@@ -400,9 +400,9 @@ document shared with the script, and the JSON5 and JSON Lines functions (the exa
 ## ffi
 
 `Context::enable_ffi()` binds `ffi`, a module object: C functions declared at run time and called directly
-(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs. nfcffi
-([ffi.md](ffi.md)) compiles wrappers with nfcxx instead, and so handles structs by value and callbacks, which this module does
-not.
+(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs for a
+function without a callback. A function with a function-pointer parameter is compiled by nfcffi ([ffi.md](ffi.md)), see
+"Callbacks" below. Structs by value are not in this module (nfcffi has them, through `Ffi::load`).
 
 | | Ruby, Python, JavaScript | Lua, ast, astro | Go |
 | --- | --- | --- | --- |
@@ -421,10 +421,32 @@ a table ends at its first nil), an `FfiBuffer`, or an integer address. A result 
 host as themselves. astro has no registered classes: it can declare and call (`ffi.call`), but not use buffers or `ffi.load`. In
 the ast backend, a buffer's bytes count in nfcast's collector pacing.
 
+**Callbacks.** A parameter declared as a function pointer (`int (*cmp)(const void *, const void *)`) takes a script function,
+which the C side calls:
+
+```
+ffi.cdef("void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));")
+buf = ffi.buffer("dcba")
+ffi.call("qsort", [buf, 4, 1, lambda a, b: -1 if ffi.string(a, 1) < ffi.string(b, 1) else (1 if ffi.string(a, 1) > ffi.string(b, 1) else 0)])
+buf.string()   # "abcd"
+```
+
+The first call of such a function compiles a wrapper: the `ffi.cdef` text read so far is the header, and nfcffi builds the
+function's wrapper with `nfcxx -shared` (cached, as nfcffi's builds are: `NFCFFI_CACHE` or `$TMPDIR/nfcffi-cache-<uid>`), so it
+takes seconds once and then reuses the object. The script function is called through a trampoline with the C arguments: an
+integer for a pointer is its address (`ffi.string(a, n)` reads it, `ffi.buffer` is passed as its address). A result it returns
+goes back to C. An error the script raises is caught at the trampoline and rethrown after the C call returns, so it reaches the
+host as an error, and the context keeps working. Only functions of the program or the C library take callbacks (`ffi.call`,
+not `ffi.load`); variadic callbacks are not supported. The compiler is nfcffi's, registered by linking `lib/ffi/nfcffi_poly.cpp`
+(`Context::set_ffi_callback_hook`): a host without it gets an `FfiError` for such a call. `tests/poly/run.sh` links it into
+every poly host.
+
 Test: `tests/poly/ffi.cpp`, built and run by `tests/poly/run.sh`. In each language it calls `strlen`, `abs`, `labs`, `ldexp`,
 `toupper`, `strtod`, `strcmp`, `strtoull` (the wrap), and `strchr` (a string result). It runs `snprintf` and `memset` into a
 buffer, and `fabs`, `sqrtf` and `fmaf` from `ffi.load("m")`. It also checks the errors: an undeclared function, a wrong count, a
-wrong kind, a struct definition, a missing library.
+wrong kind, a struct definition, a missing library. The callback checks: `qsort` sorts a buffer with a script comparator, and a
+comparator that raises is an error of the call after which the context still sorts. They run in Ruby, Python, Lua and JavaScript
+(the languages that have the callback syntax in the test table; Go and ast do not run them).
 
 Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound

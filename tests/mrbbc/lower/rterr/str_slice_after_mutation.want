@@ -1,1 +1,0 @@
-String#[] of a non-ASCII String is not lowered yet (NotImplementedError)

@@ -1164,9 +1164,20 @@ class Context {
   //   ffi.string(address, len)                     -- the bytes at an address (len omitted: up to the NUL)
   // Arguments: integers, floats, booleans, strings (a NUL-terminated copy for the call), nil (NULL), an FfiBuffer, or an
   // integer address for a pointer. Results: integers, floats, booleans, a string for char *, an integer address for another
-  // pointer, nil for NULL. No structs by value, no callbacks. Nothing checks a declaration against the function: a wrong
-  // prototype is a wrong call, as in C. docs/notes/poly.md, "ffi".
+  // pointer, nil for NULL. No structs by value. A parameter declared as a function pointer takes a script function (a
+  // callback): `ffi.cdef("void qsort(void *, size_t, size_t, int (*)(const void *, const void *));")`, then
+  // `ffi.call("qsort", [buf, n, size, function(a, b) ... end])`. Those calls compile a wrapper with nfcxx (nfcffi), which
+  // needs set_ffi_callback_hook (below) to be registered: lib/ffi/nfcffi_poly.cpp does it when it is linked. Nothing checks a
+  // declaration against the function: a wrong prototype is a wrong call, as in C. docs/notes/poly.md, "ffi".
   Context& enable_ffi();
+
+  // The compiler of the callbacks of ffi.cdef, called for a call of a function with a function-pointer parameter: CDEF is
+  // the text ffi.cdef read so far, NAME the function, ARGS its arguments as the script gave them (an integer for a pointer
+  // is its address; an FfiBuffer is passed as its address). It returns the result: an integer, a float, nil (void or NULL),
+  // or an integer address for a pointer. nfcffi's registration is static (lib/ffi/nfcffi_poly.cpp); a host without it gets an
+  // FfiError when it calls such a function.
+  using FfiCallbackHook = Value (*)(const std::string& cdef, const std::string& name, const std::vector<Value>& args);
+  static void set_ffi_callback_hook(FfiCallbackHook hook);
 
   // Registers class ProtoMessage (above) and binds `protobuf`, a module object over SCHEMA (shared: types the host adds to
   // it later are seen by the scripts, and the other way round). In every language (Go: capitalized):

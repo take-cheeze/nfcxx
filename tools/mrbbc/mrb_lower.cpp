@@ -82,7 +82,8 @@ constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
-              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26;
+              kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26,
+              kBEachLine = 27;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
@@ -142,7 +143,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   return -1;
 }
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
-constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
+constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5, kWiEachLine = 6;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
 constexpr int kMgMatch = -1, kMgPre = -2, kMgPost = -3, kMgLastGroup = -4;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
@@ -969,6 +970,11 @@ bool emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
 // pointers, which mrbrt.c checks), is GC_FLT. The lowered code reads it only where a word is a pointer (the word layouts
 // whose value is as wide as a pointer: layout 8 on a 64-bit host, layout 4 on a 32-bit one).
 constexpr int kGcFlt = 12;
+// The header of a heap object (mrbrt.c's GCHdr) sits just before the object: its kind byte is kKindBeforeObject bytes before
+// the object and its flag byte kFlagsBeforeObject. mrbrt.c checks both (the offsetof assertions beside GCHdr), so a header
+// change moves them here and there together.
+constexpr int kKindBeforeObject = 4;
+constexpr int kFlagsBeforeObject = 3;
 bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
@@ -983,7 +989,7 @@ std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, cons
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
@@ -1158,7 +1164,7 @@ std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
     c.line("(if " + al + " (then (if " + nz + " (then");
     c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -4))");
+    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcAry) + ")))");
     c.line("(if " + is + " (then");
@@ -1249,7 +1255,7 @@ void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 2)))");
   c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
@@ -1328,7 +1334,7 @@ void emit_ary_set_flt(Ctx &c, const std::string &recv, const std::string &idx, c
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), ok = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 18)))");
   c.line("(let " + ok + " bool (eq unsigned_char " + fm + " (const unsigned_char 16)))");
@@ -2114,6 +2120,13 @@ bool mruby_builtin_name(const std::string &name) {
 // Whether a run-time accessor (Shared::dyn_reader, dyn_writer) may answer a call of name with n arguments, k keyword pairs and
 // has_blk: a reader of no arguments, or a writer (name=) of one, and no keywords or block. A builtin name of mruby is not
 // taken: a call of one that the lowering does not run stays refused (it is more likely the builtin than an accessor).
+// Whether a call of a name the program defines nowhere may be a method that a define_method of a name known only at run time made
+// (Shared::dm_dynamic): it is looked up on the receiver at run time, as the lowered calls of such names are (lower_send's
+// dispatch), with no keyword arguments, splat or block, and not a builtin's name.
+bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  return sh.dm_dynamic && k == 0 && !has_blk && n != 15 && !mruby_builtin_name(name);
+}
+
 bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (k != 0 || has_blk || mruby_builtin_name(name)) return false;
   if (n == 0) return sh.dyn_reader >= 0 && attr_ident(name);
@@ -4568,7 +4581,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
 // method's, so a call of one that dispatches hands its id to mrbbc_native_user_call, as a native method's does.
 bool file_io_read(const std::string &name) {
   static const std::set<std::string> names = {"getbyte", "readbyte", "eof?", "eof",  "pos",      "tell",
-                                              "pos=",    "seek",     "size", "read", "readline", "each_line"};
+                                              "pos=",    "seek",     "size", "read", "readline", "each_line", "getc"};
   return names.count(name) != 0;
 }
 
@@ -4590,8 +4603,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
-  // Location#join next to File.join).
-  if (!native && !has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
+  // Location#join next to File.join), nor a native gem's (StringIO#size next to File.size).
+  if (!has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
       host_class_method(sh.host_const_recv, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     sh.shadow.insert(name);
@@ -4849,6 +4862,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
+  // match(subject, pos) and match?(subject, pos) (mrbbc_regex_send_at)
+  const bool regex_at = !has_blk && n == 2 && k == 0 && (name == "match" || name == "match?");
   // sub and gsub with a String replacement, scan with a pattern, and split with a pattern and optional limit.
   const bool pattern_str = !has_blk && k == 0 &&
       ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && name == "scan") ||
@@ -4893,9 +4908,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool fiber_transfer = !has_blk && k == 0 && n <= 14 && name == "transfer";
   const bool fiber_yield = !has_blk && k == 0 && n <= 14 && name == "yield";
   const bool fiber_alive = !has_blk && k == 0 && n == 0 && name == "alive?";
+  // WeakRef#__getobj__ and WeakRef#weakref_alive? (mrbbc_weakref_getobj, mrbbc_weakref_alive_p): the runtime raises NoMethodError
+  // for another receiver. A program that defines the name itself keeps its own method (sh.defined).
+  const bool weakref_getobj = !has_blk && k == 0 && n == 0 && name == "__getobj__" && sh.defined.count(name) == 0;
+  const bool weakref_alive = !has_blk && k == 0 && n == 0 && name == "weakref_alive?" && sh.defined.count(name) == 0;
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
+  const bool ary_rindex_blk = has_blk && n == 0 && k == 0 && name == "rindex" && !dispatch;
+  // Dir.foreach(path) { |entry| } on the constant Dir (mrbbc_dir_foreach)
+  const bool dir_foreach = has_blk && n == 1 && k == 0 && name == "foreach" && !native && mode == SendMode::kDirect &&
+                           sh.host_const_recv == "Dir";
   // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
   const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index" && !dispatch;
   // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
@@ -4959,7 +4982,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                             (!has_blk && ((n == 0 && name == "lines") || (n == 1 && (name == "basename" || name == "extname"))));
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
-                            name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan";
+                            name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
+                            (n == 0 && name == "each_line");
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -4971,7 +4995,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
          n == 0 && name == "uniq!" ? kBUniqBang : n == 0 && name == "partition" ? kBPartition :
          n == 0 && name == "sort_by!" ? kBSortByBang : n == 0 && name == "max_by" ? kBMaxBy : n == 0 && name == "min_by" ? kBMinBy :
-         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : -1)
+         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum :
+         // without a program method of the name, each_line has its own lowering (mrbbc_each_line)
+         n == 0 && name == "each_line" && dispatch ? kBEachLine : -1)
       // Integer#step also when the program defines a step of its own (optcarrot's NES#step): an Integer receiver has no
       // program method, so the dispatch falls through to it
       : (has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kBStep : -1;
@@ -5042,7 +5068,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
   // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
   // element; an index past the end pads with nil) (mrbbc_ary_insert)
-  const bool ary_insert = !has_blk && n == 2 && k == 0 && name == "insert" && !dispatch;
+  // (also beside a program method of the name: it answers its own receivers, and this a receiver that has none)
+  const bool ary_insert = !has_blk && n == 2 && k == 0 && name == "insert";
   // Array#[]=(start, length, value) (mrbbc_ary_splice; also the fallback of a program's own []=, which takes two)
   const bool ary_splice = !has_blk && n == 3 && k == 0 && name == "[]=";
   // class_eval, module_eval and instance_eval of a String (mrbbc_eval_string): a closed world has no eval, so the call raises
@@ -5052,6 +5079,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       (name == "sqrt" || name == "cbrt" || name == "exp" || name == "log" || name == "log2" || name == "log10" || name == "sin" ||
        name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "sinh" || name == "cosh" ||
        name == "tanh");
+  // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
+  const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
   const bool eval_string = !has_blk && n == 1 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
@@ -5126,9 +5155,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -5140,7 +5169,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
-    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
+    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
@@ -5417,6 +5446,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")))");
     emit_unwind_check(c);
+  } else if (regex_at) {
+    c.line("(eval (call void &\"mrbbc_regex_send_at\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " (const int " +
+           num(name == "match" ? kRxMatch : kRxMatchP) + ")))");
+    emit_unwind_check(c);
   } else if (acc_fn) {
     // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
     // No program code runs in these, so no unwind check
@@ -5549,6 +5582,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (hash_merge) {
     c.line("(eval (call void &\"" + std::string(name == "merge" ? "mrbbc_hash_merge" : name == "update" ? "mrbbc_hash_update" : "mrbbc_hash_merge_bang") + "\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (math2) {
+    c.line("(eval (call void &\"mrbbc_math2\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (math1) {
     c.line("(eval (call void &\"mrbbc_math1\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
   } else if (eval_string) {
@@ -5590,6 +5625,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_delete_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(blk_reg) + "))");
     emit_unwind_check(c);
+  } else if (dir_foreach) {
+    const CallArgs ca = emit_call_args(c, "dfargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_dir_foreach\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (ary_rindex_blk) {
+    c.line("(eval (call void &\"mrbbc_ary_rindex_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (ary_max_blk || ary_index_blk || sort_by_blk) {
     c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : sort_by_blk ? "mrbbc_ary_sort_by_blk" : "mrbbc_ary_index_blk") + "\" " +
            c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
@@ -5605,6 +5647,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ca.argv + " " + ca.argc + "))");
   } else if (fiber_alive) {
     c.line("(eval (call void &\"mrbbc_fiber_alive\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (weakref_getobj || weakref_alive) {
+    c.line("(eval (call void &\"" + std::string(weakref_getobj ? "mrbbc_weakref_getobj" : "mrbbc_weakref_alive_p") + "\" " +
+           c.reg(a) + " " + c.reg(a) + "))");
   } else if (file_open) {
     // without a block no program code runs: the IO is the value (or the runtime raises)
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "fonil" + pc);
@@ -6848,11 +6893,11 @@ void pvf_set(Ctx &c, const std::string &p, const std::string &d) {
   c.line("(if " + al + " (then (if " + nz + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + p + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -4))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
   c.line("(if " + is + " (then");
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -3))");
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
   c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 16)))");
   c.line("(let " + mine + " bool (ne unsigned_char " + fm + " (const unsigned_char 0)))");
@@ -15905,7 +15950,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         if (sh.defined.count(name) == 0) {
-          if (!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) || object_method(name))
+          if ((!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) && !dyn_dm_call(sh, name, n, k, in.op == mrb::OP_SSENDB)) ||
+              object_method(name))
             refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
           shadow_name.on = false;
         }
@@ -16070,8 +16116,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
         // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
         // blockless call is refused, as before.
-        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 && sh.defined.count(name) == 0) {
-          const int wk = name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
+        // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
+            (sh.defined.count(name) == 0 || name == "each_line")) {
+          const int wk = name == "each_line" ? kWiEachLine : name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
                          name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
           std::size_t fused = SIZE_MAX;
           for (std::size_t j = idx + 1; wk >= 0 && j < insns.size() && j <= idx + 8; ++j) {

@@ -610,6 +610,7 @@ enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_M
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
  * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
+void mrbbc_regex_send_at(MV *dst, const MV *recv, const MV *arg, const MV *pos, int which);
 
 /* String#sub and #gsub (global 1) of recv with a pattern (a Regexp, or a String matched literally) and a String repl, #scan
  * and #split (no limit) of recv with a pattern. A block or a Hash replacement is not lowered. */
@@ -666,6 +667,17 @@ void *mrbbc_foreign_data(const MV *value, const void *domain);
 /* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
 void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
 void mrbbc_gc_mark(const MV *v);
+/* WeakRef (docs/notes/mrbbc-weakref.md): dst is a weak reference to target, which does not keep it alive (an immediate
+ * target is held strongly). mrbbc_weakref_get sets dst to the object and returns 1, or to nil and returns 0 once it is
+ * collected; mrbbc_weakref_alive is the second. A value that is not a WeakRef raises TypeError. */
+void mrbbc_weakref_new(MV *dst, const MV *target);
+int mrbbc_weakref_get(MV *dst, const MV *ref);
+int mrbbc_weakref_alive(const MV *ref);
+/* the Ruby WeakRef (an instance of the builtin class WeakRef, whose reference is weak): WeakRef.new(target) is
+ * mrbbc_class_new; __getobj__ (WeakRef::RefError once collected) and weakref_alive? are the other two, on recv. */
+void mrbbc_weakref_make(MV *dst, const MV *target);
+void mrbbc_weakref_getobj(MV *dst, const MV *recv);
+void mrbbc_weakref_alive_p(MV *dst, const MV *recv);
 /* the word marked when it is the address of an object (the conservative collector's test; nothing under precise roots) */
 void mrbbc_gc_mark_maybe(uintptr_t w);
 
@@ -804,7 +816,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
                       MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE,
-                      MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM };
+                      MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM,
+                      MRBBC_B_EACH_LINE };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -826,7 +839,7 @@ void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
 /* recv.KIND.with_index(offset) { |x, i| } and recv.KIND.each_with_index { |x, i| } of a blockless map, each, select,
  * filter, reject, filter_map or flat_map (the lowering fuses the two calls; no Enumerator is made): the block gets each
  * element of an Array (a Hash's [key, value] pairs, a Range's Integers) and its index plus the offset (nil: 0). */
-enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP };
+enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP, MRBBC_WI_EACH_LINE };
 void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind);
 /* The last match of a Regexp ($~ and the globals made from it), which =~, match, ===, and the block forms of sub, gsub,
  * sub!, gsub! and scan set (one state for the program, as mruby-onig-regexp's globals are, not one per frame as CRuby's):
@@ -1101,6 +1114,7 @@ extern MrbbcRequireFn mrbbc_require_hook;
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
+void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
 /* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
@@ -1119,6 +1133,9 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk);
+/* Dir.foreach(path) { |entry| }: Dir.entries(path) yielded one at a time, then nil. argv is the receiver and the path. */
+void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk);
 /* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
 void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
 /* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional

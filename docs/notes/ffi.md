@@ -195,8 +195,9 @@ ctx.eval<long long>("python", "lib = ffi_load('/abs/dyn.h', src_text, ['add_int'
 
 `lib/ffi/nfcffi_cdef.hpp` is a lighter path, header only: C prototypes parsed at run time (LuaJIT's `ffi.cdef`), found with
 `dlsym` and called through one generic System V call, with no compiler, no front end and no generated code. It takes scalars and
-pointers only: no structs by value, no callbacks, no `long double`. nfcast's `ffi` library ([luajit.md](luajit.md), "ffi") and
-nfcpoly's `Context::enable_ffi` ([poly.md](poly.md), "ffi") are built on it.
+pointers only: no structs by value, no `long double`. A function-pointer parameter is a plain pointer here, and nfcast's `ffi` library
+([luajit.md](luajit.md), "ffi") has no callbacks. nfcpoly's `Context::enable_ffi` ([poly.md](poly.md), "ffi") is built on it, and
+compiles a function with a callback parameter through nfcffi (the `Decls::source` text is the header): see "Callbacks" there.
 
 ## Not yet
 
