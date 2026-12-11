@@ -9690,8 +9690,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         /* the copy's list in the order of the original's (an inline slot or a GC_IVAR each, as ivar_new_node gives) */
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
           MIvar *w;
-          MIvar *have;
-          for (have = o->ivars; from_alloc && have != NULL && strcmp(have->name, v->name) != 0; have = have->next) ;
+          MIvar *have = NULL;
+          /* an allocator's copy keeps the ivars the allocator set; a plain copy has none to keep */
+          if (from_alloc)
+            for (have = o->ivars; have != NULL && strcmp(have->name, v->name) != 0; have = have->next) ;
           if (have != NULL) continue;
           w = ivar_new_node(&copy);
           w->name = v->name;
