@@ -17116,7 +17116,8 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
     if (separator == std::string::npos)
       throw Refused("refused: expected Owner#method for entry point '" + entry + "'");
     const std::string owner = entry.substr(0, separator);
-    const std::string name = entry.substr(separator + 1);
+    const auto slash = entry.find('/', separator + 1);
+    const std::string name = entry.substr(separator + 1, slash - separator - 1);
     if (!attr_ident(owner) || !attr_ident(name))
       throw Refused("refused: expected Owner#method for entry point '" + entry + "'");
     const std::string symbol = "mrbbc_entry_" + owner + "_" + name;
@@ -17132,37 +17133,19 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
       target = sh.method_ids.at(body);
     }
     if (target == -1) throw Refused("refused: missing entry point '" + entry + "'");
-    std::ostringstream out;
-    out << "(function \"" << symbol << "\" (ret int)"
-        << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
-        << " (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long))\n"
-        << "  (let %4 int (call int &\"mrbbc_find_any\" %1 @\"" << symbol_data(sh, name)
-        << "\" %3 (const long 0)))\n"
-        << "  (let %5 bool (eq int %4 (const int " << target << ")))\n"
-        << "  (if %5 (then " << method_call(sh, target, "%1", "%0 %1 %2 %3 (const long 0)")
-        << " (return (const int 1))))\n  (return (const int 0)))\n";
-
     const Params params = params_of(*method_body(sh, target));
-    if (fast_params(params) && params.req == 0) {
-      // The host owns one cache word per entry and clears it when replacing the rooted receiver.
-      // The epoch is recorded before the call, since the body can change method lookup itself.
-      out << "(function \"mrbbc_cached_entry_" << owner << "_" << name << "\" (ret int)"
-          << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
-          << " (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"cache\" (ptr long)))\n"
-          << "  (let %4 long (load long @\"mrbbc_rt_meth_epoch\"))\n"
-          << "  (let %5 long (load long %3))\n"
-          << "  (let %6 bool (eq long %4 %5))\n"
-          << "  (if %6 (then (store long @\"mrbbc_rt_alias_owner\" (const long 0))) (else\n"
-          << "    (let %7 int (call int &\"mrbbc_find_any\" %1 @\"" << symbol_data(sh, name)
-          << "\" (const long 0) (const long 0)))\n"
-          << "    (let %8 bool (ne int %7 (const int " << target << ")))\n"
-          << "    (if %8 (then (return (const int 0))))\n"
-          << "    (let %9 long (load long @\"mrbbc_rt_alias_owner\"))\n"
-          << "    (let %10 bool (eq long %9 (const long 0)))\n"
-          << "    (if %10 (then (store long %3 %4)))))\n"
-          << "  " << method_call(sh, target, "%1", "%0 %1 %2 (const long 0) (const long 0)")
-          << "\n  (return (const int 1)))\n";
-    }
+    if (!fast_params(params))
+      throw Refused("refused: entry point '" + entry + "' needs fixed required arguments");
+    if (slash != std::string::npos && entry.substr(slash + 1) != std::to_string(params.req))
+      throw Refused("refused: entry point '" + entry + "' has " + std::to_string(params.req) + " arguments");
+    const std::string argc = "(const long " + std::to_string(params.req) + ")";
+    std::ostringstream out;
+    out << "(function \"" << symbol << "\" (ret void)"
+        << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
+        << " (param %2 \"blk\" (ptr (struct \"MV\"))))\n"
+        << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n"
+        << "  " << method_call(sh, target, "%1", "%0 %1 %2 " + argc + " (const long 0)")
+        << "\n  (return))\n";
     sh.functions += out.str();
   }
 }
@@ -17583,8 +17566,10 @@ std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, con
   live.insert(options.native_methods.begin(), options.native_methods.end());
   live.insert(options.keep_names.begin(), options.keep_names.end());
   live.insert(options.i64_exports.begin(), options.i64_exports.end());
-  for (const auto &entry : options.entry_points)
-    live.insert(entry.substr(entry.find('#') + 1));
+  for (const auto &entry : options.entry_points) {
+    const auto start = entry.find('#') + 1;
+    live.insert(entry.substr(start, entry.find('/', start) - start));
+  }
   std::set<const mrb::Irep *> reached;
   std::map<std::string, std::vector<const mrb::Irep *>> waiting;  // a name not live yet -> the bodies its defs give
   std::vector<const mrb::Irep *> work{&module.root};
