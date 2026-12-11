@@ -2114,6 +2114,13 @@ bool mruby_builtin_name(const std::string &name) {
 // Whether a run-time accessor (Shared::dyn_reader, dyn_writer) may answer a call of name with n arguments, k keyword pairs and
 // has_blk: a reader of no arguments, or a writer (name=) of one, and no keywords or block. A builtin name of mruby is not
 // taken: a call of one that the lowering does not run stays refused (it is more likely the builtin than an accessor).
+// Whether a call of a name the program defines nowhere may be a method that a define_method of a name known only at run time made
+// (Shared::dm_dynamic): it is looked up on the receiver at run time, as the lowered calls of such names are (lower_send's
+// dispatch), with no keyword arguments, splat or block, and not a builtin's name.
+bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  return sh.dm_dynamic && k == 0 && !has_blk && n != 15 && !mruby_builtin_name(name);
+}
+
 bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (k != 0 || has_blk || mruby_builtin_name(name)) return false;
   if (n == 0) return sh.dyn_reader >= 0 && attr_ident(name);
@@ -5140,7 +5147,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
-    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
+    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
@@ -15905,7 +15912,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         if (sh.defined.count(name) == 0) {
-          if (!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) || object_method(name))
+          if ((!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) && !dyn_dm_call(sh, name, n, k, in.op == mrb::OP_SSENDB)) ||
+              object_method(name))
             refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
           shadow_name.on = false;
         }
