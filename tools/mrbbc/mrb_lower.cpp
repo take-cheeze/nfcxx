@@ -647,6 +647,16 @@ int g_value_bytes = 8;
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
+
+bool shared_send_dispatch(const Shared &sh, const std::string &name) {
+  if (!g_shared_dispatch) return false;
+  // The inline path still checks the resolved ID before calling the compiled entry.
+  if (g_module_mode || sh.dyn_names || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 ||
+      sh.native_names.count(name) != 0)
+    return true;
+  const auto methods = sh.methods_named.find(name);
+  return methods == sh.methods_named.end() || methods->second.size() != 1;
+}
 bool g_no_flt_inline = false;
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
@@ -5175,7 +5185,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic;
+  const bool shared_fc = dispatch && shared_send_dispatch(sh, name) && g_no_ic;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
   std::ostringstream saved_body;
@@ -15940,7 +15950,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
-        if (g_shared_dispatch && g_no_ic) {
+        if (shared_send_dispatch(sh, name) && g_no_ic) {
           sh.user_call_kw = true;
           sh.find_and_call = true;
           if (n != 15 && k != 15) {
