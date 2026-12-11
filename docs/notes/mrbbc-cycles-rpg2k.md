@@ -12,7 +12,7 @@ reference-counted build would leak, and how much each leak holds.
 
 ## The cycles
 
-Paths are from `3rd/rpg-maker-clone` (rpg2k in `mruby-rpg2k/mrblib`, the save-data classes in `mruby-lcf/mrblib`).
+Paths are from the root of `take-cheeze/rpg-maker-clone` (rpg2k in `mruby-rpg2k/mrblib`, the save-data classes in `mruby-lcf/mrblib`).
 
 1. **Scene::Map <-> its adapters** (`scene/base.rb:492` MapWorld, `:563` VehicleWorld; built at `scene/map.rb:618` and
    `:628`). The map scene holds `@world` and `@vehicle_worlds` (one per vehicle type, three), and each adapter holds
