@@ -2,7 +2,7 @@
 
 #include "mrbrt.h"
 
-int mrbbc_cached_entry_Game_frame(MV *ret, MV *argv, MV *blk, long *epoch);
+int mrbbc_cached_entry_Game_frame(MV *ret, MV *argv, MV *blk, void *epoch);
 int mrbbc_entry_Game_change_frame(MV *ret, MV *argv, MV *blk, long argc);
 void mrb_irep_0(MV *ret);
 
