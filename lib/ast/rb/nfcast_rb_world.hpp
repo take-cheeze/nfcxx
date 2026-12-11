@@ -84,6 +84,18 @@ class World {
   // The same with IR made ahead of time, lowered with --module=method_base(),block_base() (a later IR's numbers must be past
   // this one's: next_method_base() and next_block_base() after it).
   bool load_ir(const std::string& ir, MV* ret, RunError* err);
+  // AOT_MODULE: a module compiled ahead of time and linked into the host (an engine the loaded sources build on) becomes
+  // the next module, and its top level runs. It is lowered with --module=next_method_base(),next_block_base() (so it passes
+  // other modules' method numbers on), and compiled with its mrbbc_user_call, mrbbc_user_call_kw, mrbbc_user_yield and
+  // mrb_irep_0 renamed, as the World defines the first three. methods and blocks are how many numbers it has.
+  struct Compiled {
+    void (*user_call)(int, MV*, MV*, MV*, long);
+    void (*user_call_kw)(int, MV*, MV*, MV*, long, long);  // null when the module has none
+    void (*user_yield)(MV*, const MV*, MV*, long);
+    void (*entry)(MV*);
+    int methods, blocks;
+  };
+  bool adopt(const Compiled& c, MV* ret, RunError* err);
   // The request the next eval gives its compiler (also for an IR made ahead of time).
   CompileRequest next_request(const std::string& source, const std::string& filename = "(eval)") const;
   int next_method_base() const { return method_base_; }

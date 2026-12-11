@@ -292,6 +292,10 @@ compiler built into the host: an in-process mrbc_rb and lowerer implement `Compi
 source, the bases, the external names) and give the IR text back. A module's IR stays loaded. A later module can be
 compiled too (the tier's `compile` of its IR), but the World does not do that yet.
 
+**A compiled module.** `World::adopt` takes a module compiled ahead of time and linked into the host, such as an engine
+that the loaded sources subclass and override (AOT_MODULE in `nfcast_rb_world.hpp`). It is lowered in module mode, so its
+calls pass other modules' numbers on; a closed program cannot be adopted.
+
 **Limits.** These hold for the World only.
 - One World per process.
 - 16384 method numbers across all modules.
