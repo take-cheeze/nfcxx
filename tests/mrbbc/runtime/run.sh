@@ -53,6 +53,12 @@ small_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
+# the reference-count verifier (rc_test.c): a runtime built with MRBBC_RC_VERIFY=1 checks the counts of Hash and object
+# values against the heap edges of each collection; it covers the walking pool with value size 8 only
+if [ "${MRBBC_VALUE:-8}" = 8 ]; then
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -I"$onig_inc" -c -o "$work/mrbrt_rc.o" "$rt/mrbrt.c" || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -o "$work/rc_test" "$rt/rc_test.c" "$work/mrbrt_rc.o" "$onig_lib" -lm || exit 1
+fi
 
 fail=0
 # mrbrt_crmath.c (the sin, cos, atan2, hypot and pow of a runtime on a target that is not hosted, such as the Wio Terminal):
@@ -108,6 +114,14 @@ for th in "" 1; do
   fi
   echo "weak_test (threshold $label): $got"
 done
+if [ "${MRBBC_VALUE:-8}" = 8 ]; then
+  if ! got=$("$work/rc_test" 2>&1); then
+    echo "FAIL rc_test: $got"
+    fail=1
+  else
+    echo "rc_test: $got"
+  fi
+fi
 
 if ! wait "$cons_pid"; then
   echo "FAIL gc_test (conservative): the build failed"

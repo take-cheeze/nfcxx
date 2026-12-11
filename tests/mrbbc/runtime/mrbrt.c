@@ -3920,7 +3920,7 @@ static const MV *ivar_val(MIvar *v) {
 #if MRBBC_VALUE != 16
   if (v->val.w == MRBBC_W_FLTIV) {
     MV b = flt_value(v->d);
-    v->val = b;
+    rc_set_item(&v->val, b);
   }
 #endif
   return &v->val;
@@ -4032,7 +4032,7 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
   MIvar **head, *v;
   /* a cached object can still be frozen since */
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
-    ic->node->val = *val;
+    rc_set_item(&ic->node->val, *val);
     return;
   }
   check_mutable(self);
@@ -4098,7 +4098,7 @@ void mrbbc_getcv(MV *dst, const MV *self, const char *name) {
 void mrbbc_setcv(const MV *self, const char *name, const MV *val) {
   MIvar *v = cvar_node(cvar_scope(self), name);
   if (v != NULL) {
-    v->val = *val;
+    rc_set_item(&v->val, *val);
     return;
   }
   mrbbc_setiv(self, name, val);  /* a new class variable is defined on the class itself */
@@ -4176,13 +4176,13 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
   if ((v = ivar_node(head, name)) != NULL) {
-    v->val = *val;
+    rc_set_item(&v->val, *val);
     return;
   }
   v = ivar_new_node(self);
   v->name = name;
   v->sym = intern(name);
-  v->val = *val;
+  rc_push_item(&v->val, *val);
   v->next = *head;
   *head = v;
 }
@@ -6567,11 +6567,11 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
       HDR(ptr_of(&roots[3]))->frozen = 1;
     } else roots[3] = roots[1];
     hash_grow(h);
-    h->keys[h->len] = roots[3];
-    h->vals[h->len] = roots[2];
+    rc_push_item(&h->keys[h->len], roots[3]);
+    rc_push_item(&h->vals[h->len], roots[2]);
     h->len++;
   } else {
-    h->vals[k] = roots[2];
+    rc_set_item(&h->vals[k], roots[2]);
   }
   mrbbc_gc_leave(&frame);
 }
@@ -10375,8 +10375,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         n->vals = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
         gc_grow(n, sizeof(MV) * (size_t)(h->len ? h->len : 1) * 2);
         for (k = 0; k < h->len; k++) {
-          n->keys[k] = h->keys[k];
-          n->vals[k] = h->vals[k];
+          rc_push_item(&n->keys[k], h->keys[k]);
+          rc_push_item(&n->vals[k], h->vals[k]);
         }
         set_obj(&copy, MRBBC_HASH, n);
       } else {
@@ -10400,7 +10400,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           w = ivar_new_node(&copy);
           w->name = v->name;
           w->sym = v->sym;
-          w->val = *ivar_val(v);  /* a Float kept unboxed gets its box, which the copy shares */
+          rc_push_item(&w->val, *ivar_val(v));  /* a Float kept unboxed gets its box, which the copy shares */
           w->next = NULL;
           *tail = w;
           tail = &w->next;
@@ -13728,7 +13728,7 @@ static void ri_ivars(RImg *r, const MV *self) {
     MIvar *v = ivar_new_node(self);
     v->name = names[i];
     v->sym = intern(names[i]);
-    v->val = vals[i];
+    rc_push_item(&v->val, vals[i]);
     v->next = *head;
     *head = v;
   }
@@ -13958,8 +13958,8 @@ static void ri_fill(RImg *r, int kind, long k) {
       h->dflt = ri_value(r);
       h->dflt_val = ri_value(r);
       for (j = 0; j < n && r->error == NULL; j++) {
-        h->keys[j] = ri_value(r);
-        h->vals[j] = ri_value(r);
+        rc_push_item(&h->keys[j], ri_value(r));
+        rc_push_item(&h->vals[j], ri_value(r));
         h->len = j + 1;
       }
       break;
@@ -16140,7 +16140,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       r4[5] = hash_of(&r4[0])->vals[i];
       mrbbc_yield(&r4[3], &r4[1], &r4[4], 1);
       if (mrbbc_unwinding()) break;
-      hash_of(&r4[0])->vals[i] = r4[3];
+      rc_set_item(&hash_of(&r4[0])->vals[i], r4[3]);
     }
     *dst = r4[0];
     mrbbc_gc_leave(&f4);
@@ -22800,9 +22800,15 @@ static void traverse(const void *p) {
     case GC_HASH: {
       const MHash *h = p;
       long k;
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;  /* the default value and the class are not counted: only the keys and values are */
+#endif
       mark_value(&h->dflt);
       mark_value(&h->dflt_val);
       mark_obj(h->cls);
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;
+#endif
       for (k = 0; k < h->len; k++) {
         mark_value(&h->keys[k]);
         mark_value(&h->vals[k]);
@@ -22818,9 +22824,15 @@ static void traverse(const void *p) {
     case GC_OBJ: {
       const MObj *o = p;
       const MIvar *v;
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;  /* the class and the singleton methods are not counted: only the instance variables' values are */
+#endif
       mark_obj(o->cls);
       /* The ivar nodes, here rather than through each other (an inline slot is not an object: see MObj): a GC_IVAR node is
        * marked without being traversed, as its value and the rest of the list are marked here. */
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;
+#endif
       for (v = o->ivars; v != NULL; v = v->next) {
 #if MRBBC_GC_MMTK
         if (!obj_slot(o, v)) mark_obj(v); /* MMTk keeps its own marks: the node is traced (its value and next again) */
@@ -22829,6 +22841,9 @@ static void traverse(const void *p) {
 #endif
         mark_value(&v->val);
       }
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(o->sdefs);
       mark_obj(o->ext);
       if (HDR(o)->stack) mark_obj(*stk_fwd(o)); /* the heap copy it moved to, which its frame's registers take later */
@@ -22893,7 +22908,7 @@ static void traverse(const void *p) {
 static void propagate(void) {
   while (gray_n > 0) {
 #if RC_VERIFY_ON
-    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY;  /* this batch counts Array items only */
+    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY || HDR(gray[gray_n - 1])->kind == GC_HASH || HDR(gray[gray_n - 1])->kind == GC_OBJ;  /* counted: Array, Hash and object items */
 #endif
     traverse(gray[--gray_n]);
 #if RC_VERIFY_ON
@@ -23414,7 +23429,7 @@ static void sinit_set(MIvar *v, const MV *args, unsigned idx, long fmask) {
 #else
   (void)fmask;
 #endif
-  v->val = args[idx];
+  rc_push_item(&v->val, args[idx]);
 }
 static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask) {
   SInitCell *cell = cellp;
