@@ -92,10 +92,10 @@ run_one() {
       *.cc|*.cpp)
         # a C++ source (unf_ext) is compiled by the C++ compiler and the program is linked by it (libstdc++)
         link=c++
-        c++ -std=gnu++17 -O1 "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+        c++ -std=gnu++17 -O1 "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
           -o "$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
       *)
-        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
           -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
     esac
     objs+=("$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o")
