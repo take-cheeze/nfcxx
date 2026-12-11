@@ -282,6 +282,7 @@ inline void nfcx_type_error(mrb_value v, const char *want) {
 }
 
 static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t);  /* below */
+inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);                                       /* below */
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
@@ -347,10 +348,7 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           if (mrb_type(v) != MRB_TT_HASH) nfcx_type_error(v, "Hash");
           *va_arg(ap, mrb_value *) = v;
           break;
-        case 'i':
-          if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
-          *va_arg(ap, mrb_int *) = mrb_fixnum(v);
-          break;
+        case 'i': *va_arg(ap, mrb_int *) = mrb_as_int(M, v); break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
         case 'd': {
           /* the data pointer of an object of the type (TypeError for another), or NULL for nil with '!' after it */
@@ -705,6 +703,12 @@ static inline void mrb_obj_iv_set(mrb_state *M, mrb_value obj, const char *name,
 inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
   mrb_int i;
   (void)M;
+  if (mrb_type(v) == MRB_TT_FLOAT) {
+    /* as mruby converts an Integer argument: a Float is truncated, one outside mrb_int (or NaN) is a RangeError */
+    const double d = mrb_float(v), limit = (double)((uint64_t)1 << (sizeof(mrb_int) * 8 - 1));
+    if (!(d >= -limit && d < limit)) mrbbc_raise("RangeError", "float out of range of int");
+    return (mrb_int)d;
+  }
   if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
   i = mrb_fixnum(v);
   return i;
