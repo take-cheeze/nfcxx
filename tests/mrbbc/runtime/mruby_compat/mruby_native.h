@@ -740,8 +740,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_v
   mrbbc_setconst(&mod, nfcx_sym_name(sym), &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(nfcx_sym_name(sym)) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, nfcx_sym_name(sym)) != 0;
 }
 /* a class or module by its name as a symbol, and under an outer scope */
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
@@ -783,8 +783,8 @@ static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, 
   mrbbc_setconst(&mod, name, &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char *name) {
-  (void)M; (void)mod;
-  return mrbbc_const_defined(name) != 0;
+  (void)M;
+  return mrbbc_const_defined_at(&mod, name) != 0;
 }
 inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];

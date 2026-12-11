@@ -48,11 +48,18 @@ run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --warm --eval-ids prompt_and_fp
 Without the tinygrad fork, nfcxx compiles the same programs from standard ONNX ops (`docs/notes/uop-onnx-dsp.md`):
 
 ```sh
-export_q8b.py CHECKPOINT blkstd --chunk 6 --rows 8 --head 1 --std   # int4 DequantizeLinear, RMSNormalization, RotaryEmbedding, ...
-python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f; onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2])' \
-  blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx                       # each chunk: int4 DequantizeLinear + MatMul -> MatMulNBits
+export_q8b.py CHECKPOINT nb --chunk 6 --rows 8 --head 1 --std --nbits   # MatMulNBits, RMSNormalization, RotaryEmbedding, ...
 ../common/compile_nfcxx.rb nb/chunk_00_05.onnx tghx/chunk_00_05.tghx   # HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN
 ```
+
+Without `--nbits` the int4 matrices are standard `DequantizeLinear` + `MatMul`, and onnxsim fuses each pair into the same
+`MatMulNBits` (`python -c 'import onnx, sys; from onnxsim import fuse_dequantize_matmul_nbits as f;
+onnx.save(f(onnx.load(sys.argv[1])), sys.argv[2], save_as_external_data=True)' blkstd/chunk_00_05.onnx nb/chunk_00_05.onnx`).
+The export writes the int4 weights to `chunk_*.onnx.data` as it makes them and keeps one layer's float32 weights at a time;
+`compile_nfcxx.rb` reads a weight from the external data when it packs it into `blob.bin`. For the whole decoder as one
+program (`--chunk 24`, 2026-12-11): the export takes 1.9 GB of memory (the rest of its RSS is the mapped checkpoint) and 33 s,
+where it took more than 6.9 GB before its save step and over 16 minutes (earlier builds needed caps above 14 GB); the compile
+takes 0.36 GB, was 6.9 GB; `--nbits` needs no fusion step. The artifact is byte-identical.
 
 The programs have the same inputs and outputs, so `run_q8b.py` runs them as it runs the fork's.
 

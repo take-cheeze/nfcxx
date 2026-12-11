@@ -35,7 +35,7 @@ if [ "${SCRIPT_WORLD_BACKEND:-mrbbc}" = mrbbc ]; then
   mkdir -p build/bc2cpp
   cases=build/bc2cpp/pathb_ir_opt.mrbbc.cases
   RUBY=$ruby_bin world_cases > "$cases"
-  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --script scripts/pathb-ir-opt.rb \
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --jobs "${SCRIPT_WORLD_JOBS:-0}" --script scripts/pathb-ir-opt.rb \
     --tail 'unless $pathb_ir_opt_lib\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n' --entry 'main(ARGV)' --cases "$cases" \
     --bench "--inline --sroa tests/pathb-ir-opt/helper.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ir_opt: the cases differ"; exit 1; }
   echo "PASS mrbbc pathb_ir_opt"

@@ -208,6 +208,11 @@ rm -rf "$base"; cp -r "$src/bases/docker/dev-env/gcc" "$base"
 # The base's include/ is a relative symlink into the submodule; cp -r copies the link text, which would dangle
 # from build/pathb. Point it at the submodule absolutely.
 rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
+# mingw64 (--target=mingw64, Path B for Windows x64): MinGW-w64 gcc's predefined macros (scripts/win-predef.rb), as in
+# scripts/setup-edg.sh; without MinGW the target has no table and pathb-dump refuses it.
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then
+  mkdir -p "$base/lib_mingw64" && "$root/scripts/win-predef.rb" --mingw64 "$base/lib_mingw64/predefined_macros.txt"
+fi
 
 cd "$tree"
 if [ "$emscripten" = 1 ]; then

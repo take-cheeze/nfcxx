@@ -1,0 +1,1 @@
+- mrbbc: a rest parameter passed whole to a method that only indexes it hands the callee the frame's registers instead of making an Array, a block with a `map`, `select` or `reject` site and a frame with a catch table keep their frames on the stack, and a native mark callback that reads an Array with unboxed Float items no longer leaves its boxes to be freed by the sweep.

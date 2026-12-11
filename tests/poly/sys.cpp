@@ -39,16 +39,18 @@ static std::string g_code;  // the last snippet, printed when an exception nothi
   } while (0)
 
 // How a language spells the few things the checks need. Every check is otherwise plain function calls with double-quoted
-// strings, which all of them share.
+// strings, which all of them share. PHP (lib/poly/nfcpoly_php.cpp) is a statement language: an expression is evaluated as
+// `return EXPR;` (code), its variables are $NAME (var_prefix), methods are ->, and prog's program starts with the open tag
+// so that code leaves it as it is.
 struct Lg {
   const char* id;
-  enum Style { Ruby, Lua, Python, Js, Go } style;
+  enum Style { Ruby, Lua, Python, Js, Go, Php } style;
   bool classes = true;  // false for astro: no Mem
 
   std::string nil() const {
     switch (style) {
       case Python: return "None";
-      case Js: return "null";
+      case Js: case Php: return "null";
       default: return "nil";
     }
   }
@@ -57,18 +59,18 @@ struct Lg {
     switch (style) {
       case Ruby: case Lua: return "Mem.new(" + n + ")";
       case Python: return "Mem(" + n + ")";
-      case Js: return "new Mem(" + n + ")";
+      case Js: case Php: return "new Mem(" + n + ")";
       case Go: return "NewMem(" + n + ")";
     }
     return "";
   }
   std::string m(const std::string& obj, std::string name, const std::string& args) const {
     if (style == Go) name[0] = static_cast<char>(name[0] - 'a' + 'A');
-    return obj + (style == Lua ? ":" : ".") + name + "(" + args + ")";
+    return obj + (style == Lua ? ":" : style == Php ? "->" : ".") + name + "(" + args + ")";
   }
   std::string decl(const std::string& var, const std::string& expr) const {  // one statement that defines VAR
     switch (style) {
-      case Ruby: case Python: return var + " = " + expr;
+      case Ruby: case Python: case Php: return var + " = " + expr;
       case Lua: return "local " + var + " = " + expr;
       case Js: return "var " + var + " = " + expr;
       case Go: return var + " := " + expr;
@@ -83,14 +85,21 @@ struct Lg {
       case Lua: return "local " + var + " = " + expr + "; " + b + "return " + result;
       case Js: return "var " + var + " = " + expr + "; " + b + result;
       case Go: return var + " := " + expr + "; " + b + result;
+      case Php: return "<?php " + var + " = " + expr + "; " + b + "return " + result + ";";
     }
     return "";
+  }
+  const char* var_prefix() const { return style == Php ? "$" : ""; }
+  // The code that evaluates CODE, an expression or (from prog) a program.
+  std::string code(const std::string& c) const {
+    if (style != Php || c.rfind("<?php", 0) == 0) return c;
+    return "return " + c + ";";
   }
 };
 
 static bool raises(Context& ctx, const Lg& lg, const std::string& code, const char* what) {
   try {
-    ctx.eval_void(lg.id, code);
+    ctx.eval_void(lg.id, lg.code(code));
   } catch (const std::exception& e) {  // a bound function's own exception comes back as itself, a script's as ScriptError
     if (std::strstr(e.what(), what)) return true;
     std::printf("  [%s] %s: unexpected error: %s\n", lg.id, code.c_str(), e.what());
@@ -104,10 +113,10 @@ static void run(const Lg& lg) {
   Context ctx;
   nfcpoly::bind_sys(ctx);
   const char* id = lg.id;
-  auto num = [&](const std::string& code) { g_code = code; return ctx.eval<long long>(id, code); };
-  auto str = [&](const std::string& code) { g_code = code; return ctx.eval<std::string>(id, code); };
+  auto num = [&](const std::string& code) { g_code = lg.code(code); return ctx.eval<long long>(id, g_code); };
+  auto str = [&](const std::string& code) { g_code = lg.code(code); return ctx.eval<std::string>(id, g_code); };
   static int serial = 0;
-  auto var = [&] { return "v" + std::to_string(++serial); };  // a fresh variable name per program (Go and JS redeclare otherwise)
+  auto var = [&] { return lg.var_prefix() + ("v" + std::to_string(++serial)); };  // a fresh variable name per program (Go and JS redeclare otherwise)
 
 #if defined(__linux__)
   const std::string libc = "\"libc.so.6\"";
@@ -172,7 +181,7 @@ static void run(const Lg& lg) {
   CHECK(num("native_call(" + lg.nil() + ", \"strlen\", \"i32\", \"hi\")") == 2);  // nil: the program's own symbols
   setenv("NFCPOLY_SYS_TEST", "yes", 1);
   CHECK(str("native_call(" + libc + ", \"getenv\", \"str\", \"NFCPOLY_SYS_TEST\")") == "yes");
-  CHECK(ctx.eval_value(id, "native_call(" + libc + ", \"getenv\", \"str\", \"NFCPOLY_SYS_NOT_SET\")").is_nil());
+  CHECK(ctx.eval_value(id, lg.code("native_call(" + libc + ", \"getenv\", \"str\", \"NFCPOLY_SYS_NOT_SET\")")).is_nil());
   CHECK(str("mem_cstr(native_call(" + libc + ", \"getenv\", \"ptr\", \"NFCPOLY_SYS_TEST\"))") == "yes");
   CHECK(str("mem_read(native_call(" + libc + ", \"getenv\", \"ptr\", \"NFCPOLY_SYS_TEST\"), 2)") == "ye");
   CHECK(num("native_call(" + libc + ", \"close\", \"i32\", 987654)") == -1);
@@ -201,7 +210,7 @@ static void run(const Lg& lg) {
   CHECK(num("win32_call(\"kernel32\", \"GetCurrentProcessId\", \"u32\")") == static_cast<long long>(GetCurrentProcessId()));
   CHECK(num("native_call(\"kernel32.dll\", \"GetCurrentProcessId\", \"u32\")") == static_cast<long long>(GetCurrentProcessId()));
   SetEnvironmentVariableA("NFCPOLY_SYS_TEST", "yes");
-  CHECK(ctx.eval<bool>(id, "win32_call(\"kernel32\", \"SetEnvironmentVariableA\", \"bool\", \"NFCPOLY_SYS_SET\", \"from script\")"));
+  CHECK(ctx.eval<bool>(id, lg.code("win32_call(\"kernel32\", \"SetEnvironmentVariableA\", \"bool\", \"NFCPOLY_SYS_SET\", \"from script\")")));
   char got[64] = {};
   CHECK(GetEnvironmentVariableA("NFCPOLY_SYS_SET", got, sizeof got) == 11 && std::string(got) == "from script");
   CHECK(num("win32_call(\"kernel32\", \"CloseHandle\", \"i32\", 0)") == 0);
@@ -258,9 +267,9 @@ static void run(const Lg& lg) {
     v = var();
     CHECK(num(lg.prog(v, lg.mem("8"), lg.m(v, "set", "1, \"u16\", 0x1234"), lg.m(v, "get", "1, \"u16\""))) == 0x1234);
     v = var();
-    CHECK(ctx.eval<double>(id, lg.prog(v, lg.mem("8"), lg.m(v, "set", "0, \"f64\", 1.5"), lg.m(v, "get", "0, \"f64\""))) == 1.5);
+    CHECK(ctx.eval<double>(id, lg.code(lg.prog(v, lg.mem("8"), lg.m(v, "set", "0, \"f64\", 1.5"), lg.m(v, "get", "0, \"f64\"")))) == 1.5);
     v = var();
-    CHECK(ctx.eval<double>(id, lg.prog(v, lg.mem("8"), lg.m(v, "set", "4, \"f32\", 0.25"), lg.m(v, "get", "4, \"f32\""))) == 0.25);
+    CHECK(ctx.eval<double>(id, lg.code(lg.prog(v, lg.mem("8"), lg.m(v, "set", "4, \"f32\", 0.25"), lg.m(v, "get", "4, \"f32\"")))) == 0.25);
     v = var();
     CHECK(num(lg.prog(v, lg.mem("8"), lg.m(v, "set", "0, \"i64\", -5"), lg.m(v, "get", "0, \"i64\""))) == -5);
     v = var();
@@ -329,6 +338,9 @@ static void run_all() {
 #ifdef TEST_ASTRO
   run({"astro", Lg::Lua, false});
 #endif
+#ifdef TEST_PHP
+  run({"php", Lg::Php});
+#endif
   {  // without bind_sys a script has none of it
     Context ctx;
 #ifdef TEST_LUA
@@ -338,6 +350,10 @@ static void run_all() {
 #ifdef TEST_PYTHON
     g_lang = "python (not bound)";
     CHECK(!ctx.eval<bool>("python", "'native_call' in globals() or 'Mem' in globals()"));
+#endif
+#ifdef TEST_PHP
+    g_lang = "php (not bound)";
+    CHECK(!ctx.eval<bool>("php", "return function_exists('native_call') || class_exists('Mem', false);"));
 #endif
   }
 }

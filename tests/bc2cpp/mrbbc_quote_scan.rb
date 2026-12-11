@@ -5,6 +5,7 @@ require 'prism'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'mrbbc_harness'
 root = File.expand_path('../..', __dir__)
 path = File.join(root, 'scripts/pathb-ssa-structurize.rb')
 parsed = Prism.parse_file(path)
@@ -42,30 +43,30 @@ method_checks = 0
 Dir.mktmpdir('mrbbc-quote-scan') do |dir|
   program = File.join(dir, 'quote.rb')
   File.write(program, method + "\n" + entry)
-  expected = cases.map do |mode, input|
-    out, err, status = Open3.capture3(RbConfig.ruby, program, mode, stdin_data: input)
+  expected = MrbbcHarness.map(cases) do |mode, input|
+    out, err, status = MrbbcHarness.ruby(program, mode, stdin_data: input)
     raise "quote reference: #{err}" unless status.success? && err.empty?
     out.b
   end
   lines = File.readlines(File.join(root, 'tests/mrbbc/lower/method_loop_return.rb'))
   returns = File.join(dir, 'returns.rb')
   File.write(returns, lines[0...-1].join + "$stdout.write((#{lines.last.strip}).inspect)\n0\n")
-  method_expected, err, status = Open3.capture3(RbConfig.ruby, returns)
+  method_expected, err, status = MrbbcHarness.ruby(returns)
   raise "loop return reference: #{err}" unless status.success? && err.empty?
-  %w[8 4 16].each do |value|
+  MrbbcHarness.map(%w[8 4 16]) do |value|
     exe = ScriptWorldMrbbcBuild.build(sources: [program], output: File.join(dir, "quote-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
       cases.each_with_index do |(mode, input), index|
         out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, mode, stdin_data: input)
         raise "quote #{index} layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == expected[index]
-        checks += 1
+        MrbbcHarness.synchronize { checks += 1 }
       end
     end
     exe = ScriptWorldMrbbcBuild.build(sources: [returns], output: File.join(dir, "returns-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
       raise "loop returns layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == method_expected.b
-      method_checks += 1
+      MrbbcHarness.synchronize { method_checks += 1 }
     end
   end
 end

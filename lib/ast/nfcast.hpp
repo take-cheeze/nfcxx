@@ -201,6 +201,12 @@ struct Native : GCObject {
   const char* name;
   void* data;  // for the host's use
   Value up;    // one upvalue (a bound receiver, say); marked by the collector
+  // Null, or the signature under which code compiled by the tier may call the native (docs/notes/ast.md, "Native calls"): a letter
+  // per argument, '>', and one for the result: 'i' an integer, 'f' a float, 'n' a number of either kind, 'b' a boolean, and for the
+  // result also 'v', none ("ii>f", "n>v"). The native may have side effects. It promises to return exactly the one value its result
+  // letter names (none for 'v'), and not to read or assign the globals and upvalues of the script that calls it other than through
+  // its arguments; it may call script functions. A string that lives as long as the native (a literal, or State::keep_name).
+  const char* tier_sig;
 };
 
 // A host object: a value the script can index, assign to, call methods on and compare, whose behavior the host
@@ -268,6 +274,8 @@ struct Stats {
                                       // the code did not assume (tier_guard_misses), or a run abandoned half way (tier_aborts)
   std::uint64_t tier_guard_misses = 0;
   std::uint64_t tier_aborts = 0;      // runs abandoned after starting: an integer // or % by zero, a for step of zero, a recursion too deep
+  std::uint64_t tier_native_calls = 0;  // calls of natives (Native::tier_sig) that compiled code made
+  std::uint64_t tier_replays = 0;       // calls of such natives that were answered from the record of an abandoned run, not run again
   // On-stack replacement of loops (a `for`, `while` or `repeat` loop taken over by compiled code in the middle of a call).
   std::uint64_t tier_osr_runs = 0;        // loops (or the rest of a loop) that native code ran to the end
   std::uint64_t tier_osr_bailouts = 0;    // times a loop that has compiled code went on in the interpreter: a local or a binding the code
@@ -280,6 +288,7 @@ struct Stats {
   std::uint64_t jit_bailouts = 0;      // times compiled code handed a loop back to the interpreter: the guard misses, and the deopts (a
                                        // zero divisor, which raises the error)
   std::uint64_t jit_refused = 0;       // loops the JIT refused at compile time (counted once per loop)
+  std::uint64_t jit_tierups = 0;       // times machine code left a loop because its iterations reached TierOptions::jit_tierup
   std::uint64_t jit_call_mismatches = 0;  // calls in compiled code whose result was not the kind the code expected: the statement that
                                           // made the call was finished by the interpreter, and the loop went on in the interpreter from there
   // Compute count (docs/notes/ast.md, "Stats"; docs/notes/profiler.md, "Next steps", item 3): one per evaluation of a node by the
@@ -304,6 +313,9 @@ struct TierOptions {
   unsigned timeout = 120;           // seconds one compile may take
   bool osr = true;                  // a hot loop is compiled and taken over in the middle of the call (NFCAST_TIER_OSR=0 turns it off)
   bool jit = false;                 // a hot integer loop is compiled to x86-64 machine code (nfcast_jit.hpp; the driver takes --jit, with the tier on)
+  unsigned jit_tierup = 1000000;    // with jit and osr: iterations a loop runs in machine code before the C tier is asked to compile it; once
+                                    // that code is ready it takes the loop over at the next iteration the interpreter runs, and the machine code
+                                    // runs it until then (0: never; NFCAST_JIT_TIERUP=n; docs/notes/ast.md, "JIT tier-up")
   unsigned share = 0;               // 1: versions with the same Merkle hash of their lowered form share one shared object (NFCAST_TIER_SHARE=1;
                                     // docs/notes/astro.md, "lib/ast spike"); 2: the same, but every version is still generated and compared
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler

@@ -40,8 +40,13 @@ def int4_initializer(name, W):
 
 def build(head_onnx, out_onnx, W, b, R):
     """head.onnx (RMSNorm, then MatMul by the dequantized LM head into `logits`) with the draft heads W [K, H, H]
-    (torch Linear layout: y = h + silu(h W_k^T + b_k)) and b [K, H], for R rows a run."""
-    K, H, _ = W.shape
+    (torch Linear layout: y = h + silu(h W_k^T + b_k)) and b [K, H], for R rows a run. W [K, NB, H, H] and b [K, NB, H]:
+    NB such blocks a head, one after another (the first as above, the rest a MatMul per head)."""
+    if W.ndim == 3:
+        W, b = W[:, None], b[:, None]
+    K, NB, H, _ = W.shape
+    more, b = W[:, 1:], b
+    W = W[:, 0]
     proto = onnx.load(head_onnx, load_external_data=False)  # the LM head's weights stay in head.onnx.data
     g = proto.graph
     nodes = list(g.node)
@@ -53,7 +58,7 @@ def build(head_onnx, out_onnx, W, b, R):
     g.initializer.extend([
         q4,
         nh.from_array(s, "med_s"),
-        nh.from_array(b.reshape(-1).astype(np.float32), "med_b"),
+        nh.from_array(b[:, 0].reshape(-1).astype(np.float32), "med_b"),
         nh.from_array(np.array([1, R, K, H], np.int64), "med_shape4"),
         nh.from_array(np.array([1, R * K, H], np.int64), "med_shape3"),
     ])
@@ -68,8 +73,32 @@ def build(head_onnx, out_onnx, W, b, R):
         oh.make_node("Transpose", ["med_rk"], ["med_kr"], perm=[0, 2, 1, 3]),  # [1, K, R, H]
         oh.make_node("Reshape", ["med_kr", "med_shape3"], ["med_flat"]),  # [1, K R, H]
         oh.make_node("Concat", [hn] * K, ["med_hn"], axis=1),
-        oh.make_node("Add", ["med_flat", "med_hn"], ["med_y"]),
-        oh.make_node("Concat", [hn, "med_y"], ["med_rows"], axis=1),  # [1, (K + 1) R, H]
+        oh.make_node("Add", ["med_flat", "med_hn"], ["med_y0"]),
+    ])
+    y = "med_y0"
+    for j in range(1, NB):  # block j: each head's R rows through its own MatMul
+        parts = []
+        for k in range(K):
+            pre = "med_%d_%d" % (j, k)
+            q4, s = int4_initializer(pre + "_q4", W_more(more, k, j))
+            g.initializer.extend([q4, nh.from_array(s, pre + "_s"), nh.from_array(b[k, j].astype(np.float32), pre + "_b"),
+                                  nh.from_array(np.array([k * R], np.int64), pre + "_lo"),
+                                  nh.from_array(np.array([(k + 1) * R], np.int64), pre + "_hi"),
+                                  nh.from_array(np.array([1], np.int64), pre + "_ax")])
+            g.node.extend([
+                oh.make_node("Slice", [y, pre + "_lo", pre + "_hi", pre + "_ax"], [pre + "_in"]),
+                oh.make_node("DequantizeLinear", [pre + "_q4", pre + "_s"], [pre + "_w"], axis=1),
+                oh.make_node("MatMul", [pre + "_in", pre + "_w"], [pre + "_mm"]),
+                oh.make_node("Add", [pre + "_mm", pre + "_b"], [pre + "_x"]),
+                oh.make_node("Sigmoid", [pre + "_x"], [pre + "_sig"]),
+                oh.make_node("Mul", [pre + "_x", pre + "_sig"], [pre + "_silu"]),
+                oh.make_node("Add", [pre + "_in", pre + "_silu"], [pre + "_out"]),
+            ])
+            parts.append(pre + "_out")
+        y = "med_y%d" % j
+        g.node.append(oh.make_node("Concat", parts, [y], axis=1))
+    g.node.extend([
+        oh.make_node("Concat", [hn, y], ["med_rows"], axis=1),  # [1, (K + 1) R, H]
         oh.make_node("MatMul", ["med_rows", lm], ["logits"]),
     ])
     for vi, rows in ((g.input[0], R), (g.output[0], R * (K + 1))):  # [1, rows, n]: a leading 1 as the batch
@@ -80,6 +109,11 @@ def build(head_onnx, out_onnx, W, b, R):
             dims.add().dim_value = v
     del g.value_info[:]
     onnx.save(proto, out_onnx)
+
+
+def W_more(more, k, j):
+    """Block j's (j >= 1) weight of head k as the MatMul's [H_in, H_out]."""
+    return more[k, j - 1].T
 
 
 def compile_onnx(path):

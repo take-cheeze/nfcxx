@@ -1,8 +1,12 @@
-//! mmtk_mrbbc: an MMTk binding for the mrbbc runtime (tests/mrbbc/runtime/mrbrt.c, built with -DMRBBC_GC_MMTK=1).
+//! mmtk_mrbbc: an MMTk binding for the runtimes of the lowered languages: the mrbbc runtime (tests/mrbbc/runtime/mrbrt.c,
+//! built with -DMRBBC_GC_MMTK=1) and the Lua one (tests/lua54bc/runtime/lua54rt.c, -DLUA54RT_GC_MMTK=1). The `mrbbc_`
+//! prefix of the C interface is historical: any runtime that gives the three functions below and lays its cells out as
+//! described can link it.
 //!
-//! The runtime keeps its object layout (a 16-byte GCHdr in front of each object; an object's reference is the address
-//! just past the header) and its tracing code: MMTk calls back into C to scan an object (`mrbbc_mmtk_scan_object`,
-//! the per-kind `traverse` of mrbrt.c) and the roots (`mrbbc_mmtk_scan_roots`, its `mark_roots`), and C reports each
+//! The runtime keeps its object layout and its tracing code. A cell starts with a 16-byte header whose 32-bit word at
+//! offset 8 is the size of what follows it; an object's reference is the address just past that header (mrbbc's GCHdr is
+//! the header itself; the Lua runtime puts the 16 bytes in front of its own one). MMTk calls back into C to scan an object
+//! (`mrbbc_mmtk_scan_object`, the runtime's `traverse`) and the roots (`mrbbc_mmtk_scan_roots`), and C reports each
 //! object it finds through `trace_cb`. Objects never move (the C helpers hold raw pointers, so the plan must be a
 //! non-moving one: Immix built with `immix_non_moving` by default, or MarkSweep), so roots are reported as pinning
 //! roots and no slot type is needed. Immix allocates by bumping a pointer, which the runtime does inline
@@ -10,8 +14,10 @@
 //!
 //! Objects own malloc'd buffers (an Array's items, a Hash's keys...). MMTk has no per-object free hook, so the
 //! runtime's own sweep runs in the weak-reference phase (`process_weak_refs`), once the transitive closure is
-//! complete and before MMTk releases the dead cells: it walks the runtime's list of objects, asks
-//! `mrbbc_mmtk_is_live` for each, and frees the buffers of the dead ones (`mrbbc_mmtk_sweep`).
+//! complete and before MMTk releases the dead cells: `mrbbc_mmtk_weak` walks the runtime's list of objects, asks
+//! `mrbbc_mmtk_is_live` for each, and frees the buffers of the dead ones. It can also trace more objects there (the
+//! ephemerons and the finalized objects of Lua's weak tables) and ask to be called again once their closure is
+//! complete, which is how lgc.c's atomic phase runs on MMTk.
 //!
 //! The program runs on one thread, so there is one mutator; it is the thread that triggers every collection (from an
 //! allocation, or a user request), and it waits in `block_for_gc` while the GC workers run.
@@ -55,8 +61,10 @@ extern "C" {
     fn mrbbc_mmtk_scan_object(obj: *mut c_void, visit: TraceFn, ctx: *mut c_void);
     /// every root (the registered frames, the protected values, the globals, the fibers' contexts)
     fn mrbbc_mmtk_scan_roots(visit: TraceFn, ctx: *mut c_void);
-    /// the runtime's sweep: unlink the dead objects and free their buffers (the cells are MMTk's)
-    fn mrbbc_mmtk_sweep();
+    /// the weak-reference phase, after each transitive closure: the objects given to `visit` are traced (their closure
+    /// follows), and a nonzero result asks for another call once it is complete. The last call sweeps: it unlinks the
+    /// dead objects and frees their buffers (the cells are MMTk's).
+    fn mrbbc_mmtk_weak(visit: TraceFn, ctx: *mut c_void) -> i32;
 }
 
 // ---- the instance and the one mutator ----
@@ -171,7 +179,7 @@ pub extern "C" fn mrbbc_mmtk_collect() {
     memory_manager::handle_user_collection_request(mmtk(), mutator_tls());
 }
 
-/// Whether the object survived the collection running now (for mrbbc_mmtk_sweep, in the weak-reference phase).
+/// Whether the object survived the collection running now (for mrbbc_mmtk_weak, in the weak-reference phase).
 #[no_mangle]
 pub extern "C" fn mrbbc_mmtk_is_live(obj: *mut c_void) -> i32 {
     match ObjectReference::from_raw_address(Address::from_mut_ptr(obj)) {
@@ -204,6 +212,11 @@ extern "C" fn root_cb(ctx: *mut c_void, obj: *mut c_void) {
     if let Some(o) = ObjectReference::from_raw_address(Address::from_mut_ptr(obj)) {
         roots.push(o);
     }
+}
+
+/// One call of the runtime's weak-reference phase, with the tracer of this round.
+fn weak_round<OT: ObjectTracer>(tracer: &mut OT) -> bool {
+    unsafe { mrbbc_mmtk_weak(trace_cb::<OT>, tracer as *mut OT as *mut c_void) != 0 }
 }
 
 // ---- the binding's traits ----
@@ -254,7 +267,7 @@ impl ObjectModel<Mrbbc> for Mrbbc {
     }
     fn dump_object(object: ObjectReference) {
         let kind = unsafe { (object.to_raw_address() - 4usize).load::<u8>() };
-        eprintln!("mrbbc object {} kind {} size {}", object, kind, Self::get_current_size(object));
+        eprintln!("object {} kind byte {} size {}", object, kind, Self::get_current_size(object));
     }
 }
 
@@ -289,9 +302,8 @@ impl Scanning<Mrbbc> for Mrbbc {
         false
     }
     fn prepare_for_roots_re_scanning() {}
-    fn process_weak_refs(_worker: &mut GCWorker<Mrbbc>, _tracer_context: impl ObjectTracerContext<Mrbbc>) -> bool {
-        unsafe { mrbbc_mmtk_sweep() };
-        false
+    fn process_weak_refs(worker: &mut GCWorker<Mrbbc>, tracer_context: impl ObjectTracerContext<Mrbbc>) -> bool {
+        tracer_context.with_tracer(worker, |tracer| weak_round(tracer))
     }
 }
 

@@ -26,8 +26,12 @@ module ScriptWorldReferenceRuby
     $LOAD_PATH.map(&:to_s).select { |path| homes.any? { |home| path.start_with?("#{home}/") } }
   end
 
-  # [env, argv prefix]: run as Open3.capture3(env, *prefix, SCRIPT, *ARGS); merge env into any other env the case sets
-  def self.command
+  # [env, argv prefix]: run as Open3.capture3(env, *prefix, SCRIPT, *ARGS); merge env into any other env the case sets.
+  # yjit: false (the per-case reference runs of the worlds) also leaves out the RUBY_YJIT_ENABLE this process has (the CI
+  # jobs set it for the compiler's own Ruby steps): a case's run is tens of milliseconds, too short for YJIT to pay for its
+  # compiling (pathb_borrowck's 2829 reference runs: ~38 ms each with it, ~21 ms without). The output is the same either
+  # way; BC2CPP_REFERENCE_RUBY_YJIT=1 keeps it.
+  def self.command(yjit: true)
     @command ||=
       if bundled? && ENV['BC2CPP_REFERENCE_RUBY_BUNDLER'] != '1'
         rubyopt = ENV['RUBYOPT'].to_s.gsub(BUNDLER_OPT, ' ').strip
@@ -35,6 +39,9 @@ module ScriptWorldReferenceRuby
       else
         [{}, [RbConfig.ruby]]
       end
+    return @command if yjit || !ENV.key?('RUBY_YJIT_ENABLE') || ENV['BC2CPP_REFERENCE_RUBY_YJIT'] == '1'
+
+    [@command[0].merge('RUBY_YJIT_ENABLE' => nil), @command[1]]
   end
 end
 

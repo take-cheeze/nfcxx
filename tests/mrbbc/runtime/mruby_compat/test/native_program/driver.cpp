@@ -34,6 +34,55 @@ static mrb_value counter_visit(mrb_state *m, mrb_value self) {
   return mrb_yield(m, blk, counter_value(m, self));
 }
 
+/* Holder keeps an Array in a foreign value whose mark callback reads it through the runtime's accessors while the
+ * collector marks. The Array is a literal of the lowered code whose Float items it stored unboxed (mrbbc-pathb.md, "Float
+ * items of Arrays"): the read must not box them in the middle of a collection, whose sweep would free the boxes. */
+struct holder {
+  MV ary;
+  long marks;
+};
+static const char holder_domain = 'H';
+static void holder_release(void *p) { free(p); }
+static void holder_mark(void *p) {
+  /* reads the items (their tags) and marks only the Array: an item boxed here, after the collector traced the Array (the
+   * program's register holds it too), would be marked by no one */
+  holder *h = (holder *)p;
+  long n = mrbbc_ary_len(&h->ary), i, ints = 0;
+  for (i = 0; i < n; i++) {
+    MV e;
+    mrbbc_ary_elt(&e, &h->ary, i);
+    if (mrbbc_tag(&e) == MRBBC_INT) ints++;
+  }
+  h->marks += 1 + ints;
+  mrbbc_gc_mark(&h->ary);
+}
+static holder *holder_of(mrb_value self) {
+  MV box;
+  mrbbc_getiv(&box, &self, "__holder");
+  return (holder *)mrbbc_foreign_data(&box, &holder_domain);
+}
+static mrb_value holder_init(mrb_state *m, mrb_value self) {
+  mrb_value ary;
+  MV box;
+  mrb_get_args(m, "o", &ary);
+  holder *h = (holder *)malloc(sizeof *h);
+  h->ary = ary;
+  h->marks = 0;
+  mrbbc_foreign_new_marked(&box, &holder_domain, h, holder_release, holder_mark);
+  mrbbc_setiv(&self, "__holder", &box);
+  return mrb_nil_value();
+}
+static mrb_value holder_collect(mrb_state *m, mrb_value self) {
+  (void)m;
+  (void)self;
+  mrbbc_gc_collect();
+  return mrb_nil_value();
+}
+static mrb_value holder_marked(mrb_state *m, mrb_value self) {
+  (void)m;
+  return mrb_bool_value(holder_of(self)->marks > 0);
+}
+
 static void entry(MV *ret) {
   nfcx_state_init(&M);
   RClass *counter = mrb_define_class(&M, "Counter", M.object_class);
@@ -41,6 +90,10 @@ static void entry(MV *ret) {
   mrb_define_method(&M, counter, "add", counter_add, MRB_ARGS_REQ(1));
   mrb_define_method(&M, counter, "value", counter_value, MRB_ARGS_NONE());
   mrb_define_method(&M, counter, "visit", counter_visit, MRB_ARGS_BLOCK());
+  RClass *holder_c = mrb_define_class(&M, "Holder", M.object_class);
+  mrb_define_method(&M, holder_c, "initialize", holder_init, MRB_ARGS_REQ(1));
+  mrb_define_method(&M, holder_c, "collect", holder_collect, MRB_ARGS_NONE());
+  mrb_define_method(&M, holder_c, "marked", holder_marked, MRB_ARGS_NONE());
   mrb_irep_0(ret);
 }
 
