@@ -4829,10 +4829,19 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (n == 2 && tag_of(second) == MRBBC_STR) raise_with_message(c, second);
     mrbbc_raise(c->name, c->name);
   }
-  MV tmp;
-  mrbbc_alloc(&tmp, first);
-  mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
-  (void)second;
+  {
+    /* the instance is rooted in r (find_init allocates, and a collection in it must not free the instance); r[2] is the
+     * message after it, as initialize's argument vector (the walking pool reused the instance's cell otherwise) */
+    MV r[3];
+    MrbbcGCFrame frame;
+    const long argc = n == 2 ? 1 : 0;
+    mrbbc_gc_enter(&frame, r, 3);
+    r[0] = nil_value();
+    r[2] = argc != 0 ? *second : nil_value();
+    mrbbc_alloc(&r[1], first);
+    mrbbc_find_init(&r[1], argc, 0);
+    mrbbc_gc_leave(&frame);
+  }
   mrbbc_raise("Exception", "exception object expected");
 }
 
